@@ -5,6 +5,7 @@ mod client_guest;
 
 mod completion_events;
 
+mod guest_read_named;
 mod guest_rows;
 
 mod guest_sessions;

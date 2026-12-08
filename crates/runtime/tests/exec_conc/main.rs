@@ -14,7 +14,7 @@ mod provisional_state;
 mod store_calls;
 mod mount_calls;
 mod stream_requesters;
-mod store_frames;
+mod store_call_process;
 mod program_calls;
 mod mailbox_crash;
 mod dispatch_crash;

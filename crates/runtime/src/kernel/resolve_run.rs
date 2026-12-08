@@ -116,7 +116,7 @@ impl crate::kernel::Turn<'_> {
                 }
                 let reply = call.reply().unwrap_or_else(|| Ok(DispatchOutcomes::default()));
                 if let Some(error) = super::store_park::driver_failure(&reply) {
-                    self.end_store_frame(call.key());
+                    self.end_store_call(call.key());
                     return Err(error);
                 }
                 self.resolve_answered(&mut c, ask, seed, reply);
@@ -126,7 +126,7 @@ impl crate::kernel::Turn<'_> {
                 Ok(driven) => driven,
                 Err(error) => {
                     self.store_calls.land(call.key(), &DispatchOutcomes::default());
-                    self.end_store_frame(call.key());
+                    self.end_store_call(call.key());
                     return Err(error);
                 }
             };

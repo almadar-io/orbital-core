@@ -46,3 +46,4 @@ mod server_transitions;
 mod client_kv_host_ask;
 mod client_browser_host_ask;
 mod client_kept_answer_then_host;
+mod client_self_emit_in_fold;

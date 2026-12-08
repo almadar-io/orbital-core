@@ -421,7 +421,7 @@ impl Drop for BookedWork {
 
 impl RuntimeKernel {
     /// Whether `row` is the frame of a store ask a driver is answering now (EXEC-STORE-4).
-    pub(crate) fn is_store_ask_frame(&self, row: &str) -> bool {
+    pub(crate) fn is_store_call_row(&self, row: &str) -> bool {
         self.records.frame_open(row)
     }
 
@@ -431,12 +431,12 @@ impl RuntimeKernel {
     }
 
     /// The frame of store ask `key` opens: its record holds the driver `driver`'s instance under the key.
-    pub(crate) fn open_store_ask_frame(&self, key: &str, driver: &str) {
+    pub(crate) fn open_store_call(&self, key: &str, driver: &str) {
         self.records.open_frame(key, driver);
     }
 
     #[cfg(test)]
-    pub(crate) fn open_store_ask_frame_for_test(&self, key: &str) {
+    pub(crate) fn open_store_call_for_test(&self, key: &str) {
         self.records.write_key(&super::process::ProcessKey::frame(key), |record| record.frame.open = true);
     }
 }

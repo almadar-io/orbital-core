@@ -29,11 +29,12 @@ use orbital_core_base::value::{Value, ValueMap};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-/// The guest handle `op`'s options record names (`{ guest }`), if any: `program/dispatch address payload options` and
-/// `program/inputs options` and `program/self options`. A payload is never read for it.
+/// The guest handle `op`'s options record names (`{ guest }`), if any: `program/dispatch address payload options`,
+/// `persist/read-named entity options`, `program/inputs options` and `program/self options`. A payload is never read for it.
 pub(super) fn guest_option<'a>(op: &str, args: &'a [Value]) -> Option<&'a Value> {
     let options = match op {
         "program/dispatch" => args.get(2),
+        "persist/read-named" => args.get(1),
         "program/inputs" | "program/self" | "program/tick" => args.first(),
         _ => None,
     };
@@ -1961,7 +1962,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// The guest `handle` names, or the failure naming it.
-    fn guest(&self, handle: &Value, op: &str) -> Result<GuestSession, AgentPortFailure> {
+    pub(super) fn guest(&self, handle: &Value, op: &str) -> Result<GuestSession, AgentPortFailure> {
         let Value::String(name) = handle else {
             return Err(failure(format!(
                 "{op}: guest must be the handle program/open answered"

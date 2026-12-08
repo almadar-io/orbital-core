@@ -179,6 +179,14 @@ impl Legs {
     /// `legs` posted with `refusal` for what the host refuses, folded per `folds` into `settled` under the flight `layer`
     /// (none: a push).
     pub(crate) fn new(legs: Vec<PlannedLeg>, refusal: Refusal, settled: EventResponse, layer: Option<u64>, folds: Folds) -> Self {
+        // Streamed, what was settled before the first post goes out ahead of the folds it leads to.
+        let (settled, folded) = match folds {
+            Folds::Settle => (settled, Vec::new()),
+            Folds::Stream => {
+                let (outcome, carried) = settled.split_outcome();
+                (outcome, carried.into_iter().collect())
+            }
+        };
         Self {
             queue: legs.into_iter().map(|leg| (leg, true)).collect(),
             refusal,
@@ -186,7 +194,7 @@ impl Legs {
             layer,
             posting: None,
             folds,
-            folded: Vec::new(),
+            folded,
             surfaced: Vec::new(),
             orbital: None,
         }

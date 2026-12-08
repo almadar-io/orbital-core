@@ -6,7 +6,7 @@ use orbital_core_eval::state_machine::core::StateMachineCore;
 
 impl crate::kernel::Turn<'_> {
     /// The one place a trait instance of row `row` is created: held in the record of the process that owns the row at its
-    /// initial state, and, when `row` is an open store frame's key, held by that frame's record so the frame's exit drops
+    /// initial state, and, when `row` is an open store call's key, held by that frame's record so the frame's exit drops
     /// it (EXEC-STORE-4). The instance, made or already there, is a copy.
     pub(super) fn create_instance(&self, trait_name: &str, row: &str, now_ms: i64) -> Result<TraitState, OrbitalError> {
         self.create_instance_then(trait_name, row, now_ms, |state| state.clone())

@@ -4229,3 +4229,187 @@ fn control_a_peer_frame_after_the_callers_own_arm_ran_runs_the_self_route_again(
     assert_eq!(state_of(&port, "Caller"), "twice", "the double run the origin delivery removes");
     assert_eq!(state_of(&port, "Watcher"), "seen");
 }
+
+fn guest_stage_schema() -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "Session", "linkedEntity": "Run",
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "transitions": [
+                          { "from": "idle", "to": "idle", "event": "INIT", "effects": [["fetch", "Run", {}]] },
+                          { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["persist", "create", "Run", {}]] }
+                      ] } },
+                { "name": "Stage", "dispatch": "client",
+                  "listens": [{ "event": "PAINTS", "triggers": "PAINTS", "source": { "kind": "trait", "trait": "Session" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "shown" }],
+                      "transitions": [
+                          { "from": "idle", "to": "idle", "event": "INIT" },
+                          { "from": "idle", "to": "idle", "event": "PAINTS", "effects": [["emit", "SHOWN", {}]] },
+                          { "from": "idle", "to": "shown", "event": "SHOWN", "effects": [["render-ui", "main", { "type": "typography", "content": "guest" }]] }
+                      ] } }
+            ]
+        }]
+    }))
+    .unwrap()
+}
+
+#[test]
+fn a_server_emit_heard_by_a_client_trait_paints_in_the_same_settle() {
+    use orbital_core_base::bus_event::{BusEventSource, EmittedEvent};
+    let answer = EventResponse {
+        success: true,
+        emitted_events: vec![EmittedEvent {
+            event: "PAINTS".to_string(),
+            payload: None,
+            source: Some(BusEventSource { r#trait: Some("Session".to_string()), orbital: Some("Main".to_string()), ..Default::default() }),
+        }],
+        ..Default::default()
+    };
+    let bridge = Arc::new(ScriptedBridge::new(vec![Ok(answer)]));
+    let kernel = ClientKernel::new(guest_stage_schema(), Some(bridge.clone() as Arc<dyn ServerBridge>)).unwrap();
+    kernel.dispatch("Stage", None, "INIT", Value::Null).unwrap();
+    let begun = kernel.begin("Session", None, "OPEN", Value::Null).unwrap();
+    let delta = kernel.settle(&begun).unwrap();
+    assert_eq!(bridge.calls.lock().len(), 1);
+    assert_eq!(delta.states.get("Stage"), Some(&"shown".to_string()), "states: {:?}", delta.states);
+    let painted = delta.client_effects_by_trait.as_ref().is_some_and(|by| by.iter().any(|t| t.trait_name == "Stage"));
+    assert!(painted, "Stage's render-ui comes back in this settle: {:?}", delta.client_effects_by_trait);
+}
+
+#[test]
+fn a_server_emit_heard_by_a_client_trait_paints_in_the_ports_fold_for_that_dispatch() {
+    use orbital_core_base::bus_event::{BusEventSource, EmittedEvent};
+    let port = ClientPort::new(guest_stage_schema(), "port-test").unwrap();
+    port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("Session", "INIT"), seed("Stage", "INIT")], payload: None });
+    answered_by(&port, || as_http(Ok(EventResponse { success: true, ..Default::default() })));
+    let input = port.post(ClientIn::Dispatch { trait_name: "Session".into(), entity_id: None, event: "OPEN".into(), payload: None });
+    let outs = answered_by(&port, || {
+        as_http(Ok(EventResponse {
+            success: true,
+            emitted_events: vec![EmittedEvent {
+                event: "PAINTS".to_string(),
+                payload: None,
+                source: Some(BusEventSource { r#trait: Some("Session".to_string()), orbital: Some("Main".to_string()), ..Default::default() }),
+            }],
+            ..Default::default()
+        }))
+    });
+    let painted = outs.iter().any(|out| match out {
+        ClientOut::Folded { input: i, response } if *i == input => {
+            response.client_effects_by_trait.as_ref().is_some_and(|by| by.iter().any(|t| t.trait_name == "Stage"))
+        }
+        _ => false,
+    });
+    assert!(painted, "Stage paints in the fold of the dispatch that brought PAINTS: {outs:#?}");
+}
+
+#[test]
+fn a_server_emit_in_a_mount_answer_paints_the_client_listener_in_that_mount() {
+    use orbital_core_base::bus_event::{BusEventSource, EmittedEvent};
+    let port = ClientPort::new(guest_stage_schema(), "port-test").unwrap();
+    let input = port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("Session", "INIT"), seed("Stage", "INIT")], payload: None });
+    let outs = answered_by(&port, || {
+        as_http(Ok(EventResponse {
+            success: true,
+            emitted_events: vec![EmittedEvent {
+                event: "PAINTS".to_string(),
+                payload: None,
+                source: Some(BusEventSource { r#trait: Some("Session".to_string()), orbital: Some("Main".to_string()), ..Default::default() }),
+            }],
+            ..Default::default()
+        }))
+    });
+    let painted = outs.iter().any(|out| match out {
+        ClientOut::Folded { input: i, response } if *i == input => {
+            response.client_effects_by_trait.as_ref().is_some_and(|by| by.iter().any(|t| t.trait_name == "Stage" && t.event.as_deref() == Some("SHOWN")))
+        }
+        _ => false,
+    });
+    assert!(painted, "Stage paints SHOWN in the mount's fold: {outs:#?}");
+}
+
+/// `Host` (server) is pushed a dispatch that emits KICK; `Opener` (client) hears it, paints, and emits GO; `Session`
+/// (server) hears GO and owes the host a leg, whose answer emits PAINTS; `Stage` (client) hears PAINTS and paints.
+fn pushed_cascade_schema() -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "Host", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }, { "from": "idle", "to": "idle", "event": "PUSHED", "effects": [["emit", "KICK", {}]] }] } },
+                { "name": "Opener", "dispatch": "client",
+                  "listens": [{ "event": "KICK", "triggers": "KICK", "source": { "kind": "trait", "trait": "Host" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "opening" }],
+                      "transitions": [
+                          { "from": "idle", "to": "idle", "event": "INIT" },
+                          { "from": "idle", "to": "opening", "event": "KICK", "effects": [["render-ui", "main", { "type": "typography", "content": "opening" }], ["emit", "GO", {}]] }
+                      ] } },
+                { "name": "Session", "linkedEntity": "Run",
+                  "listens": [{ "event": "GO", "triggers": "GO", "source": { "kind": "trait", "trait": "Opener" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }, { "from": "idle", "to": "idle", "event": "GO", "effects": [["persist", "create", "Run", {}]] }] } },
+                { "name": "Stage", "dispatch": "client",
+                  "listens": [{ "event": "PAINTS", "triggers": "PAINTS", "source": { "kind": "trait", "trait": "Session" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "shown" }],
+                      "transitions": [
+                          { "from": "idle", "to": "idle", "event": "INIT" },
+                          { "from": "idle", "to": "shown", "event": "PAINTS", "effects": [["render-ui", "main", { "type": "typography", "content": "guest" }]] }
+                      ] } }
+            ]
+        }]
+    }))
+    .unwrap()
+}
+
+fn painted_in_order(outs: &[ClientOut], input: u64) -> Vec<String> {
+    let mut seen = Vec::new();
+    for out in outs {
+        let responses: Vec<&EventResponse> = match out {
+            ClientOut::Folded { input: i, response } if *i == input => vec![response],
+            ClientOut::Done { input: i, responses, .. } if *i == input => responses.iter().collect(),
+            _ => continue,
+        };
+        for response in responses {
+            for effect in response.client_effects_by_trait.iter().flatten() {
+                seen.push(effect.trait_name.clone());
+            }
+        }
+    }
+    seen
+}
+
+/// A live frame's own fold is handed out before the folds of the legs it owed: what painted first in the kernel paints
+/// first on the host, so a later fold is never overwritten by the earlier one.
+#[test]
+fn a_live_frames_own_fold_is_handed_out_before_the_folds_of_the_legs_it_owed() {
+    use orbital_core_base::bus_event::{BusEventSource, EmittedEvent};
+    let port = ClientPort::new(pushed_cascade_schema(), "port-test").unwrap();
+    port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("Opener", "INIT"), seed("Stage", "INIT")], payload: None });
+    answered_by(&port, || as_http(Ok(EventResponse { success: true, ..Default::default() })));
+    let frame = serde_json::json!({
+        "type": "dispatch",
+        "orbitalName": "Main",
+        "request": { "event": "PUSHED", "targetTrait": "Host" },
+        "response": { "success": true, "transitioned": true, "states": { "Host": "idle" },
+            "emittedEvents": [{ "event": "KICK", "source": { "trait": "Host", "orbital": "Main" } }] }
+    });
+    let input = port.post(ClientIn::FeedFrame { id: None, data: frame.to_string() });
+    let outs = answered_by(&port, || {
+        as_http(Ok(EventResponse {
+            success: true,
+            emitted_events: vec![EmittedEvent {
+                event: "PAINTS".to_string(),
+                payload: None,
+                source: Some(BusEventSource { r#trait: Some("Session".to_string()), orbital: Some("Main".to_string()), ..Default::default() }),
+            }],
+            ..Default::default()
+        }))
+    });
+    assert_eq!(painted_in_order(&outs, input), ["Opener", "Stage"], "{outs:#?}");
+}

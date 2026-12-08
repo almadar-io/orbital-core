@@ -432,7 +432,7 @@ impl crate::kernel::Turn<'_> {
                     None => match call.reply() {
                         Some(reply) => {
                             if let Some(error) = crate::kernel::store_park::driver_failure(&reply) {
-                                self.end_store_frame(call.key());
+                                self.end_store_call(call.key());
                                 self.observe_dispatch(&c.run, Some(error.to_string()));
                                 return Err(error);
                             }
@@ -446,7 +446,7 @@ impl crate::kernel::Turn<'_> {
                     Some(driver) => match self.drive_resumable(driver) {
                         Err(error) => {
                             self.store_calls.land(call.key(), &DispatchOutcomes::default());
-                            self.end_store_frame(call.key());
+                            self.end_store_call(call.key());
                             self.observe_dispatch(&c.run, Some(error.to_string()));
                             return Err(error);
                         }
@@ -790,7 +790,7 @@ impl crate::kernel::Turn<'_> {
     /// it, its call ends and its frame ends.
     pub(crate) fn fail_driver_pass(&self, call: &crate::kernel::store_park::StoreCall, down: crate::kernel::call::Down) {
         self.store_calls.fail_call(call.key(), &down);
-        self.end_store_frame(call.key());
+        self.end_store_call(call.key());
     }
 
     /// A run with nothing to step, for a test that needs a driver pass it never drives.
@@ -868,14 +868,14 @@ impl crate::kernel::Turn<'_> {
         driver.seeds = Some(Default::default());
         driver.run.program = true;
         driver.run.context.with_own_scratch();
-        self.open_store_ask_frame(&ask.key, target);
+        self.open_store_call(&ask.key, target);
         Ok(driver)
     }
 
     /// The answer the driver's keyed reply gives `ask`: a driver that sent none, or a malformed one, failed it.
     pub(crate) fn store_reply(&self, ask: &StoreAsk, outcomes: &DispatchOutcomes) -> IoAnswer {
         use crate::store_driver::*;
-        self.end_store_frame(&ask.key);
+        self.end_store_call(&ask.key);
         if ask.ensure.is_some() {
             return RuntimeKernel::ensure_reply(ask, outcomes);
         }
@@ -915,12 +915,12 @@ impl crate::kernel::Turn<'_> {
 
     /// The answer to `ask` whose driver ended before it replied: its frame ends as an answered ask's does.
     pub(crate) fn store_ended(&self, ask: &StoreAsk, ended: String) -> IoAnswer {
-        self.end_store_frame(&ask.key);
+        self.end_store_call(&ask.key);
         RuntimeKernel::store_failed(ask, ended)
     }
 
     /// The frame of store ask `key` ends: no step reads it as the ask's any more, and what it held goes (EXEC-STORE-4).
-    pub(crate) fn end_store_frame(&self, key: &str) {
-        self.exit_store_frame(key);
+    pub(crate) fn end_store_call(&self, key: &str) {
+        self.exit_store_call(key);
     }
 }

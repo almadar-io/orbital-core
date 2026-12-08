@@ -677,7 +677,7 @@ pub struct Requester {
     pub lineage: Option<Arc<crate::kernel::mount_barrier::MountLineage>>,
     /// The store ask whose driver frame made the ask (EXEC-STORE-4): its completion is that driver's work, a message
     /// to the frame, and answers the ask's call; it reads no viewer.
-    pub store_frame: Option<String>,
+    pub store_call: Option<String>,
     /// The context of the run that made the ask (EXEC-FIELD-3): the frame session of the dispatch that deferred it
     /// (EXEC-DIST-9, `None` is the program session), the client session that asked for the program-session step which
     /// made the ask (its completion reads that viewer as `@user`), who it steps as, whether it was a program-session
@@ -787,7 +787,7 @@ impl DispatchScope {
         };
         // A store driver's work is awaited by the call of the dispatch that asked it, never by this dispatch's end: its
         // completions run in the frame's mailbox, behind the pass that asked (EXEC-STORE-4).
-        let frame = self.store_frame(request);
+        let frame = self.store_call(request);
         // Booked before the host answers, so work the host starts for the ask is begun in the asker's lineage.
         let requester = self.requester_of_ask(key, frame.clone());
         let kernel = self.kernel.upgrade();
@@ -837,9 +837,9 @@ impl DispatchScope {
 
     /// Who asked for `key`: the dispatch's client, in the session of the step that made the ask, which the kernel wrote
     /// into the key ([`crate::resumable::host_call_key`]); a key the kernel did not scope keeps the dispatch's session.
-    fn requester_of_ask(&self, key: &str, store_frame: Option<String>) -> Arc<Requester> {
-        if store_frame.is_some() {
-            return Arc::new(Requester { store_frame, ..Requester::detached() });
+    fn requester_of_ask(&self, key: &str, store_call: Option<String>) -> Arc<Requester> {
+        if store_call.is_some() {
+            return Arc::new(Requester { store_call, ..Requester::detached() });
         }
         let session = match crate::resumable::call_key_session(key) {
             Some(stepped) => stepped.map(Arc::<str>::from),
@@ -849,11 +849,11 @@ impl DispatchScope {
         let Some(kernel) = self.kernel.upgrade() else {
             let asker = if session.is_none() { viewer() } else { None };
             let client_id = self.requester.client_id.clone().or_else(|| session.as_deref().map(str::to_string));
-            if client_id == self.requester.client_id && session == self.requester.session_held() && asker == self.requester.asker_held() && self.requester.store_frame.is_none() {
+            if client_id == self.requester.client_id && session == self.requester.session_held() && asker == self.requester.asker_held() && self.requester.store_call.is_none() {
                 return self.requester.clone();
             }
             let context = Arc::new(self.requester.context.resumed_as(session, asker, false, false, self.requester.context.is_detached()));
-            return Arc::new(Requester { client_id, lineage: self.requester.lineage.clone(), store_frame: None, context, receiver: None });
+            return Arc::new(Requester { client_id, lineage: self.requester.lineage.clone(), store_call: None, context, receiver: None });
         };
         let asked = match session.as_deref() { Some(stepped) => kernel.host_turn(Some(stepped)), None => kernel.program_turn() }.ask_context(key);
         let asker = if session.is_none() { asked.viewer().or_else(viewer) } else { None };
@@ -861,18 +861,18 @@ impl DispatchScope {
         let context = asked.stepping_as(session.clone(), asker.clone(), detached);
         // The session is the tab's client id (EXEC-DIST-9): a dispatch no tab sent answers the viewer its step asked for.
         let client_id = self.requester.client_id.clone().or_else(|| session.as_deref().map(str::to_string));
-        let same = client_id == self.requester.client_id && session == self.requester.session_held() && asker.is_none() && self.requester.store_frame.is_none() && Arc::ptr_eq(&self.requester.context, &context);
+        let same = client_id == self.requester.client_id && session == self.requester.session_held() && asker.is_none() && self.requester.store_call.is_none() && Arc::ptr_eq(&self.requester.context, &context);
         if same {
             return self.requester.clone();
         }
-        Arc::new(Requester { client_id, lineage: self.requester.lineage.clone(), store_frame: None, context, receiver: None })
+        Arc::new(Requester { client_id, lineage: self.requester.lineage.clone(), store_call: None, context, receiver: None })
     }
 
-    /// The store ask frame the asking call site steps in, when the ask is a store driver's work (EXEC-STORE-4).
-    fn store_frame(&self, request: &IoRequest) -> Option<String> {
+    /// The store call the asking call site steps in, when the ask is a store driver's work (EXEC-STORE-4).
+    fn store_call(&self, request: &IoRequest) -> Option<String> {
         let site = site_of(request)?;
         let kernel = self.kernel.upgrade()?;
-        kernel.is_store_ask_frame(&site.entity_id).then(|| site.entity_id.clone())
+        kernel.is_store_call_row(&site.entity_id).then(|| site.entity_id.clone())
     }
 }
 
@@ -985,7 +985,7 @@ impl KernelCompletionSink {
             oldest = oldest.max(age);
             if age >= crate::kernel::store_park::OPEN_CALL_REPORT_MS && !*reported {
                 *reported = true;
-                tracing::warn!(key = %key, store_frame = ?requester.store_frame, session = ?requester.session(), asker = ?requester.asker(), client = ?requester.client_id, age_ms = age as u64, "completion: keyed ask open past the report age, still waiting for the host");
+                tracing::warn!(key = %key, store_call = ?requester.store_call, session = ?requester.session(), asker = ?requester.asker(), client = ?requester.client_id, age_ms = age as u64, "completion: keyed ask open past the report age, still waiting for the host");
             }
         }
         (open, oldest as usize)
@@ -1052,7 +1052,7 @@ impl KernelCompletionSink {
         self.scope(Arc::new(Requester {
             client_id: client_id.map(str::to_string),
             lineage: lineage.clone(),
-            store_frame: None,
+            store_call: None,
             context: Arc::new(match self.kernel.upgrade() {
                 Some(_) => crate::kernel::viewer_dispatch::RunContext::at_boundary(session),
                 None => crate::kernel::viewer_dispatch::RunContext::unit(session, None, None, false, false),
@@ -1310,11 +1310,11 @@ impl KernelCompletionSink {
         // An answer that arrives before its ask is booked is still the frame's when its site steps in one. A frame's
         // answer always goes to its mailbox, behind the pass that asked; it is never held for a `.lolo` kernel.
         let frame = match &requester {
-            Some(requester) => requester.store_frame.clone(),
-            None => kernel.is_store_ask_frame(&site.entity_id).then(|| site.entity_id.clone()),
+            Some(requester) => requester.store_call.clone(),
+            None => kernel.is_store_call_row(&site.entity_id).then(|| site.entity_id.clone()),
         };
         let receiver = match frame {
-            Some(frame) => crate::kernel::process::ProcessId::Frame(frame),
+            Some(frame) => crate::kernel::process::ProcessId::StoreCall(frame),
             None => match self.owner_kernel(key) {
                 Some(owner) => owner,
                 None => return self.drop_completion(key, Down::Refused(format!("the completion of `{key}` was refused: its ask was never booked, so it has no receiver (EXEC-CONC-2)"))),
@@ -1347,7 +1347,7 @@ impl KernelCompletionSink {
         let booked = self.requesters.lock().remove(key);
         let Some(kernel) = self.kernel.upgrade() else { return };
         kernel.keyed_parks.completion_dropped();
-        if let Some(frame) = booked.and_then(|(requester, _, _)| requester.store_frame.clone()) {
+        if let Some(frame) = booked.and_then(|(requester, _, _)| requester.store_call.clone()) {
             kernel.store_calls.fail_call(&frame, &down);
         }
     }
@@ -1402,8 +1402,8 @@ impl KernelCompletionSink {
         let Some(kernel) = self.kernel.upgrade() else { return };
         let frame = {
             let mut requesters = self.requesters.lock();
-            let booked = requesters.get(key).is_some_and(|(requester, stream, _)| !*stream && requester.store_frame.is_some());
-            if booked { requesters.remove(key).and_then(|(requester, _, _)| requester.store_frame.clone()) } else { None }
+            let booked = requesters.get(key).is_some_and(|(requester, stream, _)| !*stream && requester.store_call.is_some());
+            if booked { requesters.remove(key).and_then(|(requester, _, _)| requester.store_call.clone()) } else { None }
         };
         if let Some(frame) = frame {
             drop(kernel.store_calls.booked(&frame, key));
@@ -1413,7 +1413,7 @@ impl KernelCompletionSink {
     fn ended_now(&self, site: &CallSite, key: &str) {
         let Some(kernel) = self.owner_turn() else { return };
         let requester = self.requesters.lock().remove(key).map(|(requester, _, _)| requester).unwrap_or_default();
-        let _work = requester.store_frame.as_ref().map(|frame| kernel.store_calls.booked(frame, key));
+        let _work = requester.store_call.as_ref().map(|frame| kernel.store_calls.booked(frame, key));
         let requester = program_wide_requester(&kernel, site, requester);
         if requester.session().is_some_and(|session| kernel.session_ended(session)) {
             return;
@@ -1442,7 +1442,7 @@ fn program_wide_requester(kernel: &RuntimeKernel, site: &CallSite, requester: Ar
     }
     let asker = requester.asker_held().or_else(|| requester.session_held());
     let context = requester.context.stepping_as(None, asker.clone(), asker.is_none() && requester.lineage.is_none());
-    Arc::new(Requester { client_id: requester.client_id.clone(), lineage: requester.lineage.clone(), store_frame: requester.store_frame.clone(), context, receiver: requester.receiver.clone() })
+    Arc::new(Requester { client_id: requester.client_id.clone(), lineage: requester.lineage.clone(), store_call: requester.store_call.clone(), context, receiver: requester.receiver.clone() })
 }
 
 impl KernelCompletionSink {
@@ -1483,7 +1483,7 @@ impl KernelCompletionSink {
         let Some(kernel) = self.owner_turn() else { return };
         let (requester, ticket) = self.requester_of(key, context, failed);
         // Answered once this completion has run, whatever it did: the last of a parked call's work ends the call.
-        let _work = requester.store_frame.as_ref().map(|frame| kernel.store_calls.booked(frame, key));
+        let _work = requester.store_call.as_ref().map(|frame| kernel.store_calls.booked(frame, key));
         let requester = program_wide_requester(&kernel, site, requester);
         // A session that ended owns nothing to step: its completion is dropped, as a message to an ended owner is.
         if requester.session().is_some_and(|session| kernel.session_ended(session)) {
@@ -1492,7 +1492,7 @@ impl KernelCompletionSink {
         }
         tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %site.trait_name, key, session = ?requester.session(), asker = ?requester.asker(), "completion requester");
         // A store driver's work is awaited by the call of the dispatch that asked it, so it is never held for a runner.
-        let store_leg_work = requester.store_frame.is_some();
+        let store_leg_work = requester.store_call.is_some();
         let ticket = {
             let mut held = self.parked.lock();
             match (store_leg_work, held.as_mut()) {
@@ -1531,7 +1531,7 @@ impl KernelCompletionSink {
             route,
             context: Arc::clone(&requester.context),
             client_id: requester.client_id.clone(),
-            frame: requester.store_frame.clone(),
+            frame: requester.store_call.clone(),
             _ticket,
             _work,
         };
@@ -1634,12 +1634,12 @@ mod tests {
         assert_eq!((asker.client(), asker.lineage().is_some()), (None, false));
     }
 
-    // EXEC-STORE-4: a store frame's ask books no gate on the dispatch that asked it: its completion waits in the frame's
+    // EXEC-STORE-4: a store call's ask books no gate on the dispatch that asked it: its completion waits in the frame's
     // mailbox behind the pass that asked, never on a dispatch's end.
     #[test]
-    fn a_store_frames_ask_books_no_gate_on_the_asking_dispatch() {
+    fn a_store_calls_ask_books_no_gate_on_the_asking_dispatch() {
         let (sink, kernel) = served_sink();
-        kernel.open_store_ask_frame_for_test("store-9");
+        kernel.open_store_call_for_test("store-9");
         let scope = sink.scope(Arc::new(Requester::default()));
         let answer = scope.answer(&|_: &IoRequest| IoAnswer::ServiceDeferred, &recv_ask_at("k", Some(rows_site())));
         assert!(matches!(answer, IoAnswer::ServiceDeferred));
@@ -1660,29 +1660,29 @@ mod tests {
     // EXEC-STORE-4: a store driver's deferred ask belongs to the driver's frame: it reads no viewer, holds no lineage
     // ticket, and its completion runs on the row kernel the frame's key chose, never the asking session's kernel.
     #[test]
-    fn a_store_frames_ask_is_booked_as_the_drivers_work_not_the_asking_viewers() {
+    fn a_store_calls_ask_is_booked_as_the_drivers_work_not_the_asking_viewers() {
         let (sink, kernel) = served_sink();
-        kernel.open_store_ask_frame_for_test("store-9");
+        kernel.open_store_call_for_test("store-9");
         let viewer = Requester { client_id: Some("tab".to_string()), ..requester(Some("tab-a"), None) };
         let scope = sink.scope(Arc::new(viewer));
         let _ = scope.answer(&|_: &IoRequest| IoAnswer::ServiceDeferred, &recv_ask_at("k", Some(rows_site())));
         let booked = sink.requesters.lock().get("k").map(|(requester, _, ticket)| (Arc::clone(requester), ticket.is_some())).expect("the ask is booked");
-        assert_eq!(booked.0.store_frame.as_deref(), Some("store-9"));
+        assert_eq!(booked.0.store_call.as_deref(), Some("store-9"));
         assert_eq!((booked.0.session(), booked.0.asker(), booked.0.client_id.as_deref(), booked.1), (None, None, None, false));
         let ran_on = sink.owner_kernel("k").unwrap();
-        assert_eq!(ran_on, crate::kernel::process::ProcessId::Frame("store-9".to_string()), "a store frame's completion runs as its frame");
+        assert_eq!(ran_on, crate::kernel::process::ProcessId::StoreCall("store-9".to_string()), "a store call's completion runs as its frame");
         let viewers = kernel.viewer_owner("tab-a").expect("a served program has session kernels");
-        assert_ne!(ran_on, viewers, "a store frame's completion runs as the asking session");
+        assert_ne!(ran_on, viewers, "a store call's completion runs as the asking session");
     }
 
     #[test]
-    fn control_the_same_ask_outside_a_store_frame_keeps_the_asking_viewer() {
+    fn control_the_same_ask_outside_a_store_call_keeps_the_asking_viewer() {
         let (sink, _kernel) = served_sink();
         let viewer = Requester { client_id: Some("tab".to_string()), ..requester(Some("tab-a"), None) };
         let scope = sink.scope(Arc::new(viewer));
         let _ = scope.answer(&|_: &IoRequest| IoAnswer::ServiceDeferred, &recv_ask_at("k", Some(rows_site())));
         let booked = sink.requesters.lock().get("k").map(|(requester, _, _)| Arc::clone(requester)).expect("the ask is booked");
-        assert_eq!(booked.store_frame, None);
+        assert_eq!(booked.store_call, None);
         assert_eq!(booked.client_id.as_deref(), Some("tab"));
     }
 
@@ -1786,7 +1786,7 @@ mod tests {
         let mailed = Arc::new(RunContext::at_boundary(Some(Arc::from("tab-b"))).stamped(3.0, None));
         let (requester, ticket) = sink.requester_of("unbooked", &mailed, false);
         assert!(!Arc::ptr_eq(&requester.context, &mailed));
-        assert!(requester.store_frame.is_none() && ticket.is_none());
+        assert!(requester.store_call.is_none() && ticket.is_none());
     }
 
     fn opened_ago(sink: &KernelCompletionSink, key: &str, ms: f64) {
@@ -1917,14 +1917,14 @@ mod tests {
         let next = scope_of(Some("viewer-4"), None).requester_of_ask(&key, Some("store-9".to_string()));
         assert_eq!(next.session(), None);
         assert_eq!(next.asker(), None);
-        assert_eq!(next.store_frame.as_deref(), Some("store-9"));
+        assert_eq!(next.store_call.as_deref(), Some("store-9"));
     }
 
     #[test]
     fn edge_a_store_legs_ask_made_by_a_completion_stepping_for_a_viewer_has_no_asker() {
         let key = crate::resumable::host_call_key(None, "RowsHttp", "store-9", "read");
         let mut scope = scope_of(None, Some("viewer-5"));
-        scope.requester = Arc::new(Requester { store_frame: Some("store-9".to_string()), ..(*scope.requester).clone() });
+        scope.requester = Arc::new(Requester { store_call: Some("store-9".to_string()), ..(*scope.requester).clone() });
         assert_eq!(scope.requester_of_ask(&key, Some("store-9".to_string())).asker(), None);
     }
 
@@ -1955,7 +1955,7 @@ mod tests {
     }
 
     fn requester(session: Option<&str>, asker: Option<&str>) -> Requester {
-        Requester { client_id: None, lineage: None, store_frame: None, context: Arc::new(crate::kernel::viewer_dispatch::RunContext::unit(session.map(Arc::from), asker.map(Arc::from), None, false, false)), receiver: None }
+        Requester { client_id: None, lineage: None, store_call: None, context: Arc::new(crate::kernel::viewer_dispatch::RunContext::unit(session.map(Arc::from), asker.map(Arc::from), None, false, false)), receiver: None }
     }
 
     // A session whose viewer a program-session ask is still running for is not quiet: freeing it would drop the identity

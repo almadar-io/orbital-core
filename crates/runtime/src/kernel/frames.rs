@@ -77,7 +77,7 @@ impl RuntimeKernel {
     /// `entity` as a step in the frame of store ask `entity_id` reads it: with the ask key as its `id` when it has none,
     /// in the step's view only (EXEC-STORE-4).
     pub(super) fn with_store_ask_id(&self, entity: SharedEntity, entity_id: &str) -> SharedEntity {
-        if !self.is_store_ask_frame(entity_id) {
+        if !self.is_store_call_row(entity_id) {
             return entity;
         }
         if entity.fields().is_some_and(|fields| fields.get("id").is_some_and(|id| !id.is_null())) {

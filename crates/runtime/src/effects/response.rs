@@ -1095,6 +1095,14 @@ impl EventResponse {
         self
     }
 
+    /// This response's outcome (success, transition, error) apart from what it carries; `None` for the carried part when it
+    /// carries nothing past its outcome.
+    pub(crate) fn split_outcome(self) -> (EventResponse, Option<EventResponse>) {
+        let outcome = EventResponse { success: self.success, transitioned: self.transitioned, error: self.error.clone(), ..Default::default() };
+        let carried = if self == outcome { None } else { Some(self) };
+        (outcome, carried)
+    }
+
     /// Append the ordered result of folding one server answer into the client kernel.
     pub(crate) fn append_fold(&mut self, mut folded: EventResponse) {
         self.success &= folded.success;

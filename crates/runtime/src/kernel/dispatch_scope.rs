@@ -145,7 +145,7 @@ pub(super) struct ProcessState {
     pub(super) key_refused: Option<orbital_core_base::envelope::DeliveryRefused>,
     /// Mem ids a step of this process minted and did not commit, kept for its replay.
     pub(super) mem_spare: std::collections::VecDeque<i64>,
-    /// A store frame's life; empty for every other process.
+    /// A store call's life; empty for every other process.
     pub(super) frame: FrameLife,
     /// The trait instances this process owns, by `(trait, row)`: no session is part of a key, the record is the owner.
     pub(super) states: StateMachineManager,
@@ -481,7 +481,7 @@ impl ProcessRecords {
     }
 
     /// `(row, state)` of each instance of `trait_name` the session `session` owns. The program owns its own record, every
-    /// keyed row's and every store frame's; a viewer owns its session's.
+    /// keyed row's and every store call's; a viewer owns its session's.
     pub(super) fn instances_of(&self, session: &SessionKey, trait_name: &str) -> Vec<(String, String)> {
         let mut found = Vec::new();
         let mut take = |record: &ProcessState| {

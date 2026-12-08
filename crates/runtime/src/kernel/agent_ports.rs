@@ -199,6 +199,28 @@ impl RuntimeKernel {
 }
 
 impl crate::kernel::Turn<'_> {
+    /// `persist/read-named entity { guest, session? }`: the guest's rows under the guest's own `@read`, read as its
+    /// program session (the signed-out viewer) or as the client session `session` names (G-STD-451).
+    fn read_named_of_guest(&self, effect: &Effect, args: &[Value], handle: &Value) -> EffectResult {
+        let session = match self.guest(handle, "persist/read-named") {
+            Ok(session) => session,
+            Err(failure) => return failure_result(effect, failure),
+        };
+        let viewer = match super::guests::session_option(args.get(1), "persist/read-named") {
+            Ok(viewer) => viewer,
+            Err(failure) => return failure_result(effect, failure),
+        };
+        let guest = session.kernel.clone();
+        let turn = guest.host_turn(viewer.as_deref());
+        let user = match turn.session_user() {
+            Ok(user) => user,
+            Err(fault) => return EffectResult::failed(effect.clone(), &format!("persist/read-named: the guest's viewer could not be read: {}", fault.into_kernel())),
+        };
+        let mut ctx = BindingContext::new();
+        ctx.set_user(user);
+        guest.run_read_named(effect, args.get(..1).unwrap_or(&[]), &ctx)
+    }
+
     /// The orbital and trait whose step is running: the position a relative address resolves from.
     pub(super) fn caller_position(&self) -> (Option<String>, String) {
         let (caller_trait, _) = self.scratch().step_site.read().clone().unwrap_or_default();
@@ -298,7 +320,10 @@ impl crate::kernel::Turn<'_> {
                     Err(failure) => failure_result(effect, failure),
                 }
             }
-            "persist/read-named" => self.run_read_named(effect, &resolved, ctx),
+            "persist/read-named" => match super::guests::guest_option(name.as_str(), &resolved) {
+                Some(handle) => self.read_named_of_guest(effect, &resolved, handle),
+                None => self.run_read_named(effect, &resolved, ctx),
+            },
             "program/self"
                 if orbital_core_base::runs_on::is_mounted_reflection(name, &resolved)
                     && super::guests::guest_option(name.as_str(), &resolved).is_some() =>

@@ -1148,9 +1148,9 @@ impl RuntimeKernel {
         let completions_dropped = self.keyed_parks.completions_dropped();
         let shared_reads = self.store_calls.in_flight_count();
         let store_call_bookings = self.store_calls.booking_count();
-        let store_frame_mailboxes = self.frame_mailbox_count();
+        let store_call_mailboxes = self.store_call_mailbox_count();
         let deliveries_seen = self.deliveries.read().seen_count();
-        let (store_ask_frames, retired_store_asks) = self.records.frame_counts();
+        let (store_calls, retired_store_asks) = self.records.frame_counts();
         let store_seeds = self.store_seeds.lock().len();
         let carried_rows = self.records.count(|record| record.carried_rows.len());
         let composed_callsite = self.records.count(|record| record.composed.len());
@@ -1197,9 +1197,9 @@ impl RuntimeKernel {
             ("completionsDropped", completions_dropped),
             ("sharedReads", shared_reads),
             ("storeCallBookings", store_call_bookings),
-            ("storeFrameMailboxes", store_frame_mailboxes),
+            ("storeFrameMailboxes", store_call_mailboxes),
             ("deliveriesSeen", deliveries_seen),
-            ("storeAskFrames", store_ask_frames),
+            ("storeAskFrames", store_calls),
             ("retiredStoreAsks", retired_store_asks),
             ("storeSeeds", store_seeds),
             ("carriedRows", carried_rows),

@@ -198,6 +198,31 @@ pub fn declared_stamps_of(fields: &[orbital_core_base::schema::FieldDefinition])
         .collect()
 }
 
+/// `indexes` as a store is told them: an `orderBy` stays only on a field every row holds (`id`, a required or defaulted
+/// field, a declared stamp), so a store that leaves out rows lacking the order field is never handed one; the kernel
+/// orders such a read itself (G-STD-395, EXEC-STORE-1).
+pub fn store_index_paths(
+    fields: &[orbital_core_base::schema::FieldDefinition],
+    indexes: &[orbital_core_base::schema::types::EntityIndex],
+) -> Vec<orbital_core_base::schema::types::EntityIndex> {
+    let stamps = declared_stamps_of(fields);
+    let held = |name: &str| {
+        name == "id"
+            || stamps.iter().any(|(stamp, _)| stamp == name)
+            || fields.iter().any(|f| f.name.as_deref() == Some(name) && (f.required == Some(true) || f.default.is_some()))
+    };
+    indexes
+        .iter()
+        .map(|index| {
+            let mut index = index.clone();
+            if index.order_by.as_deref().is_some_and(|order| !held(order.split(':').next().unwrap_or(order))) {
+                index.order_by = None;
+            }
+            index
+        })
+        .collect()
+}
+
 /// Whether `field` declares the binding `@now` as its default: the instant of the step that creates the row.
 pub fn defaults_to_now(field: &orbital_core_base::schema::FieldDefinition) -> bool {
     field.default.as_ref().and_then(|default| default.as_str()) == Some("@now")
@@ -1280,6 +1305,34 @@ mod tests {
     use super::*;
     use orbital_core_eval::evaluator::context::BindingContextBuilder;
     use orbital_core_base::value::ValueMap;
+
+    fn order_fields(fields: serde_json::Value, orders: &[&str]) -> Vec<Option<String>> {
+        let fields: Vec<orbital_core_base::schema::FieldDefinition> = serde_json::from_value(fields).unwrap();
+        let indexes: Vec<orbital_core_base::schema::types::EntityIndex> = orders
+            .iter()
+            .map(|order| orbital_core_base::schema::types::EntityIndex { fields: vec!["g".to_string()], order_by: Some(order.to_string()), nearest: None })
+            .collect();
+        store_index_paths(&fields, &indexes).into_iter().map(|index| index.order_by).collect()
+    }
+
+    #[test]
+    fn an_index_order_on_a_field_a_row_can_lack_is_never_handed_to_the_store() {
+        let fields = serde_json::json!([{ "name": "id", "type": "string" }, { "name": "rank", "type": "number" }, { "name": "g", "type": "string" }]);
+        assert_eq!(order_fields(fields, &["rank", "rank:desc", "createdAt"]), vec![None, None, None]);
+    }
+
+    #[test]
+    fn control_an_index_order_on_a_field_every_row_holds_stays() {
+        let fields = serde_json::json!([
+            { "name": "id", "type": "string" },
+            { "name": "rank", "type": "number", "required": true },
+            { "name": "status", "type": "string", "default": "open" },
+            { "name": "createdAt", "type": "string" },
+            { "name": "g", "type": "string" }
+        ]);
+        let kept = order_fields(fields, &["rank", "status:desc", "createdAt", "id"]);
+        assert_eq!(kept, vec![Some("rank".into()), Some("status:desc".into()), Some("createdAt".into()), Some("id".into())]);
+    }
 
     fn row(id: &str, owner: &str) -> Value {
         let mut m = ValueMap::default();

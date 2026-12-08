@@ -496,7 +496,7 @@ impl RuntimeKernel {
                         self.entity_source.bind_collection(&def.name, collection);
                     }
                     if let Some(indexes) = def.indexes.as_deref().filter(|i| !i.is_empty()) {
-                        self.entity_source.declare_indexes(&def.name, indexes);
+                        self.entity_source.declare_indexes(&def.name, &crate::entity_access::store_index_paths(&def.fields, indexes));
                     }
                     if def.persistence == Some(Persistence::Runtime) {
                         self.io.claim_runtime(&def.name);

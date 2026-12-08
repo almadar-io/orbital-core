@@ -1472,11 +1472,11 @@ fn nudge_program() -> OrbitalSchema {
     .unwrap()
 }
 
-// P-058 L2, cycle 4: a called unit parked on its store read holds its row, and the store frame it waits on reaches that
+// P-058 L2, cycle 4: a called unit parked on its store read holds its row, and the store call it waits on reaches that
 // very row. No park breaks the wait, so it is refused loudly, naming the store edge, and the caller hears the refusal
 // instead of the row's state being stepped under its suspended unit.
 #[test]
-fn a_store_frame_that_reaches_the_row_its_parked_caller_holds_is_refused_naming_the_store_edge() {
+fn a_store_call_that_reaches_the_row_its_parked_caller_holds_is_refused_naming_the_store_edge() {
     let served = served_for(nudge_program());
     // One picking thread: the frame's pass runs only once the called unit's turn has ended, parked.
     let schedule = Schedule::new();
@@ -1485,7 +1485,7 @@ fn a_store_frame_that_reaches_the_row_its_parked_caller_holds_is_refused_naming_
     schedule.run_free();
     let (sent, result) = begin_call(&served.kernel, "nudged", "POKE_ROW", json!({ "key": "k1" })).recv_timeout(BOUND).unwrap_or_else(|_| panic!("the caller heard nothing within {BOUND:?}"));
     assert!(sent);
-    let error = result.expect_err("the store frame reaching its waiter's row was not refused");
+    let error = result.expect_err("the store call reaching its waiter's row was not refused");
     assert!(error.contains("store ask") && error.contains("Line"), "the refusal does not name the store edge: {error}");
     nothing_left(&served.kernel, "the refused frame");
     assert_eq!(table(&served.kernel, "ownersHeldByParks"), 0);
@@ -1728,7 +1728,7 @@ fn a_parked_answers_route_whose_instance_a_call_would_move_ends_on_its_route_and
 // the wait, so the frame's step is refused naming the store edge; that named end of the route's call reaches its failure
 // route with the refusal (EXEC-STEP-7 amended 2026-12-01).
 #[test]
-fn a_store_frame_that_reaches_the_instance_its_parked_route_holds_is_refused_naming_the_store_edge() {
+fn a_store_call_that_reaches_the_instance_its_parked_route_holds_is_refused_naming_the_store_edge() {
     let served = served_for(routes(true));
     // One picking thread: the frame's pass runs only once the route's turn has ended, parked.
     let schedule = Schedule::new();
@@ -1860,7 +1860,7 @@ fn peek_ended(served: &Served, begun: Receiver<Begun>) -> Result<DispatchOutcome
 // program's mailbox runs the call; nothing steps the program's state in place, and the peek completes with `Audit`
 // having counted the hop once. Control: the frame's own `Hop` row steps in the frame's turn, never called.
 #[test]
-fn a_store_frame_whose_work_reaches_the_program_calls_it_and_the_viewers_call_completes() {
+fn a_store_call_whose_work_reaches_the_program_calls_it_and_the_viewers_call_completes() {
     let served = served_for(audited_program(false));
     let schedule = picking(&served);
     let owner_parks = table(&served.kernel, "parksOnOwnerCalls");
@@ -1904,7 +1904,7 @@ fn a_frame_parked_on_its_call_to_the_program_outlives_its_askers_session() {
     let served = served_for(audited_program(false));
     let peek = begin_call(&served.kernel, "ending-audit", "ASKPEEK", json!({}));
     until("the frame is parked on its call and Audit on its own store read", || {
-        served.asked.lock().unwrap().len() == 2 && served.kernel.recent_parks().iter().any(|(_, what)| what.starts_with("frame:") && what.ends_with(":Audit:HOPPED"))
+        served.asked.lock().unwrap().len() == 2 && served.kernel.recent_parks().iter().any(|(_, what)| what.starts_with("store-call:") && what.ends_with(":Audit:HOPPED"))
     });
     served.kernel.free_session("ending-audit");
     let (sent, result) = peek.recv_timeout(BOUND).unwrap_or_else(|_| panic!("the caller's waiter heard nothing within {BOUND:?} of its session's end"));
@@ -1921,7 +1921,7 @@ fn a_frame_parked_on_its_call_to_the_program_while_the_driver_is_registered_agai
     let served = served_for(audited_program(false));
     let peek = begin_call(&served.kernel, "reloaded-audit", "ASKPEEK", json!({}));
     until("the frame is parked on its call and Audit on its own store read", || {
-        served.asked.lock().unwrap().len() == 2 && served.kernel.recent_parks().iter().any(|(_, what)| what.starts_with("frame:") && what.ends_with(":Audit:HOPPED"))
+        served.asked.lock().unwrap().len() == 2 && served.kernel.recent_parks().iter().any(|(_, what)| what.starts_with("store-call:") && what.ends_with(":Audit:HOPPED"))
     });
     served.kernel.reregister_schema(audited_program(false)).expect("the program registered again");
     let _ = peek_ended(&served, peek);
@@ -1933,11 +1933,11 @@ fn a_frame_parked_on_its_call_to_the_program_while_the_driver_is_registered_agai
 // instance, and that read's frame reaches `Peeker` (`HOPPED`). No park breaks the wait, so the frame's step is refused
 // naming the store edge, and the caller hears the refusal.
 #[test]
-fn a_store_frame_that_reaches_the_program_instance_its_parked_caller_holds_is_refused_naming_the_store_edge() {
+fn a_store_call_that_reaches_the_program_instance_its_parked_caller_holds_is_refused_naming_the_store_edge() {
     let served = served_for(audited_program(true));
     let _schedule = picking(&served);
     let result = peek_ended(&served, begin_call(&served.kernel, "cycle-audit", "ASKPEEK", json!({})));
-    let error = result.expect_err("the store frame reaching its waiter's instance was not refused");
+    let error = result.expect_err("the store call reaching its waiter's instance was not refused");
     assert!(error.contains("store ask") && error.contains("Peeker"), "the refusal does not name the store edge: {error}");
     complete_asks_until(&served, "the refused frame's asks ended", || left_over(&served.kernel).is_empty());
     assert_eq!(table(&served.kernel, "ownersHeldByParks"), 0);

@@ -29,7 +29,7 @@ pub enum AskScopeOf<'a> {
 }
 
 /// A host's answer's route run as its owner's message (P-058 L3): its site and key, the route, who asked, and what is
-/// held until it has run (the asking lineage's ticket, a store frame's booked work).
+/// held until it has run (the asking lineage's ticket, a store call's booked work).
 pub(crate) struct RouteReply {
     pub(crate) site: CallSite,
     pub(crate) key: String,
@@ -375,9 +375,9 @@ impl RuntimeKernel {
         let completion = matches!(held.reply, Some(ReplyTo::Completion(_)));
         let turn = YieldedTurn { continuation, held: Some(held), what, viewer, completion, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None };
         let sent = match (parked, frame) {
-            (true, Some(frame)) => self.park_frame_turn(&frame, turn),
+            (true, Some(frame)) => self.park_store_call_turn(&frame, turn),
             (true, None) => self.park_turn(turn),
-            (false, Some(frame)) => self.continue_frame_turn(&frame, turn),
+            (false, Some(frame)) => self.continue_store_call_turn(&frame, turn),
             (false, None) => self.continue_owner_turn(turn),
         };
         if let Err(turn) = sent {

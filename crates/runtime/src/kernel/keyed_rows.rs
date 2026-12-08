@@ -329,7 +329,7 @@ impl crate::kernel::Turn<'_> {
     /// Frame exit (EXEC-STORE-4): the frame of a store ask ends once the kernel has read the driver's answer. Each
     /// instance its record holds goes now, with no search of the instance table and no change of the thread's session;
     /// one still waiting on deferred I/O goes when that settles, and the record with the last of them.
-    pub(super) fn exit_store_frame(&self, key: &str) {
+    pub(super) fn exit_store_call(&self, key: &str) {
         for trait_name in self.records.close_frame(key) {
             if self.records.has_deferred(KeyRef::Frame(key), &trait_name, key) {
                 continue;
@@ -353,7 +353,7 @@ impl crate::kernel::Turn<'_> {
         }
     }
 
-    /// The process whose record holds the deferred asks of `trait_name`'s `row`: the store frame at `row`, else for a
+    /// The process whose record holds the deferred asks of `trait_name`'s `row`: the store call at `row`, else for a
     /// keyed row of the program the keyed row, else the thread's session. A keyed row of a `[shared]` entity is the
     /// entity's row, so every trait bound to the entity is one process there.
     pub(super) fn row_process(&self, trait_name: &str, row: &str) -> Option<ProcessKey> {
@@ -390,7 +390,7 @@ impl crate::kernel::Turn<'_> {
         Ok(())
     }
 
-    /// Drop the instance of `trait_name` a store frame holds under `key`: its state, its frames and its entity row, all
+    /// Drop the instance of `trait_name` a store call holds under `key`: its state, its frames and its entity row, all
     /// in the program session the driver ran in.
     fn drop_frame_instance(&self, key: &str, trait_name: &str) -> Result<(), Fault> {
         let entity_type = self.entity_type_of(trait_name);
@@ -531,7 +531,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// Queue the quiet check of each row this thread's process holds: its session's, a keyed row of the program, or a
-    /// store frame's; a row of another process is checked by its own.
+    /// store call's; a row of another process is checked by its own.
     fn queue_quiet_checks(&self, slots: Vec<(ProcessKey, String, String)>) {
         let Some(here) = self.session_key() else { return };
         let scratch = self.scratch();
@@ -883,10 +883,10 @@ mod session_end_tests {
     fn a_frame_exit_drops_the_instances_its_record_holds_with_no_scan_and_no_session_switch() {
         let kernel = frame_kernel();
         let turn = kernel.host_turn(Some("ana"));
-        kernel.open_store_ask_frame("store-1", "Driver");
+        kernel.open_store_call("store-1", "Driver");
         instance_in(&kernel, &ProcessKey::frame("store-1"), "Driver", "store-1");
         instance_in(&kernel, &ProcessKey::Program, "Bystander", "store-1");
-        turn.end_store_frame("store-1");
+        turn.end_store_call("store-1");
         assert!(!held_anywhere(&kernel, "Driver", "store-1"), "the frame's own instance outlived its exit");
         assert!(held_anywhere(&kernel, "Bystander", "store-1"), "an instance the frame's record does not hold went with it: a scan of the table");
         assert!(!kernel.records.holds(KeyRef::Frame("store-1")), "the frame's record outlived its exit");
@@ -901,37 +901,37 @@ mod session_end_tests {
     #[test]
     fn a_frame_exit_drops_an_instance_of_another_trait_created_under_its_key() {
         let kernel = frame_kernel();
-        kernel.open_store_ask_frame("store-1", "Driver");
+        kernel.open_store_call("store-1", "Driver");
         step_noop(&kernel, "Bystander", "store-1");
         assert!(kernel.records.holds_state(KeyRef::Frame("store-1"), "Bystander", "store-1"), "control: the instance was created in the frame's record");
-        kernel.program_turn().end_store_frame("store-1");
+        kernel.program_turn().end_store_call("store-1");
         assert!(!held_anywhere(&kernel, "Bystander", "store-1"), "an instance created under the frame key outlived the frame");
     }
 
     #[test]
     fn control_a_frame_exit_leaves_an_instance_created_under_another_key() {
         let kernel = frame_kernel();
-        kernel.open_store_ask_frame("store-1", "Driver");
+        kernel.open_store_call("store-1", "Driver");
         step_noop(&kernel, "Bystander", "other");
-        kernel.program_turn().end_store_frame("store-1");
+        kernel.program_turn().end_store_call("store-1");
         assert!(held_anywhere(&kernel, "Bystander", "other"));
     }
 
     #[test]
     fn control_a_frame_that_has_not_ended_is_the_frame_a_driver_answers() {
         let kernel = frame_kernel();
-        kernel.open_store_ask_frame("store-1", "Driver");
+        kernel.open_store_call("store-1", "Driver");
         instance_in(&kernel, &ProcessKey::frame("store-1"), "Driver", "store-1");
-        assert!(kernel.is_store_ask_frame("store-1") && !kernel.is_retired_store_ask("store-1"));
+        assert!(kernel.is_store_call_row("store-1") && !kernel.is_retired_store_ask("store-1"));
         assert!(held_anywhere(&kernel, "Driver", "store-1"));
-        kernel.program_turn().end_store_frame("store-1");
-        assert!(!kernel.is_store_ask_frame("store-1"));
+        kernel.program_turn().end_store_call("store-1");
+        assert!(!kernel.is_store_call_row("store-1"));
     }
 
     #[test]
     fn a_frame_exit_with_a_deferred_ask_open_keeps_its_record_until_the_ask_ends() {
         let kernel = frame_kernel();
-        kernel.open_store_ask_frame("store-1", "Driver");
+        kernel.open_store_call("store-1", "Driver");
         instance_in(&kernel, &ProcessKey::frame("store-1"), "Driver", "store-1");
         let ask = DeferredAsk {
             key: "k1".to_string(),
@@ -941,7 +941,7 @@ mod session_end_tests {
         };
         let routes = ask.routes.clone();
         kernel.records.note_deferred(&kernel.program_turn().row_process("Driver", "store-1").expect("the frame"), "Driver".to_string(), "store-1".to_string(), || ask, "k1", &routes);
-        kernel.program_turn().end_store_frame("store-1");
+        kernel.program_turn().end_store_call("store-1");
         assert!(kernel.is_retired_store_ask("store-1"), "the frame ended with a deferred ask open and is not retired");
         assert!(held_anywhere(&kernel, "Driver", "store-1"), "an instance waiting on the host went with the exit");
         let turn = kernel.program_turn();

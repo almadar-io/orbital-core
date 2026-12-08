@@ -1,5 +1,5 @@
 //! Scheduler threads (P-058 Phase 5, EXEC-CONC-9): one fixed set of threads per process runs every owner's and every
-//! store frame's mailbox. A thread runs kernel code while it holds one of the scheduler's run-queue slots; a runnable (a
+//! store call's mailbox. A thread runs kernel code while it holds one of the scheduler's run-queue slots; a runnable (a
 //! mailbox with mail) is on at most one queue, gets one turn (one message) at a time and goes to the back of its queue
 //! while it still has mail. A thread whose own queue is empty steals one runnable from another queue's front, spins
 //! briefly, then sleeps. A thread that must block inside a message holds a [`Blocking`] guard: it gives its slot up and a

@@ -341,7 +341,7 @@ fn control_an_outermost_dispatchs_store_ask_parks_until_the_driver_replies_from_
 }
 
 // The guarantee `a_deferred_driver_completion_waits_in_its_owners_mailbox_while_that_owner_is_inside_another_unit` pinned
-// on the program's kernel holds on the frame's row kernel now: `store_frames::a_deferred_driver_completion_waits_while_
+// on the program's kernel holds on the frame's row kernel now: `store_calls::a_deferred_driver_completion_waits_while_
 // its_frames_kernel_is_inside_another_frames_unit`.
 
 // Control: with the owner idle, the driver's completion runs and the asker has its reply without waiting on anything
@@ -420,7 +420,7 @@ fn a_parked_store_ask_whose_driver_ask_the_host_ends_without_an_outcome_fails() 
     }
 }
 
-/// What the store call tables hold: open calls, their booked work, frame mailboxes and store ask frames.
+/// What the store call tables hold: open calls, their booked work, frame mailboxes and store calls.
 fn store_tables(served: &Served) -> [u64; 4] {
     let tables = value_to_json(&served.kernel.tables_fact());
     let entries = |table: &str| {
@@ -482,7 +482,7 @@ fn the_store_call_tables_return_to_zero_once_the_asking_session_is_freed_while_i
 
 /// The recorded points naming `frame`'s mailbox messages, in the order they started, on whichever kernel ran them.
 fn frame_messages(schedule: &Schedule, frame: &str) -> Vec<String> {
-    let infix = format!(":frame:{frame}:");
+    let infix = format!(":store-call:{frame}:");
     schedule.passed().into_iter().filter_map(|p| p.find(&infix).map(|at| p[at + infix.len()..].to_string())).collect()
 }
 

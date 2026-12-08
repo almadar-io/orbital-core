@@ -28,18 +28,18 @@ fn record_key(process: &ProcessId) -> Option<ProcessKey> {
         ProcessId::Program => Some(ProcessKey::Program),
         ProcessId::Session(viewer) => SessionKey::viewer(viewer).ok().map(|session| ProcessKey::from(&session)),
         ProcessId::Row(owner, row) => Some(ProcessKey::row(owner, row)),
-        ProcessId::Frame(key) => Some(ProcessKey::frame(key)),
+        ProcessId::StoreCall(key) => Some(ProcessKey::frame(key)),
     }
 }
 
 impl RuntimeKernel {
-    /// The process whose mailbox takes the completion of an ask made at `site`: the store frame the ask belongs to; else the
+    /// The process whose mailbox takes the completion of an ask made at `site`: the store call the ask belongs to; else the
     /// owner of the site's row; a program-wide row's completion goes to the viewer that asked, when one did. The one rule
     /// both the booking of a deferred ask and the delivery of its completion read.
-    pub(crate) fn completion_receiver(&self, site: Option<&CallSite>, store_frame: Option<&str>, viewer: Option<&str>) -> ProcessId {
-        let frame = store_frame.map(str::to_string).or_else(|| site.filter(|site| self.is_store_ask_frame(&site.entity_id)).map(|site| site.entity_id.clone()));
+    pub(crate) fn completion_receiver(&self, site: Option<&CallSite>, store_call: Option<&str>, viewer: Option<&str>) -> ProcessId {
+        let frame = store_call.map(str::to_string).or_else(|| site.filter(|site| self.is_store_call_row(&site.entity_id)).map(|site| site.entity_id.clone()));
         if let Some(frame) = frame {
-            return ProcessId::Frame(frame);
+            return ProcessId::StoreCall(frame);
         }
         let owner = site.map_or(ProcessId::Program, |site| self.owner_of_site(&site.trait_name, &site.entity_id));
         if owner != ProcessId::Program {

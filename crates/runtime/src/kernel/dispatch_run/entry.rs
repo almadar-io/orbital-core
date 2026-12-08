@@ -949,7 +949,7 @@ impl crate::kernel::Turn<'_> {
     /// answered ask's does ([`Self::store_reply`]), what the driver deferred going when that settles (EXEC-STORE-4).
     fn end_asking_frame(&self, parked: &DispatchContinuation) {
         if let Some(leg) = RuntimeKernel::asking_run(parked).store.as_ref() {
-            self.end_store_frame(&leg.ask.key);
+            self.end_store_call(&leg.ask.key);
         }
     }
 
@@ -1865,7 +1865,7 @@ mod dispatch_peak_tests {
             turn.post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait().unwrap();
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while (kernel.frame_mailbox_count() > 0 || open_peaks(&kernel) > 0) && std::time::Instant::now() < deadline {
+        while (kernel.store_call_mailbox_count() > 0 || open_peaks(&kernel) > 0) && std::time::Instant::now() < deadline {
             std::thread::yield_now();
         }
         assert_eq!(desk_state(&kernel, "tab-a"), "seen", "the driver's reply reached the asker");

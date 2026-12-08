@@ -16,7 +16,7 @@ pub(crate) enum ProcessId {
     /// One instance `(trait, row)` of a keyed trait.
     Row(String, String),
     /// One store ask: the driver instances held under its key, run on the row kernel the key chose (EXEC-STORE-4).
-    Frame(String),
+    StoreCall(String),
 }
 
 impl ProcessId {
@@ -24,18 +24,18 @@ impl ProcessId {
         matches!(self, ProcessId::Session(_))
     }
 
-    pub(crate) fn is_frame(&self) -> bool {
-        matches!(self, ProcessId::Frame(_))
+    pub(crate) fn is_store_call(&self) -> bool {
+        matches!(self, ProcessId::StoreCall(_))
     }
 
     /// The process as the `.lolo` kernel spells an owner: `program`, `session:<viewer>`, `<trait>#<row>` (a `[shared]`
-    /// entity's row: `<entity>#<row>`), `frame:<key>`.
+    /// entity's row: `<entity>#<row>`), `store-call:<key>`.
     pub(crate) fn spelled(&self) -> String {
         match self {
             ProcessId::Program => "program".to_string(),
             ProcessId::Session(viewer) => format!("session:{viewer}"),
             ProcessId::Row(owner, row) => format!("{owner}#{row}"),
-            ProcessId::Frame(key) => format!("frame:{key}"),
+            ProcessId::StoreCall(key) => format!("store-call:{key}"),
         }
     }
 }
@@ -76,12 +76,12 @@ impl RecordedEntry {
     pub(crate) fn point(&self) -> String {
         let text = |field: &Option<String>| field.clone().unwrap_or_default();
         let (trait_name, event, tick, key) = (text(&self.trait_name), text(&self.event), text(&self.tick), text(&self.key));
-        let frame = self.process.strip_prefix("frame:");
+        let frame = self.process.strip_prefix("store-call:");
         match (self.message, frame) {
-            ("completion", Some(frame)) => format!("frame:{frame}:completion:{}:{key}", self.completion.unwrap_or_default()),
+            ("completion", Some(frame)) => format!("store-call:{frame}:completion:{}:{key}", self.completion.unwrap_or_default()),
             ("completion", None) => format!("message:completion:{}:{key}", self.completion.unwrap_or_default()),
-            ("continue", Some(frame)) => format!("frame:{frame}:continue:{key}"),
-            ("pass", _) => format!("frame:{key}:pass"),
+            ("continue", Some(frame)) => format!("store-call:{frame}:continue:{key}"),
+            ("pass", _) => format!("store-call:{key}:pass"),
             ("dispatch", _) => "message:dispatch".to_string(),
             ("tick" | "due-tick", _) => format!("message:{}:{trait_name}:{tick}", self.message),
             ("deliver" | "call", _) => format!("message:{}:{trait_name}:{event}", self.message),
@@ -211,7 +211,7 @@ impl ProcessKey {
         }
     }
 
-    /// The session this process is: the program's or a viewer's; `None` for a keyed row and a store frame.
+    /// The session this process is: the program's or a viewer's; `None` for a keyed row and a store call.
     pub(super) fn session(&self) -> Option<SessionKey> {
         match self {
             ProcessKey::Program => Some(SessionKey::Program),

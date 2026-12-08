@@ -873,7 +873,7 @@ fn file_reading_driver_program() -> OrbitalSchema {
 // EXEC-CONC-3 (P-058 W19b-2): a store driver's frame turn that asks the host for a row or a file parks in its frame, and
 // the I/O pool answers the ask; the scheduler thread running the frame never waits on raw I/O itself.
 #[test]
-fn a_store_frames_host_asks_are_answered_on_the_io_pool_never_on_its_scheduler_thread() {
+fn a_store_calls_host_asks_are_answered_on_the_io_pool_never_on_its_scheduler_thread() {
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
     kernel.register_schema(file_reading_driver_program()).unwrap();
     let host_rows = Arc::new(InMemoryEntityCache::new());

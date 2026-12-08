@@ -254,7 +254,10 @@ impl Job {
             Base::Carry => self.carry(),
             Base::Fresh(response) => {
                 if let Some(settled) = self.settled.take() {
-                    self.outputs.push(settled);
+                    match self.folds {
+                        Folds::Settle => self.outputs.push(settled),
+                        Folds::Stream => self.folded.push(settled),
+                    }
                 }
                 response
             }

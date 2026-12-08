@@ -1,4 +1,4 @@
-//! EXEC-STORE-4 / EXEC-CONC-10 (P-058, the program-lane bottleneck): a store ask frame is an owner of its own. Its
+//! EXEC-STORE-4 / EXEC-CONC-10 (P-058, the program-lane bottleneck): a store call is an owner of its own. Its
 //! mailbox steps on the row kernel its key hashes to, so independent store asks run in parallel and none waits on the
 //! program's kernel; two asks whose frames hash to one row kernel are two processes there and run at the same time too
 //! (S9, owner 2026-12-02: a kernel is no unit of exclusion). Order is decided by a controlled schedule; a bounded wait only says that something which must end did end.
@@ -161,7 +161,7 @@ fn frame_labels(schedule: &Schedule, frames: &[String]) -> Vec<String> {
     let passed = schedule.passed();
     let mut labels: Vec<String> = passed
         .iter()
-        .filter(|p| frames.iter().any(|frame| p.ends_with(&format!(":frame:{frame}:pass"))))
+        .filter(|p| frames.iter().any(|frame| p.ends_with(&format!(":store-call:{frame}:pass"))))
         .map(|p| label(p).to_string())
         .collect();
     labels.sort();
@@ -242,7 +242,7 @@ fn burn(served: &Served, n: usize) {
 
 /// The first `n` with frames `n` and `n + 1` on the same row kernel (`same`), or on two (`!same`).
 fn pair(served: &Served, same: bool) -> Option<usize> {
-    let owner = |n: usize| served.kernel.place_of_frame(&frame(n));
+    let owner = |n: usize| served.kernel.place_of_store_call(&frame(n));
     (0..4096).find(|n| (owner(*n) == owner(n + 1)) == same)
 }
 
@@ -340,7 +340,7 @@ fn a_deferred_driver_completion_starts_while_its_frames_kernel_is_inside_another
     step_others_until(&schedule, &frames[1..], || !held_on_frames(&schedule, &frames[1..]).is_empty());
     let held_from = schedule.passed().len();
     let completer = complete_on_a_thread(&served, asked);
-    let completion_point = format!(":frame:{}:completion:complete:", frames[0]);
+    let completion_point = format!(":store-call:{}:completion:complete:", frames[0]);
     until("the completion started on its frame's kernel beside the held unit", || schedule.passed()[held_from..].iter().any(|p| p.contains(&completion_point)));
     let still_held = !held_on_frames(&schedule, &frames[1..]).is_empty();
     schedule.run_free();
@@ -350,7 +350,7 @@ fn a_deferred_driver_completion_starts_while_its_frames_kernel_is_inside_another
     for asker in [a, b] {
         assert_eq!(asker.recv_timeout(BOUND).expect("the asker ended"), Ok(Some("seen".to_string())));
     }
-    let completion = schedule.passed()[held_from..].iter().position(|p| p.contains(&format!(":frame:{}:completion:complete:", frames[0])));
+    let completion = schedule.passed()[held_from..].iter().position(|p| p.contains(&format!(":store-call:{}:completion:complete:", frames[0])));
     assert!(completion.is_some(), "the completion never started on its frame's kernel: {:?}", &schedule.passed()[held_from..]);
 }
 
