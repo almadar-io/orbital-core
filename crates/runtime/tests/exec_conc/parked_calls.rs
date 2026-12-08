@@ -1895,10 +1895,10 @@ fn a_store_driver_that_crashes_in_a_pass_that_would_call_the_program_fails_the_p
     assert_eq!(table(&served.kernel, "ownersHeldByParks"), 0);
 }
 
-// P-058 L5, failure twin: the asker's session ends while the frame is parked on its call to the program (held there by
-// `Audit`'s own store read). The asker's waiter hears the error at once; the frame is the program's work, not the
-// session's, so it is not dropped: once the drivers answer, `Audit` counts the hop, the frame's pass ends and its call
-// with it, and nothing is left.
+// P-058 L5, failure twin: the asker's session ends while the store call is parked on its call to the program (held there
+// by `Audit`'s own store read). The asker's waiter hears the error at once; the store call is the program's work, not the
+// session's, so it is not dropped: once the drivers answer, `Audit` counts the hop, the store call's pass ends and its
+// call with it, and nothing is left.
 #[test]
 fn a_frame_parked_on_its_call_to_the_program_outlives_its_askers_session() {
     let served = served_for(audited_program(false));

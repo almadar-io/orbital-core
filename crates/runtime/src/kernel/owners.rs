@@ -938,10 +938,10 @@ fn current_turn() -> Option<MailboxTurn> {
     MAILBOX_TURN.with(|held| held.borrow().clone())
 }
 
-/// Whether this thread runs a store call's message: the frame's work is the program's own, so what it reaches
-/// outside the frame is owned as from the program's kernel.
+/// Whether this thread runs a store call's message: its work is the program's own, and it reaches every other owner,
+/// the Program included, by a call.
 fn on_store_call_turn() -> bool {
-    current_turn().is_some_and(|turn| turn.process.as_ref().is_some_and(ProcessId::is_store_call))
+    MAILBOX_TURN.with(|held| held.borrow().as_ref().is_some_and(|turn| turn.process.as_ref().is_some_and(ProcessId::is_store_call)))
 }
 
 /// Whether this thread runs store ask `frame`'s message.
@@ -1532,11 +1532,11 @@ impl OwnerPool {
     fn abandon_parked_of(&self, session: &str) {
         let dropped: Vec<(Option<super::process_drive::Held>, Option<SessionCallTurn>)> = {
             let mut parked = self.parked.lock();
-            // A store call's parked message is the program's work, whoever asked the store (P-058 L5): it stays.
+            // One rule for every process (G-ORBITAL-CORE-339): a store call's run is the program's work and names no session.
             parked
                 .turns
                 .iter_mut()
-                .filter(|held| !held.who.is_store_call() && !held.turn.abandoned && !held.turn.completion && held.turn.continuation.run.session() == Some(session))
+                .filter(|held| !held.turn.abandoned && !held.turn.completion && held.turn.continuation.run.session() == Some(session))
                 .map(|held| {
                     held.turn.abandoned = true;
                     (held.turn.held.take(), held.turn.session_turn.take())
@@ -2134,7 +2134,7 @@ impl OwnerPool {
         {
             // A completion sets its own scope from who asked; every other message is nobody's answer.
             let entered = match &next {
-                OwnerMessage::Tick { context, .. } => kernel.message_context_turn(context),
+                OwnerMessage::Tick { context, .. } | OwnerMessage::EndSession { context, .. } => kernel.message_context_turn(context),
                 _ => kernel.program_turn(),
             };
             let _detached = (!frame && !matches!(next, OwnerMessage::Completion(_))).then(|| entered.enter_detached());
@@ -3198,8 +3198,8 @@ impl crate::kernel::Turn<'_> {
         if row.is_some_and(|row| self.is_store_call_row(row)) {
             return Ok(UnitOwner::Here);
         }
-        // A frame's message on its row kernel is the program's own work: it reaches other owners as the program would.
-        let store_call_work = self.owner_index().is_some() && on_store_call_turn();
+        // A store call's work reaches every other owner by a call, the Program included (G-ORBITAL-CORE-339).
+        let store_call_work = on_store_call_turn();
         let here = if store_call_work { None } else { self.owner_index() };
         let owner = self.owner_of(pool, trait_name, row, session);
         let row_name = row.unwrap_or(crate::process_result::RUNTIME_SINGLETON);
