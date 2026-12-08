@@ -252,9 +252,35 @@ fn a_ported_client_asks_its_host_to_keep_the_locale_only_when_it_changes() {
     };
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     assert!(kept(&port).is_empty(), "a session naming no locale keeps nothing");
-    port.post(ClientIn::Kept { identity: None, locale: Some("sl".into()), trails: None });
+    port.post(ClientIn::Kept { identity: None, locale: Some("sl".into()), trails: None, unread: None });
     assert_eq!(kept(&port), vec![Some("sl".to_string())]);
     assert!(kept(&port).is_empty(), "control: an unchanged locale asks nothing");
+}
+
+/// G-CROSS-1060 (c): a kept store the host could not read reaches the kernel raw; the kernel starts with nothing kept
+/// from it and answers the input failed, naming the host's reason, so an unreadable store never reads as an empty one.
+#[test]
+fn an_unreadable_kept_store_is_the_kernels_failure_to_report_not_an_empty_store() {
+    use orbital_core_runtime::client::{ClientIn, ClientOut, ClientPort, LegAnswer};
+    let port = ClientPort::new(schema(), "tab-a").unwrap();
+    let outs = |port: &ClientPort| -> Vec<ClientOut> {
+        port.run(0);
+        std::iter::from_fn(|| port.take()).collect()
+    };
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    outs(&port);
+    port.post(ClientIn::Kept { identity: None, locale: None, trails: None, unread: Some("idb: quota".into()) });
+    let failed: Vec<String> = outs(&port)
+        .into_iter()
+        .filter_map(|out| if let ClientOut::Failed { message, .. } = out { Some(message) } else { None })
+        .collect();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(failed[0].contains("idb: quota"), "{}", failed[0]);
+    port.post(ClientIn::Kept { identity: None, locale: Some("sl".into()), trails: None, unread: None });
+    assert!(
+        outs(&port).iter().all(|out| !matches!(out, ClientOut::Failed { .. })),
+        "control: a store that was read answers done"
+    );
 }
 
 /// P-058 W19b-5: a port enters its open page again itself when the session's locale changes (EXEC-SEED-9), so no host
@@ -276,11 +302,11 @@ fn a_ported_page_enters_again_when_the_session_locale_changes() {
     let mut first = mounted(&port);
     first.sort();
     assert_eq!(first, ["Header", "Shower"]);
-    port.post(ClientIn::Kept { identity: None, locale: Some("sl".into()), trails: None });
+    port.post(ClientIn::Kept { identity: None, locale: Some("sl".into()), trails: None, unread: None });
     let mut again = mounted(&port);
     again.sort();
     assert_eq!(again, ["Header", "Shower"], "the page runs from the top under the new locale");
-    port.post(ClientIn::Kept { identity: None, locale: Some("sl".into()), trails: None });
+    port.post(ClientIn::Kept { identity: None, locale: Some("sl".into()), trails: None, unread: None });
     assert!(mounted(&port).is_empty(), "control: the same locale enters nothing");
 }
 

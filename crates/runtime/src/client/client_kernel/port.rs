@@ -133,6 +133,10 @@ pub enum ClientIn {
         /// The trails kept from [`ClientOut::KeepTrails`]: taken only while no page has opened.
         #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
         trails: Option<BTreeMap<String, Vec<TrailEntry>>>,
+        /// Why the host could not read its kept store, raw. The kernel starts with nothing kept from it and answers
+        /// the input failed, naming the reason, so an unreadable store is never read as an empty one.
+        #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
+        unread: Option<String>,
     },
     /// The host went to the background: the kernel's clock stops, keeping each tick's phase.
     Pause,
@@ -1306,7 +1310,7 @@ impl ClientPort {
                 self.release(left);
                 self.out(ClientOut::done(input, Vec::new(), Vec::new()));
             }
-            ClientIn::Kept { identity, locale, trails } => {
+            ClientIn::Kept { identity, locale, trails, unread } => {
                 if let Some(trails) = trails {
                     let mut state = self.state.lock();
                     if state.pages.current.is_none() {
@@ -1319,7 +1323,10 @@ impl ClientPort {
                 if let Some(locale) = locale {
                     self.kernel.embedded.seed_cached_locale(&locale);
                 }
-                self.out(ClientOut::done(input, Vec::new(), Vec::new()));
+                match unread {
+                    Some(reason) => self.out(ClientOut::failed(input, None, format!("kept store not read ({reason}); started with nothing kept from it"))),
+                    None => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
+                }
             }
             ClientIn::Pause => {
                 self.kernel.embedded.frame_pause();

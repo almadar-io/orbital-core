@@ -825,7 +825,7 @@ fn a_ported_client_asks_its_host_to_keep_the_identity_only_when_it_changes() {
     };
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     assert!(kept(&port).is_empty(), "a pending identity is not kept");
-    port.post(ClientIn::Kept { identity: Some(identity_frame(json!({ "id": "u1", "name": "Ada" }))), locale: None, trails: None });
+    port.post(ClientIn::Kept { identity: Some(identity_frame(json!({ "id": "u1", "name": "Ada" }))), locale: None, trails: None, unread: None });
     let ada = kept(&port);
     assert_eq!(ada.len(), 1);
     assert_eq!(ada[0].as_ref().map(|u| u["name"].clone()), Some(json!("Ada")));
@@ -852,7 +852,7 @@ fn port_keeping_ada() -> orbital_core_runtime::client::ClientPort {
     use orbital_core_runtime::client::{ClientIn, ClientPort, LegAnswer};
     let port = ClientPort::new(header_schema(), "tab").unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
-    port.post(ClientIn::Kept { identity: Some(identity_frame(json!({ "id": "u1", "name": "Ada" }))), locale: None, trails: None });
+    port.post(ClientIn::Kept { identity: Some(identity_frame(json!({ "id": "u1", "name": "Ada" }))), locale: None, trails: None, unread: None });
     assert_eq!(kept_identities(&port).len(), 1, "the identity is kept before the sign-out");
     port
 }

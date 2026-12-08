@@ -61,6 +61,15 @@ impl KvStores {
         true
     }
 
+    /// Name the store for a program: its name, under its default locale (the first it declares, as `effective_locale`
+    /// falls back to). A program that declares no locale leaves the store unnamed, so every `kv/` ask is `unsupported`.
+    pub fn name_program(&self, schema: &orbital_core_base::schema::types::OrbitalSchema) -> bool {
+        match schema.locales.as_ref().and_then(|locales| locales.first()) {
+            Some(locale) => self.name(&schema.name, locale),
+            None => false,
+        }
+    }
+
     pub fn namespace(&self) -> Option<(String, String)> {
         self.namespace.read().clone()
     }

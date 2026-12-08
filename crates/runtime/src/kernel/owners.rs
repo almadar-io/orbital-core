@@ -2079,7 +2079,9 @@ impl OwnerPool {
                 kernel.message_context_turn(&pass.context).run_driver_pass(*pass, runner);
                 return;
             }
-            OwnerMessage::HostRun { work, .. } => {
+            OwnerMessage::HostRun { work, context } => {
+                let turn = kernel.message_context_turn(&context);
+                let _envelope = turn.enter_context(&context);
                 let _host = HostRunMessage::enter();
                 work();
                 return;

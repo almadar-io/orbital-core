@@ -3790,7 +3790,7 @@ fn a_ported_trail_takes_labels_and_kept_trails_and_edge_back_from_the_root_opens
     let kept = outs.iter().rev().find_map(|out| if let ClientOut::KeepTrails { trails } = out { Some(trails.clone()) } else { None }).expect("trails kept");
 
     let next = routed_port();
-    next.post(ClientIn::Kept { identity: None, locale: None, trails: Some(kept) });
+    next.post(ClientIn::Kept { identity: None, locale: None, trails: Some(kept), unread: None });
     next.post(navigate("/notes/42"));
     next.run(0);
     assert_eq!(trail_of(&taken(&next)), Some(pairs(&[("/notes", "ListPage"), ("/notes/42", "Shopping")])), "kept labels return; item labels are the shell's to send again");

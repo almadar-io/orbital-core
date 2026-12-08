@@ -1,6 +1,7 @@
-//! The client hosts a program targets and the host asks each one answers (G-CROSS-805). A host ask is an operator the
-//! operator table runs on the client that is no renderer effect. Each shell declares, in a table with one row per host
-//! ask, whether it answers it; an app names its target hosts in its header (`hosts: [...]`, every host when absent).
+//! The client hosts a program targets, the host asks each one answers (G-CROSS-805) and the patterns each one's renderer
+//! paints (G-CROSS-1061). A host ask is an operator the operator table runs on the client that is no renderer effect.
+//! Each shell declares, in a table with one row per host ask and one with a row per installed pattern, what it answers
+//! and what it paints; an app names its target hosts in its header (`hosts: [...]`, every host when absent).
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
@@ -78,6 +79,104 @@ impl HostAskTable {
     }
 }
 
+/// One renderer's table: every installed pattern, and whether this host paints it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatternTable {
+    pub host: ClientHost,
+    pub paints: BTreeMap<String, bool>,
+}
+
+impl PatternTable {
+    /// The table core generates for `patterns`: each row this table already holds keeps its answer, a pattern it lacks
+    /// is added as not painted, and a row naming no installed pattern is dropped.
+    pub fn regenerated(&self, patterns: &[String]) -> PatternTable {
+        let paints = patterns.iter().map(|name| (name.clone(), self.paints.get(name).copied().unwrap_or(false))).collect();
+        PatternTable { host: self.host, paints }
+    }
+
+    /// Whether this table lists exactly `patterns`, one row each.
+    pub fn is_current(&self, patterns: &[String]) -> bool {
+        self.paints.len() == patterns.len() && patterns.iter().all(|name| self.paints.contains_key(name))
+    }
+
+    pub fn paints(&self, pattern: &str) -> bool {
+        self.paints.get(pattern).copied().unwrap_or(false)
+    }
+}
+
+/// Every installed pattern, in name order.
+pub fn installed_patterns() -> Vec<String> {
+    let mut patterns: Vec<String> = crate::language::pattern_registry::get_all_patterns().into_iter().map(str::to_string).collect();
+    patterns.sort();
+    patterns.dedup();
+    patterns
+}
+
+/// The patterns a program's `render-ui` trees and trait knob defaults name (`{ "type": "<pattern>" }`), among `patterns`.
+pub fn program_patterns<'a>(orbitals: &'a Value, patterns: &[String]) -> BTreeSet<&'a str> {
+    fn tree<'a>(value: &'a Value, patterns: &[String], out: &mut BTreeSet<&'a str>) {
+        match value {
+            Value::Array(items) => items.iter().for_each(|item| tree(item, patterns, out)),
+            Value::Object(map) => {
+                if let Some(Value::String(name)) = map.get("type") {
+                    if patterns.iter().any(|pattern| pattern == name) {
+                        out.insert(name.as_str());
+                    }
+                }
+                map.values().for_each(|item| tree(item, patterns, out));
+            }
+            _ => {}
+        }
+    }
+    fn walk<'a>(value: &'a Value, patterns: &[String], out: &mut BTreeSet<&'a str>) {
+        match value {
+            Value::Array(items) => {
+                if items.first().and_then(Value::as_str) == Some("render-ui") {
+                    items.iter().skip(2).for_each(|item| tree(item, patterns, out));
+                } else {
+                    items.iter().for_each(|item| walk(item, patterns, out));
+                }
+            }
+            Value::Object(map) => {
+                for (key, item) in map.iter() {
+                    if key == "config" {
+                        tree(item, patterns, out);
+                    } else {
+                        walk(item, patterns, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = BTreeSet::new();
+    walk(orbitals, patterns, &mut out);
+    out
+}
+
+/// A pattern a program paints that a target host's renderer does not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnpaintedPattern {
+    pub pattern: String,
+    pub hosts: Vec<ClientHost>,
+}
+
+/// Each pattern `orbitals` paints that a target host's renderer does not paint, against the renderers' `tables`. A
+/// target with no table paints nothing.
+pub fn unpainted_patterns(targets: &[ClientHost], orbitals: &Value, tables: &[PatternTable], patterns: &[String]) -> Vec<UnpaintedPattern> {
+    program_patterns(orbitals, patterns)
+        .into_iter()
+        .filter_map(|pattern| {
+            let hosts: Vec<ClientHost> = targets
+                .iter()
+                .copied()
+                .filter(|host| !tables.iter().any(|table| table.host == *host && table.paints(pattern)))
+                .collect();
+            (!hosts.is_empty()).then(|| UnpaintedPattern { pattern: pattern.to_string(), hosts })
+        })
+        .collect()
+}
+
 /// A host ask a program calls that a target host does not answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnansweredAsk {
@@ -85,12 +184,14 @@ pub struct UnansweredAsk {
     pub hosts: Vec<ClientHost>,
 }
 
-/// What the lint index reads about hosts: the program's target hosts and each host ask it calls that one of them does
-/// not answer.
+/// What the lint index reads about hosts: the program's target hosts, each host ask it calls that one of them does
+/// not answer, and each pattern it paints that one of them does not paint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostsFact {
     pub targets: Vec<ClientHost>,
     pub unanswered: Vec<UnansweredAsk>,
+    #[serde(default)]
+    pub unpainted: Vec<UnpaintedPattern>,
 }
 
 /// The hosts fact of a program whose header names `targets` (every host when `None`) and whose orbitals are
@@ -111,7 +212,21 @@ pub fn hosts_fact(targets: Option<&[ClientHost]>, orbitals: &Value, tables: &[Ho
             (!hosts.is_empty()).then(|| UnansweredAsk { op: op.to_string(), hosts })
         })
         .collect();
-    HostsFact { targets, unanswered }
+    HostsFact { targets, unanswered, unpainted: Vec::new() }
+}
+
+/// [`hosts_fact`] with the renderers' pattern tables read as well.
+pub fn hosts_fact_with_patterns(
+    targets: Option<&[ClientHost]>,
+    orbitals: &Value,
+    tables: &[HostAskTable],
+    asks: &[String],
+    pattern_tables: &[PatternTable],
+    patterns: &[String],
+) -> HostsFact {
+    let mut fact = hosts_fact(targets, orbitals, tables, asks);
+    fact.unpainted = unpainted_patterns(&fact.targets, orbitals, pattern_tables, patterns);
+    fact
 }
 
 #[cfg(test)]
@@ -162,6 +277,47 @@ mod tests {
         let fresh = held.regenerated(&wanted);
         assert!(fresh.is_current(&wanted));
         assert_eq!((fresh.answers("audio/play-sound"), fresh.answers("browser/beacon"), fresh.answers("browser/new"), fresh.answers.contains_key("retired/op")), (true, false, false, false));
+    }
+
+    fn patterns() -> Vec<String> {
+        vec!["box".to_string(), "scene-canvas".to_string()]
+    }
+
+    fn painting(host: ClientHost, painted: &[&str]) -> PatternTable {
+        PatternTable { host, paints: patterns().into_iter().map(|name| { let p = painted.contains(&name.as_str()); (name, p) }).collect() }
+    }
+
+    fn rendering(pattern: &str) -> Value {
+        from_json_value(&json!([{ "name": "O",
+            "entity": { "fields": [{ "name": "box", "type": "string" }] },
+            "traits": [{ "name": "T", "stateMachine": { "transitions": [{ "effects": [["render-ui", "main", { "type": "stack", "children": [{ "type": pattern }] }]] }] } }] }]))
+        .unwrap()
+    }
+
+    #[test]
+    fn g_cross_1061_a_target_whose_renderer_does_not_paint_a_rendered_pattern_is_named() {
+        let tables = [painting(ClientHost::Web, &["box", "scene-canvas"]), painting(ClientHost::Desktop, &["scene-canvas"])];
+        let unpainted = unpainted_patterns(&[ClientHost::Web, ClientHost::Desktop], &rendering("box"), &tables, &patterns());
+        assert_eq!(unpainted, vec![UnpaintedPattern { pattern: "box".to_string(), hosts: vec![ClientHost::Desktop] }]);
+    }
+
+    #[test]
+    fn control_a_pattern_every_target_paints_and_a_field_type_are_not_named() {
+        let tables = [painting(ClientHost::Web, &["box", "scene-canvas"]), painting(ClientHost::Desktop, &["scene-canvas"])];
+        assert!(unpainted_patterns(&[ClientHost::Web, ClientHost::Desktop], &rendering("scene-canvas"), &tables, &patterns()).is_empty());
+        assert!(unpainted_patterns(&[ClientHost::Web], &rendering("box"), &tables, &patterns()).is_empty(), "a host the header does not target is not asked");
+        let field_only = from_json_value(&json!([{ "name": "O", "entity": { "fields": [{ "name": "f", "type": "box" }] } }])).unwrap();
+        assert!(program_patterns(&field_only, &patterns()).is_empty(), "a field's type is no pattern");
+    }
+
+    #[test]
+    fn a_regenerated_pattern_table_keeps_its_rows_adds_new_patterns_unpainted_and_drops_unknown_rows() {
+        let mut held = painting(ClientHost::Desktop, &["scene-canvas"]);
+        held.paints.insert("retired-pattern".to_string(), true);
+        let wanted = vec!["box".to_string(), "new-pattern".to_string(), "scene-canvas".to_string()];
+        let fresh = held.regenerated(&wanted);
+        assert!(fresh.is_current(&wanted) && !held.is_current(&wanted));
+        assert_eq!((fresh.paints("scene-canvas"), fresh.paints("box"), fresh.paints("new-pattern"), fresh.paints.contains_key("retired-pattern")), (true, false, false, false));
     }
 
     #[test]

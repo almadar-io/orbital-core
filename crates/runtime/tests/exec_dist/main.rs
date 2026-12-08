@@ -38,6 +38,7 @@ mod server_payload_validation;
 mod server_persist_success_mark;
 mod server_inline_persist;
 mod server_sessions;
+mod persona_switch_route;
 mod session_route_params;
 mod server_theme;
 mod server_locale;

@@ -1064,3 +1064,55 @@ mod anonymous_write_wire_tests {
         assert!(allowed(false, false), "control: a bound subject whose id is \"anonymous\" is not the anonymous viewer");
     }
 }
+
+/// A row action's verdicts as a host operation (`client::helpers`), so a list renderer never evaluates `when`,
+/// `payload` or `navigatesTo` itself. `bindings_json` is `{ user?, entity?, config? }`.
+#[cfg(feature = "std")]
+pub mod row_actions {
+    use super::{parse, to_json};
+    use crate::client::helpers::{row_action_is_shown, row_action_payload, row_action_route, RowActionBindings};
+    use orbital_core_base::value::{Value, ValueMap};
+    use serde::Serialize;
+
+    #[derive(Serialize)]
+    #[serde(tag = "kind", rename_all = "camelCase")]
+    pub enum RowActionOutcomeWire {
+        Value { value: Value },
+        Error { message: String },
+    }
+
+    fn outcome(result: Result<Value, String>) -> RowActionOutcomeWire {
+        match result {
+            Ok(value) => RowActionOutcomeWire::Value { value },
+            Err(message) => RowActionOutcomeWire::Error { message },
+        }
+    }
+
+    /// Whether each action is drawn for `row`, in order: `boolean[]`.
+    pub fn row_actions_shown_json(actions_json: &str, row_json: &str, bindings_json: &str) -> Result<String, String> {
+        let actions: Vec<Value> = parse(actions_json, "actions")?;
+        let row: Value = parse(row_json, "row")?;
+        let bindings: RowActionBindings = parse(bindings_json, "bindings")?;
+        to_json(&actions.iter().map(|action| row_action_is_shown(action, &row, &bindings)).collect::<Vec<bool>>())
+    }
+
+    /// The event payload `action` sends for `row`: `{ id, row }` plus its declared payload, or why it cannot be built.
+    pub fn row_action_payload_json(action_json: &str, row_json: &str, bindings_json: &str) -> Result<String, String> {
+        let action: Value = parse(action_json, "action")?;
+        let row: Value = parse(row_json, "row")?;
+        let bindings: RowActionBindings = parse(bindings_json, "bindings")?;
+        to_json(&outcome(row_action_payload(&action, &row, &bindings)))
+    }
+
+    /// The route a declared destination (a literal path or `(fn row <string>)`) resolves to for `row`, or why it does not.
+    pub fn row_action_route_json(destination_json: &str, row_json: &str, bindings_json: &str) -> Result<String, String> {
+        let destination: Value = parse(destination_json, "destination")?;
+        let row: Value = parse(row_json, "row")?;
+        let bindings: RowActionBindings = parse(bindings_json, "bindings")?;
+        let action = Value::object([("navigatesTo".into(), destination)].into_iter().collect::<ValueMap>());
+        let resolved = row_action_route(&action, &row, &bindings).and_then(|route| {
+            route.map(Value::string).ok_or_else(|| "row action has no destination".to_string())
+        });
+        to_json(&outcome(resolved))
+    }
+}

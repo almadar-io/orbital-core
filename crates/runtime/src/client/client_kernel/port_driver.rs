@@ -49,14 +49,17 @@ impl FileKept {
         kept
     }
 
-    fn read(&self) -> KeptFile {
+    /// The kept file, or why it could not be read; a file never written is nothing kept.
+    fn read_checked(&self) -> Result<KeptFile, String> {
         match std::fs::read_to_string(&self.path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|error| {
-                tracing::warn!(target: "almadar::client", path = %self.path.display(), %error, "kept file not read; starting with nothing kept");
-                KeptFile::default()
-            }),
-            Err(_) => KeptFile::default(),
+            Ok(text) => serde_json::from_str(&text).map_err(|error| format!("{}: {error}", self.path.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(KeptFile::default()),
+            Err(error) => Err(format!("{}: {error}", self.path.display())),
         }
+    }
+
+    fn read(&self) -> KeptFile {
+        self.read_checked().unwrap_or_default()
     }
 
     fn write(&self, change: impl FnOnce(&mut KeptFile)) {
@@ -74,8 +77,10 @@ impl FileKept {
 
 impl PortKeeper for FileKept {
     fn kept(&self) -> ClientIn {
-        let file = self.read();
-        ClientIn::Kept { identity: None, locale: file.locale, trails: None }
+        match self.read_checked() {
+            Ok(file) => ClientIn::Kept { identity: None, locale: file.locale, trails: None, unread: None },
+            Err(reason) => ClientIn::Kept { identity: None, locale: None, trails: None, unread: Some(reason) },
+        }
     }
 
     fn keep_identity(&self, _identity: Option<FrameIdentity>) {}
@@ -278,6 +283,18 @@ mod tests {
         match kept {
             ClientIn::Kept { identity, locale, .. } => (identity, locale),
             _ => panic!("kept() answers ClientIn::Kept"),
+        }
+    }
+
+    #[test]
+    fn a_kept_file_that_does_not_parse_reaches_the_kernel_as_unread_and_a_missing_one_as_nothing_kept() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("kept.json");
+        assert!(matches!(FileKept::at(&path).kept(), ClientIn::Kept { unread: None, locale: None, .. }), "control: never written");
+        std::fs::write(&path, "{not json").expect("write");
+        match (FileKept { path: path.clone() }).kept() {
+            ClientIn::Kept { unread: Some(reason), .. } => assert!(reason.contains("kept.json"), "{reason}"),
+            other => panic!("expected an unread kept store, got {other:?}"),
         }
     }
 
