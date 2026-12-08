@@ -64,12 +64,19 @@ impl RuntimeKernel {
                         let Some((asker, items)) = asker_deliveries.as_mut().and_then(|held| held.groups.pop_front()) else {
                             return Ok(Flow::Done);
                         };
+                        debug!(asker = %asker, items = items.len(), owner = ?self.owner_index, "asker-group:begun");
                         let mut begun = self.begin_announce(None, items);
                         begun.for_asker = Some(asker);
                         *seed = Some(begun);
                         Ok(Flow::More)
                     }
-                    None => Ok(Flow::Done),
+                    None => {
+                        let left = self.step.asker_inbox.read().len();
+                        if left > 0 {
+                            debug!(left, owner = ?self.owner_index, "asker-inbox:left-at-done");
+                        }
+                        Ok(Flow::Done)
+                    }
                 },
             };
         };
@@ -87,7 +94,11 @@ impl RuntimeKernel {
         let _for_asker = in_flight.for_asker.as_ref().map(|asker| self.enter_session(asker));
         let stepped = self.step_seed(in_flight, outcomes, *isolated);
         program_deliveries.extend(std::mem::take(&mut *self.step.program_inbox.write()));
-        for (asker, item) in std::mem::take(&mut *self.step.asker_inbox.write()) {
+        let drained = std::mem::take(&mut *self.step.asker_inbox.write());
+        if !drained.is_empty() {
+            debug!(drained = drained.len(), owner = ?self.owner_index, stepped_ok = stepped.is_ok(), "asker-inbox:drained");
+        }
+        for (asker, item) in drained {
             asker_deliveries.get_or_insert_with(|| Box::new(AskerDeliveries { groups: VecDeque::new() })).push(asker, item);
         }
         self.settle_identity(stepped.is_ok());
@@ -815,13 +826,22 @@ impl RuntimeKernel {
             true,
         ) {
             Ok(r) => Some(r),
-            Err(Fault::Kernel(KernelError::TraitNotFound(_))) => None,
+            Err(Fault::Kernel(KernelError::TraitNotFound(_))) => {
+                debug!(trait_name = %item.trait_name, event = %item.event, owner = ?self.owner_index, "delivery:trait-not-found");
+                None
+            }
             Err(Fault::Suspended) => {
                 cascade.queue.push_front(item);
                 return Err(Fault::Suspended);
             }
-            Err(fault) => return Err(fault),
+            Err(fault) => {
+                debug!(trait_name = %item.trait_name, event = %item.event, owner = ?self.owner_index, "delivery:faulted");
+                return Err(fault);
+            }
         };
+        if let Some(r) = result.as_ref().filter(|r| r.executed && self.thread_session().is_some()) {
+            debug!(trait_name = %item.trait_name, event = %item.event, to = %r.new_state, owner = ?self.owner_index, "delivery:stepped-in-session");
+        }
         if let Some(refusal) = self.emit_rejection(&item.trait_name, result.as_ref()) {
             return Err(Fault::Kernel(KernelError::PayloadInvalid(refusal)));
         }

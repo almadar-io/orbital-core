@@ -75,9 +75,11 @@ fn program(deferred_store: bool, framed: bool) -> orbital_core_base::schema::typ
     let mut schema = json!({ "name": "resumed-identity", "typeContractVersion": 1, "orbitals": [
         { "name": "Viewer", "entity": { "name": "Visit", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
           "traits": [{ "name": "Desk", "linkedEntity": "Visit",
+              "listens": [{ "event": "BUILT", "triggers": "HEARD", "source": { "kind": "orbital", "orbital": "Llm", "trait": "Answerer" } }],
               "emits": [{ "event": "ASK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
-              "stateMachine": { "states": [state("idle")], "transitions": [
-                  { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "ASK", { "key": "k1" }]] }] } }],
+              "stateMachine": { "states": [state("idle"), { "name": "asking" }, { "name": "heard" }], "transitions": [
+                  { "from": "idle", "to": "asking", "event": "GO", "effects": [["emit", "ASK", { "key": "@payload.key" }]] },
+                  { "from": "asking", "to": "heard", "event": "HEARD" }] } }],
           "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Desk" }] }] },
         { "name": "Notes", "entity": { "name": "Note", "persistence": "persistent", "store": "Rows",
               "fields": [{ "name": "id", "type": "string" }, { "name": "ownerId", "type": "string" }] },
@@ -105,10 +107,16 @@ struct Seen {
     owner: Option<String>,
     /// Every completion's dispatch result, as the host is told it.
     completions: Vec<Result<(), String>>,
+    /// The viewer's Desk state once the answer's cascade ran: `heard` when BUILT reached the viewer's own instance.
+    desk: String,
 }
 
 /// `viewer`: the session GO runs in, signed in as `u1` when `signed_in`.
 fn run(deferred_store: bool, framed: bool, viewer: &str, signed_in: bool) -> Seen {
+    run_keyed(deferred_store, framed, viewer, signed_in, "k1")
+}
+
+fn run_keyed(deferred_store: bool, framed: bool, viewer: &str, signed_in: bool, ask_key: &str) -> Seen {
     let config = KernelConfig {
         substrate_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::SubstrateHandler>),
         ..Default::default()
@@ -148,11 +156,12 @@ fn run(deferred_store: bool, framed: bool, viewer: &str, signed_in: bool) -> See
         if signed_in {
             kernel.bind_test_identity(from_json_value(&json!({ "id": "u1" })).unwrap());
         }
-        let progress = kernel.start_dispatch("Desk", None, "GO", Value::Null, None, None).expect("GO started");
+        let go = from_json_value(&json!({ "key": ask_key })).unwrap();
+        let progress = kernel.start_dispatch("Desk", None, "GO", go, None, None).expect("GO started");
         sink.drive(progress).expect("GO ran");
     }
     if framed {
-        let key = from_json_value(&json!({ "key": "k1" })).unwrap();
+        let key = from_json_value(&json!({ "key": ask_key })).unwrap();
         let progress = kernel.start_dispatch("Svc", None, "FRAME", key, None, None).expect("the frame started");
         let _ = told_frame.send(sink.drive(progress).map(|_| ()).map_err(|e| e.to_string()));
     }
@@ -169,8 +178,12 @@ fn run(deferred_store: bool, framed: bool, viewer: &str, signed_in: bool) -> See
         .expect("the mirror reads")
         .map(|row| value_to_json(&row)["batch"]["ops"][0]["data"]["ownerId"].as_str().map(str::to_string))
         .unwrap_or_default();
+    let desk = {
+        let _viewer = kernel.enter_session(viewer);
+        kernel.snapshot_trait("Desk", None).state
+    };
     std::mem::forget(handles);
-    Seen { owner, completions }
+    Seen { owner, completions, desk }
 }
 
 #[test]
@@ -206,4 +219,24 @@ fn control_a_frame_answering_an_anonymous_viewers_keyed_row_writes_as_the_anonym
     let seen = run(true, true, "tab-b", false);
     assert!(seen.completions.iter().all(Result::is_ok), "a dispatch failed: {:?}", seen.completions);
     assert_eq!(seen.owner.as_deref(), Some("anonymous"), "completions: {:?}", seen.completions);
+}
+
+/// The box's shape (std-drawing, 2026-12-08): the answer's cascade reaches the asking viewer's own page trait, whichever
+/// owner kernel the answer's row runs on.
+#[test]
+fn an_answer_on_any_keyed_row_reaches_the_asking_viewers_page_trait() {
+    let missed: Vec<String> = (0..24)
+        .map(|n| format!("k{n}"))
+        .filter(|key| run_keyed(true, true, "tab-a", true, key).desk != "heard")
+        .collect();
+    assert!(missed.is_empty(), "BUILT never reached the viewer's Desk for keys {missed:?}");
+}
+
+#[test]
+fn an_answer_to_the_viewers_own_ask_reaches_the_asking_viewers_page_trait() {
+    let missed: Vec<String> = (0..24)
+        .map(|n| format!("k{n}"))
+        .filter(|key| run_keyed(true, false, "tab-a", true, key).desk != "heard")
+        .collect();
+    assert!(missed.is_empty(), "BUILT never reached the viewer's Desk for keys {missed:?}");
 }
