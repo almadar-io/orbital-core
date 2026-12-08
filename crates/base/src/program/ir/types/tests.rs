@@ -887,14 +887,26 @@ fn test_dispatch_mode_client_is_client_only_whatever_the_entity() {
 }
 
 #[test]
-fn test_dispatch_mode_optimistic_is_declared() {
-    let entity = OirEntity::new("Draft");
-    let mut t = OirTrait::new("Edit");
-    t.dispatch = Some(crate::schema::types::DispatchMode::Optimistic);
-    assert_eq!(
-        t.dispatch_mode(Some(&entity), &crate::runs_on::Residence::none()),
-        OirDispatchMode::RuntimeOptimistic
-    );
+fn test_oir_trait_optimistic_dispatch_is_refused_and_client_accepted() {
+    let refused = from_json_str::<OirTrait>(r#"{"name":"Edit","dispatch":"optimistic"}"#).unwrap_err().to_string();
+    assert!(refused.contains("`[optimistic]` retired (P-071)"), "{refused}");
+    let accepted: OirTrait = from_json_str(r#"{"name":"Edit","dispatch":"client"}"#).unwrap();
+    assert_eq!(accepted.dispatch, Some(crate::schema::types::DispatchMode::Client));
+}
+
+#[test]
+fn test_oir_trait_owner_round_trips_and_absent_is_not_serialized() {
+    use crate::schema::types::StepOwner;
+    for owner in [StepOwner::Program, StepOwner::Row] {
+        let mut t = OirTrait::new("Sweep");
+        t.owner = Some(owner);
+        let serialized = serde_json::to_string(&t).unwrap();
+        let deserialized: OirTrait = from_json_str(&serialized).unwrap();
+        assert_eq!(deserialized.owner, Some(owner));
+    }
+    let t = OirTrait::new("Sweep");
+    assert!(!serde_json::to_string(&t).unwrap().contains("\"owner\""));
+    assert_eq!(from_json_str::<OirTrait>(r#"{"name":"Sweep"}"#).unwrap().owner, None);
 }
 
 #[test]

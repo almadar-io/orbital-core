@@ -1,7 +1,7 @@
 //! The client port (P-058 step 11 W12): a host drives a client kernel with messages instead of a blocking bridge.
 //! [`ClientPort::post`] only enqueues; [`ClientPort::run`] drains on the calling thread until every job waits on an
 //! answer; [`ClientPort::take`] hands out what the host must do: register the program, post a leg raw, paint, or wake
-//! the kernel later. The jobs, their order, the session revival and the rollbacks are the kernel's, the same ones a
+//! the kernel later. The jobs, their order and the session revival are the kernel's, the same ones a
 //! blocking caller runs, so a host keeps no mount record, retry loop, call lock or tick timer.
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;

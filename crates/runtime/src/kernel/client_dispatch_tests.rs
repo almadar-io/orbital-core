@@ -75,41 +75,6 @@ fn hybrid_with_stray_persist_schema() -> OrbitalSchema {
     .unwrap()
 }
 
-/// `Move` declares `dispatch: "optimistic"` — RuntimeOptimistic. Its `MOVE` transition is a plain `Set`, no
-/// server-only effect, so it never produces a leg either (nothing to
-/// delegate) but DOES snapshot for optimistic rollback.
-fn runtime_optimistic_schema() -> OrbitalSchema {
-    from_json_value(&(serde_json::json!({
-        "name": "App",
-        "typeContractVersion": 1, "orbitals": [{
-            "name": "Main",
-            "entity": {
-                "name": "Cursor", "persistence": "runtime",
-                "fields": [{ "name": "id", "type": "string" }]
-            },
-            "traits": [{
-                "name": "Move",
-                "linkedEntity": "Cursor",
-                "dispatch": "optimistic",
-                "stateMachine": {
-                    "states": [
-                        { "name": "idle", "isInitial": true },
-                        { "name": "moved" }
-                    ],
-                    "transitions": [
-                        { "from": "idle", "to": "idle", "event": "INIT" },
-                        {
-                            "from": "idle", "to": "moved", "event": "MOVE",
-                            "effects": [["set", "@entity.x", 5], ["call-service", "telemetry", "move", {}]]
-                        }
-                    ]
-                }
-            }]
-        }]
-    })))
-    .unwrap()
-}
-
 /// `RenderTrait` has NO linked entity, but its `SHOW` transition renders
 /// `@payload.title` into `main` — proves render-ui resolves live in a
 /// Client-env kernel (native shells depend on this).
@@ -207,17 +172,23 @@ fn server_kernel_with(schema: OrbitalSchema) -> Arc<RuntimeKernel> {
 }
 
 #[test]
-fn client_env_hybrid_local_trait_never_produces_server_leg() {
+fn client_env_a_client_step_with_delegated_server_work_posts_that_step_as_its_leg() {
     let (kernel, _collector) = client_kernel_with(hybrid_with_stray_persist_schema());
     let dispatch = kernel.program_turn()
         .dispatch_with_server_leg("App", "LocalToggle", None, "CREATE", Value::Null, None)
         .unwrap();
     assert_eq!(dispatch.mode, DispatchMode::HybridClientOnly);
-    assert!(
-        dispatch.server_legs.is_empty(),
-        "a HybridClientOnly trait must never produce a server leg, even when its \
-             (deliberately malformed) schema delegates a persist effect"
-    );
+    assert_eq!(leg_shapes(&dispatch.server_legs), vec![("CREATE".to_string(), Some("LocalToggle".to_string()), Some("LocalToggle".to_string()))]);
+}
+
+#[test]
+fn control_client_env_a_client_step_with_no_server_work_posts_no_leg() {
+    let (kernel, _collector) = client_kernel_with(hybrid_with_stray_persist_schema());
+    let dispatch = kernel.program_turn()
+        .dispatch_with_server_leg("App", "LocalToggle", None, "INIT", Value::Null, None)
+        .unwrap();
+    assert_eq!(dispatch.mode, DispatchMode::HybridClientOnly);
+    assert!(dispatch.server_legs.is_empty(), "{:?}", dispatch.server_legs);
 }
 
 #[test]
@@ -231,16 +202,14 @@ fn client_env_delegates_persist_and_collects_server_leg() {
     let leg = dispatch.server_legs[0].clone();
     assert_eq!(leg.event, "CREATE");
     assert_eq!(leg.target_trait.as_deref(), Some("Persistor"));
-    let traits = leg.traits.expect("executed transitions");
-    assert!(traits
-        .iter()
-        .any(|t| t.r#trait == "Persistor" && t.from == "idle"));
+    assert_eq!(leg.source_trait.as_deref(), Some("Persistor"));
+    assert!(leg.traits.is_none(), "the browser ran nothing, so no steps are carried");
     // No row before CREATE: the server replays from its own, nothing carried.
     assert!(leg.entity_by_trait.is_none());
 }
 
 #[test]
-fn a_cascade_leg_names_the_event_each_trait_fired_on() {
+fn a_cascade_leg_is_addressed_to_the_listener_from_its_emitter() {
     let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -269,19 +238,13 @@ fn a_cascade_leg_names_the_event_each_trait_fired_on() {
         .expect("the persistor's write owes a leg");
     assert_eq!(leg.target_trait.as_deref(), Some("Persistor"));
     assert_eq!(leg.event, "DO_CREATE");
-    let traits = leg.traits.clone().expect("executed transitions");
-    let event_of = |name: &str| {
-        traits
-            .iter()
-            .find(|t| t.r#trait == name)
-            .and_then(|t| t.event.clone())
-    };
-    assert_eq!(event_of("Composer").as_deref(), Some("SEND"));
-    assert_eq!(event_of("Persistor").as_deref(), Some("DO_CREATE"));
+    assert_eq!(leg.source_trait.as_deref(), Some("Composer"));
+    assert!(leg.traits.is_none(), "no step list rides the leg");
+    assert_eq!(dispatch.server_legs.len(), 1, "the client emitter's own step posts nothing");
 }
 
 #[test]
-fn a_posted_dispatch_marks_each_non_local_trait_it_fired_as_awaiting() {
+fn a_posted_dispatch_awaits_no_trait_because_the_browser_steps_only_client_traits() {
     let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -304,15 +267,8 @@ fn a_posted_dispatch_marks_each_non_local_trait_it_fired_as_awaiting() {
     let dispatch = kernel.program_turn()
         .dispatch_with_server_leg("App", "Composer", None, "SEND", Value::Null, None)
         .unwrap();
-    assert_eq!(
-        dispatch.awaiting,
-        vec![AwaitingTrait {
-            trait_name: "Persistor".into(),
-            event: "DO_CREATE".into(),
-            from: "idle".into(),
-        }],
-        "the local Composer never awaits; the Persistor awaits from the state it left"
-    );
+    assert_eq!(leg_shapes(&dispatch.server_legs).len(), 1, "the Persistor's delivery is posted");
+    assert!(dispatch.awaiting.is_empty(), "the browser stepped no server trait, so none awaits: {:?}", dispatch.awaiting);
 }
 
 #[test]
@@ -335,63 +291,54 @@ fn control_a_trait_entry_without_event_still_deserializes() {
     );
 }
 
+fn server_counter_schema() -> OrbitalSchema {
+    from_json_value(&(serde_json::json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Tally", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] },
+            "traits": [{
+                "name": "Counter",
+                "linkedEntity": "Tally",
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "bumped" }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "INIT" },
+                        { "from": "idle", "to": "bumped", "event": "BUMP", "effects": [["set", "@entity.n", 1]] }
+                    ]
+                }
+            }]
+        }]
+    })))
+    .unwrap()
+}
+
 #[test]
-fn client_env_runtime_optimistic_snapshot_and_restore() {
-    let (kernel, _collector) = client_kernel_with(runtime_optimistic_schema());
-    kernel.program_turn().dispatch("Move", None, "INIT", Value::Null).unwrap();
-    assert_eq!(
-        kernel.program_turn()
-            .get_state("Move", None)
-            .unwrap()
-            .current_state,
-        "idle"
-    );
+fn a_server_traits_event_is_answered_with_frames_and_its_state_stays_on_the_server() {
+    let kernel = server_kernel_with(server_counter_schema());
+    let turn = kernel.program_turn();
+    turn.dispatch("Counter", None, "INIT", Value::Null).unwrap();
+    let outcomes = turn.dispatch("Counter", None, "BUMP", Value::Null).unwrap();
+    let response = turn.response_for(&outcomes, "Counter", "BUMP");
+    assert_eq!(turn.get_state("Counter", None).unwrap().current_state, "bumped");
+    let delta = response.frames.expect("the server answers with the frames it wrote");
+    let written = delta.ops.iter().any(|op| match op {
+        crate::effects::FrameOp::Put { fields, .. } => fields.get("n") == Some(&Value::Number(1.0)),
+        crate::effects::FrameOp::Set { frames } => frames.iter().any(|(_, fields)| fields.get("n") == Some(&Value::Number(1.0))),
+        _ => false,
+    });
+    assert!(written, "the written field reaches the browser as a frame op");
+}
 
-    let dispatch = kernel.program_turn()
-        .dispatch_with_server_leg("App", "Move", None, "MOVE", Value::Null, None)
-        .unwrap();
-    assert_eq!(dispatch.mode, DispatchMode::RuntimeOptimistic);
-    let snapshot = dispatch
-        .snapshot
-        .expect("RuntimeOptimistic dispatch must snapshot");
-    assert_eq!(
-        snapshot.state, "idle",
-        "snapshot captured BEFORE the dispatch committed"
-    );
-    assert!(
-        snapshot.entity.is_null(),
-        "no entity existed yet before MOVE"
-    );
-    assert!(
-        !dispatch.server_legs.is_empty(),
-        "MOVE's own call-service is the server work that makes it optimistic"
-    );
-
-    assert_eq!(
-        kernel.program_turn()
-            .get_state("Move", None)
-            .unwrap()
-            .current_state,
-        "moved"
-    );
-    let after = kernel.program_turn().snapshot_trait("Move", None).entity;
-    assert_eq!(
-        after.as_object().unwrap().get("x"),
-        Some(&Value::Number(5.0))
-    );
-
-    kernel.program_turn().restore_trait("Move", None, snapshot);
-    assert_eq!(
-        kernel.program_turn()
-            .get_state("Move", None)
-            .unwrap()
-            .current_state,
-        "idle"
-    );
-    assert!(
-        kernel.program_turn().snapshot_trait("Move", None).entity.is_null(),
-        "rollback must leave the frame absent, matching the pre-dispatch snapshot"
-    );
+#[test]
+fn control_a_client_traits_leg_to_a_server_trait_is_still_posted() {
+    let (kernel, _collector) = client_kernel_with(local_seed_downstream_persist_schema());
+    let turn = kernel.program_turn();
+    turn.dispatch_with_server_leg("App", "Composer", None, "DRAFT", Value::object(ValueMap::from_iter([("value".into(), Value::from("hi"))])), None).unwrap();
+    let dispatch = turn.dispatch_with_server_leg("App", "Composer", None, "SEND", Value::Null, None).unwrap();
+    assert_eq!(dispatch.mode, DispatchMode::HybridClientOnly);
+    assert_eq!(dispatch.server_legs.len(), 1);
+    assert_eq!(dispatch.server_legs[0].target_trait.as_deref(), Some("Persistor"));
 }
 
 #[test]
@@ -973,36 +920,6 @@ fn apply_server_response_dedupes_locally_delivered_echo() {
 }
 
 #[test]
-fn apply_server_response_rolls_back_on_error() {
-    let (kernel, _collector) = client_kernel_with(runtime_optimistic_schema());
-    kernel.program_turn().dispatch("Move", None, "INIT", Value::Null).unwrap();
-    let dispatch = kernel.program_turn()
-        .dispatch_with_server_leg("App", "Move", None, "MOVE", Value::Null, None)
-        .unwrap();
-    let snapshot = dispatch.snapshot.expect("RuntimeOptimistic snapshot");
-    assert_eq!(
-        kernel.program_turn()
-            .get_state("Move", None)
-            .unwrap()
-            .current_state,
-        "moved"
-    );
-
-    // Caller pattern: the (simulated) server round trip errors/disagrees →
-    // roll back to the pre-dispatch snapshot.
-    kernel.program_turn().restore_trait("Move", None, snapshot);
-
-    assert_eq!(
-        kernel.program_turn()
-            .get_state("Move", None)
-            .unwrap()
-            .current_state,
-        "idle"
-    );
-    assert!(kernel.entity_source().read("Cursor", "singleton").is_err());
-}
-
-#[test]
 fn already_delivered_from_includes_local_emits_and_seed() {
     let mut result = ProcessEventResult {
         cost: None,
@@ -1046,7 +963,6 @@ fn already_delivered_from_includes_local_emits_and_seed() {
         outcomes,
         seed: ("Persistor".to_string(), "CREATE".to_string()),
         mode: DispatchMode::PersistedAwaited,
-        snapshot: None,
         awaiting: Vec::new(),
         stateful_leg: None,
     };
@@ -1169,9 +1085,13 @@ fn client_env_local_seed_posts_its_cascade_server_work() {
 /// A local `Ticker` whose `beat` tick emits BEAT; `Listener` hears it; `Persistor` hears it
 /// and persists. `Ticker` renders on INIT and has `ownArm` (an own BEAT arm) when asked.
 fn tick_emit_schema(own_arm: bool) -> OrbitalSchema {
-    let mut ticker_transitions = vec![serde_json::json!(
-        { "from": "running", "to": "running", "event": "INIT",
-          "effects": [["render-ui", "main", { "type": "typography", "content": "tick" }]] })];
+    let mut ticker_transitions = vec![
+        serde_json::json!(
+            { "from": "running", "to": "running", "event": "INIT",
+              "effects": [["render-ui", "main", { "type": "typography", "content": "tick" }]] }),
+        serde_json::json!(
+            { "from": "running", "to": "running", "event": "PUSH", "effects": [["emit", "BEAT", { "n": 1 }]] }),
+    ];
     if own_arm {
         ticker_transitions.push(serde_json::json!(
             { "from": "running", "to": "running", "event": "BEAT", "effects": [] }));
@@ -1325,33 +1245,10 @@ fn a_listener_s_persist_yields_a_tick_stamped_server_leg() {
 }
 
 #[test]
-fn a_tick_cascade_leg_awaits_nothing_but_the_same_cascade_dispatched_does() {
-    let (kernel, _collector) = booted_ticker(false);
-    let tick = kernel.program_turn()
-        .dispatch_tick("Main", "Ticker", None, "beat", None)
-        .unwrap();
-    assert!(
-        tick.emits[0].dispatch.awaiting.is_empty(),
-        "tick legs are latest-state broadcasts"
-    );
-    let dispatch = kernel.program_turn()
-        .dispatch_with_server_leg("App", "Ticker", None, "BEAT", Value::Null, None)
-        .unwrap();
-    assert!(
-        dispatch
-            .awaiting
-            .iter()
-            .any(|a| a.trait_name == "Persistor" && a.event == "DO_CREATE"),
-        "control: {:?}",
-        dispatch.awaiting
-    );
-}
-
-#[test]
 fn control_a_dispatch_leg_carries_no_tick_stamp() {
     let (kernel, _collector) = booted_ticker(false);
     let dispatch = kernel.program_turn()
-        .dispatch_with_server_leg("App", "Ticker", None, "BEAT", Value::Null, None)
+        .dispatch_with_server_leg("App", "Ticker", None, "PUSH", Value::Null, None)
         .unwrap();
     let leg = dispatch
         .server_legs
@@ -1387,7 +1284,7 @@ fn a_ticks_own_server_effect_is_discarded_and_never_rides_the_next_leg() {
         "the collector is clean afterwards"
     );
     let next = kernel.program_turn()
-        .dispatch_with_server_leg("App", "Ticker", None, "BEAT", Value::Null, None)
+        .dispatch_with_server_leg("App", "Ticker", None, "PUSH", Value::Null, None)
         .unwrap();
     assert_eq!(
         next.server_legs.first().map(|leg| leg.event.as_str()),
@@ -1430,6 +1327,7 @@ fn clearing_composer_schema() -> OrbitalSchema {
             "traits": [{
                 "name": "Composer",
                 "linkedEntity": "Note",
+                "dispatch": "client",
                 "stateMachine": {
                     "states": [{ "name": "ready", "isInitial": true }],
                     "transitions": [
@@ -1619,8 +1517,8 @@ fn held_client_ask_schema(asker_init_persists: bool) -> OrbitalSchema {
     .unwrap()
 }
 
-/// EXEC-DIST-2 + EXEC-DIST-10: the host never runs a `[client]` emitter, so its held delivery's server work leaves as
-/// its own leg after the seed's, not folded into the seed's INIT replay.
+/// EXEC-DIST-2 (P-071): a `[client]` emitter's delivery to a server trait leaves at once, naming the listener awaiting
+/// its INIT so the host holds it until that INIT runs there.
 #[test]
 fn a_held_delivery_from_a_client_only_trait_leaves_as_its_own_leg() {
     let (kernel, _collector) = client_kernel_with(held_client_ask_schema(false));
@@ -1628,32 +1526,14 @@ fn a_held_delivery_from_a_client_only_trait_leaves_as_its_own_leg() {
     let picker = kernel.program_turn()
         .dispatch_with_server_leg("App", "Picker", None, "INIT", Value::Null, Some("tab-1"))
         .unwrap();
-    assert!(
-        picker.server_legs.is_empty(),
-        "the client-only seed posts nothing itself"
-    );
-    let asker = kernel.program_turn()
-        .dispatch_with_server_leg("App", "Asker", None, "INIT", Value::Null, Some("tab-1"))
-        .unwrap();
-    let legs: Vec<(String, Option<String>, Option<String>)> = asker
+    let legs: Vec<(String, Option<String>, Option<String>)> = picker
         .server_legs
         .iter()
-        .map(|l| {
-            (
-                l.event.clone(),
-                l.target_trait.clone(),
-                l.source_trait.clone(),
-            )
-        })
+        .map(|l| (l.event.clone(), l.target_trait.clone(), l.source_trait.clone()))
         .collect();
-    assert!(
-        legs.contains(&(
-            "ASKED".to_string(),
-            Some("Asker".to_string()),
-            Some("Picker".to_string())
-        )),
-        "the held ask must reach the host: {legs:?}"
-    );
+    assert_eq!(legs, vec![("ASKED".to_string(), Some("Asker".to_string()), Some("Picker".to_string()))]);
+    let awaiting = picker.server_legs[0].payload.as_ref().and_then(|p| p.get("_awaitingInit")).cloned();
+    assert_eq!(awaiting, Some(Value::Array(vec![Value::string("Asker")].into())), "the host holds it until Asker's INIT");
 }
 
 #[test]
@@ -1667,11 +1547,7 @@ fn control_a_held_delivery_whose_seed_delegates_still_posts_the_seed_replay_firs
         .dispatch_with_server_leg("App", "Asker", None, "INIT", Value::Null, Some("tab-1"))
         .unwrap();
     let events: Vec<&str> = asker.server_legs.iter().map(|l| l.event.as_str()).collect();
-    assert_eq!(
-        events,
-        vec!["INIT", "ASKED"],
-        "the seed's own replay, then the held ask once"
-    );
+    assert_eq!(events, vec!["INIT"], "the server seed posts only its own INIT; the ask already left");
 }
 
 #[test]
@@ -1879,17 +1755,15 @@ fn client_server_client_server_schema(retry_back: bool, github_persists: bool) -
 }
 
 /// EXEC-DIST-10 / EXEC-DIST-2: the host never runs a `[client]` trait, so its cascade from a server hop stops at the
-/// client trait; the server trait that client step reaches after the round trip is posted as a leg of its own.
+/// client trait; the server trait that client step reaches after the round trip is posted by that later step, not by this one.
 #[test]
-fn a_server_client_server_chain_posts_the_second_server_trait_as_its_own_leg() {
+fn a_server_client_server_chain_posts_only_the_first_server_hop() {
     let (kernel, _collector) = client_kernel_with(client_server_client_server_schema(true, true));
     let dispatch = kernel.program_turn()
         .dispatch_with_server_leg("App", "Board", None, "LOAD", Value::Null, Some("tab-1"))
         .unwrap();
     let shapes = leg_shapes(&dispatch.server_legs);
-    assert!(shapes.contains(&("RUN".to_string(), Some("Retry".to_string()), Some("Board".to_string()))), "{shapes:?}");
-    assert!(shapes.contains(&("FETCH".to_string(), Some("Github".to_string()), Some("Board".to_string()))), "{shapes:?}");
-    assert_eq!(shapes.len(), 2, "{shapes:?}");
+    assert_eq!(shapes, vec![("RUN".to_string(), Some("Retry".to_string()), Some("Board".to_string()))]);
 }
 
 #[test]
@@ -1969,6 +1843,7 @@ fn server_listen_schema() -> OrbitalSchema {
             "traits": [{
                 "name": "Page",
                 "linkedEntity": "Form",
+                "dispatch": "client",
                 "stateMachine": {
                     "states": [{ "name": "idle", "isInitial": true }],
                     "transitions": [
@@ -2018,7 +1893,7 @@ fn program_wide_schema() -> OrbitalSchema {
             "name": "Jobs",
             "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [{
-                "name": "Worker", "linkedEntity": "Job",
+                "name": "Worker", "owner": "program", "linkedEntity": "Job",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "PING", { "n": 1 }], ["emit", "NOISE", {}]] }] },
                 "emits": [{ "event": "PING", "scope": "external" }, { "event": "NOISE", "scope": "external" }]
             }, {
@@ -2254,7 +2129,7 @@ fn server_field_schema() -> OrbitalSchema {
                 "fields": [{ "name": "id", "type": "string" }, { "name": "name", "type": "string" },
                            { "name": "teamId", "type": "string", "update": { "server": "set by the membership flow" } }] },
             "traits": [{
-                "name": "Claimer", "linkedEntity": "Member",
+                "name": "Claimer", "owner": "program", "linkedEntity": "Member",
                 "listens": [{ "event": "CLAIM", "triggers": "CLAIMED", "source": { "kind": "orbital", "orbital": "Ui", "trait": "Viewer" } }],
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [write("CLAIMED", "t-program")] }
             }],
@@ -2307,7 +2182,7 @@ fn server_create_schema() -> OrbitalSchema {
             "name": "Jobs",
             "entity": invite(),
             "traits": [{
-                "name": "Claimer", "linkedEntity": "Invite",
+                "name": "Claimer", "owner": "program", "linkedEntity": "Invite",
                 "listens": [{ "event": "CLAIM", "triggers": "CLAIMED", "source": { "kind": "orbital", "orbital": "Ui", "trait": "Viewer" } }],
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [create("CLAIMED", "i-program")] }
             }],
@@ -2356,7 +2231,7 @@ fn handover_schema() -> OrbitalSchema {
             "name": "Jobs",
             "entity": invite(),
             "traits": [{
-                "name": "Claimer", "linkedEntity": "Invite",
+                "name": "Claimer", "owner": "program", "linkedEntity": "Invite",
                 "listens": [{ "event": "CLAIM", "triggers": "CLAIMED", "source": { "kind": "orbital", "orbital": "Ui", "trait": "Viewer" } }],
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                     { "from": "idle", "to": "idle", "event": "CLAIMED", "effects": [["persist", "create", "Invite", { "id": "@payload.teamId", "name": "x" }]] }] }
@@ -2417,7 +2292,7 @@ fn checking_schema() -> OrbitalSchema {
             "name": "Jobs",
             "entity": invite(),
             "traits": [{
-                "name": "Claimer", "linkedEntity": "Invite",
+                "name": "Claimer", "owner": "program", "linkedEntity": "Invite",
                 "listens": [{ "event": "CLAIM", "triggers": "CLAIMED", "source": { "kind": "orbital", "orbital": "Ui", "trait": "Viewer" } }],
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                     { "from": "idle", "to": "idle", "event": "CLAIMED", "effects": [["fetch", "Team", { "id": "@payload.teamId", "emit": { "success": "TEAM_READ", "failure": "TEAM_UNREAD" } }]] },
@@ -2748,17 +2623,16 @@ fn a_stateful_host_that_runs_the_leg_moves_its_copy_of_the_server_seed() {
 }
 
 #[test]
-fn control_a_server_seed_with_no_server_work_downstream_replays_through_the_stateful_leg() {
+fn control_a_server_seed_with_no_server_work_downstream_still_posts_its_own_leg() {
     let (kernel, _collector) = client_kernel_with(server_seed_chain_schema(false));
     let dispatch = kernel.program_turn()
         .dispatch_with_server_leg("App", "Timer", None, "STOP", Value::Null, Some("tab-1"))
         .unwrap();
-    assert!(dispatch.server_legs.is_empty());
-    let replay = dispatch.stateful_leg.expect("the host replays the seed");
     assert_eq!(
-        (replay.leg.event.as_str(), replay.leg.target_trait.as_deref()),
-        ("STOP", Some("Timer"))
+        leg_shapes(&dispatch.server_legs),
+        vec![("STOP".to_string(), Some("Timer".to_string()), Some("Timer".to_string()))]
     );
+    assert!(dispatch.stateful_leg.is_none(), "the seed's own leg is the host's replay");
 }
 
 /// EXEC-FIELD-1: a dispatch made from the program session itself (no viewer session) to a `boot` trait is the program
@@ -2848,16 +2722,16 @@ fn endpoint_create_schema(also_on_a_route: bool) -> OrbitalSchema {
     from_json_value(&json).unwrap()
 }
 
-/// EXEC-FIELD-2: the server's own http endpoint is program code, so its step is a program step even while a request's
-/// viewer is the session: the identity binder on an endpoint creates the first identity row (G-CROSS-909).
+/// P-072: an http endpoint placement no longer makes a trait's step the program's; only `"owner": "program"` on a viewer
+/// session's delivery does (`a_viewer_session_cannot_create_a_server_created_row_but_the_program_session_step_it_asked_for_can`).
 #[test]
-fn a_viewer_sessions_dispatch_to_an_http_endpoint_trait_is_a_program_step() {
+fn a_viewer_sessions_own_dispatch_to_an_http_endpoint_trait_stays_a_viewer_step() {
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
     kernel.register_schema(endpoint_create_schema(false)).unwrap();
     let turn = kernel.host_turn(Some("s1"));
     turn.dispatch("Claimer", None, "CLAIMED", Value::Null).unwrap();
-    assert!(cache.find("Invite", "i-program").unwrap().is_some(), "the endpoint's own step created it");
+    assert!(cache.find("Invite", "i-program").unwrap().is_none(), "placement on an endpoint does not decide the step owner");
 }
 
 #[test]

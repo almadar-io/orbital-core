@@ -22,15 +22,15 @@ fn program() -> OrbitalSchema {
         { "name": "Work",
           "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
           "traits": [
-              { "name": "Desk", "linkedEntity": "Job",
+              { "name": "Desk", "owner": "program", "linkedEntity": "Job",
                 "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                     { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "WORK", { "key": "@payload.key" }]] }] } },
-              { "name": "Line", "linkedEntity": "Job",
+              { "name": "Line", "owner": "program", "linkedEntity": "Job",
                 "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "worked" }], "transitions": [
                     { "from": "idle", "to": "worked", "event": "WORK" }] } },
-              { "name": "Outer", "linkedEntity": "Job",
+              { "name": "Outer", "owner": "program", "linkedEntity": "Job",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                     { "from": "idle", "to": "idle", "event": "ASK", "effects": [["call-service", "gate", "wait", {}]] }] } }],
           "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Line" }, { "ref": "Outer" }] }] }
@@ -154,14 +154,14 @@ fn nested_program() -> OrbitalSchema {
         { "name": "Back",
           "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
           "traits": [
-              { "name": "Mid", "linkedEntity": "Job",
+              { "name": "Mid", "owner": "program", "linkedEntity": "Job",
                 "emits": [{ "event": "INNER", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
                 "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "asked" }], "transitions": [
                     { "from": "idle", "to": "asked", "event": "WORK", "effects": [
                         ["call-service", "svc", "ask", { "who": "mid" }],
                         ["emit", "INNER", { "key": "@payload.leaf" }]] }] } },
-              { "name": "Leaf", "linkedEntity": "Job",
+              { "name": "Leaf", "owner": "program", "linkedEntity": "Job",
                 "listens": [
                     { "event": "INNER", "triggers": "ASK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Mid" } },
                     { "event": "SOLO", "triggers": "ASK", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],

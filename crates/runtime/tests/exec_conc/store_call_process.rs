@@ -61,7 +61,7 @@ fn program() -> OrbitalSchema {
           "pages": [] },
         { "name": "Rows",
           "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-          "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
+          "traits": [{ "name": "RowsDriver", "owner": "program", "linkedEntity": "Mirror",
               "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
                   "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "WAITED", "name": "WAITED" }, { "key": "WAIT_FAILED", "name": "WAIT_FAILED" }],
                   "transitions": [
@@ -74,7 +74,7 @@ fn program() -> OrbitalSchema {
           "pages": [{ "name": "Rows", "path": "", "protocol": "boot", "traits": [{ "ref": "RowsDriver" }] }] },
         { "name": "Quick",
           "entity": { "name": "QuickMirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-          "traits": [{ "name": "QuickDriver", "linkedEntity": "QuickMirror",
+          "traits": [{ "name": "QuickDriver", "owner": "program", "linkedEntity": "QuickMirror",
               "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
                   "events": [{ "key": "ROW_READ", "name": "ROW_READ" }],
                   "transitions": [

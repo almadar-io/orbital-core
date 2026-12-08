@@ -212,16 +212,18 @@ fn held_client_ask() -> serde_json::Value {
                   { "from": "idle", "to": "idle", "event": "ASKED", "effects": [["persist", "create", "Note", {}]] }] } }] }] })
 }
 
-// Control: a client-role kernel's leg planning still reads its one mount: the ask held for Asker's INIT leaves once,
-// after the seed's own replay.
+// Control: a client-role kernel posts the server listener of a `[client]` step's emit as its own leg at once, and the
+// server seed's INIT as its own leg: the browser holds nothing back for the listener's lifecycle.
 #[test]
-fn control_a_client_role_kernel_plans_its_legs_from_its_mount_as_before() {
+fn control_a_client_role_kernel_posts_a_client_emits_server_listener_and_the_server_seed_each_as_one_leg() {
     let kernel = TestKernel::client().build(held_client_ask());
     kernel.program_turn().mount_traits(["Picker", "Asker"]);
-    kernel.program_turn().dispatch_with_server_leg("App", "Picker", None, "INIT", Value::Null, Some("tab-1")).unwrap();
+    let picker = kernel.program_turn().dispatch_with_server_leg("App", "Picker", None, "INIT", Value::Null, Some("tab-1")).unwrap();
+    let posted: Vec<(&str, Option<&str>)> = picker.server_legs.iter().map(|l| (l.event.as_str(), l.target_trait.as_deref())).collect();
+    assert_eq!(posted, vec![("ASKED", Some("Asker"))], "the listener is posted by the client step");
     let asker = kernel.program_turn().dispatch_with_server_leg("App", "Asker", None, "INIT", Value::Null, Some("tab-1")).unwrap();
     let events: Vec<&str> = asker.server_legs.iter().map(|l| l.event.as_str()).collect();
-    assert_eq!(events, vec!["INIT", "ASKED"], "the seed's own replay, then the held ask once");
+    assert_eq!(events, vec!["INIT"], "the seed's own leg only; the ask was posted once already");
 }
 
 // A session that ends with a delivery held leaves nothing of its mount; the other session's mount is untouched.

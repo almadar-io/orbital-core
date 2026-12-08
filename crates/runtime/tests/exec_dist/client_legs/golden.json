@@ -8,51 +8,7 @@
       },
       "steps": [
         {
-          "posted": []
-        },
-        {
-          "host": {
-            "skipped": "a host that carries no circuit state holds no session to run a completion in (EXEC-DIST-5)"
-          },
-          "posted": []
-        },
-        {
           "posted": [
-            {
-              "orbital": "Bench",
-              "refused": true,
-              "request": {
-                "clientId": "tab",
-                "delivery": {
-                  "event": "BENCH_APPROVE",
-                  "payload": {},
-                  "source": {
-                    "orbital": "Bench",
-                    "trait": "Page"
-                  }
-                },
-                "event": "APPROVE",
-                "framesProtocol": 2,
-                "payload": {
-                  "_awaitingInit": []
-                },
-                "residence": "server",
-                "sourceTrait": "Page",
-                "targetTrait": "Gate",
-                "traits": [
-                  {
-                    "event": "APPROVE_CLICK",
-                    "from": "ready",
-                    "trait": "Page"
-                  },
-                  {
-                    "event": "APPROVE",
-                    "from": "open",
-                    "trait": "Gate"
-                  }
-                ]
-              }
-            },
             {
               "answer": {
                 "states": {
@@ -70,10 +26,6 @@
                 "mount": [
                   {
                     "event": "INIT",
-                    "trait": "Page"
-                  },
-                  {
-                    "event": "INIT",
                     "trait": "Gate"
                   },
                   {
@@ -81,22 +33,25 @@
                     "trait": "Workflow"
                   }
                 ],
-                "traits": [
-                  {
-                    "from": "ready",
-                    "trait": "Page"
-                  },
-                  {
-                    "from": "open",
-                    "trait": "Gate"
-                  },
-                  {
-                    "from": "running",
-                    "trait": "Workflow"
-                  }
-                ]
+                "payload": {
+                  "_awaitingInit": [
+                    "Gate",
+                    "Workflow"
+                  ]
+                },
+                "residence": "server"
               }
-            },
+            }
+          ]
+        },
+        {
+          "host": {
+            "skipped": "a host that carries no circuit state holds no session to run a completion in (EXEC-DIST-5)"
+          },
+          "posted": []
+        },
+        {
+          "posted": [
             {
               "answer": {
                 "states": {
@@ -126,11 +81,6 @@
                 "sourceTrait": "Page",
                 "targetTrait": "Gate",
                 "traits": [
-                  {
-                    "event": "APPROVE_CLICK",
-                    "from": "ready",
-                    "trait": "Page"
-                  },
                   {
                     "event": "APPROVE",
                     "from": "open",
@@ -177,8 +127,12 @@
                   }
                 ],
                 "payload": {
-                  "_awaitingInit": []
-                }
+                  "_awaitingInit": [
+                    "Gate",
+                    "Workflow"
+                  ]
+                },
+                "residence": "server"
               }
             }
           ]
@@ -234,19 +188,9 @@
                 "targetTrait": "Gate",
                 "traits": [
                   {
-                    "event": "APPROVE_CLICK",
-                    "from": "ready",
-                    "trait": "Page"
-                  },
-                  {
                     "event": "APPROVE",
                     "from": "open",
                     "trait": "Gate"
-                  },
-                  {
-                    "event": "WORKFLOW_APPROVED",
-                    "from": "awaitingApproval",
-                    "trait": "Workflow"
                   }
                 ]
               }
@@ -265,51 +209,7 @@
       },
       "steps": [
         {
-          "posted": []
-        },
-        {
-          "host": {
-            "skipped": "a host that carries no circuit state holds no session to run a completion in (EXEC-DIST-5)"
-          },
-          "posted": []
-        },
-        {
           "posted": [
-            {
-              "orbital": "Bench",
-              "refused": true,
-              "request": {
-                "clientId": "tab",
-                "delivery": {
-                  "event": "BENCH_APPROVE",
-                  "payload": {},
-                  "source": {
-                    "orbital": "Bench",
-                    "trait": "Page"
-                  }
-                },
-                "event": "APPROVE",
-                "framesProtocol": 2,
-                "payload": {
-                  "_awaitingInit": []
-                },
-                "residence": "server",
-                "sourceTrait": "Page",
-                "targetTrait": "Gate",
-                "traits": [
-                  {
-                    "event": "APPROVE_CLICK",
-                    "from": "ready",
-                    "trait": "Page"
-                  },
-                  {
-                    "event": "APPROVE",
-                    "from": "open",
-                    "trait": "Gate"
-                  }
-                ]
-              }
-            },
             {
               "answer": {
                 "states": {
@@ -327,10 +227,6 @@
                 "mount": [
                   {
                     "event": "INIT",
-                    "trait": "Page"
-                  },
-                  {
-                    "event": "INIT",
                     "trait": "Gate"
                   },
                   {
@@ -338,22 +234,25 @@
                     "trait": "Workflow"
                   }
                 ],
-                "traits": [
-                  {
-                    "from": "ready",
-                    "trait": "Page"
-                  },
-                  {
-                    "from": "open",
-                    "trait": "Gate"
-                  },
-                  {
-                    "from": "running",
-                    "trait": "Workflow"
-                  }
-                ]
+                "payload": {
+                  "_awaitingInit": [
+                    "Gate",
+                    "Workflow"
+                  ]
+                },
+                "residence": "server"
               }
-            },
+            }
+          ]
+        },
+        {
+          "host": {
+            "skipped": "a host that carries no circuit state holds no session to run a completion in (EXEC-DIST-5)"
+          },
+          "posted": []
+        },
+        {
+          "posted": [
             {
               "answer": {
                 "states": {
@@ -383,11 +282,6 @@
                 "sourceTrait": "Page",
                 "targetTrait": "Gate",
                 "traits": [
-                  {
-                    "event": "APPROVE_CLICK",
-                    "from": "ready",
-                    "trait": "Page"
-                  },
                   {
                     "event": "APPROVE",
                     "from": "open",
@@ -434,8 +328,12 @@
                   }
                 ],
                 "payload": {
-                  "_awaitingInit": []
-                }
+                  "_awaitingInit": [
+                    "Gate",
+                    "Workflow"
+                  ]
+                },
+                "residence": "server"
               }
             }
           ]
@@ -490,11 +388,6 @@
                 "sourceTrait": "Page",
                 "targetTrait": "Gate",
                 "traits": [
-                  {
-                    "event": "APPROVE_CLICK",
-                    "from": "ready",
-                    "trait": "Page"
-                  },
                   {
                     "event": "APPROVE",
                     "from": "open",
@@ -553,19 +446,7 @@
                 },
                 "residence": "server",
                 "sourceTrait": "Browse",
-                "targetTrait": "NoteEdit",
-                "traits": [
-                  {
-                    "event": "EDIT_ROW",
-                    "from": "browsing",
-                    "trait": "Browse"
-                  },
-                  {
-                    "event": "NOTE_EDIT",
-                    "from": "ready",
-                    "trait": "NoteEdit"
-                  }
-                ]
+                "targetTrait": "NoteEdit"
               }
             },
             {
@@ -610,19 +491,7 @@
                 },
                 "residence": "server",
                 "sourceTrait": "Browse",
-                "targetTrait": "NoteEdit",
-                "traits": [
-                  {
-                    "event": "EDIT_ROW",
-                    "from": "browsing",
-                    "trait": "Browse"
-                  },
-                  {
-                    "event": "NOTE_EDIT",
-                    "from": "ready",
-                    "trait": "NoteEdit"
-                  }
-                ]
+                "targetTrait": "NoteEdit"
               }
             }
           ]
@@ -660,19 +529,7 @@
                 },
                 "residence": "server",
                 "sourceTrait": "Browse",
-                "targetTrait": "NoteEdit",
-                "traits": [
-                  {
-                    "event": "EDIT_ROW",
-                    "from": "browsing",
-                    "trait": "Browse"
-                  },
-                  {
-                    "event": "NOTE_EDIT",
-                    "from": "ready",
-                    "trait": "NoteEdit"
-                  }
-                ]
+                "targetTrait": "NoteEdit"
               }
             },
             {
@@ -717,19 +574,7 @@
                 },
                 "residence": "server",
                 "sourceTrait": "Browse",
-                "targetTrait": "NoteEdit",
-                "traits": [
-                  {
-                    "event": "EDIT_ROW",
-                    "from": "browsing",
-                    "trait": "Browse"
-                  },
-                  {
-                    "event": "NOTE_EDIT",
-                    "from": "ready",
-                    "trait": "NoteEdit"
-                  }
-                ]
+                "targetTrait": "NoteEdit"
               }
             }
           ]
@@ -774,14 +619,7 @@
                 },
                 "residence": "server",
                 "sourceTrait": "Pager",
-                "targetTrait": "Fetcher",
-                "traits": [
-                  {
-                    "event": "LOAD",
-                    "from": "idle",
-                    "trait": "Fetcher"
-                  }
-                ]
+                "targetTrait": "Fetcher"
               }
             }
           ]
@@ -824,14 +662,7 @@
                 },
                 "residence": "server",
                 "sourceTrait": "Pager",
-                "targetTrait": "Fetcher",
-                "traits": [
-                  {
-                    "event": "LOAD",
-                    "from": "idle",
-                    "trait": "Fetcher"
-                  }
-                ]
+                "targetTrait": "Fetcher"
               }
             }
           ]
@@ -860,19 +691,7 @@
                 },
                 "residence": "browser",
                 "sourceTrait": "Page",
-                "targetTrait": "Page",
-                "traits": [
-                  {
-                    "event": "CHECK",
-                    "from": "resting",
-                    "trait": "Page"
-                  },
-                  {
-                    "event": "MEASURE",
-                    "from": "idle",
-                    "trait": "Fit"
-                  }
-                ]
+                "targetTrait": "Page"
               }
             },
             {
@@ -906,19 +725,7 @@
                 },
                 "residence": "browser",
                 "sourceTrait": "Page",
-                "targetTrait": "Page",
-                "traits": [
-                  {
-                    "event": "CHECK",
-                    "from": "resting",
-                    "trait": "Page"
-                  },
-                  {
-                    "event": "MEASURE",
-                    "from": "idle",
-                    "trait": "Fit"
-                  }
-                ]
+                "targetTrait": "Page"
               }
             },
             {
@@ -947,19 +754,7 @@
                 },
                 "residence": "server",
                 "sourceTrait": "Page",
-                "targetTrait": "Fit",
-                "traits": [
-                  {
-                    "event": "CHECK",
-                    "from": "resting",
-                    "trait": "Page"
-                  },
-                  {
-                    "event": "MEASURE",
-                    "from": "idle",
-                    "trait": "Fit"
-                  }
-                ]
+                "targetTrait": "Fit"
               }
             }
           ]
@@ -986,19 +781,7 @@
                 },
                 "residence": "browser",
                 "sourceTrait": "Page",
-                "targetTrait": "Page",
-                "traits": [
-                  {
-                    "event": "CHECK",
-                    "from": "resting",
-                    "trait": "Page"
-                  },
-                  {
-                    "event": "MEASURE",
-                    "from": "idle",
-                    "trait": "Fit"
-                  }
-                ]
+                "targetTrait": "Page"
               }
             },
             {
@@ -1032,19 +815,7 @@
                 },
                 "residence": "browser",
                 "sourceTrait": "Page",
-                "targetTrait": "Page",
-                "traits": [
-                  {
-                    "event": "CHECK",
-                    "from": "resting",
-                    "trait": "Page"
-                  },
-                  {
-                    "event": "MEASURE",
-                    "from": "idle",
-                    "trait": "Fit"
-                  }
-                ]
+                "targetTrait": "Page"
               }
             },
             {
@@ -1073,19 +844,7 @@
                 },
                 "residence": "server",
                 "sourceTrait": "Page",
-                "targetTrait": "Fit",
-                "traits": [
-                  {
-                    "event": "CHECK",
-                    "from": "resting",
-                    "trait": "Page"
-                  },
-                  {
-                    "event": "MEASURE",
-                    "from": "idle",
-                    "trait": "Fit"
-                  }
-                ]
+                "targetTrait": "Fit"
               }
             }
           ]
@@ -1123,19 +882,7 @@
                 },
                 "residence": "server",
                 "sourceTrait": "Page",
-                "targetTrait": "Fit",
-                "traits": [
-                  {
-                    "event": "CHECK",
-                    "from": "resting",
-                    "trait": "Page"
-                  },
-                  {
-                    "event": "MEASURE",
-                    "from": "idle",
-                    "trait": "Fit"
-                  }
-                ]
+                "targetTrait": "Fit"
               }
             },
             {
@@ -1178,25 +925,36 @@
                 },
                 "residence": "server",
                 "sourceTrait": "Page",
-                "targetTrait": "Fit",
-                "traits": [
-                  {
-                    "event": "CHECK",
-                    "from": "resting",
-                    "trait": "Page"
-                  },
-                  {
-                    "event": "MEASURE",
-                    "from": "idle",
-                    "trait": "Fit"
-                  }
-                ]
+                "targetTrait": "Fit"
               }
             }
           ]
         },
         {
-          "posted": []
+          "posted": [
+            {
+              "answer": {
+                "states": {
+                  "Fit": "decided",
+                  "Page": "resting",
+                  "Stats": "reading"
+                },
+                "success": true
+              },
+              "orbital": "Setup",
+              "request": {
+                "clientId": "tab",
+                "event": "READ",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Stats",
+                "targetTrait": "Stats"
+              }
+            }
+          ]
         }
       ]
     },
@@ -1229,19 +987,7 @@
                 },
                 "residence": "server",
                 "sourceTrait": "Page",
-                "targetTrait": "Fit",
-                "traits": [
-                  {
-                    "event": "CHECK",
-                    "from": "resting",
-                    "trait": "Page"
-                  },
-                  {
-                    "event": "MEASURE",
-                    "from": "idle",
-                    "trait": "Fit"
-                  }
-                ]
+                "targetTrait": "Fit"
               }
             },
             {
@@ -1284,19 +1030,7 @@
                 },
                 "residence": "server",
                 "sourceTrait": "Page",
-                "targetTrait": "Fit",
-                "traits": [
-                  {
-                    "event": "CHECK",
-                    "from": "resting",
-                    "trait": "Page"
-                  },
-                  {
-                    "event": "MEASURE",
-                    "from": "idle",
-                    "trait": "Fit"
-                  }
-                ]
+                "targetTrait": "Fit"
               }
             }
           ]
@@ -1320,6 +1054,7 @@
                 "payload": {
                   "_awaitingInit": []
                 },
+                "residence": "server",
                 "sourceTrait": "Stats",
                 "targetTrait": "Stats"
               }
@@ -1338,21 +1073,6 @@
       },
       "steps": [
         {
-          "posted": []
-        },
-        {
-          "posted": []
-        }
-      ]
-    },
-    "stateful": {
-      "client": {
-        "Fit": "decided",
-        "Page": "resting",
-        "Stats": "reading"
-      },
-      "steps": [
-        {
           "posted": [
             {
               "orbital": "Setup",
@@ -1364,6 +1084,7 @@
                 "payload": {
                   "_awaitingInit": []
                 },
+                "residence": "server",
                 "sourceTrait": "Page",
                 "targetTrait": "Page"
               }
@@ -1398,6 +1119,7 @@
                 "payload": {
                   "_awaitingInit": []
                 },
+                "residence": "server",
                 "sourceTrait": "Page",
                 "targetTrait": "Page"
               }
@@ -1423,6 +1145,96 @@
                 "payload": {
                   "_awaitingInit": []
                 },
+                "residence": "server",
+                "sourceTrait": "Stats",
+                "targetTrait": "Stats"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "stateful": {
+      "client": {
+        "Fit": "decided",
+        "Page": "resting",
+        "Stats": "reading"
+      },
+      "steps": [
+        {
+          "posted": [
+            {
+              "orbital": "Setup",
+              "refused": true,
+              "request": {
+                "clientId": "tab",
+                "event": "CHECK",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Page",
+                "targetTrait": "Page"
+              }
+            },
+            {
+              "answer": {
+                "states": {},
+                "success": true
+              },
+              "orbital": "Setup",
+              "request": {
+                "clientId": "tab",
+                "event": "$MOUNT",
+                "framesProtocol": 2,
+                "mount": []
+              }
+            },
+            {
+              "answer": {
+                "states": {
+                  "Fit": "measuring",
+                  "Page": "resting",
+                  "Stats": "reading"
+                },
+                "success": true
+              },
+              "orbital": "Setup",
+              "request": {
+                "clientId": "tab",
+                "event": "CHECK",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Page",
+                "targetTrait": "Page"
+              }
+            }
+          ]
+        },
+        {
+          "posted": [
+            {
+              "answer": {
+                "states": {
+                  "Fit": "decided",
+                  "Page": "resting",
+                  "Stats": "reading"
+                },
+                "success": true
+              },
+              "orbital": "Setup",
+              "request": {
+                "clientId": "tab",
+                "event": "READ",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
                 "sourceTrait": "Stats",
                 "targetTrait": "Stats"
               }
@@ -1434,52 +1246,6 @@
   },
   "shop-stateful-leg": {
     "carrying": {
-      "client": {
-        "Badge": "on",
-        "Lister": "open"
-      },
-      "steps": [
-        {
-          "posted": []
-        },
-        {
-          "posted": [
-            {
-              "answer": {
-                "states": {
-                  "Badge": "off",
-                  "Lister": "open"
-                },
-                "success": true
-              },
-              "orbital": "Shop",
-              "request": {
-                "clientId": "tab",
-                "event": "LOAD",
-                "framesProtocol": 2,
-                "payload": {
-                  "_awaitingInit": []
-                },
-                "residence": "server",
-                "sourceTrait": "Lister",
-                "targetTrait": "Lister",
-                "traits": [
-                  {
-                    "event": "LOAD",
-                    "from": "open",
-                    "trait": "Lister"
-                  }
-                ]
-              }
-            }
-          ]
-        },
-        {
-          "posted": []
-        }
-      ]
-    },
-    "stateful": {
       "client": {
         "Badge": "on",
         "Lister": "open"
@@ -1498,6 +1264,7 @@
                   "_awaitingInit": [],
                   "q": 1
                 },
+                "residence": "server",
                 "sourceTrait": "Lister",
                 "targetTrait": "Lister"
               }
@@ -1532,6 +1299,98 @@
                   "_awaitingInit": [],
                   "q": 1
                 },
+                "residence": "server",
+                "sourceTrait": "Lister",
+                "targetTrait": "Lister"
+              }
+            }
+          ]
+        },
+        {
+          "posted": [
+            {
+              "answer": {
+                "states": {
+                  "Badge": "off",
+                  "Lister": "open"
+                },
+                "success": true
+              },
+              "orbital": "Shop",
+              "request": {
+                "clientId": "tab",
+                "event": "LOAD",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Lister",
+                "targetTrait": "Lister"
+              }
+            }
+          ]
+        },
+        {
+          "posted": []
+        }
+      ]
+    },
+    "stateful": {
+      "client": {
+        "Badge": "on",
+        "Lister": "open"
+      },
+      "steps": [
+        {
+          "posted": [
+            {
+              "orbital": "Shop",
+              "refused": true,
+              "request": {
+                "clientId": "tab",
+                "event": "OPEN",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": [],
+                  "q": 1
+                },
+                "residence": "server",
+                "sourceTrait": "Lister",
+                "targetTrait": "Lister"
+              }
+            },
+            {
+              "answer": {
+                "states": {},
+                "success": true
+              },
+              "orbital": "Shop",
+              "request": {
+                "clientId": "tab",
+                "event": "$MOUNT",
+                "framesProtocol": 2,
+                "mount": []
+              }
+            },
+            {
+              "answer": {
+                "states": {
+                  "Badge": "off",
+                  "Lister": "open"
+                },
+                "success": true
+              },
+              "orbital": "Shop",
+              "request": {
+                "clientId": "tab",
+                "event": "OPEN",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": [],
+                  "q": 1
+                },
+                "residence": "server",
                 "sourceTrait": "Lister",
                 "targetTrait": "Lister"
               }

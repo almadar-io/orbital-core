@@ -26,7 +26,7 @@ fn program() -> OrbitalSchema {
     from_json_value(&json!({ "name": "ticking", "typeContractVersion": 1, "orbitals": [{
         "name": "Work",
         "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-        "traits": [{ "name": "Desk", "linkedEntity": "Job",
+        "traits": [{ "name": "Desk", "owner": "program", "linkedEntity": "Job",
             "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }],
         "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }] }] }] }))
     .unwrap()
@@ -85,7 +85,7 @@ fn due_program() -> OrbitalSchema {
               { "name": "hits", "type": "number", "default": 0 },
               { "name": "looked", "type": "string", "default": "" }] },
           "traits": [
-              { "name": "Clock", "linkedEntity": "Clockwork",
+              { "name": "Clock", "owner": "program", "linkedEntity": "Clockwork",
                 "stateMachine": { "states": [idle], "transitions": [
                     { "from": "idle", "to": "idle", "event": "SEEN", "effects": [["set", "@entity.looked", "seen"]] },
                     { "from": "idle", "to": "idle", "event": "UNSEEN", "effects": [["set", "@entity.looked", "unseen"]] }] },
@@ -94,25 +94,25 @@ fn due_program() -> OrbitalSchema {
                     every("b", json!([bump("count")])),
                     every("c", json!([bump("count")])),
                     every("look", json!([["fetch", "Ticket", { "id": "t1", "emit": { "success": "SEEN", "failure": "UNSEEN" } }]]))] },
-              { "name": "Counter", "linkedEntity": "Clockwork",
+              { "name": "Counter", "owner": "program", "linkedEntity": "Clockwork",
                 "listens": [{ "event": "BUMP", "triggers": "BUMP", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
                 "stateMachine": { "states": [idle], "transitions": [{ "from": "idle", "to": "idle", "event": "BUMP", "effects": [bump("hits")] }] } }],
           "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Clock" }, { "ref": "Counter" }] }] },
         { "name": "Lines",
           "entity": { "name": "Job", "persistence": "runtime", "fields": [id] },
           "traits": [
-              { "name": "Sender", "linkedEntity": "Job",
+              { "name": "Sender", "owner": "program", "linkedEntity": "Job",
                 "emits": [{ "event": "TOUCH", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
                 "stateMachine": { "states": [idle], "transitions": [
                     { "from": "idle", "to": "idle", "event": "SEND_TOUCH", "effects": [["emit", "TOUCH", { "key": "@payload.key" }]] }] },
                 "ticks": [every("touch", json!([["emit", "TOUCH", { "key": "ticked" }]]))] },
-              { "name": "Line", "linkedEntity": "Job",
+              { "name": "Line", "owner": "program", "linkedEntity": "Job",
                 "listens": [{ "event": "TOUCH", "triggers": "TOUCH", "key": "@payload.key", "source": { "kind": "trait", "trait": "Sender" } }],
                 "stateMachine": { "states": [idle, { "name": "touched" }], "transitions": [{ "from": "idle", "to": "touched", "event": "TOUCH" }] } }],
           "pages": [{ "name": "Lines", "path": "", "protocol": "boot", "traits": [{ "ref": "Sender" }, { "ref": "Line" }] }] },
         { "name": "Rows",
           "entity": { "name": "Mirror", "persistence": "runtime", "fields": [id] },
-          "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
+          "traits": [{ "name": "RowsDriver", "owner": "program", "linkedEntity": "Mirror",
               "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
                   "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "WAITED", "name": "WAITED" }, { "key": "WAIT_FAILED", "name": "WAIT_FAILED" }],
                   "transitions": [
@@ -508,7 +508,7 @@ mod guest_ticker {
         from_json_value(&json!({ "name": "beating", "typeContractVersion": 1, "orbitals": [{
             "name": "Work",
             "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "count", "type": "number", "default": 0 }] },
-            "traits": [{ "name": "Beat", "linkedEntity": "Job",
+            "traits": [{ "name": "Beat", "owner": "program", "linkedEntity": "Job",
                 "emits": [{ "event": "BEAT", "scope": "external" }],
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] },
                 "ticks": [{ "name": "beat", "interval": 20, "runsInBackground": true, "effects": [

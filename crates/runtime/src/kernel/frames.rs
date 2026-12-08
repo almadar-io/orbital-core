@@ -327,37 +327,21 @@ impl crate::kernel::Turn<'_> {
         };
         let key = self.frame_key_for(trait_name, entity_type);
         self.stamp_new_instance(&key, trait_name, entity_type, entity_id);
-        // A client's local write is a prediction of the dispatch running now, or acknowledged at once (EXEC-DIST-7a).
-        let track = self.inbound_views.tracking();
-        let mut noted: Vec<((String, String), Option<SharedEntity>, SharedEntity)> = Vec::new();
         self.with_frames_mut(|frames| {
             if shared_writes.fields().is_some_and(|f| !f.is_empty()) || own_writes.is_none() {
                 let before = frames.get_at(&key, entity_id).cloned();
-                if track {
-                    noted.push(((key.to_string(), entity_id.to_string()), before.clone(), shared_writes.clone()));
-                }
                 let merged = before.unwrap_or_default().merged(shared_writes);
                 frames.insert_at(&key, entity_id, merged);
             }
             if let Some(own_writes) = own_writes.filter(|own| own.fields().is_some_and(|f| !f.is_empty())) {
                 let before = frames.get_at(trait_name, entity_id).cloned();
-                if track {
-                    noted.push(((trait_name.to_string(), entity_id.to_string()), before.clone(), own_writes.clone()));
-                }
                 let merged = before.unwrap_or_default().merged(own_writes);
                 frames.insert_at(trait_name, entity_id, merged);
             }
         });
-        let fields = |entity: &SharedEntity| entity.to_value().as_object().cloned();
-        for (slot, before, written) in noted {
-            self.inbound_views.note_write(self.client_frame_key(&slot), before.as_ref().and_then(fields), fields(&written).unwrap_or_default());
-        }
     }
 
-    /// Capture a trait instance's current state + entity frame, for
-    /// `RuntimeOptimistic` rollback (`restore_trait`) when a caller's
-    /// optimistic local commit disagrees with (or errors against) the
-    /// server's response.
+    /// Capture a trait instance's current state + entity frame, for [`Self::restore_trait`].
     ///
     /// Lock order (documented once, honored by every kernel method that reads
     /// more than one of these): **a process's record before the registry
@@ -391,13 +375,12 @@ impl crate::kernel::Turn<'_> {
         TraitSnapshot { state, entity }
     }
 
-    /// Restore a trait instance to a prior [`TraitSnapshot`] — the
-    /// `RuntimeOptimistic` rollback path. Write-through in the SAME lock order
+    /// Restore a trait instance to a prior [`TraitSnapshot`]. Write-through in the SAME lock order
     /// `snapshot_trait` reads them (the record then `entity_source`,
     /// the registry read only to resolve the entity type). A REPLACE of
-    /// the entity, not the usual merge `EntitySource::write` performs — the
-    /// optimistic commit may have ADDED fields since the snapshot that the
-    /// rollback must remove, which a merge would silently keep.
+    /// the entity, not the usual merge `EntitySource::write` performs — a
+    /// later commit may have ADDED fields since the snapshot that the restore
+    /// must remove, which a merge would silently keep.
     ///
     /// A bound trait's render of the rolled-back entity is stale from here: the next
     /// [`Self::rerender_stale`] repaints it (the web repaints from the restored store snapshot).
@@ -418,8 +401,7 @@ impl crate::kernel::Turn<'_> {
             .get(trait_name)
             .and_then(|d| d.linked_entity.clone())
             .unwrap_or_else(|| trait_name.to_string());
-        // REPLACE the frame, never merge: the optimistic commit may have added
-        // fields a merge would keep. A `Null` snapshot means there was no frame.
+        // REPLACE the frame, never merge: a later commit may have added fields a merge would keep. A `Null` snapshot means there was no frame.
         let key = self.frame_key_for(trait_name, &entity_type);
         let restored = SharedEntity::from_value(snapshot.entity);
         let split = self.split_intrinsic(&entity_type, &restored).or_else(|| {

@@ -63,7 +63,7 @@ fn program(tracer_dispatch: &str) -> serde_json::Value {
             "traits": [
                 machine("Board", Some("client"), &["idle"], serde_json::json!([{ "from": "idle", "to": "idle", "event": "INIT" }])),
                 machine("Fetcher", None, &["idle"], serde_json::json!([{ "from": "idle", "to": "idle", "event": "INIT" }])),
-                machine("Draft", Some("optimistic"), &["idle"], serde_json::json!([{ "from": "idle", "to": "idle", "event": "INIT" }])),
+                machine("Draft", Some("client"), &["idle"], serde_json::json!([{ "from": "idle", "to": "idle", "event": "INIT" }])),
                 recorder,
                 tracer
             ],
@@ -114,20 +114,16 @@ fn a_client_tracer_splits_its_page_and_the_host_opens_only_the_server_half() {
     let dispatch = record("client");
     assert!(errors(&dispatch).is_empty(), "{:?}", errors(&dispatch));
     let mounted = dispatch.server_legs.iter().find(|leg| leg.event == "MOUNTED").expect("the step that opens the server half is a leg");
-    let tracer = mounted.traits.iter().flatten().find(|c| c.r#trait == "Tracer").expect("the tracer is carried");
     assert_eq!(
-        (mounted.target_trait.as_deref(), tracer.from.as_str(), tracer.event.as_deref()),
-        (Some("Tracer"), "reading", Some("MOUNTED")),
-        "the host replays that step from the state it began in"
+        (mounted.target_trait.as_deref(), mounted.traits.is_none()),
+        (Some("Tracer"), true),
+        "the leg replays the client tracer's own step and carries no states"
     );
     let answers = serve(&dispatch.server_legs, "client");
-    eprintln!("host: {answers:?}");
     assert!(answers.iter().all(|a| !a.contains("program/live trace:") || a.contains("runs in the browser, which answered this")), "the host refused a trace: {answers:?}");
-    assert!(answers.iter().all(|a| !a.contains("guardFailed")), "the host could not replay a step: {answers:?}");
     assert!(answers.iter().all(|a| !a.contains("\"MOUNTED\"")), "the host answered the page reflection itself: {answers:?}");
-    let opened: Vec<&String> = answers.iter().filter(|a| a.contains("program/live")).collect();
-    assert_eq!(opened.len(), 1, "one server trace: {answers:?}");
-    assert!(opened[0].contains("Array([String(\"Fetcher\")])"), "the server half names only the server trait: {opened:?}");
+    let asks: Vec<&String> = answers.iter().filter(|a| a.contains("PendingRequest")).collect();
+    assert!(asks.iter().all(|a| !a.contains("Draft") && !a.contains("Board")), "the host opened a browser trait's trace: {answers:?}");
 }
 
 #[test]

@@ -13,8 +13,7 @@ use orbital_core_base::sync::Mutex;
 mod frame_log;
 use frame_log::FrameLog;
 pub mod client_fold;
-use client_fold::{Confirmed, Folded, Layer, Message, Moved, Owners, Paint, Predicted};
-pub use client_fold::FoldFlight;
+use client_fold::{Confirmed, Folded, Owners, Paint};
 
 /// The session of dispatches that name no client (ticks, boot, the client-role kernel's own responses), as the wire spells it.
 pub use orbital_core_base::session_key::PROGRAM_WIRE as PROGRAM_SESSION;
@@ -607,7 +606,6 @@ impl crate::kernel::Turn<'_> {
         entity_id: Option<&str>,
         whole_frames: bool,
     ) -> Vec<(String, FrameWrite)> {
-        let registered = self.program();
         if whole_frames {
             let mut whole: IndexMap<String, ValueMap> = IndexMap::default();
             for (trait_name, outcome) in outcomes {
@@ -647,16 +645,14 @@ impl crate::kernel::Turn<'_> {
                 .into_iter()
                 .map(|(key, fields)| (key, FrameWrite::Fields(fields)))
                 .collect();
-            let boot = &registered.boot_traits;
-            self.push_state_writes(outcomes, &|t: &str| boot.contains(t), &mut writes);
+            self.push_state_writes(outcomes, &|t: &str| self.program_wide(t), &mut writes);
             return writes;
         }
         let mut written: IndexMap<String, ValueMap> = IndexMap::default();
         let mut gone: Vec<String> = Vec::new();
-        let boot = &registered.boot_traits;
         for (trait_name, outcome) in outcomes {
-            // A boot trait's row lives in the program session (EXEC-FIELD-3), never in the viewer's record.
-            if !outcome.executed || boot.contains(trait_name) {
+            // A `[program]` trait's row lives in the program session (EXEC-FIELD-3), never in the viewer's record.
+            if !outcome.executed || self.program_wide(trait_name) {
                 continue;
             }
             let intrinsic = self.trait_shared_intrinsic(trait_name);
@@ -711,7 +707,7 @@ impl crate::kernel::Turn<'_> {
             }
         }
         writes.extend(removed.into_iter().map(|frame| (frame, FrameWrite::Removed)));
-        self.push_state_writes(outcomes, &|t: &str| boot.contains(t), &mut writes);
+        self.push_state_writes(outcomes, &|t: &str| self.program_wide(t), &mut writes);
         writes
     }
 
@@ -769,26 +765,10 @@ impl crate::kernel::Turn<'_> {
     }
 }
 
-/// What a client acknowledged of the server sessions' records, and its own predictions (EXEC-DIST-7a): the confirmed
-/// layer per session, the frames an open prediction covers, one layer per open flight, and the writes of the dispatch
-/// running now, which join its flight's layer once it has one.
+/// What a client acknowledged of the server sessions' records (EXEC-DIST-7): the confirmed record per session.
 #[derive(Default)]
 pub(super) struct InboundViews {
     views: Mutex<HashMap<String, Confirmed>>,
-    predictions: Mutex<Predictions>,
-    /// Whether a local frame write is a prediction or touches a covered frame: never on a server kernel.
-    tracking: std::sync::atomic::AtomicBool,
-}
-
-#[derive(Default)]
-struct Predictions {
-    covered: std::collections::BTreeMap<String, Option<ValueMap>>,
-    states: std::collections::BTreeMap<String, String>,
-    layers: Vec<Layer>,
-    pending: Option<Predicted>,
-    moved: Moved,
-    /// The open layers of optimistic dispatches: the ones a flight ending unanswered rolls back.
-    rolls_back: std::collections::BTreeSet<u64>,
 }
 
 impl InboundViews {
@@ -810,12 +790,6 @@ impl InboundViews {
         Some(FramesResync { session: session.clone(), since: view.version })
     }
 
-    /// Whether `delta` answers the resync handed out for its session: it starts at the version that resync asked from.
-    pub(super) fn answers_resync(&self, delta: &FrameDelta) -> bool {
-        let Some(session) = delta.session.as_deref() else { return false };
-        self.views.lock().get(session).is_some_and(|view| view.asked == Some(delta.from))
-    }
-
     /// Each session's record this client holds, as the resync that asks for its frames since the version held.
     fn held(&self) -> Vec<FramesResync> {
         let views = self.views.lock();
@@ -833,27 +807,6 @@ impl InboundViews {
             resync
         })
     }
-
-    pub(super) fn tracking(&self) -> bool {
-        self.tracking.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    fn track(&self, predictions: &Predictions) {
-        let on = predictions.pending.is_some() || !predictions.covered.is_empty() || !predictions.states.is_empty();
-        self.tracking.store(on, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// A local write to `frame`: part of the dispatch running now, or acknowledged at once.
-    pub(super) fn note_write(&self, frame: String, before: Option<ValueMap>, written: ValueMap) {
-        let mut predictions = self.predictions.lock();
-        match &mut predictions.pending {
-            Some(pending) => pending.entry(frame).or_insert_with(|| (before, ValueMap::default())).1.extend(written),
-            None => {
-                let Predictions { covered, layers, .. } = &mut *predictions;
-                client_fold::acknowledge(covered, layers, &frame, &written);
-            }
-        }
-    }
 }
 
 /// The records this client must fetch the frames of again: its version of `session` fell behind a delta.
@@ -863,13 +816,6 @@ impl InboundViews {
 pub struct FramesResync {
     pub session: String,
     pub since: u64,
-}
-
-/// What a dropped prediction repainted: the frames it wrote back and the state each trait it moved went back to.
-#[derive(Debug, Default)]
-pub struct RolledBack {
-    pub frames: Option<FrameDelta>,
-    pub states: Vec<(String, String)>,
 }
 
 /// A server delta folded into this kernel: the writes it made (what a painter of this kernel's frames is owed) or
@@ -883,7 +829,7 @@ pub struct FramesApplied {
     /// The listeners of the answer's delivered emits the host's step list shows it did not run, which this fold ran:
     /// their steps are this client's to post (EXEC-DIST-10).
     pub host_left: Vec<String>,
-    /// The trait instances the fold moved, by trait: what its `state` ops moved or a dropped layer restored.
+    /// The trait instances the fold moved, by trait: what its `state` ops moved.
     pub states: Vec<(String, String)>,
 }
 
@@ -996,23 +942,12 @@ impl RuntimeKernel {
         Ok(())
     }
 
-    /// Run the one client fold over session `key`'s confirmed layer and the open layers, and keep what it answers.
-    fn fold_client(&self, key: &str, keep_view: bool, message: Message<'_>, flight: FoldFlight, owners: &Owners<'_>) -> Folded {
+    /// Run the one client fold over session `key`'s confirmed record, and keep what it answers.
+    fn fold_client(&self, key: &str, keep_view: bool, delta: Option<&FrameDelta>, owners: &Owners<'_>) -> Folded {
         let mut views = self.inbound_views.views.lock();
-        let mut predictions = self.inbound_views.predictions.lock();
         let held = views.remove(key);
         let keep_view = keep_view || held.is_some();
-        let mut confirmed = held.unwrap_or_default();
-        confirmed.covered = std::mem::take(&mut predictions.covered);
-        confirmed.states = std::mem::take(&mut predictions.states);
-        let layers = std::mem::take(&mut predictions.layers);
-        let mut folded = client_fold::fold(confirmed, layers, message, flight, owners);
-        predictions.covered = std::mem::take(&mut folded.confirmed.covered);
-        predictions.states = std::mem::take(&mut folded.confirmed.states);
-        predictions.layers = std::mem::take(&mut folded.layers);
-        let Predictions { layers, rolls_back, .. } = &mut *predictions;
-        rolls_back.retain(|flight| layers.iter().any(|layer| layer.flight == *flight));
-        self.inbound_views.track(&predictions);
+        let folded = client_fold::fold(held.unwrap_or_default(), delta, owners);
         if keep_view {
             views.insert(key.to_string(), folded.confirmed.clone());
         }
@@ -1048,37 +983,23 @@ impl RuntimeKernel {
         self.inbound_views.claim(resync)
     }
 
-    /// The writes of the dispatch about to run are its predictions (EXEC-DIST-7a): held until [`Self::end_prediction`].
-    pub fn begin_prediction(&self) {
-        let mut predictions = self.inbound_views.predictions.lock();
-        predictions.pending = Some(Predicted::new());
-        predictions.moved.clear();
-        self.inbound_views.track(&predictions);
-    }
-
 }
 
 impl crate::kernel::Turn<'_> {
     /// Fold a server's frame delta (or an answer that carried none) into this kernel's frames through the one client fold
-    /// (EXEC-DIST-7, EXEC-DIST-7a), closing the layer of the flight it answers, then adopt the `state` ops, identity,
-    /// theme and locale of every delta it applied in version order. A frame only traits the client keeps its own copy of read, and
-    /// a field only `[client]` traits set, keep the client's value (EXEC-DIST-4).
-    pub fn apply_server_frames(
-        &self,
-        delta: Option<&FrameDelta>,
-        kept_here: &dyn Fn(&str) -> bool,
-        flight: FoldFlight,
-    ) -> Result<FramesApplied, KernelError> {
+    /// (EXEC-DIST-7), then adopt the `state` ops, identity, theme and locale of every delta it applied in version order.
+    /// A frame only `[client]` traits read, and a field only `[client]` traits set, keep the client's value (EXEC-DIST-4);
+    /// every other frame is painted as the host sent it.
+    pub fn apply_server_frames(&self, delta: Option<&FrameDelta>) -> Result<FramesApplied, KernelError> {
+        let client_only = |t: &str| self.trait_dispatch_mode(t) == Some(DispatchMode::HybridClientOnly);
         if let Some(delta) = delta {
-            self.check_server_delta(delta, kept_here)?;
+            self.check_server_delta(delta, &client_only)?;
         }
         let key = delta.and_then(|delta| delta.session.clone()).unwrap_or_default();
-        let here = |frame: &str, field: &str| self.frame_is_kept_here(frame, kept_here) || self.field_owned_here(frame, field);
-        let client_only = |t: &str| self.trait_dispatch_mode(t) == Some(DispatchMode::HybridClientOnly);
-        let program_here = |frame: &str, field: &str| self.frame_is_kept_here(frame, &client_only) || self.field_owned_here(frame, field);
+        let here = |frame: &str, field: &str| self.frame_is_kept_here(frame, &client_only) || self.field_owned_here(frame, field);
         let state_here = |instance: &str| self.state_owned_here(instance);
-        let owners = Owners { here: &here, program_here: &program_here, state_here: &state_here };
-        let folded = self.fold_client(&key, delta.is_some(), Message::Delta(delta), flight, &owners);
+        let owners = Owners { here: &here, state_here: &state_here };
+        let folded = self.fold_client(&key, delta.is_some(), delta, &owners);
         let writes = self.paint_client(&folded.paint, &here);
         let moved = self.restate_client(&folded.states);
         for applied in &folded.applied {
@@ -1158,14 +1079,6 @@ impl crate::kernel::Turn<'_> {
                         writes.push((frame.clone(), FrameWrite::Replaced(kept)));
                     }
                 }
-                Paint::Replace(Some(fields)) => {
-                    frames.insert(slot, SharedEntity::from_value_ref(&Value::object(fields.clone())));
-                    writes.push((frame.clone(), FrameWrite::Replaced(fields.clone())));
-                }
-                Paint::Replace(None) => {
-                    frames.remove(&slot);
-                    writes.push((frame.clone(), FrameWrite::Removed));
-                }
             }
         }
         });
@@ -1191,144 +1104,6 @@ impl crate::kernel::Turn<'_> {
         moved
     }
 
-    /// The trait instances `outcomes` moved: part of the dispatch running now, or acknowledged at once (EXEC-DIST-7a).
-    pub fn note_moves(&self, outcomes: &[(String, ProcessEventResult)]) {
-        if !self.inbound_views.tracking() {
-            return;
-        }
-        let mut moves = Moved::new();
-        for (trait_name, result) in outcomes.iter().filter(|(_, result)| result.executed) {
-            match moves.entry(state_instance(trait_name, &result.state_entity_id)) {
-                std::collections::btree_map::Entry::Occupied(mut held) => held.get_mut().1.clone_from(&result.new_state),
-                std::collections::btree_map::Entry::Vacant(slot) => {
-                    slot.insert((result.previous_state.clone(), result.new_state.clone()));
-                }
-            }
-        }
-        self.note_moved(moves);
-    }
-
-    pub(super) fn note_moved(&self, moves: Moved) {
-        let acknowledged = {
-            let mut predictions = self.inbound_views.predictions.lock();
-            if predictions.pending.is_some() {
-                for (instance, (before, after)) in moves {
-                    match predictions.moved.entry(instance) {
-                        std::collections::btree_map::Entry::Occupied(mut held) => held.get_mut().1 = after,
-                        std::collections::btree_map::Entry::Vacant(slot) => {
-                            slot.insert((before, after));
-                        }
-                    }
-                }
-                return;
-            }
-            if predictions.states.is_empty() {
-                return;
-            }
-            moves.into_iter().filter(|(_, (before, after))| before != after).collect::<Moved>()
-        };
-        if !acknowledged.is_empty() {
-            self.fold_predictions(Message::Moved(&acknowledged), FoldFlight::None);
-        }
-    }
-
-    /// The dispatch begun with [`Self::begin_prediction`] ran: its writes and the states it moved (noted with
-    /// [`Self::note_moves`]) join `flight`'s layer, or with no flight (it owed the host nothing) are acknowledged at once.
-    /// `rolls_back`: the dispatch is optimistic, so its flight ending unanswered drops its predictions (EXEC-DIST-3).
-    pub fn end_prediction(&self, flight: Option<u64>, rolls_back: bool) {
-        let (pending, moved) = {
-            let mut predictions = self.inbound_views.predictions.lock();
-            let pending = predictions.pending.take();
-            let moved = std::mem::take(&mut predictions.moved);
-            self.inbound_views.track(&predictions);
-            (pending, moved)
-        };
-        let Some(pending) = pending else { return };
-        let folds = flight.map_or(FoldFlight::None, FoldFlight::One);
-        self.fold_predictions(Message::Predicted(&pending), folds);
-        let moved: Moved = moved.into_iter().filter(|(_, (before, after))| before != after).collect();
-        if !moved.is_empty() {
-            self.fold_predictions(Message::Moved(&moved), folds);
-        }
-        if let (Some(flight), true) = (flight, rolls_back) {
-            let mut predictions = self.inbound_views.predictions.lock();
-            if predictions.layers.iter().any(|layer| layer.flight == flight) {
-                predictions.rolls_back.insert(flight);
-            }
-        }
-    }
-
-    /// `flight` ended unanswered (its leg failed, was refused, or the host gave up on it, or a host never needed its
-    /// leg). An optimistic dispatch's predictions drop, the frames it wrote and the states it moved: the rollback
-    /// (EXEC-DIST-3). Any other dispatch is never rolled back and no answer will come for it, so everything it ran is
-    /// acknowledged. A flight whose answer folded has no layer left.
-    pub fn drop_prediction(&self, flight: u64) -> RolledBack {
-        if self.inbound_views.predictions.lock().rolls_back.remove(&flight) {
-            let (writes, states) = self.fold_predictions(Message::Refused, FoldFlight::One(flight));
-            let states = states.iter().map(|(instance, state)| (state_instance_parts(instance).0.to_string(), state.clone())).collect();
-            return RolledBack { frames: self.diff_frames(writes), states };
-        }
-        let here = |_: &str, _: &str| true;
-        let state_here = |_: &str| true;
-        let owners = Owners { here: &here, program_here: &here, state_here: &state_here };
-        let folded = self.fold_client("", false, Message::Delta(None), FoldFlight::One(flight), &owners);
-        self.paint_client(&folded.paint, &here);
-        self.restate_client(&folded.states);
-        RolledBack::default()
-    }
-
-    fn fold_predictions(&self, message: Message<'_>, flight: FoldFlight) -> (Vec<(String, FrameWrite)>, Vec<(String, String)>) {
-        let here = |frame: &str, field: &str| self.field_owned_here(frame, field);
-        let state_here = |instance: &str| self.state_owned_here(instance);
-        let owners = Owners { here: &here, program_here: &here, state_here: &state_here };
-        let folded = self.fold_client("", false, message, flight, &owners);
-        let writes = self.paint_client(&folded.paint, &here);
-        self.restate_client(&folded.states);
-        (writes, folded.states)
-    }
-
-    /// A trait instance as this client acknowledged it: its state and its frames with no open prediction on them (what
-    /// a remount carries, EXEC-DIST-9).
-    pub fn confirmed_trait(&self, trait_name: &str, entity_id: Option<&str>) -> TraitSnapshot {
-        let shown = self.snapshot_trait(trait_name, entity_id);
-        let predictions = self.inbound_views.predictions.lock();
-        if predictions.covered.is_empty() && predictions.states.is_empty() {
-            return shown;
-        }
-        let eid = entity_id.unwrap_or(RUNTIME_SINGLETON);
-        let state = predictions.states.get(&state_instance(trait_name, eid)).cloned().unwrap_or(shown.state);
-        let entity_type = self
-            .program()
-            .trait_definitions
-            .get(trait_name)
-            .and_then(|d| d.linked_entity.clone())
-            .unwrap_or_else(|| trait_name.to_string());
-        let mut slots = vec![self.frame_slot(trait_name, &entity_type, eid)];
-        if self.shared_intrinsic_fields(&entity_type).is_some() {
-            slots.push(self.own_frame_slot(trait_name, eid));
-        }
-        let mut entity: Option<SharedEntity> = None;
-        for slot in &slots {
-            let part = match predictions.covered.get(&self.client_frame_key(slot)) {
-                Some(acknowledged) => acknowledged.as_ref().map(|fields| SharedEntity::from_value_ref(&Value::object(fields.clone()))),
-                None => self.with_frames(|frames| frames.get(slot).cloned()),
-            };
-            entity = match (entity, part) {
-                (Some(held), Some(part)) => Some(held.merged(&part)),
-                (held, part) => held.or(part),
-            };
-        }
-        TraitSnapshot { state, entity: entity.map_or(Value::Null, |entity| entity.to_value()) }
-    }
-}
-
-/// The key a client keeps a trait instance's state under: `Trait`, or `Trait#row` for an instance of another entity id.
-pub(super) fn state_instance(trait_name: &str, entity_id: &str) -> String {
-    if entity_id == RUNTIME_SINGLETON {
-        trait_name.to_string()
-    } else {
-        format!("{trait_name}{}{entity_id}", super::keyed_rows::ROW_FRAME_SEPARATOR)
-    }
 }
 
 /// The trait and entity id a [`state_instance`] key names.

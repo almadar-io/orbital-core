@@ -25,11 +25,10 @@ pub use server::os_glob_matches;
 use crate::config::KernelConfig;
 use crate::effects::response::{EventRequest, EventResponse};
 use crate::effects::response::MountSeed;
-use crate::effects::FrameOp;
 use orbital_core_base::bus_event::EmittedEvent;
 use crate::entity_source::EntitySource;
 use crate::entity_source::InMemoryEntityCache;
-use crate::kernel::{already_delivered_from, ClientDispatch, EntryError, FrameWrite, RuntimeKernel, TraitSnapshot};
+use crate::kernel::{already_delivered_from, ClientDispatch, EntryError, RuntimeKernel};
 use crate::process_result::ProcessEventResult;
 use crate::server_leg::ServerLegCollector;
 use crate::tick_clock::{Calendar, TickClock};
@@ -111,53 +110,10 @@ pub(crate) struct MountPlan {
     pub(crate) hops: Vec<RoutedLeg>,
 }
 
-/// Whether a mount seed's dispatch hands the host nothing: no leg, and on a stateful host no stateful leg either.
-fn posts_nothing(wire: &DispatchWire, stateful: bool) -> bool {
-    matches!(wire.mode, DispatchMode::HybridClientOnly)
-        || (wire.server_legs.is_empty() && !(stateful && wire.stateful_leg.is_some()))
-}
-
-/// Whether `leg`, owed by the dispatch of `seed` that ran `steps`, is a hop to another trait that a step delivered
-/// through a browser-run trait ([`EmbeddedKernel::mount_hops`]).
-fn is_unreachable_hop(seed: (&str, &str), steps: &[BatchStep], leg: &EventRequest, browser_run: &HashSet<String>, seeds: &HashSet<(&str, &str)>) -> bool {
-    // A leg to the seed trait for its own event is its replay; one for an event delivered to it (a held ask) is not.
-    let Some(target) = leg.target_trait.as_deref().filter(|t| (*t, leg.event.as_str()) != seed) else { return false };
-    steps
-        .iter()
-        .rposition(|s| s.trait_name == target && s.emitter.as_deref() == leg.source_trait.as_deref())
-        .is_some_and(|hop| delivered_through_browser(steps, hop, browser_run, seeds))
-}
-
-/// Whether the step at `at` cannot run in the host's replay of the mount: walking back from it to the steps whose effects
-/// emitted the event that delivered it (an earlier step of its emitter that emitted that event), one ran as a delivery to
-/// a trait in `browser_run`. A seed step (no emitter, or the lifecycle event of one of the batch's `seeds`, which the
-/// host replays itself) and an emitter no earlier step of `steps` ran end the walk as reachable. When several steps
-/// emitted the event, the step is unreachable only when every one of them is, so a step the replay may reach is never
-/// posted twice.
-fn delivered_through_browser<S: core::borrow::Borrow<BatchStep>>(steps: &[S], at: usize, browser_run: &HashSet<String>, seeds: &HashSet<(&str, &str)>) -> bool {
-    fn walk<S: core::borrow::Borrow<BatchStep>>(steps: &[S], at: usize, browser_run: &HashSet<String>, seeds: &HashSet<(&str, &str)>, memo: &mut [Option<bool>]) -> bool {
-        if let Some(known) = memo[at] {
-            return known;
-        }
-        let step = steps[at].borrow();
-        let unreachable = match step.emitter.as_deref() {
-            None => false,
-            Some(_) if step.event.as_deref().is_some_and(|event| seeds.contains(&(step.trait_name.as_str(), event))) => false,
-            Some(_) if browser_run.contains(&step.trait_name) => true,
-            Some(emitter) => {
-                let emitters: Vec<usize> = (0..at)
-                    .filter(|j| {
-                        let earlier = steps[*j].borrow();
-                        earlier.trait_name == emitter && step.delivered.as_ref().is_some_and(|event| earlier.emitted.contains(event))
-                    })
-                    .collect();
-                !emitters.is_empty() && emitters.into_iter().all(|j| walk(steps, j, browser_run, seeds, memo))
-            }
-        };
-        memo[at] = Some(unreachable);
-        unreachable
-    }
-    walk(steps, at, browser_run, seeds, &mut vec![None; at + 1])
+/// Whether `leg` is `wire`'s seed leg: the seed's own event to the seed trait, which the mount leg runs on the host. Every
+/// other leg is a hop posted after the mount (P-071: the host never replays a browser step to reach it).
+fn is_seed_leg(wire: &DispatchWire, leg: &EventRequest) -> bool {
+    leg.target_trait.as_deref() == Some(wire.seed.trait_name.as_str()) && leg.event == wire.seed.event
 }
 
 /// One `mount` leg for `seeds`: the seeds in order, and the union of the carried legs' stateless
@@ -423,7 +379,6 @@ impl EmbeddedKernel {
             response: dispatch.response,
             server_legs,
             mode: dispatch.mode,
-            snapshot: dispatch.snapshot,
             already_delivered,
             awaiting: dispatch.awaiting,
             stateful_leg,
@@ -440,37 +395,19 @@ impl EmbeddedKernel {
         payload: Value,
     ) -> Result<DispatchWire, String> {
         let orbital = &self.owning_orbital(trait_name)?;
-        self.predicted(
-            || {
-                let dispatch = self
-                    .kernel
-                    .program_turn()
-                    .dispatch_with_server_leg(
-                        orbital,
-                        trait_name,
-                        entity_id,
-                        event,
-                        payload,
-                        Some(&self.client_id),
-                    )
-                    .map_err(|e| e.to_string())?;
-                self.kernel.program_turn().note_moves(&dispatch.outcomes);
-                self.dispatch_wire(orbital, dispatch)
-            },
-            |wire| (wire.flight, matches!(wire.mode, DispatchMode::RuntimeOptimistic)),
-        )
-    }
-
-    /// Run a client dispatch whose frame writes are its predictions (EXEC-DIST-7a): they join the layer of the flight
-    /// it opened, or are acknowledged at once when it opened none. `flight` names that flight and whether the dispatch
-    /// is optimistic, the one kind a flight ending unanswered rolls back (EXEC-DIST-3).
-    fn predicted<T>(&self, run: impl FnOnce() -> Result<T, String>, flight: impl FnOnce(&T) -> (Option<u64>, bool)) -> Result<T, String> {
-        let turn = self.kernel.program_turn();
-        self.kernel.begin_prediction();
-        let ran = run();
-        let (flight, rolls_back) = ran.as_ref().ok().map_or((None, false), flight);
-        turn.end_prediction(flight, rolls_back);
-        ran
+        let dispatch = self
+            .kernel
+            .program_turn()
+            .dispatch_with_server_leg(
+                orbital,
+                trait_name,
+                entity_id,
+                event,
+                payload,
+                Some(&self.client_id),
+            )
+            .map_err(|e| e.to_string())?;
+        self.dispatch_wire(orbital, dispatch)
     }
 
     /// The host installed a GPU answerer: from now on every `gpu/` ask is held here in ask order and answered
@@ -610,6 +547,15 @@ impl EmbeddedKernel {
             self.record_mounted(&ran, &payload, route, crumb)?;
             self.plan_mount(&dispatched, route, crumb, entity_id)?
         };
+        // A seed in no group posted only hops, which fold as follow-ons: no group answer ends its flight (EXEC-CONC-8).
+        for (_, wire) in &mut dispatched {
+            let grouped = legs.iter().chain(&stateful_legs).any(|g| g.seeds.iter().any(|s| s.trait_name == wire.seed.trait_name && s.event == wire.seed.event));
+            if !grouped {
+                if let Some(flight) = wire.flight.take() {
+                    self.fold_order.end(flight);
+                }
+            }
+        }
         Ok(MountWire {
             announced,
             seeds: dispatched.into_iter().map(|(_, wire)| wire).collect(),
@@ -630,6 +576,15 @@ impl EmbeddedKernel {
     ) -> Result<MountPlan, String> {
         let mut legs = self.mount_legs(dispatched, entity_id, false);
         let mut stateful_legs = self.mount_legs(dispatched, entity_id, true);
+        // A hop needs the client's session on the host (G-CROSS-706): an orbital the mount seeds no server trait of is
+        // mounted with no seeds, so the session opens before the hop arrives.
+        for hop in self.mount_hops(dispatched.iter().map(|(_, wire)| wire)) {
+            for posted in [&mut legs, &mut stateful_legs] {
+                if !posted.iter().any(|group| group.orbital == hop.orbital) {
+                    posted.push(self.session_leg(&hop.orbital, entity_id));
+                }
+            }
+        }
         for posted in [legs.first_mut(), stateful_legs.first_mut()].into_iter().flatten() {
             posted.leg.route = route.map(str::to_string);
             posted.leg.crumb = route.and(crumb).map(str::to_string);
@@ -646,7 +601,21 @@ impl EmbeddedKernel {
                 }
             }
         }
-        let hops = self.mount_hops(dispatched.iter().map(|(_, wire)| wire)).into_iter().cloned().collect();
+        // A hop leaves after the mount legs ran every server seed, so it names only what is still awaiting then.
+        let turn = self.kernel.program_turn();
+        for seed in legs.iter().chain(stateful_legs.iter()).flat_map(|posted| posted.seeds.iter()) {
+            turn.release_posted_seed(&seed.trait_name, &seed.event);
+        }
+        let awaiting = turn.awaiting_init_value();
+        let hops = self
+            .mount_hops(dispatched.iter().map(|(_, wire)| wire))
+            .into_iter()
+            .cloned()
+            .map(|mut hop| {
+                hop.leg.payload = Some(with_awaiting_init(hop.leg.payload.take().unwrap_or(Value::Null), awaiting.clone()));
+                hop
+            })
+            .collect();
         Ok(MountPlan { legs, stateful_legs, hops })
     }
 
@@ -670,41 +639,33 @@ impl EmbeddedKernel {
     /// The browser's own `$MOUNT` for `route` (EXEC-SEED-7): every `[client]` route trait that listens folds against its
     /// pre-announce frame, and the legs its cascade owes are posted before the mount's.
     fn announce(&self, route: &str, crumb: Option<&str>) -> Result<Option<DispatchWire>, String> {
-        self.predicted(
-            || {
-                let Some(dispatch) = self
-                    .kernel
-                    .program_turn()
-                    .announce_with_server_leg(route, crumb, Some(&self.client_id))
-                    .map_err(|e| e.to_string())?
-                else {
-                    return Ok(None);
-                };
-                self.kernel.program_turn().note_moves(&dispatch.outcomes);
-                let orbital = &self.owning_orbital(&dispatch.seed.0)?;
-                self.dispatch_wire(orbital, dispatch).map(Some)
-            },
-            |wire: &Option<DispatchWire>| (wire.as_ref().and_then(|wire| wire.flight), false),
-        )
+        let Some(dispatch) = self
+            .kernel
+            .program_turn()
+            .announce_with_server_leg(route, crumb, Some(&self.client_id))
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        let orbital = &self.owning_orbital(&dispatch.seed.0)?;
+        self.dispatch_wire(orbital, dispatch).map(Some)
     }
 
-    /// The server hops a mount's seeds owe that the host's replay of the mount cannot reach, in seed order: walking back
-    /// from the hop through the steps that delivered it, one ran as a delivery to a `[client]` trait a browser runs, which
-    /// the host leaves to the browser (EXEC-ENDPOINT-3a). A hop the walk reaches from a seed step without one is the
-    /// host's cascade from that seed's replay; a leg for the seed itself is its replay (EXEC-SEED-2).
+    /// The server hops a mount's seeds owe, in seed order: every leg but a seed's own (P-071, EXEC-DIST-10). The host
+    /// runs only the server seeds the mount leg names, so a delivery a browser step made reaches it only as a hop.
     pub fn mount_hops<'w>(&self, wires: impl IntoIterator<Item = &'w DispatchWire>) -> Vec<&'w RoutedLeg> {
-        let browser_run = self.kernel.browser_run_traits();
-        let wires: Vec<&DispatchWire> = wires.into_iter().collect();
-        let seeds: HashSet<(&str, &str)> = wires.iter().map(|w| (w.seed.trait_name.as_str(), w.seed.event.as_str())).collect();
         let mut hops = Vec::new();
         for wire in wires {
-            for routed in &wire.server_legs {
-                if is_unreachable_hop((&wire.seed.trait_name, &wire.seed.event), &wire.steps, &routed.leg, &browser_run, &seeds) {
-                    hops.push(routed);
-                }
-            }
+            hops.extend(wire.server_legs.iter().filter(|routed| !is_seed_leg(wire, &routed.leg)));
         }
         hops
+    }
+
+    /// A mount of no seeds into `orbital`: it opens the client's session there and runs nothing.
+    fn session_leg(&self, orbital: &str, entity_id: Option<&str>) -> MountLegWire {
+        let mut leg = mount_leg_request(Vec::new(), &[], None, entity_id.map(str::to_string), &self.client_id);
+        leg.payload = Some(with_awaiting_init(Value::Null, self.kernel.program_turn().awaiting_init_value()));
+        MountLegWire { orbital: orbital.to_string(), seeds: Vec::new(), leg, already_delivered: Vec::new(), awaiting: Vec::new() }
     }
 
     /// The leg a route posts when its page mounts no trait the server runs but a server trait listens for its `$MOUNT`
@@ -728,70 +689,16 @@ impl EmbeddedKernel {
         entity_id: Option<&str>,
         stateful: bool,
     ) -> Vec<MountLegWire> {
-        // A client-only seed whose held emit a later seed delivered to a server trait (EXEC-SEED-2) is replayed with
-        // the mount: the host runs no other copy of it, so the delivery is no part of its cascade (EXEC-DIST-10).
-        // A hop the replay cannot reach is posted after the mount (`mount_hops`): replaying its emitter would not reach it.
-        let hops = self.mount_hops(dispatched.iter().map(|(_, wire)| wire));
-        let held_emitters: std::collections::BTreeSet<&str> = dispatched
-            .iter()
-            .flat_map(|(_, wire)| wire.server_legs.iter())
-            .filter(|routed| !hops.iter().any(|hop| std::ptr::eq(*hop, *routed)))
-            .filter_map(|routed| {
-                routed
-                    .leg
-                    .source_trait
-                    .as_deref()
-                    .filter(|source| Some(*source) != routed.leg.target_trait.as_deref())
-            })
-            .collect();
-        // Across seeds too: a client-only seed's held emit can reach a server trait that runs client-side and posts
-        // nothing, while the work that needs the host is a later seed's held step deeper in that cascade. The host
-        // only runs that cascade from the client-only seed, so it is replayed with the mount (EXEC-DIST-10).
-        let mut held_emitters = held_emitters;
-        // A seed that posts nothing (a client-only one, or a server-aware one whose own step needed no server) is the
-        // leg when its held emit reaches server work (EXEC-DIST-2: the first server trait of the cascade that reaches
-        // a trait that needs the server, the seed included).
-        let quiet_seeds: BTreeSet<&str> = dispatched
-            .iter()
-            .filter(|(_, wire)| posts_nothing(wire, stateful))
-            .map(|(_, wire)| wire.seed.trait_name.as_str())
-            .collect();
-        let client_only_seeds: BTreeSet<&str> = dispatched
-            .iter()
-            .filter(|(_, wire)| matches!(wire.mode, DispatchMode::HybridClientOnly))
-            .map(|(_, wire)| wire.seed.trait_name.as_str())
-            .collect();
-        let steps: Vec<&BatchStep> = dispatched.iter().flat_map(|(_, wire)| wire.steps.iter()).collect();
-        let chain: Vec<(&str, Option<&str>)> = steps
-            .iter()
-            .map(|s| (s.trait_name.as_str(), s.emitter.as_deref()))
-            .collect();
-        let browser_run = self.kernel.browser_run_traits();
-        let seeds: HashSet<(&str, &str)> = dispatched.iter().map(|(_, w)| (w.seed.trait_name.as_str(), w.seed.event.as_str())).collect();
-        for (i, step) in steps.iter().enumerate() {
-            let Some(emitter) = step.emitter.as_deref() else { continue };
-            if emitter != step.trait_name
-                && !client_only_seeds.contains(step.trait_name.as_str())
-                && quiet_seeds.contains(emitter)
-                && crate::kernel::chain_needs_server(&chain, i, |j| steps[j].delegated)
-                && !delivered_through_browser(&steps, i, &browser_run, &seeds)
-            {
-                held_emitters.insert(emitter);
-            }
+        fn seed_leg(wire: &DispatchWire) -> Option<&EventRequest> {
+            wire.server_legs.iter().find(|routed| is_seed_leg(wire, &routed.leg)).map(|routed| &routed.leg)
         }
         let mut groups: Vec<(&str, Vec<&(&MountSeed, DispatchWire)>)> = Vec::new();
         for item in dispatched {
             let wire = &item.1;
-            let posts = !wire.server_legs.is_empty()
-                || (stateful && wire.stateful_leg.is_some())
-                || (posts_nothing(wire, stateful) && held_emitters.contains(wire.seed.trait_name.as_str()));
-            if !posts {
+            if seed_leg(wire).is_none() && !(stateful && wire.stateful_leg.is_some()) {
                 continue;
             }
-            match groups
-                .iter_mut()
-                .find(|(orbital, _)| *orbital == wire.orbital)
-            {
+            match groups.iter_mut().find(|(orbital, _)| *orbital == wire.orbital) {
                 Some((_, group)) => group.push(item),
                 None => groups.push((wire.orbital.as_str(), vec![item])),
             }
@@ -799,102 +706,41 @@ impl EmbeddedKernel {
         groups
             .into_iter()
             .map(|(orbital, group)| {
-                // A client-only seed's leg carries its state on every topology: no host holds it.
-                let carried: Vec<&crate::effects::response::EventRequest> = group
-                    .iter()
-                    .filter(|(_, wire)| {
-                        !stateful || matches!(wire.mode, DispatchMode::HybridClientOnly)
-                    })
-                    .flat_map(|(_, wire)| wire.server_legs.iter().map(|routed| &routed.leg))
-                    .collect();
-                let payload_from = carried.first().copied().or_else(|| {
-                    group
-                        .iter()
-                        .find_map(|(_, wire)| wire.stateful_leg.as_ref().map(|s| &s.leg))
-                });
-                let mut already_delivered: Vec<(String, String)> = group
-                    .iter()
-                    .flat_map(|(_, wire)| wire.already_delivered.iter().cloned())
-                    .collect();
+                let carried: Vec<&EventRequest> = group.iter().filter_map(|(_, wire)| seed_leg(wire)).collect();
+                let payload_from = carried
+                    .first()
+                    .copied()
+                    .or_else(|| group.iter().find_map(|(_, wire)| wire.stateful_leg.as_ref().map(|s| &s.leg)));
+                let mut already_delivered: Vec<(String, String)> =
+                    group.iter().flat_map(|(_, wire)| wire.already_delivered.iter().cloned()).collect();
                 already_delivered.sort();
                 already_delivered.dedup();
                 let awaiting = group
                     .iter()
-                    .flat_map(
-                        |(_, wire)| match (&wire.stateful_leg, wire.server_legs.is_empty()) {
-                            (Some(plain), true) => plain.awaiting.clone(),
-                            _ => wire.awaiting.clone(),
-                        },
-                    )
+                    .flat_map(|(_, wire)| match (&wire.stateful_leg, seed_leg(wire).is_none()) {
+                        (Some(plain), true) => plain.awaiting.clone(),
+                        _ => wire.awaiting.clone(),
+                    })
                     .collect();
+                let mut leg = mount_leg_request(
+                    group.iter().map(|(seed, _)| (*seed).clone()).collect(),
+                    &carried,
+                    payload_from,
+                    entity_id.map(str::to_string),
+                    &self.client_id,
+                );
+                // Every seed has run by now: what the host must still hold is what is left.
+                leg.payload = Some(with_awaiting_init(
+                    leg.payload.take().unwrap_or(Value::Null),
+                    self.kernel.program_turn().awaiting_init_value(),
+                ));
                 MountLegWire {
                     orbital: orbital.to_string(),
                     seeds: group
                         .iter()
-                        .map(|(_, wire)| SeedWire {
-                            trait_name: wire.seed.trait_name.clone(),
-                            event: wire.seed.event.clone(),
-                        })
+                        .map(|(_, wire)| SeedWire { trait_name: wire.seed.trait_name.clone(), event: wire.seed.event.clone() })
                         .collect(),
-                    leg: {
-                        let mut leg = mount_leg_request(
-                            group.iter().map(|(seed, _)| (*seed).clone()).collect(),
-                            &carried,
-                            payload_from,
-                            entity_id.map(str::to_string),
-                            &self.client_id,
-                        );
-                        // A stateful host replays each seed from the shared frame it ran from (EXEC-DIST-2).
-                        if stateful {
-                            let shared = group
-                                .iter()
-                                .flat_map(|(_, wire)| {
-                                    wire.stateful_leg
-                                        .iter()
-                                        .map(|stateful| &stateful.leg)
-                                        .chain(wire.server_legs.iter().map(|routed| &routed.leg))
-                                })
-                                .flat_map(|leg| leg.entity_by_trait.iter().flatten())
-                                .filter(|(name, _)| self.kernel.reads_shared_frame(name));
-                            for (name, row) in shared {
-                                leg.entity_by_trait
-                                    .get_or_insert_with(ValueMap::default)
-                                    .entry(name.clone())
-                                    .or_insert_with(|| row.clone());
-                            }
-                        }
-                        // A seed the browser ran and posted nothing for is still run by the host when another seed's cascade
-                        // reaches it (EXEC-DIST-10): the leg carries the row its lifecycle step wrote, or the host's report
-                        // of that trait folds its defaults over the browser's write.
-                        for (_, wire) in dispatched.iter().filter(|(_, wire)| {
-                            wire.orbital == orbital
-                                && !matches!(wire.mode, DispatchMode::HybridClientOnly)
-                                && !group.iter().any(|(_, posted)| posted.seed.trait_name == wire.seed.trait_name)
-                        }) {
-                            let trait_name = wire.seed.trait_name.as_str();
-                            let frame = self.kernel.trait_frame_key(trait_name);
-                            let wrote = wire.response.frames.iter().flat_map(|delta| delta.ops.iter()).any(|op| match op {
-                                FrameOp::Put { frame: written, fields } => *written == frame && !fields.is_empty(),
-                                FrameOp::Set { frames } => frames.iter().any(|(written, fields)| *written == frame && !fields.is_empty()),
-                                _ => false,
-                            });
-                            if !wrote {
-                                continue;
-                            }
-                            let row = self.kernel.program_turn().snapshot_trait(trait_name, entity_id).entity;
-                            if row.as_object().is_some_and(|fields| !fields.is_empty()) {
-                                leg.entity_by_trait
-                                    .get_or_insert_with(ValueMap::default)
-                                    .insert(trait_name.into(), row);
-                            }
-                        }
-                        // Every seed has run by now: what the host must still hold is what is left.
-                        leg.payload = Some(with_awaiting_init(
-                            leg.payload.take().unwrap_or(Value::Null),
-                            self.kernel.program_turn().awaiting_init_value(),
-                        ));
-                        leg
-                    },
+                    leg,
                     already_delivered,
                     awaiting,
                 }
@@ -910,7 +756,7 @@ impl EmbeddedKernel {
         response: &EventResponse,
         already_delivered: &HashSet<(String, String)>,
     ) -> Result<AppliedWire, String> {
-        let mut applied = self.fold_answer(response, already_delivered, crate::kernel::FoldFlight::Every);
+        let mut applied = self.fold_answer(response, already_delivered);
         self.fold_order.end_all();
         if let Ok(applied) = &mut applied {
             applied.resync = applied.resync.take().or_else(|| self.kernel.frames_gap());
@@ -957,14 +803,14 @@ impl EmbeddedKernel {
     }
 
     /// The mount a reconnecting client posts to rebuild its session (EXEC-DIST-9): `seeds` with the state and the frame this
-    /// client acknowledged for each seeded trait (never an open flight's predictions, EXEC-DIST-7a), as the host trusts them. A trait the client holds nothing for is left out of
+    /// client acknowledged for each seeded trait as the host trusts them. A trait the client holds nothing for is left out of
     /// the carried copies, so the host runs its lifecycle event from defaults.
     pub fn reseed_leg(&self, seeds: &[MountSeed], entity_id: Option<&str>) -> EventRequest {
         let turn = self.kernel.program_turn();
         let mut traits: Vec<crate::effects::response::TraitFrom> = Vec::new();
         let mut rows = ValueMap::default();
         for seed in seeds {
-            let held = turn.confirmed_trait(&seed.r#trait, entity_id);
+            let held = turn.snapshot_trait(&seed.r#trait, entity_id);
             if !held.state.is_empty() {
                 traits.push(crate::effects::response::TraitFrom { r#trait: seed.r#trait.clone(), from: held.state, event: None });
             }
@@ -1000,23 +846,20 @@ impl EmbeddedKernel {
         leg
     }
 
-    /// Fold a server response that answers `flight` (none: a push), skipping every `(trait, event)` in
-    /// `already_delivered`: its delta folds by version into what the client acknowledged, and that flight's predictions
-    /// close (EXEC-DIST-7a).
+    /// Fold a server response (an answer or a push), skipping every `(trait, event)` in
+    /// `already_delivered`: its delta folds by version into what the client acknowledged.
     pub fn apply_server_response_since(
         &self,
         response: &EventResponse,
         already_delivered: &HashSet<(String, String)>,
-        flight: Option<u64>,
     ) -> Result<AppliedWire, String> {
-        self.fold_answer(response, already_delivered, flight.map_or(crate::kernel::FoldFlight::None, crate::kernel::FoldFlight::One))
+        self.fold_answer(response, already_delivered)
     }
 
     fn fold_answer(
         &self,
         response: &EventResponse,
         already_delivered: &HashSet<(String, String)>,
-        flight: crate::kernel::FoldFlight,
     ) -> Result<AppliedWire, String> {
         let turn = self.kernel.program_turn();
         let stale = turn.stale_host_paints(response);
@@ -1029,9 +872,8 @@ impl EmbeddedKernel {
             .map(|(_, paint)| paint.clone())
             .collect();
         let (outcomes, frames) = turn
-            .apply_server_response_with(response, already_delivered, flight)
+            .apply_server_response_with(response, already_delivered)
             .map_err(|e| e.to_string())?;
-        turn.note_moves(&outcomes);
         let mut merged = EventResponse::from_process_results(&outcomes, "", "")
             .with_server_effect_results(response);
         // The fold's own cascade ran after the states the answer moved, so its states win.
@@ -1102,7 +944,6 @@ impl EmbeddedKernel {
             fold_order::EmitOrigin::Own => turn.deliver_origin_emit_to_listeners(&emitted),
         }
         .map_err(|e| e.to_string())?;
-        turn.note_moves(&outcomes);
         let mut merged = EventResponse::from_process_results(&outcomes, "", "");
         turn.seal_outcomes(&mut merged, &outcomes, None, false);
         self.applied_wire(outcomes, merged, Vec::new(), None, pushed, &[])
@@ -1113,12 +954,8 @@ impl EmbeddedKernel {
         self.fold_order.open()
     }
 
-    /// `flight` is done (its answers are folded, or the host gave up on them): the next flight's answers may fold. An
-    /// optimistic dispatch's flight that ends with its predictions still open (its leg failed or was refused) drops them:
-    /// the rollback (EXEC-DIST-3); any other flight's are acknowledged as an answer would (a leg its host never needed).
+    /// `flight` is done (its answers are folded, or the host gave up on them): the next flight's answers may fold.
     pub fn end_flight(&self, flight: u64) -> bool {
-        let turn = self.kernel.program_turn();
-        turn.drop_prediction(flight);
         self.fold_order.end(flight)
     }
 
@@ -1126,26 +963,6 @@ impl EmbeddedKernel {
     pub fn frames_since(&self, since: u64) -> Result<crate::effects::FrameDelta, String> {
         let turn = self.kernel.program_turn();
         turn.frames_since(since).ok_or_else(|| "this kernel keeps no frame record".to_string())
-    }
-
-    /// Roll a trait instance back to `snapshot`; the response carries the repaint it owes.
-    pub fn restore(
-        &self,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        snapshot: TraitSnapshot,
-    ) -> EventResponse {
-        let turn = self.kernel.program_turn();
-        let restored_entity = snapshot.entity.as_object().cloned();
-        turn.restore_trait(trait_name, entity_id, snapshot);
-        let mut repaint = EventResponse::from_process_results(&[], "", "");
-        let write = match restored_entity {
-            Some(fields) => FrameWrite::Replaced(fields),
-            None => FrameWrite::Removed,
-        };
-        turn.seal_frames(&mut repaint, vec![(self.kernel.trait_frame_key(trait_name), write)]);
-        repaint.fold_rerenders(&turn.rerender_stale());
-        repaint
     }
 
     /// Run one named tick.
@@ -1160,7 +977,6 @@ impl EmbeddedKernel {
             .process_tick(trait_name, entity_id, tick_name)
             .map_err(|e| e.to_string())?;
         let outcomes = [(trait_name.to_string(), outcome)];
-        turn.note_moves(&outcomes);
         let mut response = turn.response_for(&outcomes, "", "");
         response.fold_rerenders(&turn.rerender_stale());
         Ok(response)
@@ -1280,7 +1096,6 @@ impl EmbeddedKernel {
                                 if let Some(delta) = emit.dispatch.response.frames.clone() {
                                     absorb(&mut frames, delta);
                                 }
-                                turn.note_moves(&emit.dispatch.outcomes);
                                 match wrap(orbital, emit.dispatch) {
                                     Ok(dispatch) => {
                                         dispatch_tick_at.push(at);
@@ -1305,7 +1120,6 @@ impl EmbeddedKernel {
                 Err(e) => errors.push(format!("tick {trait_name}.{tick}: {e}")),
             }
         }
-        turn.note_moves(&outcomes);
         let mut response = EventResponse::from_process_results(&outcomes, "", "");
         if sealed < outcomes.len() {
             let mut rest = EventResponse::default();

@@ -54,7 +54,7 @@ fn program() -> OrbitalSchema {
     }, {
         "name": "Back",
         "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "sum", "type": "number", "default": 0 }, { "name": "hits", "type": "number", "default": 0 }] },
-        "traits": [{ "name": "Line", "linkedEntity": "Job",
+        "traits": [{ "name": "Line", "owner": "program", "linkedEntity": "Job",
             "emits": [{ "event": "FINISH" }, { "event": "DONE", "scope": "external", "payloadSchema": [{ "name": "sum", "type": "number" }, { "name": "prev", "type": "number" }] }],
             "listens": [
                 { "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } },

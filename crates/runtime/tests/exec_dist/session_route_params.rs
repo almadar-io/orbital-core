@@ -11,6 +11,10 @@ use orbital_core_runtime::resumable::{IoAnswer, IoReply};
 use serde_json::{json, Value as Json};
 
 fn schema() -> OrbitalSchema {
+    schema_as("server")
+}
+
+fn schema_as(item_view: &str) -> OrbitalSchema {
     let entity = |name: &str| json!({ "name": name, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "seen", "type": "string" }] });
     let arms = json!([
         { "from": "idle", "to": "idle", "event": "INIT", "effects": [["set", "@entity.seen", "@payload.id"]] },
@@ -23,7 +27,7 @@ fn schema() -> OrbitalSchema {
             "entity": entity("Item"),
             "auxiliaryEntities": [entity("Form"), entity("Other")],
             "traits": [
-                { "name": "ItemView", "linkedEntity": "Item",
+                { "name": "ItemView", "linkedEntity": "Item", "dispatch": item_view,
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": arms } },
                 { "name": "ItemForm", "linkedEntity": "Form",
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
@@ -219,7 +223,7 @@ fn control_g_orb_668_a_kernel_caller_naming_no_route_gives_a_trait_of_another_pa
 }
 
 fn browser_seen(route: &str, payload: Value) -> String {
-    let client = EmbeddedKernel::new(schema(), "tab-a").unwrap();
+    let client = EmbeddedKernel::new(schema_as("client"), "tab-a").unwrap();
     let wire = client.dispatch_route_mount(Some(route), &[seed("ItemView")], None, payload).unwrap();
     serde_json::to_string(&wire.seeds).unwrap()
 }

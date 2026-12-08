@@ -137,7 +137,9 @@ fn substrate_completion_export_uses_the_native_result_and_failure_envelopes() {
 #[test]
 fn every_emit_of_a_client_dispatch_carries_its_emitters_orbital() {
     use orbital_core_runtime::embed::EmbeddedKernel;
-    let kernel = EmbeddedKernel::new(schema(), "c").unwrap();
+    let mut program = serde_json::to_value(schema()).unwrap();
+    program["orbitals"][0]["traits"][0]["dispatch"] = json!("client");
+    let kernel = EmbeddedKernel::new(from_json_value(&program).unwrap(), "c").unwrap();
     let wire = kernel
         .dispatch("Emitter", None, "GO", orbital_core_base::value::Value::Null)
         .unwrap();
@@ -148,6 +150,17 @@ fn every_emit_of_a_client_dispatch_carries_its_emitters_orbital() {
         assert_eq!(source.orbital.as_deref(), Some("Main"), "{emitted:?}");
         assert_eq!(source.orbital_id.as_deref(), Some("orb_A"), "{emitted:?}");
     }
+}
+
+#[test]
+fn control_a_browser_dispatch_of_a_server_emitter_emits_nothing_itself_and_posts_the_step() {
+    use orbital_core_runtime::embed::EmbeddedKernel;
+    let kernel = EmbeddedKernel::new(schema(), "c").unwrap();
+    let wire = kernel
+        .dispatch("Emitter", None, "GO", orbital_core_base::value::Value::Null)
+        .unwrap();
+    assert!(wire.response.emitted_events.is_empty(), "{:?}", wire.response.emitted_events);
+    assert_eq!(wire.server_legs.len(), 1);
 }
 
 #[test]

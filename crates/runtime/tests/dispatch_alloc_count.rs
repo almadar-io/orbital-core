@@ -1311,7 +1311,7 @@ fn fold_peak(program: serde_json::Value) -> (usize, isize, isize, usize) {
     let out = {
         let response: EventResponse = from_json_str(&text).unwrap();
         mark("parsed");
-        let fold = kernel.apply_server_response_since(&response, &Default::default(), Some(flight)).unwrap();
+        let fold = kernel.apply_server_response_since(&response, &Default::default()).unwrap();
         mark("folded");
         let mut held = orbital_core_base::held_values::HeldValues::new();
         let out = orbital_core_base::held_values::to_js_readable_json_held(&fold, &mut held).unwrap();

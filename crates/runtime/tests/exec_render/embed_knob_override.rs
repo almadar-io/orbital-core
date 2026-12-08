@@ -14,6 +14,10 @@ fn idle_content() -> Json {
 }
 
 fn schema(flag_default: bool) -> OrbitalSchema {
+    schema_of(flag_default, None)
+}
+
+fn schema_of(flag_default: bool, dispatch: Option<&str>) -> OrbitalSchema {
     let entity: Json = from_json_str(ENTITY).unwrap();
     let host = json!({ "name": "Search", "linkedEntity": "Project",
         "config": { "idleContent": { "type": "trait", "default": "@trait.Catalog" } },
@@ -33,8 +37,14 @@ fn schema(flag_default: bool) -> OrbitalSchema {
             "states": [{ "name": "composing", "isInitial": true }],
             "transitions": [arm(json!("@config.showTemplates"), "templates"), arm(json!(["not", "@config.showTemplates"]), "plain")]
         } });
+    let mut traits = vec![host, catalog];
+    if let Some(dispatch) = dispatch {
+        for t in &mut traits {
+            t["dispatch"] = json!(dispatch);
+        }
+    }
     from_json_value(&json!({
-        "name": "App", "typeContractVersion": 1, "orbitals": [{ "name": "Main", "entity": entity, "traits": [host, catalog] }]
+        "name": "App", "typeContractVersion": 1, "orbitals": [{ "name": "Main", "entity": entity, "traits": traits }]
     }))
     .unwrap()
 }
@@ -88,7 +98,7 @@ fn an_embedded_trait_paints_under_its_own_overridden_knob_and_its_embedder_compo
 
 #[test]
 fn an_embedded_trait_paints_under_its_own_overridden_knob_on_the_client() {
-    let client = EmbeddedKernel::new(schema(false), "c1").unwrap();
+    let client = EmbeddedKernel::new(schema_of(false, Some("client")), "c1").unwrap();
     assert_eq!(catalog_text(&client_send(&client, "Catalog", "INIT")), Some(json!("plain")));
     client_send(&client, "Search", "INIT");
     client_send(&client, "Search", "SEARCH");

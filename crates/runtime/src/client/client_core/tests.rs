@@ -49,6 +49,13 @@ fn render_ui_schema() -> OrbitalSchema {
     .unwrap()
 }
 
+/// [`render_ui_schema`] with the render trait in the browser: only a `[client]` trait steps there.
+fn client_render_ui_schema() -> OrbitalSchema {
+    let mut raw = serde_json::to_value(render_ui_schema()).unwrap();
+    raw["orbitals"][0]["traits"][0]["dispatch"] = serde_json::json!("client");
+    from_json_value(&raw).unwrap()
+}
+
 /// The render circuit (`drive_blocking` → `process_response` → `ui_slots`/
 /// `trait_content`) driven through `ClientKernel` — the same fixture and
 /// assertions a bridge-backed `ClientCore` would need to satisfy, re-run
@@ -56,7 +63,7 @@ fn render_ui_schema() -> OrbitalSchema {
 /// shows up here rather than only in the lower-level `client_kernel` tests.
 #[test]
 fn client_core_drives_render_through_client_kernel() {
-    let schema = render_ui_schema();
+    let schema = client_render_ui_schema();
     let mut core = ClientCore::new(schema, None);
     assert!(
         core.bridge().is_none(),
@@ -80,7 +87,7 @@ fn client_core_drives_render_through_client_kernel() {
 
 #[test]
 fn split_control_paints_the_local_response_before_server_settlement() {
-    let schema = render_ui_schema();
+    let schema = client_render_ui_schema();
     let mut core = ClientCore::new(schema, None);
     let mut payload = ValueMap::default();
     payload.insert("title".into(), Value::string("Immediate"));
@@ -1082,7 +1089,7 @@ fn host_asks_preserve_order_args_and_kernel_completion_for_the_client_host() {
 
 #[test]
 fn host_completion_returns_to_its_authored_trait() {
-    let schema = render_ui_schema();
+    let schema = client_render_ui_schema();
     let mut core = ClientCore::new(schema, None);
     let completion = HostAskCompletion {
         trait_name: "RenderTrait".into(),
@@ -1443,7 +1450,7 @@ mod host_feed {
                         "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }]
                     }
                 }, {
-                    "name": "RenderTrait",
+                    "name": "RenderTrait", "dispatch": "client",
                     "listens": [{ "event": "SAVED", "triggers": "SHOW", "source": { "kind": "trait", "trait": "Writer" } }],
                     "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }, { "name": "shown" }],
@@ -1647,7 +1654,7 @@ fn a_failed_query_navigate_with_no_page_keeps_the_steps_paint_and_control_report
             "name": "Main",
             "entity": { "name": "Note", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [{
-                "name": "Drawer",
+                "name": "Drawer", "dispatch": "client",
                 "stateMachine": {
                     "states": [{ "name": "closed", "isInitial": true }, { "name": "open" }],
                     "transitions": [

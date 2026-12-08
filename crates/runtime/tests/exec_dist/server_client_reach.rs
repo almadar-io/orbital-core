@@ -108,14 +108,17 @@ fn schema() -> OrbitalSchema {
                       "transitions": [
                           { "from": "idle", "to": "idle", "event": "SAMPLE", "effects": [["set", "@entity.went", "sampled"]] },
                           { "from": "idle", "to": "idle", "event": "LATE", "effects": [["set", "@entity.went", "late"]] }] } },
-                { "name": "Draft", "linkedEntity": "Obj", "dispatch": "optimistic",
+                { "name": "Draft", "linkedEntity": "Obj",
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
-                      "transitions": [{ "from": "idle", "to": "idle", "event": "COMPOSE", "effects": [["emit", "HTTP_ASK", {}]] }] } },
+                      "transitions": [
+                          { "from": "idle", "to": "idle", "event": "INIT", "effects": [
+                              ["render-ui", "main", { "type": "button", "label": "Compose", "action": "COMPOSE" }]] },
+                          { "from": "idle", "to": "idle", "event": "COMPOSE", "effects": [["emit", "HTTP_ASK", {}]] }] } },
                 { "name": "Transport", "linkedEntity": "Obj",
                   "listens": [{ "event": "HTTP_ASK", "triggers": "HTTP_SEND", "source": { "kind": "trait", "trait": "Draft" } }],
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                       "transitions": [{ "from": "idle", "to": "idle", "event": "HTTP_SEND", "effects": [["set", "@entity.signed", "http"]] }] } },
-                { "name": "Sender", "linkedEntity": "Obj",
+                { "name": "Sender", "owner": "program", "linkedEntity": "Obj",
                   "listens": [{ "event": "SHIP", "triggers": "SEND", "source": { "kind": "trait", "trait": "Shipper" } }],
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                       "transitions": [{ "from": "idle", "to": "idle", "event": "SEND", "effects": [["set", "@entity.signed", "sent"]] }] } }
@@ -375,10 +378,10 @@ fn attack_a_background_ticks_emit_is_refused() {
     assert_eq!(code(&refused).as_deref(), Some("not-client-sendable"), "{refused:?}");
 }
 
-// EXEC-DIST-2: the host replays an `[optimistic]` emitter's own step and cascades from it, so its server listener is
+// EXEC-DIST-2: the host runs a server emitter's own step and cascades from it, so its server listener is
 // never a leg a client sends; only a `[client]` emitter's listener is (`Form` to `Uploader` above).
 #[test]
-fn attack_a_server_listener_of_an_optimistic_emitter_is_refused() {
+fn attack_a_server_listener_of_a_server_emitter_is_refused() {
     let server = served();
     let refused = finish(&server, request(Some("Transport"), "HTTP_SEND"));
     assert_eq!(code(&refused).as_deref(), Some("not-client-sendable"), "{refused:?}");
@@ -386,7 +389,7 @@ fn attack_a_server_listener_of_an_optimistic_emitter_is_refused() {
 }
 
 #[test]
-fn control_an_optimistic_emitters_own_step_is_admitted_and_the_host_runs_its_listener() {
+fn control_a_server_emitters_own_step_is_admitted_and_the_host_runs_its_listener() {
     let server = served();
     let admitted = finish(&server, request(Some("Draft"), "COMPOSE"));
     assert_eq!(code(&admitted), None, "{admitted:?}");
@@ -400,9 +403,9 @@ fn control_a_server_listener_of_a_client_only_emitter_is_still_a_leg() {
     assert_eq!(code(&admitted), None, "{admitted:?}");
 }
 
-// The client twin: the browser posts the optimistic emitter's own step, which the server admits above.
+// The client twin: the browser posts the server emitter's own step, which the server admits above.
 #[test]
-fn a_browser_posts_the_optimistic_emitters_step_never_its_server_listener() {
+fn a_browser_posts_the_server_emitters_step_never_its_server_listener() {
     let program: OrbitalSchema = from_json_value(&json!({
         "name": "Reach", "typeContractVersion": 1,
         "orbitals": [{
@@ -410,7 +413,7 @@ fn a_browser_posts_the_optimistic_emitters_step_never_its_server_listener() {
             "entity": { "name": "Obj", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
             "auxiliaryEntities": [{ "name": "Note", "persistence": "persistent", "collection": "notes", "fields": [{ "name": "id", "type": "string" }] }],
             "traits": [
-                { "name": "Draft", "linkedEntity": "Obj", "dispatch": "optimistic",
+                { "name": "Draft", "linkedEntity": "Obj",
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                       "transitions": [{ "from": "idle", "to": "idle", "event": "COMPOSE", "effects": [["emit", "HTTP_ASK", {}]] }] } },
                 { "name": "Transport", "linkedEntity": "Obj",

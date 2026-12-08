@@ -661,10 +661,13 @@ pub struct OrbitalRefTraitOverride {
     )]
     pub emits_scope: Option<EventScope>,
 
-    /// `traits { Up [client|optimistic|server] }`: replaces the imported trait's
+    /// `traits { Up [client|server] }`: replaces the imported trait's
     /// declared dispatch mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch: Option<DispatchMode>,
+    /// `[program]` / `[row]` on the entry: replaces the imported trait's declared step owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<StepOwner>,
 }
 
 /// One `listens { Source.EVENT -> Target.TRIGGER }` entry of an orbital

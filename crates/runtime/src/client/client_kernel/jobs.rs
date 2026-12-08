@@ -1,16 +1,15 @@
 //! A client kernel's server work as data. A job is the units one settle runs in order: post a dispatch's legs, record a
-//! mount, fetch missing frames, repaint what a rollback left stale. Jobs of one kernel run in the order they began (the
+//! mount, fetch missing frames, repaint what a fold left stale. Jobs of one kernel run in the order they began (the
 //! web's flight order), and whoever holds the transport runs the front one: a blocking bridge in place, or a host
 //! through the client port.
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use super::legs::{self, Folds, Legs, Refusal, Step, Undo};
+use super::legs::{self, Folds, Legs, Step};
 use super::ClientKernel;
 use crate::client::bridge::{ByTopology, PlannedLeg};
 use crate::client::http::BridgeError;
 use crate::effects::response::{EventRequest, EventResponse, MountSeed, TransitionRejection};
-use orbital_core_base::dispatch_mode::DispatchMode;
 use orbital_core_base::value::Value;
 use std::collections::VecDeque;
 
@@ -32,11 +31,11 @@ pub(crate) struct Recorded {
 }
 
 pub(crate) enum Unit {
-    /// Post `legs` and fold each answer; `layer` is the flight they answer, ended when they are.
-    Post { legs: Vec<PlannedLeg>, refusal: Refusal, layer: Option<u64>, base: Base, origin: (String, String) },
+    /// Post `legs` and fold each answer; `flight` is the one they answer, ended when they are.
+    Post { legs: Vec<PlannedLeg>, flight: Option<u64>, base: Base, origin: (String, String) },
     /// Fetch the frames the host numbered past `since` (EXEC-DIST-7).
     Resync { orbital: String, client_id: Option<String>, since: u64 },
-    /// Repaint the bound traits a rollback left stale.
+    /// Repaint the bound traits a fold left stale.
     Rerender,
     Record(Recorded),
     /// The units after this run only if the job has succeeded so far.
@@ -45,14 +44,6 @@ pub(crate) enum Unit {
     HeldStates(Vec<String>),
     /// The units the host's declared topology posts, picked when the job reaches them.
     ByTopology(ByTopology<Vec<Unit>>),
-}
-
-/// What a refused leg of a dispatch in `mode` does: an optimistic dispatch rolls its flight's predictions back.
-pub(crate) fn refusal_for(mode: DispatchMode, layer: Option<u64>) -> Refusal {
-    match mode {
-        DispatchMode::RuntimeOptimistic => Refusal::RollBack(layer.map_or(Undo::Restore(Vec::new()), Undo::Prediction)),
-        DispatchMode::PersistedAwaited | DispatchMode::HybridClientOnly => Refusal::Fold,
-    }
 }
 
 /// One step of a job.
@@ -126,7 +117,7 @@ impl Job {
                 return Advance::Done(Ok(self.finish()));
             };
             let step = match unit {
-                Unit::Post { legs, refusal, layer, base, origin } => {
+                Unit::Post { legs, flight, base, origin } => {
                     let base = self.base(base);
                     if legs.is_empty() || !client.online() {
                         if !legs.is_empty() {
@@ -136,15 +127,15 @@ impl Job {
                                 "offline client kernel: dropping server legs",
                             );
                         }
-                        if let Some(layer) = layer {
-                            client.embedded.end_flight(layer);
+                        if let Some(flight) = flight {
+                            client.embedded.end_flight(flight);
                         }
                         self.settled = Some(base);
                         continue;
                     }
-                    let mut sequence = Legs::new(legs, refusal, base, layer, self.folds);
+                    let mut sequence = Legs::new(legs, base, self.folds);
                     let step = sequence.start(client);
-                    self.running = Some((sequence, layer));
+                    self.running = Some((sequence, flight));
                     step
                 }
                 Unit::Resync { orbital, client_id, since } => {
@@ -232,12 +223,12 @@ impl Job {
         match step {
             Step::Post { orbital, leg } => Some(Advance::Post { orbital, leg }),
             Step::Done(done) => {
-                if let Some((_, Some(layer))) = self.running.take() {
-                    client.embedded.end_flight(layer);
+                if let Some((_, Some(flight))) = self.running.take() {
+                    client.embedded.end_flight(flight);
                 }
                 match done {
                     Ok(sent) => {
-                        self.settled = Some(sent.response());
+                        self.settled = Some(sent);
                         None
                     }
                     Err(e) => {

@@ -214,7 +214,7 @@ fn measure(page_dispatch: Option<&str>) -> (Vec<(String, Option<String>)>, Optio
     crate::support::mount_session(&host, "Setup", "tab");
     let client = EmbeddedKernel::new(setup(page_dispatch), "tab").unwrap();
     let checked = client.dispatch("Page", None, "CHECK", Value::Null).unwrap();
-    assert_eq!(client.get_state("Fit", None), "measuring");
+    assert_eq!(client.get_state("Fit", None), "idle", "the browser steps no server trait: Fit moves only on the host");
     post(&host, &client, &checked);
     let read = client.dispatch("Stats", None, "READ", Value::Null).unwrap();
     let answers = post(&host, &client, &read);

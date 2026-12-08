@@ -9,7 +9,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-fn schema(fetching: bool) -> OrbitalSchema {
+fn schema(fetching: bool, browse_dispatch: &str) -> OrbitalSchema {
     let init_effects = if fetching {
         json!([["fetch", "Item", { "emit": { "success": "Loaded", "failure": "LoadFailed" } }]])
     } else {
@@ -24,6 +24,7 @@ fn schema(fetching: bool) -> OrbitalSchema {
                 {
                     "name": "Browse",
                     "linkedEntity": "Item",
+                    "dispatch": browse_dispatch,
                     "stateMachine": {
                         "states": [
                             { "name": "loading", "isInitial": true },
@@ -89,17 +90,21 @@ fn client(schema: OrbitalSchema) -> std::sync::Arc<RuntimeKernel> {
     kernel
 }
 
+fn held(kernel: &RuntimeKernel, t: &str) -> Option<String> {
+    kernel.program_turn().get_state(t, None).map(|s| s.current_state)
+}
+
 fn state(kernel: &RuntimeKernel, t: &str) -> String {
-    kernel
-        .program_turn().get_state(t, None)
-        .unwrap()
-        .current_state
+    held(kernel, t).unwrap()
 }
 
 fn server_answer(fetching: bool) -> EventResponse {
-    let s = server(schema(fetching));
+    let s = server(schema(fetching, "server"));
     let outcomes = s.program_turn().dispatch("Browse", None, "INIT", Value::Null).unwrap();
-    EventResponse::from_process_results(&outcomes, "Browse", "INIT")
+    let mut response = EventResponse::from_process_results(&outcomes, "Browse", "INIT");
+    // A host names the steps it ran, so a browser adopts the state it ran a `[client]` trait to (EXEC-DIST-4).
+    s.stamp_hops(&mut response, &outcomes);
+    response
 }
 
 fn generated_server_answer(dispatched: bool) -> EventResponse {
@@ -130,7 +135,7 @@ fn generated_server_answer(dispatched: bool) -> EventResponse {
 }
 
 fn apply(fetching: bool, response: &EventResponse) -> std::sync::Arc<RuntimeKernel> {
-    let c = client(schema(fetching));
+    let c = client(schema(fetching, "client"));
     c.program_turn().remount_traits(["Browse"]);
     let dispatch = c
         .program_turn().dispatch_with_server_leg("App", "Browse", None, "INIT", Value::Null, None)
@@ -171,7 +176,7 @@ fn control_a_trait_with_no_fetch_is_unaffected() {
 
 #[test]
 fn edge_the_echo_of_the_delivered_init_is_skipped_but_the_emit_is_not() {
-    let c = client(schema(true));
+    let c = client(schema(true, "client"));
     let dispatch = c
         .program_turn().dispatch_with_server_leg("App", "Browse", None, "INIT", Value::Null, None)
         .unwrap();
@@ -197,7 +202,7 @@ fn edge_the_echo_of_the_delivered_init_is_skipped_but_the_emit_is_not() {
 fn a_generated_servers_unconsumed_emit_advances_the_emitting_trait() {
     let c = apply(true, &generated_server_answer(false));
     assert_eq!(state(&c, "Browse"), "browsing");
-    assert_eq!(state(&c, "Relay"), "shown");
+    assert_eq!(held(&c, "Relay"), None, "the browser never steps the server listener; the host's frames carry it");
 }
 
 #[test]
@@ -209,7 +214,7 @@ fn control_an_emit_the_host_already_ran_is_not_delivered_again() {
 
 #[test]
 fn reconciled_states_land_on_the_instance_a_dispatch_addresses() {
-    let c = client(schema(false));
+    let c = client(schema(false, "client"));
     let response = EventResponse {
         success: true,
         states: HashMap::from([("Relay".to_string(), "shown".to_string())]),
@@ -222,7 +227,7 @@ fn reconciled_states_land_on_the_instance_a_dispatch_addresses() {
 
 #[test]
 fn a_relayed_outcome_carries_the_mapped_payload() {
-    let outcomes = server(schema(true))
+    let outcomes = server(schema(true, "server"))
         .program_turn().dispatch("Browse", None, "INIT", Value::Null)
         .unwrap();
     let relay = outcomes
@@ -236,7 +241,7 @@ fn a_relayed_outcome_carries_the_mapped_payload() {
 
 #[test]
 fn control_a_payloadless_seed_outcome_carries_null() {
-    let outcomes = server(schema(true))
+    let outcomes = server(schema(true, "server"))
         .program_turn().dispatch("Browse", None, "INIT", Value::Null)
         .unwrap();
     let seed = outcomes
@@ -247,7 +252,7 @@ fn control_a_payloadless_seed_outcome_carries_null() {
     assert_eq!(*seed.payload, Value::Null);
 }
 
-fn guarded_seed_schema(with_listener: bool) -> OrbitalSchema {
+fn guarded_seed_schema(with_listener: bool, browse_dispatch: &str) -> OrbitalSchema {
     let listener = if with_listener {
         json!([{
             "name": "Saver",
@@ -265,6 +270,7 @@ fn guarded_seed_schema(with_listener: bool) -> OrbitalSchema {
     let mut traits = vec![json!({
         "name": "Browse",
         "linkedEntity": "Item",
+        "dispatch": browse_dispatch,
         "stateMachine": {
             "states": [{ "name": "browsing", "isInitial": true }],
             "transitions": [{ "from": "browsing", "to": "browsing", "event": "VIEW",
@@ -283,8 +289,8 @@ fn guarded_seed_schema(with_listener: bool) -> OrbitalSchema {
     .unwrap()
 }
 
-fn view_leg(with_listener: bool) -> Option<orbital_core_runtime::effects::response::EventRequest> {
-    let c = client(guarded_seed_schema(with_listener));
+fn view_leg(with_listener: bool, browse_dispatch: &str) -> Option<orbital_core_runtime::effects::response::EventRequest> {
+    let c = client(guarded_seed_schema(with_listener, browse_dispatch));
     let payload: Value = from_json_value(&json!({ "mode": "table" })).unwrap();
     c.program_turn().dispatch_with_server_leg("App", "Browse", None, "VIEW", payload, None)
         .unwrap()
@@ -294,18 +300,15 @@ fn view_leg(with_listener: bool) -> Option<orbital_core_runtime::effects::respon
 }
 
 #[test]
-fn a_leg_names_the_seeds_state_even_when_its_own_guard_rejected_locally() {
-    let leg = view_leg(true).expect("the listener's persist needs a leg");
-    let traits = leg.traits.unwrap_or_default();
-    assert!(
-        traits
-            .iter()
-            .any(|t| t.r#trait == "Browse" && t.from == "browsing"),
-        "{traits:?}"
-    );
+fn a_server_seed_posts_its_leg_whatever_its_guard_says_because_the_host_decides() {
+    let leg = view_leg(true, "server").expect("the browser never evaluates a server trait's guard");
+    assert_eq!(leg.target_trait.as_deref(), Some("Browse"));
+    assert_eq!(leg.event, "VIEW");
+    assert!(leg.traits.is_none(), "{:?}", leg.traits);
 }
 
 #[test]
-fn control_a_guard_rejected_seed_with_no_server_work_posts_no_leg() {
-    assert!(view_leg(false).is_none());
+fn control_a_client_seed_whose_guard_rejected_locally_posts_no_leg() {
+    assert!(view_leg(false, "client").is_none());
+    assert!(view_leg(true, "client").is_none());
 }

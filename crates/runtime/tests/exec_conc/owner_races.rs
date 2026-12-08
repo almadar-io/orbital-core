@@ -47,7 +47,7 @@ fn shared_counter() -> OrbitalSchema {
     }, {
         "name": "Back",
         "entity": { "name": "Tally", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "count", "type": "number", "default": 0 }] },
-        "traits": [{ "name": "Counter", "linkedEntity": "Tally",
+        "traits": [{ "name": "Counter", "owner": "program", "linkedEntity": "Tally",
             "emits": [{ "event": "A", "scope": "external", "payloadSchema": [{ "name": "who", "type": "string" }] }],
             "listens": [
                 { "event": "BUMP", "triggers": "BUMP", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } },
@@ -162,13 +162,13 @@ fn ordered_rows() -> OrbitalSchema {
         "name": "Work",
         "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "sum", "type": "number", "default": 0 }] },
         "traits": [
-            { "name": "Desk", "linkedEntity": "Job",
+            { "name": "Desk", "owner": "program", "linkedEntity": "Job",
               "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }, { "name": "n", "type": "number" }] },
                         { "event": "NEXT", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                   { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "WORK", { "key": "@payload.key", "n": "@payload.n" }]] },
                   { "from": "idle", "to": "idle", "event": "THEN", "effects": [["emit", "NEXT", { "key": "@payload.key" }]] }] } },
-            { "name": "Line", "linkedEntity": "Job",
+            { "name": "Line", "owner": "program", "linkedEntity": "Job",
               "emits": [{ "event": "FINISH" }],
               "listens": [
                   { "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } },
@@ -308,7 +308,7 @@ fn viewers_feeding_rows() -> OrbitalSchema {
     }, {
         "name": "Back",
         "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "sum", "type": "number", "default": 0 }] },
-        "traits": [{ "name": "Line", "linkedEntity": "Job",
+        "traits": [{ "name": "Line", "owner": "program", "linkedEntity": "Job",
             "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
             "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                 { "from": "idle", "to": "idle", "event": "WORK", "effects": [["set", "@entity.sum",

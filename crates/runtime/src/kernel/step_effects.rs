@@ -338,19 +338,14 @@ impl crate::kernel::Turn<'_> {
         !self.step_is_tick() && self.scratch().step_site.read().as_ref().is_some_and(|(trait_name, _)| self.endpoint_step(trait_name))
     }
 
-    /// Whether the running step's trait runs in the client (`[client]`, or `[optimistic]` outside the server's own
-    /// endpoints): the step the read gate refuses an `@read server` entity (`entity_access::read_gate`).
+    /// Whether the running step's trait runs in the client (`[client]`): the step the read gate refuses an `@read server` entity (`entity_access::read_gate`).
     fn step_runs_in_client(&self) -> bool {
         let scratch = self.scratch();
         let site = scratch.step_site.read();
         let Some((trait_name, _)) = &*site else {
             return false;
         };
-        match self.trait_dispatch_mode(trait_name) {
-            Some(DispatchMode::HybridClientOnly) => true,
-            Some(DispatchMode::RuntimeOptimistic) => !self.program().endpoint_traits.contains(trait_name),
-            _ => false,
-        }
+        self.trait_dispatch_mode(trait_name) == Some(DispatchMode::HybridClientOnly)
     }
 
     /// Execute a single leaf effect (`set`/`render-ui`/`emit`/`fetch`/…) via the
@@ -797,7 +792,7 @@ impl crate::kernel::Turn<'_> {
         let reflection = orbital_core_base::runs_on::is_local_mounted_reflection(name, args)
             || orbital_core_base::runs_on::is_loaded_reflection(name, args);
         let browser_trace = orbital_core_base::runs_on::is_trace_subscription(name, args)
-            && matches!(self.effect_executor.trace_site_as(args, true), Ok(orbital_core_base::runs_on::RunsOn::Client));
+            && matches!(self.effect_executor.trace_site(args), Ok(orbital_core_base::runs_on::RunsOn::Client));
         if !reflection && !browser_trace {
             return None;
         }

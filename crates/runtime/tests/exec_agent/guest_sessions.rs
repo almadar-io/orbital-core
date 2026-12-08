@@ -1294,7 +1294,7 @@ fn shop_with_remembering_seeder() -> serde_json::Value {
             { "name": "id", "type": "string" }, { "name": "heard", "type": "string", "default": "" }
         ] },
         "traits": [{
-            "name": "Seeder",
+            "name": "Seeder", "owner": "program",
             "linkedEntity": "SeedState",
             "listens": [{ "event": "$MOUNT", "triggers": "SEED" }],
             "stateMachine": {
@@ -2082,7 +2082,7 @@ mod host_ticks_unwatched_guests {
             "orbitals": [{
                 "name": "Work",
                 "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "count", "type": "number", "default": 0 }] },
-                "traits": [{ "name": "Beat", "linkedEntity": "Job",
+                "traits": [{ "name": "Beat", "owner": "program", "linkedEntity": "Job",
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] },
                     "ticks": [{ "name": "beat", "interval": 20, "runsInBackground": true, "effects": [["set", "@entity.count", ["+", "@entity.count", 1]]] }] }],
                 "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Beat" }] }]
@@ -2207,7 +2207,7 @@ mod guest_clock {
             "name": "Stamping", "typeContractVersion": 1,
             "orbitals": [{ "name": "G",
                 "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-                "traits": [{ "name": "Clock", "linkedEntity": "Cell",
+                "traits": [{ "name": "Clock", "owner": "program", "linkedEntity": "Cell",
                     "emits": [{ "event": "AT", "payloadSchema": [{ "name": "t", "type": "instant" }] }],
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                         "transitions": [
@@ -2269,7 +2269,7 @@ mod guest_draws {
             "name": "Drawing", "typeContractVersion": 1,
             "orbitals": [{ "name": "G",
                 "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-                "traits": [{ "name": "Dice", "linkedEntity": "Cell",
+                "traits": [{ "name": "Dice", "owner": "program", "linkedEntity": "Cell",
                     "emits": [{ "event": "DREW", "payloadSchema": [{ "name": "n", "type": "number" }] }],
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                         "transitions": [
@@ -3233,7 +3233,7 @@ mod guest_tick {
             "orbitals": [{
                 "name": "G",
                 "entity": { "name": "Cell", "persistence": persistence, "collection": "cells", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0 }] },
-                "traits": [{ "name": "Ticker", "linkedEntity": "Cell",
+                "traits": [{ "name": "Ticker", "owner": "program", "linkedEntity": "Cell",
                     "ticks": [{ "name": "bump", "interval": 0, "background": true, "effects": [["set", "@entity.n", ["+", "@entity.n", 1]]] }],
                     "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }],
@@ -3945,7 +3945,7 @@ mod guest_named_session {
     fn two_owner_guest() -> serde_json::Value {
         let mut program = session_guest();
         program["orbitals"][0]["traits"].as_array_mut().unwrap().push(json!(
-            { "name": "Clock", "linkedEntity": "Cell",
+            { "name": "Clock", "owner": "program", "linkedEntity": "Cell",
               "ticks": [{ "name": "chime", "interval": 0, "runsInBackground": true, "appliesTo": ["idle"], "effects": [["set", "@entity.n", ["+", "@entity.n", 1]]] }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }] } }
         ));
@@ -4465,7 +4465,7 @@ mod guest_anonymous_writes {
                 ],
                 "traits": [
                     { "name": "Composer", "linkedEntity": "Note", "stateMachine": { "states": states, "transitions": composer } },
-                    { "name": "Booter", "linkedEntity": "Note", "stateMachine": { "states": states, "transitions": booter } }
+                    { "name": "Booter", "owner": "program", "linkedEntity": "Note", "stateMachine": { "states": states, "transitions": booter } }
                 ],
                 "pages": [
                     { "name": "Start", "path": "/", "traits": [{ "ref": "Composer" }] },
@@ -4490,7 +4490,7 @@ mod guest_anonymous_writes {
             "orbitals": [{
                 "name": "Main",
                 "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
-                "traits": [{ "name": "Opener", "linkedEntity": "Run", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": all } }],
+                "traits": [{ "name": "Opener", "owner": "program", "linkedEntity": "Run", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": all } }],
                 "pages": [{ "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Opener" }] }]
             }]
         }))
@@ -4542,7 +4542,7 @@ mod guest_anonymous_writes {
             "orbitals": [{
                 "name": "Main",
                 "entity": { "name": "Person", "identity": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-                "traits": [{ "name": "Signer", "linkedEntity": "Person", "stateMachine": {
+                "traits": [{ "name": "Signer", "owner": "program", "linkedEntity": "Person", "stateMachine": {
                     "states": [{ "name": "idle", "isInitial": true }, { "name": "out" }, { "name": "refused" }],
                     "transitions": [
                         { "from": "idle", "to": "idle", "event": "OUT", "effects": [["identity/sign-out", "tab-9", { "emit": { "success": "OUT_OK", "failure": "OUT_FAIL" } }]] },
@@ -4634,7 +4634,7 @@ mod served_guest {
                       "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }],
                         "transitions": [{ "from": "idle", "to": "idle", "event": "SEND", "effects": [["emit", "SENT", { "tag": "@payload.tag" }]] }] } },
-                    { "name": "Keyed", "linkedEntity": "Cell",
+                    { "name": "Keyed", "owner": "program", "linkedEntity": "Cell",
                       "listens": [{ "event": "SENT", "triggers": "GOT", "source": { "kind": "trait", "trait": "Src" }, "key": "@payload.tag" }],
                       "stateMachine": {
                         "states": [{ "name": "open", "isInitial": true }],

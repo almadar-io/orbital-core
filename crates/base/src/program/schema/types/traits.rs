@@ -117,6 +117,8 @@ pub enum TraitReference {
         /// Call-site dispatch mode (`trait X = Alias.traits.Y -> E [client]`):
         /// replaces the mode the atom declared when present.
         dispatch: Option<DispatchMode>,
+        /// Call-site step owner (`[program]` / `[row]`): replaces the owner the atom declared when present.
+        owner: Option<StepOwner>,
     },
 }
 
@@ -185,6 +187,8 @@ pub(super) struct TraitReferenceFields {
     pub(super) type_args: Option<crate::collections::IndexMap<String, String>>,
     #[serde(default)]
     pub(super) dispatch: Option<DispatchMode>,
+    #[serde(default)]
+    pub(super) owner: Option<StepOwner>,
 }
 
 /// Borrowing mirror of the `Reference` variant used only by the hand-written
@@ -222,6 +226,8 @@ pub(super) struct TraitReferenceFieldsRef<'a> {
     pub(super) type_args: &'a Option<crate::collections::IndexMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) dispatch: &'a Option<DispatchMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) owner: &'a Option<StepOwner>,
 }
 
 impl Serialize for TraitReference {
@@ -250,6 +256,7 @@ impl Serialize for TraitReference {
                 emits_scope,
                 type_args,
                 dispatch,
+                owner,
             } => TraitReferenceFieldsRef {
                 reference,
                 ref_id,
@@ -265,6 +272,7 @@ impl Serialize for TraitReference {
                 emits_scope,
                 type_args,
                 dispatch,
+                owner,
             }
             .serialize(serializer),
         }
@@ -281,11 +289,11 @@ const RETIRED_TRAIT_KEYS: &[(&str, &str)] = &[
     ),
     (
         "category",
-        "retired with P-009; declare `dispatch` (`\"client\"` or `\"optimistic\"`) where the trait runs client-side, otherwise delete the key (a trait without `dispatch` is server-awaited)",
+        "retired with P-009; declare `dispatch` (`\"client\"`) where the trait runs client-side, otherwise delete the key (a trait without `dispatch` is server-awaited)",
     ),
     (
         "scope",
-        "retired when `TraitScope` became `TraitDispatch`; declare `dispatch` (`\"client\"` or `\"optimistic\"`) where the trait runs client-side, otherwise delete the key",
+        "retired when `TraitScope` became `TraitDispatch`; declare `dispatch` (`\"client\"`) where the trait runs client-side, otherwise delete the key",
     ),
 ];
 
@@ -401,6 +409,7 @@ impl<'de> Deserialize<'de> for TraitReference {
                 emits_scope: f.emits_scope,
                 type_args: f.type_args,
                 dispatch: f.dispatch,
+                owner: f.owner,
             })
         } else {
             let td: TraitDefinition = from_json_value(&value).map_err(D::Error::custom)?;
@@ -539,11 +548,15 @@ pub struct TraitDefinition {
     #[serde(rename = "dataEntities", skip_serializing_if = "Option::is_none")]
     pub data_entities: Option<Vec<EntityDefinition>>,
 
-    /// Declared dispatch mode (`[client]` / `[optimistic]` in the `.lolo` trait
+    /// Declared dispatch mode (`[client]` in the `.lolo` trait
     /// header). Absent = server: transitions await the server round trip.
     /// Nothing about dispatch is inferred from effects or entity residence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch: Option<DispatchMode>,
+
+    /// Declared step owner (`[program]` / `[row]`). Absent = the viewer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<StepOwner>,
 
     /// Set by the inline phase when this trait was cloned from a `uses[]`
     /// import. Absent for traits authored directly on the orbital.
@@ -752,15 +765,40 @@ pub struct SourceDeclarationMetadata {
 
 /// Declared dispatch mode of a trait. Absent on the trait = server; `Server`
 /// is the explicit spelling, so a call site can override an atom's mode.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum DispatchMode {
     /// Transitions run client-side with no server round trip.
     Client,
-    /// Transitions commit locally, then post to the server and fold its reply.
-    Optimistic,
-    /// Transitions await the server round trip (`[server]`).
+    /// Transitions run on the server; the browser only paints frames (`[server]`).
     Server,
+}
+
+impl<'de> Deserialize<'de> for DispatchMode {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error;
+        let word = String::deserialize(deserializer)?;
+        match word.as_str() {
+            "client" => Ok(DispatchMode::Client),
+            "server" => Ok(DispatchMode::Server),
+            "optimistic" => Err(D::Error::custom(
+                "`[optimistic]` retired (P-071): write `[client]` for browser-only state, or nothing for a server trait painted by frames",
+            )),
+            other => Err(D::Error::unknown_variant(other, &["client", "server"])),
+        }
+    }
+}
+
+/// Who owns a trait's steps. Absent on the trait = the viewer (the default,
+/// nothing written); `Program` is `[program]`, `Row` is `[row]`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum StepOwner {
+    Program,
+    Row,
 }
 
 /// Configuration field definition

@@ -10,19 +10,14 @@
 //! in-process FULL-dispatch path for headless verification and the wasm preview —
 //! see the module doc there for why it is not routed through this kernel.
 //!
-//! Mode semantics (the ONE rule, `crate::DispatchMode::compute`, the trait's declared `dispatch`):
+//! Mode semantics (the ONE rule, `crate::DispatchMode::compute`, the trait's declared `dispatch`). The browser steps
+//! only `[client]` traits; a server trait's state lives on the server and reaches this kernel as frames, painted as
+//! received (EXEC-DIST-7):
 //! - `HybridClientOnly` (`[client]` trait): the seed's own effects never post (`orbital-core`
 //!   drops a bug-case leg and logs an error). A leg that remains belongs to a downstream
-//!   listener that needs the server, and is posted and folded like `PersistedAwaited`.
-//! - `RuntimeOptimistic` (`[optimistic]` trait): the local commit already
-//!   happened inside `dispatch_with_server_leg`. The leg (if any server-only
-//!   effect fired anyway, e.g. a `call-service` sync call) is posted; on a
-//!   `success:false` or transport error the flight's predictions drop (frames and states).
-//! - `PersistedAwaited` (everything else): the leg is posted and its response is
-//!   folded (`apply_server_response`) BEFORE this call returns — but the response
-//!   handed back to the caller is still the local one (`dispatch.response`); the
-//!   fold's job is to land server-assigned data (ids, `entityByTrait`) into the
-//!   entity source for the NEXT render, not to replace what this call presents.
+//!   listener that needs the server, and is posted and folded like a server trait's.
+//! - `PersistedAwaited` (everything else): nothing runs here; the event is posted as a leg and the
+//!   host's answer is folded (`apply_server_response`) BEFORE this call returns.
 //!
 //! `dispatch` posts synchronously (`ServerBridge` is a sync trait — `send_request`
 //! blocks the calling thread). `ClientCore::drive_blocking`/`GameApp` call it
@@ -58,7 +53,7 @@ struct Order {
 #[derive(Default)]
 struct OrderState {
     slots: std::collections::BTreeMap<u64, Slot>,
-    /// Layers of flights dropped unsettled: the client ends them in the embedded kernel ([`ClientKernel::reap`]).
+    /// Flights dropped unsettled: the client ends them in the embedded kernel ([`ClientKernel::reap`]).
     dropped: Vec<u64>,
 }
 
@@ -75,8 +70,8 @@ struct Flight {
     order: Arc<Order>,
     number: u64,
     claimed: AtomicBool,
-    /// The number is an open layer of the embedded kernel, ended when the flight is dropped unsettled.
-    layered: bool,
+    /// The number is an open flight of the embedded kernel, ended when the flight is dropped unsettled.
+    counted: bool,
 }
 
 impl std::fmt::Debug for Flight {
@@ -86,9 +81,9 @@ impl std::fmt::Debug for Flight {
 }
 
 impl Order {
-    fn open(self: &Arc<Self>, number: u64, layered: bool) -> Arc<Flight> {
+    fn open(self: &Arc<Self>, number: u64, counted: bool) -> Arc<Flight> {
         self.state.lock().slots.insert(number, Slot::Open);
-        Arc::new(Flight { order: Arc::clone(self), number, claimed: AtomicBool::new(false), layered })
+        Arc::new(Flight { order: Arc::clone(self), number, claimed: AtomicBool::new(false), counted })
     }
 
     /// Settle `flight` with a job its caller holds: the place stays open until [`Self::finish`], so no later job runs
@@ -120,7 +115,7 @@ impl Drop for Flight {
         let mut state = self.order.state.lock();
         if matches!(state.slots.get(&self.number), Some(Slot::Open)) {
             state.slots.remove(&self.number);
-            if self.layered {
+            if self.counted {
                 state.dropped.push(self.number);
             }
         }
@@ -208,9 +203,9 @@ impl DispatchPlan {
         }
     }
 
-    fn set_layer(&mut self, layer: Option<u64>) {
-        self.by.carries.layer = layer;
-        self.by.holds.layer = layer;
+    fn set_flight(&mut self, flight: Option<u64>) {
+        self.by.carries.layer = flight;
+        self.by.holds.layer = flight;
     }
 }
 
@@ -526,8 +521,7 @@ impl ClientKernel {
     fn owed_unit(owed: Vec<PlannedLeg>, origin: &str) -> jobs::Unit {
         jobs::Unit::Post {
             legs: owed,
-            refusal: legs::Refusal::Fold,
-            layer: None,
+            flight: None,
             base: jobs::Base::Carry,
             origin: (origin.to_string(), String::new()),
         }
@@ -572,7 +566,7 @@ impl ClientKernel {
             return Err(BridgeError::InvalidRequest("a host dispatch needs the bridge it came through".into()));
         }
         let none = std::collections::HashSet::new();
-        let folded = self.fold(&answer, &none, None)?;
+        let folded = self.fold(&answer, &none)?;
         let mut settled = EventResponse { success: true, ..Default::default() };
         settled.append_fold(folded.addition);
         let (owed, resync) = (folded.owed, folded.resync);
@@ -685,7 +679,7 @@ impl ClientKernel {
             .iter()
             .map(|emit| self.plan(&emit.dispatch))
             .collect::<Result<Vec<_>, BridgeError>>()?;
-        let flight = planned.iter().any(DispatchPlan::posts).then(|| self.open_unlayered());
+        let flight = planned.iter().any(DispatchPlan::posts).then(|| self.open_uncounted());
         drop(_ordered);
         let mut settled = turn.response_for(&outcomes, "", "");
         settled.fold_rerenders(&ticked.rerenders);
@@ -696,7 +690,7 @@ impl ClientKernel {
             .zip(&planned)
             .flat_map(|(emit, planned)| {
                 [
-                    Self::post_unit(trait_name, &emit.event, &emit.dispatch, planned, jobs::Base::Carry),
+                    Self::post_unit(trait_name, &emit.event, planned, jobs::Base::Carry),
                     jobs::Unit::StopUnlessSuccess,
                 ]
             })
@@ -730,7 +724,7 @@ impl ClientKernel {
             .iter()
             .map(|(_, (_, dispatch))| self.plan(dispatch))
             .collect::<Result<Vec<_>, BridgeError>>()?;
-        let flight = (!parts.browser_legs.is_empty() || planned.iter().any(DispatchPlan::posts)).then(|| self.open_unlayered());
+        let flight = (!parts.browser_legs.is_empty() || planned.iter().any(DispatchPlan::posts)).then(|| self.open_uncounted());
         for error in &parts.errors {
             tracing::error!(target: orbital_core_base::logging::ns::BRIDGE, %error, "frame tick failed");
         }
@@ -774,8 +768,7 @@ impl ClientKernel {
         let ticks_own = begun.browser_legs.iter().map(|routed| jobs::Unit::Post {
             origin: (routed.leg.target_trait.clone().unwrap_or_default(), routed.leg.event.clone()),
             legs: vec![PlannedLeg::follow_on(routed.clone())],
-            refusal: jobs::refusal_for(DispatchMode::HybridClientOnly, None),
-            layer: None,
+            flight: None,
             base: jobs::Base::Fresh(EventResponse { success: true, ..Default::default() }),
         });
         let cascades = begun.dispatches.iter().enumerate().map(|(index, (trait_name, dispatch, planned))| {
@@ -784,7 +777,7 @@ impl ClientKernel {
             } else {
                 EventResponse { success: true, ..Default::default() }
             };
-            Self::post_unit(trait_name, &dispatch.seed.1, dispatch, planned, jobs::Base::Fresh(base))
+            Self::post_unit(trait_name, &dispatch.seed.1, planned, jobs::Base::Fresh(base))
         });
         jobs::Job::new(first, ticks_own.chain(cascades).collect())
     }
@@ -819,31 +812,14 @@ impl ClientKernel {
             .map_err(BridgeError::Server)
     }
 
-    /// Capture a trait instance's state + entity frame for manual optimistic
-    /// rollback (`dispatch` already does this internally for `RuntimeOptimistic`;
-    /// exposed for a caller that needs to snapshot outside a dispatch, e.g. before
-    /// a batch of local-only edits).
+    /// A trait instance's state and entity frame as this client holds them.
     pub fn snapshot_trait(&self, trait_name: &str, entity_id: Option<&str>) -> TraitSnapshot {
         let turn = self.embedded.kernel().program_turn();
         turn.snapshot_trait(trait_name, entity_id)
     }
 
-    /// Roll a trait instance back to a prior [`TraitSnapshot`]. Bound traits still painting the
-    /// rolled-back value repaint on the next response ([`crate::runtime::RuntimeKernel::rerender_stale`]);
-    /// a failed server leg carries that repaint in the response it returns.
-    pub fn restore_trait(
-        &self,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        snapshot: TraitSnapshot,
-    ) {
-        let turn = self.embedded.kernel().program_turn();
-        turn
-            .restore_trait(trait_name, entity_id, snapshot)
-    }
-
     /// Dispatch one event through the seed trait's declared [`DispatchMode`] — the
-    /// three-mode circuit documented on this module.
+    /// two-mode circuit documented on this module.
     /// Declare the page's mount before its lifecycle events fire: a routed
     /// delivery reaches none of `traits` before that trait's own INIT.
     pub fn remount<I, S>(&self, traits: I)
@@ -893,7 +869,7 @@ impl ClientKernel {
 
     /// The job that settles `begun`, folding into `base`.
     fn dispatch_job(begun: &BegunDispatch, base: EventResponse) -> jobs::Job {
-        let unit = Self::post_unit(&begun.trait_name, &begun.event, &begun.dispatch, &begun.planned, jobs::Base::Carry);
+        let unit = Self::post_unit(&begun.trait_name, &begun.event, &begun.planned, jobs::Base::Carry);
         jobs::Job::new(Some(base), vec![unit])
     }
 
@@ -907,35 +883,29 @@ impl ClientKernel {
         event: &str,
         payload: Value,
     ) -> Result<BegunDispatch, BridgeError> {
-        let turn = self.embedded.kernel().program_turn();
+        let _turn = self.embedded.kernel().program_turn();
         let _ordered = self.begin_order.lock();
         self.reap();
-        self.embedded.kernel().begin_prediction();
         let begun = self.begin_untracked(trait_name, entity_id, event, payload);
-        if let Ok(begun) = &begun {
-            turn.note_moves(&begun.dispatch.outcomes);
-        }
-        let layer = begun.as_ref().ok().filter(|begun| begun.has_legs()).map(|_| self.embedded.open_flight());
-        let optimistic = begun.as_ref().is_ok_and(|begun| matches!(begun.dispatch.mode, DispatchMode::RuntimeOptimistic));
-        turn.end_prediction(layer, optimistic);
+        let flight = begun.as_ref().ok().filter(|begun| begun.has_legs()).map(|_| self.embedded.open_flight());
         let mut begun = begun?;
-        begun.planned.set_layer(layer);
-        begun.flight = layer.map(|layer| self.flights.open(layer, true));
+        begun.planned.set_flight(flight);
+        begun.flight = flight.map(|number| self.flights.open(number, true));
         Ok(begun)
     }
 
-    /// A flight whose number comes from the embedded kernel's counter and holds no open layer: a frame or a mount.
-    fn open_unlayered(&self) -> Arc<Flight> {
+    /// A flight whose number comes from the embedded kernel's counter and holds no open flight there: a frame or a mount.
+    fn open_uncounted(&self) -> Arc<Flight> {
         let number = self.embedded.open_flight();
         self.embedded.end_flight(number);
         self.flights.open(number, false)
     }
 
-    /// End, in the embedded kernel, the layers of flights dropped unsettled.
+    /// End, in the embedded kernel, the flights dropped unsettled.
     fn reap(&self) {
         let dropped = std::mem::take(&mut self.flights.state.lock().dropped);
-        for layer in dropped {
-            self.embedded.end_flight(layer);
+        for flight in dropped {
+            self.embedded.end_flight(flight);
         }
     }
 
@@ -1093,7 +1063,7 @@ impl ClientKernel {
             payload,
         };
         if begun.has_legs() {
-            begun.flight = Some(self.open_unlayered());
+            begun.flight = Some(self.open_uncounted());
         }
         Ok(begun)
     }
@@ -1125,11 +1095,9 @@ impl ClientKernel {
         let entity_id = payload.get("entityId").and_then(Value::as_str).map(str::to_string);
         let progress = match caller {
             Some(caller) => {
-                let turn = self.embedded.kernel().program_turn();
+                let _turn = self.embedded.kernel().program_turn();
                 let _ordered = self.begin_order.lock();
-                let begun = self.begin_untracked(caller, entity_id.as_deref(), &emitted.event, payload)?;
-                turn.note_moves(&begun.dispatch.outcomes);
-                Some(begun)
+                Some(self.begin_untracked(caller, entity_id.as_deref(), &emitted.event, payload)?)
             }
             None => None,
         };
@@ -1141,7 +1109,7 @@ impl ClientKernel {
         let mut units = Vec::new();
         if let Some(progress) = &progress {
             settled.append_fold(progress.local.clone());
-            units.push(Self::post_unit(&progress.trait_name, &progress.event, &progress.dispatch, &progress.planned, jobs::Base::Carry));
+            units.push(Self::post_unit(&progress.trait_name, &progress.event, &progress.planned, jobs::Base::Carry));
         }
         settled.append_fold(applied.response);
         let owed = applied.server_legs.into_iter().map(PlannedLeg::follow_on).collect();
@@ -1189,8 +1157,7 @@ impl ClientKernel {
     }
 
     /// The server half of a mount: the seeds with server work are posted as ONE `mount` leg per
-    /// owning orbital (the server replays them in order) and each leg is folded once. A failed
-    /// leg rolls back every optimistic seed it carried. JS twin: `postMountLeg`.
+    /// owning orbital (the server replays them in order) and each leg is folded once. JS twin: `postMountLeg`.
     pub fn settle_mount(&self, begun: &BegunMount) -> Result<EventResponse, BridgeError> {
         self.run_in_order(begun.flight.as_ref(), Self::mount_job(begun)).map(last)
     }
@@ -1200,7 +1167,7 @@ impl ClientKernel {
     fn mount_job(begun: &BegunMount) -> jobs::Job {
         let mut units = Vec::new();
         if let Some(announced) = begun.announced.as_ref().filter(|a| a.has_legs()) {
-            units.push(Self::post_unit(&announced.trait_name, &announced.event, &announced.dispatch, &announced.planned, jobs::Base::Carry));
+            units.push(Self::post_unit(&announced.trait_name, &announced.event, &announced.planned, jobs::Base::Carry));
         }
         units.push(jobs::Unit::Record(jobs::Recorded {
             seeds: begun.seeds.iter().map(|(seed, _)| seed.clone()).collect(),
@@ -1210,14 +1177,6 @@ impl ClientKernel {
         }));
         let mount = ("$MOUNT".to_string(), begun.route.clone().unwrap_or_default());
         let group_unit = |group: &MountLegWire| {
-            let snapshots = group
-                .seeds
-                .iter()
-                .filter_map(|seed| {
-                    let (_, b) = begun.seeds.iter().find(|(s, _)| s.r#trait == seed.trait_name)?;
-                    Some((seed.trait_name.clone(), b.dispatch.snapshot.clone()?))
-                })
-                .collect();
             let leg = PlannedLeg {
                 orbital: group.orbital.clone(),
                 leg: group.leg.clone(),
@@ -1226,8 +1185,7 @@ impl ClientKernel {
             };
             jobs::Unit::Post {
                 legs: vec![leg],
-                refusal: legs::Refusal::RollBackAndFold(legs::Undo::Restore(snapshots)),
-                layer: None,
+                flight: None,
                 base: jobs::Base::Carry,
                 origin: mount.clone(),
             }
@@ -1237,8 +1195,7 @@ impl ClientKernel {
         for hop in &begun.hops {
             units.push(jobs::Unit::Post {
                 legs: vec![PlannedLeg::follow_on(hop.clone())],
-                refusal: legs::Refusal::Fold,
-                layer: None,
+                flight: None,
                 base: jobs::Base::Carry,
                 origin: mount.clone(),
             });
@@ -1303,33 +1260,30 @@ impl ClientKernel {
         }
     }
 
-    /// The unit that posts `planned`, `dispatch`'s legs, per the dispatch's [`DispatchMode`]: a `[client]` seed's leg
-    /// belongs to a downstream listener that needs the server and is awaited like `PersistedAwaited`; an optimistic
-    /// dispatch the host fails or refuses rolls back as its flight's predictions drop. Its legs are the declared host's.
-    fn post_unit(trait_name: &str, event: &str, dispatch: &ClientDispatch, plan: &DispatchPlan, base: jobs::Base) -> jobs::Unit {
+    /// The unit that posts `plan`, `dispatch`'s legs: a `[client]` seed's leg belongs to a downstream listener that needs
+    /// the server and is awaited like a server trait's. Its legs are the declared host's.
+    fn post_unit(trait_name: &str, event: &str, plan: &DispatchPlan, base: jobs::Base) -> jobs::Unit {
         jobs::Unit::ByTopology(plan.by.as_ref().map(|planned| {
             vec![jobs::Unit::Post {
                 legs: planned.legs.clone(),
-                refusal: jobs::refusal_for(dispatch.mode, planned.layer),
-                layer: planned.layer,
+                flight: planned.layer,
                 base: base.clone(),
                 origin: (trait_name.to_string(), event.to_string()),
             }]
         }))
     }
 
-    /// Fold `answer`, which answers `layer`'s flight (none: a push): what it adds is the host's own renders and undelivered
+    /// Fold `answer`, which answers `flight` (none: a push): what it adds is the host's own renders and undelivered
     /// emits, then the fold's cascade. The legs the fold owes the host, the frame resync it asks for and the rejections it
     /// surfaced come with it.
     fn fold(
         &self,
         answer: &EventResponse,
         already: &std::collections::HashSet<(String, String)>,
-        layer: Option<u64>,
     ) -> Result<Folded, BridgeError> {
         let applied = self
             .embedded
-            .apply_server_response_since(answer, already, layer)
+            .apply_server_response_since(answer, already)
             .map_err(BridgeError::Server)?;
         let mut addition = EventResponse { success: true, ..Default::default() };
         addition.append_fold(server_own(answer, already, applied.host_paints));
@@ -1369,20 +1323,6 @@ struct Folded {
     surfaced: Vec<crate::effects::response::TransitionRejection>,
 }
 
-/// What posting a dispatch's legs came to: every answer folded, or a planned leg's refusal after its rollback.
-enum Sent {
-    Folded(EventResponse),
-    Refused(EventResponse),
-}
-
-impl Sent {
-    fn response(self) -> EventResponse {
-        match self {
-            Sent::Folded(response) | Sent::Refused(response) => response,
-        }
-    }
-}
-
 /// What a server answer carries for the host beyond the fold: the kernel reconciles the server's states and rows but
 /// hands back only the cascade it ran, so the server's renders that still apply (`host_paints`, never the answer's raw
 /// renders, EXEC-DIST-4) and the emits this client has not already delivered ride along, before the fold's own (the
@@ -1393,7 +1333,9 @@ fn server_own(
     host_paints: Vec<crate::effects::response::ClientEffectByTrait>,
 ) -> EventResponse {
     EventResponse {
-        success: true,
+        // A host refusal reaches the settled response: no prediction is rolled back, the refusal is reported (P-071).
+        success: answer.success,
+        error: answer.error.clone().filter(|_| !answer.success),
         client_effects_by_trait: answer.client_effects_by_trait.as_ref().map(|_| host_paints),
         emitted_events: answer
             .emitted_events

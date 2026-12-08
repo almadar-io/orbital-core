@@ -306,10 +306,12 @@ fn exec_identity_4_a_client_kernel_never_binds_an_identity_it_hands_the_sign_in_
     let read = client
         .program_turn().dispatch_with_server_leg("Main", "Gate", None, "READ", Value::Null, Some("c1"))
         .unwrap();
-    assert!(
-        read.server_legs.is_empty(),
-        "control: a step with no identity effect stays on the client"
+    assert_eq!(
+        read.server_legs.iter().map(|leg| leg.event.as_str()).collect::<Vec<_>>(),
+        ["READ"],
+        "control: the browser steps no server trait, so a step with no identity effect is the host's too, which alone knows the viewer"
     );
+    assert_eq!(client.program_turn().session_identity(), None, "control: reading the viewer binds nothing on the client");
 }
 
 #[test]
@@ -593,7 +595,7 @@ fn boot_signer_schema() -> OrbitalSchema {
             "name": "Auth",
             "entity": { "name": "Person", "identity": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "kind", "type": "string" }, { "name": "failedFor", "type": "string" }] },
             "traits": [{
-                "name": "Signer", "linkedEntity": "Person",
+                "name": "Signer", "owner": "program", "linkedEntity": "Person",
                 "listens": [
                     { "event": "SIGN", "triggers": "SIGN_ASKED", "source": { "kind": "orbital", "orbital": "Ui", "trait": "Viewer" } },
                     { "event": "SIGN_OUT", "triggers": "OUT_ASKED", "source": { "kind": "orbital", "orbital": "Ui", "trait": "Viewer" } }],

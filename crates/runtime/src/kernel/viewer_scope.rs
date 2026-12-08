@@ -428,10 +428,10 @@ impl RuntimeKernel {
         SessionEntry { scratch: Some((Arc::clone(&self.session_lives), id)) }
     }
 
-    /// Whether `trait_name` is mounted only on a `boot` endpoint: one program-wide instance, stepped in the program
-    /// session whichever session reached it (EXEC-DIST-9).
+    /// Whether `trait_name` declares `[program]`: one program-wide instance, stepped in the program session whichever
+    /// session reached it (EXEC-DIST-9). Where the trait is mounted does not decide it.
     pub fn program_wide(&self, trait_name: &str) -> bool {
-        self.program().boot_traits.contains(trait_name)
+        self.program().trait_definitions.get(trait_name).is_some_and(|def| def.owner == Some(orbital_core_base::schema::types::StepOwner::Program))
     }
 
     /// Free `session`'s trait states and frames and mark it ended (EXEC-DIST-9): a request but a mount to it is refused

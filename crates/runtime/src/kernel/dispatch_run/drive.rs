@@ -664,10 +664,9 @@ impl crate::kernel::Turn<'_> {
         if run.program_deliveries.iter().filter(|item| item.listen_key.is_some()).take(2).count() < 2 {
             return Ok(());
         }
-        let boot = self.program().boot_traits.clone();
         let mut rows: Vec<Option<(String, String)>> = Vec::with_capacity(run.program_deliveries.len());
         for item in run.program_deliveries.iter() {
-            let row = match item.listen_key.as_ref().filter(|_| boot.contains(&item.trait_name)) {
+            let row = match item.listen_key.as_ref().filter(|_| self.program_wide(&item.trait_name)) {
                 None => None,
                 Some(key) => {
                     let reads_user = key.expr.any_string(|s| s == "@user" || s.starts_with("@user."));

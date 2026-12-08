@@ -74,9 +74,9 @@ fn a_mount_posts_one_leg_per_orbital_for_the_seeds_that_delegated() {
             .iter()
             .map(|s| s.trait_name.as_str())
             .collect::<Vec<_>>(),
-        vec!["Loader"]
+        vec!["Lister", "Loader"]
     );
-    assert_eq!(leg.leg.mount.as_ref().map(Vec::len), Some(1));
+    assert_eq!(leg.leg.mount.as_ref().map(Vec::len), Some(2));
     assert_eq!(leg.leg.client_id.as_deref(), Some("c1"));
 }
 
@@ -208,7 +208,7 @@ fn a_host_write_replaces_a_value_no_flight_predicted() {
     let echo = answer(ValueMap::from([("Loader".into(),
         row(json!({ "id": "singleton", "note": "old" })),
     )]));
-    k.apply_server_response_since(&echo, &HashSet::new(), None)
+    k.apply_server_response_since(&echo, &HashSet::new())
         .unwrap();
     assert_eq!(frame(&k, "Loader")["note"], json!("old"));
 }
@@ -219,7 +219,7 @@ fn a_row_with_no_carried_counterpart_folds_whole() {
     let echo = answer(ValueMap::from([("Loader".into(),
         row(json!({ "id": "singleton", "note": "fresh" })),
     )]));
-    k.apply_server_response_since(&echo, &HashSet::new(), None)
+    k.apply_server_response_since(&echo, &HashSet::new())
         .unwrap();
     assert_eq!(frame(&k, "Loader")["note"], json!("fresh"));
 }
@@ -227,7 +227,7 @@ fn a_row_with_no_carried_counterpart_folds_whole() {
 #[test]
 fn a_dispatch_traces_its_executed_hops() {
     let k = kernel();
-    let wire = k.dispatch("Lister", None, "INIT", Value::Null).unwrap();
+    let wire = k.dispatch("Badge", None, "INIT", Value::Null).unwrap();
     let hops = wire.response.transitions.expect("a trace");
     assert_eq!(hops.len(), 1);
     assert_eq!(
@@ -237,14 +237,14 @@ fn a_dispatch_traces_its_executed_hops() {
             hops[0].to.as_str(),
             hops[0].event.as_deref().unwrap_or_default()
         ),
-        ("Lister", "idle", "open", "INIT")
+        ("Badge", "off", "on", "INIT")
     );
 }
 
 #[test]
 fn control_a_rejected_dispatch_has_no_trace() {
     let k = kernel();
-    let wire = k.dispatch("Lister", None, "LOAD", Value::Null).unwrap();
+    let wire = k.dispatch("Badge", None, "LOAD", Value::Null).unwrap();
     assert!(wire.response.transitions.is_none());
 }
 
@@ -286,13 +286,13 @@ fn a_mount_leg_names_the_server_backed_traits_still_awaiting_their_init() {
         .unwrap();
     assert_eq!(
         awaiting_init(&mount.legs[0].leg),
-        vec!["Lister".to_string()],
-        "Badge is client-only: its INIT never posts"
+        vec!["Lister".to_string(), "Loader".to_string()],
+        "a seeded server trait awaits the host's INIT; Badge is client-only: its INIT never posts"
     );
 }
 
 #[test]
-fn control_a_mount_whose_seeds_all_ran_awaits_nothing() {
+fn control_a_mount_leg_awaits_exactly_the_server_seeds_it_posts() {
     let k = kernel();
     k.mount(vec![
         "Lister".to_string(),
@@ -306,8 +306,7 @@ fn control_a_mount_whose_seeds_all_ran_awaits_nothing() {
             Value::Null,
         )
         .unwrap();
-    assert!(awaiting_init(&mount.legs[0].leg).is_empty());
-    assert!(awaiting_init(&mount.stateful_legs[0].leg).is_empty());
+    assert_eq!(awaiting_init(&mount.legs[0].leg), vec!["Lister".to_string(), "Loader".to_string()]);
 }
 
 // A leg to a stateful host carries the shared frames its traits read (G-CROSS-260): the host holds every other piece of
@@ -369,15 +368,8 @@ fn control_a_stateful_leg_with_no_shared_frame_carries_no_rows() {
 }
 
 #[test]
-fn a_kernel_built_stateful_leg_carries_the_shared_frame_as_it_was_before_the_dispatch() {
+fn a_server_traits_dispatch_posts_one_leg_and_no_stateful_leg_for_the_browser_never_ran_it() {
     let k = EmbeddedKernel::new(shared_schema(), "c1").unwrap();
-    k.dispatch(
-        "Room",
-        None,
-        "SELECT",
-        from_json_value(&json!({ "channel": "chan-1" })).unwrap(),
-    )
-    .unwrap();
     let wire = k
         .dispatch(
             "Room",
@@ -386,20 +378,21 @@ fn a_kernel_built_stateful_leg_carries_the_shared_frame_as_it_was_before_the_dis
             from_json_value(&json!({ "channel": "chan-5" })).unwrap(),
         )
         .unwrap();
-    let leg = serde_json::to_value(&wire.stateful_leg.expect("a stateful leg").leg).unwrap();
-    assert_eq!(
-        leg["entityByTrait"]["Room"]["activeChannel"],
-        json!("chan-1")
-    );
-    assert!(leg.get("traits").is_none());
+    assert!(wire.stateful_leg.is_none());
+    assert_eq!(wire.server_legs.len(), 1);
+    let leg = serde_json::to_value(&wire.server_legs[0].leg).unwrap();
+    assert_eq!((leg["event"].as_str(), leg["targetTrait"].as_str()), (Some("SELECT"), Some("Room")));
+    assert!(leg.get("traits").is_none(), "no carried states: {leg}");
+    assert_eq!(leg["payload"]["channel"], json!("chan-5"));
 }
 
 #[test]
-fn control_a_kernel_built_stateful_leg_of_a_non_shared_trait_carries_no_rows() {
+fn control_a_server_traits_leg_over_a_non_shared_entity_carries_no_rows() {
     let k = EmbeddedKernel::new(shared_schema(), "c1").unwrap();
     let wire = k.dispatch("Editor", None, "TOUCH", Value::Null).unwrap();
-    let leg = serde_json::to_value(&wire.stateful_leg.expect("a stateful leg").leg).unwrap();
-    assert!(leg.get("entityByTrait").is_none());
+    assert!(wire.stateful_leg.is_none());
+    let leg = serde_json::to_value(&wire.server_legs[0].leg).unwrap();
+    assert!(leg.get("entityByTrait").is_none(), "{leg}");
 }
 
 // A mount batch's stateful leg carries each seed's shared frame as it was before that seed ran (EXEC-DIST-2), so the
@@ -445,20 +438,17 @@ fn mounted(schema: OrbitalSchema) -> (EmbeddedKernel, Option<u64>) {
     assert_eq!(frame(&k, "Composer")["activeChannel"], json!("general"));
     let group = &mount.stateful_legs[0];
     let carried = group.leg.entity_by_trait.clone();
-    assert_eq!(
-        carried
-            .as_ref()
-            .map(|rows| serde_json::to_value(&rows["Thread"]).unwrap()["activeChannel"].clone()),
-        Some(json!("")),
-        "the stateful mount leg carries the shared frame Thread ran from"
+    assert!(
+        carried.as_ref().is_none_or(|rows| !rows.contains_key("Thread")),
+        "a server trait's frame is the host's, so the mount leg carries none for Thread: {carried:?}"
     );
     (k, None)
 }
 
 #[test]
 fn a_mounts_host_echo_of_the_shared_frame_keeps_a_client_only_seeds_write() {
-    let (k, flight) = mounted_composer();
-    k.apply_server_response_since(&host_answer(""), &HashSet::new(), flight)
+    let (k, _) = mounted_composer();
+    k.apply_server_response_since(&host_answer(""), &HashSet::new())
         .unwrap();
     assert_eq!(frame(&k, "Composer")["activeChannel"], json!("general"));
 }
@@ -467,18 +457,18 @@ fn a_mounts_host_echo_of_the_shared_frame_keeps_a_client_only_seeds_write() {
 /// folds, whatever its value.
 #[test]
 fn edge_a_host_write_to_a_shared_field_only_client_traits_set_does_not_fold() {
-    let (k, flight) = mounted_composer();
-    k.apply_server_response_since(&host_answer("random"), &HashSet::new(), flight)
+    let (k, _) = mounted_composer();
+    k.apply_server_response_since(&host_answer("random"), &HashSet::new())
         .unwrap();
     assert_eq!(frame(&k, "Composer")["activeChannel"], json!("general"));
 }
 
 #[test]
 fn a_mount_seed_that_delegates_a_fetch_also_carries_its_shared_frame_to_a_stateful_host() {
-    let (k, flight) = mounted(composer_schema_with(
+    let (k, _) = mounted(composer_schema_with(
         json!([["fetch", "Message", { "emit": { "success": "LOADED" } }]]),
     ));
-    k.apply_server_response_since(&host_answer(""), &HashSet::new(), flight)
+    k.apply_server_response_since(&host_answer(""), &HashSet::new())
         .unwrap();
     assert_eq!(frame(&k, "Composer")["activeChannel"], json!("general"));
 }
@@ -499,11 +489,11 @@ fn a_remount_leg_carries_the_shared_frame_the_client_holds() {
 }
 
 #[test]
-fn control_a_first_mount_leg_carries_the_default_the_seed_ran_from() {
+fn control_a_first_mount_leg_of_a_server_seed_carries_no_frame_the_host_holds_it() {
     let k = EmbeddedKernel::new(composer_schema(), "c1").unwrap();
     let fresh = k.dispatch_mount(&[seed("Thread")], None, Value::Null).unwrap();
-    let carried = fresh.stateful_legs[0].leg.entity_by_trait.clone().expect("a frame");
-    assert_eq!(serde_json::to_value(&carried["Thread"]).unwrap()["activeChannel"], json!(""));
+    let carried = fresh.stateful_legs[0].leg.entity_by_trait.clone();
+    assert!(carried.as_ref().is_none_or(|rows| !rows.contains_key("Thread")), "{carried:?}");
 }
 
 #[test]
@@ -581,16 +571,16 @@ fn mounted_seeds(stateful: bool) -> Vec<String> {
     legs[0].seeds.iter().map(|s| s.trait_name.clone()).collect()
 }
 
-/// EXEC-SEED-2 + EXEC-DIST-10: the host runs no copy of a `[client]` trait, so a client-only seed whose held emit a
-/// later seed delivered to a server trait is replayed with the mount, ahead of that seed, or the ask never reaches it.
+/// EXEC-SEED-2: the host runs no copy of a `[client]` trait, so a client-only seed is never replayed with the mount: only
+/// the server seed is posted.
 #[test]
-fn a_mount_replays_the_client_only_seed_whose_held_emit_reached_a_server_trait() {
-    assert_eq!(mounted_seeds(true), vec!["Picker", "Asker"]);
+fn a_mount_posts_the_server_seed_and_leaves_the_client_only_seed_to_the_browser() {
+    assert_eq!(mounted_seeds(true), vec!["Asker"]);
 }
 
 #[test]
 fn control_a_host_that_carries_the_circuit_state_is_posted_the_same_seeds() {
-    assert_eq!(mounted_seeds(false), vec!["Picker", "Asker"]);
+    assert_eq!(mounted_seeds(false), vec!["Asker"]);
 }
 
 #[test]
@@ -639,26 +629,30 @@ fn client_cascade_mount(server_c: bool, order: &[&str]) -> orbital_core_runtime:
     k.dispatch_mount(&seeds, None, Value::Null).unwrap()
 }
 
-/// EXEC-DIST-2 + EXEC-DIST-10: a server trait a mount seed's client-only cascade reaches leaves as a leg.
+/// EXEC-DIST-2: a server trait a mount seed's client-only cascade reaches, and no seed of the mount, is addressed by a leg
+/// carrying the cascade's payload; a server trait the mount seeds posts its own lifecycle leg.
 #[test]
 fn a_mount_seeds_client_only_cascade_that_reaches_a_server_trait_posts_its_leg() {
-    let orders: [&[&str]; 6] = [&["A", "B", "C"], &["C", "B", "A"], &["A", "C", "B"], &["A"], &["A", "B"], &["A", "C"]];
+    let orders: [&[&str]; 2] = [&["A"], &["A", "B"]];
     for order in orders {
         let mount = client_cascade_mount(true, order);
-        let targets: Vec<Option<String>> = mount
-            .stateful_legs
-            .iter()
-            .chain(mount.legs.iter())
-            .flat_map(|leg| leg.seeds.iter().map(|s| Some(s.trait_name.clone())))
-            .collect();
-        assert!(!mount.legs.is_empty(), "{order:?}: no leg posted ({targets:?})");
-        let posted: Vec<&orbital_core_runtime::effects::response::EventRequest> = mount.legs.iter().map(|l| &l.leg).collect();
         let reaches_c = mount
             .seeds
             .iter()
             .flat_map(|s| s.server_legs.iter())
             .any(|r| r.leg.target_trait.as_deref() == Some("C") && r.leg.payload.as_ref().and_then(|p| p.get_path("v")).is_some());
-        assert!(reaches_c, "{order:?}: no leg for C with its payload ({posted:?})");
+        assert!(reaches_c, "{order:?}: no leg for C with its payload ({:?})", seed_leg_targets(&mount));
+        assert!(mount.hops.iter().any(|h| h.leg.target_trait.as_deref() == Some("C")), "{order:?}: the leg to C leaves as a hop");
+    }
+}
+
+#[test]
+fn control_a_server_seed_of_a_client_cascade_mount_posts_its_own_lifecycle_leg_and_a_client_seed_posts_none_of_its_own() {
+    for order in [&["A", "B", "C"][..], &["C", "B", "A"], &["A", "C"]] {
+        let mount = client_cascade_mount(true, order);
+        let seeded: Vec<String> = mount.legs.iter().flat_map(|l| l.seeds.iter().map(|s| s.trait_name.clone())).collect();
+        assert!(seeded.contains(&"C".to_string()), "{order:?}: the host runs C's INIT ({seeded:?})");
+        assert!(!seeded.contains(&"B".to_string()), "{order:?}: the browser keeps B ({seeded:?})");
     }
 }
 
@@ -699,7 +693,7 @@ fn control_a_mount_seeds_client_only_cascade_that_reaches_a_pure_server_trait_po
 }
 
 /// The launchpad ci-status shape: `Board` (`[client]`) INIT emits LOAD; `Status` (`[client]`) idle->loading emits
-/// START (and SHOWN back to Board); `Retry` (optimistic, no server effect) answers START with ATTEMPT; `Status`
+/// START (and SHOWN back to Board); `Retry` (server, no server effect) answers START with ATTEMPT; `Status`
 /// loading->loading on ATTEMPT emits ASK to `Gh` (server), which fetches.
 fn client_retry_schema(server: bool) -> OrbitalSchema {
     let fetch: Vec<serde_json::Value> = if server { vec![json!(["fetch", "Person", {}])] } else { vec![] };
@@ -754,32 +748,72 @@ fn client_retry_mount(server: bool, order: &[&str]) -> orbital_core_runtime::emb
     k.dispatch_mount(&seeds, None, Value::Null).unwrap()
 }
 
+/// The server hop a `[client]` step delivers is posted at once; the trait only the host's answer reaches (`Gh`, asked by
+/// `Status` when the host's `ATTEMPT` folds) is posted by that fold, and a seeded server trait posts its own lifecycle leg.
 #[test]
-fn a_mount_cascade_through_a_client_trait_and_an_optimistic_retry_posts_the_server_leg() {
+fn a_mount_cascade_through_a_client_trait_and_a_server_retry_posts_the_server_hop() {
     let orders: [&[&str]; 4] = [&["Board"], &["Board", "Status", "Retry", "Gh"], &["Gh", "Retry", "Status", "Board"], &["Board", "Gh"]];
     for order in orders {
         let mount = client_retry_mount(true, order);
-        let posted: Vec<String> = mount.legs.iter().flat_map(|l| l.seeds.iter().map(|s| s.trait_name.clone())).collect();
-        let to_gh = mount.seeds.iter().flat_map(|s| s.server_legs.iter()).any(|r| r.leg.target_trait.as_deref() == Some("Gh") && r.leg.payload.as_ref().and_then(|p| p.get_path("q")).is_some());
-        assert!(to_gh && !mount.legs.is_empty(), "{order:?}: leg to Gh {to_gh}, posted {posted:?}");
+        let targets = seed_leg_targets(&mount);
+        assert!(targets.contains(&"Retry".to_string()), "{order:?}: no leg to Retry ({targets:?})");
+        assert!(mount.hops.iter().any(|h| h.leg.target_trait.as_deref() == Some("Retry")), "{order:?}: Retry's leg leaves as a hop");
+        assert_eq!(targets.contains(&"Gh".to_string()), order.contains(&"Gh"), "{order:?}: Gh is posted by its own seed only ({targets:?})");
     }
 }
 
-/// G-CROSS-862: `Retry` and `Gh` are server-run with no server effect; the host owns their state, so each hop a `[client]`
-/// step delivers is posted. With both `[client]` the cascade reaches no server-run trait and still posts nothing.
+fn host_answered_attempt() -> EventResponse {
+    use orbital_core_base::bus_event::{BusEventSource, EmittedEvent};
+    EventResponse {
+        success: true,
+        transitioned: true,
+        emitted_events: vec![EmittedEvent {
+            event: "ATTEMPT".to_string(),
+            payload: None,
+            source: Some(BusEventSource { orbital: Some("People".to_string()), r#trait: Some("Retry".to_string()), dispatched: Some(true), ..Default::default() }),
+        }],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn the_fold_of_the_hosts_attempt_posts_the_server_trait_the_client_step_asks() {
+    let k = EmbeddedKernel::new(client_retry_schema(true), "c1").unwrap();
+    k.mount(vec!["Board".to_string()]);
+    k.dispatch_mount(&[seed("Board")], None, Value::Null).unwrap();
+    let applied = k.apply_server_response(&host_answered_attempt(), &HashSet::new()).unwrap();
+    let to_gh = applied
+        .server_legs
+        .iter()
+        .any(|r| r.leg.target_trait.as_deref() == Some("Gh") && r.leg.payload.as_ref().and_then(|p| p.get_path("q")).is_some());
+    assert!(to_gh, "{:?}", applied.server_legs.iter().map(|r| &r.leg.target_trait).collect::<Vec<_>>());
+}
+
+#[test]
+fn control_an_answer_with_no_emit_posts_no_leg_to_gh() {
+    let k = EmbeddedKernel::new(client_retry_schema(true), "c1").unwrap();
+    k.mount(vec!["Board".to_string()]);
+    k.dispatch_mount(&[seed("Board")], None, Value::Null).unwrap();
+    let applied = k.apply_server_response(&EventResponse { success: true, ..Default::default() }, &HashSet::new()).unwrap();
+    assert!(applied.server_legs.is_empty());
+}
+
+/// G-CROSS-862: `Retry` and `Gh` are server-run, so the host owns their state and each hop a `[client]` step delivers
+/// is posted. With both `[client]` the cascade reaches no server-run trait and still posts nothing.
 #[test]
 fn control_a_mount_cascade_through_a_client_trait_and_a_retry_with_a_pure_server_trait_posts_each_hop() {
     for order in [&["Board"][..], &["Board", "Status", "Retry", "Gh"]] {
         let mount = client_retry_mount(false, order);
         let targets = seed_leg_targets(&mount);
-        assert!(targets.contains(&"Retry".to_string()) && targets.contains(&"Gh".to_string()), "{order:?}: {targets:?}");
+        assert!(targets.contains(&"Retry".to_string()), "{order:?}: {targets:?}");
+        assert_eq!(targets.contains(&"Gh".to_string()), order.contains(&"Gh"), "{order:?}: {targets:?}");
         let all_client = mount_of(with_client_traits(client_retry_schema(false), &["Retry", "Gh"]), order);
         assert!(all_client.legs.is_empty(), "{order:?}: {:?}", all_client.legs);
     }
 }
 
-/// `client_retry_schema` with `Gh` an optimistic client of `Http` (the server trait that fetches), as `GithubClient` is of
-/// `GithubHttp`: the ask reaches the server one emit later.
+/// `client_retry_schema` with `Gh` a server relay to `Http` (the server trait that fetches), as `GithubClient` is of
+/// `GithubHttp`: the ask reaches the fetching trait one emit later.
 fn client_retry_two_hop_schema(server: bool) -> OrbitalSchema {
     let mut schema = serde_json::to_value(client_retry_schema(false)).unwrap();
     let fetch: Vec<serde_json::Value> = if server { vec![json!(["fetch", "Person", {}])] } else { vec![] };
@@ -793,11 +827,6 @@ fn client_retry_two_hop_schema(server: bool) -> OrbitalSchema {
             "transitions": [
                 { "from": "idle", "to": "idle", "event": "INIT" },
                 { "from": "idle", "to": "idle", "event": "HTTP_SEND", "effects": fetch }] } }));
-    for t in schema["orbitals"][0]["traits"].as_array_mut().unwrap() {
-        if matches!(t["name"].as_str(), Some("Gh" | "Http" | "Retry")) {
-            t["dispatch"] = json!("optimistic");
-        }
-    }
     from_json_value(&schema).unwrap()
 }
 
@@ -818,7 +847,7 @@ fn permutations<'a>(items: &[&'a str]) -> Vec<Vec<&'a str>> {
 }
 
 #[test]
-fn a_mount_cascade_that_reaches_the_server_trait_through_an_optimistic_client_posts_the_leg() {
+fn a_mount_cascade_that_reaches_the_server_trait_through_a_server_relay_posts_the_leg() {
     let mut orders = permutations(&["Board", "Status", "Retry", "Gh", "Http"]);
     orders.push(vec!["Board"]);
     let mut silent = Vec::new();
@@ -831,27 +860,25 @@ fn a_mount_cascade_that_reaches_the_server_trait_through_an_optimistic_client_po
             .seeds
             .iter()
             .flat_map(|s| s.server_legs.iter())
-            .any(|r| matches!(r.leg.target_trait.as_deref(), Some("Gh" | "Http")));
-        if !reaches_server || mount.legs.is_empty() || mount.stateful_legs.is_empty() {
-            silent.push(format!("{} (legs {}, stateful {})", order.join(","), mount.legs.len(), mount.stateful_legs.len()));
+            .any(|r| matches!(r.leg.target_trait.as_deref(), Some("Retry" | "Gh" | "Http")));
+        if !reaches_server || (mount.legs.is_empty() && mount.hops.is_empty()) || mount.legs.len() != mount.stateful_legs.len() {
+            silent.push(format!("{} (legs {}, stateful {}, hops {})", order.join(","), mount.legs.len(), mount.stateful_legs.len(), mount.hops.len()));
         }
     }
     assert!(silent.is_empty(), "no leg to the server cascade for: {silent:?}");
 }
 
 #[test]
-fn control_a_mount_cascade_through_an_optimistic_client_with_no_server_trait_posts_nothing() {
+fn control_a_mount_cascade_through_a_server_relay_with_no_server_trait_posts_nothing() {
     for order in [&["Status", "Board", "Gh", "Http", "Retry"][..], &["Board"]] {
-        let k = EmbeddedKernel::new(client_retry_two_hop_schema(false), "c1").unwrap();
-        k.mount(order.iter().map(|t| t.to_string()).collect());
-        let seeds: Vec<MountSeed> = order.iter().map(|t| seed(t)).collect();
-        let mount = k.dispatch_mount(&seeds, None, Value::Null).unwrap();
+        let mount = mount_of(with_client_traits(client_retry_two_hop_schema(false), &["Retry", "Gh", "Http"]), order);
         assert!(mount.legs.is_empty(), "{order:?}: {:?}", mount.legs);
+        assert!(mount.seeds.iter().all(|s| s.server_legs.is_empty()), "{order:?}");
     }
 }
 
 /// The launchpad finder shape: `Find` (`[client]`) INIT emits MATCH; `Match` (server, no server effect of its own)
-/// hears it and emits SOURCES; `Sources` (optimistic) answers SOURCES with an `os/getenv` ask (or, with `ask` off, a
+/// hears it and emits SOURCES; `Sources` (server) answers SOURCES with an `os/getenv` ask (or, with `ask` off, a
 /// pure set).
 fn client_to_pure_server_hop_schema(ask: bool) -> OrbitalSchema {
     let sources: Vec<serde_json::Value> = if ask {
@@ -877,7 +904,7 @@ fn client_to_pure_server_hop_schema(ask: bool) -> OrbitalSchema {
                     "transitions": [
                         { "from": "idle", "to": "idle", "event": "INIT" },
                         { "from": "idle", "to": "sourcing", "event": "MATCH", "effects": [["emit", "SOURCES", {}]] }] } },
-                { "name": "Sources", "linkedEntity": "Run", "dispatch": "optimistic",
+                { "name": "Sources", "linkedEntity": "Run",
                   "listens": [{ "event": "SOURCES", "triggers": "SOURCES", "source": { "kind": "trait", "trait": "Match" } }],
                   "stateMachine": {
                     "states": [{ "name": "idle", "isInitial": true }, { "name": "envs" }],
@@ -892,43 +919,40 @@ fn client_to_pure_server_hop_schema(ask: bool) -> OrbitalSchema {
     .unwrap()
 }
 
-/// EXEC-DIST-2 + EXEC-DIST-10: the host runs the cascade a client-only INIT starts through a server hop to an `os` ask:
-/// the hop is the leg with its payload, or, when the hop and the asker run in later seeds, the client-only seed is
-/// replayed with the mount.
+/// EXEC-DIST-2: the hop a client-only INIT delivers to a server trait the mount does not seed is posted with its payload;
+/// a seeded server trait posts its own lifecycle leg, and the host runs the rest of the cascade from there.
 #[test]
 fn a_client_init_that_reaches_a_server_hop_before_an_os_ask_posts_the_hop_as_the_leg() {
-    let mut wrong = Vec::new();
+    let mount = mount_of(client_to_pure_server_hop_schema(true), &["Find"]);
+    let to_match = mount
+        .seeds
+        .iter()
+        .flat_map(|s| s.server_legs.iter())
+        .any(|r| r.leg.target_trait.as_deref() == Some("Match") && r.leg.payload.as_ref().and_then(|p| p.get_path("q")).is_some());
+    assert!(to_match, "{:?}", seed_leg_targets(&mount));
+}
+
+#[test]
+fn control_a_client_init_whose_server_traits_are_all_seeded_posts_their_lifecycle_legs() {
     for order in permutations(&["Find", "Match", "Sources"]) {
         let k = EmbeddedKernel::new(client_to_pure_server_hop_schema(true), "c1").unwrap();
         k.mount(order.iter().map(|t| t.to_string()).collect());
         let seeds: Vec<MountSeed> = order.iter().map(|t| seed(t)).collect();
         let mount = k.dispatch_mount(&seeds, None, Value::Null).unwrap();
-        let targets: Vec<Option<String>> = mount.seeds.iter().flat_map(|s| s.server_legs.iter()).map(|r| r.leg.target_trait.clone()).collect();
-        let to_match = mount
-            .seeds
-            .iter()
-            .flat_map(|s| s.server_legs.iter())
-            .any(|r| r.leg.target_trait.as_deref() == Some("Match") && r.leg.payload.as_ref().and_then(|p| p.get_path("q")).is_some());
-        let seeds_of = |legs: &[orbital_core_runtime::embed::wire::MountLegWire]| -> Vec<String> {
-            legs.iter().flat_map(|l| l.seeds.iter().map(|s| s.trait_name.clone())).collect()
-        };
-        let (stateful, carried) = (seeds_of(&mount.stateful_legs), seeds_of(&mount.legs));
-        let replays_find = stateful.contains(&"Find".to_string()) && carried.contains(&"Find".to_string());
-        if !to_match && !replays_find {
-            wrong.push(format!("{}: legs {targets:?}, stateful seeds {stateful:?}, carried seeds {carried:?}", order.join(",")));
-        }
+        let posted: Vec<String> = mount.legs.iter().flat_map(|l| l.seeds.iter().map(|s| s.trait_name.clone())).collect();
+        let want: Vec<String> = order.iter().filter(|t| **t != "Find").map(|t| t.to_string()).collect();
+        assert!(want.iter().all(|t| posted.contains(t)), "{order:?}: {posted:?}");
     }
-    assert!(wrong.is_empty(), "the server hop is not the leg: {wrong:#?}");
 }
 
 /// G-CROSS-862: `Match` is server-run, so the hop a `[client]` INIT delivers to it is the host's even when its chain does
-/// only pure work. With `Match` `[client]` nothing reaches a server-run trait and nothing is posted.
+/// only pure work. With `Match` and `Sources` `[client]` nothing reaches a server-run trait and nothing is posted.
 #[test]
 fn control_a_client_init_whose_server_hop_chain_does_pure_work_posts_the_hop() {
     for order in permutations(&["Find", "Match", "Sources"]) {
         let mount = mount_of(client_to_pure_server_hop_schema(false), &order);
         assert!(seed_leg_targets(&mount).contains(&"Match".to_string()), "{order:?}: {:?}", seed_leg_targets(&mount));
-        let all_client = mount_of(with_client_traits(client_to_pure_server_hop_schema(false), &["Match"]), &order);
+        let all_client = mount_of(with_client_traits(client_to_pure_server_hop_schema(false), &["Match", "Sources"]), &order);
         assert!(all_client.seeds.iter().all(|s| s.server_legs.is_empty()), "{order:?}: {:?}", all_client.legs);
     }
 }
@@ -1025,36 +1049,50 @@ fn route_page() -> serde_json::Value {
     json!({ "name": "Linked", "path": "/:id", "traits": [{ "ref": "Link" }, { "ref": "Home" }, { "ref": "Data" }] })
 }
 
-/// EXEC-DIST-10 + EXEC-ENDPOINT-3a: the host leaves `Home`'s steps to the browser, so its replay of `Link` never reaches
-/// `Data`; the hop the client computed is posted after the mount, in every seed order.
+/// EXEC-ENDPOINT-3a: the host leaves `Home`'s steps to the browser, so the server work the browser's own cascade reaches
+/// (`Data`, which no seed of the mount runs) is posted as its own leg from the seed that started it.
 #[test]
 fn a_mount_posts_the_server_hop_a_browser_run_trait_delivered_as_its_own_leg() {
     let mut wrong = Vec::new();
-    for order in permutations(&["Link", "Home", "Data"]) {
+    for order in permutations(&["Link", "Home"]) {
         let mount = browser_chain_mount(route_page(), false, &order);
-        let hops: Vec<(Option<String>, String)> = mount.hops.iter().map(|h| (h.leg.target_trait.clone(), h.leg.event.clone())).collect();
-        if hops != vec![(Some("Data".to_string()), "LOAD".to_string())] {
-            wrong.push(format!("{}: hops {hops:?}", order.join(",")));
+        let posted: Vec<(Option<String>, String)> = mount.seeds.iter().flat_map(|w| w.server_legs.iter()).map(|r| (r.leg.target_trait.clone(), r.leg.event.clone())).collect();
+        if posted != vec![(Some("Data".to_string()), "LOAD".to_string())] {
+            wrong.push(format!("{}: legs {posted:?}", order.join(",")));
         }
     }
     assert!(wrong.is_empty(), "the hop is not posted: {wrong:#?}");
 }
 
 #[test]
-fn control_a_hop_the_seed_emits_straight_to_is_the_replays_and_posts_no_hop() {
+fn control_a_mount_that_seeds_the_server_trait_posts_its_lifecycle_leg() {
     for order in permutations(&["Link", "Home", "Data"]) {
-        let mount = browser_chain_mount(route_page(), true, &order);
-        assert!(mount.hops.is_empty(), "{order:?}: {:?}", mount.hops);
-        assert!(!mount.legs.is_empty(), "{order:?}: the replay still posts");
+        let mount = browser_chain_mount(route_page(), false, &order);
+        let seeded: Vec<String> = mount.legs.iter().flat_map(|l| l.seeds.iter().map(|s| s.trait_name.clone())).collect();
+        assert!(seeded.contains(&"Data".to_string()), "{order:?}: {seeded:?}");
     }
 }
 
+/// P-071: the host never replays a browser step, so a seed's emit straight to `Data` is a hop too, posted once.
 #[test]
-fn control_a_client_trait_on_no_route_is_the_hosts_and_posts_no_hop() {
+fn control_a_hop_the_seed_emits_straight_to_is_posted_once_after_the_mount() {
+    for order in permutations(&["Link", "Home", "Data"]) {
+        let mount = browser_chain_mount(route_page(), true, &order);
+        let hops: Vec<(Option<String>, String)> = mount.hops.iter().map(|h| (h.leg.target_trait.clone(), h.leg.event.clone())).collect();
+        assert_eq!(hops, vec![(Some("Data".to_string()), "LOAD".to_string())], "{order:?}");
+        assert!(!mount.legs.is_empty(), "{order:?}: Data's own INIT still posts");
+    }
+}
+
+/// P-071: a browser that mounts `[client]` traits steps them wherever they are placed; the host runs none of them from
+/// this mount, so their delivery to `Data` is a hop on a boot page as on a route page.
+#[test]
+fn control_a_client_trait_on_no_route_posts_its_hop_as_on_a_route() {
     let boot = json!({ "name": "Work", "path": "", "protocol": "boot", "traits": [{ "ref": "Link" }, { "ref": "Home" }, { "ref": "Data" }] });
     for order in permutations(&["Link", "Home", "Data"]) {
         let mount = browser_chain_mount(boot.clone(), false, &order);
-        assert!(mount.hops.is_empty(), "{order:?}: {:?}", mount.hops);
+        let hops: Vec<(Option<String>, String)> = mount.hops.iter().map(|h| (h.leg.target_trait.clone(), h.leg.event.clone())).collect();
+        assert_eq!(hops, vec![(Some("Data".to_string()), "LOAD".to_string())], "{order:?}");
     }
 }
 
@@ -1107,8 +1145,11 @@ fn mount_announce_schema() -> OrbitalSchema {
 }
 
 fn announce_mount(route: Option<&str>) -> orbital_core_runtime::embed::wire::MountWire {
+    announce_mount_of(route, &["Nav", "Pusher", "Watch", "Data"])
+}
+
+fn announce_mount_of(route: Option<&str>, order: &[&str]) -> orbital_core_runtime::embed::wire::MountWire {
     let k = EmbeddedKernel::new(mount_announce_schema(), "c1").unwrap();
-    let order = ["Nav", "Pusher", "Watch", "Data"];
     k.mount(order.iter().map(|t| t.to_string()).collect());
     let seeds: Vec<MountSeed> = order.iter().map(|t| seed(t)).collect();
     k.dispatch_route_mount_crumbed(route, Some("Seven"), &seeds, None, Value::Null).unwrap()
@@ -1116,7 +1157,7 @@ fn announce_mount(route: Option<&str>) -> orbital_core_runtime::embed::wire::Mou
 
 #[test]
 fn g_orbital_core_146_a_browser_kernel_delivers_mount_to_the_client_route_traits_it_runs() {
-    let mount = announce_mount(Some("/docs/7"));
+    let mount = announce_mount_of(Some("/docs/7"), &["Nav", "Pusher", "Watch"]);
     let announced = mount.announced.expect("the browser kernel announced the route");
     assert_eq!(announced.response.states.get("Nav").map(String::as_str), Some("seen"), "the [client] listener ran with the page payload");
     assert_eq!(announced.response.states.get("Pusher").map(String::as_str), Some("seen"));
@@ -1124,6 +1165,18 @@ fn g_orbital_core_146_a_browser_kernel_delivers_mount_to_the_client_route_traits
     assert_eq!(targets, vec![(Some("Data".to_string()), "LOAD".to_string())], "the server work a [client] listener's emit reaches is posted");
     let nav = mount.seeds.iter().find(|w| w.seed.trait_name == "Nav").unwrap();
     assert_eq!(nav.response.states.get("Nav").map(String::as_str), Some("seen"), "the seed ran after the announce, from the state it left");
+}
+
+/// P-071: the announce's delivery to a mounted server trait still awaiting its INIT leaves at once, naming it awaiting so
+/// the host holds it until that INIT runs there.
+#[test]
+fn control_a_server_trait_awaiting_its_init_is_posted_the_announces_emit_named_awaiting() {
+    let announced = announce_mount(Some("/docs/7")).announced.expect("announced");
+    let data: Vec<&orbital_core_runtime::effects::response::EventRequest> =
+        announced.server_legs.iter().map(|r| &r.leg).filter(|l| l.target_trait.as_deref() == Some("Data")).collect();
+    assert_eq!(data.len(), 1, "{:?}", announced.server_legs.iter().map(|r| &r.leg.target_trait).collect::<Vec<_>>());
+    let awaiting = data[0].payload.as_ref().and_then(|p| p.get("_awaitingInit")).and_then(|a| a.as_array().map(|a| a.iter().filter_map(|t| t.as_str().map(str::to_string)).collect::<Vec<_>>()));
+    assert!(awaiting.is_some_and(|a| a.contains(&"Data".to_string())), "{:?}", data[0].payload);
 }
 
 #[test]
@@ -1256,7 +1309,7 @@ fn focus_schema(display_effects: serde_json::Value) -> OrbitalSchema {
             "entity": { "name": "View", "persistence": "runtime",
                 "fields": [{ "name": "id", "type": "string" }, { "name": "focus", "type": "string" }] },
             "traits": [
-                { "name": "Display", "linkedEntity": "View", "dispatch": "optimistic",
+                { "name": "Display", "linkedEntity": "View", "dispatch": "client",
                   "listens": [{ "event": "LOADED", "triggers": "ARRIVED", "source": { "kind": "trait", "trait": "Data" } }],
                   "stateMachine": {
                     "states": [{ "name": "loading", "isInitial": true }, { "name": "ready" }],
@@ -1292,16 +1345,16 @@ fn carried_focus(rows: &Option<ValueMap>) -> Option<String> {
         .map(str::to_string)
 }
 
-/// EXEC-DIST-10: the host cascades the data seed's emit into Display, a seed the browser ran and posted nothing for; the
-/// mount leg carries the row Display's INIT wrote, or the host's report of Display folds its defaults over it.
+/// EXEC-DIST-10: the host runs no copy of a `[client]` seed, so the mount leg posts only the server seed and carries no
+/// row of Display, whatever its INIT wrote.
 #[test]
-fn a_mount_leg_carries_the_row_a_browser_run_seed_wrote_for_the_host_cascade() {
+fn a_mount_leg_posts_only_the_server_seed_and_carries_no_row_of_a_browser_run_seed() {
     let mount = focus_mount(json!([["set", "@entity.focus", "@payload.person"]]));
     assert!(mount.failed.is_none(), "{:?}", mount.failed);
     assert_eq!(mount.legs.len(), 1, "{:?}", mount.legs);
-    assert_eq!(carried_focus(&mount.legs[0].leg.entity_by_trait).as_deref(), Some("Ana"));
-    // A stateful host is posted the seed itself and runs its INIT with the mount payload.
-    assert!(mount.stateful_legs[0].seeds.iter().any(|s| s.trait_name == "Display"), "{:?}", mount.stateful_legs[0].seeds);
+    assert_eq!(carried_focus(&mount.legs[0].leg.entity_by_trait), None);
+    let stateful: Vec<&str> = mount.stateful_legs[0].seeds.iter().map(|s| s.trait_name.as_str()).collect();
+    assert_eq!(stateful, vec!["Data"]);
 }
 
 #[test]
@@ -1407,25 +1460,33 @@ fn route_query_posted(route_q: bool, order: &[&str], stateful: bool) -> (Vec<Str
     (seeded, responder_leg)
 }
 
-/// EXEC-DIST-2 + EXEC-DIST-10: a mount seed whose own step needs no server but whose cascade reaches server work the
-/// host's replay of the other seeds does not reach is posted (its replay is the leg), or that work leaves as its own
-/// leg with its payload; otherwise the host never asks Responder and the page shows nothing.
+/// EXEC-DIST-2: every server-aware seed is posted for the host to run, so the host asks Responder itself.
 #[test]
-fn a_mount_posts_the_route_seed_whose_emit_reaches_a_server_responder() {
+fn a_mount_posts_every_server_seed_so_the_host_asks_the_responder() {
     for stateful in [true, false] {
         for order in [&["Route", "Search", "Responder"][..], &["Search", "Responder", "Route"][..], &["Route", "Responder", "Search"][..]] {
-            let (seeded, responder_leg) = route_query_posted(true, order, stateful);
-            assert!(
-                seeded.contains(&"Route".to_string()) || responder_leg,
-                "stateful={stateful} {order:?}: the host gets no way to ask Responder (seeds {seeded:?})"
-            );
+            let (seeded, _) = route_query_posted(true, order, stateful);
+            let mut sorted = seeded.clone();
+            sorted.sort();
+            assert_eq!(sorted, vec!["Responder".to_string(), "Route".to_string(), "Search".to_string()], "stateful={stateful} {order:?}: {seeded:?}");
         }
     }
 }
 
+/// A `[client]` `Route` whose INIT emits Q reaches the server `Search` as a leg with the payload; one that emits nothing posts none.
 #[test]
-fn control_a_route_seed_that_emits_nothing_is_not_posted() {
-    let (seeded, responder_leg) = route_query_posted(false, &["Route", "Search", "Responder"], false);
-    assert!(!seeded.contains(&"Route".to_string()), "{seeded:?}");
-    assert!(!responder_leg);
+fn a_client_route_seed_whose_emit_reaches_a_server_listener_posts_the_leg() {
+    let mount = mount_of(with_client_traits(route_query_schema(true), &["Route"]), &["Route"]);
+    let to_search = mount
+        .seeds
+        .iter()
+        .flat_map(|s| s.server_legs.iter())
+        .any(|r| r.leg.target_trait.as_deref() == Some("Search") && r.leg.payload.as_ref().and_then(|p| p.get_path("q")).is_some());
+    assert!(to_search, "{:?}", seed_leg_targets(&mount));
+}
+
+#[test]
+fn control_a_client_route_seed_that_emits_nothing_posts_nothing() {
+    let mount = mount_of(with_client_traits(route_query_schema(false), &["Route"]), &["Route"]);
+    assert!(mount.legs.is_empty() && mount.seeds.iter().all(|s| s.server_legs.is_empty()), "{:?}", mount.legs);
 }

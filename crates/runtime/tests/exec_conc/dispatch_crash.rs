@@ -58,10 +58,18 @@ fn program() -> OrbitalSchema {
 }
 
 fn plain_program() -> OrbitalSchema {
+    plain_program_of(None)
+}
+
+fn plain_program_of(dispatch: Option<&str>) -> OrbitalSchema {
+    let mut plain = step("Plain", json!([["set", "@entity.plain", "yes"]]));
+    if let Some(dispatch) = dispatch {
+        plain["dispatch"] = json!(dispatch);
+    }
     from_json_value(&json!({ "name": "dispatch-crash-plain", "typeContractVersion": 1, "orbitals": [{
         "name": "Work",
         "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "plain", "type": "string" }] },
-        "traits": [step("Plain", json!([["set", "@entity.plain", "yes"]]))],
+        "traits": [plain],
         "pages": [] }] }))
     .unwrap()
 }
@@ -334,7 +342,7 @@ fn a_request_to_the_embedded_server_that_panics_answers_an_error_and_the_server_
 
 #[test]
 fn a_dispatch_of_the_embedded_client_kernel_that_panics_answers_an_error_and_it_serves_the_next() {
-    let client = EmbeddedKernel::new(plain_program(), "viewer").unwrap();
+    let client = EmbeddedKernel::new(plain_program_of(Some("client")), "viewer").unwrap();
     let armed = Arc::new(AtomicBool::new(true));
     client.kernel().set_dispatch_observer(Some(observer(&armed)));
     let ran = catch_unwind(AssertUnwindSafe(|| client.dispatch("Plain", None, "GO", Value::Null)));

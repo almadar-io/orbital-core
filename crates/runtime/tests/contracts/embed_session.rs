@@ -4,7 +4,6 @@
 
 use orbital_core_base::json_value::{from_json_str, from_json_value};
 use orbital_core_runtime::embed::{parse_theme_mode, EmbeddedKernel};
-use orbital_core_runtime::kernel::TraitSnapshot;
 use {orbital_core_runtime::effects::response::EventResponse, orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::value::Value as CoreValue};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -71,14 +70,6 @@ impl Session {
                     from_json_value(&step["alreadyDelivered"]).unwrap();
                 let already: HashSet<(String, String)> = already.into_iter().collect();
                 let result = self.kernel.apply_server_response(&response, &already);
-                self.report(result)
-            }
-            "restore" => {
-                let snapshot: Result<TraitSnapshot, String> =
-                    from_json_value(&step["snapshot"])
-                        .map_err(|e| format!("parse snapshot_json: {e}"));
-                let result =
-                    snapshot.map(|snap| self.kernel.restore(&s("trait"), entity.as_deref(), snap));
                 self.report(result)
             }
             "tick" => {
@@ -158,7 +149,7 @@ fn every_script_matches_the_c_abi_golden() {
         .map(|e| e.unwrap().path())
         .collect();
     scripts.sort();
-    assert_eq!(scripts.len(), 6);
+    assert_eq!(scripts.len(), 5);
     let update = std::env::var("ORB_UPDATE_EMBED_GOLDEN").is_ok();
     for path in scripts {
         let script = read_json(&path);
@@ -185,9 +176,9 @@ fn every_script_matches_the_c_abi_golden() {
 
 #[test]
 fn control_a_changed_step_breaks_the_golden() {
-    let mut script = read_json(&embed_dir().join("scripts/rollback.json"));
-    let golden = read_json(&embed_dir().join("golden/rollback.json"));
-    script["steps"][2]["event"] = json!("INIT");
+    let mut script = read_json(&embed_dir().join("scripts/basic-entity.json"));
+    let golden = read_json(&embed_dir().join("golden/basic-entity.json"));
+    script["steps"][5]["event"] = json!("INIT");
     assert_ne!(Value::Array(run_script(&script)), golden);
 }
 

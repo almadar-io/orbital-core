@@ -1,71 +1,24 @@
 //! The one leg sequence of a client kernel: post each planned leg, revive a session the host ended and post the leg
-//! again, fold each answer, post the legs a fold owes, fetch the frames a fold found missing, and roll back a refused
-//! optimistic dispatch. It never waits: each step asks for the answer to one post, and whoever holds the transport
+//! again, fold each answer, post the legs a fold owes, and fetch the frames a fold found missing. It never waits: each step asks for the answer to one post, and whoever holds the transport
 //! answers it (a blocking bridge in place, or a host through the client port).
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use super::{ClientKernel, Sent};
+use super::ClientKernel;
 use crate::client::bridge::{plan_reseed, resync_leg, PlannedLeg, ReseedPlan, SessionHeld};
 use crate::client::http::BridgeError;
 use crate::effects::response::{EventRequest, EventResponse, TransitionRejection};
-use crate::kernel::TraitSnapshot;
 use std::collections::{HashSet, VecDeque};
 
 /// A host's answer to one post: its response, or why there is none.
 pub(crate) type Answer = Result<EventResponse, BridgeError>;
-
-/// What undoes a dispatch's local work when its host refuses it.
-#[derive(Debug, Clone)]
-pub(crate) enum Undo {
-    /// The flight's predictions drop: every frame its cascade wrote and every state it moved (EXEC-DIST-3).
-    Prediction(u64),
-    /// Each trait goes back to the snapshot taken before its seed ran.
-    Restore(Vec<(String, TraitSnapshot)>),
-}
-
-impl Undo {
-    /// Undo the dispatch's local work; what that repainted, for the host to paint: the states restored and, for a
-    /// dropped prediction, the frames written back. The bound traits it left stale are the caller's to repaint.
-    fn run(&self, client: &ClientKernel) -> EventResponse {
-        let turn = client.embedded.kernel().program_turn();
-        let mut undone = EventResponse { success: false, ..Default::default() };
-        match self {
-            Undo::Prediction(layer) => {
-                let rolled = turn.drop_prediction(*layer);
-                undone.frames = rolled.frames;
-                undone.states = rolled.states.into_iter().collect();
-            }
-            Undo::Restore(snapshots) => {
-                for (trait_name, snapshot) in snapshots {
-                    if !snapshot.state.is_empty() {
-                        undone.states.insert(trait_name.clone(), snapshot.state.clone());
-                    }
-                    turn.restore_trait(trait_name, None, snapshot.clone());
-                }
-            }
-        }
-        undone
-    }
-}
-
-/// What a planned leg the host fails or refuses does (the web's `sendLegs` flags).
-#[derive(Debug, Clone)]
-pub(crate) enum Refusal {
-    /// Its answer folds as any other.
-    Fold,
-    /// It rolls back and its refusal is the answer: an optimistic dispatch.
-    RollBack(Undo),
-    /// It rolls back, its refusal folds and the next leg goes: a mount group.
-    RollBackAndFold(Undo),
-}
 
 /// One step of a leg sequence.
 pub(crate) enum Step {
     /// Post `leg` to `orbital` and hand the answer back.
     Post { orbital: String, leg: EventRequest },
     /// The sequence is over.
-    Done(Result<Sent, BridgeError>),
+    Done(Result<EventResponse, BridgeError>),
 }
 
 /// Where posting one request stands: first try, the reseed legs after the host ended the session, or the retries.
@@ -115,7 +68,7 @@ impl Posting {
                 };
                 if answer.success || !plan.legs[at].fold_only_on_success {
                     let none = HashSet::new();
-                    if let Err(e) = client.embedded.apply_server_response_since(&answer, &none, None) {
+                    if let Err(e) = client.embedded.apply_server_response_since(&answer, &none) {
                         return Posted::Answered(Err(BridgeError::Server(e)));
                     }
                 }
@@ -148,7 +101,7 @@ impl Posting {
 
 /// What the request being posted is for.
 enum Purpose {
-    Leg { orbital: String, already: Vec<(String, String)>, owned: bool, client_id: Option<String> },
+    Leg { orbital: String, already: Vec<(String, String)>, client_id: Option<String> },
     Resync { rerender: bool },
 }
 
@@ -161,10 +114,8 @@ pub(crate) enum Folds {
 
 /// A dispatch's legs, posted in order, each answer folded (the web's `sendLegs`).
 pub(crate) struct Legs {
-    queue: VecDeque<(PlannedLeg, bool)>,
-    refusal: Refusal,
+    queue: VecDeque<PlannedLeg>,
     settled: EventResponse,
-    layer: Option<u64>,
     posting: Option<(Posting, Purpose)>,
     folds: Folds,
     /// Each fold's addition, in order, when the folds stream.
@@ -176,9 +127,8 @@ pub(crate) struct Legs {
 }
 
 impl Legs {
-    /// `legs` posted with `refusal` for what the host refuses, folded per `folds` into `settled` under the flight `layer`
-    /// (none: a push).
-    pub(crate) fn new(legs: Vec<PlannedLeg>, refusal: Refusal, settled: EventResponse, layer: Option<u64>, folds: Folds) -> Self {
+    /// `legs` posted, folded per `folds` into `settled`.
+    pub(crate) fn new(legs: Vec<PlannedLeg>, settled: EventResponse, folds: Folds) -> Self {
         // Streamed, what was settled before the first post goes out ahead of the folds it leads to.
         let (settled, folded) = match folds {
             Folds::Settle => (settled, Vec::new()),
@@ -188,10 +138,8 @@ impl Legs {
             }
         };
         Self {
-            queue: legs.into_iter().map(|leg| (leg, true)).collect(),
-            refusal,
+            queue: legs.into(),
             settled,
-            layer,
             posting: None,
             folds,
             folded,
@@ -235,7 +183,7 @@ impl Legs {
         settled: EventResponse,
         folds: Folds,
     ) -> (Self, Step) {
-        let mut legs = Self::new(Vec::new(), Refusal::Fold, settled, None, folds);
+        let mut legs = Self::new(Vec::new(), settled, folds);
         let step = legs.fetch_frames(client, orbital, client_id, since, false);
         (legs, step)
     }
@@ -257,7 +205,7 @@ impl Legs {
             }
             Posted::Answered(answer) => {
                 let then = match purpose {
-                    Purpose::Leg { orbital, already, owned, client_id } => self.leg_answered(client, orbital, already, owned, client_id, answer),
+                    Purpose::Leg { orbital, already, client_id } => self.leg_answered(client, orbital, already, client_id, answer),
                     Purpose::Resync { rerender } => self.frames_answered(client, answer, rerender),
                 };
                 match then {
@@ -276,13 +224,13 @@ impl Legs {
     }
 
     fn next_leg(&mut self, client: &ClientKernel) -> Step {
-        let Some((planned, owned)) = self.queue.pop_front() else {
-            return Step::Done(Ok(Sent::Folded(std::mem::take(&mut self.settled))));
+        let Some(planned) = self.queue.pop_front() else {
+            return Step::Done(Ok(std::mem::take(&mut self.settled)));
         };
         let sent = if planned.keeps_state { planned.leg } else { client.embedded.stateful_leg(planned.leg) };
         let client_id = sent.client_id.clone();
         let orbital = planned.orbital;
-        let purpose = Purpose::Leg { orbital: orbital.clone(), already: planned.already_delivered, owned, client_id };
+        let purpose = Purpose::Leg { orbital: orbital.clone(), already: planned.already_delivered, client_id };
         self.post(orbital, sent, purpose)
     }
 
@@ -292,53 +240,21 @@ impl Legs {
         client: &ClientKernel,
         orbital: String,
         already: Vec<(String, String)>,
-        owned: bool,
         client_id: Option<String>,
         answer: Answer,
     ) -> Option<Step> {
         let turn = client.embedded.kernel().program_turn();
-        let refusal = if owned { self.refusal.clone() } else { Refusal::Fold };
         let answer = match answer {
             Ok(answer) => answer,
-            Err(e) => {
-                if let Refusal::RollBack(undo) | Refusal::RollBackAndFold(undo) = &refusal {
-                    let mut undone = undo.run(client);
-                    // With no response to carry it, a settling caller leaves the repaint for the next one.
-                    if self.folds == Folds::Stream {
-                        undone.fold_rerenders(&turn.rerender_stale());
-                        self.folded.push(undone);
-                    }
-                }
-                return Some(Step::Done(Err(e)));
-            }
+            Err(e) => return Some(Step::Done(Err(e))),
         };
-        if !answer.success {
-            match refusal {
-                Refusal::RollBack(undo) => {
-                    let undone = undo.run(client);
-                    let mut refused = answer;
-                    carry_undone(&mut refused, undone);
-                    refused.fold_rerenders(&turn.rerender_stale());
-                    return Some(Step::Done(Ok(Sent::Refused(refused))));
-                }
-                Refusal::RollBackAndFold(undo) => {
-                    let undone = undo.run(client);
-                    self.add(undone);
-                    self.settled.success = false;
-                    if answer.error.is_some() {
-                        self.settled.error = answer.error.clone();
-                    }
-                }
-                Refusal::Fold => {}
-            }
-        }
         let already: HashSet<(String, String)> = already.into_iter().collect();
-        let mut folded = match client.fold(&answer, &already, self.layer) {
+        let mut folded = match client.fold(&answer, &already) {
             Ok(folded) => folded,
             Err(e) => return Some(Step::Done(Err(e))),
         };
         self.surfaced.append(&mut folded.surfaced);
-        self.queue.extend(folded.owed.into_iter().map(|routed| (PlannedLeg::follow_on(routed), false)));
+        self.queue.extend(folded.owed.into_iter().map(PlannedLeg::follow_on));
         if let Some(resync) = folded.resync {
             self.add(folded.addition);
             return Some(self.fetch_frames(client, &orbital, client_id, resync.since, true));
@@ -364,7 +280,7 @@ impl Legs {
         };
         let mut addition = None;
         if answer.success {
-            match client.fold(&answer, &HashSet::new(), None) {
+            match client.fold(&answer, &HashSet::new()) {
                 Ok(mut folded) => {
                     self.surfaced.append(&mut folded.surfaced);
                     addition = Some(folded.addition);
@@ -381,17 +297,4 @@ impl Legs {
         }
         None
     }
-}
-
-/// `undone`'s repaint carried on the refused answer `refused`: its restored states, its frames and its rerenders.
-fn carry_undone(refused: &mut EventResponse, mut undone: EventResponse) {
-    if let Some(frames) = undone.frames.take() {
-        match refused.frames.as_mut() {
-            Some(held) => held.ops.extend(frames.ops),
-            None => refused.frames = Some(frames),
-        }
-    }
-    let error = refused.error.clone();
-    refused.append_fold(undone);
-    refused.error = error;
 }

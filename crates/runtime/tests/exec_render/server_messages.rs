@@ -8,7 +8,11 @@ use {orbital_core_runtime::effects::response::{EventRequest, EventResponse}, orb
 use serde_json::json;
 
 fn schema() -> OrbitalSchema {
-    from_json_value(&json!({
+    schema_of(None)
+}
+
+fn schema_of(dispatch: Option<&str>) -> OrbitalSchema {
+    let mut program = json!({
         "name": "site",
         "locales": ["en", "ar"],
         "typeContractVersion": 1, "orbitals": [{
@@ -27,12 +31,19 @@ fn schema() -> OrbitalSchema {
                 }
             }]
         }]
-    }))
-    .unwrap()
+    });
+    if let Some(dispatch) = dispatch {
+        program["orbitals"][0]["traits"][0]["dispatch"] = json!(dispatch);
+    }
+    from_json_value(&program).unwrap()
 }
 
 fn with_messages() -> OrbitalSchema {
-    let mut program = schema();
+    with_messages_of(None)
+}
+
+fn with_messages_of(dispatch: Option<&str>) -> OrbitalSchema {
+    let mut program = schema_of(dispatch);
     program.messages = Some(from_json_value(&json!({
         "en": { "site:hero.title": "Hello", "site:posts.count": "{{n}} posts" },
         "ar": { "site:hero.title": "مرحبا", "site:posts.count": "{{n}} منشورات" }
@@ -136,7 +147,7 @@ fn client_init(kernel: &orbital_core_runtime::embed::EmbeddedKernel) -> EventRes
 
 #[test]
 fn the_client_role_paints_the_programs_messages_in_the_page_locale() {
-    let kernel = orbital_core_runtime::embed::EmbeddedKernel::new(with_messages(), "c1").unwrap();
+    let kernel = orbital_core_runtime::embed::EmbeddedKernel::new(with_messages_of(Some("client")), "c1").unwrap();
     kernel.set_viewer_locale(Some("ar".into())).unwrap();
     let page = serde_json::to_string(&client_init(&kernel).client_effects()).unwrap();
     assert!(page.contains("مرحبا"), "{page}");
@@ -145,7 +156,7 @@ fn the_client_role_paints_the_programs_messages_in_the_page_locale() {
 
 #[test]
 fn control_a_client_role_on_a_program_without_messages_paints_null_not_the_key() {
-    let kernel = orbital_core_runtime::embed::EmbeddedKernel::new(schema(), "c1").unwrap();
+    let kernel = orbital_core_runtime::embed::EmbeddedKernel::new(schema_of(Some("client")), "c1").unwrap();
     let response = client_init(&kernel);
     let children = painted_children(&response);
     assert_eq!(children[0]["content"], serde_json::Value::Null, "{children:?}");

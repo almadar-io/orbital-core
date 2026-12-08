@@ -302,7 +302,7 @@ impl ClientCore {
     /// dispatch mode steps in the browser, else the server's (as [`Self::seed_trait`]).
     pub fn seed_rows(&self, reader: &str, entity_type: &str, rows: Vec<Value>) -> Result<(), String> {
         let kernel = self.kernel().ok_or_else(|| "this core has no client kernel to seed".to_string())?;
-        if kernel.embedded().dispatch_mode(reader)?.steps_in_browser(true) {
+        if kernel.embedded().dispatch_mode(reader)?.steps_in_browser() {
             return kernel.seed(entity_type, rows);
         }
         let bridge = self.bridge().ok_or_else(|| format!("{reader} is stepped by a server, and this core has none"))?;
@@ -319,7 +319,7 @@ impl ClientCore {
     ) -> Result<(), String> {
         let kernel = self.kernel().ok_or_else(|| "this core has no client kernel to seed".to_string())?;
         kernel.seed_trait(trait_name, from, entity)?;
-        if kernel.embedded().dispatch_mode(trait_name)?.steps_in_browser(true) {
+        if kernel.embedded().dispatch_mode(trait_name)?.steps_in_browser() {
             return Ok(());
         }
         let bridge = self.bridge().ok_or_else(|| format!("{trait_name} is stepped by a server, and this core has none"))?;

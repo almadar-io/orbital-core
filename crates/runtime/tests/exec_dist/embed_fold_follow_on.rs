@@ -158,7 +158,7 @@ fn control_a_fold_that_delegates_nothing_has_no_legs() {
 
 #[test]
 fn the_delegated_effects_of_a_fold_do_not_ride_the_next_dispatch() {
-    let k = kernel(false);
+    let k = kernel(true);
     fold(&k);
     let next = k
         .dispatch("InvoiceList", None, "NOTE", Value::Null)
@@ -167,6 +167,17 @@ fn the_delegated_effects_of_a_fold_do_not_ride_the_next_dispatch() {
         next.server_legs.is_empty(),
         "a state-only arm owes the host no delegated work"
     );
+}
+
+#[test]
+fn control_a_server_traits_dispatch_posts_only_its_own_leg_after_a_fold() {
+    let k = kernel(false);
+    fold(&k);
+    let next = k
+        .dispatch("InvoiceList", None, "NOTE", Value::Null)
+        .unwrap();
+    let posted: Vec<_> = next.server_legs.iter().map(|r| (r.leg.event.as_str(), r.leg.target_trait.as_deref())).collect();
+    assert_eq!(posted, vec![("NOTE", Some("InvoiceList"))], "the fold's own effects do not ride along");
 }
 
 /// A client-run `Pager` hears the host's `ANSWERED` and asks again; `Fetcher` (server data) hears the ask in the fold.
@@ -362,7 +373,7 @@ fn host_answered_resolve(k: &EmbeddedKernel, seeded: &[&str]) -> String {
         emitted_events: vec![EmittedEvent {
             event: "VM_RESOLVE".to_string(),
             payload: None,
-            source: Some(BusEventSource { r#trait: Some("Match".to_string()), ..Default::default() }),
+            source: Some(BusEventSource { orbital: Some("Finder".to_string()), r#trait: Some("Match".to_string()), ..Default::default() }),
         }],
         ..Default::default()
     };
@@ -416,7 +427,7 @@ fn host_read() -> EventResponse {
         emitted_events: vec![EmittedEvent {
             event: "FIGURES_READ".to_string(),
             payload: Some(from_json_value(&json!({ "count": 3 })).unwrap()),
-            source: Some(BusEventSource { r#trait: Some("Fetcher".to_string()), ..Default::default() }),
+            source: Some(BusEventSource { orbital: Some("Home".to_string()), r#trait: Some("Fetcher".to_string()), ..Default::default() }),
         }],
         ..Default::default()
     }

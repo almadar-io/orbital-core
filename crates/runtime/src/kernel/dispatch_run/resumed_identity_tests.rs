@@ -42,7 +42,7 @@ fn program(deferred_store: bool, framed: bool) -> orbital_core_base::schema::typ
     let answerer = if framed {
         json!([
             { "name": "Llm", "entity": runtime("Call"),
-              "traits": [{ "name": "Answerer", "linkedEntity": "Call",
+              "traits": [{ "name": "Answerer", "owner": "program", "linkedEntity": "Call",
                   "listens": [
                       { "event": "ASK", "triggers": "OPEN", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Viewer", "trait": "Desk" } },
                       { "event": "REPLY", "triggers": "REPLY", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Socket", "trait": "Svc" } }],
@@ -52,7 +52,7 @@ fn program(deferred_store: bool, framed: bool) -> orbital_core_base::schema::typ
                       { "from": "open", "to": "idle", "event": "REPLY", "effects": [["emit", "BUILT", {}]] }] } }],
               "pages": [{ "name": "LlmBoot", "path": "", "protocol": "boot", "traits": [{ "ref": "Answerer" }] }] },
             { "name": "Socket", "entity": runtime("Wire"),
-              "traits": [{ "name": "Svc", "linkedEntity": "Wire",
+              "traits": [{ "name": "Svc", "owner": "program", "linkedEntity": "Wire",
                   "emits": [{ "event": "REPLY", "scope": "external", "payloadSchema": keyed() }],
                   "stateMachine": { "states": [state("ready")], "transitions": [
                       { "from": "ready", "to": "ready", "event": "FRAME", "effects": [["emit", "REPLY", { "key": "@payload.key" }]] }] } }],
@@ -61,7 +61,7 @@ fn program(deferred_store: bool, framed: bool) -> orbital_core_base::schema::typ
     } else {
         json!([
         { "name": "Llm", "entity": runtime("Call"),
-          "traits": [{ "name": "Answerer", "linkedEntity": "Call",
+          "traits": [{ "name": "Answerer", "owner": "program", "linkedEntity": "Call",
               "listens": [{ "event": "ASK", "triggers": "CALL", "source": { "kind": "orbital", "orbital": "Viewer", "trait": "Desk" } }],
               "emits": [{ "event": "BUILT", "scope": "external", "payloadSchema": [] }],
               "stateMachine": { "states": [state("ready")],
@@ -83,13 +83,13 @@ fn program(deferred_store: bool, framed: bool) -> orbital_core_base::schema::typ
           "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Desk" }] }] },
         { "name": "Notes", "entity": { "name": "Note", "persistence": "persistent", "store": "Rows",
               "fields": [{ "name": "id", "type": "string" }, { "name": "ownerId", "type": "string" }] },
-          "traits": [{ "name": "Writer", "linkedEntity": "Note",
+          "traits": [{ "name": "Writer", "owner": "program", "linkedEntity": "Note",
               "listens": [{ "event": "BUILT", "triggers": "WRITE", "source": { "kind": "orbital", "orbital": "Llm", "trait": "Answerer" } }],
               "stateMachine": { "states": [state("ready")], "transitions": [
                   { "from": "ready", "to": "ready", "event": "WRITE", "effects": [["persist", "create", "Note", { "id": "n1", "ownerId": "@user.id" }]] }] } }],
           "pages": [{ "name": "NotesBoot", "path": "", "protocol": "boot", "traits": [{ "ref": "Writer" }] }] },
         { "name": "Rows", "entity": { "name": "Mirror", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }, batch] },
-          "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
+          "traits": [{ "name": "RowsDriver", "owner": "program", "linkedEntity": "Mirror",
               "stateMachine": { "states": [state("ready")],
                   "events": [{ "key": "ROWS_WRITE", "name": "ROWS_WRITE" }, { "key": "HOLD", "name": "HOLD", "input": true }],
                   "transitions": driver } }],
@@ -259,7 +259,7 @@ fn deadline_program(in_completion: bool) -> orbital_core_base::schema::types::Or
                   { "from": "idle", "to": "asking", "event": "GO", "effects": [["emit", "ASK", { "key": "@payload.key" }]] }] } }],
           "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Desk" }] }] },
         { "name": "Llm", "entity": { "name": "Call", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "dueAt", "type": "string" }] },
-          "traits": [{ "name": "Answerer", "linkedEntity": "Call",
+          "traits": [{ "name": "Answerer", "owner": "program", "linkedEntity": "Call",
               "listens": [{ "event": "ASK", "triggers": "CALL", "source": { "kind": "orbital", "orbital": "Viewer", "trait": "Desk" } }],
               "stateMachine": { "states": [state("ready"), { "name": "waiting" }, { "name": "armed" }, { "name": "fired" }],
                   "events": [{ "key": "HOLD", "name": "HOLD", "input": true }],
@@ -380,7 +380,7 @@ fn reply_program(held: bool) -> orbital_core_base::schema::types::OrbitalSchema 
                   { "from": "asking", "to": "heard", "event": "HEARD" }] } }],
           "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Desk" }] }] },
         { "name": "Llm", "entity": { "name": "Call", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-          "traits": [{ "name": "Answerer", "linkedEntity": "Call",
+          "traits": [{ "name": "Answerer", "owner": "program", "linkedEntity": "Call",
               "listens": [{ "event": "ASK", "triggers": "CALL", "source": { "kind": "orbital", "orbital": "Viewer", "trait": "Desk" } }],
               "emits": [{ "event": "BUILT", "scope": "external", "payloadSchema": [] }],
               "stateMachine": { "states": [state("ready")], "events": [{ "key": "HOLD", "name": "HOLD", "input": true }], "transitions": transitions } }],

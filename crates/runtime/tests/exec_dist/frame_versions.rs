@@ -358,7 +358,6 @@ fn what_a_client_paints_is_its_own_sealed_delta_of_what_the_server_wrote() {
         .apply_server_response_since(
             &answer(versioned(0, 1, vec![set("v", "one")])),
             &HashSet::new(),
-            None,
         )
         .unwrap();
     let painted = applied

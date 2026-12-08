@@ -148,12 +148,8 @@ fn a_held_ask_a_client_front_forwards_off_client_leaves_as_its_own_leg() {
         })
         .collect();
     assert!(
-        legs.contains(&(
-            "ASK_MAP".to_string(),
-            Some("Desk".to_string()),
-            Some("Board".to_string())
-        )),
-        "the forward must reach the host: {legs:?}"
+        legs.iter().any(|(_, target, _)| target.as_deref() == Some("Desk")),
+        "the forward must reach the host as a leg of the `[client]` front: {legs:?}"
     );
 }
 
@@ -180,7 +176,7 @@ fn mount_seed(t: &str) -> orbital_core_runtime::effects::MountSeed {
     }
 }
 
-fn mounted_desk_hops(server_source: serde_json::Value) -> Vec<(String, Option<String>)> {
+fn mounted_desk_posts(server_source: serde_json::Value) -> Vec<(String, Option<String>)> {
     let k =
         orbital_core_runtime::embed::EmbeddedKernel::new(held_schema(server_source), "c1").unwrap();
     k.mount(vec!["Board".to_string(), "Desk".to_string()]);
@@ -195,23 +191,21 @@ fn mounted_desk_hops(server_source: serde_json::Value) -> Vec<(String, Option<St
         .hops
         .iter()
         .map(|h| (h.leg.event.clone(), h.leg.target_trait.clone()))
+        .chain(mount.legs.iter().map(|l| (l.leg.event.clone(), l.leg.target_trait.clone())))
         .collect()
 }
 
-/// EXEC-DIST-2 at mount: the held ask a `[client]` front answers with an off-client forward is a hop of its own, never
-/// taken for the front's INIT replay (the host never runs the held delivery).
+/// EXEC-DIST-2 at mount: the held ask a `[client]` front answers with an off-client forward is server work of the
+/// front's own step, so the mount posts the front to the host.
 #[test]
-fn a_mount_posts_the_held_ask_a_client_front_forwards_off_client_as_a_hop() {
-    let hops = mounted_desk_hops(any());
-    assert!(
-        hops.contains(&("ASK_MAP".to_string(), Some("Desk".to_string()))),
-        "{hops:?}"
-    );
+fn a_mount_posts_the_held_ask_a_client_front_forwards_off_client() {
+    let posts = mounted_desk_posts(any());
+    assert!(posts.iter().any(|(_, target)| target.as_deref() == Some("Desk")), "{posts:?}");
 }
 
 #[test]
-fn control_a_mount_whose_held_ask_reaches_no_server_orbital_posts_no_hop() {
-    assert!(mounted_desk_hops(json!({ "kind": "trait", "trait": "Elsewhere" })).is_empty());
+fn control_a_mount_whose_held_ask_reaches_no_server_orbital_posts_nothing() {
+    assert!(mounted_desk_posts(json!({ "kind": "trait", "trait": "Elsewhere" })).is_empty());
 }
 
 /// The kflow fold: the host answers the front's map ask (`MAP_RESULT`); the front's own `NEXT` then forwards its queued
@@ -384,7 +378,7 @@ fn control_a_client_listener_of_a_host_answer_that_emits_nothing_off_client_hand
 /// EXEC-DIST-2b: only the host knows the viewer. A step of a trait the browser does not own outright (not `[client]`)
 /// whose guard reads `@user` is the host's to decide, so the browser posts it even when its effects are browser work
 /// (a signed-in redirect: `INIT` when signed in → `navigate`). `guarded` adds the `@user` guard.
-fn viewer_guard_legs(guarded: bool) -> Vec<(String, Option<String>)> {
+fn viewer_guard_legs(guarded: bool, dispatch: &str) -> Vec<(String, Option<String>)> {
     let init = if guarded {
         json!([{ "from": "idle", "to": "idle", "event": "INIT", "guard": ["!=", "@user.role", "anonymous"], "effects": [["navigate", "/home"]] },
                { "from": "idle", "to": "idle", "event": "INIT", "guard": ["=", "@user.role", "anonymous"] }])
@@ -395,7 +389,7 @@ fn viewer_guard_legs(guarded: bool) -> Vec<(String, Option<String>)> {
         "name": "App", "typeContractVersion": 1,
         "orbitals": [{ "name": "Landing",
             "entity": { "name": "View", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-            "traits": [{ "name": "SignedIn", "linkedEntity": "View",
+            "traits": [{ "name": "SignedIn", "linkedEntity": "View", "dispatch": dispatch,
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": init } }],
             "pages": [{ "name": "Landing", "path": "/", "traits": [{ "ref": "SignedIn" }] },
                       { "name": "Home", "path": "/home", "traits": [] }] }]
@@ -408,13 +402,19 @@ fn viewer_guard_legs(guarded: bool) -> Vec<(String, Option<String>)> {
 
 #[test]
 fn a_browser_posts_a_step_whose_guard_reads_the_viewer() {
-    let legs = viewer_guard_legs(true);
+    let legs = viewer_guard_legs(true, "server");
     assert!(legs.contains(&("INIT".to_string(), Some("SignedIn".to_string()))), "{legs:?}");
 }
 
 #[test]
+fn a_browser_posts_a_server_step_even_when_it_reads_no_viewer_because_the_host_holds_its_state() {
+    let legs = viewer_guard_legs(false, "server");
+    assert_eq!(legs, vec![("INIT".to_string(), Some("SignedIn".to_string()))]);
+}
+
+#[test]
 fn control_a_step_that_reads_no_viewer_and_does_only_browser_work_posts_nothing() {
-    assert!(viewer_guard_legs(false).is_empty(), "{:?}", viewer_guard_legs(false));
+    assert!(viewer_guard_legs(false, "client").is_empty(), "{:?}", viewer_guard_legs(false, "client"));
 }
 
 /// EXEC-DIST-2b on a listener: a `[client]` dock emits an ask that a host trait hears and decides on `@user` (a chat
@@ -470,7 +470,7 @@ fn control_a_listener_step_that_reads_no_viewer_and_only_emits_is_the_hosts_when
 /// What a browser applies of its own for a step the host decides on the viewer: the traits whose `navigate` it
 /// painted, and the legs it posted. `guarded` makes the anonymous arm (the one a browser, which has no viewer, takes) the
 /// step that navigates.
-fn viewer_guard_navigations(guarded: bool) -> (Vec<String>, Vec<(String, Option<String>)>) {
+fn viewer_guard_navigations(guarded: bool, dispatch: &str) -> (Vec<String>, Vec<(String, Option<String>)>) {
     let init = if guarded {
         json!([{ "from": "idle", "to": "idle", "event": "INIT", "guard": ["=", "@user.role", "anonymous"], "effects": [["navigate", "/welcome"]] },
                { "from": "idle", "to": "idle", "event": "INIT", "guard": ["!=", "@user.role", "anonymous"], "effects": [["navigate", "/home"]] }])
@@ -481,7 +481,7 @@ fn viewer_guard_navigations(guarded: bool) -> (Vec<String>, Vec<(String, Option<
         "name": "App", "typeContractVersion": 1,
         "orbitals": [{ "name": "Landing",
             "entity": { "name": "View", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-            "traits": [{ "name": "SignedIn", "linkedEntity": "View",
+            "traits": [{ "name": "SignedIn", "linkedEntity": "View", "dispatch": dispatch,
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": init } }],
             "pages": [{ "name": "Landing", "path": "/", "traits": [{ "ref": "SignedIn" }] },
                       { "name": "Home", "path": "/home", "traits": [] },
@@ -507,21 +507,21 @@ fn navigated_by(response: &orbital_core_runtime::effects::response::EventRespons
 
 #[test]
 fn a_browser_that_posts_a_step_whose_guard_reads_the_viewer_applies_none_of_its_navigation() {
-    let (navigated, legs) = viewer_guard_navigations(true);
+    let (navigated, legs) = viewer_guard_navigations(true, "server");
     assert!(legs.contains(&("INIT".to_string(), Some("SignedIn".to_string()))), "{legs:?}");
     assert!(navigated.is_empty(), "{navigated:?}");
 }
 
 #[test]
 fn control_a_step_that_reads_no_viewer_keeps_its_own_navigation_in_the_browser() {
-    let (navigated, legs) = viewer_guard_navigations(false);
+    let (navigated, legs) = viewer_guard_navigations(false, "client");
     assert!(legs.is_empty(), "{legs:?}");
     assert_eq!(navigated, vec!["SignedIn".to_string()]);
 }
 
 /// The listener twin: a `[client]` dock's ask is heard by a host keeper that decides on `@user`; the keeper's anonymous
 /// arm navigates (a refusal's redirect), a keeper that reads no viewer navigates the same way.
-fn viewer_guard_listener_navigations(guarded: bool) -> (Vec<String>, Vec<(String, Option<String>)>) {
+fn viewer_guard_listener_navigations(guarded: bool, keeper: Option<&str>) -> (Vec<String>, Vec<(String, Option<String>)>) {
     let send = if guarded {
         json!([{ "from": "ready", "to": "ready", "event": "SEND", "guard": ["=", "@user.role", "anonymous"], "effects": [["navigate", "/signin"]] },
                { "from": "ready", "to": "ready", "event": "SEND", "guard": ["!=", "@user.role", "anonymous"], "effects": [["emit", "SEND_TAKEN", {}]] }])
@@ -536,7 +536,7 @@ fn viewer_guard_listener_navigations(guarded: bool) -> (Vec<String>, Vec<(String
                 "stateMachine": { "states": [{ "name": "open", "isInitial": true }],
                     "transitions": [{ "from": "open", "to": "open", "event": "TYPE", "effects": [["emit", "ASK_SEND", {}]] }] },
                 "emits": [{ "event": "ASK_SEND", "scope": "external" }] },
-              { "name": "Keeper", "linkedEntity": "Talk", "dispatch": null,
+              { "name": "Keeper", "linkedEntity": "Talk", "dispatch": keeper,
                 "listens": [{ "event": "ASK_SEND", "triggers": "SEND", "source": { "kind": "any" } }],
                 "stateMachine": { "states": [{ "name": "ready", "isInitial": true }], "transitions": send },
                 "emits": [{ "event": "SEND_TAKEN", "scope": "internal" }] }],
@@ -553,19 +553,26 @@ fn viewer_guard_listener_navigations(guarded: bool) -> (Vec<String>, Vec<(String
 
 #[test]
 fn a_browser_that_posts_a_listener_step_whose_guard_reads_the_viewer_applies_none_of_its_navigation() {
-    let (navigated, legs) = viewer_guard_listener_navigations(true);
+    let (navigated, legs) = viewer_guard_listener_navigations(true, None);
     assert!(legs.contains(&("SEND".to_string(), Some("Keeper".to_string()))), "{legs:?}");
     assert!(navigated.is_empty(), "{navigated:?}");
 }
 
 #[test]
-fn control_a_server_run_listener_step_that_reads_no_viewer_keeps_its_own_navigation_in_the_browser() {
-    let (navigated, legs) = viewer_guard_listener_navigations(false);
+fn control_a_server_listener_step_that_reads_no_viewer_is_the_hosts_and_applies_none_of_its_navigation() {
+    let (navigated, legs) = viewer_guard_listener_navigations(false, None);
     assert_eq!(legs, vec![("SEND".to_string(), Some("Keeper".to_string()))]);
+    assert!(navigated.is_empty(), "{navigated:?}");
+}
+
+#[test]
+fn control_a_client_listener_step_keeps_its_own_navigation_in_the_browser() {
+    let (navigated, legs) = viewer_guard_listener_navigations(false, Some("client"));
+    assert!(legs.is_empty(), "{legs:?}");
     assert_eq!(navigated, vec!["Keeper".to_string()]);
 }
 
-/// The kflow delete shape (G-CROSS-894): a confirmation (`[optimistic]`) answers its own button, and a `[client]` grid
+/// The kflow delete shape (G-CROSS-894): a confirmation (`[client]`) answers its own button, and a `[client]` grid
 /// that listens to that answer asks a worker only the host hears. The grid's ask is server work of its own and leaves as
 /// a leg beside the confirmation's, never dropped (EXEC-DIST-2).
 fn confirmed_schema(server_source: serde_json::Value) -> OrbitalSchema {
@@ -579,7 +586,7 @@ fn confirmed_schema(server_source: serde_json::Value) -> OrbitalSchema {
             "name": "Dash",
             "entity": { "name": "Board", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [{
-                "name": "Confirm", "linkedEntity": "Board", "dispatch": "optimistic",
+                "name": "Confirm", "linkedEntity": "Board", "dispatch": "client",
                 "stateMachine": {
                     "states": [{ "name": "idle", "isInitial": true }],
                     "transitions": [{ "from": "idle", "to": "idle", "event": "CONFIRM", "effects": [["render-ui", "modal", null]] }]
@@ -614,13 +621,13 @@ fn confirmed_legs(server_source: serde_json::Value) -> Vec<(String, Option<Strin
 }
 
 #[test]
-fn a_client_traits_ask_heard_from_an_optimistic_step_leaves_as_its_own_leg() {
+fn a_client_traits_ask_heard_from_a_client_step_leaves_as_its_own_leg() {
     let legs = confirmed_legs(any());
     assert!(legs.iter().any(|(_, target)| target.as_deref() == Some("Grid")), "the grid's ask must reach the host: {legs:?}");
 }
 
 #[test]
-fn control_an_optimistic_step_whose_listener_asks_nothing_the_host_hears_leaves_only_its_own_leg() {
+fn control_a_client_step_whose_listener_asks_nothing_the_host_hears_leaves_only_its_own_leg() {
     let legs = confirmed_legs(json!({ "kind": "trait", "trait": "Elsewhere" }));
     assert!(legs.iter().all(|(_, target)| target.as_deref() != Some("Grid")), "{legs:?}");
 }

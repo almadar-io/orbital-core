@@ -1443,7 +1443,6 @@ impl KernelCompletionSink {
         let Some(kernel) = self.owner_turn() else { return };
         let requester = self.requesters.lock().remove(key).map(|(requester, _, _)| requester).unwrap_or_default();
         let _work = requester.store_call.as_ref().map(|frame| kernel.store_calls.booked(frame, key));
-        let requester = program_wide_requester(&kernel, site, requester);
         if requester.session().is_some_and(|session| kernel.session_ended(session)) {
             return;
         }
@@ -1461,17 +1460,6 @@ fn in_lineage(parked: &ParkedCompletion, lineage: &Arc<crate::kernel::mount_barr
 
 fn holds_session(requester: &Requester, session: &str) -> bool {
     requester.session() == Some(session) || requester.asker() == Some(session)
-}
-
-/// A completion routed to a trait mounted only on a `boot` endpoint runs in the program session, its one instance's
-/// session, whatever session asked; the asking client still receives its result (EXEC-DIST-9).
-fn program_wide_requester(kernel: &RuntimeKernel, site: &CallSite, requester: Arc<Requester>) -> Arc<Requester> {
-    if requester.session().is_none() || !kernel.program_wide(&site.trait_name) {
-        return requester;
-    }
-    let asker = requester.asker_held().or_else(|| requester.session_held());
-    let context = requester.context.stepping_as(None, asker.clone(), asker.is_none() && requester.lineage.is_none());
-    Arc::new(Requester { client_id: requester.client_id.clone(), lineage: requester.lineage.clone(), store_call: requester.store_call.clone(), context, receiver: requester.receiver.clone() })
 }
 
 impl KernelCompletionSink {
@@ -1513,7 +1501,6 @@ impl KernelCompletionSink {
         let (requester, ticket, _running) = self.requester_of(key, context, failed);
         // Answered once this completion has run, whatever it did: the last of a parked call's work ends the call.
         let _work = requester.store_call.as_ref().map(|frame| kernel.store_calls.booked(frame, key));
-        let requester = program_wide_requester(&kernel, site, requester);
         // A session that ended owns nothing to step: its completion is dropped, as a message to an ended owner is.
         if requester.session().is_some_and(|session| kernel.session_ended(session)) {
             tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %site.trait_name, key, session = ?requester.session(), "completion:session-ended");
@@ -2320,7 +2307,7 @@ mod tests {
             "orbitals": [{
                 "name": "Jobs",
                 "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-                "traits": [{ "name": "Bg", "linkedEntity": "Job",
+                "traits": [{ "name": "Bg", "linkedEntity": "Job", "owner": "program",
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                         { "from": "idle", "to": "idle", "event": "DONE", "effects": [] }] } }],
                 "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Bg" }] }]
@@ -2329,9 +2316,9 @@ mod tests {
         .expect("a program")
     }
 
-    // EXEC-FIELD-3: a completion routed to a program-wide trait steps in the program session, asked by the session that deferred it.
+    // EXEC-FIELD-3: a completion steps with the requester that asked: a viewer's ask routed to a `[program]` trait still reads that viewer as `@user`.
     #[test]
-    fn a_completion_routed_to_a_program_wide_trait_reads_the_session_that_asked_as_user() {
+    fn a_completion_asked_from_a_viewer_step_and_routed_to_a_program_trait_steps_as_that_viewer() {
         let (sink, kernel, asked) = requester_sink();
         kernel.register_schema(boot_only_program()).expect("registered");
         {
@@ -2346,13 +2333,19 @@ mod tests {
         std::thread::spawn(move || completing.complete(&at, "k1", Ok(exited(0.0)))).join().expect("k1");
         let (event, client, ran_as) = asked.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
         assert_eq!((event.as_str(), client.as_deref()), ("DONE", Some("tab-1")));
-        assert_eq!(ran_as, Some(viewer_read("ada")), "the asking session's identity, not the program session's");
+        assert_eq!(ran_as, Some(viewer_read("ada")), "the asking viewer's identity");
     }
 
-    /// `Bg` (on a boot page, or on a route page when `on_boot` is false) creates an `Invite` row, which only a program step may
-    /// create (`@create server`), when its key completes as `DONE`.
-    fn server_row_program(on_boot: bool) -> orbital_core_base::schema::types::OrbitalSchema {
-        let page = if on_boot { serde_json::json!({ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Bg" }] }) } else { serde_json::json!({ "name": "Home", "path": "/", "traits": [{ "ref": "Bg" }] }) };
+    /// `Bg` (declared `[program]` on a boot page, or undeclared on a route page when `declared` is false) creates an `Invite`
+    /// row, which only a program step may create (`@create server`), when its key completes as `DONE`.
+    fn server_row_program(declared: bool) -> orbital_core_base::schema::types::OrbitalSchema {
+        let page = if declared { serde_json::json!({ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Bg" }] }) } else { serde_json::json!({ "name": "Home", "path": "/", "traits": [{ "ref": "Bg" }] }) };
+        let mut bg = serde_json::json!({ "name": "Bg", "linkedEntity": "Invite",
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                { "from": "idle", "to": "idle", "event": "DONE", "effects": [["persist", "create", "Invite", { "id": "i1", "name": "Ada" }]] }] } });
+        if declared {
+            bg["owner"] = serde_json::json!("program");
+        }
         from_json_value(&(serde_json::json!({
             "name": "App", "typeContractVersion": 1,
             "orbitals": [{
@@ -2360,9 +2353,7 @@ mod tests {
                 "entity": { "name": "Invite", "persistence": "runtime",
                     "access_waivers": { "create_server": "written only by the program's own steps" },
                     "fields": [{ "name": "id", "type": "string" }, { "name": "name", "type": "string" }] },
-                "traits": [{ "name": "Bg", "linkedEntity": "Invite",
-                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
-                        { "from": "idle", "to": "idle", "event": "DONE", "effects": [["persist", "create", "Invite", { "id": "i1", "name": "Ada" }]] }] } }],
+                "traits": [bg],
                 "pages": [page]
             }]
         })))
@@ -2370,13 +2361,13 @@ mod tests {
     }
 
     /// A key a signed-in viewer's dispatch deferred completes on `Bg`; answers the failures of the completion's run.
-    fn completion_failures(on_boot: bool) -> Vec<String> {
+    fn completion_failures(declared: bool) -> Vec<String> {
         use crate::config::KernelConfig;
         use orbital_core_base::effect_types::RuntimeEnvironment;
         use crate::entity_source::{EntitySource, InMemoryEntityCache};
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), KernelConfig::default());
-        kernel.register_schema(server_row_program(on_boot)).expect("registered");
+        kernel.register_schema(server_row_program(declared)).expect("registered");
         let handles = Arc::new(crate::os_host::OsHandles::default());
         let native = Arc::new(crate::native_host::NativeHost::new(
             store,
@@ -2408,14 +2399,15 @@ mod tests {
         ran.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched")
     }
 
-    // EXEC-FIELD-3: a completion routed to a program-wide trait is the program's own step, like the delivery that asked for it.
+    // EXEC-DIST-9, EXEC-FIELD-3: a completion is a step of the trait that asked; a `[program]` trait's every step is the program's.
     #[test]
-    fn a_completion_routed_to_a_boot_trait_is_a_program_step_whoever_asked() {
-        assert_eq!(completion_failures(true), Vec::<String>::new());
+    fn a_completion_routed_to_a_program_trait_is_a_program_step() {
+        let failures = completion_failures(true);
+        assert!(failures.is_empty(), "a `[program]` trait's completion may create a server row: {failures:?}");
     }
 
     #[test]
-    fn control_a_completion_routed_to_a_page_trait_stays_the_viewers_step() {
+    fn control_a_completion_asked_from_a_viewer_step_stays_the_viewers_step_on_an_undeclared_trait() {
         let failures = completion_failures(false);
         assert!(failures.iter().any(|f| f.contains("denied") || f.contains("Denied")), "a viewer step may not create a server row: {failures:?}");
     }
@@ -2440,7 +2432,7 @@ mod tests {
             }, {
                 "name": "Jobs",
                 "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-                "traits": [{ "name": "Bg", "linkedEntity": "Job",
+                "traits": [{ "name": "Bg", "linkedEntity": "Job", "owner": "program",
                     "listens": [{ "event": "FWD", "triggers": "WORK", "source": { "kind": "orbital", "orbital": "Main", "trait": "Panel" } }],
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                         { "from": "idle", "to": "idle", "event": "WORK", "effects": [["os/wait", 7, { "key": "up-1", "emit": { "success": "DONE" } }]] },
@@ -2523,7 +2515,7 @@ mod tests {
     // EXEC-DIST-9 (owner ruling 2026-11-25, G-ORBITAL-CORE-240): a program-wide trait's completion that a viewer asked for
     // steps that viewer's instance of a per-session trait it reaches, not the program session's.
     #[test]
-    fn a_program_wide_completion_steps_the_askers_instance_of_a_page_trait() {
+    fn a_completion_asked_from_a_program_step_steps_the_askers_instance_of_a_page_trait() {
         let (sink, kernel, ran, deferred) = panel_seen_sink();
         let key = upload_asked_by(&kernel, &deferred);
         complete_bg(&sink, key);
@@ -2566,7 +2558,7 @@ mod tests {
             }, {
                 "name": "Jobs",
                 "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "stamp", "type": "string", "default": "", "update": { "server": "stamped by the writer" } }] },
-                "traits": [{ "name": "Bg", "linkedEntity": "Job",
+                "traits": [{ "name": "Bg", "linkedEntity": "Job", "owner": "program",
                     "listens": [{ "event": "FWD", "triggers": "WORK", "source": { "kind": "orbital", "orbital": "Main", "trait": "Panel" } }],
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                         { "from": "idle", "to": "idle", "event": "WORK", "effects": work },
@@ -2625,9 +2617,9 @@ mod tests {
         bg_refusals(&outcomes)
     }
 
-    // G-CROSS-892: a program-wide trait's step is a program-session step before and after its keyed ask.
+    // G-CROSS-892: a `[program]` trait's step is a program-session step before and after its keyed ask: the completion inherits the asking step's role.
     #[test]
-    fn a_program_wide_traits_completion_may_write_a_server_only_field() {
+    fn a_completion_asked_from_a_program_traits_program_step_may_write_a_server_only_field() {
         let (sink, kernel, ran, deferred) = stamping_sink(stamping_program(true));
         let refused = go_as_a_viewer(&kernel);
         assert_eq!(refused, Vec::<String>::new(), "the step that made the row");
@@ -2637,7 +2629,7 @@ mod tests {
     }
 
     #[test]
-    fn control_a_program_wide_traits_first_step_writes_a_server_only_field() {
+    fn control_a_program_traits_first_step_writes_a_server_only_field() {
         let (_sink, kernel, _ran, deferred) = stamping_sink(stamping_program(false));
         let refused = go_as_a_viewer(&kernel);
         assert_eq!(refused, Vec::<String>::new());
@@ -2661,11 +2653,9 @@ mod tests {
 
     /// The session the completion of `key` steps in: `dispatch_completion` enters its requester's context on a turn of
     /// its own, so the requester the ask booked is the session the run reads (the done callback is given no turn).
-    fn ran_in(sink: &Arc<KernelCompletionSink>, kernel: &RuntimeKernel, key: &str, trait_name: &str) -> Option<String> {
+    fn ran_in(sink: &Arc<KernelCompletionSink>, key: &str) -> Option<String> {
         let requester = sink.requesters.lock().get(key).map(|(requester, _, _)| Arc::clone(requester)).expect("the ask booked a requester");
-        let mut at = site(Some("DONE"), None);
-        at.trait_name = trait_name.to_string();
-        program_wide_requester(kernel, &at, requester).session().map(str::to_string)
+        requester.session().map(str::to_string)
     }
 
     fn substrate_ask(key: String, trait_name: &str) -> IoRequest {
@@ -2692,7 +2682,7 @@ mod tests {
             let scope = sink.begin_dispatch_for(Some("tab-1"));
             assert!(matches!(scope.answer(&deferred, &substrate_ask(key.clone(), "Http")), IoAnswer::ServiceDeferred));
         }
-        let session = ran_in(&sink, &kernel, &key, "Http");
+        let session = ran_in(&sink, &key);
         settle_on_a_thread(&sink, key, "Http");
         let (event, client) = ran.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
         assert_eq!(event, "DONE");
@@ -2709,7 +2699,7 @@ mod tests {
             let scope = sink.begin_dispatch_for(Some("tab-1"));
             assert!(matches!(scope.answer(&deferred, &substrate_ask(key.clone(), "Panel")), IoAnswer::ServiceDeferred));
         }
-        let session = ran_in(&sink, &kernel, &key, "Panel");
+        let session = ran_in(&sink, &key);
         settle_on_a_thread(&sink, key, "Panel");
         let (_, client) = ran.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
         assert_eq!((client.as_deref(), session.as_deref()), (Some("tab-1"), Some("tab-1")));
@@ -2723,7 +2713,7 @@ mod tests {
             let scope = sink.begin_dispatch_as(Some("tab-1"), None, Some(Arc::from("tab-1")));
             assert!(matches!(scope.answer(&deferred, &substrate_ask("host-made".to_string(), "Panel")), IoAnswer::ServiceDeferred));
         }
-        let session = ran_in(&sink, &kernel, "host-made", "Panel");
+        let session = ran_in(&sink, "host-made");
         settle_on_a_thread(&sink, "host-made".to_string(), "Panel");
         ran.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
         assert_eq!(session.as_deref(), Some("tab-1"));
@@ -2739,7 +2729,7 @@ mod tests {
             let scope = sink.begin_dispatch_for(None);
             assert!(matches!(scope.answer(&deferred, &substrate_ask(key.clone(), "Panel")), IoAnswer::ServiceDeferred));
         }
-        let session = ran_in(&sink, &kernel, &key, "Panel");
+        let session = ran_in(&sink, &key);
         let held = keep.then_some(guard);
         settle_on_a_thread(&sink, key, "Panel");
         let dispatched = ran.recv_timeout(std::time::Duration::from_millis(500)).ok();

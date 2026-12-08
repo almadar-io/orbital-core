@@ -91,7 +91,7 @@ fn store_program() -> OrbitalSchema {
           "pages": [] },
         { "name": "Rows",
           "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-          "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
+          "traits": [{ "name": "RowsDriver", "owner": "program", "linkedEntity": "Mirror",
               "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
                   "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "WAITED", "name": "WAITED" }, { "key": "WAIT_FAILED", "name": "WAIT_FAILED" }],
                   "transitions": [
@@ -481,7 +481,7 @@ fn call_program() -> OrbitalSchema {
     }, {
         "name": "Back",
         "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "sum", "type": "number", "default": 0 }] },
-        "traits": [{ "name": "Line", "linkedEntity": "Job",
+        "traits": [{ "name": "Line", "owner": "program", "linkedEntity": "Job",
             "emits": [{ "event": "FINISH" }, { "event": "DONE", "scope": "external", "payloadSchema": [{ "name": "sum", "type": "number" }] }],
             "listens": [
                 { "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } },
@@ -824,7 +824,7 @@ fn owner_store_program() -> OrbitalSchema {
         { "name": "Back",
           "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "count", "type": "number", "default": 0 }] },
           "traits": [
-              { "name": "Sender", "linkedEntity": "Job",
+              { "name": "Sender", "owner": "program", "linkedEntity": "Job",
                 "emits": [{ "event": "POKE_BACK", "scope": "external", "payloadSchema": key },
                           { "event": "POKE_READ", "scope": "external", "payloadSchema": key },
                           { "event": "TOUCH", "scope": "external", "payloadSchema": key }],
@@ -832,7 +832,7 @@ fn owner_store_program() -> OrbitalSchema {
                     { "from": "idle", "to": "idle", "event": "SEND_BACK", "effects": [["emit", "POKE_BACK", { "key": "@payload.key" }]] },
                     { "from": "idle", "to": "idle", "event": "SEND_READ", "effects": [["emit", "POKE_READ", { "key": "@payload.key" }]] },
                     { "from": "idle", "to": "idle", "event": "SEND_TOUCH", "effects": [["emit", "TOUCH", { "key": "@payload.key" }]] }] } },
-              { "name": "Line", "linkedEntity": "Job",
+              { "name": "Line", "owner": "program", "linkedEntity": "Job",
                 "emits": [{ "event": "BACK", "scope": "external" }],
                 "listens": [
                     { "event": "POKE_BACK", "triggers": "POKE_BACK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Sender" } },
@@ -846,14 +846,14 @@ fn owner_store_program() -> OrbitalSchema {
                     { "from": "read", "to": "read", "event": "UNSEEN" },
                     { "from": "idle", "to": "touched", "event": "TOUCH" },
                     { "from": "idle", "to": "worked", "event": "WORK" }] } },
-              { "name": "Reader", "linkedEntity": "Job",
+              { "name": "Reader", "owner": "program", "linkedEntity": "Job",
                 "emits": [{ "event": "LOOKED", "scope": "external", "payloadSchema": [{ "name": "outcome", "type": "string" }] }],
                 "listens": [{ "event": "BACK", "triggers": "BACK", "source": { "kind": "trait", "trait": "Line" } }],
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                     { "from": "idle", "to": "idle", "event": "BACK", "effects": [fetch("Ticket", "t1", "SEEN")] },
                     { "from": "idle", "to": "idle", "event": "SEEN", "effects": [["emit", "LOOKED", { "outcome": "seen" }]] },
                     { "from": "idle", "to": "idle", "event": "UNSEEN", "effects": [["emit", "LOOKED", { "outcome": ["str/concat", "unseen: ", "@payload.error"] }]] }] } },
-              { "name": "Counter", "linkedEntity": "Job",
+              { "name": "Counter", "owner": "program", "linkedEntity": "Job",
                 "emits": [{ "event": "BUMPED", "scope": "external", "payloadSchema": [{ "name": "count", "type": "number" }] }],
                 "listens": [{ "event": "BUMP", "triggers": "BUMP", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
@@ -863,7 +863,7 @@ fn owner_store_program() -> OrbitalSchema {
           "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Sender" }, { "ref": "Line" }, { "ref": "Reader" }, { "ref": "Counter" }] }] },
         { "name": "Rows",
           "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-          "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
+          "traits": [{ "name": "RowsDriver", "owner": "program", "linkedEntity": "Mirror",
               "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
                   "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "WAITED", "name": "WAITED" }, { "key": "WAIT_FAILED", "name": "WAIT_FAILED" }],
                   "transitions": [
@@ -876,7 +876,7 @@ fn owner_store_program() -> OrbitalSchema {
           "pages": [{ "name": "Rows", "path": "", "protocol": "boot", "traits": [{ "ref": "RowsDriver" }] }] },
         { "name": "Quick",
           "entity": { "name": "Echo", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-          "traits": [{ "name": "QuickDriver", "linkedEntity": "Echo",
+          "traits": [{ "name": "QuickDriver", "owner": "program", "linkedEntity": "Echo",
               "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
                   "events": [{ "key": "ROW_READ", "name": "ROW_READ" }],
                   "transitions": [
@@ -1058,21 +1058,21 @@ fn called_store_program() -> OrbitalSchema {
         { "name": "Back",
           "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "count", "type": "number", "default": 0 }] },
           "traits": [
-              { "name": "Peeker", "linkedEntity": "Job",
+              { "name": "Peeker", "owner": "program", "linkedEntity": "Job",
                 "emits": [{ "event": "PEEKED", "scope": "external", "payloadSchema": outcome }],
                 "listens": [{ "event": "PEEK", "triggers": "PEEK", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                     { "from": "idle", "to": "idle", "event": "PEEK", "effects": [["fetch", "Ticket", { "id": "t1", "emit": { "success": "SEEN", "failure": "UNSEEN" } }]] },
                     { "from": "idle", "to": "idle", "event": "SEEN", "effects": [["emit", "PEEKED", { "outcome": "seen" }]] },
                     { "from": "idle", "to": "idle", "event": "UNSEEN", "effects": [["emit", "PEEKED", { "outcome": ["str/concat", "unseen: ", "@payload.error"] }]] }] } },
-              { "name": "Counter", "linkedEntity": "Job",
+              { "name": "Counter", "owner": "program", "linkedEntity": "Job",
                 "listens": [{ "event": "BUMP", "triggers": "BUMP", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                     { "from": "idle", "to": "idle", "event": "BUMP", "effects": [["set", "@entity.count", ["+", "@entity.count", 1]]] }] } }],
           "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Peeker" }, { "ref": "Counter" }] }] },
         { "name": "Rows",
           "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-          "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
+          "traits": [{ "name": "RowsDriver", "owner": "program", "linkedEntity": "Mirror",
               "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
                   "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "WAITED", "name": "WAITED" }, { "key": "WAIT_FAILED", "name": "WAIT_FAILED" }],
                   "transitions": [
@@ -1187,21 +1187,21 @@ fn claims_program() -> OrbitalSchema {
               "fields": [{ "name": "id", "type": "string" }, { "name": "owner", "type": "string" }, { "name": "by", "type": "string" }],
               "create_policy": ["=", "@entity.owner", "@user.id"] }],
           "traits": [
-              { "name": "Peeker", "linkedEntity": "Job",
+              { "name": "Peeker", "owner": "program", "linkedEntity": "Job",
                 "emits": [{ "event": "PEEKED", "scope": "external", "payloadSchema": [{ "name": "outcome", "type": "string" }] }],
                 "listens": [{ "event": "PEEK", "triggers": "PEEK", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                     { "from": "idle", "to": "idle", "event": "PEEK", "effects": [["fetch", "Ticket", { "id": "t1", "emit": { "success": "SEEN", "failure": "UNSEEN" } }], claim.clone()] },
                     { "from": "idle", "to": "idle", "event": "SEEN", "effects": [["emit", "PEEKED", { "outcome": "seen" }]] },
                     { "from": "idle", "to": "idle", "event": "UNSEEN", "effects": [["emit", "PEEKED", { "outcome": ["str/concat", "unseen: ", "@payload.error"] }]] }] } },
-              { "name": "Counter", "linkedEntity": "Job",
+              { "name": "Counter", "owner": "program", "linkedEntity": "Job",
                 "listens": [{ "event": "BUMP", "triggers": "BUMP", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                     { "from": "idle", "to": "idle", "event": "BUMP", "effects": [claim] }] } }],
           "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Peeker" }, { "ref": "Counter" }] }] },
         { "name": "Rows",
           "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-          "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
+          "traits": [{ "name": "RowsDriver", "owner": "program", "linkedEntity": "Mirror",
               "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
                   "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "WAITED", "name": "WAITED" }, { "key": "WAIT_FAILED", "name": "WAIT_FAILED" }],
                   "transitions": [
@@ -1294,21 +1294,21 @@ fn hops_program() -> OrbitalSchema {
               "fields": [{ "name": "id", "type": "string" }, { "name": "owner", "type": "string" }, { "name": "by", "type": "string" }],
               "create_policy": ["=", "@entity.owner", "@user.id"] }],
           "traits": [
-              { "name": "Peeker", "linkedEntity": "Job",
+              { "name": "Peeker", "owner": "program", "linkedEntity": "Job",
                 "emits": [{ "event": "PEEKED", "scope": "external" }],
                 "listens": [{ "event": "PEEK", "triggers": "PEEK", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                     { "from": "idle", "to": "idle", "event": "PEEK", "effects": [["fetch", "Ticket", { "id": "t1", "emit": { "success": "SEEN", "failure": "UNSEEN" } }], claim("c-call")] },
                     { "from": "idle", "to": "idle", "event": "SEEN", "effects": [claim("c-done"), ["emit", "PEEKED", {}]] },
                     { "from": "idle", "to": "idle", "event": "UNSEEN", "effects": [] }] } },
-              { "name": "Counter", "linkedEntity": "Job",
+              { "name": "Counter", "owner": "program", "linkedEntity": "Job",
                 "listens": [{ "event": "PEEKED", "triggers": "SENT", "source": { "kind": "orbital", "orbital": "Back", "trait": "Peeker" } }],
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                     { "from": "idle", "to": "idle", "event": "SENT", "effects": [claim("c-sent")] }] } }],
           "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Peeker" }, { "ref": "Counter" }] }] },
         { "name": "Rows",
           "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-          "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
+          "traits": [{ "name": "RowsDriver", "owner": "program", "linkedEntity": "Mirror",
               "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
                   "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "WAITED", "name": "WAITED" }, { "key": "WAIT_FAILED", "name": "WAIT_FAILED" }],
                   "transitions": [
@@ -1448,7 +1448,7 @@ fn nudge_program() -> OrbitalSchema {
           "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }] },
         { "name": "Back",
           "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-          "traits": [{ "name": "Line", "linkedEntity": "Job",
+          "traits": [{ "name": "Line", "owner": "program", "linkedEntity": "Job",
               "listens": [
                   { "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } },
                   { "event": "NUDGE", "triggers": "NUDGE", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Nudger", "trait": "NudgeDriver" } }],
@@ -1461,7 +1461,7 @@ fn nudge_program() -> OrbitalSchema {
           "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Line" }] }] },
         { "name": "Nudger",
           "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-          "traits": [{ "name": "NudgeDriver", "linkedEntity": "Mirror",
+          "traits": [{ "name": "NudgeDriver", "owner": "program", "linkedEntity": "Mirror",
               "emits": [{ "event": "NUDGE", "scope": "external", "payloadSchema": key }],
               "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
                   "events": [{ "key": "ROW_READ", "name": "ROW_READ" }],
@@ -1515,7 +1515,7 @@ fn routes(hopping: bool) -> OrbitalSchema {
     from_json_value(&json!({ "name": "parked-routes", "typeContractVersion": 1, "orbitals": [
         { "name": "Side",
           "entity": { "name": "Hopper", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-          "traits": [{ "name": "Hop", "linkedEntity": "Hopper",
+          "traits": [{ "name": "Hop", "owner": "program", "linkedEntity": "Hopper",
               "emits": [{ "event": "HOPPED", "scope": "external" }],
               "listens": [{ "event": "HOP", "triggers": "HOP", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Rows", "trait": "RowsDriver" } }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
@@ -1534,7 +1534,7 @@ fn routes(hopping: bool) -> OrbitalSchema {
           "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }] },
         { "name": "Back",
           "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0 }, { "name": "pokes", "type": "number", "default": 0 }] },
-          "traits": [{ "name": "Keeper", "linkedEntity": "Job",
+          "traits": [{ "name": "Keeper", "owner": "program", "linkedEntity": "Job",
               "listens": [
                   { "event": "POKE", "triggers": "POKED", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } },
                   { "event": "HOPPED", "triggers": "HOPPED", "source": { "kind": "orbital", "orbital": "Side", "trait": "Hop" } }],
@@ -1549,7 +1549,7 @@ fn routes(hopping: bool) -> OrbitalSchema {
           "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Keeper" }] }] },
         { "name": "Rows",
           "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-          "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
+          "traits": [{ "name": "RowsDriver", "owner": "program", "linkedEntity": "Mirror",
               "emits": [{ "event": "HOP", "scope": "external", "payloadSchema": key }],
               "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
                   "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "WAITED", "name": "WAITED" }, { "key": "WAIT_FAILED", "name": "WAIT_FAILED" }],
@@ -1674,7 +1674,7 @@ fn drifting_route_program() -> OrbitalSchema {
           "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }] },
         { "name": "Back",
           "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0 }, { "name": "pokes", "type": "number", "default": 0 }, { "name": "tag", "type": "string", "default": "t1" }] },
-          "traits": [{ "name": "Keeper", "linkedEntity": "Job",
+          "traits": [{ "name": "Keeper", "owner": "program", "linkedEntity": "Job",
               "listens": [{ "event": "POKE", "triggers": "POKED", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "waiting" }, { "name": "reading" }, { "name": "done" }, { "name": "failed" }], "transitions": [
                   { "from": "idle", "to": "waiting", "event": "KICK", "effects": [["os/wait", 7, { "key": "kw", "emit": { "success": "KW", "failure": "KF" } }]] },
@@ -1686,7 +1686,7 @@ fn drifting_route_program() -> OrbitalSchema {
           "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Keeper" }] }] },
         { "name": "Rows",
           "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-          "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
+          "traits": [{ "name": "RowsDriver", "owner": "program", "linkedEntity": "Mirror",
               "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
                   "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "WAITED", "name": "WAITED" }, { "key": "WAIT_FAILED", "name": "WAIT_FAILED" }],
                   "transitions": [
@@ -1769,7 +1769,7 @@ fn audited_program(peeker_hears_hops: bool) -> OrbitalSchema {
     }
     let driver = |name: &str, entity: &str, read: serde_json::Value, row: &str| json!({ "name": name,
         "entity": { "name": entity, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-        "traits": [{ "name": format!("{name}Driver"), "linkedEntity": entity,
+        "traits": [{ "name": format!("{name}Driver"), "owner": "program", "linkedEntity": entity,
             "emits": [{ "event": "HOP", "scope": "external", "payloadSchema": key }],
             "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
                 "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "WAITED", "name": "WAITED" }, { "key": "WAIT_FAILED", "name": "WAIT_FAILED" }],
@@ -1801,7 +1801,7 @@ fn audited_program(peeker_hears_hops: bool) -> OrbitalSchema {
           "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }] },
         { "name": "Back",
           "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-          "traits": [{ "name": "Peeker", "linkedEntity": "Job",
+          "traits": [{ "name": "Peeker", "owner": "program", "linkedEntity": "Job",
               "emits": [{ "event": "PEEKED", "scope": "external", "payloadSchema": outcome }],
               "listens": peeker_listens,
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
@@ -1812,7 +1812,7 @@ fn audited_program(peeker_hears_hops: bool) -> OrbitalSchema {
           "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Peeker" }] }] },
         { "name": "Ledger",
           "entity": { "name": "Tally", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "hops", "type": "number", "default": 0 }] },
-          "traits": [{ "name": "Audit", "linkedEntity": "Tally",
+          "traits": [{ "name": "Audit", "owner": "program", "linkedEntity": "Tally",
               "listens": [{ "event": "HOPPED", "triggers": "HOPPED", "source": { "kind": "orbital", "orbital": "Side", "trait": "Hop" } }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                   { "from": "idle", "to": "idle", "event": "HOPPED", "effects": [["fetch", "Card", { "id": "c1", "emit": { "success": "TALLIED", "failure": "TALLIED" } }]] },
@@ -1820,7 +1820,7 @@ fn audited_program(peeker_hears_hops: bool) -> OrbitalSchema {
           "pages": [{ "name": "Ledger", "path": "", "protocol": "boot", "traits": [{ "ref": "Audit" }] }] },
         { "name": "Side",
           "entity": { "name": "Hopper", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-          "traits": [{ "name": "Hop", "linkedEntity": "Hopper",
+          "traits": [{ "name": "Hop", "owner": "program", "linkedEntity": "Hopper",
               "emits": [{ "event": "HOPPED", "scope": "external" }],
               "listens": [{ "event": "HOP", "triggers": "HOP", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Rows", "trait": "RowsDriver" } }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [

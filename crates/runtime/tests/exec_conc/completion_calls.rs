@@ -72,7 +72,7 @@ fn program() -> OrbitalSchema {
         "name": "Back",
         "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "sum", "type": "number", "default": 0 }, { "name": "count", "type": "number", "default": 0 }] },
         "traits": [
-            { "name": "Line", "linkedEntity": "Job",
+            { "name": "Line", "owner": "program", "linkedEntity": "Job",
               "emits": [{ "event": "DONE", "scope": "external", "payloadSchema": [{ "name": "sum", "type": "number" }] }, { "event": "TALLY", "scope": "external" }],
               "listens": [
                   { "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": view },
@@ -83,7 +83,7 @@ fn program() -> OrbitalSchema {
                   { "from": "idle", "to": "asking", "event": "ASKW", "effects": [["os/wait", 7, { "key": "w2", "emit": { "success": "WAITED" } }]] },
                   { "from": "asking", "to": "idle", "event": "WAITED", "effects": [["emit", "TALLY", {}]] },
                   { "from": "idle", "to": "idle", "event": "PUSHED", "effects": [["set", "@entity.sum", "@payload.n"]] }] } },
-            { "name": "Counter", "linkedEntity": "Job",
+            { "name": "Counter", "owner": "program", "linkedEntity": "Job",
               "emits": [{ "event": "BUMPED", "scope": "external", "payloadSchema": [{ "name": "count", "type": "number" }] }, { "event": "PUSH", "scope": "external", "payloadSchema": [key, n] }],
               "listens": [
                   { "event": "BUMP", "triggers": "BUMP", "source": view },

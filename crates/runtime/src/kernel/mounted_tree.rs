@@ -361,7 +361,7 @@ impl crate::kernel::Turn<'_> {
             entry.insert("observer".into(), Value::Bool(observers.contains(&name)));
             let browser = def
                 .dispatch_mode(None, &orbital_core_base::runs_on::Residence::none())
-                .steps_in_browser(self.effect_executor.environment().is_client());
+                .steps_in_browser();
             entry.insert(
                 "stepsIn".into(),
                 Value::string(if browser { "browser" } else { "server" }),

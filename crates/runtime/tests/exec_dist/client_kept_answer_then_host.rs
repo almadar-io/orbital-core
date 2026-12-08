@@ -152,7 +152,7 @@ fn browser_schema() -> OrbitalSchema {
             "name": "Paths",
             "entity": { "name": "PathRun", "persistence": "persistent", "collection": "path_runs", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [{
-                "name": "Viewer", "linkedEntity": "PathRun", "dispatch": "server",
+                "name": "Viewer", "owner": "program", "linkedEntity": "PathRun", "dispatch": "server",
                 "listens": [{ "event": "ASK", "triggers": "ASK", "source": { "kind": "any" } }],
                 "emits": [{ "event": "ANSWER", "scope": "external" }],
                 "stateMachine": {
@@ -169,7 +169,7 @@ fn browser_schema() -> OrbitalSchema {
             "name": "Assistant",
             "entity": { "name": "AskRun", "persistence": "persistent", "collection": "ask_runs", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [{
-                "name": "Dock", "linkedEntity": "AskRun", "dispatch": "server",
+                "name": "Dock", "owner": "program", "linkedEntity": "AskRun", "dispatch": "server",
                 "listens": [{ "event": "CONTEXT", "triggers": "HEARD", "source": { "kind": "any" } }],
                 "stateMachine": {
                     "states": [{ "name": "idle", "isInitial": true }],
@@ -226,11 +226,14 @@ fn enter_and_answer(kept_first: bool) -> orbital_core_runtime::embed::EmbeddedKe
     let server = EmbeddedServer::new(browser_schema()).unwrap();
     let seeds = browser.route_mounts("/path");
     let mount = browser.dispatch_route_mount(Some("/path"), &seeds, None, Value::Null).unwrap();
-    let groups = if mount.legs.is_empty() { &mount.stateful_legs } else { &mount.legs };
-    assert!(!groups.is_empty(), "the mount posts a leg");
-    let mount_flight = mount.seeds.iter().filter_map(|w| w.flight).min().expect("the mount opened a flight");
-    // The host answers the mount, posted first, before the kept read's leg: it refuses a session never mounted (G-CROSS-706).
-    let mount_answers: Vec<EventResponse> = groups.iter().map(|group| host(&server, &group.orbital, group.leg.clone())).collect();
+    // P-071: both seeds are `[client]`; Body's ASK to the server `Viewer` leaves as a hop, after a mount of no seeds that
+    // opens the session the hop runs in (G-CROSS-706).
+    assert_eq!(mount.hops.iter().map(|h| h.leg.target_trait.clone()).collect::<Vec<_>>(), vec![Some("Viewer".to_string())]);
+    assert!(mount.legs.iter().all(|group| group.seeds.is_empty()) && !mount.legs.is_empty(), "{:?}", mount.legs);
+    for group in &mount.legs {
+        host(&server, &group.orbital, group.leg.clone());
+    }
+    let mount_answers: Vec<EventResponse> = mount.hops.iter().map(|hop| host(&server, &hop.orbital, hop.leg.clone())).collect();
     let mut kept_answer = None;
     if kept_first {
         let kept = browser.dispatch("Bridge", None, "READ", from_json_value(&json!({ "found": true, "value": { "n": 1 }, "key": "k1" })).unwrap()).unwrap();
@@ -241,15 +244,14 @@ fn enter_and_answer(kept_first: bool) -> orbital_core_runtime::embed::EmbeddedKe
         let delivered: std::collections::HashSet<(String, String)> = kept.already_delivered.iter().cloned().collect();
         kept_answer = Some((flight, response, delivered));
     }
-    for (group, response) in groups.iter().zip(mount_answers) {
-        let delivered = group.already_delivered.iter().cloned().collect();
-        browser.apply_server_response_since(&response, &delivered, Some(mount_flight)).unwrap();
+    for response in mount_answers {
+        browser.apply_server_response_since(&response, &std::collections::HashSet::new()).unwrap();
     }
     for w in &mount.seeds {
         if let Some(f) = w.flight { browser.end_flight(f); }
     }
     if let Some((flight, response, delivered)) = kept_answer {
-        browser.apply_server_response_since(&response, &delivered, Some(flight)).unwrap();
+        browser.apply_server_response_since(&response, &delivered).unwrap();
         browser.end_flight(flight);
     }
     browser

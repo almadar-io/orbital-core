@@ -3332,7 +3332,7 @@ mod store_call_tests {
         served_with(json!({ "name": "frames", "typeContractVersion": 1, "orbitals": [{
             "name": "Rows",
             "entity": { "name": "Ask", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-            "traits": [{ "name": "Driver", "linkedEntity": "Ask",
+            "traits": [{ "name": "Driver", "owner": "program", "linkedEntity": "Ask",
                 "stateMachine": { "states": [{ "name": "ready", "isInitial": true }], "transitions": [] } }],
             "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Driver" }] }] }] }))
     }
@@ -3343,11 +3343,11 @@ mod store_call_tests {
             "name": "Work",
             "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [
-                { "name": "Desk", "linkedEntity": "Job",
+                { "name": "Desk", "owner": "program", "linkedEntity": "Job",
                   "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                       { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "WORK", { "key": "@payload.key" }]] }] } },
-                { "name": "Line", "linkedEntity": "Job",
+                { "name": "Line", "owner": "program", "linkedEntity": "Job",
                   "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                       { "from": "idle", "to": "idle", "event": "WORK" }] } }],
@@ -3528,7 +3528,7 @@ mod store_call_tests {
     }
 
     fn shared_rows() -> Arc<RuntimeKernel> {
-        let listener = |name: &str, entity: &str| json!({ "name": name, "linkedEntity": entity,
+        let listener = |name: &str, entity: &str| json!({ "name": name, "owner": "program", "linkedEntity": entity,
             "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
             "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "WORK" }] } });
         served_with(json!({ "name": "rows", "typeContractVersion": 1, "orbitals": [{
@@ -3536,7 +3536,7 @@ mod store_call_tests {
             "entity": { "name": "Doc", "shared": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
             "auxiliaryEntities": [{ "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] }],
             "traits": [
-                { "name": "Desk", "linkedEntity": "Doc",
+                { "name": "Desk", "owner": "program", "linkedEntity": "Doc",
                   "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } },
                 listener("A", "Doc"), listener("B", "Doc"), listener("C", "Note"), listener("D", "Note")],
@@ -3867,7 +3867,7 @@ mod store_call_tests {
         served_on(true, json!({ "name": "frames", "typeContractVersion": 1, "orbitals": [{
             "name": "Rows",
             "entity": { "name": "Ask", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-            "traits": [{ "name": "Driver", "linkedEntity": "Ask",
+            "traits": [{ "name": "Driver", "owner": "program", "linkedEntity": "Ask",
                 "stateMachine": { "states": [{ "name": "ready", "isInitial": true }], "transitions": [] } }],
             "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Driver" }] }] }] }))
     }
@@ -3880,14 +3880,14 @@ mod store_call_tests {
             "name": "Work",
             "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [
-                { "name": "Desk", "linkedEntity": "Job",
+                { "name": "Desk", "owner": "program", "linkedEntity": "Job",
                   "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
                   "listens": [{ "event": "DELIVERY_REJECTED", "triggers": "REJECTED", "source": { "kind": "orbital", "orbital": "Work", "trait": "Desk" } }],
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "full" }, { "name": "invalid" }], "transitions": [
                       { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "WORK", { "key": "@payload.key" }]] },
                       rejected("mailbox-full", "full"),
                       rejected("key-invalid", "invalid")] } },
-                { "name": "Line", "linkedEntity": "Job",
+                { "name": "Line", "owner": "program", "linkedEntity": "Job",
                   "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                       { "from": "idle", "to": "idle", "event": "WORK" }] } }],
@@ -4334,7 +4334,7 @@ mod store_call_tests {
               "pages": [] },
             { "name": "Rows",
               "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-              "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
+              "traits": [{ "name": "RowsDriver", "owner": "program", "linkedEntity": "Mirror",
                   "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
                       "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "WAITED", "name": "WAITED" }],
                       "transitions": [

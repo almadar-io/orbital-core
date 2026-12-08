@@ -358,109 +358,12 @@ fn control_a_server_role_kernel_never_repaints() {
     assert!(k.program_turn().rerender_stale().is_empty());
 }
 
-fn repaints(rerenders: &[orbital_core_runtime::kernel::Rerender]) -> EventResponse {
-    let mut folded = EventResponse::default();
-    folded.fold_rerenders(rerenders);
-    folded
-}
-
-#[test]
-fn a_rollback_repaints_the_bound_sibling_with_the_restored_value() {
-    let (k, _) = mounted("runtime", true);
-    let snapshot = k.program_turn().snapshot_trait("Driver", None);
-    let r = bump(&k, "BUMP");
-    assert_eq!(painted_by(&r, "Hud")[0]["content"].as_f64(), Some(1.0));
-
-    let restored = {
-        k.program_turn().restore_trait("Driver", None, snapshot);
-        repaints(&k.program_turn().rerender_stale())
-    };
-    let hud = painted_by(&restored, "Hud");
-    assert_eq!(hud.len(), 1, "{:?}", paints(&restored));
-    assert_eq!(hud[0]["content"].as_f64(), Some(0.0), "the restored value, not the optimistic one");
-    assert!(painted_by(&restored, "Banner").is_empty(), "control: a static sibling stays put");
-    assert!(
-        k.program_turn().rerender_stale().is_empty(),
-        "control: the repaint is delivered once"
-    );
-}
-
-#[test]
-fn control_a_rollback_that_changes_nothing_repaints_nothing() {
-    let (k, _) = mounted("runtime", true);
-    let snapshot = k.program_turn().snapshot_trait("Driver", None);
-    k.program_turn().restore_trait("Driver", None, snapshot);
-    assert!(k.program_turn().rerender_stale().is_empty());
-}
-
 #[test]
 fn control_a_committed_dispatch_repaints_once_and_leaves_nothing_pending() {
     let (k, _) = mounted("runtime", true);
     let r = bump(&k, "BUMP");
     assert_eq!(painted_by(&r, "Hud").len(), 1);
     assert!(k.program_turn().rerender_stale().is_empty());
-}
-
-fn host_backed_kernel() -> Arc<RuntimeKernel> {
-    let schema: OrbitalSchema = from_json_value(&json!({
-        "name": "hosted",
-        "typeContractVersion": 1, "orbitals": [{
-            "name": "Main",
-            "entity": { "name": "Board", "persistence": "runtime",
-                "fields": [{ "name": "id", "type": "string" }, { "name": "score", "type": "number", "default": 0 }] },
-            "traits": [{
-                "name": "Hud", "linkedEntity": "Board", "dispatch": "optimistic",
-                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
-                    arm("INIT", json!([render("hud", text("@entity.score"))])),
-                    arm("LOAD", json!([["fetch", "Board", {}]]))
-                ] }
-            }]
-        }]
-    }))
-    .unwrap();
-    let k = RuntimeKernel::new(
-        RuntimeEnvironment::Client,
-        Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig::for_environment(RuntimeEnvironment::Client),
-    );
-    k.register_schema(schema).unwrap();
-    k.program_turn().dispatch_with_server_leg("Main", "Hud", None, "INIT", Value::Null, None)
-        .unwrap();
-    k
-}
-
-fn host_answer(paints_hud: bool) -> EventResponse {
-    let painted = json!({ "type": "typography", "content": "from the host" });
-    from_json_value(&json!({
-        "success": true, "transitioned": true, "states": {}, "emittedEvents": [],
-        "transitions": [{ "trait": "Hud", "from": "idle", "to": "idle", "event": "LOAD", "owner": "session", "crossing": false, "effects": [] }],
-        "frames": { "from": 0, "to": 0, "ops": [["set", { "Hud": { "id": "singleton", "score": 7 } }]] },
-        "clientEffects": if paints_hud { json!([["render-ui", "hud", painted]]) } else { json!([]) },
-        "clientEffectsByTrait": if paints_hud { json!([{ "traitName": "Hud", "effect": ["render-ui", "hud", painted] }]) } else { json!([]) }
-    }))
-    .unwrap()
-}
-
-#[test]
-fn the_hosts_paint_of_a_slot_is_not_repainted_over_by_the_clients_older_render() {
-    let k = host_backed_kernel();
-    k.program_turn().apply_server_response(&host_answer(true), &Default::default())
-        .unwrap();
-    let mut folded = EventResponse::default();
-    folded.fold_rerenders(&k.program_turn().rerender_stale());
-    assert!(painted_by(&folded, "Hud").is_empty(), "{:?}", paints(&folded));
-}
-
-#[test]
-fn control_a_host_answer_that_paints_nothing_leaves_the_bound_render_to_follow_the_entity() {
-    let k = host_backed_kernel();
-    k.program_turn().apply_server_response(&host_answer(false), &Default::default())
-        .unwrap();
-    let mut folded = EventResponse::default();
-    folded.fold_rerenders(&k.program_turn().rerender_stale());
-    let hud = painted_by(&folded, "Hud");
-    assert_eq!(hud.len(), 1, "{:?}", paints(&folded));
-    assert_eq!(hud[0]["content"].as_f64(), Some(7.0));
 }
 
 /// G-ORBITAL-CORE-148 (owner 2026-11-12): a kernel running client traits for a browser (a hosted guest,

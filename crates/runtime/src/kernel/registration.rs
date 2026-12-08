@@ -371,7 +371,6 @@ impl RuntimeKernel {
             next.trait_homes = Arc::new(homes);
             next.endpoint_traits = Arc::new(endpoint_traits);
         }
-        next.boot_traits = Arc::new(next.boot_only_traits());
         next.server_endpoint_traits = Arc::new(next.server_endpoint_only_traits());
         next.nav_pages.0 = merge_nav_items(&next.nav_pages.0, nav_items);
 
@@ -739,6 +738,14 @@ impl crate::kernel::Turn<'_> {
             return Vec::new();
         }
         self.with_session_mount(|mount| mount.release_after(trait_name, event))
+    }
+
+    /// A mount leg posted `trait_name`'s lifecycle `event` for the host to run (P-071): the legs after it no longer name the
+    /// trait awaiting. Nothing is held for it here, since the browser never steps a server trait.
+    pub(crate) fn release_posted_seed(&self, trait_name: &str, event: &str) {
+        if self.mount_awaits(trait_name) {
+            let _ = self.with_session_mount(|mount| mount.release_after(trait_name, event));
+        }
     }
 
     /// Whether `trait_name` awaits its lifecycle event in this session's mount.

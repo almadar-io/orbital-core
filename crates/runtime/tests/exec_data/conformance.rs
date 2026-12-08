@@ -193,10 +193,8 @@ fn server_read_errors_on(effect: serde_json::Value, waivers: serde_json::Value, 
 
 #[test]
 fn g_std_218_a_client_run_trait_cannot_fetch_an_entity_only_the_server_reads() {
-    for mode in ["client", "optimistic"] {
-        let errors = server_read_fetch_errors(serde_json::json!({ "read_server": "looked up before a viewer exists" }), Some(mode));
-        assert!(errors.iter().any(|e| e.contains("declares `@read server`")), "{mode}: {errors:?}");
-    }
+    let errors = server_read_fetch_errors(serde_json::json!({ "read_server": "looked up before a viewer exists" }), Some("client"));
+    assert!(errors.iter().any(|e| e.contains("declares `@read server`")), "{errors:?}");
 }
 
 /// EXEC-FIELD-3: `@read server` is the read gate's rule, so a door other than `fetch` applies it too.
@@ -204,10 +202,8 @@ fn g_std_218_a_client_run_trait_cannot_fetch_an_entity_only_the_server_reads() {
 fn g_std_218_a_client_run_trait_cannot_persist_read_an_entity_only_the_server_reads() {
     let waiver = || serde_json::json!({ "read_server": "looked up before a viewer exists" });
     let read = || serde_json::json!(["persist", "read", "Ticket", "t1"]);
-    for mode in ["client", "optimistic"] {
-        let errors = server_read_errors_on(read(), waiver(), Some(mode), serde_json::Value::Null);
-        assert!(errors.iter().any(|e| e.contains("declares `@read server`")), "{mode}: {errors:?}");
-    }
+    let errors = server_read_errors_on(read(), waiver(), Some("client"), serde_json::Value::Null);
+    assert!(errors.iter().any(|e| e.contains("declares `@read server`")), "{errors:?}");
     let server = server_read_errors_on(read(), waiver(), None, serde_json::Value::Null);
     assert!(server.iter().all(|e| !e.contains("@read server")), "control, the server program's own trait reads it: {server:?}");
     let open = server_read_errors_on(read(), serde_json::json!({ "read": "a public catalogue" }), Some("client"), serde_json::Value::Null);
@@ -215,19 +211,13 @@ fn g_std_218_a_client_run_trait_cannot_persist_read_an_entity_only_the_server_re
 }
 
 #[test]
-fn exec_fetch_4_an_optimistic_trait_of_the_servers_own_orbital_reads_a_server_read_entity() {
+fn exec_fetch_4_a_server_trait_of_the_servers_own_orbital_reads_a_server_read_entity() {
     let waiver = || serde_json::json!({ "read_server": "looked up before a viewer exists" });
     for protocol in ["boot", "http"] {
         let pages = serde_json::json!([{ "name": "Bg", "path": "", "protocol": protocol, "traits": [{ "ref": "Desk" }] }]);
-        let errors = server_read_fetch_errors_on(waiver(), Some("optimistic"), pages);
+        let errors = server_read_fetch_errors_on(waiver(), None, pages);
         assert!(errors.iter().all(|e| !e.contains("@read server")), "{protocol}: no client program carries this trait: {errors:?}");
     }
-    let routed = serde_json::json!([
-        { "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }] },
-        { "name": "Home", "path": "/", "traits": [{ "ref": "Desk" }] }
-    ]);
-    let errors = server_read_fetch_errors_on(waiver(), Some("optimistic"), routed);
-    assert!(errors.iter().any(|e| e.contains("declares `@read server`")), "control, a route page ships the trait to the client: {errors:?}");
     let client = serde_json::json!([{ "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }] }]);
     let errors = server_read_fetch_errors_on(waiver(), Some("client"), client);
     assert!(errors.iter().any(|e| e.contains("declares `@read server`")), "control, a [client] trait never runs on the server: {errors:?}");

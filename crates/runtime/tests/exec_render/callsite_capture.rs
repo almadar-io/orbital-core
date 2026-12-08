@@ -34,6 +34,16 @@ fn app(traits: Vec<Json>) -> EmbeddedServer {
     EmbeddedServer::new(schema_of(traits)).unwrap()
 }
 
+fn client_traits(traits: Vec<Json>) -> Vec<Json> {
+    traits
+        .into_iter()
+        .map(|mut t| {
+            t["dispatch"] = json!("client");
+            t
+        })
+        .collect()
+}
+
 /// The client role: the same program in a browser's kernel, dispatched locally.
 fn client_send(client: &EmbeddedKernel, target: &str, event: &str, payload: Json) -> EventResponse {
     client
@@ -115,7 +125,7 @@ fn synthetic_traits() -> Vec<Json> {
 
 #[test]
 fn on_the_client_role_the_composing_payload_re_renders_the_child() {
-    let client = EmbeddedKernel::new(schema_of(synthetic_traits()), "c1").unwrap();
+    let client = EmbeddedKernel::new(schema_of(client_traits(synthetic_traits())), "c1").unwrap();
     let resolved = client_send(
         &client,
         "Host",
@@ -133,7 +143,7 @@ fn on_the_client_role_the_composing_payload_re_renders_the_child() {
 
 #[test]
 fn control_on_the_client_role_a_dispatch_that_composes_no_child_repaints_none() {
-    let client = EmbeddedKernel::new(schema_of(synthetic_traits()), "c1").unwrap();
+    let client = EmbeddedKernel::new(schema_of(client_traits(synthetic_traits())), "c1").unwrap();
     let own = client_send(&client, "Child", "INIT", json!({}));
     assert!(pattern(&own, "Host").is_none());
     let child = pattern(&own, "Child").expect("the child's own run paints it");

@@ -75,41 +75,46 @@ fn an_emit_the_host_ran_runs_only_on_the_client_only_listeners() {
 }
 
 #[test]
-fn control_an_emit_the_host_did_not_run_reaches_every_listener() {
+fn control_an_emit_the_host_did_not_run_reaches_the_client_only_listeners_and_never_a_server_listener() {
     let k = kernel();
     k.apply_server_response(&loaded(None), &HashSet::new())
         .unwrap();
     assert_eq!(state(&k, "ClientOnly"), "shown");
-    assert_eq!(state(&k, "HostBacked"), "shown");
+    assert_eq!(state(&k, "HostBacked"), "idle", "the browser steps no server trait: its state is the host's");
 }
 
 #[test]
-fn control_an_explicit_not_dispatched_flag_is_not_a_host_run() {
+fn control_an_explicit_not_dispatched_flag_is_not_a_host_run_for_a_client_listener() {
     let k = kernel();
     k.apply_server_response(&loaded(Some(false)), &HashSet::new())
         .unwrap();
-    assert_eq!(state(&k, "HostBacked"), "shown");
+    assert_eq!(state(&k, "ClientOnly"), "shown");
+    assert_eq!(state(&k, "HostBacked"), "idle");
 }
 
 #[test]
-fn an_emit_delivered_to_its_listeners_reaches_every_listener_whatever_the_host_ran() {
+fn an_emit_delivered_to_its_listeners_reaches_every_client_listener_whatever_the_host_ran() {
     let k = kernel();
     let source = loaded(Some(true)).emitted_events.remove(0);
     k.apply_peer_emit(source).unwrap();
     assert_eq!(state(&k, "ClientOnly"), "shown");
-    assert_eq!(state(&k, "HostBacked"), "shown", "the delivery is independent of the dispatched stamp");
+    assert_eq!(state(&k, "HostBacked"), "idle", "a server listener is stepped by the host, whatever the dispatched stamp");
+    let unstamped = kernel();
+    unstamped.apply_peer_emit(loaded(None).emitted_events.remove(0)).unwrap();
+    assert_eq!(state(&unstamped, "ClientOnly"), "shown", "the delivery is independent of the dispatched stamp");
 }
 
 /// Native twin of the test above (G-ORBITAL-CORE-233): the native client folds a peer's persist through
 /// `apply_peer_emit`, the same fold the web's flight path runs, so every listener hears it the same way.
 #[test]
-fn a_peer_emit_the_native_client_folds_reaches_every_listener_as_the_flight_path_does() {
+fn a_peer_emit_the_native_client_folds_reaches_every_client_listener_as_the_flight_path_does() {
     let k = kernel();
     let source = loaded(Some(true)).emitted_events.remove(0);
     let applied = k.apply_peer_emit(source).unwrap();
-    assert!(applied.applied.iter().any(|(t, s)| t == "HostBacked" && s == "shown"));
+    assert!(applied.applied.iter().any(|(t, s)| t == "ClientOnly" && s == "shown"));
+    assert!(applied.applied.iter().all(|(t, _)| t != "HostBacked"));
     assert_eq!(state(&k, "ClientOnly"), "shown");
-    assert_eq!(state(&k, "HostBacked"), "shown");
+    assert_eq!(state(&k, "HostBacked"), "idle");
 }
 
 #[test]

@@ -104,11 +104,15 @@ pub struct OirTrait {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_trait: Option<String>,
 
-    /// Declared dispatch mode (`[client]` / `[optimistic]`). See
+    /// Declared dispatch mode (`[client]`). See
     /// [`OirTrait::dispatch_mode`]. Absent means server-gated dispatch.
     /// Never inferred from effects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch: Option<crate::schema::types::DispatchMode>,
+
+    /// Declared step owner (`[program]` / `[row]`). Absent = the viewer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<crate::schema::types::StepOwner>,
 }
 
 /// Client dispatch strategy for a trait's transitions. A pure lookup over
@@ -190,6 +194,7 @@ impl OirTrait {
             slots_used: vec![],
             host_trait: None,
             dispatch: None,
+            owner: None,
         }
     }
 
@@ -226,7 +231,7 @@ impl OirTrait {
     }
 
     /// Client dispatch strategy for this trait's transitions — a pure LOOKUP
-    /// of the trait's declared `dispatch`: `client`, `optimistic`, else server.
+    /// of the trait's declared `dispatch`: `client`, else server.
     pub fn dispatch_mode(
         &self,
         _entity: Option<&OirEntity>,

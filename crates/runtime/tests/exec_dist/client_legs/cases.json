@@ -211,8 +211,7 @@
         { "dispatch": { "trait": "Badge", "event": "FLIP" } }
       ],
       "expect": [
-        { "topology": "carrying", "step": 0, "posts": [] },
-        { "topology": "stateful", "step": 0, "posts": [["OPEN", "Lister"]] },
+        { "topology": "both", "step": 0, "posts": [["OPEN", "Lister"]] },
         { "topology": "both", "step": 1, "posts": [["LOAD", "Lister"]] },
         { "topology": "both", "step": 2, "posts": [] }
       ]

@@ -26,7 +26,7 @@ fn program() -> OrbitalSchema {
     }, {
         "name": "Back",
         "entity": { "name": "Tally", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "count", "type": "number", "default": 0 }] },
-        "traits": [{ "name": "Counter", "linkedEntity": "Tally",
+        "traits": [{ "name": "Counter", "owner": "program", "linkedEntity": "Tally",
             "emits": [{ "event": "BUMPED", "scope": "external", "payloadSchema": [{ "name": "count", "type": "number" }] }],
             "listens": [{ "event": "BUMP", "triggers": "BUMP", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
             "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [

@@ -1,6 +1,5 @@
-// A trait the browser stepped more than once in one cascade reaches a stateless host from its first step: the leg
-// carries its pre-dispatch state and row (EXEC-DIST-2), so the host's replay is not refused as already running
-// (G-STD-474, the launchpad's Stop preview: std-cli's CLI_RUN then CLI_ENV_NEXT in the browser).
+// A `[client]` step whose emit a server trait listens to posts one leg addressed to that listener: the browser never
+// steps a server trait, so no state is carried (EXEC-DIST-2).
 
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
@@ -46,53 +45,23 @@ fn click() -> orbital_core_runtime::kernel::ClientDispatch {
 }
 
 #[test]
-fn a_trait_stepped_twice_in_the_browser_is_carried_from_its_first_step() {
+fn a_server_trait_the_browser_does_not_step_is_posted_to_the_host_to_run_from_its_own_state() {
     let d = click();
-    assert!(
-        !d.server_legs.is_empty(),
-        "the runner's persist owes the host a leg"
-    );
+    assert!(!d.server_legs.is_empty(), "the server listener of the client step is posted");
     for leg in &d.server_legs {
-        let carried: Vec<String> = leg
-            .traits
-            .iter()
-            .flatten()
-            .filter(|t| t.r#trait == "Runner")
-            .map(|t| t.from.clone())
-            .collect();
-        assert!(
-            carried.iter().all(|from| from == "idle"),
-            "Runner carried from {carried:?}"
-        );
-        if let Some(row) = leg
-            .entity_by_trait
-            .as_ref()
-            .and_then(|rows| rows.get("Runner"))
-        {
-            let stage = row
-                .get("stage")
-                .and_then(|v| v.as_str().map(str::to_string))
-                .unwrap_or_default();
-            assert_ne!(
-                stage, "stop",
-                "Runner's carried row is the one its first step wrote over: {row:?}"
-            );
-        }
+        assert!(leg.traits.is_none(), "no carried states: {:?}", leg.traits);
     }
+    let boards: Vec<_> = d.server_legs.iter().filter(|leg| leg.target_trait.as_deref() == Some("Board")).collect();
+    assert_eq!(boards.len(), 1, "the listener Board is posted once: {:?}", d.server_legs);
+    assert_eq!(boards[0].source_trait.as_deref(), Some("View"));
 }
 
 #[test]
-fn control_a_trait_stepped_once_is_carried_from_its_pre_dispatch_state() {
+fn control_the_client_step_itself_runs_in_the_browser_and_is_not_a_server_trait_leg() {
     let d = click();
-    let boards: Vec<String> = d
-        .server_legs
-        .iter()
-        .flat_map(|leg| leg.traits.iter().flatten())
-        .filter(|t| t.r#trait == "Board")
-        .map(|t| t.from.clone())
-        .collect();
     assert!(
-        !boards.is_empty() && boards.iter().all(|from| from == "idle"),
-        "Board carried from {boards:?}"
+        d.server_legs.iter().all(|leg| leg.target_trait.as_deref() != Some("Runner") && leg.target_trait.as_deref() != Some("View")),
+        "only the listener is posted: {:?}",
+        d.server_legs
     );
 }

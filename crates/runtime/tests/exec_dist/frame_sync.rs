@@ -130,7 +130,7 @@ fn legs_of(client: &EmbeddedKernel, wire: &DispatchWire) -> Vec<Posted> {
 }
 
 fn fold(client: &EmbeddedKernel, posted: &Posted, answer: &EventResponse) {
-    client.apply_server_response_since(answer, &posted.delivered, posted.flight).unwrap();
+    client.apply_server_response_since(answer, &posted.delivered).unwrap();
 }
 
 /// Fold `answer` as a push and follow a resync it asks for with the host's `$FRAMES` answer, as every client does.
@@ -375,114 +375,11 @@ fn an_ended_session_leaves_no_log() {
     assert_eq!((table(&host, "viewRecordLogEntries"), table(&host, "viewRecordLogBytes")), (0, 0), "the log went with its record");
 }
 
-// ---------------------------------------------------------------------------------------------
-// Interleaving 1: a late answer after a newer prediction, and the fold base's two holes
-// ---------------------------------------------------------------------------------------------
-
-/// `Counter` is optimistic; its INC needs the host (a call), so it is predicted here and replayed there. `shared` makes
-/// `Tally` a `[shared]` frame, which a leg to a stateful host carries; `clamp` adds the host's `Cap`, which sets `n` back
-/// to 3 after every INC from its call's success route: the client runs `CAP` too (EXEC-DIST-2) but hands the call to the
-/// leg, so only the host reaches `CAPPED` and the client's prediction is 4.
-fn counter(shared: bool, clamp: bool) -> OrbitalSchema {
-    let mut traits = vec![json!({ "name": "Counter", "linkedEntity": "Tally", "dispatch": "optimistic",
-        "emits": [{ "event": "BUMPED", "scope": "internal" }],
-        "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
-            "transitions": [
-                { "from": "ready", "to": "ready", "event": "INIT" },
-                { "from": "ready", "to": "ready", "event": "INC", "effects": [
-                    ["set", "@entity.n", ["+", "@entity.n", 1.0]], ["call-service", "svc", "op", {}], ["emit", "BUMPED", {}]] }] } })];
-    if clamp {
-        traits.push(json!({ "name": "Cap", "linkedEntity": "Tally",
-            "listens": [{ "event": "BUMPED", "triggers": "CAP", "source": { "kind": "trait", "trait": "Counter" } }],
-            "stateMachine": { "states": [{ "name": "on", "isInitial": true }],
-                "transitions": [
-                    { "from": "on", "to": "on", "event": "INIT" },
-                    { "from": "on", "to": "on", "event": "CAP", "effects": [["call-service", "svc", "op", {}, { "emit": { "success": "CAPPED" } }]] },
-                    { "from": "on", "to": "on", "event": "CAPPED", "effects": [["set", "@entity.n", 3.0]] }] } }));
-    }
-    program(json!({
-        "name": "App",
-        "typeContractVersion": 1, "orbitals": [{
-            "name": "Main",
-            "entity": { "name": "Tally", "shared": shared, "persistence": "runtime", "fields": [
-                { "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0.0 }] },
-            "traits": traits
-        }]
-    }))
-}
-
-fn counter_pair(shared: bool, clamp: bool) -> (EmbeddedServer, EmbeddedKernel) {
-    let host = EmbeddedServer::new(counter(shared, clamp)).unwrap();
-    host.set_stateful(true);
-    crate::support::mount_session(&host, "Main", "tab");
-    let client = EmbeddedKernel::new(counter(shared, clamp), "tab").unwrap();
-    let traits: &[&str] = if clamp { &["Counter", "Cap"] } else { &["Counter"] };
-    mount_client(&host, &client, traits);
-    (host, client)
-}
-
 fn inc(client: &EmbeddedKernel) -> Vec<Posted> {
     let wire = client.dispatch("Counter", None, "INC", Value::Null).unwrap();
     let posted = legs_of(client, &wire);
     assert!(!posted.is_empty(), "INC owes the host its call");
     posted
-}
-
-/// Two INCs predicted before either answer folds; the first answer (n=1) must not paint over the newer prediction (2).
-fn late_answer_after_a_newer_prediction(shared: bool) {
-    let (host, client) = counter_pair(shared, false);
-    let first = inc(&client);
-    let second = inc(&client);
-    assert_eq!(number(&shown(&client, "Counter")["n"]), 2.0, "two predicted INCs");
-    let answers: Vec<Vec<EventResponse>> = [&first, &second]
-        .iter()
-        .map(|legs| legs.iter().map(|posted| run(&host, &posted.orbital, posted.leg.clone())).collect())
-        .collect();
-    for (posted, answer) in first.iter().zip(&answers[0]) {
-        fold(&client, posted, answer);
-    }
-    assert_eq!(number(&shown(&client, "Counter")["n"]), 2.0, "the first answer (n=1) does not paint over the newer prediction");
-    for (posted, answer) in second.iter().zip(&answers[1]) {
-        fold(&client, posted, answer);
-    }
-    assert_eq!(number(&shown(&client, "Counter")["n"]), 2.0);
-    assert_eq!(number(&held(&host, "tab", "Counter").1["n"]), 2.0);
-}
-
-/// A private frame's leg to a stateful host carries no row (`stateful_leg` keeps only `[shared]` rows), so the fold has
-/// no base and the first answer's n=1 paints over the prediction 2 until the second answer lands.
-#[test]
-fn a_late_answer_after_a_newer_prediction_does_not_paint_over_it() {
-    late_answer_after_a_newer_prediction(false);
-}
-
-/// A `[shared]` frame's leg carries its row, but only a `[client]` dispatch seeds the fold base with the row the client
-/// shows; an optimistic one's base is the pre-dispatch row it carried (n=0), so the first
-/// answer's n=1 is no echo of it and paints over the prediction 2.
-#[test]
-fn a_late_answer_to_a_shared_frame_does_not_paint_over_a_newer_prediction() {
-    late_answer_after_a_newer_prediction(true);
-}
-
-/// The fold base's first hole: a host write equal to what the client carried (a clamp, a reset) is not an echo. The
-/// host here clamps `n` to 3, so its answer to the second INC writes the 3 the client already holds as confirmed: the
-/// record sends nothing (it holds 3), and a base filter would drop it as an echo anyway, so the prediction 4 stays.
-#[test]
-fn a_host_write_equal_to_the_carried_value_replaces_the_prediction() {
-    let (host, client) = counter_pair(true, true);
-    for posted in inc(&client) {
-        let answer = run(&host, &posted.orbital, posted.leg.clone());
-        fold(&client, &posted, &answer);
-    }
-    assert_eq!(number(&shown(&client, "Counter")["n"]), 3.0, "control: the host's clamp folded");
-    let legs = inc(&client);
-    assert_eq!(number(&shown(&client, "Counter")["n"]), 4.0, "the prediction");
-    for posted in &legs {
-        let answer = run(&host, &posted.orbital, posted.leg.clone());
-        fold(&client, posted, &answer);
-    }
-    assert_eq!(number(&held(&host, "tab", "Counter").1["n"]), 3.0, "control: the host clamped again");
-    assert_eq!(number(&shown(&client, "Counter")["n"]), 3.0, "no flight is open: the client shows the host's value");
 }
 
 /// `[shared]` `Doc`: `Editor` is `[client]` and never posts; `Saver` runs on the host. Both write `draft`.
@@ -517,24 +414,6 @@ fn shared_pair() -> (EmbeddedServer, EmbeddedKernel) {
 fn edit(client: &EmbeddedKernel, draft: &str) {
     let wire = client.dispatch("Editor", None, "EDIT", from_json_value(&json!({ "draft": draft })).unwrap()).unwrap();
     assert!(legs_of(client, &wire).is_empty(), "a `[client]` write owes the host nothing");
-}
-
-/// The fold base's second hole: a host write to a new value overwrites a newer write of a `[client]` trait that never
-/// posts, to the `[shared]` frame both write. Which write wins is the owner's ruling (K5 S10); until then the newer
-/// client write must not be lost to an answer to an older leg.
-#[test]
-#[ignore = "G-CROSS-862: K5 S4 (prediction layers) with S10 (ownership of a [shared] field both a [client] and a server trait write, owner ruling)"]
-fn a_host_answer_does_not_overwrite_a_newer_client_only_write_to_a_shared_frame() {
-    let (host, client) = shared_pair();
-    let wire = client.dispatch("Saver", None, "STAMP", Value::Null).unwrap();
-    let posted = legs_of(&client, &wire);
-    assert!(!posted.is_empty(), "STAMP is the host's");
-    let answers: Vec<EventResponse> = posted.iter().map(|p| run(&host, &p.orbital, p.leg.clone())).collect();
-    edit(&client, "mine");
-    for (p, answer) in posted.iter().zip(&answers) {
-        fold(&client, p, answer);
-    }
-    assert_eq!(shown(&client, "Editor")["draft"], json!("mine"), "the user's later edit is not lost to the older leg's answer");
 }
 
 /// G-CROSS-1017: `[shared]` `Doc`; `Editor` is `[client]` and sets `panel`; `Publisher` runs on the host, reads `panel`
@@ -651,36 +530,6 @@ fn control_a_host_write_equal_to_the_value_the_carried_copy_holds_is_not_sent_ag
     assert!(!sent.contains("panel"), "{sent}");
 }
 
-/// Restore `Writer`'s frame in a client kernel; the response carries the diff against the frame it held.
-fn restored(client: &EmbeddedKernel, entity: Json) -> EventResponse {
-    client.restore(
-        "Writer",
-        None,
-        orbital_core_runtime::kernel::TraitSnapshot { state: "idle".into(), entity: from_json_value(&entity).unwrap() },
-    )
-}
-
-#[test]
-fn a_field_the_previous_frame_held_and_the_next_does_not_is_carried_as_removed_so_the_clients_copy_drops_it() {
-    let client = EmbeddedKernel::new(writer(), "tab").unwrap();
-    let first = restored(&client, json!({ "id": "d", "v": "a", "w": "b" }));
-    let second = restored(&client, json!({ "id": "d", "v": "a" }));
-    let removed = delta(&second).ops.iter().any(|op| matches!(op, FrameOp::Del { .. }));
-    assert!(removed, "the next frame lacks `w` and the diff names no removal: {:?}", delta(&second).ops);
-    let both = folded(&[delta(&first), delta(&second)]);
-    let frame = both.as_object().unwrap().values().next().expect("one frame").clone();
-    assert_eq!(frame["v"], json!("a"), "control: the field both frames hold stays: {both}");
-    assert!(frame.get("w").is_none(), "the client's copy kept the field the host dropped: {both}");
-}
-
-#[test]
-fn control_a_frame_the_next_copy_holds_unchanged_produces_no_diff_entry() {
-    let client = EmbeddedKernel::new(writer(), "tab").unwrap();
-    restored(&client, json!({ "id": "d", "v": "a", "w": "b" }));
-    let again = restored(&client, json!({ "id": "d", "v": "a", "w": "b" }));
-    assert!(again.frames.is_none(), "an unchanged frame was sent again: {:?}", again.frames);
-}
-
 #[test]
 fn control_a_host_write_of_an_unchanged_field_is_not_sent_again() {
     let host = EmbeddedServer::new(writer()).unwrap();
@@ -780,173 +629,28 @@ fn a_push_sealed_before_an_answer_but_folded_after_it_does_not_move_a_server_tra
 }
 
 // ---------------------------------------------------------------------------------------------
-// Interleaving 4: a refused session remounts with its predicted frames and the retry lands twice
+// Frames only: the browser holds a `[client]` trait's state and paints a server trait from frames
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-#[ignore = "G-CROSS-862: the client half (K5 S4) carries the acknowledged 3; a restarted host admits the remount as a new session and runs INIT from defaults (`admit_request` trusts a carried copy only for a session it ended: `session_life.rs`), so it holds 1: owner ruling on a host trusting a client's copy of a session it never saw (EXEC-DIST-9)"]
-fn a_remount_carries_the_acknowledged_frames_so_the_retried_write_lands_once() {
-    let (host, client) = counter_pair(false, false);
-    for _ in 0..3 {
-        for posted in inc(&client) {
-            let answer = run(&host, &posted.orbital, posted.leg.clone());
-            fold(&client, &posted, &answer);
-        }
-    }
-    assert_eq!(number(&shown(&client, "Counter")["n"]), 3.0, "control: three acknowledged INCs");
-    let restarted = EmbeddedServer::new(counter(false, false)).unwrap();
-    restarted.set_stateful(true);
-    let legs = inc(&client);
-    assert_eq!(number(&shown(&client, "Counter")["n"]), 4.0, "the prediction");
-    for posted in &legs {
-        let refused = match drive(&restarted, &posted.orbital, posted.leg.clone()) {
-            Err(_) => true,
-            Ok(answer) => !answer.success,
-        };
-        assert!(refused, "a restarted host does not know the session");
-        let remount = client.reseed_leg(&[init("Counter")], None);
-        let mounted = run(&restarted, "Main", remount);
-        client.apply_server_response(&mounted, &HashSet::new()).unwrap();
-        let retried = run(&restarted, &posted.orbital, posted.leg.clone());
-        fold(&client, posted, &retried);
-    }
-    assert_eq!(number(&held(&restarted, "tab", "Counter").1["n"]), 4.0, "the predicted 4 was carried and the retry made 5");
-    assert_eq!(number(&shown(&client, "Counter")["n"]), 4.0);
-}
-
-// ---------------------------------------------------------------------------------------------
-// Trait states are layered with their frames (EXEC-DIST-3, EXEC-DIST-7a, EXEC-DIST-9)
-// ---------------------------------------------------------------------------------------------
-
-/// `Stepper` is optimistic and needs the host (a call); its NEXT emits MOVED, which moves the optimistic `Follower` in
-/// the same cascade.
-fn stepper() -> OrbitalSchema {
-    program(json!({
-        "name": "App",
-        "typeContractVersion": 1, "orbitals": [{
-            "name": "Main",
-            "entity": { "name": "Tally", "persistence": "runtime", "fields": [
-                { "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0.0 }] },
-            "traits": [
-                { "name": "Stepper", "linkedEntity": "Tally", "dispatch": "optimistic",
-                  "emits": [{ "event": "MOVED", "scope": "internal" }],
-                  "stateMachine": { "states": [{ "name": "a", "isInitial": true }, { "name": "b" }, { "name": "c" }],
-                    "transitions": [
-                        { "from": "a", "to": "a", "event": "INIT" },
-                        { "from": "a", "to": "b", "event": "NEXT", "effects": [
-                            ["set", "@entity.n", ["+", "@entity.n", 1.0]], ["call-service", "svc", "op", {}], ["emit", "MOVED", {}]] },
-                        { "from": "b", "to": "c", "event": "NEXT", "effects": [
-                            ["set", "@entity.n", ["+", "@entity.n", 1.0]], ["call-service", "svc", "op", {}], ["emit", "MOVED", {}]] }] } },
-                { "name": "Follower", "linkedEntity": "Tally", "dispatch": "optimistic",
-                  "listens": [{ "event": "MOVED", "triggers": "FOLLOW", "source": { "kind": "trait", "trait": "Stepper" } }],
-                  "stateMachine": { "states": [{ "name": "x", "isInitial": true }, { "name": "y" }, { "name": "z" }],
-                    "transitions": [
-                        { "from": "x", "to": "x", "event": "INIT" },
-                        { "from": "x", "to": "y", "event": "FOLLOW" },
-                        { "from": "y", "to": "z", "event": "FOLLOW" }] } }
-            ]
-        }]
-    }))
-}
-
-/// A stateful host and a mounted client; the session's live stream is open, so closing it ends the session.
-fn stepper_pair() -> (EmbeddedServer, EmbeddedKernel, u64) {
-    let host = EmbeddedServer::new(stepper()).unwrap();
-    host.set_stateful(true);
-    crate::support::mount_session(&host, "Main", "tab");
-    let stream = host.open_session_stream("tab");
-    let client = EmbeddedKernel::new(stepper(), "tab").unwrap();
-    mount_client(&host, &client, &["Stepper", "Follower"]);
-    (host, client, stream)
-}
-
-fn next(client: &EmbeddedKernel) -> (u64, Vec<Posted>) {
-    let wire = client.dispatch("Stepper", None, "NEXT", Value::Null).unwrap();
-    let flight = wire.flight.expect("NEXT owes the host its call");
-    (flight, legs_of(client, &wire))
-}
-
-fn states(client: &EmbeddedKernel) -> (String, String) {
-    (client.get_state("Stepper", None), client.get_state("Follower", None))
-}
-
-fn answer_all(host: &EmbeddedServer, client: &EmbeddedKernel, legs: &[Posted]) {
-    for posted in legs {
-        let answer = run(host, &posted.orbital, posted.leg.clone());
-        fold(client, posted, &answer);
-    }
+fn a_browsers_event_for_a_server_trait_is_answered_with_frames_and_the_browser_holds_only_the_hosts_state() {
+    let (host, client) = shared_pair();
+    let answer = run(&host, "Main", to("tab", "Saver", "SAVE", json!({ "v": "a" })));
+    assert!(!delta(&answer).ops.is_empty(), "the answer is frames: {:?}", answer.frames);
+    assert_eq!(held(&host, "tab", "Saver").1["v"], json!("a"), "the host holds the trait's frame");
+    fold_push(&client, &host, "Main", &answer);
+    assert_eq!(shown(&client, "Saver")["v"], json!("a"), "the browser paints what the frames say");
+    let adopted = client.kernel().program_turn().get_state("Saver", None).map(|s| s.current_state);
+    assert_eq!(adopted.as_deref(), Some(held(&host, "tab", "Saver").0.as_str()), "a server trait's state in the browser is the host's own, reported by its state op");
 }
 
 #[test]
-fn a_refused_optimistic_leg_returns_every_trait_its_cascade_moved_to_its_confirmed_state() {
-    let (_host, client, _) = stepper_pair();
-    let (flight, _) = next(&client);
-    assert_eq!(states(&client), ("b".to_string(), "y".to_string()), "control: the prediction moved both traits");
-    client.end_flight(flight);
-    assert_eq!(states(&client), ("a".to_string(), "x".to_string()), "the refusal drops the whole layer, the listener's state too");
-}
-
-/// Only an optimistic dispatch rolls back (EXEC-DIST-3): a server trait's flight that ends unanswered (a host that
-/// carries the circuit state is never posted its stateful leg) keeps what the client ran.
-#[test]
-fn a_non_optimistic_flight_ending_unanswered_keeps_the_state_it_moved() {
-    let client = EmbeddedKernel::new(flow(), "tab").unwrap();
-    let wire = client.dispatch("Flow", None, "MODEL_DONE", Value::Null).unwrap();
-    let flight = wire.flight.expect("a server trait's step owes a stateful leg");
-    client.end_flight(flight);
-    assert_eq!(client.get_state("Flow", None), "awaitingApproval");
-    assert_eq!(shown(&client, "Flow")["step"], json!("awaiting"), "its frame write stands too");
-}
-
-#[test]
-fn control_an_answered_optimistic_leg_keeps_the_states_its_cascade_moved() {
-    let (host, client, _) = stepper_pair();
-    let (flight, legs) = next(&client);
-    answer_all(&host, &client, &legs);
-    client.end_flight(flight);
-    assert_eq!(held(&host, "tab", "Stepper").0, "b");
-    assert_eq!(states(&client), ("b".to_string(), "y".to_string()));
-}
-
-#[test]
-fn a_refused_leg_returns_to_the_states_an_earlier_answer_acknowledged() {
-    let (host, client, _) = stepper_pair();
-    let (first, legs) = next(&client);
-    answer_all(&host, &client, &legs);
-    client.end_flight(first);
-    let (second, _) = next(&client);
-    assert_eq!(states(&client), ("c".to_string(), "z".to_string()), "control: the second prediction");
-    client.end_flight(second);
-    assert_eq!(states(&client), ("b".to_string(), "y".to_string()), "the acknowledged states, not the first prediction's base");
-}
-
-/// The host ended the session; the client remounts it from what it acknowledged (EXEC-DIST-19) and retries the refused
-/// leg once. A remount carrying the predicted `b` would make the retried NEXT run from `b` to `c`.
-#[test]
-fn a_remount_after_a_refused_session_carries_the_confirmed_states_and_the_retried_step_runs_once() {
-    let (host, client, stream) = stepper_pair();
-    let (flight, legs) = next(&client);
-    assert!(host.close_session_stream(stream), "control: the host frees the session");
-    for posted in &legs {
-        let refusal = drive(&host, &posted.orbital, posted.leg.clone()).expect_err("an ended session refuses the leg");
-        assert!(refusal.starts_with("SESSION_ENDED"), "{refusal}");
-        let remount = client.reseed_leg(&[init("Stepper"), init("Follower")], None);
-        let carried: Vec<(String, String)> = remount.traits.iter().flatten().map(|t| (t.r#trait.clone(), t.from.clone())).collect();
-        assert_eq!(
-            carried,
-            vec![("Stepper".to_string(), "a".to_string()), ("Follower".to_string(), "x".to_string())],
-            "the remount carries the acknowledged states, never the prediction"
-        );
-        let mounted = run(&host, "Main", remount);
-        client.apply_server_response_since(&mounted, &HashSet::new(), None).unwrap();
-        let retried = run(&host, &posted.orbital, posted.leg.clone());
-        fold(&client, posted, &retried);
-    }
-    client.end_flight(flight);
-    assert_eq!(held(&host, "tab", "Stepper").0, "b", "the retried NEXT ran once, from the carried `a`");
-    assert_eq!(held(&host, "tab", "Follower").0, "y");
-    assert_eq!(number(&held(&host, "tab", "Stepper").1["n"]), 1.0);
-    assert_eq!(states(&client), ("b".to_string(), "y".to_string()));
+fn control_a_client_trait_holds_its_state_in_the_browser_and_posts_nothing() {
+    let (_host, client) = shared_pair();
+    edit(&client, "mine");
+    let held_here = client.kernel().program_turn().get_state("Editor", None).map(|s| s.current_state);
+    assert_eq!(held_here.as_deref(), Some("editing"), "the browser holds a `[client]` trait's state");
+    assert_eq!(shown(&client, "Editor")["draft"], json!("mine"));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1121,7 +825,7 @@ impl Rng {
     }
 }
 
-/// `Log` is the host's (each TICK bumps `seq` and flips its state); `Counter` is optimistic with a host call.
+/// `Log` is the host's (each TICK bumps `seq` and flips its state); `Counter` is the host's too, with a host call.
 fn sync_program() -> OrbitalSchema {
     program(json!({
         "name": "App",
@@ -1139,7 +843,7 @@ fn sync_program() -> OrbitalSchema {
                         { "from": "odd", "to": "odd", "event": "INIT" },
                         { "from": "even", "to": "odd", "event": "TICK", "effects": [["set", "@entity.seq", ["+", "@entity.seq", 1.0]]] },
                         { "from": "odd", "to": "even", "event": "TICK", "effects": [["set", "@entity.seq", ["+", "@entity.seq", 1.0]]] }] } },
-                { "name": "Counter", "linkedEntity": "Tally", "dispatch": "optimistic",
+                { "name": "Counter", "linkedEntity": "Tally",
                   "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
                     "transitions": [
                         { "from": "ready", "to": "ready", "event": "INIT" },
@@ -1201,9 +905,9 @@ impl World {
 
     fn deliver(&mut self, message: Message) {
         let (applied, response) = match &message {
-            Message::Push(push) => (self.client.apply_server_response_since(push, &HashSet::new(), None).unwrap(), push.clone()),
+            Message::Push(push) => (self.client.apply_server_response_since(push, &HashSet::new()).unwrap(), push.clone()),
             Message::Answer(posted, answer) => {
-                let applied = self.client.apply_server_response_since(answer, &posted.delivered, posted.flight).unwrap();
+                let applied = self.client.apply_server_response_since(answer, &posted.delivered).unwrap();
                 if let Some(flight) = posted.flight {
                     self.client.end_flight(flight);
                 }
@@ -1213,7 +917,7 @@ impl World {
         if let Some(resync) = applied.resync.or_else(|| self.client.frames_resync()) {
             let asked = EventRequest { client_id: Some(resync.session.clone()), frames_since: Some(resync.since), frames_protocol: 2, ..Default::default() };
             if let Ok(snapshot) = drive(&self.host, "Main", asked) {
-                self.client.apply_server_response_since(&snapshot, &HashSet::new(), None).unwrap();
+                self.client.apply_server_response_since(&snapshot, &HashSet::new()).unwrap();
             }
         }
         self.delivered.push(response);
@@ -1256,7 +960,7 @@ impl World {
     }
 
     /// Invariants 1, 2 and 4 once nothing is in flight: the client shows what the host holds, every write it
-    /// acknowledged included, and its predictions are gone.
+    /// acknowledged included.
     fn check_settled(&mut self, seed: u64) {
         if drive(&self.host, "Main", to("tab", "Log", "TICK", json!({}))).is_err() {
             self.remount();
@@ -1270,7 +974,7 @@ impl World {
         assert_eq!(self.client.get_state("Log", None), state, "seed {seed}: the confirmed state is the host's");
         // A host that restarted and never ran INC holds no `n`: the field's declared default, 0, is what the client shows.
         let host_n = held(&self.host, "tab", "Counter").1["n"].as_f64().unwrap_or(0.0);
-        assert_eq!(number(&shown(&self.client, "Counter")["n"]), host_n, "seed {seed}: visible equals confirmed once no flight is open");
+        assert_eq!(number(&shown(&self.client, "Counter")["n"]), host_n, "seed {seed}: the client shows what the host holds");
     }
 }
 

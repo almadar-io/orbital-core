@@ -91,12 +91,26 @@ fn exec_queue_6_control_the_same_emit_stamped_with_the_listeners_orbital_matches
 }
 
 fn diamond(first: Json, second: Json) -> Json {
+    diamond_with_sink(first, second, None)
+}
+
+fn diamond_with_sink(first: Json, second: Json, sink_dispatch: Option<&str>) -> Json {
     let relay = |name: &str, payload: Json| {
         json!({ "name": name, "linkedEntity": "S",
             "listens": [{ "event": "TURN", "triggers": "RELAY", "source": { "kind": "trait", "trait": "Play" } }],
             "stateMachine": { "states": [{ "name": "on", "isInitial": true }],
                 "transitions": [{ "from": "on", "to": "on", "event": "RELAY", "effects": [["emit", "DONE", payload]] }] } })
     };
+    let mut sink = json!({ "name": "Sink", "linkedEntity": "S",
+        "listens": [
+            { "event": "DONE", "triggers": "FIN", "source": { "kind": "trait", "trait": "Left" } },
+            { "event": "DONE", "triggers": "FIN", "source": { "kind": "trait", "trait": "Right" } }
+        ],
+        "stateMachine": { "states": [{ "name": "on", "isInitial": true }],
+            "transitions": [{ "from": "on", "to": "on", "event": "FIN" }] } });
+    if let Some(dispatch) = sink_dispatch {
+        sink["dispatch"] = json!(dispatch);
+    }
     json!({
         "name": "Queue",
         "typeContractVersion": 1, "orbitals": [{
@@ -106,13 +120,7 @@ fn diamond(first: Json, second: Json) -> Json {
                 emitter(),
                 relay("Left", first),
                 relay("Right", second),
-                { "name": "Sink", "linkedEntity": "S",
-                    "listens": [
-                        { "event": "DONE", "triggers": "FIN", "source": { "kind": "trait", "trait": "Left" } },
-                        { "event": "DONE", "triggers": "FIN", "source": { "kind": "trait", "trait": "Right" } }
-                    ],
-                    "stateMachine": { "states": [{ "name": "on", "isInitial": true }],
-                        "transitions": [{ "from": "on", "to": "on", "event": "FIN" }] } }
+                sink
             ]
         }]
     })
@@ -128,7 +136,7 @@ fn sink_runs_in_fold(first: Json, second: Json) -> usize {
     use orbital_core_base::bus_event::{BusEventSource, EmittedEvent};
     use orbital_core_runtime::effects::response::EventResponse;
     use std::collections::HashSet;
-    let kernel = TestKernel::client().build(diamond(json!({}), json!({})));
+    let kernel = TestKernel::client().build(diamond_with_sink(json!({}), json!({}), Some("client")));
     let done = |who: &str, payload: Json| EmittedEvent {
         event: "DONE".to_string(),
         payload: Some(from_json_value::<Value>(&payload).unwrap()),

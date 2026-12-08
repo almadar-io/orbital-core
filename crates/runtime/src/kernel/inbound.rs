@@ -207,7 +207,7 @@ impl RuntimeKernel {
     /// Where a delivery naming `session` runs: in that session's process when its handler runs per session, else
     /// (a boot trait) in the program's process working for that session's viewer ([`crate::kernel::Turn::start_inbound_as_session`]).
     pub fn inbound_session<'s>(&self, route: &InboundRoute, session: Option<&'s str>) -> Option<&'s str> {
-        session.filter(|_| !self.program().boot_traits.contains(&route.trait_name))
+        session.filter(|_| !self.program_wide(&route.trait_name))
     }
 }
 

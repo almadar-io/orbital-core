@@ -116,13 +116,21 @@ fn a_host_row_for_a_trait_that_awaits_the_host_is_still_folded() {
 // std-confirmation-shaped: Delete runs CONFIRM in the browser, a listener persists through the host. The leg carries
 // Delete at its pre-dispatch `from`, and the host echoes that held state back without running Delete.
 fn confirm_kernel() -> Arc<RuntimeKernel> {
+    confirm_kernel_as("server")
+}
+
+fn confirm_client_kernel() -> Arc<RuntimeKernel> {
+    confirm_kernel_as("client")
+}
+
+fn confirm_kernel_as(delete: &str) -> Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "crm",
         "typeContractVersion": 1, "orbitals": [
             { "name": "ContactOrbital",
               "entity": { "name": "Contact", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [{ "name": "id", "type": "string" }] },
               "traits": [
-                { "name": "Delete", "linkedEntity": "Contact",
+                { "name": "Delete", "linkedEntity": "Contact", "dispatch": delete,
                   "emits": [{ "event": "CONFIRM", "scope": "external" }],
                   "stateMachine": {
                       "states": [{ "name": "idle", "isInitial": true }, { "name": "confirming" }],
@@ -189,29 +197,26 @@ fn confirmed(k: &RuntimeKernel) -> orbital_core_runtime::kernel::ClientDispatch 
     d
 }
 
-fn carried(d: &orbital_core_runtime::kernel::ClientDispatch, target: &str) -> HashMap<String, String> {
-    let leg = d.server_legs.iter().find(|l| l.target_trait.as_deref() == Some(target)).expect("a leg for that trait");
-    leg.traits.iter().flatten().map(|c| (c.r#trait.clone(), c.from.clone())).collect()
+/// EXEC-DIST-2: a `[client]` emitter's listener that only the host runs is the leg, addressed to that listener; the
+/// browser never steps it and carries no state for it.
+#[test]
+fn a_client_emitters_server_listener_is_the_leg_posted_to_the_host() {
+    let k = confirm_client_kernel();
+    let d = confirmed(&k);
+    let shapes: Vec<(&str, Option<&str>)> = d.server_legs.iter().map(|l| (l.event.as_str(), l.target_trait.as_deref())).collect();
+    assert_eq!(shapes, vec![("DO_DELETE", Some("Persistor"))]);
+    assert_eq!(d.server_legs[0].source_trait.as_deref(), Some("Delete"));
+    assert!(d.server_legs[0].traits.is_none(), "{:?}", d.server_legs[0].traits);
+    assert_eq!(k.program_turn().get_state("Persistor", None).map(|s| s.current_state), None, "the browser holds no state for a server trait");
 }
 
-/// EXEC-DIST-10 / EXEC-DIST-2: the server emitter that moved is the leg, so a stateful host, which is carried no states,
-/// runs its step too; its listener rides the host's cascade from it.
 #[test]
-fn a_server_emitter_that_moved_is_the_leg_and_replays_from_where_it_was() {
+fn control_a_server_emitter_is_the_leg_itself_and_its_listener_rides_the_hosts_cascade() {
     let k = confirm_kernel();
     let d = confirmed(&k);
     let shapes: Vec<(&str, Option<&str>)> = d.server_legs.iter().map(|l| (l.event.as_str(), l.target_trait.as_deref())).collect();
     assert_eq!(shapes, vec![("CONFIRM", Some("Delete"))]);
-    assert_eq!(carried(&d, "Delete").get("Delete").map(String::as_str), Some("confirming"));
-}
-
-#[test]
-fn control_the_emitter_leg_carries_its_listener_at_the_state_the_host_cascades_it_from() {
-    let k = confirm_kernel();
-    let d = confirmed(&k);
-    let leg = d.server_legs.iter().find(|l| l.target_trait.as_deref() == Some("Delete")).unwrap();
-    let listener = leg.traits.iter().flatten().find(|c| c.r#trait == "Persistor").expect("the listener is carried");
-    assert_eq!((listener.from.as_str(), listener.event.as_deref()), ("idle", Some("DO_DELETE")));
+    assert!(d.server_legs[0].traits.is_none(), "{:?}", d.server_legs[0].traits);
 }
 
 #[test]
@@ -274,7 +279,7 @@ fn server_kernel(view_dispatch: &str, view_page: serde_json::Value) -> Arc<Runti
         "typeContractVersion": 1, "orbitals": [{ "name": "Play",
             "entity": { "name": "Load", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [
-                { "name": "Loader", "linkedEntity": "Load",
+                { "name": "Loader", "owner": "program", "linkedEntity": "Load",
                   "emits": [{ "event": "LOADED", "scope": "external" }],
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                       "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "LOADED", {}]] }] } },
@@ -306,8 +311,8 @@ fn a_server_never_runs_a_client_only_listener_a_route_page_places() {
 }
 
 #[test]
-fn control_a_server_runs_an_optimistic_listener_of_its_emit() {
-    let k = server_kernel("optimistic", json!({ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }));
+fn control_a_server_runs_a_server_listener_of_its_emit() {
+    let k = server_kernel("server", json!({ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }));
     let outcomes = k.program_turn().dispatch("Loader", None, "GO", Value::Null).unwrap();
     assert!(outcomes.iter().any(|(t, r)| t == "View" && r.new_state == "open"), "{outcomes:?}");
 }
@@ -327,7 +332,7 @@ fn embedded_view_kernel(frame_page: serde_json::Value) -> Arc<RuntimeKernel> {
         "typeContractVersion": 1, "orbitals": [{ "name": "Play",
             "entity": { "name": "Load", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [
-                { "name": "Loader", "linkedEntity": "Load",
+                { "name": "Loader", "owner": "program", "linkedEntity": "Load",
                   "emits": [{ "event": "LOADED", "scope": "external" }],
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                       "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "LOADED", {}]] }] } },
@@ -585,7 +590,7 @@ fn rows_only_a_server_trait_fetched_stay_off_the_browser() {
 
 #[test]
 fn control_rows_a_browser_run_trait_fetched_reach_the_browser() {
-    let view = read_view("optimistic", "BoardRun");
+    let view = read_view("client", "BoardRun");
     assert_eq!(view.data.as_ref().and_then(|d| d.get("Event")).map(Vec::len), Some(2), "{view:?}");
 }
 
@@ -612,7 +617,7 @@ fn front_schema() -> OrbitalSchema {
                       { "from": "busy", "to": "busy", "event": "INIT" },
                       { "from": "idle", "to": "busy", "event": "ASK", "effects": [["emit", "FWD", {}]] },
                       { "from": "busy", "to": "idle", "event": "DONE" }] } },
-                { "name": "Worker", "linkedEntity": "Run",
+                { "name": "Worker", "owner": "program", "linkedEntity": "Run",
                   "listens": [{ "event": "FWD", "triggers": "WORK", "source": { "kind": "trait", "trait": "Front" } }],
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                       { "from": "idle", "to": "idle", "event": "WORK" }] } }],
@@ -722,7 +727,7 @@ fn worker_schema(keyed: bool) -> OrbitalSchema {
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "busy" }], "transitions": [
                       { "from": "idle", "to": "idle", "event": "INIT" },
                       { "from": "idle", "to": "busy", "event": "ASK", "effects": [["emit", "FWD", { "key": "k1" }]] }] } },
-                { "name": "Worker", "linkedEntity": "Run",
+                { "name": "Worker", "owner": "program", "linkedEntity": "Run",
                   "listens": [listen],
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                       { "from": "idle", "to": "idle", "event": "WORK", "effects": [["set", "@entity.note", "worked"]] }] } }],
@@ -770,7 +775,7 @@ fn control_a_leg_answer_still_carries_the_asking_traits_own_frame() {
 /// browser and posts no leg); a host that never ran it reports its never-run default, which must not undo the step.
 #[test]
 fn a_host_state_for_an_awaited_trait_the_client_stepped_and_the_host_did_not_run_is_ignored() {
-    let k = confirm_kernel();
+    let k = confirm_client_kernel();
     let payload: Value = from_json_value(&json!({ "id": "c1" })).unwrap();
     let d = k.program_turn().dispatch_with_server_leg("crm", "Delete", None, "REQUEST", payload, None).unwrap();
     assert!(d.server_legs.is_empty(), "REQUEST owes the host nothing");
@@ -787,7 +792,7 @@ fn a_host_state_for_an_awaited_trait_the_client_stepped_and_the_host_did_not_run
 
 #[test]
 fn control_a_host_state_for_an_awaited_trait_the_host_ran_from_the_clients_state_is_folded() {
-    let k = confirm_kernel();
+    let k = confirm_client_kernel();
     let payload: Value = from_json_value(&json!({ "id": "c1" })).unwrap();
     k.program_turn().dispatch_with_server_leg("crm", "Delete", None, "REQUEST", payload, None).unwrap();
     let host_ran_delete = orbital_core_runtime::effects::response::TransitionHop {
@@ -813,19 +818,13 @@ fn control_a_host_state_for_an_awaited_trait_the_host_ran_from_the_clients_state
     assert_eq!(k.program_turn().get_state("Delete", None).map(|s| s.current_state).as_deref(), Some("idle"));
 }
 
-// G-ORBITAL-CORE-130, EXEC-DIST-4: an optimistic trait a step moved here with no server work owes the host nothing, so a
-// response that lists no steps (`transitions: None`) and reports the trait's initial state is the host's never-run copy.
-fn optimistic_kernel() -> Arc<RuntimeKernel> {
+fn host_kernel() -> Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "opt",
         "typeContractVersion": 1, "orbitals": [{
             "name": "MachineOrbital",
             "entity": { "name": "Machine", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] },
             "traits": [
-                { "name": "Mover", "linkedEntity": "Machine", "dispatch": "optimistic",
-                  "stateMachine": {
-                      "states": [{ "name": "describing", "isInitial": true }, { "name": "moved" }],
-                      "transitions": [{ "from": "describing", "to": "moved", "event": "GO", "effects": [["set", "@entity.n", 1]] }] } },
                 { "name": "Peer", "linkedEntity": "Machine", "dispatch": "server",
                   "stateMachine": {
                       "states": [{ "name": "idle", "isInitial": true }, { "name": "answering" }],
@@ -853,19 +852,8 @@ fn states_only(states: &[(&str, &str)]) -> EventResponse {
 }
 
 #[test]
-fn a_host_state_with_no_steps_for_an_optimistic_trait_the_browser_moved_is_ignored() {
-    let k = optimistic_kernel();
-    let d = k.program_turn().dispatch_with_server_leg("opt", "Mover", None, "GO", Value::Null, None).unwrap();
-    assert!(d.server_legs.is_empty(), "GO owes the host nothing");
-    let state = |t: &str| k.program_turn().get_state(t, None).map(|s| s.current_state);
-    assert_eq!(state("Mover").as_deref(), Some("moved"), "control: the browser committed the step");
-    k.program_turn().apply_server_response(&states_only(&[("Mover", "describing")]), &Default::default()).unwrap();
-    assert_eq!(state("Mover").as_deref(), Some("moved"), "the host's never-run copy pulled the browser back");
-}
-
-#[test]
 fn control_a_host_state_with_no_steps_for_a_trait_that_awaits_the_host_is_folded() {
-    let k = optimistic_kernel();
+    let k = host_kernel();
     k.program_turn().apply_server_response(&states_only(&[("Peer", "answering")]), &Default::default()).unwrap();
     assert_eq!(k.program_turn().get_state("Peer", None).map(|s| s.current_state).as_deref(), Some("answering"));
 }

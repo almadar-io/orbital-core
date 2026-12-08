@@ -39,7 +39,7 @@ fn kernel_with(answered_from: &str) -> Arc<RuntimeKernel> {
         serde_json::json!([{ "event": "ANSWERED", "triggers": "ANSWERED",
             "source": { "kind": "orbital", "orbital": if answered_from == "Calls" { "Calls" } else { "Socket" }, "trait": answered_from } }]),
     );
-    let svc = trait_def(
+    let mut svc = trait_def(
         "Svc",
         "Wire",
         &["ready"],
@@ -53,7 +53,8 @@ fn kernel_with(answered_from: &str) -> Arc<RuntimeKernel> {
         ]),
         serde_json::json!([]),
     );
-    let calls = trait_def(
+    svc["owner"] = serde_json::json!("program");
+    let mut calls = trait_def(
         "Calls",
         "Call",
         &["idle", "open"],
@@ -67,6 +68,7 @@ fn kernel_with(answered_from: &str) -> Arc<RuntimeKernel> {
             { "event": "REPLY", "triggers": "REPLY", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Socket", "trait": "Svc" } }
         ]),
     );
+    calls["owner"] = serde_json::json!("program");
     let entity = |name: &str, extra: serde_json::Value| {
         let mut fields = vec![serde_json::json!({ "name": "id", "type": "string" })];
         if let serde_json::Value::Array(more) = extra {

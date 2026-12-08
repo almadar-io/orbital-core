@@ -9,6 +9,14 @@ use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
 
 fn schema() -> OrbitalSchema {
+    program("server")
+}
+
+fn client_schema() -> OrbitalSchema {
+    program("client")
+}
+
+fn program(shown: &str) -> OrbitalSchema {
     from_json_value(&json!({
         "name": "App",
         "locales": ["en", "sl"],
@@ -18,7 +26,7 @@ fn schema() -> OrbitalSchema {
               "entity": { "name": "Pick", "persistence": "runtime",
                   "fields": [{ "name": "id", "type": "string" }, { "name": "seen", "type": "string" }] },
               "traits": [
-                { "name": "Picker", "linkedEntity": "Pick",
+                { "name": "Picker", "linkedEntity": "Pick", "dispatch": shown,
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "SET", "effects": [
@@ -27,18 +35,18 @@ fn schema() -> OrbitalSchema {
                                 ["locale/set", "@payload.code", { "emit": { "success": "SET_OK", "failure": "SET_FAIL" }, "ifUnbound": true }]] },
                             { "from": "idle", "to": "idle", "event": "READ", "effects": [["set", "@entity.seen", "@locale"]] }
                         ] } },
-                { "name": "Shower", "linkedEntity": "Pick",
+                { "name": "Shower", "linkedEntity": "Pick", "dispatch": shown,
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "INIT", "effects": [
                                 ["render-ui", "main", { "type": "typography", "content": ["str/concat", ["i18n/t", "App:hello"], " ", ["time/format-locale", "2026-12-03", "date"]] }]] }
                         ] } },
-                { "name": "Greeter", "linkedEntity": "Pick",
+                { "name": "Greeter", "linkedEntity": "Pick", "dispatch": shown,
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "INIT", "effects": [["set", "@entity.seen", ["i18n/t", "App:hello"]]] }
                         ] } },
-                { "name": "Header", "linkedEntity": "Row",
+                { "name": "Header", "linkedEntity": "Row", "dispatch": shown,
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "INIT", "effects": [
@@ -164,7 +172,7 @@ fn a_restore_binds_only_a_session_that_has_no_locale_yet() {
 #[test]
 fn a_client_dispatch_after_the_mirror_reads_the_bound_locale() {
     let rig = Rig::new();
-    let client = EmbeddedKernel::new(schema(), "tab-a").unwrap();
+    let client = EmbeddedKernel::new(client_schema(), "tab-a").unwrap();
     let before = client.dispatch("Picker", None, "READ", from_json_value(&json!({})).unwrap()).unwrap();
     assert!(serde_json::to_string(&before).unwrap().contains(r#""seen":"en""#), "control: an unbound client reads the first declared locale");
     client.apply_server_response(&rig.respond("SET", "tab-a", json!({ "code": "sl" })), &HashSet::new()).unwrap();
@@ -175,7 +183,7 @@ fn a_client_dispatch_after_the_mirror_reads_the_bound_locale() {
 #[test]
 fn a_locale_bound_after_a_trait_painted_repaints_it_in_that_locale() {
     let rig = Rig::new();
-    let client = EmbeddedKernel::new(schema(), "tab-a").unwrap();
+    let client = EmbeddedKernel::new(client_schema(), "tab-a").unwrap();
     let painted = client.dispatch("Shower", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
     assert!(serde_json::to_string(&painted).unwrap().contains("Hello"), "control: painted before any binding, in the first declared locale");
     let read = client.apply_server_response(&rig.respond("READ", "tab-a", json!({})), &HashSet::new()).unwrap();
@@ -187,7 +195,7 @@ fn a_locale_bound_after_a_trait_painted_repaints_it_in_that_locale() {
 #[test]
 fn a_kept_locale_seeded_before_the_first_paint_paints_it_and_the_server_frame_replaces_it() {
     let rig = Rig::new();
-    let client = EmbeddedKernel::new(schema(), "tab-a").unwrap();
+    let client = EmbeddedKernel::new(client_schema(), "tab-a").unwrap();
     assert!(!client.seed_cached_locale("de"), "control: an undeclared kept locale is refused");
     assert!(client.seed_cached_locale("sl"));
     let painted = client.dispatch("Shower", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
@@ -200,7 +208,7 @@ fn a_kept_locale_seeded_before_the_first_paint_paints_it_and_the_server_frame_re
 #[test]
 fn a_locale_the_client_binds_itself_repaints_the_open_trait_and_the_server_frame_does_not_undo_it() {
     let rig = Rig::new();
-    let client = EmbeddedKernel::new(schema(), "tab-a").unwrap();
+    let client = EmbeddedKernel::new(client_schema(), "tab-a").unwrap();
     let painted = client.dispatch("Shower", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
     assert!(serde_json::to_string(&painted).unwrap().contains("Hello"), "control: painted before any binding");
     let picked = client.dispatch("Picker", None, "SET", from_json_value(&json!({ "code": "sl" })).unwrap()).unwrap();
@@ -212,7 +220,7 @@ fn a_locale_the_client_binds_itself_repaints_the_open_trait_and_the_server_frame
 
 #[test]
 fn a_locale_the_client_binds_repaints_a_trait_the_client_painted_on_a_persistent_entity() {
-    let client = EmbeddedKernel::new(schema(), "tab-a").unwrap();
+    let client = EmbeddedKernel::new(client_schema(), "tab-a").unwrap();
     let painted = client.dispatch("Header", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
     assert!(serde_json::to_string(&painted).unwrap().contains("Hello"), "control: painted before any binding");
     let picked = client.dispatch("Picker", None, "SET", from_json_value(&json!({ "code": "sl" })).unwrap()).unwrap();
@@ -339,7 +347,7 @@ fn control_a_mount_request_naming_no_locale_runs_its_server_trait_in_the_first_d
 
 #[test]
 fn control_a_client_kernel_in_a_locale_paints_the_same_trait_in_that_locale() {
-    let client = EmbeddedKernel::new(schema(), "tab-a").unwrap();
+    let client = EmbeddedKernel::new(client_schema(), "tab-a").unwrap();
     client.kernel().set_viewer_locale(Some("sl".to_string())).unwrap();
     let painted = client.dispatch("Greeter", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
     assert!(serde_json::to_string(&painted).unwrap().contains(r#""seen":"Zdravo""#));

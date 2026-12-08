@@ -59,7 +59,7 @@ fn program() -> OrbitalSchema {
             transitions.push(json!({ "from": "idle", "to": "waiting", "event": "ASK2", "effects": [["os/wait", 7, { "key": "wa2", "emit": { "success": "AW2" } }]] }));
             transitions.push(json!({ "from": "waiting", "to": "idle", "event": "AW2", "effects": [["emit", "BUMP", {}]] }));
         }
-        json!({ "name": name, "linkedEntity": "Job", "emits": emits, "listens": listens,
+        json!({ "name": name, "owner": "program", "linkedEntity": "Job", "emits": emits, "listens": listens,
             "stateMachine": { "states": [idle, { "name": "waiting" }], "transitions": transitions } })
     };
     from_json_value(&json!({ "name": "row-calls", "typeContractVersion": 1, "orbitals": [{
@@ -85,7 +85,7 @@ fn program() -> OrbitalSchema {
         "traits": [
             row("A", "ASKA", "TO_B", "TO_A", "B", "wa", "AW"),
             row("B", "ASKB", "TO_A", "TO_B", "A", "wb", "BW"),
-            { "name": "Counter", "linkedEntity": "Job",
+            { "name": "Counter", "owner": "program", "linkedEntity": "Job",
               "emits": [{ "event": "PUSH", "scope": "external", "payloadSchema": [key] }],
               "listens": [{ "event": "BUMP", "triggers": "BUMP", "source": { "kind": "trait", "trait": "A" } }],
               "stateMachine": { "states": [idle], "transitions": [

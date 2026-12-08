@@ -45,7 +45,7 @@ fn schema() -> OrbitalSchema {
             "name": "Jobs",
             "entity": message,
             "traits": [{
-                "name": "Writer", "linkedEntity": "Message",
+                "name": "Writer", "owner": "program", "linkedEntity": "Message",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                     "transitions": [send("WRITE", "create")] }
             }],

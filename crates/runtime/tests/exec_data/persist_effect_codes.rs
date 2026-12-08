@@ -403,6 +403,7 @@ fn two_step_driver_program(boot: bool) -> OrbitalSchema {
     program["orbitals"][0]["pages"] = serde_json::json!([{ "name": "Home", "path": "/", "traits": [{ "ref": "Desk" }] }]);
     if boot {
         program["orbitals"][1]["pages"] = serde_json::json!([{ "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "RowsDriver" }] }]);
+        program["orbitals"][1]["traits"][0]["owner"] = serde_json::json!("program");
     }
     from_json_value(&program).unwrap()
 }

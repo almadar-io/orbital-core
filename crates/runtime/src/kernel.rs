@@ -586,9 +586,7 @@ impl std::fmt::Debug for RuntimeKernel {
 /// merged client-facing response, the server legs to post (empty when the seed
 /// trait's dispatch mode never produces one, or nothing server-only fired), every
 /// delivery the cascade executed, the seed `(trait, event)` that started it, the
-/// seed trait's resolved [`DispatchMode`], and — for `RuntimeOptimistic` — the
-/// pre-dispatch snapshot a caller rolls back to on a disagreeing/erroring server
-/// response.
+/// seed trait's resolved [`DispatchMode`].
 ///
 /// A leg is addressed to the trait whose own delivery needs the server: the seed
 /// itself when its own effects do, otherwise each listener that does (a listener
@@ -600,7 +598,6 @@ pub struct ClientDispatch {
     pub outcomes: Vec<(String, ProcessEventResult)>,
     pub seed: (String, String),
     pub mode: DispatchMode,
-    pub snapshot: Option<TraitSnapshot>,
     /// The traits awaiting this dispatch's server legs (empty when nothing is posted).
     pub awaiting: Vec<AwaitingTrait>,
     /// The plain leg a stateful host is posted when no effect was delegated.
@@ -695,18 +692,13 @@ struct LegSeed<'a> {
     client_id: Option<&'a str>,
     tick: Option<&'a str>,
     mode: DispatchMode,
-    snapshot: Option<TraitSnapshot>,
     seed_row: &'a Value,
     outcomes: &'a [(String, ProcessEventResult)],
     response: EventResponse,
 }
 
-/// A trait instance's state + entity frame at a point in time. Captured by
-/// [`RuntimeKernel::snapshot_trait`] before a `RuntimeOptimistic` dispatch
-/// commits locally, handed back to [`RuntimeKernel::restore_trait`] to roll
-/// back. `Serialize`/`Deserialize` so it can cross the `orbital-ffi` C ABI
-/// boundary as JSON (`orbital_kernel_dispatch`'s `snapshot` field,
-/// `orbital_kernel_restore`'s input).
+/// A trait instance's state + entity frame at a point in time: read by [`RuntimeKernel::snapshot_trait`], handed back to
+/// [`RuntimeKernel::restore_trait`].
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TraitSnapshot {
@@ -1348,9 +1340,8 @@ pub mod viewer_dispatch;
 pub(crate) mod scheduler;
 #[cfg(feature = "std")]
 pub mod schedule;
-pub use view_record::{client_fold, FoldFlight, FrameWrite, FramesApplied, FramesResync, RolledBack, FRAMES_PROTOCOL_LOG, PROGRAM_SESSION};
+pub use view_record::{client_fold, FrameWrite, FramesApplied, FramesResync, FRAMES_PROTOCOL_LOG, PROGRAM_SESSION};
 pub use client_leg::MountPlan;
-pub(crate) use client_leg::chain_needs_server;
 pub use session_life::{RequestSession, SessionActive, SessionEnded, SessionPending, SessionStream};
 mod program_queries;
 pub mod page_circuit;

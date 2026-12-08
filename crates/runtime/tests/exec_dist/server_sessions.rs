@@ -273,7 +273,7 @@ fn exec_dist_9_a_revived_trait_whose_deferred_ask_died_with_its_session_hears_it
 }
 
 /// G-CROSS-357: a page's first stream opened and dropped before its first mount, so the session ended holding nothing; the
-/// mount's carried copy is the client's own optimistic step, not a state this host held, so the lifecycle runs here.
+/// mount's carried copy is the client's own step, not a state this host held, so the lifecycle runs here.
 #[test]
 fn exec_dist_9_a_mount_reviving_a_session_that_held_no_state_runs_the_lifecycle_for_its_carried_traits() {
     let server = EmbeddedServer::new(schema()).unwrap();
@@ -784,11 +784,11 @@ fn crossing_schema_calling(line_effects: serde_json::Value) -> OrbitalSchema {
         "name": "Work",
         "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
         "traits": [
-            { "name": "Desk", "linkedEntity": "Job",
+            { "name": "Desk", "owner": "program", "linkedEntity": "Job",
               "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "sent" }], "transitions": [
                   { "from": "idle", "to": "sent", "event": "GO", "effects": [["emit", "WORK", { "key": "@payload.key" }]] }] } },
-            { "name": "Line", "linkedEntity": "Job",
+            { "name": "Line", "owner": "program", "linkedEntity": "Job",
               "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "done" }], "transitions": [
                   { "from": "idle", "to": "done", "event": "WORK", "effects": line_effects }] } }],

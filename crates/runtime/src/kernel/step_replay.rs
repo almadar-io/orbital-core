@@ -1197,7 +1197,7 @@ mod tests {
          "traits":[{"name":"Viewer","linkedEntity":"Invite","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[{"from":"idle","to":"idle","event":"ASK","effects":[["emit","CLAIM",{}]]}]},"emits":[{"event":"CLAIM","scope":"external"}]}],
          "pages":[{"name":"Home","path":"/","traits":[{"ref":"Viewer"}]}]},
         {"name":"Jobs","entity":{"name":"Invite","persistence":"persistent","collection":"invites","access_waivers":{"create_server":"created after the server checks it","read":"test fixture: access is not under test","update":"test fixture: access is not under test","delete":"test fixture: access is not under test"},"fields":[{"name":"id","type":"string"},{"name":"name","type":"string"}]},
-         "traits":[{"name":"Claimer","linkedEntity":"Invite","listens":[{"event":"CLAIM","triggers":"CLAIMED","source":{"kind":"orbital","orbital":"Ui","trait":"Viewer"}}],
+         "traits":[{"name":"Claimer", "owner": "program", "linkedEntity":"Invite","listens":[{"event":"CLAIM","triggers":"CLAIMED","source":{"kind":"orbital","orbital":"Ui","trait":"Viewer"}}],
            "stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[{"from":"idle","to":"idle","event":"CLAIMED","effects":[["persist","create","Invite",{"id":["str/concat","by-","@user.id"],"name":"x"}]]}]}}],
          "pages":[{"name":"Bg","path":"","protocol":"boot","traits":[{"ref":"Claimer"}]}]}]}"#;
 
@@ -1235,7 +1235,7 @@ mod tests {
            {"name":"Panel","linkedEntity":"Obj","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[
              {"from":"idle","to":"idle","event":"INIT","effects":[["render-ui","main",{"type":"button","label":"Go","action":"GO"}]]},
              {"from":"idle","to":"idle","event":"GO","effects":[["set","@entity.went","go"]]}]}},
-           {"name":"Signer","linkedEntity":"Obj","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[
+           {"name":"Signer", "owner": "program", "linkedEntity":"Obj","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[
              {"from":"idle","to":"idle","event":"SIGN","effects":[["set","@entity.went","signed"]]}]}}],
          "pages":[{"name":"Home","path":"/","traits":[{"ref":"Panel"}]},{"name":"Bg","path":"","protocol":"boot","traits":[{"ref":"Signer"}]}]}]}"#;
 

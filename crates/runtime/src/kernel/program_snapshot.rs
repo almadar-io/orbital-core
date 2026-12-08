@@ -18,8 +18,6 @@ pub(crate) struct ProgramSnapshot {
     pub(crate) trait_homes: Arc<HashMap<String, (String, usize)>>,
     /// The traits of orbitals whose every page is a protocol endpoint (EXEC-ENDPOINT-5).
     pub(crate) endpoint_traits: Arc<HashSet<String>>,
-    /// The traits mounted on a `boot` endpoint and on no other page (EXEC-DIST-9).
-    pub(crate) boot_traits: Arc<HashSet<String>>,
     /// The traits mounted on a server endpoint and on no client page (EXEC-CONC-10).
     pub(crate) server_endpoint_traits: Arc<HashSet<String>>,
     pub(crate) trait_definitions: Arc<HashMap<String, Arc<TraitDefinition>>>,
@@ -93,7 +91,6 @@ impl ProgramSnapshot {
             schemas: Arc::clone(&self.schemas),
             trait_homes: Arc::clone(&self.trait_homes),
             endpoint_traits: Arc::clone(&self.endpoint_traits),
-            boot_traits: Arc::clone(&self.boot_traits),
             server_endpoint_traits: Arc::clone(&self.server_endpoint_traits),
             trait_definitions: Arc::clone(&self.trait_definitions),
             embedded_trait_refs: Arc::clone(&self.embedded_trait_refs),
@@ -192,11 +189,6 @@ impl ProgramSnapshot {
         });
         side.retain(|name| !other.contains(name));
         side
-    }
-
-    /// The traits listed on, or embedded by a trait listed on, a `boot` page and on no other page (EXEC-ENDPOINT-3).
-    pub(super) fn boot_only_traits(&self) -> HashSet<String> {
-        self.traits_only_on(|page| page.protocol_name() == "boot")
     }
 
     /// The traits listed on, or embedded by a trait listed on, a server endpoint page and on no client page.

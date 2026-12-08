@@ -580,13 +580,16 @@ impl crate::kernel::Turn<'_> {
             };
             let begin = (trait_name.to_string(), entity_id.map(str::to_string), tick_name.to_string(), outcome.new_state.clone(), emitted.clone(), ep.clone());
             let begun = self.run_entry(move |kernel| kernel.begin_tick_emit(&begin.0, begin.1.as_deref(), &begin.2, &begin.3, &begin.4, &begin.5))?;
-            let TickEmitBegun { queue, mode, snapshot, seed_row } = begun;
+            let TickEmitBegun { queue, mode, seed_row } = begun;
             let row = entity_id.map(str::to_string);
             let outcomes = self.run_here(move |kernel| kernel.start_dispatch_announce(queue, row.as_deref()))?;
             let finish = (trait_name.to_string(), entity_id.map(str::to_string), tick_name.to_string(), client_id.map(str::to_string), emitted.clone(), ep.clone());
+            let own = ProcessEventResult { effect_results: vec![er.clone()], ..outcome.clone() };
             let dispatch = self.run_entry(move |kernel| {
                 let _stamp = kernel.begin_dispatch();
                 let response = kernel.response_for(&outcomes, &finish.0, &finish.4);
+                // The tick's own emit is a step the browser ran: a server listener of it is posted (EXEC-DIST-1, P-071).
+                let outcomes: Vec<(String, ProcessEventResult)> = std::iter::once((finish.0.clone(), own)).chain(outcomes).collect();
                 Ok(kernel.finish_client_dispatch(LegSeed {
                     trait_name: &finish.0,
                     event: &finish.4,
@@ -595,7 +598,6 @@ impl crate::kernel::Turn<'_> {
                     client_id: finish.3.as_deref(),
                     tick: Some(&finish.2),
                     mode,
-                    snapshot,
                     seed_row: &seed_row,
                     outcomes: &outcomes,
                     response,
@@ -633,14 +635,13 @@ impl crate::kernel::Turn<'_> {
         let mut source = self.emit_source(trait_name);
         source.tick = Some(tick_name.to_string());
         let mode = self.dispatch_mode_of(&trait_def);
-        let snapshot = matches!(mode, DispatchMode::RuntimeOptimistic).then(|| self.snapshot_trait(trait_name, Some(eid)));
         let seed_row = self.snapshot_trait(trait_name, Some(eid)).entity;
         let _stamp = self.begin_dispatch();
         let mut own = Vec::new();
         let mut fanned = Vec::new();
         let handled = self.trait_handles(trait_name, new_state, emitted);
         self.emit_followup(trait_name, &source, handled, false, emitted, payload, &mut own, &mut fanned);
-        Ok(TickEmitBegun { queue: own.into_iter().chain(fanned).collect(), mode, snapshot, seed_row })
+        Ok(TickEmitBegun { queue: own.into_iter().chain(fanned).collect(), mode, seed_row })
     }
 }
 
@@ -648,6 +649,5 @@ impl crate::kernel::Turn<'_> {
 struct TickEmitBegun {
     queue: VecDeque<CascadeItem>,
     mode: DispatchMode,
-    snapshot: Option<TraitSnapshot>,
     seed_row: Value,
 }

@@ -230,9 +230,15 @@ impl RuntimeKernel {
     /// then page then trait order, each trait once. `keep` selects the pages.
     /// On a host, the listeners a browser runs itself are left to it (EXEC-ENDPOINT-3a): a `[client]` trait a route
     /// page places or a route page trait embeds. A `[client]` trait on no route (a `boot` or `stdio` endpoint) has no browser, so the host runs it.
+    /// On a browser kernel it is the reverse (EXEC-DIST-1, P-071): the browser steps only `[client]` traits, and a delivery
+    /// to a server trait goes to the host as a leg ([`Self::finish_client_dispatch`]'s unheard deliveries).
     pub(super) fn without_browser_listeners(&self, listeners: Vec<crate::listener::ListenerInfo>) -> Vec<crate::listener::ListenerInfo> {
-        if self.effect_executor.environment().is_client() || self.runs_client_traits() {
+        if self.runs_client_traits() {
             return listeners;
+        }
+        if self.effect_executor.environment().is_client() {
+            let defs = self.program().trait_definitions.clone();
+            return listeners.into_iter().filter(|l| self.is_client_only_in(&defs, &l.trait_name)).collect();
         }
         let client_only: HashSet<String> = {
             let defs = self.program().trait_definitions.clone();

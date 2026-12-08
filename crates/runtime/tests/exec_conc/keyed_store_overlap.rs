@@ -46,7 +46,7 @@ fn program_reading(keyed: bool, twice: bool) -> OrbitalSchema {
               "emits": [{ "event": "ASK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                   { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "ASK", { "key": "k1" }], ["emit", "ASK", { "key": "k2" }]] }] } },
-            { "name": "Worker", "linkedEntity": "Job", "listens": [listen],
+            { "name": "Worker", "owner": "program", "linkedEntity": "Job", "listens": [listen],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "reading" }, { "name": "again" }], "transitions": [
                   { "from": "idle", "to": "reading", "event": "WORK", "effects": [["set", "@entity.note", "@payload.key"], ["fetch", "Ticket", { "id": "@payload.key", "emit": { "success": "GOT", "failure": "MISSED" } }]] },
                   got,
@@ -56,7 +56,7 @@ fn program_reading(keyed: bool, twice: bool) -> OrbitalSchema {
                     { "name": "Work", "path": "", "protocol": "boot", "traits": [{ "ref": "Worker" }] }] },
         { "name": "Rows",
           "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-          "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
+          "traits": [{ "name": "RowsDriver", "owner": "program", "linkedEntity": "Mirror",
               "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
                   "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "HOLD", "name": "HOLD", "input": true }],
                   "transitions": [
@@ -377,7 +377,7 @@ fn mount_program_reading(other: &str) -> OrbitalSchema {
           "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Reader" }, { "ref": "Other" }] }] },
         { "name": "Rows",
           "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-          "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
+          "traits": [{ "name": "RowsDriver", "owner": "program", "linkedEntity": "Mirror",
               "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
                   "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "HOLD", "name": "HOLD", "input": true }],
                   "transitions": [

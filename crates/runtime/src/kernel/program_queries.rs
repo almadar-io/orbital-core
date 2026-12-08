@@ -87,14 +87,19 @@ impl RuntimeKernel {
     /// The first trait a host runs that listens for `route`'s `$MOUNT` (EXEC-SEED-7): a listener a browser does not run, so
     /// the route's announcement is the server's. `None` when the route resolves to no page or no such listener exists.
     pub fn route_server_mount_listener(&self, route: &str) -> Result<Option<String>, KernelError> {
+        // A browser kernel delivers `$MOUNT` only to its `[client]` listeners (P-071), so the host's are read from the index.
+        if self.program_turn().route_mount_announcement(route, None)?.is_none() {
+            return Ok(None);
+        }
         let browser_run = self.browser_run_traits();
+        let mount = crate::effects::response::LifecycleEvent::Mount.as_str();
         Ok(self
-            .program_turn()
-            .route_mount_targets(route, None)?
-            .1
+            .program()
+            .listeners
+            .matching(mount, &orbital_core_base::bus_event::BusEventSource::default())
             .into_iter()
-            .map(|delivery| delivery.trait_name)
-            .find(|name| !browser_run.contains(name)))
+            .map(|listener| listener.trait_name)
+            .find(|name| !browser_run.contains(name) && self.trait_dispatch_mode(name) != Some(DispatchMode::HybridClientOnly)))
     }
 
     /// The entity a registered trait is bound to.

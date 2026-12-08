@@ -2741,6 +2741,7 @@ mod access_check_effects {
             }]);
             if boot {
                 program["orbitals"][0]["pages"] = json!([{ "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Host" }] }]);
+                program["orbitals"][0]["traits"][0]["owner"] = json!("program");
             }
             from_json_value::<OrbitalSchema>(&program).unwrap()
         };
@@ -4499,7 +4500,7 @@ mod gpu_effects {
             "typeContractVersion": 1, "orbitals": [{
                 "name": "Main",
                 "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-                "traits": [{ "name": "Host", "linkedEntity": "Job",
+                "traits": [{ "name": "Host", "linkedEntity": "Job", "dispatch": "client",
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                         { "from": "idle", "to": "idle", "event": "OPEN", "effects": [
                             ["gpu/device-open", "@payload.desc", { "key": "h", "emit": { "success": "GOT", "failure": "BAD" } }]

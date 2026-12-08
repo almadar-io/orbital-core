@@ -19,11 +19,11 @@ fn program() -> OrbitalSchema {
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                   { "from": "idle", "to": "idle", "event": "TOLD" }, { "from": "idle", "to": "idle", "event": "SEEN" }] } },
             { "name": "Pane", "linkedEntity": "Cart", "emits": [{ "event": "SEEN", "scope": "external" }], "stateMachine": sm("GO") },
-            { "name": "Desk", "linkedEntity": "Cart",
+            { "name": "Desk", "owner": "program", "linkedEntity": "Cart",
               "emits": [{ "event": "TOLD", "scope": "external" }, { "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
               "listens": [{ "event": "ASK", "triggers": "ASK", "source": { "kind": "trait", "trait": "View" } }],
               "stateMachine": sm("ASK") },
-            { "name": "Line", "linkedEntity": "Cart",
+            { "name": "Line", "owner": "program", "linkedEntity": "Cart",
               "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
               "stateMachine": sm("WORK") }
         ],
@@ -72,12 +72,12 @@ fn cascade_program() -> OrbitalSchema {
               "listens": [{ "event": "TOLD", "triggers": "TOLD", "source": { "kind": "trait", "trait": "Desk" } }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                   { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "ASK", {}]] }, { "from": "idle", "to": "idle", "event": "TOLD" }] } },
-            { "name": "Desk", "linkedEntity": "Cart",
+            { "name": "Desk", "owner": "program", "linkedEntity": "Cart",
               "emits": [{ "event": "TOLD", "scope": "external" }, { "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
               "listens": [{ "event": "ASK", "triggers": "ASK", "source": { "kind": "trait", "trait": "View" } }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                   { "from": "idle", "to": "idle", "event": "ASK", "effects": [["emit", "WORK", { "key": "r1" }], ["emit", "TOLD", {}]] }] } },
-            { "name": "Line", "linkedEntity": "Cart",
+            { "name": "Line", "owner": "program", "linkedEntity": "Cart",
               "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "WORK" }] } }
         ],

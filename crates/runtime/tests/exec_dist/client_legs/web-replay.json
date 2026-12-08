@@ -2,12 +2,84 @@
   "bench-current-server-copy": {
     "carrying": [
       {
-        "answers": [],
+        "answers": [
+          {
+            "emittedEvents": [],
+            "states": {
+              "Gate": "open",
+              "Page": "ready",
+              "Workflow": "running"
+            },
+            "success": true,
+            "transitioned": true,
+            "transitions": [
+              {
+                "crossing": false,
+                "effects": [],
+                "event": "INIT",
+                "firedArm": 0,
+                "from": "open",
+                "owner": "session",
+                "to": "open",
+                "trait": "Gate"
+              },
+              {
+                "crossing": false,
+                "effects": [],
+                "event": "INIT",
+                "firedArm": 0,
+                "from": "running",
+                "owner": "session",
+                "to": "running",
+                "trait": "Workflow"
+              }
+            ]
+          }
+        ],
         "flights": [],
-        "folds": [],
+        "folds": [
+          {
+            "applied": [],
+            "hostPaints": [],
+            "response": {
+              "emittedEvents": [],
+              "states": {},
+              "success": true,
+              "transitioned": false
+            },
+            "serverLegs": [],
+            "surfaced": []
+          }
+        ],
         "kind": "mount",
         "reseedLegs": [],
-        "sent": [],
+        "sent": [
+          {
+            "orbital": "Bench",
+            "request": {
+              "clientId": "tab",
+              "event": "INIT",
+              "framesProtocol": 2,
+              "mount": [
+                {
+                  "event": "INIT",
+                  "trait": "Gate"
+                },
+                {
+                  "event": "INIT",
+                  "trait": "Workflow"
+                }
+              ],
+              "payload": {
+                "_awaitingInit": [
+                  "Gate",
+                  "Workflow"
+                ]
+              },
+              "residence": "server"
+            }
+          }
+        ],
         "statefulLegs": [],
         "traits": [
           "Page",
@@ -18,7 +90,65 @@
           "announced": null,
           "failed": null,
           "hops": [],
-          "legs": [],
+          "legs": [
+            {
+              "alreadyDelivered": [
+                [
+                  "Gate",
+                  "INIT"
+                ],
+                [
+                  "Workflow",
+                  "INIT"
+                ]
+              ],
+              "awaiting": [
+                {
+                  "event": "INIT",
+                  "from": "",
+                  "trait": "Gate"
+                },
+                {
+                  "event": "INIT",
+                  "from": "",
+                  "trait": "Workflow"
+                }
+              ],
+              "leg": {
+                "clientId": "tab",
+                "event": "INIT",
+                "framesProtocol": 2,
+                "mount": [
+                  {
+                    "event": "INIT",
+                    "trait": "Gate"
+                  },
+                  {
+                    "event": "INIT",
+                    "trait": "Workflow"
+                  }
+                ],
+                "payload": {
+                  "_awaitingInit": [
+                    "Gate",
+                    "Workflow"
+                  ]
+                },
+                "residence": "server"
+              },
+              "orbital": "Bench",
+              "seeds": [
+                {
+                  "event": "INIT",
+                  "trait": "Gate"
+                },
+                {
+                  "event": "INIT",
+                  "trait": "Workflow"
+                }
+              ]
+            }
+          ],
           "seeds": [
             {
               "alreadyDelivered": [],
@@ -50,130 +180,126 @@
                 "trait": "Page"
               },
               "serverLegs": [],
-              "snapshot": null,
               "statefulLeg": null
             },
             {
-              "alreadyDelivered": [],
-              "awaiting": [],
+              "alreadyDelivered": [
+                [
+                  "Gate",
+                  "INIT"
+                ]
+              ],
+              "awaiting": [
+                {
+                  "event": "INIT",
+                  "from": "",
+                  "trait": "Gate"
+                }
+              ],
               "flight": 0,
               "mode": "persistedAwaited",
               "orbital": "Bench",
               "response": {
                 "emittedEvents": [],
-                "states": {
-                  "Gate": "open"
-                },
+                "states": {},
                 "success": true,
-                "transitioned": true,
-                "transitions": [
-                  {
-                    "crossing": false,
-                    "effects": [],
-                    "event": "INIT",
-                    "firedArm": 0,
-                    "from": "open",
-                    "owner": "session",
-                    "to": "open",
-                    "trait": "Gate"
-                  }
-                ]
+                "transitioned": false
               },
               "seed": {
                 "event": "INIT",
                 "trait": "Gate"
               },
-              "serverLegs": [],
-              "snapshot": null,
-              "statefulLeg": {
-                "awaiting": [
-                  {
+              "serverLegs": [
+                {
+                  "leg": {
+                    "clientId": "tab",
                     "event": "INIT",
-                    "from": "open",
-                    "trait": "Gate"
-                  }
-                ],
-                "leg": {
-                  "clientId": "tab",
-                  "event": "INIT",
-                  "framesProtocol": 2,
-                  "payload": {
-                    "_awaitingInit": [
-                      "Workflow"
-                    ]
+                    "framesProtocol": 2,
+                    "payload": {
+                      "_awaitingInit": [
+                        "Gate",
+                        "Workflow"
+                      ]
+                    },
+                    "residence": "server",
+                    "sourceTrait": "Gate",
+                    "targetTrait": "Gate"
                   },
-                  "sourceTrait": "Gate",
-                  "targetTrait": "Gate"
-                },
-                "orbital": "Bench"
-              }
+                  "orbital": "Bench"
+                }
+              ],
+              "statefulLeg": null
             },
             {
-              "alreadyDelivered": [],
-              "awaiting": [],
+              "alreadyDelivered": [
+                [
+                  "Workflow",
+                  "INIT"
+                ]
+              ],
+              "awaiting": [
+                {
+                  "event": "INIT",
+                  "from": "",
+                  "trait": "Workflow"
+                }
+              ],
               "flight": 1,
               "mode": "persistedAwaited",
               "orbital": "Bench",
               "response": {
                 "emittedEvents": [],
-                "states": {
-                  "Workflow": "running"
-                },
+                "states": {},
                 "success": true,
-                "transitioned": true,
-                "transitions": [
-                  {
-                    "crossing": false,
-                    "effects": [],
-                    "event": "INIT",
-                    "firedArm": 0,
-                    "from": "running",
-                    "owner": "session",
-                    "to": "running",
-                    "trait": "Workflow"
-                  }
-                ]
+                "transitioned": false
               },
               "seed": {
                 "event": "INIT",
                 "trait": "Workflow"
               },
-              "serverLegs": [],
-              "snapshot": null,
-              "statefulLeg": {
-                "awaiting": [
-                  {
+              "serverLegs": [
+                {
+                  "leg": {
+                    "clientId": "tab",
                     "event": "INIT",
-                    "from": "running",
-                    "trait": "Workflow"
-                  }
-                ],
-                "leg": {
-                  "clientId": "tab",
-                  "event": "INIT",
-                  "framesProtocol": 2,
-                  "payload": {
-                    "_awaitingInit": []
+                    "framesProtocol": 2,
+                    "payload": {
+                      "_awaitingInit": [
+                        "Gate",
+                        "Workflow"
+                      ]
+                    },
+                    "residence": "server",
+                    "sourceTrait": "Workflow",
+                    "targetTrait": "Workflow"
                   },
-                  "sourceTrait": "Workflow",
-                  "targetTrait": "Workflow"
-                },
-                "orbital": "Bench"
-              }
+                  "orbital": "Bench"
+                }
+              ],
+              "statefulLeg": null
             }
           ],
           "statefulLegs": [
             {
-              "alreadyDelivered": [],
+              "alreadyDelivered": [
+                [
+                  "Gate",
+                  "INIT"
+                ],
+                [
+                  "Workflow",
+                  "INIT"
+                ]
+              ],
               "awaiting": [
                 {
                   "event": "INIT",
-                  "from": "open",
+                  "from": "",
                   "trait": "Gate"
                 },
                 {
                   "event": "INIT",
-                  "from": "running",
+                  "from": "",
                   "trait": "Workflow"
                 }
               ],
@@ -192,8 +318,12 @@
                   }
                 ],
                 "payload": {
-                  "_awaitingInit": []
-                }
+                  "_awaitingInit": [
+                    "Gate",
+                    "Workflow"
+                  ]
+                },
+                "residence": "server"
               },
               "orbital": "Bench",
               "seeds": [
@@ -215,49 +345,6 @@
       },
       {
         "answers": [
-          null,
-          {
-            "emittedEvents": [],
-            "states": {
-              "Gate": "open",
-              "Page": "ready",
-              "Workflow": "running"
-            },
-            "success": true,
-            "transitioned": true,
-            "transitions": [
-              {
-                "crossing": false,
-                "effects": [],
-                "event": "INIT",
-                "firedArm": 0,
-                "from": "ready",
-                "owner": "session",
-                "to": "ready",
-                "trait": "Page"
-              },
-              {
-                "crossing": false,
-                "effects": [],
-                "event": "INIT",
-                "firedArm": 0,
-                "from": "open",
-                "owner": "session",
-                "to": "open",
-                "trait": "Gate"
-              },
-              {
-                "crossing": false,
-                "effects": [],
-                "event": "INIT",
-                "firedArm": 0,
-                "from": "running",
-                "owner": "session",
-                "to": "running",
-                "trait": "Workflow"
-              }
-            ]
-          },
           {
             "effectResults": [
               {
@@ -305,18 +392,6 @@
             "applied": [],
             "hostPaints": [],
             "response": {
-              "emittedEvents": [],
-              "states": {},
-              "success": true,
-              "transitioned": false
-            },
-            "serverLegs": [],
-            "surfaced": []
-          },
-          {
-            "applied": [],
-            "hostPaints": [],
-            "response": {
               "effectResults": [
                 {
                   "effect": "emit",
@@ -334,41 +409,7 @@
           }
         ],
         "kind": "dispatch",
-        "reseedLegs": [
-          {
-            "clientId": "tab",
-            "event": "INIT",
-            "framesProtocol": 2,
-            "mount": [
-              {
-                "event": "INIT",
-                "trait": "Page"
-              },
-              {
-                "event": "INIT",
-                "trait": "Gate"
-              },
-              {
-                "event": "INIT",
-                "trait": "Workflow"
-              }
-            ],
-            "traits": [
-              {
-                "from": "ready",
-                "trait": "Page"
-              },
-              {
-                "from": "open",
-                "trait": "Gate"
-              },
-              {
-                "from": "running",
-                "trait": "Workflow"
-              }
-            ]
-          }
-        ],
+        "reseedLegs": [],
         "sent": [
           {
             "orbital": "Bench",
@@ -392,81 +433,6 @@
               "targetTrait": "Gate",
               "traits": [
                 {
-                  "event": "APPROVE_CLICK",
-                  "from": "ready",
-                  "trait": "Page"
-                },
-                {
-                  "event": "APPROVE",
-                  "from": "open",
-                  "trait": "Gate"
-                }
-              ]
-            }
-          },
-          {
-            "orbital": "Bench",
-            "request": {
-              "clientId": "tab",
-              "event": "INIT",
-              "framesProtocol": 2,
-              "mount": [
-                {
-                  "event": "INIT",
-                  "trait": "Page"
-                },
-                {
-                  "event": "INIT",
-                  "trait": "Gate"
-                },
-                {
-                  "event": "INIT",
-                  "trait": "Workflow"
-                }
-              ],
-              "traits": [
-                {
-                  "from": "ready",
-                  "trait": "Page"
-                },
-                {
-                  "from": "open",
-                  "trait": "Gate"
-                },
-                {
-                  "from": "running",
-                  "trait": "Workflow"
-                }
-              ]
-            }
-          },
-          {
-            "orbital": "Bench",
-            "request": {
-              "clientId": "tab",
-              "delivery": {
-                "event": "BENCH_APPROVE",
-                "payload": {},
-                "source": {
-                  "orbital": "Bench",
-                  "trait": "Page"
-                }
-              },
-              "event": "APPROVE",
-              "framesProtocol": 2,
-              "payload": {
-                "_awaitingInit": []
-              },
-              "residence": "server",
-              "sourceTrait": "Page",
-              "targetTrait": "Gate",
-              "traits": [
-                {
-                  "event": "APPROVE_CLICK",
-                  "from": "ready",
-                  "trait": "Page"
-                },
-                {
                   "event": "APPROVE",
                   "from": "open",
                   "trait": "Gate"
@@ -484,10 +450,6 @@
               "APPROVE"
             ],
             [
-              "Gate",
-              "RUN_APPROVE"
-            ],
-            [
               "Page",
               "APPROVE_CLICK"
             ],
@@ -496,13 +458,7 @@
               "BENCH_APPROVE"
             ]
           ],
-          "awaiting": [
-            {
-              "event": "APPROVE",
-              "from": "open",
-              "trait": "Gate"
-            }
-          ],
+          "awaiting": [],
           "flight": 2,
           "mode": "hybridClientOnly",
           "orbital": "Bench",
@@ -512,11 +468,6 @@
                 "effect": "emit",
                 "success": true,
                 "target": "BENCH_APPROVE"
-              },
-              {
-                "effect": "emit",
-                "success": true,
-                "target": "RUN_APPROVE"
               }
             ],
             "emittedEvents": [
@@ -524,25 +475,13 @@
                 "event": "BENCH_APPROVE",
                 "payload": {},
                 "source": {
-                  "dispatched": true,
                   "orbital": "Bench",
                   "trait": "Page"
-                }
-              },
-              {
-                "event": "RUN_APPROVE",
-                "payload": {},
-                "source": {
-                  "dispatched": true,
-                  "orbital": "Bench",
-                  "trait": "Gate"
                 }
               }
             ],
             "states": {
-              "Gate": "open",
-              "Page": "ready",
-              "Workflow": "running"
+              "Page": "ready"
             },
             "success": true,
             "transitioned": true,
@@ -556,16 +495,6 @@
                 "owner": "session",
                 "to": "ready",
                 "trait": "Page"
-              },
-              {
-                "crossing": false,
-                "effects": [],
-                "event": "APPROVE",
-                "firedArm": 0,
-                "from": "open",
-                "owner": "session",
-                "to": "open",
-                "trait": "Gate"
               }
             ]
           },
@@ -595,11 +524,6 @@
                 "targetTrait": "Gate",
                 "traits": [
                   {
-                    "event": "APPROVE_CLICK",
-                    "from": "ready",
-                    "trait": "Page"
-                  },
-                  {
                     "event": "APPROVE",
                     "from": "open",
                     "trait": "Gate"
@@ -609,7 +533,6 @@
               "orbital": "Bench"
             }
           ],
-          "snapshot": null,
           "statefulLeg": null
         }
       }
@@ -685,8 +608,12 @@
                 }
               ],
               "payload": {
-                "_awaitingInit": []
-              }
+                "_awaitingInit": [
+                  "Gate",
+                  "Workflow"
+                ]
+              },
+              "residence": "server"
             }
           }
         ],
@@ -700,7 +627,65 @@
           "announced": null,
           "failed": null,
           "hops": [],
-          "legs": [],
+          "legs": [
+            {
+              "alreadyDelivered": [
+                [
+                  "Gate",
+                  "INIT"
+                ],
+                [
+                  "Workflow",
+                  "INIT"
+                ]
+              ],
+              "awaiting": [
+                {
+                  "event": "INIT",
+                  "from": "",
+                  "trait": "Gate"
+                },
+                {
+                  "event": "INIT",
+                  "from": "",
+                  "trait": "Workflow"
+                }
+              ],
+              "leg": {
+                "clientId": "tab",
+                "event": "INIT",
+                "framesProtocol": 2,
+                "mount": [
+                  {
+                    "event": "INIT",
+                    "trait": "Gate"
+                  },
+                  {
+                    "event": "INIT",
+                    "trait": "Workflow"
+                  }
+                ],
+                "payload": {
+                  "_awaitingInit": [
+                    "Gate",
+                    "Workflow"
+                  ]
+                },
+                "residence": "server"
+              },
+              "orbital": "Bench",
+              "seeds": [
+                {
+                  "event": "INIT",
+                  "trait": "Gate"
+                },
+                {
+                  "event": "INIT",
+                  "trait": "Workflow"
+                }
+              ]
+            }
+          ],
           "seeds": [
             {
               "alreadyDelivered": [],
@@ -732,130 +717,126 @@
                 "trait": "Page"
               },
               "serverLegs": [],
-              "snapshot": null,
               "statefulLeg": null
             },
             {
-              "alreadyDelivered": [],
-              "awaiting": [],
+              "alreadyDelivered": [
+                [
+                  "Gate",
+                  "INIT"
+                ]
+              ],
+              "awaiting": [
+                {
+                  "event": "INIT",
+                  "from": "",
+                  "trait": "Gate"
+                }
+              ],
               "flight": 0,
               "mode": "persistedAwaited",
               "orbital": "Bench",
               "response": {
                 "emittedEvents": [],
-                "states": {
-                  "Gate": "open"
-                },
+                "states": {},
                 "success": true,
-                "transitioned": true,
-                "transitions": [
-                  {
-                    "crossing": false,
-                    "effects": [],
-                    "event": "INIT",
-                    "firedArm": 0,
-                    "from": "open",
-                    "owner": "session",
-                    "to": "open",
-                    "trait": "Gate"
-                  }
-                ]
+                "transitioned": false
               },
               "seed": {
                 "event": "INIT",
                 "trait": "Gate"
               },
-              "serverLegs": [],
-              "snapshot": null,
-              "statefulLeg": {
-                "awaiting": [
-                  {
+              "serverLegs": [
+                {
+                  "leg": {
+                    "clientId": "tab",
                     "event": "INIT",
-                    "from": "open",
-                    "trait": "Gate"
-                  }
-                ],
-                "leg": {
-                  "clientId": "tab",
-                  "event": "INIT",
-                  "framesProtocol": 2,
-                  "payload": {
-                    "_awaitingInit": [
-                      "Workflow"
-                    ]
+                    "framesProtocol": 2,
+                    "payload": {
+                      "_awaitingInit": [
+                        "Gate",
+                        "Workflow"
+                      ]
+                    },
+                    "residence": "server",
+                    "sourceTrait": "Gate",
+                    "targetTrait": "Gate"
                   },
-                  "sourceTrait": "Gate",
-                  "targetTrait": "Gate"
-                },
-                "orbital": "Bench"
-              }
+                  "orbital": "Bench"
+                }
+              ],
+              "statefulLeg": null
             },
             {
-              "alreadyDelivered": [],
-              "awaiting": [],
+              "alreadyDelivered": [
+                [
+                  "Workflow",
+                  "INIT"
+                ]
+              ],
+              "awaiting": [
+                {
+                  "event": "INIT",
+                  "from": "",
+                  "trait": "Workflow"
+                }
+              ],
               "flight": 1,
               "mode": "persistedAwaited",
               "orbital": "Bench",
               "response": {
                 "emittedEvents": [],
-                "states": {
-                  "Workflow": "running"
-                },
+                "states": {},
                 "success": true,
-                "transitioned": true,
-                "transitions": [
-                  {
-                    "crossing": false,
-                    "effects": [],
-                    "event": "INIT",
-                    "firedArm": 0,
-                    "from": "running",
-                    "owner": "session",
-                    "to": "running",
-                    "trait": "Workflow"
-                  }
-                ]
+                "transitioned": false
               },
               "seed": {
                 "event": "INIT",
                 "trait": "Workflow"
               },
-              "serverLegs": [],
-              "snapshot": null,
-              "statefulLeg": {
-                "awaiting": [
-                  {
+              "serverLegs": [
+                {
+                  "leg": {
+                    "clientId": "tab",
                     "event": "INIT",
-                    "from": "running",
-                    "trait": "Workflow"
-                  }
-                ],
-                "leg": {
-                  "clientId": "tab",
-                  "event": "INIT",
-                  "framesProtocol": 2,
-                  "payload": {
-                    "_awaitingInit": []
+                    "framesProtocol": 2,
+                    "payload": {
+                      "_awaitingInit": [
+                        "Gate",
+                        "Workflow"
+                      ]
+                    },
+                    "residence": "server",
+                    "sourceTrait": "Workflow",
+                    "targetTrait": "Workflow"
                   },
-                  "sourceTrait": "Workflow",
-                  "targetTrait": "Workflow"
-                },
-                "orbital": "Bench"
-              }
+                  "orbital": "Bench"
+                }
+              ],
+              "statefulLeg": null
             }
           ],
           "statefulLegs": [
             {
-              "alreadyDelivered": [],
+              "alreadyDelivered": [
+                [
+                  "Gate",
+                  "INIT"
+                ],
+                [
+                  "Workflow",
+                  "INIT"
+                ]
+              ],
               "awaiting": [
                 {
                   "event": "INIT",
-                  "from": "open",
+                  "from": "",
                   "trait": "Gate"
                 },
                 {
                   "event": "INIT",
-                  "from": "running",
+                  "from": "",
                   "trait": "Workflow"
                 }
               ],
@@ -874,8 +855,12 @@
                   }
                 ],
                 "payload": {
-                  "_awaitingInit": []
-                }
+                  "_awaitingInit": [
+                    "Gate",
+                    "Workflow"
+                  ]
+                },
+                "residence": "server"
               },
               "orbital": "Bench",
               "seeds": [
@@ -1031,7 +1016,9 @@
                 }
               ],
               "emittedEvents": [],
-              "states": {},
+              "states": {
+                "Workflow": "approved"
+              },
               "success": true,
               "transitioned": false
             },
@@ -1064,19 +1051,9 @@
               "targetTrait": "Gate",
               "traits": [
                 {
-                  "event": "APPROVE_CLICK",
-                  "from": "ready",
-                  "trait": "Page"
-                },
-                {
                   "event": "APPROVE",
                   "from": "open",
                   "trait": "Gate"
-                },
-                {
-                  "event": "WORKFLOW_APPROVED",
-                  "from": "awaitingApproval",
-                  "trait": "Workflow"
                 }
               ]
             }
@@ -1091,10 +1068,6 @@
               "APPROVE"
             ],
             [
-              "Gate",
-              "RUN_APPROVE"
-            ],
-            [
               "Page",
               "APPROVE_CLICK"
             ],
@@ -1103,18 +1076,7 @@
               "BENCH_APPROVE"
             ]
           ],
-          "awaiting": [
-            {
-              "event": "APPROVE",
-              "from": "open",
-              "trait": "Gate"
-            },
-            {
-              "event": "WORKFLOW_APPROVED",
-              "from": "awaitingApproval",
-              "trait": "Workflow"
-            }
-          ],
+          "awaiting": [],
           "flight": 3,
           "mode": "hybridClientOnly",
           "orbital": "Bench",
@@ -1124,11 +1086,6 @@
                 "effect": "emit",
                 "success": true,
                 "target": "BENCH_APPROVE"
-              },
-              {
-                "effect": "emit",
-                "success": true,
-                "target": "RUN_APPROVE"
               }
             ],
             "emittedEvents": [
@@ -1136,25 +1093,13 @@
                 "event": "BENCH_APPROVE",
                 "payload": {},
                 "source": {
-                  "dispatched": true,
                   "orbital": "Bench",
                   "trait": "Page"
-                }
-              },
-              {
-                "event": "RUN_APPROVE",
-                "payload": {},
-                "source": {
-                  "dispatched": true,
-                  "orbital": "Bench",
-                  "trait": "Gate"
                 }
               }
             ],
             "states": {
-              "Gate": "open",
-              "Page": "ready",
-              "Workflow": "approved"
+              "Page": "ready"
             },
             "success": true,
             "transitioned": true,
@@ -1168,26 +1113,6 @@
                 "owner": "session",
                 "to": "ready",
                 "trait": "Page"
-              },
-              {
-                "crossing": false,
-                "effects": [],
-                "event": "APPROVE",
-                "firedArm": 0,
-                "from": "open",
-                "owner": "session",
-                "to": "open",
-                "trait": "Gate"
-              },
-              {
-                "crossing": false,
-                "effects": [],
-                "event": "WORKFLOW_APPROVED",
-                "firedArm": 0,
-                "from": "awaitingApproval",
-                "owner": "session",
-                "to": "approved",
-                "trait": "Workflow"
               }
             ]
           },
@@ -1217,26 +1142,15 @@
                 "targetTrait": "Gate",
                 "traits": [
                   {
-                    "event": "APPROVE_CLICK",
-                    "from": "ready",
-                    "trait": "Page"
-                  },
-                  {
                     "event": "APPROVE",
                     "from": "open",
                     "trait": "Gate"
-                  },
-                  {
-                    "event": "WORKFLOW_APPROVED",
-                    "from": "awaitingApproval",
-                    "trait": "Workflow"
                   }
                 ]
               },
               "orbital": "Bench"
             }
           ],
-          "snapshot": null,
           "statefulLeg": null
         }
       }
@@ -1245,12 +1159,84 @@
   "bench-stale-server-copy": {
     "carrying": [
       {
-        "answers": [],
+        "answers": [
+          {
+            "emittedEvents": [],
+            "states": {
+              "Gate": "open",
+              "Page": "ready",
+              "Workflow": "running"
+            },
+            "success": true,
+            "transitioned": true,
+            "transitions": [
+              {
+                "crossing": false,
+                "effects": [],
+                "event": "INIT",
+                "firedArm": 0,
+                "from": "open",
+                "owner": "session",
+                "to": "open",
+                "trait": "Gate"
+              },
+              {
+                "crossing": false,
+                "effects": [],
+                "event": "INIT",
+                "firedArm": 0,
+                "from": "running",
+                "owner": "session",
+                "to": "running",
+                "trait": "Workflow"
+              }
+            ]
+          }
+        ],
         "flights": [],
-        "folds": [],
+        "folds": [
+          {
+            "applied": [],
+            "hostPaints": [],
+            "response": {
+              "emittedEvents": [],
+              "states": {},
+              "success": true,
+              "transitioned": false
+            },
+            "serverLegs": [],
+            "surfaced": []
+          }
+        ],
         "kind": "mount",
         "reseedLegs": [],
-        "sent": [],
+        "sent": [
+          {
+            "orbital": "Bench",
+            "request": {
+              "clientId": "tab",
+              "event": "INIT",
+              "framesProtocol": 2,
+              "mount": [
+                {
+                  "event": "INIT",
+                  "trait": "Gate"
+                },
+                {
+                  "event": "INIT",
+                  "trait": "Workflow"
+                }
+              ],
+              "payload": {
+                "_awaitingInit": [
+                  "Gate",
+                  "Workflow"
+                ]
+              },
+              "residence": "server"
+            }
+          }
+        ],
         "statefulLegs": [],
         "traits": [
           "Page",
@@ -1261,7 +1247,65 @@
           "announced": null,
           "failed": null,
           "hops": [],
-          "legs": [],
+          "legs": [
+            {
+              "alreadyDelivered": [
+                [
+                  "Gate",
+                  "INIT"
+                ],
+                [
+                  "Workflow",
+                  "INIT"
+                ]
+              ],
+              "awaiting": [
+                {
+                  "event": "INIT",
+                  "from": "",
+                  "trait": "Gate"
+                },
+                {
+                  "event": "INIT",
+                  "from": "",
+                  "trait": "Workflow"
+                }
+              ],
+              "leg": {
+                "clientId": "tab",
+                "event": "INIT",
+                "framesProtocol": 2,
+                "mount": [
+                  {
+                    "event": "INIT",
+                    "trait": "Gate"
+                  },
+                  {
+                    "event": "INIT",
+                    "trait": "Workflow"
+                  }
+                ],
+                "payload": {
+                  "_awaitingInit": [
+                    "Gate",
+                    "Workflow"
+                  ]
+                },
+                "residence": "server"
+              },
+              "orbital": "Bench",
+              "seeds": [
+                {
+                  "event": "INIT",
+                  "trait": "Gate"
+                },
+                {
+                  "event": "INIT",
+                  "trait": "Workflow"
+                }
+              ]
+            }
+          ],
           "seeds": [
             {
               "alreadyDelivered": [],
@@ -1293,130 +1337,126 @@
                 "trait": "Page"
               },
               "serverLegs": [],
-              "snapshot": null,
               "statefulLeg": null
             },
             {
-              "alreadyDelivered": [],
-              "awaiting": [],
+              "alreadyDelivered": [
+                [
+                  "Gate",
+                  "INIT"
+                ]
+              ],
+              "awaiting": [
+                {
+                  "event": "INIT",
+                  "from": "",
+                  "trait": "Gate"
+                }
+              ],
               "flight": 0,
               "mode": "persistedAwaited",
               "orbital": "Bench",
               "response": {
                 "emittedEvents": [],
-                "states": {
-                  "Gate": "open"
-                },
+                "states": {},
                 "success": true,
-                "transitioned": true,
-                "transitions": [
-                  {
-                    "crossing": false,
-                    "effects": [],
-                    "event": "INIT",
-                    "firedArm": 0,
-                    "from": "open",
-                    "owner": "session",
-                    "to": "open",
-                    "trait": "Gate"
-                  }
-                ]
+                "transitioned": false
               },
               "seed": {
                 "event": "INIT",
                 "trait": "Gate"
               },
-              "serverLegs": [],
-              "snapshot": null,
-              "statefulLeg": {
-                "awaiting": [
-                  {
+              "serverLegs": [
+                {
+                  "leg": {
+                    "clientId": "tab",
                     "event": "INIT",
-                    "from": "open",
-                    "trait": "Gate"
-                  }
-                ],
-                "leg": {
-                  "clientId": "tab",
-                  "event": "INIT",
-                  "framesProtocol": 2,
-                  "payload": {
-                    "_awaitingInit": [
-                      "Workflow"
-                    ]
+                    "framesProtocol": 2,
+                    "payload": {
+                      "_awaitingInit": [
+                        "Gate",
+                        "Workflow"
+                      ]
+                    },
+                    "residence": "server",
+                    "sourceTrait": "Gate",
+                    "targetTrait": "Gate"
                   },
-                  "sourceTrait": "Gate",
-                  "targetTrait": "Gate"
-                },
-                "orbital": "Bench"
-              }
+                  "orbital": "Bench"
+                }
+              ],
+              "statefulLeg": null
             },
             {
-              "alreadyDelivered": [],
-              "awaiting": [],
+              "alreadyDelivered": [
+                [
+                  "Workflow",
+                  "INIT"
+                ]
+              ],
+              "awaiting": [
+                {
+                  "event": "INIT",
+                  "from": "",
+                  "trait": "Workflow"
+                }
+              ],
               "flight": 1,
               "mode": "persistedAwaited",
               "orbital": "Bench",
               "response": {
                 "emittedEvents": [],
-                "states": {
-                  "Workflow": "running"
-                },
+                "states": {},
                 "success": true,
-                "transitioned": true,
-                "transitions": [
-                  {
-                    "crossing": false,
-                    "effects": [],
-                    "event": "INIT",
-                    "firedArm": 0,
-                    "from": "running",
-                    "owner": "session",
-                    "to": "running",
-                    "trait": "Workflow"
-                  }
-                ]
+                "transitioned": false
               },
               "seed": {
                 "event": "INIT",
                 "trait": "Workflow"
               },
-              "serverLegs": [],
-              "snapshot": null,
-              "statefulLeg": {
-                "awaiting": [
-                  {
+              "serverLegs": [
+                {
+                  "leg": {
+                    "clientId": "tab",
                     "event": "INIT",
-                    "from": "running",
-                    "trait": "Workflow"
-                  }
-                ],
-                "leg": {
-                  "clientId": "tab",
-                  "event": "INIT",
-                  "framesProtocol": 2,
-                  "payload": {
-                    "_awaitingInit": []
+                    "framesProtocol": 2,
+                    "payload": {
+                      "_awaitingInit": [
+                        "Gate",
+                        "Workflow"
+                      ]
+                    },
+                    "residence": "server",
+                    "sourceTrait": "Workflow",
+                    "targetTrait": "Workflow"
                   },
-                  "sourceTrait": "Workflow",
-                  "targetTrait": "Workflow"
-                },
-                "orbital": "Bench"
-              }
+                  "orbital": "Bench"
+                }
+              ],
+              "statefulLeg": null
             }
           ],
           "statefulLegs": [
             {
-              "alreadyDelivered": [],
+              "alreadyDelivered": [
+                [
+                  "Gate",
+                  "INIT"
+                ],
+                [
+                  "Workflow",
+                  "INIT"
+                ]
+              ],
               "awaiting": [
                 {
                   "event": "INIT",
-                  "from": "open",
+                  "from": "",
                   "trait": "Gate"
                 },
                 {
                   "event": "INIT",
-                  "from": "running",
+                  "from": "",
                   "trait": "Workflow"
                 }
               ],
@@ -1435,8 +1475,12 @@
                   }
                 ],
                 "payload": {
-                  "_awaitingInit": []
-                }
+                  "_awaitingInit": [
+                    "Gate",
+                    "Workflow"
+                  ]
+                },
+                "residence": "server"
               },
               "orbital": "Bench",
               "seeds": [
@@ -1458,49 +1502,6 @@
       },
       {
         "answers": [
-          null,
-          {
-            "emittedEvents": [],
-            "states": {
-              "Gate": "open",
-              "Page": "ready",
-              "Workflow": "running"
-            },
-            "success": true,
-            "transitioned": true,
-            "transitions": [
-              {
-                "crossing": false,
-                "effects": [],
-                "event": "INIT",
-                "firedArm": 0,
-                "from": "ready",
-                "owner": "session",
-                "to": "ready",
-                "trait": "Page"
-              },
-              {
-                "crossing": false,
-                "effects": [],
-                "event": "INIT",
-                "firedArm": 0,
-                "from": "open",
-                "owner": "session",
-                "to": "open",
-                "trait": "Gate"
-              },
-              {
-                "crossing": false,
-                "effects": [],
-                "event": "INIT",
-                "firedArm": 0,
-                "from": "running",
-                "owner": "session",
-                "to": "running",
-                "trait": "Workflow"
-              }
-            ]
-          },
           {
             "effectResults": [
               {
@@ -1548,18 +1549,6 @@
             "applied": [],
             "hostPaints": [],
             "response": {
-              "emittedEvents": [],
-              "states": {},
-              "success": true,
-              "transitioned": false
-            },
-            "serverLegs": [],
-            "surfaced": []
-          },
-          {
-            "applied": [],
-            "hostPaints": [],
-            "response": {
               "effectResults": [
                 {
                   "effect": "emit",
@@ -1577,41 +1566,7 @@
           }
         ],
         "kind": "dispatch",
-        "reseedLegs": [
-          {
-            "clientId": "tab",
-            "event": "INIT",
-            "framesProtocol": 2,
-            "mount": [
-              {
-                "event": "INIT",
-                "trait": "Page"
-              },
-              {
-                "event": "INIT",
-                "trait": "Gate"
-              },
-              {
-                "event": "INIT",
-                "trait": "Workflow"
-              }
-            ],
-            "traits": [
-              {
-                "from": "ready",
-                "trait": "Page"
-              },
-              {
-                "from": "open",
-                "trait": "Gate"
-              },
-              {
-                "from": "running",
-                "trait": "Workflow"
-              }
-            ]
-          }
-        ],
+        "reseedLegs": [],
         "sent": [
           {
             "orbital": "Bench",
@@ -1635,81 +1590,6 @@
               "targetTrait": "Gate",
               "traits": [
                 {
-                  "event": "APPROVE_CLICK",
-                  "from": "ready",
-                  "trait": "Page"
-                },
-                {
-                  "event": "APPROVE",
-                  "from": "open",
-                  "trait": "Gate"
-                }
-              ]
-            }
-          },
-          {
-            "orbital": "Bench",
-            "request": {
-              "clientId": "tab",
-              "event": "INIT",
-              "framesProtocol": 2,
-              "mount": [
-                {
-                  "event": "INIT",
-                  "trait": "Page"
-                },
-                {
-                  "event": "INIT",
-                  "trait": "Gate"
-                },
-                {
-                  "event": "INIT",
-                  "trait": "Workflow"
-                }
-              ],
-              "traits": [
-                {
-                  "from": "ready",
-                  "trait": "Page"
-                },
-                {
-                  "from": "open",
-                  "trait": "Gate"
-                },
-                {
-                  "from": "running",
-                  "trait": "Workflow"
-                }
-              ]
-            }
-          },
-          {
-            "orbital": "Bench",
-            "request": {
-              "clientId": "tab",
-              "delivery": {
-                "event": "BENCH_APPROVE",
-                "payload": {},
-                "source": {
-                  "orbital": "Bench",
-                  "trait": "Page"
-                }
-              },
-              "event": "APPROVE",
-              "framesProtocol": 2,
-              "payload": {
-                "_awaitingInit": []
-              },
-              "residence": "server",
-              "sourceTrait": "Page",
-              "targetTrait": "Gate",
-              "traits": [
-                {
-                  "event": "APPROVE_CLICK",
-                  "from": "ready",
-                  "trait": "Page"
-                },
-                {
                   "event": "APPROVE",
                   "from": "open",
                   "trait": "Gate"
@@ -1727,10 +1607,6 @@
               "APPROVE"
             ],
             [
-              "Gate",
-              "RUN_APPROVE"
-            ],
-            [
               "Page",
               "APPROVE_CLICK"
             ],
@@ -1739,13 +1615,7 @@
               "BENCH_APPROVE"
             ]
           ],
-          "awaiting": [
-            {
-              "event": "APPROVE",
-              "from": "open",
-              "trait": "Gate"
-            }
-          ],
+          "awaiting": [],
           "flight": 2,
           "mode": "hybridClientOnly",
           "orbital": "Bench",
@@ -1755,11 +1625,6 @@
                 "effect": "emit",
                 "success": true,
                 "target": "BENCH_APPROVE"
-              },
-              {
-                "effect": "emit",
-                "success": true,
-                "target": "RUN_APPROVE"
               }
             ],
             "emittedEvents": [
@@ -1767,25 +1632,13 @@
                 "event": "BENCH_APPROVE",
                 "payload": {},
                 "source": {
-                  "dispatched": true,
                   "orbital": "Bench",
                   "trait": "Page"
-                }
-              },
-              {
-                "event": "RUN_APPROVE",
-                "payload": {},
-                "source": {
-                  "dispatched": true,
-                  "orbital": "Bench",
-                  "trait": "Gate"
                 }
               }
             ],
             "states": {
-              "Gate": "open",
-              "Page": "ready",
-              "Workflow": "running"
+              "Page": "ready"
             },
             "success": true,
             "transitioned": true,
@@ -1799,16 +1652,6 @@
                 "owner": "session",
                 "to": "ready",
                 "trait": "Page"
-              },
-              {
-                "crossing": false,
-                "effects": [],
-                "event": "APPROVE",
-                "firedArm": 0,
-                "from": "open",
-                "owner": "session",
-                "to": "open",
-                "trait": "Gate"
               }
             ]
           },
@@ -1838,11 +1681,6 @@
                 "targetTrait": "Gate",
                 "traits": [
                   {
-                    "event": "APPROVE_CLICK",
-                    "from": "ready",
-                    "trait": "Page"
-                  },
-                  {
                     "event": "APPROVE",
                     "from": "open",
                     "trait": "Gate"
@@ -1852,7 +1690,6 @@
               "orbital": "Bench"
             }
           ],
-          "snapshot": null,
           "statefulLeg": null
         }
       }
@@ -1928,8 +1765,12 @@
                 }
               ],
               "payload": {
-                "_awaitingInit": []
-              }
+                "_awaitingInit": [
+                  "Gate",
+                  "Workflow"
+                ]
+              },
+              "residence": "server"
             }
           }
         ],
@@ -1943,7 +1784,65 @@
           "announced": null,
           "failed": null,
           "hops": [],
-          "legs": [],
+          "legs": [
+            {
+              "alreadyDelivered": [
+                [
+                  "Gate",
+                  "INIT"
+                ],
+                [
+                  "Workflow",
+                  "INIT"
+                ]
+              ],
+              "awaiting": [
+                {
+                  "event": "INIT",
+                  "from": "",
+                  "trait": "Gate"
+                },
+                {
+                  "event": "INIT",
+                  "from": "",
+                  "trait": "Workflow"
+                }
+              ],
+              "leg": {
+                "clientId": "tab",
+                "event": "INIT",
+                "framesProtocol": 2,
+                "mount": [
+                  {
+                    "event": "INIT",
+                    "trait": "Gate"
+                  },
+                  {
+                    "event": "INIT",
+                    "trait": "Workflow"
+                  }
+                ],
+                "payload": {
+                  "_awaitingInit": [
+                    "Gate",
+                    "Workflow"
+                  ]
+                },
+                "residence": "server"
+              },
+              "orbital": "Bench",
+              "seeds": [
+                {
+                  "event": "INIT",
+                  "trait": "Gate"
+                },
+                {
+                  "event": "INIT",
+                  "trait": "Workflow"
+                }
+              ]
+            }
+          ],
           "seeds": [
             {
               "alreadyDelivered": [],
@@ -1975,130 +1874,126 @@
                 "trait": "Page"
               },
               "serverLegs": [],
-              "snapshot": null,
               "statefulLeg": null
             },
             {
-              "alreadyDelivered": [],
-              "awaiting": [],
+              "alreadyDelivered": [
+                [
+                  "Gate",
+                  "INIT"
+                ]
+              ],
+              "awaiting": [
+                {
+                  "event": "INIT",
+                  "from": "",
+                  "trait": "Gate"
+                }
+              ],
               "flight": 0,
               "mode": "persistedAwaited",
               "orbital": "Bench",
               "response": {
                 "emittedEvents": [],
-                "states": {
-                  "Gate": "open"
-                },
+                "states": {},
                 "success": true,
-                "transitioned": true,
-                "transitions": [
-                  {
-                    "crossing": false,
-                    "effects": [],
-                    "event": "INIT",
-                    "firedArm": 0,
-                    "from": "open",
-                    "owner": "session",
-                    "to": "open",
-                    "trait": "Gate"
-                  }
-                ]
+                "transitioned": false
               },
               "seed": {
                 "event": "INIT",
                 "trait": "Gate"
               },
-              "serverLegs": [],
-              "snapshot": null,
-              "statefulLeg": {
-                "awaiting": [
-                  {
+              "serverLegs": [
+                {
+                  "leg": {
+                    "clientId": "tab",
                     "event": "INIT",
-                    "from": "open",
-                    "trait": "Gate"
-                  }
-                ],
-                "leg": {
-                  "clientId": "tab",
-                  "event": "INIT",
-                  "framesProtocol": 2,
-                  "payload": {
-                    "_awaitingInit": [
-                      "Workflow"
-                    ]
+                    "framesProtocol": 2,
+                    "payload": {
+                      "_awaitingInit": [
+                        "Gate",
+                        "Workflow"
+                      ]
+                    },
+                    "residence": "server",
+                    "sourceTrait": "Gate",
+                    "targetTrait": "Gate"
                   },
-                  "sourceTrait": "Gate",
-                  "targetTrait": "Gate"
-                },
-                "orbital": "Bench"
-              }
+                  "orbital": "Bench"
+                }
+              ],
+              "statefulLeg": null
             },
             {
-              "alreadyDelivered": [],
-              "awaiting": [],
+              "alreadyDelivered": [
+                [
+                  "Workflow",
+                  "INIT"
+                ]
+              ],
+              "awaiting": [
+                {
+                  "event": "INIT",
+                  "from": "",
+                  "trait": "Workflow"
+                }
+              ],
               "flight": 1,
               "mode": "persistedAwaited",
               "orbital": "Bench",
               "response": {
                 "emittedEvents": [],
-                "states": {
-                  "Workflow": "running"
-                },
+                "states": {},
                 "success": true,
-                "transitioned": true,
-                "transitions": [
-                  {
-                    "crossing": false,
-                    "effects": [],
-                    "event": "INIT",
-                    "firedArm": 0,
-                    "from": "running",
-                    "owner": "session",
-                    "to": "running",
-                    "trait": "Workflow"
-                  }
-                ]
+                "transitioned": false
               },
               "seed": {
                 "event": "INIT",
                 "trait": "Workflow"
               },
-              "serverLegs": [],
-              "snapshot": null,
-              "statefulLeg": {
-                "awaiting": [
-                  {
+              "serverLegs": [
+                {
+                  "leg": {
+                    "clientId": "tab",
                     "event": "INIT",
-                    "from": "running",
-                    "trait": "Workflow"
-                  }
-                ],
-                "leg": {
-                  "clientId": "tab",
-                  "event": "INIT",
-                  "framesProtocol": 2,
-                  "payload": {
-                    "_awaitingInit": []
+                    "framesProtocol": 2,
+                    "payload": {
+                      "_awaitingInit": [
+                        "Gate",
+                        "Workflow"
+                      ]
+                    },
+                    "residence": "server",
+                    "sourceTrait": "Workflow",
+                    "targetTrait": "Workflow"
                   },
-                  "sourceTrait": "Workflow",
-                  "targetTrait": "Workflow"
-                },
-                "orbital": "Bench"
-              }
+                  "orbital": "Bench"
+                }
+              ],
+              "statefulLeg": null
             }
           ],
           "statefulLegs": [
             {
-              "alreadyDelivered": [],
+              "alreadyDelivered": [
+                [
+                  "Gate",
+                  "INIT"
+                ],
+                [
+                  "Workflow",
+                  "INIT"
+                ]
+              ],
               "awaiting": [
                 {
                   "event": "INIT",
-                  "from": "open",
+                  "from": "",
                   "trait": "Gate"
                 },
                 {
                   "event": "INIT",
-                  "from": "running",
+                  "from": "",
                   "trait": "Workflow"
                 }
               ],
@@ -2117,8 +2012,12 @@
                   }
                 ],
                 "payload": {
-                  "_awaitingInit": []
-                }
+                  "_awaitingInit": [
+                    "Gate",
+                    "Workflow"
+                  ]
+                },
+                "residence": "server"
               },
               "orbital": "Bench",
               "seeds": [
@@ -2280,11 +2179,6 @@
               "targetTrait": "Gate",
               "traits": [
                 {
-                  "event": "APPROVE_CLICK",
-                  "from": "ready",
-                  "trait": "Page"
-                },
-                {
                   "event": "APPROVE",
                   "from": "open",
                   "trait": "Gate"
@@ -2311,10 +2205,6 @@
               "APPROVE"
             ],
             [
-              "Gate",
-              "RUN_APPROVE"
-            ],
-            [
               "Page",
               "APPROVE_CLICK"
             ],
@@ -2323,13 +2213,7 @@
               "BENCH_APPROVE"
             ]
           ],
-          "awaiting": [
-            {
-              "event": "APPROVE",
-              "from": "open",
-              "trait": "Gate"
-            }
-          ],
+          "awaiting": [],
           "flight": 2,
           "mode": "hybridClientOnly",
           "orbital": "Bench",
@@ -2339,11 +2223,6 @@
                 "effect": "emit",
                 "success": true,
                 "target": "BENCH_APPROVE"
-              },
-              {
-                "effect": "emit",
-                "success": true,
-                "target": "RUN_APPROVE"
               }
             ],
             "emittedEvents": [
@@ -2351,25 +2230,13 @@
                 "event": "BENCH_APPROVE",
                 "payload": {},
                 "source": {
-                  "dispatched": true,
                   "orbital": "Bench",
                   "trait": "Page"
-                }
-              },
-              {
-                "event": "RUN_APPROVE",
-                "payload": {},
-                "source": {
-                  "dispatched": true,
-                  "orbital": "Bench",
-                  "trait": "Gate"
                 }
               }
             ],
             "states": {
-              "Gate": "open",
-              "Page": "ready",
-              "Workflow": "running"
+              "Page": "ready"
             },
             "success": true,
             "transitioned": true,
@@ -2383,16 +2250,6 @@
                 "owner": "session",
                 "to": "ready",
                 "trait": "Page"
-              },
-              {
-                "crossing": false,
-                "effects": [],
-                "event": "APPROVE",
-                "firedArm": 0,
-                "from": "open",
-                "owner": "session",
-                "to": "open",
-                "trait": "Gate"
               }
             ]
           },
@@ -2422,11 +2279,6 @@
                 "targetTrait": "Gate",
                 "traits": [
                   {
-                    "event": "APPROVE_CLICK",
-                    "from": "ready",
-                    "trait": "Page"
-                  },
-                  {
                     "event": "APPROVE",
                     "from": "open",
                     "trait": "Gate"
@@ -2436,7 +2288,6 @@
               "orbital": "Bench"
             }
           ],
-          "snapshot": null,
           "statefulLeg": null
         }
       }
@@ -2551,19 +2402,7 @@
               },
               "residence": "server",
               "sourceTrait": "Browse",
-              "targetTrait": "NoteEdit",
-              "traits": [
-                {
-                  "event": "EDIT_ROW",
-                  "from": "browsing",
-                  "trait": "Browse"
-                },
-                {
-                  "event": "NOTE_EDIT",
-                  "from": "ready",
-                  "trait": "NoteEdit"
-                }
-              ]
+              "targetTrait": "NoteEdit"
             }
           },
           {
@@ -2597,19 +2436,7 @@
               },
               "residence": "server",
               "sourceTrait": "Browse",
-              "targetTrait": "NoteEdit",
-              "traits": [
-                {
-                  "event": "EDIT_ROW",
-                  "from": "browsing",
-                  "trait": "Browse"
-                },
-                {
-                  "event": "NOTE_EDIT",
-                  "from": "ready",
-                  "trait": "NoteEdit"
-                }
-              ]
+              "targetTrait": "NoteEdit"
             }
           }
         ],
@@ -2630,13 +2457,7 @@
               "NOTE_EDIT"
             ]
           ],
-          "awaiting": [
-            {
-              "event": "NOTE_EDIT",
-              "from": "ready",
-              "trait": "NoteEdit"
-            }
-          ],
+          "awaiting": [],
           "flight": 0,
           "mode": "hybridClientOnly",
           "orbital": "Main",
@@ -2655,15 +2476,13 @@
                   "id": "n1"
                 },
                 "source": {
-                  "dispatched": true,
                   "orbital": "Main",
                   "trait": "Browse"
                 }
               }
             ],
             "states": {
-              "Browse": "browsing",
-              "NoteEdit": "ready"
+              "Browse": "browsing"
             },
             "success": true,
             "transitioned": true,
@@ -2677,16 +2496,6 @@
                 "owner": "session",
                 "to": "browsing",
                 "trait": "Browse"
-              },
-              {
-                "crossing": false,
-                "effects": [],
-                "event": "NOTE_EDIT",
-                "firedArm": 0,
-                "from": "ready",
-                "owner": "session",
-                "to": "ready",
-                "trait": "NoteEdit"
               }
             ]
           },
@@ -2716,24 +2525,11 @@
                 },
                 "residence": "server",
                 "sourceTrait": "Browse",
-                "targetTrait": "NoteEdit",
-                "traits": [
-                  {
-                    "event": "EDIT_ROW",
-                    "from": "browsing",
-                    "trait": "Browse"
-                  },
-                  {
-                    "event": "NOTE_EDIT",
-                    "from": "ready",
-                    "trait": "NoteEdit"
-                  }
-                ]
+                "targetTrait": "NoteEdit"
               },
               "orbital": "Main"
             }
           ],
-          "snapshot": null,
           "statefulLeg": null
         }
       }
@@ -2846,19 +2642,7 @@
               },
               "residence": "server",
               "sourceTrait": "Browse",
-              "targetTrait": "NoteEdit",
-              "traits": [
-                {
-                  "event": "EDIT_ROW",
-                  "from": "browsing",
-                  "trait": "Browse"
-                },
-                {
-                  "event": "NOTE_EDIT",
-                  "from": "ready",
-                  "trait": "NoteEdit"
-                }
-              ]
+              "targetTrait": "NoteEdit"
             }
           },
           {
@@ -2892,19 +2676,7 @@
               },
               "residence": "server",
               "sourceTrait": "Browse",
-              "targetTrait": "NoteEdit",
-              "traits": [
-                {
-                  "event": "EDIT_ROW",
-                  "from": "browsing",
-                  "trait": "Browse"
-                },
-                {
-                  "event": "NOTE_EDIT",
-                  "from": "ready",
-                  "trait": "NoteEdit"
-                }
-              ]
+              "targetTrait": "NoteEdit"
             }
           }
         ],
@@ -2925,13 +2697,7 @@
               "NOTE_EDIT"
             ]
           ],
-          "awaiting": [
-            {
-              "event": "NOTE_EDIT",
-              "from": "ready",
-              "trait": "NoteEdit"
-            }
-          ],
+          "awaiting": [],
           "flight": 0,
           "mode": "hybridClientOnly",
           "orbital": "Main",
@@ -2950,15 +2716,13 @@
                   "id": "n1"
                 },
                 "source": {
-                  "dispatched": true,
                   "orbital": "Main",
                   "trait": "Browse"
                 }
               }
             ],
             "states": {
-              "Browse": "browsing",
-              "NoteEdit": "ready"
+              "Browse": "browsing"
             },
             "success": true,
             "transitioned": true,
@@ -2972,16 +2736,6 @@
                 "owner": "session",
                 "to": "browsing",
                 "trait": "Browse"
-              },
-              {
-                "crossing": false,
-                "effects": [],
-                "event": "NOTE_EDIT",
-                "firedArm": 0,
-                "from": "ready",
-                "owner": "session",
-                "to": "ready",
-                "trait": "NoteEdit"
               }
             ]
           },
@@ -3011,24 +2765,11 @@
                 },
                 "residence": "server",
                 "sourceTrait": "Browse",
-                "targetTrait": "NoteEdit",
-                "traits": [
-                  {
-                    "event": "EDIT_ROW",
-                    "from": "browsing",
-                    "trait": "Browse"
-                  },
-                  {
-                    "event": "NOTE_EDIT",
-                    "from": "ready",
-                    "trait": "NoteEdit"
-                  }
-                ]
+                "targetTrait": "NoteEdit"
               },
               "orbital": "Main"
             }
           ],
-          "snapshot": null,
           "statefulLeg": null
         }
       }
@@ -3080,10 +2821,6 @@
               [
                 "Pager",
                 "idle"
-              ],
-              [
-                "Fetcher",
-                "idle"
               ]
             ],
             "hostPaints": [],
@@ -3102,14 +2839,12 @@
                     "page": 2.0
                   },
                   "source": {
-                    "dispatched": true,
                     "orbital": "Board",
                     "trait": "Pager"
                   }
                 }
               ],
               "states": {
-                "Fetcher": "idle",
                 "Pager": "idle"
               },
               "success": true,
@@ -3124,16 +2859,6 @@
                   "owner": "session",
                   "to": "idle",
                   "trait": "Pager"
-                },
-                {
-                  "crossing": false,
-                  "effects": [],
-                  "event": "LOAD",
-                  "firedArm": 0,
-                  "from": "idle",
-                  "owner": "session",
-                  "to": "idle",
-                  "trait": "Fetcher"
                 }
               ]
             },
@@ -3158,14 +2883,7 @@
                   },
                   "residence": "server",
                   "sourceTrait": "Pager",
-                  "targetTrait": "Fetcher",
-                  "traits": [
-                    {
-                      "event": "LOAD",
-                      "from": "idle",
-                      "trait": "Fetcher"
-                    }
-                  ]
+                  "targetTrait": "Fetcher"
                 },
                 "orbital": "Board"
               }
@@ -3238,14 +2956,7 @@
               },
               "residence": "server",
               "sourceTrait": "Pager",
-              "targetTrait": "Fetcher",
-              "traits": [
-                {
-                  "event": "LOAD",
-                  "from": "idle",
-                  "trait": "Fetcher"
-                }
-              ]
+              "targetTrait": "Fetcher"
             }
           }
         ],
@@ -3297,10 +3008,6 @@
               [
                 "Pager",
                 "idle"
-              ],
-              [
-                "Fetcher",
-                "idle"
               ]
             ],
             "hostPaints": [],
@@ -3319,14 +3026,12 @@
                     "page": 2.0
                   },
                   "source": {
-                    "dispatched": true,
                     "orbital": "Board",
                     "trait": "Pager"
                   }
                 }
               ],
               "states": {
-                "Fetcher": "idle",
                 "Pager": "idle"
               },
               "success": true,
@@ -3341,16 +3046,6 @@
                   "owner": "session",
                   "to": "idle",
                   "trait": "Pager"
-                },
-                {
-                  "crossing": false,
-                  "effects": [],
-                  "event": "LOAD",
-                  "firedArm": 0,
-                  "from": "idle",
-                  "owner": "session",
-                  "to": "idle",
-                  "trait": "Fetcher"
                 }
               ]
             },
@@ -3375,14 +3070,7 @@
                   },
                   "residence": "server",
                   "sourceTrait": "Pager",
-                  "targetTrait": "Fetcher",
-                  "traits": [
-                    {
-                      "event": "LOAD",
-                      "from": "idle",
-                      "trait": "Fetcher"
-                    }
-                  ]
+                  "targetTrait": "Fetcher"
                 },
                 "orbital": "Board"
               }
@@ -3455,14 +3143,7 @@
               },
               "residence": "server",
               "sourceTrait": "Pager",
-              "targetTrait": "Fetcher",
-              "traits": [
-                {
-                  "event": "LOAD",
-                  "from": "idle",
-                  "trait": "Fetcher"
-                }
-              ]
+              "targetTrait": "Fetcher"
             }
           }
         ],
@@ -3540,24 +3221,13 @@
           },
           {
             "emittedEvents": [],
+            "guardFailed": "Fit.MEASURE",
             "states": {
               "Fit": "measuring",
               "Page": "resting"
             },
             "success": true,
-            "transitioned": true,
-            "transitions": [
-              {
-                "crossing": false,
-                "effects": [],
-                "event": "MEASURE",
-                "firedArm": 0,
-                "from": "idle",
-                "owner": "session",
-                "to": "measuring",
-                "trait": "Fit"
-              }
-            ]
+            "transitioned": false
           }
         ],
         "event": "CHECK",
@@ -3596,7 +3266,9 @@
                 }
               ],
               "emittedEvents": [],
-              "states": {},
+              "states": {
+                "Fit": "measuring"
+              },
               "success": true,
               "transitioned": false
             },
@@ -3630,19 +3302,7 @@
               },
               "residence": "browser",
               "sourceTrait": "Page",
-              "targetTrait": "Page",
-              "traits": [
-                {
-                  "event": "CHECK",
-                  "from": "resting",
-                  "trait": "Page"
-                },
-                {
-                  "event": "MEASURE",
-                  "from": "idle",
-                  "trait": "Fit"
-                }
-              ]
+              "targetTrait": "Page"
             }
           },
           {
@@ -3665,19 +3325,7 @@
               },
               "residence": "browser",
               "sourceTrait": "Page",
-              "targetTrait": "Page",
-              "traits": [
-                {
-                  "event": "CHECK",
-                  "from": "resting",
-                  "trait": "Page"
-                },
-                {
-                  "event": "MEASURE",
-                  "from": "idle",
-                  "trait": "Fit"
-                }
-              ]
+              "targetTrait": "Page"
             }
           },
           {
@@ -3699,19 +3347,7 @@
               },
               "residence": "server",
               "sourceTrait": "Page",
-              "targetTrait": "Fit",
-              "traits": [
-                {
-                  "event": "CHECK",
-                  "from": "resting",
-                  "trait": "Page"
-                },
-                {
-                  "event": "MEASURE",
-                  "from": "idle",
-                  "trait": "Fit"
-                }
-              ]
+              "targetTrait": "Fit"
             }
           }
         ],
@@ -3732,13 +3368,7 @@
               "MODEL_FIT"
             ]
           ],
-          "awaiting": [
-            {
-              "event": "MEASURE",
-              "from": "idle",
-              "trait": "Fit"
-            }
-          ],
+          "awaiting": [],
           "flight": 0,
           "mode": "hybridClientOnly",
           "orbital": "Setup",
@@ -3755,14 +3385,12 @@
                 "event": "MODEL_FIT",
                 "payload": {},
                 "source": {
-                  "dispatched": true,
                   "orbital": "Setup",
                   "trait": "Page"
                 }
               }
             ],
             "states": {
-              "Fit": "measuring",
               "Page": "resting"
             },
             "success": true,
@@ -3777,16 +3405,6 @@
                 "owner": "session",
                 "to": "resting",
                 "trait": "Page"
-              },
-              {
-                "crossing": false,
-                "effects": [],
-                "event": "MEASURE",
-                "firedArm": 0,
-                "from": "idle",
-                "owner": "session",
-                "to": "measuring",
-                "trait": "Fit"
               }
             ]
           },
@@ -3805,19 +3423,7 @@
                 },
                 "residence": "browser",
                 "sourceTrait": "Page",
-                "targetTrait": "Page",
-                "traits": [
-                  {
-                    "event": "CHECK",
-                    "from": "resting",
-                    "trait": "Page"
-                  },
-                  {
-                    "event": "MEASURE",
-                    "from": "idle",
-                    "trait": "Fit"
-                  }
-                ]
+                "targetTrait": "Page"
               },
               "orbital": "Setup"
             },
@@ -3839,24 +3445,11 @@
                 },
                 "residence": "server",
                 "sourceTrait": "Page",
-                "targetTrait": "Fit",
-                "traits": [
-                  {
-                    "event": "CHECK",
-                    "from": "resting",
-                    "trait": "Page"
-                  },
-                  {
-                    "event": "MEASURE",
-                    "from": "idle",
-                    "trait": "Fit"
-                  }
-                ]
+                "targetTrait": "Fit"
               },
               "orbital": "Setup"
             }
           ],
-          "snapshot": null,
           "statefulLeg": null
         }
       }
@@ -3930,24 +3523,13 @@
           },
           {
             "emittedEvents": [],
+            "guardFailed": "Fit.MEASURE",
             "states": {
               "Fit": "measuring",
               "Page": "resting"
             },
             "success": true,
-            "transitioned": true,
-            "transitions": [
-              {
-                "crossing": false,
-                "effects": [],
-                "event": "MEASURE",
-                "firedArm": 0,
-                "from": "idle",
-                "owner": "session",
-                "to": "measuring",
-                "trait": "Fit"
-              }
-            ]
+            "transitioned": false
           }
         ],
         "event": "CHECK",
@@ -3986,7 +3568,9 @@
                 }
               ],
               "emittedEvents": [],
-              "states": {},
+              "states": {
+                "Fit": "measuring"
+              },
               "success": true,
               "transitioned": false
             },
@@ -4020,19 +3604,7 @@
               },
               "residence": "browser",
               "sourceTrait": "Page",
-              "targetTrait": "Page",
-              "traits": [
-                {
-                  "event": "CHECK",
-                  "from": "resting",
-                  "trait": "Page"
-                },
-                {
-                  "event": "MEASURE",
-                  "from": "idle",
-                  "trait": "Fit"
-                }
-              ]
+              "targetTrait": "Page"
             }
           },
           {
@@ -4055,19 +3627,7 @@
               },
               "residence": "browser",
               "sourceTrait": "Page",
-              "targetTrait": "Page",
-              "traits": [
-                {
-                  "event": "CHECK",
-                  "from": "resting",
-                  "trait": "Page"
-                },
-                {
-                  "event": "MEASURE",
-                  "from": "idle",
-                  "trait": "Fit"
-                }
-              ]
+              "targetTrait": "Page"
             }
           },
           {
@@ -4089,19 +3649,7 @@
               },
               "residence": "server",
               "sourceTrait": "Page",
-              "targetTrait": "Fit",
-              "traits": [
-                {
-                  "event": "CHECK",
-                  "from": "resting",
-                  "trait": "Page"
-                },
-                {
-                  "event": "MEASURE",
-                  "from": "idle",
-                  "trait": "Fit"
-                }
-              ]
+              "targetTrait": "Fit"
             }
           }
         ],
@@ -4122,13 +3670,7 @@
               "MODEL_FIT"
             ]
           ],
-          "awaiting": [
-            {
-              "event": "MEASURE",
-              "from": "idle",
-              "trait": "Fit"
-            }
-          ],
+          "awaiting": [],
           "flight": 0,
           "mode": "hybridClientOnly",
           "orbital": "Setup",
@@ -4145,14 +3687,12 @@
                 "event": "MODEL_FIT",
                 "payload": {},
                 "source": {
-                  "dispatched": true,
                   "orbital": "Setup",
                   "trait": "Page"
                 }
               }
             ],
             "states": {
-              "Fit": "measuring",
               "Page": "resting"
             },
             "success": true,
@@ -4167,16 +3707,6 @@
                 "owner": "session",
                 "to": "resting",
                 "trait": "Page"
-              },
-              {
-                "crossing": false,
-                "effects": [],
-                "event": "MEASURE",
-                "firedArm": 0,
-                "from": "idle",
-                "owner": "session",
-                "to": "measuring",
-                "trait": "Fit"
               }
             ]
           },
@@ -4195,19 +3725,7 @@
                 },
                 "residence": "browser",
                 "sourceTrait": "Page",
-                "targetTrait": "Page",
-                "traits": [
-                  {
-                    "event": "CHECK",
-                    "from": "resting",
-                    "trait": "Page"
-                  },
-                  {
-                    "event": "MEASURE",
-                    "from": "idle",
-                    "trait": "Fit"
-                  }
-                ]
+                "targetTrait": "Page"
               },
               "orbital": "Setup"
             },
@@ -4229,24 +3747,11 @@
                 },
                 "residence": "server",
                 "sourceTrait": "Page",
-                "targetTrait": "Fit",
-                "traits": [
-                  {
-                    "event": "CHECK",
-                    "from": "resting",
-                    "trait": "Page"
-                  },
-                  {
-                    "event": "MEASURE",
-                    "from": "idle",
-                    "trait": "Fit"
-                  }
-                ]
+                "targetTrait": "Fit"
               },
               "orbital": "Setup"
             }
           ],
-          "snapshot": null,
           "statefulLeg": null
         }
       }
@@ -4306,7 +3811,9 @@
             "hostPaints": [],
             "response": {
               "emittedEvents": [],
-              "states": {},
+              "states": {
+                "Fit": "measuring"
+              },
               "success": true,
               "transitioned": false
             },
@@ -4336,19 +3843,7 @@
               },
               "residence": "server",
               "sourceTrait": "Page",
-              "targetTrait": "Fit",
-              "traits": [
-                {
-                  "event": "CHECK",
-                  "from": "resting",
-                  "trait": "Page"
-                },
-                {
-                  "event": "MEASURE",
-                  "from": "idle",
-                  "trait": "Fit"
-                }
-              ]
+              "targetTrait": "Fit"
             }
           },
           {
@@ -4379,19 +3874,7 @@
               },
               "residence": "server",
               "sourceTrait": "Page",
-              "targetTrait": "Fit",
-              "traits": [
-                {
-                  "event": "CHECK",
-                  "from": "resting",
-                  "trait": "Page"
-                },
-                {
-                  "event": "MEASURE",
-                  "from": "idle",
-                  "trait": "Fit"
-                }
-              ]
+              "targetTrait": "Fit"
             }
           }
         ],
@@ -4410,379 +3893,9 @@
             [
               "Page",
               "MODEL_FIT"
-            ]
-          ],
-          "awaiting": [
-            {
-              "event": "MEASURE",
-              "from": "idle",
-              "trait": "Fit"
-            }
-          ],
-          "flight": 0,
-          "mode": "hybridClientOnly",
-          "orbital": "Setup",
-          "response": {
-            "effectResults": [
-              {
-                "effect": "emit",
-                "success": true,
-                "target": "MODEL_FIT"
-              }
-            ],
-            "emittedEvents": [
-              {
-                "event": "MODEL_FIT",
-                "payload": {},
-                "source": {
-                  "dispatched": true,
-                  "orbital": "Setup",
-                  "trait": "Page"
-                }
-              }
-            ],
-            "states": {
-              "Fit": "measuring",
-              "Page": "resting"
-            },
-            "success": true,
-            "transitioned": true,
-            "transitions": [
-              {
-                "crossing": false,
-                "effects": [],
-                "event": "CHECK",
-                "firedArm": 0,
-                "from": "resting",
-                "owner": "session",
-                "to": "resting",
-                "trait": "Page"
-              },
-              {
-                "crossing": false,
-                "effects": [],
-                "event": "MEASURE",
-                "firedArm": 0,
-                "from": "idle",
-                "owner": "session",
-                "to": "measuring",
-                "trait": "Fit"
-              }
-            ]
-          },
-          "seed": {
-            "event": "CHECK",
-            "trait": "Page"
-          },
-          "serverLegs": [
-            {
-              "leg": {
-                "clientId": "tab",
-                "delivery": {
-                  "event": "MODEL_FIT",
-                  "payload": {},
-                  "source": {
-                    "orbital": "Setup",
-                    "trait": "Page"
-                  }
-                },
-                "event": "MEASURE",
-                "framesProtocol": 2,
-                "payload": {
-                  "_awaitingInit": []
-                },
-                "residence": "server",
-                "sourceTrait": "Page",
-                "targetTrait": "Fit",
-                "traits": [
-                  {
-                    "event": "CHECK",
-                    "from": "resting",
-                    "trait": "Page"
-                  },
-                  {
-                    "event": "MEASURE",
-                    "from": "idle",
-                    "trait": "Fit"
-                  }
-                ]
-              },
-              "orbital": "Setup"
-            }
-          ],
-          "snapshot": null,
-          "statefulLeg": null
-        }
-      },
-      {
-        "answers": [],
-        "event": "READ",
-        "flights": [],
-        "folds": [],
-        "kind": "dispatch",
-        "reseedLegs": [],
-        "sent": [],
-        "statefulLegs": [],
-        "trait": "Stats",
-        "wire": {
-          "alreadyDelivered": [
-            [
-              "Stats",
-              "STATS_READ"
             ]
           ],
           "awaiting": [],
-          "flight": 1,
-          "mode": "persistedAwaited",
-          "orbital": "Setup",
-          "response": {
-            "effectResults": [
-              {
-                "effect": "emit",
-                "success": true,
-                "target": "STATS_READ"
-              }
-            ],
-            "emittedEvents": [
-              {
-                "event": "STATS_READ",
-                "payload": {},
-                "source": {
-                  "dispatched": true,
-                  "orbital": "Setup",
-                  "trait": "Stats"
-                }
-              }
-            ],
-            "states": {
-              "Fit": "decided",
-              "Stats": "reading"
-            },
-            "success": true,
-            "transitioned": true,
-            "transitions": [
-              {
-                "crossing": false,
-                "effects": [],
-                "event": "READ",
-                "firedArm": 0,
-                "from": "reading",
-                "owner": "session",
-                "to": "reading",
-                "trait": "Stats"
-              },
-              {
-                "crossing": false,
-                "effects": [],
-                "event": "STATS_READ",
-                "firedArm": 0,
-                "from": "measuring",
-                "owner": "session",
-                "to": "decided",
-                "trait": "Fit"
-              }
-            ]
-          },
-          "seed": {
-            "event": "READ",
-            "trait": "Stats"
-          },
-          "serverLegs": [],
-          "snapshot": null,
-          "statefulLeg": {
-            "awaiting": [
-              {
-                "event": "READ",
-                "from": "reading",
-                "trait": "Stats"
-              },
-              {
-                "event": "STATS_READ",
-                "from": "measuring",
-                "trait": "Fit"
-              }
-            ],
-            "leg": {
-              "clientId": "tab",
-              "event": "READ",
-              "framesProtocol": 2,
-              "payload": {
-                "_awaitingInit": []
-              },
-              "sourceTrait": "Stats",
-              "targetTrait": "Stats"
-            },
-            "orbital": "Setup"
-          }
-        }
-      }
-    ],
-    "stateful": [
-      {
-        "answers": [
-          null,
-          {
-            "emittedEvents": [],
-            "states": {},
-            "success": true,
-            "transitioned": false
-          },
-          {
-            "emittedEvents": [],
-            "states": {
-              "Fit": "measuring",
-              "Page": "resting",
-              "Stats": "reading"
-            },
-            "success": true,
-            "transitioned": true,
-            "transitions": [
-              {
-                "crossing": false,
-                "effects": [],
-                "event": "MEASURE",
-                "firedArm": 0,
-                "from": "idle",
-                "owner": "session",
-                "to": "measuring",
-                "trait": "Fit"
-              }
-            ]
-          }
-        ],
-        "event": "CHECK",
-        "flights": [],
-        "folds": [
-          {
-            "applied": [],
-            "hostPaints": [],
-            "response": {
-              "emittedEvents": [],
-              "states": {},
-              "success": true,
-              "transitioned": false
-            },
-            "serverLegs": [],
-            "surfaced": []
-          },
-          {
-            "applied": [],
-            "hostPaints": [],
-            "response": {
-              "emittedEvents": [],
-              "states": {},
-              "success": true,
-              "transitioned": false
-            },
-            "serverLegs": [],
-            "surfaced": []
-          }
-        ],
-        "kind": "dispatch",
-        "reseedLegs": [],
-        "sent": [
-          {
-            "orbital": "Setup",
-            "request": {
-              "clientId": "tab",
-              "delivery": {
-                "event": "MODEL_FIT",
-                "payload": {},
-                "source": {
-                  "orbital": "Setup",
-                  "trait": "Page"
-                }
-              },
-              "event": "MEASURE",
-              "framesProtocol": 2,
-              "payload": {
-                "_awaitingInit": []
-              },
-              "residence": "server",
-              "sourceTrait": "Page",
-              "targetTrait": "Fit",
-              "traits": [
-                {
-                  "event": "CHECK",
-                  "from": "resting",
-                  "trait": "Page"
-                },
-                {
-                  "event": "MEASURE",
-                  "from": "idle",
-                  "trait": "Fit"
-                }
-              ]
-            }
-          },
-          {
-            "orbital": "Setup",
-            "request": {
-              "clientId": "tab",
-              "event": "$MOUNT",
-              "framesProtocol": 2,
-              "mount": []
-            }
-          },
-          {
-            "orbital": "Setup",
-            "request": {
-              "clientId": "tab",
-              "delivery": {
-                "event": "MODEL_FIT",
-                "payload": {},
-                "source": {
-                  "orbital": "Setup",
-                  "trait": "Page"
-                }
-              },
-              "event": "MEASURE",
-              "framesProtocol": 2,
-              "payload": {
-                "_awaitingInit": []
-              },
-              "residence": "server",
-              "sourceTrait": "Page",
-              "targetTrait": "Fit",
-              "traits": [
-                {
-                  "event": "CHECK",
-                  "from": "resting",
-                  "trait": "Page"
-                },
-                {
-                  "event": "MEASURE",
-                  "from": "idle",
-                  "trait": "Fit"
-                }
-              ]
-            }
-          }
-        ],
-        "statefulLegs": [],
-        "trait": "Page",
-        "wire": {
-          "alreadyDelivered": [
-            [
-              "Fit",
-              "MEASURE"
-            ],
-            [
-              "Page",
-              "CHECK"
-            ],
-            [
-              "Page",
-              "MODEL_FIT"
-            ]
-          ],
-          "awaiting": [
-            {
-              "event": "MEASURE",
-              "from": "idle",
-              "trait": "Fit"
-            }
-          ],
           "flight": 0,
           "mode": "hybridClientOnly",
           "orbital": "Setup",
@@ -4799,14 +3912,12 @@
                 "event": "MODEL_FIT",
                 "payload": {},
                 "source": {
-                  "dispatched": true,
                   "orbital": "Setup",
                   "trait": "Page"
                 }
               }
             ],
             "states": {
-              "Fit": "measuring",
               "Page": "resting"
             },
             "success": true,
@@ -4821,16 +3932,6 @@
                 "owner": "session",
                 "to": "resting",
                 "trait": "Page"
-              },
-              {
-                "crossing": false,
-                "effects": [],
-                "event": "MEASURE",
-                "firedArm": 0,
-                "from": "idle",
-                "owner": "session",
-                "to": "measuring",
-                "trait": "Fit"
               }
             ]
           },
@@ -4857,24 +3958,11 @@
                 },
                 "residence": "server",
                 "sourceTrait": "Page",
-                "targetTrait": "Fit",
-                "traits": [
-                  {
-                    "event": "CHECK",
-                    "from": "resting",
-                    "trait": "Page"
-                  },
-                  {
-                    "event": "MEASURE",
-                    "from": "idle",
-                    "trait": "Fit"
-                  }
-                ]
+                "targetTrait": "Fit"
               },
               "orbital": "Setup"
             }
           ],
-          "snapshot": null,
           "statefulLeg": null
         }
       },
@@ -4945,7 +4033,9 @@
                 }
               ],
               "emittedEvents": [],
-              "states": {},
+              "states": {
+                "Fit": "decided"
+              },
               "success": true,
               "transitioned": false
             },
@@ -4965,6 +4055,7 @@
               "payload": {
                 "_awaitingInit": []
               },
+              "residence": "server",
               "sourceTrait": "Stats",
               "targetTrait": "Stats"
             }
@@ -4976,14 +4067,260 @@
           "alreadyDelivered": [
             [
               "Stats",
-              "STATS_READ"
+              "READ"
             ]
           ],
-          "awaiting": [],
+          "awaiting": [
+            {
+              "event": "READ",
+              "from": "",
+              "trait": "Stats"
+            }
+          ],
           "flight": 1,
           "mode": "persistedAwaited",
           "orbital": "Setup",
           "response": {
+            "emittedEvents": [],
+            "states": {},
+            "success": true,
+            "transitioned": false
+          },
+          "seed": {
+            "event": "READ",
+            "trait": "Stats"
+          },
+          "serverLegs": [
+            {
+              "leg": {
+                "clientId": "tab",
+                "event": "READ",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Stats",
+                "targetTrait": "Stats"
+              },
+              "orbital": "Setup"
+            }
+          ],
+          "statefulLeg": null
+        }
+      }
+    ],
+    "stateful": [
+      {
+        "answers": [
+          null,
+          {
+            "emittedEvents": [],
+            "states": {},
+            "success": true,
+            "transitioned": false
+          },
+          {
+            "emittedEvents": [],
+            "states": {
+              "Fit": "measuring",
+              "Page": "resting",
+              "Stats": "reading"
+            },
+            "success": true,
+            "transitioned": true,
+            "transitions": [
+              {
+                "crossing": false,
+                "effects": [],
+                "event": "MEASURE",
+                "firedArm": 0,
+                "from": "idle",
+                "owner": "session",
+                "to": "measuring",
+                "trait": "Fit"
+              }
+            ]
+          }
+        ],
+        "event": "CHECK",
+        "flights": [],
+        "folds": [
+          {
+            "applied": [],
+            "hostPaints": [],
+            "response": {
+              "emittedEvents": [],
+              "states": {},
+              "success": true,
+              "transitioned": false
+            },
+            "serverLegs": [],
+            "surfaced": []
+          },
+          {
+            "applied": [],
+            "hostPaints": [],
+            "response": {
+              "emittedEvents": [],
+              "states": {
+                "Fit": "measuring"
+              },
+              "success": true,
+              "transitioned": false
+            },
+            "serverLegs": [],
+            "surfaced": []
+          }
+        ],
+        "kind": "dispatch",
+        "reseedLegs": [],
+        "sent": [
+          {
+            "orbital": "Setup",
+            "request": {
+              "clientId": "tab",
+              "delivery": {
+                "event": "MODEL_FIT",
+                "payload": {},
+                "source": {
+                  "orbital": "Setup",
+                  "trait": "Page"
+                }
+              },
+              "event": "MEASURE",
+              "framesProtocol": 2,
+              "payload": {
+                "_awaitingInit": []
+              },
+              "residence": "server",
+              "sourceTrait": "Page",
+              "targetTrait": "Fit"
+            }
+          },
+          {
+            "orbital": "Setup",
+            "request": {
+              "clientId": "tab",
+              "event": "$MOUNT",
+              "framesProtocol": 2,
+              "mount": []
+            }
+          },
+          {
+            "orbital": "Setup",
+            "request": {
+              "clientId": "tab",
+              "delivery": {
+                "event": "MODEL_FIT",
+                "payload": {},
+                "source": {
+                  "orbital": "Setup",
+                  "trait": "Page"
+                }
+              },
+              "event": "MEASURE",
+              "framesProtocol": 2,
+              "payload": {
+                "_awaitingInit": []
+              },
+              "residence": "server",
+              "sourceTrait": "Page",
+              "targetTrait": "Fit"
+            }
+          }
+        ],
+        "statefulLegs": [],
+        "trait": "Page",
+        "wire": {
+          "alreadyDelivered": [
+            [
+              "Fit",
+              "MEASURE"
+            ],
+            [
+              "Page",
+              "CHECK"
+            ],
+            [
+              "Page",
+              "MODEL_FIT"
+            ]
+          ],
+          "awaiting": [],
+          "flight": 0,
+          "mode": "hybridClientOnly",
+          "orbital": "Setup",
+          "response": {
+            "effectResults": [
+              {
+                "effect": "emit",
+                "success": true,
+                "target": "MODEL_FIT"
+              }
+            ],
+            "emittedEvents": [
+              {
+                "event": "MODEL_FIT",
+                "payload": {},
+                "source": {
+                  "orbital": "Setup",
+                  "trait": "Page"
+                }
+              }
+            ],
+            "states": {
+              "Page": "resting"
+            },
+            "success": true,
+            "transitioned": true,
+            "transitions": [
+              {
+                "crossing": false,
+                "effects": [],
+                "event": "CHECK",
+                "firedArm": 0,
+                "from": "resting",
+                "owner": "session",
+                "to": "resting",
+                "trait": "Page"
+              }
+            ]
+          },
+          "seed": {
+            "event": "CHECK",
+            "trait": "Page"
+          },
+          "serverLegs": [
+            {
+              "leg": {
+                "clientId": "tab",
+                "delivery": {
+                  "event": "MODEL_FIT",
+                  "payload": {},
+                  "source": {
+                    "orbital": "Setup",
+                    "trait": "Page"
+                  }
+                },
+                "event": "MEASURE",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Page",
+                "targetTrait": "Fit"
+              },
+              "orbital": "Setup"
+            }
+          ],
+          "statefulLeg": null
+        }
+      },
+      {
+        "answers": [
+          {
             "effectResults": [
               {
                 "effect": "emit",
@@ -5004,6 +4341,7 @@
             ],
             "states": {
               "Fit": "decided",
+              "Page": "resting",
               "Stats": "reading"
             },
             "success": true,
@@ -5030,38 +4368,122 @@
                 "trait": "Fit"
               }
             ]
-          },
-          "seed": {
-            "event": "READ",
-            "trait": "Stats"
-          },
-          "serverLegs": [],
-          "snapshot": null,
-          "statefulLeg": {
-            "awaiting": [
-              {
-                "event": "READ",
-                "from": "reading",
-                "trait": "Stats"
+          }
+        ],
+        "event": "READ",
+        "flights": [],
+        "folds": [
+          {
+            "applied": [],
+            "hostPaints": [],
+            "response": {
+              "effectResults": [
+                {
+                  "effect": "emit",
+                  "success": true,
+                  "target": "STATS_READ"
+                }
+              ],
+              "emittedEvents": [],
+              "states": {
+                "Fit": "decided"
               },
-              {
-                "event": "STATS_READ",
-                "from": "measuring",
-                "trait": "Fit"
-              }
-            ],
-            "leg": {
+              "success": true,
+              "transitioned": false
+            },
+            "serverLegs": [],
+            "surfaced": []
+          }
+        ],
+        "kind": "dispatch",
+        "reseedLegs": [],
+        "sent": [
+          {
+            "orbital": "Setup",
+            "request": {
               "clientId": "tab",
               "event": "READ",
               "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
+              "residence": "server",
+              "sourceTrait": "Stats",
+              "targetTrait": "Stats"
+            }
+          }
+        ],
+        "statefulLegs": [
+          {
+            "from": {
+              "clientId": "tab",
+              "event": "READ",
+              "framesProtocol": 2,
+              "payload": {
+                "_awaitingInit": []
+              },
+              "residence": "server",
               "sourceTrait": "Stats",
               "targetTrait": "Stats"
             },
-            "orbital": "Setup"
+            "to": {
+              "clientId": "tab",
+              "event": "READ",
+              "framesProtocol": 2,
+              "payload": {
+                "_awaitingInit": []
+              },
+              "residence": "server",
+              "sourceTrait": "Stats",
+              "targetTrait": "Stats"
+            }
           }
+        ],
+        "trait": "Stats",
+        "wire": {
+          "alreadyDelivered": [
+            [
+              "Stats",
+              "READ"
+            ]
+          ],
+          "awaiting": [
+            {
+              "event": "READ",
+              "from": "",
+              "trait": "Stats"
+            }
+          ],
+          "flight": 1,
+          "mode": "persistedAwaited",
+          "orbital": "Setup",
+          "response": {
+            "emittedEvents": [],
+            "states": {},
+            "success": true,
+            "transitioned": false
+          },
+          "seed": {
+            "event": "READ",
+            "trait": "Stats"
+          },
+          "serverLegs": [
+            {
+              "leg": {
+                "clientId": "tab",
+                "event": "READ",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Stats",
+                "targetTrait": "Stats"
+              },
+              "orbital": "Setup"
+            }
+          ],
+          "statefulLeg": null
         }
       }
     ]
@@ -5069,27 +4491,15 @@
   "setup-server-run-button": {
     "carrying": [
       {
-        "answers": [],
-        "event": "CHECK",
-        "flights": [],
-        "folds": [],
-        "kind": "dispatch",
-        "reseedLegs": [],
-        "sent": [],
-        "statefulLegs": [],
-        "trait": "Page",
-        "wire": {
-          "alreadyDelivered": [
-            [
-              "Page",
-              "MODEL_FIT"
-            ]
-          ],
-          "awaiting": [],
-          "flight": 0,
-          "mode": "persistedAwaited",
-          "orbital": "Setup",
-          "response": {
+        "answers": [
+          null,
+          {
+            "emittedEvents": [],
+            "states": {},
+            "success": true,
+            "transitioned": false
+          },
+          {
             "effectResults": [
               {
                 "effect": "emit",
@@ -5110,7 +4520,8 @@
             ],
             "states": {
               "Fit": "measuring",
-              "Page": "resting"
+              "Page": "resting",
+              "Stats": "reading"
             },
             "success": true,
             "transitioned": true,
@@ -5136,62 +4547,137 @@
                 "trait": "Fit"
               }
             ]
+          }
+        ],
+        "event": "CHECK",
+        "flights": [],
+        "folds": [
+          {
+            "applied": [],
+            "hostPaints": [],
+            "response": {
+              "emittedEvents": [],
+              "states": {},
+              "success": true,
+              "transitioned": false
+            },
+            "serverLegs": [],
+            "surfaced": []
           },
-          "seed": {
-            "event": "CHECK",
-            "trait": "Page"
-          },
-          "serverLegs": [],
-          "snapshot": null,
-          "statefulLeg": {
-            "awaiting": [
-              {
-                "event": "CHECK",
-                "from": "resting",
-                "trait": "Page"
+          {
+            "applied": [],
+            "hostPaints": [],
+            "response": {
+              "effectResults": [
+                {
+                  "effect": "emit",
+                  "success": true,
+                  "target": "MODEL_FIT"
+                }
+              ],
+              "emittedEvents": [],
+              "states": {
+                "Fit": "measuring"
               },
-              {
-                "event": "MEASURE",
-                "from": "idle",
-                "trait": "Fit"
-              }
-            ],
-            "leg": {
+              "success": true,
+              "transitioned": false
+            },
+            "serverLegs": [],
+            "surfaced": []
+          }
+        ],
+        "kind": "dispatch",
+        "reseedLegs": [],
+        "sent": [
+          {
+            "orbital": "Setup",
+            "request": {
               "clientId": "tab",
               "event": "CHECK",
               "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
+              "residence": "server",
               "sourceTrait": "Page",
               "targetTrait": "Page"
-            },
-            "orbital": "Setup"
+            }
+          },
+          {
+            "orbital": "Setup",
+            "request": {
+              "clientId": "tab",
+              "event": "$MOUNT",
+              "framesProtocol": 2,
+              "mount": []
+            }
+          },
+          {
+            "orbital": "Setup",
+            "request": {
+              "clientId": "tab",
+              "event": "CHECK",
+              "framesProtocol": 2,
+              "payload": {
+                "_awaitingInit": []
+              },
+              "residence": "server",
+              "sourceTrait": "Page",
+              "targetTrait": "Page"
+            }
           }
-        }
-      },
-      {
-        "answers": [],
-        "event": "READ",
-        "flights": [],
-        "folds": [],
-        "kind": "dispatch",
-        "reseedLegs": [],
-        "sent": [],
+        ],
         "statefulLegs": [],
-        "trait": "Stats",
+        "trait": "Page",
         "wire": {
           "alreadyDelivered": [
             [
-              "Stats",
-              "STATS_READ"
+              "Page",
+              "CHECK"
             ]
           ],
-          "awaiting": [],
-          "flight": 1,
+          "awaiting": [
+            {
+              "event": "CHECK",
+              "from": "",
+              "trait": "Page"
+            }
+          ],
+          "flight": 0,
           "mode": "persistedAwaited",
           "orbital": "Setup",
           "response": {
+            "emittedEvents": [],
+            "states": {},
+            "success": true,
+            "transitioned": false
+          },
+          "seed": {
+            "event": "CHECK",
+            "trait": "Page"
+          },
+          "serverLegs": [
+            {
+              "leg": {
+                "clientId": "tab",
+                "event": "CHECK",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Page",
+                "targetTrait": "Page"
+              },
+              "orbital": "Setup"
+            }
+          ],
+          "statefulLeg": null
+        }
+      },
+      {
+        "answers": [
+          {
             "effectResults": [
               {
                 "effect": "emit",
@@ -5212,6 +4698,7 @@
             ],
             "states": {
               "Fit": "decided",
+              "Page": "resting",
               "Stats": "reading"
             },
             "success": true,
@@ -5238,38 +4725,97 @@
                 "trait": "Fit"
               }
             ]
-          },
-          "seed": {
-            "event": "READ",
-            "trait": "Stats"
-          },
-          "serverLegs": [],
-          "snapshot": null,
-          "statefulLeg": {
-            "awaiting": [
-              {
-                "event": "READ",
-                "from": "reading",
-                "trait": "Stats"
+          }
+        ],
+        "event": "READ",
+        "flights": [],
+        "folds": [
+          {
+            "applied": [],
+            "hostPaints": [],
+            "response": {
+              "effectResults": [
+                {
+                  "effect": "emit",
+                  "success": true,
+                  "target": "STATS_READ"
+                }
+              ],
+              "emittedEvents": [],
+              "states": {
+                "Fit": "decided"
               },
-              {
-                "event": "STATS_READ",
-                "from": "measuring",
-                "trait": "Fit"
-              }
-            ],
-            "leg": {
+              "success": true,
+              "transitioned": false
+            },
+            "serverLegs": [],
+            "surfaced": []
+          }
+        ],
+        "kind": "dispatch",
+        "reseedLegs": [],
+        "sent": [
+          {
+            "orbital": "Setup",
+            "request": {
               "clientId": "tab",
               "event": "READ",
               "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
+              "residence": "server",
               "sourceTrait": "Stats",
               "targetTrait": "Stats"
-            },
-            "orbital": "Setup"
+            }
           }
+        ],
+        "statefulLegs": [],
+        "trait": "Stats",
+        "wire": {
+          "alreadyDelivered": [
+            [
+              "Stats",
+              "READ"
+            ]
+          ],
+          "awaiting": [
+            {
+              "event": "READ",
+              "from": "",
+              "trait": "Stats"
+            }
+          ],
+          "flight": 1,
+          "mode": "persistedAwaited",
+          "orbital": "Setup",
+          "response": {
+            "emittedEvents": [],
+            "states": {},
+            "success": true,
+            "transitioned": false
+          },
+          "seed": {
+            "event": "READ",
+            "trait": "Stats"
+          },
+          "serverLegs": [
+            {
+              "leg": {
+                "clientId": "tab",
+                "event": "READ",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Stats",
+                "targetTrait": "Stats"
+              },
+              "orbital": "Setup"
+            }
+          ],
+          "statefulLeg": null
         }
       }
     ],
@@ -5360,7 +4906,9 @@
                 }
               ],
               "emittedEvents": [],
-              "states": {},
+              "states": {
+                "Fit": "measuring"
+              },
               "success": true,
               "transitioned": false
             },
@@ -5380,6 +4928,7 @@
               "payload": {
                 "_awaitingInit": []
               },
+              "residence": "server",
               "sourceTrait": "Page",
               "targetTrait": "Page"
             }
@@ -5402,103 +4951,83 @@
               "payload": {
                 "_awaitingInit": []
               },
+              "residence": "server",
               "sourceTrait": "Page",
               "targetTrait": "Page"
             }
           }
         ],
-        "statefulLegs": [],
-        "trait": "Page",
-        "wire": {
-          "alreadyDelivered": [
-            [
-              "Page",
-              "MODEL_FIT"
-            ]
-          ],
-          "awaiting": [],
-          "flight": 0,
-          "mode": "persistedAwaited",
-          "orbital": "Setup",
-          "response": {
-            "effectResults": [
-              {
-                "effect": "emit",
-                "success": true,
-                "target": "MODEL_FIT"
-              }
-            ],
-            "emittedEvents": [
-              {
-                "event": "MODEL_FIT",
-                "payload": {},
-                "source": {
-                  "dispatched": true,
-                  "orbital": "Setup",
-                  "trait": "Page"
-                }
-              }
-            ],
-            "states": {
-              "Fit": "measuring",
-              "Page": "resting"
-            },
-            "success": true,
-            "transitioned": true,
-            "transitions": [
-              {
-                "crossing": false,
-                "effects": [],
-                "event": "CHECK",
-                "firedArm": 0,
-                "from": "resting",
-                "owner": "session",
-                "to": "resting",
-                "trait": "Page"
-              },
-              {
-                "crossing": false,
-                "effects": [],
-                "event": "MEASURE",
-                "firedArm": 0,
-                "from": "idle",
-                "owner": "session",
-                "to": "measuring",
-                "trait": "Fit"
-              }
-            ]
-          },
-          "seed": {
-            "event": "CHECK",
-            "trait": "Page"
-          },
-          "serverLegs": [],
-          "snapshot": null,
-          "statefulLeg": {
-            "awaiting": [
-              {
-                "event": "CHECK",
-                "from": "resting",
-                "trait": "Page"
-              },
-              {
-                "event": "MEASURE",
-                "from": "idle",
-                "trait": "Fit"
-              }
-            ],
-            "leg": {
+        "statefulLegs": [
+          {
+            "from": {
               "clientId": "tab",
               "event": "CHECK",
               "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
+              "residence": "server",
               "sourceTrait": "Page",
               "targetTrait": "Page"
             },
-            "orbital": "Setup"
+            "to": {
+              "clientId": "tab",
+              "event": "CHECK",
+              "framesProtocol": 2,
+              "payload": {
+                "_awaitingInit": []
+              },
+              "residence": "server",
+              "sourceTrait": "Page",
+              "targetTrait": "Page"
+            }
           }
+        ],
+        "trait": "Page",
+        "wire": {
+          "alreadyDelivered": [
+            [
+              "Page",
+              "CHECK"
+            ]
+          ],
+          "awaiting": [
+            {
+              "event": "CHECK",
+              "from": "",
+              "trait": "Page"
+            }
+          ],
+          "flight": 0,
+          "mode": "persistedAwaited",
+          "orbital": "Setup",
+          "response": {
+            "emittedEvents": [],
+            "states": {},
+            "success": true,
+            "transitioned": false
+          },
+          "seed": {
+            "event": "CHECK",
+            "trait": "Page"
+          },
+          "serverLegs": [
+            {
+              "leg": {
+                "clientId": "tab",
+                "event": "CHECK",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Page",
+                "targetTrait": "Page"
+              },
+              "orbital": "Setup"
+            }
+          ],
+          "statefulLeg": null
         }
       },
       {
@@ -5568,7 +5097,9 @@
                 }
               ],
               "emittedEvents": [],
-              "states": {},
+              "states": {
+                "Fit": "decided"
+              },
               "success": true,
               "transitioned": false
             },
@@ -5588,103 +5119,83 @@
               "payload": {
                 "_awaitingInit": []
               },
+              "residence": "server",
               "sourceTrait": "Stats",
               "targetTrait": "Stats"
             }
           }
         ],
-        "statefulLegs": [],
-        "trait": "Stats",
-        "wire": {
-          "alreadyDelivered": [
-            [
-              "Stats",
-              "STATS_READ"
-            ]
-          ],
-          "awaiting": [],
-          "flight": 1,
-          "mode": "persistedAwaited",
-          "orbital": "Setup",
-          "response": {
-            "effectResults": [
-              {
-                "effect": "emit",
-                "success": true,
-                "target": "STATS_READ"
-              }
-            ],
-            "emittedEvents": [
-              {
-                "event": "STATS_READ",
-                "payload": {},
-                "source": {
-                  "dispatched": true,
-                  "orbital": "Setup",
-                  "trait": "Stats"
-                }
-              }
-            ],
-            "states": {
-              "Fit": "decided",
-              "Stats": "reading"
-            },
-            "success": true,
-            "transitioned": true,
-            "transitions": [
-              {
-                "crossing": false,
-                "effects": [],
-                "event": "READ",
-                "firedArm": 0,
-                "from": "reading",
-                "owner": "session",
-                "to": "reading",
-                "trait": "Stats"
-              },
-              {
-                "crossing": false,
-                "effects": [],
-                "event": "STATS_READ",
-                "firedArm": 0,
-                "from": "measuring",
-                "owner": "session",
-                "to": "decided",
-                "trait": "Fit"
-              }
-            ]
-          },
-          "seed": {
-            "event": "READ",
-            "trait": "Stats"
-          },
-          "serverLegs": [],
-          "snapshot": null,
-          "statefulLeg": {
-            "awaiting": [
-              {
-                "event": "READ",
-                "from": "reading",
-                "trait": "Stats"
-              },
-              {
-                "event": "STATS_READ",
-                "from": "measuring",
-                "trait": "Fit"
-              }
-            ],
-            "leg": {
+        "statefulLegs": [
+          {
+            "from": {
               "clientId": "tab",
               "event": "READ",
               "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
+              "residence": "server",
               "sourceTrait": "Stats",
               "targetTrait": "Stats"
             },
-            "orbital": "Setup"
+            "to": {
+              "clientId": "tab",
+              "event": "READ",
+              "framesProtocol": 2,
+              "payload": {
+                "_awaitingInit": []
+              },
+              "residence": "server",
+              "sourceTrait": "Stats",
+              "targetTrait": "Stats"
+            }
           }
+        ],
+        "trait": "Stats",
+        "wire": {
+          "alreadyDelivered": [
+            [
+              "Stats",
+              "READ"
+            ]
+          ],
+          "awaiting": [
+            {
+              "event": "READ",
+              "from": "",
+              "trait": "Stats"
+            }
+          ],
+          "flight": 1,
+          "mode": "persistedAwaited",
+          "orbital": "Setup",
+          "response": {
+            "emittedEvents": [],
+            "states": {},
+            "success": true,
+            "transitioned": false
+          },
+          "seed": {
+            "event": "READ",
+            "trait": "Stats"
+          },
+          "serverLegs": [
+            {
+              "leg": {
+                "clientId": "tab",
+                "event": "READ",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Stats",
+                "targetTrait": "Stats"
+              },
+              "orbital": "Setup"
+            }
+          ],
+          "statefulLeg": null
         }
       }
     ]
@@ -5692,27 +5203,18 @@
   "shop-stateful-leg": {
     "carrying": [
       {
-        "answers": [],
-        "event": "OPEN",
-        "flights": [],
-        "folds": [],
-        "kind": "dispatch",
-        "payload": {
-          "q": 1
-        },
-        "reseedLegs": [],
-        "sent": [],
-        "statefulLegs": [],
-        "trait": "Lister",
-        "wire": {
-          "alreadyDelivered": [],
-          "awaiting": [],
-          "flight": 0,
-          "mode": "persistedAwaited",
-          "orbital": "Shop",
-          "response": {
+        "answers": [
+          null,
+          {
+            "emittedEvents": [],
+            "states": {},
+            "success": true,
+            "transitioned": false
+          },
+          {
             "emittedEvents": [],
             "states": {
+              "Badge": "off",
               "Lister": "open"
             },
             "success": true,
@@ -5729,22 +5231,47 @@
                 "trait": "Lister"
               }
             ]
+          }
+        ],
+        "event": "OPEN",
+        "flights": [],
+        "folds": [
+          {
+            "applied": [],
+            "hostPaints": [],
+            "response": {
+              "emittedEvents": [],
+              "states": {},
+              "success": true,
+              "transitioned": false
+            },
+            "serverLegs": [],
+            "surfaced": []
           },
-          "seed": {
-            "event": "OPEN",
-            "trait": "Lister"
-          },
-          "serverLegs": [],
-          "snapshot": null,
-          "statefulLeg": {
-            "awaiting": [
-              {
-                "event": "OPEN",
-                "from": "idle",
-                "trait": "Lister"
-              }
-            ],
-            "leg": {
+          {
+            "applied": [],
+            "hostPaints": [],
+            "response": {
+              "emittedEvents": [],
+              "states": {
+                "Lister": "open"
+              },
+              "success": true,
+              "transitioned": false
+            },
+            "serverLegs": [],
+            "surfaced": []
+          }
+        ],
+        "kind": "dispatch",
+        "payload": {
+          "q": 1
+        },
+        "reseedLegs": [],
+        "sent": [
+          {
+            "orbital": "Shop",
+            "request": {
               "clientId": "tab",
               "event": "OPEN",
               "framesProtocol": 2,
@@ -5752,11 +5279,83 @@
                 "_awaitingInit": [],
                 "q": 1
               },
+              "residence": "server",
               "sourceTrait": "Lister",
               "targetTrait": "Lister"
-            },
-            "orbital": "Shop"
+            }
+          },
+          {
+            "orbital": "Shop",
+            "request": {
+              "clientId": "tab",
+              "event": "$MOUNT",
+              "framesProtocol": 2,
+              "mount": []
+            }
+          },
+          {
+            "orbital": "Shop",
+            "request": {
+              "clientId": "tab",
+              "event": "OPEN",
+              "framesProtocol": 2,
+              "payload": {
+                "_awaitingInit": [],
+                "q": 1
+              },
+              "residence": "server",
+              "sourceTrait": "Lister",
+              "targetTrait": "Lister"
+            }
           }
+        ],
+        "statefulLegs": [],
+        "trait": "Lister",
+        "wire": {
+          "alreadyDelivered": [
+            [
+              "Lister",
+              "OPEN"
+            ]
+          ],
+          "awaiting": [
+            {
+              "event": "OPEN",
+              "from": "",
+              "trait": "Lister"
+            }
+          ],
+          "flight": 0,
+          "mode": "persistedAwaited",
+          "orbital": "Shop",
+          "response": {
+            "emittedEvents": [],
+            "states": {},
+            "success": true,
+            "transitioned": false
+          },
+          "seed": {
+            "event": "OPEN",
+            "trait": "Lister"
+          },
+          "serverLegs": [
+            {
+              "leg": {
+                "clientId": "tab",
+                "event": "OPEN",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": [],
+                  "q": 1
+                },
+                "residence": "server",
+                "sourceTrait": "Lister",
+                "targetTrait": "Lister"
+              },
+              "orbital": "Shop"
+            }
+          ],
+          "statefulLeg": null
         }
       },
       {
@@ -5832,14 +5431,7 @@
               },
               "residence": "server",
               "sourceTrait": "Lister",
-              "targetTrait": "Lister",
-              "traits": [
-                {
-                  "event": "LOAD",
-                  "from": "open",
-                  "trait": "Lister"
-                }
-              ]
+              "targetTrait": "Lister"
             }
           }
         ],
@@ -5864,23 +5456,9 @@
           "orbital": "Shop",
           "response": {
             "emittedEvents": [],
-            "states": {
-              "Lister": "open"
-            },
+            "states": {},
             "success": true,
-            "transitioned": true,
-            "transitions": [
-              {
-                "crossing": false,
-                "effects": [],
-                "event": "LOAD",
-                "firedArm": 0,
-                "from": "open",
-                "owner": "session",
-                "to": "open",
-                "trait": "Lister"
-              }
-            ]
+            "transitioned": false
           },
           "seed": {
             "event": "LOAD",
@@ -5897,19 +5475,11 @@
                 },
                 "residence": "server",
                 "sourceTrait": "Lister",
-                "targetTrait": "Lister",
-                "traits": [
-                  {
-                    "event": "LOAD",
-                    "from": "open",
-                    "trait": "Lister"
-                  }
-                ]
+                "targetTrait": "Lister"
               },
               "orbital": "Shop"
             }
           ],
-          "snapshot": null,
           "statefulLeg": null
         }
       },
@@ -5953,7 +5523,6 @@
             "trait": "Badge"
           },
           "serverLegs": [],
-          "snapshot": null,
           "statefulLeg": null
         }
       }
@@ -6010,7 +5579,9 @@
             "hostPaints": [],
             "response": {
               "emittedEvents": [],
-              "states": {},
+              "states": {
+                "Lister": "open"
+              },
               "success": true,
               "transitioned": false
             },
@@ -6034,6 +5605,7 @@
                 "_awaitingInit": [],
                 "q": 1
               },
+              "residence": "server",
               "sourceTrait": "Lister",
               "targetTrait": "Lister"
             }
@@ -6057,54 +5629,15 @@
                 "_awaitingInit": [],
                 "q": 1
               },
+              "residence": "server",
               "sourceTrait": "Lister",
               "targetTrait": "Lister"
             }
           }
         ],
-        "statefulLegs": [],
-        "trait": "Lister",
-        "wire": {
-          "alreadyDelivered": [],
-          "awaiting": [],
-          "flight": 0,
-          "mode": "persistedAwaited",
-          "orbital": "Shop",
-          "response": {
-            "emittedEvents": [],
-            "states": {
-              "Lister": "open"
-            },
-            "success": true,
-            "transitioned": true,
-            "transitions": [
-              {
-                "crossing": false,
-                "effects": [],
-                "event": "OPEN",
-                "firedArm": 0,
-                "from": "idle",
-                "owner": "session",
-                "to": "open",
-                "trait": "Lister"
-              }
-            ]
-          },
-          "seed": {
-            "event": "OPEN",
-            "trait": "Lister"
-          },
-          "serverLegs": [],
-          "snapshot": null,
-          "statefulLeg": {
-            "awaiting": [
-              {
-                "event": "OPEN",
-                "from": "idle",
-                "trait": "Lister"
-              }
-            ],
-            "leg": {
+        "statefulLegs": [
+          {
+            "from": {
               "clientId": "tab",
               "event": "OPEN",
               "framesProtocol": 2,
@@ -6112,11 +5645,70 @@
                 "_awaitingInit": [],
                 "q": 1
               },
+              "residence": "server",
               "sourceTrait": "Lister",
               "targetTrait": "Lister"
             },
-            "orbital": "Shop"
+            "to": {
+              "clientId": "tab",
+              "event": "OPEN",
+              "framesProtocol": 2,
+              "payload": {
+                "_awaitingInit": [],
+                "q": 1
+              },
+              "residence": "server",
+              "sourceTrait": "Lister",
+              "targetTrait": "Lister"
+            }
           }
+        ],
+        "trait": "Lister",
+        "wire": {
+          "alreadyDelivered": [
+            [
+              "Lister",
+              "OPEN"
+            ]
+          ],
+          "awaiting": [
+            {
+              "event": "OPEN",
+              "from": "",
+              "trait": "Lister"
+            }
+          ],
+          "flight": 0,
+          "mode": "persistedAwaited",
+          "orbital": "Shop",
+          "response": {
+            "emittedEvents": [],
+            "states": {},
+            "success": true,
+            "transitioned": false
+          },
+          "seed": {
+            "event": "OPEN",
+            "trait": "Lister"
+          },
+          "serverLegs": [
+            {
+              "leg": {
+                "clientId": "tab",
+                "event": "OPEN",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": [],
+                  "q": 1
+                },
+                "residence": "server",
+                "sourceTrait": "Lister",
+                "targetTrait": "Lister"
+              },
+              "orbital": "Shop"
+            }
+          ],
+          "statefulLeg": null
         }
       },
       {
@@ -6207,14 +5799,7 @@
               },
               "residence": "server",
               "sourceTrait": "Lister",
-              "targetTrait": "Lister",
-              "traits": [
-                {
-                  "event": "LOAD",
-                  "from": "open",
-                  "trait": "Lister"
-                }
-              ]
+              "targetTrait": "Lister"
             },
             "to": {
               "clientId": "tab",
@@ -6249,23 +5834,9 @@
           "orbital": "Shop",
           "response": {
             "emittedEvents": [],
-            "states": {
-              "Lister": "open"
-            },
+            "states": {},
             "success": true,
-            "transitioned": true,
-            "transitions": [
-              {
-                "crossing": false,
-                "effects": [],
-                "event": "LOAD",
-                "firedArm": 0,
-                "from": "open",
-                "owner": "session",
-                "to": "open",
-                "trait": "Lister"
-              }
-            ]
+            "transitioned": false
           },
           "seed": {
             "event": "LOAD",
@@ -6282,19 +5853,11 @@
                 },
                 "residence": "server",
                 "sourceTrait": "Lister",
-                "targetTrait": "Lister",
-                "traits": [
-                  {
-                    "event": "LOAD",
-                    "from": "open",
-                    "trait": "Lister"
-                  }
-                ]
+                "targetTrait": "Lister"
               },
               "orbital": "Shop"
             }
           ],
-          "snapshot": null,
           "statefulLeg": null
         }
       },
@@ -6338,7 +5901,6 @@
             "trait": "Badge"
           },
           "serverLegs": [],
-          "snapshot": null,
           "statefulLeg": null
         }
       }

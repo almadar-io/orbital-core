@@ -118,7 +118,7 @@ fn control_a_leg_whose_own_effects_mix_browser_rows_and_server_work_is_still_ref
                         "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
             "auxiliaryEntities": [{ "name": "Item", "persistence": "persistent", "collection": "items",
                                     "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] }],
-            "traits": [{ "name": "Editor", "linkedEntity": "Note",
+            "traits": [{ "name": "Editor", "linkedEntity": "Note", "dispatch": "client",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                   "transitions": [{ "from": "idle", "to": "idle", "event": "SAVE",
                                     "effects": [["persist", "create", "Note", { "title": "x" }], ["persist", "create", "Item", { "title": "x" }]] }] } }]
@@ -138,7 +138,7 @@ fn control_a_leg_whose_effects_touch_only_browser_rows_stays_in_the_browser() {
             "name": "Notes",
             "entity": { "name": "Note", "persistence": "persistent", "collection": "notes", "browser": true,
                         "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
-            "traits": [{ "name": "Editor", "linkedEntity": "Note",
+            "traits": [{ "name": "Editor", "linkedEntity": "Note", "dispatch": "client",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                   "transitions": [{ "from": "idle", "to": "idle", "event": "SAVE", "effects": [["persist", "create", "Note", { "title": "x" }]] }] } }]
         }]

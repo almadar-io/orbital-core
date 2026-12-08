@@ -335,7 +335,7 @@ mod tests {
         let schema = from_json_value(&json!({ "name": "owners", "typeContractVersion": 1, "orbitals": [{
             "name": "Work",
             "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0 }] },
-            "traits": [{ "name": "Line", "linkedEntity": "Job",
+            "traits": [{ "name": "Line", "owner": "program", "linkedEntity": "Job",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "done" }], "transitions": [
                     { "from": "idle", "to": "done", "event": "WORK", "effects": [["set", "@entity.n", 1]] }] } }],
             "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Line" }] }] }] }))

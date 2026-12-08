@@ -37,12 +37,12 @@ fn chain_program() -> OrbitalSchema {
         "name": "Work",
         "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
         "traits": [
-            { "name": "Desk", "linkedEntity": "Job",
+            { "name": "Desk", "owner": "program", "linkedEntity": "Job",
               "emits": [{ "event": "GO", "scope": "external", "payloadSchema": keyed }, { "event": "ASK", "scope": "external", "payloadSchema": keyed },
                         { "event": "POKE", "scope": "external", "payloadSchema": keyed }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                   send("SEND_GO", "GO"), send("SEND_ASK", "ASK"), send("SEND_POKE", "POKE")] } },
-            { "name": "Line", "linkedEntity": "Job",
+            { "name": "Line", "owner": "program", "linkedEntity": "Job",
               "emits": [{ "event": "STEP", "payloadSchema": [{ "name": "n", "type": "number" }] }],
               "listens": [listen("GO"), listen("ASK"), listen("POKE")],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "running" }, { "name": "finished" }, { "name": "poked" }, { "name": "answered" }, { "name": "early" }],

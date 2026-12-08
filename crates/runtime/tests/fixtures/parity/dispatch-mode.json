@@ -1,6 +1,6 @@
 {
   "name": "dispatch-mode",
-  "description": "Dispatch rule: the mode is the trait's declared `dispatch` (`client` -> hybridClientOnly, `optimistic` -> runtimeOptimistic); an undeclared trait awaits the server whatever its entity or effects",
+  "description": "Dispatch rule: the mode is the trait's declared `dispatch` (`client` -> hybridClientOnly); an undeclared trait awaits the server whatever its entity or effects",
   "schema": {
     "name": "dispatch-mode",
     "version": "1.0.0",
@@ -86,8 +86,7 @@
                   ]
                 }
               ]
-            },
-            "dispatch": "optimistic"
+            }
           },
           {
             "name": "RuntimeUndeclared",
@@ -160,8 +159,7 @@
                   ]
                 }
               ]
-            },
-            "dispatch": "optimistic"
+            }
           },
           {
             "name": "RuntimeDeadThen",
@@ -442,8 +440,8 @@
   },
   "dispatchModes": {
     "PureRuntime": "hybridClientOnly",
-    "RuntimeSaves": "runtimeOptimistic",
-    "RuntimeFoldedIf": "runtimeOptimistic",
+    "RuntimeSaves": "persistedAwaited",
+    "RuntimeFoldedIf": "persistedAwaited",
     "RuntimeDeadThen": "hybridClientOnly",
     "RuntimeDeadWhen": "hybridClientOnly",
     "RuntimeDeadGuard": "hybridClientOnly",

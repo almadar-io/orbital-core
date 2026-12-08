@@ -25,7 +25,15 @@ fn own_themes_schema() -> OrbitalSchema {
     )
 }
 
+fn client_schema() -> OrbitalSchema {
+    schema_as(json!("gazette-light"), json!(["ink-wash-dark", "scandi-light"]), "client")
+}
+
 fn schema_with(theme: serde_json::Value, themes: serde_json::Value) -> OrbitalSchema {
+    schema_as(theme, themes, "server")
+}
+
+fn schema_as(theme: serde_json::Value, themes: serde_json::Value, picker: &str) -> OrbitalSchema {
     let set = |extra: serde_json::Value| {
         let mut effects = vec![json!(["theme/set", "@payload.key", { "emit": { "success": "SET_OK", "failure": "SET_FAIL" } }])];
         if let serde_json::Value::Array(more) = extra {
@@ -42,7 +50,7 @@ fn schema_with(theme: serde_json::Value, themes: serde_json::Value) -> OrbitalSc
               "entity": { "name": "Pick", "persistence": "runtime",
                   "fields": [{ "name": "id", "type": "string" }, { "name": "seen", "type": "string" }] },
               "traits": [
-                { "name": "Picker", "linkedEntity": "Pick",
+                { "name": "Picker", "linkedEntity": "Pick", "dispatch": picker,
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "SET", "effects": set(json!([])) },
@@ -54,7 +62,7 @@ fn schema_with(theme: serde_json::Value, themes: serde_json::Value) -> OrbitalSc
                 { "name": "Restorer", "linkedEntity": "Pick",
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                         "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": [["theme/set", "scandi-light"]] }] } },
-                { "name": "Sink", "linkedEntity": "Pick",
+                { "name": "Sink", "linkedEntity": "Pick", "dispatch": picker,
                     "listens": [
                         { "event": "SET_OK", "triggers": "GOT_OK", "source": { "kind": "trait", "trait": "Picker" } },
                         { "event": "SET_FAIL", "triggers": "GOT_FAIL", "source": { "kind": "trait", "trait": "Picker" } },
@@ -261,7 +269,7 @@ fn a_client_reads_the_servers_bound_theme_from_the_frame_that_carries_it() {
 
 #[test]
 fn a_client_trait_binds_the_theme_on_its_own_kernel_with_no_server_leg() {
-    let client = crate::support::TestKernel::client().register(schema());
+    let client = crate::support::TestKernel::client().register(client_schema());
     let payload: Value = from_json_value(&json!({ "key": "ink-wash-dark" })).unwrap();
     let dispatch = client.program_turn().dispatch_with_server_leg("Main", "Picker", None, "SET", payload, Some("c1")).unwrap();
     assert!(dispatch.server_legs.is_empty(), "runsOn any: the client runs it: {:?}", dispatch.server_legs);
@@ -277,7 +285,7 @@ fn a_client_trait_binds_the_theme_on_its_own_kernel_with_no_server_leg() {
 #[test]
 fn a_server_frame_replaces_a_theme_the_client_bound_itself() {
     let rig = Rig::new();
-    let client = EmbeddedKernel::new(schema(), "tab-a").unwrap();
+    let client = EmbeddedKernel::new(client_schema(), "tab-a").unwrap();
     let payload: Value = from_json_value(&json!({ "key": "ink-wash-dark" })).unwrap();
     client.kernel().program_turn().dispatch_with_server_leg("Main", "Picker", None, "SET", payload, Some("tab-a")).unwrap();
     assert_eq!(client.kernel().program_turn().session_theme().as_deref(), Some("ink-wash-dark"));
@@ -289,7 +297,7 @@ fn a_server_frame_replaces_a_theme_the_client_bound_itself() {
 #[test]
 fn a_server_session_that_never_bound_a_theme_leaves_the_theme_the_client_bound_itself() {
     let rig = Rig::new();
-    let client = EmbeddedKernel::new(schema(), "tab-a").unwrap();
+    let client = EmbeddedKernel::new(client_schema(), "tab-a").unwrap();
     let payload: Value = from_json_value(&json!({ "key": "ink-wash-dark" })).unwrap();
     client.kernel().program_turn().dispatch_with_server_leg("Main", "Picker", None, "SET", payload, Some("tab-a")).unwrap();
     let first = rig.respond("READ", "tab-a", json!({}));

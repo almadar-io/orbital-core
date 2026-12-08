@@ -13,7 +13,7 @@ use orbital_core_base::os::{OsError, OsOp};
 use orbital_core_base::tab::{TabAsk, TabFailure};
 use crate::row_query::{RowCommit, RowIdPage, RowPage, RowProjection, RowWriteBatch, RowWriteOutcome};
 use orbital_core_base::row_set::RowQuery;
-use crate::kernel::{AwaitingTrait, TraitSnapshot};
+use crate::kernel::AwaitingTrait;
 use orbital_core_base::dispatch_mode::DispatchMode;
 use orbital_core_base::theme::ResolvedTheme;
 use crate::effects::response::{EventRequest, EventResponse};
@@ -39,9 +39,8 @@ pub struct SeedWire {
     pub event: String,
 }
 
-/// One dispatch: the local response, the legs to post, the mode, the pre-dispatch snapshot
-/// (`RuntimeOptimistic` only), the `(trait, event)` pairs already realized locally and the
-/// traits awaiting the legs.
+/// One dispatch: the local response, the legs to post, the mode, the `(trait, event)` pairs already realized
+/// locally and the traits awaiting the legs.
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,7 +54,6 @@ pub struct DispatchWire {
     pub response: EventResponse,
     pub server_legs: Vec<RoutedLeg>,
     pub mode: DispatchMode,
-    pub snapshot: Option<TraitSnapshot>,
     pub already_delivered: Vec<(String, String)>,
     pub awaiting: Vec<AwaitingTrait>,
     /// The plain leg a stateful host is posted when the dispatch delegated no effect.

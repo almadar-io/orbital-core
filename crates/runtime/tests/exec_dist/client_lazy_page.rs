@@ -118,9 +118,14 @@ fn control_the_page_entered_closing_leaves_its_traits() {
 
 #[test]
 fn edge_loading_the_same_lazy_page_twice_registers_it_once() {
+    let client_page = || {
+        let mut page = orbital("QuickstartPage", "QuickstartDoc", "QuickstartWriter");
+        page["traits"][0]["dispatch"] = json!("client");
+        program("Quickstart", vec![page])
+    };
     let client = EmbeddedKernel::new(site(), "tab").unwrap();
-    client.register_lazy(quickstart()).unwrap();
-    client.register_lazy(quickstart()).unwrap();
+    client.register_lazy(client_page()).unwrap();
+    client.register_lazy(client_page()).unwrap();
     assert_eq!(client.owning_orbital("QuickstartWriter").unwrap(), "QuickstartPage");
     let response = client.dispatch("QuickstartWriter", None, "SET_V", from_json_value(&json!({ "v": "x" })).unwrap()).unwrap();
     assert_eq!(response.response.transitions.as_ref().map(Vec::len), Some(1), "one registration, one transition");

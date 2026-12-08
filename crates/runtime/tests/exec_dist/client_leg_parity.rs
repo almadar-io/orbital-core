@@ -211,12 +211,11 @@ struct Planned {
     keeps_state: bool,
     already: Vec<(String, String)>,
     flight: u64,
-    optimistic: bool,
 }
 
 impl Planned {
     fn follow_on(orbital: String, leg: EventRequest, flight: u64) -> Self {
-        Self { orbital, leg, keeps_state: true, already: Vec::new(), flight, optimistic: false }
+        Self { orbital, leg, keeps_state: true, already: Vec::new(), flight }
     }
 }
 
@@ -261,8 +260,8 @@ impl Web {
         }
     }
 
-    fn fold(&self, flight: u64, answer: EventResponse, already: &[(String, String)]) -> AppliedWire {
-        match self.client.apply_server_response_since(&answer, &already.iter().cloned().collect(), Some(flight)) {
+    fn fold(&self, _flight: u64, answer: EventResponse, already: &[(String, String)]) -> AppliedWire {
+        match self.client.apply_server_response_since(&answer, &already.iter().cloned().collect()) {
             Ok(applied) => applied,
             Err(e) => panic!("the fold failed: {e}"),
         }
@@ -326,11 +325,6 @@ impl Web {
                 shaped
             };
             let answer = self.send(&planned.orbital, &sent, planned.flight, took);
-            assert!(
-                answer.success || !planned.optimistic,
-                "a refused leg of an optimistic dispatch rolls back, which this harness does not carry: {:?}",
-                answer.error
-            );
             took.record(&planned.orbital, &sent, Some(&answer));
             let applied = self.fold(planned.flight, answer, &planned.already);
             took.folds.push(replayable(to_json(&applied)));
@@ -345,7 +339,6 @@ impl Web {
 
     /// `planDispatch`.
     fn plan(&self, wire: &DispatchWire) -> Vec<Planned> {
-        let optimistic = matches!(wire.mode, DispatchMode::RuntimeOptimistic);
         if !wire.server_legs.is_empty() {
             let flight = wire.flight.expect("a wire that owes a leg carries a flight");
             return wire
@@ -357,7 +350,6 @@ impl Web {
                     keeps_state: self.carries || matches!(wire.mode, DispatchMode::HybridClientOnly),
                     already: wire.already_delivered.clone(),
                     flight,
-                    optimistic,
                 })
                 .collect();
         }
@@ -368,7 +360,6 @@ impl Web {
                 keeps_state: true,
                 already: wire.already_delivered.clone(),
                 flight: wire.flight.expect("a wire that owes a leg carries a flight"),
-                optimistic,
             }],
             _ => Vec::new(),
         }
@@ -413,14 +404,12 @@ impl Web {
                     .filter_map(|i| mount.seeds[*i].flight)
                     .min()
                     .expect("a mount group's seeds carry a flight");
-                let optimistic = answered.iter().any(|i| matches!(mount.seeds[*i].mode, DispatchMode::RuntimeOptimistic));
                 let leg = Planned {
                     orbital: group.orbital.clone(),
                     leg: group.leg.clone(),
                     keeps_state: true,
                     already: group.already_delivered.clone(),
                     flight,
-                    optimistic,
                 };
                 (flight, answered, leg)
             })
@@ -731,11 +720,19 @@ fn the_rust_client_posts_what_the_web_host_posts_to_a_host_that_holds_the_circui
 }
 
 #[test]
-fn control_a_case_posts_differently_to_a_host_that_holds_the_circuit_state() {
+fn control_a_host_that_holds_the_circuit_state_is_sent_the_leg_without_the_states_a_carrying_host_takes() {
     let case = cases().into_iter().find(|c| c["name"] == json!("shop-stateful-leg")).unwrap();
-    let carrying = run_web(&case, Topology::Carrying).0;
-    let stateful = run_web(&case, Topology::Stateful).0;
-    assert_ne!(carrying["steps"][0], stateful["steps"][0], "the comparison sees the stateful leg");
+    let client = EmbeddedKernel::new(schema(&case["program"]), CLIENT).unwrap();
+    let carried: EventRequest = from_json_value(&json!({
+        "event": "OPEN", "targetTrait": "Lister", "clientId": CLIENT,
+        "traits": [{ "trait": "Lister", "from": "idle", "event": "OPEN" }],
+        "entityByTrait": { "Lister": { "id": "i1" } }
+    }))
+    .unwrap();
+    let shaped = client.stateful_leg(carried.clone());
+    assert!(carried.traits.is_some() && carried.entity_by_trait.is_some(), "control: the carrying leg holds the states");
+    assert_eq!((shaped.event.as_str(), shaped.target_trait.as_deref()), ("OPEN", Some("Lister")));
+    assert!(shaped.traits.is_none() && shaped.entity_by_trait.is_none(), "the stateful leg carries none: {shaped:?}");
 }
 
 #[test]

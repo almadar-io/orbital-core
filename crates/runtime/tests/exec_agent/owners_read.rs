@@ -39,13 +39,13 @@ fn program() -> OrbitalSchema {
                   { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/inputs", { "owners": true }, { "emit": { "success": "DONE", "failure": "FAILED" } }]] },
                   { "from": "idle", "to": "done", "event": "DONE", "effects": [["set", "@entity.got", "@payload"]] },
                   { "from": "idle", "to": "failed", "event": "FAILED", "effects": [["set", "@entity.got", "@payload"]] }] } },
-            { "name": "Desk", "linkedEntity": "Cart",
+            { "name": "Desk", "owner": "program", "linkedEntity": "Cart",
               "emits": [{ "event": "BOOTED", "scope": "external" }, { "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
               "listens": [{ "event": "ASK", "triggers": "ASK", "source": { "kind": "trait", "trait": "View" } }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "booted" }], "transitions": [
                   { "from": "idle", "to": "booted", "event": "INIT", "effects": [["emit", "BOOTED", {}], ["program/read", "app x [ version: \"1.0.0\" ]", {}, { "emit": { "success": "ASK", "failure": "ASK" } }]] },
                   { "from": "idle", "to": "idle", "event": "ASK", "effects": [["emit", "WORK", { "key": "r1" }]] }] } },
-            { "name": "Line", "linkedEntity": "Cart",
+            { "name": "Line", "owner": "program", "linkedEntity": "Cart",
               "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
               "stateMachine": sm("WORK") }
         ],

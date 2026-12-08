@@ -517,7 +517,7 @@ fn control_a_page_with_no_match_has_no_traits_or_entities() {
 /// Reader is a route trait whose INIT runs after it.
 fn mount_listener_kernel() -> Arc<RuntimeKernel> {
     let boot = serde_json::json!({
-        "name": "Boot", "linkedEntity": "Note",
+        "name": "Boot", "owner": "program", "linkedEntity": "Note",
         "listens": [{ "event": "$MOUNT", "triggers": "SEED_PAGE" }],
         "stateMachine": {
             "states": [{ "name": "idle", "isInitial": true }, { "name": "seeded" }],
@@ -529,7 +529,7 @@ fn mount_listener_kernel() -> Arc<RuntimeKernel> {
         }
     });
     let bystander = serde_json::json!({
-        "name": "Bystander", "linkedEntity": "Note",
+        "name": "Bystander", "owner": "program", "linkedEntity": "Note",
         "stateMachine": {
             "states": [{ "name": "idle", "isInitial": true }],
             "transitions": [{ "from": "idle", "to": "idle", "event": "SEED_PAGE" }]

@@ -1857,7 +1857,7 @@ mod dispatch_peak_tests {
               "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Desk" }] }] },
             { "name": "Rows",
               "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-              "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
+              "traits": [{ "name": "RowsDriver", "owner": "program", "linkedEntity": "Mirror",
                   "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
                       "events": [{ "key": "ROW_READ", "name": "ROW_READ" }],
                       "transitions": [{ "from": "ready", "to": "ready", "event": "ROW_READ",
