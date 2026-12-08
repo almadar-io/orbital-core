@@ -1,0 +1,123 @@
+//! EXEC-DIST-14: a trace subscription that asks for `steps` sees each seed of a dispatch as the `program/step` request
+//! that replays it; every other stream's items stay as they were.
+use orbital_core_base::json_value::from_json_value;
+use super::*;
+use crate::entity_source::InMemoryEntityCache;
+
+fn kernel() -> RuntimeKernel {
+    let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
+        "name": "Steps",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Page",
+            "entity": { "name": "View", "fields": [{ "name": "id", "type": "string" }, { "name": "text", "type": "string" }] },
+            "traits": [{
+                "name": "Note",
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "saved" }],
+                    "transitions": [
+                        { "from": "idle", "to": "saved", "event": "SAVE", "effects": [["set", "@entity.text", "@payload.text"]] },
+                        { "from": "saved", "to": "saved", "event": "SAVE", "effects": [["set", "@entity.text", "@payload.text"]] }
+                    ]
+                }
+            }]
+        }]
+    })))
+    .unwrap();
+    let kernel = RuntimeKernel::new(
+        RuntimeEnvironment::Server,
+        Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+        KernelConfig::default(),
+    );
+    kernel.register_schema(schema).unwrap();
+    kernel
+}
+
+fn traced() -> (RuntimeKernel, Arc<crate::dispatch_trace::TraceFeed>) {
+    let kernel = kernel();
+    let feed = Arc::new(crate::dispatch_trace::TraceFeed::default());
+    kernel.set_dispatch_observer(Some(Arc::new(feed.observer())));
+    feed.set_on(true);
+    (kernel, feed)
+}
+
+fn save(kernel: &RuntimeKernel, text: &str) {
+    kernel.dispatch("Note", None, "SAVE", from_json_value(&serde_json::json!({ "text": text })).unwrap()).unwrap();
+}
+
+#[test]
+fn steps_a_stream_asking_for_steps_sees_each_seed_as_the_request_that_replays_it() {
+    let (kernel, feed) = traced();
+    feed.set_steps(true);
+    save(&kernel, "first");
+    save(&kernel, "second");
+    let items = feed.take_views();
+    assert_eq!(items.len(), 2);
+    let first = items[0].steps.as_ref().expect("steps on: the dispatch carries its steps");
+    assert_eq!(first.as_array().map(Vec::len), Some(1), "{first}");
+    let request = &first[0]["request"];
+    assert_eq!(request["orbital"], "Page");
+    assert_eq!(request["trait"], "Note");
+    assert_eq!(request["from"], "idle", "the state the seed stepped from");
+    assert_eq!(request["event"], "SAVE");
+    assert_eq!(request["payload"], serde_json::json!({ "text": "first" }));
+    assert!(request["now"].as_f64().is_some_and(|now| now > 0.0), "the dispatch's stamp: {request}");
+    assert!(first[0].get("entityId").is_none(), "a singleton seed names no row");
+    let replayed: crate::program_machine::PlayRequest = serde_json::from_value(request.clone()).expect("a step is a program/step request");
+    assert_eq!(replayed.event, "SAVE");
+    let second = items[1].steps.as_ref().expect("second dispatch stepped");
+    assert_eq!(second[0]["request"]["from"], "saved", "each step names the state it started from");
+}
+
+#[test]
+fn steps_control_without_steps_no_item_carries_them() {
+    let (kernel, feed) = traced();
+    save(&kernel, "first");
+    let items = feed.take_views();
+    assert_eq!(items.len(), 1);
+    assert!(items[0].steps.is_none(), "steps off: nothing recorded");
+    assert!(items[0].plain["dispatch"].get("steps").is_none());
+}
+
+#[test]
+fn steps_control_the_plain_view_is_unchanged_when_steps_are_on() {
+    let (plain_kernel, plain_feed) = traced();
+    save(&plain_kernel, "same");
+    let (stepped_kernel, stepped_feed) = traced();
+    stepped_feed.set_steps(true);
+    save(&stepped_kernel, "same");
+    let plain = plain_feed.take_views().remove(0).plain;
+    let stepped = stepped_feed.take_views().remove(0).plain;
+    assert_eq!(plain, stepped, "a stream that did not ask for steps reads the same item");
+}
+
+#[test]
+fn steps_control_a_feed_that_is_off_records_no_steps() {
+    let kernel = kernel();
+    let feed = Arc::new(crate::dispatch_trace::TraceFeed::default());
+    kernel.set_dispatch_observer(Some(Arc::new(feed.observer())));
+    feed.set_steps(true);
+    save(&kernel, "first");
+    assert!(feed.take_views().is_empty(), "a steps flag on a feed nobody reads records nothing");
+}
+
+#[test]
+fn steps_a_singleton_seed_named_by_the_kernels_row_key_names_no_row() {
+    let (kernel, feed) = traced();
+    feed.set_steps(true);
+    let payload = from_json_value(&serde_json::json!({ "text": "first" })).unwrap();
+    kernel.dispatch("Note", Some(crate::process_result::RUNTIME_SINGLETON), "SAVE", payload).unwrap();
+    let items = feed.take_views();
+    let steps = items[0].steps.as_ref().expect("steps on");
+    assert!(steps[0].get("entityId").is_none(), "the browser names its singleton by the kernel's row key: {steps}");
+}
+
+#[test]
+fn steps_control_a_keyed_seed_names_its_row() {
+    let (kernel, feed) = traced();
+    feed.set_steps(true);
+    let payload = from_json_value(&serde_json::json!({ "text": "first" })).unwrap();
+    kernel.dispatch("Note", Some("n1"), "SAVE", payload).unwrap();
+    let items = feed.take_views();
+    let steps = items[0].steps.as_ref().expect("steps on");
+    assert_eq!(steps[0]["entityId"], "n1");
+}

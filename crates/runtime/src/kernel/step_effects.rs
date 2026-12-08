@@ -672,6 +672,10 @@ impl RuntimeKernel {
         ctx: &BindingContext,
         effect_results: &mut Vec<EffectResult>,
     ) {
+        if let Some(left) = self.browser_answered(effect) {
+            effect_results.push(left);
+            return;
+        }
         let key = match effect {
             Effect::Custom { key: Some(key), .. } => ctx
                 .resolve_data_checked(key)
@@ -717,6 +721,10 @@ impl RuntimeKernel {
         let Some(resolved) = resolved_custom_or_failed(effect, ctx, effect_results) else {
             return;
         };
+        if let Some(left) = self.browser_answered(&resolved) {
+            effect_results.push(left);
+            return;
+        }
         let key = custom_key(&resolved);
         self.io
             .set_substrate_call(self.call_site_of(Some(op_emit)), key.clone());
@@ -733,6 +741,31 @@ impl RuntimeKernel {
             .then(|| substrate_completion_emit(op_emit, &result, key.as_deref()))
             .flatten();
         push_with_completion(effect_results, result, completion);
+    }
+
+    /// A host replaying a step of a trait the browser runs (EXEC-ENDPOINT-3a) runs only the step's server work: the
+    /// browser already answered the step's own page reflection (EXEC-DIST-15) and opened its trace of browser traits
+    /// (EXEC-DIST-14), judged as the browser judges them, so the host leaves both to it.
+    fn browser_answered(&self, effect: &Effect) -> Option<EffectResult> {
+        let Effect::Custom { name, args, .. } = effect else { return None };
+        if self.effect_executor.environment().is_client() {
+            return None;
+        }
+        let reflection = orbital_core_base::runs_on::is_local_mounted_reflection(name, args)
+            || orbital_core_base::runs_on::is_loaded_reflection(name, args);
+        let browser_trace = orbital_core_base::runs_on::is_trace_subscription(name, args)
+            && matches!(self.effect_executor.trace_site_as(args, true), Ok(orbital_core_base::runs_on::RunsOn::Client));
+        if !reflection && !browser_trace {
+            return None;
+        }
+        let (stepping, _) = self.step.step_site.read().clone()?;
+        if !self.browser_run_traits().contains(&stepping) {
+            return None;
+        }
+        Some(EffectResult::noop(
+            effect.clone(),
+            &format!("{name}: {stepping} runs in the browser, which answered this; the host runs only its server work (EXEC-ENDPOINT-3a)"),
+        ))
     }
 
     /// Give each form/detail/column-bearing node of a server-role `render-ui` the options of its relation

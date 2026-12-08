@@ -923,7 +923,33 @@ impl RuntimeKernel {
         ((observer.enabled)() && (observer.cost)()).then(crate::kernel::CostScope::enter)
     }
 
+    /// A seed beginning, as the `program/step` request that replays it, when an enabled observer asks for steps.
+    pub(super) fn record_trace_step(&self, dispatch_id: u64, trait_name: String, entity_id: Option<String>, begun: &SeedRun) {
+        let Some(observer) = self.dispatch_observer.read().clone() else {
+            return;
+        };
+        if !((observer.enabled)() && (observer.steps)()) {
+            return;
+        }
+        // An unregistered trait's seed steps nothing (EXEC-SEED-4), so it has no step to replay.
+        let Some(orbital) = self.orbital_of_trait(&trait_name) else {
+            return;
+        };
+        let from = self.current_state_name(&trait_name, Some(&begun.eid));
+        let request = crate::program_machine::PlayRequest {
+            orbital,
+            trait_name,
+            from,
+            event: begun.event_name.clone(),
+            payload: (*begun.payload).clone(),
+            seeds: crate::program_machine::StepSeeds { now: Some(begun.now), ..Default::default() },
+        };
+        let entity_id = entity_id.filter(|id| id != crate::process_result::RUNTIME_SINGLETON);
+        self.trace_steps.lock().entry(dispatch_id).or_default().push(crate::dispatch_trace::TraceStep { entity_id, request });
+    }
+
     pub(super) fn observe_dispatch(&self, run: &DispatchRun, error: Option<String>) {
+        let recorded_steps = self.trace_steps.lock().remove(&run.origin.seq);
         self.end_dispatch_mem(run.dispatch_id());
         let opened = orbital_core_base::alloc_meter::installed()
             .then(|| DISPATCH_PEAKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&(self as *const Self as usize, run.dispatch_id())))
@@ -981,6 +1007,7 @@ impl RuntimeKernel {
             seeds: run.trace_seeds.clone(),
             outcomes,
             error,
+            steps: (observer.steps)().then(|| recorded_steps.unwrap_or_default()),
         });
     }
 }

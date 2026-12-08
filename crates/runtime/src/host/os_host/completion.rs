@@ -455,9 +455,27 @@ pub struct KernelCompletionSink {
     done: Arc<CompletionDone>,
     owners: Arc<Mutex<HashMap<String, Arc<Ended>>>>,
     requesters: Requesters,
+    /// The requesters of the completions whose dispatch is running: taken from `requesters` in the same lock, so the
+    /// session that asked is never quiet between its ask's answer and the asks that answer's dispatch makes (EXEC-DIST-9).
+    running: Arc<Mutex<Vec<Arc<Requester>>>>,
     /// Completions held for a `.lolo` kernel to run (`program/open { kernel: "lolo" }`) instead of this sink; `None`
     /// while the sink runs them itself.
     parked: Mutex<Option<Vec<ParkedCompletion>>>,
+}
+
+/// One running completion's requester, counted in [`KernelCompletionSink::session_pending`] until it drops.
+struct Running {
+    running: Arc<Mutex<Vec<Arc<Requester>>>>,
+    requester: Arc<Requester>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut running = self.running.lock();
+        if let Some(at) = running.iter().position(|held| Arc::ptr_eq(held, &self.requester)) {
+            running.swap_remove(at);
+        }
+    }
 }
 
 /// A completion's route event held for a `.lolo` kernel to run: what [`KernelCompletionSink`] would have dispatched,
@@ -621,6 +639,7 @@ impl KernelCompletionSink {
             done,
             owners: Arc::default(),
             requesters: Arc::default(),
+            running: Arc::default(),
             parked: Mutex::new(None),
         }
     }
@@ -700,23 +719,33 @@ impl KernelCompletionSink {
     }
 
     pub fn session_pending(&self, session: &str, live: &[String]) -> bool {
-        self.requesters
+        let asked = self
+            .requesters
             .lock()
             .iter()
-            .any(|(key, (requester, _, _))| holds_session(requester, session) && live.contains(key))
+            .any(|(key, (requester, _, _))| holds_session(requester, session) && live.contains(key));
+        if asked {
+            return true;
+        }
+        let running = self.running.lock().iter().any(|requester| holds_session(requester, session));
+        running || self.parked.lock().as_ref().is_some_and(|parked| parked.iter().any(|held| holds_session(&held.requester, session)))
     }
 
-    /// The requester of `key`: taken for a finite ask, with its lineage ticket, kept for a stream's later items.
-    fn requester_of(&self, key: &str) -> (Arc<Requester>, Option<LineageTicket>) {
+    /// The requester of `key`: taken for a finite ask, with its lineage ticket, kept for a stream's later items. It counts
+    /// as running until the returned hold drops.
+    fn requester_of(&self, key: &str) -> (Arc<Requester>, Option<LineageTicket>, Running) {
         let mut requesters = self.requesters.lock();
-        match requesters.get(key) {
+        let (requester, ticket) = match requesters.get(key) {
             Some((requester, true, _)) => (requester.clone(), None),
             Some(_) => requesters.remove(key).map(|(requester, _, ticket)| (requester, ticket)).unwrap_or_default(),
             None => {
                 tracing::debug!(key, "completion:no-requester");
                 (Arc::default(), None)
             }
-        }
+        };
+        self.running.lock().push(requester.clone());
+        let running = Running { running: self.running.clone(), requester: requester.clone() };
+        (requester, ticket, running)
     }
 
     /// Run `progress` to its end, answering its asks with the sink's answerer, as one tracked dispatch.
@@ -897,7 +926,7 @@ impl KernelCompletionSink {
         // A completion that outlives its kernel has nothing to dispatch into.
         let Some(kernel) = self.owner_kernel(site, key) else { return };
         self.wait_for_owner(&kernel, key);
-        let (requester, ticket) = self.requester_of(key);
+        let (requester, ticket, _running) = self.requester_of(key);
         let requester = program_wide_requester(&kernel, site, requester);
         tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %site.trait_name, key, session = ?requester.session, asker = ?requester.asker, "completion requester");
         // A store leg's work is awaited in place by the dispatch that asked it, so it is never held for a runner.

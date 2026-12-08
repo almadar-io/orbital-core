@@ -487,6 +487,8 @@ pub struct RuntimeKernel {
     event_bus: SharedEventBus,
     listener_manager: Arc<ListenerManager>,
     dispatch_observer: RwLock<Option<Arc<crate::dispatch_trace::DispatchObserver>>>,
+    /// The replay steps recorded for each in-flight dispatch, by dispatch id, while the observer asks for steps.
+    trace_steps: orbital_core_base::sync::Mutex<std::collections::BTreeMap<u64, Vec<crate::dispatch_trace::TraceStep>>>,
     /// The `program/dispatch { reply }` calls into this kernel waiting for a reply emit.
     reply_waiters: Arc<orbital_core_base::sync::Mutex<Vec<Arc<reply_wait::ReplyWaiter>>>>,
     entity_source: Arc<dyn EntitySource>,
@@ -910,6 +912,7 @@ impl RuntimeKernel {
                 server_listens: share(parent, |p| &p.registry.server_listens, Arc::default),
             },
             dispatch_observer: RwLock::new(parent.and_then(|p| p.dispatch_observer.read().clone())),
+            trace_steps: orbital_core_base::sync::Mutex::default(),
             reply_waiters: share(parent, |p| &p.reply_waiters, Arc::default),
             entity_source,
             io,
@@ -1532,6 +1535,9 @@ mod set_eval_failure_tests;
 
 #[cfg(test)]
 mod cost_tests;
+
+#[cfg(test)]
+mod trace_steps_tests;
 
 orbital_core_base::kernel_local! {
     static COST_SCOPE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };

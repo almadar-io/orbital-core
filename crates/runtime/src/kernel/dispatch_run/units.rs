@@ -31,7 +31,11 @@ impl RuntimeKernel {
                     // EXEC-DIST-9: a committed step of a boot-only trait taken from a viewer's session steps its one
                     // program-wide instance, as a native delivery to it does.
                     let program_step = *isolated && self.thread_session().is_some() && self.program_wide(&plan.trait_name);
+                    let step_seed = plan.tick.is_none().then(|| (plan.trait_name.clone(), plan.entity_id.clone()));
                     let mut begun = self.begin_seed(plan);
+                    if let Some((trait_name, entity_id)) = step_seed {
+                        self.record_trace_step(origin.seq, trait_name, entity_id, &begun);
+                    }
                     if *isolated {
                         begun.seed_scopes.truncate(1);
                     }
@@ -64,6 +68,11 @@ impl RuntimeKernel {
                         let Some((asker, items)) = asker_deliveries.as_mut().and_then(|held| held.groups.pop_front()) else {
                             return Ok(Flow::Done);
                         };
+                        // EXEC-DIST-9: a reply for a viewer whose session ended is dropped, never stepped from rebuilt defaults.
+                        if self.session_ended(&asker) {
+                            debug!(asker = %asker, items = items.len(), owner = ?self.owner_index, "asker-group:session-ended");
+                            return Ok(Flow::More);
+                        }
                         debug!(asker = %asker, items = items.len(), owner = ?self.owner_index, "asker-group:begun");
                         let mut begun = self.begin_announce(None, items);
                         begun.for_asker = Some(asker);

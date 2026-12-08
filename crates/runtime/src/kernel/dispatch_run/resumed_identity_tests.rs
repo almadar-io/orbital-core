@@ -358,3 +358,319 @@ fn control_a_deadline_armed_by_the_viewers_ask_itself_fires() {
     let one = run_deadline(false, "k0");
     assert!(missed.is_empty(), "the deadline never fired for keys {missed:?} (armed {:?}, due {:?})", one.armed, one.due);
 }
+
+/// A boot trait that answers the viewer's ask in the step the ask reaches it, with no I/O (std-drawing's path builder
+/// refusing a second build as busy, 2026-12-08); `held`: it answers after a deferred completion instead.
+fn reply_program(held: bool) -> orbital_core_base::schema::types::OrbitalSchema {
+    let state = |name: &str| json!({ "name": name, "isInitial": true });
+    let answer = json!(["emit", "BUILT", {}]);
+    let transitions = if held {
+        json!([
+            { "from": "ready", "to": "ready", "event": "CALL", "effects": [hold("Llm.Answerer.HOLD", "ANSWERED")] },
+            { "from": "ready", "to": "ready", "event": "ANSWERED", "effects": [answer] }
+        ])
+    } else {
+        json!([{ "from": "ready", "to": "ready", "event": "CALL", "effects": [answer] }])
+    };
+    from_json_value(&json!({ "name": "viewer-reply", "typeContractVersion": 1, "orbitals": [
+        { "name": "Viewer", "entity": { "name": "Visit", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [{ "name": "Desk", "linkedEntity": "Visit",
+              "listens": [{ "event": "BUILT", "triggers": "HEARD", "source": { "kind": "orbital", "orbital": "Llm", "trait": "Answerer" } }],
+              "emits": [{ "event": "ASK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
+              "stateMachine": { "states": [state("idle"), { "name": "asking" }, { "name": "heard" }], "transitions": [
+                  { "from": "idle", "to": "asking", "event": "GO", "effects": [["emit", "ASK", { "key": "@payload.key" }]] },
+                  { "from": "asking", "to": "heard", "event": "HEARD" }] } }],
+          "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Desk" }] }] },
+        { "name": "Llm", "entity": { "name": "Call", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [{ "name": "Answerer", "linkedEntity": "Call",
+              "listens": [{ "event": "ASK", "triggers": "CALL", "source": { "kind": "orbital", "orbital": "Viewer", "trait": "Desk" } }],
+              "emits": [{ "event": "BUILT", "scope": "external", "payloadSchema": [] }],
+              "stateMachine": { "states": [state("ready")], "events": [{ "key": "HOLD", "name": "HOLD", "input": true }], "transitions": transitions } }],
+          "pages": [{ "name": "LlmBoot", "path": "", "protocol": "boot", "traits": [{ "ref": "Answerer" }] }] }
+    ] }))
+    .expect("the schema parses")
+}
+
+/// The viewer's Desk state once the boot trait's answer settled.
+fn run_reply(held: bool, viewer: &str) -> String {
+    let config = KernelConfig {
+        substrate_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::SubstrateHandler>),
+        ..Default::default()
+    };
+    let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+    kernel.register_schema(reply_program(held)).expect("registered");
+    let handles = Arc::new(crate::os_host::OsHandles::default());
+    let native = Arc::new(
+        crate::native_host::NativeHost::new(
+            store.clone(),
+            Arc::new(crate::credentials::Credentials::from_env(Default::default())),
+            crate::os_host::OsGrants::default(),
+            handles.clone(),
+            Arc::new(|_: Option<&CallSite>, _: Value| {}),
+        )
+        .with_substrate_later(Some(Arc::new(|_: &str, _: &[Value]| {
+            Box::new(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                Ok(from_json_value(&json!({ "ok": true })).unwrap())
+            }) as crate::native_host::SubstrateWork
+        }) as Arc<crate::native_host::SubstrateLater>)),
+    );
+    let (told, heard) = std::sync::mpsc::channel::<Result<(), String>>();
+    let told = std::sync::Mutex::new(told);
+    let sink = Arc::new(KernelCompletionSink::new(
+        kernel.clone(),
+        Arc::new(move |request: &crate::resumable::IoRequest| native.answer(request)),
+        Arc::new(move |_: &CallSite, _: &str, _: &Value, _: Option<&str>, result: Result<DispatchOutcomes, DispatchError>| {
+            let _ = told.lock().unwrap().send(result.map(|_| ()).map_err(|e| e.to_string()));
+        }),
+    ));
+    handles.completions.set_sink(sink.clone());
+    {
+        let _viewer = kernel.enter_session(viewer);
+        kernel.bind_test_identity(from_json_value(&json!({ "id": "u1" })).unwrap());
+        let go = from_json_value(&json!({ "key": "k1" })).unwrap();
+        let progress = kernel.start_dispatch("Desk", None, "GO", go, None, None).expect("GO started");
+        sink.drive(progress).expect("GO ran");
+    }
+    if held {
+        heard.recv_timeout(SETTLE).expect("the answer ran").expect("the answer's dispatch");
+    }
+    let desk = {
+        let _viewer = kernel.enter_session(viewer);
+        kernel.snapshot_trait("Desk", None).state
+    };
+    std::mem::forget(handles);
+    desk
+}
+
+/// The box's lost refusal (std-drawing, 2026-12-08): a boot trait's answer in the step the viewer's ask reached it never
+/// reached the asking viewer's page trait.
+#[test]
+fn a_boot_traits_answer_in_the_viewers_own_dispatch_reaches_the_asking_viewers_page_trait() {
+    let missed: Vec<String> = (0..24).map(|n| format!("tab-{n}")).filter(|viewer| run_reply(false, viewer) != "heard").collect();
+    assert!(missed.is_empty(), "BUILT never reached the Desk of viewers {missed:?}");
+}
+
+/// Control: the same answer after a deferred completion reaches the asking viewer's page trait.
+#[test]
+fn control_a_boot_traits_answer_after_a_completion_reaches_the_asking_viewers_page_trait() {
+    let missed: Vec<String> = (0..24).map(|n| format!("tab-{n}")).filter(|viewer| run_reply(true, viewer) != "heard").collect();
+    assert!(missed.is_empty(), "BUILT never reached the Desk of viewers {missed:?}");
+}
+
+/// A boot trait that holds one call at a time: a second viewer's ask while the first is held is answered at once (busy).
+fn busy_program() -> orbital_core_base::schema::types::OrbitalSchema {
+    let state = |name: &str| json!({ "name": name, "isInitial": true });
+    let mut schema = value_to_json(&orbital_core_base::value_serialize::to_value(&reply_program(true)).expect("serializes"));
+    schema["orbitals"][1]["traits"][0]["stateMachine"] = json!({
+        "states": [state("ready"), { "name": "busy" }],
+        "events": [{ "key": "HOLD", "name": "HOLD", "input": true }],
+        "transitions": [
+            { "from": "ready", "to": "busy", "event": "CALL", "effects": [hold("Llm.Answerer.HOLD", "ANSWERED")] },
+            { "from": "busy", "to": "busy", "event": "CALL", "effects": [["emit", "BUILT", {}]] },
+            { "from": "busy", "to": "ready", "event": "ANSWERED", "effects": [["emit", "BUILT", {}]] }
+        ]
+    });
+    from_json_value(&schema).expect("the schema parses")
+}
+
+/// The second viewer's Desk state right after its ask, while the first viewer's call is still held.
+fn run_busy(first: &str, second: &str) -> String {
+    let config = KernelConfig {
+        substrate_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::SubstrateHandler>),
+        ..Default::default()
+    };
+    let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+    kernel.register_schema(busy_program()).expect("registered");
+    let handles = Arc::new(crate::os_host::OsHandles::default());
+    let native = Arc::new(
+        crate::native_host::NativeHost::new(
+            store.clone(),
+            Arc::new(crate::credentials::Credentials::from_env(Default::default())),
+            crate::os_host::OsGrants::default(),
+            handles.clone(),
+            Arc::new(|_: Option<&CallSite>, _: Value| {}),
+        )
+        .with_substrate_later(Some(Arc::new(|_: &str, _: &[Value]| {
+            Box::new(|| {
+                std::thread::sleep(Duration::from_millis(500));
+                Ok(from_json_value(&json!({ "ok": true })).unwrap())
+            }) as crate::native_host::SubstrateWork
+        }) as Arc<crate::native_host::SubstrateLater>)),
+    );
+    let sink = Arc::new(KernelCompletionSink::new(
+        kernel.clone(),
+        Arc::new(move |request: &crate::resumable::IoRequest| native.answer(request)),
+        Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {}),
+    ));
+    handles.completions.set_sink(sink.clone());
+    for viewer in [first, second] {
+        let _viewer = kernel.enter_session(viewer);
+        kernel.bind_test_identity(from_json_value(&json!({ "id": viewer })).unwrap());
+        let go = from_json_value(&json!({ "key": viewer })).unwrap();
+        let progress = kernel.start_dispatch("Desk", None, "GO", go, None, None).expect("GO started");
+        sink.drive(progress).expect("GO ran");
+    }
+    let desk = {
+        let _viewer = kernel.enter_session(second);
+        kernel.snapshot_trait("Desk", None).state
+    };
+    std::mem::forget(handles);
+    desk
+}
+
+/// The box's lost busy refusal (std-drawing, 2026-12-08): a second viewer asking while the first viewer's call is held hears
+/// the boot trait's answer at once.
+#[test]
+fn a_second_viewers_ask_while_the_first_is_held_is_answered_to_the_second_viewer() {
+    let missed: Vec<String> = (0..24)
+        .map(|n| format!("tab-b{n}"))
+        .filter(|second| run_busy("tab-a", second) != "heard")
+        .collect();
+    assert!(missed.is_empty(), "the busy answer never reached the Desk of viewers {missed:?}");
+}
+
+/// How the asking viewer's session fares while the boot trait's two chained calls run.
+#[derive(Clone, Copy, PartialEq)]
+enum Away {
+    /// The tab stays connected.
+    Never,
+    /// The tab's only live stream drops after its ask, and a quiet check runs while the first call's answer is being
+    /// delivered (a tick pass on another thread, std-drawing's hidden tab, 2026-12-08).
+    StreamDropsMidway,
+    /// The session is freed before the first call answers.
+    Freed,
+}
+
+/// A boot trait that answers the viewer's ask after two chained calls, as std-drawing's path builder does; the viewer's
+/// Desk also hears BUILT from `idle`, so a reply stepped from rebuilt defaults shows as `heard`.
+fn chained_program(heard_from_idle: bool) -> orbital_core_base::schema::types::OrbitalSchema {
+    let state = |name: &str| json!({ "name": name, "isInitial": true });
+    let mut schema = value_to_json(&orbital_core_base::value_serialize::to_value(&reply_program(true)).expect("serializes"));
+    schema["orbitals"][1]["traits"][0]["stateMachine"] = json!({
+        "states": [state("ready")],
+        "events": [{ "key": "HOLD", "name": "HOLD", "input": true }],
+        "transitions": [
+            { "from": "ready", "to": "ready", "event": "CALL", "effects": [hold("Llm.Answerer.HOLD", "ANSWERED")] },
+            { "from": "ready", "to": "ready", "event": "ANSWERED",
+              "effects": [["program/dispatch", "Llm.Answerer.HOLD", {}, { "key": "k2", "emit": { "success": "ANSWERED2", "failure": "NOPE" } }]] },
+            { "from": "ready", "to": "ready", "event": "ANSWERED2", "effects": [["emit", "BUILT", {}]] }
+        ]
+    });
+    if heard_from_idle {
+        if let Some(transitions) = schema["orbitals"][0]["traits"][0]["stateMachine"]["transitions"].as_array_mut() {
+            transitions.push(json!({ "from": "idle", "to": "heard", "event": "HEARD" }));
+        }
+    }
+    from_json_value(&schema).expect("the schema parses")
+}
+
+struct Chained {
+    desk: String,
+    ended: bool,
+}
+
+fn run_chained(away: Away, viewer: &str) -> Chained {
+    let config = KernelConfig {
+        substrate_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::SubstrateHandler>),
+        ..Default::default()
+    };
+    let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+    kernel.register_schema(chained_program(away == Away::Freed)).expect("registered");
+    let handles = Arc::new(crate::os_host::OsHandles::default());
+    let native = Arc::new(
+        crate::native_host::NativeHost::new(
+            store.clone(),
+            Arc::new(crate::credentials::Credentials::from_env(Default::default())),
+            crate::os_host::OsGrants::default(),
+            handles.clone(),
+            Arc::new(|_: Option<&CallSite>, _: Value| {}),
+        )
+        .with_substrate_later(Some(Arc::new(|_: &str, _: &[Value]| {
+            Box::new(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                Ok(from_json_value(&json!({ "ok": true })).unwrap())
+            }) as crate::native_host::SubstrateWork
+        }) as Arc<crate::native_host::SubstrateLater>)),
+    );
+    let (told, heard) = std::sync::mpsc::channel::<Result<(), String>>();
+    let told = std::sync::Mutex::new(told);
+    let asks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let checking = kernel.clone();
+    let sink = Arc::new(KernelCompletionSink::new(
+        kernel.clone(),
+        Arc::new(move |request: &crate::resumable::IoRequest| {
+            if matches!(request, crate::resumable::IoRequest::Substrate { .. })
+                && asks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+                && away == Away::StreamDropsMidway
+            {
+                checking.free_quiet_sessions();
+            }
+            native.answer(request)
+        }),
+        Arc::new(move |_: &CallSite, _: &str, _: &Value, _: Option<&str>, result: Result<DispatchOutcomes, DispatchError>| {
+            let _ = told.lock().unwrap().send(result.map(|_| ()).map_err(|e| e.to_string()));
+        }),
+    ));
+    handles.completions.set_sink(sink.clone());
+    kernel.set_session_pending(Arc::new(crate::os_host::completion::OsSessionPending::new(handles.completions.clone(), sink.clone())));
+    let stream = kernel.open_session_stream(viewer);
+    {
+        let _viewer = kernel.enter_session(viewer);
+        kernel.bind_test_identity(from_json_value(&json!({ "id": "u1" })).unwrap());
+        let go = from_json_value(&json!({ "key": "k1" })).unwrap();
+        let progress = kernel.start_dispatch("Desk", None, "GO", go, None, None).expect("GO started");
+        sink.drive(progress).expect("GO ran");
+    }
+    match away {
+        Away::Never => std::mem::forget(stream),
+        Away::StreamDropsMidway => drop(stream),
+        Away::Freed => {
+            std::mem::forget(stream);
+            kernel.free_session(viewer);
+        }
+    }
+    for _ in 0..2 {
+        heard.recv_timeout(SETTLE).expect("the answer ran").expect("the answer's dispatch");
+    }
+    let ended = kernel.session_ended(viewer);
+    let desk = {
+        let _viewer = kernel.enter_session(viewer);
+        kernel.snapshot_trait("Desk", None).state
+    };
+    std::mem::forget(handles);
+    Chained { desk, ended }
+}
+
+/// G-CROSS-1045 (std-drawing, 2026-12-08): the tab's stream drops while the boot trait works for it, and a quiet check
+/// runs while an answer is being delivered; the session is not quiet then, so the reply still reaches its Desk.
+#[test]
+fn a_viewers_session_is_held_while_an_answer_to_its_ask_is_being_delivered() {
+    let missed: Vec<String> = (0..12)
+        .map(|n| format!("tab-{n}"))
+        .filter(|viewer| {
+            let seen = run_chained(Away::StreamDropsMidway, viewer);
+            seen.ended || seen.desk != "heard"
+        })
+        .collect();
+    assert!(missed.is_empty(), "the session was freed under its own work, or BUILT never reached the Desk, for {missed:?}");
+}
+
+/// Control: a tab that stays connected hears the reply after both calls.
+#[test]
+fn control_a_connected_viewer_hears_the_reply_after_two_chained_calls() {
+    let seen = run_chained(Away::Never, "tab-a");
+    assert!(!seen.ended && seen.desk == "heard", "desk {} ended {}", seen.desk, seen.ended);
+}
+
+/// EXEC-DIST-9: a reply for a viewer whose session has ended is dropped; it never steps the viewer's traits from
+/// rebuilt defaults (std-drawing's StudioHome taking its not-building arm, 2026-12-08).
+#[test]
+fn a_reply_for_an_ended_session_is_dropped_not_stepped_from_defaults() {
+    let seen = run_chained(Away::Freed, "tab-a");
+    assert!(seen.ended, "the freed session was revived by the reply");
+    assert_ne!(seen.desk, "heard", "the reply stepped the ended session's Desk from defaults");
+}

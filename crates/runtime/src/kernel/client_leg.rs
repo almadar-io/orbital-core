@@ -378,7 +378,7 @@ impl RuntimeKernel {
                     let emitter = delivery.as_ref().and_then(|d| d.source.r#trait.clone());
                     let rides = rides_leg_of(t);
                     Some(EventRequest {
-                        event: delivered,
+                        event: delivered.clone(),
                         tick: tick.map(str::to_string),
                         payload: with_awaiting(Value::clone(&r.payload)),
                         entity_id: raw_entity_id.map(str::to_string),
@@ -392,6 +392,13 @@ impl RuntimeKernel {
                             carried
                                 .iter()
                                 .map(|c| {
+                                    if &c.r#trait == t {
+                                        return TraitFrom {
+                                            r#trait: t.clone(),
+                                            from: r.previous_state.clone(),
+                                            event: Some(delivered.clone()),
+                                        };
+                                    }
                                     match outcomes.iter().find(|(name, _)| name == &c.r#trait) {
                                         Some((_, ran)) if !rides.contains(&c.r#trait) => TraitFrom {
                                             from: ran.new_state.clone(),
