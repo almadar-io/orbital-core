@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { PLATFORMS, args, builtBinary, hostPlatform, irRange, repoOnly, shipsFrom } from './package-program.mjs';
+import { PLATFORMS, androidVersionRefusal, args, builtBinary, hostPlatform, irRange, repoOnly, shipsFrom } from './package-program.mjs';
 
 test('one cargo target dir holds every platform binary at its target triple', () => {
   assert.equal(builtBinary('/t', 'dist', 'orb-shell-typescript', 'linux-arm64', 'musl'), '/t/aarch64-unknown-linux-musl/dist/orb-shell-typescript');
@@ -62,4 +62,17 @@ test('the host platform is the package platform of this node process, and an unk
   assert.equal(hostPlatform('darwin', 'arm64'), 'darwin-arm64');
   assert.equal(hostPlatform('win32', 'x64'), 'windows-x64');
   assert.throws(() => hostPlatform('freebsd', 'x64'), /freebsd-x64/);
+});
+
+test('a release check stages the android shell at its next version before Cargo.toml is bumped', () => {
+  assert.equal(androidVersionRefusal('18.1.1', '18.2.0', 'check'), null);
+});
+
+test('control: a publish refuses an android stage whose version is not the one Cargo.toml was bumped to', () => {
+  assert.match(androidVersionRefusal('18.1.1', '18.2.0', 'publish'), /18\.2\.0 does not match Cargo\.toml package version 18\.1\.1/);
+  assert.equal(androidVersionRefusal('18.2.0', '18.2.0', 'publish'), null);
+});
+
+test('control: a stage named with no release mode keeps the Cargo.toml match', () => {
+  assert.match(androidVersionRefusal('18.1.1', '18.2.0', undefined), /does not match/);
 });
