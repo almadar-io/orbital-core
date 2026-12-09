@@ -207,6 +207,121 @@ fn control_a_fetch_without_include_leaves_ids() {
     assert_eq!(t["replies"], json!(["c"]));
 }
 
+fn owned_task_schema() -> OrbitalSchema {
+    let task = json!({ "name": "Task", "persistence": "persistent", "fields": [
+        { "name": "id", "type": "string", "primaryKey": true },
+        { "name": "ownerId", "type": "relation", "relation": { "entity": "Person", "cardinality": "one" } }
+    ]});
+    let person = json!({ "name": "Person", "persistence": "persistent", "fields": [
+        { "name": "id", "type": "string", "primaryKey": true },
+        { "name": "name", "type": "string" }
+    ]});
+    let list = json!({
+        "name": "TaskList", "linkedEntity": "Task",
+        "stateMachine": {
+            "states": [{ "name": "idle", "isInitial": true }],
+            "transitions": [{ "from": "idle", "to": "idle", "event": "LOAD",
+                "effects": [["fetch", "Task", { "include": ["owner"], "emit": { "success": "TasksLoaded" } }]] }]
+        }
+    });
+    from_json_value(&json!({ "name": "App", "typeContractVersion": 1, "orbitals": [
+        { "name": "TasksOrbital", "entity": task, "auxiliaryEntities": [person], "traits": [list] }
+    ]}))
+    .unwrap()
+}
+
+/// Loads the tasks with their owners, answering every ask from `store`; the asks are logged.
+fn load_owned_tasks(person_queries: bool, tasks: Vec<Json>) -> (Json, Vec<IoRequest>) {
+    let server = EmbeddedServer::new(owned_task_schema()).unwrap();
+    let full = serde_json::to_string(&orbital_core_runtime::row_query::QueryCapabilities::full()).unwrap();
+    server.set_capabilities_json("Task", &full, "null").unwrap();
+    if person_queries {
+        server.set_capabilities_json("Person", &full, "null").unwrap();
+    }
+    let store = Store::from([
+        ("Task".to_string(), tasks),
+        ("Person".to_string(), vec![
+            json!({ "id": "p1", "name": "Ana" }),
+            json!({ "id": "p2", "name": "Luka" }),
+            json!({ "id": "p3", "name": "Maja" }),
+        ]),
+    ]);
+    let rows_of = |entity: &str| -> Vec<Arc<Value>> {
+        store.get(entity).into_iter().flatten().map(|r| Arc::new(from_json_value(r).unwrap())).collect()
+    };
+    let request = EventRequest { event: "LOAD".to_string(), target_trait: Some("TaskList".to_string()), ..Default::default() };
+    let mut log = Vec::new();
+    let mut progress = server.start("TasksOrbital", request).unwrap();
+    let response = loop {
+        match progress {
+            ServerProgress::Done(response) => break response,
+            ServerProgress::Await { flight, requests } => {
+                let replies = requests
+                    .into_iter()
+                    .map(|pending| {
+                        log.push(pending.request.clone());
+                        IoReply {
+                            id: pending.id,
+                            answer: match pending.request {
+                                IoRequest::ListRows { entity_type } => IoAnswer::Rows(Ok(rows_of(&entity_type))),
+                                IoRequest::QueryRows { entity_type, query, .. } => IoAnswer::Page(
+                                    orbital_core_runtime::row_query::run_query(&rows_of(&entity_type), &query),
+                                ),
+                                IoRequest::ReadRow { .. } => IoAnswer::Row(Err("no row".to_string())),
+                                other => panic!("the fixture asks for {other:?}"),
+                            },
+                        }
+                    })
+                    .collect();
+                progress = server.resume(flight, replies).unwrap();
+            }
+            ServerProgress::Queued { ticket } => panic!("a lone request is never queued (ticket {ticket})"),
+        }
+    };
+    let loaded = response.emitted_events.iter().find(|e| e.event == "TasksLoaded").and_then(|e| e.payload.clone()).expect("TasksLoaded");
+    (serde_json::to_value(loaded.get_path("data").unwrap()).unwrap(), log)
+}
+
+fn owner_names(rows: &Json) -> Vec<(String, Json)> {
+    let mut names: Vec<(String, Json)> = rows.as_array().unwrap().iter()
+        .map(|r| (r["id"].as_str().unwrap().to_string(), r["owner"]["name"].clone()))
+        .collect();
+    names.sort_by(|a, b| a.0.cmp(&b.0));
+    names
+}
+
+#[test]
+fn an_include_asks_a_querying_store_for_the_related_ids_only_never_the_whole_table() {
+    let (rows, log) = load_owned_tasks(true, vec![
+        json!({ "id": "t1", "ownerId": "p1" }),
+        json!({ "id": "t2", "ownerId": "p2" }),
+        json!({ "id": "t3", "ownerId": "p1" }),
+    ]);
+    assert_eq!(owner_names(&rows), vec![
+        ("t1".to_string(), json!("Ana")), ("t2".to_string(), json!("Luka")), ("t3".to_string(), json!("Ana")),
+    ]);
+    assert!(!log.iter().any(|r| matches!(r, IoRequest::ListRows { entity_type } if entity_type == "Person")), "{log:?}");
+    let person_filters: Vec<Json> = log.iter().filter_map(|r| match r {
+        IoRequest::QueryRows { entity_type, query, .. } if entity_type == "Person" => Some(serde_json::to_value(&query.filter).unwrap()),
+        _ => None,
+    }).collect();
+    assert_eq!(person_filters, vec![json!({ "kind": "member", "field": "id", "values": ["p1", "p2"] })]);
+}
+
+#[test]
+fn control_an_include_from_a_store_that_declares_no_query_lists_the_table_as_before() {
+    let (rows, log) = load_owned_tasks(false, vec![json!({ "id": "t1", "ownerId": "p3" })]);
+    assert_eq!(owner_names(&rows), vec![("t1".to_string(), json!("Maja"))]);
+    assert!(log.iter().any(|r| matches!(r, IoRequest::ListRows { entity_type } if entity_type == "Person")), "{log:?}");
+}
+
+#[test]
+fn edge_an_include_whose_rows_point_nowhere_asks_nothing_of_the_related_store() {
+    let (rows, log) = load_owned_tasks(true, vec![json!({ "id": "t1" }), json!({ "id": "t2", "ownerId": "" })]);
+    assert_eq!(owner_names(&rows), vec![("t1".to_string(), Json::Null), ("t2".to_string(), Json::Null)]);
+    assert!(!log.iter().any(|r| matches!(r, IoRequest::ListRows { entity_type } | IoRequest::QueryRows { entity_type, .. } if entity_type == "Person")), "{log:?}");
+}
+
 fn editor_schema(display: Option<&str>) -> OrbitalSchema {
     let relation = match display {
         Some(field) => json!({ "entity": "Staff", "cardinality": "one", "display": field }),

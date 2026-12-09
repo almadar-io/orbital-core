@@ -14,14 +14,9 @@ pub struct TraitOwners(BTreeMap<String, BTreeSet<String>>);
 impl TraitOwners {
     pub fn from_kernel(kernel: &RuntimeKernel) -> Self {
         let mut owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for info in kernel.list_orbitals() {
-            if let Some(detail) = kernel.get_orbital(&info.name) {
-                for trait_name in detail.traits {
-                    owners
-                        .entry(trait_name)
-                        .or_default()
-                        .insert(detail.name.clone());
-                }
+        for (orbital, traits) in kernel.orbital_trait_names() {
+            for trait_name in traits {
+                owners.entry(trait_name).or_default().insert(orbital.clone());
             }
         }
         Self(owners)

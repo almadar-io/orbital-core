@@ -6,7 +6,8 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use super::entity_source::EntitySource;
+use super::entity_source::{EntitySource, QueryAnswer};
+use crate::row_query::{RowPredicate, RowQuery, RowTotalMode};
 use orbital_core_base::language::field_stamp::walk_fields_nodes;
 use orbital_core_base::value::ValueMap;
 use orbital_core_base::schema::types::{Cardinality, EntityDefinition, FieldDefinition, FieldType};
@@ -41,6 +42,30 @@ fn id_of(row: &Value) -> Option<String> {
     row.get_path("id")
         .and_then(|v| v.as_str())
         .map(str::to_string)
+}
+
+/// The rows of `entity_type` whose id is one of `ids`, as one query (a store that runs it answers only those
+/// rows); a store that declines the query has its table listed, so the rows are the same either way.
+fn rows_with_ids(
+    source: &dyn EntitySource,
+    entity_type: &str,
+    ids: &HashSet<String>,
+) -> Result<Vec<Arc<Value>>, String> {
+    let mut values: Vec<String> = ids.iter().cloned().collect();
+    values.sort();
+    let query = RowQuery {
+        filter: Some(RowPredicate::Member {
+            field: "id".to_string(),
+            values: values.into_iter().map(|id| Value::String(id.into())).collect(),
+        }),
+        total: Some(RowTotalMode::None),
+        ..RowQuery::default()
+    };
+    match source.query_page(entity_type, &query) {
+        QueryAnswer::Rows(page) => Ok(page.rows.into_iter().map(Arc::new).collect()),
+        QueryAnswer::Declined(_) => source.list(entity_type),
+        QueryAnswer::Failed(message) => Err(message),
+    }
 }
 
 /// Attach the rows each `include`d relation of `entity_type` points at to `rows`, under the relation's
@@ -99,7 +124,16 @@ pub fn populate_relations(
         if wanted.is_empty() {
             continue;
         }
-        let Ok(listed) = source.list(&related_type) else {
+        let is_self = related_type == entity_type;
+        let self_tree = is_self && !to_one;
+        // A self tree walks to rows no fetched row names, so it reads the table; any other relation reads only
+        // the rows it names.
+        let listed = if self_tree {
+            source.list(&related_type)
+        } else {
+            rows_with_ids(source, &related_type, &wanted)
+        };
+        let Ok(listed) = listed else {
             continue;
         };
         let all: ValueMap = listed
@@ -111,8 +145,6 @@ pub fn populate_relations(
             .filter_map(|id| all.get(id).map(|row| (id.clone().into(), row.clone())))
             .collect();
 
-        let is_self = related_type == entity_type;
-        let self_tree = is_self && !to_one;
         if self_tree {
             let mut frontier: Vec<Value> = related.values().cloned().collect();
             while !frontier.is_empty() {

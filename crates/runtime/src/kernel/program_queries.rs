@@ -27,6 +27,22 @@ impl RuntimeKernel {
         orbitals
     }
 
+    /// Each registered orbital name once with its trait names, in one pass: a name declared again in a later schema
+    /// keeps its first declaration, as [`Self::get_orbital`] answers it.
+    pub fn orbital_trait_names(&self) -> Vec<(String, Vec<String>)> {
+        let schemas = self.registry.schemas.read();
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut orbitals = Vec::new();
+        for schema in schemas.values() {
+            for orbital in &schema.orbitals {
+                if seen.insert(orbital.name.as_str()) {
+                    orbitals.push((orbital.name.clone(), orbital.traits.iter().filter_map(|t| t.trait_name().map(str::to_string)).collect()));
+                }
+            }
+        }
+        orbitals
+    }
+
     /// Get detailed information for a single orbital.
     pub fn get_orbital(&self, orbital_name: &str) -> Option<OrbitalDetail> {
         let schemas = self.registry.schemas.read();
