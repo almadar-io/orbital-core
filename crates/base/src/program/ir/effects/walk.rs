@@ -241,6 +241,21 @@ impl OirEffect {
             }
             Self::BrowserClipboardRead { .. } => {}
             Self::BrowserPushSubscribe { .. } => {}
+            Self::BrowserCameraCapture { facing, .. } => {
+                facing
+                    .collect_bindings()
+                    .into_iter()
+                    .for_each(|b| bindings.push(b));
+            }
+            Self::BrowserScanCode {
+                facing, formats, ..
+            } => {
+                for e in [facing, formats] {
+                    e.collect_bindings()
+                        .into_iter()
+                        .for_each(|b| bindings.push(b));
+                }
+            }
             Self::BrowserPageFacts { key, .. } => {
                 if let Some(k) = key {
                     k.collect_bindings()
@@ -395,6 +410,13 @@ impl OirEffect {
             Self::BrowserClipboardWrite { text, .. } => out.push(text),
             Self::BrowserGeolocationCurrent { options, .. } => push_opt(&mut out, options),
             Self::BrowserPushSubscribe { .. } => {}
+            Self::BrowserCameraCapture { facing, .. } => out.push(facing),
+            Self::BrowserScanCode {
+                facing, formats, ..
+            } => {
+                out.push(facing);
+                out.push(formats);
+            }
             Self::BrowserPageFacts { key, .. } => push_opt(&mut out, key),
             Self::BrowserPrompt {
                 text, schema, key, ..

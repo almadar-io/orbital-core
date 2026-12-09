@@ -47,7 +47,8 @@ pub fn declare_immutable_roots(roots: Vec<PathBuf>) -> Result<(), Vec<PathBuf>> 
     IMMUTABLE_ROOTS.set(roots)
 }
 
-fn is_immutable(path: &Path) -> bool {
+/// Whether `path` is under a root the host declared unchanging for the run ([`declare_immutable_roots`]).
+pub fn is_immutable(path: &Path) -> bool {
     IMMUTABLE_ROOTS.get().is_some_and(|roots| roots.iter().any(|root| path.starts_with(root)))
 }
 
@@ -105,7 +106,7 @@ pub fn note(path: &Path) {
         if open.iter().all(|o| o.reads.paths.contains_key(path)) {
             return;
         }
-        let stamp = stamp(path);
+        let stamp = if is_immutable(path) { None } else { stamp(path) };
         for o in open.iter_mut() {
             std::sync::Arc::make_mut(&mut o.reads.paths).entry(path.to_path_buf()).or_insert_with(|| stamp.clone());
         }
@@ -391,9 +392,12 @@ mod tests {
         std::fs::write(&inside, "one").unwrap();
         std::fs::write(&outside, "one").unwrap();
         assert!(declare_immutable_roots(vec![frozen.clone()]).is_ok());
+        let before_notes = STAMPS.with(std::cell::Cell::get);
         begin();
         note(&inside);
         let under_root = end();
+        assert_eq!(STAMPS.with(std::cell::Cell::get) - before_notes, 0, "noting a path under an immutable root takes no stat");
+        assert!(is_immutable(&inside) && !is_immutable(&outside));
         begin();
         note(&outside);
         let control = end();

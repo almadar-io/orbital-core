@@ -125,7 +125,7 @@ impl FieldMeta {
 fn literal_default(field: &FieldDefinition) -> Option<Value> {
     match field.default.as_ref()? {
         SExpression::Bool(b) => Some(Value::Bool(*b)),
-        SExpression::Number(n) => Some(Value::Number(*n)),
+        SExpression::Number(n) => Some(crate::value::literal_number(*n)),
         SExpression::String(text) if !text.starts_with('@') => Some(Value::string(text.as_str())),
         _ => None,
     }
@@ -410,7 +410,7 @@ mod tests {
         EntityFieldStamps::of(&entity).expect("stamps").stamp_tree(&mut node);
         let out = serde_json::to_value(&node).expect("serializes");
         assert_eq!(out["fields"][0]["defaultValue"], serde_json::json!("todo"));
-        assert_eq!(out["fields"][1]["defaultValue"], serde_json::json!(3.0));
+        assert_eq!(out["fields"][1]["defaultValue"], serde_json::json!(3));
         assert!(out["fields"][2].get("defaultValue").is_none(), "a binding is not a literal default");
         assert!(out["fields"][3].get("defaultValue").is_none(), "control: no declared default, none stamped");
         assert_eq!(out["fields"][4]["defaultValue"], serde_json::json!("done"), "an authored default wins");

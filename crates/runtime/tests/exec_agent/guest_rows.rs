@@ -25,7 +25,7 @@ fn guest() -> serde_json::Value {
                 { "name": "requestId", "type": "number", "default": 0 }
             ] },
             "traits": [
-                { "name": "Binder", "owner": "program", "linkedEntity": "Ask",
+                { "name": "Binder", "linkedEntity": "Ask",
                   "listens": [{ "event": "VERIFIED", "triggers": "VERIFIED", "source": { "kind": "trait", "trait": "Verifier" },
                                 "key": ["str/concat", "bind-", "@payload.requestId"] }],
                   "emits": [
@@ -44,7 +44,7 @@ fn guest() -> serde_json::Value {
                           ["set", "@entity.requestId", 0]
                       ] }
                   ] } },
-                { "name": "Verifier", "owner": "program", "linkedEntity": "Ask",
+                { "name": "Verifier", "linkedEntity": "Ask",
                   "listens": [{ "event": "VERIFY", "triggers": "VERIFY", "source": { "kind": "trait", "trait": "Binder" } }],
                   "emits": [{ "event": "VERIFIED", "scope": "external", "payloadSchema": [{ "name": "requestId", "type": "number" }] }],
                   "stateMachine": { "states": [{ "name": "ready", "isInitial": true }], "transitions": [

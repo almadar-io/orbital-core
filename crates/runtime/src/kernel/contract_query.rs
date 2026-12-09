@@ -635,6 +635,18 @@ mod tests {
         kernel
     }
 
+    // G-ORBITAL-SHELL-RUST-051: the reflection is built once per registration and shared by every read between them.
+    #[test]
+    fn the_inputs_reflection_is_built_once_per_registration() {
+        let k = kernel();
+        let first = k.program().reflection();
+        assert!(Arc::ptr_eq(&first, &k.program().reflection()));
+        assert_eq!(first.readable_entities, vec!["Note".to_string()]);
+        assert_eq!(k.external_inputs(), k.external_inputs());
+        let next = k.program().next();
+        assert!(!Arc::ptr_eq(&first, &next.reflection()));
+    }
+
     #[test]
     fn a_dispatch_to_an_orbital_the_kernel_does_not_hold_is_answered_with_the_kernels_404() {
         let answer = contract_query_without_program(
@@ -714,7 +726,7 @@ mod tests {
                 "emits": [],
                 "listens": [{ "event": "PING", "source": { "orbital": "Door", "trait": "Bell" } }],
                 "transitions": [
-                    { "from": "shut", "to": "open", "event": "OPEN", "guard": [">", "@entity.n", 1.0], "awaitRender": [await_render()] },
+                    { "from": "shut", "to": "open", "event": "OPEN", "guard": [">", "@entity.n", 1], "awaitRender": [await_render()] },
                     { "from": "open", "to": "shut", "event": "INIT" }
                 ],
                 "paintsGuestViews": false
@@ -900,7 +912,7 @@ mod tests {
         let names: Vec<_> = traits.iter().map(|t| t["orbital"].clone()).collect();
         assert_eq!(names, vec![json!("Door"), json!("Shelf")]);
         let mut gate = ask(&kernel, json!({ "kind": "traitSurface", "trait": "Gate" }));
-        assert_eq!(gate["transitions"][0]["guard"], json!([">", "@entity.n", 1.0]), "one trait's surface carries its guards");
+        assert_eq!(gate["transitions"][0]["guard"], json!([">", "@entity.n", 1]), "one trait's surface carries its guards");
         assert!(traits[0]["transitions"][0].get("guard").is_none(), "the program surface every open reads leaves them out");
         for transition in gate["transitions"].as_array_mut().expect("transitions") {
             transition.as_object_mut().expect("transition").remove("guard");

@@ -386,9 +386,9 @@ fn a_second_raw_host_start_into_a_held_process_is_refused_busy_and_loses_no_upda
     let first = parked_between_transition_and_listener(&kernel, "a");
     let overlapping = kernel.program_turn().start_dispatch("Counter", None, "ADD", from_json_value(&serde_json::json!({ "who": "b" })).unwrap(), None, None);
     assert!(matches!(overlapping.err(), Some(DispatchError::Kernel(KernelError::ProcessBusy { .. }))), "a second raw start into a held process was not refused busy");
-    assert_eq!(finish(&kernel, &store, first, IoAnswer::Service(Ok(Value::Null))), vec![serde_json::json!(1.0)]);
+    assert_eq!(finish(&kernel, &store, first, IoAnswer::Service(Ok(Value::Null))), vec![serde_json::json!(1)]);
     let second = parked_between_transition_and_listener(&kernel, "b");
-    assert_eq!(finish(&kernel, &store, second, IoAnswer::Service(Ok(Value::Null))), vec![serde_json::json!(2.0)], "the dispatch begun after the first ended did not read what the first wrote");
+    assert_eq!(finish(&kernel, &store, second, IoAnswer::Service(Ok(Value::Null))), vec![serde_json::json!(2)], "the dispatch begun after the first ended did not read what the first wrote");
 }
 
 // EXEC-CONC-0/1 (owner 2026-12-02): a completion for a process held by a host-started dispatch is a message of its mailbox
@@ -408,8 +408,8 @@ fn a_completion_arriving_mid_dispatch_waits_in_the_mailbox_and_reads_what_the_di
     });
     std::thread::sleep(std::time::Duration::from_millis(250));
     assert!(seen.lock().unwrap().is_empty(), "the completion ran while the dispatch held its process");
-    assert_eq!(finish(&kernel, &store, first, IoAnswer::Service(Ok(Value::Null))), vec![serde_json::json!(1.0)]);
-    assert_eq!(told(&seen, 1), vec![serde_json::json!(1.0)], "the completion did not read what the dispatch wrote");
+    assert_eq!(finish(&kernel, &store, first, IoAnswer::Service(Ok(Value::Null))), vec![serde_json::json!(1)]);
+    assert_eq!(told(&seen, 1), vec![serde_json::json!(1)], "the completion did not read what the dispatch wrote");
     completion.join().unwrap();
 }
 
@@ -555,8 +555,8 @@ fn a_dispatch_another_thread_sends_a_process_parked_on_an_unkeyed_ask_waits_behi
         move || tx.send(kernel.program_turn().dispatch("Counter", None, "BUMP", Value::Null).map(|o| added(&o)).map_err(|e| format!("{e:?}"))).unwrap()
     });
     assert!(rx.recv_timeout(NOT_YET).is_err(), "the second dispatch ran while its process was parked");
-    assert_eq!(finish(&kernel, &store, first, IoAnswer::Service(Ok(Value::Null))), vec![serde_json::json!(1.0)]);
-    assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the second dispatch never ran once the first ended"), Ok(vec![serde_json::json!(2.0)]));
+    assert_eq!(finish(&kernel, &store, first, IoAnswer::Service(Ok(Value::Null))), vec![serde_json::json!(1)]);
+    assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the second dispatch never ran once the first ended"), Ok(vec![serde_json::json!(2)]));
     second.join().unwrap();
 }
 
@@ -585,8 +585,8 @@ fn a_dispatch_started_while_answering_a_parked_dispatchs_ask_in_place_runs_as_a_
     let (nested, outer) = rx
         .recv_timeout(std::time::Duration::from_secs(5))
         .expect("the in-place nested dispatch waited behind the parked dispatch it answers");
-    assert_eq!(nested.map(|n| n.map_err(|e| format!("{e:?}"))), Some(Ok(vec![serde_json::json!(0.0)])), "the nested dispatch ran before the asker's write");
-    assert_eq!(outer, Ok(vec![serde_json::json!(1.0)]), "the asking dispatch finished after its answer");
+    assert_eq!(nested.map(|n| n.map_err(|e| format!("{e:?}"))), Some(Ok(vec![serde_json::json!(0)])), "the nested dispatch ran before the asker's write");
+    assert_eq!(outer, Ok(vec![serde_json::json!(1)]), "the asking dispatch finished after its answer");
 }
 
 #[test]
@@ -595,15 +595,15 @@ fn control_a_call_on_the_thread_that_parked_a_dispatch_runs_as_its_own_dispatch(
     let (kernel, store) = held_kernel();
     let first = parked(&kernel, "ASK");
     let second = kernel.program_turn().dispatch("Counter", None, "BUMP", Value::Null).map(|o| added(&o));
-    assert_eq!(second.expect("the call on the parking thread was refused"), vec![serde_json::json!(1.0)]);
-    assert_eq!(finish(&kernel, &store, first, IoAnswer::Service(Ok(Value::Null))), vec![serde_json::json!(2.0)]);
+    assert_eq!(second.expect("the call on the parking thread was refused"), vec![serde_json::json!(1)]);
+    assert_eq!(finish(&kernel, &store, first, IoAnswer::Service(Ok(Value::Null))), vec![serde_json::json!(2)]);
 }
 
 #[test]
 fn control_an_abandoned_parked_dispatch_releases_its_process() {
     let (kernel, _) = held_kernel();
     drop(parked(&kernel, "ASK"));
-    assert_eq!(added(&kernel.program_turn().dispatch("Counter", None, "BUMP", Value::Null).unwrap()), vec![serde_json::json!(1.0)]);
+    assert_eq!(added(&kernel.program_turn().dispatch("Counter", None, "BUMP", Value::Null).unwrap()), vec![serde_json::json!(1)]);
 }
 
 #[test]
@@ -639,9 +639,9 @@ fn a_keyed_asks_completion_runs_as_its_own_dispatch_after_the_asking_dispatch_co
     std::thread::sleep(NOT_YET);
     assert!(seen.lock().unwrap().is_empty(), "the completion ran while its asking dispatch was parked");
     let first = finish(&kernel, &store, asking, IoAnswer::ServiceDeferred);
-    assert_eq!(first, vec![serde_json::json!(1.0)]);
+    assert_eq!(first, vec![serde_json::json!(1)]);
     completion.join().unwrap();
-    assert_eq!(told(&seen, 1), vec![serde_json::json!(1.0)]);
+    assert_eq!(told(&seen, 1), vec![serde_json::json!(1)]);
 }
 
 // A keyed `program/dispatch` (EXEC-CONC-0, R-a): the asking dispatch commits, the input runs as a dispatch of its own
@@ -811,7 +811,7 @@ fn an_unkeyed_program_dispatch_answered_for_its_parked_asker_runs_beside_it() {
     assert!(!ran.is_empty(), "GO did not end: {ran:?}");
     let (state, entity, hits) = tally(&asking.kernel);
     assert_eq!(state, "done", "the input's answer reaches the asker's success route: {entity}");
-    assert_eq!(hits, serde_json::json!(1.0), "the input ran once: {entity}");
+    assert_eq!(hits, serde_json::json!(1), "the input ran once: {entity}");
 }
 
 // A keyed substrate stream (EXEC-QUEUE-13): each item the host's source yields arrives as the call's `onMessage` event, in
@@ -1245,7 +1245,7 @@ fn control_a_sink_not_parking_runs_the_completion_natively() {
     let (sink, seen) = completion_sink(&kernel, &store, &gate);
     booked(&sink, "k9", &bump_site());
     sink.complete(&bump_site(), "k9", Ok(Value::Null));
-    assert_eq!(told(&seen, 1), vec![serde_json::json!(1.0)]);
+    assert_eq!(told(&seen, 1), vec![serde_json::json!(1)]);
     assert!(sink.take_parked().is_empty());
 }
 
@@ -1261,5 +1261,5 @@ fn a_parked_completion_finished_by_its_runner_is_told_as_a_dispatched_one() {
     let parked = parked_n(&sink, 1).remove(0);
     let outcomes = kernel.program_turn().dispatch("Counter", None, &parked.event, parked.payload.clone()).unwrap();
     sink.finish_parked(&parked, Ok(outcomes));
-    assert_eq!(told(&seen, 1), vec![serde_json::json!(1.0)]);
+    assert_eq!(told(&seen, 1), vec![serde_json::json!(1)]);
 }

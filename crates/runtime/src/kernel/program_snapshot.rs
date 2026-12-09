@@ -18,6 +18,9 @@ pub(crate) struct ProgramSnapshot {
     pub(crate) trait_homes: Arc<HashMap<String, (String, usize)>>,
     /// The traits of orbitals whose every page is a protocol endpoint (EXEC-ENDPOINT-5).
     pub(crate) endpoint_traits: Arc<HashSet<String>>,
+    /// The traits the program session steps: `stepOwner` where a trait states it, else the traits mounted on a `boot` endpoint
+    /// and on no other page (EXEC-DIST-9, EXEC-OWNER-1).
+    pub(crate) boot_traits: Arc<HashSet<String>>,
     /// The traits mounted on a server endpoint and on no client page (EXEC-CONC-10).
     pub(crate) server_endpoint_traits: Arc<HashSet<String>>,
     pub(crate) trait_definitions: Arc<HashMap<String, Arc<TraitDefinition>>>,
@@ -72,6 +75,14 @@ pub(crate) struct ProgramSnapshot {
     pub(super) browser_reads: RwLock<Option<Arc<browser_reads::BrowserFacts>>>,
     /// Each trait's `@config` root with its forwards resolved, built on first use.
     pub(crate) config_defaults: RwLock<HashMap<String, Value>>,
+    /// The program's external inputs and readable entities, built on first read (G-ORBITAL-SHELL-RUST-051).
+    pub(crate) inputs_reflection: RwLock<Option<Arc<InputsReflection>>>,
+}
+
+/// What `program/inputs` reflects of the program, which only a registration changes.
+pub(crate) struct InputsReflection {
+    pub(crate) external_inputs: Vec<orbital_core_base::external_inputs::ExternalInput>,
+    pub(crate) readable_entities: Vec<String>,
 }
 
 /// `@pages`, the empty list while no registered program declares a labeled root page (LOLO "Nav entries").
@@ -91,6 +102,7 @@ impl ProgramSnapshot {
             schemas: Arc::clone(&self.schemas),
             trait_homes: Arc::clone(&self.trait_homes),
             endpoint_traits: Arc::clone(&self.endpoint_traits),
+            boot_traits: Arc::clone(&self.boot_traits),
             server_endpoint_traits: Arc::clone(&self.server_endpoint_traits),
             trait_definitions: Arc::clone(&self.trait_definitions),
             embedded_trait_refs: Arc::clone(&self.embedded_trait_refs),
@@ -159,7 +171,35 @@ impl ProgramSnapshot {
 
     /// The external inputs every registered program declares.
     pub(super) fn external_inputs(&self) -> Vec<orbital_core_base::external_inputs::ExternalInput> {
-        self.schemas.values().flat_map(|schema| orbital_core_base::external_inputs::external_inputs_of(schema)).collect()
+        self.reflection().external_inputs.clone()
+    }
+
+    /// The persisted entities of every registered program, once, in schema order.
+    pub(super) fn readable_entities(&self) -> Vec<String> {
+        self.reflection().readable_entities.clone()
+    }
+
+    /// Both lists, computed once per snapshot: `next()` starts every registration with none.
+    pub(crate) fn reflection(&self) -> Arc<InputsReflection> {
+        if let Some(held) = self.inputs_reflection.read().as_ref() {
+            return Arc::clone(held);
+        }
+        let external_inputs = self
+            .schemas
+            .values()
+            .flat_map(|schema| orbital_core_base::external_inputs::external_inputs_of(schema))
+            .collect();
+        let mut readable_entities: Vec<String> = Vec::new();
+        for schema in self.schemas.values() {
+            for name in orbital_core_base::external_inputs::readable_entities_of(schema) {
+                if !readable_entities.contains(&name) {
+                    readable_entities.push(name);
+                }
+            }
+        }
+        let built = Arc::new(InputsReflection { external_inputs, readable_entities });
+        *self.inputs_reflection.write() = Some(Arc::clone(&built));
+        built
     }
 
     /// Every trait a route page places, whatever it handles, plus `lazy_routed` (the traits pending lazy orbitals place),
@@ -189,6 +229,30 @@ impl ProgramSnapshot {
         });
         side.retain(|name| !other.contains(name));
         side
+    }
+
+    /// The traits listed on, or embedded by a trait listed on, a `boot` page and on no other page (EXEC-ENDPOINT-3).
+    pub(super) fn boot_only_traits(&self) -> HashSet<String> {
+        self.traits_only_on(|page| page.protocol_name() == "boot")
+    }
+
+    /// The traits stepped by the program session (EXEC-OWNER-1): a trait's `stepOwner` knob decides first (`program` is in,
+    /// `viewer` and `row` are out), and a trait that states none is in when only a `boot` page mounts it.
+    pub(super) fn program_owned_traits(&self) -> HashSet<String> {
+        use orbital_core_base::schema::types::StepOwner;
+        let mut owned = self.boot_only_traits();
+        for (name, def) in self.trait_definitions.iter() {
+            match def.declared_step_owner() {
+                Some(StepOwner::Program) => {
+                    owned.insert(name.clone());
+                }
+                Some(StepOwner::Viewer | StepOwner::Row) => {
+                    owned.remove(name);
+                }
+                None => {}
+            }
+        }
+        owned
     }
 
     /// The traits listed on, or embedded by a trait listed on, a server endpoint page and on no client page.

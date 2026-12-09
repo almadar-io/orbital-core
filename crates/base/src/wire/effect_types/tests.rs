@@ -142,6 +142,7 @@ fn client_kind_matches_kinds() {
     assert_eq!(
         Effect::Fetch {
             entity_type: "User".into(),
+            entity_name: None,
             id: None,
             filter: None,
             limit: None,
@@ -311,4 +312,10 @@ fn a_head_is_known_when_the_table_declares_it_as_an_operator_or_an_effect() {
     assert!(is_known_head("str/concat"), "a pure operator");
     assert!(!is_known_head("credential-purge"), "control: declared nowhere");
     assert!(!is_known_head("concat"), "control: bare concat is no operator");
+}
+
+#[test]
+fn a_despawn_whose_id_is_a_call_parses_with_the_id_as_an_operand() {
+    let expr = from_json_str::<SExpression>(r#"["despawn", ["str/concat", "u-", "1"]]"#).unwrap();
+    assert!(matches!(parsed_effect(&expr), Some(Effect::Despawn { .. })));
 }

@@ -72,6 +72,9 @@ impl RowCheck<'_> {
     /// refuses as a generic type, reaching the kernel only in an unvalidated JSON program) is written unchecked, counted
     /// in `unchecked`; its rows are still refused where they are read.
     pub(super) fn outgoing_misfit(&self, entity_type: &str, id: &str, row: &Value, unchecked: &UncheckedWrites) -> Option<String> {
+        if let Some(field) = self.empty_reference(entity_type, row) {
+            return Some(format!("store row {entity_type} {id:?} does not fit its declaration: {entity_type}.{field} is an empty id, a relation holds an id or null"));
+        }
         match self.shape(entity_type) {
             Ok(Some(shape)) => row_misfit_against(entity_type, id, &shape, row),
             Ok(None) => None,
@@ -80,6 +83,16 @@ impl RowCheck<'_> {
                 None
             }
         }
+    }
+
+    /// A to-one relation field of `entity_type` that `row` sets to the empty text: a reference is an id or null.
+    fn empty_reference(&self, entity_type: &str, row: &Value) -> Option<String> {
+        let definition = self.program.entity_definitions.get(entity_type)?;
+        definition.fields.iter().find_map(|field| {
+            let name = field.name.as_ref()?;
+            let to_one = field.intrinsic != Some(true) && field.relation.as_ref().is_some_and(|r| !r.is_to_many());
+            (to_one && matches!(row.get_path(name), Some(Value::String(text)) if text.is_empty())).then(|| name.clone())
+        })
     }
 
     fn build(&self, entity_type: &str) -> Result<Option<DeclaredShape>, ShapeError> {

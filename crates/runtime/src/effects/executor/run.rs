@@ -79,6 +79,7 @@ impl EffectExecutor {
             Effect::PersistBatch { ops, emit: _, targets } => self.do_persist_batch(ops, targets.as_deref(), ctx),
             Effect::Fetch {
                 entity_type,
+                entity_name: _,
                 id,
                 filter,
                 limit,
@@ -235,10 +236,34 @@ impl EffectExecutor {
         Some(EffectResult::host_asked(effect))
     }
 
+    /// A generic `host/ask` checked against its declared contract (EXEC-DIST-13b) and carrying the contract's reply shape
+    /// as a third argument, which its completion hands the host's route; any other effect unchanged.
+    fn with_declared_reply(&self, effect: Effect) -> Result<Effect, EffectResult> {
+        let Effect::Custom { name, args, key, emit } = &effect else { return Ok(effect) };
+        if name != crate::host_contract::HOST_ASK_OPERATOR {
+            return Ok(effect);
+        }
+        let Some(check) = &self.host_contracts else {
+            return Err(EffectResult::failed(effect.clone(), "host/ask: this kernel holds no host contracts"));
+        };
+        match check(args) {
+            Ok(reply) => {
+                let mut carried = args.iter().take(2).cloned().collect::<Vec<_>>();
+                carried.push(orbital_core_base::value::Value::string(reply));
+                Ok(Effect::Custom { name: name.clone(), args: carried, key: key.clone(), emit: emit.clone() })
+            }
+            Err(reason) => Err(EffectResult::failed(effect.clone(), &reason)),
+        }
+    }
+
     /// A `runsOn: client` host-port effect on a client: the dispatch hands it to the client host as a `host-ask`
     /// client effect, which answers it. The host's answer is no part of this dispatch, so an effect that routes a
     /// completion (`emit`, a key) has nowhere to deliver it and fails by name.
     pub(super) fn ask_client_host(&self, effect: Effect) -> EffectResult {
+        let effect = match self.with_declared_reply(effect) {
+            Ok(effect) => effect,
+            Err(refused) => return refused,
+        };
         if let Effect::Custom { name, args, .. } = &effect {
             if name == "program/host-ask" {
                 if let Err(reason) = orbital_core_base::host_ask::relayed(args.first()) {
@@ -299,14 +324,7 @@ impl EffectExecutor {
             payload: payload.clone(),
         };
 
-        // Emit works in both environments
-        if let Some(bus) = &self.event_bus {
-            bus.emit(Event::new(event, payload.clone()));
-            debug!(event = event, "Emitted event");
-            EffectResult::executed(effect)
-        } else {
-            EffectResult::noop(effect, "no event bus configured")
-        }
+        EffectResult::noop(effect, "an emit is delivered by the kernel's cascade, not by the executor")
     }
 
     pub(super) fn do_set(&self, path: &orbital_core_base::value::Shared<String>, value: &Value, _ctx: &BindingContext) -> EffectResult {
@@ -406,14 +424,7 @@ impl EffectExecutor {
             return EffectResult::noop(effect, "render-ui is client-only");
         }
 
-        if let Some(handler) = &self.render_handler {
-            match handler.render(slot, content) {
-                Ok(()) => EffectResult::executed(effect),
-                Err(e) => EffectResult::failed(effect, &e),
-            }
-        } else {
-            EffectResult::noop(effect, "no render handler configured")
-        }
+        EffectResult::noop(effect, "render-ui reaches the client as a client effect of the step's response")
     }
 
     pub(super) fn do_navigate(
@@ -433,17 +444,7 @@ impl EffectExecutor {
             return EffectResult::noop(effect, "navigate is client-only");
         }
 
-        if let Some(handler) = &self.navigation_handler {
-            let Some(route) = path.as_str() else {
-                return EffectResult::failed(effect, "navigate: the path is not text");
-            };
-            match handler.navigate(route, params) {
-                Ok(()) => EffectResult::executed(effect),
-                Err(e) => EffectResult::failed(effect, &e),
-            }
-        } else {
-            EffectResult::noop(effect, "no navigation handler configured")
-        }
+        EffectResult::noop(effect, "navigate reaches the client as a client effect of the step's response")
     }
 
     pub(super) fn do_navigate_back(&self) -> EffectResult {
@@ -454,16 +455,7 @@ impl EffectExecutor {
             return EffectResult::noop(effect, "navigate-back is client-only");
         }
 
-        if let Some(handler) = &self.navigation_handler {
-            match handler.navigate_back() {
-                Ok(()) => EffectResult::executed(effect),
-                // A host without a stack is a noop, not a failure — headless
-                // harnesses still count the transition as fired.
-                Err(e) => EffectResult::noop(effect, &e),
-            }
-        } else {
-            EffectResult::noop(effect, "no navigation handler configured")
-        }
+        EffectResult::noop(effect, "navigate-back reaches the client as a client effect of the step's response")
     }
 
     pub(super) fn do_spawn(&self, entity_type: &str, props: &Value) -> EffectResult {
@@ -477,19 +469,12 @@ impl EffectExecutor {
             return EffectResult::noop(effect, "spawn is client-only");
         }
 
-        if let Some(handler) = &self.game_handler {
-            match handler.spawn(entity_type, props) {
-                Ok(id) => EffectResult::executed_with_value(effect, Value::string(id)),
-                Err(e) => EffectResult::failed(effect, &e),
-            }
-        } else {
-            EffectResult::noop(effect, "no game handler configured")
-        }
+        EffectResult::failed(effect, "no host runs spawn")
     }
 
-    pub(super) fn do_despawn(&self, entity_id: &str) -> EffectResult {
+    pub(super) fn do_despawn(&self, entity_id: &Value) -> EffectResult {
         let effect = Effect::Despawn {
-            entity_id: entity_id.to_string(),
+            entity_id: entity_id.clone(),
         };
 
         // Despawn is client/game only
@@ -497,14 +482,7 @@ impl EffectExecutor {
             return EffectResult::noop(effect, "despawn is client-only");
         }
 
-        if let Some(handler) = &self.game_handler {
-            match handler.despawn(entity_id) {
-                Ok(()) => EffectResult::executed(effect),
-                Err(e) => EffectResult::failed(effect, &e),
-            }
-        } else {
-            EffectResult::noop(effect, "no game handler configured")
-        }
+        EffectResult::failed(effect, "no host runs despawn")
     }
 
     pub(super) fn do_log(&self, level: LogLevel, message: &Value, data: Option<&Value>) -> EffectResult {
@@ -587,6 +565,35 @@ mod no_handler_tests {
         let result = EffectExecutor::server().execute(&Effect::CancelCall { key: "k".into() }, &BindingContext::new());
         assert!(result.is_failed(), "{result:?}");
         assert_eq!(result.error.as_deref(), Some("no service handler configured"));
+    }
+
+    #[test]
+    fn a_spawn_or_despawn_on_a_client_fails_typed_because_no_host_runs_them() {
+        let spawn = Effect::Spawn { entity_type: "Enemy".to_string(), props: Value::Null };
+        let despawn = Effect::Despawn { entity_id: Value::string("e1") };
+        for effect in [spawn, despawn] {
+            let result = EffectExecutor::client().execute(&effect, &BindingContext::new());
+            assert!(result.is_failed(), "{result:?}");
+            assert!(result.error.as_deref().is_some_and(|e| e.starts_with("no host runs ")), "{result:?}");
+        }
+    }
+
+    #[test]
+    fn a_client_render_ui_and_navigate_are_carried_as_client_effects_not_run_by_the_executor() {
+        let render = Effect::RenderUi { slot: "main".to_string(), content: Value::Null };
+        let navigate = Effect::Navigate { path: Value::string("/a"), params: None, options: None };
+        for effect in [render, navigate, Effect::NavigateBack] {
+            let result = EffectExecutor::client().execute(&effect, &BindingContext::new());
+            assert!(result.is_noop(), "{result:?}");
+            assert!(format!("{:?}", result.outcome).contains("client effect"), "{result:?}");
+        }
+    }
+
+    #[test]
+    fn control_a_spawn_on_a_server_stays_a_client_only_noop() {
+        let spawn = Effect::Spawn { entity_type: "Enemy".to_string(), props: Value::Null };
+        let result = EffectExecutor::server().execute(&spawn, &BindingContext::new());
+        assert!(result.is_noop(), "{result:?}");
     }
 
     #[test]

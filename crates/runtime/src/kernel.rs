@@ -83,6 +83,9 @@ pub enum EntryError {
     /// A trait the program's `dispatchKernel` lists could not be mounted when the program loaded.
     #[error("dispatchKernel mount: {0}")]
     Mount(String),
+    /// The program arrived as a content hash this receiver does not hold (G-ORBITAL-CORE-083): the sender sends it whole.
+    #[error("{0}")]
+    Program(#[source] orbital_core_base::program_ref::ProgramRefError),
 }
 
 /// Errors returned by the runtime kernel.
@@ -256,6 +259,9 @@ struct CascadeItem {
     /// The viewer a program-session step worked for when it queued this delivery, carried from the keyed row its viewer's
     /// request opened (EXEC-DIST-9): a delivery to a per-session trait steps that viewer's instance.
     asker: Option<Arc<str>>,
+    /// The row the asking viewer's own step ran in when the ask began (EXEC-DIST-9): it travels with the asker, so the
+    /// delivery steps the instance that viewer ran in, not the singleton.
+    asker_row: Option<Arc<str>>,
 }
 
 impl CascadeItem {
@@ -353,7 +359,7 @@ impl SessionMount {
 }
 
 /// Split a leg payload's `_awaitingInit` sidecar (the client's mount) from the payload proper.
-fn take_awaiting_sidecar(payload: Value) -> (Value, Option<HashSet<String>>) {
+pub(crate) fn take_awaiting_sidecar(payload: Value) -> (Value, Option<HashSet<String>>) {
     let Value::Object(mut map) = payload else {
         return (payload, None);
     };
@@ -394,13 +400,14 @@ impl RuntimeKernel {
 
 impl crate::kernel::Turn<'_> {
     /// Whether a listener's `when` guard passes: it reads the context every guard reads (EXEC-STEP-1a), with `source_payload`
-    /// as `@payload`, `from` as `@state`, the dispatch stamp `now` and the viewer `user`. A trait the program does not
-    /// register has no guard to pass.
+    /// as `@payload`, `from` as `@state`, the dispatch stamp `now`, the viewer `user` and the listener's own frame of `row` as
+    /// `@entity` (EXEC-STEP-1). A trait the program does not register has no guard to pass.
     #[allow(clippy::too_many_arguments)]
     fn listen_guard_passes(
         &self,
         guard: &SExpression,
         trait_name: &str,
+        row: &str,
         source_payload: &Value,
         from: &str,
         now: f64,
@@ -413,6 +420,11 @@ impl crate::kernel::Turn<'_> {
         let mut ctx = self.step_context(self.step_facts(&trait_def, from, source_payload.clone(), user, now));
         ctx.from_state = Some(std::sync::Arc::from(from));
         view.apply(&mut ctx);
+        let entity_type = trait_def.linked_entity.as_deref().unwrap_or(trait_name);
+        let entity = self.with_store_ask_id(self.read_trait_entity(trait_name, entity_type, row), row);
+        if !entity.is_null() {
+            ctx.set_entity_shared(entity);
+        }
         matches!(Evaluator::new().evaluate_guard(guard, &ctx), Ok(true))
     }
 }
@@ -513,8 +525,8 @@ pub struct RuntimeKernel {
     /// its keyed rows dropped and not yet reported, the payloads its traits were composed with, who it is signed in as
     /// (EXEC-IDENTITY-1) and the page it opened (EXEC-DIST-15).
     records: Arc<dispatch_scope::ProcessRecords>,
-    /// A store-bound entity's declared `instances`, written through its driver by the next resumable dispatch
-    /// before its first step (EXEC-STORE-4): one create batch per entity.
+    /// A store-bound entity's index and schema ensures, sent to its driver by the next resumable dispatch before its
+    /// first step (EXEC-STORE-6).
     pub(crate) store_seeds:
         Arc<orbital_core_base::sync::Mutex<std::collections::VecDeque<crate::resumable::StoreAsk>>>,
     /// The store asks in flight as calls by reference, and the reads an identical read shares (EXEC-STORE-4, -7).
@@ -773,6 +785,21 @@ impl RuntimeKernel {
             .with_fetch_handler(entity_handler.clone())
             .with_persistence(entity_handler.clone())
             .with_policy_view(TableView::of(&program, |p| &p.entity_policies))
+            .with_host_contracts({
+                let declared = Arc::clone(&program);
+                Arc::new(move |args: &[Value]| {
+                    let snapshot = declared.read();
+                    let expects: Vec<_> = snapshot
+                        .schemas
+                        .values()
+                        .flat_map(|schema| schema.orbitals.iter())
+                        .filter(|orbital| orbital.is_spec())
+                        .flat_map(|orbital| orbital.expects.iter().flatten().cloned())
+                        .collect();
+                    crate::host_contract::HostContracts::from_expects(&expects, Default::default())
+                        .and_then(|contracts| contracts.check_ask_reply_text(args).map_err(|refusal| refusal.message()))
+                })
+            })
             .with_program_streams(Arc::clone(&settings.asks_viewer), Arc::clone(&settings.host_streams));
         // Threaded BEFORE the `Arc` wrap (`EffectExecutor::with_delegate` is a
         // consuming builder) — every client-role kernel is configured with the
@@ -1361,6 +1388,7 @@ use config_forward::*;
 use effect_bindings::*;
 use completion::*;
 pub use dispatch_scope::LocaleGuard;
+pub use identity_session::HostViewer;
 pub use viewer_scope::{SessionEntry, Turn, TurnFrame};
 pub use values::already_delivered_from;
 pub(crate) use values::sexpr_to_value;

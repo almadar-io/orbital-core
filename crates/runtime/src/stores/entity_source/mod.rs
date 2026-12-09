@@ -669,7 +669,7 @@ impl EntitySource for InMemoryEntityCache {
             .get(&key)
             .map(|type_cache| type_cache.values().cloned().collect())
             .unwrap_or_default();
-        tracing::debug!(
+        tracing::trace!(
             target: orbital_core_base::logging::ns::SERVER_DATA,
             entity = %entity_type,
             count = rows.len(),

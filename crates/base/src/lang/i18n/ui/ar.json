@@ -531,6 +531,7 @@
   "eventHandler.when": "عندما",
   "game.goal": "الهدف",
   "game.hint": "تلميح",
+  "game.level": "المستوى {{level}}",
   "game.play": "تشغيل",
   "game.reset": "إعادة تعيين",
   "game.runTests": "تشغيل الاختبارات",

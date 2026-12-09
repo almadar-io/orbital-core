@@ -31,13 +31,74 @@ pub(crate) struct Inbound {
 
 #[derive(Default)]
 pub(crate) struct Deliveries {
-    seen: HashMap<String, HashSet<String>>,
+    seen: HashMap<String, SenderWindow>,
     seq: u64,
+}
+
+/// How many of one sender's dispatches the receiver remembers envelope ids for.
+pub(crate) const ENVELOPE_WINDOW: usize = 1024;
+
+/// What a receiver remembers of one sender: the ids it accepted for its most recent dispatches, and the newest
+/// dispatch sequence it let go of. An envelope from a dispatch at or below that floor is refused as a duplicate.
+#[derive(Default)]
+pub(crate) struct SenderWindow {
+    floor: Option<u64>,
+    ids: std::collections::BTreeMap<u64, HashSet<String>>,
+}
+
+impl SenderWindow {
+    fn admit(&mut self, seq: u64, id: &str) -> bool {
+        if self.floor.is_some_and(|floor| seq <= floor) {
+            return false;
+        }
+        if !self.ids.entry(seq).or_default().insert(id.to_string()) {
+            return false;
+        }
+        while self.ids.len() > ENVELOPE_WINDOW {
+            let Some((oldest, _)) = self.ids.pop_first() else { break };
+            self.floor = Some(oldest);
+        }
+        true
+    }
+
+    fn len(&self) -> usize {
+        self.ids.values().map(HashSet::len).sum()
+    }
+
+    fn release(&mut self, seq: u64, id: &str) {
+        if let Some(ids) = self.ids.get_mut(&seq) {
+            ids.remove(id);
+            if ids.is_empty() {
+                self.ids.remove(&seq);
+            }
+        }
+    }
+}
+
+/// An admitted envelope whose dispatch failed: its id is forgotten, so the sender's retry is admitted, not `Duplicate`.
+#[derive(Clone)]
+pub(crate) struct AdmittedId {
+    deliveries: Arc<RwLock<Deliveries>>,
+    sender: String,
+    seq: u64,
+    id: String,
+}
+
+impl AdmittedId {
+    pub(crate) fn new(deliveries: Arc<RwLock<Deliveries>>, sender: &str, seq: u64, id: &str) -> Self {
+        Self { deliveries, sender: sender.to_string(), seq, id: id.to_string() }
+    }
+
+    pub(crate) fn release(&self) {
+        if let Some(window) = self.deliveries.write().seen.get_mut(&self.sender) {
+            window.release(self.seq, &self.id);
+        }
+    }
 }
 
 impl Deliveries {
     pub(crate) fn seen_count(&self) -> usize {
-        self.seen.values().map(HashSet::len).sum()
+        self.seen.values().map(SenderWindow::len).sum()
     }
 }
 
@@ -226,6 +287,28 @@ impl crate::kernel::Turn<'_> {
         self.deliver_remote_emits(trait_name, false, &mut seed)
     }
 
+    /// A step that runs outside a dispatch unit has no origin to number an envelope with, so an emit whose declared
+    /// listener is placed in another unit cannot be delivered: the step fails naming it, never dropping it silently (G-ORB-326).
+    fn refuse_unoriginated_remote_emits(&self, trait_name: &str, results: &[EffectResult]) -> Option<String> {
+        let source = self.emit_source(trait_name);
+        let undelivered: Vec<&str> = results
+            .iter()
+            .filter_map(|result| match &result.effect {
+                Effect::Emit { event, .. } => Some(event.as_str()),
+                _ => None,
+            })
+            .filter(|event| {
+                self.program().listeners.matching(event, &source).iter().any(|listener| self.is_remote(&listener.orbital))
+            })
+            .collect();
+        (!undelivered.is_empty()).then(|| {
+            format!(
+                "emit of '{}' has a listener placed in another unit, but this step runs outside a dispatch unit and carries no delivery origin, so it was not delivered",
+                undelivered.join("', '")
+            )
+        })
+    }
+
     pub(super) fn deliver_remote_emits(
         &self,
         trait_name: &str,
@@ -233,14 +316,16 @@ impl crate::kernel::Turn<'_> {
         results: &mut [EffectResult],
     ) -> Option<String> {
         let unit = self.config.unit.as_deref()?;
-        let (seq, base, inbound) = {
-            if self.program().placement.is_empty() {
-                return None;
-            }
+        if self.program().placement.is_empty() {
+            return None;
+        }
+        let origin = {
             let scratch = self.scratch();
             let held = scratch.held_origin.read();
-            let held = held.as_ref()?;
-            (held.seq, held.emits, held.inbound.clone())
+            held.as_ref().map(|held| (held.seq, held.emits, held.inbound.clone()))
+        };
+        let Some((seq, base, inbound)) = origin else {
+            return self.refuse_unoriginated_remote_emits(trait_name, results);
         };
         let source = self.emit_source(trait_name);
         let from_orbital = source.orbital.clone()?;
@@ -295,6 +380,7 @@ impl crate::kernel::Turn<'_> {
                     ),
                     causal_id: causal,
                     hop,
+                    seq,
                     listen: listener.guard.as_ref().map(|_| orbital_core_base::envelope::EnvelopeListen { event: event.clone(), payload: payload.clone() }),
                 };
                 ordinal += 1;
@@ -417,7 +503,7 @@ impl crate::kernel::Turn<'_> {
             .seen
             .entry(envelope.from.instance.clone())
             .or_default()
-            .insert(envelope.id.clone());
+            .admit(envelope.seq, &envelope.id);
         if !first {
             return Err(EnvelopeVerdict::Duplicate);
         }
@@ -428,5 +514,33 @@ impl crate::kernel::Turn<'_> {
                 hop: envelope.hop,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    #[test]
+    fn a_senders_window_holds_a_bounded_number_of_dispatches_and_refuses_what_it_let_go_of() {
+        let mut window = SenderWindow::default();
+        for seq in 1..=(ENVELOPE_WINDOW as u64 + 10) {
+            assert!(window.admit(seq, &format!("e{seq}")), "dispatch {seq} is new");
+        }
+        assert_eq!(window.len(), ENVELOPE_WINDOW, "the window keeps only its most recent dispatches");
+        assert!(!window.admit(3, "e3"), "a dispatch the window let go of is a duplicate, not new");
+        assert!(!window.admit(ENVELOPE_WINDOW as u64 + 10, &format!("e{}", ENVELOPE_WINDOW + 10)), "control: a remembered id is a duplicate");
+        assert!(window.admit(ENVELOPE_WINDOW as u64 + 10, "other"), "control: a second envelope of a remembered dispatch is new");
+    }
+
+    // G-ORB-326: an envelope whose dispatch failed is forgotten, so the sender's retry is admitted.
+    #[test]
+    fn a_released_envelope_id_is_admitted_again_and_an_unreleased_one_stays_a_duplicate() {
+        let deliveries: Arc<RwLock<Deliveries>> = Arc::default();
+        let admit = |id: &str| deliveries.write().seen.entry("a".to_string()).or_default().admit(1, id);
+        assert!(admit("e1") && admit("e2"));
+        AdmittedId::new(Arc::clone(&deliveries), "a", 1, "e1").release();
+        assert!(admit("e1"), "the released id is new again");
+        assert!(!admit("e2"), "control: an id never released stays a duplicate");
     }
 }

@@ -894,6 +894,18 @@ mod session_end_tests {
         assert_eq!(kernel.records.read(&SessionKey::Program, |record| record.removed_rows.len()).unwrap_or(0), 0, "the exit was told to the program session's client");
     }
 
+    #[test]
+    fn a_keyed_row_is_gone_once_no_record_holds_an_instance_of_it() {
+        let kernel = rows_kernel();
+        let turn = kernel.program_turn();
+        assert!(turn.keyed_row_gone("C", "r1"), "no record holds the row");
+        let process = turn.row_process("C", "r1").expect("a process");
+        instance_in(&kernel, &process, "C", "r1");
+        assert!(!turn.keyed_row_gone("C", "r1"), "the row's own record holds it");
+        assert!(turn.keyed_row_gone("C", "r2"), "control: another row of the same trait is still gone");
+        assert!(!turn.keyed_row_gone("Src", "r1"), "control: a trait that is not keyed has no rows to be gone");
+    }
+
     fn step_noop(kernel: &RuntimeKernel, trait_name: &str, key: &str) {
         kernel.program_turn().process_event(trait_name, Some(key), "NOOP", orbital_core_base::value::Value::Null).expect("the instance steps");
     }

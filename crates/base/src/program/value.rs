@@ -457,6 +457,14 @@ pub fn exact_int(f: f64) -> Option<i64> {
     (f.fract() == 0.0 && f.abs() <= MAX_EXACT_INT as f64).then_some(f as i64)
 }
 
+/// The value a numeric literal denotes: an int when the literal is exactly one (EXEC-EVAL-11), else a float. Negative zero stays a float.
+pub fn literal_number(f: f64) -> Value {
+    match exact_int(f) {
+        Some(i) if !(i == 0 && f.is_sign_negative()) => Value::Int(i),
+        _ => Value::Number(f),
+    }
+}
+
 /// `i` as the float it exactly is, if it is one.
 pub fn exact_float(i: i64) -> Option<f64> {
     (i.unsigned_abs() <= MAX_EXACT_INT as u64).then_some(i as f64)
@@ -1191,7 +1199,7 @@ impl From<SExpression> for Value {
         match expr {
             SExpression::Null => Value::Null,
             SExpression::Bool(b) => Value::Bool(b),
-            SExpression::Number(n) => Value::Number(n),
+            SExpression::Number(n) => literal_number(n),
             SExpression::String(s) => Value::string(s),
             SExpression::Array(arr) => Value::Array(arr.into_inner().into_iter().map(Value::from).collect()),
             SExpression::Object(obj) => {

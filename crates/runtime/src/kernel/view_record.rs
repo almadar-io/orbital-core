@@ -651,7 +651,7 @@ impl crate::kernel::Turn<'_> {
         let mut written: IndexMap<String, ValueMap> = IndexMap::default();
         let mut gone: Vec<String> = Vec::new();
         for (trait_name, outcome) in outcomes {
-            // A `[program]` trait's row lives in the program session (EXEC-FIELD-3), never in the viewer's record.
+            // A boot trait's row lives in the program session (EXEC-FIELD-3), never in the viewer's record.
             if !outcome.executed || self.program_wide(trait_name) {
                 continue;
             }

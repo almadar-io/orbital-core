@@ -113,6 +113,16 @@ pub(crate) fn unprovided_message(op: &str) -> String {
     unprovided_ask(op).message
 }
 
+/// The refusal of a generic `host/ask` whose contract the host does not answer (EXEC-DIST-13b), worded per contract.
+pub(crate) fn unprovided_contract_message(contract: &str) -> String {
+    match contract {
+        "ClipboardWrite" => format!("no host clipboard is configured for the {contract} contract"),
+        "OpenExternalUrl" => format!("no host browser is configured for the {contract} contract"),
+        "GpuAdapterInfo" => format!("no host graphics adapter reader is configured for the {contract} contract"),
+        _ => format!("no host answers the {contract} contract"),
+    }
+}
+
 pub(super) fn unprovided_ask(op: &str) -> Unprovided {
     let client_run = orbital_core_base::language::registry::try_get_operator(op).is_some_and(|operator| operator.runs_on.as_deref() == Some("client"));
     if orbital_core_base::ir::effects::is_substrate_operator(op) && !client_run {
@@ -127,6 +137,7 @@ pub(super) fn unprovided_ask(op: &str) -> Unprovided {
         _ if op.starts_with("audio/") => format!("no host audio is configured for {op}"),
         "browser/open-file-picker" => format!("no host file picker is configured for {op}"),
         "browser/push-subscribe" => format!("no host push service is configured for {op}"),
+        "browser/camera-capture" | "browser/scan-code" => format!("no host camera is configured for {op}"),
         "browser/page-facts" => NO_PAGE_FACTS_HOST.to_string(),
         "os/fetch" => format!("no browser fetch answers {op} on this host"),
         _ if op.starts_with("kv/") => format!("no browser kv store answers {op} on this host"),

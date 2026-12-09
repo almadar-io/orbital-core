@@ -37,6 +37,9 @@ pub struct Envelope {
     pub payload: Value,
     pub causal_id: String,
     pub hop: u32,
+    /// The sequence of the sender's dispatch that emitted it: monotone per sender, so a receiver dedupes inside a bounded window.
+    #[serde(default)]
+    pub seq: u64,
     /// The emit the receiving listener heard, when that listener has a `when` guard: the receiver judges its own guard
     /// against it before it dispatches (EXEC-QUEUE-9, owner 2026-11-12, G-ORB-325).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -197,6 +200,7 @@ mod tests {
     #[test]
     fn an_envelope_round_trips_and_its_verdicts_are_tagged() {
         let envelope = Envelope {
+            seq: 0,
             id: "i".into(),
             from: InstanceRef {
                 instance: "api".into(),

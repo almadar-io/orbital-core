@@ -595,7 +595,7 @@ fn boot_signer_schema() -> OrbitalSchema {
             "name": "Auth",
             "entity": { "name": "Person", "identity": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "kind", "type": "string" }, { "name": "failedFor", "type": "string" }] },
             "traits": [{
-                "name": "Signer", "owner": "program", "linkedEntity": "Person",
+                "name": "Signer", "linkedEntity": "Person",
                 "listens": [
                     { "event": "SIGN", "triggers": "SIGN_ASKED", "source": { "kind": "orbital", "orbital": "Ui", "trait": "Viewer" } },
                     { "event": "SIGN_OUT", "triggers": "OUT_ASKED", "source": { "kind": "orbital", "orbital": "Ui", "trait": "Viewer" } }],

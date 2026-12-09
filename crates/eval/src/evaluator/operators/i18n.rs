@@ -23,10 +23,23 @@ impl StrictOperator for I18nTOp {
             Some(locale) => Some(locale.text()?.to_string()),
             None => None,
         };
-        let message = match &locale {
-            Some(locale) => ctx.message_in(locale, &key),
-            None => ctx.message(&key),
+        fn lookup<'a>(ctx: &'a BindingContext, locale: &Option<String>, k: &str) -> Option<&'a str> {
+            match locale {
+                Some(locale) => ctx.message_in(locale, k),
+                None => ctx.message(k),
+            }
+        }
+        let plural = match (map.and_then(|m| m.get("count")).and_then(|c| c.as_number()), &locale) {
+            (Some(count), Some(locale)) => Some(orbital_core_base::messages::plural_category(locale, count)),
+            (Some(count), None) => ctx
+                .locale
+                .as_str()
+                .map(|active| orbital_core_base::messages::plural_category(active, count)),
+            (None, _) => None,
         };
+        let message = plural
+            .and_then(|category| lookup(ctx, &locale, &format!("{key}_{category}")))
+            .or_else(|| lookup(ctx, &locale, &key));
         let Some(message) = message else {
             return Ok(Value::Null);
         };
@@ -111,6 +124,18 @@ mod tests {
                 ("ar", &[("home:hi", "مرحبا"), ("home:n", "{{n}} مقالات")]),
             ],
         )
+    }
+
+    #[test]
+    fn a_numeric_count_reads_the_plural_form_of_its_locale_before_the_plain_key() {
+        let c = ctx_all(
+            "sl",
+            &[("sl", &[("a:n", "{{count}} stanj"), ("a:n_one", "{{count}} stanje"), ("a:n_few", "{{count}} stanja")])],
+        );
+        let said = |count: i64| eval_expr(&call(serde_json::json!(["i18n/t", "a:n", { "count": count }])), &c).unwrap();
+        assert_eq!(said(1), Value::string("1 stanje"));
+        assert_eq!(said(3), Value::string("3 stanja"));
+        assert_eq!(said(5), Value::string("5 stanj"), "control: a category with no form reads the plain key");
     }
 
     #[test]

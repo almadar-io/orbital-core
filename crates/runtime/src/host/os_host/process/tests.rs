@@ -167,6 +167,27 @@ fn exit_code_propagates_and_wait_reaps_once() {
     assert_eq!(again.kind, OsErrorKind::Closed);
 }
 
+#[cfg(unix)]
+fn is_still_a_child(pid: i64) -> bool {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let r = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+    r == 0
+}
+
+#[cfg(unix)]
+#[test]
+fn a_child_that_exited_unwaited_is_freed_and_still_waitable() {
+    let (g, h) = (grants(), OsHandles::default());
+    let first = field(&call(&g, &h, OsOp::Spawn, sh("exit 3", &[])).expect("spawn"), "pid");
+    let Value::Number(first_pid) = first.clone() else { panic!("pid is a number") };
+    await_exit(first_pid as i64).expect("the child exits");
+    let second = field(&call(&g, &h, OsOp::Spawn, sh("exit 0", &[])).expect("spawn"), "pid");
+    assert!(!is_still_a_child(first_pid as i64), "the exited child was freed by the next spawn");
+    let done = call(&g, &h, OsOp::Wait, vec![first]).expect("its status is still waitable");
+    assert_eq!(field(&done, "code"), Value::Number(3.0));
+    call(&g, &h, OsOp::Wait, vec![second]).expect("wait");
+}
+
 #[test]
 fn kill_term_ends_a_sleeping_child_with_a_signal() {
     let (g, h) = (grants(), OsHandles::default());

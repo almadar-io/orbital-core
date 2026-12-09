@@ -172,6 +172,7 @@ pub mod digest;
 pub mod jws;
 pub mod color;
 pub mod ease;
+pub mod entity;
 pub mod format;
 pub mod geo;
 pub mod grid;
@@ -206,6 +207,7 @@ pub use digest::*;
 pub use jws::*;
 pub use color::*;
 pub use ease::*;
+pub use entity::*;
 pub use format::*;
 pub use geo::*;
 pub use grid::*;
@@ -599,6 +601,7 @@ operator_dispatch! {
         "format/number" => K::FormatNumberOp,
         "format/percent" => K::FormatPercentOp,
         "format/currency" => K::FormatCurrencyOp,
+        "entity/relations" => K::EntityRelationsOp,
         "i18n/t" => K::I18nTOp,
         "i18n/direction" => K::I18nDirectionOp,
         "format/bytes" => K::FormatBytesOp,
@@ -775,7 +778,7 @@ fn eval_node(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
         // Primitives
         SExpression::Null => Ok(Value::Null),
         SExpression::Bool(b) => Ok(Value::Bool(*b)),
-        SExpression::Number(n) => Ok(Value::Number(*n)),
+        SExpression::Number(n) => Ok(orbital_core_base::value::literal_number(*n)),
 
         // String - may be a binding reference
         SExpression::String(s) => {

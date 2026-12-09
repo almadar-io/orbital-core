@@ -93,7 +93,7 @@ impl RuntimeKernel {
 
     /// The turn of `process`'s mailbox message: it names its process by value and enters nothing on the thread.
     pub(crate) fn message_turn(&self, process: ProcessId) -> Turn<'_> {
-        let context = Arc::new(RunContext::with_scratch(Arc::default()));
+        let context = Arc::new(RunContext::default());
         let mut turn = Turn::born(self, Frame { context, tick: false, detached: false });
         turn.process = Some(process);
         turn
@@ -102,8 +102,8 @@ impl RuntimeKernel {
     /// The turn of a message, started from the context it was born with: a dispatch it starts steps at that instant and in
     /// that locale, in a scratch the message's own.
     pub(crate) fn message_context_turn(&self, context: &Arc<RunContext>) -> Turn<'_> {
-        *context.scratch.dispatch_now.write() = Some(context.now);
-        *context.scratch.dispatch_locale.write() = context.locale.clone();
+        *context.run_scratch().dispatch_now.write() = Some(context.now);
+        *context.run_scratch().dispatch_locale.write() = context.locale.clone();
         self.turn(Arc::clone(context))
     }
 
@@ -117,7 +117,7 @@ impl RuntimeKernel {
         let Some(session) = session else {
             return self.program_turn();
         };
-        let context = Arc::new(RunContext { session: Some(Arc::from(session)), ..RunContext::with_scratch(Arc::default()) });
+        let context = Arc::new(RunContext { session: Some(Arc::from(session)), ..RunContext::default() });
         Turn::born(self, Frame { context, tick: false, detached: false })
     }
 
@@ -153,7 +153,7 @@ impl RuntimeKernel {
     /// A host's turn in the program session, with a fresh scratch (P-058 step 11 port step 2b): a host names the program
     /// session by value, as it names a tab's with [`Self::host_turn`].
     pub fn program_turn(&self) -> Turn<'_> {
-        let context = Arc::new(RunContext::with_scratch(Arc::default()));
+        let context = Arc::new(RunContext::default());
         Turn::born(self, Frame { context, tick: false, detached: false })
     }
 }
@@ -244,9 +244,9 @@ impl<'k> Turn<'k> {
         let detached = self.thread_detached();
         let outer = self.scratch();
         let seam = !context.seam && self.on_seam();
-        let inherits = !Arc::ptr_eq(&outer, &context.scratch);
-        let context = if seam || inherits { Arc::new(RunContext { seam: seam || context.seam, scratch: outer, ..context.copied() }) } else { context };
-        let scratch = Arc::clone(&context.scratch);
+        let inherits = !Arc::ptr_eq(&outer, context.run_scratch());
+        let context = if seam || inherits { Arc::new(RunContext { seam: seam || context.seam, scratch: std::sync::OnceLock::from(outer), ..context.copied() }) } else { context };
+        let scratch = Arc::clone(context.run_scratch());
         self.kernel.enter_scratch(&scratch);
         let mut frames = self.frames.borrow_mut();
         let depth = frames.len();
@@ -297,6 +297,11 @@ impl<'k> Turn<'k> {
         self.innermost(|frame| frame.context.asker.clone())
     }
 
+    /// The row that viewer's own step ran in, carried with [`Self::thread_asker`].
+    pub(crate) fn thread_asker_row(&self) -> Option<Arc<str>> {
+        self.innermost(|frame| frame.context.asker_row.clone())
+    }
+
     /// Who asked for the work this turn runs: the session it is in, else the viewer its program-session step works for.
     pub fn asking_session(&self) -> Option<Arc<str>> {
         self.thread_session().or_else(|| self.thread_asker())
@@ -344,7 +349,7 @@ impl<'k> Turn<'k> {
 
     /// What the work this turn steps writes while it runs.
     pub(crate) fn scratch(&self) -> Arc<RunScratch> {
-        self.innermost(|frame| Arc::clone(&frame.context.scratch))
+        self.innermost(|frame| Arc::clone(frame.context.run_scratch()))
     }
 
     /// Step in this turn's context changed by `change` until the guard drops.
@@ -408,6 +413,11 @@ impl<'k> Turn<'k> {
     /// Who asked for the program-session step this turn runs, until the guard drops.
     pub(crate) fn enter_asker(&self, asker: Option<Arc<str>>) -> TurnFrame<'_> {
         self.enter_changed(false, |context| context.asker = asker)
+    }
+
+    /// The row the asking viewer's own step ran in, until the guard drops.
+    pub(crate) fn enter_asker_row(&self, row: Option<Arc<str>>) -> TurnFrame<'_> {
+        self.enter_changed(false, |context| context.asker_row = row)
     }
 
     /// Step work that belongs to no viewer until the guard drops (EXEC-STORE-4, EXEC-IDENTITY-1).

@@ -149,3 +149,15 @@ fn control_a_leg_whose_effects_touch_only_browser_rows_stays_in_the_browser() {
     assert_eq!(wire.server_legs.len(), 1, "the persist leaves as a leg");
     assert_eq!(wire.server_legs[0].leg.residence, Some(LegResidence::Browser), "browser-stored rows run against the browser store");
 }
+
+#[test]
+fn every_leg_a_client_kernel_posts_names_its_residence() {
+    for schema in [program(), drafting_program()] {
+        let browser = EmbeddedKernel::new(schema, "tab").unwrap();
+        let wire = browser.dispatch("Page", None, "CHECK", Value::Null).unwrap();
+        assert!(!wire.server_legs.is_empty());
+        for posted in &wire.server_legs {
+            assert!(posted.leg.residence.is_some(), "a residence-routed host cannot place a leg with none: {:?}", posted.leg);
+        }
+    }
+}

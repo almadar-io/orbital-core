@@ -159,7 +159,7 @@ impl RuntimeKernel {
         to: crate::kernel::viewer_dispatch::PostTo,
     ) -> crate::kernel::viewer_dispatch::ViewerReply {
         use crate::kernel::viewer_dispatch::{DispatchStart, ViewerDispatch, ViewerReply};
-        let crate::kernel::viewer_dispatch::RouteMount { route, crumb, seeds, entity_id, payload } = mount;
+        let crate::kernel::viewer_dispatch::RouteMount { route, crumb, seeds, entity_id, payload, locale } = mount;
         let payload = by.mount_payload(route.as_deref(), &seeds, payload);
         if let Err(error) = self.require_payload(seeds.iter().map(|s| (s.r#trait.as_str(), s.event.as_str())), &payload) {
             return ViewerReply::answered(Err(error.into()));
@@ -177,7 +177,7 @@ impl RuntimeKernel {
             })
         };
         let post = |start: DispatchStart, lineage: Option<Arc<super::mount_barrier::MountLineage>>, announces: bool| {
-            let dispatch = ViewerDispatch::new(client_id.clone(), lineage, start);
+            let dispatch = ViewerDispatch::new(client_id.clone(), lineage, start).in_locale(locale.as_deref());
             let dispatch = if announces { dispatch.announcing() } else { dispatch };
             by.post_dispatch(match route.as_deref() { Some(route) => dispatch.routing(route), None => dispatch }, to)
         };
@@ -203,7 +203,7 @@ impl RuntimeKernel {
                     };
                     announce_lineage.when_settled(Box::new(move || {
                         drop(announcing);
-                        pool.resend(&resend, match route.as_deref() { Some(route) => ViewerDispatch::new(client_id, lineage, seeding).routing(route), None => ViewerDispatch::new(client_id, lineage, seeding) }).when_ready(move |seeded| {
+                        pool.resend(&resend, match route.as_deref() { Some(route) => ViewerDispatch::new(client_id, lineage, seeding).in_locale(locale.as_deref()).routing(route), None => ViewerDispatch::new(client_id, lineage, seeding).in_locale(locale.as_deref()) }).when_ready(move |seeded| {
                             outer.send(seeded.map(|seeded| announced.into_iter().chain(seeded).collect()));
                         });
                     }));
@@ -1857,7 +1857,7 @@ mod dispatch_peak_tests {
               "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Desk" }] }] },
             { "name": "Rows",
               "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-              "traits": [{ "name": "RowsDriver", "owner": "program", "linkedEntity": "Mirror",
+              "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
                   "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
                       "events": [{ "key": "ROW_READ", "name": "ROW_READ" }],
                       "transitions": [{ "from": "ready", "to": "ready", "event": "ROW_READ",

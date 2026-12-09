@@ -47,10 +47,10 @@ fn exec_eval_1_an_operand_count_outside_the_declared_arity_is_an_error() {
 #[test]
 fn exec_eval_1_an_operator_reading_a_wrong_kind_argument_raises_a_type_mismatch() {
     let mismatch = |expected: &str, actual: &str| Err(format!("Evaluation error: Type mismatch: expected {expected}, got {actual}"));
-    assert_eq!(eval(json!(["str/upper", 5])), mismatch("string", "number"));
+    assert_eq!(eval(json!(["str/upper", 5])), mismatch("string", "int"));
     assert_eq!(eval(json!(["math/abs", "5"])), mismatch("number", "string"));
-    assert_eq!(eval(json!(["<", true, 5])), mismatch("number", "boolean"), "ordering across kinds is an error");
-    assert_eq!(eval(json!(["array/flatten", [[1], 5]])), mismatch("array", "number"), "an element the operator reads as a list");
+    assert_eq!(eval(json!(["<", true, 5])), mismatch("int", "boolean"), "ordering across kinds is an error");
+    assert_eq!(eval(json!(["array/flatten", [[1], 5]])), mismatch("array", "int"), "an element the operator reads as a list");
     assert_eq!(eval(json!(["str/upper", "a"])), Ok(Value::from("A")), "control: the kind the operator reads");
     assert_eq!(eval(json!(["math/abs", -5])), Ok(Value::Number(5.0)), "control: the kind the operator reads");
     assert_eq!(eval(json!(["=", 1, "1"])), Ok(Value::Bool(false)), "control: no operator reads a kind here, so nothing is refused (structural equality)");

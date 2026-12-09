@@ -239,7 +239,7 @@ fn a_server_listener_a_client_step_reaches_in_the_fold_is_posted() {
         .collect();
     assert_eq!(legs.len(), 1, "the ask a client step made in the fold reaches the host");
     assert_eq!(legs[0].leg.event, "LOAD");
-    assert_eq!(serde_json::to_value(&legs[0].leg.payload).unwrap(), json!({ "page": 2.0 }));
+    assert_eq!(serde_json::to_value(&legs[0].leg.payload).unwrap(), json!({ "page": 2 }));
 }
 
 /// The http client's shape: the host's `Client` hands bytes (`FRAME`) to the client-run `Framer`, whose `DRAINED`

@@ -72,7 +72,7 @@ fn program() -> OrbitalSchema {
         "name": "Back",
         "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "sum", "type": "number", "default": 0 }, { "name": "count", "type": "number", "default": 0 }] },
         "traits": [
-            { "name": "Line", "owner": "program", "linkedEntity": "Job",
+            { "name": "Line", "linkedEntity": "Job",
               "emits": [{ "event": "DONE", "scope": "external", "payloadSchema": [{ "name": "sum", "type": "number" }] }, { "event": "TALLY", "scope": "external" }],
               "listens": [
                   { "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": view },
@@ -83,7 +83,7 @@ fn program() -> OrbitalSchema {
                   { "from": "idle", "to": "asking", "event": "ASKW", "effects": [["os/wait", 7, { "key": "w2", "emit": { "success": "WAITED" } }]] },
                   { "from": "asking", "to": "idle", "event": "WAITED", "effects": [["emit", "TALLY", {}]] },
                   { "from": "idle", "to": "idle", "event": "PUSHED", "effects": [["set", "@entity.sum", "@payload.n"]] }] } },
-            { "name": "Counter", "owner": "program", "linkedEntity": "Job",
+            { "name": "Counter", "linkedEntity": "Job",
               "emits": [{ "event": "BUMPED", "scope": "external", "payloadSchema": [{ "name": "count", "type": "number" }] }, { "event": "PUSH", "scope": "external", "payloadSchema": [key, n] }],
               "listens": [
                   { "event": "BUMP", "triggers": "BUMP", "source": view },
@@ -245,10 +245,10 @@ fn a_viewers_answer_on_its_session_kernel_calls_the_row_and_the_singleton_it_rea
     assert!(ran.1.is_ok(), "the answer failed: {ran:?}");
     assert_eq!(ran, twin_ran, "the called answer's steps differ from one kernel stepping them in place");
     for kernel in [&served.kernel, &twin.kernel] {
-        assert_eq!(field(kernel, None, "Line", Some("k1"), "sum"), json!(6.0));
-        assert_eq!(field(kernel, None, "Counter", None, "count"), json!(1.0));
-        assert_eq!(field(kernel, Some("s1"), "View", None, "seen"), json!(6.0), "the viewer saw what the row reported");
-        assert_eq!(field(kernel, Some("s1"), "View", None, "count"), json!(1.0), "the viewer saw what the singleton reported");
+        assert_eq!(field(kernel, None, "Line", Some("k1"), "sum"), json!(6));
+        assert_eq!(field(kernel, None, "Counter", None, "count"), json!(1));
+        assert_eq!(field(kernel, Some("s1"), "View", None, "seen"), json!(6), "the viewer saw what the row reported");
+        assert_eq!(field(kernel, Some("s1"), "View", None, "count"), json!(1), "the viewer saw what the singleton reported");
     }
 }
 
@@ -269,8 +269,8 @@ fn a_rows_answer_on_its_row_kernel_calls_the_programs_singleton() {
     assert!(ran.1.is_ok(), "the answer failed: {ran:?}");
     assert_eq!(ran, twin_ran, "the called answer's steps differ from one kernel stepping them in place");
     for kernel in [&served.kernel, &twin.kernel] {
-        assert_eq!(field(kernel, None, "Counter", None, "count"), json!(1.0));
-        assert_eq!(field(kernel, Some("s1"), "View", None, "count"), json!(1.0), "the viewer saw what the singleton reported");
+        assert_eq!(field(kernel, None, "Counter", None, "count"), json!(1));
+        assert_eq!(field(kernel, Some("s1"), "View", None, "count"), json!(1), "the viewer saw what the singleton reported");
     }
 }
 
@@ -282,7 +282,7 @@ fn control_the_programs_detached_answer_still_sends_to_the_rows_owner() {
     let asked = ask(&served, None, "Counter", "PROGASK", json!({}));
     let ran = answer_and_wait(&served, asked);
     assert!(ran.1.is_ok(), "the answer failed: {ran:?}");
-    until("the row's owner stepped the message", || field(&served.kernel, None, "Line", Some("k7"), "sum") == json!(2.0) && !served.kernel.owner_work_in_flight());
+    until("the row's owner stepped the message", || field(&served.kernel, None, "Line", Some("k7"), "sum") == json!(2) && !served.kernel.owner_work_in_flight());
     assert!(passed_with(&schedule, ":message:call:").is_empty(), "a detached answer made a call: {:?}", schedule.passed());
     assert_eq!(passed_with(&schedule, ":message:deliver:Line:").len(), 1, "the row's delivery was not sent: {:?}", schedule.passed());
     until("nothing is kept", || at_baseline(&served.kernel));
@@ -299,7 +299,7 @@ fn an_answer_whose_callee_crashes_ends_with_the_crash_and_the_owners_go_on() {
     until("nothing is kept after the crash", || at_baseline(&served.kernel));
     let (_, next) = answer_and_wait(&served, ask(&served, Some("s1"), "View", "ASK", json!({})));
     assert!(next.is_ok(), "the next answer did not run: {next:?}");
-    assert_eq!(field(&served.kernel, None, "Counter", None, "count"), json!(1.0), "the program's kernel did not serve its next call");
+    assert_eq!(field(&served.kernel, None, "Counter", None, "count"), json!(1), "the program's kernel did not serve its next call");
     until("nothing is kept", || at_baseline(&served.kernel));
 }
 
@@ -385,7 +385,7 @@ fn a_session_ended_while_its_answer_waits_on_a_call_ends_after_the_answer() {
     assert_eq!(ran.0, "WAITED");
     assert!(ran.1.is_ok(), "the answer did not run whole: {ran:?}");
     assert!(served.kernel.session_ended("s1"));
-    assert_eq!(field(&served.kernel, None, "Counter", None, "count"), json!(1.0), "the call reached the singleton once");
+    assert_eq!(field(&served.kernel, None, "Counter", None, "count"), json!(1), "the call reached the singleton once");
     until("nothing is kept", || at_baseline(&served.kernel));
 }
 
@@ -418,9 +418,9 @@ fn on_one_picking_thread_a_viewers_answer_parks_on_its_calls_to_the_row_and_the_
     let twin_ran = answer_and_wait(&twin, ask(&twin, Some("s1"), "View", "ASK", json!({})));
     assert_eq!(ran, twin_ran, "the parked answer's steps differ from one kernel stepping them in place");
     for kernel in [&served.kernel, &twin.kernel] {
-        assert_eq!(field(kernel, None, "Line", Some("k1"), "sum"), json!(6.0));
-        assert_eq!(field(kernel, None, "Counter", None, "count"), json!(1.0));
-        assert_eq!(field(kernel, Some("s1"), "View", None, "seen"), json!(6.0), "the viewer saw what the row reported");
+        assert_eq!(field(kernel, None, "Line", Some("k1"), "sum"), json!(6));
+        assert_eq!(field(kernel, None, "Counter", None, "count"), json!(1));
+        assert_eq!(field(kernel, Some("s1"), "View", None, "seen"), json!(6), "the viewer saw what the row reported");
     }
 }
 
@@ -440,6 +440,6 @@ fn on_one_picking_thread_a_rows_answer_parks_on_its_call_to_the_programs_singlet
     let twin_ran = answer_and_wait(&twin, ask(&twin, Some("s1"), "View", "ASKROW", json!({ "key": "k5" })));
     assert_eq!(ran, twin_ran, "the parked answer's steps differ from one kernel stepping them in place");
     for kernel in [&served.kernel, &twin.kernel] {
-        assert_eq!(field(kernel, None, "Counter", None, "count"), json!(1.0));
+        assert_eq!(field(kernel, None, "Counter", None, "count"), json!(1));
     }
 }

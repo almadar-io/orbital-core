@@ -43,6 +43,23 @@ pub enum SExpression {
     Object(crate::value::Shared<SObject>),
 }
 
+impl SExpression {
+    /// Releases the tree on a heap work list instead of the stack, so a tree nested to the parse bound drops on any
+    /// thread. A list or record another handle still holds is only released here, its holder frees it.
+    pub fn drop_deep(self) {
+        let mut pending = vec![self];
+        while let Some(node) = pending.pop() {
+            match node {
+                SExpression::Array(items) if !crate::value::Shared::is_shared(&items) => pending.extend(items.into_inner()),
+                SExpression::Object(fields) if !crate::value::Shared::is_shared(&fields) => {
+                    pending.extend(fields.into_inner().into_values());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Written as the JSON it reads from; inside `def_refs::to_vec_with_defs` a shared list or record after its first
 /// occurrence is written as a `$def` reference.
 impl Serialize for SExpression {
@@ -52,7 +69,12 @@ impl Serialize for SExpression {
         let (at, shared) = match self {
             SExpression::Null => return serializer.serialize_unit(),
             SExpression::Bool(b) => return serializer.serialize_bool(*b),
-            SExpression::Number(n) => return serializer.serialize_f64(*n),
+            SExpression::Number(n) => {
+                return match crate::value::literal_number(*n) {
+                    crate::value::Value::Int(i) => serializer.serialize_i64(i),
+                    _ => serializer.serialize_f64(*n),
+                }
+            }
             SExpression::String(s) => return serializer.serialize_str(s),
             SExpression::Array(items) => (crate::value::Shared::as_ptr(items) as usize, crate::value::Shared::is_shared(items)),
             SExpression::Object(fields) => (crate::value::Shared::as_ptr(fields) as usize, crate::value::Shared::is_shared(fields)),

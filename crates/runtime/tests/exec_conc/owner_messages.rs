@@ -86,7 +86,7 @@ fn rows_program() -> OrbitalSchema {
         "name": "Work",
         "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
         "traits": [
-            { "name": "Desk", "owner": "program", "linkedEntity": "Job",
+            { "name": "Desk", "linkedEntity": "Job",
               "emits": [{ "event": "ONE", "scope": "external", "payloadSchema": key },
                         { "event": "TWO", "scope": "external", "payloadSchema": key },
                         { "event": "WAKE", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }, { "name": "target", "type": "string" }] },
@@ -96,12 +96,12 @@ fn rows_program() -> OrbitalSchema {
                   { "from": "idle", "to": "idle", "event": "SEND_TWO", "effects": [["emit", "TWO", { "key": "@payload.key" }]] },
                   { "from": "idle", "to": "idle", "event": "RELAY", "effects": [["emit", "WAKE", { "key": "@payload.key", "target": "@payload.target" }]] },
                   { "from": "idle", "to": "idle", "event": "STAMP", "effects": [["emit", "STAMPED", { "key": "@payload.key", "at": "@now" }]] }] } },
-            { "name": "Relay", "owner": "program", "linkedEntity": "Job",
+            { "name": "Relay", "linkedEntity": "Job",
               "emits": [{ "event": "TWO_R", "scope": "external", "payloadSchema": key }],
               "listens": [{ "event": "WAKE", "triggers": "WAKE", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                   { "from": "idle", "to": "idle", "event": "WAKE", "effects": [["emit", "TWO_R", { "key": "@payload.target" }]] }] } },
-            { "name": "Line", "owner": "program", "linkedEntity": "Job",
+            { "name": "Line", "linkedEntity": "Job",
               "listens": [
                   { "event": "ONE", "triggers": "ONE", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } },
                   { "event": "TWO", "triggers": "TWO", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } },
@@ -272,12 +272,12 @@ fn asking_rows_program() -> OrbitalSchema {
         "name": "Work",
         "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
         "traits": [
-            { "name": "Desk", "owner": "program", "linkedEntity": "Job",
+            { "name": "Desk", "linkedEntity": "Job",
               "emits": [{ "event": "ASK", "scope": "external", "payloadSchema": key }, { "event": "POKE", "scope": "external", "payloadSchema": key }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                   { "from": "idle", "to": "idle", "event": "SEND_ASK", "effects": [["emit", "ASK", { "key": "@payload.key" }]] },
                   { "from": "idle", "to": "idle", "event": "SEND_POKE", "effects": [["emit", "POKE", { "key": "@payload.key" }]] }] } },
-            { "name": "Line", "owner": "program", "linkedEntity": "Job",
+            { "name": "Line", "linkedEntity": "Job",
               "listens": [
                   { "event": "ASK", "triggers": "ASK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } },
                   { "event": "POKE", "triggers": "POKE", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
@@ -653,7 +653,7 @@ fn asker_rows_program() -> OrbitalSchema {
           "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }] },
         { "name": "Work",
           "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-          "traits": [{ "name": "Line", "owner": "program", "linkedEntity": "Job",
+          "traits": [{ "name": "Line", "linkedEntity": "Job",
               "listens": [{ "event": "HIT", "triggers": "HIT", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "alice" }, { "name": "other" }], "transitions": [
                   { "from": "idle", "to": "alice", "event": "HIT", "guard": ["=", "@user.id", "alice"] },
@@ -705,11 +705,11 @@ fn rally_program() -> OrbitalSchema {
         "name": "Work",
         "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "hits", "type": "number", "default": -1 }] },
         "traits": [
-            { "name": "Desk", "owner": "program", "linkedEntity": "Job",
+            { "name": "Desk", "linkedEntity": "Job",
               "emits": [{ "event": "SERVE", "scope": "external", "payloadSchema": ball }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                   { "from": "idle", "to": "idle", "event": "SERVE_BALL", "effects": [["emit", "SERVE", { "ping": "@payload.ping", "pong": "@payload.pong", "n": 0 }]] }] } },
-            { "name": "Ping", "owner": "program", "linkedEntity": "Job",
+            { "name": "Ping", "linkedEntity": "Job",
               "emits": [{ "event": "HIT", "scope": "external", "payloadSchema": ball }],
               "listens": [
                   { "event": "SERVE", "triggers": "BALL", "key": "@payload.ping", "source": { "kind": "trait", "trait": "Desk" } },
@@ -717,7 +717,7 @@ fn rally_program() -> OrbitalSchema {
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "ran_out" }], "transitions": [
                   { "from": "idle", "to": "idle", "event": "BALL", "guard": ["<", "@payload.n", RALLY], "effects": [hit, next("HIT")] },
                   { "from": "idle", "to": "ran_out", "event": "BALL", "guard": [">=", "@payload.n", RALLY], "effects": [hit] }] } },
-            { "name": "Pong", "owner": "program", "linkedEntity": "Job",
+            { "name": "Pong", "linkedEntity": "Job",
               "emits": [{ "event": "BACK", "scope": "external", "payloadSchema": ball }],
               "listens": [{ "event": "HIT", "triggers": "BALL", "key": "@payload.pong", "source": { "kind": "trait", "trait": "Ping" } }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
@@ -815,12 +815,12 @@ fn postponing_program() -> OrbitalSchema {
         "name": "Work",
         "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
         "traits": [
-            { "name": "Desk", "owner": "program", "linkedEntity": "Job",
+            { "name": "Desk", "linkedEntity": "Job",
               "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": key }, { "event": "OPEN", "scope": "external", "payloadSchema": key }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                   { "from": "idle", "to": "idle", "event": "SEND_WORK", "effects": [["emit", "WORK", { "key": "@payload.key" }]] },
                   { "from": "idle", "to": "idle", "event": "SEND_OPEN", "effects": [["emit", "OPEN", { "key": "@payload.key" }]] }] } },
-            { "name": "Line", "owner": "program", "linkedEntity": "Job",
+            { "name": "Line", "linkedEntity": "Job",
               "listens": [listen("WORK"), listen("OPEN")],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "ready" }, { "name": "done" }], "transitions": [
                   { "from": "idle", "to": "ready", "event": "OPEN" },
@@ -900,12 +900,12 @@ fn asker_chain_program() -> OrbitalSchema {
         { "name": "Work",
           "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
           "traits": [
-            { "name": "Line", "owner": "program", "linkedEntity": "Job",
+            { "name": "Line", "linkedEntity": "Job",
               "emits": [{ "event": "NEXT", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
               "listens": [{ "event": "HIT", "triggers": "HIT", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "passed" }], "transitions": [
                   { "from": "idle", "to": "passed", "event": "HIT", "effects": [["emit", "NEXT", { "key": "@payload.key" }]] }] } },
-            { "name": "Then", "owner": "program", "linkedEntity": "Job",
+            { "name": "Then", "linkedEntity": "Job",
               "listens": [{ "event": "NEXT", "triggers": "NEXT", "key": "@payload.key", "source": { "kind": "trait", "trait": "Line" } }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "alice" }, { "name": "other" }], "transitions": [
                   { "from": "idle", "to": "alice", "event": "NEXT", "guard": ["=", "@user.id", "alice"] },

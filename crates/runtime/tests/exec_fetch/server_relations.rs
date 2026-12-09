@@ -1,13 +1,11 @@
-// `fetch … { include }` hydrates relations (a self-relation as a whole tree that stops at a repeated
-// ancestor) and a server `render-ui` ships `relationsData` for the relation fields its form / detail /
-// column-bearing nodes list. JS twins: `populate-self-relation-depth`, `populate-relations-auxiliary-entity`,
-// `relation-options-injection` in `almadar-runtime/test`.
+// EXEC-FETCH-6 (P-074): `fetch … { include }` is retired and fails loudly, and a fetch without it returns ids
+// (std-relation-include attaches related rows). The kernel injects no relation options: a form asks for its own (EXEC-FETCH-7).
 
 use orbital_core_base::json_value::from_json_value;
 use std::sync::Arc;
 use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
 use orbital_core_runtime::resumable::{IoAnswer, IoReply, IoRequest};
-use {orbital_core_runtime::effects::response::{EventRequest, EventResponse}, orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::value::Value};
+use {orbital_core_runtime::effects::response::{EventRequest, EventResponse}, orbital_core_base::schema::types::OrbitalSchema};
 use serde_json::{json, Value as Json};
 use std::collections::HashMap;
 
@@ -82,41 +80,13 @@ fn drive(
     }
 }
 
-fn load(note_is_primary: bool, notes: Vec<Json>) -> Json {
+fn failed_load(note_is_primary: bool) -> Vec<String> {
     let server = EmbeddedServer::new(notes_schema(note_is_primary)).unwrap();
-    let store = Store::from([("Note".to_string(), notes)]);
-    let request = EventRequest {
-        event: "LOAD".to_string(),
-        target_trait: Some("NoteList".to_string()),
-        ..Default::default()
-    };
+    let store = Store::from([("Note".to_string(), vec![note("c", "child", &[]), note("t", "top", &["c"])])]);
+    let request = EventRequest { event: "LOAD".to_string(), target_trait: Some("NoteList".to_string()), ..Default::default() };
     let response = drive(&server, "NotesOrbital", request, &store);
-    let loaded = response
-        .emitted_events
-        .iter()
-        .find(|e| e.event == "NotesLoaded")
-        .and_then(|e| e.payload.clone())
-        .expect("NotesLoaded");
-    serde_json::to_value(loaded.get_path("data").unwrap()).unwrap()
-}
-
-/// `row` as `{ content, replies: [tree…] }`.
-fn tree(row: &Json) -> Json {
-    let replies: Vec<Json> = row["replies"]
-        .as_array()
-        .map(|rs| rs.iter().filter(|r| r.is_object()).map(tree).collect())
-        .unwrap_or_default();
-    json!({ "content": row["content"], "replies": replies })
-}
-
-fn top(rows: &Json, content: &str) -> Json {
-    tree(
-        rows.as_array()
-            .unwrap()
-            .iter()
-            .find(|r| r["content"] == json!(content))
-            .unwrap(),
-    )
+    assert!(response.emitted_events.iter().all(|e| e.event != "NotesLoaded"), "no rows were delivered");
+    response.effect_results.iter().flatten().filter(|r| !r.success).filter_map(|r| r.error.clone()).chain(response.error.clone()).collect()
 }
 
 fn note(id: &str, content: &str, replies: &[&str]) -> Json {
@@ -124,59 +94,11 @@ fn note(id: &str, content: &str, replies: &[&str]) -> Json {
 }
 
 #[test]
-fn a_reply_to_a_reply_is_loaded_under_its_parent() {
-    let rows = load(
-        true,
-        vec![
-            note("g", "grandchild", &[]),
-            note("c", "child", &["g"]),
-            note("t", "top", &["c"]),
-        ],
-    );
-    assert_eq!(
-        top(&rows, "top"),
-        json!({ "content": "top", "replies": [{ "content": "child", "replies": [{ "content": "grandchild", "replies": [] }] }] })
-    );
-}
-
-#[test]
-fn control_a_one_level_reply_is_loaded_as_before() {
-    let rows = load(
-        true,
-        vec![note("c", "child", &[]), note("t", "top", &["c"])],
-    );
-    assert_eq!(
-        top(&rows, "top"),
-        json!({ "content": "top", "replies": [{ "content": "child", "replies": [] }] })
-    );
-}
-
-#[test]
-fn a_cycle_stops_at_the_repeated_ancestor_and_stays_serializable() {
-    let rows = load(true, vec![note("a", "a", &["b"]), note("b", "b", &["a"])]);
-    assert!(serde_json::to_string(&rows).is_ok());
-    assert_eq!(
-        top(&rows, "a"),
-        json!({ "content": "a", "replies": [{ "content": "b", "replies": [] }] })
-    );
-}
-
-#[test]
-fn a_post_listing_itself_as_a_reply_hydrates_no_replies() {
-    let rows = load(true, vec![note("a", "a", &["a"])]);
-    assert_eq!(top(&rows, "a"), json!({ "content": "a", "replies": [] }));
-}
-
-#[test]
-fn an_auxiliary_entitys_self_relation_is_hydrated_to_rows() {
-    let rows = load(
-        false,
-        vec![note("c", "a reply", &[]), note("t", "top", &["c"])],
-    );
-    assert_eq!(
-        top(&rows, "top"),
-        json!({ "content": "top", "replies": [{ "content": "a reply", "replies": [] }] })
-    );
+fn p_074_a_fetch_carrying_include_fails_naming_the_retired_mechanism() {
+    for primary in [true, false] {
+        let errors = failed_load(primary);
+        assert!(errors.iter().any(|e| e.contains("P-074") && e.contains("std-relation-include")), "{errors:?}");
+    }
 }
 
 #[test]
@@ -208,7 +130,12 @@ fn control_a_fetch_without_include_leaves_ids() {
     assert_eq!(t["replies"], json!(["c"]));
 }
 
+
 fn editor_schema(display: Option<&str>) -> OrbitalSchema {
+    editor_schema_with(display, json!({ "type": "form-section", "mode": "edit", "fields": ["title", "assignee"] }))
+}
+
+fn editor_schema_with(display: Option<&str>, form: Json) -> OrbitalSchema {
     let relation = match display {
         Some(field) => json!({ "entity": "Staff", "cardinality": "one", "display": field }),
         None => json!({ "entity": "Staff", "cardinality": "one" }),
@@ -230,7 +157,7 @@ fn editor_schema(display: Option<&str>) -> OrbitalSchema {
                       "states": [{ "name": "idle", "isInitial": true }],
                       "transitions": [{ "from": "idle", "to": "idle", "event": "OPEN",
                           "effects": [["render-ui", "modal", { "type": "stack", "children": [
-                              { "type": "form-section", "mode": "edit", "fields": ["title", "assignee"] },
+                              form,
                               { "type": "detail-panel", "fields": [{ "key": "title" }, { "key": "assignee" }] },
                               { "type": "table-view", "columns": [{ "key": "title" }, { "key": "assigneeCol", "field": "assignee" }] }
                           ] }]]}]
@@ -249,62 +176,6 @@ fn staff() -> Store {
             json!({ "id": "s2", "title": "Grace" }),
         ],
     )])
-}
-
-fn open(display: Option<&str>) -> Json {
-    let server = EmbeddedServer::new(editor_schema(display)).unwrap();
-    let request = EventRequest {
-        event: "OPEN".to_string(),
-        target_trait: Some("editor".to_string()),
-        ..Default::default()
-    };
-    let response = drive(&server, "TaskOrbital", request, &staff());
-    serde_json::to_value(response.client_effects()[0].clone()).unwrap()
-}
-
-#[test]
-fn form_detail_and_column_nodes_carry_the_relation_options_labelled_by_the_declared_display_field() {
-    let render = open(Some("name"));
-    let children = render[2]["children"].as_array().unwrap();
-    for node in children {
-        assert_eq!(
-            node["relationsData"]["assignee"],
-            json!([{ "value": "s1", "label": "Ada" }, { "value": "s2", "label": "s2" }]),
-            "{node}"
-        );
-    }
-    assert!(children[2]["relationsData"].get("assigneeCol").is_none());
-}
-
-#[test]
-fn control_a_relation_without_a_declared_display_field_is_labelled_by_the_record_id_never_a_guessed_field() {
-    let render = open(None);
-    for node in render[2]["children"].as_array().unwrap() {
-        assert_eq!(
-            node["relationsData"]["assignee"],
-            json!([{ "value": "s1", "label": "s1" }, { "value": "s2", "label": "s2" }]),
-            "{node}"
-        );
-    }
-}
-
-#[test]
-fn edge_the_display_field_is_read_from_the_target_row_whatever_its_name() {
-    let render = open(Some("title"));
-    let labels: Vec<_> = render[2]["children"][0]["relationsData"]["assignee"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|o| o["label"].clone())
-        .collect();
-    assert_eq!(labels, [json!("s1"), json!("Grace")]);
-}
-
-#[test]
-fn control_a_node_without_relation_fields_and_the_wrapper_stay_untouched() {
-    let render = open(Some("name"));
-    assert!(render[2].get("relationsData").is_none());
-    let _: Value = from_json_value(&render).unwrap();
 }
 
 /// The record form of a std modal names its fields through a knob (`fields: @config.fields`), so the compiler's
@@ -340,58 +211,4 @@ fn control_a_form_field_the_entity_does_not_declare_stays_as_written() {
     let response = drive(&server, "TaskOrbital", request, &staff());
     let render = serde_json::to_value(response.client_effects()[0].clone()).unwrap();
     assert_eq!(render[2]["fields"][1], "notAField", "{render}");
-}
-
-fn scoped_open(form: Json) -> Json {
-    let schema = from_json_value(&json!({
-        "name": "App",
-        "typeContractVersion": 1, "orbitals": [
-            { "name": "StaffOrbital",
-              "entity": { "name": "Staff", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [{ "name": "id", "type": "string" }, { "name": "name", "type": "string" }, { "name": "team", "type": "string" }] },
-              "traits": [] },
-            { "name": "TaskOrbital",
-              "entity": { "name": "Task", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [
-                  { "name": "id", "type": "string" }, { "name": "team", "type": "string" },
-                  { "name": "assignee", "type": "relation", "relation": { "entity": "Staff", "cardinality": "one", "display": "name" } }
-              ] },
-              "traits": [{
-                  "name": "editor", "linkedEntity": "Task",
-                  "stateMachine": {
-                      "states": [{ "name": "idle", "isInitial": true }],
-                      "transitions": [{ "from": "idle", "to": "idle", "event": "OPEN",
-                          "effects": [["render-ui", "modal", form]]}]
-                  }
-              }] }
-        ]
-    }))
-    .unwrap();
-    let server = EmbeddedServer::new(schema).unwrap();
-    let store = Store::from([(
-        "Staff".to_string(),
-        vec![
-            json!({ "id": "s1", "name": "Ada", "team": "red" }),
-            json!({ "id": "s2", "name": "Grace" }),
-        ],
-    )]);
-    let request = EventRequest { event: "OPEN".to_string(), target_trait: Some("editor".to_string()), ..Default::default() };
-    let response = drive(&server, "TaskOrbital", request, &store);
-    serde_json::to_value(response.client_effects()[0].clone()).unwrap()
-}
-
-#[test]
-fn a_form_naming_a_relation_scope_gets_each_option_stamped_with_that_field_of_its_row() {
-    let render = scoped_open(json!({ "type": "form-section", "mode": "create", "fields": ["team", "assignee"], "relationScopes": { "assignee": "team" } }));
-    assert_eq!(render[2]["relationsData"]["assignee"][0], json!({ "value": "s1", "label": "Ada", "scope": "red" }));
-}
-
-#[test]
-fn control_a_form_without_relation_scopes_gets_plain_value_and_label_options() {
-    let render = scoped_open(json!({ "type": "form-section", "mode": "create", "fields": ["team", "assignee"] }));
-    assert_eq!(render[2]["relationsData"]["assignee"][0], json!({ "value": "s1", "label": "Ada" }));
-}
-
-#[test]
-fn edge_a_row_without_the_scoped_field_gets_no_scope_never_an_empty_one() {
-    let render = scoped_open(json!({ "type": "form-section", "mode": "create", "fields": ["team", "assignee"], "relationScopes": { "assignee": "team" } }));
-    assert_eq!(render[2]["relationsData"]["assignee"][1], json!({ "value": "s2", "label": "Grace" }));
 }

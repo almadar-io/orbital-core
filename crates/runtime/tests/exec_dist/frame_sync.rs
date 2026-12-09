@@ -1,8 +1,7 @@
 // K5 (EXEC-DIST-7): versioned delta frames with one reconciliation owner. The server half: a seal sends each written
 // field as its frame holds it now, every delta names its record's epoch, and a record keeps a bounded log so a client a
 // few versions behind is sent the missing deltas merged, not a snapshot. The client half (S3, S4) is pinned here by the
-// interleavings it must survive, each driving the real client kernel against the real embedded server; those that a
-// later slice fixes are ignored until it lands, naming it.
+// interleavings it must survive, each driving the real client kernel against the real embedded server.
 
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
@@ -675,27 +674,6 @@ fn a_delta_of_a_previous_incarnation_is_not_applied_to_the_new_one() {
     assert_eq!(shown(&client, "Writer")["w"], json!("x"));
     client.apply_server_response(&late, &HashSet::new()).unwrap();
     assert_ne!(shown(&client, "Writer")["v"], json!("two"), "the old process's delta landed on the new record's version 1");
-}
-
-// ---------------------------------------------------------------------------------------------
-// Interleaving 7: a snapshot clears fields only the client wrote on a frame bound to client and server traits
-// ---------------------------------------------------------------------------------------------
-
-#[test]
-#[ignore = "G-CROSS-862: K5 S10 (ownership of a [shared] field both a [client] and a server trait write, owner ruling): `Saver`'s STAMP also sets `draft`, so the field is the host's and its snapshot clears it"]
-fn a_snapshot_keeps_the_fields_only_the_client_wrote_on_a_shared_frame() {
-    let (host, client) = shared_pair();
-    let save = |v: &str| run(&host, "Main", to("tab", "Saver", "SAVE", json!({ "v": v })));
-    fold_push(&client, &host, "Main", &save("a"));
-    edit(&client, "mine");
-    assert_eq!(shown(&client, "Editor")["draft"], json!("mine"));
-    for n in 0..70 {
-        save(&format!("lost{n}"));
-    }
-    let last = save("c");
-    fold_push(&client, &host, "Main", &last);
-    assert_eq!(shown(&client, "Saver")["v"], json!("c"), "control: the client caught up through a snapshot");
-    assert_eq!(shown(&client, "Editor")["draft"], json!("mine"), "the snapshot's clear dropped the client's own field");
 }
 
 // ---------------------------------------------------------------------------------------------

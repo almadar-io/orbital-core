@@ -199,6 +199,17 @@ impl EmbeddedKernel {
         Self::with_lazy_source(schema, client_id, None)
     }
 
+    /// [`Self::new`] for a program that arrived as `program`: a content hash resolves against `held` (a hash `held` does
+    /// not hold is [`EntryError::Program`], and the sender sends the program whole), a whole program is held for the next.
+    pub fn from_program_ref(
+        program: orbital_core_base::program_ref::ProgramRef,
+        held: &orbital_core_base::program_ref::HeldPrograms,
+        client_id: impl Into<String>,
+    ) -> Result<Self, EntryError> {
+        let schema = program.resolve(held).map_err(EntryError::Program)?;
+        Self::new((*schema).clone(), client_id)
+    }
+
     /// [`Self::new`] with `lazy` installed before the program registers, so its lazy orbitals stay stubs that load on
     /// first use (EXEC-LOAD-2).
     pub fn with_lazy_source(schema: OrbitalSchema, client_id: impl Into<String>, lazy: Option<Arc<dyn crate::LazySource>>) -> Result<Self, EntryError> {

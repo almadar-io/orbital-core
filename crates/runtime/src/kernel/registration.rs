@@ -371,6 +371,7 @@ impl RuntimeKernel {
             next.trait_homes = Arc::new(homes);
             next.endpoint_traits = Arc::new(endpoint_traits);
         }
+        next.boot_traits = Arc::new(next.program_owned_traits());
         next.server_endpoint_traits = Arc::new(next.server_endpoint_only_traits());
         next.nav_pages.0 = merge_nav_items(&next.nav_pages.0, nav_items);
 
@@ -418,7 +419,7 @@ impl RuntimeKernel {
     /// Register a trait definition with the state manager.
     /// What a program asks of the session's row store: one table per `persistent:` collection (every entity bound
     /// to it reads and writes the same rows, as `MockPersistenceAdapter` and the TS shell do), the `[runtime]`
-    /// entities held in the kernel, and each inline entity's declared instances seeded.
+    /// entities held in the kernel.
     /// The driver orbital's declared `queryCapabilities`/`writeCapabilities` config (EXEC-STORE-4) are what its
     /// bound entity's push-down honours, the same declaration a host store makes.
     pub(super) fn declare_store_capabilities(&self, schema: &OrbitalSchema, entity_type: &str, driver: &str) {
@@ -473,19 +474,6 @@ impl RuntimeKernel {
 
     pub(super) fn bind_program_rows(&self, schema: &OrbitalSchema) {
         let client = self.effect_executor.environment() == RuntimeEnvironment::Client;
-        // Each store-kept entity of the program: its driver and declared collection, so a relation to it is a foreign key
-        // only when the same driver keeps both ends (EXEC-STORE-6).
-        let kept: HashMap<&str, (&str, Option<String>)> = schema
-            .orbitals
-            .iter()
-            .flat_map(|orbital| std::iter::once(&orbital.entity).chain(orbital.auxiliary_entities.iter().flatten()))
-            .filter_map(|entity_ref| match entity_ref {
-                EntityRef::Inline(def) if def.persistence != Some(Persistence::Runtime) && !def.browser && !client => {
-                    def.store.as_ref().or(schema.store.as_ref()).map(|driver| (def.name.as_str(), (driver.as_str(), def.collection.clone())))
-                }
-                _ => None,
-            })
-            .collect();
         for orbital in &schema.orbitals {
             for entity_ref in
                 std::iter::once(&orbital.entity).chain(orbital.auxiliary_entities.iter().flatten())
@@ -513,8 +501,7 @@ impl RuntimeKernel {
                             let indexes = def.indexes.as_deref().filter(|_| wants).unwrap_or_default();
                             let schema_flag = capabilities.as_ref().and_then(|c| c.schema);
                             let fields = if capabilities.is_some_and(|c| c.schema == Some(true)) {
-                                let same_store = |target: &str| kept.get(target).filter(|(other, _)| *other == driver.as_str()).map(|(_, collection)| collection.clone());
-                                crate::store_driver::stored_columns(def, &same_store)
+                                crate::store_driver::stored_columns(def)
                             } else {
                                 Vec::new()
                             };
@@ -526,26 +513,6 @@ impl RuntimeKernel {
                             }
                         }
                     }
-                }
-            }
-        }
-        for orbital in &schema.orbitals {
-            let declared = std::iter::once(&orbital.entity).chain(orbital.auxiliary_entities.iter().flatten());
-            for entity in declared {
-                let EntityRef::Inline(entity_def) = entity else { continue };
-                let Some(instances) = &entity_def.instances else { continue };
-                let rows = crate::instances::instance_rows(
-                    &entity_def.name,
-                    &entity_def.fields,
-                    instances,
-                    self.clock_now(),
-                );
-                if let Some(seed) = self.io.store_seed(&entity_def.name, rows.clone()) {
-                    self.store_seeds.lock().push_back(seed);
-                    continue;
-                }
-                for row in rows {
-                    let _ = self.entity_source.create(&entity_def.name, &row);
                 }
             }
         }
@@ -611,7 +578,7 @@ impl RuntimeKernel {
     }
 
     /// A kernel holding this one's registered program and none of its session: every trait at its initial state,
-    /// no frames, rows, deliveries or renders, and the program's declared instances seeded again. A stateless host
+    /// no frames, rows, deliveries or renders. A stateless host
     /// registers a program once and serves each request a fork (EXEC-DIST-5). The fork shares the TLS socket table: a
     /// socket is the host's, so a parked operation of a request completes on whichever handle the host holds.
     pub fn fork_session(

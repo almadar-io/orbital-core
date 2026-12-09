@@ -1139,6 +1139,7 @@ mod session_end_tests {
             listen_key: None,
             row: Some("r1".to_string()),
             asker: None,
+            asker_row: None,
         }
     }
 
@@ -1342,44 +1343,13 @@ mod session_end_tests {
         ];
         let mut pages = vec![json!({ "name": "Home", "path": "/", "traits": [{ "ref": "Src" }, { "ref": "SessionRow" }] })];
         if program_wide {
-            let mut keyed = listener("Keyed");
-            keyed["owner"] = json!("program");
-            traits.push(keyed);
+            traits.push(listener("Keyed"));
             pages.push(json!({ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Keyed" }] }));
         }
         from_json_value(&json!({ "name": "rows", "typeContractVersion": 1, "orbitals": [{ "name": "Rows",
             "entity": { "name": "Row", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
             "traits": traits, "pages": pages }] }))
         .unwrap()
-    }
-
-    /// EXEC-DIST-9: a trait is program-wide because it declares `[program]`, wherever its page is.
-    #[test]
-    fn a_program_trait_on_a_route_page_is_program_wide() {
-        use orbital_core_base::json_value::from_json_value;
-        let schema = from_json_value(&serde_json::json!({ "name": "p", "typeContractVersion": 1, "orbitals": [{ "name": "P",
-            "entity": { "name": "Row", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-            "traits": [{ "name": "Declared", "linkedEntity": "Row", "owner": "program",
-                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }],
-            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Declared" }] }] }] }))
-        .unwrap();
-        let kernel = kernel();
-        kernel.register_schema(schema).unwrap();
-        assert!(kernel.program_wide("Declared"));
-    }
-
-    #[test]
-    fn control_an_undeclared_trait_on_the_boot_page_is_not_program_wide() {
-        use orbital_core_base::json_value::from_json_value;
-        let schema = from_json_value(&serde_json::json!({ "name": "p", "typeContractVersion": 1, "orbitals": [{ "name": "P",
-            "entity": { "name": "Row", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-            "traits": [{ "name": "Undeclared", "linkedEntity": "Row",
-                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }],
-            "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Undeclared" }] }] }] }))
-        .unwrap();
-        let kernel = kernel();
-        kernel.register_schema(schema).unwrap();
-        assert!(!kernel.program_wide("Undeclared"));
     }
 
     fn open_row(kernel: &RuntimeKernel, session: &str, key: &str) {

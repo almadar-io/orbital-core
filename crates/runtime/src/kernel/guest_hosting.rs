@@ -62,13 +62,15 @@ pub trait GuestHost: Send + Sync {
     fn register(&self, schema: OrbitalSchema) -> Result<(), String>;
     /// The route mount of `route` (`$MOUNT` first, its deferred work settled), then `seeds`.
     fn mount(&self, route: Option<&str>, crumb: Option<&str>, seeds: &[MountSeed], payload: Value) -> Result<DispatchOutcomes, String>;
-    /// `event` to `trait_name` on the keyed row `row` names (`None`: its default row).
+    /// `event` to `trait_name` on the keyed row `row` names (`None`: its default row). With `viewer`, the run steps as
+    /// the host's viewer that made the dispatch ([`super::Turn::enter_host_viewer`]); its binding lives in that run only.
     fn dispatch(
         &self,
         trait_name: &str,
         row: Option<&str>,
         event: &str,
         payload: Value,
+        viewer: Option<&super::HostViewer>,
     ) -> Result<DispatchOutcomes, String>;
     /// A split guest's server leg: `payload` with the request `options` a viewer kernel posts, answered as this host
     /// answers a served program's events request (the `EventResponse` wire for `wire: true`).

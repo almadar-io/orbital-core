@@ -50,6 +50,7 @@ fn bound_executor(port: &Arc<IoPort>) -> EffectExecutor {
 fn fetch_of(id: Option<&str>) -> Effect {
     Effect::Fetch {
         entity_type: "Ticket".into(),
+        entity_name: None,
         id: id.map(Value::string),
         filter: None,
         limit: None,

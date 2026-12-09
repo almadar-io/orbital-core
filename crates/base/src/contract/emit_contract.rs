@@ -255,6 +255,28 @@ pub const EMBED_SHAPE: &[ShapeField] = &[field("embeddings", "array"), field("ke
 pub const MODEL_FAILURE_SHAPE: &[ShapeField] =
     &[field("error", "string"), field("kind", "string"), field("key", "string")];
 
+/// `browser/camera-capture` hands back the photo as a data URL with its mime type and pixel size.
+pub const CAMERA_CAPTURE_SHAPE: &[ShapeField] =
+    &[field("dataUrl", "string"), field("mime", "string"), field("width", "number"), field("height", "number")];
+
+/// `browser/scan-code` hands back the decoded text and the format the code was read as.
+pub const SCAN_CODE_SHAPE: &[ShapeField] = &[field("text", "string"), field("format", "string")];
+
+/// A camera host ask failure: the message and its kind, one of `unavailable` (no camera or detector), `denied` (the
+/// person refused permission) or `failed`. A dismissed camera is not a failure: `cancelled` fires with `{}`.
+pub const CAMERA_FAILURE_SHAPE: &[ShapeField] = &[
+    field("error", "string"),
+    ShapeField {
+        name: "kind",
+        field_type: "string",
+        fields: &[],
+        open: false,
+        required: false,
+        omittable: false,
+        values: &["unavailable", "denied", "failed"],
+    },
+];
+
 /// `random-bytes` hands back the bytes as base64url without padding; a keyed call adds its `key`.
 pub const RANDOM_BYTES_SHAPE: &[ShapeField] = &[field("value", "string")];
 
@@ -528,6 +550,8 @@ pub fn success_payload(operator: &str, variant: CallVariant) -> ProducedPayload 
         "browser/page-facts" => ProducedPayload::Shape(PAGE_FACTS_SHAPE),
         "browser/prompt" => ProducedPayload::Shape(PROMPT_SHAPE),
         "browser/embed" => ProducedPayload::Shape(EMBED_SHAPE),
+        "browser/camera-capture" => ProducedPayload::Shape(CAMERA_CAPTURE_SHAPE),
+        "browser/scan-code" => ProducedPayload::Shape(SCAN_CODE_SHAPE),
         "random-bytes" => ProducedPayload::Shape(RANDOM_BYTES_SHAPE),
         "access-check" => ProducedPayload::Shape(ACCESS_CHECK_SHAPE),
         "identity/sign-in" | "identity/sign-out" => ProducedPayload::Shape(IDENTITY_SHAPE),
@@ -554,6 +578,7 @@ pub fn failure_shape_named(name: &str, variant: CallVariant, keyed: bool) -> Opt
         "host-keyed" => HOST_FAILURE_SHAPE,
         "identity" => IDENTITY_FAILURE_SHAPE,
         "kind" => KIND_FAILURE_SHAPE,
+        "camera" => CAMERA_FAILURE_SHAPE,
         "credential-admin" => CREDENTIAL_ADMIN_FAILURE_SHAPE,
         "persist" => match variant {
             CallVariant::PersistAction("batch") => PERSIST_BATCH_FAILURE_SHAPE,
@@ -583,6 +608,7 @@ pub fn failure_payload(operator: &str, variant: CallVariant, keyed: bool) -> Pro
     }
     match operator {
         "browser/prompt" | "browser/embed" => ProducedPayload::Shape(MODEL_FAILURE_SHAPE),
+        "browser/camera-capture" | "browser/scan-code" => ProducedPayload::Shape(CAMERA_FAILURE_SHAPE),
         "browser/page-facts" | "random-bytes" if keyed => ProducedPayload::Shape(KEYED_CALL_FAILURE_SHAPE),
         "random-bytes" | "credential-status" | "credential-forget" | "access-check" | "browser/page-facts" => {
             ProducedPayload::Shape(HOST_FAILURE_SHAPE)
@@ -833,6 +859,19 @@ mod tests {
             emitted.sort_unstable();
             assert_eq!(emitted, table, "{op}");
         }
+    }
+
+    #[test]
+    fn camera_host_asks_emit_their_closed_payloads() {
+        assert_eq!(success_payload("browser/camera-capture", CallVariant::Plain), ProducedPayload::Shape(CAMERA_CAPTURE_SHAPE));
+        assert_eq!(success_payload("browser/scan-code", CallVariant::Plain), ProducedPayload::Shape(SCAN_CODE_SHAPE));
+        for op in ["browser/camera-capture", "browser/scan-code"] {
+            assert_eq!(failure_payload(op, CallVariant::Plain, false), ProducedPayload::Shape(CAMERA_FAILURE_SHAPE), "{op}");
+        }
+        assert!(undeclared_reads(&["dataUrl", "mime", "width", "height"], &success_payload("browser/camera-capture", CallVariant::Plain), &[]).is_empty());
+        assert_eq!(undeclared_reads(&["text", "dataUrl"], &success_payload("browser/scan-code", CallVariant::Plain), &[]), vec!["dataUrl"]);
+        assert_eq!(undeclared_reads(&["error", "key"], &failure_payload("browser/scan-code", CallVariant::Plain, false), &[]), vec!["key"]);
+        assert_eq!(failure_payload("browser/push-subscribe", CallVariant::Plain, false), ProducedPayload::Opaque, "control: another host ask keeps its opaque failure");
     }
 
     #[test]

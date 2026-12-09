@@ -97,6 +97,7 @@ fn envelope(id: &str, payload: Json) -> orbital_core_base::envelope::Envelope {
         payload: from_json_value(&payload).unwrap(),
         causal_id: "c".into(),
         hop: 1,
+        seq: 0,
         listen: None,
     }
 }

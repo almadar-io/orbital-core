@@ -2188,6 +2188,7 @@ fn sample_envelope() -> Envelope {
         payload: Value::Bool(true),
         causal_id: "c".into(),
         hop: 3,
+        seq: 0,
         listen: None,
     }
 }
@@ -2300,7 +2301,7 @@ fn a_cross_unit_emit_is_one_deliver_ask_with_its_hop_causal_id_and_a_replay_stab
     assert_eq!(envelope.from, InstanceRef { instance: "api".into(), orbital: "Src".into(), trait_name: Some("Sender".into()) });
     assert_eq!(envelope.to, InstanceRef { instance: "web".into(), orbital: "Dst".into(), trait_name: Some("Receiver".into()) });
     assert_eq!(envelope.event, "GOT");
-    assert_eq!(j(&envelope.payload), json!({ "n": 1.0 }));
+    assert_eq!(j(&envelope.payload), json!({ "n": 1 }));
     assert!(ran(&outcomes, "Sender") && !ran(&outcomes, "Receiver"), "the remote listener is not on the local worklist");
 
     let (replayed_kernel, replayed_store) = placed_kernel(&program, Some("api"));
@@ -2336,7 +2337,7 @@ fn a_guarded_remote_listeners_envelope_carries_the_emit_it_heard() {
     let (_, asked) = go(&kernel, &store, &accept_all);
     let heard = asked.first().and_then(|e| e.listen.clone()).expect("the envelope carries the heard emit");
     assert_eq!(heard.event, "PING");
-    assert_eq!(j(&heard.payload), json!({ "n": 1.0 }));
+    assert_eq!(j(&heard.payload), json!({ "n": 1 }));
     let (plain_kernel, plain_store) = placed_kernel(&placed_program(api_web(), false), Some("api"));
     let (_, plain) = go(&plain_kernel, &plain_store, &accept_all);
     assert!(plain.iter().all(|e| e.listen.is_none()), "control: an unguarded listener's envelope stays as it was");
@@ -2357,6 +2358,15 @@ fn control_same_unit_no_deployment_and_no_unit_keep_the_emit_on_the_local_workli
     }
 }
 
+// G-ORB-326: an emit whose listener is placed in another unit is never dropped silently, whichever entry ran the step.
+#[test]
+fn a_blocking_entry_never_silently_drops_a_cross_unit_emit() {
+    let (kernel, _store) = placed_kernel(&placed_program(api_web(), false), Some("api"));
+    let result = kernel.host_turn(Some("s1")).process_event("Sender", None, "GO", Value::Null);
+    let shown = format!("{result:?}");
+    assert!(shown.contains("another unit") || shown.contains("refused") || shown.contains("Refused"), "{shown}");
+}
+
 #[test]
 fn the_hop_cap_allows_sixteen_and_refuses_the_seventeenth() {
     let program = placed_program(api_web(), true);
@@ -2368,6 +2378,7 @@ fn the_hop_cap_allows_sixteen_and_refuses_the_seventeenth() {
         payload: Value::Null,
         causal_id: "root".into(),
         hop,
+        seq: 0,
         listen: None,
     };
     let run = |hop: u32| {
@@ -2408,6 +2419,7 @@ fn arrival(id: &str, instance: &str, orbital: &str, trait_name: Option<&str>) ->
         payload: Value::Null,
         causal_id: "c".into(),
         hop: 1,
+        seq: 0,
         listen: None,
     }
 }
@@ -2547,10 +2559,10 @@ fn each_hop_of_a_cascade_records_the_entity_before_and_after_it() {
     );
     let hops = kernel.hops_of(&outcomes, true);
     let seen: Vec<Json> = hops.iter().map(|h| serde_json::to_value(&h.observed).unwrap()).collect();
-    assert_eq!(seen[0]["entityBefore"]["score"], json!(0.0));
-    assert_eq!(seen[0]["entityAfter"]["score"], json!(1.0));
+    assert_eq!(seen[0]["entityBefore"]["score"], json!(0));
+    assert_eq!(seen[0]["entityAfter"]["score"], json!(1));
     assert_eq!(serde_json::to_value(&hops[0]).unwrap()["firedArm"], json!(0));
-    assert_eq!(seen[1]["entityAfter"]["score"], json!(101.0), "the listener hop carries its own views");
+    assert_eq!(seen[1]["entityAfter"]["score"], json!(101), "the listener hop carries its own views");
 }
 
 #[test]

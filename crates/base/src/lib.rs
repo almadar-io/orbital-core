@@ -27,6 +27,9 @@ pub mod shared_entity;
 #[cfg(feature = "std")]
 #[path = "program/held.rs"]
 pub mod held;
+#[cfg(feature = "std")]
+#[path = "program/program_ref.rs"]
+pub mod program_ref;
 #[path = "program/json_value.rs"]
 pub mod json_value;
 #[path = "program/type_compat/mod.rs"]

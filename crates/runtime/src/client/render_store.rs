@@ -784,6 +784,12 @@ mod tests {
     }
 
     #[test]
+    fn a_guest_view_is_found_in_a_nested_tree_and_not_in_one_without() {
+        assert!(holds_guest_view(&val(json!({ "type": "stack", "children": [{ "type": "box", "children": [{ "type": "guest-view" }] }] }))));
+        assert!(!holds_guest_view(&val(json!({ "type": "stack", "children": [{ "type": "box" }] }))));
+    }
+
+    #[test]
     fn a_token_is_a_whole_path_root() {
         assert!(holds_token("@entity", "@entity"));
         assert!(holds_token("a @entity.x b", "@entity"));

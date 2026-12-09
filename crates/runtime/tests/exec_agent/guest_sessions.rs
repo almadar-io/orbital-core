@@ -1294,7 +1294,7 @@ fn shop_with_remembering_seeder() -> serde_json::Value {
             { "name": "id", "type": "string" }, { "name": "heard", "type": "string", "default": "" }
         ] },
         "traits": [{
-            "name": "Seeder", "owner": "program",
+            "name": "Seeder",
             "linkedEntity": "SeedState",
             "listens": [{ "event": "$MOUNT", "triggers": "SEED" }],
             "stateMachine": {
@@ -2082,7 +2082,7 @@ mod host_ticks_unwatched_guests {
             "orbitals": [{
                 "name": "Work",
                 "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "count", "type": "number", "default": 0 }] },
-                "traits": [{ "name": "Beat", "owner": "program", "linkedEntity": "Job",
+                "traits": [{ "name": "Beat", "linkedEntity": "Job",
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] },
                     "ticks": [{ "name": "beat", "interval": 20, "runsInBackground": true, "effects": [["set", "@entity.count", ["+", "@entity.count", 1]]] }] }],
                 "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Beat" }] }]
@@ -2114,7 +2114,7 @@ mod host_ticks_unwatched_guests {
         fn mount(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value) -> Result<orbital_core_runtime::resumable::DispatchOutcomes, String> {
             Ok(Default::default())
         }
-        fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value) -> Result<orbital_core_runtime::resumable::DispatchOutcomes, String> {
+        fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value, _: Option<&orbital_core_runtime::kernel::HostViewer>) -> Result<orbital_core_runtime::resumable::DispatchOutcomes, String> {
             Ok(Default::default())
         }
         fn request(&self, _: &Value, _: &orbital_core_base::value::ValueMap) -> Result<Value, orbital_core_runtime::effects::executor::SubstrateFailure> {
@@ -2207,7 +2207,7 @@ mod guest_clock {
             "name": "Stamping", "typeContractVersion": 1,
             "orbitals": [{ "name": "G",
                 "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-                "traits": [{ "name": "Clock", "owner": "program", "linkedEntity": "Cell",
+                "traits": [{ "name": "Clock", "linkedEntity": "Cell",
                     "emits": [{ "event": "AT", "payloadSchema": [{ "name": "t", "type": "instant" }] }],
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                         "transitions": [
@@ -2269,7 +2269,7 @@ mod guest_draws {
             "name": "Drawing", "typeContractVersion": 1,
             "orbitals": [{ "name": "G",
                 "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-                "traits": [{ "name": "Dice", "owner": "program", "linkedEntity": "Cell",
+                "traits": [{ "name": "Dice", "linkedEntity": "Cell",
                     "emits": [{ "event": "DREW", "payloadSchema": [{ "name": "n", "type": "number" }] }],
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                         "transitions": [
@@ -2451,15 +2451,15 @@ mod kernel_step {
     #[test]
     fn a_guests_state_read_with_frames_answers_the_frame_each_traits_next_step_reads() {
         let (src, keyed) = reflected(true);
-        assert_eq!(src["n"], json!(5.0), "Src's frame after GO: {src}");
-        assert_eq!((keyed["id"].clone(), keyed["n"].clone()), (json!("rt"), json!(50.0)), "the keyed row's frame carries its id: {keyed}");
+        assert_eq!(src["n"], json!(5), "Src's frame after GO: {src}");
+        assert_eq!((keyed["id"].clone(), keyed["n"].clone()), (json!("rt"), json!(50)), "the keyed row's frame carries its id: {keyed}");
     }
 
     #[test]
     fn control_a_guests_state_read_without_frames_keeps_the_reflected_entity() {
         let (src, keyed) = reflected(false);
-        assert_eq!(src["n"], json!(5.0), "{src}");
-        assert!(keyed.get("id").is_none() && keyed["n"] == json!(50.0), "the keyed row reflects without its id: {keyed}");
+        assert_eq!(src["n"], json!(5), "{src}");
+        assert!(keyed.get("id").is_none() && keyed["n"] == json!(50), "the keyed row reflects without its id: {keyed}");
     }
 
     /// The stepped guest holding the queue reorder grant, its Src reordering the worklist on REORDER and not on PING.
@@ -2582,8 +2582,8 @@ mod kernel_step {
         let got = step(&kernel, 0);
         assert_eq!(got["fired"], true, "{got}");
         assert_eq!((got["from"].as_str(), got["to"].as_str()), (Some("idle"), Some("busy")), "{got}");
-        assert_eq!(got["entity"]["n"], 5.0, "{got}");
-        assert_eq!(got["emits"], json!([{ "event": "X", "payload": { "n": 5.0, "tag": "t" }, "completion": false, "seen": { "n": 5.0, "tag": "t" } }]), "{got}");
+        assert_eq!(got["entity"]["n"], 5, "{got}");
+        assert_eq!(got["emits"], json!([{ "event": "X", "payload": { "n": 5, "tag": "t" }, "completion": false, "seen": { "n": 5, "tag": "t" } }]), "{got}");
         assert_eq!((got["refused"].is_null(), &got["asks"]), (true, &json!([])), "control: a step with no ask is not refused: {got}");
     }
 
@@ -3233,7 +3233,7 @@ mod guest_tick {
             "orbitals": [{
                 "name": "G",
                 "entity": { "name": "Cell", "persistence": persistence, "collection": "cells", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0 }] },
-                "traits": [{ "name": "Ticker", "owner": "program", "linkedEntity": "Cell",
+                "traits": [{ "name": "Ticker", "linkedEntity": "Cell",
                     "ticks": [{ "name": "bump", "interval": 0, "background": true, "effects": [["set", "@entity.n", ["+", "@entity.n", 1]]] }],
                     "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }],
@@ -3323,7 +3323,7 @@ mod hosted_step {
         fn mount(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value) -> Result<DispatchOutcomes, String> {
             Ok(Default::default())
         }
-        fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value) -> Result<DispatchOutcomes, String> {
+        fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value, _: Option<&orbital_core_runtime::kernel::HostViewer>) -> Result<DispatchOutcomes, String> {
             Ok(Default::default())
         }
         fn request(&self, _: &Value, _: &orbital_core_base::value::ValueMap) -> Result<Value, orbital_core_runtime::effects::executor::SubstrateFailure> {
@@ -3676,7 +3676,7 @@ mod hosted_step {
     fn a_commit_on_a_guest_with_no_host_keeps_the_step_in_the_guest() {
         let (stepped, read) = bumped_in_place(true);
         assert_eq!(stepped["to"], "done", "{stepped}");
-        assert_eq!(read, json!([{ "trait": "Bump", "entityId": "singleton", "state": "done", "entity": { "n": 1.0 } }]), "{read}");
+        assert_eq!(read, json!([{ "trait": "Bump", "entityId": "singleton", "state": "done", "entity": { "n": 1 } }]), "{read}");
     }
 
     #[test]
@@ -3945,7 +3945,7 @@ mod guest_named_session {
     fn two_owner_guest() -> serde_json::Value {
         let mut program = session_guest();
         program["orbitals"][0]["traits"].as_array_mut().unwrap().push(json!(
-            { "name": "Clock", "owner": "program", "linkedEntity": "Cell",
+            { "name": "Clock", "linkedEntity": "Cell",
               "ticks": [{ "name": "chime", "interval": 0, "runsInBackground": true, "appliesTo": ["idle"], "effects": [["set", "@entity.n", ["+", "@entity.n", 1]]] }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }] } }
         ));
@@ -4465,7 +4465,7 @@ mod guest_anonymous_writes {
                 ],
                 "traits": [
                     { "name": "Composer", "linkedEntity": "Note", "stateMachine": { "states": states, "transitions": composer } },
-                    { "name": "Booter", "owner": "program", "linkedEntity": "Note", "stateMachine": { "states": states, "transitions": booter } }
+                    { "name": "Booter", "linkedEntity": "Note", "stateMachine": { "states": states, "transitions": booter } }
                 ],
                 "pages": [
                     { "name": "Start", "path": "/", "traits": [{ "ref": "Composer" }] },
@@ -4490,7 +4490,7 @@ mod guest_anonymous_writes {
             "orbitals": [{
                 "name": "Main",
                 "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
-                "traits": [{ "name": "Opener", "owner": "program", "linkedEntity": "Run", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": all } }],
+                "traits": [{ "name": "Opener", "linkedEntity": "Run", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": all } }],
                 "pages": [{ "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Opener" }] }]
             }]
         }))
@@ -4542,7 +4542,7 @@ mod guest_anonymous_writes {
             "orbitals": [{
                 "name": "Main",
                 "entity": { "name": "Person", "identity": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-                "traits": [{ "name": "Signer", "owner": "program", "linkedEntity": "Person", "stateMachine": {
+                "traits": [{ "name": "Signer", "linkedEntity": "Person", "stateMachine": {
                     "states": [{ "name": "idle", "isInitial": true }, { "name": "out" }, { "name": "refused" }],
                     "transitions": [
                         { "from": "idle", "to": "idle", "event": "OUT", "effects": [["identity/sign-out", "tab-9", { "emit": { "success": "OUT_OK", "failure": "OUT_FAIL" } }]] },
@@ -4634,7 +4634,7 @@ mod served_guest {
                       "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }],
                         "transitions": [{ "from": "idle", "to": "idle", "event": "SEND", "effects": [["emit", "SENT", { "tag": "@payload.tag" }]] }] } },
-                    { "name": "Keyed", "owner": "program", "linkedEntity": "Cell",
+                    { "name": "Keyed", "linkedEntity": "Cell",
                       "listens": [{ "event": "SENT", "triggers": "GOT", "source": { "kind": "trait", "trait": "Src" }, "key": "@payload.tag" }],
                       "stateMachine": {
                         "states": [{ "name": "open", "isInitial": true }],

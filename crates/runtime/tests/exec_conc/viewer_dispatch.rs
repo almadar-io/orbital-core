@@ -102,7 +102,7 @@ fn store_program() -> OrbitalSchema {
           "pages": [] },
         { "name": "Rows",
           "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-          "traits": [{ "name": "RowsDriver", "owner": "program", "linkedEntity": "Mirror",
+          "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
               "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
                   "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "WAITED", "name": "WAITED" }, { "key": "WAIT_FAILED", "name": "WAIT_FAILED" }],
                   "transitions": [
@@ -421,6 +421,7 @@ fn recorded_mount(route: Option<&str>, listening: bool) -> Recorded {
         seeds: Vec::new(),
         entity_id: None,
         payload: orbital_core_base::value::Value::Null,
+        locale: None,
     };
     {
         let _viewer = served.kernel.host_turn(Some("a"));
@@ -463,7 +464,7 @@ fn a_route_with_a_mount_listener_records_its_announce_then_its_seeds() {
 /// sent as a host sends it: the `(code, status)` it is refused with, or none when it ran.
 fn refusal_after_the_session(end: bool) -> Option<(&'static str, u16)> {
     let served = served(viewer_program_with(json!([{ "name": "Home", "path": "/home", "traits": [{ "ref": "Chain" }] }])));
-    let mount = orbital_core_runtime::kernel::viewer_dispatch::RouteMount { route: Some("/home".to_string()), crumb: None, seeds: Vec::new(), entity_id: None, payload: Value::Null };
+    let mount = orbital_core_runtime::kernel::viewer_dispatch::RouteMount { route: Some("/home".to_string()), crumb: None, seeds: Vec::new(), entity_id: None, payload: Value::Null, locale: None };
     {
         let viewer = served.kernel.host_turn(Some("a"));
         served.kernel.post_route_mount(&viewer, mount, Some("a".to_string()), None, orbital_core_runtime::kernel::viewer_dispatch::PostTo::Viewer).wait().expect("the mount runs");
@@ -496,4 +497,45 @@ fn a_dispatch_sent_for_an_ended_session_is_refused_session_ended() {
 #[test]
 fn control_a_dispatch_sent_for_a_live_session_runs() {
     assert_eq!(refusal_after_the_session(false), None);
+}
+
+/// What `@locale` read in the `$MOUNT` listener's step of a route mount that carried `locale`.
+fn locale_read_by_a_mount(locale: Option<&str>) -> Option<Value> {
+    let mut program = viewer_program_json(json!([{ "name": "Home", "path": "/home", "traits": [{ "ref": "Arrive" }] }]));
+    program["locales"] = json!(["en", "ar"]);
+    program["orbitals"][0]["traits"].as_array_mut().unwrap().push(json!({ "name": "Arrive", "linkedEntity": "Job",
+        "listens": [{ "event": "$MOUNT", "triggers": "SEEN" }],
+        "emits": [{ "event": "SPOKE" }],
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "SEEN", "effects": [["emit", "SPOKE", { "lang": "@locale" }]] }] } }));
+    let served = served(from_json_value(&program).unwrap());
+    let mount = orbital_core_runtime::kernel::viewer_dispatch::RouteMount {
+        route: Some("/home".to_string()),
+        crumb: None,
+        seeds: Vec::new(),
+        entity_id: None,
+        payload: Value::Null,
+        locale: locale.map(str::to_string),
+    };
+    let viewer = served.kernel.host_turn(Some("a"));
+    let outcomes = served
+        .kernel
+        .post_route_mount(&viewer, mount, Some("a".to_string()), None, orbital_core_runtime::kernel::viewer_dispatch::PostTo::Viewer)
+        .wait()
+        .expect("the mount runs");
+    outcomes.iter().flat_map(|(_, result)| result.effect_results.iter()).find_map(|er| match &er.effect {
+        Effect::Emit { event, payload } if event == "SPOKE" => payload.get("lang").cloned(),
+        _ => None,
+    })
+}
+
+// G-CROSS-992: a route mount's announce and seeds read the locale the viewer's request carried.
+#[test]
+fn a_route_mount_reads_the_locale_its_request_carried() {
+    assert_eq!(locale_read_by_a_mount(Some("ar")), Some(Value::string("ar".to_string())));
+}
+
+// Control: with no request locale the mount reads the program's default.
+#[test]
+fn control_a_route_mount_with_no_request_locale_reads_the_default() {
+    assert_ne!(locale_read_by_a_mount(None), Some(Value::string("ar".to_string())));
 }

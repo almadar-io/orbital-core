@@ -500,7 +500,7 @@ pub(crate) mod tests {
         fn mount(&self, _route: Option<&str>, _crumb: Option<&str>, _seeds: &[crate::effects::response::MountSeed], _payload: Value) -> Result<crate::resumable::DispatchOutcomes, String> {
             Ok(Vec::new())
         }
-        fn dispatch(&self, _trait_name: &str, _row: Option<&str>, _event: &str, _payload: Value) -> Result<crate::resumable::DispatchOutcomes, String> {
+        fn dispatch(&self, _trait_name: &str, _row: Option<&str>, _event: &str, _payload: Value, _viewer: Option<&crate::kernel::HostViewer>) -> Result<crate::resumable::DispatchOutcomes, String> {
             Ok(Vec::new())
         }
         fn request(&self, _payload: &Value, _options: &orbital_core_base::value::ValueMap) -> Result<Value, SubstrateFailure> {

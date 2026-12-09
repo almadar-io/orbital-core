@@ -76,7 +76,7 @@ fn a_shared_frame_is_one_frame_for_every_trait_bound_to_it() {
 fn a_private_frame_stays_with_its_trait_and_its_entitys_other_traits_do_not_see_it() {
     let server = EmbeddedServer::new(schema()).unwrap();
     let rows = rows(&run(&server, "COUNT", "Private"));
-    assert_eq!(rows["Private"]["n"], json!(3.0));
+    assert_eq!(rows["Private"]["n"], json!(3));
     assert!(rows.get("Bystander").is_none(), "{rows}");
 }
 
@@ -488,7 +488,7 @@ fn a_server_fetch_mount_keeps_its_external_emit_for_a_client_listener() {
             "name": "Main", "id": "orb_todo",
             "entity": { "name": "Todo", "persistence": "runtime", "fields": [
                 { "name": "id", "type": "string" }, { "name": "title", "type": "string" }
-            ], "instances": [{ "id": "one", "title": "First" }] },
+            ] },
             "auxiliaryEntities": [{ "name": "TodoScreen", "persistence": "runtime", "fields": [
                 { "name": "id", "type": "string" }
             ] }],
@@ -604,7 +604,7 @@ fn an_intrinsic_field_of_a_shared_entity_reaches_the_client_in_its_traits_own_fr
     .unwrap();
     let server = EmbeddedServer::new(schema).unwrap();
     let rows = rows(&run(&server, "NEXT", "A"));
-    assert_eq!(rows["A"]["page"], json!(2.0), "{rows}");
+    assert_eq!(rows["A"]["page"], json!(2), "{rows}");
     assert!(rows["$shared::Pg"].get("page").is_none(), "{rows}");
     assert_eq!(rows["$shared::Pg"]["tag"], json!("A"), "{rows}");
     assert!(rows.get("B").is_none(), "{rows}");

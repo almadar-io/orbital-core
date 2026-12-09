@@ -22,15 +22,15 @@ fn program() -> OrbitalSchema {
         { "name": "Work",
           "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
           "traits": [
-              { "name": "Desk", "owner": "program", "linkedEntity": "Job",
+              { "name": "Desk", "linkedEntity": "Job",
                 "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                     { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "WORK", { "key": "@payload.key" }]] }] } },
-              { "name": "Line", "owner": "program", "linkedEntity": "Job",
+              { "name": "Line", "linkedEntity": "Job",
                 "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "worked" }], "transitions": [
                     { "from": "idle", "to": "worked", "event": "WORK" }] } },
-              { "name": "Outer", "owner": "program", "linkedEntity": "Job",
+              { "name": "Outer", "linkedEntity": "Job",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                     { "from": "idle", "to": "idle", "event": "ASK", "effects": [["call-service", "gate", "wait", {}]] }] } }],
           "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Line" }, { "ref": "Outer" }] }] }
@@ -154,14 +154,14 @@ fn nested_program() -> OrbitalSchema {
         { "name": "Back",
           "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
           "traits": [
-              { "name": "Mid", "owner": "program", "linkedEntity": "Job",
+              { "name": "Mid", "linkedEntity": "Job",
                 "emits": [{ "event": "INNER", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
                 "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "asked" }], "transitions": [
                     { "from": "idle", "to": "asked", "event": "WORK", "effects": [
                         ["call-service", "svc", "ask", { "who": "mid" }],
                         ["emit", "INNER", { "key": "@payload.leaf" }]] }] } },
-              { "name": "Leaf", "owner": "program", "linkedEntity": "Job",
+              { "name": "Leaf", "linkedEntity": "Job",
                 "listens": [
                     { "event": "INNER", "triggers": "ASK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Mid" } },
                     { "event": "SOLO", "triggers": "ASK", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
@@ -286,4 +286,41 @@ fn control_a_called_unit_that_asks_the_host_alone_gives_the_same_outcomes_on_bot
         assert_eq!(asks_of(played), vec![("leaf".to_string(), json!("leaf"))], "the ask was not answered to its asker: {played:?}");
         assert_eq!(asked_sorted(world), vec!["leaf".to_string()]);
     }
+}
+
+// G-ORBITAL-CORE-323 (b): a host's raw start into a process another host run holds is deposited in that process's mailbox
+// (`post_host_run`), never run beside the holder and never a thread blocked: it has not run while the holder holds, and
+// runs once the holder has released.
+#[test]
+fn a_host_run_posted_to_a_process_a_host_run_holds_runs_after_the_holder_releases() {
+    let (kernel, answer, sink, _handles) = served();
+    let _ = kernel.start_owners();
+    let (holding_tx, holding_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (ran_tx, ran_rx) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let (kernel, sink, answer) = (Arc::clone(&kernel), Arc::clone(&sink), Arc::clone(&answer));
+        std::thread::spawn(move || {
+            let scope = sink.begin_dispatch();
+            let other = |request: &IoRequest| scope.answer(&*answer, request);
+            let answered = |request: &IoRequest| match request {
+                IoRequest::CallService { key: None, .. } => {
+                    holding_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    IoAnswer::Service(Ok(Value::Null))
+                }
+                request => other(request),
+            };
+            let run = kernel.program_turn().start_dispatch("Outer", None, "ASK", Value::Null, None, None).and_then(|progress| drive_blocking(&kernel, progress, &answered));
+            drop(scope);
+            run.map(|_| ()).map_err(|e| e.to_string())
+        })
+    };
+    holding_rx.recv().unwrap();
+    assert!(kernel.host_run_waits(None), "control: the holder's run holds the program's process");
+    kernel.post_host_run(None, false, Box::new(move || ran_tx.send(()).unwrap()));
+    assert!(matches!(ran_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)), "the posted run ran beside the holder");
+    release_tx.send(()).unwrap();
+    assert_eq!(holder.join().unwrap(), Ok(()), "the holding dispatch ended whole");
+    ran_rx.recv().expect("the posted run ran once the holder released");
 }

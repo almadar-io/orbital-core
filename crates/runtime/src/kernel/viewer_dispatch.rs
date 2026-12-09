@@ -185,6 +185,8 @@ pub struct RouteMount {
     pub seeds: Vec<crate::effects::MountSeed>,
     pub entity_id: Option<String>,
     pub payload: orbital_core_base::value::Value,
+    /// The locale the viewer's request carried: both dispatches of the mount (the announce and the seeds) read it.
+    pub locale: Option<String>,
 }
 
 /// Where a host posts a dispatch it begins (P-058 step 11 W9): the kernel sends it there, or runs it where it is.

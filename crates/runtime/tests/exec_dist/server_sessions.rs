@@ -784,11 +784,11 @@ fn crossing_schema_calling(line_effects: serde_json::Value) -> OrbitalSchema {
         "name": "Work",
         "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
         "traits": [
-            { "name": "Desk", "owner": "program", "linkedEntity": "Job",
+            { "name": "Desk", "linkedEntity": "Job",
               "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "sent" }], "transitions": [
                   { "from": "idle", "to": "sent", "event": "GO", "effects": [["emit", "WORK", { "key": "@payload.key" }]] }] } },
-            { "name": "Line", "owner": "program", "linkedEntity": "Job",
+            { "name": "Line", "linkedEntity": "Job",
               "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "done" }], "transitions": [
                   { "from": "idle", "to": "done", "event": "WORK", "effects": line_effects }] } }],

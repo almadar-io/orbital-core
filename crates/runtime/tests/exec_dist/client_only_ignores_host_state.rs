@@ -279,7 +279,7 @@ fn server_kernel(view_dispatch: &str, view_page: serde_json::Value) -> Arc<Runti
         "typeContractVersion": 1, "orbitals": [{ "name": "Play",
             "entity": { "name": "Load", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [
-                { "name": "Loader", "owner": "program", "linkedEntity": "Load",
+                { "name": "Loader", "linkedEntity": "Load",
                   "emits": [{ "event": "LOADED", "scope": "external" }],
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                       "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "LOADED", {}]] }] } },
@@ -332,7 +332,7 @@ fn embedded_view_kernel(frame_page: serde_json::Value) -> Arc<RuntimeKernel> {
         "typeContractVersion": 1, "orbitals": [{ "name": "Play",
             "entity": { "name": "Load", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [
-                { "name": "Loader", "owner": "program", "linkedEntity": "Load",
+                { "name": "Loader", "linkedEntity": "Load",
                   "emits": [{ "event": "LOADED", "scope": "external" }],
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                       "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "LOADED", {}]] }] } },
@@ -549,8 +549,7 @@ fn fetched_rows_schema(reader_dispatch: &str, view_entity: &str) -> OrbitalSchem
         "name": "rows",
         "typeContractVersion": 1, "orbitals": [
             { "name": "Events",
-              "entity": { "name": "Event", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [{ "name": "id", "type": "string" }],
-                  "instances": [{ "id": "e1" }, { "id": "e2" }] },
+              "entity": { "name": "Event", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [{ "name": "id", "type": "string" }] },
               "traits": [{ "name": "Reader", "linkedEntity": "Event", "dispatch": reader_dispatch,
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                       "transitions": [{ "from": "idle", "to": "idle", "event": "READ", "effects": [["fetch", "Event", {}]] }] } }] },
@@ -565,9 +564,14 @@ fn fetched_rows_schema(reader_dispatch: &str, view_entity: &str) -> OrbitalSchem
 }
 
 fn read_view(reader_dispatch: &str, view_entity: &str) -> EventResponse {
+    let cache = Arc::new(InMemoryEntityCache::new());
+    for id in ["e1", "e2"] {
+        let row: Value = from_json_value(&json!({ "id": id })).unwrap();
+        cache.write("Event", id, &row).unwrap();
+    }
     let server = RuntimeKernel::new(
         RuntimeEnvironment::Server,
-        Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+        cache as Arc<dyn EntitySource>,
         KernelConfig { environment: RuntimeEnvironment::Server, ..KernelConfig::default() },
     );
     server.register_schema(fetched_rows_schema(reader_dispatch, view_entity)).unwrap();
@@ -617,7 +621,7 @@ fn front_schema() -> OrbitalSchema {
                       { "from": "busy", "to": "busy", "event": "INIT" },
                       { "from": "idle", "to": "busy", "event": "ASK", "effects": [["emit", "FWD", {}]] },
                       { "from": "busy", "to": "idle", "event": "DONE" }] } },
-                { "name": "Worker", "owner": "program", "linkedEntity": "Run",
+                { "name": "Worker", "linkedEntity": "Run",
                   "listens": [{ "event": "FWD", "triggers": "WORK", "source": { "kind": "trait", "trait": "Front" } }],
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                       { "from": "idle", "to": "idle", "event": "WORK" }] } }],
@@ -727,7 +731,7 @@ fn worker_schema(keyed: bool) -> OrbitalSchema {
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "busy" }], "transitions": [
                       { "from": "idle", "to": "idle", "event": "INIT" },
                       { "from": "idle", "to": "busy", "event": "ASK", "effects": [["emit", "FWD", { "key": "k1" }]] }] } },
-                { "name": "Worker", "owner": "program", "linkedEntity": "Run",
+                { "name": "Worker", "linkedEntity": "Run",
                   "listens": [listen],
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                       { "from": "idle", "to": "idle", "event": "WORK", "effects": [["set", "@entity.note", "worked"]] }] } }],

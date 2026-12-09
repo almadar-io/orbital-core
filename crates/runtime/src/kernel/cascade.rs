@@ -64,6 +64,7 @@ impl RuntimeKernel {
             listen_key: None,
             row: None,
             asker: None,
+            asker_row: None,
         }
     }
 
@@ -412,6 +413,7 @@ impl crate::kernel::Turn<'_> {
                 listen_key: None,
                 row: None,
                 asker: None,
+                asker_row: None,
             });
         }
         let fanned_before = fanned.len();
@@ -495,6 +497,7 @@ impl crate::kernel::Turn<'_> {
                 row: (l.key.is_none() && source.instance_key.is_some()).then(|| RUNTIME_SINGLETON.to_string()),
                 listen_key: l.key.map(|expr| ListenKey { expr, emitter: source_trait.to_string() }),
                 asker: None,
+                asker_row: None,
             });
         }
     }

@@ -288,9 +288,16 @@ impl SessionLives {
             .filter(|guest| guest.kernel.work_in_flight())
             .filter_map(|guest| guest.opener_session.clone())
             .collect();
+        let mailed: std::collections::HashSet<String> = self
+            .program
+            .read()
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .map(|kernel| kernel.sessions_with_owner_mail())
+            .unwrap_or_default();
         move |session: &str, life: &Life| {
             let ended = life.dropped || (!life.opened && expiry.is_some_and(|expiry| now.saturating_sub(life.idle_since_ms) >= expiry));
-            ended && life.active == 0 && !pending.as_ref().is_some_and(|p| p.pending(session)) && !guest_busy.contains(session)
+            ended && life.active == 0 && !pending.as_ref().is_some_and(|p| p.pending(session)) && !guest_busy.contains(session) && !mailed.contains(session)
         }
     }
 

@@ -1479,7 +1479,7 @@ fn the_prove_report_prints_a_violated_row_proposition_with_its_counterexample_an
     assert_eq!(finding["verdict"], "violated", "{report}");
     assert_eq!(finding["proposition"]["kind"], "row", "{report}");
     assert_eq!(finding["proposition"]["entity"], "Order", "{report}");
-    assert_eq!(finding["proposition"]["expr"], json!([">=", "@entity.total", 0.0]), "{report}");
+    assert_eq!(finding["proposition"]["expr"], json!([">=", "@entity.total", 0]), "{report}");
     assert!(finding["counterexample"]["payload"]["total"].as_f64().unwrap() < 0.0, "{report}");
     assert_eq!(from_json_value::<ProveReport>(&report).unwrap(), prove_report(&program(
         json!([{ "from": "open", "to": "open", "event": "ADD",

@@ -34,6 +34,7 @@ impl RunsOn {
 /// Every effect operator whose site is not `any`, by registry name.
 pub const EFFECT_SITES: &[(&str, RunsOn)] = &[
     ("access-check", RunsOn::Server),
+    ("browser/camera-capture", RunsOn::Client),
     ("browser/clipboard-read", RunsOn::Client),
     ("browser/clipboard-write", RunsOn::Client),
     ("browser/embed", RunsOn::Client),
@@ -42,6 +43,7 @@ pub const EFFECT_SITES: &[(&str, RunsOn)] = &[
     ("browser/page-facts", RunsOn::Client),
     ("browser/prompt", RunsOn::Client),
     ("browser/push-subscribe", RunsOn::Client),
+    ("browser/scan-code", RunsOn::Client),
     ("browser/tab-act", RunsOn::Client),
     ("browser/tab-apply", RunsOn::Client),
     ("browser/tab-apply-many", RunsOn::Client),
@@ -842,6 +844,16 @@ pub fn expr_leg_touches(
 mod tests {
     use super::*;
     use crate::json_value::from_json_value;
+
+    #[test]
+    fn camera_host_asks_run_on_the_client_and_are_never_forwarded() {
+        for op in ["browser/camera-capture", "browser/scan-code"] {
+            assert!(EFFECT_SITES.contains(&(op, RunsOn::Client)), "{op}");
+            assert!(!forwarded_to_client(op), "{op}: the client runs its own camera asks");
+        }
+        assert!(!EFFECT_SITES.contains(&("browser/camera-capture", RunsOn::Server)), "control");
+        assert!(!forwarded_to_client("browser/geolocation-current"), "control: another client ask is not forwarded either");
+    }
 
     #[test]
     fn an_empty_or_one_element_array_expression_touches_nothing() {

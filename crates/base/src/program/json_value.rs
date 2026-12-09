@@ -651,8 +651,7 @@ mod json_entry_depth_tests {
     #[test]
     fn a_recursive_kernel_type_reads_at_the_full_bound_on_a_test_thread() {
         let expr = from_json_str::<crate::schema::SExpression>(&nested_call(MAX_JSON_DEPTH)).expect("reads at the bound");
-        // Dropping a tree this deep overflows a test thread's stack (G-ORBITAL-CORE-199).
-        core::mem::forget(expr);
+        expr.drop_deep();
         assert!(from_json_str::<crate::schema::SExpression>(&nested_call(MAX_JSON_DEPTH + 1)).is_err());
     }
 

@@ -47,7 +47,7 @@ fn shared_counter() -> OrbitalSchema {
     }, {
         "name": "Back",
         "entity": { "name": "Tally", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "count", "type": "number", "default": 0 }] },
-        "traits": [{ "name": "Counter", "owner": "program", "linkedEntity": "Tally",
+        "traits": [{ "name": "Counter", "linkedEntity": "Tally",
             "emits": [{ "event": "A", "scope": "external", "payloadSchema": [{ "name": "who", "type": "string" }] }],
             "listens": [
                 { "event": "BUMP", "triggers": "BUMP", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } },
@@ -83,10 +83,10 @@ fn bump_from_sessions(kernel: &Arc<RuntimeKernel>, sessions: usize, hits: usize)
 fn concurrent_sessions_bumping_one_shared_owner_lose_no_update() {
     let served = served_with(shared_counter());
     bump_from_sessions(&served, 8, 40);
-    assert_eq!(field(&served, None, "Counter", "count"), json!(320.0), "every viewer's bump reached the shared owner once");
+    assert_eq!(field(&served, None, "Counter", "count"), json!(320), "every viewer's bump reached the shared owner once");
     let single = unserved(shared_counter());
     bump_from_sessions(&single, 8, 40);
-    assert_eq!(field(&single, None, "Counter", "count"), json!(320.0), "twin: one kernel's schedule counts the same");
+    assert_eq!(field(&single, None, "Counter", "count"), json!(320), "twin: one kernel's schedule counts the same");
 }
 
 /// A session asks the shared owner and the answer comes back to that session in the same dispatch, never to another,
@@ -162,13 +162,13 @@ fn ordered_rows() -> OrbitalSchema {
         "name": "Work",
         "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "sum", "type": "number", "default": 0 }] },
         "traits": [
-            { "name": "Desk", "owner": "program", "linkedEntity": "Job",
+            { "name": "Desk", "linkedEntity": "Job",
               "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }, { "name": "n", "type": "number" }] },
                         { "event": "NEXT", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                   { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "WORK", { "key": "@payload.key", "n": "@payload.n" }]] },
                   { "from": "idle", "to": "idle", "event": "THEN", "effects": [["emit", "NEXT", { "key": "@payload.key" }]] }] } },
-            { "name": "Line", "owner": "program", "linkedEntity": "Job",
+            { "name": "Line", "linkedEntity": "Job",
               "emits": [{ "event": "FINISH" }],
               "listens": [
                   { "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } },
@@ -308,7 +308,7 @@ fn viewers_feeding_rows() -> OrbitalSchema {
     }, {
         "name": "Back",
         "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "sum", "type": "number", "default": 0 }] },
-        "traits": [{ "name": "Line", "owner": "program", "linkedEntity": "Job",
+        "traits": [{ "name": "Line", "linkedEntity": "Job",
             "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
             "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                 { "from": "idle", "to": "idle", "event": "WORK", "effects": [["set", "@entity.sum",

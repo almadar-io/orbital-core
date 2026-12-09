@@ -190,6 +190,8 @@ pub struct BindingContext {
     messages: Arc<HashMap<String, String>>,
     /// Every declared locale's catalog, for `i18n/t` and `i18n/direction` given a `locale`.
     catalogs: Arc<HashMap<String, Arc<HashMap<String, String>>>>,
+    /// Every entity the program declares, by name, for `entity/relations`.
+    entity_definitions: Arc<HashMap<String, Arc<orbital_core_base::schema::types::EntityDefinition>>>,
     /// `@event`: the delivery being processed (`delivery_record_value`, Runtime Spec Clause 5.5).
     pub event: Arc<Value>,
     /// `@prevEvents`: deliveries this trait already received this dispatch.
@@ -250,6 +252,10 @@ impl Default for BindingContext {
                 static EMPTY: orbital_core_base::sync::OnceLock<Arc<HashMap<String, Arc<HashMap<String, String>>>>> = orbital_core_base::sync::OnceLock::new();
                 Arc::clone(EMPTY.get_or_init(Arc::default))
             },
+            entity_definitions: {
+                static EMPTY: orbital_core_base::sync::OnceLock<Arc<HashMap<String, Arc<orbital_core_base::schema::types::EntityDefinition>>>> = orbital_core_base::sync::OnceLock::new();
+                Arc::clone(EMPTY.get_or_init(Arc::default))
+            },
             event: null(),
             prev_events: Default::default(),
             prev_states: Default::default(),
@@ -288,6 +294,8 @@ pub trait StepLedgerRef: Send + Sync + std::fmt::Debug {
 #[derive(Debug, Clone, Default)]
 pub struct StepRole {
     pub program_step: bool,
+    /// The owner the running trait's `stepOwner` knob states (EXEC-OWNER-1); `None` when it states none.
+    pub owner: Option<orbital_core_base::schema::types::StepOwner>,
     pub seed_writer: bool,
     pub client_step: bool,
     pub run: Option<Arc<dyn StepRun>>,
@@ -609,6 +617,20 @@ impl BindingContext {
         self
     }
 
+    /// Set the entities `entity/relations` reads: the program's declared entities, shared as the kernel holds them.
+    pub fn set_entity_definitions(
+        &mut self,
+        entities: Arc<HashMap<String, Arc<orbital_core_base::schema::types::EntityDefinition>>>,
+    ) -> &mut Self {
+        self.entity_definitions = entities;
+        self
+    }
+
+    /// The declared entity named `name`, if the program declares one.
+    pub fn entity_definition(&self, name: &str) -> Option<&orbital_core_base::schema::types::EntityDefinition> {
+        self.entity_definitions.get(name).map(|d| d.as_ref())
+    }
+
     /// Set a local binding
     pub fn set_local(&mut self, name: impl Into<LocalName>, value: Value) -> &mut Self {
         let name = name.into();
@@ -680,6 +702,7 @@ impl BindingContext {
             locale: self.locale.clone(),
             messages: Arc::clone(&self.messages),
             catalogs: Arc::clone(&self.catalogs),
+            entity_definitions: Arc::clone(&self.entity_definitions),
             event: self.event.clone(),
             callsite_payload: self.callsite_payload.clone(),
             prev_events: self.prev_events.clone(),

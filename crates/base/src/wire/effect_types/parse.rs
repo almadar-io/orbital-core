@@ -250,7 +250,7 @@ pub(super) fn parse_fetch(args: &[SExpression]) -> Option<Effect> {
     let entity_type = args[0].as_str()?.to_string();
 
     // Parse optional config object
-    let (id, filter, limit, offset, order_by, include, deliver, total, nearest, key, emit) =
+    let (id, filter, limit, offset, order_by, include, deliver, total, nearest, key, emit, entity_name) =
         if let Some(config) = args.get(1) {
             let config_value = Value::from(config.clone());
             if let Some(obj) = config_value.as_object() {
@@ -278,8 +278,9 @@ pub(super) fn parse_fetch(args: &[SExpression]) -> Option<Effect> {
                 let nearest = option("nearest");
                 let key = option("key");
                 let emit = parse_emit_config(&config_value);
+                let entity_name = option("entityName");
                 (
-                    id, filter, limit, offset, order_by, include, deliver, total, nearest, key, emit,
+                    id, filter, limit, offset, order_by, include, deliver, total, nearest, key, emit, entity_name,
                 )
             } else {
                 (
@@ -290,6 +291,7 @@ pub(super) fn parse_fetch(args: &[SExpression]) -> Option<Effect> {
                     None,
                     None,
                     FetchDeliver::Rows,
+                    None,
                     None,
                     None,
                     None,
@@ -309,11 +311,13 @@ pub(super) fn parse_fetch(args: &[SExpression]) -> Option<Effect> {
                 None,
                 None,
                 None,
+                None,
             )
         };
 
     Some(Effect::Fetch {
         entity_type,
+        entity_name,
         id,
         filter,
         limit,
@@ -584,8 +588,7 @@ pub(super) fn parse_despawn(args: &[SExpression]) -> Option<Effect> {
     if args.is_empty() {
         return None;
     }
-    let entity_id = args[0].as_str()?.to_string();
-    Some(Effect::Despawn { entity_id })
+    Some(Effect::Despawn { entity_id: Value::from(args[0].clone()) })
 }
 
 pub(super) fn parse_log(args: &[SExpression]) -> Option<Effect> {

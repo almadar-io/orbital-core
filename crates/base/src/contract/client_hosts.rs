@@ -59,6 +59,9 @@ pub fn client_host_asks() -> Result<Vec<String>, crate::language_data::LanguageD
 pub struct HostAskTable {
     pub host: ClientHost,
     pub answers: BTreeMap<String, bool>,
+    /// One row per contract of the generic `host/ask` (EXEC-DIST-13b): whether this host answers it.
+    #[serde(default)]
+    pub contracts: BTreeMap<String, bool>,
 }
 
 impl HostAskTable {
@@ -66,7 +69,24 @@ impl HostAskTable {
     /// added as not answered, and a row naming no host ask is dropped.
     pub fn regenerated(&self, asks: &[String]) -> HostAskTable {
         let answers = asks.iter().map(|ask| (ask.clone(), self.answers.get(ask).copied().unwrap_or(false))).collect();
-        HostAskTable { host: self.host, answers }
+        HostAskTable { host: self.host, answers, contracts: self.contracts.clone() }
+    }
+
+    /// [`Self::regenerated`] for the contracts: a contract the table lacks is added as not answered, and a row naming no
+    /// declared contract is dropped.
+    pub fn regenerated_contracts(&self, contracts: &[String]) -> HostAskTable {
+        let rows = contracts.iter().map(|name| (name.clone(), self.contracts.get(name).copied().unwrap_or(false))).collect();
+        HostAskTable { host: self.host, answers: self.answers.clone(), contracts: rows }
+    }
+
+    /// Whether this table lists exactly the declared `contracts`, one row each.
+    pub fn is_current_contracts(&self, contracts: &[String]) -> bool {
+        self.contracts.len() == contracts.len() && contracts.iter().all(|name| self.contracts.contains_key(name))
+    }
+
+    /// Whether this host answers the generic ask's `contract`.
+    pub fn answers_contract(&self, contract: &str) -> bool {
+        self.contracts.get(contract).copied().unwrap_or(false)
     }
 
     /// Whether this table lists exactly `asks`, one row each.
@@ -236,7 +256,7 @@ mod tests {
     use serde_json::json;
 
     fn table(host: ClientHost, answered: &[&str]) -> HostAskTable {
-        HostAskTable { host, answers: ["audio/play-sound", "browser/beacon"].iter().map(|ask| (ask.to_string(), answered.contains(ask))).collect() }
+        HostAskTable { host, answers: ["audio/play-sound", "browser/beacon"].iter().map(|ask| (ask.to_string(), answered.contains(ask))).collect(), contracts: Default::default() }
     }
 
     fn asks() -> Vec<String> {

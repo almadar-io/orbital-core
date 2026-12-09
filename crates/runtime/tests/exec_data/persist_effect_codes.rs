@@ -40,11 +40,15 @@ fn vector() -> Vector {
 }
 
 fn run(vector: &Vector, case: &Case) -> EventResponse {
-    let kernel = RuntimeKernel::new(
-        RuntimeEnvironment::Server,
-        Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        Default::default(),
-    );
+    let store = InMemoryEntityCache::new();
+    let schema = serde_json::to_value(&vector.schema).unwrap();
+    for orbital in schema["orbitals"].as_array().into_iter().flatten() {
+        let entity = &orbital["entity"];
+        for row in entity["instances"].as_array().into_iter().flatten() {
+            store.create(entity["name"].as_str().unwrap(), &from_json_value(row).unwrap()).unwrap();
+        }
+    }
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(store) as Arc<dyn EntitySource>, Default::default());
     kernel.register_schema(vector.schema.clone()).unwrap();
     let payload: Value = from_json_value(&case.payload).unwrap();
     let outcomes = kernel
@@ -218,16 +222,14 @@ fn mirrored_batches(asked: &[IoRequest]) -> Vec<serde_json::Value> {
         .collect()
 }
 
+// P-074: the kernel seeds no declared `instances`; a program seeds by composing std-seed-instances.
 #[test]
-fn a_bound_entitys_instances_are_seeded_through_its_driver_never_dropped() {
+fn a_bound_entitys_declared_instances_are_not_seeded_by_the_kernel() {
     let (_, asked) = store_run_program(store_program_seeded(true, true), true, "LOOK", "t1");
-    let batches = mirrored_batches(&asked);
-    assert_eq!(batches.len(), 1, "{asked:?}");
-    let ops = batches[0]["ops"].as_array().unwrap();
-    assert_eq!(ops.len(), 1, "{batches:?}");
-    assert_eq!((ops[0]["kind"].as_str(), ops[0]["entityType"].as_str(), ops[0]["data"]["id"].as_str()), (Some("create"), Some("Ticket"), Some("t1")));
+    let creates: Vec<_> = mirrored_batches(&asked).iter().flat_map(|b| b["ops"].as_array().cloned().unwrap_or_default()).filter(|op| op["kind"] == "create").collect();
+    assert!(creates.is_empty(), "{asked:?}");
     let (_, unseeded) = store_run_program(store_program_seeded(true, false), true, "LOOK", "t1");
-    assert!(mirrored_batches(&unseeded).is_empty(), "{unseeded:?}");
+    assert!(mirrored_batches(&unseeded).is_empty(), "control: no instances, no batch: {unseeded:?}");
 }
 
 // The seed batch is a barrier: a dispatch writes each unlanded seed before its first step (EXEC-STORE-4). A raw host start
@@ -403,7 +405,6 @@ fn two_step_driver_program(boot: bool) -> OrbitalSchema {
     program["orbitals"][0]["pages"] = serde_json::json!([{ "name": "Home", "path": "/", "traits": [{ "ref": "Desk" }] }]);
     if boot {
         program["orbitals"][1]["pages"] = serde_json::json!([{ "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "RowsDriver" }] }]);
-        program["orbitals"][1]["traits"][0]["owner"] = serde_json::json!("program");
     }
     from_json_value(&program).unwrap()
 }
@@ -795,11 +796,12 @@ fn counted_failing_ensure_program() -> OrbitalSchema {
     from_json_value(&program).unwrap()
 }
 
-/// The ensure verb ran once per `ensured` mirror batch the host was asked to create.
+/// The ensure verb ran once per `ensured` mirror batch the host was asked to create (G-ORBITAL-CORE-348): a failed
+/// ensure stays registered, so each run asks it again until a driver answers it.
 #[test]
-fn a_failed_ensure_is_asked_once() {
+fn a_failed_ensure_is_asked_again_by_every_run() {
     let (results, asked) = run_events(counted_failing_ensure_program(), &["TAKE", "TAKE", "TAKE"]);
-    assert_eq!(ensured(&asked).len(), 1, "{asked:?}");
+    assert_eq!(ensured(&asked).len(), 3, "{asked:?}");
     for result in &results {
         let text = serde_json::to_string(result).unwrap();
         assert!(text.contains("could not ensure the indexes"), "{text}");
@@ -1032,8 +1034,8 @@ fn a_schema_driver_is_sent_the_stored_fields_for_an_entity_declaring_no_paths() 
     assert!(results.iter().all(|r| saw(r, "SEEN")), "{results:?}");
 }
 
-// EXEC-STORE-6: a to-one relation whose target the same driver keeps is sent as a reference the driver enforces, with
-// the declared delete rule (undeclared is restrict); a list of ids, or a target the driver does not keep, is not.
+// P-074: a relation field is sent as its stored column only; the kernel hands no foreign key or delete rule to a driver,
+// whatever the relation declares (the write barrier is std-relation-guard's).
 fn related_columns() -> Vec<serde_json::Value> {
     let mut program = serde_json::to_value(schema_store_program(Some(true), true)).unwrap();
     let fields = program["orbitals"][0]["entity"]["fields"].as_array_mut().unwrap();
@@ -1051,18 +1053,18 @@ fn column<'a>(columns: &'a [serde_json::Value], name: &str) -> &'a serde_json::V
 }
 
 #[test]
-fn a_to_one_relation_the_same_driver_keeps_is_sent_as_a_reference_with_its_delete_rule() {
+fn a_to_one_relation_the_same_driver_keeps_is_sent_with_no_reference_and_no_delete_rule() {
     let columns = related_columns();
-    assert_eq!(column(&columns, "parent")["references"]["entityType"], "Ticket");
-    assert_eq!(column(&columns, "parent")["references"]["onDelete"], "cascade");
-    assert_eq!(column(&columns, "holder")["references"]["onDelete"], "restrict", "undeclared is restrict");
+    for name in ["parent", "holder", "person", "watchers"] {
+        assert!(column(&columns, name).get("references").is_none(), "{name}: {columns:?}");
+    }
 }
 
 #[test]
-fn control_a_list_of_ids_or_a_target_the_driver_does_not_keep_carries_no_reference() {
+fn control_a_relation_column_is_still_sent_with_its_declared_type() {
     let columns = related_columns();
-    assert!(column(&columns, "watchers").get("references").is_none(), "{columns:?}");
-    assert!(column(&columns, "person").get("references").is_none(), "{columns:?}");
+    assert_eq!(column(&columns, "parent")["type"], "relation");
+    assert_eq!(column(&columns, "watchers")["many"], true);
 }
 
 #[test]

@@ -56,7 +56,7 @@ pub(super) fn value_to_sexpr(value: &Value) -> Result<SExpression, orbital_core_
 pub(crate) fn sexpr_to_value(sexpr: &SExpression) -> Value {
     match sexpr {
         SExpression::String(s) => Value::string(s.clone()),
-        SExpression::Number(n) => Value::Number(*n),
+        SExpression::Number(n) => orbital_core_base::value::literal_number(*n),
         SExpression::Bool(b) => Value::Bool(*b),
         SExpression::Null => Value::Null,
         SExpression::Array(items) => Value::Array(

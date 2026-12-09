@@ -21,6 +21,9 @@ pub(super) fn resolve_effect_bindings(effect: Effect, ctx: &BindingContext) -> R
                 content: resolved,
             }
         }
+        Effect::Despawn { entity_id } => Effect::Despawn {
+            entity_id: ctx.resolve_data_checked(&entity_id)?.into_owned(),
+        },
         Effect::Emit { event, payload } => Effect::Emit {
             event,
             payload: ctx.resolve_data_checked(&payload)?.into_owned(),
@@ -256,6 +259,8 @@ pub(super) fn resolved_when_run(effect: &Effect) -> bool {
     matches!(
         effect,
         Effect::Emit { .. }
+            | Effect::Navigate { .. }
+            | Effect::Despawn { .. }
             | Effect::Log { .. }
             | Effect::CallService { .. }
             | Effect::Os { .. }

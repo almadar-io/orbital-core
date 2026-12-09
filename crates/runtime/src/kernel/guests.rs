@@ -72,6 +72,9 @@ pub struct GuestSession {
     pub(crate) client: Option<ClientGuest>,
     /// The runner that serves a test-only served guest's owners (`program/open { serve: true }`), held for its life.
     served: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    /// The host viewer a hosted dispatch was made for: set on the per-dispatch copy of the session, never on the stored one,
+    /// so it reaches that run alone (G-CROSS-939).
+    host_viewer: Option<super::HostViewer>,
 }
 
 /// The kernel a browser host embeds (`EmbeddedKernel::new`), opened as a guest, and the topology of the host it posts to.
@@ -497,7 +500,7 @@ pub(crate) fn run_session(
     for trait_name in targets {
         if let Some(host) = &session.host {
             outcomes.extend(
-                host.dispatch(trait_name, row, event, payload.clone())
+                host.dispatch(trait_name, row, event, payload.clone(), session.host_viewer.as_ref())
                     .map_err(|e| io(format!("program/dispatch: {e}")))?,
             );
             continue;
@@ -582,7 +585,7 @@ fn post_guest_mount(
     payload: Value,
 ) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
     use super::viewer_dispatch::{PostTo, RouteMount};
-    let mount = RouteMount { route: route.map(str::to_string), crumb: crumb.map(str::to_string), seeds: seeds.to_vec(), entity_id: None, payload };
+    let mount = RouteMount { route: route.map(str::to_string), crumb: crumb.map(str::to_string), seeds: seeds.to_vec(), entity_id: None, payload, locale: None };
     let to = PostTo::Guest { calls_back: false, program_only: false };
     let reply = kernel.post_route_mount(by, mount, client.map(str::to_string), None, to);
     kernel.await_served_entry(reply)
@@ -2328,6 +2331,7 @@ impl crate::kernel::Turn<'_> {
                 log_tags: log_tags.clone(),
                 client: None,
                 served,
+                host_viewer: None,
             };
             // Every hosted guest's kernel keeps its own clock, split or not: no viewer pass runs its ticks.
             let ticker = match &session.host {
@@ -2511,6 +2515,7 @@ impl crate::kernel::Turn<'_> {
             log_tags: None,
             client: Some(ClientGuest { embedded, holds }),
             served: None,
+            host_viewer: None,
         };
         self.session_lives.link_guest(session.opener_session.as_deref(), &handle);
         self.guests.write().insert(handle.clone(), session);
@@ -3039,6 +3044,13 @@ impl crate::kernel::Turn<'_> {
         args: &[Value],
     ) -> Result<Value, AgentPortFailure> {
         let _log_tags = session.log_tags.clone().map(orbital_core_base::logging::log_tags);
+        let carried;
+        let session = if session.host.is_some() {
+            carried = GuestSession { host_viewer: self.host_viewer(), ..session.clone() };
+            &carried
+        } else {
+            session
+        };
         let guest = &session.kernel;
         let keyed = self.step_io().keyed_call();
         let reply = guest_reply(args, &payload, keyed)?;
@@ -3120,7 +3132,7 @@ impl crate::kernel::Turn<'_> {
         for trait_name in targets.iter().filter(|_| matches!(asked, GuestAsk::Dispatch)) {
             let ran = match &session.host {
                 Some(host) => host
-                    .dispatch(trait_name, row.as_deref(), event, payload.clone())
+                    .dispatch(trait_name, row.as_deref(), event, payload.clone(), session.host_viewer.as_ref())
                     .map_err(|e| failure(format!("program/dispatch: {e}")))?,
                 None if session.served.is_some() => dispatch_served(guest, viewer.as_deref(), trait_name, row.as_deref(), event, payload.clone())?,
                 // A refused keyed delivery also answers its reason as data (`errors`), apart from the envelope id its text names.
@@ -3566,6 +3578,7 @@ impl GuestSession {
             kernel,
             source: Some(source),
             host: None,
+            host_viewer: None,
             grants,
             log_tags: None,
             opener_session: None,

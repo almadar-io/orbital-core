@@ -163,3 +163,39 @@ fn control_a_defaulted_equality_to_another_value_is_a_plain_comparison() {
         .expect("compiles");
     assert_eq!(serde_json::to_value(compiled).unwrap(), json!({ "kind": "compare", "field": "parentId", "op": "==", "value": "p1" }));
 }
+
+// G-CROSS-1077: std-reminder-scheduler's date rule is one predicate over the date field and constants, whatever the
+// threshold branch says, because the row-free rule test decides the chain before the threshold branch compiles.
+fn reminder_filter() -> Json {
+    let date = |field: &str| json!(["object/get", "@entity", field]);
+    let threshold = json!(["and", ["=", "@config.guardOp", "present"], [">", ["array/len", ["default", date("@config.guardField"), []]], 0]]);
+    json!(["and",
+        ["==", date("@config.markField"), null],
+        ["or",
+            ["and", ["=", "@config.rule", "threshold"], threshold],
+            ["and", ["!=", "@config.rule", "threshold"],
+                ["or",
+                    ["and", ["=", "@config.direction", "future"], ["validate/required", date("@config.dateField")],
+                        [">", date("@config.dateField"), "@now"], ["<", date("@config.dateField"), ["time/add", "@now", "@config.offsetHours", "hour"]]],
+                    ["and", ["=", "@config.direction", "past"], ["validate/required", date("@config.dateField")],
+                        ["<", date("@config.dateField"), ["time/subtract", "@now", "@config.offsetHours", "hour"]]]]]]])
+}
+
+fn reminder_ctx(rule: &str) -> BindingContext {
+    orbital_core_eval::evaluator::BindingContextBuilder::new()
+        .config(v(&json!({ "rule": rule, "direction": "future", "dateField": "dueAt", "markField": "remindedAt", "guardField": "items", "guardOp": "present", "offsetHours": 24 })))
+        .now(1_700_000_000_000.0)
+        .build()
+}
+
+#[test]
+fn a_date_rule_reminder_filter_compiles_to_store_predicates() {
+    let compiled = compile_predicate(&v(&reminder_filter()), &reminder_ctx("date"), PredicateRole::Filter, &|f| f == "dueAt");
+    let shown = serde_json::to_value(compiled.expect("the date rule compiles")).unwrap().to_string();
+    assert!(shown.contains("dueAt") && shown.contains("remindedAt") && !shown.contains("items"), "{shown}");
+}
+
+#[test]
+fn control_a_threshold_rule_reminder_filter_still_falls_back() {
+    assert!(compile_predicate(&v(&reminder_filter()), &reminder_ctx("threshold"), PredicateRole::Filter, &|_| false).is_err());
+}

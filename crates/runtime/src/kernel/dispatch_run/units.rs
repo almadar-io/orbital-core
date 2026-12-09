@@ -78,6 +78,7 @@ impl RuntimeKernel {
             listen_key: None,
             row: Some(row),
             asker: None,
+            asker_row: None,
         }
     }
 
@@ -313,7 +314,7 @@ impl crate::kernel::Turn<'_> {
         let viewerless_tick = in_flight.tick.is_some() && session.is_none();
         let asker = if in_flight.program { context.viewer() } else { context.asker().cloned() };
         let unit_asker = if program_scope || viewerless_tick { asker } else { context.asker().cloned() };
-        let scope = UnitScope { context: Arc::new(self.unit_context(session, unit_asker, context.identity().cloned(), in_flight.program || *program || viewerless_tick || context.program_step(), *program || viewerless_tick).in_step(io.step_handle().cloned()).serving(context.host().cloned())) };
+        let scope = UnitScope { context: Arc::new(self.unit_context(session, unit_asker, context.identity().cloned(), in_flight.program || *program || viewerless_tick || context.program_step(), *program || viewerless_tick).in_step(io.step_handle().cloned()).serving(context.host().cloned()).asking_from_row(context.asker().and(context.asker_row().cloned()))) };
         let _unit = self.enter_unit(Arc::clone(&scope.context));
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         self.schedule_point("unit-begin");
@@ -822,10 +823,11 @@ impl crate::kernel::Turn<'_> {
         let Some(mut item) = cascade.queue.pop_front() else {
             return Ok(false);
         };
-        if scope.session().is_some() && self.program_wide(&item.trait_name) {
+        if scope.session().is_some() && self.program().boot_traits.contains(&item.trait_name) {
             debug!(trait_name = %item.trait_name, event = %item.event, "fanout:program-session");
             if item.asker.is_none() {
                 item.asker = scope.session().cloned();
+                item.asker_row = Some(Arc::from(eid));
             }
             self.scratch().program_inbox.write().push_back(item);
             return Ok(true);
@@ -836,6 +838,10 @@ impl crate::kernel::Turn<'_> {
         if scope.session().is_none() && self.browser_runs(&item.trait_name) {
             if let Some(asker) = item.asker.clone().or_else(|| scope.asker().cloned()) {
                 debug!(trait_name = %item.trait_name, event = %item.event, asker = %asker, "fanout:asker-session");
+                if item.row.as_deref().is_none_or(|row| row == crate::process_result::RUNTIME_SINGLETON) && item.listen_key.is_none() {
+                    let ran_in = item.asker_row.clone().or_else(|| scope.asker_row().cloned());
+                    item.row = ran_in.filter(|row| self.asker_holds(&asker, &item.trait_name, row)).map(|row| row.to_string());
+                }
                 self.scratch().asker_inbox.write().push_back((asker, item));
                 return Ok(true);
             }
@@ -898,7 +904,7 @@ impl crate::kernel::Turn<'_> {
                             }
                         };
                         let initial = self.get_initial_state(&item.trait_name).unwrap_or_default();
-                        if !self.listen_guard_passes(guard, &item.trait_name, &item.source_payload, &initial, self.stamp_now(), &viewer, &crate::kernel::DispatchView::default()) {
+                        if !self.listen_guard_passes(guard, &item.trait_name, item.row.as_deref().unwrap_or(eid), &item.source_payload, &initial, self.stamp_now(), &viewer, &crate::kernel::DispatchView::default()) {
                             debug!(trait_name = %item.trait_name, event = %item.event, "fanout:listen-guard-blocked-before-key");
                             return Ok(true);
                         }
@@ -1145,6 +1151,15 @@ impl crate::kernel::Turn<'_> {
         }
         let visit = (!item.completion)
             .then(|| visited.visit_digested(&item.trait_name, &item.event, &from, item.payload_digest(), &VisitFrame::of(&frame)));
+        // A step of a keyed row a viewer's request opened works for that viewer, whoever started it (EXEC-DIST-9).
+        let works_for = if self.thread_session().is_none() {
+            item.asker.clone().or_else(|| keyed.then(|| self.row_asker(&item.trait_name, eid)).flatten()).or_else(|| self.thread_asker())
+        } else {
+            None
+        };
+        let _works_for = works_for.as_ref().filter(|_| self.thread_asker().is_none()).map(|asker| self.enter_asker(Some(Arc::clone(asker))));
+        let works_row = item.asker_row.clone().or_else(|| self.thread_asker_row());
+        let _works_row = works_for.as_ref().filter(|_| self.thread_asker_row().is_none()).map(|_| self.enter_asker_row(works_row.clone()));
         if let Some(guard) = &item.listen_guard {
             let viewer = match self.session_user() {
                 Ok(viewer) => viewer,
@@ -1152,7 +1167,7 @@ impl crate::kernel::Turn<'_> {
             };
             let passes = {
                 let _steps = self.enter_unit_steps(&item.trait_name, &item.event, eid);
-                self.listen_guard_passes(guard, &item.trait_name, &item.source_payload, &from, self.stamp_now(), &viewer, &view)
+                self.listen_guard_passes(guard, &item.trait_name, eid, &item.source_payload, &from, self.stamp_now(), &viewer, &view)
             };
             if !passes {
                 debug!(trait_name = %item.trait_name, event = %item.event, "fanout:listen-guard-blocked");
@@ -1174,13 +1189,6 @@ impl crate::kernel::Turn<'_> {
         }
         self.scratch().queue_directives.write().clear();
         self.note_step(&item.trait_name, delivered, pending.iter());
-        // A step of a keyed row a viewer's request opened works for that viewer, whoever started it (EXEC-DIST-9).
-        let works_for = if self.thread_session().is_none() {
-            item.asker.clone().or_else(|| keyed.then(|| self.row_asker(&item.trait_name, eid)).flatten()).or_else(|| self.thread_asker())
-        } else {
-            None
-        };
-        let _works_for = works_for.as_ref().filter(|_| self.thread_asker().is_none()).map(|asker| self.enter_asker(Some(Arc::clone(asker))));
         // A source trait may not exist as a processable trait (e.g. a render-only
         // layout that only emits) — skip its own processing but still fan out.
         let result = match self.process_event_in_dispatch(
@@ -1258,6 +1266,7 @@ impl crate::kernel::Turn<'_> {
             memory,
             postponed,
             works_for,
+            works_row,
         })))
     }
 
@@ -1355,7 +1364,7 @@ impl crate::kernel::Turn<'_> {
             }
             Ok(UnitReply::Stepped(stepped)) => *stepped,
         };
-        let SteppedUnit { visit, trait_name: t, event: ev, row, keyed, queued_row, result, own, fanned, directives, settled, memory: delivered, postponed, works_for } = stepped;
+        let SteppedUnit { visit, trait_name: t, event: ev, row, keyed, queued_row, result, own, fanned, directives, settled, memory: delivered, postponed, works_for, works_row } = stepped;
         memory.count_delivery();
         if let Some(v) = visit {
             visited.record(v);
@@ -1393,12 +1402,14 @@ impl crate::kernel::Turn<'_> {
             }
             if item.asker.is_none() {
                 item.asker = works_for.clone();
+                item.asker_row = works_row.clone();
             }
             cascade.queue.push_front(item);
         }
         cascade.queue.extend(fanned.into_iter().map(|mut item| {
             if item.asker.is_none() {
                 item.asker = works_for.clone();
+                item.asker_row = works_row.clone();
             }
             item
         }));
@@ -1459,6 +1470,8 @@ struct SteppedUnit {
     postponed: Option<CascadeItem>,
     /// The viewer the step worked for: the asker its follow-ups carry (EXEC-DIST-9).
     works_for: Option<Arc<str>>,
+    /// The row that viewer's own step ran in, carried with the asker (EXEC-DIST-9).
+    works_row: Option<Arc<str>>,
 }
 
 /// A unit that stopped short, and the delivery to put back at the front of the worklist when it is to run again.
@@ -1549,5 +1562,9 @@ impl UnitScope {
 
     fn asker(&self) -> Option<&Arc<str>> {
         self.context.asker()
+    }
+
+    fn asker_row(&self) -> Option<&Arc<str>> {
+        self.context.asker_row()
     }
 }

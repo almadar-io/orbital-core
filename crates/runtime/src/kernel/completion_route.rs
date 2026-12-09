@@ -109,7 +109,7 @@ impl crate::kernel::Turn<'_> {
     /// A host's run of `route`'s event, posted as its row's process's message (EXEC-CONC-1): its asks parked on the host and
     /// answered by `answer`, the poster draining until the run ends.
     fn post_route(&self, site: &CallSite, route: &RouteRun, answer: &dyn Fn(&IoRequest) -> IoAnswer) -> Result<DispatchOutcomes, DispatchError> {
-        let program_step = self.program_step();
+        let program_step = self.route_program_step(site);
         let (start_site, event, payload) = (site.clone(), route.event.clone(), route.payload.clone());
         let start: crate::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_route_as(&start_site, &event, payload, program_step));
         let dispatch = ViewerDispatch::new(None, None, start).naming(&site.trait_name, &route.event).addressed_to(&site.trait_name, &site.entity_id);
@@ -155,7 +155,12 @@ impl crate::kernel::Turn<'_> {
 
     /// Start the run of `route`'s event on its site's row.
     pub(crate) fn start_route(&self, site: &CallSite, route: &RouteRun) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.start_route_as(site, &route.event, route.payload.clone(), self.program_step())
+        self.start_route_as(site, &route.event, route.payload.clone(), self.route_program_step(site))
+    }
+
+    // EXEC-FIELD-3: routed to a program-wide (`boot`) trait it is the program's own step whoever asked; `@user` stays the asker.
+    fn route_program_step(&self, site: &CallSite) -> bool {
+        self.program_step() || (!self.effect_executor.environment().is_client() && self.program_wide(&site.trait_name))
     }
 
     fn start_route_as(&self, site: &CallSite, event: &str, payload: Value, program_step: bool) -> Result<Progress<DispatchOutcomes>, DispatchError> {

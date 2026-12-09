@@ -54,7 +54,7 @@ fn program() -> OrbitalSchema {
     }, {
         "name": "Back",
         "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "sum", "type": "number", "default": 0 }, { "name": "hits", "type": "number", "default": 0 }] },
-        "traits": [{ "name": "Line", "owner": "program", "linkedEntity": "Job",
+        "traits": [{ "name": "Line", "linkedEntity": "Job",
             "emits": [{ "event": "FINISH" }, { "event": "DONE", "scope": "external", "payloadSchema": [{ "name": "sum", "type": "number" }, { "name": "prev", "type": "number" }] }],
             "listens": [
                 { "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } },
@@ -182,7 +182,7 @@ fn a_session_to_row_to_session_cascade_reads_what_the_rows_steps_wrote() {
     let served = served();
     for kernel in [Arc::clone(&served.kernel), unserved()] {
         hit(&kernel, "s1", "k1", 3);
-        assert_eq!(view_field(&kernel, "s1", "seen"), json!(6.0), "the viewer saw the sum the row's first step wrote");
+        assert_eq!(view_field(&kernel, "s1", "seen"), json!(6), "the viewer saw the sum the row's first step wrote");
     }
 }
 
@@ -222,7 +222,7 @@ fn a_called_unit_that_asks_the_host_runs_in_a_resumable_dispatch() {
         let start: DispatchStart = Box::new(|t| t.start_dispatch("View", None, "HIT", payload(json!({ "key": "k4", "n": 5 })), None, None));
         turn.post_dispatch(ViewerDispatch::new(Some("tab-1".to_string()), None, start), PostTo::Viewer).wait().expect("HIT ran to its end");
     }
-    assert_eq!(view_field(&served.kernel, "s1", "seen"), json!(10.0), "the viewer saw what the called row wrote");
+    assert_eq!(view_field(&served.kernel, "s1", "seen"), json!(10), "the viewer saw what the called row wrote");
     until("no call is left open", || calls_closed(&served.kernel));
 }
 

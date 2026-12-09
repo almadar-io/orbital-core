@@ -230,12 +230,145 @@ struct BorrowEntry {
     exclusive: bool,
 }
 
+/// A map by handle id a copy shares with its source: the copy holds the source's entries by `Arc` and keeps only its own
+/// changes (an entry it wrote, or a tombstone for one it removed), so copying a table costs the changes, never the entries.
+#[derive(Debug)]
+struct CowMap<V> {
+    base: Arc<BTreeMap<i64, V>>,
+    changes: BTreeMap<i64, Option<V>>,
+    /// A copy: its writes go to `changes` and leave `base` as the source holds it.
+    layered: bool,
+}
+
+impl<V> Default for CowMap<V> {
+    fn default() -> Self {
+        Self { base: Arc::default(), changes: BTreeMap::new(), layered: false }
+    }
+}
+
+impl<V: Clone> Clone for CowMap<V> {
+    fn clone(&self) -> Self {
+        Self { base: Arc::clone(&self.base), changes: self.changes.clone(), layered: true }
+    }
+}
+
+impl<V: Clone> CowMap<V> {
+    fn get(&self, id: &i64) -> Option<&V> {
+        match self.changes.get(id) {
+            Some(change) => change.as_ref(),
+            None => self.base.get(id),
+        }
+    }
+
+    fn contains_key(&self, id: &i64) -> bool {
+        self.get(id).is_some()
+    }
+
+    fn get_mut(&mut self, id: &i64) -> Option<&mut V> {
+        if !self.layered {
+            return Arc::make_mut(&mut self.base).get_mut(id);
+        }
+        if !self.changes.contains_key(id) {
+            let held = self.base.get(id)?.clone();
+            self.changes.insert(*id, Some(held));
+        }
+        self.changes.get_mut(id).and_then(Option::as_mut)
+    }
+
+    fn insert(&mut self, id: i64, value: V) -> Option<V> {
+        if !self.layered {
+            return Arc::make_mut(&mut self.base).insert(id, value);
+        }
+        let before = self.get(&id).cloned();
+        self.changes.insert(id, Some(value));
+        before
+    }
+
+    fn remove(&mut self, id: &i64) -> Option<V> {
+        if !self.layered {
+            return Arc::make_mut(&mut self.base).remove(id);
+        }
+        let before = self.get(id).cloned();
+        if before.is_some() {
+            if self.base.contains_key(id) {
+                self.changes.insert(*id, None);
+            } else {
+                self.changes.remove(id);
+            }
+        }
+        before
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&i64, &V)> {
+        let mut base = self.base.iter().peekable();
+        let mut changes = self.changes.iter().peekable();
+        std::iter::from_fn(move || loop {
+            match (base.peek().map(|(id, _)| **id), changes.peek().map(|(id, _)| **id)) {
+                (None, None) => return None,
+                (Some(_), None) => return base.next(),
+                (Some(b), Some(c)) if b < c => return base.next(),
+                (None, Some(_)) => {
+                    let (id, change) = changes.next()?;
+                    if let Some(value) = change {
+                        return Some((id, value));
+                    }
+                }
+                (Some(b), Some(c)) => {
+                    if b == c {
+                        base.next();
+                    }
+                    let (id, change) = changes.next()?;
+                    if let Some(value) = change {
+                        return Some((id, value));
+                    }
+                }
+            }
+        })
+    }
+
+    /// What this copy changed, without the entries it shared: `Some(value)` written, `None` removed. A copy that is not
+    /// layered changed everything it holds.
+    fn into_changes(self) -> BTreeMap<i64, Option<V>> {
+        if self.layered {
+            return self.changes;
+        }
+        let CowMap { base, .. } = self;
+        Arc::try_unwrap(base).unwrap_or_else(|shared| (*shared).clone()).into_iter().map(|(id, value)| (id, Some(value))).collect()
+    }
+
+    fn values(&self) -> impl Iterator<Item = &V> {
+        self.iter().map(|(_, value)| value)
+    }
+
+    #[cfg(test)]
+    fn keys(&self) -> impl Iterator<Item = &i64> {
+        self.iter().map(|(id, _)| id)
+    }
+
+    fn len(&self) -> usize {
+        let added = self.changes.iter().filter(|(id, change)| change.is_some() && !self.base.contains_key(id)).count();
+        let removed = self.changes.iter().filter(|(id, change)| change.is_none() && self.base.contains_key(id)).count();
+        self.base.len() + added - removed
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&i64, &V) -> bool) {
+        if !self.layered {
+            Arc::make_mut(&mut self.base).retain(|id, value| keep(id, value));
+            return;
+        }
+        let dropped: Vec<i64> = self.iter().filter(|(id, value)| !keep(id, value)).map(|(id, _)| *id).collect();
+        for id in dropped {
+            self.remove(&id);
+        }
+    }
+}
+
 /// Every live arena, block and borrow, with the one monotonic id sequence they are minted from, shared by every copy.
 #[derive(Debug, Clone, Default)]
 pub(super) struct MemTable {
-    arenas: BTreeMap<i64, ArenaEntry>,
-    blocks: BTreeMap<i64, BlockEntry>,
-    borrows: BTreeMap<i64, BorrowEntry>,
+    arenas: CowMap<ArenaEntry>,
+    blocks: CowMap<BlockEntry>,
+    borrows: CowMap<BorrowEntry>,
     next_id: Arc<AtomicI64>,
     /// Set on a step's staged copy only.
     staging: Option<Staging>,
@@ -337,29 +470,31 @@ impl MemTable {
     /// Take a committed step's staged copy: every entry it touched takes its value or, gone from it, is removed; an
     /// arena it did not make gains the bytes the step allocated in it instead. An entry it changed that another kernel
     /// removed meanwhile stays removed, and nothing is kept whose arena or block is gone.
-    fn apply(&mut self, mut staged: MemTable, staging: &Staging) {
+    fn apply(&mut self, staged: MemTable, staging: &Staging) {
         let created: BTreeSet<i64> = staging.minted.iter().copied().collect();
+        let MemTable { arenas, blocks, borrows, .. } = staged;
+        let (mut arenas, mut blocks, mut borrows) = (arenas.into_changes(), blocks.into_changes(), borrows.into_changes());
         for id in &staging.touched {
-            match staged.arenas.remove(id) {
-                Some(arena) if created.contains(id) => {
+            match arenas.remove(id) {
+                Some(Some(arena)) if created.contains(id) => {
                     self.arenas.insert(*id, arena);
                 }
-                Some(_) => {
+                Some(Some(_)) | None => {
                     if let (Some(held), Some((_, bytes))) = (self.arenas.get_mut(id), staging.reserved.get(id)) {
                         held.used = held.used.saturating_add(*bytes);
                     }
                 }
-                None if self.arenas.contains_key(id) => self.discard_arena(*id),
-                None => {}
+                Some(None) if self.arenas.contains_key(id) => self.discard_arena(*id),
+                Some(None) => {}
             }
         }
         for id in &staging.touched {
-            match staged.blocks.remove(id) {
-                Some(block) if (created.contains(id) || self.blocks.contains_key(id)) && self.arenas.contains_key(&block.arena) => {
+            match blocks.remove(id) {
+                Some(Some(block)) if (created.contains(id) || self.blocks.contains_key(id)) && self.arenas.contains_key(&block.arena) => {
                     self.blocks.insert(*id, block);
                 }
-                Some(_) => {}
-                None => {
+                Some(Some(_)) | None => {}
+                Some(None) => {
                     if self.blocks.remove(id).is_some() {
                         self.borrows.retain(|_, borrow| borrow.block != *id);
                     }
@@ -367,12 +502,12 @@ impl MemTable {
             }
         }
         for id in &staging.touched {
-            match staged.borrows.remove(id) {
-                Some(borrow) if (created.contains(id) || self.borrows.contains_key(id)) && self.blocks.contains_key(&borrow.block) => {
+            match borrows.remove(id) {
+                Some(Some(borrow)) if (created.contains(id) || self.borrows.contains_key(id)) && self.blocks.contains_key(&borrow.block) => {
                     self.borrows.insert(*id, borrow);
                 }
-                Some(_) => {}
-                None => {
+                Some(Some(_)) | None => {}
+                Some(None) => {
                     self.borrows.remove(id);
                 }
             }
@@ -649,8 +784,9 @@ impl MemTable {
 
     /// A step committed: its new shared blocks become visible in their arenas and its writes and freezes take hold in
     /// the shared storage.
-    fn publish(&mut self) {
-        for (id, block) in &mut self.blocks {
+    fn publish(&mut self, touched: &BTreeSet<i64>) {
+        for id in touched {
+            let Some(block) = self.blocks.get_mut(id) else { continue };
             let BlockData::Shared(shared) = &block.data else { continue };
             if block.fresh {
                 if let Some(arena) = self.arenas.get(&block.arena).and_then(|arena| arena.shared.as_ref()) {
@@ -925,7 +1061,7 @@ impl crate::kernel::Turn<'_> {
             return;
         }
         self.keep_mem_spare(std::mem::take(&mut staging.spare));
-        table.publish();
+        table.publish(&staging.touched);
         self.mem.write().apply(table, &staging);
     }
 
@@ -1061,7 +1197,8 @@ mod tests {
         staged.write(borrow_id, 0, &5i64.to_le_bytes()).unwrap();
         staged.release(borrow_id).unwrap();
         if commits {
-            staged.publish();
+            let touched: BTreeSet<i64> = staged.blocks.keys().copied().collect();
+            staged.publish(&touched);
             *committed = staged;
         }
         block_id
@@ -1310,6 +1447,27 @@ mod tests {
     #[test]
     fn control_an_arena_adopted_with_no_step_staged_is_held() {
         assert!(adopted_survives(false));
+    }
+
+    #[test]
+    fn a_staged_copy_shares_the_committed_entries_and_keeps_only_its_own_changes() {
+        let mut committed = MemTable::default();
+        let mut handles = Vec::new();
+        for _ in 0..50 {
+            let arena = committed.arena_new(ArenaKind::Bump, 64, None, None).unwrap();
+            handles.push(handle(arena.get("arena"), ARENA).unwrap());
+        }
+        let mut staged = committed.clone();
+        assert!(Arc::ptr_eq(&staged.arenas.base, &committed.arenas.base), "the copy holds the committed entries, not a duplicate");
+        staged.arena_drop(handles[3]).unwrap();
+        let added = staged.arena_new(ArenaKind::Bump, 64, None, None).unwrap();
+        let added = handle(added.get("arena"), ARENA).unwrap();
+        assert_eq!(staged.arenas.changes.len(), 2, "only the removed and the added arena are held by the copy");
+        assert!(Arc::ptr_eq(&staged.arenas.base, &committed.arenas.base));
+        assert!(!staged.arenas.contains_key(&handles[3]) && staged.arenas.contains_key(&added));
+        assert!(committed.arenas.contains_key(&handles[3]) && !committed.arenas.contains_key(&added), "control: the committed table is untouched");
+        assert_eq!(staged.arenas.len(), 50);
+        assert_eq!(staged.arenas.keys().copied().collect::<Vec<_>>().windows(2).filter(|pair| pair[0] >= pair[1]).count(), 0, "the merged view stays in id order");
     }
 
     fn ids(table: &MemTable) -> (Vec<i64>, Vec<i64>, Vec<i64>) {

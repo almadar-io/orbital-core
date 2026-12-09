@@ -63,7 +63,7 @@ pub use continuation::{
 };
 pub use crate::kernel::call::Down;
 pub use hosts::{BlockingHost, HostAnswered, PortHost};
-pub(crate) use hosts::unprovided_message;
+pub(crate) use hosts::{unprovided_contract_message, unprovided_message};
 pub(crate) use io_port::{DeferredCall, IoPort, KernelRowChecks, NowCall};
 pub use io_port::{AnswerNow, DirectOs, NowFn};
 pub(crate) use io_port_calls::DeliverAsk;

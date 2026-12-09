@@ -15,11 +15,11 @@ fn program() -> OrbitalSchema {
         "name": "Work",
         "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "sum", "type": "number", "default": 0 }] },
         "traits": [
-            { "name": "Desk", "owner": "program", "linkedEntity": "Job",
+            { "name": "Desk", "linkedEntity": "Job",
               "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }, { "name": "n", "type": "number" }] }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                   { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "WORK", { "key": "@payload.key", "n": "@payload.n" }]] }] } },
-            { "name": "Line", "owner": "program", "linkedEntity": "Job",
+            { "name": "Line", "linkedEntity": "Job",
               "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "done" }], "transitions": [
                   { "from": "idle", "to": "done", "event": "WORK", "effects": [["set", "@entity.sum",
@@ -144,9 +144,8 @@ fn a_served_program_steps_its_rows_on_their_owners_in_parallel() {
     }
     // With two schedulers or more, two of them are inside a unit of a row of theirs at once.
     if std::thread::available_parallelism().map_or(1, |n| n.get()) >= 3 {
-        let stopped = schedule.await_parked(2);
+        let stopped = schedule.await_parked_apart(2);
         assert!(stopped.iter().all(|point| point.starts_with("scheduler-") && point.ends_with(":unit-begin")), "{stopped:?}");
-        assert_ne!(stopped[0], stopped[1], "two rows stepped on one scheduler at once");
     }
     schedule.run_free();
     until("every row is done", || rows.iter().all(|row| state(&kernel, row) == "done"));
@@ -181,7 +180,7 @@ fn a_served_http_endpoints_keyed_rows_are_owned_by_schedulers_and_run_in_paralle
     // With two scheduler threads or more, two http rows are inside a unit at once. A `scheduler-<n>` label is the row's
     // place, not a thread (P-058 W16 slice 3), so two rows of one place may stand there together.
     if std::thread::available_parallelism().map_or(1, |n| n.get()) >= 3 {
-        let stopped = schedule.await_parked(2);
+        let stopped = schedule.await_parked_apart(2);
         assert!(stopped.iter().all(|point| point.starts_with("scheduler-") && point.ends_with(":unit-begin")), "{stopped:?}");
     }
     schedule.run_free();
@@ -253,7 +252,7 @@ fn a_served_programs_sessions_run_in_parallel() {
         .collect();
     // With two schedulers or more, two viewers' dispatches are each inside a unit at once, on a scheduler.
     if std::thread::available_parallelism().map_or(1, |n| n.get()) >= 3 {
-        let stopped = schedule.await_parked(2);
+        let stopped = schedule.await_parked_apart(2);
         assert!(stopped.iter().all(|point| point.starts_with("scheduler-") && point.ends_with(":unit-begin")), "{stopped:?}");
     }
     schedule.run_free();
@@ -313,14 +312,14 @@ fn a_served_programs_sessions_evaluate_their_guards_in_parallel() {
         std::thread::spawn(move || heavy_in(&kernel, &session, 1_000))
     }).collect();
     if second.is_some() {
-        let entered = schedule.await_parked(2);
+        let entered = schedule.await_parked_apart(2);
         assert!(entered.iter().all(|point| point.starts_with("scheduler-") && point.ends_with(":unit-begin")), "{entered:?}");
         assert_ne!(entered[0], entered[1], "two sessions stepped on one scheduler at once");
         for point in &entered {
             step_to(&schedule, point.strip_suffix(":unit-begin").unwrap(), "guard-end");
         }
         // Both sessions have evaluated their guards and are held there at once: neither guard waited for the other.
-        let stopped = schedule.await_parked(2);
+        let stopped = schedule.await_parked_apart(2);
         assert_eq!(stopped.len(), 2, "{stopped:?}");
         assert!(stopped.iter().all(|point| point.starts_with("scheduler-") && point.ends_with(":guard-end")), "{stopped:?}");
         assert_ne!(stopped[0], stopped[1], "two sessions' guards ran on one scheduler");
@@ -347,13 +346,13 @@ fn control_a_hosts_dispatch_has_its_rows_done_when_it_returns() {
 
 /// Eight program-wide singletons (boot traits, each one gen_server-like owner) that `Hub` sends heavy work to.
 fn singletons_program() -> OrbitalSchema {
-    let heavy = |name: String| json!({ "name": name, "owner": "program", "linkedEntity": "Job",
+    let heavy = |name: String| json!({ "name": name, "linkedEntity": "Job",
         "listens": [{ "event": format!("{name}_GO"), "triggers": "WORK", "source": { "kind": "trait", "trait": "Hub" } }],
         "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "done" }], "transitions": (["idle", "done"].iter().map(|from| json!(
             { "from": from, "to": "done", "event": "WORK", "effects": [["set", "@entity.sum",
                 ["array/reduce", ["array/map", ["array/range", "@payload.n"], ["fn", "i", ["*", "@i", 2]]], 0, ["fn", ["acc", "x"], ["+", "@acc", "@x"]]]]] })).collect::<Vec<_>>()) } });
     let names: Vec<String> = (0..8).map(|i| format!("S{i}")).collect();
-    let mut traits = vec![json!({ "name": "Hub", "owner": "program", "linkedEntity": "Job",
+    let mut traits = vec![json!({ "name": "Hub", "linkedEntity": "Job",
         "emits": names.iter().map(|n| json!({ "event": format!("{n}_GO"), "scope": "external", "payloadSchema": [{ "name": "n", "type": "number" }] })).collect::<Vec<_>>(),
         "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
             { "from": "idle", "to": "idle", "event": "GO", "effects": names.iter().map(|n| json!(["emit", format!("{n}_GO"), { "n": "@payload.n" }])).collect::<Vec<_>>() }] } })];

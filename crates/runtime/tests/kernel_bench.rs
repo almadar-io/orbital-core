@@ -82,11 +82,11 @@ fn keyed_program() -> OrbitalSchema {
         "entity": { "name": "Job", "persistence": "runtime", "fields": [
             { "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0 }, { "name": "tag", "type": "string", "default": "" }] },
         "traits": [
-            { "name": "Desk", "owner": "program", "linkedEntity": "Job",
+            { "name": "Desk", "linkedEntity": "Job",
               "emits": [{ "event": "ROW", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                   { "from": "idle", "to": "idle", "event": "SEND", "effects": [["emit", "ROW", { "key": "@payload.key" }]] }] } },
-            { "name": "Line", "owner": "program", "linkedEntity": "Job",
+            { "name": "Line", "linkedEntity": "Job",
               "listens": [{ "event": "ROW", "triggers": "HIT", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                   { "from": "idle", "to": "idle", "event": "HIT", "guard": guard("@payload.key"), "effects": sets("@payload.key") }] } }],

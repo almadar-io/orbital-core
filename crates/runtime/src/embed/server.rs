@@ -1835,6 +1835,18 @@ mod program_context_tests {
     }
 
     #[test]
+    fn a_mounted_trait_nothing_has_touched_answers_its_initial_state() {
+        let parent = app();
+        let ServerProgress::Done(_) = parent.start("AppOrbital", request("AppTrait")).unwrap()
+        else {
+            panic!("emit is local")
+        };
+        assert_eq!(parent.get_state("AppTrait", None), "done");
+        parent.mount(vec!["AppTrait".to_string()]);
+        assert_eq!(parent.get_state("AppTrait", None), "idle", "EXEC-SEED-8: a mount restarts the trait at its initial state");
+    }
+
+    #[test]
     fn plain_fork_keeps_existing_program_and_resets_session() {
         let parent = app();
         let ServerProgress::Done(_) = parent.start("AppOrbital", request("AppTrait")).unwrap()

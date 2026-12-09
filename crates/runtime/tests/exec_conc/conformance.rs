@@ -20,7 +20,7 @@ fn fetch_errors(store: Option<&str>) -> Vec<String> {
     if let Some(driver) = store {
         orbitals.push(json!({ "name": driver,
             "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-            "traits": [{ "name": "RowsDriver", "owner": "program", "linkedEntity": "Mirror",
+            "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
                 "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
                     "events": [{ "key": "ROW_READ", "name": "ROW_READ" }],
                     "transitions": [{ "from": "ready", "to": "ready", "event": "ROW_READ" }] } }],
@@ -349,13 +349,13 @@ mod host_port {
             "name": "device", "typeContractVersion": 1,
             "orbitals": [
                 { "name": "Main", "entity": { "name": "Line", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-                  "traits": [{ "name": "Waiter", "owner": "program", "linkedEntity": "Line",
+                  "traits": [{ "name": "Waiter", "linkedEntity": "Line",
                     "stateMachine": { "states": [{ "name": "off", "isInitial": true }, { "name": "on" }, { "name": "fired" }],
                       "events": [{ "key": "INIT", "name": "INIT" }, { "key": "FIRED", "name": "FIRED" }],
                       "transitions": [{ "from": "off", "to": "on", "event": "INIT" }, { "from": "on", "to": "fired", "event": "FIRED" }] } }],
                   "pages": [{ "name": "Device", "path": "", "protocol": "boot", "traits": [{ "ref": "Waiter" }] }] },
                 { "name": "Side", "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-                  "traits": [{ "name": "Other", "owner": "program", "linkedEntity": "Note",
+                  "traits": [{ "name": "Other", "linkedEntity": "Note",
                     "stateMachine": { "states": [{ "name": "off", "isInitial": true }, { "name": "on" }], "events": [{ "key": "INIT", "name": "INIT" }],
                       "transitions": [{ "from": "off", "to": "on", "event": "INIT" }] } }],
                   "pages": [{ "name": "Aside", "path": "", "protocol": "boot", "traits": [{ "ref": "Other" }] }] }

@@ -41,7 +41,8 @@ impl OwnerClass {
 impl RuntimeKernel {
     /// The owner class of `trait_name`'s state. A keyed trait is a row owner wherever it is mounted.
     pub fn owner_class(&self, trait_name: &str) -> OwnerClass {
-        if self.program().listeners.is_keyed(trait_name) {
+        let declared = self.program().trait_definitions.get(trait_name).and_then(|def| def.declared_step_owner());
+        if declared == Some(orbital_core_base::schema::types::StepOwner::Row) || (declared.is_none() && self.program().listeners.is_keyed(trait_name)) {
             OwnerClass::Row
         } else if self.program_wide(trait_name) || self.orbital_of_trait(trait_name).is_some_and(|orbital| self.io.is_store_driver(&orbital)) {
             OwnerClass::Shared
@@ -245,6 +246,7 @@ impl SentUnit {
             listen_key: None,
             row: Some(row.to_string()),
             asker: None,
+            asker_row: None,
         };
         SentUnit { item, at: Some(Box::new((trait_name.to_string(), row.to_string()))), visited: Default::default(), steps: 0, memory: Default::default(), context: Arc::default() }
     }
@@ -618,6 +620,17 @@ fn refused_text() -> String {
 }
 
 impl OwnerMessage {
+    /// The viewer session this message works for (G-CROSS-1074): its sender's, so the session is not freed while the
+    /// message waits. `None` for the program session and for messages that carry no sender context.
+    fn requesting_session(&self) -> Option<&str> {
+        match self {
+            OwnerMessage::Deliver(unit) => unit.context.session(),
+            OwnerMessage::Tick { context, .. } | OwnerMessage::DueTick { context, .. } | OwnerMessage::HostRun { context, .. } => context.session(),
+            OwnerMessage::Completion(completion) => completion.context.session(),
+            _ => None,
+        }
+    }
+
     /// The schedule point that records this message's start on the process `id` (P-058 recorded schedule).
     fn point_in(&self, id: &ProcessId) -> String {
         self.recorded(id).point()
@@ -1779,6 +1792,17 @@ impl OwnerPool {
         held || self.parked.lock().turns.iter().any(|parked| parked.who == who && !parked.turn.abandoned)
     }
 
+    /// The viewer sessions with an owner message waiting in some mailbox.
+    fn sessions_with_mail(&self) -> std::collections::HashSet<String> {
+        self.procs
+            .lock()
+            .map
+            .values()
+            .flat_map(|proc| proc.queue.iter())
+            .filter_map(|message| message.requesting_session().map(str::to_string))
+            .collect()
+    }
+
     /// Whether a parked turn holds the program's mailbox (P-058 L1).
     fn program_held(&self) -> bool {
         self.procs.lock().map.get(&ProcessId::Program).is_some_and(|proc| proc.held > 0)
@@ -2771,6 +2795,11 @@ impl RuntimeKernel {
         (pool.viewer_dispatches.open(), queued)
     }
 
+    /// The viewer sessions with an owner message waiting (EXEC-CONC-10): such a session is not quiet.
+    pub(crate) fn sessions_with_owner_mail(&self) -> std::collections::HashSet<String> {
+        self.owners.sessions_with_mail()
+    }
+
     /// Whether a dispatch of `session` waits on a call: that session's completions and ticks wait in its mailbox.
     pub(crate) fn session_waits_on_call(&self, session: &str) -> bool {
         self.owners.session_waits(session)
@@ -2998,6 +3027,7 @@ impl crate::kernel::Turn<'_> {
             let mut procs = pool.procs.lock();
             let proc = procs.proc_mut(&process);
             if proc.held > 0 {
+                tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, process = ?process, trait_name, thread = ?std::thread::current().id(), answering = ?proc.answering, queued = proc.queue.len(), "owner:host-run-refused-busy");
                 return Err(KernelError::ProcessBusy { process: format!("{process:?}") });
             }
             proc.held += 1;
@@ -3277,7 +3307,7 @@ mod posted_dispatch_tests {
 
     fn desk_mount(route: Option<&str>) -> super::super::viewer_dispatch::RouteMount {
         let seed = crate::effects::MountSeed { r#trait: "Page".to_string(), event: crate::effects::LifecycleEvent::Init };
-        super::super::viewer_dispatch::RouteMount { route: route.map(str::to_string), crumb: None, seeds: vec![seed], entity_id: None, payload: Value::Null }
+        super::super::viewer_dispatch::RouteMount { route: route.map(str::to_string), crumb: None, seeds: vec![seed], entity_id: None, payload: Value::Null, locale: None }
     }
 
     // P-058 step 11 W9: a route mount is posted once and is the kernel's to sequence: its `$MOUNT` deliveries are sent to
@@ -3332,7 +3362,7 @@ mod store_call_tests {
         served_with(json!({ "name": "frames", "typeContractVersion": 1, "orbitals": [{
             "name": "Rows",
             "entity": { "name": "Ask", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-            "traits": [{ "name": "Driver", "owner": "program", "linkedEntity": "Ask",
+            "traits": [{ "name": "Driver", "linkedEntity": "Ask",
                 "stateMachine": { "states": [{ "name": "ready", "isInitial": true }], "transitions": [] } }],
             "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Driver" }] }] }] }))
     }
@@ -3343,11 +3373,11 @@ mod store_call_tests {
             "name": "Work",
             "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [
-                { "name": "Desk", "owner": "program", "linkedEntity": "Job",
+                { "name": "Desk", "linkedEntity": "Job",
                   "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                       { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "WORK", { "key": "@payload.key" }]] }] } },
-                { "name": "Line", "owner": "program", "linkedEntity": "Job",
+                { "name": "Line", "linkedEntity": "Job",
                   "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                       { "from": "idle", "to": "idle", "event": "WORK" }] } }],
@@ -3528,7 +3558,7 @@ mod store_call_tests {
     }
 
     fn shared_rows() -> Arc<RuntimeKernel> {
-        let listener = |name: &str, entity: &str| json!({ "name": name, "owner": "program", "linkedEntity": entity,
+        let listener = |name: &str, entity: &str| json!({ "name": name, "linkedEntity": entity,
             "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
             "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "WORK" }] } });
         served_with(json!({ "name": "rows", "typeContractVersion": 1, "orbitals": [{
@@ -3536,7 +3566,7 @@ mod store_call_tests {
             "entity": { "name": "Doc", "shared": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
             "auxiliaryEntities": [{ "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] }],
             "traits": [
-                { "name": "Desk", "owner": "program", "linkedEntity": "Doc",
+                { "name": "Desk", "linkedEntity": "Doc",
                   "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } },
                 listener("A", "Doc"), listener("B", "Doc"), listener("C", "Note"), listener("D", "Note")],
@@ -3867,7 +3897,7 @@ mod store_call_tests {
         served_on(true, json!({ "name": "frames", "typeContractVersion": 1, "orbitals": [{
             "name": "Rows",
             "entity": { "name": "Ask", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-            "traits": [{ "name": "Driver", "owner": "program", "linkedEntity": "Ask",
+            "traits": [{ "name": "Driver", "linkedEntity": "Ask",
                 "stateMachine": { "states": [{ "name": "ready", "isInitial": true }], "transitions": [] } }],
             "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Driver" }] }] }] }))
     }
@@ -3880,14 +3910,14 @@ mod store_call_tests {
             "name": "Work",
             "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [
-                { "name": "Desk", "owner": "program", "linkedEntity": "Job",
+                { "name": "Desk", "linkedEntity": "Job",
                   "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
                   "listens": [{ "event": "DELIVERY_REJECTED", "triggers": "REJECTED", "source": { "kind": "orbital", "orbital": "Work", "trait": "Desk" } }],
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "full" }, { "name": "invalid" }], "transitions": [
                       { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "WORK", { "key": "@payload.key" }]] },
                       rejected("mailbox-full", "full"),
                       rejected("key-invalid", "invalid")] } },
-                { "name": "Line", "owner": "program", "linkedEntity": "Job",
+                { "name": "Line", "linkedEntity": "Job",
                   "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                       { "from": "idle", "to": "idle", "event": "WORK" }] } }],
@@ -3938,7 +3968,7 @@ mod store_call_tests {
 
     fn envelope_to(trait_name: &str, id: &str) -> orbital_core_base::envelope::Envelope {
         let at = |instance: &str| orbital_core_base::envelope::InstanceRef { instance: instance.into(), orbital: "Work".into(), trait_name: Some(trait_name.into()) };
-        orbital_core_base::envelope::Envelope { id: id.into(), from: at("api"), to: at("web"), event: "GO".into(), payload: Value::Null, causal_id: "c".into(), hop: 1, listen: None }
+        orbital_core_base::envelope::Envelope { id: id.into(), from: at("api"), to: at("web"), event: "GO".into(), payload: Value::Null, causal_id: "c".into(), hop: 1, seq: 0, listen: None }
     }
 
     /// P-058 step 11 W13 (a routed unit is a kernel process): an envelope posted to a unit's kernel is a message of its
@@ -4334,7 +4364,7 @@ mod store_call_tests {
               "pages": [] },
             { "name": "Rows",
               "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-              "traits": [{ "name": "RowsDriver", "owner": "program", "linkedEntity": "Mirror",
+              "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
                   "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
                       "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "WAITED", "name": "WAITED" }],
                       "transitions": [

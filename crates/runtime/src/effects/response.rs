@@ -386,9 +386,45 @@ pub struct DeliveryRecord {
     pub payload: Option<Value>,
     #[serde(default)]
     pub source: BusEventSource,
+    /// The payload of this delivery is the payload of the request that carries it: the wire states it once, as the
+    /// request's, and the receiver reads it back from there ([`Self::resolved`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub payload_from_request: bool,
+}
+
+/// A request's payload as the host dispatches it: with the client's `_awaitingInit` sidecar split off.
+fn request_payload_dispatched(payload: &Value) -> std::borrow::Cow<'_, Value> {
+    match payload {
+        Value::Object(fields) if fields.contains_key("_awaitingInit") => {
+            std::borrow::Cow::Owned(crate::kernel::take_awaiting_sidecar(payload.clone()).0)
+        }
+        other => std::borrow::Cow::Borrowed(other),
+    }
 }
 
 impl DeliveryRecord {
+    /// This record for a request whose payload is `request_payload`: a payload equal to the request's, less the
+    /// `_awaitingInit` sidecar every client leg carries and the host splits off before it dispatches, is left to the
+    /// request. An empty object is never left: the split reads it back as no payload.
+    pub fn compacted(mut self, request_payload: Option<&Value>) -> Self {
+        let dispatched = request_payload.map(request_payload_dispatched);
+        let empty_object = matches!(&self.payload, Some(Value::Object(fields)) if fields.is_empty());
+        if !empty_object && self.payload.is_some() && self.payload.as_ref() == dispatched.as_deref() {
+            self.payload = None;
+            self.payload_from_request = true;
+        }
+        self
+    }
+
+    /// The inverse of [`Self::compacted`]: the payload the record leaves to its request is read from it, as the host
+    /// dispatches it.
+    pub fn resolved(mut self, request_payload: Option<&Value>) -> Self {
+        if std::mem::take(&mut self.payload_from_request) {
+            self.payload = request_payload.map(request_payload_dispatched).map(std::borrow::Cow::into_owned).filter(|payload| !payload.is_null());
+        }
+        self
+    }
+
     /// The inverse of [`Self::value`]; `None` for a value that is not a delivery record.
     pub fn from_value(value: &Value) -> Option<Self> {
         let Value::Object(fields) = value else { return None };
@@ -398,7 +434,7 @@ impl DeliveryRecord {
             None => BusEventSource::default(),
             Some(source) => serde_json::to_value(source).and_then(|v| from_json_value(&v)).ok()?,
         };
-        Some(Self { event, payload, source })
+        Some(Self { event, payload, source, payload_from_request: false })
     }
 
     pub fn value(&self) -> Value {

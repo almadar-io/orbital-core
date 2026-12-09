@@ -594,3 +594,67 @@ fn control_a_batch_binding_lowers_untouched() {
         from_json_value(&serde_json::json!(["persist", "batch", "@payload.ops"])).unwrap();
     assert!(lower_sexpr(&call).is_ok());
 }
+
+fn lowered_effect(json: serde_json::Value) -> Result<OirEffect, LowerError> {
+    let sexpr: SExpression = from_json_value(&json).expect("s-expression");
+    match lower_sexpr(&sexpr)? {
+        OirExpr::Effect { effect } => Ok(*effect),
+        other => panic!("not an effect: {other:?}"),
+    }
+}
+
+#[test]
+fn camera_host_asks_lower_with_their_facing_formats_and_three_routes() {
+    let routes = serde_json::json!({ "success": "GOT", "failure": "FAILED", "cancelled": "DISMISSED" });
+    let OirEffect::BrowserCameraCapture { facing, emit } =
+        lowered_effect(serde_json::json!(["browser/camera-capture", { "facing": "environment", "emit": routes }]))
+            .expect("lowers")
+    else {
+        panic!("not a camera capture")
+    };
+    assert_eq!(facing, OirExpr::string("environment"));
+    let emit = emit.expect("routes");
+    assert_eq!(emit.success.as_deref(), Some("GOT"));
+    assert_eq!(emit.failure.as_deref(), Some("FAILED"));
+    assert_eq!(emit.cancelled.as_deref(), Some("DISMISSED"));
+
+    let scan = lowered_effect(serde_json::json!([
+        "browser/scan-code",
+        { "facing": "user", "formats": ["qr_code", "ean_13"], "emit": routes }
+    ]))
+    .expect("lowers");
+    assert_eq!(scan.kind(), "browser/scan-code");
+    let OirEffect::BrowserScanCode { facing, formats, emit } = scan else {
+        panic!("not a scan")
+    };
+    assert_eq!(facing, OirExpr::string("user"));
+    assert_eq!(formats, OirExpr::array(vec![OirExpr::string("qr_code"), OirExpr::string("ean_13")]));
+    assert_eq!(emit.expect("routes").cancelled.as_deref(), Some("DISMISSED"));
+
+    let bound = lowered_effect(serde_json::json!(["browser/camera-capture", { "facing": "@config.facing" }]))
+        .expect("a bound facing lowers");
+    assert!(matches!(bound, OirEffect::BrowserCameraCapture { emit: None, .. }));
+
+    let wire = serde_json::to_value(&bound).expect("serializes");
+    let back: OirEffect = from_json_value(&wire).expect("round trips");
+    assert_eq!(back, bound);
+}
+
+#[test]
+fn control_a_camera_host_ask_with_a_bad_option_is_refused() {
+    for bad in [
+        serde_json::json!(["browser/camera-capture", { "facing": "sideways" }]),
+        serde_json::json!(["browser/camera-capture", {}]),
+        serde_json::json!(["browser/camera-capture", "environment"]),
+        serde_json::json!(["browser/scan-code", { "facing": "environment" }]),
+        serde_json::json!(["browser/scan-code", { "facing": "rear", "formats": ["qr_code"] }]),
+        serde_json::json!(["browser/scan-code", { "facing": "user", "formats": 7 }]),
+        serde_json::json!(["browser/camera-capture", { "facing": "user", "emit": { "success": 1 } }]),
+    ] {
+        assert!(lowered_effect(bad.clone()).is_err(), "{bad}");
+    }
+    assert!(
+        lowered_effect(serde_json::json!(["browser/scan-code", { "facing": "user", "formats": ["qr_code"] }])).is_ok(),
+        "control: the well-formed ask lowers"
+    );
+}

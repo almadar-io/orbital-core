@@ -1893,7 +1893,7 @@ fn program_wide_schema() -> OrbitalSchema {
             "name": "Jobs",
             "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [{
-                "name": "Worker", "owner": "program", "linkedEntity": "Job",
+                "name": "Worker", "linkedEntity": "Job",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "PING", { "n": 1 }], ["emit", "NOISE", {}]] }] },
                 "emits": [{ "event": "PING", "scope": "external" }, { "event": "NOISE", "scope": "external" }]
             }, {
@@ -2129,7 +2129,7 @@ fn server_field_schema() -> OrbitalSchema {
                 "fields": [{ "name": "id", "type": "string" }, { "name": "name", "type": "string" },
                            { "name": "teamId", "type": "string", "update": { "server": "set by the membership flow" } }] },
             "traits": [{
-                "name": "Claimer", "owner": "program", "linkedEntity": "Member",
+                "name": "Claimer", "linkedEntity": "Member",
                 "listens": [{ "event": "CLAIM", "triggers": "CLAIMED", "source": { "kind": "orbital", "orbital": "Ui", "trait": "Viewer" } }],
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [write("CLAIMED", "t-program")] }
             }],
@@ -2182,7 +2182,7 @@ fn server_create_schema() -> OrbitalSchema {
             "name": "Jobs",
             "entity": invite(),
             "traits": [{
-                "name": "Claimer", "owner": "program", "linkedEntity": "Invite",
+                "name": "Claimer", "linkedEntity": "Invite",
                 "listens": [{ "event": "CLAIM", "triggers": "CLAIMED", "source": { "kind": "orbital", "orbital": "Ui", "trait": "Viewer" } }],
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [create("CLAIMED", "i-program")] }
             }],
@@ -2209,6 +2209,58 @@ fn a_viewer_session_cannot_create_a_server_created_row_but_the_program_session_s
     assert!(cache.find("Invite", "i-program").unwrap().is_some(), "the program-session step created it");
 }
 
+/// [`server_create_schema`] with `Claimer` stating `owner` by its `stepOwner` knob and mounted on `protocol` (`boot`, or a route page).
+fn server_create_schema_owned(owner: &str, protocol: Option<&str>) -> OrbitalSchema {
+    let mut schema = serde_json::to_value(server_create_schema()).unwrap();
+    let jobs = &mut schema["orbitals"][1];
+    jobs["traits"][0]["config"] = serde_json::json!({ "stepOwner": { "type": "string", "default": owner } });
+    jobs["pages"][0] = match protocol {
+        Some(protocol) => serde_json::json!({ "name": "Bg", "path": "", "protocol": protocol, "traits": [{ "ref": "Claimer" }] }),
+        None => serde_json::json!({ "name": "Bg", "path": "/bg", "traits": [{ "ref": "Claimer" }] }),
+    };
+    from_json_value(&schema).unwrap()
+}
+
+// EXEC-OWNER-1
+#[test]
+fn a_boot_trait_that_states_the_viewer_as_its_step_owner_is_no_program_session_step() {
+    let cache = Arc::new(InMemoryEntityCache::new());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    kernel.register_schema(server_create_schema_owned("viewer", Some("boot"))).unwrap();
+    assert!(!kernel.program_wide("Claimer"), "the knob wins over the boot mount");
+    let turn = kernel.host_turn(Some("s1"));
+    turn.dispatch("Viewer", None, "ASK", Value::Null).unwrap();
+    assert!(cache.find("Invite", "i-program").unwrap().is_none(), "a viewer-owned step is refused the `@create server` row");
+}
+
+#[test]
+fn a_route_trait_that_states_the_program_as_its_step_owner_steps_in_the_program_session() {
+    let cache = Arc::new(InMemoryEntityCache::new());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    kernel.register_schema(server_create_schema_owned("program", None)).unwrap();
+    assert!(kernel.program_wide("Claimer"), "the knob wins over the route mount");
+    let turn = kernel.host_turn(Some("s1"));
+    turn.dispatch("Viewer", None, "ASK", Value::Null).unwrap();
+    assert!(cache.find("Invite", "i-program").unwrap().is_some(), "a program-owned step creates the `@create server` row");
+}
+
+#[test]
+fn a_trait_that_states_no_step_owner_keeps_the_mount_rule() {
+    let cache = Arc::new(InMemoryEntityCache::new());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    kernel.register_schema(server_create_schema()).unwrap();
+    assert!(kernel.program_wide("Claimer"), "mounted only on boot");
+    assert!(!kernel.program_wide("Viewer"), "mounted on a route page");
+}
+
+#[test]
+fn a_trait_that_states_the_row_as_its_step_owner_is_a_row_owner() {
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+    kernel.register_schema(server_create_schema_owned("row", Some("boot"))).unwrap();
+    assert_eq!(kernel.owner_class("Claimer"), crate::kernel::owners::OwnerClass::Row);
+    assert!(!kernel.program_wide("Claimer"));
+}
+
 /// `Viewer` (a server-run route trait) hands `MADE`'s payload to `Claimer` (mounted only on `boot`), which creates the
 /// `Invite` it names. `MADE` is meant to arrive only as the success route of `Viewer`'s own persist.
 fn handover_schema() -> OrbitalSchema {
@@ -2231,7 +2283,7 @@ fn handover_schema() -> OrbitalSchema {
             "name": "Jobs",
             "entity": invite(),
             "traits": [{
-                "name": "Claimer", "owner": "program", "linkedEntity": "Invite",
+                "name": "Claimer", "linkedEntity": "Invite",
                 "listens": [{ "event": "CLAIM", "triggers": "CLAIMED", "source": { "kind": "orbital", "orbital": "Ui", "trait": "Viewer" } }],
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                     { "from": "idle", "to": "idle", "event": "CLAIMED", "effects": [["persist", "create", "Invite", { "id": "@payload.teamId", "name": "x" }]] }] }
@@ -2292,7 +2344,7 @@ fn checking_schema() -> OrbitalSchema {
             "name": "Jobs",
             "entity": invite(),
             "traits": [{
-                "name": "Claimer", "owner": "program", "linkedEntity": "Invite",
+                "name": "Claimer", "linkedEntity": "Invite",
                 "listens": [{ "event": "CLAIM", "triggers": "CLAIMED", "source": { "kind": "orbital", "orbital": "Ui", "trait": "Viewer" } }],
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                     { "from": "idle", "to": "idle", "event": "CLAIMED", "effects": [["fetch", "Team", { "id": "@payload.teamId", "emit": { "success": "TEAM_READ", "failure": "TEAM_UNREAD" } }]] },
@@ -2722,16 +2774,16 @@ fn endpoint_create_schema(also_on_a_route: bool) -> OrbitalSchema {
     from_json_value(&json).unwrap()
 }
 
-/// P-072: an http endpoint placement no longer makes a trait's step the program's; only `"owner": "program"` on a viewer
-/// session's delivery does (`a_viewer_session_cannot_create_a_server_created_row_but_the_program_session_step_it_asked_for_can`).
+/// EXEC-FIELD-2: the server's own http endpoint is program code, so its step is a program step even while a request's
+/// viewer is the session: the identity binder on an endpoint creates the first identity row (G-CROSS-909).
 #[test]
-fn a_viewer_sessions_own_dispatch_to_an_http_endpoint_trait_stays_a_viewer_step() {
+fn a_viewer_sessions_dispatch_to_an_http_endpoint_trait_is_a_program_step() {
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
     kernel.register_schema(endpoint_create_schema(false)).unwrap();
     let turn = kernel.host_turn(Some("s1"));
     turn.dispatch("Claimer", None, "CLAIMED", Value::Null).unwrap();
-    assert!(cache.find("Invite", "i-program").unwrap().is_none(), "placement on an endpoint does not decide the step owner");
+    assert!(cache.find("Invite", "i-program").unwrap().is_some(), "the endpoint's own step created it");
 }
 
 #[test]

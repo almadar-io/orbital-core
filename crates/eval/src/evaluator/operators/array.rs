@@ -1747,15 +1747,15 @@ mod sort_tests {
     fn sort_numbers_asc_desc() {
         assert_eq!(
             sort(json!(["array/sort", [3, 1, 2]])).unwrap(),
-            json!([1.0, 2.0, 3.0])
+            json!([1, 2, 3])
         );
         assert_eq!(
             sort(json!(["array/sort", [3, 1, 2], null, "desc"])).unwrap(),
-            json!([3.0, 2.0, 1.0])
+            json!([3, 2, 1])
         );
         assert_eq!(
             sort(json!(["array/sort", [3, 1, 2], null, "asc"])).unwrap(),
-            json!([1.0, 2.0, 3.0])
+            json!([1, 2, 3])
         );
     }
 
@@ -1776,16 +1776,16 @@ mod sort_tests {
         let rows = json!([{"price": 3}, {"price": 9}, {"price": 5}]);
         assert_eq!(
             sort(json!(["array/sort", rows, "price", "desc"])).unwrap(),
-            json!([{"price": 9.0}, {"price": 5.0}, {"price": 3.0}])
+            json!([{"price": 9}, {"price": 5}, {"price": 3}])
         );
         assert_eq!(
             sort(json!(["array/sort", rows, "price"])).unwrap(),
-            json!([{"price": 3.0}, {"price": 5.0}, {"price": 9.0}])
+            json!([{"price": 3}, {"price": 5}, {"price": 9}])
         );
         // a direction word in the key slot is a key, never a direction
         assert_eq!(
             sort(json!(["array/sort", [3, 1, 2], "asc"])).unwrap(),
-            json!([3.0, 1.0, 2.0])
+            json!([3, 1, 2])
         );
     }
 
@@ -1795,11 +1795,11 @@ mod sort_tests {
             json!([{"k": 1, "i": "a"}, {"k": 0, "i": "b"}, {"k": 1, "i": "c"}, {"k": 1, "i": "d"}]);
         assert_eq!(
             sort(json!(["array/sort", rows, "k", "desc"])).unwrap(),
-            json!([{"k": 1.0, "i": "a"}, {"k": 1.0, "i": "c"}, {"k": 1.0, "i": "d"}, {"k": 0.0, "i": "b"}])
+            json!([{"k": 1, "i": "a"}, {"k": 1, "i": "c"}, {"k": 1, "i": "d"}, {"k": 0, "i": "b"}])
         );
         assert_eq!(
             sort(json!(["array/sort", rows, "k"])).unwrap(),
-            json!([{"k": 0.0, "i": "b"}, {"k": 1.0, "i": "a"}, {"k": 1.0, "i": "c"}, {"k": 1.0, "i": "d"}])
+            json!([{"k": 0, "i": "b"}, {"k": 1, "i": "a"}, {"k": 1, "i": "c"}, {"k": 1, "i": "d"}])
         );
     }
 
@@ -1808,7 +1808,7 @@ mod sort_tests {
         assert!(sort(json!(["array/sort", [1, 3, 2], null, "bogus"])).is_err());
         assert_eq!(
             sort(json!(["array/sort", [1, 3, 2], null, "desc"])).unwrap(),
-            json!([3.0, 2.0, 1.0])
+            json!([3, 2, 1])
         );
     }
 
@@ -1833,11 +1833,11 @@ mod sort_tests {
         );
         assert_eq!(
             sort(json!(["array/sort", [{"k": 2}, {"k": null}, {"k": 1}], "k"])).unwrap(),
-            json!([{"k": 1.0}, {"k": 2.0}, {"k": null}])
+            json!([{"k": 1}, {"k": 2}, {"k": null}])
         );
         assert_eq!(
             sort(json!(["array/sort", [{"k": 2}, {}, {"k": 1}, {"k": null}], "k", "desc"])).unwrap(),
-            json!([{"k": 2.0}, {"k": 1.0}, {}, {"k": null}])
+            json!([{"k": 2}, {"k": 1}, {}, {"k": null}])
         );
     }
 
@@ -1852,7 +1852,7 @@ mod sort_tests {
     #[test]
     fn sort_refuses_a_list_of_unlike_element_types() {
         let mixed = json!([2, "a", true, 1, null, [1], "B", {"x": 1}, false]);
-        let message = "Evaluation error: Type mismatch: expected number, got string";
+        let message = "Evaluation error: Type mismatch: expected int, got string";
         assert_eq!(sort(json!(["array/sort", mixed])).unwrap_err(), message);
         assert_eq!(
             sort(json!(["array/sort", mixed, null, "desc"])).unwrap_err(),
@@ -1864,11 +1864,11 @@ mod sort_tests {
     fn sort_places_null_last_in_both_directions() {
         assert_eq!(
             sort(json!(["array/sort", [2, null, 1]])).unwrap(),
-            json!([1.0, 2.0, null])
+            json!([1, 2, null])
         );
         assert_eq!(
             sort(json!(["array/sort", [2, null, 1], null, "desc"])).unwrap(),
-            json!([2.0, 1.0, null])
+            json!([2, 1, null])
         );
         assert_eq!(
             sort(json!(["array/sort", [false, null, true]])).unwrap(),
@@ -1907,7 +1907,7 @@ mod strict_tests {
 
     #[test]
     fn max_over_numbers_and_refuses_a_text_item() {
-        assert_eq!(run(json!(["array/max", [3, 9, 2]])).unwrap(), json!(9.0));
+        assert_eq!(run(json!(["array/max", [3, 9, 2]])).unwrap(), json!(9));
         assert!(run(json!(["array/max", [3, "9", 2]])).is_err());
     }
 
@@ -1922,11 +1922,11 @@ mod strict_tests {
             .contains("expected array, got string"));
         assert_eq!(
             run(json!(["array/flatten", [[1], [2, 3]]])).unwrap(),
-            json!([1.0, 2.0, 3.0])
+            json!([1, 2, 3])
         );
         assert!(run(json!(["array/flatten", [[1], 2]]))
             .unwrap_err()
-            .contains("expected array, got number"));
+            .contains("expected array, got int"));
     }
 
     #[test]
@@ -1936,7 +1936,7 @@ mod strict_tests {
         assert!(run(json!(["array/groupBy", [{"k": 1}], "k"])).is_err(), "a number key is not text");
         assert_eq!(
             run(json!(["array/groupBy", [{"k": "a", "n": 1}, {"k": "a", "n": 2}], "k"])).unwrap(),
-            json!({"a": [{"k": "a", "n": 1.0}, {"k": "a", "n": 2.0}]}),
+            json!({"a": [{"k": "a", "n": 1}, {"k": "a", "n": 2}]}),
             "control: text keys group"
         );
     }
@@ -1957,7 +1957,7 @@ mod strict_tests {
 
     #[test]
     fn nth_refuses_text_and_negative_indexes() {
-        assert_eq!(run(json!(["array/nth", [5, 6], 1])).unwrap(), json!(6.0));
+        assert_eq!(run(json!(["array/nth", [5, 6], 1])).unwrap(), json!(6));
         assert!(run(json!(["array/nth", [5, 6], "1"])).is_err());
         assert!(run(json!(["array/nth", [5, 6], -1])).is_err());
     }
@@ -1966,7 +1966,7 @@ mod strict_tests {
     fn concat_takes_arrays_only() {
         assert_eq!(
             run(json!(["array/concat", [1], [2, 3]])).unwrap(),
-            json!([1.0, 2.0, 3.0])
+            json!([1, 2, 3])
         );
         assert!(run(json!(["array/concat", [1], null])).is_err());
         assert!(run(json!(["array/concat", [1], 2])).is_err());
@@ -1993,7 +1993,7 @@ mod strict_tests {
         let double = json!(["fn", "x", ["*", "@x", 2]]);
         assert_eq!(
             run(json!(["array/map", [1, 2], double])).unwrap(),
-            json!([2.0, 4.0])
+            json!([2, 4])
         );
         assert!(run(json!(["array/map", [1, 2], null])).is_err());
         assert!(run(json!(["array/map", [1, 2], ["*", "@item", 2]])).is_err());
@@ -2007,7 +2007,7 @@ mod strict_tests {
                 ["fn", ["a", "x"], ["+", "@a", "@x"]]
             ]))
             .unwrap(),
-            json!(3.0)
+            json!(3)
         );
     }
 
@@ -2031,7 +2031,7 @@ mod strict_tests {
                 ["fn", ["acc", "i"], ["array/concat", "@acc", inner]]
             ]))
             .unwrap(),
-            json!([0.0, 1.0, 1.0, 2.0])
+            json!([0, 1, 1, 2])
         );
     }
 
@@ -2046,7 +2046,7 @@ mod strict_tests {
                 ["fn", ["acc", "i"], ["array/concat", inner, "@acc"]]
             ]))
             .unwrap(),
-            json!([0.0, 1.0, 0.0, 1.0])
+            json!([0, 1, 0, 1])
         );
     }
 
@@ -2067,7 +2067,7 @@ mod strict_tests {
                 ["fn", ["acc", "i"], ["array/concat", "@acc", middle]]
             ]))
             .unwrap(),
-            json!([0.0, 1.0, 1.0, 2.0, 1.0, 2.0, 2.0, 3.0])
+            json!([0, 1, 1, 2, 1, 2, 2, 3])
         );
     }
 
@@ -2081,7 +2081,7 @@ mod strict_tests {
                 ["fn", ["acc", "i"], ["array/concat", "@acc", ["let", [["acc", ["list", "@i"]]], "@acc"]]]
             ]))
             .unwrap(),
-            json!([1.0, 2.0])
+            json!([1, 2])
         );
     }
 
@@ -2098,7 +2098,7 @@ mod strict_tests {
                 ]
             ]))
             .unwrap(),
-            json!([1.0, 2.0, 100.0])
+            json!([1, 2, 100])
         );
     }
 
@@ -2111,7 +2111,7 @@ mod strict_tests {
                 ["fn", "x", ["array/concat", ["array/map", [10, 20], ["fn", "x", ["+", "@x", 1]]], ["list", "@x"]]]
             ]))
             .unwrap(),
-            json!([[11.0, 21.0, 1.0], [11.0, 21.0, 2.0]])
+            json!([[11, 21, 1], [11, 21, 2]])
         );
     }
 
@@ -2119,7 +2119,7 @@ mod strict_tests {
     fn counts_and_indexes_are_whole_numbers_in_range() {
         assert_eq!(
             run(json!(["array/take", [1, 2, 3], 2])).unwrap(),
-            json!([1.0, 2.0])
+            json!([1, 2])
         );
         assert!(run(json!(["array/take", [1, 2, 3], -1])).is_err());
         assert!(run(json!(["array/drop", [1, 2, 3], 1.5])).is_err());
@@ -2127,18 +2127,18 @@ mod strict_tests {
         assert!(run(json!(["array/dropLast", [1, 2, 3], 0.5])).is_err());
         assert_eq!(
             run(json!(["array/slice", [1, 2, 3], 1, 2])).unwrap(),
-            json!([2.0])
+            json!([2])
         );
         assert!(run(json!(["array/slice", [1, 2, 3], -1])).is_err());
         assert!(run(json!(["array/slice", [1, 2, 3], 0, 1.5])).is_err());
         assert_eq!(
             run(json!(["array/insert", [1, 3], 1, 2])).unwrap(),
-            json!([1.0, 2.0, 3.0])
+            json!([1, 2, 3])
         );
         assert!(run(json!(["array/insert", [1, 3], 3, 2])).is_err());
         assert_eq!(
             run(json!(["array/remove", [1, 2], 0])).unwrap(),
-            json!([2.0])
+            json!([2])
         );
         assert!(run(json!(["array/remove", [1, 2], 2])).is_err());
     }
@@ -2147,15 +2147,15 @@ mod strict_tests {
     fn range_treats_a_null_end_as_omitted_and_refuses_a_zero_step() {
         assert_eq!(
             run(json!(["array/range", 0, 5, 2])).unwrap(),
-            json!([0.0, 2.0, 4.0])
+            json!([0, 2, 4])
         );
         assert_eq!(
             run(json!(["array/range", 5, null, 2])).unwrap(),
-            json!([0.0, 2.0, 4.0])
+            json!([0, 2, 4])
         );
         assert_eq!(
             run(json!(["array/range", 3])).unwrap(),
-            json!([0.0, 1.0, 2.0])
+            json!([0, 1, 2])
         );
         assert!(run(json!(["array/range", 0, 5, 0])).is_err());
         assert!(run(json!(["array/range", 0, "5"])).is_err());

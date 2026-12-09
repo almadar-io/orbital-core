@@ -32,69 +32,6 @@ fn exec_data_4_a_create_never_re_addresses_the_trait_that_ran_it() {
     assert_ne!(frame.get_path("title"), Some(&Value::from("created")), "the created row is not adopted into the frame");
 }
 
-#[test]
-fn exec_data_1_a_seeder_stamps_absent_or_blank_timestamps_and_keeps_authored_ones() {
-    let instances: Vec<orbital_core_base::schema::sexpr::SObject> = from_json_value(&json!([
-        { "title": "fresh" },
-        { "title": "dated", "createdAt": "2020-01-01T00:00:00Z", "updatedAt": "" }
-    ]))
-    .unwrap();
-    let now = "2026-10-26T00:00:00.000Z";
-    let now_ms = 1_792_972_800_000.0;
-    let fields: Vec<orbital_core_base::schema::FieldDefinition> =
-        from_json_value(&json!([{ "name": "createdAt", "type": "string" }, { "name": "updatedAt", "type": "string" }])).unwrap();
-    let rows = orbital_core_runtime::instance_rows("Note", &fields, &instances, now_ms);
-
-    assert_eq!(rows[0].get_path("createdAt"), Some(&Value::from(now)), "absent is the seeding instant");
-    assert_eq!(rows[0].get_path("updatedAt"), Some(&Value::from(now)));
-    assert_eq!(rows[1].get_path("createdAt"), Some(&Value::from("2020-01-01T00:00:00Z")), "an authored value is kept");
-    assert_eq!(rows[1].get_path("updatedAt"), Some(&Value::from(now)), "blank is the seeding instant");
-}
-
-#[test]
-fn exec_data_1_a_seeder_stamp_follows_the_declared_field_type() {
-    let field = |ty: &str| -> Vec<orbital_core_base::schema::FieldDefinition> {
-        from_json_value(&json!([{ "name": "createdAt", "type": ty }, { "name": "updatedAt", "type": ty }])).unwrap()
-    };
-    let instances: Vec<orbital_core_base::schema::sexpr::SObject> =
-        from_json_value(&json!([{ "title": "fresh" }, { "title": "kept", "createdAt": 5 }])).unwrap();
-    let now_ms = 1_792_972_800_000.0;
-    let stamp = |ty: &str| orbital_core_runtime::instance_rows("Note", &field(ty), &instances, now_ms);
-
-    let numeric = stamp("number");
-    assert_eq!(numeric[0].get_path("createdAt"), Some(&Value::from(now_ms)), "number is epoch ms");
-    assert_eq!(numeric[0].get_path("updatedAt"), Some(&Value::from(now_ms)));
-    assert_eq!(numeric[1].get_path("createdAt"), Some(&Value::from(5.0)), "an authored number is kept");
-    assert_eq!(stamp("int")[0].get_path("createdAt"), Some(&Value::from(now_ms)), "int is epoch ms");
-    assert_eq!(stamp("date")[0].get_path("createdAt"), Some(&Value::from("2026-10-26")), "date is the calendar day");
-    for ty in ["instant", "datetime", "string"] {
-        assert_eq!(
-            stamp(ty)[0].get_path("createdAt"),
-            Some(&Value::from("2026-10-26T00:00:00.000Z")),
-            "{ty} is the ISO timestamp"
-        );
-    }
-}
-
-#[test]
-fn exec_data_1_a_seeder_stamps_only_a_declared_timestamp_field() {
-    let instances: Vec<orbital_core_base::schema::sexpr::SObject> =
-        from_json_value(&json!([{ "title": "fresh" }, { "title": "kept", "createdAt": 5 }])).unwrap();
-    let now_ms = 1_792_972_800_000.0;
-
-    let rows = orbital_core_runtime::instance_rows("Note", &[], &instances, now_ms);
-    assert_eq!(rows[0].get_path("createdAt"), None, "undeclared createdAt gets no stamp");
-    assert_eq!(rows[0].get_path("updatedAt"), None, "undeclared updatedAt gets no stamp");
-    assert_eq!(rows[1].get_path("createdAt"), Some(&Value::from(5.0)), "an authored value is kept even when undeclared");
-    assert_eq!(rows[1].get_path("updatedAt"), None);
-
-    let only_created: Vec<orbital_core_base::schema::FieldDefinition> =
-        from_json_value(&json!([{ "name": "createdAt", "type": "number" }])).unwrap();
-    let rows = orbital_core_runtime::instance_rows("Note", &only_created, &instances, now_ms);
-    assert_eq!(rows[0].get_path("createdAt"), Some(&Value::from(now_ms)), "control: the declared field is stamped");
-    assert_eq!(rows[0].get_path("updatedAt"), None, "control: the undeclared sibling is not");
-}
-
 fn carried_kernel(shared: bool) -> std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel> {
     use orbital_core_runtime::entity_source::EntitySource;
     let cache = std::sync::Arc::new(orbital_core_runtime::entity_source::InMemoryEntityCache::new());
@@ -270,25 +207,6 @@ fn exec_data_a_now_default_is_the_creating_steps_instant_for_any_field_name() {
     assert_eq!(a.get_path("status"), Some(&Value::from("open")), "control: a literal default is unchanged");
 }
 
-#[test]
-fn exec_data_1_a_seeded_instance_takes_the_seeding_instant_for_a_now_default() {
-    let instances: Vec<orbital_core_base::schema::sexpr::SObject> =
-        from_json_value(&json!([{ "title": "fresh" }, { "title": "kept", "seenAt": "2020-01-01T00:00:00Z" }, { "title": "set", "status": "closed" }])).unwrap();
-    let now_ms = 1_792_972_800_000.0;
-    let fields: Vec<orbital_core_base::schema::FieldDefinition> = from_json_value(&json!([
-        { "name": "seenAt", "type": "datetime", "default": "@now" },
-        { "name": "day", "type": "date", "default": "@now" },
-        { "name": "status", "type": "string", "default": "open" }
-    ]))
-    .unwrap();
-    let rows = orbital_core_runtime::instance_rows("Note", &fields, &instances, now_ms);
-    assert_eq!(rows[0].get_path("seenAt"), Some(&Value::from("2026-10-26T00:00:00.000Z")), "absent is the seeding instant");
-    assert_eq!(rows[0].get_path("day"), Some(&Value::from("2026-10-26")), "in the shape the field's type holds it");
-    assert_eq!(rows[1].get_path("seenAt"), Some(&Value::from("2020-01-01T00:00:00Z")), "an authored value is kept");
-    assert_eq!(rows[0].get_path("status"), Some(&Value::from("open")), "a literal default is the seeder's to apply, as a create applies it");
-    assert_eq!(rows[2].get_path("status"), Some(&Value::from("closed")), "control: an authored value is kept");
-}
-
 fn seeded_note_kernel() -> orbital_core_runtime::embed::EmbeddedKernel {
     let schema: orbital_core_base::schema::types::OrbitalSchema = from_json_value(&json!({
         "name": "Notes",
@@ -431,4 +349,25 @@ fn a_now_default_on_an_intrinsic_field_of_a_shared_runtime_entity_resolves_on_th
     let frame = kernel.program_turn().snapshot_trait("Reader", None).entity;
     let copy = frame.get_path("copy").cloned().unwrap_or(Value::Null);
     assert!(matches!(&copy, Value::String(text) if !text.is_empty() && text.as_str() != "@now"), "the default is an instant, not the unresolved `@now`: {copy:?}");
+}
+
+fn include_errors(include: bool) -> Vec<String> {
+    let options = if include { serde_json::json!({ "include": ["owner"] }) } else { serde_json::json!({}) };
+    server_read_errors_on(
+        serde_json::json!(["fetch", "Ticket", options]),
+        serde_json::json!({ "read": "test fixture: access is not under test" }),
+        None,
+        serde_json::Value::Null,
+    )
+}
+
+#[test]
+fn p_074_a_fetch_carrying_include_fails_naming_the_retired_mechanism() {
+    let errors = include_errors(true);
+    assert!(errors.iter().any(|e| e.contains("P-074") && e.contains("std-relation-include")), "{errors:?}");
+}
+
+#[test]
+fn p_074_control_a_fetch_without_include_runs() {
+    assert!(include_errors(false).is_empty());
 }

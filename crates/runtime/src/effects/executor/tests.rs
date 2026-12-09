@@ -1,8 +1,6 @@
 use orbital_core_base::json_value::{from_json_str, from_json_value};
 use super::*;
 use orbital_core_base::value::ValueMap;
-use orbital_core_base::events::bus::shared_bus;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[test]
 fn persist_prep_stays_pointer_sized() {
@@ -116,24 +114,15 @@ fn a_client_delegates_cancel_call_instead_of_running_it() {
 }
 
 #[test]
-fn test_emit_effect() {
-    let bus = shared_bus();
-    let executor = EffectExecutor::server().with_event_bus(bus.clone());
-
-    let counter = Arc::new(AtomicUsize::new(0));
-    let counter_clone = counter.clone();
-    bus.on("TEST_EVENT", move |_| {
-        counter_clone.fetch_add(1, Ordering::SeqCst);
-    });
-
+fn test_emit_effect_is_the_kernels_to_deliver() {
     let effect = Effect::Emit {
         event: "TEST_EVENT".to_string(),
         payload: Value::Null,
     };
 
-    let result = executor.execute(&effect, &BindingContext::new());
-    assert!(result.is_executed());
-    assert_eq!(counter.load(Ordering::SeqCst), 1);
+    let result = EffectExecutor::server().execute(&effect, &BindingContext::new());
+    assert!(result.is_noop(), "{result:?}");
+    assert!(format!("{:?}", result.outcome).contains("kernel's cascade"), "{result:?}");
 }
 
 #[test]
@@ -588,8 +577,7 @@ fn test_in_memory_persistence() {
 
 #[test]
 fn test_execute_all_from_sexpr() {
-    let bus = shared_bus();
-    let executor = EffectExecutor::server().with_event_bus(bus.clone());
+    let executor = EffectExecutor::server();
 
     let effects: Vec<SExpression> = vec![
         from_json_str(r#"["emit", "EVENT_1", null]"#).unwrap(),
@@ -600,7 +588,7 @@ fn test_execute_all_from_sexpr() {
     let results = executor.execute_all(&effects, &ctx).expect("table");
 
     assert_eq!(results.len(), 2);
-    assert!(results[0].is_executed());
+    assert!(results[0].is_noop());
     assert!(results[1].is_executed());
 }
 
@@ -655,6 +643,7 @@ fn test_fetch_effect_server() {
     // Test fetch all
     let effect = Effect::Fetch {
         entity_type: "User".to_string(),
+        entity_name: None,
         id: None,
         filter: None,
         limit: None,
@@ -702,6 +691,7 @@ fn test_fetch_effect_by_id() {
     // Test fetch by ID
     let effect = Effect::Fetch {
         entity_type: "User".to_string(),
+        entity_name: None,
         id: Some(Value::string("user-123")),
         filter: None,
         limit: None,
@@ -732,6 +722,7 @@ fn test_fetch_effect_client_noop() {
 
     let effect = Effect::Fetch {
         entity_type: "User".to_string(),
+        entity_name: None,
         id: None,
         filter: None,
         limit: None,
@@ -820,6 +811,7 @@ fn test_fetch_filter_resolves_frame_ref_against_issuing_context() {
     let executor = EffectExecutor::server().with_fetch_handler(Arc::new(RowScopedFetchHandler));
     let effect = Effect::Fetch {
         entity_type: "Message".to_string(),
+        entity_name: None,
         id: None,
         filter: Some(filter),
         limit: None,
@@ -908,6 +900,7 @@ fn test_fetch_policy_predicate_stays_row_scoped() {
         EffectExecutor::server().with_fetch_handler(Arc::new(PolicyScopedFetchHandler));
     let effect = Effect::Fetch {
         entity_type: "Ticket".to_string(),
+        entity_name: None,
         id: None,
         filter: None,
         limit: None,
@@ -1414,6 +1407,7 @@ mod in_memory_read_access {
         let executor = EffectExecutor::server().with_fetch_handler(handler);
         let effect = Effect::Fetch {
             entity_type: "Note".to_string(),
+            entity_name: None,
             id: id.map(|s| Value::string(s.to_string())),
             filter: filter.map(v),
             limit: limit.map(|n| Value::Number(n as f64)),
@@ -2263,7 +2257,7 @@ mod declared_defaults {
         let store = Arc::new(InMemoryPersistence::new());
         assert!(executor(store.clone()).execute(&persist(PersistOperation::Create, "Leave", None, json!({ "id": "l1", "status": "approved", "days": 3 })), &BindingContext::new()).is_executed());
         let row = stored(&store, "Leave", "l1");
-        assert_eq!((row["status"].clone(), row["days"].clone()), (json!("approved"), json!(3.0)));
+        assert_eq!((row["status"].clone(), row["days"].clone()), (json!("approved"), json!(3)));
     }
 
     #[test]
@@ -2368,7 +2362,7 @@ mod stamps {
     fn control_a_stamp_the_write_passes_is_kept() {
         let store = Arc::new(InMemoryPersistence::new());
         assert!(executor(store.clone(), both_millis(), vec![]).execute(&persist(PersistOperation::Create, None, json!({ "id": "p1", "createdAt": 42 })), &ctx_at(NOW)).is_executed());
-        assert_eq!(stored(&store, "p1")["createdAt"], json!(42.0));
+        assert_eq!(stored(&store, "p1")["createdAt"], json!(42));
     }
 
     #[test]

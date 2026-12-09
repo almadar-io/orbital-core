@@ -26,7 +26,7 @@ fn program() -> OrbitalSchema {
     from_json_value(&json!({ "name": "ticking", "typeContractVersion": 1, "orbitals": [{
         "name": "Work",
         "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-        "traits": [{ "name": "Desk", "owner": "program", "linkedEntity": "Job",
+        "traits": [{ "name": "Desk", "linkedEntity": "Job",
             "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }],
         "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }] }] }] }))
     .unwrap()
@@ -85,7 +85,7 @@ fn due_program() -> OrbitalSchema {
               { "name": "hits", "type": "number", "default": 0 },
               { "name": "looked", "type": "string", "default": "" }] },
           "traits": [
-              { "name": "Clock", "owner": "program", "linkedEntity": "Clockwork",
+              { "name": "Clock", "linkedEntity": "Clockwork",
                 "stateMachine": { "states": [idle], "transitions": [
                     { "from": "idle", "to": "idle", "event": "SEEN", "effects": [["set", "@entity.looked", "seen"]] },
                     { "from": "idle", "to": "idle", "event": "UNSEEN", "effects": [["set", "@entity.looked", "unseen"]] }] },
@@ -94,25 +94,25 @@ fn due_program() -> OrbitalSchema {
                     every("b", json!([bump("count")])),
                     every("c", json!([bump("count")])),
                     every("look", json!([["fetch", "Ticket", { "id": "t1", "emit": { "success": "SEEN", "failure": "UNSEEN" } }]]))] },
-              { "name": "Counter", "owner": "program", "linkedEntity": "Clockwork",
+              { "name": "Counter", "linkedEntity": "Clockwork",
                 "listens": [{ "event": "BUMP", "triggers": "BUMP", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
                 "stateMachine": { "states": [idle], "transitions": [{ "from": "idle", "to": "idle", "event": "BUMP", "effects": [bump("hits")] }] } }],
           "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Clock" }, { "ref": "Counter" }] }] },
         { "name": "Lines",
           "entity": { "name": "Job", "persistence": "runtime", "fields": [id] },
           "traits": [
-              { "name": "Sender", "owner": "program", "linkedEntity": "Job",
+              { "name": "Sender", "linkedEntity": "Job",
                 "emits": [{ "event": "TOUCH", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
                 "stateMachine": { "states": [idle], "transitions": [
                     { "from": "idle", "to": "idle", "event": "SEND_TOUCH", "effects": [["emit", "TOUCH", { "key": "@payload.key" }]] }] },
                 "ticks": [every("touch", json!([["emit", "TOUCH", { "key": "ticked" }]]))] },
-              { "name": "Line", "owner": "program", "linkedEntity": "Job",
+              { "name": "Line", "linkedEntity": "Job",
                 "listens": [{ "event": "TOUCH", "triggers": "TOUCH", "key": "@payload.key", "source": { "kind": "trait", "trait": "Sender" } }],
                 "stateMachine": { "states": [idle, { "name": "touched" }], "transitions": [{ "from": "idle", "to": "touched", "event": "TOUCH" }] } }],
           "pages": [{ "name": "Lines", "path": "", "protocol": "boot", "traits": [{ "ref": "Sender" }, { "ref": "Line" }] }] },
         { "name": "Rows",
           "entity": { "name": "Mirror", "persistence": "runtime", "fields": [id] },
-          "traits": [{ "name": "RowsDriver", "owner": "program", "linkedEntity": "Mirror",
+          "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
               "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
                   "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "WAITED", "name": "WAITED" }, { "key": "WAIT_FAILED", "name": "WAIT_FAILED" }],
                   "transitions": [
@@ -299,7 +299,7 @@ fn a_due_tick_that_reads_a_store_parks_and_a_viewers_call_to_the_program_is_answ
     assert_eq!(table(&served.kernel, "parksOnStoreCalls"), parks + 1);
     assert!(reports_of(&served, &look).is_empty(), "the tick ended before its driver answered");
     ended(&begin_call(&served.kernel, "viewer", "HIT"), "the viewer's call to the program while the tick is parked");
-    assert_eq!(field(&served.kernel, "Counter", "hits"), json!(2.0), "the viewer's call did not reach the program's singleton");
+    assert_eq!(field(&served.kernel, "Counter", "hits"), json!(2), "the viewer's call did not reach the program's singleton");
     assert_eq!(table(&served.kernel, "parkedCalls"), 1, "the parked tick ran before its reply landed");
     let coalesced = table(&served.kernel, "dueTicksCoalesced");
     assert_eq!(served.kernel.send_due_tick("Clock", "look"), DueTickSent::Coalesced, "a tick whose firing is still parked was sent again");
@@ -331,7 +331,7 @@ fn due_ticks_run_one_message_each_in_the_order_sent_and_a_queued_tick_is_not_que
     until("every due tick ended", || settled(&served.kernel));
     let ran: Vec<String> = schedule.passed().iter().filter_map(|point| point.strip_prefix("program:message:due-tick:Clock:").map(str::to_string)).collect();
     assert_eq!(ran, ["a", "b", "c"]);
-    assert_eq!(field(&served.kernel, "Clock", "count"), json!(3.0));
+    assert_eq!(field(&served.kernel, "Clock", "count"), json!(3));
 }
 
 // P-058 L4 under one process (EXEC-CONC-15): the program is one process with one mailbox. Each due tick is one message
@@ -371,7 +371,7 @@ fn a_due_tick_that_panics_is_contained_and_the_next_due_tick_runs() {
     until("the crashed tick is no longer open", || !armed.load(Ordering::SeqCst) && settled(&served.kernel));
     assert_eq!(served.kernel.send_due_tick("Clock", "a"), DueTickSent::Sent, "the crashed tick was left open");
     assert_eq!(served.kernel.send_due_tick("Clock", "b"), DueTickSent::Sent);
-    until("the next ticks ran", || settled(&served.kernel) && field(&served.kernel, "Clock", "count") == json!(2.0));
+    until("the next ticks ran", || settled(&served.kernel) && field(&served.kernel, "Clock", "count") == json!(2));
 }
 
 // EXEC-TICK-10 (owner 2026-12-01, Erlang restart intensity): a tick whose run crashes every time is sent again only
@@ -391,7 +391,7 @@ fn a_due_tick_that_panics_every_time_is_given_up_after_the_restart_limit() {
     assert_eq!(table(&served.kernel, "dueTicksOpen"), 0, "a given-up tick was left open");
     broken.store(false, Ordering::SeqCst);
     assert_eq!(served.kernel.send_due_tick("Clock", "b"), DueTickSent::Sent, "another tick of the trait stopped with it");
-    until("the other tick ran", || settled(&served.kernel) && field(&served.kernel, "Clock", "count") == json!(1.0));
+    until("the other tick ran", || settled(&served.kernel) && field(&served.kernel, "Clock", "count") == json!(1));
     assert_eq!(served.kernel.send_due_tick("Clock", "a"), DueTickSent::GivenUp, "the given-up tick came back with a healthy clock");
 }
 
@@ -406,7 +406,7 @@ fn control_a_due_tick_that_panics_once_keeps_running() {
         until("the tick ended", || settled(&served.kernel));
     }
     assert_eq!(table(&served.kernel, "ticksGivenUp"), 0);
-    assert_eq!(field(&served.kernel, "Clock", "count"), json!((MAX_RESTARTS + 4) as f64));
+    assert_eq!(field(&served.kernel, "Clock", "count"), json!(MAX_RESTARTS + 4));
 }
 
 // P-058 L4: a due tick a full program mailbox refuses is dropped and counted, never waited for and never left open.
@@ -473,7 +473,7 @@ mod guest_ticker {
         fn mount(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value) -> Result<DispatchOutcomes, String> {
             Ok(Default::default())
         }
-        fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value) -> Result<DispatchOutcomes, String> {
+        fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value, _: Option<&orbital_core_runtime::kernel::HostViewer>) -> Result<DispatchOutcomes, String> {
             Ok(Default::default())
         }
         fn request(&self, _: &Value, _: &orbital_core_base::value::ValueMap) -> Result<Value, orbital_core_runtime::effects::executor::SubstrateFailure> {
@@ -508,7 +508,7 @@ mod guest_ticker {
         from_json_value(&json!({ "name": "beating", "typeContractVersion": 1, "orbitals": [{
             "name": "Work",
             "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "count", "type": "number", "default": 0 }] },
-            "traits": [{ "name": "Beat", "owner": "program", "linkedEntity": "Job",
+            "traits": [{ "name": "Beat", "linkedEntity": "Job",
                 "emits": [{ "event": "BEAT", "scope": "external" }],
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] },
                 "ticks": [{ "name": "beat", "interval": 20, "runsInBackground": true, "effects": [

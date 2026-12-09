@@ -11,8 +11,6 @@ use orbital_core_base::value::ValueMap;
 use orbital_core_eval::evaluator::context::{BindingContext, StepLedgerRef};
 use orbital_core_eval::evaluator::Evaluator;
 use orbital_core_base::value::Value;
-use orbital_core_base::events::types::Event;
-use orbital_core_base::events::bus::SharedEventBus;
 use crate::entity_access::{scope_fetched_rows, EntityAccessTable};
 use crate::row_query::{compare_rows, compile_predicate, default_row_order, lower_object_filter, PredicateRole, RowWriteBatch, RowWriteFailureMode, RowWriteOp, RowWriteOutcome};
 use orbital_core_base::row_set::{nearest_rows, RowDirection, RowNearest, RowOrder, RowPredicate, RowSetRef, RowTotalMode};
@@ -275,30 +273,6 @@ pub trait SubstrateHandler: Send + Sync {
     }
 }
 
-/// Handler for UI rendering (client-only)
-pub trait RenderHandler: Send + Sync {
-    fn render(&self, slot: &str, content: &Value) -> Result<(), String>;
-    fn clear(&self, slot: &str) -> Result<(), String>;
-}
-
-/// Handler for navigation (client-only)
-pub trait NavigationHandler: Send + Sync {
-    fn navigate(&self, path: &str, params: Option<&ValueMap>) -> Result<(), String>;
-
-    /// Pop the navigation stack and return to the previous entry. Hosts
-    /// without a stack (headless verify harnesses) keep the default noop-ish
-    /// error, which the executor reports as a noop rather than a failure.
-    fn navigate_back(&self) -> Result<(), String> {
-        Err("no navigation stack".to_string())
-    }
-}
-
-/// Handler for game entities (client/game only)
-pub trait GameEntityHandler: Send + Sync {
-    fn spawn(&self, entity_type: &str, props: &Value) -> Result<String, String>;
-    fn despawn(&self, entity_id: &str) -> Result<(), String>;
-}
-
 /// Handler for streaming fetch operations (server-only).
 ///
 /// Receives chunks via the callback; fires `on_message` per chunk and
@@ -336,9 +310,6 @@ pub struct EffectExecutor {
     /// Current runtime environment
     environment: RuntimeEnvironment,
 
-    /// Event bus for emit effects
-    event_bus: Option<SharedEventBus>,
-
     /// Persistence handler
     persistence: Option<Arc<dyn PersistenceHandler>>,
 
@@ -351,15 +322,6 @@ pub struct EffectExecutor {
     /// call under the key (EXEC-QUEUE-10/13).
     call_canceller: Option<Arc<dyn ServiceHandler>>,
     substrate_handler: Option<Arc<dyn SubstrateHandler>>,
-
-    /// Render handler (client-only)
-    render_handler: Option<Arc<dyn RenderHandler>>,
-
-    /// Navigation handler (client-only)
-    navigation_handler: Option<Arc<dyn NavigationHandler>>,
-
-    /// Game entity handler (client/game only)
-    game_handler: Option<Arc<dyn GameEntityHandler>>,
 
     /// Streaming fetch handler (server-only)
     stream_fetch_handler: Option<Arc<dyn StreamFetchHandler>>,
@@ -380,7 +342,12 @@ pub struct EffectExecutor {
     /// This kernel stands in for a browser that is not there (a guest session): its client host asks are listed for
     /// the opener's viewer to answer, as a browser kernel lists them for its host (EXEC-ENDPOINT-3a).
     asks_viewer: Arc<std::sync::atomic::AtomicBool>,
+    /// Checks a `host/ask` call's resolved arguments against the host contracts the program's std declares.
+    host_contracts: Option<Arc<HostContractCheck>>,
 }
+
+/// The kernel's check of one generic host ask: the contract's declared reply (JSON text), or the refusal's wording.
+pub type HostContractCheck = dyn Fn(&[orbital_core_base::value::Value]) -> Result<String, String> + Send + Sync;
 
 /// The dispatch mode of the registered trait a name names; `None` when no such trait is registered.
 pub type TraitModes = dyn Fn(&str) -> Option<orbital_core_base::dispatch_mode::DispatchMode> + Send + Sync;
@@ -396,7 +363,6 @@ impl std::fmt::Debug for EffectExecutor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EffectExecutor")
             .field("environment", &self.environment)
-            .field("has_event_bus", &self.event_bus.is_some())
             .field("has_persistence", &self.persistence.is_some())
             .field("has_fetch_handler", &self.fetch_handler.is_some())
             .finish()

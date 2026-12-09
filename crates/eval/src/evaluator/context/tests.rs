@@ -848,3 +848,16 @@ fn control_a_fresh_contexts_prob_stream_and_writes_are_its_own() {
     assert_eq!(*second.payload, Value::Null);
     assert_eq!(*BindingContext::new().payload, Value::Null);
 }
+
+#[test]
+fn a_child_context_shares_the_locale_catalog_instead_of_copying_it() {
+    let messages: Arc<HashMap<String, String>> = Arc::new(HashMap::from([("greet".to_string(), "hi".to_string())]));
+    let catalogs = Arc::new(HashMap::from([("en".to_string(), Arc::clone(&messages))]));
+    let mut ctx = BindingContext::new();
+    ctx.set_i18n(Value::string("en"), Arc::clone(&messages), Arc::clone(&catalogs));
+    let child = ctx.child();
+    assert!(Arc::ptr_eq(&ctx.messages, &child.messages));
+    assert!(Arc::ptr_eq(&ctx.catalogs, &child.catalogs));
+    assert!(Arc::ptr_eq(&child.messages, &messages));
+    assert_eq!(child.message("greet"), Some("hi"));
+}

@@ -317,6 +317,12 @@ impl EntitySourceHandler {
         nearest: Option<&RowNearest>,
         ctx: &BindingContext,
     ) -> Result<FetchPage, String> {
+        if let Some(include) = include.filter(|i| !i.is_empty()) {
+            return Err(format!(
+                "fetch {entity_type}: `include: [{}]` is retired (P-074): the kernel no longer hydrates relations; compose std-relation-include and read the related rows from it",
+                include.join(", ")
+            ));
+        }
         let policy = self.read_policy(entity_type, crate::entity_access::ReadSite::of(ctx))?;
         let bound = self.held(&policy.iter().collect::<Vec<_>>(), ctx);
         let ctx = &*bound;
@@ -397,7 +403,7 @@ impl EntitySourceHandler {
             "kernel.fetch.tier",
         );
         let FetchPage {
-            rows: mut entities,
+            rows: entities,
             total,
         } = match compiled {
             Some(page) => page,
@@ -464,20 +470,6 @@ impl EntitySourceHandler {
                 }
             }
         };
-        if let Some(include) = include.filter(|i| !i.is_empty()) {
-            super::relations::populate_relations(
-                &*self.source,
-                &self.snapshot().entity_definitions,
-                &mut entities,
-                entity_type,
-                include,
-                0,
-                &mut HashSet::new(),
-            );
-            if self.io.suspended() {
-                return Err(super::resumable::AWAITING_HOST.to_string());
-            }
-        }
         Ok(FetchPage {
             rows: entities,
             total,

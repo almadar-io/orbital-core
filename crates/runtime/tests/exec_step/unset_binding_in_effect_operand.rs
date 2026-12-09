@@ -129,3 +129,19 @@ fn control_a_persist_writes_the_value_a_binding_carries() {
     let row = cache.read("Note", "n1").expect("the row is written");
     assert_eq!(row.get("title"), Some(&Value::string("t")), "{row:?}");
 }
+
+// G-CROSS-1009: a navigate inside a `let` reports the same resolved client effect as the inlined one.
+#[test]
+fn a_navigate_inside_a_let_reports_its_resolved_path_as_a_client_effect() {
+    let kernel = TestKernel::server().build(program(json!([["let", [["k", "x"]], ["navigate", ["str/concat", "/a/", "@k"]]]])));
+    let result = kernel.program_turn().process_event("Notes", Some("singleton"), "GO", value(json!({}))).expect("the step runs");
+    let paths: Vec<String> = result
+        .effect_results
+        .iter()
+        .filter_map(|r| match &r.effect {
+            Effect::Navigate { path, .. } => Some(path.to_string_value()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(paths, vec!["/a/x".to_string()]);
+}

@@ -51,6 +51,7 @@ fn schema() -> OrbitalSchema {
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                     { "from": "idle", "to": "idle", "event": "LIST", "effects": [["fetch", "ChatMessage", route.clone()]] },
                     { "from": "idle", "to": "idle", "event": "LIST_NOTES", "effects": [["fetch", "Note", route.clone()]] },
+                    { "from": "idle", "to": "idle", "event": "LIST_NAMED", "effects": [["fetch", "ChatMessage", { "entityName": "@payload.entity", "emit": { "success": "DONE", "failure": "FAILED" } }]] },
                     { "from": "idle", "to": "idle", "event": "ADD", "effects": [["persist", "create", "ChatMessage", "@payload.data", route]] }
                 ] } }],
             "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Chat" }] }]
@@ -144,4 +145,53 @@ fn control_a_policy_without_held_is_unchanged() {
     let (kernel, _) = kernel();
     assert_eq!(fetched(&kernel, "ann", "LIST_NOTES"), vec!["n1"]);
     assert_eq!(fetched(&kernel, "cy", "LIST_NOTES"), Vec::<String>::new());
+}
+
+fn fetched_named(kernel: &RuntimeKernel, session: &str, entity: serde_json::Value) -> EffectResult {
+    results(kernel, session, "LIST_NAMED", json!({ "entity": entity }))
+        .into_iter()
+        .find(|r| matches!(r.effect, Effect::Fetch { .. }))
+        .expect("the fetch is reported")
+}
+
+fn row_ids(fetch: &EffectResult) -> Vec<String> {
+    let Some(Value::Array(rows)) = &fetch.return_value else { panic!("the fetch returns rows: {fetch:?}") };
+    let mut ids: Vec<String> = rows.iter().filter_map(|row| row.get_path("id").and_then(|id| id.as_str().map(str::to_string))).collect();
+    ids.sort();
+    ids
+}
+
+#[test]
+fn exec_fetch_7_a_fetch_reads_the_entity_its_entity_name_expression_names_at_the_step() {
+    let (kernel, _) = kernel();
+    let fetch = fetched_named(&kernel, "ann", json!("Note"));
+    assert!(matches!(fetch.outcome, EffectOutcome::Executed), "{fetch:?}");
+    assert_eq!(row_ids(&fetch), vec!["n1"]);
+}
+
+#[test]
+fn exec_fetch_7_the_named_entitys_read_policy_still_applies() {
+    let (kernel, _) = kernel();
+    assert_eq!(row_ids(&fetched_named(&kernel, "ann", json!("ChatMessage"))), vec!["a", "b"]);
+    assert_eq!(row_ids(&fetched_named(&kernel, "bob", json!("ChatMessage"))), vec!["b"]);
+    assert!(row_ids(&fetched_named(&kernel, "cy", json!("ChatMessage"))).is_empty());
+    assert!(row_ids(&fetched_named(&kernel, "cy", json!("Note"))).is_empty());
+}
+
+#[test]
+fn exec_fetch_7_a_name_that_is_no_declared_entity_fails_the_fetch_and_reads_nothing() {
+    let (kernel, _) = kernel();
+    let fetch = fetched_named(&kernel, "ann", json!("Ghost"));
+    assert!(matches!(fetch.outcome, EffectOutcome::Failed), "{fetch:?}");
+    let error = fetch.error.as_deref().unwrap_or_default();
+    assert!(error.contains("Ghost") && error.contains("not a declared entity"), "{error}");
+    assert!(fetch.return_value.is_none(), "{fetch:?}");
+}
+
+#[test]
+fn exec_fetch_7_a_name_that_is_not_a_string_fails_the_fetch() {
+    let (kernel, _) = kernel();
+    let fetch = fetched_named(&kernel, "ann", json!(7));
+    assert!(matches!(fetch.outcome, EffectOutcome::Failed), "{fetch:?}");
+    assert!(fetch.error.as_deref().unwrap_or_default().contains("not a string"), "{fetch:?}");
 }

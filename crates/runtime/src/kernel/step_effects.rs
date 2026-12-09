@@ -13,12 +13,17 @@ impl crate::kernel::Turn<'_> {
     fn step_effects_context<'a>(&self, ctx: &'a BindingContext) -> std::borrow::Cow<'a, BindingContext> {
         let (client_step, seed_writer) = (self.step_runs_in_client(), self.step_is_seed_writer());
         let role = ctx.step_role();
-        let program_step = role.program_step || self.step_is_endpoint();
-        if role.client_step == client_step && role.seed_writer == seed_writer && role.program_step == program_step {
+        let owner = self.step_declared_owner();
+        let program_step = match owner {
+            Some(orbital_core_base::schema::types::StepOwner::Program) => true,
+            Some(_) => false,
+            None => role.program_step || self.step_is_endpoint(),
+        };
+        if role.client_step == client_step && role.seed_writer == seed_writer && role.program_step == program_step && role.owner == owner {
             return std::borrow::Cow::Borrowed(ctx);
         }
         let mut stepped = ctx.clone();
-        stepped.set_step_role(orbital_core_eval::evaluator::context::StepRole { client_step, seed_writer, program_step, ..role.clone() });
+        stepped.set_step_role(orbital_core_eval::evaluator::context::StepRole { client_step, seed_writer, program_step, owner, ..role.clone() });
         std::borrow::Cow::Owned(stepped)
     }
 
@@ -334,6 +339,15 @@ impl crate::kernel::Turn<'_> {
         !self.step_is_tick() && self.scratch().step_site.read().as_ref().is_some_and(|(trait_name, _)| self.is_seed_writer(trait_name))
     }
 
+    /// The owner the running step's trait states by its `stepOwner` knob (EXEC-OWNER-1); a tick's step states none.
+    fn step_declared_owner(&self) -> Option<orbital_core_base::schema::types::StepOwner> {
+        if self.step_is_tick() {
+            return None;
+        }
+        let program = self.program();
+        self.scratch().step_site.read().as_ref().and_then(|(trait_name, _)| program.trait_definitions.get(trait_name).and_then(|def| def.declared_step_owner()))
+    }
+
     fn step_is_endpoint(&self) -> bool {
         !self.step_is_tick() && self.scratch().step_site.read().as_ref().is_some_and(|(trait_name, _)| self.endpoint_step(trait_name))
     }
@@ -346,6 +360,36 @@ impl crate::kernel::Turn<'_> {
             return false;
         };
         self.trait_dispatch_mode(trait_name) == Some(DispatchMode::HybridClientOnly)
+    }
+
+    /// A fetch that carries `entityName:` becomes a fetch of the entity the expression names at this step; the name must
+    /// be a declared entity, else the fetch fails with the reason and reads nothing (EXEC-FETCH-7). Any other effect
+    /// passes through. Policies, row predicates and limits then apply to the resolved entity as to a static one.
+    fn resolve_fetch_entity(&self, effect: Effect, ctx: &BindingContext) -> Result<Effect, (Effect, String)> {
+        let Effect::Fetch { entity_name: Some(name), .. } = &effect else {
+            return Ok(effect);
+        };
+        let resolved = match ctx.resolve_data_checked(name).map(std::borrow::Cow::into_owned) {
+            Ok(Value::String(text)) => text.into_inner(),
+            Ok(other) => {
+                let message = format!("fetch `entityName` resolved to {other:?}, which is not a string");
+                return Err((effect, message));
+            }
+            Err(fault) => {
+                let message = format!("fetch `entityName` failed to evaluate: {fault}");
+                return Err((effect, message));
+            }
+        };
+        if !self.program().entity_definitions.contains_key(&resolved) {
+            let message = format!("fetch `entityName` names `{resolved}`, which is not a declared entity");
+            return Err((effect, message));
+        }
+        let mut effect = effect;
+        if let Effect::Fetch { entity_type, entity_name, .. } = &mut effect {
+            *entity_type = resolved;
+            *entity_name = None;
+        }
+        Ok(effect)
     }
 
     /// Execute a single leaf effect (`set`/`render-ui`/`emit`/`fetch`/…) via the
@@ -361,7 +405,39 @@ impl crate::kernel::Turn<'_> {
         let mirrored = entity_data.apply(ctx);
         let ctx: &BindingContext = &mirrored;
         let Some(effect) = orbital_core_base::effect_types::parse_effect(effect_expr)? else {
+            if matches!(effect_expr, SExpression::Null) {
+                return Ok(());
+            }
+            let name = effect_expr
+                .as_array()
+                .and_then(|items| items.first())
+                .and_then(SExpression::as_str)
+                .unwrap_or("<not a call>")
+                .to_string();
+            let message = format!("effect '{name}' is malformed and cannot be run");
+            tracing::error!(site = %self.effect_site(), effect = %name, "kernel: {message}");
+            effect_results.push(EffectResult::failed(
+                Effect::Custom { name, args: Vec::new(), key: None, emit: None },
+                &message,
+            ));
             return Ok(());
+        };
+        let effect = match self.resolve_fetch_entity(effect, ctx) {
+            Ok(effect) => effect,
+            Err((effect, message)) => {
+                tracing::error!(site = %self.effect_site(), effect = "fetch", error = %message, "kernel: fetch entityName refused");
+                let failed = EffectResult::failed(effect.clone(), &message);
+                match &effect {
+                    Effect::Fetch { emit: Some(routes), key, .. } if !routes.is_empty() => {
+                        let key = key.as_ref().and_then(|k| resolve_call_key(k, ctx).ok());
+                        let failed = failed.with_declared_routes(routes);
+                        let completion = fetch_completion_emit(routes, &failed, key.as_ref().and_then(Value::as_str));
+                        push_with_completion(effect_results, failed, completion);
+                    }
+                    _ => effect_results.push(failed),
+                }
+                return Ok(());
+            }
         };
         match &effect {
             Effect::Set { path, value } => {
@@ -587,6 +663,11 @@ impl crate::kernel::Turn<'_> {
                 }
                 effect_results.push(self.effect_executor.execute(&effect, ctx));
             }
+            Effect::Navigate { .. } | Effect::Despawn { .. } => {
+                if let Some(resolved) = resolved_or_failed(&effect, ctx, effect_results, || self.effect_site()) {
+                    effect_results.push(self.effect_executor.execute(&resolved, ctx));
+                }
+            }
             _ => effect_results.push(self.effect_executor.execute(&effect, ctx)),
         }
         Ok(())
@@ -806,9 +887,8 @@ impl crate::kernel::Turn<'_> {
         ))
     }
 
-    /// Give each form/detail/column-bearing node of a server-role `render-ui` the options of its relation
-    /// fields (`relationsData`); the browser role reads its own store.
-    pub(super) fn inject_relation_options(&self, trait_name: &str, results: &mut [EffectResult]) {
+    /// Stamp each field-bearing node of a `render-ui` with its entity's field meta.
+    pub(super) fn stamp_render_fields(&self, trait_name: &str, results: &mut [EffectResult]) {
         let registered = self.program();
         let linked = registered
             .trait_definitions
@@ -819,7 +899,6 @@ impl crate::kernel::Turn<'_> {
         // A form whose fields a knob names reaches here as bare names the compiler's resolve-time stamp never saw.
         // Built on the first render of the step: a step that renders nothing reads no field meta.
         let mut stamps: Option<Option<Arc<orbital_core_base::language::field_stamp::EntityFieldStamps>>> = None;
-        let server = self.config.environment.is_server();
         for result in results {
             if let Effect::RenderUi { content, .. } = &mut result.effect {
                 let stamps = stamps.get_or_insert_with(|| {
@@ -836,15 +915,6 @@ impl crate::kernel::Turn<'_> {
                 if let Some(stamps) = stamps {
                     stamps.stamp_tree(content);
                 }
-                if !server {
-                    continue;
-                }
-                super::relations::inject_relation_options(
-                    &self.step_io(),
-                    &defs,
-                    &linked,
-                    content,
-                );
             }
         }
     }

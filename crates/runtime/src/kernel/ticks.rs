@@ -344,7 +344,7 @@ impl crate::kernel::Turn<'_> {
             .enumerate()
             .map(|(index, er)| self.resolve_render_result(trait_name, entity_id, er, &scoped(&ctx, scope_at(&scopes, index))))
             .collect::<Vec<_>>();
-        self.inject_relation_options(trait_name, &mut effect_results);
+        self.stamp_render_fields(trait_name, &mut effect_results);
         let failure = self.deliver_remote_emits(trait_name, false, &mut effect_results);
         if self.step_io().suspended() {
             return Err(Fault::Suspended);

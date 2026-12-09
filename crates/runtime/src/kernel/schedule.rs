@@ -152,6 +152,19 @@ impl Schedule {
         points.parked.clone()
     }
 
+    /// Block until kernels are stopped at `count` different points at once, and answer every point they are stopped at.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub fn await_parked_apart(&self, count: usize) -> Vec<String> {
+        let apart = |parked: &[String]| parked.iter().collect::<std::collections::BTreeSet<_>>().len();
+        let mut points = self.points.lock().unwrap_or_else(PoisonError::into_inner);
+        while apart(&points.parked) < count {
+            let (next, timed_out) = self.moved.wait_timeout(points, STUCK).unwrap_or_else(PoisonError::into_inner);
+            points = next;
+            assert!(!timed_out.timed_out(), "{count} kernels never stopped at different points at once: {:?}", points.parked);
+        }
+        points.parked.clone()
+    }
+
     /// Let the kernel stopped at `point`, or the next one to reach it, pass once.
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     pub fn allow(&self, point: &str) {
@@ -335,7 +348,7 @@ mod tests {
         let schema = from_json_value(&json!({ "name": "owners", "typeContractVersion": 1, "orbitals": [{
             "name": "Work",
             "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0 }] },
-            "traits": [{ "name": "Line", "owner": "program", "linkedEntity": "Job",
+            "traits": [{ "name": "Line", "linkedEntity": "Job",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "done" }], "transitions": [
                     { "from": "idle", "to": "done", "event": "WORK", "effects": [["set", "@entity.n", 1]] }] } }],
             "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Line" }] }] }] }))

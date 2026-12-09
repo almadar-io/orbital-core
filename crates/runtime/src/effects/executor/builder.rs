@@ -7,21 +7,18 @@ impl EffectExecutor {
     pub fn new(environment: RuntimeEnvironment) -> Self {
         Self {
             environment,
-            event_bus: None,
             persistence: None,
             fetch_handler: None,
             stream_fetch_handler: None,
             service_handler: None,
             call_canceller: None,
             substrate_handler: None,
-            render_handler: None,
-            navigation_handler: None,
-            game_handler: None,
             delegate: None,
             entity_policies: None,
             trait_modes: None,
             host_streams: Arc::default(),
             asks_viewer: Arc::default(),
+            host_contracts: None,
         }
     }
 
@@ -50,6 +47,12 @@ impl EffectExecutor {
         self
     }
 
+    /// Set where the host contracts a generic `host/ask` is checked against are read.
+    pub fn with_host_contracts(mut self, check: Arc<super::HostContractCheck>) -> Self {
+        self.host_contracts = Some(check);
+        self
+    }
+
     pub fn with_trait_modes(mut self, modes: Arc<TraitModes>) -> Self {
         self.trait_modes = Some(modes);
         self
@@ -63,12 +66,6 @@ impl EffectExecutor {
     /// Create a client-side executor
     pub fn client() -> Self {
         Self::new(RuntimeEnvironment::Client)
-    }
-
-    /// Set the event bus
-    pub fn with_event_bus(mut self, bus: SharedEventBus) -> Self {
-        self.event_bus = Some(bus);
-        self
     }
 
     /// Set the persistence handler
@@ -103,24 +100,6 @@ impl EffectExecutor {
     /// Set where `cancel-call` goes when no service handler is set.
     pub fn with_call_canceller(mut self, canceller: Arc<dyn ServiceHandler>) -> Self {
         self.call_canceller = Some(canceller);
-        self
-    }
-
-    /// Set the render handler
-    pub fn with_render_handler(mut self, handler: Arc<dyn RenderHandler>) -> Self {
-        self.render_handler = Some(handler);
-        self
-    }
-
-    /// Set the navigation handler
-    pub fn with_navigation_handler(mut self, handler: Arc<dyn NavigationHandler>) -> Self {
-        self.navigation_handler = Some(handler);
-        self
-    }
-
-    /// Set the game entity handler
-    pub fn with_game_handler(mut self, handler: Arc<dyn GameEntityHandler>) -> Self {
-        self.game_handler = Some(handler);
         self
     }
 

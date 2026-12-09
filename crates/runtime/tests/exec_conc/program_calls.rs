@@ -26,7 +26,7 @@ fn program() -> OrbitalSchema {
     }, {
         "name": "Back",
         "entity": { "name": "Tally", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "count", "type": "number", "default": 0 }] },
-        "traits": [{ "name": "Counter", "owner": "program", "linkedEntity": "Tally",
+        "traits": [{ "name": "Counter", "linkedEntity": "Tally",
             "emits": [{ "event": "BUMPED", "scope": "external", "payloadSchema": [{ "name": "count", "type": "number" }] }],
             "listens": [{ "event": "BUMP", "triggers": "BUMP", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
             "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
@@ -60,7 +60,7 @@ fn a_viewers_unit_on_a_program_singleton_steps_on_the_programs_kernel() {
     let begins: Vec<String> = schedule.passed().into_iter().filter(|p| p.ends_with(":unit-begin")).collect();
     assert!(begins.first().is_some_and(|p| p.starts_with("scheduler-")), "the viewer's own unit steps on its session kernel: {begins:?}");
     assert!(begins.iter().any(|p| p == "program:unit-begin"), "the singleton's unit stepped on the viewer's session kernel, none on the program's: {begins:?}");
-    assert_eq!(field(&kernel, None, "Counter", "count"), json!(1.0));
+    assert_eq!(field(&kernel, None, "Counter", "count"), json!(1));
 }
 
 // The viewer reads what the program's singleton answered in the same dispatch, as one kernel stepping it in place does,
@@ -73,7 +73,7 @@ fn a_session_to_program_to_session_cascade_reads_what_the_singleton_answered() {
         for session in ["s1", "s2", "s3"] {
             hit(&kernel, session);
         }
-        assert_eq!(field(&kernel, None, "Counter", "count"), json!(3.0), "every viewer's call reached the singleton once");
-        assert_eq!(field(&kernel, Some("s3"), "View", "seen"), json!(3.0), "the last viewer saw the count its own call made");
+        assert_eq!(field(&kernel, None, "Counter", "count"), json!(3), "every viewer's call reached the singleton once");
+        assert_eq!(field(&kernel, Some("s3"), "View", "seen"), json!(3), "the last viewer saw the count its own call made");
     }
 }

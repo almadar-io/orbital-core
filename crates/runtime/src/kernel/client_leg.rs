@@ -682,17 +682,18 @@ impl crate::kernel::Turn<'_> {
                 }
                 let Some(delivered) = r.event.clone() else { continue };
                 let delivery = DeliveryRecord::from_value(&entry.view.event);
+                let payload = with_awaiting(Value::clone(&r.payload));
                 server_legs.push(EventRequest {
                     event: delivered,
                     tick: tick.map(str::to_string),
-                    payload: with_awaiting(Value::clone(&r.payload)),
+                    payload: payload.clone(),
                     entity_id: raw_entity_id.map(str::to_string),
                     target_trait: Some(t.clone()),
                     client_id: client_id.map(str::to_string),
                     source_trait: delivery.as_ref().and_then(|d| d.source.r#trait.clone()),
                     entity_by_trait: (!entry.entity_before.is_null()).then(|| ValueMap::from_iter([(t.clone().into(), entry.entity_before.to_value())])),
                     dispatch_log: dispatch_log_of(self.kernel(), t, entry),
-                    delivery,
+                    delivery: delivery.map(|delivery| delivery.compacted(payload.as_ref())),
                     ..Default::default()
                 });
             }
@@ -851,9 +852,10 @@ impl crate::kernel::Turn<'_> {
             None => payload.clone(),
         };
         let held = self.snapshot_trait(&listener.trait_name, entity_id);
+        let mapped = (!mapped.is_null()).then_some(mapped);
         EventRequest {
             event: listener.triggers.clone(),
-            payload: (!mapped.is_null()).then_some(mapped),
+            payload: mapped.clone(),
             entity_id: entity_id.map(str::to_string),
             target_trait: Some(listener.trait_name.clone()),
             client_id: client_id.map(str::to_string),
@@ -867,7 +869,7 @@ impl crate::kernel::Turn<'_> {
             }),
             entity_by_trait: (!held.entity.is_null())
                 .then(|| ValueMap::from_iter([(listener.trait_name.clone().into(), held.entity.clone())])),
-            delivery: DeliveryRecord::from_value(&delivery_record_value(&event, &payload, &source)),
+            delivery: DeliveryRecord::from_value(&delivery_record_value(&event, &payload, &source)).map(|delivery| delivery.compacted(mapped.as_ref())),
             ..Default::default()
         }
     }
@@ -997,9 +999,10 @@ impl crate::kernel::Turn<'_> {
                 continue;
             };
             covered.insert(trait_name.as_str());
+            let leg_payload = (!result.payload.is_null()).then(|| Value::clone(&result.payload));
             legs.push(EventRequest {
                 event: event.clone(),
-                payload: (!result.payload.is_null()).then(|| Value::clone(&result.payload)),
+                payload: leg_payload.clone(),
                 target_trait: Some(trait_name.to_string()),
                 source_trait: Some(emitter.unwrap_or(trait_name).to_string()),
                 client_id: client_id.map(str::to_string),
@@ -1014,7 +1017,7 @@ impl crate::kernel::Turn<'_> {
                         entry.entity_before.to_value(),
                     )])
                 }),
-                delivery: delivery.clone(),
+                delivery: delivery.clone().map(|delivery| delivery.compacted(leg_payload.as_ref())),
                 dispatch_log: dispatch_log_of(self.kernel(), trait_name, entry),
                 residence: Some(self.leg_residence(delegated.iter().copied()).0),
                 ..Default::default()
@@ -1231,6 +1234,7 @@ impl crate::kernel::Turn<'_> {
                     listen_key: None,
                     row: None,
                     asker: None,
+                    asker_row: None,
                 });
                 continue;
             }

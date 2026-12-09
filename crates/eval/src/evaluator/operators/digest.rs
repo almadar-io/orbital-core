@@ -931,10 +931,10 @@ mod tests {
             serde_json::json!(["hash/sha", 256, 42, "hex"]),
         ] {
             let err = eval(form).expect_err("refused");
-            assert!(err.to_string().contains("expected string, got number"), "{err}");
+            assert!(err.to_string().contains("expected string, got int"), "{err}");
         }
         let err = eval(serde_json::json!(["hash/sha", 256, 42, "hex", "bytes"])).expect_err("refused");
-        assert!(err.to_string().contains("expected bytes, got number"), "{err}");
+        assert!(err.to_string().contains("expected bytes, got int"), "{err}");
         for form in [
             serde_json::json!(["hash/sha", 256, "abc", "hex", "utf16"]),
             serde_json::json!(["hash/sha", 256, "%%not base64", "hex", "bytes"]),

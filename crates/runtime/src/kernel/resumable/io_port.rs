@@ -445,24 +445,6 @@ impl IoPort {
         Ok(output)
     }
 
-    /// The create batch that writes `rows` of a store-bound `entity_type` through its driver; `None` when unbound.
-    pub(crate) fn store_seed(&self, entity_type: &str, rows: Vec<Value>) -> Option<StoreAsk> {
-        let driver = self.store_drivers.read().get(entity_type).cloned()?;
-        let ops = rows
-            .into_iter()
-            .map(|data| RowWriteOp::Create { entity_type: entity_type.to_string(), data })
-            .collect();
-        Some(StoreAsk {
-            driver,
-            key: self.next_store_key(),
-            request: {
-                let batch = RowWriteBatch { ops, on_failure: RowWriteFailureMode::Stop };
-                IoRequest::WriteRows { collections: self.stores_of_batch(&batch), batch }
-            },
-            ensure: None,
-        })
-    }
-
     /// The ask that sends the driver of `entity_type` its declared `indexes` and stored `fields`; `None` when unbound.
     pub(crate) fn store_ensure(
         &self,

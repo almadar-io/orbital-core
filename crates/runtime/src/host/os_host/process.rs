@@ -41,6 +41,13 @@ impl Drop for ProcTable {
 }
 
 impl ProcTable {
+    /// Free the zombie of every child that already exited; its status stays in the table for `os/wait`.
+    pub(super) fn reap_exited(&self) {
+        for child in self.children.lock().values_mut() {
+            let _ = child.try_wait();
+        }
+    }
+
     pub(super) fn clear(&self) {
         let mut children = self.children.lock();
         for child in children.values_mut() {
@@ -349,6 +356,7 @@ fn spawn(args: &[Value], host: &OsHost<'_>) -> Result<Value, OsError> {
     if detached {
         host.handles.process.outliving.lock().insert(pid);
     }
+    host.handles.process.reap_exited();
     host.handles.process.children.lock().insert(pid, child);
     Ok(object(fields))
 }
@@ -369,6 +377,9 @@ fn await_exit(pid: i64) -> std::io::Result<()> {
             return Ok(());
         }
         let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::ECHILD) {
+            return Ok(());
+        }
         if e.kind() != std::io::ErrorKind::Interrupted {
             return Err(e);
         }

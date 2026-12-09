@@ -97,13 +97,24 @@ fn two_entity_seed_program() -> serde_json::Value {
     })
 }
 
-/// G-CROSS-1013: every inline entity an orbital declares is seeded, not only the primary one.
+/// P-074: the kernel seeds no declared `instances`; std-seed-instances does, when the app composes it.
 #[test]
-fn instances_on_a_second_entity_of_an_orbital_are_seeded() {
+fn p_074_declared_instances_of_every_inline_entity_boot_with_no_rows() {
     use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
     let source: Arc<InMemoryEntityCache> = Arc::new(InMemoryEntityCache::new());
     let _kernel = TestKernel::server().source(source.clone() as Arc<dyn EntitySource>).build(two_entity_seed_program());
-    assert!(source.find("Note", "n1").unwrap().is_some(), "the auxiliary entity's first row is seeded");
-    assert!(source.find("Note", "n2").unwrap().is_some(), "the auxiliary entity's second row is seeded");
-    assert!(source.find("Screen", "s1").unwrap().is_some(), "control: the primary entity's row is seeded");
+    for (entity, id) in [("Note", "n1"), ("Note", "n2"), ("Screen", "s1")] {
+        assert!(source.find(entity, id).unwrap().is_none(), "{entity} {id} is not seeded by the kernel");
+    }
+}
+
+#[test]
+fn p_074_control_a_row_the_source_already_holds_survives_the_boot() {
+    use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
+    let source: Arc<InMemoryEntityCache> = Arc::new(InMemoryEntityCache::new());
+    let row: Value = from_json_value(&json!({ "id": "n1" })).unwrap();
+    source.write("Note", "n1", &row).unwrap();
+    let _kernel = TestKernel::server().source(source.clone() as Arc<dyn EntitySource>).build(two_entity_seed_program());
+    assert!(source.find("Note", "n1").unwrap().is_some());
+    assert!(source.find("Note", "n2").unwrap().is_none());
 }

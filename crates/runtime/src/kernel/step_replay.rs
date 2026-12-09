@@ -1197,7 +1197,7 @@ mod tests {
          "traits":[{"name":"Viewer","linkedEntity":"Invite","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[{"from":"idle","to":"idle","event":"ASK","effects":[["emit","CLAIM",{}]]}]},"emits":[{"event":"CLAIM","scope":"external"}]}],
          "pages":[{"name":"Home","path":"/","traits":[{"ref":"Viewer"}]}]},
         {"name":"Jobs","entity":{"name":"Invite","persistence":"persistent","collection":"invites","access_waivers":{"create_server":"created after the server checks it","read":"test fixture: access is not under test","update":"test fixture: access is not under test","delete":"test fixture: access is not under test"},"fields":[{"name":"id","type":"string"},{"name":"name","type":"string"}]},
-         "traits":[{"name":"Claimer", "owner": "program", "linkedEntity":"Invite","listens":[{"event":"CLAIM","triggers":"CLAIMED","source":{"kind":"orbital","orbital":"Ui","trait":"Viewer"}}],
+         "traits":[{"name":"Claimer","linkedEntity":"Invite","listens":[{"event":"CLAIM","triggers":"CLAIMED","source":{"kind":"orbital","orbital":"Ui","trait":"Viewer"}}],
            "stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[{"from":"idle","to":"idle","event":"CLAIMED","effects":[["persist","create","Invite",{"id":["str/concat","by-","@user.id"],"name":"x"}]]}]}}],
          "pages":[{"name":"Bg","path":"","protocol":"boot","traits":[{"ref":"Claimer"}]}]}]}"#;
 
@@ -1235,7 +1235,7 @@ mod tests {
            {"name":"Panel","linkedEntity":"Obj","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[
              {"from":"idle","to":"idle","event":"INIT","effects":[["render-ui","main",{"type":"button","label":"Go","action":"GO"}]]},
              {"from":"idle","to":"idle","event":"GO","effects":[["set","@entity.went","go"]]}]}},
-           {"name":"Signer", "owner": "program", "linkedEntity":"Obj","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[
+           {"name":"Signer","linkedEntity":"Obj","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[
              {"from":"idle","to":"idle","event":"SIGN","effects":[["set","@entity.went","signed"]]}]}}],
          "pages":[{"name":"Home","path":"/","traits":[{"ref":"Panel"}]},{"name":"Bg","path":"","protocol":"boot","traits":[{"ref":"Signer"}]}]}]}"#;
 
@@ -1338,9 +1338,9 @@ mod tests {
     fn a_log_with_an_unknown_level_is_not_an_effect() {
         let codes: Vec<String> = crate::kernel::load_check::check(&from_json_str(LOUD_LOGGING).unwrap()).into_iter().map(|finding| finding.code).collect();
         assert_eq!(codes, [crate::kernel::load_check::EFFECT_UNPARSEABLE], "the default refuses it at load");
-        // Report: the subject is the step skipping the log a program that reached the kernel unchecked still holds.
+        // Report: a program that reached the kernel unchecked fails the log it cannot read, never skips it.
         let (effect, lines) = logged_in(LOUD_LOGGING, "LOUD", crate::config::LoadCheck::Report);
-        assert_eq!(effect["status"], "skipped", "{effect}");
+        assert_eq!(effect["status"], "failed", "{effect}");
         assert!(lines.is_empty());
     }
 
@@ -1512,7 +1512,7 @@ mod tests {
             let report = go(unheld).unwrap();
             assert_eq!(
                 report["steps"][0]["entityAfter"]["len"],
-                serde_json::json!(-1.0),
+                serde_json::json!(-1),
                 "control: not held is -1: {report}"
             );
         }
@@ -1531,7 +1531,7 @@ mod tests {
         );
         assert_eq!(
             two["steps"][1]["entityAfter"]["len"],
-            serde_json::json!(-1.0),
+            serde_json::json!(-1),
             "a step's credentials end with the step: {two}"
         );
         assert!(
@@ -1559,7 +1559,7 @@ mod tests {
         assert_eq!(second["firedArm"], 1);
         assert_eq!(
             report["steps"][0]["entities"]["Modes"]["count"],
-            serde_json::json!(1.0),
+            serde_json::json!(1),
             "{report}"
         );
     }
@@ -1589,7 +1589,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             report["steps"][0]["entityAfter"]["count"],
-            serde_json::json!(42.0),
+            serde_json::json!(42),
             "{report}"
         );
     }
@@ -1824,7 +1824,7 @@ mod tests {
         assert!(fired.transition_fired);
         assert_eq!(fired.state.after.as_deref(), Some("INSERT"));
         assert_eq!(fired.outcomes.len(), 1);
-        assert_eq!(fired.entity_after["count"], serde_json::json!(1.0));
+        assert_eq!(fired.entity_after["count"], serde_json::json!(1));
         assert_eq!(played[0].orbital, "Editor");
         assert_eq!(played[0].seeds.now, Some(5.0));
         assert_eq!(played[0].seeds.identity.as_ref().and_then(Option::as_ref).and_then(|i| i.get("id")), Some(&serde_json::json!("u1")));

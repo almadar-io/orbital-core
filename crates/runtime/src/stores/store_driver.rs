@@ -111,39 +111,16 @@ pub struct StoredColumn {
     pub field_type: FieldType,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub many: bool,
-    /// A to-one relation whose target the same store keeps: the row it names, which the driver enforces.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub references: Option<StoredReference>,
 }
 
-/// The target of a to-one relation kept by the same store (EXEC-STORE-6): its entity, its declared collection, and
-/// what deleting a target row does to the rows naming it (undeclared is `restrict`).
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct StoredReference {
-    #[serde(rename = "entityType")]
-    pub entity_type: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub collection: Option<String>,
-    #[serde(rename = "onDelete")]
-    pub on_delete: orbital_core_base::schema::types::OnDelete,
-}
-
-/// The fields a row of `def` stores: every declared field but the `@intrinsic` ones (a `@derived` field's value is kept). `same_store`
-/// answers, for a relation's target entity the same store keeps, its declared collection (`Some(None)` for none).
-pub fn stored_columns(def: &EntityDefinition, same_store: &dyn Fn(&str) -> Option<Option<String>>) -> Vec<StoredColumn> {
+/// The fields a row of `def` stores: every declared field but the `@intrinsic` ones (a `@derived` field's value is kept).
+pub fn stored_columns(def: &EntityDefinition) -> Vec<StoredColumn> {
     def.fields
         .iter()
         .filter(|f| f.intrinsic != Some(true))
         .filter_map(|f| {
             let many = f.relation.as_ref().is_some_and(|r| r.is_to_many());
-            let references = f.relation.as_ref().filter(|_| !many).and_then(|r| {
-                same_store(&r.entity).map(|collection| StoredReference {
-                    entity_type: r.entity.clone(),
-                    collection,
-                    on_delete: r.on_delete.unwrap_or(orbital_core_base::schema::types::OnDelete::Restrict),
-                })
-            });
-            Some(StoredColumn { name: f.name.clone()?, field_type: f.field_type.clone(), many, references })
+            Some(StoredColumn { name: f.name.clone()?, field_type: f.field_type.clone(), many })
         })
         .collect()
 }
@@ -399,14 +376,14 @@ mod tests {
 
     #[test]
     fn a_derived_field_is_a_stored_column_because_the_store_keeps_its_value() {
-        let names: Vec<String> = stored_columns(&budget_def(), &|_| None).into_iter().map(|c| c.name).collect();
+        let names: Vec<String> = stored_columns(&budget_def()).into_iter().map(|c| c.name).collect();
         assert!(names.contains(&"usedPercent".to_string()), "{names:?}");
         assert!(names.contains(&"hours".to_string()), "{names:?}");
     }
 
     #[test]
     fn control_an_intrinsic_field_is_never_a_stored_column() {
-        let names: Vec<String> = stored_columns(&budget_def(), &|_| None).into_iter().map(|c| c.name).collect();
+        let names: Vec<String> = stored_columns(&budget_def()).into_iter().map(|c| c.name).collect();
         assert!(!names.contains(&"browsePage".to_string()), "{names:?}");
     }
 
@@ -515,8 +492,8 @@ mod tests {
     #[test]
     fn a_schema_ensure_verb_carries_the_stored_fields_and_marks_a_to_many_relation() {
         let fields = [
-            StoredColumn { name: "seenAt".to_string(), field_type: FieldType::Instant, many: false, references: None },
-            StoredColumn { name: "watchers".to_string(), field_type: FieldType::Relation, many: true, references: None },
+            StoredColumn { name: "seenAt".to_string(), field_type: FieldType::Instant, many: false },
+            StoredColumn { name: "watchers".to_string(), field_type: FieldType::Relation, many: true },
         ];
         let verb = ensure_verb("Ticket", &[], &fields, "k", None);
         assert_eq!(

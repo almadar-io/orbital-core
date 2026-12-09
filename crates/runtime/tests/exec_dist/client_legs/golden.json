@@ -604,9 +604,7 @@
                 "clientId": "tab",
                 "delivery": {
                   "event": "ASK",
-                  "payload": {
-                    "page": 2.0
-                  },
+                  "payloadFromRequest": true,
                   "source": {
                     "orbital": "Board",
                     "trait": "Pager"
@@ -615,7 +613,7 @@
                 "event": "LOAD",
                 "framesProtocol": 2,
                 "payload": {
-                  "page": 2.0
+                  "page": 2
                 },
                 "residence": "server",
                 "sourceTrait": "Pager",
@@ -647,9 +645,7 @@
                 "clientId": "tab",
                 "delivery": {
                   "event": "ASK",
-                  "payload": {
-                    "page": 2.0
-                  },
+                  "payloadFromRequest": true,
                   "source": {
                     "orbital": "Board",
                     "trait": "Pager"
@@ -658,7 +654,7 @@
                 "event": "LOAD",
                 "framesProtocol": 2,
                 "payload": {
-                  "page": 2.0
+                  "page": 2
                 },
                 "residence": "server",
                 "sourceTrait": "Pager",

@@ -223,11 +223,11 @@ fn an_intrinsic_field_of_a_shared_entity_is_each_traits_own_frame() {
     let k = intrinsic_kernel();
     k.program_turn().dispatch("A", None, "NEXT", Value::Null).unwrap();
     k.program_turn().dispatch("A", None, "NEXT", Value::Null).unwrap();
-    assert_eq!(seen_by(&k, "A")["page"], json!(3.0));
-    assert_eq!(seen_by(&k, "B")["page"], json!(1.0), "paging A leaves B's page at its default");
+    assert_eq!(seen_by(&k, "A")["page"], json!(3));
+    assert_eq!(seen_by(&k, "B")["page"], json!(1), "paging A leaves B's page at its default");
     k.program_turn().dispatch("B", None, "NEXT", Value::Null).unwrap();
-    assert_eq!(seen_by(&k, "B")["page"], json!(2.0));
-    assert_eq!(seen_by(&k, "A")["page"], json!(3.0));
+    assert_eq!(seen_by(&k, "B")["page"], json!(2));
+    assert_eq!(seen_by(&k, "A")["page"], json!(3));
 }
 
 #[test]
@@ -242,10 +242,10 @@ fn snapshot_and_restore_round_trip_both_halves_of_a_shared_trait_frame() {
     let k = intrinsic_kernel();
     let before = k.program_turn().snapshot_trait("A", None);
     k.program_turn().dispatch("A", None, "NEXT", Value::Null).unwrap();
-    assert_eq!(seen_by(&k, "A")["page"], json!(2.0));
+    assert_eq!(seen_by(&k, "A")["page"], json!(2));
     k.program_turn().restore_trait("A", None, before);
     let after = seen_by(&k, "A");
-    assert_eq!(after["page"], json!(1.0));
+    assert_eq!(after["page"], json!(1));
     assert_eq!(after["tag"], json!("none"));
 }
 

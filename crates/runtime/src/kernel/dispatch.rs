@@ -486,7 +486,7 @@ impl crate::kernel::Turn<'_> {
                     effect_results.retain(is_thrown_failure);
                 }
             }
-            self.inject_relation_options(trait_name, &mut effect_results);
+            self.stamp_render_fields(trait_name, &mut effect_results);
             if let Some(refused) =
                 self.deliver_remote_emits(trait_name, follow_on, &mut effect_results)
             {

@@ -302,7 +302,7 @@ fn test_not() {
     let err = eval_err(r#"["not", 0]"#);
     assert_eq!(
         err,
-        "Evaluation error: Type mismatch: expected boolean, got number"
+        "Evaluation error: Type mismatch: expected boolean, got int"
     );
 }
 
@@ -582,7 +582,7 @@ fn json_parse_invalid_text_is_null_a_non_string_input_null_included_is_a_type_er
     assert!(eval_err(r#"["as", 1, ["list"]]"#).contains("expected a type name (string literal)"));
     assert_eq!(
         eval_err(r#"["json/parse", 42, "Row"]"#),
-        "Evaluation error: Type mismatch: expected string, got number"
+        "Evaluation error: Type mismatch: expected string, got int"
     );
     assert_eq!(
         eval_err(r#"["json/parse", [1, 2], "Row"]"#),
@@ -2954,7 +2954,7 @@ fn control_group_by_a_key_function_still_works() {
     assert_eq!(groups.len(), 2);
     assert!(
         eval_err(r#"["array/groupBy", [1, 2, 3, 4], ["fn", "n", ["%", "@n", 2]]]"#)
-            .contains("expected string, got number"),
+            .contains("expected string, got int"),
         "a key function returns text"
     );
 }
@@ -3195,7 +3195,7 @@ fn str_collate_orders_by_the_root_collation() {
     assert!(eval_err(r#"["str/collate", null, "a"]"#).contains("Type mismatch"));
     let mistyped = eval_err(r#"["str/collate", 1, "a"]"#);
     assert!(
-        mistyped.contains("string") && mistyped.contains("number"),
+        mistyped.contains("string") && mistyped.contains("int"),
         "{mistyped}"
     );
     eval_err(r#"["str/collate", "a"]"#);
@@ -4418,7 +4418,7 @@ fn int_arithmetic_stays_int_and_an_overflow_is_an_error_never_a_wrap() {
     assert!(matches!(eval_with_ctx(r#"["+", "@a", "@b"]"#, &ctx), Value::Int(n) if n == (1 << 60) + 2));
     assert!(matches!(eval_with_ctx(r#"["-", "@a", "@b"]"#, &ctx), Value::Int(n) if n == (1 << 60) - 2));
     assert!(matches!(eval_with_ctx(r#"["*", "@b", "@b"]"#, &ctx), Value::Int(4)));
-    assert!(matches!(eval_with_ctx(r#"["%", "@b", 7]"#, &ctx), Value::Number(n) if n == 2.0), "control: an int with a number literal is a number");
+    assert!(matches!(eval_with_ctx(r#"["%", "@b", 7]"#, &ctx), Value::Int(2)), "an int with a whole literal is an int");
     assert!(matches!(eval_with_ctx(r#"["%", "@max", "@b"]"#, &ctx), Value::Int(1)));
     assert!(matches!(eval_with_ctx(r#"["-", "@b"]"#, &ctx), Value::Int(-2)));
     assert!(matches!(eval_with_ctx(r#"["math/abs", ["-", "@b"]]"#, &ctx), Value::Int(2)));

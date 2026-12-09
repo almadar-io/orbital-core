@@ -83,12 +83,12 @@ fn the_leg_carries_the_pre_tick_row_so_the_store_replays_the_tick_once() {
         serde_json::to_value(&out.outcome.entity_data).expect("the outcome row serializes");
     assert_eq!(
         after.get("saved"),
-        Some(&json!(1.0)),
+        Some(&json!(1)),
         "the tick wrote: {after}"
     );
     assert_ne!(
         row.get("saved"),
-        Some(&json!(1.0)),
+        Some(&json!(1)),
         "the leg must not carry the tick's own write: {row}"
     );
 }

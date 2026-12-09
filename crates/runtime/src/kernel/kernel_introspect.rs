@@ -450,7 +450,7 @@ impl super::guest_hosting::GuestHost for SelfHost {
     fn mount(&self, _: Option<&str>, _: Option<&str>, _: &[crate::effects::MountSeed], _: Value) -> Result<crate::resumable::DispatchOutcomes, String> {
         Err("a kernel stepping itself mounts nothing".to_string())
     }
-    fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value) -> Result<crate::resumable::DispatchOutcomes, String> {
+    fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value, _: Option<&super::HostViewer>) -> Result<crate::resumable::DispatchOutcomes, String> {
         Err("a kernel stepping itself runs no whole dispatch".to_string())
     }
     fn request(&self, _: &Value, _: &orbital_core_base::value::ValueMap) -> Result<Value, crate::effects::executor::SubstrateFailure> {
@@ -577,7 +577,7 @@ impl crate::kernel::Turn<'_> {
                 let viewer = self.session_user().map_err(|fault| fault.into_kernel().to_string())?;
                 // EXEC-EVAL-13: a listen's guard and its `per` key are units on the step budget, as the native cascade runs them.
                 let _steps = self.enter_unit_steps(input.trait_name, &trigger, input.entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON));
-                Ok(self.listen_guard_passes(guard, input.trait_name, &input.payload, input.from, input.now, &viewer, &DispatchView::default()))
+                Ok(self.listen_guard_passes(guard, input.trait_name, input.entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON), &input.payload, input.from, input.now, &viewer, &DispatchView::default()))
             };
             if let Some(expr) = &listen.key {
                 let user = self.session_user().map_err(|fault| fault.into_kernel().to_string())?;
@@ -599,7 +599,7 @@ impl crate::kernel::Turn<'_> {
                             Some(guard) => {
                                 let viewer = self.session_user().map_err(|fault| fault.into_kernel().to_string())?;
                                 let initial = self.get_initial_state(input.trait_name).unwrap_or_default();
-                                !self.listen_guard_passes(guard, input.trait_name, &input.payload, &initial, input.now, &viewer, &DispatchView::default())
+                                !self.listen_guard_passes(guard, input.trait_name, input.entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON), &input.payload, &initial, input.now, &viewer, &DispatchView::default())
                             }
                             None => false,
                         };

@@ -1082,7 +1082,7 @@ mod os_effects {
         });
         let [IoRequest::Os { op, args, .. }] = &seen[..] else { panic!("one os ask, saw {seen:?}") };
         assert_eq!(*op, OsOp::Recv);
-        assert_eq!(serde_json::to_value(args).unwrap(), json!([3.0, 4096.0]));
+        assert_eq!(serde_json::to_value(args).unwrap(), json!([3, 4096]));
         assert_eq!(payload_of(&response, "OK"), json!({ "value": { "data": "YWJj", "eof": false } }));
     }
 
@@ -2523,8 +2523,12 @@ mod kv_asks {
         replay(KvStores::memory("trace-app", "en"), &trace_slice());
         let dir = tempfile::tempdir().expect("tempdir");
         replay(KvStores::directory(dir.path(), "trace-app", "en"), &trace_slice());
-        let file = dir.path().join("kv/trace-app/en/rows.json");
-        assert_eq!(std::fs::read_to_string(file).unwrap(), r#"{"order-line/1":false,"order/1":{"id":"1","total":12}}"#);
+        let fresh = OsHandles { kv: KvStores::directory(dir.path(), "trace-app", "en"), ..OsHandles::default() };
+        let grants = grants("rows", &[KvMode::Read, KvMode::Write]);
+        let read = |key: &str| json_text(&ask(&fresh, &grants, "kv/get", vec![v(json!("rows")), v(json!(key))]).unwrap());
+        assert_eq!(read("order/1"), r#"{"found":true,"value":{"id":"1","total":12}}"#, "a fresh host reads the file and its log");
+        assert_eq!(read("order-line/1"), r#"{"found":true,"value":false}"#);
+        assert_eq!(read("order/2"), r#"{"found":false}"#, "a delete in the log is replayed");
     }
 
     #[test]
@@ -2559,7 +2563,38 @@ mod kv_asks {
         assert_eq!(json_text(&miss), r#"{"found":false}"#, "control: another locale is another namespace");
         let empty_key = ask(&handles, &grants, "kv/put", vec![v(json!("rows")), v(json!("")), v(json!(0.5))]).unwrap();
         assert_eq!(json_text(&empty_key), r#"{"storedKey":""}"#, "edge: the empty key is a key");
-        assert_eq!(std::fs::read_to_string(at.join("rows.json")).unwrap(), r#"{"":0.5,"a":{"z":1},"b\"/\n":[1]}"#);
+        let fresh = OsHandles { kv: KvStores::directory(dir.path(), "shop", "en"), ..OsHandles::default() };
+        let got = ask(&fresh, &grants, "kv/get", vec![v(json!("rows")), v(json!(""))]).unwrap();
+        assert_eq!(json_text(&got), r#"{"found":true,"value":0.5}"#, "a small write is a log line a fresh host replays");
+    }
+
+    #[test]
+    fn a_small_write_to_a_large_store_appends_to_a_log_a_fresh_host_replays() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let grants = grants("rows", &[KvMode::Read, KvMode::Write]);
+        let handles = OsHandles { kv: KvStores::directory(dir.path(), "shop", "en"), ..OsHandles::default() };
+        let rows = || v(json!("rows"));
+        let big = "x".repeat(4096);
+        ask(&handles, &grants, "kv/put", vec![rows(), v(json!("big")), v(json!(big))]).unwrap();
+        let at = dir.path().join("kv/shop/en");
+        let file_before = std::fs::read(at.join("rows.json")).unwrap();
+        ask(&handles, &grants, "kv/put", vec![rows(), v(json!("a")), v(json!(1))]).unwrap();
+        ask(&handles, &grants, "kv/put", vec![rows(), v(json!("b")), v(json!([2]))]).unwrap();
+        assert_eq!(std::fs::read(at.join("rows.json")).unwrap(), file_before, "a write smaller than the store does not rewrite it");
+        assert_eq!(std::fs::read_to_string(at.join("rows.log")).unwrap().lines().count(), 2, "one log line a write");
+        let again = OsHandles { kv: KvStores::directory(dir.path(), "shop", "en"), ..OsHandles::default() };
+        let got = ask(&again, &grants, "kv/get", vec![rows(), v(json!("b"))]).unwrap();
+        assert_eq!(json_text(&got), r#"{"found":true,"value":[2]}"#, "a fresh host replays the log over the file");
+        std::fs::OpenOptions::new().append(true).open(at.join("rows.log")).unwrap().write_all(br#"[["p","torn",9"#).unwrap();
+        let after_crash = OsHandles { kv: KvStores::directory(dir.path(), "shop", "en"), ..OsHandles::default() };
+        let torn = ask(&after_crash, &grants, "kv/get", vec![rows(), v(json!("torn"))]).unwrap();
+        assert_eq!(json_text(&torn), r#"{"found":false}"#, "a line that never finished is no commit");
+        let batch = v(json!([{ "kind": "put", "key": "big2", "value": big }, { "kind": "put", "key": "c", "value": 3 }]));
+        ask(&after_crash, &grants, "kv/batch", vec![rows(), batch]).unwrap();
+        assert!(!at.join("rows.log").exists(), "a write as large as the store folds the log into the file");
+        let folded = std::fs::read_to_string(at.join("rows.json")).unwrap();
+        assert!(folded.contains(r#""a":1"#) && folded.contains(r#""c":3"#) && !folded.contains("torn"));
     }
 
     #[cfg(unix)]
@@ -2741,7 +2776,6 @@ mod access_check_effects {
             }]);
             if boot {
                 program["orbitals"][0]["pages"] = json!([{ "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Host" }] }]);
-                program["orbitals"][0]["traits"][0]["owner"] = json!("program");
             }
             from_json_value::<OrbitalSchema>(&program).unwrap()
         };

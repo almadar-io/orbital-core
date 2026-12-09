@@ -110,6 +110,15 @@ impl BindingContextBuilder {
         self
     }
 
+    /// The program's declared entities, which `entity/relations` reads.
+    pub fn entity_definitions(
+        mut self,
+        entities: Arc<HashMap<String, Arc<orbital_core_base::schema::types::EntityDefinition>>>,
+    ) -> Self {
+        self.context.entity_definitions = entities;
+        self
+    }
+
     pub fn local(mut self, name: &str, value: Value) -> Self {
         self.context.set_local(name, value);
         self

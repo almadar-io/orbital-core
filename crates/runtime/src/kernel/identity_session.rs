@@ -19,6 +19,11 @@ pub(super) enum IdentityBinding {
     Anonymous,
 }
 
+/// The identity a host's viewer holds, handed with a dispatch into a hosted guest so the guest's run steps as that
+/// viewer (G-CROSS-939). It is a value of the dispatch, read from the opener's session when the dispatch is made.
+#[derive(Clone, Debug)]
+pub struct HostViewer(IdentityBinding);
+
 /// Holds a step's harness identity; dropping it restores the identity the session had.
 pub(crate) struct ReplayIdentity {
     records: Arc<super::dispatch_scope::ProcessRecords>,
@@ -436,7 +441,9 @@ impl crate::kernel::Turn<'_> {
         if keys.is_empty() {
             return None;
         }
-        let asked = Arc::new(context.resumed_as(context.session_held().cloned(), context.asker().cloned(), program_step, seam, self.thread_detached()));
+        let asked = context.resumed_as(context.session_held().cloned(), context.asker().cloned(), program_step, seam, self.thread_detached());
+        let row = asked.asker_row().cloned().or_else(|| asked.asker().and(self.thread_asker_row()));
+        let asked = Arc::new(asked.asking_from_row(row));
         let mut held = self.session_lives.ask_identities.write();
         for key in &keys {
             held.insert(key.clone(), Arc::clone(&asked));
@@ -476,6 +483,30 @@ impl crate::kernel::Turn<'_> {
             }
         }
         Arc::new(RunIdentity { bindings: orbital_core_base::sync::Mutex::new(fixed), views: orbital_core_base::sync::Mutex::new(views), viewer: key, stamped: Default::default() })
+    }
+
+    /// The identity binding the step this turn runs steps as (the run's fixed binding, else the session's now), for a
+    /// hosted guest's run to step as (G-CROSS-939); `None` when it holds none.
+    pub fn host_viewer(&self) -> Option<HostViewer> {
+        let who = self.thread_asker().or_else(|| self.thread_session());
+        let key = table_key(who.as_deref())?;
+        let live = || self.records.identity(&key);
+        match self.run_identity() {
+            Some(run) => run.fixed(&key, live),
+            None => live(),
+        }
+        .map(HostViewer)
+    }
+
+    /// Enters a run whose program session steps as `viewer` until the guard drops: the dispatch a hosted guest runs
+    /// for its host's viewer. The binding lives in that run's identity and the continuations that carry it, never in
+    /// the guest's shared session table, so two viewers dispatching into one guest each read their own `@user`.
+    pub fn enter_host_viewer(&self, viewer: &HostViewer) -> TurnFrame<'_> {
+        let identity = self.starting_identity(None);
+        if let Some(program) = table_key(None) {
+            identity.commit(&program, viewer.0.clone());
+        }
+        self.enter_run_identity(identity)
     }
 
     /// The `@user` of the session this thread dispatches in (EXEC-IDENTITY-1): its bound `[identity]` row (read like any
@@ -1142,7 +1173,7 @@ mod run_identity_tests {
 mod unbound_viewer_tests {
     use super::with_roster;
     use crate::entity_source::{EntitySource, InMemoryEntityCache};
-    use crate::kernel::RuntimeKernel;
+    use crate::kernel::{RuntimeKernel, Turn};
     use orbital_core_base::effect_types::RuntimeEnvironment;
     use orbital_core_base::json_value::from_json_value;
     use orbital_core_base::value::Value;
@@ -1216,6 +1247,40 @@ mod unbound_viewer_tests {
         assert_eq!(first.get("id"), Some(&Value::string("u1")));
         assert_eq!(first.get("roster"), Some(&Value::Bool(true)));
         assert!(super::same_object(&first, &second), "each step stamped its own copy: {first:?}");
+    }
+
+    #[test]
+    fn two_host_viewers_dispatching_into_one_guest_each_read_their_own_user() {
+        let (host, guest) = (kernel(), kernel());
+        host.host_turn(Some("s1")).bind_test_identity(from_json_value(&json!({ "id": "u1" })).unwrap());
+        host.host_turn(Some("s2")).bind_test_identity(from_json_value(&json!({ "id": "u2" })).unwrap());
+        let (first, second) = (host.host_turn(Some("s1")).host_viewer().expect("s1 is bound"), host.host_turn(Some("s2")).host_viewer().expect("s2 is bound"));
+        let turn = guest.program_turn();
+        let id = |turn: &Turn<'_>| turn.session_viewer().expect("a user").get("id").cloned();
+        let _as_first = turn.enter_host_viewer(&first);
+        assert_eq!(id(&turn), Some(Value::string("u1")));
+        {
+            let _as_second = turn.enter_host_viewer(&second);
+            assert_eq!(id(&turn), Some(Value::string("u2")));
+        }
+        assert_eq!(id(&turn), Some(Value::string("u1")), "the inner run's viewer did not replace the outer run's");
+    }
+
+    #[test]
+    fn control_a_host_viewer_leaves_the_guests_shared_session_signed_out() {
+        let (host, guest) = (kernel(), kernel());
+        host.host_turn(Some("s1")).bind_test_identity(from_json_value(&json!({ "id": "u1" })).unwrap());
+        let viewer = host.host_turn(Some("s1")).host_viewer().expect("s1 is bound");
+        drop(guest.program_turn().enter_host_viewer(&viewer));
+        let turn = guest.program_turn();
+        let _entered = turn.enter_run_identity(turn.starting_identity(None));
+        assert_eq!(turn.session_viewer().expect("a user").get("id"), Some(&Value::string("anonymous")));
+    }
+
+    #[test]
+    fn control_a_host_session_with_no_identity_hands_no_viewer() {
+        let host = kernel();
+        assert!(host.host_turn(Some("s1")).host_viewer().is_none());
     }
 }
 

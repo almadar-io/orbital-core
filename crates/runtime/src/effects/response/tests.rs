@@ -692,7 +692,7 @@ fn value_of(json: serde_json::Value) -> orbital_core_base::value::Value {
 #[test]
 fn a_delivery_record_reads_back_what_its_value_wrote() {
     let source = super::BusEventSource { orbital: Some("Sessions".into()), r#trait: Some("GuestSession".into()), dispatched: Some(true), ..Default::default() };
-    let record = super::DeliveryRecord { event: "GUEST_CLIENT".into(), payload: Some(value_of(serde_json::json!({ "guest": "g", "n": [1, 2] }))), source };
+    let record = super::DeliveryRecord { event: "GUEST_CLIENT".into(), payload: Some(value_of(serde_json::json!({ "guest": "g", "n": [1, 2] }))), source, ..Default::default() };
     assert_eq!(super::DeliveryRecord::from_value(&record.value()), Some(record));
 }
 
@@ -771,4 +771,38 @@ fn a_response_stamps_the_hops_its_outcomes_ran_and_none_for_no_outcomes() {
     response.transitions = Some(Vec::new());
     kernel.stamp_hops(&mut response, &[]);
     assert!(response.transitions.is_none(), "no step ran, no hop is listed");
+}
+
+fn delivery_of(payload: Option<serde_json::Value>) -> super::DeliveryRecord {
+    super::DeliveryRecord { event: "SAVE".into(), payload: payload.map(value_of), ..Default::default() }
+}
+
+#[test]
+fn a_delivery_leaves_its_payload_to_the_request_that_carries_it() {
+    let payload = value_of(serde_json::json!({ "source": "x".repeat(64) }));
+    let compact = delivery_of(Some(serde_json::json!({ "source": "x".repeat(64) }))).compacted(Some(&payload));
+    assert!(compact.payload.is_none() && compact.payload_from_request, "the wire states the payload once");
+    assert!(!serde_json::to_string(&compact).unwrap().contains("xxxx"), "the delivery's own JSON carries no copy");
+    assert_eq!(compact.resolved(Some(&payload)).payload, Some(payload.clone()), "the host reads it back from the request");
+}
+
+#[test]
+fn the_awaiting_sidecar_of_a_leg_is_not_part_of_the_delivery_payload() {
+    let delivered = serde_json::json!({ "n": 1 });
+    let on_the_wire = value_of(serde_json::json!({ "n": 1, "_awaitingInit": ["T"] }));
+    let compact = delivery_of(Some(delivered.clone())).compacted(Some(&on_the_wire));
+    assert!(compact.payload_from_request);
+    assert_eq!(compact.resolved(Some(&on_the_wire)).payload, Some(value_of(delivered)), "resolved as the host dispatches the payload");
+}
+
+#[test]
+fn a_delivery_whose_payload_differs_from_the_requests_keeps_its_own() {
+    let mapped = value_of(serde_json::json!({ "n": 2 }));
+    let record = delivery_of(Some(serde_json::json!({ "n": 1 }))).compacted(Some(&mapped));
+    assert!(!record.payload_from_request && record.payload.is_some(), "control: a mapped payload is not the delivered one");
+    let empty = value_of(serde_json::json!({}));
+    let kept = delivery_of(Some(serde_json::json!({}))).compacted(Some(&empty));
+    assert!(!kept.payload_from_request, "edge: an empty object reads back as no payload, so it stays");
+    let none = delivery_of(None).compacted(None);
+    assert!(!none.payload_from_request && none.resolved(None).payload.is_none());
 }

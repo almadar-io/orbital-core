@@ -46,7 +46,7 @@ fn program() -> OrbitalSchema {
               "emits": [{ "event": "ASK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                   { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "ASK", { "key": "k1" }], ["emit", "ASK", { "key": "k2" }]] }] } },
-            { "name": "Worker", "owner": "program", "linkedEntity": "Job",
+            { "name": "Worker", "linkedEntity": "Job",
               "listens": [{ "event": "ASK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "reading" }], "transitions": [
                   { "from": "idle", "to": "reading", "event": "WORK", "effects": [["set", "@entity.note", "@payload.key"], ["fetch", "Ticket", { "id": "@payload.key", "emit": { "success": "GOT", "failure": "MISSED" } }]] },
@@ -56,7 +56,7 @@ fn program() -> OrbitalSchema {
                     { "name": "Work", "path": "", "protocol": "boot", "traits": [{ "ref": "Worker" }] }] },
         { "name": "Rows",
           "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-          "traits": [{ "name": "RowsDriver", "owner": "program", "linkedEntity": "Mirror",
+          "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
               "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
                   "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "WAITED", "name": "WAITED" }, { "key": "WAIT_FAILED", "name": "WAIT_FAILED" }],
                   "transitions": [
@@ -89,7 +89,7 @@ fn driver(name: &str, entity: &str, at_once: bool) -> serde_json::Value {
     let read = if at_once { found.clone() } else { json!(["os/wait", 7, { "key": "@payload.key", "emit": { "success": "WAITED", "failure": "WAIT_FAILED" } }]) };
     json!({ "name": name,
         "entity": { "name": entity, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-        "traits": [{ "name": format!("{name}Driver"), "owner": "program", "linkedEntity": entity,
+        "traits": [{ "name": format!("{name}Driver"), "linkedEntity": entity,
             "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
                 "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "WAITED", "name": "WAITED" }, { "key": "WAIT_FAILED", "name": "WAIT_FAILED" }],
                 "transitions": [
@@ -102,7 +102,7 @@ fn driver(name: &str, entity: &str, at_once: bool) -> serde_json::Value {
 
 /// A keyed `boot` trait `name` that, on `trigger` from `Desk`, reads the `entity` row named by its key and ends `done`.
 fn reader(name: &str, trigger: &str, entity: &str) -> serde_json::Value {
-    json!({ "name": name, "owner": "program", "linkedEntity": "Job",
+    json!({ "name": name, "linkedEntity": "Job",
         "listens": [{ "event": trigger, "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
         "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "reading" }, { "name": "done" }], "transitions": [
             { "from": "idle", "to": "reading", "event": "WORK", "effects": [["fetch", entity, { "id": "@payload.key", "emit": { "success": "GOT", "failure": "MISSED" } }]] },

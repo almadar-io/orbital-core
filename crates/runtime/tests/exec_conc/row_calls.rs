@@ -59,7 +59,7 @@ fn program() -> OrbitalSchema {
             transitions.push(json!({ "from": "idle", "to": "waiting", "event": "ASK2", "effects": [["os/wait", 7, { "key": "wa2", "emit": { "success": "AW2" } }]] }));
             transitions.push(json!({ "from": "waiting", "to": "idle", "event": "AW2", "effects": [["emit", "BUMP", {}]] }));
         }
-        json!({ "name": name, "owner": "program", "linkedEntity": "Job", "emits": emits, "listens": listens,
+        json!({ "name": name, "linkedEntity": "Job", "emits": emits, "listens": listens,
             "stateMachine": { "states": [idle, { "name": "waiting" }], "transitions": transitions } })
     };
     from_json_value(&json!({ "name": "row-calls", "typeContractVersion": 1, "orbitals": [{
@@ -85,7 +85,7 @@ fn program() -> OrbitalSchema {
         "traits": [
             row("A", "ASKA", "TO_B", "TO_A", "B", "wa", "AW"),
             row("B", "ASKB", "TO_A", "TO_B", "A", "wb", "BW"),
-            { "name": "Counter", "owner": "program", "linkedEntity": "Job",
+            { "name": "Counter", "linkedEntity": "Job",
               "emits": [{ "event": "PUSH", "scope": "external", "payloadSchema": [key] }],
               "listens": [{ "event": "BUMP", "triggers": "BUMP", "source": { "kind": "trait", "trait": "A" } }],
               "stateMachine": { "states": [idle], "transitions": [
@@ -239,8 +239,8 @@ fn two_rows_answers_that_call_each_others_rows_both_end() {
     twin_ran.sort();
     assert_eq!(served_ran, twin_ran, "the called answers differ from one kernel stepping them in place");
     for kernel in [&served.kernel, &twin.kernel] {
-        assert_eq!(field(kernel, "A", Some("a1"), "pokes"), json!(1.0));
-        assert_eq!(field(kernel, "B", Some(&b), "pokes"), json!(1.0));
+        assert_eq!(field(kernel, "A", Some("a1"), "pokes"), json!(1));
+        assert_eq!(field(kernel, "B", Some(&b), "pokes"), json!(1));
     }
 }
 
@@ -261,8 +261,8 @@ fn a_rows_answer_calling_the_program_while_the_programs_tick_calls_that_row_both
     assert!(ran.iter().all(|(_, result)| result.is_ok()), "{ran:?}");
     assert!(called_on(&schedule, "A:POKED").starts_with("scheduler-"), "the tick's step of the row was not a call on its kernel");
     assert_eq!(called_on(&schedule, "Counter:BUMP"), "program", "the answer's step of the singleton was not a call on the program's kernel");
-    assert_eq!(field(&served.kernel, "A", Some("a1"), "pokes"), json!(1.0));
-    assert_eq!(field(&served.kernel, "Counter", None, "hits"), json!(1.0));
+    assert_eq!(field(&served.kernel, "A", Some("a1"), "pokes"), json!(1));
+    assert_eq!(field(&served.kernel, "Counter", None, "hits"), json!(1));
 }
 
 // Control: on one kernel run by the calling-thread scheduler (EXEC-CONC-2) the same tick and answer are messages run in the
@@ -276,6 +276,6 @@ fn control_on_one_kernel_the_tick_and_the_answer_run_on_the_calling_thread_to_th
     until("the tick and the answer ran and nothing is held", || twin.ran.lock().unwrap().len() == 2 && at_rest(&twin.kernel));
     let ran = twin.ran.lock().unwrap().clone();
     assert!(ran.iter().all(|(_, result)| result.is_ok()), "{ran:?}");
-    assert_eq!(field(&twin.kernel, "A", Some("a1"), "pokes"), json!(1.0));
-    assert_eq!(field(&twin.kernel, "Counter", None, "hits"), json!(1.0));
+    assert_eq!(field(&twin.kernel, "A", Some("a1"), "pokes"), json!(1));
+    assert_eq!(field(&twin.kernel, "Counter", None, "hits"), json!(1));
 }

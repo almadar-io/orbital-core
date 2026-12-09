@@ -40,6 +40,7 @@ fn envelope(id: &str, heard: Option<Json>) -> Envelope {
         payload: from_json_value(&json!({})).unwrap(),
         causal_id: "c".into(),
         hop: 1,
+        seq: 0,
         listen: heard.map(|payload| EnvelopeListen { event: "PING".into(), payload: from_json_value(&payload).unwrap() }),
     }
 }

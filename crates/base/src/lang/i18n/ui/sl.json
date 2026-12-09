@@ -531,6 +531,7 @@
   "eventHandler.when": "Ko",
   "game.goal": "Cilj",
   "game.hint": "Namig",
+  "game.level": "Nivo {{level}}",
   "game.play": "Predvajaj",
   "game.reset": "Ponastavi",
   "game.runTests": "Zaženi preizkuse",

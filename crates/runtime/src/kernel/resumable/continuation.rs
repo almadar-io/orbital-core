@@ -201,7 +201,7 @@ pub(crate) struct StoreLeg {
     pub(crate) driver: Option<DispatchContinuation>,
     /// The call the driver's reply answers (EXEC-STORE-4); a follower's is the read it shares (EXEC-STORE-7).
     pub(crate) call: crate::kernel::store_park::StoreCall,
-    /// A boot seed of declared `instances` (its registered key): no step asked it, so its answer is checked,
+    /// A boot ensure of a driver's declared indexes and fields (its registered key): no step asked it, so its answer is checked,
     /// never journaled.
     pub(crate) seed: Option<String>,
 }

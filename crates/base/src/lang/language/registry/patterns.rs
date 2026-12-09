@@ -163,6 +163,10 @@ pub struct EmbeddedPatternProp {
     /// trait's declared `emits { EVENT { ... } }` payload.
     #[serde(rename = "emitPayloadSchema", default)]
     pub emit_payload_schema: Option<Vec<EmbeddedPayloadField>>,
+    /// The emitted payload has a variable field set (a union or an unresolved alias): the schema names no fields
+    /// and the render-ui binding check does not compare the payload's shape.
+    #[serde(rename = "emitPayloadOpen", default)]
+    pub emit_payload_open: bool,
     /// For `kind: "event-listen"` whose source is `EventListen<P>`: the
     /// structural shape of `P`, as the payload the component subscribes to.
     #[serde(rename = "listenPayloadSchema", default)]

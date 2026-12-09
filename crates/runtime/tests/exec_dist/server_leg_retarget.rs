@@ -500,10 +500,9 @@ fn open_form(schema: OrbitalSchema) -> ClientDispatch {
         .unwrap()
 }
 
-/// The browser holds no rows of a server-stored entity, so the options of a relation field are the host's to give
-/// (`relationsData`): a step that paints a form naming one is posted, and the host paints it.
+/// A server-run trait's step is the host's whatever it paints; a relation field adds no leg of its own (P-074).
 #[test]
-fn a_server_trait_that_paints_a_relation_field_of_server_rows_is_posted_to_the_host() {
+fn a_server_trait_that_paints_a_relation_field_of_server_rows_is_posted_to_the_host_as_any_server_step() {
     let node = json!({ "type": "form-section", "fields": ["title", "assignee"] });
     let d = open_form(relation_form_schema(person(json!({})), form_trait(node)));
     let shapes: Vec<(&str, Option<&str>)> = d.server_legs.iter().map(|l| (l.event.as_str(), l.target_trait.as_deref())).collect();
@@ -525,7 +524,7 @@ fn control_a_relation_to_browser_stored_rows_stays_in_the_browser() {
 }
 
 #[test]
-fn edge_authored_relation_options_need_no_host() {
+fn edge_a_client_form_with_authored_relation_options_needs_no_host() {
     let node = json!({ "type": "form-section", "fields": ["title", "assignee"],
         "relationsData": { "assignee": [{ "value": "p1", "label": "Ana" }] } });
     let d = open_form(relation_form_schema(person(json!({})), client_form(node)));

@@ -208,7 +208,7 @@ impl crate::kernel::Turn<'_> {
             if let Some(rejected) = rejected(&[(trait_name.as_str(), request.event.as_str())]) {
                 return Ok(Opened::Answered(rejected));
             }
-            RequestPlan::Targeted { trait_name, delivery: request.delivery.clone(), log: request.dispatch_log.clone() }
+            RequestPlan::Targeted { trait_name, delivery: request.delivery.clone().map(|delivery| delivery.resolved(request.payload.as_ref())), log: request.dispatch_log.clone() }
         } else {
             let handlers = match request.traits.as_ref() {
                 Some(declared) => declared.iter().map(|carried| carried.r#trait.clone()).collect(),

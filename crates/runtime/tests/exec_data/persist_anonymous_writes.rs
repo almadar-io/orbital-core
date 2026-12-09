@@ -66,7 +66,7 @@ fn schema() -> OrbitalSchema {
         }, {
             "name": "Jobs",
             "entity": entities[0].clone(),
-            "traits": [{ "name": "Writer", "owner": "program", "linkedEntity": "Message",
+            "traits": [{ "name": "Writer", "linkedEntity": "Message",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": writes("Message") } }],
             "pages": [{ "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Writer" }] }]
         }]

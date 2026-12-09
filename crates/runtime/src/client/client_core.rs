@@ -14,7 +14,7 @@ use orbital_core_base::json_value::from_json_value;
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use crate::client::client_kernel::{ClientIn, ClientKernel, ClientOut, PortDriver, PortWork};
+use crate::client::client_kernel::{ClientIn, ClientKernel, ClientOut, HistoryStep, PortDriver, PortWork};
 use crate::client::helpers::{get_string, SlotContent};
 use crate::client::http::BridgeError;
 use crate::effects::response::EventResponse;
@@ -61,7 +61,11 @@ pub use orbital_core_base::host_ask::RelayedAnswer as HostAskOutcome;
 /// The route event and payload a host's outcome fires: an `unprovided` outcome is worded from the kernel's one table
 /// and fires the failure route typed `unavailable`.
 pub fn host_ask_route(completion: &HostAskCompletion, outcome: &HostAskOutcome) -> Option<(String, Value)> {
-    let worded = outcome.refuse_unprovided(|op| crate::resumable::unprovided_message(op));
+    let settled = match &completion.reply {
+        Some(reply) => crate::host_contract::HostContracts::settle_against_reply_text(reply, outcome.clone()),
+        None => outcome.clone(),
+    };
+    let worded = settled.refuse_unprovided(|op| crate::resumable::unprovided_message(op));
     orbital_core_base::host_ask::return_route(completion, &worded)
 }
 
@@ -458,8 +462,23 @@ impl ClientCore {
     /// Paint one out of the port.
     fn fold(&mut self, out: ClientOut, now_ms: u64) {
         match out {
-            ClientOut::Page { input, path, page, params, host_sign_in, left, trail, .. } => {
+            ClientOut::Page { input, path, page, params, host_sign_in, left, trail, history, .. } => {
                 self.trail = trail;
+                let query_less = |path: &str| path.split(['?', '#']).next().unwrap_or("").to_string();
+                let rewritten_in_place = history == HistoryStep::Replace
+                    && !host_sign_in
+                    && left.is_empty()
+                    && page.is_some()
+                    && self.current_page == page
+                    && self.page_path.as_deref().is_some_and(|open| open != path && query_less(open) == query_less(&path));
+                if rewritten_in_place {
+                    self.page_path = Some(path);
+                    self.route_params = match params {
+                        Value::Object(map) => map.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                        _ => ValueMap::default(),
+                    };
+                    return;
+                }
                 if host_sign_in {
                     let return_to = params.get("returnTo").and_then(|v| v.as_str()).map(str::to_string);
                     self.sign_in = Some(return_to);

@@ -131,13 +131,6 @@ fn failing_init_program() -> OrbitalSchema {
 }
 
 fn program_of(line_states: serde_json::Value, line_transitions: serde_json::Value, line_page: serde_json::Value) -> OrbitalSchema {
-    let mut line = json!({ "name": "Line", "linkedEntity": "Job",
-        "emits": [{ "event": "DONE", "scope": "external", "payloadSchema": [{ "name": "n", "type": "number" }] }],
-        "listens": [{ "event": "MARK", "triggers": "MARK", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
-        "stateMachine": { "states": line_states, "transitions": line_transitions } });
-    if line_page["protocol"] == "boot" {
-        line["owner"] = json!("program");
-    }
     from_json_value(&json!({ "name": "run-next", "typeContractVersion": 1, "orbitals": [{
         "name": "Ui",
         "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
@@ -153,7 +146,10 @@ fn program_of(line_states: serde_json::Value, line_transitions: serde_json::Valu
     }, {
         "name": "Back",
         "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-        "traits": [line],
+        "traits": [{ "name": "Line", "linkedEntity": "Job",
+            "emits": [{ "event": "DONE", "scope": "external", "payloadSchema": [{ "name": "n", "type": "number" }] }],
+            "listens": [{ "event": "MARK", "triggers": "MARK", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
+            "stateMachine": { "states": line_states, "transitions": line_transitions } }],
         "pages": [line_page]
     }] }))
     .unwrap()

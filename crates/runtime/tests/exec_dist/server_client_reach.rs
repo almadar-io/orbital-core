@@ -118,7 +118,7 @@ fn schema() -> OrbitalSchema {
                   "listens": [{ "event": "HTTP_ASK", "triggers": "HTTP_SEND", "source": { "kind": "trait", "trait": "Draft" } }],
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                       "transitions": [{ "from": "idle", "to": "idle", "event": "HTTP_SEND", "effects": [["set", "@entity.signed", "http"]] }] } },
-                { "name": "Sender", "owner": "program", "linkedEntity": "Obj",
+                { "name": "Sender", "linkedEntity": "Obj",
                   "listens": [{ "event": "SHIP", "triggers": "SEND", "source": { "kind": "trait", "trait": "Shipper" } }],
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                       "transitions": [{ "from": "idle", "to": "idle", "event": "SEND", "effects": [["set", "@entity.signed", "sent"]] }] } }

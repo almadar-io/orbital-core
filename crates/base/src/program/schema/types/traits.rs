@@ -117,8 +117,6 @@ pub enum TraitReference {
         /// Call-site dispatch mode (`trait X = Alias.traits.Y -> E [client]`):
         /// replaces the mode the atom declared when present.
         dispatch: Option<DispatchMode>,
-        /// Call-site step owner (`[program]` / `[row]`): replaces the owner the atom declared when present.
-        owner: Option<StepOwner>,
     },
 }
 
@@ -187,8 +185,6 @@ pub(super) struct TraitReferenceFields {
     pub(super) type_args: Option<crate::collections::IndexMap<String, String>>,
     #[serde(default)]
     pub(super) dispatch: Option<DispatchMode>,
-    #[serde(default)]
-    pub(super) owner: Option<StepOwner>,
 }
 
 /// Borrowing mirror of the `Reference` variant used only by the hand-written
@@ -226,8 +222,6 @@ pub(super) struct TraitReferenceFieldsRef<'a> {
     pub(super) type_args: &'a Option<crate::collections::IndexMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) dispatch: &'a Option<DispatchMode>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) owner: &'a Option<StepOwner>,
 }
 
 impl Serialize for TraitReference {
@@ -256,7 +250,6 @@ impl Serialize for TraitReference {
                 emits_scope,
                 type_args,
                 dispatch,
-                owner,
             } => TraitReferenceFieldsRef {
                 reference,
                 ref_id,
@@ -272,7 +265,6 @@ impl Serialize for TraitReference {
                 emits_scope,
                 type_args,
                 dispatch,
-                owner,
             }
             .serialize(serializer),
         }
@@ -409,7 +401,6 @@ impl<'de> Deserialize<'de> for TraitReference {
                 emits_scope: f.emits_scope,
                 type_args: f.type_args,
                 dispatch: f.dispatch,
-                owner: f.owner,
             })
         } else {
             let td: TraitDefinition = from_json_value(&value).map_err(D::Error::custom)?;
@@ -554,10 +545,6 @@ pub struct TraitDefinition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch: Option<DispatchMode>,
 
-    /// Declared step owner (`[program]` / `[row]`). Absent = the viewer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner: Option<StepOwner>,
-
     /// Set by the inline phase when this trait was cloned from a `uses[]`
     /// import. Absent for traits authored directly on the orbital.
     /// Viewport-only metadata — runtime + codegen ignore it. Studio's L2
@@ -618,7 +605,51 @@ impl TraitDefinition {
     }
 }
 
+/// Who a trait's steps run as, stated by the trait's `stepOwner` config knob (EXEC-OWNER-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepOwner {
+    /// Each session steps its own instance as that viewer.
+    Viewer,
+    /// One program-wide instance stepped by the program session.
+    Program,
+    /// Each row is its own owner.
+    Row,
+}
+
+impl StepOwner {
+    /// The config key that states the owner.
+    pub const KNOB: &'static str = "stepOwner";
+
+    /// The knob's spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StepOwner::Viewer => "viewer",
+            StepOwner::Program => "program",
+            StepOwner::Row => "row",
+        }
+    }
+
+    /// The owner a knob value names; `None` for any other text (validate rejects it by the knob's declared type).
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "viewer" => Some(StepOwner::Viewer),
+            "program" => Some(StepOwner::Program),
+            "row" => Some(StepOwner::Row),
+            _ => None,
+        }
+    }
+}
+
 impl TraitDefinition {
+    /// The owner this trait's `stepOwner` knob states (its default, which a call site's `config` has replaced);
+    /// `None` when the trait declares no such knob, so the mount rule decides (EXEC-OWNER-1).
+    pub fn declared_step_owner(&self) -> Option<StepOwner> {
+        match self.config.as_ref()?.get(StepOwner::KNOB)?.default.as_ref()? {
+            SExpression::String(text) => StepOwner::parse(text.as_str()),
+            _ => None,
+        }
+    }
+
     /// Whether a browser's clock fires `tick` (EXEC-TICK-3): every tick but a `[background]` one of a trait the server
     /// runs. A `[client]` trait's rows live only in the browser, so its `[background]` ticks have no other host.
     pub fn browser_fires(&self, tick: &TickDefinition) -> bool {
@@ -790,15 +821,6 @@ impl<'de> Deserialize<'de> for DispatchMode {
             other => Err(D::Error::unknown_variant(other, &["client", "server"])),
         }
     }
-}
-
-/// Who owns a trait's steps. Absent on the trait = the viewer (the default,
-/// nothing written); `Program` is `[program]`, `Row` is `[row]`.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum StepOwner {
-    Program,
-    Row,
 }
 
 /// Configuration field definition

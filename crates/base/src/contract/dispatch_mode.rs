@@ -134,29 +134,6 @@ mod tests {
     }
 
     #[test]
-    fn owner_round_trips_and_absent_stays_none_unserialized() {
-        use crate::schema::types::StepOwner;
-        for (word, owner) in [("program", StepOwner::Program), ("row", StepOwner::Row)] {
-            let mut value = serde_json::json!({
-                "name": "T",
-                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] },
-            });
-            value["owner"] = serde_json::json!(word);
-            let t = from_json_value::<TraitDefinition>(&value).unwrap();
-            assert_eq!(t.owner, Some(owner));
-            assert_eq!(serde_json::to_value(&t).unwrap()["owner"], serde_json::json!(word));
-        }
-        let t = schema_trait(None, serde_json::json!([]));
-        assert_eq!(t.owner, None);
-        assert!(serde_json::to_value(&t).unwrap().get("owner").is_none());
-        let bad = serde_json::json!({
-            "name": "T", "owner": "viewer",
-            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] },
-        });
-        assert!(from_json_value::<TraitDefinition>(&bad).is_err());
-    }
-
-    #[test]
     fn an_unknown_declared_mode_is_refused_at_deserialization() {
         let bad = serde_json::json!({
             "name": "T", "dispatch": "local",

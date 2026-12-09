@@ -18,7 +18,7 @@ use super::RuntimeKernel;
 use crate::effects::executor::SubstrateHandler;
 use orbital_core_base::agent_ports::{
     inputs_reads, plan_dispatch, plan_inputs, read_named_result, read_named_target,
-    readable_entities_of, AgentPortFailure, DispatchPlan, InputsReads,
+    AgentPortFailure, DispatchPlan, InputsReads,
 };
 use orbital_core_base::effect_types::{
     Effect, EffectOutcome, EffectResult, FetchDeliver, FetchEmit,
@@ -86,15 +86,7 @@ fn failure_result(effect: &Effect, failure: AgentPortFailure) -> EffectResult {
 impl RuntimeKernel {
     /// The persisted entities of every registered program, once, in schema order.
     pub fn readable_entities(&self) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for schema in self.program().schemas.values() {
-            for name in readable_entities_of(schema) {
-                if !out.contains(&name) {
-                    out.push(name);
-                }
-            }
-        }
-        out
+        self.program().readable_entities()
     }
 
     /// `program/inputs { stats }`'s `traits`: every trait holding an instance, by name, with its instance count, the
@@ -157,6 +149,7 @@ impl RuntimeKernel {
         };
         let fetch = Effect::Fetch {
             entity_type: entity.clone(),
+            entity_name: None,
             id: None,
             filter: None,
             limit: None,

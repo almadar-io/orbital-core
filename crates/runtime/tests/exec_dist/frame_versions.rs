@@ -393,11 +393,11 @@ fn a_server_tick_writes_the_program_sessions_frame_and_no_clients_view() {
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
             "entity": { "name": "Doc", "persistence": "runtime", "fields": [
-                { "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0.0 }] },
+                { "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0 }] },
             "traits": [{ "name": "Ticker", "linkedEntity": "Doc",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
-                    { "from": "idle", "to": "idle", "event": "TOUCH", "effects": [["set", "@entity.n", 1.0]] }] },
-                "ticks": [{ "name": "beat", "interval": 1000, "effects": [["set", "@entity.n", ["+", "@entity.n", 1.0]]] }] }]
+                    { "from": "idle", "to": "idle", "event": "TOUCH", "effects": [["set", "@entity.n", 1]] }] },
+                "ticks": [{ "name": "beat", "interval": 1000, "effects": [["set", "@entity.n", ["+", "@entity.n", 1]]] }] }]
         }]
     }))
     .unwrap();
@@ -411,7 +411,7 @@ fn a_server_tick_writes_the_program_sessions_frame_and_no_clients_view() {
     let tab = send(&server, EventRequest { client_id: Some("tab".into()), frames_since: Some(0), ..Default::default() });
     let mut frames = BTreeMap::new();
     tab.frames.expect("snapshot").fold_into(&mut frames);
-    assert_eq!(held(&frames)["Ticker"]["n"], json!(1.0), "the tab keeps its own frame; the tick did not reach it");
+    assert_eq!(held(&frames)["Ticker"]["n"], json!(1), "the tab keeps its own frame; the tick did not reach it");
     let program = server.kernel().program_turn().frames_since(0);
     assert!(program.is_some(), "the program session has its own record");
 }

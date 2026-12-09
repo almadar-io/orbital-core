@@ -152,7 +152,7 @@ fn browser_schema() -> OrbitalSchema {
             "name": "Paths",
             "entity": { "name": "PathRun", "persistence": "persistent", "collection": "path_runs", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [{
-                "name": "Viewer", "owner": "program", "linkedEntity": "PathRun", "dispatch": "server",
+                "name": "Viewer", "linkedEntity": "PathRun", "dispatch": "server",
                 "listens": [{ "event": "ASK", "triggers": "ASK", "source": { "kind": "any" } }],
                 "emits": [{ "event": "ANSWER", "scope": "external" }],
                 "stateMachine": {
@@ -169,7 +169,7 @@ fn browser_schema() -> OrbitalSchema {
             "name": "Assistant",
             "entity": { "name": "AskRun", "persistence": "persistent", "collection": "ask_runs", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [{
-                "name": "Dock", "owner": "program", "linkedEntity": "AskRun", "dispatch": "server",
+                "name": "Dock", "linkedEntity": "AskRun", "dispatch": "server",
                 "listens": [{ "event": "CONTEXT", "triggers": "HEARD", "source": { "kind": "any" } }],
                 "stateMachine": {
                     "states": [{ "name": "idle", "isInitial": true }],

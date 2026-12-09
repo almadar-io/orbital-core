@@ -24,11 +24,11 @@ fn program() -> OrbitalSchema {
         { "name": "Back",
           "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
           "traits": [
-              { "name": "Sender", "owner": "program", "linkedEntity": "Job",
+              { "name": "Sender", "linkedEntity": "Job",
                 "emits": [{ "event": "TOUCH", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                     { "from": "idle", "to": "idle", "event": "SEND_TOUCH", "effects": [["emit", "TOUCH", { "key": "@payload.key" }]] }] } },
-              { "name": "Line", "owner": "program", "linkedEntity": "Job",
+              { "name": "Line", "linkedEntity": "Job",
                 "listens": [{ "event": "TOUCH", "triggers": "TOUCH", "key": "@payload.key", "source": { "kind": "trait", "trait": "Sender" } }],
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "touched" }, { "name": "again" }], "transitions": [
                     { "from": "idle", "to": "touched", "event": "TOUCH" },

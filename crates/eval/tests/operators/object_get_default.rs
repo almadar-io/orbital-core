@@ -77,15 +77,15 @@ mod literal_dotted_keys {
     #[test]
     fn get_mixes_a_path_and_an_escaped_dot() {
         let m = json!({ "a": { "b.c": 7, "b": { "c": 8 } } });
-        assert_eq!(eval(json!(["object/get", m, "a.b\\.c"])), json!(7.0));
-        assert_eq!(eval(json!(["object/get", m, "a.b.c"])), json!(8.0));
+        assert_eq!(eval(json!(["object/get", m, "a.b\\.c"])), json!(7));
+        assert_eq!(eval(json!(["object/get", m, "a.b.c"])), json!(8));
     }
 
     #[test]
     fn an_escaped_backslash_is_one_backslash_and_does_not_escape_the_dot() {
         let m = json!({ "a\\": { "b": 1 }, "a\\.b": 2 });
-        assert_eq!(eval(json!(["object/get", m, "a\\\\.b"])), json!(1.0));
-        assert_eq!(eval(json!(["object/get", m, "a\\\\\\.b"])), json!(2.0));
+        assert_eq!(eval(json!(["object/get", m, "a\\\\.b"])), json!(1));
+        assert_eq!(eval(json!(["object/get", m, "a\\\\\\.b"])), json!(2));
     }
 
     #[test]
@@ -99,8 +99,8 @@ mod literal_dotted_keys {
     fn set_writes_the_literal_key_and_a_plain_path_nests() {
         assert_eq!(eval(json!(["object/set", {}, "http\\.method", "POST"])), json!({ "http.method": "POST" }));
         assert_eq!(eval(json!(["object/set", {}, "http.method", "POST"])), json!({ "http": { "method": "POST" } }));
-        assert_eq!(eval(json!(["object/set", {}, "a.b\\.c", 1])), json!({ "a": { "b.c": 1.0 } }));
-        assert_eq!(eval(json!(["object/set", {}, "a\\\\.b", 1])), json!({ "a\\": { "b": 1.0 } }));
+        assert_eq!(eval(json!(["object/set", {}, "a.b\\.c", 1])), json!({ "a": { "b.c": 1 } }));
+        assert_eq!(eval(json!(["object/set", {}, "a\\\\.b", 1])), json!({ "a\\": { "b": 1 } }));
     }
 }
 

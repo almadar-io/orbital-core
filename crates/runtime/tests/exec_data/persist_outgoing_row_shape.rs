@@ -45,7 +45,7 @@ fn schema() -> OrbitalSchema {
             "name": "Jobs",
             "entity": message,
             "traits": [{
-                "name": "Writer", "owner": "program", "linkedEntity": "Message",
+                "name": "Writer", "linkedEntity": "Message",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                     "transitions": [send("WRITE", "create")] }
             }],
@@ -282,4 +282,38 @@ fn control_a_write_of_an_entity_with_a_checkable_shape_is_not_counted() {
     let result = turn.process_event("Composer", None, "SEND", data(json!({ "id": "m1", "body": "hi", "senderName": "Ada" }))).unwrap();
     assert!(matches!(persist_of(&result.effect_results).outcome, EffectOutcome::Executed), "{:?}", result.effect_results);
     assert_eq!(skipped(&kernel), 0.0);
+}
+
+// G-CROSS-986: a to-one relation holds an id or null, never the empty text.
+fn relation_kernel() -> (Arc<InMemoryEntityCache>, Arc<RuntimeKernel>) {
+    let mut program = serde_json::to_value(schema()).unwrap();
+    for orbital in program["orbitals"].as_array_mut().unwrap() {
+        orbital["entity"]["fields"].as_array_mut().unwrap().push(json!({
+            "name": "parentId", "type": "relation", "nullable": true, "relation": { "entity": "Message", "cardinality": "one" }
+        }));
+    }
+    let cache = Arc::new(InMemoryEntityCache::new());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, Default::default());
+    kernel.register_schema(from_json_value(&program).unwrap()).unwrap();
+    (cache, kernel)
+}
+
+#[test]
+fn a_to_one_relation_written_as_the_empty_text_is_refused() {
+    let (cache, kernel) = relation_kernel();
+    let result = kernel.host_turn(Some("s1")).process_event("Composer", None, "SEND", data(json!({ "id": "m1", "body": "hi", "parentId": "" }))).unwrap();
+    let persist = persist_of(&result.effect_results);
+    assert!(matches!(persist.outcome, EffectOutcome::Failed), "{persist:?}");
+    assert!(persist.error.as_deref().is_some_and(|e| e.contains("Message.parentId is an empty id")), "{persist:?}");
+    assert!(cache.find("Message", "m1").unwrap().is_none());
+}
+
+#[test]
+fn control_a_to_one_relation_written_as_an_id_or_null_is_accepted() {
+    let (_, kernel) = relation_kernel();
+    let turn = kernel.host_turn(Some("s1"));
+    for (id, parent) in [("m1", json!("m0")), ("m2", json!(null))] {
+        let result = turn.process_event("Composer", None, "SEND", data(json!({ "id": id, "body": "hi", "parentId": parent }))).unwrap();
+        assert!(matches!(persist_of(&result.effect_results).outcome, EffectOutcome::Executed), "{:?}", result.effect_results);
+    }
 }

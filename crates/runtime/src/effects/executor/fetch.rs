@@ -44,6 +44,7 @@ impl EffectExecutor {
     ) -> EffectResult {
         let effect = Effect::Fetch {
             entity_type: entity_type.to_string(),
+            entity_name: None,
             id: id.cloned(),
             filter: filter.cloned(),
             limit: limit.cloned(),
@@ -170,6 +171,7 @@ mod tests {
     fn fetch_all() -> Effect {
         Effect::Fetch {
             entity_type: "Note".to_string(),
+            entity_name: None,
             id: None,
             filter: None,
             limit: None,

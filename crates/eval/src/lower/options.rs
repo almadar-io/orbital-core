@@ -3,6 +3,42 @@
 use super::*;
 
 impl NodeLowerer {
+    /// The one options object a camera host ask takes: `{ facing, … emit }`.
+    pub(super) fn camera_options<'a>(
+        &self,
+        op_name: &str,
+        args: &'a [SExpression],
+    ) -> Result<&'a orbital_core_base::schema::sexpr::SObject, LowerError> {
+        match args {
+            [SExpression::Object(options)] => Ok(options),
+            _ => Err(LowerError::InvalidSExpr(format!(
+                "{op_name} takes one options object: {{ facing, emit }}"
+            ))),
+        }
+    }
+
+    /// The `facing` of a camera host ask: `"user"` or `"environment"` as a literal, or an expression that evaluates to one.
+    pub(super) fn camera_facing(
+        &self,
+        op_name: &str,
+        options: &orbital_core_base::schema::sexpr::SObject,
+    ) -> Result<OirExpr, LowerError> {
+        let Some(facing) = options.get("facing") else {
+            return Err(LowerError::InvalidSExpr(format!(
+                "{op_name} requires facing: \"user\" or \"environment\""
+            )));
+        };
+        let resolved = self.resolve_sexpr(facing)?;
+        if let OirExpr::String { value } = &resolved {
+            if value != "user" && value != "environment" {
+                return Err(LowerError::InvalidSExpr(format!(
+                    "{op_name} facing \"{value}\" is not one of user environment"
+                )));
+            }
+        }
+        Ok(resolved)
+    }
+
     /// Extract the `emit:` config from an options object, if present.
     ///
     /// The stream key is spelled `onMessage`, as the runtime routes it. All four keys (with `cancelled`) are optional; the

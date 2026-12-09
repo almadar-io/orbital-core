@@ -30,7 +30,7 @@ fn program() -> OrbitalSchema {
     from_json_value(&json!({ "name": "provisional", "typeContractVersion": 1, "orbitals": [{
         "name": "Work",
         "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-        "traits": [{ "name": "Line", "owner": "program", "linkedEntity": "Job",
+        "traits": [{ "name": "Line", "linkedEntity": "Job",
             "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "asked" }, { "name": "read" }, { "name": "failed" }, { "name": "done" }], "transitions": [
                 { "from": "idle", "to": "asked", "event": "ASK", "effects": [["os/read-file", "/data/a.txt", { "emit": { "success": "READ", "failure": "FAILED" } }]] },
                 { "from": "asked", "to": "read", "event": "READ" },

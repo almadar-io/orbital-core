@@ -671,6 +671,33 @@ impl NodeLowerer {
                     emit: emit_cfg,
                 }))
             }
+            "browser/camera-capture" => {
+                let options = self.camera_options("browser/camera-capture", args)?;
+                let facing = self.camera_facing("browser/camera-capture", options)?;
+                Ok(OirExpr::effect(OirEffect::BrowserCameraCapture {
+                    facing,
+                    emit: self.extract_emit_config(options)?,
+                }))
+            }
+            "browser/scan-code" => {
+                let options = self.camera_options("browser/scan-code", args)?;
+                let facing = self.camera_facing("browser/scan-code", options)?;
+                let formats = match options.get("formats") {
+                    Some(formats @ (SExpression::Array(_) | SExpression::String(_))) => {
+                        self.resolve_sexpr(formats)?
+                    }
+                    _ => {
+                        return Err(LowerError::InvalidSExpr(
+                            "browser/scan-code requires formats: a list of code formats".to_string(),
+                        ))
+                    }
+                };
+                Ok(OirExpr::effect(OirEffect::BrowserScanCode {
+                    facing,
+                    formats,
+                    emit: self.extract_emit_config(options)?,
+                }))
+            }
 
             op_name if orbital_core_base::os::OsOp::from_name(op_name).is_some() => {
                 self.resolve_os_effect(op_name, args)

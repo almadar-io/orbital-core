@@ -770,8 +770,10 @@ fn a_replace_navigate_effect_rewrites_the_open_address_and_control_without_repla
     core.execute_client_effect(navigate(None), "T");
     core.run_blocking();
     assert_eq!(core.page_path.as_deref(), Some("/notes/42"), "control: no replace, the same page and params open nothing");
+    core.mounting_traits = vec!["Marker".to_string()];
     core.execute_client_effect(navigate(Some(true)), "T");
     core.run_blocking();
+    assert_eq!(core.mounting_traits, ["Marker"], "a rewrite in place begins no mount");
     assert_eq!(core.page_path.as_deref(), Some("/notes/42?open=x"));
     assert_eq!(core.current_page.as_deref(), Some("DetailPage"));
     assert_eq!(main_prop(&core, "title"), ["42"], "the page is not mounted again");
@@ -1025,6 +1027,7 @@ fn picked_completion(key: Option<&str>) -> HostAskCompletion {
         success: Some("PICKED".into()),
         failure: Some("FAILED".into()),
         on_message: None,
+        reply: None,
     }
 }
 
@@ -1061,6 +1064,7 @@ fn host_asks_preserve_order_args_and_kernel_completion_for_the_client_host() {
         success: Some("PLAYED".into()),
         failure: Some("FAILED".into()),
         on_message: None,
+        reply: None,
     };
     core.execute_client_effect(
         ClientEffect::HostAsk {

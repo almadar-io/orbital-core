@@ -419,6 +419,24 @@ pub enum OirEffect {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         emit: Option<OirEmitConfig>,
     },
+
+    /// Take one photo with the device camera. `facing` is `"user"` or `"environment"`. Success `result` is
+    /// `CAMERA_CAPTURE_SHAPE`: `{ dataUrl, mime, width, height }`; failure is `KIND_FAILURE_SHAPE` with kind
+    /// `unavailable | denied | failed`; `cancelled` fires with `{}` when the person dismisses the camera.
+    BrowserCameraCapture {
+        facing: OirExpr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        emit: Option<OirEmitConfig>,
+    },
+
+    /// Scan one code with the device camera. `formats` is the list of code formats to read. Success `result` is
+    /// `SCAN_CODE_SHAPE`: `{ text, format }`; failure and `cancelled` as for `browser/camera-capture`.
+    BrowserScanCode {
+        facing: OirExpr,
+        formats: OirExpr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        emit: Option<OirEmitConfig>,
+    },
 }
 
 impl serde::Serialize for OirEffect {
@@ -512,6 +530,8 @@ impl OirEffect {
             Self::BrowserClipboardWrite { .. } => "browser/clipboard-write",
             Self::BrowserGeolocationCurrent { .. } => "browser/geolocation-current",
             Self::BrowserPushSubscribe { .. } => "browser/push-subscribe",
+            Self::BrowserCameraCapture { .. } => "browser/camera-capture",
+            Self::BrowserScanCode { .. } => "browser/scan-code",
             Self::BrowserPageFacts { .. } => "browser/page-facts",
             Self::BrowserPrompt { .. } => "browser/prompt",
             Self::BrowserEmbed { .. } => "browser/embed",

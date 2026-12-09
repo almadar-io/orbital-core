@@ -170,6 +170,7 @@ operator_kind! {
     BehaviorRefOp => BehaviorRefOp,
     FormatBytesOp => FormatBytesOp,
     FormatCurrencyOp => FormatCurrencyOp,
+    EntityRelationsOp => EntityRelationsOp,
     I18nTOp => I18nTOp,
     I18nDirectionOp => I18nDirectionOp,
     FormatListOp => FormatListOp,

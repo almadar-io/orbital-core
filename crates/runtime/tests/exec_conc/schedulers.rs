@@ -54,12 +54,12 @@ fn rows_program() -> OrbitalSchema {
         "name": "Work",
         "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
         "traits": [
-            { "name": "Desk", "owner": "program", "linkedEntity": "Job",
+            { "name": "Desk", "linkedEntity": "Job",
               "emits": [{ "event": "TICKED", "scope": "external", "payloadSchema": key }, { "event": "ONE", "scope": "external", "payloadSchema": key },
                         { "event": "TWO", "scope": "external", "payloadSchema": key }, { "event": "PROBED", "scope": "external", "payloadSchema": key }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                   send("SEND_TICK", "TICKED"), send("SEND_ONE", "ONE"), send("SEND_TWO", "TWO"), send("SEND_PROBE", "PROBED")] } },
-            { "name": "Line", "owner": "program", "linkedEntity": "Job",
+            { "name": "Line", "linkedEntity": "Job",
               "listens": [listen("TICKED", "TICK"), listen("ONE", "ONE"), listen("TWO", "TWO"), listen("PROBED", "PROBE")],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "one" }, { "name": "two" }, { "name": "both12" }, { "name": "both21" }],
                   "events": [event("TICK"), event("ONE"), event("TWO"), event("PROBE"), event("ENV_OK"), event("ENV_BAD")],
