@@ -133,6 +133,20 @@ fn go_with(
     start: impl FnOnce(&RuntimeKernel) -> orbital_core_runtime::resumable::Progress<DispatchOutcomes> + Send + 'static,
 ) -> Run {
     let gate = Arc::new(Gate::default());
+    let (kernel, sink) = harness(schema, gate.clone());
+    let (tx, done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _viewer = kernel.enter_session("tab-a");
+        let progress = start(&kernel);
+        if let Ok(outcomes) = sink.drive(progress) {
+            let _ = tx.send(outcomes);
+        }
+    });
+    Run { gate, done }
+}
+
+/// A server kernel over `schema` whose store I/O passes `gate`, and the completion sink that drives its dispatches.
+fn harness(schema: OrbitalSchema, gate: Arc<Gate>) -> (Arc<RuntimeKernel>, Arc<KernelCompletionSink>) {
     let config = orbital_core_runtime::config::KernelConfig {
         substrate_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered)
             as Arc<dyn orbital_core_runtime::effects::SubstrateHandler>),
@@ -189,15 +203,7 @@ fn go_with(
             ),
         );
     handles.completions.set_sink(sink.clone());
-    let (tx, done) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _viewer = kernel.enter_session("tab-a");
-        let progress = start(&kernel);
-        if let Ok(outcomes) = sink.drive(progress) {
-            let _ = tx.send(outcomes);
-        }
-    });
-    Run { gate, done }
+    (kernel, sink)
 }
 
 fn worker_answers(outcomes: &DispatchOutcomes) -> usize {
@@ -501,4 +507,51 @@ fn a_boot_mount_sends_the_ensure_before_its_first_read() {
 #[test]
 fn control_a_boot_mount_with_nothing_to_ensure_runs_the_read_alone() {
     assert_eq!(boot_mount_entries(false), 1);
+}
+
+/// The one-row mount program with its driver declaring `readCacheMs` (EXEC-STORE-8), or nothing.
+fn cached_mount_program(read_cache_ms: Option<u64>) -> OrbitalSchema {
+    let mut program = serde_json::to_value(mount_program_reading("t1")).unwrap();
+    if let Some(ms) = read_cache_ms {
+        program["orbitals"][2]["config"] = json!({ "readCacheMs": { "type": "number", "default": ms } });
+    }
+    from_json_value(&program).unwrap()
+}
+
+/// Two mounts of `Reader`, the second started once the first has ended, on one kernel: the reads its driver ran,
+/// and each mount's `GOT`s.
+fn two_mounts(schema: OrbitalSchema) -> (usize, Vec<usize>) {
+    let gate = Arc::new(Gate::default());
+    gate.release();
+    let (kernel, sink) = harness(schema, gate.clone());
+    let (tx, done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _viewer = kernel.enter_session("tab-a");
+        for _ in 0..2 {
+            let progress = kernel.start_dispatch_mount(&mount_seeds(&["Reader"]), None, Value::Null).unwrap();
+            let _ = tx.send(sink.drive(progress).map_err(|e| e.to_string()));
+        }
+    });
+    let gots = (0..2)
+        .map(|_| {
+            let outcomes = done.recv_timeout(SETTLE).expect("the mount ran to its end").expect("the mount succeeded");
+            outcomes.iter().filter(|(t, r)| t == "Reader" && r.executed && r.event.as_deref() == Some("GOT")).count()
+        })
+        .collect();
+    let entered = *gate.entered.lock();
+    (entered, gots)
+}
+
+#[test]
+fn a_second_mount_reads_a_kept_row_without_running_the_driver_again() {
+    let (entered, gots) = two_mounts(cached_mount_program(Some(30_000)));
+    assert_eq!(entered, 1, "the second mount's identical read ran the driver again");
+    assert_eq!(gots, vec![1, 1], "each mount's fetch answered on its own route");
+}
+
+#[test]
+fn control_a_driver_with_no_read_cache_runs_for_each_mount() {
+    let (entered, gots) = two_mounts(cached_mount_program(None));
+    assert_eq!(entered, 2);
+    assert_eq!(gots, vec![1, 1]);
 }

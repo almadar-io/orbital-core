@@ -2,7 +2,7 @@
 //! the lane until a dispatch of the driver's work replies or that work settles with no reply.
 
 use super::resumable::DispatchOutcomes;
-use crate::store_driver::{reply_key, REPLY_EVENTS};
+use crate::store_driver::{reply_key, REPLY_EVENTS, ROWS_IDS, ROWS_LISTED, ROWS_PAGE, ROW_FOUND};
 use orbital_core_base::effect_types::Effect;
 
 /// Whether `outcomes` carry the driver's reply to the ask `key`.
@@ -11,6 +11,9 @@ pub(crate) fn carries_reply(key: &str, outcomes: &DispatchOutcomes) -> bool {
         matches!(&er.effect, Effect::Emit { event, payload } if REPLY_EVENTS.contains(&event.as_str()) && reply_key(payload) == Some(key))
     })
 }
+
+/// EXEC-STORE-8: the most landed reads the store seam keeps; a new one past it drops the oldest.
+pub(crate) const READ_CACHE_ENTRIES: usize = 1024;
 
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 mod native {
@@ -88,12 +91,15 @@ mod native {
             }
         }
 
-        /// A leading read has its reply: every follower takes it, and the read stops taking followers.
+        /// A leading read has its reply: every follower takes it, and the read stops taking followers. A read reply
+        /// of a driver that declares `readCacheMs` is kept for that long, unless a write to its entity started while
+        /// it was in flight (EXEC-STORE-8).
         pub(crate) fn landed(&self, outcomes: &DispatchOutcomes) {
             if let Role::Lead(lead) = &self.role {
                 if !self.lineage.has_reply() {
                     self.lineage.offer_reply(outcomes.clone());
                 }
+                lead.keep(outcomes);
                 lead.close();
             }
         }
@@ -105,11 +111,22 @@ mod native {
         lineage: Arc<MountLineage>,
     }
 
+    /// A landed read kept until `until` (EXEC-STORE-8), answered under its leader's `key`.
+    struct Landed {
+        driver: String,
+        request: IoRequest,
+        key: String,
+        reply: DispatchOutcomes,
+        until: std::time::Instant,
+    }
+
     /// EXEC-STORE-7: the row reads in flight that an identical read may share, and every store ask awaiting its
     /// driver's reply, by key: a reply names its ask, so it reaches it from whichever dispatch emits it (EXEC-STORE-4).
     #[derive(Clone, Default)]
     pub(crate) struct SharedReads {
         in_flight: Arc<Mutex<Vec<InFlight>>>,
+        landed: Arc<Mutex<std::collections::VecDeque<Landed>>>,
+        cache_ms: Arc<Mutex<std::collections::HashMap<String, u64>>>,
         awaiting: Arc<Mutex<std::collections::HashMap<String, std::sync::Weak<MountLineage>>>>,
     }
 
@@ -125,6 +142,9 @@ mod native {
     pub(crate) struct ReadLead {
         reads: SharedReads,
         lineage: Arc<MountLineage>,
+        driver: String,
+        request: IoRequest,
+        key: String,
     }
 
     impl std::fmt::Debug for ReadLead {
@@ -134,6 +154,32 @@ mod native {
     }
 
     impl ReadLead {
+        fn keep(&self, outcomes: &DispatchOutcomes) {
+            const KEPT: [&str; 4] = [ROW_FOUND, ROWS_LISTED, ROWS_PAGE, ROWS_IDS];
+            let Some(ms) = self.reads.cache_ms.lock().get(&self.driver).copied().filter(|ms| *ms > 0) else {
+                return;
+            };
+            let still_shared = self.reads.in_flight.lock().iter().any(|read| Arc::ptr_eq(&read.lineage, &self.lineage));
+            let answered = outcomes.iter().flat_map(|(_, r)| r.effect_results.iter()).any(|er| {
+                matches!(&er.effect, Effect::Emit { event, payload } if KEPT.contains(&event.as_str()) && reply_key(payload) == Some(self.key.as_str()))
+            });
+            if !still_shared || !answered {
+                return;
+            }
+            let mut landed = self.reads.landed.lock();
+            landed.retain(|kept| !(kept.driver == self.driver && kept.request == self.request));
+            if landed.len() >= READ_CACHE_ENTRIES {
+                landed.pop_front();
+            }
+            landed.push_back(Landed {
+                driver: self.driver.clone(),
+                request: self.request.clone(),
+                key: self.key.clone(),
+                reply: outcomes.clone(),
+                until: std::time::Instant::now() + std::time::Duration::from_millis(ms),
+            });
+        }
+
         fn close(&self) {
             self.reads
                 .in_flight
@@ -164,16 +210,38 @@ mod native {
         /// The wait for `ask`: a follower of an identical read in flight, a leader others may follow, or a leg of
         /// its own. A write stops every read in flight of the entities it writes from taking followers.
         pub(crate) fn wait_for(&self, ask: &StoreAsk) -> LegWait {
+            self.wait_for_at(ask, std::time::Instant::now())
+        }
+
+        /// The driver `driver` keeps its landed reads for `ms` (its declared `readCacheMs`, EXEC-STORE-8); 0 keeps none.
+        pub(crate) fn set_read_cache_ms(&self, driver: &str, ms: u64) {
+            self.cache_ms.lock().insert(driver.to_string(), ms);
+        }
+
+        pub(crate) fn wait_for_at(&self, ask: &StoreAsk, now: std::time::Instant) -> LegWait {
             let mut in_flight = self.in_flight.lock();
             if let IoRequest::WriteRows { batch } = &ask.request {
-                in_flight.retain(|read| {
-                    entity_of(&read.request)
-                        .is_none_or(|entity| !batch.ops.iter().any(|op| op.entity_type() == entity))
-                });
+                let written = |request: &IoRequest| {
+                    entity_of(request).is_some_and(|entity| batch.ops.iter().any(|op| op.entity_type() == entity))
+                };
+                in_flight.retain(|read| !written(&read.request));
+                self.landed.lock().retain(|kept| !written(&kept.request));
             }
             if ask.ensure.is_some() || entity_of(&ask.request).is_none() {
                 drop(in_flight);
                 return self.own(&ask.key);
+            }
+            {
+                let mut landed = self.landed.lock();
+                landed.retain(|kept| kept.until > now);
+                if let Some(kept) = landed.iter().find(|kept| kept.driver == ask.driver && kept.request == ask.request) {
+                    let lineage = MountLineage::for_store_ask(&kept.key);
+                    lineage.offer_reply(kept.reply.clone());
+                    return LegWait {
+                        lineage,
+                        role: Role::Follow(Arc::new(AtomicBool::new(true))),
+                    };
+                }
             }
             if let Some(read) = in_flight
                 .iter()
@@ -196,6 +264,9 @@ mod native {
                 role: Role::Lead(Arc::new(ReadLead {
                     reads: self.clone(),
                     lineage,
+                    driver: ask.driver.clone(),
+                    request: ask.request.clone(),
+                    key: ask.key.clone(),
                 })),
             }
         }
@@ -295,6 +366,8 @@ mod native {
         }
 
         pub(crate) fn offer_reply(&self, _outcomes: &DispatchOutcomes) {}
+
+        pub(crate) fn set_read_cache_ms(&self, _driver: &str, _ms: u64) {}
     }
 }
 
@@ -420,9 +493,13 @@ mod tests {
     }
 
     fn reply(key: &str) -> DispatchOutcomes {
+        reply_as(crate::store_driver::STORE_FAILED, key)
+    }
+
+    fn reply_as(event: &str, key: &str) -> DispatchOutcomes {
         use orbital_core_base::effect_types::{Effect, EffectResult};
         let payload = Value::object(orbital_core_base::value::ValueMap::from_iter([("key".into(), Value::String(key.into()))]));
-        let emit = EffectResult::executed(Effect::Emit { event: crate::store_driver::STORE_FAILED.to_string(), payload });
+        let emit = EffectResult::executed(Effect::Emit { event: event.to_string(), payload });
         let result = crate::process_result::ProcessEventResult {
             cost: None,
             event: Some("TIMER_DUE".to_string()),
@@ -511,4 +588,99 @@ mod tests {
             None
         );
     }
+
+    fn cached(ms: u64) -> SharedReads {
+        let reads = SharedReads::default();
+        reads.set_read_cache_ms("Rows", ms);
+        reads
+    }
+
+    fn found(key: &str) -> DispatchOutcomes {
+        reply_as(crate::store_driver::ROW_FOUND, key)
+    }
+
+    // EXEC-STORE-8: a landed read is kept for the driver's declared readCacheMs and answers an identical read.
+    #[test]
+    fn a_landed_read_answers_an_identical_read_within_the_drivers_cache_time() {
+        let reads = cached(30_000);
+        let lead = reads.wait_for(&ask("s1", read("Project", "p1")));
+        lead.landed(&found("s1"));
+        drop(lead);
+        let again = reads.wait_for(&ask("s2", read("Project", "p1")));
+        assert_eq!(again.shared_key(), Some("s1"));
+        assert!(again.ready());
+        assert!(again.take_reply().is_some_and(|o| o.len() == 1));
+    }
+
+    #[test]
+    fn control_a_driver_with_no_cache_time_keeps_no_landed_read() {
+        let reads = SharedReads::default();
+        let lead = reads.wait_for(&ask("s1", read("Project", "p1")));
+        lead.landed(&found("s1"));
+        assert_eq!(reads.wait_for(&ask("s2", read("Project", "p1"))).shared_key(), None);
+    }
+
+    #[test]
+    fn control_a_cached_read_answers_no_different_read() {
+        let reads = cached(30_000);
+        reads.wait_for(&ask("s1", read("Project", "p1"))).landed(&found("s1"));
+        assert_eq!(reads.wait_for(&ask("s2", read("Project", "p2"))).shared_key(), None);
+        assert_eq!(
+            reads.wait_for(&StoreAsk { driver: "Other".into(), ..ask("s3", read("Project", "p1")) }).shared_key(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_write_to_the_entity_drops_its_cached_reads() {
+        let reads = cached(30_000);
+        reads.wait_for(&ask("s1", read("Project", "p1"))).landed(&found("s1"));
+        let _write = reads.wait_for(&ask("w1", write("Project")));
+        assert_eq!(reads.wait_for(&ask("s2", read("Project", "p1"))).shared_key(), None);
+    }
+
+    #[test]
+    fn control_a_write_to_another_entity_keeps_the_cached_read() {
+        let reads = cached(30_000);
+        reads.wait_for(&ask("s1", read("Project", "p1"))).landed(&found("s1"));
+        let _write = reads.wait_for(&ask("w1", write("Task")));
+        assert_eq!(reads.wait_for(&ask("s2", read("Project", "p1"))).shared_key(), Some("s1"));
+    }
+
+    #[test]
+    fn a_cached_read_expires_after_the_cache_time() {
+        let reads = cached(30_000);
+        reads.wait_for(&ask("s1", read("Project", "p1"))).landed(&found("s1"));
+        let later = std::time::Instant::now() + std::time::Duration::from_millis(30_001);
+        assert_eq!(reads.wait_for_at(&ask("s2", read("Project", "p1")), later).shared_key(), None);
+    }
+
+    #[test]
+    fn a_read_whose_entity_was_written_while_it_was_in_flight_is_not_kept() {
+        let reads = cached(30_000);
+        let lead = reads.wait_for(&ask("s1", read("Project", "p1")));
+        let _write = reads.wait_for(&ask("w1", write("Project")));
+        lead.landed(&found("s1"));
+        assert_eq!(reads.wait_for(&ask("s2", read("Project", "p1"))).shared_key(), None);
+    }
+
+    #[test]
+    fn a_failed_read_is_not_kept() {
+        let reads = cached(30_000);
+        reads.wait_for(&ask("s1", read("Project", "p1"))).landed(&reply("s1"));
+        assert_eq!(reads.wait_for(&ask("s2", read("Project", "p1"))).shared_key(), None);
+    }
+
+    #[test]
+    fn edge_the_cache_holds_at_most_its_entry_limit_and_drops_the_oldest() {
+        let reads = cached(30_000);
+        for n in 0..=READ_CACHE_ENTRIES {
+            let key = format!("s{n}");
+            reads.wait_for(&ask(&key, read("Project", &format!("p{n}")))).landed(&found(&key));
+        }
+        assert_eq!(reads.wait_for(&ask("x0", read("Project", "p0"))).shared_key(), None);
+        let last = format!("p{READ_CACHE_ENTRIES}");
+        assert!(reads.wait_for(&ask("x1", read("Project", &last))).shared_key().is_some());
+    }
+
 }

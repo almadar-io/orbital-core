@@ -501,7 +501,8 @@ impl RuntimeKernel {
     /// to it reads and writes the same rows, as `MockPersistenceAdapter` and the TS shell do), the `[runtime]`
     /// entities held in the kernel, and each inline entity's declared instances seeded.
     /// The driver orbital's declared `queryCapabilities`/`writeCapabilities` config (EXEC-STORE-4) are what its
-    /// bound entity's push-down honours, the same declaration a host store makes.
+    /// bound entity's push-down honours, the same declaration a host store makes; its `readCacheMs` is how long the
+    /// store seam keeps its landed reads (EXEC-STORE-8).
     pub(super) fn declare_store_capabilities(&self, schema: &OrbitalSchema, entity_type: &str, driver: &str) {
         let Some(orbital) = schema.orbitals.iter().find(|o| o.name == driver) else {
             return;
@@ -548,6 +549,12 @@ impl RuntimeKernel {
                 Err(e) => {
                     tracing::error!(driver, entity = entity_type, error = %e, "kernel: store driver writeCapabilities malformed")
                 }
+            }
+        }
+        if let Some(value) = declared("readCacheMs") {
+            match value.map(|v| v.as_f64()) {
+                Ok(Some(ms)) if ms >= 0.0 && ms.fract() == 0.0 => self.shared_reads.set_read_cache_ms(driver, ms as u64),
+                other => tracing::error!(driver, entity = entity_type, value = ?other, "kernel: store driver readCacheMs is not a whole number of milliseconds"),
             }
         }
     }
