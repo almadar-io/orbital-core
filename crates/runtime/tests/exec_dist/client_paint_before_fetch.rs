@@ -60,7 +60,7 @@ fn fetch() -> Json {
 }
 
 #[test]
-#[ignore = "G-CROSS-NEWPAINT: on erlang a host-backed trait's browser step waits for the host (G-CROSS-1032); main paints it first"]
+#[ignore = "G-CROSS-1093 on erlang: on erlang a host-backed trait's browser step waits for the host (G-CROSS-1032); main paints it first"]
 fn an_opening_step_whose_fetch_is_its_own_next_step_paints_and_posts() {
     let d = open(json!([skeleton(), ["emit", "LOAD"]]), json!([{ "from": "loading", "to": "loading", "event": "LOAD", "effects": [fetch()] }]));
     assert_eq!(painted(&d), vec!["\"skeleton\"".to_string()]);
@@ -68,7 +68,7 @@ fn an_opening_step_whose_fetch_is_its_own_next_step_paints_and_posts() {
 }
 
 #[test]
-#[ignore = "G-CROSS-NEWPAINT: on erlang a host-backed trait's browser step waits for the host (G-CROSS-1032); main paints it first"]
+#[ignore = "G-CROSS-1093 on erlang: on erlang a host-backed trait's browser step waits for the host (G-CROSS-1032); main paints it first"]
 fn an_opening_step_that_fetches_paints_and_posts() {
     let d = open(json!([skeleton(), fetch()]), json!([]));
     assert_eq!(painted(&d), vec!["\"skeleton\"".to_string()]);
@@ -76,7 +76,7 @@ fn an_opening_step_that_fetches_paints_and_posts() {
 }
 
 #[test]
-#[ignore = "G-CROSS-NEWPAINT: on erlang a host-backed trait's browser step waits for the host (G-CROSS-1032); main paints it first"]
+#[ignore = "G-CROSS-1093 on erlang: on erlang a host-backed trait's browser step waits for the host (G-CROSS-1032); main paints it first"]
 fn control_an_opening_step_with_no_host_work_posts_nothing() {
     let d = open(json!([skeleton()]), json!([]));
     assert_eq!(painted(&d), vec!["\"skeleton\"".to_string()]);

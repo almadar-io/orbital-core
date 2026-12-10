@@ -83,7 +83,7 @@ fn kept(k: &RuntimeKernel, view: &str, key: &str, look: &str) -> bool {
 }
 
 #[test]
-#[ignore = "G-CROSS-NEWPAINT: the composing render of a host-backed list does not run in the browser on erlang (G-CROSS-1032)"]
+#[ignore = "G-CROSS-1093 on erlang: the composing render of a host-backed list does not run in the browser on erlang (G-CROSS-1032)"]
 fn a_wired_expression_reads_its_composer_and_the_composing_payload() {
     let k = kernel();
     k.program_turn().dispatch_with_server_leg("App", "BList", None, "INIT", v(json!({ "id": "p7" })), None).unwrap();
