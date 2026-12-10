@@ -597,7 +597,7 @@ impl RuntimeKernel {
         let Some(mut item) = cascade.queue.pop_front() else {
             return Ok(false);
         };
-        if self.thread_session().is_some() && self.registry.boot_traits.read().contains(&item.trait_name) {
+        if !item.own && self.thread_session().is_some() && self.registry.boot_traits.read().contains(&item.trait_name) {
             debug!(trait_name = %item.trait_name, event = %item.event, "fanout:program-session");
             if item.asker.is_none() {
                 item.asker = self.thread_session();
@@ -724,6 +724,7 @@ impl RuntimeKernel {
                             listen_key: None,
                             row: Some(row),
                             asker: None,
+                            own: false,
                         };
                         cascade.queue.push_front(item);
                         cascade.queue.push_front(init);

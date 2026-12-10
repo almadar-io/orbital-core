@@ -890,6 +890,7 @@ impl EventResponse {
         let mut cascade_truncated: Vec<String> = Vec::new();
 
         let mut rejections: Vec<TransitionRejection> = Vec::new();
+        let mut seed_seen = false;
         for (trait_name, result) in outcomes {
             let trait_name: &str = trait_name;
             if let (Some(error), Some(event)) = (&result.failure, &result.event) {
@@ -929,10 +930,14 @@ impl EventResponse {
             merged.transitioned =
                 merged.transitioned || (result.executed && result.failure.is_none());
 
-            if trait_name == seed_trait && !result.executed {
-                merged
-                    .guard_failed
-                    .get_or_insert_with(|| format!("{seed_trait}.{event_name}"));
+            // The seed trait's first outcome is the seed's own step; a later event on that trait is not its guard.
+            if trait_name == seed_trait && !seed_seen {
+                seed_seen = true;
+                if !result.executed {
+                    merged
+                        .guard_failed
+                        .get_or_insert_with(|| format!("{seed_trait}.{event_name}"));
+                }
             }
 
             for (index, er) in result.effect_results.iter().enumerate() {

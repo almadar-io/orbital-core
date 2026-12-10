@@ -166,6 +166,8 @@ struct CascadeItem {
     /// The viewer a program-session step worked for when it queued this delivery, carried from the keyed row its viewer's
     /// request opened (EXEC-DIST-9): a delivery to a per-session trait steps that viewer's instance.
     asker: Option<Arc<str>>,
+    /// The emitter's own arm for its emit: it steps the instance that emitted, in the session that step ran in.
+    own: bool,
 }
 
 impl CascadeItem {

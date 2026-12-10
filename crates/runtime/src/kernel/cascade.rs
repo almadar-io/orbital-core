@@ -140,6 +140,7 @@ impl RuntimeKernel {
             listen_key: None,
             row: None,
             asker: None,
+            own: false,
         }
     }
 
@@ -173,6 +174,7 @@ impl RuntimeKernel {
                 listen_key: None,
                 row: None,
                 asker: None,
+                own: true,
             });
         }
         let fanned_before = fanned.len();
@@ -301,6 +303,7 @@ impl RuntimeKernel {
                 row: (l.key.is_none() && source.instance_key.is_some()).then(|| RUNTIME_SINGLETON.to_string()),
                 listen_key: l.key.map(|expr| ListenKey { expr, emitter: source_trait.to_string() }),
                 asker: None,
+                own: false,
             });
         }
     }

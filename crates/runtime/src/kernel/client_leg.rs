@@ -1079,6 +1079,7 @@ impl RuntimeKernel {
                     listen_key: None,
                     row: None,
                     asker: None,
+                    own: false,
                 });
                 continue;
             }

@@ -448,6 +448,28 @@ fn from_process_results_does_not_set_guard_failed_for_non_seed_no_op() {
     assert!(resp.guard_failed.is_none());
 }
 
+fn result_of(event: &str, new_state: &str, executed: bool) -> ProcessEventResult {
+    ProcessEventResult { event: Some(event.to_string()), ..empty_result(new_state, executed) }
+}
+
+/// G-CROSS-1084: the seed ran; a later event of its own trait that found no arm is that event's, not the seed's guard.
+#[test]
+fn from_process_results_reads_only_the_seed_event_for_guard_failed() {
+    let outcomes = vec![
+        ("Finder".to_string(), result_of("SEARCH", "loading", true)),
+        ("Finder".to_string(), result_of("LOADED", "idle", false)),
+    ];
+    let resp = EventResponse::from_process_results(&outcomes, "Finder", "SEARCH");
+    assert!(resp.guard_failed.is_none(), "{:?}", resp.guard_failed);
+}
+
+#[test]
+fn control_from_process_results_sets_guard_failed_when_the_seed_event_found_no_arm() {
+    let outcomes = vec![("Finder".to_string(), result_of("SEARCH", "idle", false))];
+    let resp = EventResponse::from_process_results(&outcomes, "Finder", "SEARCH");
+    assert_eq!(resp.guard_failed.as_deref(), Some("Finder.SEARCH"));
+}
+
 #[test]
 fn from_process_result_matches_single_outcome_of_from_process_results() {
     let result = empty_result("browsing", true);
