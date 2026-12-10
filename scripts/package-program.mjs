@@ -111,6 +111,12 @@ function nativeGpuContract(repo) {
   return JSON.parse(fs.readFileSync(path.join(repo, 'renderers/native/contract.json'), 'utf8'));
 }
 
+// A check builds before any version file is bumped, so only a publish can hold Cargo.toml to the tag.
+export function androidVersionRefusal(crate, version, mode) {
+  if (mode === 'check' || crate === version) return null;
+  return `orb-shell-android tag ${version} does not match Cargo.toml package version ${crate}`;
+}
+
 function platform(a) {
   const name = need(a, 'name');
   const plat = need(a, 'platform');
@@ -118,8 +124,9 @@ function platform(a) {
   if (!target) throw new Error(`unknown platform ${plat} (expected ${Object.keys(PLATFORMS).join(', ')})`);
   const binary = need(a, 'binary');
   const repo = a.repo;
-  if (name === 'orb-shell-android' && crateVersion(need(a, 'repo')) !== need(a, 'version')) {
-    throw new Error(`orb-shell-android tag ${a.version} does not match Cargo.toml package version`);
+  if (name === 'orb-shell-android') {
+    const refusal = androidVersionRefusal(crateVersion(need(a, 'repo')), need(a, 'version'), a['release-mode']);
+    if (refusal) throw new Error(refusal);
   }
   const exe = path.basename(binary);
   const dir = path.join(need(a, 'out'), plat);

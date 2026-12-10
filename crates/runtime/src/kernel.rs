@@ -262,6 +262,8 @@ struct CascadeItem {
     /// The row the asking viewer's own step ran in when the ask began (EXEC-DIST-9): it travels with the asker, so the
     /// delivery steps the instance that viewer ran in, not the singleton.
     asker_row: Option<Arc<str>>,
+    /// The emitter's own arm for its emit: it steps the instance that emitted, in the session that step ran in.
+    own: bool,
 }
 
 impl CascadeItem {

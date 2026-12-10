@@ -113,6 +113,20 @@ pub(super) fn as_field_in(
     }
 }
 
+/// The field of `(default <field> [])`: a missing or null list read as empty, which contains nothing, as a
+/// `hasElement` leaf answers for a missing or null field, so the default changes no row's answer. The default of
+/// `(object/get @entity <field> [])` is not this: it replaces only a missing key, and a null list still fails.
+fn empty_list_defaulted_field(value: &Value, ctx: &BindingContext) -> Result<Option<String>, Fail> {
+    let Value::Array(items) = value else {
+        return Ok(None);
+    };
+    let empty_default = matches!(items.get(2), Some(Value::Array(default)) if default.is_empty());
+    if items.len() != 3 || items[0].as_str() != Some("default") || !empty_default {
+        return Ok(None);
+    }
+    as_field_in(&items[1], Some(ctx))
+}
+
 /// Two constants of one non-null scalar kind: where the row-side equality is plain equality.
 pub(super) fn same_scalar_kind(a: &Value, b: &Value) -> bool {
     matches!(
@@ -277,7 +291,7 @@ fn chain(
     })
 }
 
-/// The evaluator fails on a missing or null operand of `array/includes` and `str/includes`, which drops the row:
+/// The evaluator fails on a missing or null list of `array/includes` and text of `str/includes`, which drops the row:
 /// that equals a failing leaf only where a failure makes the whole predicate false (a top-level `and` chain).
 /// Under `or`/`not`, or anywhere the field may be missing, the interpreter keeps the result.
 pub(super) fn erroring_leaf(
@@ -542,12 +556,19 @@ pub(super) fn compile_expr(
                     }
                 }
                 "array/includes" if args.len() == 2 => {
+                    // A missing or null needle is simply not in the list (the evaluator answers false, as a
+                    // member leaf does), so a member leaf needs no presence guard.
                     if let Some(field) = as_field_in(&args[1], Some(ctx))? {
-                        erroring_leaf(&field, required, exact)?;
-                        Ok(RowPredicate::Member {
-                            field,
-                            values: list_of(&args[0], ctx)?,
-                        })
+                        let values = list_of(&args[0], ctx)?;
+                        if values.is_empty() {
+                            return Ok(RowPredicate::Const { value: false });
+                        }
+                        Ok(RowPredicate::Member { field, values })
+                    } else if let Some(field) = empty_list_defaulted_field(&args[0], ctx)? {
+                        match term(&args[1], ctx)? {
+                            Term::Const(value) => Ok(RowPredicate::HasElement { field, value }),
+                            Term::Field(_) => Err(shape("two row fields")),
+                        }
                     } else if let Some(field) = as_field_in(&args[0], Some(ctx))? {
                         erroring_leaf(&field, required, exact)?;
                         match term(&args[1], ctx)? {
@@ -609,6 +630,12 @@ pub(super) fn compile_expr(
                         let binding_value = |v: &Value| matches!(v, Value::String(s) if s.starts_with('@') && !(s.as_str() == "@entity" || s.starts_with("@entity.")));
                         let (left, right) = (term(&args[0], ctx), term(&args[1], ctx));
                         let terms = match (left, right) {
+                            // A comparison that reads no row is one answer for the whole read, whatever its
+                            // operands hold (`(= @user.permissions null)` with a list of permissions).
+                            (Err(Fail::Not(_)), _) | (_, Err(Fail::Not(_))) if !reads_row(expr) => {
+                                return row_free_predicate(expr, ctx)
+                                    .unwrap_or_else(|| Err(shape("a comparison needs one row field and one constant")));
+                            }
                             (Err(Fail::Unresolved(_)), Ok(Term::Const(c)))
                                 if binding_value(&args[0]) =>
                             {

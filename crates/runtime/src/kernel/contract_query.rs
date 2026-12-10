@@ -406,42 +406,34 @@ impl RuntimeKernel {
 
     /// The surface of the registered trait `trait_name`; an unknown or ambiguous trait is an error.
     pub fn trait_surface(&self, trait_name: &str) -> Result<TraitSurface, String> {
-        self.trait_surface_with(trait_name, true)
+        let owners = crate::trait_owners::TraitOwners::from_kernel(self);
+        let programs = self.registered_programs();
+        self.trait_surface_with(&SurfaceScope::of(&owners, &programs), trait_name, true)
     }
 
     /// [`Self::trait_surface`], its transitions' guards included only when `guards`: the program surface every open
-    /// reads leaves them out (a debugger asks one trait's surface for them).
-    fn trait_surface_with(&self, trait_name: &str, guards: bool) -> Result<TraitSurface, String> {
+    /// reads leaves them out (a debugger asks one trait's surface for them). `scope` is read once per query.
+    fn trait_surface_with(&self, scope: &SurfaceScope<'_>, trait_name: &str, guards: bool) -> Result<TraitSurface, String> {
         use crate::effects::response::LifecycleEvent;
-        let owners = crate::trait_owners::TraitOwners::from_kernel(self);
-        let orbital_name = owners.owning_orbital(trait_name)?;
+        let orbital_name = scope.owners.owning_orbital(trait_name)?;
+        let identity = self.emit_source(trait_name);
+        let frame_key = self.trait_frame_key(trait_name);
         let registered = self.program();
         let def = registered
             .trait_definitions
             .get(trait_name)
-            .cloned()
             .ok_or_else(|| format!("unknown trait: {trait_name}"))?;
-        let programs = self.registered_programs();
-        let orbital = programs
-            .iter()
-            .flat_map(|schema| schema.orbitals.iter())
-            .find(|orbital| orbital.name == orbital_name)
+        let orbital = scope
+            .orbitals
+            .get(orbital_name)
+            .copied()
             .ok_or_else(|| format!("unknown orbital: {orbital_name}"))?;
         let entity = def.linked_entity.clone().or_else(|| match &orbital.entity {
             EntityRef::Inline(e) => Some(e.name.clone()),
             EntityRef::Reference(r) => Some(r.clone()),
             EntityRef::Extends(e) => Some(e.reference.clone()),
         });
-        let shared = entity.as_deref().is_some_and(|name| {
-            programs
-                .iter()
-                .flat_map(|schema| schema.orbitals.iter())
-                .any(|o| {
-                    std::iter::once(&o.entity)
-                        .chain(o.auxiliary_entities.iter().flatten())
-                        .any(|er| matches!(er, EntityRef::Inline(d) if d.name == name && d.shared))
-                })
-        });
+        let shared = entity.as_deref().is_some_and(|name| scope.shared_entities.contains(name));
         let browser = entity.as_deref().is_some_and(|name| {
             registered
                 .entity_definitions
@@ -507,7 +499,6 @@ impl RuntimeKernel {
                 },
             })
             .collect();
-        let identity = self.emit_source(trait_name);
         let emits = def
             .emits
             .iter()
@@ -525,7 +516,7 @@ impl RuntimeKernel {
             entity,
             shared,
             browser,
-            frame_key: self.trait_frame_key(trait_name),
+            frame_key,
             ticks,
             states: machine.states.iter().map(|s| s.name.clone()).collect(),
             initial: machine
@@ -547,9 +538,11 @@ impl RuntimeKernel {
     /// Every registered trait's surface in trait-name order; an ambiguous trait is an error.
     pub fn program_surface(&self) -> Result<ProgramSurface, String> {
         let owners = crate::trait_owners::TraitOwners::from_kernel(self);
+        let programs = self.registered_programs();
+        let scope = SurfaceScope::of(&owners, &programs);
         let traits = owners
             .iter()
-            .map(|(name, _)| self.trait_surface_with(name, false))
+            .map(|(name, _)| self.trait_surface_with(&scope, name, false))
             .collect::<Result<Vec<_>, _>>()?;
         let mut browser_entities: Vec<String> = self
             .program()
@@ -587,6 +580,32 @@ pub fn contract_query_without_program(query: ContractQuery) -> Result<serde_json
         crate::config::KernelConfig::default(),
     )
     .contract_query(query)
+}
+
+/// What every trait surface of one query reads of the registered programs, read once: the trait owners, each orbital
+/// by name (its first declaration, as `get_orbital` answers it) and the entities declared inline as `[shared]`.
+struct SurfaceScope<'a> {
+    owners: &'a crate::trait_owners::TraitOwners,
+    orbitals: BTreeMap<&'a str, &'a orbital_core_base::schema::types::Orbital>,
+    shared_entities: std::collections::BTreeSet<&'a str>,
+}
+
+impl<'a> SurfaceScope<'a> {
+    fn of(owners: &'a crate::trait_owners::TraitOwners, programs: &'a [Arc<OrbitalSchema>]) -> Self {
+        let mut orbitals = BTreeMap::new();
+        let mut shared_entities = std::collections::BTreeSet::new();
+        for orbital in programs.iter().flat_map(|schema| schema.orbitals.iter()) {
+            orbitals.entry(orbital.name.as_str()).or_insert(orbital);
+            for entity in std::iter::once(&orbital.entity).chain(orbital.auxiliary_entities.iter().flatten()) {
+                if let EntityRef::Inline(d) = entity {
+                    if d.shared {
+                        shared_entities.insert(d.name.as_str());
+                    }
+                }
+            }
+        }
+        Self { owners, orbitals, shared_entities }
+    }
 }
 
 #[cfg(test)]
@@ -926,6 +945,57 @@ mod tests {
             )
         );
     }
+
+    fn one_trait_program(program: &str, orbital: &str, entity: serde_json::Value, trait_name: &str) -> OrbitalSchema {
+        from_json_value(&json!({
+            "name": program,
+            "typeContractVersion": 1,
+            "orbitals": [{
+                "name": orbital,
+                "entity": entity,
+                "traits": [{
+                    "name": trait_name,
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "GO" }],
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "GO" }]
+                    }
+                }]
+            }]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_trait_owners_read_in_one_pass_are_the_orbitals_the_kernel_lists() {
+        let kernel = surface_kernel();
+        kernel.register_schema(one_trait_program("Shelves", "Shelf", json!({ "name": "Book", "collection": "books", "fields": [{ "name": "id", "type": "string" }] }), "Reader")).unwrap();
+        let mut listed: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+        for info in kernel.list_orbitals() {
+            let detail = kernel.get_orbital(&info.name).expect("listed orbital");
+            for trait_name in detail.traits {
+                listed.entry(trait_name).or_default().insert(detail.name.clone());
+            }
+        }
+        let owners = crate::trait_owners::TraitOwners::from_kernel(&kernel);
+        let read: BTreeMap<String, std::collections::BTreeSet<String>> = owners.iter().map(|(t, o)| (t.clone(), o.clone())).collect();
+        assert_eq!(read.len(), 2, "{read:?}");
+        assert_eq!(read, listed);
+    }
+
+    #[test]
+    fn a_trait_on_a_shared_entity_is_shared_in_the_program_surface_as_in_its_own() {
+        let kernel = surface_kernel();
+        kernel.register_schema(one_trait_program("Boards", "Board", json!({ "name": "Pin", "collection": "pins", "fields": [{ "name": "id", "type": "string" }] }), "Pinner")).unwrap();
+        let program = ask(&kernel, json!({ "kind": "programSurface" }));
+        let traits = program["traits"].as_array().expect("traits");
+        let gate = traits.iter().find(|t| t["name"] == "Gate").expect("Gate");
+        assert_eq!(gate["shared"], true, "Gate's Lock is declared shared");
+        let pinner = traits.iter().find(|t| t["name"] == "Pinner").expect("Pinner");
+        assert_eq!(pinner["shared"], false, "control: a trait whose entity is not shared");
+        assert_eq!(pinner, &ask(&kernel, json!({ "kind": "traitSurface", "trait": "Pinner" })));
+    }
+
 
     #[test]
     fn a_transition_without_await_render_round_trips_unchanged() {

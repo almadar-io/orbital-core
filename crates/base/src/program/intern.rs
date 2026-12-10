@@ -6,15 +6,19 @@ use crate::schema::sexpr::{SExpression, SObject};
 use crate::value::{Shared, Value, ValueMap};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
+
+/// Interning keys are pointers and content hashes read only within one parse, so a fast fixed hasher serves; equal keys
+/// are still compared in full.
+type Fast = foldhash::fast::FixedState;
 
 struct Table {
-    held: HashSet<Shared<String>>,
-    nodes: HashMap<u64, Vec<SExpression>>,
-    values: HashMap<u64, Value>,
-    collided: HashMap<u64, Vec<Value>>,
-    defs: HashMap<u64, SExpression>,
-    value_defs: HashMap<u64, Value>,
+    held: HashSet<Shared<String>, Fast>,
+    nodes: HashMap<u64, Vec<SExpression>, Fast>,
+    values: HashMap<u64, Value, Fast>,
+    collided: HashMap<u64, Vec<Value>, Fast>,
+    defs: HashMap<u64, SExpression, Fast>,
+    value_defs: HashMap<u64, Value, Fast>,
     node_requests: usize,
     node_distinct: usize,
     requests: usize,
@@ -55,12 +59,12 @@ pub fn scope<R>(read: impl FnOnce() -> R) -> R {
             false
         } else {
             *table = Some(Table {
-                held: HashSet::new(),
-                nodes: HashMap::new(),
-                defs: HashMap::new(),
-                value_defs: HashMap::new(),
-                values: HashMap::new(),
-                collided: HashMap::new(),
+                held: HashSet::default(),
+                nodes: HashMap::default(),
+                defs: HashMap::default(),
+                value_defs: HashMap::default(),
+                values: HashMap::default(),
+                collided: HashMap::default(),
                 node_requests: 0,
                 node_distinct: 0,
                 requests: 0,
@@ -160,7 +164,7 @@ fn hash_node(node: &SExpression, state: &mut impl Hasher) {
 }
 
 fn hash_items<'a>(items: impl Iterator<Item = &'a SExpression>, seed: u8) -> u64 {
-    let mut state = std::collections::hash_map::DefaultHasher::new();
+    let mut state = Fast::default().build_hasher();
     seed.hash(&mut state);
     for item in items {
         hash_node(item, &mut state);
@@ -206,7 +210,7 @@ pub fn record(fields: SObject) -> SExpression {
     TABLE.with(|table| match table.borrow_mut().as_mut() {
         Some(table) => {
             table.node_requests += 1;
-            let mut state = std::collections::hash_map::DefaultHasher::new();
+            let mut state = Fast::default().build_hasher();
             5u8.hash(&mut state);
             for (key, value) in fields.iter() {
                 (&**key as *const String as usize).hash(&mut state);
@@ -294,7 +298,7 @@ pub fn value_list(items: Vec<Value>) -> Value {
     TABLE.with(|table| match table.borrow_mut().as_mut() {
         Some(table) if items.iter().all(mergeable) => {
             table.node_requests += 1;
-            let mut state = std::collections::hash_map::DefaultHasher::new();
+            let mut state = Fast::default().build_hasher();
             4u8.hash(&mut state);
             items.iter().for_each(|item| hash_value(item, &mut state));
             held_node(table, state.finish(), items, |held, items| {
@@ -311,7 +315,7 @@ pub fn value_record(fields: ValueMap) -> Value {
     TABLE.with(|table| match table.borrow_mut().as_mut() {
         Some(table) if fields.values().all(mergeable) => {
             table.node_requests += 1;
-            let mut state = std::collections::hash_map::DefaultHasher::new();
+            let mut state = Fast::default().build_hasher();
             5u8.hash(&mut state);
             for (key, value) in fields.iter() {
                 key.hash(&mut state);

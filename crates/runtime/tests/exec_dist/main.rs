@@ -8,6 +8,8 @@ mod client_core_server_resolve;
 mod client_fetch_success_emit;
 mod client_routed_event_after_fetch_round_trip;
 mod client_only_ignores_host_state;
+mod client_paint_before_fetch;
+mod client_wired_config;
 mod client_stateful_leg;
 mod client_stale_server_copy;
 mod owner_decided_residence;

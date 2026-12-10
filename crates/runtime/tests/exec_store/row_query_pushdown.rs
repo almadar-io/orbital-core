@@ -238,6 +238,12 @@ fn compiled_and_interpreted_select_the_same_rows_over_missing_and_null_fields() 
         json!(["array/every", "@payload.none", ["fn", "s", ["=", ["object/get", "@entity", "@s.field"], "@s.value"]]]),
         json!(["not", ["array/every", "@payload.two", ["fn", "s", ["=", ["object/get", "@entity", "@s.field"], "@s.value"]]]]),
         json!(["or", ["=", f("n"), 5], ["array/every", "@payload.two", ["fn", "s", ["=", ["object/get", "@entity", "@s.field"], "@s.value"]]]]),
+        json!(["array/includes", ["default", f("t"), []], "y"]),
+        json!(["not", ["array/includes", ["default", f("t"), []], "y"]]),
+        json!(["or", ["array/includes", ["default", f("t"), []], "y"], ["=", f("n"), 0]]),
+        json!(["or", ["array/includes", ["u1", "u2"], f("o")], ["=", f("n"), 5]]),
+        json!(["array/includes", [], f("o")]),
+        json!(["or", ["=", "@payload.two", null], ["=", f("o"), "u1"]]),
     ];
     let facet = |field: &str, value: Json| json!({ "field": field, "value": value });
     let ctx = ctx_of(&json!({
@@ -279,6 +285,51 @@ fn compiled_and_interpreted_select_the_same_rows_over_missing_and_null_fields() 
     }
     assert!(compiled_count >= 15, "{compiled_count}");
     assert!(refused_for_null >= 4, "{refused_for_null}");
+}
+
+/// G-CROSS-718: the std project read rule (membership through `(default memberIds [])`, user-only role and
+/// permission branches, client scope) compiles for every kind of viewer and admits exactly what the interpreter does,
+/// over rows whose list and scope are missing, null, empty or set.
+#[test]
+fn the_project_membership_read_rule_compiles_and_agrees_with_the_interpreter() {
+    let rows = arcs(&json!([
+        { "id": "member", "memberIds": ["u1", "u2"], "clientScope": "c1" },
+        { "id": "other", "memberIds": ["u2"], "clientScope": "c2" },
+        { "id": "empty", "memberIds": [], "clientScope": null },
+        { "id": "nulls", "memberIds": null, "clientScope": null },
+        { "id": "bare" },
+        { "id": "scoped", "clientScope": "c3" }
+    ]));
+    let f = |name: &str| json!(["object/get", "@entity", name]);
+    let policy = json!(["or",
+        ["array/includes", ["default", f("memberIds"), []], "@user.id"],
+        ["and", ["=", "@user.permissions", null], ["or", ["=", "@user.role", "manager"], ["=", "@user.role", "product-owner"]]],
+        ["array/includes", ["default", "@user.permissions", []], "projects:view"],
+        ["array/includes", ["default", "@user.permissions", []], f("clientScope")]
+    ]);
+    let value = v(&policy);
+    let viewers = [
+        (json!({ "id": "u1", "role": "team_member" }), vec!["member"]),
+        (json!({ "id": "u9", "role": "team_member" }), vec![]),
+        (json!({ "id": "u1", "role": "manager" }), vec!["bare", "empty", "member", "nulls", "other", "scoped"]),
+        (json!({ "id": "u1", "role": "manager", "permissions": [] }), vec!["member"]),
+        (json!({ "id": "u9", "role": "client", "permissions": ["c2", "c3"] }), vec!["other", "scoped"]),
+        (json!({ "id": "u1", "role": "client", "permissions": ["projects:view"] }), vec!["bare", "empty", "member", "nulls", "other", "scoped"]),
+    ];
+    for (user, want) in viewers {
+        let ctx = ctx_of(&json!({ "user": user }));
+        let mut interpreted: Vec<Value> = rows.iter().map(|r| (**r).clone()).collect();
+        apply_read_access(&mut interpreted, Some(&value), None, &ctx, "Row");
+        let mut got = ids_of(&interpreted);
+        got.sort();
+        assert_eq!(got, want, "interpreter, {user}");
+        let predicate = compile_predicate(&value, &ctx, PredicateRole::Policy, &|f| f == "id")
+            .unwrap_or_else(|why| panic!("{user}: the rule stays on the interpreter: {why}"));
+        let query = RowQuery { policy: Some(predicate), ..RowQuery::default() };
+        let mut compiled = ids_of(&run_query(&rows, &query).unwrap().rows);
+        compiled.sort();
+        assert_eq!(compiled, want, "compiled, {user}");
+    }
 }
 
 /// G-CROSS-365: an `or` read policy whose one branch reads a field some rows lack must admit the rows another

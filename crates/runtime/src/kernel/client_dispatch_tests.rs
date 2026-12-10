@@ -2719,6 +2719,61 @@ fn control_a_signed_in_program_session_dispatch_to_a_boot_trait_keeps_its_viewer
     assert!(cache.find("Invite", "i-program").unwrap().is_none(), "a signed-in program session acts as its viewer, so its create needs a program step");
 }
 
+/// `Finder.SEARCH` moves to `loading` and emits `LOADED`, which `Finder`'s own `loading` arm handles: one step and its
+/// own follow-up. `protocol` is where `Finder` is mounted: `boot` makes it program-wide.
+fn own_followup_schema(protocol: Option<&str>) -> OrbitalSchema {
+    let mut page = serde_json::json!({ "name": "Bg", "path": "/find", "traits": [{ "ref": "Finder" }] });
+    if let Some(protocol) = protocol {
+        page["protocol"] = serde_json::json!(protocol);
+        page["path"] = serde_json::json!("");
+    }
+    from_json_value(&(serde_json::json!({
+        "name": "App", "typeContractVersion": 1,
+        "orbitals": [{
+            "name": "Jobs",
+            "entity": { "name": "Hit", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{
+                "name": "Finder", "linkedEntity": "Hit",
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "loading" }, { "name": "done" }],
+                    "events": [{ "key": "SEARCH", "name": "Search", "input": true }, { "key": "LOADED", "name": "Loaded" }],
+                    "transitions": [
+                        { "from": "idle", "to": "loading", "event": "SEARCH", "effects": [["emit", "LOADED", {}]] },
+                        { "from": "loading", "to": "done", "event": "LOADED", "effects": [] }] }
+            }],
+            "pages": [page]
+        }]
+    })))
+    .unwrap()
+}
+
+fn own_followup_of(protocol: Option<&str>) -> Vec<(String, ProcessEventResult)> {
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+    kernel.register_schema(own_followup_schema(protocol)).unwrap();
+    let turn = kernel.host_turn(Some("s1"));
+    turn.dispatch("Finder", None, "SEARCH", Value::Null).unwrap()
+}
+
+/// G-CROSS-1084: a viewer's own dispatch of a boot trait stays a viewer step (EXEC-FIELD-3), so the follow-up that step
+/// emits to its own arm is that same instance's, not the program session's: the step's `LOADED` reaches `loading`.
+#[test]
+fn a_viewer_step_on_a_boot_trait_hands_its_own_followup_to_the_same_instance() {
+    let outcomes = own_followup_of(Some("boot"));
+    let loaded = outcomes.iter().find(|(t, r)| t == "Finder" && r.event.as_deref() == Some("LOADED"));
+    assert!(
+        loaded.is_some_and(|(_, r)| r.executed && r.previous_state == "loading" && r.new_state == "done"),
+        "the step's own LOADED went to another instance of Finder: {:?}",
+        outcomes.iter().map(|(t, r)| (t.clone(), r.event.clone(), r.executed, r.previous_state.clone(), r.new_state.clone())).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn control_a_session_trait_hands_its_own_followup_to_the_same_instance() {
+    let outcomes = own_followup_of(None);
+    let loaded = outcomes.iter().find(|(t, r)| t == "Finder" && r.event.as_deref() == Some("LOADED"));
+    assert!(loaded.is_some_and(|(_, r)| r.executed && r.new_state == "done"), "{outcomes:?}");
+}
+
 /// `server_create_schema` whose boot trait `Claimer` creates its row from INIT, the lifecycle event a host start mounts.
 fn boot_init_create_schema() -> OrbitalSchema {
     let mut json = serde_json::to_value(server_create_schema()).unwrap();

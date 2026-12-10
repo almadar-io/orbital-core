@@ -350,7 +350,7 @@
     },
     {
       "name": "member-under-or",
-      "why": "an error under or drops the row while the predicate could still hold through the other branch",
+      "why": "a missing or null needle is not in the list (the evaluator answers false, as the member leaf does), so the leaf compiles under or",
       "bindings": {},
       "sexpr": {
         "filter": [
@@ -379,12 +379,32 @@
         ]
       },
       "expect": {
-        "interpreted": "null-semantics"
+        "compiled": {
+          "filter": {
+            "kind": "any",
+            "of": [
+              {
+                "kind": "member",
+                "field": "title",
+                "values": [
+                  "a",
+                  "b"
+                ]
+              },
+              {
+                "kind": "compare",
+                "field": "status",
+                "op": "==",
+                "value": "open"
+              }
+            ]
+          }
+        }
       }
     },
     {
       "name": "member-under-not",
-      "why": "an error under not drops the row while not(false) holds",
+      "why": "not of a member leaf: a missing needle is not in the list, so not holds, in the evaluator and the predicate alike",
       "bindings": {},
       "sexpr": {
         "filter": [
@@ -404,12 +424,24 @@
         ]
       },
       "expect": {
-        "interpreted": "null-semantics"
+        "compiled": {
+          "filter": {
+            "kind": "not",
+            "of": {
+              "kind": "member",
+              "field": "title",
+              "values": [
+                "a",
+                "b"
+              ]
+            }
+          }
+        }
       }
     },
     {
       "name": "member-and-inside-or",
-      "why": "an and nested in an or is no longer a top-level chain",
+      "why": "a member leaf needs no presence guard, so nesting does not matter",
       "bindings": {},
       "sexpr": {
         "filter": [
@@ -450,7 +482,38 @@
         ]
       },
       "expect": {
-        "interpreted": "null-semantics"
+        "compiled": {
+          "filter": {
+            "kind": "any",
+            "of": [
+              {
+                "kind": "all",
+                "of": [
+                  {
+                    "kind": "member",
+                    "field": "title",
+                    "values": [
+                      "a",
+                      "b"
+                    ]
+                  },
+                  {
+                    "kind": "compare",
+                    "field": "status",
+                    "op": "==",
+                    "value": "open"
+                  }
+                ]
+              },
+              {
+                "kind": "compare",
+                "field": "status",
+                "op": "==",
+                "value": "closed"
+              }
+            ]
+          }
+        }
       }
     },
     {
@@ -2860,6 +2923,439 @@
             ]
           ],
           "a"
+        ]
+      },
+      "expect": {
+        "interpreted": "not-expressible"
+      }
+    },
+    {
+      "name": "member-empty-list-is-false",
+      "why": "no value is in an empty list: the leaf is a false constant, never an empty IN",
+      "bindings": {
+        "user": {
+          "id": "u1",
+          "permissions": []
+        }
+      },
+      "sexpr": {
+        "filter": [
+          "array/includes",
+          [
+            "default",
+            "@user.permissions",
+            []
+          ],
+          [
+            "object/get",
+            "@entity",
+            "title"
+          ]
+        ]
+      },
+      "expect": {
+        "compiled": {
+          "filter": {
+            "kind": "const",
+            "value": false
+          }
+        }
+      }
+    },
+    {
+      "name": "has-element-empty-default-under-or",
+      "why": "(default f []) reads a missing or null list as empty, which holds nothing, as hasElement answers for a missing or null field: it compiles anywhere",
+      "bindings": {},
+      "sexpr": {
+        "filter": [
+          "or",
+          [
+            "array/includes",
+            [
+              "default",
+              [
+                "object/get",
+                "@entity",
+                "tags"
+              ],
+              []
+            ],
+            "a"
+          ],
+          [
+            "=",
+            [
+              "object/get",
+              "@entity",
+              "status"
+            ],
+            "open"
+          ]
+        ]
+      },
+      "expect": {
+        "compiled": {
+          "filter": {
+            "kind": "any",
+            "of": [
+              {
+                "kind": "hasElement",
+                "field": "tags",
+                "value": "a"
+              },
+              {
+                "kind": "compare",
+                "field": "status",
+                "op": "==",
+                "value": "open"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "has-element-empty-default-under-not",
+      "why": "not of it: a missing or null list holds nothing, so not holds in both worlds",
+      "bindings": {},
+      "sexpr": {
+        "filter": [
+          "not",
+          [
+            "array/includes",
+            [
+              "default",
+              [
+                "object/get",
+                "@entity",
+                "tags"
+              ],
+              []
+            ],
+            "a"
+          ]
+        ]
+      },
+      "expect": {
+        "compiled": {
+          "filter": {
+            "kind": "not",
+            "of": {
+              "kind": "hasElement",
+              "field": "tags",
+              "value": "a"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "control-has-element-nonempty-default",
+      "why": "a default that holds items makes a missing row match, which hasElement does not: interpreted",
+      "bindings": {},
+      "sexpr": {
+        "filter": [
+          "array/includes",
+          [
+            "default",
+            [
+              "object/get",
+              "@entity",
+              "tags"
+            ],
+            [
+              "a"
+            ]
+          ],
+          "a"
+        ]
+      },
+      "expect": {
+        "interpreted": "not-expressible"
+      }
+    },
+    {
+      "name": "project-membership-policy-team-member",
+      "why": "the std project read rule (membership, user-only role and permission branches, client scope) for a viewer with no permissions list compiles to the membership leaf alone",
+      "bindings": {
+        "user": {
+          "id": "u1",
+          "role": "team_member"
+        }
+      },
+      "sexpr": {
+        "readPolicy": [
+          "or",
+          [
+            "array/includes",
+            [
+              "default",
+              [
+                "object/get",
+                "@entity",
+                "memberIds"
+              ],
+              []
+            ],
+            "@user.id"
+          ],
+          [
+            "and",
+            [
+              "=",
+              "@user.permissions",
+              null
+            ],
+            [
+              "or",
+              [
+                "=",
+                "@user.role",
+                "manager"
+              ],
+              [
+                "=",
+                "@user.role",
+                "product-owner"
+              ]
+            ]
+          ],
+          [
+            "array/includes",
+            [
+              "default",
+              "@user.permissions",
+              []
+            ],
+            "projects:view"
+          ],
+          [
+            "array/includes",
+            [
+              "default",
+              "@user.permissions",
+              []
+            ],
+            [
+              "object/get",
+              "@entity",
+              "clientScope"
+            ]
+          ]
+        ]
+      },
+      "expect": {
+        "compiled": {
+          "policy": {
+            "kind": "hasElement",
+            "field": "memberIds",
+            "value": "u1"
+          }
+        }
+      }
+    },
+    {
+      "name": "project-membership-policy-client-scope",
+      "why": "a viewer whose permissions name client scopes sees member rows and rows of those scopes",
+      "bindings": {
+        "user": {
+          "id": "u1",
+          "role": "client",
+          "permissions": [
+            "c1",
+            "c2"
+          ]
+        }
+      },
+      "sexpr": {
+        "readPolicy": [
+          "or",
+          [
+            "array/includes",
+            [
+              "default",
+              [
+                "object/get",
+                "@entity",
+                "memberIds"
+              ],
+              []
+            ],
+            "@user.id"
+          ],
+          [
+            "and",
+            [
+              "=",
+              "@user.permissions",
+              null
+            ],
+            [
+              "or",
+              [
+                "=",
+                "@user.role",
+                "manager"
+              ],
+              [
+                "=",
+                "@user.role",
+                "product-owner"
+              ]
+            ]
+          ],
+          [
+            "array/includes",
+            [
+              "default",
+              "@user.permissions",
+              []
+            ],
+            "projects:view"
+          ],
+          [
+            "array/includes",
+            [
+              "default",
+              "@user.permissions",
+              []
+            ],
+            [
+              "object/get",
+              "@entity",
+              "clientScope"
+            ]
+          ]
+        ]
+      },
+      "expect": {
+        "compiled": {
+          "policy": {
+            "kind": "any",
+            "of": [
+              {
+                "kind": "hasElement",
+                "field": "memberIds",
+                "value": "u1"
+              },
+              {
+                "kind": "member",
+                "field": "clientScope",
+                "values": [
+                  "c1",
+                  "c2"
+                ]
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "control-project-membership-policy-manager",
+      "why": "a manager with no permissions list is admitted by a user-only branch: every row",
+      "bindings": {
+        "user": {
+          "id": "u1",
+          "role": "manager"
+        }
+      },
+      "sexpr": {
+        "readPolicy": [
+          "or",
+          [
+            "array/includes",
+            [
+              "default",
+              [
+                "object/get",
+                "@entity",
+                "memberIds"
+              ],
+              []
+            ],
+            "@user.id"
+          ],
+          [
+            "and",
+            [
+              "=",
+              "@user.permissions",
+              null
+            ],
+            [
+              "or",
+              [
+                "=",
+                "@user.role",
+                "manager"
+              ],
+              [
+                "=",
+                "@user.role",
+                "product-owner"
+              ]
+            ]
+          ],
+          [
+            "array/includes",
+            [
+              "default",
+              "@user.permissions",
+              []
+            ],
+            "projects:view"
+          ],
+          [
+            "array/includes",
+            [
+              "default",
+              "@user.permissions",
+              []
+            ],
+            [
+              "object/get",
+              "@entity",
+              "clientScope"
+            ]
+          ]
+        ]
+      },
+      "expect": {
+        "compiled": {
+          "policy": {
+            "kind": "const",
+            "value": true
+          }
+        }
+      }
+    },
+    {
+      "name": "control-has-element-object-get-default-under-or",
+      "why": "the default of (object/get @entity f []) replaces only a missing key: a null list still fails includes and drops the row, which no leaf says, so it stays on the interpreter",
+      "bindings": {},
+      "sexpr": {
+        "filter": [
+          "or",
+          [
+            "array/includes",
+            [
+              "object/get",
+              "@entity",
+              "tags",
+              []
+            ],
+            "a"
+          ],
+          [
+            "=",
+            [
+              "object/get",
+              "@entity",
+              "status"
+            ],
+            "open"
+          ]
         ]
       },
       "expect": {

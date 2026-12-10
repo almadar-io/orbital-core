@@ -1140,6 +1140,7 @@ mod session_end_tests {
             row: Some("r1".to_string()),
             asker: None,
             asker_row: None,
+            own: false,
         }
     }
 

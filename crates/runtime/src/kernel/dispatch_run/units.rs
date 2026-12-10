@@ -79,6 +79,7 @@ impl RuntimeKernel {
             row: Some(row),
             asker: None,
             asker_row: None,
+            own: false,
         }
     }
 
@@ -823,7 +824,7 @@ impl crate::kernel::Turn<'_> {
         let Some(mut item) = cascade.queue.pop_front() else {
             return Ok(false);
         };
-        if scope.session().is_some() && self.program().boot_traits.contains(&item.trait_name) {
+        if !item.own && scope.session().is_some() && self.program().boot_traits.contains(&item.trait_name) {
             debug!(trait_name = %item.trait_name, event = %item.event, "fanout:program-session");
             if item.asker.is_none() {
                 item.asker = scope.session().cloned();

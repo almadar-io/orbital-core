@@ -10,7 +10,7 @@ use super::resumable::DispatchOutcomes;
 use super::RuntimeKernel;
 use crate::resumable::{DispatchContinuation, DispatchError, IoRequest, StoreAsk};
 use crate::config::DispatchClock;
-use crate::store_driver::{reply_key, REPLY_EVENTS};
+use crate::store_driver::{reply_key, REPLY_EVENTS, ROWS_IDS, ROWS_LISTED, ROWS_PAGE, ROW_FOUND};
 use orbital_core_base::effect_types::Effect;
 use orbital_core_base::sync::Mutex;
 use std::sync::Arc;
@@ -22,6 +22,9 @@ const SHARES: bool = cfg!(all(feature = "std", not(target_arch = "wasm32")));
 /// nothing (no timeout on a call, owner 2026-11-30): a reply takes milliseconds to a few seconds and a host's own
 /// network asks give up within 30 s, so a minute open is an answer that is most likely lost.
 pub(crate) const OPEN_CALL_REPORT_MS: f64 = 60_000.0;
+
+/// EXEC-STORE-8: the most landed reads the store seam keeps; a new one past it drops the oldest.
+pub(crate) const READ_CACHE_ENTRIES: usize = 1024;
 
 /// Whether `outcomes` carry the driver's reply to the ask `key`.
 pub(crate) fn carries_reply(key: &str, outcomes: &DispatchOutcomes) -> bool {
@@ -130,6 +133,8 @@ struct OpenCall {
     driver: String,
     request: IoRequest,
     shares: bool,
+    /// A read that may be kept once it lands (EXEC-STORE-8): no write to its entity started while it was in flight.
+    keeps: bool,
     /// The asker's driver run has ended: from now on the call ends with no reply once its booked work has settled.
     parked: bool,
     callers: Vec<Arc<StoreSlot>>,
@@ -156,8 +161,38 @@ impl Drop for OpenCall {
 
 /// The store calls in flight, by the key of the ask whose driver answers them; shared by every kernel of a program.
 /// Their ages read the kernel's dispatch clock (`None`: the wall clock).
+/// The fourth table holds the landed reads kept for the `maxAgeMs` their reply carries (EXEC-STORE-8).
 #[derive(Clone, Default)]
-pub(crate) struct StoreCalls(Arc<Mutex<Vec<OpenCall>>>, Option<DispatchClock>, Arc<Mutex<Option<Tap>>>);
+pub(crate) struct StoreCalls(
+    Arc<Mutex<Vec<OpenCall>>>,
+    Option<DispatchClock>,
+    Arc<Mutex<Option<Tap>>>,
+    Arc<Mutex<std::collections::VecDeque<Kept>>>,
+);
+
+/// A landed read kept until `until_ms` by the dispatch clock (EXEC-STORE-8), answered under its leader's `key`.
+struct Kept {
+    driver: String,
+    request: IoRequest,
+    key: String,
+    reply: DispatchOutcomes,
+    until_ms: f64,
+}
+
+/// The `maxAgeMs` of the read reply to `key` in `outcomes`: a whole number of milliseconds of at least 1.
+fn kept_for(key: &str, outcomes: &DispatchOutcomes) -> Option<f64> {
+    const KEPT: [&str; 4] = [ROW_FOUND, ROWS_LISTED, ROWS_PAGE, ROWS_IDS];
+    outcomes
+        .iter()
+        .flat_map(|(_, r)| r.effect_results.iter())
+        .find_map(|er| match &er.effect {
+            Effect::Emit { event, payload } if KEPT.contains(&event.as_str()) && reply_key(payload) == Some(key) => {
+                payload.get_path("maxAgeMs").and_then(|v| v.as_number())
+            }
+            _ => None,
+        })
+        .filter(|ms| *ms >= 1.0 && ms.fract() == 0.0)
+}
 
 impl std::fmt::Debug for StoreCalls {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -191,7 +226,7 @@ fn end_callers(mut call: OpenCall, down: &Down) {
 
 impl StoreCalls {
     pub(crate) fn clocked(clock: Option<DispatchClock>) -> Self {
-        Self(Arc::default(), clock, Arc::default())
+        Self(Arc::default(), clock, Arc::default(), Arc::default())
     }
 
     /// Record every call's landing on the schedule `tap` follows, as `call-landed:<ask key>`; `None` stops.
@@ -249,6 +284,7 @@ impl StoreCalls {
             *open = kept;
             ended
         };
+        self.3.lock().retain(|read| !drivers.contains(&read.driver));
         for call in ended {
             tracing::debug!(key = %call.key, driver = %call.driver, "store-call: its driver was registered again");
             let down = Down::ReRegistered(format!("store driver {} was registered again before it replied to ask {}", call.driver, call.key));
@@ -259,6 +295,7 @@ impl StoreCalls {
     /// The program was registered again: every open call ends, whatever its driver, each asker failing with the ask named.
     pub(crate) fn end_all(&self) {
         let ended: Vec<OpenCall> = std::mem::take(&mut *self.0.lock());
+        self.3.lock().clear();
         for call in ended {
             tracing::debug!(key = %call.key, driver = %call.driver, "store-call: the program was registered again");
             let down = Down::ReRegistered(format!("the program was registered again before store driver {} replied to ask {}", call.driver, call.key));
@@ -276,11 +313,16 @@ impl StoreCalls {
             for call in open.iter_mut() {
                 if entity_of(&call.request).is_some_and(|entity| batch.ops.iter().any(|op| op.entity_type() == entity)) {
                     call.shares = false;
+                    call.keeps = false;
                 }
             }
+            self.3.lock().retain(|kept| !entity_of(&kept.request).is_some_and(|entity| batch.ops.iter().any(|op| op.entity_type() == entity)));
         }
         let shares = SHARES && ask.ensure.is_none() && entity_of(&ask.request).is_some();
         if shares {
+            if let Some(call) = self.kept_answer(ask, now) {
+                return call;
+            }
             if let Some(call) = open
                 .iter_mut()
                 .find(|call| call.shares && call.parked && call.driver == ask.driver && call.request == ask.request)
@@ -291,6 +333,39 @@ impl StoreCalls {
             }
         }
         Self::open(&mut open, ask, shares, now, landing)
+    }
+
+    /// A follower answered at once by a kept landed read identical to `ask` (EXEC-STORE-8); expired ones go first.
+    fn kept_answer(&self, ask: &StoreAsk, now: f64) -> Option<StoreCall> {
+        let mut kept = self.3.lock();
+        kept.retain(|read| read.until_ms > now);
+        let read = kept.iter().find(|read| read.driver == ask.driver && read.request == ask.request)?;
+        let slot = Arc::new(StoreSlot::new(String::new(), self.landing_of(&ask.key)));
+        slot.fill(Ok(read.reply.clone()));
+        tracing::debug!(key = %ask.key, kept = %read.key, "store-call: answered by a kept read");
+        Some(StoreCall { key: read.key.clone(), slot, follows: true })
+    }
+
+    /// Keep `call`'s landed read for the `maxAgeMs` its reply carries, when it may be kept (EXEC-STORE-8).
+    fn keep(&self, call: &OpenCall, outcomes: &DispatchOutcomes) {
+        if !call.keeps {
+            return;
+        }
+        let Some(ms) = kept_for(&call.key, outcomes) else {
+            return;
+        };
+        let mut kept = self.3.lock();
+        kept.retain(|read| !(read.driver == call.driver && read.request == call.request));
+        if kept.len() >= READ_CACHE_ENTRIES {
+            kept.pop_front();
+        }
+        kept.push_back(Kept {
+            driver: call.driver.clone(),
+            request: call.request.clone(),
+            key: call.key.clone(),
+            reply: outcomes.clone(),
+            until_ms: self.now() + ms,
+        });
     }
 
     /// A call that is never shared and stops no read from sharing: a seed, an index ensure, a resolve's read.
@@ -308,6 +383,7 @@ impl StoreCalls {
             driver: ask.driver.clone(),
             request: ask.request.clone(),
             shares,
+            keeps: shares,
             parked: false,
             callers: vec![Arc::clone(&slot)],
             work: Vec::new(),
@@ -324,6 +400,7 @@ impl StoreCalls {
             open.iter().position(|call| call.key == key).map(|at| open.remove(at))
         };
         if let Some(call) = landed {
+            self.keep(&call, outcomes);
             deliver(call, outcomes);
         }
     }
@@ -368,6 +445,7 @@ impl StoreCalls {
             landed
         };
         for call in landed {
+            self.keep(&call, outcomes);
             deliver(call, outcomes);
         }
     }
@@ -540,9 +618,13 @@ mod tests {
     }
 
     fn reply(key: &str) -> DispatchOutcomes {
+        reply_as(crate::store_driver::STORE_FAILED, key)
+    }
+
+    fn reply_as(event: &str, key: &str) -> DispatchOutcomes {
         use orbital_core_base::effect_types::{Effect, EffectResult};
         let payload = Value::object(orbital_core_base::value::ValueMap::from_iter([("key".into(), Value::String(key.into()))]));
-        let emit = EffectResult::executed(Effect::Emit { event: crate::store_driver::STORE_FAILED.to_string(), payload });
+        let emit = EffectResult::executed(Effect::Emit { event: event.to_string(), payload });
         let result = crate::process_result::ProcessEventResult {
             cost: None,
             event: Some("TIMER_DUE".to_string()),
@@ -856,5 +938,145 @@ mod tests {
         let (calls, now) = clocked_calls(1_000);
         set(&now, 90_000);
         assert_eq!(calls.oldest_age_ms(), 0);
+    }
+
+    /// A `ROW_FOUND` reply to `key` that says it stays good for 30 s.
+    fn found(key: &str) -> DispatchOutcomes {
+        found_for(key, Some(30_000.0))
+    }
+
+    fn found_for(key: &str, max_age_ms: Option<f64>) -> DispatchOutcomes {
+        use orbital_core_base::effect_types::{Effect, EffectResult};
+        let mut outcomes = reply_as(crate::store_driver::ROW_FOUND, key);
+        let mut fields = orbital_core_base::value::ValueMap::from_iter([("key".into(), Value::String(key.into()))]);
+        if let Some(ms) = max_age_ms {
+            fields.insert("maxAgeMs".into(), Value::from(ms));
+        }
+        outcomes[0].1.effect_results = vec![EffectResult::executed(Effect::Emit {
+            event: crate::store_driver::ROW_FOUND.to_string(),
+            payload: Value::object(fields),
+        })];
+        outcomes
+    }
+
+    /// Read `id` of `entity` under `key` and land `outcomes` for it.
+    fn landed_read(calls: &StoreCalls, key: &str, entity: &str, id: &str, outcomes: &DispatchOutcomes) {
+        let _call = calls.call_for(&ask(key, read(entity, id)));
+        calls.land(key, outcomes);
+    }
+
+    // EXEC-STORE-8: a landed read is kept for the maxAgeMs its reply carries and answers an identical read.
+    #[test]
+    fn a_landed_read_answers_an_identical_read_within_its_replys_max_age() {
+        let calls = StoreCalls::default();
+        landed_read(&calls, "s1", "Project", "p1", &found("s1"));
+        let again = calls.call_for(&ask("s2", read("Project", "p1")));
+        assert!(again.follows());
+        assert_eq!(again.key(), "s1");
+        assert!(again.ready());
+        assert!(one_reply(&again));
+        assert_eq!(calls.in_flight_count(), 0, "a kept read opens no call");
+    }
+
+    #[test]
+    fn a_reply_offered_outside_the_call_is_kept_as_one_landed_in_it() {
+        let calls = StoreCalls::default();
+        let _call = calls.call_for(&ask("s1", read("Project", "p1")));
+        calls.offer(&found("s1"));
+        assert_eq!(calls.call_for(&ask("s2", read("Project", "p1"))).key(), "s1");
+    }
+
+    #[test]
+    fn control_a_reply_with_no_max_age_is_not_kept() {
+        let calls = StoreCalls::default();
+        landed_read(&calls, "s1", "Project", "p1", &found_for("s1", None));
+        assert!(!calls.call_for(&ask("s2", read("Project", "p1"))).follows());
+    }
+
+    #[test]
+    fn edge_a_reply_whose_max_age_is_zero_or_fractional_is_not_kept() {
+        for ms in [0.0, 0.5, 1.5] {
+            let calls = StoreCalls::default();
+            landed_read(&calls, "s1", "Project", "p1", &found_for("s1", Some(ms)));
+            assert!(!calls.call_for(&ask("s2", read("Project", "p1"))).follows(), "{ms}");
+        }
+    }
+
+    #[test]
+    fn control_a_kept_read_answers_no_different_read() {
+        let calls = StoreCalls::default();
+        landed_read(&calls, "s1", "Project", "p1", &found("s1"));
+        assert!(!calls.call_for(&ask("s2", read("Project", "p2"))).follows());
+        assert!(!calls.call_for(&StoreAsk { driver: "Other".into(), ..ask("s3", read("Project", "p1")) }).follows());
+    }
+
+    #[test]
+    fn a_write_to_the_entity_drops_its_kept_reads() {
+        let calls = StoreCalls::default();
+        landed_read(&calls, "s1", "Project", "p1", &found("s1"));
+        let _write = calls.call_for(&ask("w1", write("Project")));
+        assert!(!calls.call_for(&ask("s2", read("Project", "p1"))).follows());
+    }
+
+    #[test]
+    fn control_a_write_to_another_entity_keeps_the_kept_read() {
+        let calls = StoreCalls::default();
+        landed_read(&calls, "s1", "Project", "p1", &found("s1"));
+        let _write = calls.call_for(&ask("w1", write("Task")));
+        assert_eq!(calls.call_for(&ask("s2", read("Project", "p1"))).key(), "s1");
+    }
+
+    #[test]
+    fn a_kept_read_expires_by_the_kernel_clock() {
+        let (calls, now) = clocked_calls(1_000);
+        landed_read(&calls, "s1", "Project", "p1", &found("s1"));
+        set(&now, 30_999);
+        assert!(calls.call_for(&ask("s2", read("Project", "p1"))).follows(), "still inside its max age");
+        set(&now, 31_000);
+        assert!(!calls.call_for(&ask("s3", read("Project", "p1"))).follows());
+    }
+
+    #[test]
+    fn a_read_whose_entity_was_written_while_it_was_in_flight_is_not_kept() {
+        let calls = StoreCalls::default();
+        let _lead = calls.call_for(&ask("s1", read("Project", "p1")));
+        let _write = calls.call_for(&ask("w1", write("Project")));
+        calls.land("s1", &found("s1"));
+        assert!(!calls.call_for(&ask("s2", read("Project", "p1"))).follows());
+    }
+
+    #[test]
+    fn a_failed_read_is_not_kept() {
+        let calls = StoreCalls::default();
+        landed_read(&calls, "s1", "Project", "p1", &reply("s1"));
+        assert!(!calls.call_for(&ask("s2", read("Project", "p1"))).follows());
+    }
+
+    #[test]
+    fn control_an_unshared_ask_is_never_kept() {
+        let calls = StoreCalls::default();
+        let _own = calls.own(&ask("s1", read("Project", "p1")));
+        calls.land("s1", &found("s1"));
+        assert!(!calls.call_for(&ask("s2", read("Project", "p1"))).follows());
+    }
+
+    #[test]
+    fn a_driver_registered_again_drops_its_kept_reads() {
+        let calls = StoreCalls::default();
+        landed_read(&calls, "s1", "Project", "p1", &found("s1"));
+        calls.end_driven_by(&["Rows".to_string()]);
+        assert!(!calls.call_for(&ask("s2", read("Project", "p1"))).follows());
+    }
+
+    #[test]
+    fn edge_the_kept_reads_hold_at_most_their_entry_limit_and_drop_the_oldest() {
+        let calls = StoreCalls::default();
+        for n in 0..=READ_CACHE_ENTRIES {
+            let key = format!("s{n}");
+            landed_read(&calls, &key, "Project", &format!("p{n}"), &found(&key));
+        }
+        assert!(!calls.call_for(&ask("x0", read("Project", "p0"))).follows());
+        let last = format!("p{READ_CACHE_ENTRIES}");
+        assert!(calls.call_for(&ask("x1", read("Project", &last))).follows());
     }
 }

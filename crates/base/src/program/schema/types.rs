@@ -306,6 +306,20 @@ pub struct SchemaMetadata {
     /// that owns it: a client step whose emit one of them hears owes the host a leg (EXEC-DIST-2).
     #[serde(rename = "serverListens", default, skip_serializing_if = "Option::is_none")]
     pub server_listens: Option<Vec<ServerListen>>,
+
+    /// The declared external inputs of the orbitals a compiled client program leaves out: an event address naming one
+    /// still resolves in the client program, as it did in the program it was projected from.
+    #[serde(rename = "serverInputs", default, skip_serializing_if = "Option::is_none")]
+    pub server_inputs: Option<Vec<ServerInput>>,
+}
+
+/// One declared external input of an orbital the client program leaves out.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ServerInput {
+    pub orbital: String,
+    #[serde(rename = "trait")]
+    pub trait_name: String,
+    pub event: String,
 }
 
 /// One listen of an orbital the client program leaves out, with its owning orbital (its name-only sources are

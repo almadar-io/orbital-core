@@ -65,6 +65,7 @@ impl RuntimeKernel {
             row: None,
             asker: None,
             asker_row: None,
+            own: false,
         }
     }
 
@@ -414,6 +415,7 @@ impl crate::kernel::Turn<'_> {
                 row: None,
                 asker: None,
                 asker_row: None,
+                own: true,
             });
         }
         let fanned_before = fanned.len();
@@ -498,6 +500,7 @@ impl crate::kernel::Turn<'_> {
                 listen_key: l.key.map(|expr| ListenKey { expr, emitter: source_trait.to_string() }),
                 asker: None,
                 asker_row: None,
+                own: false,
             });
         }
     }

@@ -1235,6 +1235,7 @@ impl crate::kernel::Turn<'_> {
                     row: None,
                     asker: None,
                     asker_row: None,
+                    own: false,
                 });
                 continue;
             }

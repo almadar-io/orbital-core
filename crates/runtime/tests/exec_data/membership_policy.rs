@@ -142,7 +142,7 @@ fn the_anonymous_viewer_reads_without_asking_the_store() {
     let policy = member_read();
     let bound = resolve_held(&policy, &identity_fields(), &Failing, &anonymous());
     let compiled = compile_predicate(&policy, &bound, PredicateRole::Policy, &|_| true).unwrap();
-    assert_eq!(compiled, RowPredicate::Member { field: "channel".into(), values: vec![] });
+    assert_eq!(compiled, RowPredicate::Const { value: false });
 }
 
 #[test]

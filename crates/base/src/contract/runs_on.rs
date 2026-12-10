@@ -536,7 +536,8 @@ const CLIENT_UNREAD_TRAIT_KEYS: [&str; 2] = ["effectRow", "sourceEntityDefinitio
 
 /// The resolved program as a client-role kernel runs it (EXEC-ENDPOINT-5): route pages only — an orbital whose every
 /// page is a protocol endpoint is the server's and is left out (its listens ride `_metadata.serverListens`, so a client
-/// step whose emit one of them hears still posts its leg, EXEC-DIST-2), and protocol pages are dropped — without the
+/// step whose emit one of them hears still posts its leg, EXEC-DIST-2, and its declared inputs ride `_metadata.serverInputs`, so an address
+/// naming one still resolves), and protocol pages are dropped — without the
 /// keys no client reads, carrying the `_metadata` a kernel without an operator table needs. Every client host (the browser,
 /// the native desktop) runs this one projection; what it leaves unchanged stays shared with `program`.
 pub fn client_program(mut program: Value) -> Value {
@@ -547,16 +548,27 @@ pub fn client_program(mut program: Value) -> Value {
         root.shift_remove(key);
     }
     let mut server_listens = Vec::new();
+    let mut server_inputs = Vec::new();
     let server_origin = root.get("orbitals").and_then(declared_server_origin);
     if let Some(orbitals) = root.get_mut("orbitals").and_then(Value::as_array_mut) {
         for orbital in orbitals.iter().filter(|orbital| serves_only_protocol_pages(orbital)) {
             let name = orbital.get("name").cloned().unwrap_or(Value::Null);
             let traits = orbital.get("traits").and_then(Value::as_array).into_iter().flatten();
-            for listen in traits.filter_map(|t| t.get("listens").and_then(Value::as_array)).flatten() {
+            for listen in traits.clone().filter_map(|t| t.get("listens").and_then(Value::as_array)).flatten() {
                 server_listens.push(Value::object(ValueMap::from_iter([
                     ("orbital".into(), name.clone()),
                     ("listen".into(), listen.clone()),
                 ])));
+            }
+            for trait_def in traits {
+                let events = trait_def.get("stateMachine").and_then(|sm| sm.get("events")).and_then(Value::as_array);
+                for event in events.into_iter().flatten().filter(|e| e.get("input").and_then(Value::as_bool) == Some(true)) {
+                    server_inputs.push(Value::object(ValueMap::from_iter([
+                        ("orbital".into(), name.clone()),
+                        ("trait".into(), trait_def.get("name").cloned().unwrap_or(Value::Null)),
+                        ("event".into(), event.get("key").cloned().unwrap_or(Value::Null)),
+                    ])));
+                }
             }
         }
         let keeps_entity: Vec<bool> = orbitals
@@ -602,6 +614,9 @@ pub fn client_program(mut program: Value) -> Value {
     let mut metadata = client_program_metadata(root.get("orbitals").unwrap_or(&Value::Null));
     if !server_listens.is_empty() {
         metadata.insert("serverListens".into(), Value::array(server_listens));
+    }
+    if !server_inputs.is_empty() {
+        metadata.insert("serverInputs".into(), Value::array(server_inputs));
     }
     if let Some(origin) = server_origin {
         metadata.insert("serverOrigin".into(), Value::String(origin.into()));
@@ -1027,6 +1042,32 @@ mod tests {
             { "name": "B", "pages": [{ "name": "B", "path": "", "protocol": "http", "address": { "origin": "https://b.example.com" } }] }
         ]);
         assert_eq!(declared_server_origin(&v(two)), None, "two different origins name no one server");
+    }
+
+    #[test]
+    fn a_client_program_names_the_external_inputs_of_the_orbitals_it_leaves_out() {
+        use serde_json::json;
+        let program = json!({ "name": "App", "orbitals": [
+            { "name": "Ui", "pages": [{ "name": "Home", "path": "/" }], "traits": [{ "name": "Page", "stateMachine": { "events": [{ "key": "OPEN", "input": true }] } }] },
+            { "name": "Paths", "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [
+                { "name": "Lister", "stateMachine": { "events": [{ "key": "LIST", "input": true }, { "key": "LISTED" }] } },
+                { "name": "Quiet", "stateMachine": { "events": [{ "key": "TICK", "input": false }] } }
+            ] }
+        ] });
+        let client = client_program(v(program));
+        assert_eq!(
+            client.get("_metadata").and_then(|m| m.get("serverInputs")),
+            Some(&v(json!([{ "orbital": "Paths", "trait": "Lister", "event": "LIST" }]))),
+            "only the declared inputs of a left-out orbital, never its other events or a kept orbital's inputs"
+        );
+    }
+
+    #[test]
+    fn control_a_client_program_that_leaves_no_orbital_out_names_no_server_inputs() {
+        let program = serde_json::json!({ "name": "App", "orbitals": [
+            { "name": "Ui", "pages": [{ "name": "Home", "path": "/" }], "traits": [{ "name": "Page", "stateMachine": { "events": [{ "key": "OPEN", "input": true }] } }] }
+        ] });
+        assert!(client_program(v(program)).get("_metadata").and_then(|m| m.get("serverInputs")).is_none());
     }
 
     #[test]
