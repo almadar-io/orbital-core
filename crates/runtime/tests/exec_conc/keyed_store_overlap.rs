@@ -509,11 +509,13 @@ fn control_a_boot_mount_with_nothing_to_ensure_runs_the_read_alone() {
     assert_eq!(boot_mount_entries(false), 1);
 }
 
-/// The one-row mount program with its driver declaring `readCacheMs` (EXEC-STORE-8), or nothing.
-fn cached_mount_program(read_cache_ms: Option<u64>) -> OrbitalSchema {
+/// The one-row mount program with its driver's `ROW_FOUND` reply carrying `maxAgeMs` (EXEC-STORE-8), or not.
+fn cached_mount_program(max_age_ms: Option<u64>) -> OrbitalSchema {
     let mut program = serde_json::to_value(mount_program_reading("t1")).unwrap();
-    if let Some(ms) = read_cache_ms {
-        program["orbitals"][2]["config"] = json!({ "readCacheMs": { "type": "number", "default": ms } });
+    if let Some(ms) = max_age_ms {
+        let reply = &mut program["orbitals"][2]["traits"][0]["stateMachine"]["transitions"][1]["effects"][0][2];
+        assert_eq!(reply["row"]["id"], "t1", "the driver's DRV_GOT reply");
+        reply["maxAgeMs"] = json!(ms);
     }
     from_json_value(&program).unwrap()
 }
@@ -550,7 +552,7 @@ fn a_second_mount_reads_a_kept_row_without_running_the_driver_again() {
 }
 
 #[test]
-fn control_a_driver_with_no_read_cache_runs_for_each_mount() {
+fn control_a_reply_with_no_max_age_runs_the_driver_for_each_mount() {
     let (entered, gots) = two_mounts(cached_mount_program(None));
     assert_eq!(entered, 2);
     assert_eq!(gots, vec![1, 1]);

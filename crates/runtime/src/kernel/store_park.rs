@@ -92,8 +92,8 @@ mod native {
         }
 
         /// A leading read has its reply: every follower takes it, and the read stops taking followers. A read reply
-        /// of a driver that declares `readCacheMs` is kept for that long, unless a write to its entity started while
-        /// it was in flight (EXEC-STORE-8).
+        /// that carries `maxAgeMs` is kept that long, unless a write to its entity started while it was in flight
+        /// (EXEC-STORE-8).
         pub(crate) fn landed(&self, outcomes: &DispatchOutcomes) {
             if let Role::Lead(lead) = &self.role {
                 if !self.lineage.has_reply() {
@@ -126,7 +126,6 @@ mod native {
     pub(crate) struct SharedReads {
         in_flight: Arc<Mutex<Vec<InFlight>>>,
         landed: Arc<Mutex<std::collections::VecDeque<Landed>>>,
-        cache_ms: Arc<Mutex<std::collections::HashMap<String, u64>>>,
         awaiting: Arc<Mutex<std::collections::HashMap<String, std::sync::Weak<MountLineage>>>>,
     }
 
@@ -156,14 +155,16 @@ mod native {
     impl ReadLead {
         fn keep(&self, outcomes: &DispatchOutcomes) {
             const KEPT: [&str; 4] = [ROW_FOUND, ROWS_LISTED, ROWS_PAGE, ROWS_IDS];
-            let Some(ms) = self.reads.cache_ms.lock().get(&self.driver).copied().filter(|ms| *ms > 0) else {
+            let max_age = outcomes.iter().flat_map(|(_, r)| r.effect_results.iter()).find_map(|er| match &er.effect {
+                Effect::Emit { event, payload } if KEPT.contains(&event.as_str()) && reply_key(payload) == Some(self.key.as_str()) => {
+                    payload.get_path("maxAgeMs").and_then(|v| v.as_number())
+                }
+                _ => None,
+            });
+            let Some(ms) = max_age.filter(|ms| *ms >= 1.0 && ms.fract() == 0.0).map(|ms| ms as u64) else {
                 return;
             };
-            let still_shared = self.reads.in_flight.lock().iter().any(|read| Arc::ptr_eq(&read.lineage, &self.lineage));
-            let answered = outcomes.iter().flat_map(|(_, r)| r.effect_results.iter()).any(|er| {
-                matches!(&er.effect, Effect::Emit { event, payload } if KEPT.contains(&event.as_str()) && reply_key(payload) == Some(self.key.as_str()))
-            });
-            if !still_shared || !answered {
+            if !self.reads.in_flight.lock().iter().any(|read| Arc::ptr_eq(&read.lineage, &self.lineage)) {
                 return;
             }
             let mut landed = self.reads.landed.lock();
@@ -211,11 +212,6 @@ mod native {
         /// its own. A write stops every read in flight of the entities it writes from taking followers.
         pub(crate) fn wait_for(&self, ask: &StoreAsk) -> LegWait {
             self.wait_for_at(ask, std::time::Instant::now())
-        }
-
-        /// The driver `driver` keeps its landed reads for `ms` (its declared `readCacheMs`, EXEC-STORE-8); 0 keeps none.
-        pub(crate) fn set_read_cache_ms(&self, driver: &str, ms: u64) {
-            self.cache_ms.lock().insert(driver.to_string(), ms);
         }
 
         pub(crate) fn wait_for_at(&self, ask: &StoreAsk, now: std::time::Instant) -> LegWait {
@@ -366,8 +362,6 @@ mod native {
         }
 
         pub(crate) fn offer_reply(&self, _outcomes: &DispatchOutcomes) {}
-
-        pub(crate) fn set_read_cache_ms(&self, _driver: &str, _ms: u64) {}
     }
 }
 
@@ -589,20 +583,33 @@ mod tests {
         );
     }
 
-    fn cached(ms: u64) -> SharedReads {
-        let reads = SharedReads::default();
-        reads.set_read_cache_ms("Rows", ms);
-        reads
+    fn cached() -> SharedReads {
+        SharedReads::default()
     }
 
+    /// A `ROW_FOUND` reply to `key` that says it stays good for 30 s.
     fn found(key: &str) -> DispatchOutcomes {
-        reply_as(crate::store_driver::ROW_FOUND, key)
+        found_for(key, Some(30_000.0))
     }
 
-    // EXEC-STORE-8: a landed read is kept for the driver's declared readCacheMs and answers an identical read.
+    fn found_for(key: &str, max_age_ms: Option<f64>) -> DispatchOutcomes {
+        use orbital_core_base::effect_types::{Effect, EffectResult};
+        let mut outcomes = reply_as(crate::store_driver::ROW_FOUND, key);
+        let mut fields = orbital_core_base::value::ValueMap::from_iter([("key".into(), Value::String(key.into()))]);
+        if let Some(ms) = max_age_ms {
+            fields.insert("maxAgeMs".into(), Value::from(ms));
+        }
+        outcomes[0].1.effect_results = vec![EffectResult::executed(Effect::Emit {
+            event: crate::store_driver::ROW_FOUND.to_string(),
+            payload: Value::object(fields),
+        })];
+        outcomes
+    }
+
+    // EXEC-STORE-8: a landed read is kept for the maxAgeMs its reply carries and answers an identical read.
     #[test]
-    fn a_landed_read_answers_an_identical_read_within_the_drivers_cache_time() {
-        let reads = cached(30_000);
+    fn a_landed_read_answers_an_identical_read_within_its_replys_max_age() {
+        let reads = cached();
         let lead = reads.wait_for(&ask("s1", read("Project", "p1")));
         lead.landed(&found("s1"));
         drop(lead);
@@ -613,16 +620,22 @@ mod tests {
     }
 
     #[test]
-    fn control_a_driver_with_no_cache_time_keeps_no_landed_read() {
+    fn control_a_reply_with_no_max_age_is_not_kept() {
         let reads = SharedReads::default();
-        let lead = reads.wait_for(&ask("s1", read("Project", "p1")));
-        lead.landed(&found("s1"));
+        reads.wait_for(&ask("s1", read("Project", "p1"))).landed(&found_for("s1", None));
+        assert_eq!(reads.wait_for(&ask("s2", read("Project", "p1"))).shared_key(), None);
+    }
+
+    #[test]
+    fn edge_a_reply_whose_max_age_is_zero_is_not_kept() {
+        let reads = SharedReads::default();
+        reads.wait_for(&ask("s1", read("Project", "p1"))).landed(&found_for("s1", Some(0.0)));
         assert_eq!(reads.wait_for(&ask("s2", read("Project", "p1"))).shared_key(), None);
     }
 
     #[test]
     fn control_a_cached_read_answers_no_different_read() {
-        let reads = cached(30_000);
+        let reads = cached();
         reads.wait_for(&ask("s1", read("Project", "p1"))).landed(&found("s1"));
         assert_eq!(reads.wait_for(&ask("s2", read("Project", "p2"))).shared_key(), None);
         assert_eq!(
@@ -633,7 +646,7 @@ mod tests {
 
     #[test]
     fn a_write_to_the_entity_drops_its_cached_reads() {
-        let reads = cached(30_000);
+        let reads = cached();
         reads.wait_for(&ask("s1", read("Project", "p1"))).landed(&found("s1"));
         let _write = reads.wait_for(&ask("w1", write("Project")));
         assert_eq!(reads.wait_for(&ask("s2", read("Project", "p1"))).shared_key(), None);
@@ -641,7 +654,7 @@ mod tests {
 
     #[test]
     fn control_a_write_to_another_entity_keeps_the_cached_read() {
-        let reads = cached(30_000);
+        let reads = cached();
         reads.wait_for(&ask("s1", read("Project", "p1"))).landed(&found("s1"));
         let _write = reads.wait_for(&ask("w1", write("Task")));
         assert_eq!(reads.wait_for(&ask("s2", read("Project", "p1"))).shared_key(), Some("s1"));
@@ -649,7 +662,7 @@ mod tests {
 
     #[test]
     fn a_cached_read_expires_after_the_cache_time() {
-        let reads = cached(30_000);
+        let reads = cached();
         reads.wait_for(&ask("s1", read("Project", "p1"))).landed(&found("s1"));
         let later = std::time::Instant::now() + std::time::Duration::from_millis(30_001);
         assert_eq!(reads.wait_for_at(&ask("s2", read("Project", "p1")), later).shared_key(), None);
@@ -657,7 +670,7 @@ mod tests {
 
     #[test]
     fn a_read_whose_entity_was_written_while_it_was_in_flight_is_not_kept() {
-        let reads = cached(30_000);
+        let reads = cached();
         let lead = reads.wait_for(&ask("s1", read("Project", "p1")));
         let _write = reads.wait_for(&ask("w1", write("Project")));
         lead.landed(&found("s1"));
@@ -666,14 +679,14 @@ mod tests {
 
     #[test]
     fn a_failed_read_is_not_kept() {
-        let reads = cached(30_000);
+        let reads = cached();
         reads.wait_for(&ask("s1", read("Project", "p1"))).landed(&reply("s1"));
         assert_eq!(reads.wait_for(&ask("s2", read("Project", "p1"))).shared_key(), None);
     }
 
     #[test]
     fn edge_the_cache_holds_at_most_its_entry_limit_and_drops_the_oldest() {
-        let reads = cached(30_000);
+        let reads = cached();
         for n in 0..=READ_CACHE_ENTRIES {
             let key = format!("s{n}");
             reads.wait_for(&ask(&key, read("Project", &format!("p{n}")))).landed(&found(&key));
