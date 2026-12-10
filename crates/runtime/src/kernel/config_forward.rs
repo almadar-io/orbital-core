@@ -33,7 +33,101 @@ impl RuntimeKernel {
         self.registry.config_defaults.write().insert(trait_def.name.clone(), built.clone());
         built
     }
+
+    /// The `@config` a step of `trait_def` binds: its defaults, each wired field whose knobs the trait that composes it
+    /// (its direct embedding host) declares evaluated with that trait's config as `@config` and the payload that
+    /// composed this one as `@callsitePayload`; then `@user` forwards bound.
+    pub(super) fn step_config(&self, trait_def: &TraitDefinition, user: &Value) -> Value {
+        bind_user_forwards(self.composed_config(trait_def, user, 0), user)
+    }
+
+    fn composed_config(&self, trait_def: &TraitDefinition, user: &Value, depth: usize) -> Value {
+        let defaults = self.trait_config_defaults(trait_def);
+        let wired: Vec<(&String, &SExpression)> = trait_def
+            .config
+            .iter()
+            .flatten()
+            .filter(|(_, field)| field.wired)
+            .filter_map(|(name, field)| field.default.as_ref().map(|d| (name, d)))
+            .collect();
+        if wired.is_empty() || depth >= MAX_COMPOSER_DEPTH {
+            return defaults;
+        }
+        let Some(composer) = self.composer_of(&trait_def.name) else {
+            return defaults;
+        };
+        let composer_config = bind_user_forwards(self.composed_config(&composer, user, depth + 1), user);
+        let ctx_config = composer_config.clone();
+        let mut ctx = BindingContextBuilder::new().config(composer_config).user(user.clone()).build();
+        let callsite = self
+            .composed_callsite
+            .read()
+            .get(trait_def.name.as_str())
+            .cloned()
+            .unwrap_or_else(|| Value::object(ValueMap::default()));
+        ctx.set_callsite_payload(callsite);
+        let Value::Object(mut map) = defaults else {
+            return defaults;
+        };
+        let declared = |key: &str| matches!(&ctx_config, Value::Object(c) if c.contains_key(key));
+        let evaluator = Evaluator::new();
+        for (name, default) in wired {
+            let reads = config_reads(default);
+            if (reads.is_empty() && !reads_callsite(default)) || !reads.iter().all(|key| declared(key)) {
+                continue;
+            }
+            match evaluator.evaluate(default, &ctx) {
+                Ok(value) => {
+                    map.insert(name.clone().into(), value);
+                }
+                Err(error) => tracing::warn!(
+                    trait_name = %trait_def.name, knob = %name, %error,
+                    "a wired config default did not evaluate against its composer",
+                ),
+            }
+        }
+        Value::Object(map)
+    }
+
+    /// The trait that composes `child`: its direct embedding host ([`EmbedIndex::ancestors`]).
+    fn composer_of(&self, child: &str) -> Option<Arc<TraitDefinition>> {
+        let host = self.registry.embed_index.read().ancestors(child).first().cloned()?;
+        self.registry.trait_definitions.read().get(&host).cloned()
+    }
 }
+
+/// The knobs a wired default reads (`@config.<key>`, first segment): it is read against its composer only when the
+/// composer declares all of them; otherwise it keeps the value the orbital resolves.
+fn config_reads(default: &SExpression) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut visit = |v: &Value| {
+        if let Value::String(s) = v {
+            if let Some(rest) = s.strip_prefix("@config.") {
+                let key = rest.split('.').next().unwrap_or_default().to_string();
+                if !key.is_empty() && !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+    };
+    fn walk(v: &Value, visit: &mut dyn FnMut(&Value)) {
+        visit(v);
+        match v {
+            Value::Array(items) => items.iter().for_each(|i| walk(i, visit)),
+            Value::Object(map) => map.values().for_each(|i| walk(i, visit)),
+            _ => {}
+        }
+    }
+    walk(&sexpr_to_value(default), &mut visit);
+    keys
+}
+
+fn reads_callsite(default: &SExpression) -> bool {
+    super::callsite_capture::config_references_callsite_payload(&serde_json::to_value(sexpr_to_value(default)).unwrap_or_default())
+}
+
+/// How many composers up a wired default is followed.
+const MAX_COMPOSER_DEPTH: usize = 8;
 
 /// A config value that is exactly a `@user.<path>` binding reads the viewer one hop; a field the viewer
 /// lacks, or one that is not a string, number or boolean, becomes `""`, never the sigil (twin of

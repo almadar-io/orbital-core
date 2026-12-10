@@ -769,7 +769,7 @@ impl RuntimeKernel {
     }
 
     /// Give each form/detail/column-bearing node of a server-role `render-ui` the options of its relation
-    /// fields (`relationsData`); the browser role reads its own store.
+    /// fields (`relationsData`); the browser role labels them from the related rows its rows carry.
     pub(super) fn inject_relation_options(&self, trait_name: &str, results: &mut [EffectResult]) {
         let linked = self
             .registry.trait_definitions
@@ -792,6 +792,7 @@ impl RuntimeKernel {
                     stamps.stamp_tree(content);
                 }
                 if !server {
+                    super::relations::label_relations_from_rows(&defs, &linked, content);
                     continue;
                 }
                 super::relations::inject_relation_options(

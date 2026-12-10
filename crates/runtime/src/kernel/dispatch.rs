@@ -146,10 +146,7 @@ impl RuntimeKernel {
         ctx.set_kernel_mem(self.kernel_mem());
         ctx.set_kernel_introspect(self.kernel_introspect());
         self.note_frame(trait_name, &current_state.current_state, event_name, entity_id, stamp.now);
-        ctx.set_config(bind_user_forwards(
-            self.trait_config_defaults(&trait_def),
-            &user,
-        ));
+        ctx.set_config(self.step_config(&trait_def, &user));
         if let Some(view) = view {
             view.apply(&mut ctx);
         }

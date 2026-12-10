@@ -280,6 +280,65 @@ pub fn inject_relation_options(
     }
 }
 
+/// The browser role's [`inject_relation_options`]: every relation column of a node is given the options of the related
+/// rows its own bound rows (`entity`) carry from `fetch … { include }`, under the relation's name without a trailing
+/// `Id`, labelled by the relation's declared `display` field (the record id when it declares none or the row has no
+/// value there). A column whose rows carry no related row gets none. Authored `relationsData` is kept.
+pub fn label_relations_from_rows(defs: &EntityDefinitions, linked_entity: &str, pattern: &mut Value) {
+    let targets = relation_targets(defs, linked_entity);
+    if targets.is_empty() {
+        return;
+    }
+    walk_fields_nodes(pattern, &mut |_, map| {
+        if map.contains_key("relationsData") {
+            return;
+        }
+        let Some(Value::Array(rows)) = map.get("entity") else {
+            return;
+        };
+        let entries = match map.get("fields").or_else(|| map.get("columns")) {
+            Some(Value::Array(entries)) => entries.clone(),
+            _ => Vec::new().into(),
+        };
+        let mut data: ValueMap = ValueMap::default();
+        for name in entries.iter().filter_map(field_name) {
+            let Some(target) = targets.get(&name) else {
+                continue;
+            };
+            let carried = name.strip_suffix("Id").unwrap_or(&name);
+            let mut seen: HashSet<String> = HashSet::new();
+            let mut options: Vec<Value> = Vec::new();
+            for row in rows.iter() {
+                let related: Vec<&Value> = match row.get_path(carried) {
+                    Some(Value::Array(items)) => items.iter().collect(),
+                    Some(item @ Value::Object(_)) => vec![item],
+                    _ => Vec::new(),
+                };
+                for item in related {
+                    let text = |key: &str| item.get_path(key).filter(|v| !v.is_null()).map(Value::to_string_value);
+                    let Some(id) = text("id") else {
+                        continue;
+                    };
+                    if !seen.insert(id.clone()) {
+                        continue;
+                    }
+                    let label = target.display.as_deref().and_then(text).unwrap_or_else(|| id.clone());
+                    options.push(Value::object(ValueMap::from_iter([
+                        ("value".into(), Value::String(id.into())),
+                        ("label".into(), Value::String(label.into())),
+                    ])));
+                }
+            }
+            if !options.is_empty() {
+                data.insert(name.into(), Value::Array(options.into()));
+            }
+        }
+        if !data.is_empty() {
+            map.insert("relationsData".into(), Value::object(data));
+        }
+    });
+}
+
 fn field_name(entry: &Value) -> Option<String> {
     match entry {
         Value::String(name) => Some(name.clone().into_inner()),
