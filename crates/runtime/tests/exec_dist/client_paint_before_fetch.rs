@@ -82,3 +82,49 @@ fn control_an_opening_step_with_no_host_work_posts_nothing() {
     assert_eq!(painted(&d), vec!["\"skeleton\"".to_string()]);
     assert!(d.server_legs.is_empty(), "{:?}", d.server_legs);
 }
+
+fn open_with_cache(list_effects: Json) -> ClientDispatch {
+    let schema = from_json_value(&json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Task", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{
+                "name": "List", "linkedEntity": "Task",
+                "emits": [{ "event": "ASK", "scope": "external" }],
+                "stateMachine": {
+                    "states": [{ "name": "loading", "isInitial": true }],
+                    "transitions": [{ "from": "loading", "to": "loading", "event": "INIT", "effects": list_effects }]
+                }
+            }, {
+                "name": "Cache", "linkedEntity": "Task", "dispatch": "client",
+                "listens": [{ "event": "ASK", "triggers": "ASKED", "source": { "kind": "any" } }],
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "asked" }],
+                    "transitions": [{ "from": "idle", "to": "asked", "event": "ASKED", "effects": [["render-ui", "aside", { "type": "badge" }]] }]
+                }
+            }]
+        }]
+    }))
+    .unwrap();
+    let collector = Arc::new(ServerLegCollector::new());
+    let kernel = RuntimeKernel::new(
+        RuntimeEnvironment::Client,
+        Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+        KernelConfig { environment: RuntimeEnvironment::Client, delegate: Some(collector as Arc<dyn EffectDelegate>), ..KernelConfig::default() },
+    );
+    kernel.register_schema(schema).unwrap();
+    kernel.dispatch_with_server_leg("App", "List", None, "INIT", Value::Null, None).unwrap()
+}
+
+#[test]
+fn an_opening_step_that_fetches_delivers_its_ask_to_a_browser_listener_before_the_host_answers() {
+    let d = open_with_cache(json!([skeleton(), ["emit", "ASK", { "key": "k" }], fetch()]));
+    assert!(painted(&d).contains(&"\"badge\"".to_string()), "{:?}", painted(&d));
+}
+
+#[test]
+fn control_an_opening_step_with_no_host_work_delivers_its_ask() {
+    let d = open_with_cache(json!([skeleton(), ["emit", "ASK", { "key": "k" }]]));
+    assert!(painted(&d).contains(&"\"badge\"".to_string()), "{:?}", painted(&d));
+}
