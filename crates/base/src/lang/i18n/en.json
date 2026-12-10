@@ -632,6 +632,7 @@
     "operatorSites": "operatorSites",
     "protocols": "protocols",
     "serverListens": "serverListens",
+    "serverInputs": "serverInputs",
     "listen": "listen",
     "record": "record",
     "typeContractVersion": "typeContractVersion",

@@ -580,7 +580,8 @@ fn public_layouts_do_not_grow_past_their_measured_native_size() {
     // holding the run context inline (re-boxed) and two 112-byte process holds inline (now boxed: most parks hold none).
     // 984 held 2026-12-06: the seed's asker (`for_asker: Option<Arc<str>>`) and the scopes' owed drops grew it to 1000;
     // a tick seed's two names are `Box<str>` now (set once, never grown), measured back to 984.
-    assert_eq!(size_of::<Progress<DispatchOutcomes>>(), 984, "Progress");
+    // 992 (2026-12-10, main merge): the emit scope carries `own` (the emitter steps its own instance), 8 bytes with padding.
+    assert_eq!(size_of::<Progress<DispatchOutcomes>>(), 992, "Progress");
     // 496: a `RowQuery` carries its `nearest` selection (EXEC-FETCH-2) behind a box, 8 bytes; inline it was 56 (544).
     // 384: `Value` is 16 bytes (the lambda behind one `Arc`, P-017 K1), so the rows it holds shrink.
     // 392 (2026-12-05): the service read the kernel runs for a host (`ServiceRead`, boxed) rides the continuation.

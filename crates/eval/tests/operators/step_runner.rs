@@ -120,7 +120,7 @@ impl Machine<'_> {
                 let value = match &inst.op {
                     Op::Null => Value::Null,
                     Op::Bool { value } => Value::Bool(*value),
-                    Op::Number { value } => Value::Number(*value),
+                    Op::Number { value } => orbital_core_base::value::literal_number(*value),
                     Op::Text { value } => Value::string(value.clone()),
                     Op::Read { root, steps } => {
                         let binding = OirBinding::new(root.clone(), path_text(steps)).to_string();
