@@ -772,6 +772,33 @@ pub fn seeded_snapshot(
     })
 }
 
+/// Writes a step's `held` (entity name to rows) into the replay's store: the rows of an entity the program only
+/// expects, which the kernel's own `@held.<Entity>.<field>` derivation reads for the step's identity. Nothing here
+/// evaluates a policy.
+fn seed_held_rows(kernel: &RuntimeKernel, i: usize, held: &serde_json::Value) -> Result<(), String> {
+    let entities = match held {
+        serde_json::Value::Null => return Ok(()),
+        serde_json::Value::Object(entities) => entities,
+        _ => return Err(format!("step {i}: `held` must be an object of entity name to rows")),
+    };
+    for (entity, rows) in entities {
+        let serde_json::Value::Array(rows) = rows else {
+            return Err(format!("step {i}: `held.{entity}` must be a list of rows"));
+        };
+        for row in rows {
+            let id = row["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| format!("step {i}: each `held.{entity}` row needs a string id"))?;
+            kernel
+                .entity_source()
+                .write(entity, id, &to_value(row)?)
+                .map_err(|e| format!("step {i}: `held.{entity}` row {id}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 /// A step played as a client (`client: true`) and refused as the client channel refuses it: `<code>: <message>`.
 fn client_refusal_text(refused: crate::effects::response::EventResponse) -> String {
@@ -876,6 +903,7 @@ fn play_step(
         _ => return Err(format!("step {i}: `client` must be true or false")),
     };
     let scripted = scripted_answers(i, &step["answers"], live)?;
+    seed_held_rows(kernel, i, &step["held"])?;
     let now = match &step["now"] {
         serde_json::Value::Null => None,
         serde_json::Value::Number(n) => n.as_f64(),
@@ -1238,6 +1266,52 @@ mod tests {
            {"name":"Signer","linkedEntity":"Obj","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[
              {"from":"idle","to":"idle","event":"SIGN","effects":[["set","@entity.went","signed"]]}]}}],
          "pages":[{"name":"Home","path":"/","traits":[{"ref":"Panel"}]},{"name":"Bg","path":"","protocol":"boot","traits":[{"ref":"Signer"}]}]}]}"#;
+
+    const EXPECTED_MEMBERS: &str = r#"{"name":"Posts","typeContractVersion":1,"orbitals":[{"name":"Posting",
+        "expects":[
+          {"kind":"identity","name":"Person","shape":[{"name":"id","type":"string"}]},
+          {"kind":"entity","name":"Member","shape":[{"name":"id","type":"string"},{"name":"team","type":"string"},{"name":"user","type":"relation","relation":{"entity":"Person","cardinality":"one"}}]}],
+        "entity":{"name":"Post","persistence":"persistent","collection":"posts","create_policy":["array/includes","@held.Member.team",["object/get","@entity","team"]],
+          "access_waivers":{"read":"test fixture: access is not under test","update":"test fixture: access is not under test","delete":"test fixture: access is not under test"},
+          "fields":[{"name":"id","type":"string"},{"name":"team","type":"string"}]},
+        "pages":[],"traits":[{"name":"Poster","linkedEntity":"Post","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[
+          {"from":"idle","to":"idle","event":"POST","effects":[["persist","create","Post",{"id":"p1","team":"red"}]]}]}}]}]}"#;
+
+    fn post_as(held: serde_json::Value) -> serde_json::Value {
+        let mut step = serde_json::json!({ "trait": "Poster", "event": "POST", "identity": { "id": "ann" } });
+        if !held.is_null() {
+            step["held"] = held;
+        }
+        play_on(EXPECTED_MEMBERS, serde_json::json!([step])).expect("the step plays")["steps"][0]["outcomes"][0]["effects"][0].clone()
+    }
+
+    #[test]
+    fn a_step_seeding_held_rows_of_an_expected_entity_binds_held_for_its_identity() {
+        let seeded = post_as(serde_json::json!({ "Member": [{ "id": "m1", "team": "red", "user": "ann" }] }));
+        assert_ne!(seeded["status"], "failed", "{seeded}");
+    }
+
+    #[test]
+    fn control_without_held_rows_the_held_policy_still_denies() {
+        let unseeded = post_as(serde_json::Value::Null);
+        assert_eq!(unseeded["status"], "failed", "{unseeded}");
+    }
+
+    #[test]
+    fn control_held_rows_of_another_viewer_or_team_do_not_admit() {
+        let other_viewer = post_as(serde_json::json!({ "Member": [{ "id": "m1", "team": "red", "user": "bob" }] }));
+        assert_eq!(other_viewer["status"], "failed", "{other_viewer}");
+        let other_team = post_as(serde_json::json!({ "Member": [{ "id": "m1", "team": "blue", "user": "ann" }] }));
+        assert_eq!(other_team["status"], "failed", "{other_team}");
+    }
+
+    #[test]
+    fn a_held_row_without_an_id_refuses_the_step() {
+        let refused = play_on(EXPECTED_MEMBERS, serde_json::json!([
+            { "trait": "Poster", "event": "POST", "identity": { "id": "ann" }, "held": { "Member": [{ "team": "red" }] } }
+        ]));
+        assert!(refused.unwrap_err().contains("needs a string id"));
+    }
 
     fn first_outcome(report: &serde_json::Value) -> serde_json::Value {
         report["steps"][0]["outcomes"][0].clone()

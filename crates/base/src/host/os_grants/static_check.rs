@@ -30,7 +30,9 @@ pub enum OsGrantFindingCode {
 /// One finding. `entry` is what the call needs (`missing`), the granted entry (`unused`) or the problem
 /// (`entry-invalid`); `grant` is the entry to add for a `missing` one and `app` says the app-level bracket takes it
 /// too; `argument` is the 1-based argument of a `target-not-static` call; `via` says how a finding of the finished
-/// program arose (`config`, `config-unresolvable`, `computed-path`) and is absent for one of the program as written.
+/// program arose (`config`, `config-unresolvable`, `computed-path`) and is absent for one of the program as written;
+/// `bounded` is set on a `missing` finding: `false` when the need's target is chosen per call (a host-pattern `net`
+/// need), `true` when the need names a literal target.
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS), ts(optional_fields))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,6 +53,8 @@ pub struct OsGrantFinding {
     pub argument: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub via: Option<OsGrantVia>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bounded: Option<bool>,
 }
 
 /// How a finding of the finished program arose.
@@ -476,10 +480,34 @@ fn guest_needs(expr: &SExpression, out: &mut Vec<(&'static str, OsRequirement)>)
     items.iter().for_each(|item| guest_needs(item, out));
 }
 
-fn used_by_any(atom: &OsGrants, needs: &[OsRequirement]) -> bool {
-    needs.iter().any(|need| {
+/// A guest opened `declared: true` under a `kernel: { guest: [declared] }` grant may declare any `fs`, `env` or `net`
+/// entry its opener holds (the host narrows the guest's declared grants to the opener's), so each such entry is used.
+fn declared_ceiling_uses(atom: &OsGrants) -> bool {
+    !(atom.fs.is_empty() && atom.env.is_empty() && atom.net.is_empty() && atom.anchored.fs.is_empty() && atom.anchored.net.is_empty())
+}
+
+fn opens_declared_guest(expr: &SExpression) -> bool {
+    match expr {
+        SExpression::Array(items) => {
+            let declared = items.first().and_then(SExpression::as_str) == Some("program/open")
+                && match items.get(2) {
+                    Some(SExpression::Object(options)) => options.get("declared").is_some(),
+                    None => false,
+                    Some(_) => true,
+                };
+            declared || items.iter().any(opens_declared_guest)
+        }
+        SExpression::Object(fields) => fields.iter().any(|(_, value)| opens_declared_guest(value)),
+        _ => false,
+    }
+}
+
+fn used_by_any(atom: &OsGrants, needs: &[OsRequirement], declared_guest: bool) -> bool {
+    (declared_guest && declared_ceiling_uses(atom)) || needs.iter().any(|need| {
         atom.allows(need)
             || matches!(need, OsRequirement::Mem { kind: MemKind::Create, capacity: None } if atom.mem_may_create())
+            || matches!(need, OsRequirement::FsTree { root, mode } if atom.fs_tree_reachable(std::path::Path::new(root), *mode))
+            || matches!(need, OsRequirement::NetPattern { port, kinds } if atom.net_port_reachable(*port, kinds))
     })
 }
 
@@ -611,6 +639,7 @@ fn missing_call(
         app: Some(app),
         argument: None,
         via,
+        bounded: Some(!matches!(need, OsRequirement::NetPattern { .. })),
     }
 }
 
@@ -631,6 +660,7 @@ fn not_static(
         app: None,
         argument: Some(argument),
         via,
+        bounded: None,
     }
 }
 
@@ -645,6 +675,7 @@ fn unused(site: String, label: &str, orbital: Option<&str>) -> OsGrantFinding {
         app: None,
         argument: None,
         via: None,
+        bounded: None,
     }
 }
 
@@ -665,6 +696,7 @@ fn check_entries(
             app: None,
             argument: None,
             via: None,
+            bounded: None,
         });
     }
 }
@@ -683,6 +715,7 @@ fn shader_invalid(orbital: &str, source: &str, site: &str) -> Option<OsGrantFind
         app: None,
         argument: Some(2),
         via: None,
+        bounded: None,
     })
 }
 
@@ -865,12 +898,16 @@ fn concat_roots(
 /// The findings of the finished program: a config-fed `os/` target is a literal once the program is composed, so
 /// every value it can take is checked against the orbital's grants like a written one; one the pass cannot resolve
 /// is not static.
-fn finished_with_needs(schema: &OrbitalSchema) -> Result<(Vec<OsGrantFinding>, Vec<Vec<OsRequirement>>), crate::language_data::LanguageDataError> {
+fn finished_with_needs(
+    schema: &OrbitalSchema,
+) -> Result<(Vec<OsGrantFinding>, Vec<Vec<OsRequirement>>, Vec<bool>), crate::language_data::LanguageDataError> {
     let mut out = Vec::new();
     let mut needs_by_orbital: Vec<Vec<OsRequirement>> = Vec::new();
+    let mut declared_by_orbital: Vec<bool> = Vec::new();
     for (i, orbital) in schema.orbitals.iter().enumerate() {
         let grants = schema.orbital_os_grants(orbital);
         let mut needs: Vec<OsRequirement> = Vec::new();
+        let mut declared_guest = false;
         for (j, trait_ref) in orbital.traits.iter().enumerate() {
             let TraitReference::Inline(trait_def) = trait_ref else {
                 continue;
@@ -882,6 +919,7 @@ fn finished_with_needs(schema: &OrbitalSchema) -> Result<(Vec<OsGrantFinding>, V
             }
             for (effect, site) in effect_sites(trait_def, &path) {
                 program_uses(effect, &config, &mut needs);
+                declared_guest |= opens_declared_guest(effect);
                 let mut guest = Vec::new();
                 guest_needs(effect, &mut guest);
                 for (call, need) in guest {
@@ -943,6 +981,7 @@ fn finished_with_needs(schema: &OrbitalSchema) -> Result<(Vec<OsGrantFinding>, V
                                     continue;
                                 };
                                 needs.extend(found.iter().cloned());
+                                needs.extend(os_possible_uses(op, &substituted));
                                 for need in found.into_iter().filter(|need| !as_written.contains(need))
                                 {
                                     if !grants.allows(&need) {
@@ -1021,6 +1060,7 @@ fn finished_with_needs(schema: &OrbitalSchema) -> Result<(Vec<OsGrantFinding>, V
                                     }
                                 };
                             needs.extend(found.iter().cloned());
+                            needs.extend(os_possible_uses(op, &substituted));
                             for need in found.into_iter().filter(|need| !as_written.contains(need))
                             {
                                 if !grants.allows(&need) {
@@ -1037,11 +1077,12 @@ fn finished_with_needs(schema: &OrbitalSchema) -> Result<(Vec<OsGrantFinding>, V
             }
         }
         needs_by_orbital.push(needs);
+        declared_by_orbital.push(declared_guest);
     }
     for (i, orbital) in schema.orbitals.iter().enumerate() {
         if let Some(own) = &orbital.os_grants {
             for atom in own.atoms() {
-                if !used_by_any(&atom.grants, &needs_by_orbital[i]) {
+                if !used_by_any(&atom.grants, &needs_by_orbital[i], declared_by_orbital[i]) {
                     out.push(unused(
                         format!("orbitals[{i} ({})].osGrants.{}", orbital.name, atom.path),
                         &atom.label,
@@ -1053,13 +1094,14 @@ fn finished_with_needs(schema: &OrbitalSchema) -> Result<(Vec<OsGrantFinding>, V
     }
     if let Some(app) = &schema.os_grants {
         let all: Vec<OsRequirement> = needs_by_orbital.iter().flatten().cloned().collect();
+        let any_declared = declared_by_orbital.iter().any(|d| *d);
         for atom in app.atoms() {
-            if !used_by_any(&atom.grants, &all) {
+            if !used_by_any(&atom.grants, &all, any_declared) {
                 out.push(unused(format!("osGrants.{}", atom.path), &atom.label, None));
             }
         }
     }
-    Ok((out, needs_by_orbital))
+    Ok((out, needs_by_orbital, declared_by_orbital))
 }
 
 fn finished(schema: &OrbitalSchema) -> Result<Vec<OsGrantFinding>, crate::language_data::LanguageDataError> {
@@ -1071,8 +1113,8 @@ fn finished(schema: &OrbitalSchema) -> Result<Vec<OsGrantFinding>, crate::langua
 /// itself wrote on that orbital: those stay (an unused one is still reported by the final pass). The use is the
 /// final pass's own: the same per-orbital needs that `ORB_OS_GRANT_UNUSED` reads.
 pub fn prune_composed_unused_grants(schema: &mut OrbitalSchema, authored: &IndexMap<String, OsGrants>) -> Result<(), crate::language_data::LanguageDataError> {
-    let (_, needs) = finished_with_needs(schema)?;
-    for (orbital, needs) in schema.orbitals.iter_mut().zip(needs) {
+    let (_, needs, declared) = finished_with_needs(schema)?;
+    for ((orbital, needs), declared) in schema.orbitals.iter_mut().zip(needs).zip(declared) {
         let Some(own) = orbital.os_grants.as_ref() else {
             continue;
         };
@@ -1081,7 +1123,7 @@ pub fn prune_composed_unused_grants(schema: &mut OrbitalSchema, authored: &Index
         let mut dropped = false;
         for atom in own.atoms() {
             let stays = written.iter().any(|w| w.grants == atom.grants)
-                || used_by_any(&atom.grants, &needs);
+                || used_by_any(&atom.grants, &needs, declared);
             if stays {
                 kept.union(&atom.grants);
             } else {

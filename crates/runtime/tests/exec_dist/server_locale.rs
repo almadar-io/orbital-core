@@ -46,6 +46,11 @@ fn program(shown: &str) -> OrbitalSchema {
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "INIT", "effects": [["set", "@entity.seen", ["i18n/t", "App:hello"]]] }
                         ] } },
+                { "name": "Greeter2", "linkedEntity": "Pick", "dispatch": shown,
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "INIT", "effects": [["set", "@entity.seen", ["i18n/t", "App:hello"]]] }
+                        ] } },
                 { "name": "Header", "linkedEntity": "Row", "dispatch": shown,
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                         "transitions": [
@@ -351,4 +356,17 @@ fn control_a_client_kernel_in_a_locale_paints_the_same_trait_in_that_locale() {
     client.kernel().set_viewer_locale(Some("sl".to_string())).unwrap();
     let painted = client.dispatch("Greeter", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
     assert!(serde_json::to_string(&painted).unwrap().contains(r#""seen":"Zdravo""#));
+}
+
+/// G-CROSS-992: two server traits mounted together (one run each) and a routed mount read the request's locale too, with no
+/// `locale/set` bound.
+#[test]
+fn a_routed_mount_of_two_server_traits_runs_each_in_the_requests_locale() {
+    let rig = Rig::new();
+    let seeds = ["Greeter", "Greeter2"].map(|name| MountSeed { r#trait: name.to_string(), event: LifecycleEvent::Init }).to_vec();
+    let request = EventRequest { event: "INIT".to_string(), mount: Some(seeds), route: Some("/".to_string()), client_id: Some("tab-a".to_string()), locale: Some("sl".to_string()), ..Default::default() };
+    let mounted = finish(&rig.server, request);
+    assert!(mounted.success, "{:?}", mounted.error);
+    let painted = frames(&mounted);
+    assert_eq!((painted["Greeter"]["seen"].clone(), painted["Greeter2"]["seen"].clone()), (json!("Zdravo"), json!("Zdravo")));
 }

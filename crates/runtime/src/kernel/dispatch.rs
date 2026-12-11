@@ -365,6 +365,7 @@ impl crate::kernel::Turn<'_> {
             stamp.now,
         ));
         self.note_frame(trait_name, &current_state.current_state, event_name, entity_id, stamp.now);
+        let site = StepSite::enter(self, &ctx, trait_name, entity_id, follow_on);
         if let Some(view) = view {
             view.apply(&mut ctx);
         }
@@ -439,18 +440,8 @@ impl crate::kernel::Turn<'_> {
             ctx.set_state(Value::string(new_state.clone()));
             ctx.from_state = Some(std::sync::Arc::from(current_state.current_state.as_str()));
             ctx.to_state = Some(std::sync::Arc::from(new_state.as_str()));
-            *self.scratch().step_site.write() = Some((trait_name.to_string(), follow_on));
-            *self.scratch().step_frame.write() = Some(entity_id.to_string());
-            let ledger = ctx.step_role().ledger.clone();
-            if let Some(step) = &ledger {
-                crate::resumable::IoPort::stamp_step_owner(step.as_ref(), Some((trait_name, entity_id)));
-            }
             let traced = self.execute_effects_traced(result.effects(), &ctx, Some(trait_name));
-            if let Some(step) = &ledger {
-                crate::resumable::IoPort::stamp_step_owner(step.as_ref(), None);
-            }
-            *self.scratch().step_site.write() = None;
-            *self.scratch().step_frame.write() = None;
+            drop(site);
             let (effect_results, captured_entity_data, effect_runs, failure, scopes) = traced?;
             drop(unit_steps);
 
@@ -676,5 +667,34 @@ impl Drop for Replay<'_, '_> {
         } else {
             self.turn.return_unmoved(&commit);
         }
+    }
+}
+
+/// The trait and row a step runs for, set from the first ask the step can make (its entity read and guards) to the end
+/// of its effects, so a recorded step and its replay key every keyed ask on the same site (G-ORBITAL-CORE-327).
+struct StepSite<'a, 'k> {
+    turn: &'a crate::kernel::Turn<'k>,
+    ledger: Option<Arc<dyn orbital_core_eval::evaluator::context::StepLedgerRef>>,
+}
+
+impl<'a, 'k> StepSite<'a, 'k> {
+    fn enter(turn: &'a crate::kernel::Turn<'k>, ctx: &orbital_core_eval::evaluator::context::BindingContext, trait_name: &str, entity_id: &str, follow_on: bool) -> Self {
+        *turn.scratch().step_site.write() = Some((trait_name.to_string(), follow_on));
+        *turn.scratch().step_frame.write() = Some(entity_id.to_string());
+        let ledger = ctx.step_role().ledger.clone();
+        if let Some(step) = &ledger {
+            crate::resumable::IoPort::stamp_step_owner(step.as_ref(), Some((trait_name, entity_id)));
+        }
+        Self { turn, ledger }
+    }
+}
+
+impl Drop for StepSite<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(step) = &self.ledger {
+            crate::resumable::IoPort::stamp_step_owner(step.as_ref(), None);
+        }
+        *self.turn.scratch().step_site.write() = None;
+        *self.turn.scratch().step_frame.write() = None;
     }
 }

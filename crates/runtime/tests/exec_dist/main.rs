@@ -17,6 +17,7 @@ mod client_leg_parity;
 mod client_leg_first_step;
 mod leg_dispatch_memory;
 mod client_wildcard_server_listen;
+mod client_async_answer_chain;
 mod embed_fold_follow_on;
 mod embed_host_posting;
 mod fold_host_ran_listeners;

@@ -305,7 +305,16 @@ impl RuntimeKernel {
                 }
             }
         }
-        next.identity_fields = Arc::new(crate::entity_access::identity_fields_of(next.entity_definitions.values().map(|def| &**def)));
+        let expected: Vec<&orbital_core_base::schema::ExpectDeclaration> = schema
+            .orbitals
+            .iter()
+            .chain(next.schemas.values().flat_map(|registered| registered.orbitals.iter()))
+            .flat_map(|orbital| orbital.expects.iter().flatten())
+            .collect();
+        next.identity_fields = Arc::new(crate::entity_access::identity_fields_expecting(
+            next.entity_definitions.values().map(|def| &**def),
+            expected.iter().copied(),
+        ));
         {
             let defs = Arc::clone(&next.entity_definitions);
             let defaults = Arc::make_mut(&mut next.entity_defaults);

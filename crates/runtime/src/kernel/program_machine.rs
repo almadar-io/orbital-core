@@ -345,6 +345,11 @@ pub struct StepSeeds {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(all(test, feature = "ts-export"), ts(type = "{ [key in string]: string }"))]
     pub credentials: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Rows of the entities the program only expects (entity name to rows), written to the replay's store before the
+    /// event runs, so the kernel's own `@held` derivation for the step's identity reads them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(all(test, feature = "ts-export"), ts(type = "{ [key in string]: JsonValue }"))]
+    pub held: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 fn present_or_null<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>

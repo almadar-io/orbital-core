@@ -1270,6 +1270,54 @@ pub fn identity_fields_of<'a>(defs: impl Iterator<Item = &'a EntityDefinition> +
     .collect()
 }
 
+/// [`identity_fields_of`] over `defs` and over the entities the programs only expect: an `expects entity <Name> { .. }`
+/// of a name no definition in `defs` declares contributes its declared shape the same way, and an
+/// `expects entity <Name> [identity]` names the identity entity when no definition does. An atom replayed alone
+/// declares `Person [identity]` and `ChannelMember` only as expectations, and `@held` reads them all the same.
+pub fn identity_fields_expecting<'a>(
+    defs: impl Iterator<Item = &'a EntityDefinition> + Clone,
+    expects: impl Iterator<Item = &'a orbital_core_base::schema::ExpectDeclaration> + Clone,
+) -> HashMap<String, String> {
+    use orbital_core_base::schema::ExpectDeclaration;
+    let identity = defs
+        .clone()
+        .find(|def| def.identity)
+        .map(|def| def.name.as_str())
+        .or_else(|| expects.clone().find_map(|e| match e {
+            ExpectDeclaration::Identity { name: Some(name), .. } => Some(name.as_str()),
+            _ => None,
+        }));
+    let Some(identity) = identity else { return HashMap::new() };
+    let relation_to_identity = |fields: &[orbital_core_base::schema::types::FieldDefinition]| {
+        let mut related = fields.iter().filter(|field| {
+            field.intrinsic != Some(true) && field.relation.as_ref().is_some_and(|relation| relation.entity == identity)
+        });
+        let field = related.next()?;
+        if related.next().is_some() {
+            return None;
+        }
+        field.name.clone()
+    };
+    let mut out: HashMap<String, String> = defs
+        .clone()
+        .filter_map(|def| Some((def.name.clone(), relation_to_identity(&def.fields)?)))
+        .collect();
+    for expected in expects {
+        let (name, shape) = match expected {
+            ExpectDeclaration::Entity { name, shape: Some(shape), .. } => (name, shape),
+            ExpectDeclaration::Identity { name: Some(name), shape: Some(shape), .. } => (name, shape),
+            _ => continue,
+        };
+        if defs.clone().any(|def| &def.name == name) {
+            continue;
+        }
+        if let Some(field) = relation_to_identity(shape) {
+            out.insert(name.clone(), field);
+        }
+    }
+    out
+}
+
 /// The directives of `policies` an `operation` evaluates: `@read` for a read, `@create` for a create, `@update` for an
 /// update, both for an upsert, `@delete` for a delete.
 pub fn directives_of(policies: &EntityAccessPolicies, operation: PersistOperation) -> Vec<&Value> {

@@ -881,3 +881,11 @@ fn call_facts_set_outside_a_step_on_one_run_are_not_another_runs() {
     assert_eq!(port.view_in(None, other).scratch().substrate_key.lock().clone(), None, "another run's call facts leaked into this one's asks");
     assert_eq!(port.view_in(None, mine).scratch().substrate_key.lock().clone(), Some("k".to_string()));
 }
+
+#[test]
+fn control_g_orbital_core_327_an_ask_before_the_owner_stamp_keys_apart_from_one_after_it() {
+    let port = scoped_port();
+    let unstamped = step_key(&port, None);
+    let stamped = step_key(&port, Some(("MembersDevPersonas", "")));
+    assert_ne!(unstamped, stamped, "dispatch stamps the owner before the entity read and guards so record and replay agree");
+}

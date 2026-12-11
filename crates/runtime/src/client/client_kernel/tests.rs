@@ -3455,6 +3455,24 @@ fn a_ported_viewer_change_mounts_the_open_page_again() {
     assert_eq!(seeds_mounted(&outs), ["ListTrait"], "the page runs from the top: {outs:?}");
 }
 
+/// G-ORB-668 (EXEC-DIST-18): a persona switch or an ended session changes the viewer; the page it enters again runs its
+/// `INIT` with the params the page was mounted with, as on its first mount.
+#[test]
+fn g_orb_668_a_ported_viewer_change_mounts_a_parameterised_page_again_with_its_params() {
+    let port = routed_port();
+    port.post(navigate("/notes/42"));
+    port.run(0);
+    taken(&port);
+    port.post(ClientIn::ViewerChanged);
+    port.run(0);
+    let outs = taken(&port);
+    let mut id = ValueMap::default();
+    id.insert("id".into(), Value::string("42"));
+    assert_eq!(pages_opened(&outs), [(Some("DetailPage".to_string()), HistoryStep::Keep, Value::object(id))], "{outs:?}");
+    let painted = serde_json::to_string(&outs.iter().find_map(|out| if let ClientOut::Mounted { seeds, .. } = out { Some(seeds.clone()) } else { None })).unwrap();
+    assert!(painted.contains("\"title\":\"42\""), "the second INIT carries the route params: {painted}");
+}
+
 /// The host's own sign-in route is no program page: the port names it so, mounts nothing, and back leaves it.
 #[test]
 fn a_ported_navigate_to_the_host_sign_in_route_names_the_hosts_screen() {

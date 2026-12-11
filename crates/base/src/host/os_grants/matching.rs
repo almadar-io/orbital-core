@@ -145,7 +145,12 @@ pub(super) fn relative_glob_reaches_under(glob: &str, root: &[String]) -> bool {
     if !valid_relative(glob) {
         return false;
     }
-    let mut pattern: &[&str] = &glob.split('/').filter(|s| !s.is_empty() && *s != ".").collect::<Vec<_>>();
+    let pattern: Vec<&str> = glob.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+    pattern_reaches_under(&pattern, root)
+}
+
+/// Whether the glob segments `pattern` can match some path strictly under the directory segments `root`.
+fn pattern_reaches_under(mut pattern: &[&str], root: &[String]) -> bool {
     for segment in root {
         match pattern.split_first() {
             Some((&"**", _)) => return true,
@@ -318,6 +323,28 @@ impl OsGrants {
         })
     }
 
+    #[cfg(feature = "std")]
+    /// Whether some grant of `mode` can match a path under the directory `root`: what a call whose path is computed
+    /// beneath `root` may use, so no such grant is unused. A grant anchored at the home or start directory, or
+    /// at `cwd`, is placed by the host, so it is taken as reaching. Read by the unused-grant analysis only.
+    pub fn fs_tree_reachable(&self, root: &Path, mode: FsMode) -> bool {
+        let Some((anchor, segments)) = anchored_segments(root) else {
+            return false;
+        };
+        self.anchored.fs.iter().any(|g| g.modes.contains(&mode))
+            || self.fs.iter().any(|g| {
+                g.modes.contains(&mode)
+                    && match anchor_of(&g.glob) {
+                        Some((Anchor::Root, rest)) if anchor == Anchor::Root => {
+                            let pattern: Vec<&str> = rest.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+                            !pattern.contains(&"..") && pattern_reaches_under(&pattern, &segments)
+                        }
+                        Some((glob_anchor, _)) => glob_anchor != Anchor::Root,
+                        None => false,
+                    }
+            })
+    }
+
     /// The one-grant set that matches exactly what `glob` matches, for reading.
     pub fn read_matcher(glob: &str) -> OsGrants {
         OsGrants {
@@ -365,6 +392,13 @@ impl OsGrants {
                 && matches!(&g.host, NetPart::Anchor(GrantAnchor::Env(_)))
                 && matches!(&g.port, NetPart::Literal(text) if text.parse::<u16>().ok() == Some(port))
         })
+    }
+
+    /// Whether any net entry of one of `kinds` sits at `port`, literal host or pattern: a call whose host is chosen per
+    /// call may connect to any of them, so none is unused. Read by the unused-grant analysis only.
+    pub fn net_port_reachable(&self, port: u16, kinds: &[NetKind]) -> bool {
+        self.net.iter().any(|g| kinds.iter().any(|k| g.kinds.contains(k)) && split_target(&g.target).is_some_and(|(_, p)| p == port))
+            || self.net_pattern_allows(port, kinds)
     }
 
     /// Whether a grant of `kind` at `port` is the very host pattern `pattern`: what covers a call whose literal host is

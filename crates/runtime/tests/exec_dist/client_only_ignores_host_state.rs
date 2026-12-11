@@ -822,6 +822,46 @@ fn control_a_host_state_for_an_awaited_trait_the_host_ran_from_the_clients_state
     assert_eq!(k.program_turn().get_state("Delete", None).map(|s| s.current_state).as_deref(), Some("idle"));
 }
 
+fn repaint_of(trait_name: &str) -> orbital_core_runtime::effects::response::ClientEffectByTrait {
+    orbital_core_runtime::effects::response::ClientEffectByTrait {
+        trait_name: trait_name.to_string(),
+        effect: orbital_core_base::client_effect::ClientEffect::RenderUi { slot: "main".to_string(), config: None },
+        event: None,
+        from_state: None,
+        callsite_payload: None,
+        repaint: None,
+    }
+}
+
+/// G-CROSS-1105, EXEC-DIST-4 under P-071: the browser never steps a server trait, so the host's repaint of it is its own and is kept.
+#[test]
+fn a_server_traits_repaint_is_kept_because_the_browser_never_stepped_it() {
+    let k = confirm_kernel_as("server");
+    let payload: Value = from_json_value(&json!({ "id": "c1" })).unwrap();
+    k.program_turn().dispatch_with_server_leg("crm", "Delete", None, "REQUEST", payload, None).unwrap();
+    assert_ne!(k.program_turn().get_state("Delete", None).map(|s| s.current_state).as_deref(), Some("confirming"));
+    let report = EventResponse {
+        success: true,
+        transitions: Some(vec![persistor_hop()]),
+        client_effects_by_trait: Some(vec![repaint_of("Delete")]),
+        ..EventResponse::default()
+    };
+    assert!(!k.program_turn().stale_host_paints(&report).contains(&0));
+}
+
+#[test]
+fn control_a_host_repaint_with_no_step_list_is_not_stale() {
+    let k = confirm_kernel_as("server");
+    let payload: Value = from_json_value(&json!({ "id": "c1" })).unwrap();
+    k.program_turn().dispatch_with_server_leg("crm", "Delete", None, "REQUEST", payload, None).unwrap();
+    let report = EventResponse {
+        success: true,
+        client_effects_by_trait: Some(vec![repaint_of("Delete")]),
+        ..EventResponse::default()
+    };
+    assert!(k.program_turn().stale_host_paints(&report).is_empty());
+}
+
 fn host_kernel() -> Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "opt",
