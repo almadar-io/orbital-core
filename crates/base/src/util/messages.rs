@@ -573,6 +573,18 @@ pub fn check_catalogs(
     issues
 }
 
+/// Every catalog key `schema` names as written: each literal `i18n/t` key and each `MessageKey` knob literal. A key
+/// read through a binding was written as one of these where it was declared.
+pub fn used_message_keys(schema: &crate::schema::OrbitalSchema) -> std::collections::BTreeSet<String> {
+    let mut keys: std::collections::BTreeSet<String> = config_message_keys(schema).into_iter().collect();
+    if let Ok(program) = serde_json::to_value(schema) {
+        let (mut calls, mut issues) = (Vec::new(), Vec::new());
+        collect_calls(&program, "", &mut calls, &mut issues);
+        keys.extend(calls.into_iter().map(|call| call.key).filter(|key| !key.starts_with('@')));
+    }
+    keys
+}
+
 #[cfg(test)]
 mod catalog_tests {
     use super::*;
@@ -758,6 +770,27 @@ mod catalog_tests {
         assert!(json.contains(r#""default":"not a key""#), "control: a string knob is untouched: {json}");
         assert!(json.contains(r#""default":"@config.label""#), "control: a binding is untouched: {json}");
         assert!(json.contains(r#""id":{"type":"unknown","default":"begin"}"#), "control: an untyped wiring is untouched: {json}");
+    }
+
+    #[test]
+    fn the_keys_a_program_uses_are_its_literal_calls_and_its_knob_literals() {
+        let mut schema = knob_schema();
+        assert!(qualify_config_message_keys(&mut schema, "panel").is_empty());
+        let crate::schema::TraitReference::Inline(own) = &mut schema.orbitals[0].traits[0] else { panic!("an inline trait") };
+        let own = std::sync::Arc::make_mut(own);
+        own.state_machine = from_json_value(&json!({ "states": [{ "name": "idle", "isInitial": true }], "events": [], "transitions": [
+            { "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": "typography",
+              "content": ["i18n/t", "panel:hero.title"], "hint": ["i18n/t", "@config.label"] }]] }] })).expect("machine");
+        let keys: Vec<String> = used_message_keys(&schema).into_iter().collect();
+        assert_eq!(keys, vec!["panel:begin", "panel:hero.title", "panel:season.spring", "panel:spring", "panel:summer", "panel:title"]);
+    }
+
+    #[test]
+    fn control_a_program_with_no_calls_and_no_key_knobs_uses_no_key() {
+        let schema: crate::schema::OrbitalSchema = from_json_value(&json!({ "name": "bare", "orbitals": [{ "name": "Bare",
+            "entity": { "name": "BareView", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] }, "traits": [] }] }))
+            .expect("schema");
+        assert!(used_message_keys(&schema).is_empty());
     }
 
     #[test]
