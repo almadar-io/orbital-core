@@ -1037,6 +1037,32 @@ mod agent_ports {
     }
 
     #[test]
+    fn a_forked_session_reads_the_registered_traits_and_its_own_running_instances() {
+        let fixture: Json = from_json_str(VECTORS).unwrap();
+        let parent = RuntimeKernel::new(
+            RuntimeEnvironment::Server,
+            Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+            KernelConfig::default(),
+        );
+        parent
+            .register_schema(schema_with(&fixture, json!(["program/inputs", { "stats": true }, options()])))
+            .unwrap();
+        parent.program_turn().dispatch("Chat", None, "GO", Value::Null).unwrap();
+        let fork = parent
+            .fork_session(Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default())
+            .unwrap();
+        fork.program_turn().dispatch("Chat", None, "GO", Value::Null).unwrap();
+        let read = |kernel: &RuntimeKernel| {
+            norm(serde_json::to_value(&kernel.program_turn().snapshot_trait("Chat", None).entity).unwrap()["got"].clone())["value"]["stats"].clone()
+        };
+        let (parent_stats, fork_stats) = (read(&parent), read(&fork));
+        assert!(parent_stats["registeredTraits"].as_f64().unwrap() > 0.0, "{parent_stats}");
+        assert_eq!(fork_stats["registeredTraits"], parent_stats["registeredTraits"]);
+        assert_eq!(fork_stats["registeredSchemas"], parent_stats["registeredSchemas"]);
+        assert!(fork_stats["activeInstances"].as_f64().unwrap() > 0.0, "{fork_stats}");
+    }
+
+    #[test]
     fn program_inputs_answers_the_orbitals_running_states_and_the_counters() {
         let fixture: Json = from_json_str(VECTORS).unwrap();
         let (state, got) = run_hosted(
@@ -1060,6 +1086,8 @@ mod agent_ports {
             "{result}"
         );
         assert_eq!(result["stats"]["registeredSchemas"], 1);
+        assert!(result["stats"]["registeredTraits"].as_f64().unwrap() > 0.0, "{result}");
+        assert!(result["stats"]["activeInstances"].as_f64().unwrap() > 0.0, "{result}");
         let (state, unknown) = run_hosted(
             &fixture,
             json!(["program/inputs", { "state": "Nowhere" }, options()]),

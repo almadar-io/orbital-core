@@ -250,10 +250,11 @@ pub struct ReseedPlan {
 
 /// The mounts that revive a session the host ended: what the client mounted on the refused orbital with the frames it
 /// holds, else what it mounted on every orbital, else an empty `$MOUNT` of the route it last opened.
-pub fn plan_reseed(embedded: &crate::embed::EmbeddedKernel, held: &SessionHeld) -> ReseedPlan {
+pub fn plan_reseed(embedded: &crate::embed::EmbeddedKernel, held: &SessionHeld, topology: HostTopology) -> ReseedPlan {
+    let stateful = topology == HostTopology::HoldsCircuitState;
     let record = embedded.reseed_record();
     let revive = |mounted: &MountedOrbital| {
-        let mut leg = embedded.reseed_leg(&mounted.seeds, held.entity_id.as_deref());
+        let mut leg = embedded.reseed_leg_for(&mounted.seeds, held.entity_id.as_deref(), stateful);
         leg.payload = mounted.payload.clone().filter(|payload| !payload.is_null());
         leg.route = mounted.route.clone();
         leg.crumb = mounted.crumb.clone();
@@ -316,9 +317,9 @@ pub mod plans {
     }
 
     /// What to post when the host refuses a leg with `SESSION_ENDED` (`SessionHeld` JSON).
-    pub fn reseed(embedded: &crate::embed::EmbeddedKernel, held_json: &str) -> Result<ReseedPlan, String> {
+    pub fn reseed(embedded: &crate::embed::EmbeddedKernel, held_json: &str, topology: HostTopology) -> Result<ReseedPlan, String> {
         let held: SessionHeld = read(held_json, "session held")?;
-        Ok(plan_reseed(embedded, &held))
+        Ok(plan_reseed(embedded, &held, topology))
     }
 
     /// The `$FRAMES` request for a host that numbered `session`'s frames past version `since`.
@@ -330,6 +331,12 @@ pub mod plans {
 /// Abstract event transport. `Send + Sync` so the desktop/game clients can move an
 /// `Arc<dyn ServerBridge>` into their background request thread.
 pub trait ServerBridge: Send + Sync {
+    /// Bind `user` as the identity this bridge's requests run as, for a replayed step's render (EXEC-STEP-7). A bridge
+    /// whose server holds the identity elsewhere refuses rather than rendering as the anonymous viewer.
+    fn hold_replay_identity(&self, _user: Value) -> Result<(), String> {
+        Err("this bridge cannot run requests as a replay identity".to_string())
+    }
+
     /// Tell the host the program this client runs and learn from its answer whether it holds the circuit state. A bridge
     /// whose requests run in this process carries the state on every leg.
     fn register(&self, _schema: &orbital_core_base::schema::types::OrbitalSchema) -> Result<HostTopology, BridgeError> {
@@ -530,6 +537,8 @@ pub struct KernelBridge {
     /// egress, as `orbital-server` does; without one an ask fails as having no host.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     host: Option<std::sync::Arc<crate::native_host::NativeHost>>,
+    /// The identity a replayed step runs its requests as, held until the bridge is dropped.
+    replay_identity: std::sync::Mutex<Option<crate::kernel::ReplayIdentity>>,
 }
 
 impl KernelBridge {
@@ -555,6 +564,7 @@ impl KernelBridge {
             entities,
             #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
             host: None,
+            replay_identity: std::sync::Mutex::new(None),
         })
     }
 
@@ -584,16 +594,19 @@ impl KernelBridge {
     /// else straight through with no host.
     fn run(
         &self,
+        locale: Option<&str>,
         hosted: impl FnOnce() -> PostedStart,
-        bare: impl FnOnce() -> Result<crate::resumable::DispatchOutcomes, crate::kernel::KernelError>,
+        bare: impl FnOnce(&crate::kernel::Turn<'_>) -> Result<crate::resumable::DispatchOutcomes, crate::kernel::KernelError>,
     ) -> Result<crate::resumable::DispatchOutcomes, BridgeError> {
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         if let Some(host) = &self.host {
-            return self.post_hosted(host, hosted()).map_err(|e| BridgeError::Server(e.to_string()));
+            return self.post_hosted(host, hosted(), locale).map_err(|e| BridgeError::Server(e.to_string()));
         }
         #[cfg(target_arch = "wasm32")]
         let _ = hosted;
-        bare().map_err(|e| BridgeError::Server(e.to_string()))
+        let turn = self.kernel.program_turn();
+        let _locale = locale.map(|locale| turn.enter_locale(Some(locale))).transpose().map_err(|e| BridgeError::Server(e.to_string()))?;
+        bare(&turn).map_err(|e| BridgeError::Server(e.to_string()))
     }
 
     /// One dispatch posted to the program's mailbox as its process's message; each ask its turn parks on is answered by
@@ -603,6 +616,7 @@ impl KernelBridge {
         &self,
         host: &crate::native_host::NativeHost,
         posted: PostedStart,
+        locale: Option<&str>,
     ) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
         use crate::kernel::viewer_dispatch::{HostWait, PostTo, ViewerDispatch};
         let kernel = &self.kernel;
@@ -610,7 +624,7 @@ impl KernelBridge {
             .host_token()
             .ok_or_else(|| crate::kernel::KernelError::Internal("the bridge's kernel has no host runner to park a dispatch's host asks under".to_string()))?;
         let PostedStart { start, named, route } = posted;
-        let mut dispatch = ViewerDispatch::new(None, None, start).asked_by_host(token);
+        let mut dispatch = ViewerDispatch::new(None, None, start).asked_by_host(token).in_locale(locale);
         if let Some((trait_name, event)) = named.as_ref() {
             dispatch = dispatch.naming(trait_name, event);
         }
@@ -662,6 +676,47 @@ impl KernelBridge {
             .unwrap_or_default()
     }
 
+    /// One event as a request carrying `locale` runs it (EXEC-SEED-1): the viewer's locale reads in every step; a request
+    /// that names none runs in the first declared.
+    fn send_event_in(
+        &self,
+        orbital: &str,
+        event: &str,
+        entity_id: Option<&str>,
+        trait_name: Option<&str>,
+        payload: Value,
+        locale: Option<&str>,
+    ) -> Result<EventResponse, BridgeError> {
+        let turn = self.kernel.program_turn();
+        let Some(trait_name) = trait_name.map(str::to_string) else {
+            return self.send_discovered_event(orbital, event, entity_id, payload, locale);
+        };
+        // Full cross-trait dispatch: the target trait plus every trait that listens for
+        // this event (and any it emits) — so a button's CREATE reaches the modal trait
+        // that listens for it. `dispatch` is the canonical fan-out in orbital-core.
+        let outcomes = self.run(
+            locale,
+            || {
+                let (named, entity_id, event, payload) = (trait_name.clone(), entity_id.map(str::to_string), event.to_string(), payload.clone());
+                PostedStart::of(Some((trait_name.clone(), event.clone())), None, move |turn| turn.start_dispatch(&named, entity_id.as_deref(), &event, payload, None, None))
+            },
+            |turn| turn.dispatch(&trait_name, entity_id, event, payload.clone()),
+        )?;
+        let response = turn.response_for(&outcomes, &trait_name, event);
+        tracing::debug!(
+            target: orbital_core_base::logging::ns::BRIDGE,
+            orbital = %orbital,
+            trait_name = %trait_name,
+            event = %event,
+            traits_fired = outcomes.len(),
+            success = response.success,
+            data_types = ?response.data.as_ref().map(|d| d.keys().collect::<Vec<_>>()).unwrap_or_default(),
+            client_effects = response.client_effects_by_trait.as_ref().map_or(0, |e| e.len()),
+            "bridge:event",
+        );
+        Ok(response)
+    }
+
     /// A request that names no trait: every trait of `orbital` whose held state handles the event
     /// runs it (the server route's discovery); none handling it is a `no-dispatchable-traits`
     /// rejection.
@@ -671,6 +726,7 @@ impl KernelBridge {
         event: &str,
         entity_id: Option<&str>,
         payload: Value,
+        locale: Option<&str>,
     ) -> Result<EventResponse, BridgeError> {
         let turn = self.kernel.program_turn();
         let candidates = self.orbital_traits(orbital);
@@ -680,11 +736,12 @@ impl KernelBridge {
             Vec::new()
         } else {
             self.run(
+                locale,
                 || {
                 let (handlers, entity_id, event, payload) = (handlers.clone(), entity_id.map(str::to_string), event.to_string(), payload.clone());
                 PostedStart::of(None, None, move |turn| turn.start_dispatch_each(&handlers, entity_id.as_deref(), &event, payload, None, None))
             },
-                || self.kernel.program_turn().dispatch_each(&handlers, entity_id, event, payload.clone()),
+                |turn| turn.dispatch_each(&handlers, entity_id, event, payload.clone()),
             )?
         };
         Ok(EventResponse::from_discovery(&outcomes, &handlers, event, held))
@@ -692,6 +749,12 @@ impl KernelBridge {
 }
 
 impl ServerBridge for KernelBridge {
+    fn hold_replay_identity(&self, user: Value) -> Result<(), String> {
+        let held = self.kernel.program_turn().hold_replay_identity(user)?;
+        *self.replay_identity.lock().map_err(|_| "the replay identity lock is poisoned".to_string())? = Some(held);
+        Ok(())
+    }
+
     fn resolve_rows(&self, reference: &RowSetRef) -> Result<RowPage, BridgeError> {
         let turn = self.kernel.program_turn();
         turn.resolve_rows(reference).map_err(BridgeError::Server)
@@ -706,22 +769,24 @@ impl ServerBridge for KernelBridge {
     ) -> Result<EventResponse, BridgeError> {
         let turn = self.kernel.program_turn();
         let Some(seeds) = request.mount.as_ref().filter(|seeds| !seeds.is_empty() || request.route.is_some()) else {
-            return self.send_event_with_options(
+            return self.send_event_in(
                 orbital,
                 &request.event,
                 request.entity_id.as_deref(),
                 request.target_trait.as_deref(),
                 request.payload.clone().unwrap_or(Value::Null),
+                request.locale.as_deref(),
             );
         };
         let entity_id = request.entity_id.as_deref();
         let payload = request.payload.clone().unwrap_or(Value::Null);
         let outcomes = self.run(
+            request.locale.as_deref(),
             || {
                 let (route, crumb, seeds, entity_id, payload) = (request.route.clone(), request.crumb.clone(), seeds.clone(), entity_id.map(str::to_string), payload.clone());
                 PostedStart::of(None, request.route.clone(), move |turn| turn.start_dispatch_route_mount_crumbed(route.as_deref(), crumb.as_deref(), &seeds, entity_id.as_deref(), payload))
             },
-            || self.kernel.program_turn().dispatch_route_mount_crumbed(request.route.as_deref(), request.crumb.as_deref(), seeds, entity_id, payload.clone()),
+            |turn| turn.dispatch_route_mount_crumbed(request.route.as_deref(), request.crumb.as_deref(), seeds, entity_id, payload.clone()),
         )?;
         let (seed_trait, seed_event) = seeds.first().map(|seed| (seed.r#trait.as_str(), seed.event.as_str())).unwrap_or(("", request.event.as_str()));
         let mut response = EventResponse::from_process_results(&outcomes, seed_trait, seed_event);
@@ -737,33 +802,7 @@ impl ServerBridge for KernelBridge {
         trait_name: Option<&str>,
         payload: Value,
     ) -> Result<EventResponse, BridgeError> {
-        let turn = self.kernel.program_turn();
-        let Some(trait_name) = trait_name.map(str::to_string) else {
-            return self.send_discovered_event(orbital, event, entity_id, payload);
-        };
-        // Full cross-trait dispatch: the target trait plus every trait that listens for
-        // this event (and any it emits) — so a button's CREATE reaches the modal trait
-        // that listens for it. `dispatch` is the canonical fan-out in orbital-core.
-        let outcomes = self.run(
-            || {
-                let (named, entity_id, event, payload) = (trait_name.clone(), entity_id.map(str::to_string), event.to_string(), payload.clone());
-                PostedStart::of(Some((trait_name.clone(), event.clone())), None, move |turn| turn.start_dispatch(&named, entity_id.as_deref(), &event, payload, None, None))
-            },
-            || self.kernel.program_turn().dispatch(&trait_name, entity_id, event, payload.clone()),
-        )?;
-        let response = turn.response_for(&outcomes, &trait_name, event);
-        tracing::debug!(
-            target: orbital_core_base::logging::ns::BRIDGE,
-            orbital = %orbital,
-            trait_name = %trait_name,
-            event = %event,
-            traits_fired = outcomes.len(),
-            success = response.success,
-            data_types = ?response.data.as_ref().map(|d| d.keys().collect::<Vec<_>>()).unwrap_or_default(),
-            client_effects = response.client_effects_by_trait.as_ref().map_or(0, |e| e.len()),
-            "bridge:event",
-        );
-        Ok(response)
+        self.send_event_in(orbital, event, entity_id, trait_name, payload, None)
     }
 
     fn seed_trait(

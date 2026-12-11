@@ -3143,6 +3143,224 @@
       }
     ]
   },
+  "push-frames-gap-resync": {
+    "carrying": [
+      {
+        "answers": [
+          null,
+          {
+            "emittedEvents": [],
+            "states": {},
+            "success": true,
+            "transitioned": false
+          },
+          {
+            "emittedEvents": [],
+            "states": {},
+            "success": true,
+            "transitioned": false
+          }
+        ],
+        "flights": [
+          0
+        ],
+        "folds": [
+          {
+            "applied": [],
+            "hostPaints": [],
+            "response": {
+              "emittedEvents": [],
+              "states": {},
+              "success": true,
+              "transitioned": false
+            },
+            "resync": {
+              "session": "tab",
+              "since": 0
+            },
+            "serverLegs": [],
+            "surfaced": []
+          },
+          {
+            "applied": [],
+            "hostPaints": [],
+            "response": {
+              "emittedEvents": [],
+              "states": {},
+              "success": true,
+              "transitioned": false
+            },
+            "serverLegs": [],
+            "surfaced": []
+          },
+          {
+            "applied": [],
+            "hostPaints": [],
+            "response": {
+              "emittedEvents": [],
+              "states": {},
+              "success": true,
+              "transitioned": false
+            },
+            "serverLegs": [],
+            "surfaced": []
+          }
+        ],
+        "kind": "push",
+        "orbital": "Board",
+        "request": {
+          "clientId": "tab",
+          "event": "LOAD",
+          "targetTrait": "Fetcher"
+        },
+        "reseedLegs": [],
+        "response": {
+          "emittedEvents": [],
+          "states": {},
+          "success": true,
+          "transitioned": true
+        },
+        "sent": [
+          {
+            "orbital": "Board",
+            "request": {
+              "clientId": "tab",
+              "event": "$FRAMES",
+              "framesProtocol": 2,
+              "framesSince": 0
+            }
+          },
+          {
+            "orbital": "Board",
+            "request": {
+              "clientId": "tab",
+              "event": "$MOUNT",
+              "framesProtocol": 2,
+              "mount": []
+            }
+          },
+          {
+            "orbital": "Board",
+            "request": {
+              "clientId": "tab",
+              "event": "$FRAMES",
+              "framesProtocol": 2,
+              "framesSince": 0
+            }
+          }
+        ],
+        "statefulLegs": []
+      }
+    ],
+    "stateful": [
+      {
+        "answers": [
+          null,
+          {
+            "emittedEvents": [],
+            "states": {},
+            "success": true,
+            "transitioned": false
+          },
+          {
+            "emittedEvents": [],
+            "states": {},
+            "success": true,
+            "transitioned": false
+          }
+        ],
+        "flights": [
+          0
+        ],
+        "folds": [
+          {
+            "applied": [],
+            "hostPaints": [],
+            "response": {
+              "emittedEvents": [],
+              "states": {},
+              "success": true,
+              "transitioned": false
+            },
+            "resync": {
+              "session": "tab",
+              "since": 0
+            },
+            "serverLegs": [],
+            "surfaced": []
+          },
+          {
+            "applied": [],
+            "hostPaints": [],
+            "response": {
+              "emittedEvents": [],
+              "states": {},
+              "success": true,
+              "transitioned": false
+            },
+            "serverLegs": [],
+            "surfaced": []
+          },
+          {
+            "applied": [],
+            "hostPaints": [],
+            "response": {
+              "emittedEvents": [],
+              "states": {},
+              "success": true,
+              "transitioned": false
+            },
+            "serverLegs": [],
+            "surfaced": []
+          }
+        ],
+        "kind": "push",
+        "orbital": "Board",
+        "request": {
+          "clientId": "tab",
+          "event": "LOAD",
+          "targetTrait": "Fetcher"
+        },
+        "reseedLegs": [],
+        "response": {
+          "emittedEvents": [],
+          "states": {},
+          "success": true,
+          "transitioned": true
+        },
+        "sent": [
+          {
+            "orbital": "Board",
+            "request": {
+              "clientId": "tab",
+              "event": "$FRAMES",
+              "framesProtocol": 2,
+              "framesSince": 0
+            }
+          },
+          {
+            "orbital": "Board",
+            "request": {
+              "clientId": "tab",
+              "event": "$MOUNT",
+              "framesProtocol": 2,
+              "mount": []
+            }
+          },
+          {
+            "orbital": "Board",
+            "request": {
+              "clientId": "tab",
+              "event": "$FRAMES",
+              "framesProtocol": 2,
+              "framesSince": 0
+            }
+          }
+        ],
+        "statefulLegs": []
+      }
+    ]
+  },
   "setup-browser-draft-and-run-button": {
     "carrying": [
       {

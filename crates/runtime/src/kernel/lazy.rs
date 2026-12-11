@@ -184,7 +184,9 @@ impl RuntimeKernel {
             orbital_core_base::protocols::protocol_after_preflight(protocol)
                 .is_some_and(|spec| spec.side != orbital_core_base::protocols::ProtocolSide::Client)
         });
-        if serves_endpoint || page.traits.iter().any(|t| t.background_ticks) {
+        // A host that reads each lazy file when its page opens (a client port) has none to boot: the server runs it.
+        let host_reads = self.lazy.source.read().as_ref().is_some_and(|source| !source.reads_in_place());
+        if !host_reads && (serves_endpoint || page.traits.iter().any(|t| t.background_ticks)) {
             boot.push(page.orbital.clone());
         }
         let places = if page.protocol.is_none() { page.places.clone() } else { Vec::new() };
@@ -925,6 +927,15 @@ mod tests {
             .fork_session(Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default())
             .unwrap();
         assert_eq!(fan_out(&fork), fan_out(&parent));
+    }
+
+    #[test]
+    fn a_client_port_registers_a_program_whose_lazy_page_ticks_in_the_background_and_keeps_it_pending() {
+        let kernel = bare_kernel();
+        kernel.set_lazy_source(Arc::new(HostReadLazy));
+        let main = orbital("Main", "Note", emitter(), serde_json::json!([{ "name": "Home", "path": "/", "traits": [{ "ref": "Emitter" }] }]));
+        kernel.register_schema(program(vec![main], late_page(true))).expect("the host reads the page's file when it opens");
+        assert_eq!(kernel.lazy_pending(), ["Late"]);
     }
 
     struct Named(&'static str);

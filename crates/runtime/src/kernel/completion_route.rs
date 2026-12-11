@@ -29,6 +29,8 @@ impl RuntimeKernel {
         outcome: Result<Value, OsError>,
     ) -> Option<(String, Value, bool)> {
         let outcome = self.gpu_complete(key, outcome);
+        #[cfg(feature = "wire-drivers")]
+        self.tls.note_stream_message(key, &outcome);
         let failed = outcome.is_err();
         completion_event(site, key, outcome).map(|(event, payload)| (event, payload, failed))
     }
@@ -159,8 +161,10 @@ impl crate::kernel::Turn<'_> {
     }
 
     // EXEC-FIELD-3: routed to a program-wide (`boot`) trait it is the program's own step whoever asked; `@user` stays the asker.
+    // EXEC-DIST-9 (G-ORBITAL-CORE-236): the completion of a viewer's own step on that trait stays that viewer's step, on the
+    // instance the step wrote, so only a completion in the program session is the program's.
     fn route_program_step(&self, site: &CallSite) -> bool {
-        self.program_step() || (!self.effect_executor.environment().is_client() && self.program_wide(&site.trait_name))
+        self.program_step() || (self.thread_session().is_none() && !self.effect_executor.environment().is_client() && self.program_wide(&site.trait_name))
     }
 
     fn start_route_as(&self, site: &CallSite, event: &str, payload: Value, program_step: bool) -> Result<Progress<DispatchOutcomes>, DispatchError> {

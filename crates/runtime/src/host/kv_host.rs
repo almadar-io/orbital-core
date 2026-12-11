@@ -12,7 +12,8 @@ use orbital_core_base::json_value::from_json_str;
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use crate::os_host::{KvMode, OsHost, OsRequirement};
+use crate::os_host::{OsHost, OsRequirement};
+use orbital_core_base::kv_wire::{check_request, check_segment, fail, order_scan, BatchOp, KvAction};
 use orbital_core_base::os::{OsError, OsErrorKind, OsOp};
 use orbital_core_base::str_utils::js_number_string;
 use orbital_core_base::value::{Value, ValueMap};
@@ -130,74 +131,6 @@ impl KvStores {
             namespace: orbital_core_base::sync::RwLock::new(Some((app.to_string(), locale.to_string()))),
             medium: Mutex::new(KvMedium::Directory(state_dir.into(), HashMap::new())),
         }
-    }
-}
-
-fn fail(op: OsOp, kind: OsErrorKind, what: impl std::fmt::Display) -> OsError {
-    OsError::new(kind, format!("{}: {what}", op.name()))
-}
-
-fn check_segment(op: OsOp, what: &str, seg: &str) -> Result<(), OsError> {
-    let ok = !seg.is_empty()
-        && seg != "."
-        && seg != ".."
-        && seg
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-    if ok {
-        Ok(())
-    } else {
-        Err(fail(
-            op,
-            OsErrorKind::Invalid,
-            format!("kv {what} name {seg:?} is not [A-Za-z0-9._-]+"),
-        ))
-    }
-}
-
-fn string_arg<'a>(op: OsOp, args: &'a [Value], i: usize, what: &str) -> Result<&'a str, OsError> {
-    match args.get(i) {
-        Some(Value::String(s)) => Ok(s),
-        _ => Err(fail(
-            op,
-            OsErrorKind::Invalid,
-            format!("kv {what} must be a string"),
-        )),
-    }
-}
-
-fn check_json(op: OsOp, value: &Value, path: &str) -> Result<(), OsError> {
-    match value {
-        Value::Null | Value::Bool(_) | Value::String(_) => Ok(()),
-        Value::Number(n) if n.is_finite() => Ok(()),
-        Value::Number(_) => Err(fail(
-            op,
-            OsErrorKind::Invalid,
-            format!("kv value at {path} is not a finite number"),
-        )),
-        Value::Int(i) if orbital_core_base::value::exact_float(*i).is_some() => Ok(()),
-        Value::Int(i) => Err(fail(
-            op,
-            OsErrorKind::Invalid,
-            format!("kv value at {path} is the int {i}, beyond 2^53, which a JavaScript host cannot read back exactly"),
-        )),
-        Value::Bytes(_) => Err(fail(
-            op,
-            OsErrorKind::Invalid,
-            format!("kv value at {path} is bytes, which a kv store keeps only as text; store (bytes/to-base64 …)"),
-        )),
-        Value::Array(items) => items
-            .iter()
-            .enumerate()
-            .try_for_each(|(i, v)| check_json(op, v, &format!("{path}[{i}]"))),
-        Value::Object(fields) => fields
-            .iter()
-            .try_for_each(|(k, v)| check_json(op, v, &format!("{path}.{k}"))),
-        Value::Lambda(_) | Value::Sealed(_) | Value::Blob(_) => Err(fail(
-            op,
-            OsErrorKind::Invalid,
-            format!("kv value at {path} is not JSON"),
-        )),
     }
 }
 
@@ -465,60 +398,6 @@ impl KvStores {
     }
 }
 
-enum BatchOp {
-    Put(String, Value),
-    Delete(String),
-}
-
-fn batch_ops(op: OsOp, args: &[Value]) -> Result<Vec<BatchOp>, OsError> {
-    let Some(Value::Array(items)) = args.get(1) else {
-        return Err(fail(
-            op,
-            OsErrorKind::Invalid,
-            "kv batch ops must be a list",
-        ));
-    };
-    items
-        .iter()
-        .enumerate()
-        .map(|(i, item)| {
-            let Value::Object(fields) = item else {
-                return Err(fail(
-                    op,
-                    OsErrorKind::Invalid,
-                    format!("kv batch op {i} is not an object"),
-                ));
-            };
-            let Some(Value::String(key)) = fields.get("key") else {
-                return Err(fail(
-                    op,
-                    OsErrorKind::Invalid,
-                    format!("kv batch op {i} key must be a string"),
-                ));
-            };
-            match fields.get("kind") {
-                Some(Value::String(kind)) if kind == "put" => {
-                    let value = fields.get("value").ok_or_else(|| {
-                        fail(
-                            op,
-                            OsErrorKind::Invalid,
-                            format!("kv value at ops[{i}].value is not JSON"),
-                        )
-                    })?;
-                    check_json(op, value, &format!("ops[{i}].value"))?;
-                    Ok(BatchOp::Put(key.clone().into_inner(), value.clone()))
-                }
-                Some(Value::String(kind)) if kind == "delete" => Ok(BatchOp::Delete(key.clone().into_inner())),
-                _ => Err(fail(
-                    op,
-                    OsErrorKind::Invalid,
-                    format!("kv batch op {i} has unknown kind"),
-                )),
-            }
-        })
-        .collect()
-}
-
 fn obj<const N: usize>(fields: [(&str, Value); N]) -> Value {
     Value::Object(
         (fields
@@ -530,35 +409,8 @@ fn obj<const N: usize>(fields: [(&str, Value); N]) -> Value {
 
 /// Answer one `kv/` ask: arguments are checked (`invalid`), then the store's grant (`denied`), then the store is used.
 pub fn answer(op: OsOp, args: &[Value], host: &OsHost<'_>) -> Result<Value, OsError> {
-    let store = string_arg(op, args, 0, "store")?;
-    check_segment(op, "store", store)?;
-    let mode = match op {
-        OsOp::KvGet | OsOp::KvScan => KvMode::Read,
-        _ => KvMode::Write,
-    };
-    let checked = match op {
-        OsOp::KvGet | OsOp::KvDelete => string_arg(op, args, 1, "key").map(|_| ()),
-        OsOp::KvPut => string_arg(op, args, 1, "key").and_then(|_| match args.get(2) {
-            Some(value) => check_json(op, value, "value"),
-            None => Err(fail(
-                op,
-                OsErrorKind::Invalid,
-                "kv value at value is not JSON",
-            )),
-        }),
-        OsOp::KvScan => string_arg(op, args, 1, "prefix").and_then(|_| match args.get(2) {
-            None => Ok(()),
-            Some(limit) if limit.as_int().is_some_and(|n| n >= 0) => Ok(()),
-            Some(_) => Err(fail(
-                op,
-                OsErrorKind::Invalid,
-                "kv scan limit must be a non-negative integer",
-            )),
-        }),
-        OsOp::KvBatch => batch_ops(op, args).map(|_| ()),
-        _ => Err(fail(op, OsErrorKind::Unsupported, "not a kv operation")),
-    };
-    checked?;
+    let request = check_request(op, args)?;
+    let (store, mode) = (request.store.as_str(), request.mode);
     if !host.grants.allows(&OsRequirement::Kv {
         store: store.to_string(),
         mode,
@@ -570,47 +422,35 @@ pub fn answer(op: OsOp, args: &[Value], host: &OsHost<'_>) -> Result<Value, OsEr
         ));
     }
     let stores = &host.handles.kv;
-    match op {
-        OsOp::KvGet => {
-            let key = string_arg(op, args, 1, "key")?;
-            stores.with_table(op, store, |table| {
-                Ok(match table.get(key) {
-                    Some(value) => obj([("found", Value::Bool(true)), ("value", value.clone())]),
-                    None => obj([("found", Value::Bool(false))]),
-                })
+    match request.action {
+        KvAction::Get { key } => stores.with_table(op, store, |table| {
+            Ok(match table.get(&key) {
+                Some(value) => obj([("found", Value::Bool(true)), ("value", value.clone())]),
+                None => obj([("found", Value::Bool(false))]),
             })
-        }
-        OsOp::KvPut => {
-            let key = string_arg(op, args, 1, "key")?.to_string();
-            let value = args[2].clone();
-            stores.with_table(op, store, |table| {
-                table.put(key.clone(), value);
-                Ok(obj([("storedKey", Value::string(key))]))
-            })
-        }
-        OsOp::KvDelete => {
-            let key = string_arg(op, args, 1, "key")?;
-            stores.with_table(op, store, |table| {
-                let existed = table.delete(key);
-                Ok(obj([("existed", Value::Bool(existed))]))
-            })
-        }
-        OsOp::KvScan => {
-            let prefix = string_arg(op, args, 1, "prefix")?;
-            let limit = args.get(2).and_then(Value::as_int).and_then(|n| usize::try_from(n).ok());
-            stores.with_table(op, store, |table| {
-                let entries: Vec<Value> = table
-                    .table()
-                    .range(prefix.to_string()..)
-                    .take_while(|(k, _)| k.as_bytes().starts_with(prefix.as_bytes()))
-                    .take(limit.unwrap_or(usize::MAX))
-                    .map(|(k, v)| obj([("key", Value::string(k.clone())), ("value", v.clone())]))
-                    .collect();
-                Ok(obj([("entries", Value::array(entries))]))
-            })
-        }
-        OsOp::KvBatch => {
-            let ops = batch_ops(op, args)?;
+        }),
+        KvAction::Put { key, value } => stores.with_table(op, store, |table| {
+            table.put(key.clone(), value);
+            Ok(obj([("storedKey", Value::string(key))]))
+        }),
+        KvAction::Delete { key } => stores.with_table(op, store, |table| {
+            let existed = table.delete(&key);
+            Ok(obj([("existed", Value::Bool(existed))]))
+        }),
+        KvAction::Scan { prefix, limit } => stores.with_table(op, store, |table| {
+            let held: Vec<(String, Value)> = table
+                .table()
+                .range(prefix.clone()..)
+                .take_while(|(k, _)| k.as_bytes().starts_with(prefix.as_bytes()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let entries: Vec<Value> = order_scan(held, &prefix, limit)
+                .into_iter()
+                .map(|(k, v)| obj([("key", Value::string(k)), ("value", v)]))
+                .collect();
+            Ok(obj([("entries", Value::array(entries))]))
+        }),
+        KvAction::Batch(ops) => {
             let applied = ops.len();
             stores.with_table(op, store, |table| {
                 for item in ops {
@@ -624,6 +464,5 @@ pub fn answer(op: OsOp, args: &[Value], host: &OsHost<'_>) -> Result<Value, OsEr
                 Ok(obj([("applied", Value::Number(applied as f64))]))
             })
         }
-        _ => Err(fail(op, OsErrorKind::Unsupported, "not a kv operation")),
     }
 }

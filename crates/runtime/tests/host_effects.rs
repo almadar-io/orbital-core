@@ -1442,6 +1442,13 @@ mod os_deferred {
         assert_eq!((program_call_key(&program), program_call_key(&viewer)), ("k", "k"));
     }
 
+    /// G-ORBITAL-CORE-327: a keyed ask names the trait and row of the step that made it, so a step and its replay key it alike.
+    #[test]
+    fn a_keyed_os_ask_carries_the_step_site_of_the_step_that_made_it() {
+        let (_, seen) = run(keyed_wait(), go(None), |_| IoAnswer::ServiceDeferred);
+        assert_eq!(host_key_of(&seen), orbital_core_runtime::resumable::host_call_key(None, "Host", "", "k"));
+    }
+
     #[test]
     fn a_completion_under_the_host_key_fires_with_the_program_key() {
         let (_, seen) = run(keyed_wait(), go(None), |_| IoAnswer::ServiceDeferred);
@@ -2595,6 +2602,30 @@ mod kv_asks {
         assert!(!at.join("rows.log").exists(), "a write as large as the store folds the log into the file");
         let folded = std::fs::read_to_string(at.join("rows.json")).unwrap();
         assert!(folded.contains(r#""a":1"#) && folded.contains(r#""c":3"#) && !folded.contains("torn"));
+    }
+
+    #[test]
+    fn n_puts_to_one_store_write_a_number_of_bytes_linear_in_n() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let grants = grants("rows", &[KvMode::Read, KvMode::Write]);
+        let handles = OsHandles { kv: KvStores::directory(dir.path(), "shop", "en"), ..OsHandles::default() };
+        let at = dir.path().join("kv/shop/en");
+        let size = |name: &str| std::fs::metadata(at.join(name)).map(|m| m.len()).unwrap_or(0);
+        let (mut written, mut payload) = (0u64, 0u64);
+        for i in 0..2000 {
+            let value = "v".repeat(100);
+            let (json_before, log_before) = (size("rows.json"), size("rows.log"));
+            ask(&handles, &grants, "kv/put", vec![v(json!("rows")), v(json!(format!("key/{i}"))), v(json!(value))]).unwrap();
+            let (json_after, log_after) = (size("rows.json"), size("rows.log"));
+            payload += 100;
+            if log_after > log_before {
+                written += log_after - log_before;
+            } else {
+                assert!(json_after >= json_before, "a fold only grows the store file");
+                written += json_after;
+            }
+        }
+        assert!(written < payload * 8, "2000 puts of 100 bytes wrote {written} bytes against {payload} of payload: a write must cost its own size, not the store's");
     }
 
     #[cfg(unix)]

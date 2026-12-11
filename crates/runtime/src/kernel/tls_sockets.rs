@@ -41,6 +41,11 @@ pub(crate) struct TlsSockets {
     /// it (host ids are never reused).
     tombstones: Mutex<Tombstones>,
     plain: Mutex<PlainHolds>,
+    /// Every socket id the program's `os/tcp-connect` answered and its `os/close` has not yet ended (EXEC-CONC-7).
+    opened: Mutex<HashSet<i64>>,
+    /// The host keys of the listening streams the program opened, with the listener socket each holds: a connection such
+    /// a stream delivers is a socket the program owns.
+    listeners: Mutex<HashMap<String, i64>>,
     host: RwLock<Option<Arc<dyn SessionPending>>>,
 }
 
@@ -247,6 +252,69 @@ impl TlsSockets {
                 keys.iter().for_each(|key| self.unpark(key));
             }
         }
+    }
+
+    /// The program answered `os/tcp-connect` with `sock`.
+    pub(crate) fn note_opened(&self, sock: i64) {
+        self.opened.lock().insert(sock);
+    }
+
+    /// The program closed `sock` (whatever the answer): the id is no longer its own to end.
+    pub(crate) fn note_closed(&self, sock: i64) {
+        self.opened.lock().remove(&sock);
+        self.listeners.lock().retain(|_, listener| *listener != sock);
+    }
+
+    /// The program's `os/tcp-listen` under host `key` answered with listener socket `sock`.
+    pub(crate) fn note_listener(&self, key: &str, sock: i64) {
+        self.note_opened(sock);
+        self.listeners.lock().insert(key.to_string(), sock);
+    }
+
+    /// A message of the stream under host `key` reached the program: a connection a listening stream accepted is a socket
+    /// the program owns from here.
+    pub(crate) fn note_stream_message(&self, key: &str, outcome: &Result<Value, OsError>) {
+        if !self.listeners.lock().contains_key(key) {
+            return;
+        }
+        if let Ok(Value::Object(fields)) = outcome {
+            if let Some(sock) = sock_id(fields.get("sock")) {
+                self.note_opened(sock);
+            }
+        }
+    }
+
+    /// The ids of the sockets the program holds open.
+    #[cfg(test)]
+    pub(crate) fn opened_count(&self) -> usize {
+        self.opened.lock().len()
+    }
+
+    /// The program ended (EXEC-CONC-7): every operation in flight ends, and every socket it opened and still holds,
+    /// TLS or plain, is closed through `host`, the kernel that ran the close asking its host.
+    pub(crate) fn end_program(&self, host: Option<Arc<dyn SessionPending>>) {
+        // A hosted guest's ids are its own host's: the opener's host only stands in for a table that has none.
+        if self.host.read().is_none() {
+            *self.host.write() = host;
+        }
+        self.end_holders(&HolderEnd::All, true);
+        // An idle TLS session has no holder to end: it ends with the program too, raw socket and all.
+        let idle: Vec<Arc<Conn>> = self.conns.lock().values().cloned().collect();
+        for conn in idle {
+            self.opened.lock().remove(&conn.sock());
+            self.end_conn(&conn);
+        }
+        self.listeners.lock().clear();
+        let left: Vec<i64> = std::mem::take(&mut *self.opened.lock()).into_iter().collect();
+        for sock in left {
+            tracing::warn!(sock, "a program ended holding a socket it opened: the kernel closes it");
+            self.close_raw(sock);
+        }
+    }
+
+    /// The host this kernel closes raw sockets through.
+    pub(crate) fn host_handle(&self) -> Option<Arc<dyn SessionPending>> {
+        self.host.read().clone()
     }
 
     /// A client session ended: the host drops its keyed asks, so the parks of its ended operations go too.
@@ -1035,6 +1103,32 @@ impl crate::kernel::Turn<'_> {
             return Err(fail(op, OsErrorKind::Unsupported, "a TLS socket is the kernel's, reached only from a resumable dispatch"));
         }
         io.socket_os(op, args, key, principal, orbital, io.step_owner_in(self.thread_session().as_deref(), &self.scratch()))
+    }
+
+    /// The sockets this kernel's program opened, for the close that ends the program (EXEC-CONC-7).
+    pub(super) fn note_socket_ownership(&self, op: OsOp, args: &[Value], key: Option<&str>, outcome: &Result<Value, OsError>) {
+        match op {
+            OsOp::TcpListen => {
+                if let (Ok(Value::Object(fields)), Some(key)) = (outcome, key) {
+                    if let Some(sock) = sock_id(fields.get("sock")) {
+                        self.tls.note_listener(key, sock);
+                    }
+                }
+            }
+            OsOp::TcpConnect => {
+                if let Ok(Value::Object(fields)) = outcome {
+                    if let Some(sock) = sock_id(fields.get("sock")) {
+                        self.tls.note_opened(sock);
+                    }
+                }
+            }
+            OsOp::Close => {
+                if let Some(sock) = sock_id(args.first()) {
+                    self.tls.note_closed(sock);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// A keyed row dropped (EXEC-HTTP-7): an operation in flight its row holds on a socket closes that socket.
@@ -2381,6 +2475,111 @@ mod tests {
         let bad = payload(&later, "PEER_BAD").expect("the send is refused");
         assert_eq!(bad["kind"], json!("closed"), "{bad}");
         assert!(answer_value(&later, "PEER_SENT").is_none());
+    }
+
+    // EXEC-CONC-7: program/close ends the guest's process, so the sockets it opened and still holds close with it.
+    #[test]
+    fn exec_conc_7_ending_a_program_closes_the_plain_socket_it_opened_and_still_holds() {
+        let plain = json!(["os/tcp-connect", "localhost", 443, routes("CONNECTED")]);
+        let guest = EmbeddedServer::new(schema_chain(vec![plain.clone()], grants(), vec![("CONNECTED", vec![])])).expect("guest");
+        let mut wire = Wire::new(7);
+        let _ = run(&guest, &mut wire);
+        assert_eq!(guest.kernel().tls.opened_count(), 1, "the connect's socket is the program's, parked in a pool");
+        let closer = hosted(&guest, &wire);
+        guest.kernel().tls.end_program(guest.kernel().tls.host_handle());
+        assert_eq!(*closer.closes.lock(), vec![5], "the kernel closed the socket the ended program held");
+        assert_eq!(guest.kernel().tls.opened_count(), 0);
+    }
+
+    #[test]
+    fn exec_conc_7_ending_a_program_closes_the_tls_socket_it_opened_and_still_holds() {
+        let chain = vec![("CONNECTED", vec![])];
+        let guest = EmbeddedServer::new(schema_chain(vec![connect_tls(true, "localhost")], grants(), chain)).expect("guest");
+        let mut wire = Wire::new(7);
+        let _ = run(&guest, &mut wire);
+        assert_eq!(guest.kernel().tls.open_count(), 1);
+        let host = hosted(&guest, &wire);
+        guest.kernel().tls.end_program(guest.kernel().tls.host_handle());
+        assert_eq!(*host.closes.lock(), vec![5]);
+        assert_eq!(guest.kernel().tls.open_count(), 0);
+        assert_eq!(guest.kernel().tls.opened_count(), 0);
+    }
+
+    #[test]
+    fn exec_conc_7_ending_a_program_closes_the_listener_socket_it_opened() {
+        let guest = EmbeddedServer::new(schema_chain(vec![], grants(), vec![])).expect("guest");
+        let wire = Wire::new(7);
+        let answer = Ok(record([("sock", Value::Number(6.0)), ("port", Value::Number(80.0))]));
+        guest.kernel().program_turn().note_socket_ownership(OsOp::TcpListen, &[], Some("listen-key"), &answer);
+        assert_eq!(guest.kernel().tls.opened_count(), 1, "the listener's socket is the program's");
+        let host = hosted(&guest, &wire);
+        guest.kernel().tls.end_program(guest.kernel().tls.host_handle());
+        assert_eq!(*host.closes.lock(), vec![6]);
+        assert_eq!(guest.kernel().tls.opened_count(), 0);
+    }
+
+    #[test]
+    fn exec_conc_7_a_hosted_guest_closes_its_sockets_through_its_own_host_never_its_openers() {
+        let opener = EmbeddedServer::new(schema_chain(vec![], grants(), vec![])).expect("opener");
+        let guest = EmbeddedServer::new(schema_chain(vec![], grants(), vec![])).expect("guest");
+        let wire = Wire::new(7);
+        let openers = hosted(&opener, &wire);
+        let own = hosted(&guest, &wire);
+        guest.kernel().tls.note_opened(3);
+        guest.kernel().tls.end_program(opener.kernel().tls.host_handle());
+        assert_eq!(*own.closes.lock(), vec![3], "the guest's id closes on the guest's host");
+        assert!(openers.closes.lock().is_empty(), "the opener's socket 3 (its listener) is not the guest's to close");
+    }
+
+    #[test]
+    fn exec_conc_7_ending_a_program_closes_a_socket_its_listener_accepted() {
+        let guest = EmbeddedServer::new(schema_chain(vec![], grants(), vec![])).expect("guest");
+        let wire = Wire::new(7);
+        let listening = Ok(record([("sock", Value::Number(6.0))]));
+        guest.kernel().program_turn().note_socket_ownership(OsOp::TcpListen, &[], Some("listen-key"), &listening);
+        let accepted = Ok(record([("sock", Value::Number(9.0)), ("peer", Value::string("1.2.3.4:5".to_string()))]));
+        guest.kernel().tls.note_stream_message("listen-key", &accepted);
+        guest.kernel().tls.note_stream_message("other-key", &Ok(record([("sock", Value::Number(11.0))])));
+        assert_eq!(guest.kernel().tls.opened_count(), 2, "the listener and its accepted connection; a stranger's message is nobody's");
+        let host = hosted(&guest, &wire);
+        guest.kernel().tls.end_program(guest.kernel().tls.host_handle());
+        let mut closed = host.closes.lock().clone();
+        closed.sort();
+        assert_eq!(closed, vec![6, 9]);
+    }
+
+    #[test]
+    fn exec_conc_7_a_guest_ended_by_its_openers_session_end_closes_the_socket_it_opened() {
+        let opener = EmbeddedServer::new(schema_chain(vec![], grants(), vec![])).expect("opener");
+        let wire = Wire::new(7);
+        let host = hosted(&opener, &wire);
+        let source = Arc::new(crate::entity_source::InMemoryEntityCache::new());
+        let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, source.clone() as Arc<dyn EntitySource>, Default::default());
+        guest_kernel.tls.note_opened(5);
+        let mut guest = GuestSession::fresh(guest_kernel, source, None);
+        guest.opener_session = Some("ana".to_string());
+        opener.kernel().session_lives.link_guest(Some("ana"), "guest-1");
+        opener.kernel().guests.write().insert("guest-1".to_string(), guest);
+        opener.kernel().session_lives.end("ana", true);
+        assert_eq!(*host.closes.lock(), vec![5], "the guest ended with its opener's session and its socket closed with it");
+        assert!(opener.kernel().guests.read().get("guest-1").is_none());
+    }
+
+    #[test]
+    fn exec_conc_7_control_a_socket_the_program_closed_itself_is_not_closed_again_and_another_program_keeps_its_own() {
+        let plain = json!(["os/tcp-connect", "localhost", 443, routes("CONNECTED")]);
+        let closing = vec![("CONNECTED", vec![json!(["os/close", 5, routes("CLOSED")])])];
+        let guest = EmbeddedServer::new(schema_chain(vec![plain.clone()], grants(), closing)).expect("guest");
+        let mut wire = Wire::new(7);
+        let _ = run(&guest, &mut wire);
+        assert_eq!(guest.kernel().tls.opened_count(), 0, "the program's own os/close ended the id");
+        let host_program = EmbeddedServer::new(schema_chain(vec![plain], grants(), vec![("CONNECTED", vec![])])).expect("host");
+        let mut host_wire = Wire::new(7);
+        let _ = run(&host_program, &mut host_wire);
+        let recorded = hosted(&guest, &wire);
+        guest.kernel().tls.end_program(guest.kernel().tls.host_handle());
+        assert!(recorded.closes.lock().is_empty(), "nothing left to close");
+        assert_eq!(host_program.kernel().tls.opened_count(), 1, "control: the host program's own socket stays open");
     }
 
     #[test]

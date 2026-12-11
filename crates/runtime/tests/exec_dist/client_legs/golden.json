@@ -666,6 +666,104 @@
       ]
     }
   },
+  "push-frames-gap-resync": {
+    "carrying": {
+      "client": {
+        "Fetcher": "",
+        "Pager": ""
+      },
+      "steps": [
+        {
+          "posted": [
+            {
+              "orbital": "Board",
+              "refused": true,
+              "request": {
+                "clientId": "tab",
+                "event": "$FRAMES",
+                "framesProtocol": 2,
+                "framesSince": 0
+              }
+            },
+            {
+              "answer": {
+                "states": {},
+                "success": true
+              },
+              "orbital": "Board",
+              "request": {
+                "clientId": "tab",
+                "event": "$MOUNT",
+                "framesProtocol": 2,
+                "mount": []
+              }
+            },
+            {
+              "answer": {
+                "states": {},
+                "success": true
+              },
+              "orbital": "Board",
+              "request": {
+                "clientId": "tab",
+                "event": "$FRAMES",
+                "framesProtocol": 2,
+                "framesSince": 0
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "stateful": {
+      "client": {
+        "Fetcher": "",
+        "Pager": ""
+      },
+      "steps": [
+        {
+          "posted": [
+            {
+              "orbital": "Board",
+              "refused": true,
+              "request": {
+                "clientId": "tab",
+                "event": "$FRAMES",
+                "framesProtocol": 2,
+                "framesSince": 0
+              }
+            },
+            {
+              "answer": {
+                "states": {},
+                "success": true
+              },
+              "orbital": "Board",
+              "request": {
+                "clientId": "tab",
+                "event": "$MOUNT",
+                "framesProtocol": 2,
+                "mount": []
+              }
+            },
+            {
+              "answer": {
+                "states": {},
+                "success": true
+              },
+              "orbital": "Board",
+              "request": {
+                "clientId": "tab",
+                "event": "$FRAMES",
+                "framesProtocol": 2,
+                "framesSince": 0
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
   "setup-browser-draft-and-run-button": {
     "carrying": {
       "client": {

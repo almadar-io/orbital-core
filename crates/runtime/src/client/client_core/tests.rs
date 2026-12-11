@@ -1497,10 +1497,23 @@ mod host_feed {
         false
     }
 
+    /// Run the window until `folded` holds: the frame's own effect is the signal, never a paint, which the boot makes too.
+    fn heard_until(core: &mut ClientCore, folded: impl Fn(&ClientCore) -> bool) -> bool {
+        for _ in 0..50 {
+            core.run_blocking();
+            core.take_painted();
+            if folded(core) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        false
+    }
+
     #[test]
     fn a_keyed_completion_pushed_to_the_window_folds_into_its_state_and_paint() {
-        let (mut core, painted) = window(KEYED_COMPLETION);
-        assert!(heard(&mut core, painted), "the dispatch frame reached the window");
+        let (mut core, _) = window(KEYED_COMPLETION);
+        assert!(heard_until(&mut core, |core| core.current_state == "shown"), "the dispatch frame reached the window");
         assert_eq!(core.current_state, "shown");
         let title = core.ui_slots.get("main").and_then(|slot| slot.first()).and_then(|content| content.props.as_object()?.get("title").cloned());
         assert_eq!(title, Some(Value::string("from the host")));
@@ -1510,9 +1523,9 @@ mod host_feed {
     /// `deliverToListeners` (G-ORBITAL-CORE-233).
     #[test]
     fn a_peer_persist_pushed_to_the_window_runs_its_listener() {
-        let (mut core, painted) = window_of(listening_schema(), PEER_SAVED);
+        let (mut core, _) = window_of(listening_schema(), PEER_SAVED);
         core.set_active_trait("RenderTrait");
-        assert!(heard(&mut core, painted), "the bus frame reached the window");
+        assert!(heard_until(&mut core, |core| core.current_state == "shown"), "the bus frame reached the window");
         assert_eq!(core.current_state, "shown");
         let title = core.ui_slots.get("main").and_then(|slot| slot.first()).and_then(|content| content.props.as_object()?.get("title").cloned());
         assert_eq!(title, Some(Value::string("from a peer")));

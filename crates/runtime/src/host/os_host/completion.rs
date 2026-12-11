@@ -409,6 +409,30 @@ impl Completions {
         }
     }
 
+    /// Answer a keyed `call-service` (R-a) by running `work` on a thread of its own and settling its completion through
+    /// the sink: the service's answer, or `{ error }` for its refusal.
+    pub fn defer_service(
+        this: &Arc<Self>,
+        key: &str,
+        site: &CallSite,
+        work: impl FnOnce() -> Result<Value, String> + Send + 'static,
+    ) -> IoAnswer {
+        let started = Self::spawn_later(
+            this,
+            key,
+            site,
+            move |_| work().map_err(|message| Value::object(orbital_core_base::value::ValueMap::from_iter([("error".into(), Value::string(message))]))),
+            |completions, key, site, outcome| {
+                completions.deliver_with(key, |sink| sink.settle(site, key, outcome))
+            },
+        );
+        match started {
+            Ok(()) => IoAnswer::ServiceDeferred,
+            Err(RunLaterError::KeyPending) => IoAnswer::Service(Err(format!("key {key} already has a completion pending"))),
+            Err(RunLaterError::Spawn(error)) => IoAnswer::Service(Err(error.to_string())),
+        }
+    }
+
     /// Answer a keyed guest start (R-a) by running `work`, the guest kernel's whole life, on a thread of its own and
     /// settling its completion through the sink: the answer, or `{ error, kind }` for a failure.
     pub fn defer_guest(
@@ -557,6 +581,14 @@ impl crate::kernel::SessionPending for OsSessionPending {
         Some(match answered_in_place(&*self.sink.answer, &request) {
             IoAnswer::Os(answer) => answer.map(|_| ()),
             other => Err(OsError::new(orbital_core_base::os::OsErrorKind::Io, format!("os/close: unexpected host answer {other:?}"))),
+        })
+    }
+
+    fn close_gpu_device(&self, device: i64) -> Option<Result<(), OsError>> {
+        let request = IoRequest::Os { op: orbital_core_base::os::OsOp::GpuDeviceClose, args: vec![Value::Int(device)], key: None, site: None, principal: None, orbital: None };
+        Some(match answered_in_place(&*self.sink.answer, &request) {
+            IoAnswer::Os(answer) => answer.map(|_| ()),
+            other => Err(OsError::new(orbital_core_base::os::OsErrorKind::Io, format!("gpu/device-close: unexpected host answer {other:?}"))),
         })
     }
 

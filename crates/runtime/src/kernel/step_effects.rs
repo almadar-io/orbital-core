@@ -915,6 +915,7 @@ impl crate::kernel::Turn<'_> {
                 if let Some(stamps) = stamps {
                     stamps.stamp_tree(content);
                 }
+                orbital_core_base::language::pattern_props::strip_null_optional_props(content);
             }
         }
     }

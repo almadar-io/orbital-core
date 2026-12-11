@@ -675,17 +675,19 @@ impl Drop for Replay<'_, '_> {
 struct StepSite<'a, 'k> {
     turn: &'a crate::kernel::Turn<'k>,
     ledger: Option<Arc<dyn orbital_core_eval::evaluator::context::StepLedgerRef>>,
+    outer_site: Option<(String, bool)>,
+    outer_frame: Option<String>,
 }
 
 impl<'a, 'k> StepSite<'a, 'k> {
     fn enter(turn: &'a crate::kernel::Turn<'k>, ctx: &orbital_core_eval::evaluator::context::BindingContext, trait_name: &str, entity_id: &str, follow_on: bool) -> Self {
-        *turn.scratch().step_site.write() = Some((trait_name.to_string(), follow_on));
-        *turn.scratch().step_frame.write() = Some(entity_id.to_string());
+        let outer_site = turn.scratch().step_site.write().replace((trait_name.to_string(), follow_on));
+        let outer_frame = turn.scratch().step_frame.write().replace(entity_id.to_string());
         let ledger = ctx.step_role().ledger.clone();
         if let Some(step) = &ledger {
             crate::resumable::IoPort::stamp_step_owner(step.as_ref(), Some((trait_name, entity_id)));
         }
-        Self { turn, ledger }
+        Self { turn, ledger, outer_site, outer_frame }
     }
 }
 
@@ -694,7 +696,37 @@ impl Drop for StepSite<'_, '_> {
         if let Some(step) = &self.ledger {
             crate::resumable::IoPort::stamp_step_owner(step.as_ref(), None);
         }
-        *self.turn.scratch().step_site.write() = None;
-        *self.turn.scratch().step_frame.write() = None;
+        *self.turn.scratch().step_site.write() = self.outer_site.take();
+        *self.turn.scratch().step_frame.write() = self.outer_frame.take();
+    }
+}
+
+#[cfg(test)]
+mod step_site_tests {
+    use super::StepSite;
+    use crate::config::KernelConfig;
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use crate::kernel::RuntimeKernel;
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+    use orbital_core_eval::evaluator::context::BindingContext;
+    use std::sync::Arc;
+
+    fn site_of(turn: &crate::kernel::Turn<'_>) -> (Option<(String, bool)>, Option<String>) {
+        (turn.scratch().step_site.read().clone(), turn.scratch().step_frame.read().clone())
+    }
+
+    #[test]
+    fn a_nested_in_place_step_leaves_the_outer_steps_site_intact() {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+        let turn = kernel.program_turn();
+        let ctx = BindingContext::new();
+        let outer = StepSite::enter(&turn, &ctx, "Outer", "o-1", false);
+        {
+            let _inner = StepSite::enter(&turn, &ctx, "Inner", "i-1", true);
+            assert_eq!(site_of(&turn), (Some(("Inner".to_string(), true)), Some("i-1".to_string())));
+        }
+        assert_eq!(site_of(&turn), (Some(("Outer".to_string(), false)), Some("o-1".to_string())), "the outer step still runs at its own site");
+        drop(outer);
+        assert_eq!(site_of(&turn), (None, None), "control: the outermost step leaves none");
     }
 }

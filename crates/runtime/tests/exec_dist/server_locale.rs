@@ -57,6 +57,15 @@ fn program(shown: &str) -> OrbitalSchema {
                             { "from": "idle", "to": "idle", "event": "INIT", "effects": [
                                 ["render-ui", "main", { "type": "typography", "content": ["i18n/t", "App:hello"] }]] }
                         ] } },
+                { "name": "Lister", "linkedEntity": "Pick", "dispatch": shown,
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "INIT", "effects": [
+                                ["fetch", "Row", { "emit": { "success": "LOADED", "failure": "LOAD_FAILED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "LOADED", "effects": [
+                                ["set", "@entity.seen", ["i18n/t", "App:hello"]],
+                                ["render-ui", "main", { "type": "typography", "content": ["i18n/t", "App:hello"] }]] }
+                        ] } },
                 { "name": "Sink", "linkedEntity": "Pick",
                     "listens": [
                         { "event": "SET_OK", "triggers": "GOT_OK", "source": { "kind": "trait", "trait": "Picker" } },
@@ -69,6 +78,7 @@ fn program(shown: &str) -> OrbitalSchema {
               "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Shower" }, { "ref": "Header" }] }] },
             { "name": "Rows",
               "entity": { "name": "Row", "persistence": "persistent", "collection": "rows",
+                  "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
                   "fields": [{ "name": "id", "type": "string" }] },
               "traits": [] }
         ]
@@ -369,4 +379,164 @@ fn a_routed_mount_of_two_server_traits_runs_each_in_the_requests_locale() {
     assert!(mounted.success, "{:?}", mounted.error);
     let painted = frames(&mounted);
     assert_eq!((painted["Greeter"]["seen"].clone(), painted["Greeter2"]["seen"].clone()), (json!("Zdravo"), json!("Zdravo")));
+}
+
+/// G-CROSS-992 (EXEC-SEED-1): a server trait's later step, run after its fetch is answered (the success route), reads the
+/// locale the mount request carried, as its first step does.
+fn drive_fetching(server: &EmbeddedServer, request: EventRequest) -> EventResponse {
+    use orbital_core_runtime::resumable::{IoAnswer, IoReply, IoRequest};
+    let mut progress = server.start("Main", request).unwrap();
+    loop {
+        match progress {
+            ServerProgress::Done(response) => return response,
+            ServerProgress::Await { flight, requests } => {
+                let replies = requests
+                    .into_iter()
+                    .map(|pending| IoReply {
+                        id: pending.id,
+                        answer: match pending.request {
+                            IoRequest::ListRows { .. } => IoAnswer::Rows(Ok(Vec::new())),
+                            other => panic!("the fixture asks for {other:?}"),
+                        },
+                    })
+                    .collect();
+                progress = server.resume(flight, replies).unwrap();
+            }
+            ServerProgress::Queued { ticket } => panic!("a lone request is never queued (ticket {ticket})"),
+        }
+    }
+}
+
+fn lister_mount(client: &str, locale: Option<&str>) -> EventRequest {
+    EventRequest {
+        event: "INIT".to_string(),
+        mount: Some(vec![MountSeed { r#trait: "Lister".to_string(), event: LifecycleEvent::Init }]),
+        client_id: Some(client.to_string()),
+        locale: locale.map(str::to_string),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_server_trait_that_renders_after_its_fetch_is_answered_reads_the_mount_requests_locale() {
+    let rig = Rig::new();
+    let mounted = drive_fetching(&rig.server, lister_mount("tab-a", Some("sl")));
+    assert!(mounted.success, "{:?}", mounted.error);
+    assert_eq!(frames(&mounted)["Lister"]["seen"], json!("Zdravo"), "the step after the fetch reads `sl`");
+    assert!(serde_json::to_string(&mounted).unwrap().contains("Zdravo"), "and so does the paint it makes");
+}
+
+#[test]
+fn control_a_server_trait_that_renders_after_its_fetch_with_no_locale_reads_the_first_declared() {
+    let rig = Rig::new();
+    let mounted = drive_fetching(&rig.server, lister_mount("tab-a", None));
+    assert!(mounted.success, "{:?}", mounted.error);
+    assert_eq!(frames(&mounted)["Lister"]["seen"], json!("Hello"));
+}
+
+/// G-CROSS-992: the in-process bridge answers a request in the locale the request carries, as the embedded server does.
+#[test]
+fn the_in_process_bridge_runs_a_request_in_the_locale_it_carries() {
+    use orbital_core_runtime::client::bridge::{KernelBridge, ServerBridge};
+    let bridge = KernelBridge::new(schema()).unwrap();
+    let ask = |locale: Option<&str>| {
+        let request = EventRequest { event: "INIT".to_string(), target_trait: Some("Shower".to_string()), locale: locale.map(str::to_string), ..Default::default() };
+        serde_json::to_string(&bridge.send_request("Main", &request).unwrap()).unwrap()
+    };
+    assert!(ask(Some("sl")).contains("Zdravo"), "a request carrying `sl` paints in it");
+    assert!(ask(None).contains("Hello"), "control: a request naming none paints in the first declared locale");
+}
+
+/// G-CROSS-992 (EXEC-SEED-1): a step a viewer's session asks of a guest (`program/dispatch` naming that session) runs the
+/// guest's server trait in the viewer's locale, when the guest declares it.
+mod guest_viewer_locale {
+    use super::*;
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+    use orbital_core_base::value::Value;
+    use orbital_core_runtime::config::KernelConfig;
+    use orbital_core_runtime::entity_source::InMemoryEntityCache;
+    use orbital_core_runtime::kernel::RuntimeKernel;
+    use std::sync::Arc;
+
+    fn guest(locales: serde_json::Value) -> serde_json::Value {
+        json!({
+            "name": "App",
+            "locales": locales,
+            "messages": { "en": { "App:hello": "Hello" }, "sl": { "App:hello": "Zdravo" } },
+            "typeContractVersion": 1, "orbitals": [{
+                "name": "G",
+                "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "seen", "type": "string" }] },
+                "traits": [{ "name": "Greeter", "linkedEntity": "Cell",
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": [["set", "@entity.seen", ["i18n/t", "App:hello"]]] }] } }],
+                "pages": [{ "name": "Home", "path": "/home", "traits": [{ "ref": "Greeter" }] }]
+            }]
+        })
+    }
+
+    fn opener() -> Arc<RuntimeKernel> {
+        let emit = json!({ "success": "ANSWERED", "failure": "REFUSED" });
+        let program = json!({
+            "name": "Host",
+            "typeContractVersion": 1, "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Opener", "linkedEntity": "Run",
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
+                            { "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [["set", "@entity.got", "@payload.value"]] },
+                            { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] },
+                            { "from": "idle", "to": "idle", "event": "GO", "effects": [
+                                ["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "PUSH", "effects": [
+                                ["program/dispatch", "G.Greeter.INIT", {}, { "guest": "@payload.guest", "session": "s1", "emit": emit }]] },
+                            { "from": "idle", "to": "idle", "event": "READ", "effects": [
+                                ["program/inputs", { "state": "G", "frames": true, "guest": "@payload.guest", "session": "s1", "emit": emit }]] }
+                        ] } }]
+            }]
+        });
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        kernel.register_schema(from_json_value(&program).unwrap()).unwrap();
+        kernel
+    }
+
+    fn payload(value: serde_json::Value) -> Value {
+        from_json_value(&value).unwrap()
+    }
+
+    /// What the guest's `Greeter` holds in `seen` after the viewer's session `s1` pushed `INIT` to it, the viewer running in `locale`.
+    fn seen_after_push(guest: serde_json::Value, locale: Option<&str>) -> serde_json::Value {
+        let kernel = opener();
+        let in_s1 = |kernel: &RuntimeKernel| serde_json::to_value(&kernel.host_turn(Some("s1")).snapshot_trait("Opener", None).entity).unwrap();
+        kernel.host_turn(Some("s1")).dispatch("Opener", None, "GO", payload(json!({ "program": guest }))).unwrap();
+        let handle = in_s1(&kernel)["guest"].clone();
+        assert!(handle.is_string(), "the viewer's session opened the guest: {}", in_s1(&kernel));
+        {
+            let viewer = kernel.host_turn(Some("s1"));
+            let _locale = locale.map(|locale| viewer.enter_locale(Some(locale)).unwrap());
+            viewer.dispatch("Opener", None, "PUSH", payload(json!({ "guest": handle }))).unwrap();
+        }
+        let pushed = in_s1(&kernel);
+        assert!(pushed["refused"].is_null() && !pushed["got"].is_null(), "the push was not answered: {pushed}");
+        kernel.host_turn(Some("s1")).dispatch("Opener", None, "READ", payload(json!({ "guest": handle }))).unwrap();
+        let got = in_s1(&kernel)["got"].clone();
+        let greeter = got["state"]["traits"].as_array().and_then(|all| all.iter().find(|t| t["trait"] == "Greeter").cloned()).unwrap_or_else(|| panic!("no Greeter in {got}"));
+        greeter["entity"]["seen"].clone()
+    }
+
+    #[test]
+    fn a_viewers_step_into_a_guest_session_runs_the_guests_server_trait_in_the_viewers_locale() {
+        assert_eq!(seen_after_push(guest(json!(["en", "sl"])), Some("sl")), json!("Zdravo"));
+    }
+
+    #[test]
+    fn control_a_step_into_a_guest_session_with_no_viewer_locale_reads_the_guests_first_declared() {
+        assert_eq!(seen_after_push(guest(json!(["en", "sl"])), None), json!("Hello"));
+    }
+
+    #[test]
+    fn control_a_guest_that_does_not_declare_the_viewers_locale_reads_its_own_first_declared() {
+        assert_eq!(seen_after_push(guest(json!(["en"])), Some("sl")), json!("Hello"));
+    }
 }

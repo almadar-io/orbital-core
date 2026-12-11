@@ -20,7 +20,8 @@ struct AskedTurn {
     token: u64,
     requests: Vec<PendingRequest>,
     parked: HostParked,
-    kernel: Arc<RuntimeKernel>,
+    /// Weak: the runner is the kernel's own, so a strong hold here is a cycle that outlives a closed program (G-CROSS-632).
+    kernel: std::sync::Weak<RuntimeKernel>,
 }
 
 /// The asks of a dispatch on a kernel no host drives: answered by the kernel's own port.
@@ -98,7 +99,7 @@ impl HereRunner {
             return;
         };
         match kernel.park_for_host(turn, frame, holds, requests.clone()) {
-            Ok(parked) => self.asked.lock().push(AskedTurn { token, requests, parked, kernel: own }),
+            Ok(parked) => self.asked.lock().push(AskedTurn { token, requests, parked, kernel: Arc::downgrade(&own) }),
             Err((turn, _)) => {
                 tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, what = %turn.what, "a turn asked the host with no running process to park in; its dispatch ends");
             }
@@ -123,6 +124,7 @@ impl HereRunner {
             asked.iter().position(|asked| asked.token == token).map(|at| asked.remove(at))
         };
         let Some(AskedTurn { mut parked, kernel, .. }) = taken else { return false };
+        let Some(kernel) = kernel.upgrade() else { return false };
         let replies = kernel.answer_callee(&mut parked.turn.continuation, replies).unwrap_or_default();
         parked.answer(replies);
         true

@@ -56,7 +56,8 @@ impl Posting {
             Phase::First => match answer {
                 Err(BridgeError::SessionEnded(reason)) => {
                     tracing::info!(target: orbital_core_base::logging::ns::BRIDGE, orbital = %self.orbital, %reason, "session refused: mounting again");
-                    let plan = plan_reseed(&client.embedded, &SessionHeld { orbital: self.orbital.clone(), entity_id: None, locale: None });
+                    let topology = client.known_topology().ok().flatten().unwrap_or_default();
+                    let plan = plan_reseed(&client.embedded, &SessionHeld { orbital: self.orbital.clone(), entity_id: None, locale: None }, topology);
                     self.reseed(plan, 0, reason)
                 }
                 other => Posted::Answered(other),

@@ -120,13 +120,14 @@ impl GpuTable {
         Ok(())
     }
 
-    /// Drop every device `session` opened and the handles made on them.
-    fn end_session(&mut self, session: &str) {
+    /// Drop every device `session` opened and the handles made on them; the ids dropped.
+    fn end_session(&mut self, session: &str) -> Vec<i64> {
         let dead: Vec<i64> = self.devices.iter().filter(|(_, device)| device.session.as_deref() == Some(session)).map(|(id, _)| *id).collect();
-        for id in dead {
-            self.devices.remove(&id);
-            self.handles.retain(|_, handle| handle.device != id);
+        for id in &dead {
+            self.devices.remove(id);
+            self.handles.retain(|_, handle| handle.device != *id);
         }
+        dead
     }
 
     fn holds_session(&self, session: &str) -> bool {
@@ -305,13 +306,16 @@ impl GpuState {
     }
 
     /// Drop what `session` opened from the committed table and from every running step's staged one.
-    fn session_ended(&self, session: &str) {
+    fn session_ended(&self, session: &str) -> Vec<i64> {
         let mut inner = self.inner.lock();
-        inner.committed.end_session(session);
+        let mut dead = inner.committed.end_session(session);
         for staging in inner.staged.values_mut() {
-            staging.base.end_session(session);
-            staging.table.end_session(session);
+            dead.extend(staging.base.end_session(session));
+            dead.extend(staging.table.end_session(session));
         }
+        dead.sort_unstable();
+        dead.dedup();
+        dead
     }
 
     fn holds_session(&self, session: &str) -> bool {
@@ -842,10 +846,12 @@ impl Scope<'_, '_> {
 
 impl RuntimeKernel {
     /// A session ended: every device its steps opened, with the handles made on them, leaves the table; a program-owned
-    /// device stays.
-    pub(super) fn end_session_gpu(&self, session: &str) {
+    /// device stays. The ids of the devices dropped, which the host is told to close.
+    pub(super) fn end_session_gpu(&self, session: &str) -> Vec<i64> {
         if self.gpu.holds_session(session) {
-            self.gpu.session_ended(session);
+            self.gpu.session_ended(session)
+        } else {
+            Vec::new()
         }
     }
 
@@ -1529,5 +1535,30 @@ mod owner_staging_tests {
         program.end_session_gpu("ana");
         let table = committed(&program);
         assert!(live_device(&table, 2) && live_device(&table, 3));
+    }
+
+    struct RecordingHost(Mutex<Vec<i64>>);
+
+    impl crate::kernel::SessionPending for RecordingHost {
+        fn pending(&self, _: &str) -> bool {
+            false
+        }
+        fn close_gpu_device(&self, device: i64) -> Option<Result<(), OsError>> {
+            self.0.lock().push(device);
+            Some(Ok(()))
+        }
+    }
+
+    #[test]
+    fn a_sessions_end_tells_the_host_to_close_exactly_the_devices_its_steps_opened() {
+        let program = devices_of_two_sessions_and_the_program();
+        let host = Arc::new(RecordingHost(Mutex::new(Vec::new())));
+        program.set_session_pending(host.clone());
+        program.bind_session_ends();
+        program.serve_here();
+        program.session_lives.end("ana", true);
+        assert_eq!(*host.0.lock(), vec![1], "the host was named ana's device, and no one else's or the program's");
+        program.session_lives.end("ana", false);
+        assert_eq!(*host.0.lock(), vec![1], "a device already closed is not named twice");
     }
 }

@@ -7,6 +7,8 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
+use crate::dispatch_mode::DispatchMode;
+use crate::runs_on::Residence;
 use crate::schema::types::{EventDefinition, PayloadField, TraitReference};
 use crate::schema::types::OrbitalSchema;
 use serde::{Deserialize, Serialize};
@@ -25,6 +27,9 @@ pub struct ExternalInput {
     pub synonyms: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tier: Option<String>,
+    /// The trait is `[client]`: its state lives in the browser, so a server-side dispatch has no copy to run it on (EXEC-DIST-1).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub client_only: bool,
 }
 
 /// The input record for one event of one trait, or `None` when the event is
@@ -45,6 +50,7 @@ pub fn external_input_of(
         description: ev.description.clone(),
         synonyms: ev.synonyms.clone(),
         tier: ev.tier.clone(),
+        client_only: false,
     })
 }
 
@@ -55,12 +61,14 @@ pub fn external_inputs_of(schema: &OrbitalSchema) -> Vec<ExternalInput> {
             let TraitReference::Inline(td) = trait_ref else {
                 continue;
             };
+            let client_only = td.dispatch_mode(None, &Residence::none()) == DispatchMode::HybridClientOnly;
             out.extend(
                 td.state_machine
                     .events
                     .iter()
                     .flatten()
-                    .filter_map(|ev| external_input_of(&orbital.name, &td.name, ev)),
+                    .filter_map(|ev| external_input_of(&orbital.name, &td.name, ev))
+                    .map(|input| ExternalInput { client_only, ..input }),
             );
         }
     }

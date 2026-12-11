@@ -1991,6 +1991,92 @@ fn edge_a_completion_nobody_asked_for_reaches_every_connection_once() {
     assert_eq!(kernel.live_items_of_completion(&ran, worker_response(&kernel), None).len(), 1);
 }
 
+/// The launchpad's shape: `Meter` (a boot trait over a `[runtime]` entity, no read policy, as std-system-stats' SystemStatsRun
+/// declares none) emits an external `STATS_READ`; `Home` is a `[client]` route trait that names its source by trait name only.
+fn stats_meter_schema() -> OrbitalSchema {
+    from_json_value(&(serde_json::json!({
+        "name": "App", "typeContractVersion": 1,
+        "orbitals": [{
+            "name": "Launchpad",
+            "entity": { "name": "Run", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{
+                "name": "Meter", "linkedEntity": "Run",
+                "stateMachine": { "states": [{ "name": "ready", "isInitial": true }], "transitions": [{ "from": "ready", "to": "ready", "event": "STATS_FINISH", "effects": [["emit", "STATS_READ", { "memoryTotal": 1 }]] }] },
+                "ticks": [{ "name": "sampleDue", "interval": 1000, "background": true, "effects": [["emit", "STATS_FINISH", {}]] }],
+                "emits": [{ "event": "STATS_READ", "scope": "external" }]
+            }, {
+                "name": "Home", "linkedEntity": "Run", "dispatch": "client",
+                "listens": [{ "event": "STATS_READ", "triggers": "STATS_READ", "source": { "kind": "trait", "trait": "Meter" } }],
+                "stateMachine": { "states": [{ "name": "ready", "isInitial": true }], "transitions": [{ "from": "ready", "to": "ready", "event": "STATS_READ" }] }
+            }],
+            "pages": [
+                { "name": "Page", "path": "/", "traits": [{ "ref": "Home" }] },
+                { "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Meter" }] }
+            ]
+        }]
+    })))
+    .unwrap()
+}
+
+fn meter_response(kernel: &RuntimeKernel) -> EventResponse {
+    let outcomes = kernel.program_turn().dispatch("Meter", None, "STATS_FINISH", Value::Null).unwrap();
+    let mut response = kernel.program_turn().response_for(&outcomes, "Meter", "STATS_FINISH");
+    kernel.stamp_emitted_sources(&mut response);
+    response
+}
+
+fn roleless_member() -> Value {
+    Value::object(ValueMap::from_iter([("id".into(), Value::from("member-1"))]))
+}
+
+// Suspect 1 (the launchpad's stats never reach the browser): a name-only `Trait.EVENT` listen source must match the boot emit.
+#[test]
+fn live_stats_1_a_name_only_listen_source_matches_a_boot_traits_emit() {
+    let kernel = server_kernel_with(stats_meter_schema());
+    let events: Vec<String> = kernel.program_wide_emits(&meter_response(&kernel)).into_iter().map(|e| e.event).collect();
+    assert_eq!(events, ["STATS_READ"]);
+}
+
+// Suspect 2: the item is numbered into the window of a client that opened a stream, and of no other.
+#[test]
+fn live_stats_2_a_program_wide_emit_reaches_the_client_that_opened_a_stream() {
+    let kernel = server_kernel_with(stats_meter_schema());
+    let mut stream = kernel.open_live_stream("tab-a", None).unwrap();
+    let items = kernel.live_items_of(&meter_response(&kernel), None);
+    assert_eq!(items.len(), 1, "the tick's emit is one live item");
+    let reached: Vec<String> = items.iter().flat_map(|item| kernel.live_publish(item)).collect();
+    assert_eq!(reached, ["tab-a"]);
+    assert_eq!(stream.next(&kernel).map(|frame| frame.item.event).as_deref(), Some("STATS_READ"));
+}
+
+#[test]
+fn control_live_stats_2_a_client_with_no_open_stream_gets_nothing() {
+    let kernel = server_kernel_with(stats_meter_schema());
+    let _open = kernel.open_live_stream("tab-a", None).unwrap();
+    let items = kernel.live_items_of(&meter_response(&kernel), None);
+    let reached: Vec<String> = items.iter().flat_map(|item| kernel.live_publish(item)).collect();
+    assert!(!reached.iter().any(|client| client == "tab-b"));
+    assert_eq!(kernel.live_kept("tab-b"), 0);
+}
+
+// Suspect 3: a viewer signed in with no role (what a fresh sign-in is) may read the emitter's entity row.
+#[test]
+fn live_stats_3_a_signed_in_viewer_with_no_role_may_read_the_emit() {
+    let kernel = server_kernel_with(stats_meter_schema());
+    let item = kernel.live_items_of(&meter_response(&kernel), None).remove(0);
+    assert!(kernel.live_item_visible_to(&item, &roleless_member()));
+}
+
+#[test]
+fn live_stats_3_a_stream_bound_to_a_signed_in_member_is_reached() {
+    let kernel = server_kernel_with(stats_meter_schema());
+    let mut stream = kernel.open_live_stream("tab-a", None).unwrap();
+    kernel.host_turn(Some("tab-a")).bind_test_identity(roleless_member());
+    let item = kernel.live_items_of(&meter_response(&kernel), None).remove(0);
+    assert_eq!(kernel.live_publish(&item), ["tab-a"]);
+    assert_eq!(stream.next(&kernel).map(|frame| frame.item.event).as_deref(), Some("STATS_READ"));
+}
+
 #[test]
 fn a_completion_that_stepped_a_browser_trait_is_a_dispatch_item_for_the_asking_tab() {
     let kernel = server_kernel_with(program_wide_schema());
@@ -2772,6 +2858,45 @@ fn control_a_session_trait_hands_its_own_followup_to_the_same_instance() {
     let outcomes = own_followup_of(None);
     let loaded = outcomes.iter().find(|(t, r)| t == "Finder" && r.event.as_deref() == Some("LOADED"));
     assert!(loaded.is_some_and(|(_, r)| r.executed && r.new_state == "done"), "{outcomes:?}");
+}
+
+/// A boot-only `Picker` whose `GO` sets `@entity.x` from the payload and fetches a `Note`; the fetch's success `GOT` writes a
+/// `Note` named by what `@entity.x` holds.
+fn boot_set_then_fetch_schema() -> OrbitalSchema {
+    from_json_value(&(serde_json::json!({
+        "name": "App", "typeContractVersion": 1,
+        "orbitals": [{
+            "name": "Jobs",
+            "entity": { "name": "Note", "persistence": "persistent", "collection": "notes",
+                "access_waivers": { "create": "test fixture: access is not under test", "read": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
+                "fields": [{ "name": "id", "type": "string" }, { "name": "x", "type": "string" }] },
+            "traits": [{
+                "name": "Picker", "linkedEntity": "Note",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                    "events": [{ "key": "GO", "name": "Go", "input": true }, { "key": "GOT", "name": "Got" }, { "key": "MISSED", "name": "Missed" }],
+                    "transitions": [
+                    { "from": "idle", "to": "idle", "event": "GO", "effects": [["set", "@entity.x", "@payload.v"], ["fetch", "Note", { "id": "seed", "emit": { "success": "GOT", "failure": "MISSED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "GOT", "effects": [["persist", "create", "Note", { "id": ["str/concat", "saw-", "@entity.x"], "x": "@entity.x" }]] }] }
+            }],
+            "pages": [{ "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Picker" }] }]
+        }]
+    })))
+    .unwrap()
+}
+
+/// EXEC-DIST-9 (G-ORBITAL-CORE-236): a viewer's own dispatch of a boot trait is a viewer step on that session's instance, and
+/// the completion of its own ask stays with that instance, so the continuation reads what the step set.
+#[test]
+fn a_boot_traits_set_is_seen_by_the_continuation_of_its_own_fetch() {
+    let cache = Arc::new(InMemoryEntityCache::new());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    kernel.register_schema(boot_set_then_fetch_schema()).unwrap();
+    cache.write("Note", "seed", &from_json_value(&(serde_json::json!({ "id": "seed", "x": "" }))).unwrap()).unwrap();
+    let turn = kernel.host_turn(Some("s1"));
+    for v in ["first", "second"] {
+        turn.dispatch("Picker", None, "GO", from_json_value(&(serde_json::json!({ "v": v }))).unwrap()).unwrap();
+        assert!(cache.find("Note", &format!("saw-{v}")).unwrap().is_some(), "the continuation of the fetch did not read the `set` of `{v}`");
+    }
 }
 
 /// `server_create_schema` whose boot trait `Claimer` creates its row from INIT, the lifecycle event a host start mounts.

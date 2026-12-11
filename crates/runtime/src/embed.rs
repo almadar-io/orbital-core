@@ -745,6 +745,9 @@ impl EmbeddedKernel {
                     leg.payload.take().unwrap_or(Value::Null),
                     self.kernel.program_turn().awaiting_init_value(),
                 ));
+                if stateful {
+                    leg.entity_by_trait = leg.entity_by_trait.take().map(|rows| self.narrowed_rows(rows)).filter(|rows| !rows.is_empty());
+                }
                 MountLegWire {
                     orbital: orbital.to_string(),
                     seeds: group
@@ -817,6 +820,13 @@ impl EmbeddedKernel {
     /// client acknowledged for each seeded trait as the host trusts them. A trait the client holds nothing for is left out of
     /// the carried copies, so the host runs its lifecycle event from defaults.
     pub fn reseed_leg(&self, seeds: &[MountSeed], entity_id: Option<&str>) -> EventRequest {
+        self.reseed_leg_for(seeds, entity_id, false)
+    }
+
+    /// [`Self::reseed_leg`] for a host of one topology: a host that holds the circuit state folds only the fields the
+    /// browser holds of a carried row (EXEC-DIST-11, G-CROSS-412), so its leg carries no more; a host that carries the
+    /// state takes every field.
+    pub fn reseed_leg_for(&self, seeds: &[MountSeed], entity_id: Option<&str>, stateful: bool) -> EventRequest {
         let turn = self.kernel.program_turn();
         let mut traits: Vec<crate::effects::response::TraitFrom> = Vec::new();
         let mut rows = ValueMap::default();
@@ -828,6 +838,9 @@ impl EmbeddedKernel {
             if !held.entity.is_null() {
                 rows.insert(seed.r#trait.clone().into(), held.entity);
             }
+        }
+        if stateful {
+            rows = self.narrowed_rows(rows);
         }
         EventRequest {
             event: seeds.first().map(|seed| seed.event.as_str().to_string()).unwrap_or_default(),
@@ -841,8 +854,20 @@ impl EmbeddedKernel {
         }
     }
 
+    /// `rows` as a host that holds the circuit state folds them: each narrowed to the fields the browser holds of it, a
+    /// row narrowed to nothing left out (the host's `seed_leg` skips an empty row). A trait the table does not narrow stays whole.
+    fn narrowed_rows(&self, rows: ValueMap) -> ValueMap {
+        rows.into_iter()
+            .map(|(trait_name, row)| {
+                let held = self.kernel.narrow_to_browser_held(&trait_name, &row);
+                (trait_name, held.unwrap_or(row))
+            })
+            .filter(|(_, row)| row.as_object().is_none_or(|fields| !fields.is_empty()))
+            .collect()
+    }
+
     /// `leg` as a host that holds the circuit state takes it: no carried states, and only the rows of the `[shared]`
-    /// frames its traits read, since a client-side write into a shared frame is the one piece of state that host lacks.
+    /// frames its traits read, each narrowed to the fields the browser holds of it (EXEC-DIST-11, G-CROSS-412), since a client-side write into a shared frame is the one piece of state that host lacks.
     pub fn stateful_leg(&self, mut leg: EventRequest) -> EventRequest {
         leg.traits = None;
         leg.entity_by_trait = leg
@@ -851,6 +876,11 @@ impl EmbeddedKernel {
             .map(|rows| {
                 rows.into_iter()
                     .filter(|(trait_name, _)| self.kernel.reads_shared_frame(trait_name))
+                    .map(|(trait_name, row)| {
+                        let held = self.kernel.narrow_to_browser_held(&trait_name, &row);
+                        (trait_name, held.unwrap_or(row))
+                    })
+                    .filter(|(_, row)| row.as_object().is_none_or(|fields| !fields.is_empty()))
                     .collect::<ValueMap>()
             })
             .filter(|rows| !rows.is_empty());

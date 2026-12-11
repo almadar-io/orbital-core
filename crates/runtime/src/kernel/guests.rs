@@ -157,6 +157,13 @@ fn keep_guest_clock(
     }
 }
 
+/// The programs client-role guests were opened with, by content hash: an open naming `{ digest }` resolves here, and a
+/// hash not held is refused `program-not-held` so the opener sends the program whole (G-ORBITAL-CORE-083).
+fn held_client_programs() -> &'static orbital_core_base::program_ref::HeldPrograms {
+    static HELD: std::sync::OnceLock<orbital_core_base::program_ref::HeldPrograms> = std::sync::OnceLock::new();
+    HELD.get_or_init(Default::default)
+}
+
 type OpenedProgram = (
     OrbitalSchema,
     Option<std::collections::HashMap<String, OrbitalSchema>>,
@@ -455,6 +462,19 @@ fn with_client_kernel(client: &mut Value, program: &Value) -> Result<(), String>
     Ok(())
 }
 
+/// A guest unlinked from its opener ends as a process (EXEC-CONC-7): its reply waits, its clock, and the sockets it opened
+/// and still holds, closed through `host`, the opener's kernel's host. Every path that drops a guest kernel calls this.
+#[cfg_attr(not(feature = "wire-drivers"), allow(unused_variables))]
+pub(super) fn end_guest_process(name: &str, guest: &GuestSession, host: Option<Arc<dyn super::SessionPending>>) {
+    guest.kernel.end_reply_waits(name);
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    guest.kernel.stop_clock();
+    #[cfg(feature = "wire-drivers")]
+    guest.kernel.tls.end_program(host);
+    #[cfg(not(feature = "wire-drivers"))]
+    drop(host);
+}
+
 fn failure(message: impl Into<String>) -> AgentPortFailure {
     AgentPortFailure {
         error: message.into(),
@@ -510,7 +530,7 @@ pub(crate) fn run_session(
         let (start_trait, start_row, start_event, start_payload) = (trait_name.clone(), row.map(str::to_string), event.to_string(), payload.clone());
         let start: super::viewer_dispatch::DispatchStart =
             Box::new(move |turn| turn.start_dispatch(&start_trait, start_row.as_deref(), &start_event, start_payload, None, None));
-        let ran = post_guest_start(&session.kernel, &session.kernel.program_turn(), None, Some((trait_name.as_str(), event)), None, start, answer)
+        let ran = post_guest_start(&session.kernel, &session.kernel.program_turn(), None, Some((trait_name.as_str(), event)), None, start, answer, None)
             .map_err(|e| io(format!("program/dispatch: {e}")))?;
         outcomes.extend(ran);
     }
@@ -583,9 +603,10 @@ fn post_guest_mount(
     crumb: Option<&str>,
     seeds: &[MountSeed],
     payload: Value,
+    locale: Option<&str>,
 ) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
     use super::viewer_dispatch::{PostTo, RouteMount};
-    let mount = RouteMount { route: route.map(str::to_string), crumb: crumb.map(str::to_string), seeds: seeds.to_vec(), entity_id: None, payload, locale: None };
+    let mount = RouteMount { route: route.map(str::to_string), crumb: crumb.map(str::to_string), seeds: seeds.to_vec(), entity_id: None, payload, locale: locale.map(str::to_string) };
     let to = PostTo::Guest { calls_back: false, program_only: false };
     let reply = kernel.post_route_mount(by, mount, client.map(str::to_string), None, to);
     kernel.await_served_entry(reply)
@@ -600,7 +621,9 @@ fn post_guest_mount(
     crumb: Option<&str>,
     seeds: &[MountSeed],
     payload: Value,
+    locale: Option<&str>,
 ) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
+    let _locale = locale.map(|locale| by.enter_locale(Some(locale))).transpose()?;
     by.dispatch_route_mount_crumbed(route, crumb, seeds, None, payload).map_err(Into::into)
 }
 
@@ -615,13 +638,14 @@ fn post_guest_start(
     row: Option<&str>,
     start: super::viewer_dispatch::DispatchStart,
     answer: &(dyn Fn(&crate::resumable::IoRequest) -> crate::resumable::IoAnswer + Sync),
+    locale: Option<&str>,
 ) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
     use super::viewer_dispatch::{HostWait, PostTo, ViewerDispatch};
     kernel.answer_calls_by_host();
     let token = kernel
         .host_token()
         .ok_or_else(|| super::KernelError::Internal("a guest's kernel has no host runner to park a dispatch's host asks under".to_string()))?;
-    let mut dispatch = ViewerDispatch::new(client.map(str::to_string), None, start).asked_by_host(token);
+    let mut dispatch = ViewerDispatch::new(client.map(str::to_string), None, start).asked_by_host(token).in_locale(locale);
     if let Some((trait_name, event)) = named {
         dispatch = dispatch.naming(trait_name, event);
         if let Some(row) = row {
@@ -654,7 +678,9 @@ fn post_guest_start(
     _row: Option<&str>,
     start: super::viewer_dispatch::DispatchStart,
     answer: &(dyn Fn(&crate::resumable::IoRequest) -> crate::resumable::IoAnswer + Sync),
+    locale: Option<&str>,
 ) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
+    let _locale = locale.map(|locale| by.enter_locale(Some(locale))).transpose()?;
     match start(by)? {
         crate::resumable::Progress::Done(done) => Ok(done),
         progress => crate::resumable::drive_concurrent(kernel, progress, answer),
@@ -677,11 +703,12 @@ fn post_guest_dispatch(
     row: Option<&str>,
     event: &str,
     payload: Value,
+    locale: Option<&str>,
 ) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
     let (start_trait, start_row, start_event) = (trait_name.to_string(), row.map(str::to_string), event.to_string());
     let start: super::viewer_dispatch::DispatchStart =
         Box::new(move |turn| turn.start_dispatch(&start_trait, start_row.as_deref(), &start_event, payload, None, None));
-    post_guest_start(kernel, by, viewer, Some((trait_name, event)), row, start, &no_host)
+    post_guest_start(kernel, by, viewer, Some((trait_name, event)), row, start, &no_host, locale)
 }
 
 /// The outcomes of one tick firing on a guest with no host, its asks answered by [`no_host`].
@@ -868,11 +895,11 @@ fn run_guest_request(
     guest.take_key_refusal();
     let ran = match (&request.mount, &request.target_trait) {
         (Some(seeds), _) if !seeds.is_empty() || request.route.is_some() => {
-            post_guest_mount(kernel, guest, request.client_id.as_deref(), request.route.as_deref(), request.crumb.as_deref(), seeds, payload).map_err(|e| e.to_string())
+            post_guest_mount(kernel, guest, request.client_id.as_deref(), request.route.as_deref(), request.crumb.as_deref(), seeds, payload, request.locale.as_deref()).map_err(|e| e.to_string())
         }
         (Some(_), _) | (None, None) => Ok(Vec::new()),
         (None, Some(target)) => {
-            post_guest_dispatch(kernel, guest, request.client_id.as_deref(), target, request.entity_id.as_deref(), &request.event, payload).map_err(|e| e.to_string())
+            post_guest_dispatch(kernel, guest, request.client_id.as_deref(), target, request.entity_id.as_deref(), &request.event, payload, request.locale.as_deref()).map_err(|e| e.to_string())
         }
     };
     ran.map_err(|e| AgentPortFailure {
@@ -917,13 +944,14 @@ fn dispatch_served(
     row: Option<&str>,
     event: &str,
     payload: Value,
+    locale: Option<&str>,
 ) -> Result<Vec<(String, ProcessEventResult)>, AgentPortFailure> {
     let turn = guest.host_turn(viewer);
     turn.take_key_refusal();
     let (start_trait, start_row, start_event) = (trait_name.to_string(), row.map(str::to_string), event.to_string());
     let start: super::viewer_dispatch::DispatchStart =
         Box::new(move |turn| turn.start_dispatch(&start_trait, start_row.as_deref(), &start_event, payload, None, None));
-    let mut dispatch = super::viewer_dispatch::ViewerDispatch::new(viewer.map(str::to_string), None, start).naming(trait_name, event);
+    let mut dispatch = super::viewer_dispatch::ViewerDispatch::new(viewer.map(str::to_string), None, start).naming(trait_name, event).in_locale(locale);
     if let Some(row) = row {
         dispatch = dispatch.addressed_to(trait_name, row);
     }
@@ -945,6 +973,7 @@ fn dispatch_served(
     _row: Option<&str>,
     _event: &str,
     _payload: Value,
+    _locale: Option<&str>,
 ) -> Result<Vec<(String, ProcessEventResult)>, AgentPortFailure> {
     Err(failure("program/dispatch: this host serves no guest's owners"))
 }
@@ -1542,7 +1571,7 @@ fn mount_seeds(
     guest.mount_traits(seeds.iter().map(|seed| seed.r#trait.clone()));
     let mounted = match host {
         Some(host) => host.mount(route, crumb, seeds, payload),
-        None => post_guest_mount(kernel, guest, None, route, crumb, seeds, payload).map_err(|e| e.to_string()),
+        None => post_guest_mount(kernel, guest, None, route, crumb, seeds, payload, None).map_err(|e| e.to_string()),
     };
     mounted.map_err(|e| failure(format!("{op}: mounting {}: {e}", route.unwrap_or_default())))
 }
@@ -2464,10 +2493,27 @@ impl crate::kernel::Turn<'_> {
             Some(Value::String(id)) if !id.is_empty() => id.to_string(),
             Some(_) => return Err(invalid("program/open: `clientId` is non-empty text".to_string())),
         };
-        let (schema, carried, lazy) = parse_open_program(program)?;
-        if carried.is_some() || lazy.is_some() {
-            return Err(invalid("program/open: a client-role guest opens one resolved program, with no lazy programs".to_string()));
-        }
+        let held_form = match program {
+            Value::Object(fields) if fields.len() == 1 => fields.get("digest"),
+            _ => None,
+        };
+        let schema = if let Some(digest) = held_form {
+            use orbital_core_base::program_ref::{ProgramDigest, ProgramRef};
+            let digest = match digest {
+                Value::String(text) => ProgramDigest::from_hex(text.as_str()),
+                _ => None,
+            }
+            .ok_or_else(|| invalid("program/open: `digest` is the 64-digit lowercase hex hash of a program".to_string()))?;
+            let held = ProgramRef::Held(digest).resolve(held_client_programs()).map_err(|e| invalid(e.to_string()))?;
+            (*held).clone()
+        } else {
+            let (schema, carried, lazy) = parse_open_program(program)?;
+            if carried.is_some() || lazy.is_some() {
+                return Err(invalid("program/open: a client-role guest opens one resolved program, with no lazy programs".to_string()));
+            }
+            held_client_programs().hold(Arc::new(schema.clone())).map_err(|e| failure(format!("program/open: {e}")))?;
+            schema
+        };
         let embedded = Arc::new(crate::embed::EmbeddedKernel::new(schema, client_id).map_err(|e| failure(format!("program/open: {e}")))?);
         let kernel = embedded.kernel_arc();
         match option("drawSeed") {
@@ -2683,50 +2729,68 @@ impl crate::kernel::Turn<'_> {
                 .filter(|seed| remount || !held.mounted.contains(&seed.r#trait))
                 .collect()
         };
-        let navigating = guest.program_turn();
-        let _stamp = self.guest_now(session.host.is_some()).map(|now| navigating.hold_stamp(now));
-        let outcomes = if mount {
-            mount_seeds(guest, &navigating, session.host.as_deref(), resolved.as_deref(), crumb.as_deref(), &fresh, "program/navigate")?
-        } else {
-            Vec::new()
+        let now = self.guest_now(session.host.is_some());
+        let hosted = session.host.clone();
+        let (session, handle, crumb) = (session.clone(), handle.clone(), crumb);
+        let finish = move || -> Result<Value, AgentPortFailure> {
+            let guest = &session.kernel;
+            let navigating = guest.program_turn();
+            let _stamp = now.map(|now| navigating.hold_stamp(now));
+            let outcomes = if mount {
+                mount_seeds(guest, &navigating, session.host.as_deref(), resolved.as_deref(), crumb.as_deref(), &fresh, "program/navigate")?
+            } else {
+                Vec::new()
+            };
+            view_page(guest, &page, &embedded);
+            let orbitals = painter_orbitals(guest, &outcomes);
+            {
+                let mut held = session.route.write();
+                held.mounted.extend(fresh.iter().map(|s| s.r#trait.clone()));
+                held.embedded = embedded.clone();
+            }
+            let seed_trait = fresh.first().map(|s| s.r#trait.clone()).unwrap_or_default();
+            let name = match &handle {
+                Value::String(name) => Some(name.as_str()),
+                _ => None,
+            };
+            let mut answer = guest_answer(
+                guest,
+                &orbitals,
+                name,
+                Some((&page, resolved.as_deref())),
+                &embedded,
+                &outcomes,
+                &seed_trait,
+                "INIT",
+                Some(&access),
+                &[],
+            )?;
+            if let (false, Value::Object(fields)) = (mount, &mut answer) {
+                let unmounted = fresh
+                    .iter()
+                    .map(|seed| {
+                        Value::object(ValueMap::from_iter([
+                            ("trait".to_string().into(), Value::string(seed.r#trait.clone())),
+                            ("event".to_string().into(), Value::string(seed.event.as_str())),
+                        ]))
+                    })
+                    .collect::<Vec<_>>();
+                fields.insert("seeds".into(), Value::array(unmounted));
+            }
+            Ok(answer)
         };
-        view_page(guest, &page, &embedded);
-        let orbitals = painter_orbitals(guest, &outcomes);
-        {
-            let mut held = session.route.write();
-            held.mounted.extend(fresh.iter().map(|s| s.r#trait.clone()));
-            held.embedded = embedded.clone();
+        if hosted.is_none() || !mount {
+            return finish();
         }
-        let seed_trait = fresh.first().map(|s| s.r#trait.clone()).unwrap_or_default();
-        let name = match handle {
-            Value::String(name) => Some(name.as_str()),
-            _ => None,
-        };
-        let mut answer = guest_answer(
-            guest,
-            &orbitals,
-            name,
-            Some((&page, resolved.as_deref())),
-            &embedded,
-            &outcomes,
-            &seed_trait,
-            "INIT",
-            Some(&access),
-            &[],
-        )?;
-        if let (false, Value::Object(fields)) = (mount, &mut answer) {
-            let unmounted = fresh
-                .iter()
-                .map(|seed| {
-                    Value::object(ValueMap::from_iter([
-                        ("trait".to_string().into(), Value::string(seed.r#trait.clone())),
-                        ("event".to_string().into(), Value::string(seed.event.as_str())),
-                    ]))
-                })
-                .collect::<Vec<_>>();
-            fields.insert("seeds".into(), Value::array(unmounted));
-        }
-        Ok(answer)
+        // A hosted guest's mount is guest work the opener's turn parks on (EXEC-CONC-2, EXEC-CONC-14), as program/open's
+        // is: the whole answer is the work's, so a resumed step reads it from the journal.
+        let work = crate::resumable::GuestWorkOnce::of(Box::new(move || {
+            finish().map_err(|refused| crate::effects::executor::SubstrateFailure { message: refused.error, errors: refused.errors })
+        }));
+        self.step_io()
+            .guest_work_at("program/navigate", work, args.to_vec(), None, None)
+            .map(|answer| answer.unwrap_or(Value::Null))
+            .map_err(|refused| AgentPortFailure { error: refused.message, errors: refused.errors })
     }
 
     /// The kernel the guest `handle` runs on; `None` once it has ended.
@@ -2811,9 +2875,11 @@ impl crate::kernel::Turn<'_> {
             self.session_lives.unlink_guest(opened.opener_session.as_deref(), name.as_str());
             let closed = self.guests.write().remove(name.as_str());
             if let Some(closed) = &closed {
-                closed.kernel.end_reply_waits(name.as_str());
-                #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-                closed.kernel.stop_clock();
+                #[cfg(feature = "wire-drivers")]
+                let host = self.tls.host_handle();
+                #[cfg(not(feature = "wire-drivers"))]
+                let host = None;
+                end_guest_process(name.as_str(), closed, host);
             }
             drop(closed);
         }
@@ -3103,9 +3169,13 @@ impl crate::kernel::Turn<'_> {
         };
         let _cost = cost.then(RuntimeKernel::cost_scope);
         let asked = guest_ask(args.get(2), viewer.as_deref())?;
+        // EXEC-SEED-1: a step the viewer's session asks of a guest reads the locale the viewer's run carries, when the guest declares it.
+        let viewer_locale = self.stamp_locale().filter(|locale| viewer.is_some() && guest.locale_refusal(Some(locale)).is_none());
         let request = match (&asked, viewer.as_deref()) {
             (GuestAsk::Request { route, crumb, mount }, Some(client)) => {
-                Some(guest_event_request(client, &targets, event, &payload, row.as_deref(), route.clone(), crumb.clone(), mount.clone())?)
+                let mut request = guest_event_request(client, &targets, event, &payload, row.as_deref(), route.clone(), crumb.clone(), mount.clone())?;
+                request.locale = viewer_locale.clone();
+                Some(request)
             }
             _ => None,
         };
@@ -3134,11 +3204,11 @@ impl crate::kernel::Turn<'_> {
                 Some(host) => host
                     .dispatch(trait_name, row.as_deref(), event, payload.clone(), session.host_viewer.as_ref())
                     .map_err(|e| failure(format!("program/dispatch: {e}")))?,
-                None if session.served.is_some() => dispatch_served(guest, viewer.as_deref(), trait_name, row.as_deref(), event, payload.clone())?,
+                None if session.served.is_some() => dispatch_served(guest, viewer.as_deref(), trait_name, row.as_deref(), event, payload.clone(), viewer_locale.as_deref())?,
                 // A refused keyed delivery also answers its reason as data (`errors`), apart from the envelope id its text names.
                 None => {
                     turn.take_key_refusal();
-                    post_guest_dispatch(guest, &turn, viewer.as_deref(), trait_name, row.as_deref(), event, payload.clone()).map_err(|e| AgentPortFailure {
+                    post_guest_dispatch(guest, &turn, viewer.as_deref(), trait_name, row.as_deref(), event, payload.clone(), viewer_locale.as_deref()).map_err(|e| AgentPortFailure {
                         error: format!("program/dispatch: {e}"),
                         errors: turn.take_key_refusal().into_iter().collect(),
                     })?
@@ -3211,7 +3281,7 @@ impl crate::kernel::Turn<'_> {
             let (start_trait, start_tick) = (trait_name.clone(), tick.clone());
             let start: super::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch_tick(&start_trait, None, &start_tick));
             let event = orbital_core_base::bus_event::tick_event_key(&tick);
-            let done = ticked(post_guest_start(guest, &guest.host_turn(viewer.as_deref()), viewer.as_deref(), Some((trait_name.as_str(), event.as_str())), None, start, &no_host), &trait_name, &tick)?;
+            let done = ticked(post_guest_start(guest, &guest.host_turn(viewer.as_deref()), viewer.as_deref(), Some((trait_name.as_str(), event.as_str())), None, start, &no_host, None), &trait_name, &tick)?;
             starts.push(outcomes.len());
             stepped_in.extend(std::iter::repeat_n(viewer.clone(), done.len()));
             outcomes.extend(done);
@@ -3234,7 +3304,7 @@ impl crate::kernel::Turn<'_> {
                     let (start_trait, start_tick, start_rows) = (trait_name.clone(), tick.clone(), rows.clone());
                     let start: super::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_tick_rows(&start_trait, &start_tick, &start_rows));
                     let event = orbital_core_base::bus_event::tick_event_key(&tick);
-                    ticked(post_guest_start(guest, &guest.host_turn(armed.as_deref()), armed.as_deref(), Some((trait_name.as_str(), event.as_str())), None, start, &no_host), &trait_name, &tick)?
+                    ticked(post_guest_start(guest, &guest.host_turn(armed.as_deref()), armed.as_deref(), Some((trait_name.as_str(), event.as_str())), None, start, &no_host, None), &trait_name, &tick)?
                 };
                 starts.push(outcomes.len());
                 stepped_in.extend(std::iter::repeat_n(armed.clone(), done.len()));

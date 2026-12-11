@@ -502,3 +502,100 @@ mod unfired_step_render {
         assert_eq!(painted(&send(&server, "NOPE")), ["first"]);
     }
 }
+
+// Launchpad shape (std-system-stats): a `[runtime]` singleton row, a `[background]` tick guarded on a row field, and the
+// field set by an event a client's request delivers; the tick pass must then fire the tick (EXEC-TICK-5, EXEC-OWNER-1).
+mod guarded_on_a_client_set_field {
+    use super::*;
+
+    fn meter() -> OrbitalSchema {
+        from_json_value(&json!({
+            "name": "App",
+            "typeContractVersion": 1, "orbitals": [{
+                "name": "Board",
+                "entity": { "name": "Run", "persistence": "runtime", "fields": [
+                    { "name": "id", "type": "string" },
+                    { "name": "active", "type": "boolean", "default": false }
+                ] },
+                "traits": [{
+                    "name": "Meter", "linkedEntity": "Run",
+                    "stateMachine": {
+                        "states": [{ "name": "ready", "isInitial": true }],
+                        "events": [{ "key": "STATS_START", "name": "STATS_START" }],
+                        "transitions": [{ "from": "ready", "to": "ready", "event": "STATS_START", "effects": [["set", "@entity.active", true]] }]
+                    },
+                    "ticks": [{ "name": "sampleDue", "interval": 10, "runsInBackground": true, "guard": "@entity.active", "effects": [["emit", "STATS_SAMPLE", {}]] }],
+                    "emits": [{ "event": "STATS_SAMPLE" }]
+                }],
+                "pages": [{ "name": "Machine", "path": "", "protocol": "boot", "traits": [{ "ref": "Meter" }] }]
+            }]
+        }))
+        .unwrap()
+    }
+
+    fn drive_rows(server: &EmbeddedServer, request: EventRequest) -> EventResponse {
+        let mut progress = server.start("Board", request).unwrap();
+        loop {
+            match progress {
+                ServerProgress::Done(response) => return response,
+                ServerProgress::Await { flight, requests } => {
+                    let replies = requests
+                        .into_iter()
+                        .map(|pending| IoReply {
+                            id: pending.id,
+                            answer: match pending.request {
+                                IoRequest::ListRows { .. } => IoAnswer::Rows(Ok(Vec::new())),
+                                other => panic!("the fixture asks for {other:?}"),
+                            },
+                        })
+                        .collect();
+                    progress = server.resume(flight, replies).unwrap();
+                }
+                ServerProgress::Queued { ticket } => panic!("queued {ticket}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_boot_traits_background_tick_sees_the_field_a_viewers_delivery_from_another_trait_set() {
+        let server = EmbeddedServer::new(meter()).unwrap();
+        drive_rows(&server, super::mount_request("tab-1", "Meter"));
+        let started = EventRequest {
+            event: "STATS_START".to_string(),
+            target_trait: Some("Meter".to_string()),
+            client_id: Some("tab-1".to_string()),
+            delivery: Some(from_json_value(&json!({ "event": "STATS_START", "source": { "trait": "Home" } })).unwrap()),
+            ..Default::default()
+        };
+        drive_rows(&server, started);
+        assert!(server.tick_pass(0).is_empty(), "the first pass only captures the phase");
+        let fired = server.tick_pass(10);
+        assert!(fired.values().flatten().any(|f| f.trait_name == "Meter"), "{fired:?}");
+        assert_eq!(emitted(&drive_rows(&server, EventRequest {
+            event: tick_event_key("sampleDue"),
+            run_tick: Some(RunTick { trait_name: "Meter".to_string(), tick: "sampleDue".to_string() }),
+            target_trait: Some("Meter".to_string()),
+            ..Default::default()
+        })), ["STATS_SAMPLE"], "the tick sees the field the client's event set");
+    }
+
+    #[test]
+    fn control_a_program_owned_background_tick_sees_the_field_a_program_dispatch_set() {
+        let server = EmbeddedServer::new(meter()).unwrap();
+        let started = EventRequest {
+            event: "STATS_START".to_string(),
+            target_trait: Some("Meter".to_string()),
+            ..Default::default()
+        };
+        drive_rows(&server, started);
+        assert!(server.tick_pass(0).is_empty(), "the first pass only captures the phase");
+        let fired = server.tick_pass(10);
+        assert!(fired.values().flatten().any(|f| f.trait_name == "Meter"), "{fired:?}");
+        assert_eq!(emitted(&drive_rows(&server, EventRequest {
+            event: tick_event_key("sampleDue"),
+            run_tick: Some(RunTick { trait_name: "Meter".to_string(), tick: "sampleDue".to_string() }),
+            target_trait: Some("Meter".to_string()),
+            ..Default::default()
+        })), ["STATS_SAMPLE"], "the tick sees the field the client's event set");
+    }
+}

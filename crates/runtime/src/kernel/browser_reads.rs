@@ -14,6 +14,8 @@ pub use orbital_core_base::client_origin::BrowserFields;
 pub(super) struct BrowserFacts {
     pub(super) reads: HashMap<String, BrowserFields>,
     pub(super) pattern_events: HashSet<String>,
+    /// The payload fields the steps a `(trait, triggers)` listener delivers to read (EXEC-DIST-8, G-CROSS-470).
+    pub(super) payload_reads: HashMap<(String, String), BrowserFields>,
     /// Why a client may send each (trait, event) it may send (G-CROSS-959).
     pub(super) origin: ClientOrigin,
 }
@@ -31,7 +33,8 @@ impl RuntimeKernel {
             reads.entry(self.trait_frame_key(trait_name)).or_insert_with(|| BrowserFields::Named(HashSet::new())).union(fields);
             reads.entry(trait_name.clone()).or_insert_with(|| BrowserFields::Named(HashSet::new())).union(fields);
         }
-        let facts = Arc::new(BrowserFacts { reads, pattern_events: origin.pattern_events.clone(), origin });
+        let payload_reads = payload_reads_of(program.trait_definitions.values());
+        let facts = Arc::new(BrowserFacts { reads, pattern_events: origin.pattern_events.clone(), payload_reads, origin });
         *program.browser_reads.write() = Some(Arc::clone(&facts));
         facts
     }
@@ -108,5 +111,109 @@ impl RuntimeKernel {
                 frames.retain(|(_, fields)| !fields.is_empty());
             }
         }
+    }
+}
+
+/// The `@payload` fields `expr` reads; a bare `@payload` (or any use other than `@payload.field`) is the whole payload.
+fn read_payload(expr: &SExpression, named: &mut HashSet<String>, whole: &mut bool) {
+    match expr {
+        SExpression::String(text) => {
+            let bytes = text.as_bytes();
+            let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+            for (at, _) in text.match_indices("@payload") {
+                if at > 0 && ident(bytes[at - 1]) {
+                    continue;
+                }
+                let rest = &bytes[at + "@payload".len()..];
+                match rest.first() {
+                    Some(b) if ident(*b) => {}
+                    Some(b'.') if rest.get(1).is_some_and(|b| ident(*b)) => {
+                        let len = rest[1..].iter().take_while(|b| ident(**b)).count();
+                        named.insert(String::from_utf8_lossy(&rest[1..1 + len]).into_owned());
+                    }
+                    _ => *whole = true,
+                }
+            }
+        }
+        SExpression::Array(items) => items.iter().for_each(|item| read_payload(item, named, whole)),
+        SExpression::Object(fields) => fields.values().for_each(|value| read_payload(value, named, whole)),
+        _ => {}
+    }
+}
+
+/// Per `(listening trait, triggered event)`: what a delivery's payload is read for. A listener's own guard, `per` key and
+/// payload mapping read the emit's payload; with a mapping the step sees the mapped payload, else the step's guard,
+/// effects and ensures (a server-site effect's included: the superset never drops a read) read it.
+fn payload_reads_of<'d>(defs: impl Iterator<Item = &'d Arc<TraitDefinition>>) -> HashMap<(String, String), BrowserFields> {
+    let mut out: HashMap<(String, String), BrowserFields> = HashMap::new();
+    for def in defs {
+        for listen in def.listens.iter().flatten() {
+            let triggers = listen.triggers.clone().unwrap_or_else(|| orbital_core_base::schema::types::split_event_address(&listen.event).0);
+            let (mut named, mut whole) = (HashSet::new(), false);
+            listen.guard.iter().chain(listen.key.iter()).for_each(|e| read_payload(e, &mut named, &mut whole));
+            match &listen.payload_mapping {
+                Some(mapping) => mapping.values().for_each(|e| read_payload(e, &mut named, &mut whole)),
+                None => {
+                    for transition in def.state_machine.transitions.iter().filter(|t| t.event == triggers) {
+                        transition.guard.iter().for_each(|e| read_payload(e, &mut named, &mut whole));
+                        transition.effects.iter().flatten().for_each(|e| read_payload(e, &mut named, &mut whole));
+                        transition.ensures.iter().flatten().for_each(|e| read_payload(e, &mut named, &mut whole));
+                    }
+                }
+            }
+            // The listener's declared payload is validated on delivery, so its fields stay even when no step reads them.
+            for declared in def.state_machine.events.iter().flatten().filter(|declared| declared.key == triggers) {
+                declared.payload_schema.iter().flat_map(|fields| fields.iter()).for_each(|field| {
+                    named.insert(field.name.clone());
+                });
+            }
+            let reads = if whole { BrowserFields::All } else { BrowserFields::Named(named) };
+            out.entry((def.name.clone(), triggers)).or_insert_with(|| BrowserFields::Named(HashSet::new())).union(&reads);
+        }
+    }
+    out
+}
+
+impl RuntimeKernel {
+    /// The payload fields the browser reads of `emitted`, or `None` when it reads the whole payload: an emit the browser
+    /// uses for any reason but a client-run listener (a client emitter, a persist success, a pattern prop, an external
+    /// contract) is whole; else the union of what each browser-run listener's delivery reads (EXEC-DIST-8).
+    pub(super) fn browser_payload_reads(&self, emitted: &orbital_core_base::bus_event::EmittedEvent) -> Option<HashSet<String>> {
+        let source = emitted.source.as_ref()?;
+        let emitter = source.r#trait.as_deref()?;
+        if source.persist_success == Some(true) {
+            return None;
+        }
+        let facts = self.browser_facts();
+        if facts.pattern_events.contains(&emitted.event) {
+            return None;
+        }
+        let defs = self.program().trait_definitions.clone();
+        let emitter_def = defs.get(emitter)?;
+        if self.dispatch_mode_of(emitter_def) != DispatchMode::PersistedAwaited {
+            return None;
+        }
+        let external = emitter_def.emits.as_ref().is_some_and(|contracts| {
+            contracts.iter().any(|c| {
+                c.event == emitted.event
+                    && matches!(c.scope, Some(orbital_core_base::schema::types::EventScope::External))
+            })
+        });
+        if external {
+            return None;
+        }
+        let mut keep: HashSet<String> = HashSet::new();
+        for listener in self.program().listeners.matching(&emitted.event, source) {
+            let browser_run = defs.get(&listener.trait_name).is_some_and(|d| self.dispatch_mode_of(d) != DispatchMode::PersistedAwaited)
+                && !self.program_wide(&listener.trait_name);
+            if !browser_run {
+                continue;
+            }
+            match facts.payload_reads.get(&(listener.trait_name.clone(), listener.triggers.clone()))? {
+                BrowserFields::All => return None,
+                BrowserFields::Named(names) => keep.extend(names.iter().cloned()),
+            }
+        }
+        Some(keep)
     }
 }

@@ -96,6 +96,8 @@ pub(crate) enum NowCall {
 #[derive(Clone)]
 pub(crate) struct KernelRowChecks {
     pub(crate) program: crate::kernel::program_snapshot::ProgramSlot,
+    /// The answerer stands for a guest with no host of its own: an ask that would start a guest kernel is refused unprovided, as a native dispatch into it is.
+    pub(crate) contained: bool,
 }
 
 /// An answerer installed on a port: a step gives it the asks no journal entry answers, at the ask point, and journals
@@ -751,6 +753,9 @@ impl IoPort {
     /// a dispatch (it parks instead), the answerer cannot answer at once, or its answer is not the kind the request calls
     /// for. The answerer is out of the port while it answers, so the I/O it makes goes to the host handlers.
     fn answer_installed(&self, request: &IoRequest) -> Option<IoAnswer> {
+        if self.contained_guest_ask(request) {
+            return Some(super::hosts::unprovided_answer(request));
+        }
         if !cannot_enter_a_kernel(request) || self.local_entity(request).is_some() {
             return None;
         }
@@ -776,6 +781,12 @@ impl IoPort {
         };
         self.with_now(&slot, |now| *now = Some(installed));
         answered.filter(|answer| answer.answers(request))
+    }
+
+    /// Whether `request` starts a guest kernel while the installed answerer is a host-less guest's own: no host starts one, so it ends unprovided instead of parking.
+    fn contained_guest_ask(&self, request: &IoRequest) -> bool {
+        matches!(request, IoRequest::Guest { .. } | IoRequest::GuestWork { .. })
+            && self.with_now(&self.now_slot(), |now| matches!(now, Some(NowCall::Kernel(checks)) if checks.contained))
     }
 
     /// Whether a row ask is the port's own to answer from its source: this view asks for no step and no answerer is

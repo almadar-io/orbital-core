@@ -1914,6 +1914,25 @@ fn a_frame_parked_on_its_call_to_the_program_outlives_its_askers_session() {
     assert_eq!(table(&served.kernel, "ownersHeldByParks"), 0);
 }
 
+// G-ORBITAL-CORE-339 (one process per owner): a store call's step into program state is a message to the Program through
+// its one mailbox, so it waits behind a Program message that is held on its own store read; the store call's own I/O is its
+// own process's and does not queue there (the driver's ask is in flight beside the held Program message). Pinned by the
+// call's name in the schedule, with no kind branch: the step ends only once the held message's read is answered.
+#[test]
+fn a_store_calls_program_step_waits_behind_a_held_program_message_while_its_own_io_does_not() {
+    let served = served_for(audited_program(false));
+    let peek = begin_call(&served.kernel, "held-audit", "ASKPEEK", json!({}));
+    until("the store call is parked on its call to the program and Audit on its own store read", || {
+        served.asked.lock().unwrap().len() == 2 && served.kernel.recent_parks().iter().any(|(_, what)| what.starts_with("store-call:") && what.ends_with(":Audit:HOPPED"))
+    });
+    assert_eq!(hops(&served.kernel), serde_json::Value::Null, "the store call's step ran in place as the program while its message was held");
+    assert_eq!(served.asked.lock().unwrap().len(), 2, "the store call's own I/O queued behind the program's held message");
+    let outcomes = peek_ended(&served, peek).unwrap_or_else(|error| panic!("the peek failed: {error}"));
+    assert_eq!(peeked(&outcomes), Some("seen".to_string()));
+    assert_eq!(hops(&served.kernel), json!(1));
+    nothing_left(&served.kernel, "the held step ran");
+}
+
 // P-058 L5, failure twin: the program is registered again while a frame is parked on its call to the program. The peek
 // still ends, with the reply or a failure, never a hang, and nothing is left.
 #[test]

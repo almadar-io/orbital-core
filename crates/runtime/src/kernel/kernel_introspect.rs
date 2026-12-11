@@ -766,7 +766,7 @@ impl crate::kernel::Turn<'_> {
             .run_identity()
             .is_none()
             .then(|| self.enter_run_identity(self.starting_identity(self.thread_asker().as_ref().or(self.thread_session().as_ref()))));
-        let _kernel_answers = input.host.is_none().then(|| self.kernel().answer_kernel_now_in(self.scratch()));
+        let _kernel_answers = input.host.is_none().then(|| self.kernel().answer_contained_now_in(self.scratch()));
         let ran = match (&input.host, input.tick) {
             (Some(host), tick) => {
                 let _host_answers = self.answer_now_in(self.scratch(), Arc::new(|_: &crate::resumable::IoRequest| None));

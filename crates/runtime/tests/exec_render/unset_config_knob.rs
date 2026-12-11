@@ -80,7 +80,7 @@ fn an_unset_config_knob_is_an_absent_prop() {
 }
 
 #[test]
-fn a_set_knob_renders_and_a_declared_null_default_stays_null() {
+fn a_set_knob_renders_and_a_declared_null_default_is_absent() {
     let set = rendered(
         json!({ "hint": { "type": "string", "default": "Type" } }),
         json!({ "type": "input-group", "placeholder": "@config.hint" }),
@@ -90,7 +90,7 @@ fn a_set_knob_renders_and_a_declared_null_default_stays_null() {
         json!({ "hint": { "type": "string", "default": null } }),
         json!({ "type": "input-group", "placeholder": "@config.hint" }),
     );
-    assert!(declared_null["placeholder"].is_null(), "{declared_null}");
+    assert!(declared_null.get("placeholder").is_none(), "{declared_null}");
 }
 
 #[test]
@@ -128,4 +128,42 @@ fn edge_a_slot_bound_to_an_unset_knob_paints_nothing() {
         "@config.detailSlot"
     )
     .is_empty());
+}
+
+#[test]
+fn a_null_optional_prop_is_absent_from_the_emitted_pattern() {
+    let pattern = rendered(
+        json!({}),
+        json!({ "type": "typography", "size": null, "content": "x" }),
+    );
+    assert!(pattern.get("size").is_none(), "{pattern}");
+    assert_eq!(pattern["content"], "x");
+}
+
+#[test]
+fn a_null_optional_prop_in_a_nested_node_is_absent_too() {
+    let pattern = rendered(
+        json!({}),
+        json!({ "type": "stack", "children": [{ "type": "typography", "size": null, "content": "x" }] }),
+    );
+    assert!(pattern["children"][0].get("size").is_none(), "{pattern}");
+}
+
+#[test]
+fn control_a_null_field_of_a_data_object_stays_null() {
+    let pattern = rendered(
+        json!({}),
+        json!({ "type": "typography", "content": "x", "row": { "id": "r1", "note": null } }),
+    );
+    assert!(pattern["row"].as_object().is_some_and(|row| row.contains_key("note") && row["note"].is_null()), "{pattern}");
+}
+
+// A data row whose own `type` field names a pattern is data: only props the registry types as nodes are walked.
+#[test]
+fn a_data_row_whose_type_names_a_pattern_keeps_its_nulls() {
+    let pattern = rendered(
+        json!({}),
+        json!({ "type": "data-list", "entity": [{ "id": "r1", "type": "badge", "label": null }], "fields": [] }),
+    );
+    assert!(pattern["entity"][0].as_object().is_some_and(|row| row.contains_key("label") && row["label"].is_null()), "{pattern}");
 }

@@ -631,6 +631,9 @@ pub struct HopEffect {
     pub status: HopEffectStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The body effects a compound (`let` / `do` / `if` / `when`) ran, in order; absent for a leaf effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested: Option<Vec<HopEffect>>,
 }
 
 /// One executed hop of a dispatch (the seed's, a same-trait cascade step's, a listener delivery's), in
@@ -738,6 +741,7 @@ impl HopEffect {
                 EffectRunStatus::Skipped => HopEffectStatus::Skipped,
             },
             error: run.error.clone(),
+            nested: run.nested.as_ref().map(|runs| runs.iter().map(Self::of_run).collect()),
         }
     }
 }

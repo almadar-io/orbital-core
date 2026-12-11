@@ -123,7 +123,7 @@ fn a_failing_seed_stops_the_mount_and_is_named() {
 }
 
 fn reseed(k: &EmbeddedKernel, orbital: &str) -> serde_json::Value {
-    let plan = orbital_core_runtime::client::bridge::plans::reseed(k, &json!({ "orbital": orbital, "locale": "ar" }).to_string()).unwrap();
+    let plan = orbital_core_runtime::client::bridge::plans::reseed(k, &json!({ "orbital": orbital, "locale": "ar" }).to_string(), orbital_core_runtime::client::bridge::HostTopology::default()).unwrap();
     serde_json::to_value(&plan).unwrap()
 }
 
@@ -321,7 +321,8 @@ fn shared_schema() -> OrbitalSchema {
             "traits": [
                 { "name": "Room", "linkedEntity": "Message", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                     "transitions": [{ "from": "idle", "to": "idle", "event": "SELECT", "effects": [["set", "@entity.activeChannel", "@payload.channel"]] }] } },
-                { "name": "Thread", "linkedEntity": "Message", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }
+                { "name": "Thread", "linkedEntity": "Message", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "guard": ["!=", "@entity.activeChannel", "never"], "effects": [] }] } }
             ]
         }, {
             "name": "NoteOrbital",
@@ -350,6 +351,33 @@ fn a_stateful_leg_keeps_the_shared_frame_rows_and_drops_the_rest() {
     );
     assert!(shaped.get("traits").is_none());
     assert_eq!(shaped["targetTrait"], json!("Thread"));
+}
+
+// EXEC-DIST-11 (G-CROSS-412): the host folds only the fields the browser holds of a carried row, so the leg sends no more.
+#[test]
+fn a_stateful_leg_carries_of_a_shared_row_only_the_fields_the_browser_holds() {
+    let k = EmbeddedKernel::new(shared_schema(), "c1").unwrap();
+    let leg: orbital_core_runtime::effects::response::EventRequest = from_json_value(&json!({
+        "event": "INIT",
+        "targetTrait": "Thread",
+        "entityByTrait": { "Thread": { "id": "m1", "activeChannel": "chan-5", "scratch": "a-large-unread-value" } }
+    }))
+    .unwrap();
+    let shaped = serde_json::to_value(k.stateful_leg(leg)).unwrap();
+    assert_eq!(shaped["entityByTrait"], json!({ "Thread": { "id": "m1", "activeChannel": "chan-5" } }));
+}
+
+#[test]
+fn control_a_stateful_leg_without_a_row_the_browser_holds_a_field_of_carries_none() {
+    let k = EmbeddedKernel::new(shared_schema(), "c1").unwrap();
+    let leg: orbital_core_runtime::effects::response::EventRequest = from_json_value(&json!({
+        "event": "INIT",
+        "targetTrait": "Thread",
+        "entityByTrait": { "Thread": { "scratch": "a-large-unread-value" } }
+    }))
+    .unwrap();
+    let shaped = serde_json::to_value(k.stateful_leg(leg)).unwrap();
+    assert!(shaped.get("entityByTrait").is_none(), "{shaped}");
 }
 
 #[test]
@@ -1489,4 +1517,104 @@ fn a_client_route_seed_whose_emit_reaches_a_server_listener_posts_the_leg() {
 fn control_a_client_route_seed_that_emits_nothing_posts_nothing() {
     let mount = mount_of(with_client_traits(route_query_schema(false), &["Route"]), &["Route"]);
     assert!(mount.legs.is_empty() && mount.seeds.iter().all(|s| s.server_legs.is_empty()), "{:?}", mount.legs);
+}
+
+// G-ORB-668 (EXEC-SEED-7, EXEC-DIST-15): the browser kernel's route mount hands each seed the route's params, so an INIT
+// declaring them as a required payload passes with a payload that names none.
+fn route_param_init_schema() -> OrbitalSchema {
+    from_json_value(&json!({
+        "name": "forms",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Home",
+            "entity": { "name": "Person", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "ItemForm", "linkedEntity": "Person", "dispatch": "client",
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "events": [{ "key": "INIT", "name": "Init", "payloadSchema": [{ "name": "id", "type": "string", "required": true }] }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }] } }],
+            "pages": [{ "name": "Form", "path": "/forms/:id", "traits": [{ "ref": "ItemForm" }] }]
+        }]
+    }))
+    .unwrap()
+}
+
+#[test]
+fn g_orb_668_a_browser_kernel_route_mount_runs_init_with_the_routes_params() {
+    let k = EmbeddedKernel::new(route_param_init_schema(), "c1").unwrap();
+    k.mount(vec!["ItemForm".to_string()]);
+    let mount = k.dispatch_route_mount_crumbed(Some("/forms/7"), None, &[seed("ItemForm")], None, Value::Null).unwrap();
+    assert!(mount.failed.is_none(), "{:?}", mount.failed);
+    assert_eq!(mount.seeds.len(), 1);
+}
+
+// EXEC-DIST-11 (G-CROSS-412): a reseed or mount leg to a host that holds the state carries what that host folds.
+fn restore_thread_with_scratch(k: &EmbeddedKernel) {
+    k.kernel().program_turn().restore_trait(
+        "Thread",
+        None,
+        orbital_core_runtime::kernel::TraitSnapshot {
+            state: "idle".into(),
+            entity: row(json!({ "activeChannel": "random", "scratch": "a-large-unread-value" })),
+        },
+    );
+}
+
+#[test]
+fn a_stateful_reseed_leg_carries_only_the_fields_the_browser_holds() {
+    let (k, _) = mounted_composer();
+    restore_thread_with_scratch(&k);
+    let leg = k.reseed_leg_for(&[seed("Thread")], None, true);
+    let carried = serde_json::to_value(leg.entity_by_trait.expect("the held frame")).unwrap();
+    assert_eq!(carried["Thread"]["activeChannel"], json!("random"));
+    assert!(carried["Thread"].get("scratch").is_none(), "{carried}");
+    assert!(leg.traits.as_ref().is_some_and(|t| t.iter().any(|f| f.r#trait == "Thread")));
+}
+
+fn reconnect_leg_for(k: &EmbeddedKernel, topology: orbital_core_runtime::client::bridge::HostTopology) -> serde_json::Value {
+    let held = orbital_core_runtime::client::bridge::SessionHeld { orbital: "ChatOrbital".into(), entity_id: None, locale: None };
+    let plan = orbital_core_runtime::client::bridge::plan_reseed(k, &held, topology);
+    let leg = plan.legs.into_iter().find(|reseed| reseed.leg.mount.as_ref().is_some_and(|seeds| seeds.iter().any(|s| s.r#trait == "Thread"))).expect("a reseed leg that mounts Thread");
+    serde_json::to_value(leg.leg.entity_by_trait.expect("the held frame")).unwrap()
+}
+
+#[test]
+fn the_reconnect_plan_for_a_stateful_host_carries_only_the_fields_the_browser_holds() {
+    use orbital_core_runtime::client::bridge::HostTopology;
+    let (k, _) = mounted_composer();
+    restore_thread_with_scratch(&k);
+    let carried = reconnect_leg_for(&k, HostTopology::HoldsCircuitState);
+    assert_eq!(carried["Thread"]["activeChannel"], json!("random"));
+    assert!(carried["Thread"].get("scratch").is_none(), "{carried}");
+}
+
+#[test]
+fn control_the_reconnect_plan_for_a_stateless_host_carries_every_field_the_client_holds() {
+    use orbital_core_runtime::client::bridge::HostTopology;
+    let (k, _) = mounted_composer();
+    restore_thread_with_scratch(&k);
+    let carried = reconnect_leg_for(&k, HostTopology::CarriesCircuitState);
+    assert_eq!(carried["Thread"]["scratch"], json!("a-large-unread-value"));
+}
+
+#[test]
+fn control_a_stateless_reseed_leg_carries_every_field_the_client_holds() {
+    let (k, _) = mounted_composer();
+    restore_thread_with_scratch(&k);
+    let leg = k.reseed_leg(&[seed("Thread")], None);
+    let carried = serde_json::to_value(leg.entity_by_trait.expect("the held frame")).unwrap();
+    assert_eq!(carried["Thread"]["scratch"], json!("a-large-unread-value"));
+}
+
+#[test]
+fn a_stateful_mount_leg_carries_only_the_fields_the_browser_holds_and_a_stateless_one_every_field() {
+    let (k, _) = mounted_composer();
+    restore_thread_with_scratch(&k);
+    let again = k.dispatch_mount(&[seed("Thread")], None, Value::Null).unwrap();
+    let stateful = serde_json::to_value(again.stateful_legs[0].leg.entity_by_trait.clone().expect("the frame")).unwrap();
+    assert_eq!(stateful["Thread"]["activeChannel"], json!("random"));
+    assert!(stateful["Thread"].get("scratch").is_none(), "{stateful}");
+    if let Some(rows) = again.legs.first().and_then(|g| g.leg.entity_by_trait.clone()) {
+        let stateless = serde_json::to_value(rows).unwrap();
+        assert_eq!(stateless["Thread"]["scratch"], json!("a-large-unread-value"), "{stateless}");
+    }
 }

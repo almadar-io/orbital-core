@@ -1746,3 +1746,23 @@ fn control_a_run_time_batch_without_targets_owes_every_entity() {
     );
     assert!(matches!(only(&schema), Verdict::Violated { .. }));
 }
+
+#[test]
+fn a_run_time_batch_reads_its_targets_through_a_config_knob() {
+    use orbital_core_base::schema::types::ConfigField;
+    let batch = json!([{ "from": "open", "to": "open", "event": "ADD", "effects": [
+        ["persist", "batch", ["array/concat", "@payload.ops", []], { "targets": "@config.seedTargets" }]
+    ] }]);
+    let with_knob = |entities: J| {
+        let mut schema = program(batch.clone(), J::Null, row_invariant(json!([">=", "@entity.total", 0])));
+        let TraitReference::Inline(td) = &mut schema.orbitals[0].traits[0] else { panic!() };
+        let knobs: orbital_core_base::collections::IndexMap<String, ConfigField> =
+            from_json_value(&json!({ "seedTargets": { "type": "array", "default": entities } })).unwrap();
+        std::sync::Arc::make_mut(td).config = Some(knobs);
+        schema
+    };
+    let elsewhere = with_knob(json!(["Invoice"]));
+    assert!(verdicts(&elsewhere).is_empty(), "{:#?}", verdicts(&elsewhere));
+    let listed = with_knob(json!(["Invoice", "Order"]));
+    assert!(!verdicts(&listed).is_empty(), "control: a knob that lists the entity still owes it");
+}

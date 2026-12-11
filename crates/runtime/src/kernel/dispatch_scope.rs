@@ -153,6 +153,8 @@ pub(super) struct ProcessState {
     /// Set, under the record's lock, by the removal that took it out of the table: a writer that found the record
     /// before then looks it up again.
     gone: bool,
+    /// Which of the [`FactIndex`] sets this record is in, as last written (bit 0 asks, 1 identity, 2 instances).
+    indexed: u8,
 }
 
 /// One process's record behind its own lock.
@@ -175,12 +177,68 @@ pub(super) struct ProcessRecords {
     /// (pruned when a take finds them empty or their record goes). Written under the record's lock, after it, so the
     /// lock order is the table, a record, then this; a reader copies it out before it locks a record.
     armed_by: RwLock<HashMap<(String, String), std::collections::HashSet<ProcessKey>>>,
+    /// The processes whose record holds each fact the whole-table reads look for. Written under the record's lock, after
+    /// it (the same order as `armed_by`); a reader copies it out before it locks a record.
+    facts: RwLock<FactIndex>,
+    /// How many records a whole-table read (a cancel of keys, an identity sweep, an instance listing or drop) locked.
+    #[cfg(test)]
+    fact_visits: std::sync::atomic::AtomicUsize,
     /// How many records a deadline read locked, for the tests that pin which records it visits.
     #[cfg(test)]
     deadline_visits: std::sync::atomic::AtomicUsize,
 }
 
+const HOLDS_ASKS: u8 = 1;
+const HOLDS_IDENTITY: u8 = 2;
+const HOLDS_INSTANCES: u8 = 4;
+
+/// The processes whose record holds deferred asks, an identity binding or trait instances.
+#[derive(Default)]
+struct FactIndex {
+    asks: std::collections::HashSet<ProcessKey>,
+    identity: std::collections::HashSet<ProcessKey>,
+    instances: std::collections::HashSet<ProcessKey>,
+}
+
 impl ProcessRecords {
+    /// Brings the fact index in line with `record`, which the caller holds the lock of; the index is touched only when a
+    /// fact appeared or went.
+    fn reindex(&self, key: KeyRef<'_>, record: &mut ProcessState) {
+        let now = if record.deferred_asks.is_empty() { 0 } else { HOLDS_ASKS }
+            | if record.identity.is_some() { HOLDS_IDENTITY } else { 0 }
+            | if record.states.instances().next().is_some() { HOLDS_INSTANCES } else { 0 };
+        if now == record.indexed {
+            return;
+        }
+        let Some(process) = key.owned() else { return };
+        let mut guard = self.facts.write();
+        let facts = &mut *guard;
+        for (bit, set) in [(HOLDS_ASKS, &mut facts.asks), (HOLDS_IDENTITY, &mut facts.identity), (HOLDS_INSTANCES, &mut facts.instances)] {
+            if now & bit != 0 {
+                set.insert(process.clone());
+            } else {
+                set.remove(&process);
+            }
+        }
+        record.indexed = now;
+    }
+
+    fn unindex_facts(&self, key: &KeyRef<'_>) {
+        let mut facts = self.facts.write();
+        facts.asks.remove(by(key));
+        facts.identity.remove(by(key));
+        facts.instances.remove(by(key));
+    }
+
+    fn holders(&self, pick: impl FnOnce(&FactIndex) -> &std::collections::HashSet<ProcessKey>) -> Vec<ProcessKey> {
+        pick(&self.facts.read()).iter().cloned().collect()
+    }
+
+    #[cfg(test)]
+    fn visit_fact_holder(&self) {
+        self.fact_visits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub(super) fn mark_all_frames(&self) {
         self.frame_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
@@ -214,13 +272,6 @@ impl ProcessRecords {
         self.records.write().entry(key.clone()).or_default().clone()
     }
 
-    /// `f` over every record's mutable state, one record's lock at a time.
-    fn each_mut(&self, mut f: impl FnMut(&ProcessKey, &mut ProcessState)) {
-        for (key, slot) in self.records.read().iter() {
-            f(key, &mut slot.write());
-        }
-    }
-
     /// Takes the record `key` names out of the table when `spent` holds of it, decided under the record's lock.
     fn remove_if(&self, key: KeyRef<'_>, spent: impl Fn(&ProcessState) -> bool) {
         if !self.read_at(key, &spent).unwrap_or(false) {
@@ -232,6 +283,7 @@ impl ProcessRecords {
         if spent(&record) {
             record.gone = true;
             self.unindex_deadlines(&key);
+            self.unindex_facts(&key);
             drop(record);
             records.remove(by(&key));
         }
@@ -265,7 +317,9 @@ impl ProcessRecords {
             let slot = self.slot_or_insert(key);
             let mut record = slot.write();
             if !record.gone {
-                return f(&mut record);
+                let answer = f(&mut record);
+                self.reindex(key.key_ref(), &mut record);
+                return answer;
             }
         }
     }
@@ -276,7 +330,9 @@ impl ProcessRecords {
             let slot = self.slot(&key)?;
             let mut record = slot.write();
             if !record.gone {
-                return Some(f(&mut record));
+                let answer = f(&mut record);
+                self.reindex(key, &mut record);
+                return Some(answer);
             }
         }
     }
@@ -350,11 +406,15 @@ impl ProcessRecords {
 
     /// Changes every session's identity binding in place.
     pub(super) fn each_identity_mut(&self, mut f: impl FnMut(&mut super::identity_session::IdentityBinding)) {
-        self.each_mut(|_, record| {
-            if let Some(binding) = record.identity.as_mut() {
-                f(binding);
-            }
-        });
+        for process in self.holders(|facts| &facts.identity) {
+            #[cfg(test)]
+            self.visit_fact_holder();
+            self.write_existing(process.key_ref(), |record| {
+                if let Some(binding) = record.identity.as_mut() {
+                    f(binding);
+                }
+            });
+        }
     }
 
     /// Takes every session's identity binding from `other`, as a fork starts with them.
@@ -443,6 +503,7 @@ impl ProcessRecords {
         let taken = std::mem::take(&mut *record);
         record.gone = true;
         self.unindex_deadlines(&key);
+        self.unindex_facts(&key);
         Some(taken)
     }
 
@@ -491,11 +552,16 @@ impl ProcessRecords {
             SessionKey::Viewer(_) => {
                 self.read(session, |record| take(record));
             }
-            SessionKey::Program => self.each(|process, record| {
-                if !matches!(process, ProcessKey::Session(_)) {
-                    take(record);
+            SessionKey::Program => {
+                for process in self.holders(|facts| &facts.instances) {
+                    if matches!(process, ProcessKey::Session(_)) {
+                        continue;
+                    }
+                    #[cfg(test)]
+                    self.visit_fact_holder();
+                    self.read_at(process.key_ref(), |record| take(record));
                 }
-            }),
+            }
         }
         found
     }
@@ -518,18 +584,19 @@ impl ProcessRecords {
                 self.write_existing(KeyRef::of(session), clear);
             }
             SessionKey::Program => {
-                let mut emptied = Vec::new();
-                self.each_mut(|process, record| {
+                for process in self.holders(|facts| &facts.instances) {
                     if matches!(process, ProcessKey::Session(_)) {
-                        return;
+                        continue;
                     }
-                    clear(record);
-                    if matches!(process, ProcessKey::Row(..)) && record.is_idle() {
-                        emptied.push(process.clone());
+                    #[cfg(test)]
+                    self.visit_fact_holder();
+                    let emptied = self.write_existing(process.key_ref(), |record| {
+                        clear(record);
+                        matches!(process, ProcessKey::Row(..)) && record.is_idle()
+                    });
+                    if emptied == Some(true) {
+                        self.remove_if(process.key_ref(), ProcessState::is_idle);
                     }
-                });
-                for process in emptied {
-                    self.remove_if(process.key_ref(), ProcessState::is_idle);
                 }
             }
         }
@@ -925,16 +992,20 @@ impl ProcessRecords {
     /// Ends every deferred ask whose key is in `keys`; answers the `(process, trait, row)` of each row left with none.
     pub(super) fn end_deferred_of_keys(&self, keys: &[&str]) -> Vec<(ProcessKey, String, String)> {
         let mut emptied = Vec::new();
-        self.each_mut(|session, record| {
-            for ((trait_name, row), list) in record.deferred_asks.iter_mut() {
-                let before = list.len();
-                list.retain(|ask| !keys.contains(&ask.key.as_str()));
-                if list.is_empty() && before > 0 {
-                    emptied.push((session.clone(), trait_name.clone(), row.clone()));
+        for process in self.holders(|facts| &facts.asks) {
+            #[cfg(test)]
+            self.visit_fact_holder();
+            self.write_existing(process.key_ref(), |record| {
+                for ((trait_name, row), list) in record.deferred_asks.iter_mut() {
+                    let before = list.len();
+                    list.retain(|ask| !keys.contains(&ask.key.as_str()));
+                    if list.is_empty() && before > 0 {
+                        emptied.push((process.clone(), trait_name.clone(), row.clone()));
+                    }
                 }
-            }
-            record.deferred_asks.retain(|_, list| !list.is_empty());
-        });
+                record.deferred_asks.retain(|_, list| !list.is_empty());
+            });
+        }
         emptied
     }
 
@@ -1659,5 +1730,116 @@ mod deadline_index_tests {
         assert!(records.due_deadline_ticks(50.0).is_empty());
         armed(&records, "a", "r3", 60.0);
         assert_eq!(records.next_deadlines().get(&("Line".to_string(), "due".to_string())), Some(&60.0), "a process emptied once is armed again");
+    }
+}
+
+#[cfg(test)]
+mod whole_table_read_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn ask(key: &str) -> super::super::keyed_rows::DeferredAsk {
+        super::super::keyed_rows::DeferredAsk {
+            key: key.to_string(),
+            routes: vec!["DONE".to_string()],
+            call: crate::resumable::DeferredCall { operator: "os/http".to_string(), args: Vec::new() },
+            seq: 0,
+        }
+    }
+
+    #[test]
+    fn a_cancel_of_keys_does_not_wait_for_a_record_that_holds_no_ask() {
+        let records = Arc::new(ProcessRecords::default());
+        records.write_key(&ProcessKey::row("Owner", "idle"), |record| record.removed_rows.push("idle".to_string()));
+        records.write_key(&ProcessKey::row("Owner", "busy"), |record| {
+            record.deferred_asks.insert(("T".to_string(), "busy".to_string()), vec![ask("k1")]);
+        });
+        let (held, holds) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let reader = {
+            let records = records.clone();
+            std::thread::spawn(move || {
+                records.read_at(KeyRef::Row("Owner", "idle"), |_| {
+                    held.send(()).expect("the test waits for it");
+                    released.recv().expect("the test releases it");
+                });
+            })
+        };
+        holds.recv().expect("the reader holds the idle record");
+        let (done, ended) = mpsc::channel();
+        let canceller = {
+            let records = records.clone();
+            std::thread::spawn(move || done.send(records.end_deferred_of_keys(&["k1"])).expect("the test waits for it"))
+        };
+        let emptied = ended.recv_timeout(Duration::from_secs(5));
+        release.send(()).expect("the reader waits for it");
+        reader.join().expect("the reader ends");
+        canceller.join().expect("the canceller ends");
+        let emptied = emptied.expect("a cancel waited for a record that holds no ask");
+        assert_eq!(emptied, vec![(ProcessKey::row("Owner", "busy"), "T".to_string(), "busy".to_string())], "control: the record that held the ask loses it");
+    }
+}
+
+#[cfg(test)]
+mod fact_index_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::SeqCst;
+
+    fn ask(key: &str) -> super::super::keyed_rows::DeferredAsk {
+        super::super::keyed_rows::DeferredAsk {
+            key: key.to_string(),
+            routes: vec!["DONE".to_string()],
+            call: crate::resumable::DeferredCall { operator: "os/http".to_string(), args: Vec::new() },
+            seq: 0,
+        }
+    }
+
+    fn crowd(records: &ProcessRecords) {
+        for i in 0..50 {
+            records.write(&SessionKey::viewer(&format!("idle{i}")).expect("an ordinary viewer id"), |_| ());
+            records.write_key(&ProcessKey::row("Owner", &format!("idle{i}")), |record| record.removed_rows.push("x".to_string()));
+        }
+    }
+
+    #[test]
+    fn a_cancel_of_keys_locks_only_the_records_that_hold_an_ask() {
+        let records = ProcessRecords::default();
+        crowd(&records);
+        records.write_key(&ProcessKey::row("Owner", "busy"), |record| {
+            record.deferred_asks.insert(("T".to_string(), "busy".to_string()), vec![ask("k1")]);
+        });
+        records.fact_visits.store(0, SeqCst);
+        let emptied = records.end_deferred_of_keys(&["k1"]);
+        assert_eq!(emptied.len(), 1);
+        assert_eq!(records.fact_visits.load(SeqCst), 1, "a cancel locked records holding no ask");
+        assert!(records.end_deferred_of_keys(&["k1"]).is_empty(), "control: the ask is gone and its record leaves the index");
+        records.fact_visits.store(0, SeqCst);
+        records.end_deferred_of_keys(&["k1"]);
+        assert_eq!(records.fact_visits.load(SeqCst), 0, "a record emptied of asks stayed indexed");
+    }
+
+    #[test]
+    fn an_identity_sweep_locks_only_the_bound_sessions() {
+        let records = ProcessRecords::default();
+        crowd(&records);
+        let bound = SessionKey::viewer("bound").expect("an ordinary viewer id");
+        records.write(&bound, |record| record.identity = Some(super::identity_session::IdentityBinding::Anonymous));
+        records.fact_visits.store(0, SeqCst);
+        let mut seen = 0;
+        records.each_identity_mut(|_| seen += 1);
+        assert_eq!(seen, 1);
+        assert_eq!(records.fact_visits.load(SeqCst), 1, "an identity sweep locked unbound records");
+    }
+
+    #[test]
+    fn a_dropped_record_leaves_the_fact_index() {
+        let records = ProcessRecords::default();
+        let key = ProcessKey::row("Owner", "a");
+        records.write_key(&key, |record| {
+            record.deferred_asks.insert(("T".to_string(), "a".to_string()), vec![ask("k1")]);
+        });
+        records.drop_process(key.key_ref());
+        assert!(records.holders(|facts| &facts.asks).is_empty());
     }
 }

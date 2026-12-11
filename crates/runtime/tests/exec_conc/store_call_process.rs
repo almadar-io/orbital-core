@@ -373,13 +373,15 @@ fn a_frame_exit_drops_its_record_and_its_deferred_asks_with_no_scan() {
     let served = served();
     let asker = look_on_a_thread(&served, "tab-a");
     let asked = deferred_for(&served, &frame(0));
-    assert_eq!(served.kernel.pending_asks().len(), 1, "control: the driver's keyed ask is open");
+    until("control: the driver's keyed ask is open", || served.kernel.pending_asks().len() == 1);
     complete_on_a_thread(&served, asked).join().unwrap();
     assert_eq!(asker.recv_timeout(BOUND).expect("the asker ended"), Ok(Some("seen".to_string())));
-    until("the frame's record and its asks are gone", || {
-        table(&served, "storeAskFrames") == 0 && table(&served, "retiredStoreAsks") == 0 && served.kernel.pending_asks().is_empty()
+    until("the frame's record, its asks and its driver's instance are gone", || {
+        table(&served, "storeAskFrames") == 0
+            && table(&served, "retiredStoreAsks") == 0
+            && served.kernel.pending_asks().is_empty()
+            && served.kernel.program_turn().get_state("RowsDriver", Some(&frame(0))).is_none()
     });
-    assert!(served.kernel.program_turn().get_state("RowsDriver", Some(&frame(0))).is_none(), "the driver's instance outlived the frame");
 }
 
 // One process owns its state: an instance a tick creates under an open frame's key is held by the frame's record and

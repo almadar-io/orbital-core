@@ -652,6 +652,12 @@ pub fn plan_dispatch(
             None,
         ));
     };
+    if input.client_only {
+        return DispatchPlan::Refused(refusal(
+            &format!("'{address}' is an input of a [client] trait: its state lives in the viewer's browser, which a server-side dispatch cannot reach (EXEC-DIST-1)"),
+            None,
+        ));
+    }
     let Arguments::Payload(payload) = parsed else {
         return DispatchPlan::Refused(refusal(REFUSED_ARGUMENTS, None));
     };
@@ -1052,6 +1058,34 @@ mod tests {
             let plan = plan_dispatch(&[value(bad.clone())], &inputs, None, "Chat");
             assert!(matches!(&plan, DispatchPlan::Failed(f) if f.error == INBOUND_SHAPE), "{bad}: {plan:?}");
         }
+    }
+
+    #[test]
+    fn program_dispatch_refuses_an_input_of_a_client_trait() {
+        let schema: OrbitalSchema = from_json_value(&serde_json::json!({
+            "name": "App",
+            "orbitals": [{
+                "name": "Desk",
+                "entity": { "name": "Note", "fields": [{ "name": "id", "type": "string", "required": true }] },
+                "traits": [
+                    { "name": "Browserside", "dispatch": "client", "linkedEntity": "Note",
+                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "PROPOSE", "name": "Propose", "input": true }],
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "PROPOSE" }] } },
+                    { "name": "Serverside", "linkedEntity": "Note",
+                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "ADD", "name": "Add", "input": true }],
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "ADD" }] } }
+                ],
+                "pages": []
+            }]
+        }))
+        .expect("schema");
+        let inputs = external_inputs_of(&schema);
+        let refused = plan_dispatch(&[text("Desk.Browserside.PROPOSE"), value(serde_json::json!({}))], &inputs, None, "Chat");
+        assert!(matches!(&refused, DispatchPlan::Refused(_)), "{refused:?}");
+        let control = plan_dispatch(&[text("Desk.Serverside.ADD"), value(serde_json::json!({}))], &inputs, None, "Chat");
+        assert!(matches!(&control, DispatchPlan::Dispatch { .. }), "control: {control:?}");
     }
 
     fn request(extra: Json) -> Json {

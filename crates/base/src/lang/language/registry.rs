@@ -190,6 +190,9 @@ pub enum OperatorTypeRefKind {
     Fn {
         params: Vec<OperatorTypeRef>,
         returns: Box<OperatorTypeRef>,
+        /// The lambda must take exactly `params.len()` parameters; absent, it may take fewer (never more).
+        #[serde(default)]
+        exact: bool,
     },
     /// `key-of R`: an argument naming a field of record variable `of` (a dot path through nested records).
     #[serde(rename = "keyOf")]

@@ -28,6 +28,12 @@ pub trait SessionPending: Send + Sync {
     fn close_socket(&self, _sock: i64) -> Option<Result<(), OsError>> {
         None
     }
+
+    /// Close the host's real GPU device `device`, which the kernel names because the session that opened it ended
+    /// (EXEC-GPU-1); `None` when this host holds none.
+    fn close_gpu_device(&self, _device: i64) -> Option<Result<(), OsError>> {
+        None
+    }
 }
 
 /// What an ended session leaves behind: the traits whose state it held, the only ones a reviving mount's carried copy
@@ -214,9 +220,11 @@ impl SessionLives {
             for name in linked {
                 let closed = self.guests.write().remove(&name);
                 if let Some(guest) = closed {
-                    guest.kernel.end_reply_waits(&name);
-                    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-                    guest.kernel.stop_clock();
+                    #[cfg(feature = "wire-drivers")]
+                    let host = self.program.read().as_ref().and_then(std::sync::Weak::upgrade).and_then(|kernel| kernel.tls.host_handle());
+                    #[cfg(not(feature = "wire-drivers"))]
+                    let host = None;
+                    super::guests::end_guest_process(&name, &guest, host);
                 }
             }
         });
@@ -225,12 +233,13 @@ impl SessionLives {
         let now = self.program.read().as_ref().and_then(std::sync::Weak::upgrade).map_or_else(orbital_core_base::time_util::now_millis_f64, |kernel| kernel.clock_now());
         let dropped = contain_end_step(session, "instances", || dispatch_scope::drop_session_instances(&self.tables, &key, now)).unwrap_or_default();
         contain_end_step(session, "mounts", || self.mounts.write().release(&key));
-        contain_end_step(session, "arenas and gpu devices", || {
-            if let Some(kernel) = self.program.read().as_ref().and_then(std::sync::Weak::upgrade) {
+        let closed_devices = contain_end_step(session, "arenas and gpu devices", || {
+            self.program.read().as_ref().and_then(std::sync::Weak::upgrade).map_or_else(Vec::new, |kernel| {
                 kernel.end_session_mem(session);
-                kernel.end_session_gpu(session);
-            }
-        });
+                kernel.end_session_gpu(session)
+            })
+        })
+        .unwrap_or_default();
         if let Some(rows) = self.rows.get() {
             contain_end_step(session, "entity rows", || rows.delete_unheld(&self.tables.records, &dropped.rows));
         }
@@ -248,6 +257,13 @@ impl SessionLives {
         contain_end_step(session, "dropped asks", || self.ask_calls.release_session(session));
         let pending = self.pending.read().clone();
         if let Some(pending) = pending {
+            contain_end_step(session, "host gpu devices", || {
+                for device in closed_devices {
+                    if let Some(Err(error)) = pending.close_gpu_device(device) {
+                        tracing::warn!(session, device, error = %error.message, "the host could not close a gpu device the kernel ended");
+                    }
+                }
+            });
             contain_end_step(session, "host work", || pending.session_freed(session));
         }
     }
@@ -867,6 +883,7 @@ mod tests {
         beat_ask_in(&kernel, "ben");
         assert_eq!(beat_in(&kernel, "ben"), (Some("asking".to_string()), None));
         send_pulse_and_drain(&kernel, "ben");
+        until("the tick message stepped the session", || beat_in(&kernel, "ben").1 == Some(1.0));
         assert_eq!(beat_in(&kernel, "ben"), (Some("asking".to_string()), Some(1.0)), "the tick message never ran");
         assert!(runner.failures.lock().is_empty(), "{:?}", runner.failures.lock());
     }

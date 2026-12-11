@@ -448,6 +448,7 @@ fn a_dispatch_parked_on_several_calls_ends_as_its_twin_waited_in_place() {
 // kernel of its own, and as the three calls this replaced did.
 #[test]
 fn a_first_delivery_to_a_new_row_is_one_call() {
+    let _one_held = held_one_at_a_time();
     let served = served();
     served.rows.let_through(usize::MAX);
     ended(&begin(&served.kernel, "new-warm", "READ", json!({})), "the warm-up read");
@@ -477,6 +478,7 @@ fn a_first_delivery_to_a_new_row_is_one_call() {
 // the first session's next delivery finds its row `marked` and is one call with no `INIT`, as before.
 #[test]
 fn a_second_sessions_first_delivery_to_a_key_initialises_its_own_row_in_one_call() {
+    let _one_held = held_one_at_a_time();
     let served = served_with(session_program());
     served.rows.let_through(usize::MAX);
     ended(&begin(&served.kernel, "own-warm", "READ", json!({})), "the warm-up read");
@@ -503,6 +505,7 @@ fn a_second_sessions_first_delivery_to_a_key_initialises_its_own_row_in_one_call
 // failure, as it does waited out in place and on a kernel of its own. One call.
 #[test]
 fn an_init_that_fails_ends_the_dispatch_and_the_delivery_never_runs() {
+    let _one_held = held_one_at_a_time();
     let served = served_with(failing_init_program());
     served.rows.let_through(usize::MAX);
     ended(&begin(&served.kernel, "fail-warm", "READ", json!({})), "the warm-up read");
@@ -555,6 +558,7 @@ fn a_call_for_a_row_its_owner_is_initialising_waits_for_the_whole_call() {
 // Control: a dispatch a host's thread drives waits on its calls in place: nothing parks, resumes or runs next.
 #[test]
 fn control_a_dispatch_a_hosts_thread_drives_parks_nothing() {
+    let _one_held = held_one_at_a_time();
     let served = served();
     served.rows.let_through(usize::MAX);
     let rows = park_rows(&served.kernel);

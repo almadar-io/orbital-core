@@ -1369,11 +1369,13 @@ pub struct ProgramReadInspection {
     pub placements: Option<bool>,
     pub load_check: Option<bool>,
     pub origin: Option<bool>,
+    pub hosts: Option<bool>,
+    pub guests: Option<bool>,
 }
 
 impl ProgramReadInspection {
     pub const OPERATOR: &'static str = "program/read";
-    pub const FIELDS: &'static [&'static str] = &["inspect", "anchors", "loaded", "embeds", "resolve", "stamp", "references", "path", "output", "version", "prior", "imports", "findings", "text", "owners", "placements", "loadCheck", "origin"];
+    pub const FIELDS: &'static [&'static str] = &["inspect", "anchors", "loaded", "embeds", "resolve", "stamp", "references", "path", "output", "version", "prior", "imports", "findings", "text", "owners", "placements", "loadCheck", "origin", "hosts", "guests"];
 
     pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
         let empty = ValueMap::default();
@@ -1456,12 +1458,20 @@ impl ProgramReadInspection {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_bool().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "origin", expected: "true or false" })?),
         };
-        Ok(Self { inspect, anchors, loaded, embeds, resolve, stamp, references, path, output, version, prior, imports, findings, text, owners, placements, load_check, origin })
+        let hosts = match fields.get("hosts") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_bool().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "hosts", expected: "true or false" })?),
+        };
+        let guests = match fields.get("guests") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_bool().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "guests", expected: "true or false" })?),
+        };
+        Ok(Self { inspect, anchors, loaded, embeds, resolve, stamp, references, path, output, version, prior, imports, findings, text, owners, placements, load_check, origin, hosts, guests })
     }
 
     /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
     pub fn field_names(&self) -> &'static [&'static str] {
-        let Self { inspect: _, anchors: _, loaded: _, embeds: _, resolve: _, stamp: _, references: _, path: _, output: _, version: _, prior: _, imports: _, findings: _, text: _, owners: _, placements: _, load_check: _, origin: _ } = self;
+        let Self { inspect: _, anchors: _, loaded: _, embeds: _, resolve: _, stamp: _, references: _, path: _, output: _, version: _, prior: _, imports: _, findings: _, text: _, owners: _, placements: _, load_check: _, origin: _, hosts: _, guests: _ } = self;
         Self::FIELDS
     }
 }

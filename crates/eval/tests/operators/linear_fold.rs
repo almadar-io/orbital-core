@@ -116,3 +116,19 @@ fn control_a_fold_with_a_branch_in_each_step_answers_what_a_copying_fold_does() 
     let got = eval(queue_fold(6, branching_step()));
     assert_eq!(ints(&got["q"]), vec![0, -1, 2, -3, 4, -5]);
 }
+
+fn allocs_of(body: Json) -> usize {
+    let expr = from_json_value(&json!(["array/reduce", ["array/range", 500], { "a": 0 }, ["fn", ["acc", "i"], body]])).unwrap();
+    let ctx = BindingContextBuilder::new().build();
+    let before = alloc_meter::thread_counts();
+    Evaluator::new().evaluate(&expr, &ctx).unwrap();
+    alloc_meter::thread_counts().since(before).allocs
+}
+
+#[test]
+fn a_fold_body_that_is_the_bare_accumulator_answers_it_and_costs_what_a_read_inside_an_if_costs() {
+    assert_eq!(eval(json!(["array/reduce", ["array/range", 5], { "a": 7 }, ["fn", ["acc", "i"], "@acc"]])), json!({ "a": 7 }));
+    allocs_of(json!("@acc"));
+    let (bare, inside) = (allocs_of(json!("@acc")), allocs_of(json!(["if", false, 1, "@acc"])));
+    assert!(bare < inside * 3, "a bare accumulator body allocated {bare} times against {inside} for the same read inside an if (G-ORBITAL-CORE-220)");
+}

@@ -181,7 +181,7 @@ pub(super) fn exec(
                 Some("batch") => match args.get(1).and_then(batch_tuples) {
                     // Built at run time: what it writes is unknown, but which entities is known when every op is a
                     // template naming its entity; the others' invariants owe it nothing.
-                    None => match args.get(1).and_then(batch_written_entities).or_else(|| batch_declared_targets(&items[1..])) {
+                    None => match args.get(1).and_then(batch_written_entities).or_else(|| declared_targets(&items[1..], td)) {
                         Some(entities) => {
                             for entity in entities {
                                 path.writes.push(Write {
@@ -361,7 +361,7 @@ impl WriteReach {
     }
 
     fn persist(&mut self, args: &[SExpression], td: &TraitDefinition) {
-        let declared = batch_declared_targets(args);
+        let declared = declared_targets(args, td);
         let args = strip_trailing_emit_options(args);
         let name = |this: &mut Self, e: Option<&SExpression>| match e.and_then(|e| target_entity(td, e)) {
             Some(entity) => {
@@ -403,6 +403,19 @@ pub(super) fn target_entity(td: &TraitDefinition, expr: &SExpression) -> Option<
         SExpression::String(v) if !v.starts_with('@') => Some(v.clone().into_inner()),
         _ => None,
     }
+}
+
+/// The entities a batch's options declare as `targets`: a literal list, or `@config.<knob>` read through the trait's
+/// resolved config (call-site overrides are folded into it) when the knob's value is a literal list of entity names.
+fn declared_targets<'a>(args: &'a [SExpression], td: &'a TraitDefinition) -> Option<BTreeSet<&'a str>> {
+    if let Some(literal) = batch_declared_targets(args) {
+        return Some(literal);
+    }
+    let knob = args.get(2)?.as_object()?.get("targets")?.as_str()?.strip_prefix("@config.")?;
+    let SExpression::Array(items) = td.config.as_ref()?.get(knob)?.default.as_ref()? else {
+        return None;
+    };
+    items.iter().map(|t| t.as_str().filter(|e| !e.starts_with('@'))).collect()
 }
 
 /// The op tuples of a batch, or `None` when its ops are an expression (or a literal element is not an op tuple).

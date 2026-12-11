@@ -337,6 +337,8 @@ impl crate::kernel::Turn<'_> {
         } else {
             self.step_io().os(*op, args, host_key, principal, orbital.as_deref())
         };
+        #[cfg(feature = "wire-drivers")]
+        self.note_socket_ownership(*op, args, host_key, &outcome);
         match outcome {
             Ok(payload) => EffectResult::executed_with_value(effect.clone(), shaped(false, payload)),
             Err(error) => {

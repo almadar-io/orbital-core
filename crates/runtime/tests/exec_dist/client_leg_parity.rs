@@ -289,7 +289,7 @@ impl Web {
             return answer;
         }
         took.record(orbital, request, None);
-        let plan = plan_reseed(&self.client, &SessionHeld { orbital: orbital.to_string(), entity_id: None, locale: None });
+        let plan = plan_reseed(&self.client, &SessionHeld { orbital: orbital.to_string(), entity_id: None, locale: None }, if self.carries { HostTopology::CarriesCircuitState } else { HostTopology::HoldsCircuitState });
         for reseed in plan.legs {
             if reseed.leg.mount.as_ref().is_some_and(|seeds| !seeds.is_empty()) {
                 took.reseed_legs.push(to_json(&reseed.leg));

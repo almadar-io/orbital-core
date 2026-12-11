@@ -651,4 +651,20 @@ mod tests {
             json!(false)
         );
     }
+
+    #[test]
+    fn a_request_echoes_its_identity_seed_and_carries_no_viewer() {
+        let wire = json!({
+            "orbital": "O", "trait": "T", "from": "a", "event": "E",
+            "identity": { "id": "u1", "role": "admin" }
+        });
+        let req: PlayRequest = serde_json::from_value(wire).unwrap();
+        let back = serde_json::to_value(&req).unwrap();
+        assert_eq!(back["identity"], json!({ "id": "u1", "role": "admin" }));
+        let stale: PlayRequest = serde_json::from_value(json!({
+            "orbital": "O", "trait": "T", "from": "a", "event": "E",
+            "viewer": { "subject": "u1", "claims": {} }
+        })).unwrap();
+        assert!(serde_json::to_value(&stale).unwrap().get("viewer").is_none());
+    }
 }

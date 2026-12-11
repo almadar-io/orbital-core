@@ -1305,7 +1305,7 @@ fn fold_peak(program: serde_json::Value) -> (usize, isize, isize, usize) {
     let text = serde_json::to_string(&answer).unwrap();
     drop(answer);
     let kernel = guest_stage();
-    let flight = kernel.dispatch("GuestSession", None, "LOAD", Value::Null).unwrap().flight.expect("LOAD owes a leg");
+    let _flight = kernel.dispatch("GuestSession", None, "LOAD", Value::Null).unwrap().flight.expect("LOAD owes a leg");
     let base = alloc_meter::totals().live;
     alloc_meter::reset_peak(base);
     let mark = |stage: &str| {

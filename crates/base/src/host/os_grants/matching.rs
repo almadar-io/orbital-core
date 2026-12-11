@@ -209,7 +209,7 @@ pub(super) fn extend_missing<T: Clone + PartialEq>(into: &mut Vec<T>, from: &[T]
 
 impl OsGrants {
     pub fn is_empty(&self) -> bool {
-        self == &OsGrants::default()
+        OsGrants { config_gated: Vec::new(), ..self.clone() } == OsGrants::default()
     }
 
     /// Adds every entry of `other` this set does not already hold; a glob or target already present gains
@@ -246,6 +246,7 @@ impl OsGrants {
             }
         }
         extend_missing(&mut self.ffi, &other.ffi);
+        extend_missing(&mut self.config_gated, &other.config_gated);
         for grant in &other.gpu {
             match self.gpu.iter_mut().find(|g| g.target == grant.target) {
                 Some(held) => extend_missing(&mut held.kinds, &grant.kinds),

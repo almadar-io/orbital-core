@@ -358,7 +358,12 @@ impl super::RuntimeKernel {
     /// give ([`crate::kernel::Turn::answer_now`]) and passes every answer through the same row check; only the asks of that run's turns
     /// are answered.
     pub(crate) fn answer_kernel_now_in(&self, run: Arc<super::run_scratch::RunScratch>) -> crate::resumable::AnswerNow<'_> {
-        self.io.answer_kernel_in(run, super::resumable::KernelRowChecks { program: Arc::clone(&self.registry.program) })
+        self.io.answer_kernel_in(run, super::resumable::KernelRowChecks { program: Arc::clone(&self.registry.program), contained: false })
+    }
+
+    /// [`Self::answer_kernel_now_in`] for the step of a guest with no host of its own: an ask that would start a guest kernel ends unprovided.
+    pub(crate) fn answer_contained_now_in(&self, run: Arc<super::run_scratch::RunScratch>) -> crate::resumable::AnswerNow<'_> {
+        self.io.answer_kernel_in(run, super::resumable::KernelRowChecks { program: Arc::clone(&self.registry.program), contained: true })
     }
 
     /// Hold the rows of `[runtime]` entities in the kernel's own memory, never a host ask: what a host that answers this

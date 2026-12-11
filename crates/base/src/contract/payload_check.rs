@@ -666,6 +666,7 @@ mod tests {
             description: None,
             synonyms: None,
             tier: None,
+            client_only: false,
         }
     }
 

@@ -208,6 +208,9 @@ pub struct UnansweredAsk {
 /// not answer, and each pattern it paints that one of them does not paint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostsFact {
+    /// Whether the header names `hosts: [...]`; without it `targets` is every host and nothing was declared.
+    #[serde(default)]
+    pub declared: bool,
     pub targets: Vec<ClientHost>,
     pub unanswered: Vec<UnansweredAsk>,
     #[serde(default)]
@@ -217,6 +220,7 @@ pub struct HostsFact {
 /// The hosts fact of a program whose header names `targets` (every host when `None`) and whose orbitals are
 /// `orbitals`, against the shells' `tables`. A target with no table answers nothing.
 pub fn hosts_fact(targets: Option<&[ClientHost]>, orbitals: &Value, tables: &[HostAskTable], asks: &[String]) -> HostsFact {
+    let targets_declared = targets.is_some();
     let targets: Vec<ClientHost> = targets.map_or_else(|| ClientHost::ALL.to_vec(), <[ClientHost]>::to_vec);
     let mut heads = BTreeSet::new();
     crate::runs_on::collect_call_heads(orbitals, &mut heads);
@@ -232,7 +236,7 @@ pub fn hosts_fact(targets: Option<&[ClientHost]>, orbitals: &Value, tables: &[Ho
             (!hosts.is_empty()).then(|| UnansweredAsk { op: op.to_string(), hosts })
         })
         .collect();
-    HostsFact { targets, unanswered, unpainted: Vec::new() }
+    HostsFact { declared: targets_declared, targets, unanswered, unpainted: Vec::new() }
 }
 
 /// [`hosts_fact`] with the renderers' pattern tables read as well.
@@ -285,6 +289,8 @@ mod tests {
     fn a_header_naming_no_hosts_targets_every_host_and_a_host_with_no_table_answers_nothing() {
         let fact = hosts_fact(None, &calling("audio/play-sound"), &[table(ClientHost::Web, &["audio/play-sound"])], &asks());
         assert_eq!(fact.targets, ClientHost::ALL.to_vec());
+        assert!(!fact.declared, "no header names no hosts");
+        assert!(hosts_fact(Some(&[ClientHost::Web]), &calling("audio/play-sound"), &[], &asks()).declared);
         assert_eq!(fact.unanswered[0].hosts, vec![ClientHost::Chrome, ClientHost::Desktop, ClientHost::Android, ClientHost::Ios, ClientHost::Terminal]);
     }
 

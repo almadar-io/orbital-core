@@ -692,8 +692,12 @@ impl crate::kernel::Turn<'_> {
         self.admit_entry()?;
         let hold = self.hold_host_run(trait_name, entity_id)?;
         self.require_payload([(trait_name, event_name)], &payload)?;
+        // EXEC-DIST-9: a viewer's delivery from another trait into a program-wide trait is the program session's step;
+        // only the trait's own input dispatched by a viewer is a viewer step.
+        let delivered_in = delivery.is_some_and(|d| d.source.r#trait.as_deref().is_some_and(|from| from != trait_name))
+            && self.program().boot_traits.contains(trait_name);
         let mut run = self.run_of_dispatch(trait_name, entity_id, event_name, payload, delivery, log);
-        run.continues_program_step |= program_step;
+        run.continues_program_step |= program_step || delivered_in;
         let mut continuation = RuntimeKernel::continuation_of(run);
         continuation.host_hold = hold.map(Box::new);
         self.drive_entry(continuation)

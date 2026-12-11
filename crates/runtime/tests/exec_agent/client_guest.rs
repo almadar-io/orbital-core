@@ -275,3 +275,35 @@ fn control_a_step_with_no_viewer_guard_is_not_viewer_guarded() {
     let got = stepped(json!({ "role": "client", "mount": false }), "SAVE", true);
     assert_eq!(got["viewerGuarded"], false, "{got}");
 }
+
+fn hashed_program(name: &str) -> (Json, String) {
+    let program = json!({ "name": name, "typeContractVersion": 1, "orbitals": [{
+        "name": "Home", "entity": { "name": "View", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+        "traits": [], "pages": [] }] });
+    let digest = orbital_core_base::program_ref::ProgramDigest::of(&from_json_value::<OrbitalSchema>(&program).unwrap()).unwrap().to_hex();
+    (program, digest)
+}
+
+#[test]
+fn a_client_role_open_by_digest_boots_the_program_an_earlier_whole_open_held() {
+    let (program, digest) = hashed_program("by-digest-held");
+    opened(&program, json!({ "role": "client", "mount": false }));
+    let kernel = opener();
+    let after = send(&kernel, "OPEN", json!({ "program": { "digest": digest }, "options": { "role": "client", "mount": false } }));
+    assert!(after["guest"].is_string(), "the held program opened by its hash: {after}");
+}
+
+#[test]
+fn edge_a_client_role_open_by_an_unheld_digest_is_refused_program_not_held() {
+    let (_, digest) = hashed_program("by-digest-never-opened");
+    let kernel = opener();
+    send(&kernel, "OPEN", json!({ "program": { "digest": digest }, "options": { "role": "client", "mount": false } }));
+    let refused = serde_json::to_string(&kernel.program_turn().snapshot_trait("Opener", None).entity).unwrap();
+    assert!(refused.contains("program-not-held"), "the opener is told to send it whole: {refused}");
+}
+
+#[test]
+fn control_a_whole_client_role_open_still_boots() {
+    let (program, _) = hashed_program("by-digest-control");
+    opened(&program, json!({ "role": "client", "mount": false }));
+}

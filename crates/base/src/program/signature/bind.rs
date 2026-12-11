@@ -518,7 +518,7 @@ pub(super) fn bind_unknown(
         return Err(undetermined(NO_TYPE));
     }
     match kind {
-        K::Fn { params, returns } => {
+        K::Fn { params, returns, .. } => {
             let Some(lambda) = actual.lambda else {
                 return Ok(());
             };

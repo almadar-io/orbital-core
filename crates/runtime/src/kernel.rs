@@ -1391,6 +1391,7 @@ use effect_bindings::*;
 use completion::*;
 pub use dispatch_scope::LocaleGuard;
 pub use identity_session::HostViewer;
+pub(crate) use identity_session::ReplayIdentity;
 pub use viewer_scope::{SessionEntry, Turn, TurnFrame};
 pub use values::already_delivered_from;
 pub(crate) use values::sexpr_to_value;

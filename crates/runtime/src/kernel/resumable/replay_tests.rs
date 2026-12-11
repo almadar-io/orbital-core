@@ -889,3 +889,32 @@ fn control_g_orbital_core_327_an_ask_before_the_owner_stamp_keys_apart_from_one_
     let stamped = step_key(&port, Some(("MembersDevPersonas", "")));
     assert_ne!(unstamped, stamped, "dispatch stamps the owner before the entity read and guards so record and replay agree");
 }
+
+fn guest_commit_in(contained: bool) -> (Result<Option<Value>, String>, bool) {
+    let port = scoped_port();
+    let run = run_scratch();
+    let _installed = port.answer_kernel_in(Arc::clone(&run), KernelRowChecks { program: Arc::new(orbital_core_base::sync::RwLock::new(Arc::new(Default::default()))), contained });
+    let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = Arc::clone(&ran);
+    let work = GuestWorkOnce::of(Box::new(move || {
+        seen.store(true, Ordering::SeqCst);
+        Ok(Value::Null)
+    }));
+    let step = StepHandle::mint(Vec::new(), Reads::default(), Asker::default());
+    let out = port.view_in(Some(step), run).guest_work_at("kernel/commit", work, Vec::new(), None, None).map_err(|failure| failure.message);
+    (out, ran.load(Ordering::SeqCst))
+}
+
+#[test]
+fn a_commit_into_a_guest_from_a_guest_with_no_host_ends_with_the_unprovided_refusal_never_parked() {
+    let (out, ran) = guest_commit_in(true);
+    assert_eq!(out, Err("program/dispatch: this host starts no guest kernels".to_string()));
+    assert!(!ran, "no host starts the guest, so its work never runs");
+}
+
+#[test]
+fn control_a_commit_into_a_guest_from_a_kernel_with_a_host_is_the_host_s_ask_and_parks() {
+    let (out, ran) = guest_commit_in(false);
+    assert_eq!(out, Err(AWAITING_HOST.to_string()));
+    assert!(!ran);
+}

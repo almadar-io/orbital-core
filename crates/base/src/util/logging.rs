@@ -60,6 +60,7 @@ pub use hosted::*;
 
 /// The subscriber, its configuration and the timing tree: a hosted process's logging, absent on bare metal.
 #[cfg(feature = "std")]
+#[allow(clippy::disallowed_methods)] // G-ORBITAL-CORE-311: span `Instant::now` here, wasm reachability unchecked
 mod hosted {
 use crate::sync::Mutex;
 use serde::Serialize;

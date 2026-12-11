@@ -84,6 +84,8 @@ pub mod wire_ts_export;
 pub mod language;
 #[path = "lang/i18n/mod.rs"]
 pub mod i18n;
+#[path = "lang/lolo_lexer.rs"]
+pub mod lolo_lexer;
 #[path = "lang/language_data.rs"]
 pub mod language_data;
 #[cfg(feature = "std")]
@@ -163,6 +165,8 @@ pub mod operator_options;
 pub mod os;
 #[path = "host/os_grants/mod.rs"]
 pub mod os_grants;
+#[path = "host/kv_wire.rs"]
+pub mod kv_wire;
 #[path = "host/gpu.rs"]
 pub mod gpu;
 #[cfg(feature = "wgsl")]

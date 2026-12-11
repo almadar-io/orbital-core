@@ -147,8 +147,17 @@ impl RuntimeKernel {
         if !self.settings.stateful.load(std::sync::atomic::Ordering::SeqCst) {
             return None;
         }
+        self.narrow_to_browser_held(trait_name, row)
+    }
+
+    /// `row` less the fields the browser neither reads nor writes (the table of [`Self::browser_held`]); a leg to a
+    /// stateful host carries only these, since the host folds only these (EXEC-DIST-11). `None` when the table does not
+    /// narrow `trait_name`.
+    pub fn narrow_to_browser_held(&self, trait_name: &str, row: &Value) -> Option<Value> {
         let facts = self.browser_facts();
-        let read = facts.reads.get(trait_name)?;
+        // A shared frame holds what every trait reading it holds, not only this trait's share.
+        let key = if self.reads_shared_frame(trait_name) { self.trait_frame_key(trait_name) } else { trait_name.to_string() };
+        let read = facts.reads.get(&key)?;
         let fields = row.as_object()?;
         Some(Value::Object(
             fields
@@ -212,6 +221,12 @@ impl RuntimeKernel {
                     .contains(&e.event),
             })
             .collect();
+        for e in &mut response.emitted_events {
+            let Some(keep) = self.browser_payload_reads(e) else { continue };
+            if let Some(fields) = e.payload.as_mut().and_then(|p| p.as_object_mut()) {
+                fields.retain(|field, _| keep.contains(field.as_str()));
+            }
+        }
         response
     }
 

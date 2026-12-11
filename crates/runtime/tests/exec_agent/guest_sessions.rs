@@ -83,6 +83,17 @@ fn opener_loaded(
     egress: serde_json::Value,
     config: KernelConfig,
 ) -> Result<Arc<RuntimeKernel>, String> {
+    let schema = opener_schema(transitions, os_grants, egress);
+    let kernel = RuntimeKernel::new(
+        RuntimeEnvironment::Server,
+        Arc::new(InMemoryEntityCache::new()),
+        config,
+    );
+    kernel.register_schema(schema).map_err(|refusal| format!("{refusal:?}"))?;
+    Ok(kernel)
+}
+
+fn opener_schema(transitions: serde_json::Value, os_grants: serde_json::Value, egress: serde_json::Value) -> OrbitalSchema {
     let mut all = vec![
         json!({ "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"], ["set", "@entity.got", "@payload.value"]] }),
         json!({ "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [["set", "@entity.got", "@payload.value"]] }),
@@ -108,14 +119,7 @@ fn opener_loaded(
     if !egress.is_null() {
         program["egress"] = egress;
     }
-    let schema: OrbitalSchema = from_json_value(&program).unwrap();
-    let kernel = RuntimeKernel::new(
-        RuntimeEnvironment::Server,
-        Arc::new(InMemoryEntityCache::new()),
-        config,
-    );
-    kernel.register_schema(schema).map_err(|refusal| format!("{refusal:?}"))?;
-    Ok(kernel)
+    from_json_value(&program).unwrap()
 }
 
 fn open_transition() -> serde_json::Value {
@@ -1084,7 +1088,11 @@ fn shop_with_lazy_page() -> serde_json::Value {
 }
 
 fn shop_opener() -> Arc<RuntimeKernel> {
-    opener(json!([
+    opener(shop_opener_transitions())
+}
+
+fn shop_opener_transitions() -> serde_json::Value {
+    json!([
         { "from": "idle", "to": "idle", "event": "GO", "effects": [
             ["program/open", "@payload.program", "@payload.options", { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
         ] },
@@ -1103,7 +1111,7 @@ fn shop_opener() -> Arc<RuntimeKernel> {
         { "from": "idle", "to": "idle", "event": "NAV_SEEDS", "effects": [
             ["program/navigate", { "guest": "@entity.guest", "route": "@payload.route", "mount": false }, { "emit": emit() }]
         ] }
-    ]))
+    ])
 }
 
 fn shop_event(kernel: &RuntimeKernel, event: &str, payload: serde_json::Value) -> serde_json::Value {
@@ -2628,6 +2636,19 @@ mod kernel_step {
         let stepped = run(&kernel, "STEP")["stepped"].clone();
         assert_eq!(stepped["fired"], true, "the step ran: {stepped}");
         (before, counted(&kernel))
+    }
+
+    // G-ORBITAL-CORE-317: registeredTraits counts the program's traits from the kernel registry, not the manager's empty table.
+    #[test]
+    fn a_guests_stats_count_its_registered_traits() {
+        let kernel = opener_granted(json!([
+            open_transition(),
+            { "from": "idle", "to": "idle", "event": "STATS", "effects": [["program/inputs", { "stats": true, "guest": "@entity.guest", "emit": emit() }]] }
+        ]), step_grant());
+        let program: Value = from_json_value(&json!({ "program": stepped_guest() })).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
+        let stats = run(&kernel, "STATS")["got"]["stats"].clone();
+        assert!(stats["registeredTraits"].as_f64() > Some(0.0), "{stats}");
     }
 
     // G-CROSS-852: the guest's instance count is answered per trait too, so a climbing count names its trait.
@@ -4792,4 +4813,122 @@ fn the_opener_can() {
     let after = add_as(&kernel, "ana", &handle);
     assert!(after.get("refused").is_none_or(serde_json::Value::is_null), "{after}");
     assert_eq!(after["got"]["states"]["DiaryList"], "ready", "{after}");
+}
+
+// EXEC-CONC-14: `program/navigate` on a guest opened with `program: true` (its host posts as one that calls back into its
+// opener) is begun from the opener's running turn. The opener's turn parks on the guest's work as `program/open`'s does,
+// so the mount is answered, never refused as a self-wait; with a viewer's locale or none.
+mod navigate_into_a_calling_back_guest {
+    use super::*;
+    use orbital_core_runtime::kernel::guest_hosting::{GuestHost, GuestHosting, GuestIntegrations};
+    use orbital_core_runtime::kernel::viewer_dispatch::{PostTo, RouteMount};
+
+    struct CallingBackHost {
+        kernel: Arc<RuntimeKernel>,
+        locale: Option<&'static str>,
+    }
+
+    impl GuestHost for CallingBackHost {
+        fn kernel(&self) -> Arc<RuntimeKernel> {
+            Arc::clone(&self.kernel)
+        }
+        fn environment_of(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn credential_of(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn deferred_denials(&self) -> Vec<(String, u64)> {
+            Vec::new()
+        }
+        fn register(&self, schema: OrbitalSchema) -> Result<(), String> {
+            self.kernel.register_schema(schema).map_err(|e| e.to_string())
+        }
+        fn mount(&self, route: Option<&str>, crumb: Option<&str>, seeds: &[orbital_core_runtime::effects::response::MountSeed], payload: Value) -> Result<orbital_core_runtime::resumable::DispatchOutcomes, String> {
+            let mount = RouteMount { route: route.map(str::to_string), crumb: crumb.map(str::to_string), seeds: seeds.to_vec(), entity_id: None, payload, locale: self.locale.map(str::to_string) };
+            self.kernel
+                .post_route_mount(&self.kernel.program_turn(), mount, None, None, PostTo::Guest { calls_back: true, program_only: false })
+                .wait()
+                .map_err(|e| e.to_string())
+        }
+        fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value, _: Option<&orbital_core_runtime::kernel::HostViewer>) -> Result<orbital_core_runtime::resumable::DispatchOutcomes, String> {
+            Ok(Default::default())
+        }
+        fn request(&self, _: &Value, _: &orbital_core_base::value::ValueMap) -> Result<Value, orbital_core_runtime::effects::executor::SubstrateFailure> {
+            Ok(Value::Null)
+        }
+        fn tick_pass(&self) -> Result<orbital_core_runtime::resumable::DispatchOutcomes, String> {
+            Ok(Default::default())
+        }
+    }
+
+    struct Hosting(Arc<CallingBackHost>);
+
+    impl GuestHosting for Hosting {
+        fn open(&self, _: GuestIntegrations, _: Option<&str>, _: &[(String, Option<String>)], _: bool) -> Arc<dyn GuestHost> {
+            Arc::clone(&self.0) as Arc<dyn GuestHost>
+        }
+    }
+
+    fn navigated(locale: Option<&'static str>) -> serde_json::Value {
+        let (kernel, _sink, _handles) = served(opener_schema(shop_opener_transitions(), serde_json::Value::Null, serde_json::Value::Null));
+        let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        kernel.set_guest_hosting(Arc::new(Hosting(Arc::new(CallingBackHost { kernel: guest_kernel, locale }))));
+        let opened = owner_event(&kernel, "GO", json!({ "program": shop(), "options": { "split": true } }));
+        assert!(opened["guest"].as_str().is_some_and(|g| g.starts_with("guest-")), "the hosted guest opens: {opened}");
+        owner_event(&kernel, "NAV", json!({ "route": "/list", "rows": [] }))
+    }
+
+    /// A kernel whose host answers its owners' asks (a completion sink and a native host) and runs its owners, so a turn
+    /// parked on guest work is answered on another thread, as a served program's is.
+    fn served(program: OrbitalSchema) -> (Arc<RuntimeKernel>, Arc<orbital_core_runtime::os_host::completion::KernelCompletionSink>, Arc<orbital_core_runtime::os_host::OsHandles>) {
+        use orbital_core_runtime::entity_source::EntitySource;
+        use orbital_core_runtime::os_host::completion::{CompletionAnswerer, KernelCompletionSink};
+        use orbital_core_runtime::resumable::{CallSite, DispatchError, DispatchOutcomes, IoRequest};
+        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
+        kernel.register_schema(program).unwrap();
+        let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
+        let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
+            store,
+            Arc::new(orbital_core_runtime::credentials::Credentials::from_env(Default::default())),
+            orbital_core_runtime::os_host::OsGrants::default(),
+            handles.clone(),
+        ));
+        let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| native.answer(request));
+        let sink = Arc::new(KernelCompletionSink::new(
+            kernel.clone(),
+            answer,
+            Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {}),
+        ));
+        handles.completions.set_sink(sink.clone());
+        let _ = kernel.start_owners();
+        (kernel, sink, handles)
+    }
+
+    /// `event` run as a message of the opener's program mailbox, as a served host's request runs it.
+    fn owner_event(kernel: &Arc<RuntimeKernel>, event: &'static str, payload: serde_json::Value) -> serde_json::Value {
+        use orbital_core_runtime::kernel::viewer_dispatch::{DispatchStart, ViewerDispatch};
+        let payload: Value = from_json_value(&payload).unwrap();
+        let start: DispatchStart = Box::new(move |turn| turn.start_dispatch("Opener", None, event, payload, None, None));
+        let reply = kernel.program_turn().send_program_dispatch(ViewerDispatch::new(None, None, start)).unwrap_or_else(|_| panic!("the opener's dispatch was not sent to its mailbox"));
+        reply.wait().expect("the opener's turn ended");
+        entity(kernel)
+    }
+
+    #[test]
+    fn program_navigate_from_the_openers_turn_mounts_the_route_of_a_calling_back_guest() {
+        let after = navigated(None);
+        let refused = after["refused"]["error"].as_str().unwrap_or_default();
+        assert!(!refused.contains("EXEC-CONC-14"), "the mount was refused as a self-wait: {after}");
+        assert!(after.get("refused").is_none_or(serde_json::Value::is_null), "{after}");
+        assert!(after["got"]["rendered"].as_array().is_some_and(|r| !r.is_empty()), "the navigate's answer carries what its parked mount painted: {after}");
+    }
+
+    #[test]
+    fn program_navigate_with_a_locale_mounts_the_route_of_a_calling_back_guest() {
+        let after = navigated(Some("en"));
+        assert!(after.get("refused").is_none_or(serde_json::Value::is_null), "{after}");
+        assert!(after["got"]["rendered"].as_array().is_some_and(|r| !r.is_empty()), "the navigate's answer carries what its parked mount painted: {after}");
+    }
 }

@@ -8,6 +8,7 @@ use orbital_core_runtime::effects::response::{EventRequest, EventResponse};
 use orbital_core_runtime::resumable::{IoAnswer, IoReply};
 use orbital_core_base::schema::types::OrbitalSchema;
 use serde_json::json;
+use std::sync::Arc;
 use crate::support::mount_session;
 
 fn schema() -> OrbitalSchema {
@@ -947,4 +948,29 @@ fn exec_dist_9_control_an_empty_mount_on_a_lifecycle_event_is_still_a_mount_of_n
     let mount = EventRequest { event: "$MOUNT".to_string(), client_id: Some("tab-a".to_string()), mount: Some(Vec::new()), ..Default::default() };
     let answer = done(server.start("Launch", mount).unwrap());
     assert!(!answer.transitioned && answer.states.get("Catalog").is_none(), "a mount of no traits stepped something: {answer:?}");
+}
+
+/// A server dropped while a dispatch is parked on a host ask frees its kernel and the rows under it: the parked turn must
+/// not keep the kernel that holds the parked turn alive (G-CROSS-632).
+fn store_outlives_a_server_dropped(parked: bool) -> bool {
+    use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
+    let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+    let held = Arc::downgrade(&store);
+    let server = EmbeddedServer::with_source(schema(), store).unwrap();
+    mount_session(&server, "Main", "tab-a");
+    let asked = if parked { "ASK" } else { "LOOK" };
+    let progress = server.start("Main", request(asked, "tab-a", None)).unwrap();
+    assert_eq!(matches!(progress, ServerProgress::Await { .. }), parked, "the dispatch is parked on the host exactly when it asks");
+    drop((progress, server));
+    held.upgrade().is_some()
+}
+
+#[test]
+fn g_cross_632_a_server_dropped_with_a_dispatch_parked_on_the_host_frees_its_kernel() {
+    assert!(!store_outlives_a_server_dropped(true), "the parked turn kept the closed server's kernel alive");
+}
+
+#[test]
+fn g_cross_632_control_a_server_dropped_with_nothing_parked_frees_its_kernel() {
+    assert!(!store_outlives_a_server_dropped(false));
 }

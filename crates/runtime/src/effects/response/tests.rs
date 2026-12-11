@@ -300,6 +300,28 @@ fn control_a_hop_with_effect_recording_carries_its_effects() {
 }
 
 #[test]
+fn a_hop_reports_a_compound_effects_nested_effects() {
+    use crate::process_result::{EffectRun, EffectRunStatus};
+    use orbital_core_base::schema::sexpr::SExpression as S;
+    let leaf = |name: &str| EffectRun {
+        effect: S::Array(vec![S::string(name)].into()),
+        status: EffectRunStatus::Executed,
+        error: None,
+        code: None,
+        routed: false,
+        nested: None,
+        cost: None,
+    };
+    let mut fired = empty_result("ready", true);
+    fired.event = Some("GO".to_string());
+    fired.effect_runs = vec![EffectRun { effect: S::Array(vec![S::string("do")].into()), nested: Some(vec![leaf("set"), leaf("emit")]), ..leaf("do") }, leaf("render-ui")];
+    let hops = TransitionHop::of_outcomes_owned(&[("Grid".to_string(), fired)], &[("session", false)], true);
+    let nested = hops[0].effects[0].nested.as_ref().expect("a compound carries its nested list");
+    assert_eq!(nested.iter().map(|e| e.effect_type.as_str()).collect::<Vec<_>>(), ["set", "emit"]);
+    assert_eq!(hops[0].effects[1].nested, None);
+}
+
+#[test]
 fn control_an_unfired_step_is_no_hop() {
     let mut blocked = empty_result("idle", false);
     blocked.event = Some("KEY".to_string());

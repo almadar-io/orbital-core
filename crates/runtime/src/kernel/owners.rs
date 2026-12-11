@@ -2508,7 +2508,7 @@ impl RuntimeKernel {
     /// `None` off a scheduler turn.
     pub(crate) fn answering_host(&self) -> Option<HostAnswering> {
         let pool = &self.owners;
-        let process = current_turn().filter(|turn| turn.pool == Arc::as_ptr(pool) as usize).and_then(|turn| turn.process).filter(|process| !process.is_store_call())?;
+        let process = current_turn().filter(|turn| turn.pool == Arc::as_ptr(pool) as usize).and_then(|turn| turn.process)?;
         let thread = std::thread::current().id();
         pool.procs.lock().proc_mut(&process).answering.push(thread);
         Some(HostAnswering { pool: Arc::clone(pool), process, thread })
@@ -2547,7 +2547,7 @@ impl RuntimeKernel {
     /// The process whose message this thread runs on this kernel, or the one this kernel's own state names.
     fn running_process(&self, session: Option<&str>) -> Option<ProcessId> {
         let pool = &self.owners;
-        let running = current_turn().filter(|turn| turn.pool == Arc::as_ptr(pool) as usize).and_then(|turn| turn.process).filter(|process| !process.is_store_call());
+        let running = current_turn().filter(|turn| turn.pool == Arc::as_ptr(pool) as usize).and_then(|turn| turn.process);
         running.or_else(|| match self.owner_index() {
             None => Some(ProcessId::Program),
             Some(index) if index < pool.sessions => session.map(|session| ProcessId::Session(session.to_string())),
@@ -2866,7 +2866,7 @@ impl RuntimeKernel {
 
     /// Whether the message this thread runs on kernel `on` is for no row of that kernel, or for `trait_name`'s row `row`.
     fn runs_row(pool: &OwnerPool, on: Option<usize>, trait_name: &str, row: &str) -> bool {
-        match current_turn().filter(|turn| turn.pool == pool as *const OwnerPool as usize && turn.to == on).and_then(|turn| turn.process).filter(|process| !process.is_store_call()) {
+        match current_turn().filter(|turn| turn.pool == pool as *const OwnerPool as usize && turn.to == on).and_then(|turn| turn.process) {
             Some(ProcessId::Row(own_owner, own_row)) => *own_owner == pool.row_owner(trait_name) && own_row == row,
             _ => true,
         }
@@ -2989,7 +2989,6 @@ impl crate::kernel::Turn<'_> {
         if self.owner_index().is_some()
             || super::scheduler::holds_a_turn()
             || current_turn().is_some()
-            || on_store_call_turn()
             || self.on_seam()
             || self.inside_unit()
         {
@@ -3701,8 +3700,8 @@ mod store_call_tests {
         let pool = Arc::clone(kernel.owner_pool());
         let to = Some(pool.sessions);
         fill_mailbox(&pool, &line(""));
-        pool.send(to, OwnerMessage::Tick { trait_name: "Line".to_string(), tick: "t".to_string(), rows: vec![("other".to_string(), "other".to_string())], due: false, context: Arc::default() });
-        assert_eq!(queue_len(&pool, &line("other")), 1, "another row's mailbox was refused");
+        let held = pool.send(to, OwnerMessage::Tick { trait_name: "Line".to_string(), tick: "t".to_string(), rows: vec![("other".to_string(), "other".to_string())], due: false, context: Arc::default() });
+        assert!(held, "another row's mailbox was refused");
         empty_mailbox(&pool, &line(""));
         empty_mailbox(&pool, &line("other"));
     }

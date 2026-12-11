@@ -4129,6 +4129,174 @@ mod static_check {
         let idle = final_of(grants, None, json!([]), json!({}));
         assert!(has(&idle, OsGrantFindingCode::Unused), "control: no call at all");
     }
+
+    // EXEC-CONC-7: a declared guest's grants are narrowed to its opener's, so the opener's `mem` and `exec` entries are
+    // used through the ceiling as `fs`, `env` and `net` are.
+    #[test]
+    fn a_declared_guest_open_uses_the_mem_and_exec_entries_of_its_opener() {
+        let grants = json!({
+            "kernel": [{"target": "guest", "kinds": ["spawn", "declared"]}],
+            "exec": ["git"],
+            "mem": [{"target": "arena:4096", "kinds": ["create"]}]
+        });
+        let declared = json!([["program/open", "App", {"declared": true}]]);
+        let found = final_of(grants.clone(), None, declared, json!({}));
+        assert!(!has(&found, OsGrantFindingCode::Unused), "{found:?}");
+        let route = json!([["program/open", "App", {"route": "/"}]]);
+        let found = final_of(grants, None, route, json!({}));
+        let unused = unused_entries(&found);
+        assert!(unused.iter().any(|e| e.contains("git")) && unused.iter().any(|e| e.contains("arena")), "control: no declared open leaves both unused: {found:?}");
+    }
+
+    // G-CROSS-1128: what the inline phase stamped as needed behind a knob-gated guard counts as used, and a grant
+    // no stamp and no call names is still unused.
+    #[test]
+    fn a_stamped_knob_gated_need_keeps_its_grant_used_under_a_statically_false_guard() {
+        let call = json!([["os/getenv", "GATED_VAR", {"emit": {"success": "INIT", "failure": "INIT"}}]]);
+        let bare = json!({"env": ["GATED_VAR", "NEVER_CALLED"]});
+        let found = final_of(bare, Some(json!(false)), call.clone(), json!({}));
+        assert_eq!(unused_entries(&found).len(), 2, "control: a dead guard with no stamp leaves both unused: {found:?}");
+        let stamped = json!({"env": ["GATED_VAR", "NEVER_CALLED"], "configGated": [{"need": "env", "name": "GATED_VAR"}]});
+        let found = final_of(stamped, Some(json!(false)), call, json!({}));
+        let unused = unused_entries(&found);
+        assert!(unused.len() == 1 && unused[0].contains("NEVER_CALLED"), "only the grant no call names is unused: {found:?}");
+    }
+
+    fn vendor_trait(name: &str, events: &[&str], transitions: serde_json::Value, listens: serde_json::Value) -> serde_json::Value {
+        let events: Vec<_> = events.iter().map(|e| json!({ "key": e })).collect();
+        json!({
+            "name": name, "linkedEntity": "MailRow",
+            "listens": listens,
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": events, "transitions": transitions }
+        })
+    }
+
+    fn mail_findings(grants: serde_json::Value, sendgrid_guard: Option<serde_json::Value>, listen_guard: Option<serde_json::Value>) -> Vec<OsGrantFinding> {
+        let mut sendgrid_emit = json!({ "from": "idle", "to": "idle", "event": "EMAIL_SEND", "effects": [["emit", "SENDGRID_SEND", {}]] });
+        if let Some(guard) = sendgrid_guard {
+            sendgrid_emit["guard"] = guard;
+        }
+        let resend_emit = json!({ "from": "idle", "to": "idle", "event": "EMAIL_SEND", "effects": [["emit", "RESEND_SEND", {}]] });
+        let mailer = vendor_trait("Mailer", &["EMAIL_SEND"], json!([sendgrid_emit, resend_emit]), json!([{ "event": "EMAIL_SEND" }]));
+        let client = |name: &str, host: &str, wake: &str| {
+            let mut listen = json!({ "event": wake, "triggers": "HTTP_SEND", "source": { "kind": "trait", "trait": "Mailer" } });
+            if let Some(guard) = &listen_guard {
+                listen["guard"] = guard.clone();
+            }
+            vendor_trait(
+                name,
+                &["INIT", "HTTP_SEND", "HC_DONE"],
+                json!([
+                    { "from": "idle", "to": "idle", "event": "INIT" },
+                    { "from": "idle", "to": "idle", "event": "HTTP_SEND", "effects": [["os/tcp-connect", host, 443, { "emit": { "success": "HC_DONE", "failure": "HC_DONE" } }]] },
+                    { "from": "idle", "to": "idle", "event": "HC_DONE" }
+                ]),
+                json!([listen]),
+            )
+        };
+        let mut orbital = json!({
+            "name": "Mail",
+            "entity": { "name": "MailRow", "persistence": "runtime", "fields": [{ "name": "id", "type": "string", "required": true }] },
+            "traits": [mailer, client("SendgridHttp", "api.sendgrid.com", "SENDGRID_SEND"), client("ResendHttp", "api.resend.com", "RESEND_SEND")],
+            "pages": []
+        });
+        orbital["osGrants"] = grants;
+        let schema = program(json!(null), vec![orbital]);
+        let mut all = findings(&schema, OsGrantPass::Written);
+        all.extend(findings(&schema, OsGrantPass::Final));
+        all
+    }
+
+    fn missing_hosts(found: &[OsGrantFinding]) -> Vec<String> {
+        found.iter().filter(|f| f.code == OsGrantFindingCode::Missing).map(|f| format!("{:?} {}", f.grant, f.site)).collect()
+    }
+
+    // G-CROSS-1128: a vendor client whose only way in is an emit under a statically false guard needs no grant.
+    #[test]
+    fn a_client_woken_only_by_a_statically_false_emit_needs_no_grant() {
+        let resend_only = json!({ "net": [{ "target": "api.resend.com:443", "kinds": ["tcp"] }] });
+        let found = mail_findings(resend_only.clone(), Some(json!(["=", "resend", "sendgrid"])), None);
+        assert!(missing_hosts(&found).is_empty(), "the unselected vendor's client is unreachable: {found:?}");
+        let found = mail_findings(json!({}), Some(json!(["=", "resend", "sendgrid"])), None);
+        let hosts = missing_hosts(&found);
+        assert!(!hosts.is_empty() && hosts.iter().all(|h| h.contains("resend")), "control: the selected vendor's missing grant is reported: {found:?}");
+        let found = mail_findings(resend_only.clone(), None, None);
+        assert!(missing_hosts(&found).iter().any(|h| h.contains("sendgrid")), "control: both emits live keeps the requirement: {found:?}");
+        let live_guard = json!(["=", "@payload.vendor", "sendgrid"]);
+        let found = mail_findings(resend_only, Some(live_guard.clone()), None);
+        assert!(missing_hosts(&found).iter().any(|h| h.contains("sendgrid")), "control: a guard that is not statically false keeps the requirement: {found:?}");
+    }
+
+    fn tick_client_findings(send_guard: Option<serde_json::Value>, applies_to: Option<serde_json::Value>) -> Vec<OsGrantFinding> {
+        let mut emit = json!({ "from": "idle", "to": "idle", "event": "EMAIL_SEND", "effects": [["emit", "SENDGRID_SEND", {}]] });
+        if let Some(guard) = send_guard {
+            emit["guard"] = guard;
+        }
+        let mailer = vendor_trait("Mailer", &["EMAIL_SEND"], json!([emit]), json!([{ "event": "EMAIL_SEND" }]));
+        let mut client = vendor_trait(
+            "SendgridHttp",
+            &["INIT", "HTTP_SEND", "HC_DONE"],
+            json!([
+                { "from": "idle", "to": "idle", "event": "INIT" },
+                { "from": "idle", "to": "sent", "event": "HTTP_SEND" },
+                { "from": "sent", "to": "sent", "event": "HC_DONE" }
+            ]),
+            json!([{ "event": "SENDGRID_SEND", "triggers": "HTTP_SEND", "source": { "kind": "trait", "trait": "Mailer" } }]),
+        );
+        client["stateMachine"]["states"] = json!([{ "name": "idle", "isInitial": true }, { "name": "sent" }]);
+        let mut tick = json!({ "name": "retry", "interval": 1000, "effects": [["os/tcp-connect", "api.sendgrid.com", 443, { "emit": { "success": "HC_DONE", "failure": "HC_DONE" } }]] });
+        if let Some(states) = applies_to {
+            tick["appliesTo"] = states;
+        }
+        client["ticks"] = json!([tick]);
+        let mut orbital = json!({
+            "name": "Mail",
+            "entity": { "name": "MailRow", "persistence": "runtime", "fields": [{ "name": "id", "type": "string", "required": true }] },
+            "traits": [mailer, client],
+            "pages": []
+        });
+        orbital["osGrants"] = json!({});
+        let schema = program(json!(null), vec![orbital]);
+        let mut all = findings(&schema, OsGrantPass::Written);
+        all.extend(findings(&schema, OsGrantPass::Final));
+        all
+    }
+
+    // G-CROSS-1128: a tick that runs only in a state reached through an unreachable transition is itself unreachable.
+    #[test]
+    fn a_tick_applying_only_to_a_state_behind_an_unreachable_send_needs_no_grant() {
+        let never = json!(["=", "resend", "sendgrid"]);
+        let found = tick_client_findings(Some(never.clone()), Some(json!(["sent"])));
+        assert!(missing_hosts(&found).is_empty(), "the retry tick's state is never entered: {found:?}");
+        let found = tick_client_findings(None, Some(json!(["sent"])));
+        assert!(missing_hosts(&found).iter().any(|h| h.contains("sendgrid")), "control: a live send enters the tick's state: {found:?}");
+        let found = tick_client_findings(Some(never.clone()), None);
+        assert!(missing_hosts(&found).iter().any(|h| h.contains("sendgrid")), "control: a tick with no appliesTo runs in the initial state: {found:?}");
+        let found = tick_client_findings(Some(never), Some(json!(["idle"])));
+        assert!(missing_hosts(&found).iter().any(|h| h.contains("sendgrid")), "control: a tick on the initial state runs: {found:?}");
+    }
+
+    #[test]
+    fn a_listen_guard_that_is_not_statically_false_keeps_the_client_reachable() {
+        let resend_only = json!({ "net": [{ "target": "api.resend.com:443", "kinds": ["tcp"] }] });
+        let found = mail_findings(resend_only, None, Some(json!(["=", "@payload.host", "api.sendgrid.com"])));
+        assert!(missing_hosts(&found).iter().any(|h| h.contains("sendgrid")), "control: a payload guard does not rule the client out: {found:?}");
+    }
+
+    #[test]
+    fn a_knob_listed_inherit_env_uses_and_needs_those_env_grants() {
+        let config = json!({"inheritEnv": {"type": "array", "default": ["HOME"]}});
+        let spawn = json!([["os/spawn", "git", [], {"env": ["object/fromEntries", ["array/map", "@config.inheritEnv", ["fn", "n", ["list", "@n", null]]]]}]]);
+        let found = final_of(json!({"exec": ["git"], "env": ["HOME"]}), None, spawn.clone(), config.clone());
+        assert!(found.is_empty(), "the inherited HOME is used and granted: {found:?}");
+        let found = final_of(json!({"exec": ["git"]}), None, spawn.clone(), config.clone());
+        assert!(has(&found, OsGrantFindingCode::Missing), "an inherited variable with no env grant is missing: {found:?}");
+        let found = final_of(json!({"exec": ["git"], "env": ["HOME", "OTHER"]}), None, spawn.clone(), config);
+        let unused = unused_entries(&found);
+        assert!(unused.len() == 1 && unused[0].contains("OTHER"), "control: an env grant the list does not name stays unused: {found:?}");
+        let unresolved = final_of(json!({"exec": ["git"]}), None, spawn, json!({"inheritEnv": {"type": "array"}}));
+        assert!(has(&unresolved, OsGrantFindingCode::TargetNotStatic), "a knob with no value is not static: {unresolved:?}");
+    }
 }
 
 #[test]
