@@ -13,6 +13,7 @@ pub(super) struct EntitySourceHandler {
     pub(super) written: Arc<orbital_core_base::sync::Mutex<BTreeSet<String>>>,
     /// The sessions' identity bindings: a write to the persistent `[identity]` entity drops each held row (EXEC-IDENTITY-1).
     pub(super) identities: Arc<RwLock<HashMap<String, identity_session::IdentityBinding>>>,
+    pub(super) identity_reads: identity_session::StepIdentityReads,
 }
 
 impl EntitySourceHandler {
@@ -24,6 +25,7 @@ impl EntitySourceHandler {
             .get(entity_type)
             .is_some_and(|def| def.identity && def.persistence != Some(orbital_core_base::schema::Persistence::Runtime));
         if persistent_identity {
+            self.identity_reads.lock().clear();
             for binding in self.identities.write().values_mut() {
                 if let identity_session::IdentityBinding::Subject { user, .. } = binding {
                     *user = None;

@@ -172,7 +172,7 @@ fn harness(schema: OrbitalSchema, gate: Arc<Gate>) -> (Arc<RuntimeKernel>, Arc<K
         )
         .with_substrate_later(Some({
             let gate = gate.clone();
-            Arc::new(move |_: &str, _: &[Value]| {
+            Arc::new(move |_: &str, _: &[Value], _: &str| {
                 let gate = gate.clone();
                 Box::new(move || {
                     gate.pass();

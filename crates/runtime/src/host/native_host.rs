@@ -23,8 +23,9 @@ pub type StreamEvents = dyn Fn(Option<&CallSite>, Value) + Send + Sync;
 /// it; a host that serves the op as the asking viewer captures that viewer when it builds the work.
 pub type SubstrateWork = Box<dyn FnOnce() -> Result<Value, SubstrateFailure> + Send>;
 
-/// Builds the [`SubstrateWork`] of a deferred op from its name and arguments.
-pub type SubstrateLater = dyn Fn(&str, &[Value]) -> SubstrateWork + Send + Sync;
+/// Builds the [`SubstrateWork`] of a deferred op from its name, its arguments and its `host_call_key`,
+/// which names the session of the step that asked (EXEC-DIST-9).
+pub type SubstrateLater = dyn Fn(&str, &[Value], &str) -> SubstrateWork + Send + Sync;
 
 /// The source of one substrate stream, polled off the asking thread.
 pub type SubstrateSource = Box<dyn FnMut() -> crate::os_host::completion::StreamPoll + Send>;
@@ -151,7 +152,7 @@ impl NativeHost {
             }
         }
         let work = match (&self.substrate_later, &self.substrate) {
-            (Some(later), _) => later(op, args),
+            (Some(later), _) => later(op, args, key),
             (None, Some(handler)) => {
                 let (handler, op, args) = (handler.clone(), op.clone(), args.clone());
                 Box::new(move || handler.run(&op, &args)) as SubstrateWork

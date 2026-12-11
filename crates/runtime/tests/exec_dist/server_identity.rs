@@ -457,7 +457,9 @@ fn held_identity_schema() -> OrbitalSchema {
         "traits": [{ "name": "Probe", "linkedEntity": "Seen",
             "ticks": [{ "name": "beat", "interval": 1000, "effects": [["set", "@entity.who", "@user.id"]] }],
             "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
-                "transitions": [{ "from": "idle", "to": "idle", "event": "LOOK", "effects": [["set", "@entity.who", "@user.id"], ["set", "@entity.role", "@user.role"]] }] } }] }));
+                "transitions": [
+                    { "from": "idle", "to": "idle", "event": "LOOK", "effects": [["set", "@entity.who", "@user.id"], ["set", "@entity.role", "@user.role"]] },
+                    { "from": "idle", "to": "idle", "event": "LOOK_THEN_FETCH", "effects": [["set", "@entity.who", "@user.id"], ["fetch", "Person", { "id": "user-2" }]] }] } }] }));
     from_json_value(&schema).unwrap()
 }
 
@@ -482,7 +484,7 @@ impl Counted {
     }
 
     fn run(&self, event: &str, payload: serde_json::Value) {
-        let target = if event == "LOOK" { "Probe" } else { "Gate" };
+        let target = if event.starts_with("LOOK") { "Probe" } else { "Gate" };
         let progress = self.kernel.start_dispatch(target, None, event, from_json_value(&payload).unwrap(), None, None).unwrap();
         orbital_core_runtime::resumable::drive_blocking(&self.kernel, progress, &|request| {
             if matches!(request, IoRequest::ReadRow { entity_type, .. } if entity_type == "Person") {
@@ -533,6 +535,36 @@ fn control_a_write_to_the_identity_entity_reads_the_row_again() {
     held.run("LOOK", json!({}));
     assert_eq!(held.gate()["role"], json!("owner"), "the step reads the written row");
     assert!(held.reads() > after_write, "the held row was dropped by the write and read once more");
+}
+
+// A step that reads a dropped identity row and then waits on the host again replays as it ran: the row it read is
+// held only once the step commits.
+#[test]
+fn a_step_that_reads_a_dropped_identity_row_and_waits_on_the_host_again_replays_as_it_ran() {
+    use orbital_core_runtime::entity_source::EntitySource;
+    let held = Counted::new();
+    held.rows.create("Person", &from_json_value(&person("user-2", "member")).unwrap()).unwrap();
+    let _tab = held.kernel.enter_session("tab-a");
+    held.run("SIGN_IN", credential("rs256_valid"));
+    held.run("PROMOTE", json!({}));
+    held.run("LOOK_THEN_FETCH", json!({}));
+    assert_eq!(held.gate()["who"], json!("user-1"));
+}
+
+#[test]
+fn control_the_row_a_committed_step_read_is_held_for_the_next_steps() {
+    use orbital_core_runtime::entity_source::EntitySource;
+    let held = Counted::new();
+    held.rows.create("Person", &from_json_value(&person("user-2", "member")).unwrap()).unwrap();
+    let _tab = held.kernel.enter_session("tab-a");
+    held.run("SIGN_IN", credential("rs256_valid"));
+    held.run("PROMOTE", json!({}));
+    held.run("LOOK_THEN_FETCH", json!({}));
+    let after = held.reads();
+    held.run("LOOK", json!({}));
+    held.run("LOOK", json!({}));
+    assert_eq!(held.reads(), after, "the committed step's read is held");
+    assert_eq!(held.gate()["role"], json!("owner"));
 }
 
 #[test]

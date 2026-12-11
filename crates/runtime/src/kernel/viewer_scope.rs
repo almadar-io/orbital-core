@@ -50,7 +50,8 @@ impl RuntimeKernel {
 
     /// Who asked for the program-session step this thread runs until the guard drops: `Some` for a delivery a viewer's
     /// dispatch made to a program-wide trait, `None` for work no viewer asked for (a store driver's run, a tick).
-    pub(crate) fn enter_asker(&self, asker: Option<Arc<str>>) -> AskerGuard {
+    /// A host enters it for work it runs off the asking thread that a program-session step asked for (EXEC-DIST-9).
+    pub fn enter_asker(&self, asker: Option<Arc<str>>) -> AskerGuard {
         let thread = orbital_core_base::sync::current_thread();
         let mut askers = self.sessions.asker_by_thread.write();
         let outer = match asker {

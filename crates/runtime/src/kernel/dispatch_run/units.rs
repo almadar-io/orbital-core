@@ -614,6 +614,7 @@ impl RuntimeKernel {
                 self.step.asker_inbox.write().push_back((asker, item));
                 return Ok(true);
             }
+            debug!(trait_name = %item.trait_name, event = %item.event, owner = ?self.owner_index, "fanout:no-asker");
         }
         // EXEC-CONC-10: a delivery to an owner this kernel is not is a message to that owner, sent in step order; one a
         // viewer waits on steps here, holding that owner's turn for the unit so no other kernel steps the row meanwhile.
@@ -851,6 +852,9 @@ impl RuntimeKernel {
         };
         if let Some(r) = result.as_ref().filter(|r| r.executed && self.thread_session().is_some()) {
             debug!(trait_name = %item.trait_name, event = %item.event, to = %r.new_state, owner = ?self.owner_index, "delivery:stepped-in-session");
+        }
+        if let Some(r) = result.as_ref().filter(|r| r.executed && self.thread_session().is_none()) {
+            debug!(trait_name = %item.trait_name, event = %item.event, to = %r.new_state, item_asker = ?item.asker, thread_asker = ?self.thread_asker(), owner = ?self.owner_index, "delivery:stepped-in-program");
         }
         if let Some(refusal) = self.emit_rejection(&item.trait_name, result.as_ref()) {
             return Err(Fault::Kernel(KernelError::PayloadInvalid(refusal)));

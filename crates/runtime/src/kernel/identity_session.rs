@@ -18,6 +18,11 @@ pub(super) enum IdentityBinding {
     Anonymous,
 }
 
+/// The persistent identity rows the running step read for sessions holding none (session key, subject, row): held
+/// when the step commits, so a step that suspends replays reading what it read the first time (EXEC-IDENTITY-1). A
+/// write to the identity entity clears them.
+pub(super) type StepIdentityReads = Arc<orbital_core_base::sync::Mutex<Vec<(Arc<str>, Arc<str>, Value)>>>;
+
 /// Holds a step's harness identity; dropping it restores the identity the session had.
 pub(crate) struct ReplayIdentity {
     identities: Arc<RwLock<HashMap<String, IdentityBinding>>>,
@@ -179,10 +184,10 @@ impl RuntimeKernel {
                 let user = subject_user(&subject, row.as_deref());
                 if row.is_some() {
                     let key = self.user_key();
-                    if let Some(IdentityBinding::Subject { subject: held, user: slot }) = self.sessions.identities.write().get_mut(&*key) {
-                        if *held == subject && slot.is_none() {
-                            *slot = Some(user.clone());
-                        }
+                    if self.io.in_step() {
+                        self.step.identity_reads.lock().push((key, subject, user.clone()));
+                    } else {
+                        self.hold_identity_row(&key, &subject, &user);
                     }
                 }
                 Ok(user)
@@ -293,9 +298,23 @@ impl RuntimeKernel {
 
     /// End the step: its identity change takes hold when `committed`, and is dropped otherwise.
     pub(super) fn settle_identity(&self, committed: bool) {
+        let reads = std::mem::take(&mut *self.step.identity_reads.lock());
+        if committed {
+            for (key, subject, user) in &reads {
+                self.hold_identity_row(key, subject, user);
+            }
+        }
         let change = self.step.identity_change.write().take();
         if let (true, Some((session, binding))) = (committed, change) {
             self.sessions.identities.write().insert(session, binding);
+        }
+    }
+
+    fn hold_identity_row(&self, key: &str, subject: &Arc<str>, user: &Value) {
+        if let Some(IdentityBinding::Subject { subject: held, user: slot }) = self.sessions.identities.write().get_mut(key) {
+            if held == subject && slot.is_none() {
+                *slot = Some(user.clone());
+            }
         }
     }
 

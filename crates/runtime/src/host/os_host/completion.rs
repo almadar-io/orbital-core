@@ -597,6 +597,7 @@ impl DispatchScope {
             (None, None) => self.requester.session.clone().or_else(|| self.requester.asker.clone()),
             _ => None,
         };
+        tracing::debug!(key, session = ?session, asker = ?asker, store_leg = store_leg.is_some(), dispatch_session = ?self.requester.session, dispatch_asker = ?self.requester.asker, "completion:requester");
         let lineage = store_leg.or_else(|| self.requester.lineage.clone());
         // The session is the tab's client id (EXEC-DIST-9): a dispatch no tab sent answers the viewer its step asked for.
         let client_id = self.requester.client_id.clone().or_else(|| session.as_deref().map(str::to_string));

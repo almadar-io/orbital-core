@@ -345,7 +345,8 @@ pub fn program_call_key(host_key: &str) -> &str {
 }
 
 /// The session of the step that made a [`host_call_key`] ask: `Some(None)` for the program session, `Some(Some(session))`
-/// for a client session, `None` for a key the kernel did not scope (one a host made itself).
+/// for a client session or for the viewer a program-session step worked for, `None` for a key the kernel did not scope
+/// (one a host made itself).
 pub fn call_key_session(host_key: &str) -> Option<Option<&str>> {
     let (len, tail) = host_key.split_once(':')?;
     let len = len.parse::<usize>().ok()?;
@@ -354,6 +355,17 @@ pub fn call_key_session(host_key: &str) -> Option<Option<&str>> {
         return None;
     }
     Some((!session.is_empty()).then_some(session))
+}
+
+/// The trait whose step made a [`host_call_key`] ask, `None` for a key the kernel did not scope.
+pub fn call_key_trait(host_key: &str) -> Option<&str> {
+    if program_call_key(host_key) == host_key {
+        return None;
+    }
+    let (len, tail) = host_key.split_once(':')?;
+    let after_session = tail.get(len.parse::<usize>().ok()?..)?;
+    let (len, tail) = after_session.split_once(':')?;
+    tail.get(..len.parse::<usize>().ok()?)
 }
 
 /// The event and payload `outcome` fires on `site`'s routes.
@@ -636,6 +648,18 @@ mod call_completion_tests {
 
     fn key_of(payload: &Value) -> Option<&str> {
         payload.get("key").and_then(Value::as_str)
+    }
+
+    #[test]
+    fn a_scoped_key_names_the_trait_whose_step_asked() {
+        assert_eq!(call_key_trait(&host_call_key(Some("tab-1"), "Keyed", "r1", "job")), Some("Keyed"));
+        assert_eq!(call_key_trait(&host_call_key(None, "Seed:er", "", "3:x")), Some("Seed:er"));
+    }
+
+    #[test]
+    fn control_a_key_the_host_made_names_no_trait() {
+        assert_eq!(call_key_trait("job"), None);
+        assert_eq!(call_key_trait("5:hello"), None);
     }
 
     #[test]

@@ -560,6 +560,11 @@ impl IoPort {
         })
     }
 
+    /// Whether this thread runs a step under a journal, whose replay must read what its first attempt read.
+    pub(crate) fn in_step(&self) -> bool {
+        self.ledger.lock().as_ref().is_some_and(|l| l.thread == orbital_core_base::sync::current_thread())
+    }
+
     /// How many journal entries, in order from the first, the step in flight has claimed; 0 outside a step.
     pub(crate) fn claimed_prefix(&self) -> usize {
         self.ledger
