@@ -277,7 +277,7 @@ struct Fired {
     /// The earliest armed deadline once the ask's answer ran.
     armed: Option<f64>,
     /// The deadline ticks due once their instant passed.
-    due: Vec<(String, String)>,
+    due: Vec<(orbital_core_base::value::Shared<String>, orbital_core_base::value::Shared<String>)>,
     /// The boot trait's state after the host's tick pass ran the due ticks: `fired` when the deadline fired.
     answerer: String,
 }

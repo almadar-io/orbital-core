@@ -26,8 +26,12 @@ pub(crate) struct ProgramSnapshot {
     pub(crate) trait_definitions: Arc<HashMap<String, Arc<TraitDefinition>>>,
     /// Each trait's embedded children (`@trait.X`), read once when it registers.
     pub(crate) embedded_trait_refs: Arc<HashMap<String, Arc<Vec<String>>>>,
+    /// Each trait's embedded children named only under a conditional: held from a page's mounts until the trait composes them.
+    pub(crate) gated_embeds: Arc<HashMap<String, Arc<Vec<String>>>>,
     /// Every registered inline entity definition, additive across registrations.
     pub(crate) entity_definitions: Arc<HashMap<String, Arc<EntityDefinition>>>,
+    /// Every `tree/fold` declaration the registered programs write, parsed once when each registered, by its text.
+    pub(crate) fold_definitions: Arc<HashMap<String, Arc<orbital_core_base::schema::types::FieldDefinition>>>,
     /// Each entity type's declared field defaults as one object.
     pub(crate) entity_defaults: Arc<HashMap<String, SharedEntity>>,
     /// The entities' access directives, read by the write and the read side alike.
@@ -106,7 +110,9 @@ impl ProgramSnapshot {
             server_endpoint_traits: Arc::clone(&self.server_endpoint_traits),
             trait_definitions: Arc::clone(&self.trait_definitions),
             embedded_trait_refs: Arc::clone(&self.embedded_trait_refs),
+            gated_embeds: Arc::clone(&self.gated_embeds),
             entity_definitions: Arc::clone(&self.entity_definitions),
+            fold_definitions: Arc::clone(&self.fold_definitions),
             entity_defaults: Arc::clone(&self.entity_defaults),
             entity_policies: Arc::clone(&self.entity_policies),
             identity_fields: Arc::clone(&self.identity_fields),

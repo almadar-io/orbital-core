@@ -42,7 +42,8 @@ impl StrictOperator for RowMatchesOp {
 /// the declaration dropped (`removed`), a field whose stored type is not statically assignable to the declared one, so a
 /// stored value may not fit it (`retyped`; a widening such as int to number is not one), or a required field with no
 /// default the stored rows cannot hold (`added`). An entity absent on either side, or not persistent on both, is not
-/// compared. An absent operand is an absent result; text that is not a program is an error.
+/// compared. `changed: [{ entity, field, from, to }]` lists every field of a persistent entity on both sides whose declared type or
+/// values changed, misfit or not (`from` and `to` the two declarations as JSON text). An absent operand is an absent result; text that is not a program is an error.
 pub struct RowFitsOp;
 impl StrictOperator for RowFitsOp {
     fn apply(&self, args: &[&Value], _ctx: &BindingContext) -> EvalResult {
@@ -53,7 +54,8 @@ impl StrictOperator for RowFitsOp {
         let stored = program_entities(args[0], "stored")?;
         let declared = program_entities(args[1], "declared")?;
         let misfits = store_misfits(&stored, &declared);
-        let answer = serde_json::json!({ "fits": misfits.is_empty(), "misfits": misfits });
+        let changed = changed_fields(&stored, &declared);
+        let answer = serde_json::json!({ "fits": misfits.is_empty(), "misfits": misfits, "changed": changed });
         from_json_value::<Value>(&answer).map_err(|e| EvalError::InvalidArgument(format!("row/fits: {e}")).into())
     }
 }
@@ -90,6 +92,34 @@ fn may_not_fit(was: &FieldDefinition, now: &FieldDefinition) -> bool {
         (Ok(src), Ok(dst)) => !sub(&src, &dst).is_some_and(|coercion| coercion.is_static()),
         _ => field_declarations_disagree(was, now).is_some(),
     }
+}
+
+fn type_and_values(field: &FieldDefinition) -> serde_json::Value {
+    let json = serde_json::to_value(field).unwrap_or_default();
+    serde_json::json!([json.get("type"), json.get("values")])
+}
+
+fn changed_fields(stored: &[EntityDefinition], declared: &[EntityDefinition]) -> Vec<serde_json::Value> {
+    let persistent = |entity: &EntityDefinition| entity.persistence == Some(Persistence::Persistent);
+    let mut changed = Vec::new();
+    for next in declared.iter().filter(|entity| persistent(entity)) {
+        let Some(old) = stored.iter().find(|entity| entity.name == next.name && persistent(entity)) else {
+            continue;
+        };
+        for now in next.fields.iter() {
+            let Some(name) = now.name.as_deref() else { continue };
+            let Some(was) = field_named(old, name) else { continue };
+            if type_and_values(was) != type_and_values(now) {
+                changed.push(serde_json::json!({
+                    "entity": next.name,
+                    "field": name,
+                    "from": field_shape_text(was),
+                    "to": field_shape_text(now),
+                }));
+            }
+        }
+    }
+    changed
 }
 
 fn store_misfits(stored: &[EntityDefinition], declared: &[EntityDefinition]) -> Vec<serde_json::Value> {

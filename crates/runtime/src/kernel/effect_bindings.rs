@@ -222,7 +222,7 @@ pub(super) fn resolved_or_failed(
     match resolve_effect_bindings(effect.clone(), ctx) {
         Ok(resolved) => Some(resolved),
         Err(fault) => {
-            tracing::error!(site = %site(), effect = %effect.operator(), error = %fault, "kernel: effect arguments failed to evaluate");
+            tracing::error!(site = %site(), from = ctx.from_state.as_deref().unwrap_or_default(), to = ctx.to_state.as_deref().unwrap_or_default(), effect = %effect.operator(), error = %fault, "kernel: effect arguments failed to evaluate");
             effect_results.push(EffectResult::failed(
                 effect.clone(),
                 &OrbitalError::Eval(fault).to_string(),

@@ -1074,7 +1074,7 @@ impl EmbeddedKernel {
                     self.kernel
                         .due_deadline_ticks()
                         .into_iter()
-                        .filter(|(trait_name, tick)| mounted.as_ref().is_none_or(|m| m.contains(trait_name)) && self.kernel.browser_fires_tick(trait_name, tick)),
+                        .filter(|(trait_name, tick)| mounted.as_ref().is_none_or(|m| m.contains(trait_name.as_str())) && self.kernel.browser_fires_tick(trait_name, tick)),
                 );
             }
             due
@@ -1104,8 +1104,9 @@ impl EmbeddedKernel {
                 held.ops.extend(delta.ops);
             }
         };
+        let owners = self.trait_owners();
         for (trait_name, tick) in due {
-            let orbital = &self.owning_orbital(&trait_name)?;
+            let orbital = owners.owning_orbital(&trait_name)?;
             match turn.dispatch_tick_own(&trait_name, None, &tick, Some(&self.client_id)) {
                 Ok(dispatched) => {
                     dropped_server_effects += dispatched.discarded_server_effects;
@@ -1119,7 +1120,7 @@ impl EmbeddedKernel {
                         });
                     }
                     let at = outcomes.len();
-                    outcomes.push((trait_name.clone(), dispatched.outcome));
+                    outcomes.push((trait_name.to_string(), dispatched.outcome));
                     // Own writes are sealed only when a cascade is about to read them, in tick order; ticks with no
                     // cascade between them seal together.
                     if outcomes[at].1.effect_results.iter().any(|r| matches!(r.effect, Effect::Emit { .. })) {
@@ -1140,7 +1141,7 @@ impl EmbeddedKernel {
                                 match wrap(orbital, emit.dispatch) {
                                     Ok(dispatch) => {
                                         dispatch_tick_at.push(at);
-                                        dispatches.push((trait_name.clone(), dispatch));
+                                        dispatches.push((trait_name.to_string(), dispatch));
                                     }
                                     Err(e) => errors.push(format!("tick {trait_name}.{tick}: {e}")),
                                 }
@@ -1148,7 +1149,7 @@ impl EmbeddedKernel {
                         }
                         Err(e) => errors.push(format!("tick {trait_name}.{tick}: {e}")),
                     }
-                    let entry = FiredTick { trait_name, tick };
+                    let entry = FiredTick { trait_name: trait_name.to_string(), tick: tick.to_string() };
                     match fired.get_mut(orbital) {
                         Some(ticks) => ticks.push(entry),
                         None => {
@@ -1200,9 +1201,8 @@ impl EmbeddedKernel {
         }
         response.fold_rerenders(&rerenders);
         // A frame names only the traits a tick moved; the host holds every other state (P-015).
-        response
-            .states
-            .retain(|name, _| outcomes.iter().any(|(t, r)| t == name && r.previous_state != r.new_state));
+        let moved: HashSet<&str> = outcomes.iter().filter(|(_, r)| r.previous_state != r.new_state).map(|(t, _)| t.as_str()).collect();
+        response.states.retain(|name, _| moved.contains(name.as_str()));
         if !self.frame_effect_results.load(std::sync::atomic::Ordering::Relaxed) {
             response.effect_results = None;
         }

@@ -20,8 +20,8 @@ pub(crate) struct Deadlines {
 }
 
 /// What a guest's host takes the due `(trait, tick)` pairs with, in place of the kernel sending each to its own mailbox.
-#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-type DueHook = Arc<dyn Fn(Vec<(String, String)>) + Send + Sync>;
+type DueTicks = Vec<(orbital_core_base::value::Shared<String>, orbital_core_base::value::Shared<String>)>;
+type DueHook = Arc<dyn Fn(DueTicks) + Send + Sync>;
 
 /// The program's clock as the kernel keeps it on a host's scheduler threads ([`RuntimeKernel::keep_clock`]): the kernel
 /// it fires for, the instant its one timer is armed for, and that timer's generation (a timer armed again earlier
@@ -191,7 +191,7 @@ impl RuntimeKernel {
                 Some(hook) => hook(due),
                 None => {
                     for (trait_name, tick) in due {
-                        kernel.send_due_tick(&trait_name, &tick);
+                        kernel.send_due_tick(trait_name.as_str(), tick.as_str());
                     }
                 }
             }
@@ -208,7 +208,7 @@ impl RuntimeKernel {
     /// One pass of the program's clock at monotonic `now_ms`, after freeing the sessions gone quiet: the declared ticks
     /// due and, unless the clock is paused, the deadline ticks with a row whose instant has come, each that this kernel
     /// runs (`tick_runs`), in that order. `calendar` is read only when a cron tick reaches its check.
-    pub fn due_ticks_at(&self, now_ms: u64, calendar: impl FnMut() -> crate::tick_clock::Calendar) -> Vec<(String, String)> {
+    pub fn due_ticks_at(&self, now_ms: u64, calendar: impl FnMut() -> crate::tick_clock::Calendar) -> DueTicks {
         self.free_quiet_sessions();
         let mut due = {
             let mut clock = self.deadlines.clock.lock();
@@ -224,7 +224,7 @@ impl RuntimeKernel {
 
     /// The declared interval and cron ticks due at monotonic `now_ms`, deadlines aside: for a pass that fires the deadline
     /// rows each in the session that armed them.
-    pub(super) fn declared_ticks_due(&self, now_ms: u64, calendar: impl FnMut() -> crate::tick_clock::Calendar) -> Vec<(String, String)> {
+    pub(super) fn declared_ticks_due(&self, now_ms: u64, calendar: impl FnMut() -> crate::tick_clock::Calendar) -> DueTicks {
         self.deadlines.clock.lock().due(now_ms, calendar)
     }
 
@@ -300,7 +300,7 @@ impl RuntimeKernel {
 
     /// The deadline ticks with a row whose instant has come, by the kernel's clock: a host's tick pass runs each as it
     /// runs an interval tick that is due, and the tick steps only its due rows.
-    pub fn due_deadline_ticks(&self) -> Vec<(String, String)> {
+    pub fn due_deadline_ticks(&self) -> DueTicks {
         self.records.due_deadline_ticks(self.clock_now()).into_iter().collect()
     }
 
@@ -423,7 +423,7 @@ mod clock_tests {
         assert_eq!(kernel.next_wake_in_ms(0), Some(0), "a tick no pass has captured is due on the next pass");
         assert!(kernel.due_ticks_at(0, noon).is_empty(), "the first pass only captures the clock");
         assert_eq!(kernel.next_wake_in_ms(400), Some(600));
-        assert_eq!(kernel.due_ticks_at(1000, noon), [("Pulse".to_string(), "beat".to_string())]);
+        assert_eq!(kernel.due_ticks_at(1000, noon), [(orbital_core_base::value::Shared::from("Pulse"), orbital_core_base::value::Shared::from("beat"))]);
         assert_eq!(kernel.tick_orbital("Pulse", "beat").as_deref(), Some("Clock"));
     }
 
@@ -482,7 +482,7 @@ mod clock_tests {
             }
         }));
         let tick = due.recv_timeout(std::time::Duration::from_secs(5)).expect("the kept clock fires the declared tick");
-        assert_eq!(tick, ("Pulse".to_string(), "beat".to_string()));
+        assert_eq!(tick, (orbital_core_base::value::Shared::from("Pulse"), orbital_core_base::value::Shared::from("beat")));
         kernel.stop_clock();
     }
 

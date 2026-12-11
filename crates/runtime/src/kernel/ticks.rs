@@ -39,7 +39,7 @@ impl RuntimeKernel {
     /// The ask listing the rows a tick of `trait_name` covers, naming the store they live in.
     pub fn tick_rows_ask(&self, trait_name: &str) -> crate::resumable::IoRequest {
         let entity_type = self.tick_entity_type(trait_name);
-        crate::resumable::IoRequest::ListRows { collection: self.io.store_of(&entity_type), entity_type }
+        crate::resumable::IoRequest::ListRows { collection: self.io.store_of(&entity_type), entity_type, limit: None }
     }
 
     /// The rows one firing of a tick of `trait_name` covers, given its entity's `rows` (EXEC-TICK-5): one per row,
@@ -321,11 +321,11 @@ impl crate::kernel::Turn<'_> {
             }
         }
 
-        *self.scratch().step_site.write() = Some((trait_name.to_string(), false));
+        let site = super::dispatch::StepSite::enter_unframed(self, &ctx, trait_name, entity_id, false);
         let tick_step = self.enter_tick_step();
         let executed = self.execute_effects_with_entity(&tick.effects, &ctx);
         drop(tick_step);
-        *self.scratch().step_site.write() = None;
+        drop(site);
         drop(unit_steps);
         let (effect_results, captured_entity_data, scopes) = executed?;
 
@@ -342,7 +342,7 @@ impl crate::kernel::Turn<'_> {
         let mut effect_results = effect_results
             .into_iter()
             .enumerate()
-            .map(|(index, er)| self.resolve_render_result(trait_name, entity_id, er, &scoped(&ctx, scope_at(&scopes, index))))
+            .map(|(index, er)| self.resolve_render_result(trait_name, "tick", entity_id, er, &scoped(&ctx, scope_at(&scopes, index))))
             .collect::<Vec<_>>();
         self.stamp_render_fields(trait_name, &mut effect_results);
         let failure = self.deliver_remote_emits(trait_name, false, &mut effect_results);

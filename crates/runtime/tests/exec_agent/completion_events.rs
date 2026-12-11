@@ -370,8 +370,9 @@ mod agent_ports {
         let case = json!({ "op": "program/dispatch", "args": ["Desk.Chat.ADD_NOTE", { "title": "x" }] });
         let host = Arc::new(Dispatching { asked: Mutex::new(Vec::new()), scripted: fixture["scripted"].clone() });
         let (state, got) = play(&placed_as_client(&fixture), &case, Some(host.clone()));
-        assert_eq!(state, "failed", "{got}");
-        assert!(got["error"].as_str().is_some_and(|e| e.contains("[client] trait") && e.contains("EXEC-AGENT-1")), "{got}");
+        assert_eq!(state, "done", "a refused dispatch answers the model, it does not fail the run: {got}");
+        assert_eq!(got["value"]["ok"], json!(false), "{got}");
+        assert!(got["value"]["error"].as_str().is_some_and(|e| e.contains("[client] trait") && e.contains("EXEC-DIST-1")), "{got}");
         assert!(host.asked.lock().is_empty(), "the host was never asked");
     }
 

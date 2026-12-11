@@ -625,6 +625,7 @@
   "richTextEditor.placeholder": "Start writing…",
   "form.imageUrlFallback": "…or paste an image address",
   "mermaid.unrenderable": "This diagram could not be displayed. Its source is shown below.",
+  "mermaid.openFull": "Open full screen",
   "orbPreview.play": "Play — interact with this screen",
   "orbPreview.pause": "Pause — select and edit",
   "inlineText.boundValue": "This text comes from data, so it can't be edited here.",
@@ -1265,6 +1266,7 @@
   "agentActivity.earlierActivity": "Earlier activity",
   "tabs.scrollStart": "Scroll tabs back",
   "tabs.scrollEnd": "Scroll tabs forward",
+  "tabs.more": "More",
   "agentChat.workedThrough": "Worked through {{count}} steps",
   "agentChat.newMessages": "New messages",
   "agentChat.copy": "Copy reply",
@@ -1307,5 +1309,6 @@
   "aria.selectComment": "Select comment {{n}}",
   "form.timePlaceholder": "HH:MM",
   "dataList.replyOne": "1 reply",
-  "dataList.replyOther": "{{count}} replies"
+  "dataList.replyOther": "{{count}} replies",
+  "calendar.moreEvents": "+{{count}} more"
 }

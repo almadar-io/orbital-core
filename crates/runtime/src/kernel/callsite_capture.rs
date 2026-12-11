@@ -99,6 +99,40 @@ pub(crate) struct TraitScan {
     pub(crate) refs: Names,
     /// [`references_callsite_payload`].
     pub(crate) callsite_payload: bool,
+    /// The refs named only beneath a conditional head (`if`, `when`, `cond`, `match`): a gated embed, mounted only once its
+    /// composer's fired effects compose it.
+    pub(crate) gated: Names,
+}
+
+const GATING_HEADS: [&str; 3] = ["if", "when", "match"];
+
+fn split_gated(value: &serde_json::Value, under_gate: bool, open: &mut Names, gated: &mut Names) {
+    match value {
+        serde_json::Value::String(s) => {
+            if let Some(rest) = s.strip_prefix(TRAIT_BINDING_PREFIX) {
+                let name = rest.split('.').next().unwrap_or_default();
+                if !name.is_empty() {
+                    add(if under_gate { gated } else { open }, name);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            let gates = under_gate || items.first().and_then(serde_json::Value::as_str).is_some_and(|head| GATING_HEADS.contains(&head));
+            items.iter().for_each(|v| split_gated(v, gates, open, gated));
+        }
+        serde_json::Value::Object(map) => map.values().for_each(|v| split_gated(v, under_gate, open, gated)),
+        _ => {}
+    }
+}
+
+fn gated_only(def: &TraitDefinition) -> Names {
+    let (mut open, mut gated) = (Names::new(), Names::new());
+    if let Some(config) = &def.config {
+        split_gated(&as_json(config), false, &mut open, &mut gated);
+    }
+    split_gated(&as_json(&def.state_machine), false, &mut open, &mut gated);
+    gated.retain(|name| name != &def.name && !open.contains(name));
+    gated
 }
 
 pub(crate) fn scan(def: &TraitDefinition) -> TraitScan {
@@ -118,7 +152,8 @@ pub(crate) fn scan(def: &TraitDefinition) -> TraitScan {
     }
     string_values::visit(&def.state_machine, &mut visit);
     refs.retain(|name| name != &def.name);
-    TraitScan { refs, callsite_payload }
+    let gated = if refs.is_empty() { Names::new() } else { gated_only(def) };
+    TraitScan { refs, callsite_payload, gated }
 }
 
 /// Every string value a type serializes, in order, read without building its JSON: what `serde_json::to_value`
@@ -340,7 +375,7 @@ pub(crate) fn capture_children_scanned(traits: &[(&str, &TraitScan)]) -> HashMap
         let keep: Names = scan
             .refs
             .iter()
-            .filter(|child| reaches_capture(child, &by_name, &mut HashSet::new()))
+            .filter(|child| scan.gated.contains(child) || reaches_capture(child, &by_name, &mut HashSet::new()))
             .cloned()
             .collect();
         if !keep.is_empty() {
@@ -367,6 +402,31 @@ pub fn embedded_by_effects(def: &TraitDefinition, effects: &[&SExpression]) -> N
     }
     refs.retain(|name| name != &def.name);
     refs
+}
+
+/// The children a fired step composes: [`embedded_by_effects`], where a child `gated` on this trait counts only when
+/// the step's evaluated `render-ui` content holds it (its gate decided), not when an effect merely names it.
+pub fn embedded_by_step(
+    def: &TraitDefinition,
+    effects: &[&SExpression],
+    results: &[orbital_core_base::effect_types::EffectResult],
+    gated: &[String],
+) -> Names {
+    let mut composed = embedded_by_effects(def, effects);
+    if gated.is_empty() {
+        return composed;
+    }
+    let mut rendered = Names::new();
+    for result in results {
+        if result.is_failed() {
+            continue;
+        }
+        if let orbital_core_base::effect_types::Effect::RenderUi { content, .. } = &result.effect {
+            trait_refs(&as_json(content), &mut rendered);
+        }
+    }
+    composed.retain(|child| !gated.contains(child) || rendered.contains(child));
+    composed
 }
 
 /// The lifecycle event an embedded child can be repainted with: the one it handles from `state`, provided
@@ -460,6 +520,62 @@ mod tests {
         assert!(scanned.callsite_payload);
         let plain = host();
         assert_eq!({ let s = scan(&plain); (s.refs, s.callsite_payload) }, json_scan(&plain), "control: the fixture host");
+    }
+
+    #[test]
+    fn a_child_named_only_under_a_conditional_is_gated_and_one_named_in_the_open_is_not() {
+        let d = def(json!({
+            "name": "Host",
+            "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": [
+                    ["render-ui", "main", { "type": "stack", "children": [
+                        ["if", ["=", "@user.role", "admin"], "@trait.Admin", "@trait.Both"], "@trait.Both", "@trait.Open"
+                    ] }]
+                ] }]
+            }
+        }));
+        assert_eq!(scan(&d).gated, vec!["Admin".to_string()], "control: Both is also named in the open, Open never gated");
+        assert!(scan(&host()).gated.is_empty(), "edge: an ungated host gates nothing");
+    }
+
+    #[test]
+    fn a_gated_child_counts_as_composed_only_when_the_evaluated_render_holds_it() {
+        use orbital_core_base::effect_types::{Effect, EffectResult};
+        let d = def(json!({
+            "name": "Host",
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": [] }] }
+        }));
+        let authored: SExpression = orbital_core_base::json_value::from_json_value(
+            &json!(["render-ui", "main", { "children": [["if", ["=", "@user.role", "admin"], "@trait.Admin"]] }]),
+        )
+        .unwrap();
+        let rendered = |content: serde_json::Value| {
+            vec![EffectResult::noop(
+                Effect::RenderUi { slot: "main".into(), content: orbital_core_base::json_value::from_json_value(&content).unwrap() },
+                "x",
+            )]
+        };
+        let gated = vec!["Admin".to_string()];
+        let taken = rendered(json!({ "children": ["@trait.Admin"] }));
+        let not_taken = rendered(json!({ "children": [] }));
+        assert_eq!(embedded_by_step(&d, &[&authored], &taken, &gated), vec!["Admin".to_string()]);
+        assert!(embedded_by_step(&d, &[&authored], &not_taken, &gated).is_empty(), "a false branch composes nothing");
+        assert_eq!(embedded_by_step(&d, &[&authored], &not_taken, &[]), vec!["Admin".to_string()], "control: an ungated name still counts");
+    }
+
+    #[test]
+    fn a_gated_child_is_a_capture_child_so_its_composer_mounts_it() {
+        let d = def(json!({
+            "name": "Host",
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "INIT",
+                    "effects": [["render-ui", "main", { "children": [["when", "@user.admin", "@trait.Admin"]] }]] }] }
+        }));
+        let admin = child(false);
+        let admin = def(json!({ "name": "Admin", "stateMachine": admin.state_machine }));
+        assert_eq!(capture_children(&[&d, &admin])["Host"], vec!["Admin".to_string()]);
     }
 
     #[test]

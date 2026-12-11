@@ -174,11 +174,32 @@ pub fn program_patterns<'a>(orbitals: &'a Value, patterns: &[String]) -> BTreeSe
     out
 }
 
+/// The names of the pages, in program order, of the orbitals whose trees paint `pattern`.
+fn pattern_pages(orbitals: &Value, pattern: &str, patterns: &[String]) -> Vec<String> {
+    let mut pages: Vec<String> = Vec::new();
+    for orbital in orbitals.as_array().into_iter().flatten() {
+        if !program_patterns(orbital, patterns).contains(pattern) {
+            continue;
+        }
+        for page in orbital.get("pages").and_then(Value::as_array).into_iter().flatten() {
+            if let Some(name) = page.get("name").and_then(Value::as_str) {
+                if !pages.iter().any(|seen| seen == name) {
+                    pages.push(name.to_string());
+                }
+            }
+        }
+    }
+    pages
+}
+
 /// A pattern a program paints that a target host's renderer does not.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnpaintedPattern {
     pub pattern: String,
     pub hosts: Vec<ClientHost>,
+    /// The pages of the orbitals whose trees paint the pattern, in program order.
+    #[serde(default)]
+    pub pages: Vec<String>,
 }
 
 /// Each pattern `orbitals` paints that a target host's renderer does not paint, against the renderers' `tables`. A
@@ -192,7 +213,8 @@ pub fn unpainted_patterns(targets: &[ClientHost], orbitals: &Value, tables: &[Pa
                 .copied()
                 .filter(|host| !tables.iter().any(|table| table.host == *host && table.paints(pattern)))
                 .collect();
-            (!hosts.is_empty()).then(|| UnpaintedPattern { pattern: pattern.to_string(), hosts })
+            let pages = pattern_pages(orbitals, pattern, patterns);
+            (!hosts.is_empty()).then(|| UnpaintedPattern { pattern: pattern.to_string(), hosts, pages })
         })
         .collect()
 }
@@ -324,7 +346,20 @@ mod tests {
     fn g_cross_1061_a_target_whose_renderer_does_not_paint_a_rendered_pattern_is_named() {
         let tables = [painting(ClientHost::Web, &["box", "scene-canvas"]), painting(ClientHost::Desktop, &["scene-canvas"])];
         let unpainted = unpainted_patterns(&[ClientHost::Web, ClientHost::Desktop], &rendering("box"), &tables, &patterns());
-        assert_eq!(unpainted, vec![UnpaintedPattern { pattern: "box".to_string(), hosts: vec![ClientHost::Desktop] }]);
+        assert_eq!(unpainted, vec![UnpaintedPattern { pattern: "box".to_string(), hosts: vec![ClientHost::Desktop], pages: Vec::new() }]);
+    }
+
+    #[test]
+    fn g_cross_1061_an_unpainted_pattern_names_the_pages_of_the_orbitals_that_paint_it() {
+        let program = from_json_value(&json!([
+            { "name": "A", "pages": [{ "name": "Home" }, { "name": "Blog" }],
+              "traits": [{ "name": "T", "stateMachine": { "transitions": [{ "effects": [["render-ui", "main", { "type": "box" }]] }] } }] },
+            { "name": "B", "pages": [{ "name": "Other" }], "traits": [] }
+        ]))
+        .unwrap();
+        let tables = [painting(ClientHost::Desktop, &[])];
+        let unpainted = unpainted_patterns(&[ClientHost::Desktop], &program, &tables, &patterns());
+        assert_eq!(unpainted[0].pages, vec!["Home".to_string(), "Blog".to_string()]);
     }
 
     #[test]

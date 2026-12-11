@@ -138,8 +138,32 @@ impl EntitySource for IoPort {
         match self.ask(|| IoRequest::ListRows {
             entity_type: entity_type.to_string(),
             collection: self.store_of(entity_type),
+            limit: None,
         }) {
             Asked::Answer(IoAnswer::Rows(rows)) => rows,
+            Asked::Answer(_) | Asked::Withheld => Err(self.withheld_error()),
+        }
+    }
+
+    fn list_limited(&self, entity_type: &str, limit: usize) -> Result<Vec<Arc<Value>>, String> {
+        if self.at_hand() {
+            return self.row_at_hand(entity_type, |source| source.list_limited(entity_type, limit));
+        }
+        if !self.in_step() {
+            if self.store_bound(entity_type) {
+                return Err(self.store_off_path(entity_type));
+            }
+            return self.source_for(entity_type).list_limited(entity_type, limit);
+        }
+        match self.ask(|| IoRequest::ListRows {
+            entity_type: entity_type.to_string(),
+            collection: self.store_of(entity_type),
+            limit: Some(limit),
+        }) {
+            Asked::Answer(IoAnswer::Rows(rows)) => rows.map(|mut rows| {
+                rows.truncate(limit);
+                rows
+            }),
             Asked::Answer(_) | Asked::Withheld => Err(self.withheld_error()),
         }
     }

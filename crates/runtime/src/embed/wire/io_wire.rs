@@ -10,7 +10,12 @@ pub enum IoRequestWire {
     #[serde(rename_all = "camelCase")]
     ReadRow { entity_type: String, collection: String, id: String },
     #[serde(rename_all = "camelCase")]
-    ListRows { entity_type: String, collection: String },
+    ListRows {
+        entity_type: String,
+        collection: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
     #[serde(rename_all = "camelCase")]
     QueryRows {
         entity_type: String,

@@ -16,10 +16,11 @@ pub use crate::payload_check::{find_input_by_address, PayloadIssue, PayloadIssue
 use crate::schema::types::{OrbitalSchema, PayloadField};
 use crate::value::{Value, ValueMap};
 
-pub const AGENT_PORT_OPERATORS: [&str; 8] = [
+pub const AGENT_PORT_OPERATORS: [&str; 9] = [
     "program/inputs",
     "program/dispatch",
     "persist/read-named",
+    "store/sample",
     "program/self",
     "program/open",
     "program/navigate",
@@ -701,6 +702,74 @@ pub fn read_named_target(args: &[Value], readable: &[String]) -> Result<String, 
     })
 }
 
+/// What a `store/sample { entity, fields, limit }` asks for: the entity, the fields to read of each row and how many rows at most.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoreSample {
+    pub entity: String,
+    pub fields: Vec<String>,
+    pub limit: usize,
+}
+
+/// The request a `store/sample` names, when its entity is one of `readable` and its fields and limit are well formed; otherwise the typed failure.
+pub fn store_sample_target(args: &[Value], readable: &[String]) -> Result<StoreSample, AgentPortFailure> {
+    let [Value::Object(options)] = args else {
+        return Err(AgentPortFailure::plain("store/sample: expected one record { entity, fields, limit }"));
+    };
+    let Some(Value::String(name)) = options.get("entity") else {
+        return Err(AgentPortFailure::plain("store/sample: the entity name must be text"));
+    };
+    let name = name.to_string();
+    if !readable.contains(&name) {
+        let message = format!("store/sample: '{name}' is not a persisted entity of this program");
+        return Err(AgentPortFailure {
+            error: message.clone(),
+            errors: vec![object([("code", text(UNKNOWN_ENTITY_CODE)), ("message", Value::string(message))])],
+        });
+    }
+    let Some(Value::Array(listed)) = options.get("fields") else {
+        return Err(AgentPortFailure::plain("store/sample: fields must be a list of field names"));
+    };
+    let mut fields = Vec::new();
+    for field in listed.iter() {
+        let Value::String(field) = field else {
+            return Err(AgentPortFailure::plain("store/sample: fields must be a list of field names"));
+        };
+        fields.push(field.to_string());
+    }
+    let limit = match options.get("limit").and_then(Value::as_number) {
+        Some(n) if n >= 1.0 && n.fract() == 0.0 => n as usize,
+        _ => return Err(AgentPortFailure::plain("store/sample: limit must be a whole number of at least 1")),
+    };
+    Ok(StoreSample { entity: name, fields, limit })
+}
+
+/// A sampled row the program's declaration does not fit: its entity, its id and the kernel's reason.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SampleMisfit {
+    pub id: String,
+    pub reason: String,
+}
+
+/// `store/sample`'s result: one cell `{ entity, field, value }` per requested field of each sampled row (a field the row lacks a
+/// null value), and `misfits`, `{ entity, id, reason }` for each sampled row the declaration does not fit.
+pub fn store_sample_result(sample: &StoreSample, rows: &[Value], misfits: &[SampleMisfit]) -> Value {
+    let mut cells = Vec::new();
+    for row in rows {
+        for field in &sample.fields {
+            let value = match row {
+                Value::Object(map) => map.get(field.as_str()).cloned().unwrap_or(Value::Null),
+                _ => Value::Null,
+            };
+            cells.push(object([("entity", text(&sample.entity)), ("field", text(field)), ("value", value)]));
+        }
+    }
+    let misfits: Vec<Value> = misfits
+        .iter()
+        .map(|misfit| object([("entity", text(&sample.entity)), ("id", text(&misfit.id)), ("reason", text(&misfit.reason))]))
+        .collect();
+    object([("cells", Value::array(cells)), ("misfits", Value::array(misfits))])
+}
+
 /// `persist/read-named`'s result: the entity, how many rows, and the rows.
 pub fn read_named_result(entity: &str, rows: Vec<Value>) -> Value {
     object([
@@ -988,6 +1057,36 @@ mod tests {
     fn an_instant_is_text_on_the_wire() {
         assert_eq!(crate::payload_check::json_type("instant"), Some("string"));
         assert_eq!(crate::payload_check::json_type("number"), Some("number"));
+    }
+
+    #[test]
+    fn a_store_sample_names_its_entity_fields_and_limit_and_answers_one_cell_per_field_of_each_row() {
+        let readable = vec!["Task".to_string()];
+        let request = value(serde_json::json!({ "entity": "Task", "fields": ["due", "gone"], "limit": 2 }));
+        let sample = store_sample_target(&[request], &readable).unwrap();
+        assert_eq!(sample, StoreSample { entity: "Task".into(), fields: vec!["due".into(), "gone".into()], limit: 2 });
+        let rows = [value(serde_json::json!({ "id": "t1", "due": 7 }))];
+        let misfit = SampleMisfit { id: "t1".into(), reason: "Task.due is a number".into() };
+        let answer = norm(crate::json_value::value_to_json(&store_sample_result(&sample, &rows, &[misfit])));
+        assert_eq!(
+            answer,
+            serde_json::json!({ "cells": [
+                { "entity": "Task", "field": "due", "value": 7 },
+                { "entity": "Task", "field": "gone", "value": null }
+            ], "misfits": [{ "entity": "Task", "id": "t1", "reason": "Task.due is a number" }] })
+        );
+        let clean = norm(crate::json_value::value_to_json(&store_sample_result(&sample, &rows, &[])));
+        assert_eq!(clean["misfits"], serde_json::json!([]), "control: a row that fits names no misfit");
+    }
+
+    #[test]
+    fn a_store_sample_refuses_an_unknown_entity_a_non_list_of_fields_and_a_limit_below_one() {
+        let readable = vec!["Task".to_string()];
+        let refused = |request: Json| store_sample_target(&[value(request)], &readable).unwrap_err().error;
+        assert!(refused(serde_json::json!({ "entity": "Ghost", "fields": [], "limit": 1 })).contains("'Ghost' is not a persisted entity"));
+        assert!(refused(serde_json::json!({ "entity": "Task", "fields": "due", "limit": 1 })).contains("fields"));
+        assert!(refused(serde_json::json!({ "entity": "Task", "fields": ["due"], "limit": 0 })).contains("limit"));
+        assert!(store_sample_target(&[], &readable).is_err());
     }
 
     #[test]

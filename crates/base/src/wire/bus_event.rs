@@ -102,6 +102,8 @@ pub enum ServerEffectCode {
     /// A `@derived` field's expression could not be computed on the row being written, so nothing was written
     /// (EXEC-STEP-8).
     DerivedFailed,
+    /// A write named an entity the program does not declare; nothing was written.
+    UndeclaredEntity,
 }
 
 impl ServerEffectCode {
@@ -113,6 +115,7 @@ impl ServerEffectCode {
             Self::DuplicateId => "duplicate-id",
             Self::Denied => "denied",
             Self::DerivedFailed => "derived-failed",
+            Self::UndeclaredEntity => "undeclared-entity",
         }
     }
 }

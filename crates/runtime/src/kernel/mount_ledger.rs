@@ -64,6 +64,25 @@ impl MountLedger {
         self.parts.values().map(|held| held.0.len()).sum()
     }
 
+    /// The viewers that have `trait_name` mounted, in session order.
+    pub(super) fn holders(&self, trait_name: &str) -> Vec<Arc<str>> {
+        self.parts
+            .iter()
+            .filter(|(_, held)| held.0.iter().any(|(_, t)| t == trait_name))
+            .filter_map(|(process, _)| process.viewer_arc().cloned())
+            .collect()
+    }
+
+    /// Whether `process` has mounted anything: a client that has not has told the kernel nothing of its page.
+    pub(super) fn knows_page_of(&self, process: &SessionKey) -> bool {
+        self.parts.contains_key(process)
+    }
+
+    /// Whether `process` has `trait_name` mounted.
+    pub(super) fn mounted_by(&self, process: &SessionKey, trait_name: &str) -> bool {
+        self.parts.get(process).is_some_and(|held| held.0.iter().any(|(_, t)| t == trait_name))
+    }
+
     pub(super) fn holds(&self, trait_name: &str) -> bool {
         self.parts
             .values()
@@ -142,6 +161,16 @@ impl RuntimeKernel {
         if let Some(process) = table_key(Some(client)) {
             self.mount_ledger.write().release(&process);
         }
+    }
+
+    /// The sessions that scheduled a firing of a tick of `trait_name` that no client asked for (G-CROSS-1142): the live
+    /// viewers that have mounted it. Only a trait with one instance per session has them; a program-wide trait, a
+    /// keyed one and a store driver's work for the program.
+    pub(super) fn tick_schedulers(&self, trait_name: &str) -> Vec<Arc<str>> {
+        if self.owner_class(trait_name) != super::owners::OwnerClass::Session {
+            return Vec::new();
+        }
+        self.mount_ledger.read().holders(trait_name).into_iter().filter(|session| !self.session_ended(session)).collect()
     }
 
     /// Whether some client has `trait_name` mounted.

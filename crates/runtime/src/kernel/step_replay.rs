@@ -1029,7 +1029,7 @@ fn every_state(kernel: &crate::kernel::Turn<'_>) -> BTreeMap<String, String> {
 
 /// Plays `steps` on `kernel`. With `keep_states` false a step's `states` and `entities` stay empty: a caller that reads
 /// only the outcomes, `entity_after` and `pending_asks` does not hold every trait's state for every step. A step's `credentials` are held in `credentials` and its `answers` in `answers` while it runs. `live` is true when `dispatch` runs them on a live host (only then does a step take
-/// `settleMs`, which `dispatch` receives); `dispatch` returns the outcomes of the cascade one event started.
+/// `settleMs`, which `dispatch` receives); `record_entity_after` is true when a verifier or an `@ensures` judgement reads each transition's entity after its effects (EXEC-STEP-10), which a live run leaves off; `dispatch` returns the outcomes of the cascade one event started.
 /// The report is a [`StepReport`].
 pub fn play_steps(
     kernel: &RuntimeKernel,
@@ -1040,9 +1040,10 @@ pub fn play_steps(
     steps: &[serde_json::Value],
     live: bool,
     keep_states: bool,
+    record_entity_after: bool,
     dispatch: &mut dyn FnMut(&str, &str, Value, Option<f64>, Option<&str>) -> Result<DispatchOutcomes, String>,
 ) -> Result<StepReport, StepRefusal> {
-    kernel.set_record_entity_after(true);
+    kernel.set_record_entity_after(record_entity_after);
     let known = kernel.program_turn().trait_snapshot(None);
     let mut reports = Vec::with_capacity(steps.len());
     for (i, step) in steps.iter().enumerate() {
@@ -1154,6 +1155,7 @@ mod tests {
             &defs,
             &steps,
             false,
+            true,
             true,
             &mut |t, e, p, _, s| replay_dispatch(&kernel, &credentials, &answers, t, e, p, s),
         )
@@ -1737,7 +1739,7 @@ mod tests {
         let defs = trait_definitions(&schema);
         kernel.register_schema(schema).unwrap();
         let (credentials, answers) = (StepCredentials::new(), StepAnswers::new());
-        play_steps(&kernel, &clock, &credentials, &answers, &defs, steps.as_array().unwrap(), false, keep_states,
+        play_steps(&kernel, &clock, &credentials, &answers, &defs, steps.as_array().unwrap(), false, keep_states, true,
             &mut |t, e, p, _, s| replay_dispatch(&kernel, &credentials, &answers, t, e, p, s))
         .expect("the steps play")
     }
@@ -1763,6 +1765,32 @@ mod tests {
         assert_eq!(kept.dispatch_modes, lean.dispatch_modes);
         assert_eq!(kept.steps[0].states["Modes"], "INSERT", "control: a kept play still records every trait's state");
         assert!(!kept.steps[0].entities.is_empty(), "control: and the executed traits' entities");
+    }
+
+    #[test]
+    fn a_play_records_entity_after_only_when_asked() {
+        let steps = serde_json::json!([{ "trait": "Modes", "from": "NORMAL", "event": "KEY", "payload": { "key": "i" } }]);
+        let recorded = |ask: bool| {
+            let schema: OrbitalSchema = from_json_str(MODES).unwrap();
+            let clock = StepClock::new();
+            let kernel = RuntimeKernel::new(
+                RuntimeEnvironment::Server,
+                Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+                KernelConfig { clock: Some(clock.dispatch_clock()), ..Default::default() },
+            );
+            let defs = trait_definitions(&schema);
+            kernel.register_schema(schema).unwrap();
+            let (credentials, answers) = (StepCredentials::new(), StepAnswers::new());
+            let mut seen = false;
+            play_steps(&kernel, &clock, &credentials, &answers, &defs, steps.as_array().unwrap(), false, false, ask, &mut |t, e, p, _, s| {
+                seen |= kernel.records_entity_after();
+                replay_dispatch(&kernel, &credentials, &answers, t, e, p, s)
+            })
+            .expect("the steps play");
+            seen
+        };
+        assert!(!recorded(false), "a live run records no entity_after snapshot");
+        assert!(recorded(true), "control: a verifier's run records it");
     }
 
     #[test]
@@ -1792,6 +1820,7 @@ mod tests {
             &defs,
             steps.as_array().unwrap(),
             false,
+            true,
             true,
             &mut |t, e, p, _, s| {
                 if serde_json::to_value(&p).unwrap()["key"] == "i" {

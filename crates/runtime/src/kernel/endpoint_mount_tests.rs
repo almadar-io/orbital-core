@@ -144,6 +144,10 @@ fn a_trait_listed_on_two_boot_pages_mounts_once() {
 }
 
 fn composer_kernel(child_reads_payload: bool) -> Arc<RuntimeKernel> {
+    composer_kernel_with(child_reads_payload, serde_json::json!("@trait.Child"))
+}
+
+fn composer_kernel_with(child_reads_payload: bool, embed: serde_json::Value) -> Arc<RuntimeKernel> {
     let child_effect = if child_reads_payload {
         serde_json::json!(["render-ui", "main", { "type": "text", "content": "@callsitePayload.label" }])
     } else {
@@ -153,13 +157,13 @@ fn composer_kernel(child_reads_payload: bool) -> Arc<RuntimeKernel> {
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
-            "entity": { "name": "Note", "fields": [{ "name": "id", "type": "string" }] },
+            "entity": { "name": "Note", "fields": [{ "name": "id", "type": "string" }, { "name": "open", "type": "boolean" }] },
             "traits": [
                 { "name": "Host", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                     "transitions": [
                         { "from": "idle", "to": "idle", "event": "INIT", "effects": [] },
                         { "from": "idle", "to": "idle", "event": "SHOW",
-                          "effects": [["render-ui", "main", { "type": "stack", "children": ["@trait.Child"] }]] }] } },
+                          "effects": [["render-ui", "main", { "type": "stack", "children": [embed] }]] }] } },
                 { "name": "Child", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                     "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": [child_effect] }] } }
             ],
@@ -179,6 +183,23 @@ fn composer_kernel(child_reads_payload: bool) -> Arc<RuntimeKernel> {
 #[test]
 fn an_embedded_child_reading_its_composers_payload_is_left_out_of_the_route_mounts() {
     assert_eq!(names(composer_kernel(true).program_turn().route_mounts("/")), ["Host"]);
+}
+
+fn role_gated() -> serde_json::Value {
+    serde_json::json!(["when", ["=", "@user.role", "admin"], "@trait.Child"])
+}
+
+#[test]
+fn a_role_gated_embedded_child_is_left_out_of_the_route_mounts_until_its_composer_composes_it() {
+    let kernel = composer_kernel_with(false, role_gated());
+    assert_eq!(names(kernel.program_turn().route_mounts("/")), ["Host"]);
+    kernel.program_turn().set_composed("Child", Some(Value::object(ValueMap::default())));
+    assert_eq!(names(kernel.program_turn().route_mounts("/")), ["Host", "Child"]);
+}
+
+#[test]
+fn control_an_ungated_embedded_child_still_mounts_with_the_page() {
+    assert_eq!(names(composer_kernel_with(false, serde_json::json!("@trait.Child")).program_turn().route_mounts("/")), ["Host", "Child"]);
 }
 
 #[test]
@@ -880,4 +901,55 @@ fn control_an_unguarded_mount_listener_still_hears_every_route() {
     let k = nav_mount_kernel();
     let outcomes = k.program_turn().dispatch_route_mount(Some("/"), &k.program_turn().route_mounts("/"), None, Value::Null).unwrap();
     assert!(ran(&outcomes).contains(&"Trail:SEEN".to_string()));
+}
+
+// A local listen (no source, no trigger) carries its own `when`: of two listeners of one emitted event, only the one whose
+// guard holds steps (G-CROSS-774).
+fn local_listen_kernel() -> Arc<RuntimeKernel> {
+    let listener = |name: &str, id: &str| serde_json::json!({
+        "name": name, "linkedEntity": "Note",
+        "listens": [{ "event": "PLACE", "guard": ["=", "@payload.id", id] }],
+        "stateMachine": {
+            "states": [{ "name": "idle", "isInitial": true }],
+            "transitions": [{ "from": "idle", "to": "idle", "event": "PLACE" }]
+        }
+    });
+    let sender = serde_json::json!({
+        "name": "Layout", "linkedEntity": "Note",
+        "stateMachine": {
+            "states": [{ "name": "idle", "isInitial": true }],
+            "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "PLACE", { "id": "b" }]] }]
+        }
+    });
+    entity_kernel(serde_json::json!([{
+        "name": "Main", "entity": entity_json("Note", &[]),
+        "traits": [sender, listener("AtomA", "a"), listener("AtomB", "b")]
+    }]))
+}
+
+#[test]
+fn a_local_listen_whose_guard_holds_steps_and_the_other_listener_does_not() {
+    let k = local_listen_kernel();
+    let outcomes = k.program_turn().dispatch("Layout", None, "GO", Value::Null).unwrap();
+    let heard: Vec<String> = ran(&outcomes).into_iter().filter(|r| r.ends_with(":PLACE")).collect();
+    assert_eq!(heard, ["AtomB:PLACE"]);
+}
+
+#[test]
+fn a_gate_that_turns_false_unmounts_the_composed_child() {
+    let kernel = composer_kernel_with(false, serde_json::json!(["when", false, "@trait.Child"]));
+    let turn = kernel.program_turn();
+    let key = turn.session_key().expect("the program turn has a session");
+    turn.set_composed("Child", Some(Value::object(ValueMap::default())));
+    kernel.mount_ledger.write().mount(&key, "Main", ["Child".to_string()]);
+    assert_eq!(names(turn.route_mounts("/")), ["Host", "Child"]);
+    assert_eq!(kernel.mount_ledger.read().held_for(&key), 1);
+    // SHOW runs through the cascade (`step_followups`) with the gate false: its evaluated render no longer holds the child.
+    turn.dispatch("Child", None, "INIT", Value::Null).unwrap();
+    assert!(kernel.renders.read().held_for_trait(&key, "Child") > 0, "control: the child painted before the gate flipped");
+    turn.dispatch("Host", None, "SHOW", Value::Null).unwrap();
+    assert!(!turn.has_composed("Child"), "the kernel forgot the composition");
+    assert_eq!(kernel.mount_ledger.read().held_for(&key), 0, "the ledger dropped the child");
+    assert_eq!(kernel.renders.read().held_for_trait(&key, "Child"), 0, "the child's frames are gone");
+    assert_eq!(names(turn.route_mounts("/")), ["Host"], "and the child waits for its composer again");
 }

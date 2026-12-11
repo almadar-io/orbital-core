@@ -17,25 +17,6 @@ fn parse_json<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, orbital_c
     orbital_core_base::json_value::from_deep_json(text.as_bytes())
 }
 
-fn json_to_value(json: serde_json::Value) -> Value {
-    match json {
-        serde_json::Value::Null => Value::Null,
-        serde_json::Value::Bool(b) => Value::Bool(b),
-        serde_json::Value::Number(n) => n
-            .as_i64()
-            .map_or_else(|| Value::Number(n.as_f64().unwrap_or_default()), Value::Int),
-        serde_json::Value::String(s) => Value::string(s),
-        serde_json::Value::Array(items) => {
-            Value::Array(items.into_iter().map(json_to_value).collect())
-        }
-        serde_json::Value::Object(map) => Value::Object(
-            map.into_iter()
-                .map(|(k, v)| (k.into(), json_to_value(v)))
-                .collect(),
-        ),
-    }
-}
-
 pub struct JsonParseOp;
 impl Operator for JsonParseOp {
     fn evaluate(&self, args: &[SExpression], ctx: &BindingContext) -> EvalResult {
@@ -56,7 +37,7 @@ impl Operator for JsonParseOp {
 fn parse_as(val: &Value, shape: &SExpression) -> EvalResult {
     let s = val.text()?;
     shape_operand(shape)?;
-    let Ok(parsed) = parse_json::<serde_json::Value>(s).map(json_to_value) else {
+    let Ok(parsed) = parse_json::<Value>(s) else {
         return Ok(Value::Null);
     };
     typed_decode("json/parse", parsed, shape)

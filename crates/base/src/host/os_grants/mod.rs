@@ -550,7 +550,14 @@ pub struct OsGrants {
     /// are used even when the folded guard looks statically false. It never makes an entry required.
     #[serde(default, rename = "configGated", skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "ts-export", ts(skip))]
-    pub config_gated: Vec<OsRequirement>,
+    pub config_gated: Vec<ConfigGatedUse>,
+}
+
+/// One need reached only behind a guard that reads `@config` knobs, with the knobs it names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigGatedUse {
+    pub need: OsRequirement,
+    pub knobs: Vec<String>,
 }
 
 mod matching;
@@ -566,7 +573,7 @@ mod table;
 pub use table::OsGrantTable;
 pub use gpu::{gpu_target, GpuGrant, GpuKind, GpuTarget};
 pub use ffi::{parse_ffi_signature, FfiGrant, FfiRet, FfiSignature, FfiType, FFI_MAX_PARAMS};
-pub use static_check::{config_gated_uses, config_guarded_transitions, os_grant_findings, prune_composed_unused_grants, OsGrantFinding, OsGrantFindingCode, OsGrantPass, OsGrantVia, OsGrantsReport};
+pub use static_check::{config_gated_uses, config_guard_knobs, config_guarded_transitions, os_grant_findings, prune_composed_unused_grants, OsGrantFinding, OsGrantFindingCode, OsGrantPass, OsGrantVia, OsGrantsReport};
 use matching::*;
 pub use matching::{covers, narrow, narrow_egress, narrow_program_egress, narrow_program_grants, union};
 use anchors::*;

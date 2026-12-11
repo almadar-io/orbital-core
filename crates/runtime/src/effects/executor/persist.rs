@@ -152,6 +152,12 @@ impl EffectExecutor {
         ctx: &BindingContext,
         view: &mut RunRows,
     ) -> Result<Planned, Refusal> {
+        if policies.is_none() && self.entity_policies.is_some() {
+            return Err((
+                format!("`{entity_type}` is not an entity of this program, so nothing was written"),
+                Some(ServerEffectCode::UndeclaredEntity),
+            ));
+        }
         let actor = Self::write_actor(policies.is_some(), ctx);
         if let Some(policies) = policies {
             admit_write(policies, entity_type, operation, actor).map_err(|denied| Self::refusal(Denied::Access(denied)))?;

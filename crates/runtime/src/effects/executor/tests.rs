@@ -961,6 +961,7 @@ mod derived_fields {
                 ..Default::default()
             },
         );
+        table.insert("Other".to_string(), EntityAccessPolicies::default());
         let executor = EffectExecutor::server()
             .with_persistence(persistence.clone())
             .with_entity_policies(Arc::new(RwLock::new(Arc::new(table))));
@@ -2214,6 +2215,7 @@ mod declared_defaults {
                 ..Default::default()
             },
         );
+        table.insert("Other".to_string(), EntityAccessPolicies::default());
         EffectExecutor::server().with_persistence(persistence).with_entity_policies(Arc::new(RwLock::new(Arc::new(table))))
     }
 
@@ -2397,5 +2399,60 @@ mod stamps {
         let batch = Effect::PersistBatch { ops: v(json!([["create", "Pref", { "id": "b1" }], ["upsert", "Pref", { "id": "b2" }]])), emit: None, targets: None };
         assert!(executor(store.clone(), both_millis(), vec![]).execute(&batch, &ctx_at(NOW)).is_executed());
         assert_eq!((stored(&store, "b1")["createdAt"].clone(), stored(&store, "b2")["createdAt"].clone()), (json!(NOW), json!(NOW)));
+    }
+}
+
+/// G-CROSS-1014: a write to an entity the program does not declare fails, coded, and writes nothing.
+mod undeclared_entity {
+    use super::*;
+    use crate::entity_access::EntityAccessPolicies;
+
+    fn declaring(entities: &[&str]) -> (EffectExecutor, Arc<InMemoryPersistence>) {
+        let persistence = Arc::new(InMemoryPersistence::new());
+        let mut table = EntityAccessTable::new();
+        for entity in entities {
+            table.insert((*entity).to_string(), EntityAccessPolicies::default());
+        }
+        let executor = EffectExecutor::server()
+            .with_persistence(persistence.clone())
+            .with_entity_policies(Arc::new(RwLock::new(Arc::new(table))));
+        (executor, persistence)
+    }
+
+    fn create(entity: &str) -> Effect {
+        Effect::Persist {
+            operation: PersistOperation::Create,
+            entity_type: entity.to_string(),
+            data: from_json_value(&serde_json::json!({ "id": "r1" })).unwrap(),
+            id: None,
+            emit: None,
+            guard: None,
+            before: false,
+        }
+    }
+
+    #[test]
+    fn a_write_to_an_undeclared_entity_fails_naming_it_and_writes_nothing() {
+        let (executor, persistence) = declaring(&["Note"]);
+        let result = executor.execute(&create("NoSuchEntity"), &BindingContext::new());
+        assert!(result.is_failed(), "{result:?}");
+        let message = result.error.clone().unwrap();
+        assert!(message.contains("`NoSuchEntity`"), "{message}");
+        assert_eq!(result.code, Some(ServerEffectCode::UndeclaredEntity));
+        assert!(persistence.list("NoSuchEntity").unwrap().is_empty());
+        let batch = Effect::PersistBatch {
+            ops: from_json_value(&serde_json::json!([["create", "NoSuchEntity", { "id": "r2" }]])).unwrap(),
+            emit: None,
+            targets: None,
+        };
+        assert!(executor.execute(&batch, &BindingContext::new()).is_failed(), "a batch op is refused as the single write is");
+    }
+
+    #[test]
+    fn control_a_write_to_a_declared_entity_succeeds() {
+        let (executor, persistence) = declaring(&["Note"]);
+        let result = executor.execute(&create("Note"), &BindingContext::new());
+        assert!(result.is_executed(), "{result:?}");
+        assert_eq!(persistence.list("Note").unwrap().len(), 1);
     }
 }

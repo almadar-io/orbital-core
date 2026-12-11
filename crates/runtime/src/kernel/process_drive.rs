@@ -90,6 +90,10 @@ impl Held {
         matches!(self.reply, Some(ReplyTo::Viewer { .. } | ReplyTo::Owned { .. }))
     }
 
+    pub(crate) fn runs_frame(&self) -> bool {
+        self.frame().is_some()
+    }
+
     fn frame(&self) -> Option<String> {
         match &self.reply {
             Some(ReplyTo::StorePass(call)) => Some(call.key().to_string()),

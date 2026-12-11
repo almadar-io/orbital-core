@@ -535,6 +535,36 @@ fn collect_embed_ref_names(
     }
 }
 
+/// Rebuild every inline trait's `trait_embed_ids` from its body as it stands now: a call-site config override that swaps
+/// an embed (`idleContent: <trait.X />`) changes the body after the first stamp, so the map follows the resolved embeds.
+pub fn refresh_trait_embed_ids(schema: &mut OrbitalSchema) {
+    for orbital in &mut schema.orbitals {
+        let trait_ids: HashMap<String, String> = orbital
+            .traits
+            .iter()
+            .filter_map(|tr| match tr {
+                TraitReference::Inline(td) => td.id.clone().map(|id| (td.name.clone(), id)),
+                _ => None,
+            })
+            .collect();
+        for tr in &mut orbital.traits {
+            let TraitReference::Inline(td) = tr else { continue };
+            let Ok(body) = serde_json::to_value(&**td) else { continue };
+            let mut names: HashSet<String> = HashSet::new();
+            collect_embed_ref_names(&body, &trait_ids, &mut names);
+            let names: std::collections::BTreeSet<String> = names.into_iter().collect();
+            let map: crate::collections::IndexMap<String, String> = names
+                .into_iter()
+                .filter_map(|n| trait_ids.get(&n).map(|id| (n, id.clone())))
+                .collect();
+            let next = (!map.is_empty()).then_some(map);
+            if td.trait_embed_ids != next {
+                Arc::make_mut(td).trait_embed_ids = next;
+            }
+        }
+    }
+}
+
 /// Mint trait declaration ids, deriving hoisted synthetics from their parent
 /// once the parent id is known (iterative fixpoint over the embed edges).
 fn mint_trait_ids(

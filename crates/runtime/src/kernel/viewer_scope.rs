@@ -320,7 +320,9 @@ impl RunContext {
     pub(crate) fn resumed_as(&self, session: Option<Arc<str>>, asker: Option<Arc<str>>, program_step: bool, seam: bool, detached: bool) -> Self {
         let carried = std::sync::OnceLock::new();
         let _ = carried.set(self.carried.get().cloned().unwrap_or(Carried { detached }));
-        let asker_row = if asker == self.asker { self.asker_row.clone() } else { None };
+        // The row stays with the viewer it was asked for, whether that viewer is carried as the asker or as the session.
+        let same_viewer = asker.as_ref().or(session.as_ref()) == self.asker.as_ref().or(self.session.as_ref());
+        let asker_row = if same_viewer { self.asker_row.clone() } else { None };
         RunContext { session, asker, asker_row, carried, peak: None, host: None, called: self.called, identity: self.identity.clone(), asks: None, program_step: self.program_step || program_step, seam: self.seam || seam, now: self.now, locale: self.locale.clone(), route: self.route.clone(), dispatch: self.dispatch, step: None, scratch: std::sync::OnceLock::from(Arc::clone(self.run_scratch())), lineage: self.lineage.clone() }
     }
 
@@ -773,6 +775,7 @@ impl crate::kernel::Turn<'_> {
         self.run_locale()
             .map(|locale| locale.to_string())
             .or_else(|| self.scratch().dispatch_locale.read().clone())
+            .or_else(|| self.session_request_locale())
             .or_else(|| i18n.viewer.clone())
             .or_else(|| self.program().locales.first().cloned())
     }
@@ -790,7 +793,9 @@ impl crate::kernel::Turn<'_> {
         });
         let locale = self.effective_locale();
         let i18n = self.program();
-        let builder = builder.entity_definitions(Arc::clone(&i18n.entity_definitions));
+        let builder = builder
+            .entity_definitions(Arc::clone(&i18n.entity_definitions))
+            .fold_definitions(Arc::clone(&i18n.fold_definitions));
         match locale {
             Some(locale) => {
                 let messages = i18n.catalogs.get(&locale).cloned().unwrap_or_default();
@@ -806,6 +811,7 @@ impl crate::kernel::Turn<'_> {
     /// [`Self::with_viewer_i18n`] for a context already built (a repaint reusing a recorded render's scope).
     pub(super) fn apply_viewer_i18n(&self, ctx: &mut BindingContext) {
         ctx.set_entity_definitions(Arc::clone(&self.program().entity_definitions));
+        ctx.set_fold_definitions(Arc::clone(&self.program().fold_definitions));
         if let Some(locale) = self.effective_locale() {
             let i18n = self.program();
             let messages = i18n.catalogs.get(&locale).cloned().unwrap_or_default();
@@ -1093,6 +1099,9 @@ impl crate::kernel::Turn<'_> {
         if let Some(message) = self.locale_refusal(locale) {
             return Err(KernelError::Internal(message));
         }
+        if let (Some(locale), Some(session)) = (locale, self.thread_session()) {
+            self.session_lives.remember_request_locale(&session, locale);
+        }
         let scratch = self.scratch();
         *scratch.dispatch_locale.write() = locale.map(str::to_string);
         Ok(LocaleGuard { scratch })
@@ -1112,7 +1121,7 @@ impl crate::kernel::Turn<'_> {
 
     /// The locale half of [`Self::stamp`], for a sender that must not read the host's clock.
     pub(in crate::kernel) fn stamp_locale(&self) -> Option<String> {
-        self.run_locale().map(|locale| locale.to_string()).or_else(|| self.scratch().dispatch_locale.read().clone())
+        self.run_locale().map(|locale| locale.to_string()).or_else(|| self.scratch().dispatch_locale.read().clone()).or_else(|| self.session_request_locale())
     }
 
     /// What every context this turn sends is born with: its session, asker, host scope, identity, role, stamp, route,
@@ -1148,7 +1157,21 @@ impl crate::kernel::Turn<'_> {
 
     /// The context a unit this turn steps sends or calls with: `unit`'s viewer, and the role, identity, host scope, stamp,
     /// locale, route and dispatch this turn steps in now. A callee or receiver steps as it, its detachment its own.
+    #[cfg(test)]
     pub(in crate::kernel) fn carrier(&self, unit: &RunContext) -> Arc<RunContext> {
         Arc::new(RunContext { session: unit.session.clone(), asker: unit.asker.clone(), asker_row: unit.asker_row.clone(), ..self.birth_context() })
+    }
+
+    /// [`Self::carrier`] for a delivery whose item names the viewer it works for: when the unit that sends it holds no
+    /// asker (a program-session step), the receiver steps for the item's asker, not for no one (G-CROSS-1142).
+    pub(in crate::kernel) fn carrier_for_item(&self, unit: &RunContext, asker: Option<&Arc<str>>, asker_row: Option<&Arc<str>>) -> Arc<RunContext> {
+        let carried = unit.asker.clone().or_else(|| asker.cloned());
+        let item_row = asker.is_none_or(|item| carried.as_ref() == Some(item)).then(|| asker_row.cloned()).flatten();
+        Arc::new(RunContext {
+            session: unit.session.clone(),
+            asker: carried,
+            asker_row: item_row.or_else(|| unit.asker_row.clone()),
+            ..self.birth_context()
+        })
     }
 }

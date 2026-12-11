@@ -836,6 +836,10 @@ pub struct FramesApplied {
 impl RuntimeKernel {
     /// The trait a frame is written through and its entity type: the frame's own trait, or any trait bound to the
     /// `[shared]` entity.
+    pub(super) fn frame_home_of(&self, frame: &str) -> Option<(String, String)> {
+        self.frame_home(frame)
+    }
+
     fn frame_home(&self, frame: &str) -> Option<(String, String)> {
         let defs = self.program().trait_definitions.clone();
         match frame.strip_prefix("$shared::") {

@@ -393,6 +393,14 @@ impl RenderStore {
         self.parts.get(process).map_or(0, ProcessRenders::held)
     }
 
+    /// The slots `process` holds painted by `trait_name`, on any instance.
+    #[cfg(test)]
+    pub(crate) fn held_for_trait(&self, process: &Process, trait_name: &str) -> usize {
+        self.parts.get(process).map_or(0, |part| {
+            part.instances.iter().filter(|((t, _), _)| t == trait_name).map(|(_, slots)| slots.len()).sum()
+        })
+    }
+
     /// `process` ended: everything it rendered goes with it.
     pub(crate) fn drop_process(&mut self, process: &Process) {
         self.parts.remove(process);

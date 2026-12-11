@@ -1,8 +1,16 @@
 //! The cascade: a step's follow-ups, listener targets, repaints, and the sources stamped on emits.
 
 use super::*;
+use crate::trait_owners::TraitOwners;
 
 impl RuntimeKernel {
+
+    /// The embedded children `result`, a step of `def`, composes: those its evaluated render holds, a gated one only once its gate held.
+    pub(super) fn composed_children(&self, def: &TraitDefinition, result: &ProcessEventResult) -> Vec<String> {
+        let authored: Vec<&SExpression> = result.effect_runs.iter().map(|run| &run.effect).collect();
+        let gated = self.program().gated_embeds.get(&def.name).cloned().unwrap_or_default();
+        super::callsite_capture::embedded_by_step(def, &authored, &result.effect_results, &gated)
+    }
 
     /// The re-renders a step's composition calls for: each capture child of `trait_name` that the fired
     /// arm's effects compose, to be re-fired under the step's payload, on either role.
@@ -18,9 +26,7 @@ impl RuntimeKernel {
         let Some(def) = self.program().trait_definitions.get(trait_name).cloned() else {
             return Vec::new();
         };
-        let authored: Vec<&SExpression> =
-            result.effect_runs.iter().map(|run| &run.effect).collect();
-        let composed = super::callsite_capture::embedded_by_effects(&def, &authored);
+        let composed = self.composed_children(&def, result);
         let payload = match result.payload.as_ref() {
             Value::Null => Value::object(ValueMap::default()),
             other => other.clone(),
@@ -274,6 +280,26 @@ impl RuntimeKernel {
 }
 
 impl crate::kernel::Turn<'_> {
+    /// A gated child this session composed that a re-rendering step of `trait_name` no longer composes leaves: the kernel
+    /// forgets its composition (it waits for its composer again), its painted frames and its mount-ledger entry.
+    /// A step that renders nothing leaves its children as they were.
+    pub(super) fn release_uncomposed(&self, trait_name: &str, result: &ProcessEventResult) {
+        let Some(gated) = self.program().gated_embeds.get(trait_name).cloned() else { return };
+        if gated.is_empty() || !result.effect_results.iter().any(|r| matches!(r.effect, Effect::RenderUi { .. })) {
+            return;
+        }
+        let Some(def) = self.program().trait_definitions.get(trait_name).cloned() else { return };
+        let composed = self.composed_children(&def, result);
+        let owners = TraitOwners::from_kernel(self.kernel());
+        for child in gated.iter().filter(|child| !composed.contains(child) && self.has_composed(child)) {
+            self.set_composed(child, None);
+            self.unmount_traits([child.as_str()]);
+            if let (Some(key), Ok(orbital)) = (self.session_key(), owners.owning_orbital(child)) {
+                self.kernel().mount_ledger.write().unmount(&key, orbital, [child.clone()]);
+            }
+        }
+    }
+
     /// Find every listener reacting to `event` from `source_trait`, evaluate each guard +
     /// payload mapping against `source_payload`, and push `(listener_trait, triggers, payload)`
     /// targets for the cascade queue.
@@ -356,6 +382,7 @@ impl crate::kernel::Turn<'_> {
             }
         }
         if let Some(result) = result.filter(|r| r.executed) {
+            self.release_uncomposed(trait_name, result);
             let mut repaints = self.first_repaints(trait_name, result, Arc::default());
             repaints.append(&mut own);
             own = repaints;

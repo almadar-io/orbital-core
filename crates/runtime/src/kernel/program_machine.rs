@@ -658,10 +658,10 @@ mod tests {
             "orbital": "O", "trait": "T", "from": "a", "event": "E",
             "identity": { "id": "u1", "role": "admin" }
         });
-        let req: PlayRequest = serde_json::from_value(wire).unwrap();
+        let req: PlayRequest = orbital_core_base::json_value::from_json_value(&wire).unwrap();
         let back = serde_json::to_value(&req).unwrap();
         assert_eq!(back["identity"], json!({ "id": "u1", "role": "admin" }));
-        let stale: PlayRequest = serde_json::from_value(json!({
+        let stale: PlayRequest = orbital_core_base::json_value::from_json_value(&json!({
             "orbital": "O", "trait": "T", "from": "a", "event": "E",
             "viewer": { "subject": "u1", "claims": {} }
         })).unwrap();

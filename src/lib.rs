@@ -51,6 +51,7 @@ pub mod language_data {
 pub use orbital_core_base::identity;
 pub use orbital_core_base::ir;
 pub use orbital_core_base::js_readable;
+pub use orbital_core_base::held;
 pub use orbital_core_base::held_values;
 pub use orbital_core_base::blobs;
 pub use orbital_core_base::logging;

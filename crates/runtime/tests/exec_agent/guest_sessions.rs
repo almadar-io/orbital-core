@@ -1848,6 +1848,100 @@ fn a_guests_open_and_its_close_each_hand_the_host_its_freed_memory() {
     assert_eq!(settled.load(std::sync::atomic::Ordering::SeqCst), 2, "the close settles once the guest's kernel is dropped");
 }
 
+// G-CROSS-361: a step over a file-sized payload hands the host its freed memory; a small one does not.
+#[test]
+fn a_step_over_a_payload_past_the_declared_threshold_settles_memory_and_a_small_one_does_not() {
+    let kernel = opener(json!([]));
+    let settled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&settled);
+    kernel.set_memory_settler(Arc::new(move || {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    let answer = |text: String| {
+        let payload: Value = from_json_value(&json!({ "value": text })).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "ANSWERED", payload).unwrap();
+    };
+    answer("x".repeat(100_000));
+    assert_eq!(settled.load(std::sync::atomic::Ordering::SeqCst), 0, "control: no threshold declared, no settle");
+    kernel.set_memory_settle_threshold(50_000);
+    answer("x".repeat(100));
+    assert_eq!(settled.load(std::sync::atomic::Ordering::SeqCst), 0, "a small payload does not settle");
+    answer("x".repeat(100_000));
+    assert_eq!(settled.load(std::sync::atomic::Ordering::SeqCst), 1, "a payload past the threshold settles once");
+}
+
+// G-CROSS-361: a small event whose step builds a large value settles on what the step produced.
+#[test]
+fn a_step_that_builds_a_large_value_from_a_small_event_settles_memory() {
+    let kernel = opener(json!([{ "from": "idle", "to": "idle", "event": "BUILD", "effects": [
+        ["set", "@entity.got", ["str/repeat", "x", 100000]]
+    ] }]));
+    let settled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&settled);
+    kernel.set_memory_settler(Arc::new(move || {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    kernel.set_memory_settle_threshold(50_000);
+    kernel.program_turn().dispatch("Opener", None, "BUILD", Value::Null).unwrap();
+    assert_eq!(settled.load(std::sync::atomic::Ordering::SeqCst), 1, "the step's own large value settles it");
+}
+
+// G-CROSS-361 / G-ORB-639: a registered program's `tree/fold` is answered from the table parsed at registration.
+#[test]
+fn a_registered_pmap_over_a_tree_fold_reads_the_program_table_and_equals_the_map() {
+    let declaration = json!({"name":"Value","type":"union","values":["string","array"],"properties":{
+        "string":{"type":"string"},
+        "array":{"type":"array","items":{"type":"union","values":["Value"]}}
+    }})
+    .to_string();
+    let lambda = json!(["fn", ["x", "i"], ["array/append",
+        ["tree/fold", ["quote", r#"["a",["b",["c"]],"d"]"#],
+            ["fn", ["n", "k"], ["if", ["validate/array", "@n"], ["array/flatten", "@k"], ["list", "@n"]]], "Value", declaration],
+        "@x"]]);
+    let items: Vec<i64> = (0..200).collect();
+    let before_registration = orbital_core_eval::evaluator::operators::tree::definition_parses();
+    let kernel = opener(json!([{ "from": "idle", "to": "idle", "event": "FOLD", "effects": [
+        ["set", "@entity.got", ["array/pmap", items.clone(), lambda.clone()]],
+        ["set", "@entity.refused", ["array/map", items, lambda]]
+    ] }]));
+    let registered = orbital_core_eval::evaluator::operators::tree::definition_parses();
+    assert!(registered > before_registration, "registration parses the program's declaration");
+    kernel.program_turn().dispatch("Opener", None, "FOLD", Value::Null).unwrap();
+    assert_eq!(
+        orbital_core_eval::evaluator::operators::tree::definition_parses(),
+        registered,
+        "the step read the declaration from the program table and parsed nothing"
+    );
+    let entity = entity(&kernel);
+    assert_eq!(entity["got"], entity["refused"]);
+    assert_eq!(entity["got"].as_array().map(Vec::len), Some(200));
+}
+
+// G-BEHAVIORS-280: a hosted app closed and opened again must free everything that held its program.
+#[test]
+fn twenty_opens_and_closes_return_the_held_programs_and_bytes_to_baseline() {
+    let (kernel, _) = settled_opener();
+    let baseline = kernel.held_bytes();
+    assert!(baseline.program > 0, "the opener's registered program is counted: {baseline:?}");
+    let mut gone = Vec::new();
+    for round in 0..20 {
+        let after = run(&kernel, "GO");
+        let handle = after["guest"].as_str().unwrap_or_default().to_string();
+        let guest = kernel.guest_kernel(&handle).unwrap_or_else(|| panic!("round {round}: the guest is open: {after}"));
+        let open = kernel.held_bytes();
+        assert!(open.guests > baseline.guests, "round {round}: an open guest's program and rows are counted: {open:?}");
+        gone.push(Arc::downgrade(&guest));
+        drop(guest);
+        run(&kernel, "CLOSE");
+        assert!(kernel.guest_kernel(&handle).is_none(), "round {round}: the closed guest is not reachable");
+        let closed = kernel.held_bytes();
+        assert_eq!(closed.guests, baseline.guests, "round {round}: nothing of the closed guest is held");
+        assert_eq!(closed.program, baseline.program, "round {round}: the opener's program is unchanged");
+    }
+    let alive = gone.iter().filter(|kernel| kernel.upgrade().is_some()).count();
+    assert_eq!(alive, 0, "no closed guest's kernel (registered program, snapshot, lazy cache) survives its close");
+}
+
 #[test]
 fn control_closing_an_unknown_guest_is_refused_and_settles_nothing() {
     let (kernel, settled) = settled_opener();
@@ -2132,10 +2226,10 @@ mod host_ticks_unwatched_guests {
             self.counts.passes.fetch_add(1, Ordering::SeqCst);
             Ok(Default::default())
         }
-        fn due(&self, due: Vec<(String, String)>) {
+        fn due(&self, due: Vec<(orbital_core_base::value::Shared<String>, orbital_core_base::value::Shared<String>)>) {
             self.counts.dues.fetch_add(1, Ordering::SeqCst);
             for (trait_name, tick) in due {
-                self.kernel.send_due_tick(&trait_name, &tick);
+                self.kernel.send_due_tick(trait_name.as_str(), tick.as_str());
             }
         }
     }

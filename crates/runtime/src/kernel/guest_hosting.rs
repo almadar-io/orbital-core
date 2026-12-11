@@ -151,10 +151,10 @@ pub trait GuestHost: Send + Sync {
     /// The guest kernel's own clock found `due` (trait, tick) ticks due: each goes to the guest kernel's mailbox as a
     /// message of its own (P-058 L4), and what it moves goes to the guest's outbox while a viewer watches. A host
     /// overrides this only to hold ticks a `.lolo` kernel runs instead.
-    fn due(&self, due: Vec<(String, String)>) {
+    fn due(&self, due: Vec<(orbital_core_base::value::Shared<String>, orbital_core_base::value::Shared<String>)>) {
         let kernel = self.kernel();
         for (trait_name, tick) in due {
-            kernel.send_due_tick(&trait_name, &tick);
+            kernel.send_due_tick(trait_name.as_str(), tick.as_str());
         }
     }
     /// The dispatches this guest's host ran on its own for a viewer since the last call (a completion that ran in a
@@ -206,6 +206,48 @@ impl RuntimeKernel {
     /// whole kernel, and a host whose allocator keeps freed pages gives them back here.
     pub fn set_memory_settler(&self, settle: Arc<dyn Fn() + Send + Sync>) {
         *self.settings.memory_settler.write() = Some(settle);
+    }
+
+    /// Settle memory (the settler of [`Self::set_memory_settler`]) after every step whose event payload held at least
+    /// `bytes`: a step over a file-sized payload leaves large transient frees the allocator would keep mapped. 0 turns it off.
+    pub fn set_memory_settle_threshold(&self, bytes: u64) {
+        self.settings.memory_settle_threshold.store(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The bytes of value data `payload` holds when a threshold is declared, else 0 (nothing is walked).
+    pub(super) fn payload_weight(&self, payload: &Value) -> u64 {
+        if self.settings.memory_settle_threshold.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return 0;
+        }
+        let mut held = orbital_core_base::held::HeldBytes::default();
+        held.value(payload);
+        held.bytes()
+    }
+
+    /// The bytes of value data the step's own effect results held (what its `set`s, emits and answered asks produced and
+    /// it then dropped), when a threshold is declared.
+    pub(super) fn results_weight(&self, result: Option<&crate::process_result::ProcessEventResult>) -> u64 {
+        if self.settings.memory_settle_threshold.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return 0;
+        }
+        let mut held = orbital_core_base::held::HeldBytes::default();
+        for effect_result in result.into_iter().flat_map(|r| r.effect_results.iter()) {
+            if let Some(returned) = effect_result.return_value.as_ref() {
+                held.value(returned);
+            }
+            if let orbital_core_base::effect_types::Effect::Set { value, .. } = &effect_result.effect {
+                held.value(value);
+            }
+        }
+        held.bytes()
+    }
+
+    /// Settle memory when a step's payload weighed at least the declared threshold.
+    pub(super) fn settle_after_heavy_step(&self, weight: u64) {
+        let threshold = self.settings.memory_settle_threshold.load(std::sync::atomic::Ordering::Relaxed);
+        if threshold > 0 && weight >= threshold {
+            self.settle_memory();
+        }
     }
 
     pub(super) fn settle_memory(&self) {

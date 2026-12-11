@@ -170,6 +170,29 @@ impl RuntimeKernel {
 }
 
 impl crate::kernel::Turn<'_> {
+    /// `written` without the fields another dispatch changed while the replayed step was suspended, and the entity as it
+    /// stands now: those writes stand (G-CROSS-1146), as a state another dispatch moved the trait to does (G-CROSS-259).
+    fn unmoved_fields(
+        &self,
+        trait_name: &str,
+        entity_type: &str,
+        entity_id: &str,
+        before: &SharedEntity,
+        written: SharedEntity,
+    ) -> (SharedEntity, SharedEntity) {
+        let now = self.with_store_ask_id(self.read_trait_entity(trait_name, entity_type, entity_id), entity_id);
+        let Some(fields) = written.fields() else {
+            return (written, now);
+        };
+        let mut kept = SharedEntity::empty_object();
+        for (name, value) in fields.iter() {
+            if now.get(name) == before.get(name) {
+                kept.set_field(name.clone(), (**value).clone());
+            }
+        }
+        (kept, now)
+    }
+
     /// `f` over the states of the record that owns `trait_name`'s instance `row`, made when it has none.
     pub(super) fn write_states<R>(&self, trait_name: &str, row: &str, f: impl FnOnce(&mut StateMachineManager) -> R) -> Option<R> {
         let process = self.row_process(trait_name, row)?;
@@ -273,7 +296,10 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<ProcessEventResult, Fault> {
         let started = self.cost_begin();
         let began = super::scheduler::clock_ns();
+        let weight = self.payload_weight(&payload);
         let stepped = self.process_event_unmetered(trait_name, entity_id, event_name, payload, view, follow_on, callsite);
+        let weight = weight + self.results_weight(stepped.as_ref().ok());
+        self.settle_after_heavy_step(weight);
         let spent = super::scheduler::clock_ns().saturating_sub(began);
         {
             let place = self.owner_index();
@@ -336,6 +362,7 @@ impl crate::kernel::Turn<'_> {
                 None
             }
         };
+        let pinned = handed.as_ref().map(|commit| commit.entity_before.clone());
         let mut replay = handed.map(|commit| Replay { turn: self, commit: Some(commit) });
         let current_state = match replay.as_ref().and_then(|r| r.commit.as_ref()) {
             Some(commit) => commit.from.clone(),
@@ -381,6 +408,8 @@ impl crate::kernel::Turn<'_> {
         if self.step_io().suspended() {
             return Err(Fault::Suspended);
         }
+        let entity_data = pinned.clone().unwrap_or(entity_data);
+        let entity_before = entity_data.clone();
         let entity_data = self.with_store_ask_id(entity_data, entity_id);
         if !entity_data.is_null() {
             ctx.set_entity_shared(entity_data.clone());
@@ -453,8 +482,12 @@ impl crate::kernel::Turn<'_> {
             // `current*` card fields, …) reverts to a literal token. The merged value is
             // also what render-ui resolves against below and what the client receives.
             let captured_entity_data = SharedEntity::from_value(captured_entity_data);
+            let (captured_entity_data, effective_base) = match &pinned {
+                Some(before) => self.unmoved_fields(trait_name, entity_type, entity_id, before, captured_entity_data),
+                None => (captured_entity_data, entity_data.clone()),
+            };
             let written = captured_entity_data.clone();
-            let effective_entity = entity_data.merged(&captured_entity_data);
+            let effective_entity = effective_base.merged(&captured_entity_data);
 
             // Resolve EVERY binding (@payload.X / @entity.X / @config.X / @state / @user)
             // in the client-facing effects against the full context, through the ONE
@@ -465,7 +498,7 @@ impl crate::kernel::Turn<'_> {
             let mut effect_results = effect_results
                 .into_iter()
                 .enumerate()
-                .map(|(index, er)| self.resolve_render_result(trait_name, entity_id, er, &scoped(&ctx, scope_at(&scopes, index))))
+                .map(|(index, er)| self.resolve_render_result(trait_name, event_name, entity_id, er, &scoped(&ctx, scope_at(&scopes, index))))
                 .collect::<Vec<_>>();
             let mut failure = failure;
             if failure.is_none() {
@@ -509,6 +542,7 @@ impl crate::kernel::Turn<'_> {
                     entity_id: entity_id.to_string(),
                     from: current_state,
                     to: new_state,
+                    entity_before,
                     process: self.row_process(trait_name, entity_id),
                 });
                 return Err(Fault::Suspended);
@@ -672,22 +706,28 @@ impl Drop for Replay<'_, '_> {
 
 /// The trait and row a step runs for, set from the first ask the step can make (its entity read and guards) to the end
 /// of its effects, so a recorded step and its replay key every keyed ask on the same site (G-ORBITAL-CORE-327).
-struct StepSite<'a, 'k> {
+pub(super) struct StepSite<'a, 'k> {
     turn: &'a crate::kernel::Turn<'k>,
     ledger: Option<Arc<dyn orbital_core_eval::evaluator::context::StepLedgerRef>>,
     outer_site: Option<(String, bool)>,
-    outer_frame: Option<String>,
+    outer_frame: Option<Option<String>>,
 }
 
 impl<'a, 'k> StepSite<'a, 'k> {
-    fn enter(turn: &'a crate::kernel::Turn<'k>, ctx: &orbital_core_eval::evaluator::context::BindingContext, trait_name: &str, entity_id: &str, follow_on: bool) -> Self {
+    pub(super) fn enter(turn: &'a crate::kernel::Turn<'k>, ctx: &orbital_core_eval::evaluator::context::BindingContext, trait_name: &str, entity_id: &str, follow_on: bool) -> Self {
+        let mut site = Self::enter_unframed(turn, ctx, trait_name, entity_id, follow_on);
+        site.outer_frame = Some(turn.scratch().step_frame.write().replace(entity_id.to_string()));
+        site
+    }
+
+    /// A tick's site: the trait and the owner stamp, with the run's frame left as the tick's drive set it.
+    pub(super) fn enter_unframed(turn: &'a crate::kernel::Turn<'k>, ctx: &orbital_core_eval::evaluator::context::BindingContext, trait_name: &str, entity_id: &str, follow_on: bool) -> Self {
         let outer_site = turn.scratch().step_site.write().replace((trait_name.to_string(), follow_on));
-        let outer_frame = turn.scratch().step_frame.write().replace(entity_id.to_string());
         let ledger = ctx.step_role().ledger.clone();
         if let Some(step) = &ledger {
             crate::resumable::IoPort::stamp_step_owner(step.as_ref(), Some((trait_name, entity_id)));
         }
-        Self { turn, ledger, outer_site, outer_frame }
+        Self { turn, ledger, outer_site, outer_frame: None }
     }
 }
 
@@ -697,7 +737,9 @@ impl Drop for StepSite<'_, '_> {
             crate::resumable::IoPort::stamp_step_owner(step.as_ref(), None);
         }
         *self.turn.scratch().step_site.write() = self.outer_site.take();
-        *self.turn.scratch().step_frame.write() = self.outer_frame.take();
+        if let Some(outer) = self.outer_frame.take() {
+            *self.turn.scratch().step_frame.write() = outer;
+        }
     }
 }
 
@@ -728,5 +770,18 @@ mod step_site_tests {
         assert_eq!(site_of(&turn), (Some(("Outer".to_string(), false)), Some("o-1".to_string())), "the outer step still runs at its own site");
         drop(outer);
         assert_eq!(site_of(&turn), (None, None), "control: the outermost step leaves none");
+    }
+
+    #[test]
+    fn a_ticks_site_names_its_trait_and_leaves_the_runs_frame_as_it_was() {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+        let turn = kernel.program_turn();
+        let ctx = BindingContext::new();
+        *turn.scratch().step_frame.write() = Some("held".to_string());
+        {
+            let _tick = StepSite::enter_unframed(&turn, &ctx, "Ticker", "t-1", false);
+            assert_eq!(site_of(&turn), (Some(("Ticker".to_string(), false)), Some("held".to_string())));
+        }
+        assert_eq!(site_of(&turn), (None, Some("held".to_string())), "a tick's end left its site or moved the frame");
     }
 }

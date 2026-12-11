@@ -1273,7 +1273,8 @@ impl Operator for ReduceOp {
 
         let (params, body) = require_lambda!(eval_expr(&args[2], ctx)?);
         let binding = params.first().map_or(AccBinding::Copied, |acc| acc_binding(&body, acc));
-        folded(array, initial, |acc, item| fold_step(&params, &body, &binding, acc, item, ctx))
+        let mut child = ctx.child();
+        folded(array, initial, |acc, item| fold_step_in(&mut child, &params, &body, &binding, acc, item))
     }
 
     fn evaluation(&self) -> OperatorEvaluation {
@@ -1501,6 +1502,23 @@ fn field_moves(body: &SExpression, name: &str) -> Option<Vec<(String, usize)>> {
         .map(|(field, count)| (field.clone(), *count))
         .collect();
     (!moves.is_empty()).then_some(moves)
+}
+
+/// [`fold_step`] in a context the fold keeps across its steps: only the accumulator and element bindings change per step.
+fn fold_step_in(child: &mut BindingContext, params: &[String], body: &SExpression, binding: &AccBinding, acc: Value, item: Value) -> EvalResult {
+    if let Some(name) = params.first() {
+        match binding {
+            AccBinding::Once => child.rebind_linear(name, acc, None),
+            AccBinding::Moves(moves) => child.rebind_linear(name, acc, Some(moves)),
+            AccBinding::Copied => {
+                child.set_local(name, acc);
+            }
+        }
+    }
+    if let Some(name) = params.get(1) {
+        child.set_local(name, item);
+    }
+    eval_expr(body, child)
 }
 
 fn fold_step(params: &[String], body: &SExpression, binding: &AccBinding, acc: Value, item: Value, ctx: &BindingContext) -> EvalResult {

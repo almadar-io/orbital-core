@@ -75,7 +75,7 @@ impl RuntimeKernel {
         let orbital = ran.orbital.clone().or_else(|| self.orbital_of_trait(ran.trait_name))?;
         let client_id = client_id?;
         let response = self.completion_push(ran.trait_name, response)?;
-        let response = self.client_view(response);
+        let response = self.client_view_for(response, client_id);
         let payload = self.browser_completion_payload(ran.trait_name, ran.payload);
         Some(LiveBroadcastItem::dispatched(orbital, ran.trait_name, ran.event, &payload, crate::process_result::public_entity_id(ran.entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON)), response, client_id))
     }
@@ -176,8 +176,92 @@ impl RuntimeKernel {
                 holders.push(viewer.as_str().to_string());
             }
         });
-        holders.retain(|client| !self.session_lives.end_asked(client) &&self.live_reaches(item, client) && self.live_admit(client, item.clone()));
+        holders.retain(|client| !self.session_lives.end_asked(client) && self.live_reaches(item, client));
+        holders.retain(|client| self.live_item_for(item, client).is_some_and(|item| self.live_admit(client, item)));
         holders
+    }
+
+    /// Publish `item` in its session's frame-version order (EXEC-DIST-9): answers the items now released, in seal
+    /// order, each already published to the clients' windows. A push whose earlier versions are not out yet is held
+    /// and answered later, by the release or [`Self::live_direct_answered`] that completes them. An item with no
+    /// versioned frames is released at once.
+    pub fn live_release(&self, item: LiveBroadcastItem) -> Vec<LiveBroadcastItem> {
+        self.live_release_reaching(item).0
+    }
+
+    /// [`Self::live_release`] with the clients each released item was published to (every item's, in release order).
+    pub fn live_release_reaching(&self, item: LiveBroadcastItem) -> (Vec<LiveBroadcastItem>, Vec<String>) {
+        let Some(span) = FrameSpan::of_item(&item) else {
+            let clients = self.live_publish(&item);
+            return (vec![item], clients);
+        };
+        let mut orders = self.live_order.lock();
+        let released = orders.entry(span.session.clone()).or_default().admit(item, &span);
+        let clients = released.iter().flat_map(|item| self.live_publish(item)).collect();
+        (released, clients)
+    }
+
+    /// A response was answered straight to its asking tab: its version span is out, so the session's pushes waiting
+    /// behind it go. Answers the items freed, in seal order, each already published to the clients' windows.
+    pub fn live_direct_answered(&self, delta: &crate::effects::FrameDelta) -> Vec<LiveBroadcastItem> {
+        let Some(span) = FrameSpan::of_delta(delta) else { return Vec::new() };
+        let mut orders = self.live_order.lock();
+        let freed = orders.entry(span.session.clone()).or_default().note_out(span.epoch, span.from, span.to);
+        for item in &freed {
+            self.live_publish(item);
+        }
+        freed
+    }
+
+    /// Whether the page of `client` lacks `trait_name`: a browser-run trait of the program that the client's mount seeds
+    /// never named. A client that mounted nothing has told the kernel nothing of its page, so it lacks none.
+    fn page_lacks(&self, client: &str, trait_name: &str) -> bool {
+        let Some(process) = dispatch_scope::table_key(Some(client)) else { return false };
+        let ledger = self.mount_ledger.read();
+        ledger.knows_page_of(&process)
+            && !ledger.mounted_by(&process, trait_name)
+            && self.program().trait_definitions.contains_key(trait_name)
+            && self.browser_runs(trait_name)
+    }
+
+    /// `response` as the page of `client` can use it: [`Self::client_view`] with the emits and frame entries of traits that
+    /// page does not mount dropped (G-ORBITAL-SHELL-TYPESCRIPT-162).
+    pub fn client_view_for(&self, response: EventResponse, client: &str) -> EventResponse {
+        let mut response = self.client_view(response);
+        self.drop_unmounted(&mut response, client);
+        response
+    }
+
+    fn drop_unmounted(&self, response: &mut EventResponse, client: &str) {
+        use crate::effects::FrameOp;
+        let lacks = |frame: &str| self.page_lacks(client, frame.split(['#', '\u{1e}']).next().unwrap_or(frame));
+        if let Some(delta) = response.frames.as_mut() {
+            delta.ops.retain_mut(|op| match op {
+                FrameOp::Put { frame, .. } | FrameOp::Del { frame } | FrameOp::State { frame, .. } => !lacks(frame),
+                FrameOp::Set { frames } => {
+                    frames.retain(|(frame, _)| !lacks(frame));
+                    !frames.is_empty()
+                }
+                FrameOp::Clear => true,
+            });
+        }
+        response.emitted_events.retain(|emitted| !emitted.source.as_ref().and_then(|source| source.r#trait.as_deref()).is_some_and(|emitter| self.page_lacks(client, emitter)));
+    }
+
+    /// `item` as `client` receives it: `None` when its emitter or the trait it dispatched is not on that client's page,
+    /// else the item with its response's emits and frames cut to that page.
+    pub fn live_item_for(&self, item: &LiveBroadcastItem, client: &str) -> Option<LiveBroadcastItem> {
+        if item.source.r#trait.as_deref().is_some_and(|emitter| self.page_lacks(client, emitter)) {
+            return None;
+        }
+        let mut item = item.clone();
+        if let Some(dispatch) = item.dispatch.as_mut() {
+            if dispatch.request.target_trait.as_deref().is_some_and(|target| self.page_lacks(client, target)) {
+                return None;
+            }
+            self.drop_unmounted(&mut dispatch.response, client);
+        }
+        Some(item)
     }
 
     /// Give a live session its window before it opens a stream: a frame addressed to it (a completion of an ask its
@@ -187,6 +271,11 @@ impl RuntimeKernel {
         self.records.write_existing(dispatch_scope::KeyRef::of(&key), |record| {
             record.live.get_or_insert_with(|| Box::new(LiveFrames::new(&live_boot_id(), LIVE_FRAME_CAPACITY)));
         });
+    }
+
+    /// Whether `item` was published to `client`'s window.
+    pub fn live_item_reaches(&self, item: &LiveBroadcastItem, client: &str) -> bool {
+        !self.session_lives.end_asked(client) && self.live_reaches(item, client) && self.live_item_for(item, client).is_some()
     }
 
     fn live_reaches(&self, item: &LiveBroadcastItem, client: &str) -> bool {
@@ -221,6 +310,108 @@ pub struct LiveFrames {
     frames: VecDeque<(u64, LiveBroadcastItem)>,
     /// An unsent frame was dropped to the capacity: the next frame sent is a resync.
     lagged: bool,
+}
+
+/// The versioned frame span a dispatch push or a direct response carries: its session, epoch and `from`/`to`.
+pub struct FrameSpan {
+    pub session: String,
+    pub epoch: Option<(u64, u32)>,
+    pub from: u64,
+    pub to: u64,
+}
+
+impl FrameSpan {
+    /// `None` for an unversioned delta (no session).
+    pub fn of_delta(delta: &crate::effects::FrameDelta) -> Option<Self> {
+        let session = delta.session.clone()?;
+        Some(Self { session, epoch: delta.epoch.as_deref().map(|e| (e.boot, e.life)), from: delta.from, to: delta.to })
+    }
+
+    /// `None` for an item that is no dispatch or whose frames are unversioned.
+    pub fn of_item(item: &LiveBroadcastItem) -> Option<Self> {
+        Self::of_delta(item.dispatch.as_ref()?.response.frames.as_ref()?)
+    }
+}
+
+/// One session's frame-version order: the versions its tab holds through everything released or answered, the spans
+/// answered directly ahead of that mark, and the pushes that came ahead of the versions before them. The kernel sealed
+/// every version, so a push waits only for a version still to be published to this window.
+#[derive(Default)]
+pub(super) struct SessionOrder {
+    seen: Option<Option<(u64, u32)>>,
+    released: u64,
+    directs: Vec<(u64, u64)>,
+    held: Vec<LiveBroadcastItem>,
+}
+
+impl SessionOrder {
+    /// `item` with `span` published: it and whatever it frees, in order; or held, and nothing.
+    pub(super) fn admit(&mut self, item: LiveBroadcastItem, span: &FrameSpan) -> Vec<LiveBroadcastItem> {
+        if !self.ready(span) {
+            self.held.push(item);
+            return Vec::new();
+        }
+        self.note_push(span.epoch, span.to);
+        let mut released = vec![item];
+        released.extend(self.drain());
+        released
+    }
+
+    /// A span of the session's versions went out as a direct response: what it frees, in order.
+    pub(super) fn note_out(&mut self, epoch: Option<(u64, u32)>, from: u64, to: u64) -> Vec<LiveBroadcastItem> {
+        self.note_span(epoch, from, to);
+        self.drain()
+    }
+
+    fn drain(&mut self) -> Vec<LiveBroadcastItem> {
+        std::iter::from_fn(|| self.take_ready()).collect()
+    }
+
+    fn restarts(&self, epoch: Option<(u64, u32)>) -> bool {
+        self.seen != Some(epoch)
+    }
+
+    fn note_push(&mut self, epoch: Option<(u64, u32)>, to: u64) {
+        if self.restarts(epoch) {
+            self.seen = Some(epoch);
+            self.released = to;
+            self.directs.clear();
+        } else {
+            self.released = self.released.max(to);
+        }
+    }
+
+    fn note_span(&mut self, epoch: Option<(u64, u32)>, from: u64, to: u64) {
+        if self.restarts(epoch) || from <= self.released {
+            self.note_push(epoch, to);
+        } else {
+            self.directs.push((from, to));
+        }
+    }
+
+    fn ready(&self, span: &FrameSpan) -> bool {
+        self.restarts(span.epoch) || span.from <= self.released
+    }
+
+    fn take_ready(&mut self) -> Option<LiveBroadcastItem> {
+        while let Some(at) = self.directs.iter().position(|(from, _)| *from <= self.released) {
+            let (_, to) = self.directs.remove(at);
+            self.released = self.released.max(to);
+        }
+        let at = self
+            .held
+            .iter()
+            .enumerate()
+            .filter_map(|(at, item)| FrameSpan::of_item(item).map(|span| (at, span)))
+            .filter(|(_, span)| self.ready(span))
+            .min_by_key(|(_, span)| span.from)
+            .map(|(at, _)| at)?;
+        let item = self.held.remove(at);
+        if let Some(span) = FrameSpan::of_item(&item) {
+            self.note_push(span.epoch, span.to);
+        }
+        Some(item)
+    }
 }
 
 /// The event of the frame that tells a client that fell behind to reseed: its `program/live` value is `{ type: resync }`.

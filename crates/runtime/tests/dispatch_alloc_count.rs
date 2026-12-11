@@ -287,8 +287,9 @@ fn engine_pair_fetch_allocations() {
 
 // 166 -> 214: the resumable engine now costs more than straight-through did (2026-12-10 main merge, G-ORBITAL-CORE-225).
 const STRAIGHT_THROUGH_FETCH_ALLOCATIONS: usize = 214;
-// 12238 -> 23808 bytes (2026-12-10 main merge on erlang, G-ORBITAL-CORE-225).
-const STRAIGHT_THROUGH_FETCH_BYTES: usize = 23_808;
+// 12238 -> 23808 bytes (2026-12-10 main merge on erlang, G-ORBITAL-CORE-225); 23808 -> 23872: the list ask carries an optional
+// row limit (G-CROSS-850), 2026-12-11.
+const STRAIGHT_THROUGH_FETCH_BYTES: usize = 23_872;
 
 /// What the straight-through engine cost on the fetch workload when it was measured: `dispatch` runs the one engine,
 /// the kernel answering its asks at the ask point, and must cost no more.
@@ -468,7 +469,8 @@ fn resumable_replay_of_a_list_answer_allocation_count_is_pinned() {
 // changes one at a time moved nothing.
 // 9003 -> 9004: +1, re-pinned 2026-11-21 on the owner ruling (all-tests checkpoint), not attributed (G-ORBITAL-CORE-225).
 // 9004 -> 9041: +37 across the 2026-12-10 main merge on erlang, not attributed (G-ORBITAL-CORE-225).
-const PINNED_REPLAY: usize = 9041;
+// 9041 -> 9070 (2026-12-11 freeze run): the list ask's row limit (G-CROSS-850) and the replay's pinned entity (G-CROSS-1146).
+const PINNED_REPLAY: usize = 9070;
 
 fn rows_answer(n: usize) -> orbital_core_runtime::resumable::IoAnswer {
     let rows: Vec<Arc<Value>> = (0..n)
@@ -1220,7 +1222,9 @@ fn session_schema() -> OrbitalSchema {
 }
 
 // What one ended session keeps (P-017 K4): its `SESSION_ENDED` tombstone only; its states and frames are freed.
-const PINNED_RETAINED_PER_SESSION: isize = 120; // 109 measured 2026-10-31: the tombstone also names the traits whose state the session held (G-CROSS-357)
+// 109 measured 2026-10-31: the tombstone also names the traits whose state the session held (G-CROSS-357). 120 -> 182
+// (2026-12-11): the ended mark keeps the time it ended, so the kernel can drop it after its expiry (G-ORBITAL-CORE-081).
+const PINNED_RETAINED_PER_SESSION: isize = 182;
 
 #[test]
 fn an_ended_session_retains_only_its_tombstone() {
@@ -1598,3 +1602,40 @@ fn control_a_fresh_kernels_first_render_shares_nothing() {
 
 
 
+
+/// Bytes allocated evaluating `expr` over a context whose `@payload.text` is `text`, and what it answered.
+fn payload_bytes(expr: serde_json::Value, text: &str) -> (usize, Value) {
+    use orbital_core_base::schema::sexpr::SExpression;
+    use orbital_core_eval::evaluator::context::BindingContextBuilder;
+    let expr: SExpression = from_json_value(&expr).unwrap();
+    let mut ctx = BindingContextBuilder::new().build();
+    ctx.set_payload(from_json_value(&json!({ "text": text })).unwrap());
+    let before = alloc_meter::totals().bytes;
+    let out = orbital_core_eval::evaluator::operators::eval_expr(&expr, &ctx).unwrap();
+    (alloc_meter::totals().bytes - before, out)
+}
+
+/// G-CROSS-361: bytes kept in-process are raw bytes and a step that consumes an operand moves it, so a text -> bytes ->
+/// text step copies the payload once (the text is held by the payload) and a read -> decode -> parse -> stringify ->
+/// encode round trip stays within a fixed multiple of the payload.
+#[test]
+fn a_file_round_trip_copies_the_payload_a_bounded_number_of_times() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rows: Vec<String> = (0..2000).map(|i| format!("{i:04}{}", "x".repeat(96))).collect();
+    let text = serde_json::to_string(&rows).unwrap();
+    let payload = text.len();
+
+    let (decode, out) = payload_bytes(json!(["bytes/to-string", ["bytes/from-string", "@payload.text"]]), &text);
+    assert_eq!(out.as_str(), Some(text.as_str()));
+    println!("FILE_ROUND_TRIP_DECODE_BYTES payload={payload} allocated={decode}");
+    assert!(decode * 2 <= payload * 3, "bytes -> text must move the bytes: {decode} allocated for a {payload} byte payload");
+
+    let round_trip = json!([
+        "bytes/from-string",
+        ["json/stringify", ["json/parse", ["bytes/to-string", ["bytes/from-string", "@payload.text"]], "SExpr"]]
+    ]);
+    let (total, out) = payload_bytes(round_trip, &text);
+    assert_eq!(out.as_bytes(), Some(text.as_bytes()));
+    println!("FILE_ROUND_TRIP_BYTES payload={payload} allocated={total}");
+    assert!(total <= payload * 8, "a round trip allocated {total} bytes for a {payload} byte payload");
+}

@@ -50,7 +50,7 @@ impl From<IoRequestWire> for IoRequest {
     fn from(request: IoRequestWire) -> Self {
         match request {
             IoRequestWire::ReadRow { entity_type, collection, id } => Self::ReadRow { entity_type, collection, id },
-            IoRequestWire::ListRows { entity_type, collection } => Self::ListRows { entity_type, collection },
+            IoRequestWire::ListRows { entity_type, collection, limit } => Self::ListRows { entity_type, collection, limit },
             IoRequestWire::QueryRows { entity_type, collection, query, project } => Self::QueryRows { entity_type, collection, query, project },
             IoRequestWire::WriteRows { batch, collections } => Self::WriteRows { batch, collections },
             IoRequestWire::CommitRows { rows, collections } => Self::CommitRows { rows, collections },
@@ -165,7 +165,7 @@ impl IoRequestWire {
     fn row(request: IoRequest) -> Self {
         match request {
             IoRequest::ReadRow { entity_type, collection, id } => Self::ReadRow { entity_type, collection, id },
-            IoRequest::ListRows { entity_type, collection } => Self::ListRows { entity_type, collection },
+            IoRequest::ListRows { entity_type, collection, limit } => Self::ListRows { entity_type, collection, limit },
             IoRequest::QueryRows { entity_type, collection, query, project } => Self::QueryRows { entity_type, collection, query, project },
             IoRequest::WriteRows { batch, collections } => Self::WriteRows { batch, collections },
             IoRequest::CommitRows { rows, collections } => Self::CommitRows { rows, collections },

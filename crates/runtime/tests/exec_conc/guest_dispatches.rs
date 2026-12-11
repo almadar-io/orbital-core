@@ -190,11 +190,16 @@ fn an_isolated_step_waits_behind_a_message_of_the_stepped_process_that_is_queued
             std::thread::sleep(Duration::from_millis(2));
         }
     }
+    let queued_before = guest.queued_program_messages();
     let stepped = {
         let opener = Arc::clone(&opener);
         std::thread::spawn(move || opener.program_turn().dispatch("Opener", None, "STEP", step_request()).map(|_| ()).map_err(|e| e.to_string()))
     };
-    std::thread::sleep(Duration::from_millis(300));
+    let deadline = std::time::Instant::now() + BOUND;
+    while guest.queued_program_messages() <= queued_before {
+        assert!(std::time::Instant::now() < deadline, "the step never reached the guest's mailbox");
+        std::thread::yield_now();
+    }
     let waited = !stepped.is_finished();
     schedule.run_free();
     held.join().unwrap().expect("the message in hand ended");
@@ -220,5 +225,51 @@ fn control_an_isolated_step_with_nothing_queued_runs_at_once() {
         std::thread::sleep(Duration::from_millis(2));
     }
     stepped.join().unwrap().expect("the step ended");
+    assert_eq!(fired(&opener), json!(true));
+}
+
+// Twin (G-ORBITAL-CORE-296): isolation is the owner's mailbox, which runs one message at a time. With a message of the guest
+// held mid-turn, two isolated steps sent from two threads wait (the opener's own mailbox runs them one at a time, the
+// guest's holds the one in hand), and once it ends they run one after the other, each whole.
+#[test]
+fn two_isolated_steps_on_one_kernel_never_overlap() {
+    let (opener, guest) = stepping_opener();
+    let schedule = Schedule::new();
+    guest.follow_schedule(schedule.clone(), "guest");
+    let held = {
+        let program = Arc::clone(&guest);
+        std::thread::spawn(move || program.program_turn().dispatch("Sender", None, "SEND_TOUCH", from_json_value(&json!({ "key": "first" })).unwrap()).map(|_| ()).map_err(|e| e.to_string()))
+    };
+    loop {
+        let parked = schedule.await_parked(1);
+        if parked.iter().any(|point| point.ends_with("unit-begin")) {
+            break;
+        }
+        let next = parked[0].clone();
+        let before = schedule.passed().iter().filter(|p| **p == next).count();
+        schedule.allow(&next);
+        while schedule.passed().iter().filter(|p| **p == next).count() <= before {
+            std::thread::yield_now();
+        }
+    }
+    let queued_before = guest.queued_program_messages();
+    let steps: Vec<_> = (0..2)
+        .map(|_| {
+            let opener = Arc::clone(&opener);
+            std::thread::spawn(move || opener.program_turn().dispatch("Opener", None, "STEP", step_request()).map(|_| ()).map_err(|e| e.to_string()))
+        })
+        .collect();
+    let deadline = std::time::Instant::now() + BOUND;
+    while guest.queued_program_messages() < queued_before + 1 {
+        assert!(std::time::Instant::now() < deadline, "no step reached the guest's mailbox");
+        std::thread::yield_now();
+    }
+    let overlapped = steps.iter().any(std::thread::JoinHandle::is_finished);
+    schedule.run_free();
+    held.join().unwrap().expect("the message in hand ended");
+    for step in steps {
+        step.join().unwrap().expect("the step ended");
+    }
+    assert!(!overlapped, "an isolated step ran while an earlier message of its process was held");
     assert_eq!(fired(&opener), json!(true));
 }

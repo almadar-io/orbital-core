@@ -119,6 +119,21 @@ pub trait EntitySource: Send + Sync {
     /// List all entities of a given type (empty vec if none).
     fn list(&self, entity_type: &str) -> Result<Vec<Arc<Value>>, String>;
 
+    /// At most `limit` rows of `entity_type`, in the store's own order. The default stops a [`Self::scan`] at `limit`; a source that
+    /// answers through a host asks it for no more than `limit` rows.
+    fn list_limited(&self, entity_type: &str, limit: usize) -> Result<Vec<Arc<Value>>, String> {
+        let mut rows = Vec::new();
+        self.scan(entity_type, &mut |row| {
+            rows.push(Arc::clone(row));
+            if rows.len() >= limit {
+                ScanControl::Stop
+            } else {
+                ScanControl::Continue
+            }
+        })?;
+        Ok(rows)
+    }
+
     /// Offer each row of `entity_type` to `visit` until it says stop. The default lists the table and
     /// wraps each row; a store that holds `Arc` rows overrides it and hands out pointers.
     fn scan(

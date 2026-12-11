@@ -11,3 +11,5 @@ mod guest_rows;
 mod guest_sessions;
 
 mod owners_read;
+
+mod store_sample;

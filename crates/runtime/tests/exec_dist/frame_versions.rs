@@ -658,6 +658,33 @@ fn g_cross_732_a_frame_of_a_lazy_page_not_loaded_here_waits_for_the_page_and_is_
     assert_eq!(held["v"], json!("seen"), "the frame waited for its page: {held}");
 }
 
+fn held_later_frame(k: &EmbeddedKernel) -> serde_json::Value {
+    serde_json::to_value(k.kernel().program_turn().snapshot_trait("LaterView", None).entity).unwrap()
+}
+
+#[test]
+fn g_cross_1145_a_held_frame_that_does_not_fit_the_loaded_pages_entity_is_refused_after_the_load() {
+    let k = EmbeddedKernel::with_lazy_source(program_with_lazy_page(), "tab", Some(std::sync::Arc::new(orbital_core_runtime::HostReadLazy))).unwrap();
+    k.apply_server_response(
+        &answer(versioned(0, 1, vec![FrameOp::Set { frames: vec![("LaterView".into(), from_json_value(&json!({ "v": 5 })).unwrap())] }])),
+        &HashSet::new(),
+    )
+    .expect("the page is pending, so its frame waits");
+    k.load_lazy_orbital("Later", later_program()).unwrap();
+    assert!(held_later_frame(&k).get("v").is_none_or(|v| v.is_null()), "the misfit frame was refused: {}", held_later_frame(&k));
+    let next = k.apply_server_response(&answer(versioned(1, 2, Vec::new())), &HashSet::new()).expect("the next answer folds");
+    let removals: Vec<&FrameOp> = next.response.frames.iter().flat_map(|delta| delta.ops.iter()).filter(|op| matches!(op, FrameOp::Del { frame } if frame == "LaterView")).collect();
+    assert_eq!(removals.len(), 1, "the refused frame's removal never reached the painter: {:?}", next.response.frames);
+}
+
+#[test]
+fn control_g_cross_1145_a_held_frame_that_fits_the_loaded_pages_entity_is_kept() {
+    let k = EmbeddedKernel::with_lazy_source(program_with_lazy_page(), "tab", Some(std::sync::Arc::new(orbital_core_runtime::HostReadLazy))).unwrap();
+    k.apply_server_response(&answer(versioned(0, 1, vec![set_on("LaterView", "v", "fits")])), &HashSet::new()).unwrap();
+    k.load_lazy_orbital("Later", later_program()).unwrap();
+    assert_eq!(held_later_frame(&k)["v"], json!("fits"));
+}
+
 #[test]
 fn control_a_frame_no_page_of_the_program_declares_is_still_refused() {
     let k = EmbeddedKernel::with_lazy_source(program_with_lazy_page(), "tab", Some(std::sync::Arc::new(orbital_core_runtime::HostReadLazy))).unwrap();

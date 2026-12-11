@@ -545,3 +545,65 @@ fn a_keyed_call_leaves_the_process_free_for_an_unkeyed_dispatch() {
         awaiting_call(server.start("Main", request("SLOW", "Slow")).unwrap());
     });
 }
+
+// A step replayed after a keyed call answers reads the entity it read when it first ran: a field another dispatch
+// wrote meanwhile changes neither what the replay asks nor, once the step commits, the value that dispatch wrote.
+fn frame_overlap_schema() -> OrbitalSchema {
+    from_json_value(&json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Job", "persistence": "runtime",
+                "fields": [{ "name": "id", "type": "string" }, { "name": "scope", "type": "string", "default": "" }, { "name": "page", "type": "number", "default": 0 }] },
+            "traits": [{ "name": "Judge", "linkedEntity": "Job",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "busy" }],
+                    "transitions": [
+                        { "from": "idle", "to": "busy", "event": "CALL", "effects": [
+                            ["set", "@entity.page", 1],
+                            ["set", "@entity.scope", "@entity.scope"],
+                            ["call-service", "slow", "work", { "scope": "@entity.scope" }, { "key": "job", "emit": { "success": "DONE" } }]] },
+                        { "from": "busy", "to": "busy", "event": "SCOPE", "effects": [["set", "@entity.scope", "@payload.id"]] },
+                        { "from": "busy", "to": "idle", "event": "DONE", "effects": [] }
+                    ] } }]
+        }]
+    }))
+    .unwrap()
+}
+
+fn entity_field(server: &EmbeddedServer, field: &str) -> serde_json::Value {
+    let entity = serde_json::to_value(server.kernel().program_turn().snapshot_trait("Judge", None).entity).unwrap();
+    entity[field].clone()
+}
+
+#[test]
+fn g_cross_1146_a_step_replayed_after_another_dispatch_wrote_its_entity_asks_what_it_first_asked() {
+    within("replay after a frame write", || {
+        let server = EmbeddedServer::new(frame_overlap_schema()).unwrap();
+        let (flight, requests) = awaiting_call(server.start("Main", judge("CALL")).unwrap());
+        let mut scope = judge("SCOPE");
+        scope.payload = Some(from_json_value(&json!({ "id": "c1" })).unwrap());
+        assert!(settle_other_asks(&server, server.start("Main", scope).unwrap()).transitioned);
+        let replies = requests
+            .into_iter()
+            .map(|p| IoReply { id: p.id, answer: IoAnswer::Service(Ok(Value::Null)) })
+            .collect();
+        let resumed = server.resume(flight, replies);
+        assert!(resumed.is_ok(), "the replay diverged: {:?}", resumed.err());
+        settle_other_asks(&server, resumed.unwrap());
+        assert_eq!(entity_field(&server, "scope"), json!("c1"), "the scope the other dispatch set stands");
+        assert_eq!(entity_field(&server, "page"), json!(1), "the replayed step's own write lands");
+    });
+}
+
+#[test]
+fn control_g_cross_1146_a_step_replayed_with_no_write_between_commits_what_it_set() {
+    let server = EmbeddedServer::new(frame_overlap_schema()).unwrap();
+    let (flight, requests) = awaiting_call(server.start("Main", judge("CALL")).unwrap());
+    let replies = requests
+        .into_iter()
+        .map(|p| IoReply { id: p.id, answer: IoAnswer::Service(Ok(Value::Null)) })
+        .collect();
+    settle_other_asks(&server, server.resume(flight, replies).unwrap());
+    assert_eq!(entity_field(&server, "scope"), json!(""));
+    assert_eq!(entity_field(&server, "page"), json!(1));
+}

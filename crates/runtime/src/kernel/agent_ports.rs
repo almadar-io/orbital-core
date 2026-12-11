@@ -18,7 +18,7 @@ use super::RuntimeKernel;
 use crate::effects::executor::SubstrateHandler;
 use orbital_core_base::agent_ports::{
     inputs_reads, plan_dispatch, plan_inputs, read_named_result, read_named_target,
-    AgentPortFailure, DispatchPlan, InputsReads,
+    store_sample_result, store_sample_target, AgentPortFailure, SampleMisfit, DispatchPlan, InputsReads,
 };
 use orbital_core_base::effect_types::{
     Effect, EffectOutcome, EffectResult, FetchDeliver, FetchEmit,
@@ -137,6 +137,28 @@ impl RuntimeKernel {
             .collect()
     }
 
+    /// The cells `store/sample` reads of this kernel's own store.
+    fn sample_cells(&self, effect: &Effect, args: &[Value], ctx: Option<&BindingContext>) -> EffectResult {
+        let sample = match store_sample_target(args, &self.readable_entities()) {
+            Ok(sample) => sample,
+            Err(failure) => return failure_result(effect, failure),
+        };
+        match self.effect_executor.sample_rows(&sample.entity, sample.limit, ctx) {
+            Ok(rows) => {
+                let misfits: Vec<SampleMisfit> = rows
+                    .iter()
+                    .filter_map(|row| {
+                        let reason = self.rows_misfit(&sample.entity, std::iter::once(row))?;
+                        let id = row.get_path("id").and_then(Value::as_str).unwrap_or_default().to_string();
+                        Some(SampleMisfit { id, reason })
+                    })
+                    .collect();
+                EffectResult::executed_with_value(effect.clone(), store_sample_result(&sample, &rows, &misfits))
+            }
+            Err(error) => EffectResult::failed(effect.clone(), &format!("store/sample: {error}")),
+        }
+    }
+
     fn run_read_named(
         &self,
         effect: &Effect,
@@ -192,9 +214,9 @@ impl RuntimeKernel {
 }
 
 impl crate::kernel::Turn<'_> {
-    /// `persist/read-named entity { guest, session? }`: the guest's rows under the guest's own `@read`, read as its
-    /// program session (the signed-out viewer) or as the client session `session` names (G-STD-451).
-    fn read_named_of_guest(&self, effect: &Effect, args: &[Value], handle: &Value) -> EffectResult {
+    /// `persist/read-named entity { guest, session? }`: the guest's rows under the guest's own `@read`, read as the
+    /// asking viewer (`@user` of the asking step, carried in its context) or as the client session `session` names (G-STD-451).
+    fn read_named_of_guest(&self, effect: &Effect, args: &[Value], handle: &Value, asker: &BindingContext) -> EffectResult {
         let session = match self.guest(handle, "persist/read-named") {
             Ok(session) => session,
             Err(failure) => return failure_result(effect, failure),
@@ -204,14 +226,35 @@ impl crate::kernel::Turn<'_> {
             Err(failure) => return failure_result(effect, failure),
         };
         let guest = session.kernel.clone();
-        let turn = guest.host_turn(viewer.as_deref());
-        let user = match turn.session_user() {
-            Ok(user) => user,
-            Err(fault) => return EffectResult::failed(effect.clone(), &format!("persist/read-named: the guest's viewer could not be read: {}", fault.into_kernel())),
+        let user = match (&viewer, &*asker.user) {
+            (None, asking) if !matches!(asking, Value::Null) => asking.clone(),
+            _ => match guest.host_turn(viewer.as_deref()).session_user() {
+                Ok(user) => user,
+                Err(fault) => return EffectResult::failed(effect.clone(), &format!("persist/read-named: the guest's viewer could not be read: {}", fault.into_kernel())),
+            },
         };
         let mut ctx = BindingContext::new();
         ctx.set_user(user);
         guest.run_read_named(effect, args.get(..1).unwrap_or(&[]), &ctx)
+    }
+
+    /// `store/sample { entity, fields, limit, guest? }`: up to `limit` raw rows of the entity through the store (the guest's when
+    /// `guest` names one), the named fields of each as cells, with no policy and no row-shape check. Only a program-session step
+    /// may ask; a client is refused.
+    fn run_store_sample(&self, effect: &Effect, args: &[Value], ctx: &BindingContext) -> EffectResult {
+        if self.thread_session().is_some() {
+            return failure_result(
+                effect,
+                AgentPortFailure::plain("store/sample: only a program-session step may sample the store (not-program-session)"),
+            );
+        }
+        match super::guests::guest_option("store/sample", args) {
+            Some(handle) => match self.guest(handle, "store/sample") {
+                Ok(session) => session.kernel.sample_cells(effect, args, None),
+                Err(failure) => failure_result(effect, failure),
+            },
+            None => self.sample_cells(effect, args, Some(ctx)),
+        }
     }
 
     /// The orbital and trait whose step is running: the position a relative address resolves from.
@@ -314,9 +357,10 @@ impl crate::kernel::Turn<'_> {
                 }
             }
             "persist/read-named" => match super::guests::guest_option(name.as_str(), &resolved) {
-                Some(handle) => self.read_named_of_guest(effect, &resolved, handle),
+                Some(handle) => self.read_named_of_guest(effect, &resolved, handle, ctx),
                 None => self.run_read_named(effect, &resolved, ctx),
             },
+            "store/sample" => self.run_store_sample(effect, &resolved, ctx),
             "program/self"
                 if orbital_core_base::runs_on::is_mounted_reflection(name, &resolved)
                     && super::guests::guest_option(name.as_str(), &resolved).is_some() =>
@@ -441,7 +485,7 @@ impl crate::kernel::Turn<'_> {
             }
             let held = self.held_bytes();
             let mut tables = ValueMap::default();
-            for (name, bytes) in [("rows", held.rows), ("frames", held.frames), ("guests", held.guests), ("arenas", held.arenas)] {
+            for (name, bytes) in [("rows", held.rows), ("frames", held.frames), ("program", held.program), ("guests", held.guests), ("arenas", held.arenas), ("resolvedCacheBytes", held.host)] {
                 tables.insert(name.to_string().into(), Value::Number(bytes as f64));
             }
             counters.insert("heldBytes".to_string().into(), Value::object(tables));
@@ -501,15 +545,6 @@ impl crate::kernel::Turn<'_> {
                 return EffectResult::executed_with_value(effect.clone(), answer)
             }
             DispatchPlan::Dispatch { input, payload } => {
-                if !self.effect_executor.environment().is_client() && self.browser_run_traits().contains(&input.trait_name) {
-                    return failure_result(
-                        effect,
-                        AgentPortFailure::plain(format!(
-                            "program/dispatch: '{}.{}.{}' is an input of a [client] trait, which a viewer's browser runs; this server's copy of it is never the one the viewer sees (EXEC-AGENT-1). Declare the input on a server trait",
-                            input.orbital, input.trait_name, input.event
-                        )),
-                    );
-                }
                 vec![
                     Value::string(format!("{}.{}.{}", input.orbital, input.trait_name, input.event)),
                     payload,

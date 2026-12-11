@@ -62,7 +62,11 @@ fn arm(kernel: &RuntimeKernel, session: Option<&str>, ms: u64) {
     kernel.host_turn(session).dispatch("Timer", None, "ARM", from_json_value(&json!({ "ms": ms })).unwrap()).unwrap();
 }
 
-fn due(kernel: &RuntimeKernel) -> Vec<(String, String)> {
+fn pair(trait_name: &str, tick: &str) -> (orbital_core_base::value::Shared<String>, orbital_core_base::value::Shared<String>) {
+    (trait_name.into(), tick.into())
+}
+
+fn due(kernel: &RuntimeKernel) -> Vec<(orbital_core_base::value::Shared<String>, orbital_core_base::value::Shared<String>)> {
     kernel.due_deadline_ticks()
 }
 
@@ -90,7 +94,7 @@ fn a_deadline_tick_is_due_at_the_instant_its_row_names_and_not_before() {
     assert!(due(&kernel).is_empty(), "499 ms in: not due");
     assert!(!fire(&kernel), "a row whose instant has not come does not run");
     clock.store(1_800_000_000_500, Ordering::SeqCst);
-    assert_eq!(due(&kernel), vec![("Timer".to_string(), "fire".to_string())]);
+    assert_eq!(due(&kernel), vec![pair("Timer", "fire")]);
     assert!(fire(&kernel), "at its instant the row runs");
 }
 
@@ -166,7 +170,7 @@ fn a_bounded_state_is_due_at_its_entry_plus_the_bound() {
     clock.store(1_800_000_000_999, Ordering::SeqCst);
     assert!(due(&kernel).is_empty());
     clock.store(1_800_000_001_000, Ordering::SeqCst);
-    assert_eq!(due(&kernel), vec![("Timer".to_string(), "askingStateTimeout".to_string())]);
+    assert_eq!(due(&kernel), vec![pair("Timer", "askingStateTimeout")]);
 }
 
 #[test]
@@ -183,7 +187,7 @@ fn the_interval_clock_never_fires_a_deadline_tick() {
     let mut clock = TickClock::from_schema(&schema());
     let mut fired = Vec::new();
     for now in [0, 100, 200, 5_000, 10_000] {
-        fired.extend(clock.due(now, Calendar::local_now));
+        fired.extend(clock.due(now, Calendar::local_now).into_iter().map(|(trait_name, tick)| (trait_name.to_string(), tick.to_string())));
     }
     assert!(fired.iter().all(|(_, tick)| tick == "beat"), "only the interval tick: {fired:?}");
     assert!(fired.iter().any(|(_, tick)| tick == "beat"), "control: the interval tick fires");
@@ -270,7 +274,7 @@ fn a_deadline_armed_in_a_session_fires_in_that_session_and_not_in_another() {
     arm_in(&kernel, "ana", 500);
     assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_000_500.0));
     clock.store(1_800_000_000_500, Ordering::SeqCst);
-    assert_eq!(due(&kernel), vec![("Timer".to_string(), "fire".to_string())]);
+    assert_eq!(due(&kernel), vec![pair("Timer", "fire")]);
     send_due(&kernel, "fire");
     assert_eq!(kernel.next_deadline_ms(), None, "the tick cleared ana's instant, read again in ana's session");
     assert_eq!(state_in(&kernel, "ana").as_deref(), Some("armed"));
@@ -325,7 +329,7 @@ fn a_sessions_row_fires_once_at_its_instant() {
         turn.dispatch("Timer", None, "ASK", Value::Null).unwrap();
     }
     clock.store(1_800_000_001_000, Ordering::SeqCst);
-    assert_eq!(due(&kernel), vec![("Timer".to_string(), "askingStateTimeout".to_string())]);
+    assert_eq!(due(&kernel), vec![pair("Timer", "askingStateTimeout")]);
     send_due(&kernel, "askingStateTimeout");
     assert!(due(&kernel).is_empty(), "control: each session's row fired");
     clock.store(1_800_000_001_016, Ordering::SeqCst);

@@ -42,6 +42,13 @@ pub trait PersistenceHandler: Send + Sync {
     fn delete(&self, entity_type: &str, id: &str) -> Result<(), String>;
     /// List all entities of a type (for fetch without ID)
     fn list(&self, entity_type: &str) -> Result<Vec<Value>, String>;
+    /// At most `limit` rows of `entity_type` exactly as the store holds them: no policy, no row-shape check, no order. The
+    /// default lists the table and keeps the first `limit`; a store that can read no more than `limit` rows overrides it.
+    fn sample(&self, entity_type: &str, limit: usize) -> Result<Vec<Value>, String> {
+        let mut rows = self.list(entity_type)?;
+        rows.truncate(limit);
+        Ok(rows)
+    }
     /// One conditional write: the row is tested against the op's guard (on its pre-image) and written in one
     /// step. `None` = this store cannot, and nothing was written; the caller takes the read-then-write path.
     fn write_where(&self, _op: &RowWriteOp) -> Option<Result<RowWriteOutcome, String>> {
@@ -270,6 +277,12 @@ pub trait SubstrateHandler: Send + Sync {
     /// This handler as the step `step` names it sees the host ([`PersistenceHandler::in_step`]).
     fn in_step(&self, _step: &dyn StepLedgerRef) -> Option<Arc<dyn SubstrateHandler>> {
         None
+    }
+
+    /// The bytes this host keeps for the programs it serves outside any kernel (its reopen cache), reported with the
+    /// kernel's held bytes (EXEC-COST-2).
+    fn held_bytes(&self) -> u64 {
+        0
     }
 }
 

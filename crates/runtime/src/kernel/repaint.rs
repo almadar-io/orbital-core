@@ -32,6 +32,7 @@ impl crate::kernel::Turn<'_> {
     pub(super) fn resolve_render_result(
         &self,
         trait_name: &str,
+        event_name: &str,
         entity_id: &str,
         mut result: EffectResult,
         ctx: &BindingContext,
@@ -46,10 +47,19 @@ impl crate::kernel::Turn<'_> {
                     *content = store.share_source_with_previous(trait_name, &held_under, &slot, std::mem::take(content));
                     kept.set_map_memo(store.map_memo(trait_name, &held_under, &slot));
                 }
-                return resolve_effect_result(result, &kept);
+                return Self::named_render_failure(trait_name, event_name, entity_id, ctx, resolve_effect_result(result, &kept));
             }
         }
-        resolve_effect_result(result, ctx)
+        Self::named_render_failure(trait_name, event_name, entity_id, ctx, resolve_effect_result(result, ctx))
+    }
+
+    fn named_render_failure(trait_name: &str, event_name: &str, entity_id: &str, ctx: &BindingContext, result: EffectResult) -> EffectResult {
+        if result.is_failed() {
+            if let Effect::RenderUi { slot, .. } = &result.effect {
+                tracing::warn!(target: "almadar::kernel", trait_name = %trait_name, event = %event_name, from = ctx.from_state.as_deref().unwrap_or_default(), to = ctx.to_state.as_deref().unwrap_or_default(), entity = %entity_id, slot = %slot, reason = result.error.as_deref().unwrap_or_default(), "kernel.render-ui.resolve-failed");
+            }
+        }
+        result
     }
 
     /// Keep a trait's just-run `render-ui` effects (`sources`: unresolved, in run order;

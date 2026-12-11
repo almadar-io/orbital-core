@@ -1465,6 +1465,7 @@ fn the_wire_round_trips_every_request_and_answer() {
         IoRequest::ListRows {
             entity_type: "N".into(),
             collection: "N".into(),
+            limit: None,
         },
         IoRequest::CreateRow {
             entity_type: "N".into(),

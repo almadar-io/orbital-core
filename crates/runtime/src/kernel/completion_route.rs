@@ -111,11 +111,17 @@ impl crate::kernel::Turn<'_> {
     /// A host's run of `route`'s event, posted as its row's process's message (EXEC-CONC-1): its asks parked on the host and
     /// answered by `answer`, the poster draining until the run ends.
     fn post_route(&self, site: &CallSite, route: &RouteRun, answer: &dyn Fn(&IoRequest) -> IoAnswer) -> Result<DispatchOutcomes, DispatchError> {
-        let program_step = self.route_program_step(site);
+        let kernel = self.kernel();
+        // G-CROSS-1073: a browser-run trait's completion, landing in the program session for a viewer, steps in that viewer's session.
+        let viewer = self.thread_asker().filter(|asker| self.thread_session().is_none() && kernel.browser_runs(&site.trait_name) && !kernel.session_ended(asker));
+        let program_step = viewer.is_none() && self.route_program_step(site);
         let (start_site, event, payload) = (site.clone(), route.event.clone(), route.payload.clone());
         let start: crate::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_route_as(&start_site, &event, payload, program_step));
-        let dispatch = ViewerDispatch::new(None, None, start).naming(&site.trait_name, &route.event).addressed_to(&site.trait_name, &site.entity_id);
-        self.post_answered(dispatch, answer)
+        let dispatch = ViewerDispatch::new(viewer.as_deref().map(str::to_string), None, start).naming(&site.trait_name, &route.event).addressed_to(&site.trait_name, &site.entity_id);
+        match viewer {
+            Some(viewer) => kernel.host_turn(Some(&viewer)).post_answered(dispatch, answer),
+            None => self.post_answered(dispatch, answer),
+        }
     }
 
     /// Post `dispatch` as [`PostTo::Viewer`] posts it, the host's asks answered by `answer` as each parks, until its reply

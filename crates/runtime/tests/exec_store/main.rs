@@ -2,9 +2,11 @@
 
 
 mod collection_policy_inheritance;
+mod driver_list_limit;
 mod pushdown_compile_cases;
 mod resolve_parks;
 mod row_intake;
 mod row_query_pushdown;
 mod row_rekey;
 mod server_resolve_rows;
+mod store_sample_limit;

@@ -4156,10 +4156,29 @@ mod static_check {
         let bare = json!({"env": ["GATED_VAR", "NEVER_CALLED"]});
         let found = final_of(bare, Some(json!(false)), call.clone(), json!({}));
         assert_eq!(unused_entries(&found).len(), 2, "control: a dead guard with no stamp leaves both unused: {found:?}");
-        let stamped = json!({"env": ["GATED_VAR", "NEVER_CALLED"], "configGated": [{"need": "env", "name": "GATED_VAR"}]});
+        let stamped = json!({"env": ["GATED_VAR", "NEVER_CALLED"], "configGated": [{"need": {"need": "env", "name": "GATED_VAR"}, "knobs": ["on"]}]});
         let found = final_of(stamped, Some(json!(false)), call, json!({}));
         let unused = unused_entries(&found);
         assert!(unused.len() == 1 && unused[0].contains("NEVER_CALLED"), "only the grant no call names is unused: {found:?}");
+    }
+
+    #[test]
+    fn a_knob_guarded_transition_names_its_knob_in_the_stamp() {
+        let trait_def: crate::schema::TraitDefinition = from_json_value(&json!({
+            "name": "Gated", "linkedEntity": "Widget",
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [{ "key": "LOAD" }],
+                "transitions": [
+                    { "from": "idle", "to": "idle", "event": "LOAD", "guard": ["and", "@config.on", "@config.mode"], "effects": [["os/getenv", "GATED_VAR", {}]] },
+                    { "from": "idle", "to": "idle", "event": "LOAD", "effects": [["os/getenv", "OPEN_VAR", {}]] }
+                ] }
+        })).expect("trait parses");
+        let guarded = config_guarded_transitions(&trait_def);
+        assert_eq!(guarded, vec![0]);
+        let knobs = config_guard_knobs(&trait_def, &guarded);
+        assert_eq!(knobs, vec!["mode".to_string(), "on".to_string()]);
+        let uses = config_gated_uses(&trait_def, &guarded, &knobs).expect("reads");
+        assert_eq!(uses.len(), 1, "{uses:?}");
+        assert!(uses[0].knobs == knobs, "{uses:?}");
     }
 
     fn vendor_trait(name: &str, events: &[&str], transitions: serde_json::Value, listens: serde_json::Value) -> serde_json::Value {

@@ -1696,3 +1696,40 @@ fn a_failed_query_navigate_with_no_page_keeps_the_steps_paint_and_control_report
     assert!(core.mount_fault.is_none(), "a navigate that opened nothing is no failed mount");
     assert!(core.status_message.as_ref().is_some_and(|(m, error)| *error && m.contains("no page is open")), "control: {:?}", core.status_message);
 }
+
+fn surface(name: &str, shared: bool, key: &str) -> (String, bool, String) {
+    (name.to_string(), shared, key.to_string())
+}
+
+#[test]
+fn presence_group_is_the_trait_or_every_trait_of_its_shared_frame() {
+    let surfaces = [surface("A", true, "$shared::E"), surface("B", true, "$shared::E"), surface("C", false, "C"), surface("D", true, "$shared::F")];
+    assert_eq!(presence_group(&surfaces, "A"), vec!["A".to_string(), "B".to_string()]);
+    assert_eq!(presence_group(&surfaces, "C"), vec!["C".to_string()]);
+    assert_eq!(presence_group(&surfaces, "Unknown"), vec!["Unknown".to_string()]);
+}
+
+#[test]
+fn a_group_is_on_screen_unless_it_painted_and_none_of_it_is_visible() {
+    let group = vec!["A".to_string(), "B".to_string()];
+    let none = HashMap::new();
+    assert!(group_on_screen(&group, &none), "a trait with no elements counts as on screen");
+    let hidden = HashMap::from([("A".to_string(), false)]);
+    assert!(!group_on_screen(&group, &hidden));
+    let one_visible = HashMap::from([("A".to_string(), false), ("B".to_string(), true)]);
+    assert!(group_on_screen(&group, &one_visible), "a trait sharing the frame is on screen with its visible sibling");
+}
+
+#[test]
+fn report_presence_pauses_and_resumes_a_visible_tick() {
+    let mut core = kernel_core(serde_json::json!([{ "name": "f", "interval": "frame", "whileVisible": true, "effects": [] }]));
+    let name = core.schema.orbitals[0].traits[0].trait_name().expect("the fixture's trait").to_string();
+    core.report_presence(&HashMap::from([(name.clone(), false)]));
+    core.run_blocking();
+    core.take_painted();
+    assert!(!core.drive_ticks_blocking());
+    core.report_presence(&HashMap::from([(name, true)]));
+    core.run_blocking();
+    core.take_painted();
+    assert!(core.drive_ticks_blocking());
+}

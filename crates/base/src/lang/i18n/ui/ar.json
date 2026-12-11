@@ -625,6 +625,7 @@
   "richTextEditor.placeholder": "ابدأ الكتابة…",
   "form.imageUrlFallback": "…أو الصق رابط الصورة",
   "mermaid.unrenderable": "تعذر عرض هذا المخطط. يظهر مصدره أدناه.",
+  "mermaid.openFull": "فتح بملء الشاشة",
   "orbPreview.play": "تشغيل — تفاعل مع هذه الشاشة",
   "orbPreview.pause": "إيقاف مؤقت — تحديد وتعديل",
   "inlineText.boundValue": "هذا النص يأتي من البيانات، لذا لا يمكن تحريره هنا.",
@@ -1265,6 +1266,7 @@
   "agentActivity.earlierActivity": "نشاط سابق",
   "tabs.scrollStart": "مرّر علامات التبويب للخلف",
   "tabs.scrollEnd": "مرّر علامات التبويب للأمام",
+  "tabs.more": "المزيد",
   "agentChat.workedThrough": "أنجز {{count}} خطوات",
   "agentChat.newMessages": "رسائل جديدة",
   "agentChat.copy": "نسخ الرد",
@@ -1307,5 +1309,6 @@
   "aria.selectComment": "تحديد التعليق {{n}}",
   "form.timePlaceholder": "HH:MM",
   "dataList.replyOne": "رد واحد",
-  "dataList.replyOther": "{{count}} ردود"
+  "dataList.replyOther": "{{count}} ردود",
+  "calendar.moreEvents": "+{{count}} المزيد"
 }

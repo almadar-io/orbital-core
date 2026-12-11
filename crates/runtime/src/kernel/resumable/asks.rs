@@ -102,6 +102,9 @@ pub enum IoRequest {
         /// The store the row lives in: its entity's declared collection, else its name. The kernel decides it, a host keys
         /// its storage by it and never by the entity (P-058 W19b-4).
         collection: String,
+        /// At most this many rows, in the store's own order, when the asker needs no more; absent, every row. Only `store/sample` sets it, and its rows
+        /// are read raw: they are not checked against the declaration on arrival, the kernel judges them afterwards.
+        limit: Option<usize>,
     },
     /// A query the host runs where the data lives: only the page (or its ids) crosses. Sent only to a host
     /// that declared capabilities covering `query`.

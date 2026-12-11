@@ -1064,8 +1064,25 @@ impl crate::kernel::Turn<'_> {
         // EXEC-TICK-9: a deadline tick over the trait's rows steps only the rows whose instant has come, never every row,
         // each in the session that armed it; a row a scheduler owns fires there (EXEC-CONC-10).
         if !(deadline && entity_id.is_none()) {
-            let run = self.run_of(vec![RuntimeKernel::tick_plan(trait_name, entity_id, tick_name, firing)]);
-            return self.drive_entry(RuntimeKernel::continuation_of(run));
+            // A firing no client asked for carries the sessions that mounted its trait, so its emits reach their listeners
+            // and frames as any step's do (G-CROSS-1142).
+            let schedulers = if entity_id.is_none() && self.thread_session().is_none() && self.thread_asker().is_none() { self.tick_schedulers(trait_name) } else { Vec::new() };
+            if schedulers.is_empty() {
+                let run = self.run_of(vec![RuntimeKernel::tick_plan(trait_name, entity_id, tick_name, firing)]);
+                return self.drive_entry(RuntimeKernel::continuation_of(run));
+            }
+            let mut runs: Vec<DispatchRun> = Vec::new();
+            for scheduler in schedulers {
+                let _asker = self.enter_asker(Some(scheduler));
+                runs.push(self.run_of(vec![RuntimeKernel::tick_plan(trait_name, entity_id, tick_name, firing)]));
+            }
+            if runs.len() == 1 {
+                let run = runs.remove(0);
+                return self.drive_entry(RuntimeKernel::continuation_of(run));
+            }
+            let mut continuation = RuntimeKernel::continuation_of(self.run_of(Vec::new()));
+            continuation.children.extend(runs.into_iter().map(RuntimeKernel::continuation_of));
+            return self.drive_entry(continuation);
         }
         let mut by_session: Vec<(Option<Arc<str>>, Option<Arc<str>>, Vec<(String, String)>)> = Vec::new();
         for (session, state_entity, row) in due {

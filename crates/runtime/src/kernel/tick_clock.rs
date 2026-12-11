@@ -13,6 +13,7 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
+use orbital_core_base::value::Shared;
 use orbital_core_base::cron::{cron_matches, parse_cron, CronFields};
 use orbital_core_base::schema::types::{Orbital, OrbitalSchema, StringOrNumber, TraitReference};
 use std::collections::BTreeSet;
@@ -79,8 +80,8 @@ enum Schedule {
 
 struct Entry {
     orbital: String,
-    trait_name: String,
-    tick_name: String,
+    trait_name: Shared<String>,
+    tick_name: Shared<String>,
     schedule: Schedule,
     last_ms: Option<u64>,
     while_visible: bool,
@@ -153,8 +154,8 @@ impl TickClock {
                     };
                     entries.push(Entry {
                         orbital: orbital.name.clone(),
-                        trait_name: def.name.clone(),
-                        tick_name: tick.name.clone(),
+                        trait_name: Shared::new(def.name.clone()),
+                        tick_name: Shared::new(tick.name.clone()),
                         schedule,
                         last_ms: None,
                         while_visible: tick.while_visible,
@@ -174,7 +175,7 @@ impl TickClock {
     pub fn extend(&mut self, loaded: TickClock) {
         self.deadlines.extend(loaded.deadlines);
         for entry in loaded.entries {
-            if !self.entries.iter().any(|e| e.trait_name == entry.trait_name && e.tick_name == entry.tick_name) {
+            if !self.entries.iter().any(|e| e.trait_name.as_str() == entry.trait_name.as_str() && e.tick_name.as_str() == entry.tick_name.as_str()) {
                 self.entries.push(entry);
             }
         }
@@ -195,7 +196,7 @@ impl TickClock {
     pub fn orbital_of(&self, trait_name: &str, tick_name: &str) -> Option<&str> {
         self.entries
             .iter()
-            .find(|e| e.trait_name == trait_name && e.tick_name == tick_name)
+            .find(|e| e.trait_name.as_str() == trait_name && e.tick_name.as_str() == tick_name)
             .map(|e| e.orbital.as_str())
     }
 
@@ -244,7 +245,7 @@ impl TickClock {
         }
         self.entries
             .iter()
-            .filter(|entry| mounted.is_none_or(|m| m.contains(&entry.trait_name)))
+            .filter(|entry| mounted.is_none_or(|m| m.contains(entry.trait_name.as_str())))
             .map(|entry| {
                 let left = |period: u64, accumulated: u64| match entry.last_ms {
                     None => 0,
@@ -265,7 +266,7 @@ impl TickClock {
         &mut self,
         now_ms: u64,
         calendar: impl FnMut() -> Calendar,
-    ) -> Vec<(String, String)> {
+    ) -> Vec<(Shared<String>, Shared<String>)> {
         self.due_among(now_ms, calendar, None)
     }
 
@@ -277,13 +278,13 @@ impl TickClock {
         now_ms: u64,
         mut calendar: impl FnMut() -> Calendar,
         mounted: Option<&BTreeSet<String>>,
-    ) -> Vec<(String, String)> {
+    ) -> Vec<(Shared<String>, Shared<String>)> {
         if self.paused {
             return Vec::new();
         }
         let mut due = Vec::new();
         for entry in &mut self.entries {
-            if mounted.is_some_and(|m| !m.contains(&entry.trait_name)) {
+            if mounted.is_some_and(|m| !m.contains(entry.trait_name.as_str())) {
                 entry.last_ms = None;
                 continue;
             }
@@ -331,8 +332,8 @@ impl TickClock {
                     }
                 },
             };
-            if fire && !(entry.while_visible && self.off_screen.contains(&entry.trait_name)) {
-                due.push((entry.trait_name.clone(), entry.tick_name.clone()));
+            if fire && !(entry.while_visible && self.off_screen.contains(entry.trait_name.as_str())) {
+                due.push((Shared::clone(&entry.trait_name), Shared::clone(&entry.tick_name)));
             }
         }
         due
@@ -386,8 +387,8 @@ mod tests {
         assert_ne!(Calendar::at(at).minute_key, Calendar::at(at + 60_000).minute_key);
     }
 
-    fn names(due: Vec<(String, String)>) -> Vec<String> {
-        due.into_iter().map(|(_, tick)| tick).collect()
+    fn names(due: Vec<(Shared<String>, Shared<String>)>) -> Vec<String> {
+        due.into_iter().map(|(_, tick)| tick.to_string()).collect()
     }
 
     fn clock(ticks: serde_json::Value) -> TickClock {

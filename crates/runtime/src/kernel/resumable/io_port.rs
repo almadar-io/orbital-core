@@ -458,7 +458,7 @@ impl IoPort {
         Some(StoreAsk {
             driver,
             key: self.next_store_key(),
-            request: IoRequest::ListRows { entity_type: entity_type.to_string(), collection: self.store_of(entity_type) },
+            request: IoRequest::ListRows { entity_type: entity_type.to_string(), collection: self.store_of(entity_type), limit: None },
             ensure: Some(EnsureIndexes { entity_type: entity_type.to_string(), indexes, fields }),
         })
     }
@@ -851,6 +851,11 @@ impl IoPort {
 
     pub(crate) fn has_substrate(&self) -> bool {
         self.substrate.is_some()
+    }
+
+    /// What the substrate host keeps outside this kernel (EXEC-COST-2).
+    pub(crate) fn substrate_held(&self) -> u64 {
+        self.substrate.as_ref().map_or(0, |substrate| substrate.held_bytes())
     }
 
     /// Whether the step this view asks for has asked for I/O it has no answer for yet, or

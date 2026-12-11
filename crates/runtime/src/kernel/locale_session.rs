@@ -44,6 +44,12 @@ impl crate::kernel::Turn<'_> {
         self.records.locale(&self.session_key()?)
     }
 
+    /// The locale this thread's session's last request entered, for work the session starts with no request in hand.
+    pub(super) fn session_request_locale(&self) -> Option<String> {
+        let session = self.thread_session()?;
+        self.session_lives.request_locale(&session).map(|locale| locale.to_string())
+    }
+
     /// The locale the run this thread drives reads, fixed for its life (EXEC-SEED-1); the session's binding now when no
     /// run is driven here.
     pub(super) fn run_locale(&self) -> Option<Arc<str>> {

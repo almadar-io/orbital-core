@@ -592,7 +592,7 @@ fn bus_event_source_round_trip_uses_trait_key() {
 
 #[test]
 fn a_server_effect_result_code_round_trips_every_core_value() {
-    for code in ["not-found", "no-row-key", "duplicate-id", "denied", "derived-failed"] {
+    for code in ["not-found", "no-row-key", "duplicate-id", "denied", "derived-failed", "undeclared-entity"] {
         let wire = serde_json::json!({ "effect": "persist", "success": false, "code": code });
         let parsed: ServerEffectResult = from_json_value(&wire).expect("parses");
         assert_eq!(serde_json::to_value(&parsed).unwrap(), wire);

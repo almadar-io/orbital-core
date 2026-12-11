@@ -374,7 +374,7 @@ impl Core {
             None => match self.kernel.post_due_tick(&tick.trait_name, &tick.tick, token) {
                 (_, Some(reply)) => reply,
                 (sent, None) => {
-                    tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %tick.trait_name, tick = %tick.tick, sent = ?sent, "a host's tick was not sent: its last firing is still open, or it was refused");
+                    tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %tick.trait_name, tick = %tick.tick, sent = ?sent, "a host's tick was not sent: its last firing is still open, or it was refused");
                     return Ok(ServerProgress::Done(EventResponse::success("")));
                 }
             },
@@ -384,27 +384,18 @@ impl Core {
         self.after_wait(wait, token, reply, run, traited, None)
     }
 
-    /// Whether a request for `process` must wait: a dispatch of its holds it, or an earlier request of its waits in its mailbox.
-    fn must_wait(&self, process: Option<&str>) -> bool {
-        self.kernel.host_run_waits(process)
-    }
-
-    /// Post a request that arrived while its process held a parked dispatch to that process's mailbox, admitted now,
-    /// opened and started when the mailbox runs it, so a session that ends meanwhile is revived by it (EXEC-DIST-9).
-    fn post_waiting(&self, process: Option<&str>, ticket: u64, orbital: String, request: EventRequest, caller: RequestCaller, admitted: crate::kernel::RequestSession) {
+    /// The work a request posted behind its process's hold runs once the mailbox reaches it, admitted already, opened and
+    /// started then, so a session that ends meanwhile is revived by it (EXEC-DIST-9).
+    fn waiting_work(&self, ticket: u64, orbital: String, request: EventRequest, caller: RequestCaller, admitted: crate::kernel::RequestSession) -> Box<dyn FnOnce() + Send> {
         let core = self.clone();
-        self.kernel.post_host_run(
-            process,
-            false,
-            Box::new(move || {
-                core.dispatch_stream.lock().clear();
-                let started = core.start_now(&orbital, request, caller, Some(ticket));
-                drop(admitted);
-                if !matches!(started, Ok(ServerProgress::Queued { .. })) {
-                    core.answer_ready(ticket, started);
-                }
-            }),
-        );
+        Box::new(move || {
+            core.dispatch_stream.lock().clear();
+            let started = core.start_now(&orbital, request, caller, Some(ticket));
+            drop(admitted);
+            if !matches!(started, Ok(ServerProgress::Queued { .. })) {
+                core.answer_ready(ticket, started);
+            }
+        })
     }
 
     fn resume_now(&self, flight: u64, replies: Vec<IoReply>) -> Result<ServerProgress, ServerRefusal> {
@@ -724,7 +715,7 @@ impl EmbeddedServer {
         for (trait_name, tick) in due {
             let Some(orbital) = self.kernel.tick_orbital(&trait_name, &tick) else { continue };
             let orbital = orbital.as_str();
-            let entry = FiredTick { trait_name, tick };
+            let entry = FiredTick { trait_name: trait_name.to_string(), tick: tick.to_string() };
             match by_orbital.get_mut(orbital) {
                 Some(ticks) => ticks.push(entry),
                 None => {
@@ -1022,14 +1013,24 @@ impl EmbeddedServer {
                 return Err(ServerRefusal::of(Refusal::DISPATCH_NO_REPLY, format!("a dispatch made while answering dispatch #{asker}'s host asks runs in the process that dispatch holds until this answer: it would wait on itself (EXEC-CONC-2)")));
             }
         }
-        if self.must_wait(process.as_deref()) {
+        let mut pending = Some((request, caller));
+        let ticket = std::cell::Cell::new(0);
+        let posted = self.kernel.host_run_or_post(process.as_deref(), || {
+            let (request, caller) = pending.take().expect("a start is prepared once");
             let admitted = self.kernel.host_turn(process.as_deref()).admit_or_refuse(process.as_deref(), RuntimeKernel::request_mounts(&request), caller.wire).map_err(Core::refused)?;
-            let ticket = self.next_id();
-            self.post_waiting(process.as_deref(), ticket, orbital.to_string(), request, caller, admitted);
-            self.settle_after(());
-            return Ok(ServerProgress::Queued { ticket });
-        }
-        let started = self.start_now(orbital, request, caller, None);
+            ticket.set(self.next_id());
+            Ok(self.waiting_work(ticket.get(), orbital.to_string(), request, caller, admitted))
+        });
+        let started = match (posted, pending) {
+            (Err(refusal), _) => Err(refusal),
+            (Ok(crate::kernel::owners::HostSlot::Posted), _) => Ok(ServerProgress::Queued { ticket: ticket.get() }),
+            (Ok(crate::kernel::owners::HostSlot::Free(claim)), Some((request, caller))) => {
+                let started = self.start_now(orbital, request, caller, None);
+                drop(claim);
+                started
+            }
+            (Ok(crate::kernel::owners::HostSlot::Free(_)), None) => unreachable!("a free process prepares nothing"),
+        };
         self.settle_after(started)
     }
 
@@ -1143,13 +1144,37 @@ impl EmbeddedServer {
         stream.is_some()
     }
 
-    /// Publish `item` to the clients' live windows (EXEC-DIST-9); answers the open live streams that have a frame to
+    /// Release `item` in its session's frame-version order and publish each released item to the clients' live windows (EXEC-DIST-9); answers the open live streams that have a frame to
     /// read, as a JSON array of ids.
     pub fn live_publish(&self, item_json: &str) -> Result<String, String> {
         let item: crate::effects::LiveBroadcastItem = orbital_core_base::json_value::parse_deep_json(item_json, "item_json")?;
-        let clients = self.kernel.live_publish(&item);
+        let (_, clients) = self.kernel.live_release_reaching(item);
         let ready: Vec<u64> = self.live_streams.lock().iter().filter(|(_, stream)| clients.iter().any(|client| client == stream.client())).map(|(id, _)| *id).collect();
         serde_json::to_string(&ready).map_err(|e| e.to_string())
+    }
+
+    /// [`Self::live_publish`] in frame-version order: answers `{ items, streams }`, the items the kernel released (the
+    /// ones now freed by this one included) in seal order, each published to the clients' live windows, and the ids of
+    /// the open live streams with a frame to read.
+    pub fn live_release(&self, item_json: &str) -> Result<String, String> {
+        let item: crate::effects::LiveBroadcastItem = orbital_core_base::json_value::parse_deep_json(item_json, "item_json")?;
+        let (released, clients) = self.kernel.live_release_reaching(item);
+        self.released_json(released, &clients)
+    }
+
+    /// A response with frames `delta_json` was answered straight to its asking tab: the pushes of its session waiting
+    /// behind those versions are released to the clients' live windows, in frame-version order. Answers
+    /// `{ items, streams }` as [`Self::live_release`] does.
+    pub fn live_direct_answered(&self, delta_json: &str) -> Result<String, String> {
+        let delta: crate::effects::FrameDelta = orbital_core_base::json_value::parse_deep_json(delta_json, "delta_json")?;
+        let freed = self.kernel.live_direct_answered(&delta);
+        let clients: Vec<String> = self.live_streams.lock().values().map(|stream| stream.client().to_string()).filter(|client| freed.iter().any(|item| self.kernel.live_item_reaches(item, client))).collect();
+        self.released_json(freed, &clients)
+    }
+
+    fn released_json(&self, items: Vec<crate::effects::LiveBroadcastItem>, clients: &[String]) -> Result<String, String> {
+        let streams: Vec<u64> = self.live_streams.lock().iter().filter(|(_, stream)| clients.iter().any(|client| client == stream.client())).map(|(id, _)| *id).collect();
+        serde_json::to_string(&serde_json::json!({ "items": items, "streams": streams })).map_err(|e| e.to_string())
     }
 
     /// Whether `flight` is a dispatch parked on host asks: it holds its process, so a request for that process queues
@@ -1822,6 +1847,41 @@ mod program_context_tests {
         let (third_flight, third_requests) = awaiting(answer);
         assert!(matches!(server.resume(third_flight, random_replies(third_requests)), Ok(ServerProgress::Done(_))));
         assert!(server.next().is_none());
+    }
+
+    #[test]
+    fn g_orbital_core_323b_two_racing_starts_into_one_process_both_run_and_neither_is_refused() {
+        let server = std::sync::Arc::new(asking_server());
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let racers: Vec<_> = (0..2)
+            .map(|_| {
+                let (server, barrier) = (std::sync::Arc::clone(&server), std::sync::Arc::clone(&barrier));
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    server.start("Main", asking_request())
+                })
+            })
+            .collect();
+        let answers: Vec<_> = racers.into_iter().map(|racer| racer.join().expect("a racing start does not panic")).collect();
+        assert!(answers.iter().all(|answer| answer.is_ok()), "a start was refused: {answers:?}");
+        let held = answers.iter().filter(|answer| matches!(answer, Ok(ServerProgress::Await { .. }))).count();
+        let queued = answers.iter().filter(|answer| matches!(answer, Ok(ServerProgress::Queued { .. }))).count();
+        assert_eq!((held, queued), (1, 1), "one start holds the process and the other waits behind it: {answers:?}");
+        let mut pending: Vec<(u64, Vec<PendingRequest>)> = Vec::new();
+        let mut waiting: Vec<u64> = Vec::new();
+        for answer in answers {
+            match answer {
+                Ok(ServerProgress::Await { flight, requests }) => pending.push((flight, requests)),
+                Ok(ServerProgress::Queued { ticket }) => waiting.push(ticket),
+                other => panic!("unexpected answer {other:?}"),
+            }
+        }
+        let (flight, requests) = pending.pop().expect("the holder");
+        assert!(matches!(server.resume(flight, random_replies(requests)), Ok(ServerProgress::Done(_))));
+        let (ticket, answer) = server.next().expect("the waiting start runs once the holder is done");
+        assert_eq!(ticket, waiting[0]);
+        let (second, second_requests) = awaiting(answer);
+        assert!(matches!(server.resume(second, random_replies(second_requests)), Ok(ServerProgress::Done(_))));
     }
 
     #[test]

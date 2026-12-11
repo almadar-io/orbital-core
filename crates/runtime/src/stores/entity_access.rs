@@ -973,10 +973,33 @@ pub fn check_update_write(
         && program_step
         && (changed.is_empty() || changes_only_server_fields(&changed, &policies.field_updates));
     tracing::debug!(entity, program_step, server_only, ?changed, user = ?ctx.resolve("user.id"), "persist update access");
+    let stepped;
+    let ctx = if program_step {
+        stepped = with_program_fact(ctx);
+        &stepped
+    } else {
+        ctx
+    };
     if policies.update.is_some() && !server_only {
         check_mutation_access(PersistOperation::Update, existing, policies.update.as_ref(), ctx, entity)?;
     }
     check_field_updates(existing, &changed, &policies.field_updates, program_step, ctx, entity)
+}
+
+/// EXEC-FIELD-1: the step owner travels in the step's context, so an `@update` predicate reads whether the program
+/// acts as `@user.program`; a viewer's step carries no such fact.
+fn with_program_fact(ctx: &BindingContext) -> BindingContext {
+    let mut stamped = ctx.clone();
+    let user = match &*ctx.user {
+        Value::Object(fields) => {
+            let mut map = (**fields).clone();
+            map.insert("program".into(), Value::Bool(true));
+            Value::object(map)
+        }
+        other => other.clone(),
+    };
+    stamped.set_user(user);
+    stamped
 }
 
 /// The one plan of a write: the anonymous check, the row made ([`prepare_new_row`]), the `@derived` fields, then the
@@ -1647,6 +1670,31 @@ mod tests {
         let runtime = EntityAccessPolicies::default();
         assert!(plan(&runtime, PersistOperation::Create, Existing::Absent, false).is_ok());
         assert_eq!(read_gate(Some(&runtime), "Note", ReadSite::VIEWER), ReadScope::Unscoped);
+    }
+
+    fn program_arm_policy() -> Value {
+        let arm = Value::array(vec![
+            Value::String("=".to_string().into()),
+            Value::String("@user.program".to_string().into()),
+            Value::Bool(true),
+        ]);
+        let viewer_arm = Value::array(vec![
+            Value::String("=".to_string().into()),
+            Value::String("@user.id".to_string().into()),
+            Value::String("member-1".to_string().into()),
+        ]);
+        Value::array(vec![Value::String("or".to_string().into()), arm, viewer_arm])
+    }
+
+    #[test]
+    fn an_update_predicate_reads_the_program_step_owner_as_user_program() {
+        let policies = EntityAccessPolicies { persistent: true, update: Some(program_arm_policy()), ..EntityAccessPolicies::default() };
+        let ctx = BindingContextBuilder::new().user(viewer("anonymous")).build();
+        let (existing, patch) = (row("n1", "member-2"), row("n1", "member-3"));
+        let step = check_update_write(&policies, &existing, &patch, true, WriteMode::Apply, &ctx, "Note");
+        assert!(step.is_ok(), "the program step is admitted by its own arm: {step:?}");
+        let refused = check_update_write(&policies, &existing, &patch, false, WriteMode::Apply, &ctx, "Note");
+        assert!(refused.is_err(), "control: a viewer's step carries no program fact");
     }
 
     #[test]

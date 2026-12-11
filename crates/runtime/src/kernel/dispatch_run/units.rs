@@ -743,12 +743,7 @@ impl crate::kernel::Turn<'_> {
         let (keep_composed, composed_by) = match (&result, &def) {
             (Some(result), Some(def)) => {
                 self.set_composed(&child, Some(composed_with.clone()));
-                let authored: Vec<&SExpression> =
-                    result.effect_runs.iter().map(|run| &run.effect).collect();
-                (
-                    job.keep_composed,
-                    Some(crate::callsite_capture::embedded_by_effects(def, &authored)),
-                )
+                (job.keep_composed, Some(self.composed_children(def, result)))
             }
             _ => (true, None),
         };
@@ -994,7 +989,8 @@ impl crate::kernel::Turn<'_> {
     fn send_unit_call(&self, pool: &Arc<super::owners::OwnerPool>, to: super::process::ProcessId, unit: UnitStep, creates: bool, visited: &mut DispatchVisits, scope: &UnitScope) -> super::owners::PendingCall {
         let runner = self.host_runner();
         let token = runner.as_ref().map(|runner| runner.new_token());
-        let called = CalledUnit { unit, creates, visited: std::mem::take(visited), context: self.carrier(&scope.context), token };
+        let context = self.carrier_for_item(&scope.context, unit.item.asker.as_ref(), unit.item.asker_row.as_ref());
+        let called = CalledUnit { unit, creates, visited: std::mem::take(visited), context, token };
         let pending = self.send_call(pool, to, called);
         if let (Some(runner), Some(token)) = (runner, token) {
             runner.bind(pending.slot(), token);
@@ -1019,13 +1015,14 @@ impl crate::kernel::Turn<'_> {
         scope: &UnitScope,
     ) {
         let (trait_name, event) = (item.trait_name.clone(), item.event.clone());
+        let context = self.carrier_for_item(&scope.context, item.asker.as_ref(), item.asker_row.as_ref());
         let sent = super::owners::SentUnit {
             item,
             at,
             visited: visited.clone(),
             steps: cascade.steps,
             memory: memory.clone(),
-            context: self.carrier(&scope.context),
+            context,
         };
         if pool.mail(to, super::owners::OwnerMessage::Deliver(Box::new(sent))) {
             return;
@@ -1161,7 +1158,7 @@ impl crate::kernel::Turn<'_> {
         };
         let _works_for = works_for.as_ref().filter(|_| self.thread_asker().is_none()).map(|asker| self.enter_asker(Some(Arc::clone(asker))));
         let works_row = item.asker_row.clone().or_else(|| self.thread_asker_row());
-        let _works_row = works_for.as_ref().filter(|_| self.thread_asker_row().is_none()).map(|_| self.enter_asker_row(works_row.clone()));
+        let _works_row = works_for.as_ref().filter(|_| item.asker_row.is_some() || self.thread_asker_row().is_none()).map(|_| self.enter_asker_row(works_row.clone()));
         if let Some(guard) = &item.listen_guard {
             let viewer = match self.session_user() {
                 Ok(viewer) => viewer,

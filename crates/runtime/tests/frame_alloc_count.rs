@@ -158,6 +158,24 @@ fn frame_allocation_count_is_pinned() {
     );
 }
 
+/// A host turn's birth allocates its context and nothing else: the run scratch (1568 bytes) is made only when the turn's
+/// work first writes it (G-ORBITAL-CORE-337).
+#[test]
+fn a_turn_birth_allocates_no_run_scratch() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let k = kernel(1);
+    let kernel = k.kernel();
+    drop(kernel.program_turn());
+    let before = alloc_meter::totals();
+    for _ in 0..100 {
+        drop(kernel.program_turn());
+    }
+    let spent = alloc_meter::totals();
+    let (allocs, bytes) = (spent.allocs - before.allocs, spent.bytes - before.bytes);
+    assert!(allocs <= 100, "100 turn births allocated {allocs} times: a birth allocates more than its context (G-ORBITAL-CORE-337)");
+    assert!(bytes < 100 * 1000, "100 turn births allocated {bytes} bytes: a run scratch (1568 bytes) is made at birth (G-ORBITAL-CORE-337)");
+}
+
 /// Profiling harness: `FRAME_PROFILE_SECS=10 cargo test -p orbital-core --test frame_alloc_count -- --ignored profile_loop`.
 #[test]
 #[ignore = "tool: profiles the steady-state frame loop for FRAME_PROFILE_SECS"]

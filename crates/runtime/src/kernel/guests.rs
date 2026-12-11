@@ -35,6 +35,7 @@ pub(super) fn guest_option<'a>(op: &str, args: &'a [Value]) -> Option<&'a Value>
     let options = match op {
         "program/dispatch" => args.get(2),
         "persist/read-named" => args.get(1),
+        "store/sample" => args.first(),
         "program/inputs" | "program/self" | "program/tick" => args.first(),
         _ => None,
     };
@@ -383,6 +384,28 @@ impl GuestLazy {
         self.prepare.apply(&mut program);
         self.read.lock().insert(file.to_string(), program.clone());
         Ok(program)
+    }
+}
+
+impl GuestLazy {
+    fn held(&self, held: &mut orbital_core_base::held::HeldBytes) {
+        if let LazyFrom::Carried(programs) = &self.from {
+            for (file, program) in programs {
+                held.raw(file.capacity() as u64);
+                held.serialized(program);
+            }
+        }
+        for (file, program) in self.read.lock().iter() {
+            held.raw(file.capacity() as u64);
+            held.serialized(program);
+        }
+    }
+}
+
+impl GuestSession {
+    /// The lazy programs this guest carries or has read (EXEC-COST-2).
+    pub(crate) fn held_lazy(&self, held: &mut orbital_core_base::held::HeldBytes) {
+        self.lazy.held(held);
     }
 }
 
@@ -3298,7 +3321,7 @@ impl crate::kernel::Turn<'_> {
             starts.push(outcomes.len());
             stepped_in.extend(std::iter::repeat_n(viewer.clone(), done.len()));
             outcomes.extend(done);
-            ran.push(ran_row(trait_name, tick, rows, viewer.as_deref()));
+            ran.push(ran_row(trait_name.to_string(), tick.to_string(), rows, viewer.as_deref()));
         }
         // A deadline tick's due rows fire each in the session that armed it (EXEC-TICK-9), one run per session.
         for (trait_name, tick) in deadlines {
@@ -3326,7 +3349,7 @@ impl crate::kernel::Turn<'_> {
                     .into_iter()
                     .map(|(_, row)| Value::string(if row == super::RUNTIME_SINGLETON { String::new() } else { row }))
                     .collect::<Vec<_>>();
-                ran.push(ran_row(trait_name.clone(), tick.clone(), rows, armed.as_deref()));
+                ran.push(ran_row(trait_name.to_string(), tick.to_string(), rows, armed.as_deref()));
             }
         }
         let embedded = session.route.read().embedded.clone();

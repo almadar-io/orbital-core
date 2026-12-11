@@ -75,8 +75,14 @@ pub(super) struct SessionLives {
     tables: dispatch_scope::InstanceTables,
     rows: std::sync::OnceLock<RowEntities>,
     ended: Arc<RwLock<HashMap<String, EndedSession>>>,
+    /// When each ended session was marked, in milliseconds; a mark older than the host's declared expiry is pruned.
+    ended_at: Mutex<HashMap<String, i64>>,
+    ended_expiry_ms: RwLock<Option<i64>>,
+    /// The locale each session's last request entered, the one work that session starts with no request in hand (a tick, a
+    /// completion, a repaint) reads when no `locale/set` bound one (G-CROSS-992).
+    request_locales: Mutex<HashMap<String, Arc<str>>>,
     /// Rows an ended session left waiting on a keyed ask, until the mount that revives it reads them.
-    left_waiting: Mutex<HashSet<(String, String)>>,
+    left_waiting: Mutex<HashMap<(String, String), String>>,
     /// The program's kernel once a host serves its owners: a session's scheduler is found through it.
     program: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>>,
     /// Sessions whose end was asked for and has not run yet: its message waits for the session's scheduler's turn.
@@ -116,6 +122,9 @@ impl RowEntities {
     }
 }
 
+/// How long an ended session's mark is kept when no host declares another bound (EXEC-DIST-9, G-ORBITAL-CORE-081): seven days, the longest a client may be away and still revive its session.
+pub const DEFAULT_ENDED_SESSION_EXPIRY_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
 impl SessionLives {
     pub(super) fn new(
         guests: Arc<RwLock<HashMap<String, guests::GuestSession>>>,
@@ -125,7 +134,7 @@ impl SessionLives {
         ended: Arc<RwLock<HashMap<String, EndedSession>>>,
         program: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>>,
     ) -> Self {
-        Self { lives: Mutex::new(HashMap::new()), unconnected_expiry_ms: RwLock::new(None), pending: RwLock::new(None), guests, mounts, views, tables, rows: std::sync::OnceLock::new(), ended, left_waiting: Mutex::new(HashSet::new()), program, ending: Mutex::new(HashSet::new()), ask_identities: Arc::default(), ask_calls: Arc::default() }
+        Self { lives: Mutex::new(HashMap::new()), unconnected_expiry_ms: RwLock::new(None), pending: RwLock::new(None), guests, mounts, views, tables, rows: std::sync::OnceLock::new(), ended, ended_at: Mutex::new(HashMap::new()), ended_expiry_ms: RwLock::new(Some(DEFAULT_ENDED_SESSION_EXPIRY_MS)), request_locales: Mutex::new(HashMap::new()), left_waiting: Mutex::new(HashMap::new()), program, ending: Mutex::new(HashSet::new()), ask_identities: Arc::default(), ask_calls: Arc::default() }
     }
 
     /// Link guest `handle` to the process that opened it; a program-wide guest (`None`) is linked to the program.
@@ -164,6 +173,17 @@ impl SessionLives {
     /// The keyed asks of parked dispatches holding the identity they were made as.
     pub(super) fn ask_identity_count(&self) -> usize {
         self.ask_identities.read().len()
+    }
+
+    pub(super) fn remember_request_locale(&self, session: &str, locale: &str) {
+        let mut held = self.request_locales.lock();
+        if held.get(session).is_none_or(|kept| &**kept != locale) {
+            held.insert(session.to_string(), Arc::from(locale));
+        }
+    }
+
+    pub(super) fn request_locale(&self, session: &str) -> Option<Arc<str>> {
+        self.request_locales.lock().get(session).cloned()
     }
 
     /// Ask for `session`'s end (EXEC-DIST-9): once a host serves owners it is a message to the session's scheduler, run
@@ -228,10 +248,16 @@ impl SessionLives {
                 }
             }
         });
+        self.request_locales.lock().remove(session);
         contain_end_step(session, "view record", || self.views.drop_process(&key));
         contain_end_step(session, "renders", || self.tables.renders.write().drop_process(&key));
         let now = self.program.read().as_ref().and_then(std::sync::Weak::upgrade).map_or_else(orbital_core_base::time_util::now_millis_f64, |kernel| kernel.clock_now());
         let dropped = contain_end_step(session, "instances", || dispatch_scope::drop_session_instances(&self.tables, &key, now)).unwrap_or_default();
+        contain_end_step(session, "live order", || {
+            if let Some(kernel) = self.program.read().as_ref().and_then(std::sync::Weak::upgrade) {
+                kernel.live_order.lock().remove(session);
+            }
+        });
         contain_end_step(session, "mounts", || self.mounts.write().release(&key));
         let closed_devices = contain_end_step(session, "arenas and gpu devices", || {
             self.program.read().as_ref().and_then(std::sync::Weak::upgrade).map_or_else(Vec::new, |kernel| {
@@ -245,13 +271,14 @@ impl SessionLives {
         }
         if mark {
             contain_end_step(session, "ended mark", || {
-                self.left_waiting.lock().extend(dropped.waiting);
+                self.left_waiting.lock().extend(dropped.waiting.into_iter().map(|row| (row, session.to_string())));
                 let mut held = dropped.held;
                 let mut ended = self.ended.write();
                 if let Some(before) = ended.get(session) {
                     held.extend(before.iter().map(|name| name.to_string()));
                 }
                 ended.insert(session.to_string(), held.into_iter().map(String::into_boxed_str).collect());
+                self.ended_at.lock().insert(session.to_string(), orbital_core_base::time_util::now_millis());
             });
         }
         contain_end_step(session, "dropped asks", || self.ask_calls.release_session(session));
@@ -283,7 +310,7 @@ impl SessionLives {
 
     /// Whether an ended session left `row` waiting on a keyed ask; read once, by the mount that revives it.
     pub(super) fn take_left_waiting(&self, row: &(String, String)) -> bool {
-        self.left_waiting.lock().remove(row)
+        self.left_waiting.lock().remove(row).is_some()
     }
 
     /// Whether every live stream `session` opened has dropped: its tab is gone.
@@ -330,10 +357,40 @@ impl SessionLives {
             .min()
     }
 
+    /// Drop the ended mark of every session ended longer ago than the expiry the host declared: no client can still present
+    /// it, so a request naming it is refused as one this kernel never set up. Under the lives lock, so a mount revives a
+    /// mark before it is pruned or finds it gone, never between (K4).
+    fn prune_ended(&self) {
+        let Some(expiry) = *self.ended_expiry_ms.read() else {
+            return;
+        };
+        let now = orbital_core_base::time_util::now_millis();
+        let _lives = self.lives.lock();
+        let mut stamps = self.ended_at.lock();
+        let expired: Vec<String> = stamps.iter().filter(|(_, at)| now.saturating_sub(**at) >= expiry).map(|(session, _)| session.clone()).collect();
+        if expired.is_empty() {
+            return;
+        }
+        let mut ended = self.ended.write();
+        let mut waiting = self.left_waiting.lock();
+        for session in expired {
+            stamps.remove(&session);
+            ended.remove(&session);
+            waiting.retain(|_, left_by| *left_by != session);
+        }
+    }
+
+    /// How many ended marks carry a stamp the expiry reads.
+    #[cfg(test)]
+    pub(super) fn ended_stamp_count(&self) -> usize {
+        self.ended_at.lock().len()
+    }
+
     /// Ask for the end of every quiet session (EXEC-DIST-9, EXEC-CONC-11): chosen and marked ending under the lives lock,
     /// so a request is admitted either before (it keeps the session) or after (it is refused), never between. Each end is
     /// a message to its session's scheduler; the thread that noticed the quiet waits on nothing.
     fn free_quiet(&self) {
+        self.prune_ended();
         let quiet: Vec<String> = {
             let quiet = self.quiet_now();
             let mut lives = self.lives.lock();
@@ -363,6 +420,7 @@ impl SessionLives {
                 return Err(SessionEnded::ended(client));
             }
             let ended = self.ended.write().remove(client).unwrap_or_default();
+            self.ended_at.lock().remove(client);
             ended.iter().map(|name| name.to_string()).collect()
         } else {
             if !mounting && !lives.get(client).is_some_and(|life| life.admitted) {
@@ -474,6 +532,13 @@ impl RuntimeKernel {
         self.session_lives.free_quiet();
     }
 
+    /// How long an ended session's mark is kept (K4, G-ORBITAL-CORE-081): the longest a client may be away and still
+    /// revive its session. The default is [`DEFAULT_ENDED_SESSION_EXPIRY_MS`], in force on every kernel with no host call; a host declares another, and `None` keeps every mark.
+    pub fn set_ended_session_expiry(&self, expiry: Option<std::time::Duration>) {
+        *self.session_lives.ended_expiry_ms.write() = expiry.map(|expiry| i64::try_from(expiry.as_millis()).unwrap_or(i64::MAX));
+        self.session_lives.prune_ended();
+    }
+
     /// Free every quiet session whose streams have dropped or whose unconnected expiry passed: a host calls it when
     /// work it reported pending ends, and on each tick pass.
     pub fn free_quiet_sessions(&self) {
@@ -581,6 +646,7 @@ impl std::fmt::Display for SessionEnded {
 mod tests {
     use crate::entity_source::{EntitySource, InMemoryEntityCache};
     use crate::kernel::RuntimeKernel;
+    use crate::kernel::session_life::DEFAULT_ENDED_SESSION_EXPIRY_MS;
     use orbital_core_base::effect_types::RuntimeEnvironment;
     use orbital_core_base::json_value::from_json_value;
     use orbital_core_base::value::Value;
@@ -701,6 +767,30 @@ mod tests {
         assert!(kernel.session_ended("ana"));
     }
 
+    /// An ended session leaves no push-order entry behind (EXEC-DIST-9).
+    #[test]
+    fn an_ended_session_leaves_no_live_order_entry() {
+        let kernel = program();
+        let push = |session: &str| {
+            let response: crate::effects::EventResponse = orbital_core_base::json_value::from_json_value(&json!({
+                "success": true,
+                "frames": { "session": session, "epoch": { "boot": 1, "life": 1 }, "from": 0, "to": 1, "ops": [] }
+            }))
+            .unwrap();
+            crate::effects::LiveBroadcastItem::dispatched("Main".to_string(), "Ask", "DONE", &Value::Null, "", response, session)
+        };
+        let stream = kernel.open_session_stream("ana");
+        let other = kernel.open_session_stream("ben");
+        kernel.live_release(push("ana"));
+        kernel.live_release(push("ben"));
+        assert_eq!(kernel.live_order.lock().len(), 2, "control: each session has an entry while it lives");
+        drop(stream);
+        assert!(kernel.session_ended("ana"));
+        assert!(!kernel.live_order.lock().contains_key("ana"));
+        assert!(kernel.live_order.lock().contains_key("ben"), "control: another session keeps its entry");
+        drop(other);
+    }
+
     /// A session freed on the routine path leaves no armed deadline row behind (EXEC-DIST-9, EXEC-TICK-9).
     #[test]
     fn a_quiet_session_leaves_no_armed_deadline() {
@@ -758,6 +848,83 @@ mod tests {
         assert_eq!(tombstone(&kernel, "ana"), Some(vec!["Ask".to_string()]));
         drop(stream);
         assert_eq!(tombstone(&kernel, "ana"), Some(vec!["Ask".to_string()]), "the second free emptied the ended mark");
+    }
+
+    /// An ended mark older than the expiry its host declared is pruned (K4, G-ORBITAL-CORE-081), many sessions alike.
+    #[test]
+    fn ended_marks_older_than_the_hosts_expiry_are_pruned() {
+        let kernel = program();
+        kernel.set_ended_session_expiry(Some(std::time::Duration::from_millis(40)));
+        for n in 0..50 {
+            let session = format!("s{n}");
+            ask_in(&kernel, &session);
+            kernel.free_session(&session);
+        }
+        assert_eq!(kernel.sessions.ended_sessions.read().len(), 50);
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        kernel.free_quiet_sessions();
+        assert_eq!(kernel.sessions.ended_sessions.read().len(), 0, "ended marks outlived the declared expiry");
+        assert_eq!(kernel.session_lives.ended_stamp_count(), 0);
+    }
+
+    /// A kernel no host declared an expiry for still prunes a mark older than the default bound (G-ORBITAL-CORE-081).
+    #[test]
+    fn a_kernel_with_no_declared_expiry_prunes_marks_older_than_the_default_bound() {
+        let kernel = program();
+        ask_in(&kernel, "old");
+        kernel.free_session("old");
+        ask_in(&kernel, "fresh");
+        kernel.free_session("fresh");
+        let aged = orbital_core_base::time_util::now_millis() - DEFAULT_ENDED_SESSION_EXPIRY_MS - 1;
+        kernel.session_lives.ended_at.lock().insert("old".to_string(), aged);
+        kernel.free_quiet_sessions();
+        assert!(tombstone(&kernel, "old").is_none(), "a mark past the default bound was kept");
+        assert!(tombstone(&kernel, "fresh").is_some(), "control: a recent mark is kept");
+    }
+
+    /// A row an ended session left waiting leaves with the session's mark, so sessions that never return do not pile up rows.
+    #[test]
+    fn rows_left_waiting_leave_with_the_expired_mark_of_their_session() {
+        let kernel = program();
+        ask_in(&kernel, "old");
+        kernel.free_session("old");
+        ask_in(&kernel, "fresh");
+        kernel.free_session("fresh");
+        let lives = &kernel.session_lives;
+        lives.left_waiting.lock().insert(("T".to_string(), "old-row".to_string()), "old".to_string());
+        lives.left_waiting.lock().insert(("T".to_string(), "fresh-row".to_string()), "fresh".to_string());
+        let aged = orbital_core_base::time_util::now_millis() - DEFAULT_ENDED_SESSION_EXPIRY_MS - 1;
+        lives.ended_at.lock().insert("old".to_string(), aged);
+        kernel.free_quiet_sessions();
+        assert!(!lives.take_left_waiting(&("T".to_string(), "old-row".to_string())), "the expired session's row is gone");
+        assert!(lives.take_left_waiting(&("T".to_string(), "fresh-row".to_string())), "control: a recent session keeps its row");
+    }
+
+    /// Control: with the expiry declared off every mark stays.
+    #[test]
+    fn control_ended_marks_stay_when_the_host_declares_no_expiry() {
+        let kernel = program();
+        kernel.set_ended_session_expiry(None);
+        ask_in(&kernel, "ana");
+        kernel.free_session("ana");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        kernel.free_quiet_sessions();
+        assert!(tombstone(&kernel, "ana").is_some());
+    }
+
+    /// Work a session starts with no request in hand reads the locale its last request entered (G-CROSS-992).
+    #[test]
+    fn a_session_with_no_bound_locale_starts_later_work_in_its_last_requests_locale() {
+        let kernel = program();
+        {
+            let turn = kernel.host_turn(Some("ana"));
+            let _locale = turn.enter_locale(Some("ar")).expect("a program declaring no locales accepts any");
+        }
+        assert_eq!(kernel.host_turn(Some("ana")).stamp_locale().as_deref(), Some("ar"), "later work in the session lost the request's locale");
+        assert_eq!(kernel.host_turn(Some("bo")).stamp_locale(), None, "control: another session reads none of it");
+        assert_eq!(kernel.program_turn().stamp_locale(), None, "control: the program session reads none of it");
+        kernel.session_lives.end("ana", true);
+        assert_eq!(kernel.host_turn(Some("ana")).stamp_locale(), None, "the ended session kept its locale");
     }
 
     fn arena_in(kernel: &RuntimeKernel, session: Option<&str>) {

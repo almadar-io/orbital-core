@@ -192,6 +192,8 @@ pub struct BindingContext {
     catalogs: Arc<HashMap<String, Arc<HashMap<String, String>>>>,
     /// Every entity the program declares, by name, for `entity/relations`.
     entity_definitions: Arc<HashMap<String, Arc<orbital_core_base::schema::types::EntityDefinition>>>,
+    /// Each `tree/fold` declaration text the program writes, parsed once when the program registered.
+    fold_definitions: Arc<HashMap<String, Arc<orbital_core_base::schema::types::FieldDefinition>>>,
     /// `@event`: the delivery being processed (`delivery_record_value`, Runtime Spec Clause 5.5).
     pub event: Arc<Value>,
     /// `@prevEvents`: deliveries this trait already received this dispatch.
@@ -254,6 +256,10 @@ impl Default for BindingContext {
             },
             entity_definitions: {
                 static EMPTY: orbital_core_base::sync::OnceLock<Arc<HashMap<String, Arc<orbital_core_base::schema::types::EntityDefinition>>>> = orbital_core_base::sync::OnceLock::new();
+                Arc::clone(EMPTY.get_or_init(Arc::default))
+            },
+            fold_definitions: {
+                static EMPTY: orbital_core_base::sync::OnceLock<Arc<HashMap<String, Arc<orbital_core_base::schema::types::FieldDefinition>>>> = orbital_core_base::sync::OnceLock::new();
                 Arc::clone(EMPTY.get_or_init(Arc::default))
             },
             event: null(),
@@ -626,6 +632,20 @@ impl BindingContext {
         self
     }
 
+    /// Set the `tree/fold` declarations the program wrote, shared as the kernel's program snapshot holds them.
+    pub fn set_fold_definitions(
+        &mut self,
+        definitions: Arc<HashMap<String, Arc<orbital_core_base::schema::types::FieldDefinition>>>,
+    ) -> &mut Self {
+        self.fold_definitions = definitions;
+        self
+    }
+
+    /// The parsed declaration of a `tree/fold` whose written declaration is `text`, when the program registered it.
+    pub fn fold_definition(&self, text: &str) -> Option<Arc<orbital_core_base::schema::types::FieldDefinition>> {
+        self.fold_definitions.get(text).cloned()
+    }
+
     /// The declared entity named `name`, if the program declares one.
     pub fn entity_definition(&self, name: &str) -> Option<&orbital_core_base::schema::types::EntityDefinition> {
         self.entity_definitions.get(name).map(|d| d.as_ref())
@@ -703,6 +723,7 @@ impl BindingContext {
             messages: Arc::clone(&self.messages),
             catalogs: Arc::clone(&self.catalogs),
             entity_definitions: Arc::clone(&self.entity_definitions),
+            fold_definitions: Arc::clone(&self.fold_definitions),
             event: self.event.clone(),
             callsite_payload: self.callsite_payload.clone(),
             prev_events: self.prev_events.clone(),
@@ -782,6 +803,36 @@ impl BindingContext {
         if self.linear.as_ref().is_some_and(|l| l.name == name) {
             self.linear = None;
         }
+    }
+
+    /// [`Self::set_linear_local`] / [`Self::set_moving_local`] for the next step of a loop that keeps this context: the
+    /// slot this context already holds is refilled and its read counts reset, so a step builds no new one. A slot some
+    /// other context still holds, or another kind of slot, is replaced as the setters do.
+    pub(crate) fn rebind_linear(&mut self, name: &str, value: Value, moves: Option<&[(String, usize)]>) {
+        if let Some(linear) = self.linear.as_mut().and_then(Arc::get_mut) {
+            let counts_fit = match (&mut linear.moves, moves) {
+                (None, None) => true,
+                (Some(held), Some(fresh)) => {
+                    let held = held.get_mut().unwrap_or_else(|e| e.into_inner());
+                    let fits = held.len() == fresh.len() && held.iter().zip(fresh).all(|(h, f)| h.0 == f.0);
+                    if fits {
+                        for (h, f) in held.iter_mut().zip(fresh) {
+                            h.1 = f.1;
+                        }
+                    }
+                    fits
+                }
+                _ => false,
+            };
+            if counts_fit && linear.name == name {
+                *linear.slot.get_mut().unwrap_or_else(|e| e.into_inner()) = Some(value);
+                return;
+            }
+        }
+        match moves {
+            Some(moves) => self.set_moving_local(name, value, moves.to_vec()),
+            None => self.set_linear_local(name, value),
+        };
     }
 
     /// A read of the linear local `name` at `rest` ([`LinearLocal::read`]).

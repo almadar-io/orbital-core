@@ -3729,7 +3729,7 @@ fn row_fits_accepts_a_declaration_the_stored_rows_still_fit() {
         { "name": "note", "type": "string" },
         { "name": "reason", "type": "string" }
     ]));
-    assert_eq!(row_fits(stored, declared), serde_json::json!({ "fits": true, "misfits": [] }));
+    assert_eq!(row_fits(stored, declared), serde_json::json!({ "fits": true, "misfits": [], "changed": [] }));
 }
 
 #[test]
@@ -3779,7 +3779,14 @@ fn row_fits_names_a_new_required_field_with_no_default() {
 fn control_row_fits_accepts_a_safe_widening() {
     let stored = store_entity(serde_json::json!([{ "name": "count", "type": "int", "required": true }]));
     let declared = store_entity(serde_json::json!([{ "name": "count", "type": "number", "required": true }]));
-    assert_eq!(row_fits(stored, declared), serde_json::json!({ "fits": true, "misfits": [] }));
+    assert_eq!(
+        row_fits(stored, declared),
+        serde_json::json!({ "fits": true, "misfits": [], "changed": [{
+            "entity": "Leave", "field": "count",
+            "from": "{\"name\":\"count\",\"type\":\"int\",\"required\":true}",
+            "to": "{\"name\":\"count\",\"type\":\"number\",\"required\":true}"
+        }] })
+    );
 }
 
 #[test]
@@ -3791,7 +3798,7 @@ fn control_row_fits_leaves_runtime_entities_and_a_removed_optional_field_alone()
     let dropped_optional = store_entity(serde_json::json!([{ "name": "id", "type": "string", "required": true }]));
     assert_eq!(
         row_fits(stored, dropped_optional),
-        serde_json::json!({ "fits": true, "misfits": [] })
+        serde_json::json!({ "fits": true, "misfits": [], "changed": [] })
     );
     let runtime = |fields: serde_json::Value| store_entity_as("runtime", fields);
     assert_eq!(
@@ -3799,8 +3806,33 @@ fn control_row_fits_leaves_runtime_entities_and_a_removed_optional_field_alone()
             runtime(serde_json::json!([{ "name": "startDate", "type": "datetime", "required": true }])),
             runtime(serde_json::json!([{ "name": "startDate", "type": "date", "required": true }]))
         ),
-        serde_json::json!({ "fits": true, "misfits": [] })
+        serde_json::json!({ "fits": true, "misfits": [], "changed": [] })
     );
+}
+
+#[test]
+fn row_fits_lists_every_persistent_field_whose_type_or_values_changed_misfit_or_not() {
+    let stored = store_entity(serde_json::json!([
+        { "name": "id", "type": "string", "required": true },
+        { "name": "days", "type": "int" },
+        { "name": "kind", "type": "enum", "values": ["a", "b"] },
+        { "name": "note", "type": "string" }
+    ]));
+    let declared = store_entity(serde_json::json!([
+        { "name": "id", "type": "string", "required": true },
+        { "name": "days", "type": "number" },
+        { "name": "kind", "type": "enum", "values": ["a"] },
+        { "name": "note", "type": "string" }
+    ]));
+    let answer = row_fits(stored, declared);
+    let changed: Vec<(String, String)> = answer["changed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["entity"].as_str().unwrap().to_string(), c["field"].as_str().unwrap().to_string()))
+        .collect();
+    assert_eq!(changed, vec![("Leave".to_string(), "days".to_string()), ("Leave".to_string(), "kind".to_string())]);
+    assert_eq!(answer["fits"], serde_json::json!(false), "the narrowed enum is a misfit, the widening int is only a change: {answer}");
 }
 
 #[test]

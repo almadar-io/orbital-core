@@ -739,6 +739,13 @@ pub struct Requester {
 }
 
 impl Requester {
+    /// The requester of a dispatch `session`'s client made, for a host crate's tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_client(session: &str) -> Self {
+        let context = crate::kernel::viewer_dispatch::RunContext::detached().in_session(Some(Arc::from(session)));
+        Requester { client_id: Some(session.to_string()), context: Arc::new(context), ..Requester::default() }
+    }
+
     /// The requester of work no viewer and no awaiting dispatch asked for.
     fn detached() -> Self {
         Requester { context: Arc::new(crate::kernel::viewer_dispatch::RunContext::detached()), ..Requester::default() }
@@ -2587,7 +2594,6 @@ mod tests {
     // G-CROSS-848: a page trait the viewer runs in a row (a page opened on a route's entity) is the instance the completion
     // steps, not a fresh singleton one.
     #[test]
-    #[ignore = "G-CROSS-848: program-session deliveries run in the viewer dispatch's run, whose context does not carry the asker row"]
     fn a_program_wide_completion_steps_the_askers_row_keyed_instance_of_a_page_trait() {
         let (sink, kernel, ran, deferred) = panel_seen_sink();
         let key = upload_asked_on(&kernel, &deferred, Some("n1"));
@@ -2598,7 +2604,6 @@ mod tests {
 
     // With two rows of the page trait held, the row the ask was made from is the one the completion steps.
     #[test]
-    #[ignore = "G-CROSS-848: program-session deliveries run in the viewer dispatch's run, whose context does not carry the asker row"]
     fn a_program_wide_completion_steps_the_row_the_ask_was_made_from_when_the_viewer_holds_two() {
         for (from, want) in [("n1", "image"), ("n2", "video")] {
             let (sink, kernel, ran, deferred) = panel_seen_sink();
@@ -2607,6 +2612,17 @@ mod tests {
             let seen = ran.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
             assert_eq!(seen, vec![Value::string(want.to_string())], "the completion stepped the row {from} asked from");
         }
+    }
+
+    #[test]
+    fn control_a_row_ask_leaves_the_program_sessions_page_trait_unstepped() {
+        let (sink, kernel, ran, deferred) = panel_seen_sink();
+        let key = upload_asked_in_rows(&kernel, &deferred, &[("n1", "image")], "n1");
+        complete_bg(&sink, key);
+        ran.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
+        let program_panel = kernel.program_turn().snapshot_trait("Panel", None);
+        let entity = serde_json::to_value(&program_panel.entity).expect("an entity");
+        assert_ne!(entity["seen"], serde_json::json!("image"), "the program session's Panel was not the one stepped: {entity}");
     }
 
     #[test]

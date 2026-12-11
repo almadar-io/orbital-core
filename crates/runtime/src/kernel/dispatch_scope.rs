@@ -90,12 +90,15 @@ pub(super) struct FrameLife {
     pub(super) held: Vec<String>,
 }
 
+/// A deadline tick's `(trait, tick)` names, shared with every pass that reads them.
+pub(super) type TickKey = (orbital_core_base::value::Shared<String>, orbital_core_base::value::Shared<String>);
+
 /// The deadline ticks a process armed: `(trait, tick)` to each armed `(state entity, entity id)` and its due instant.
 #[derive(Default)]
 pub(super) struct ArmedDeadlines {
-    pub(super) rows: std::collections::BTreeMap<(String, String), std::collections::BTreeMap<(String, String), f64>>,
+    pub(super) rows: std::collections::BTreeMap<TickKey, std::collections::BTreeMap<(String, String), f64>>,
     /// The instant each row last fired at: a row fires once per instant, so it re-arms only for another one.
-    pub(super) fired: std::collections::BTreeMap<(String, String, (String, String)), f64>,
+    pub(super) fired: std::collections::BTreeMap<(orbital_core_base::value::Shared<String>, orbital_core_base::value::Shared<String>, (String, String)), f64>,
     /// The viewer a program-session row was armed for, by `(trait, row)`: its tick fires working for that viewer, as a
     /// completion does (EXEC-FIELD-3).
     pub(super) armed_for: std::collections::BTreeMap<(String, (String, String)), Arc<str>>,
@@ -179,7 +182,7 @@ pub(super) struct ProcessRecords {
     /// The processes that may hold a row armed on each deadline tick: every one that does, and perhaps some emptied since
     /// (pruned when a take finds them empty or their record goes). Written under the record's lock, after it, so the
     /// lock order is the table, a record, then this; a reader copies it out before it locks a record.
-    armed_by: RwLock<HashMap<(String, String), std::collections::HashSet<ProcessKey>>>,
+    armed_by: RwLock<HashMap<TickKey, std::collections::HashSet<ProcessKey>>>,
     /// The processes whose record holds each fact the whole-table reads look for. Written under the record's lock, after
     /// it (the same order as `armed_by`); a reader copies it out before it locks a record.
     facts: RwLock<FactIndex>,
@@ -731,7 +734,8 @@ impl ProcessRecords {
     pub(super) fn rearm_deadline(&self, session: &SessionKey, trait_name: &str, tick: &str, row: (String, String), due: Option<f64>) {
         let arm = |record: &mut ProcessState| {
             let deadlines = &mut record.deadlines;
-            let fired_key = (trait_name.to_string(), tick.to_string(), row.clone());
+            let slot: TickKey = (trait_name.into(), tick.into());
+            let fired_key = (slot.0.clone(), slot.1.clone(), row.clone());
             let due = match (due, deadlines.fired.get(&fired_key).copied()) {
                 (Some(at), Some(last)) if at == last => None,
                 (due, _) => {
@@ -739,7 +743,6 @@ impl ProcessRecords {
                     due
                 }
             };
-            let slot = (trait_name.to_string(), tick.to_string());
             match due {
                 Some(due) => {
                     deadlines.rows.entry(slot.clone()).or_default().insert(row.clone(), due);
@@ -786,7 +789,7 @@ impl ProcessRecords {
 
     /// Takes the rows of `tick` due by `now` off every process's table, each recorded as fired at its instant.
     pub(super) fn take_due_deadlines(&self, trait_name: &str, tick: &str, now: f64) -> Vec<(ProcessKey, (String, String))> {
-        let key = (trait_name.to_string(), tick.to_string());
+        let key: TickKey = (trait_name.into(), tick.into());
         let mut taken = Vec::new();
         for session in self.armed_on(&key) {
             self.write_existing(session.key_ref(), |record| {
@@ -811,7 +814,7 @@ impl ProcessRecords {
     }
 
     /// The deadline ticks some process has a row due for by `now`.
-    pub(super) fn due_deadline_ticks(&self, now: f64) -> std::collections::BTreeSet<(String, String)> {
+    pub(super) fn due_deadline_ticks(&self, now: f64) -> std::collections::BTreeSet<TickKey> {
         let mut ticks = std::collections::BTreeSet::new();
         for (key, session) in self.armed_index() {
             if ticks.contains(&key) {
@@ -826,8 +829,8 @@ impl ProcessRecords {
     }
 
     /// The earliest instant each deadline tick has a row due, over every process.
-    pub(super) fn next_deadlines(&self) -> std::collections::BTreeMap<(String, String), f64> {
-        let mut next: std::collections::BTreeMap<(String, String), f64> = std::collections::BTreeMap::new();
+    pub(super) fn next_deadlines(&self) -> std::collections::BTreeMap<TickKey, f64> {
+        let mut next: std::collections::BTreeMap<TickKey, f64> = std::collections::BTreeMap::new();
         for (key, session) in self.armed_index() {
             let soonest = self.read_at(session.key_ref(), |record| record.deadlines.rows.get(&key).and_then(|armed| armed.values().copied().reduce(f64::min))).flatten();
             let Some(soonest) = soonest else { continue };
@@ -838,12 +841,12 @@ impl ProcessRecords {
     }
 
     /// The processes that may hold a row armed on `key`, copied out of the index.
-    fn armed_on(&self, key: &(String, String)) -> Vec<ProcessKey> {
+    fn armed_on(&self, key: &TickKey) -> Vec<ProcessKey> {
         self.armed_by.read().get(key).map(|set| set.iter().cloned().collect()).unwrap_or_default()
     }
 
     /// Every `(tick, process)` pair of the index, copied out.
-    fn armed_index(&self) -> Vec<((String, String), ProcessKey)> {
+    fn armed_index(&self) -> Vec<(TickKey, ProcessKey)> {
         self.armed_by.read().iter().flat_map(|(key, set)| set.iter().map(move |process| (key.clone(), process.clone()))).collect()
     }
 
@@ -1750,13 +1753,13 @@ mod deadline_index_tests {
         let records = ProcessRecords::default();
         armed(&records, "a", "r1", 10.0);
         armed(&records, "b", "r2", 30.0);
-        assert_eq!(records.next_deadlines().get(&("Line".to_string(), "due".to_string())), Some(&10.0));
+        assert_eq!(records.next_deadlines().get(&TickKey::from((orbital_core_base::value::Shared::from("Line"), orbital_core_base::value::Shared::from("due")))), Some(&10.0));
         assert_eq!(records.take_due_deadlines("Line", "due", 20.0).len(), 1);
         assert!(records.take_due_deadlines("Line", "due", 20.0).is_empty(), "a row fires once per instant");
         assert_eq!(records.take_due_deadlines("Line", "due", 40.0).len(), 1);
         assert!(records.due_deadline_ticks(50.0).is_empty());
         armed(&records, "a", "r3", 60.0);
-        assert_eq!(records.next_deadlines().get(&("Line".to_string(), "due".to_string())), Some(&60.0), "a process emptied once is armed again");
+        assert_eq!(records.next_deadlines().get(&TickKey::from((orbital_core_base::value::Shared::from("Line"), orbital_core_base::value::Shared::from("due")))), Some(&60.0), "a process emptied once is armed again");
     }
 }
 
@@ -1844,6 +1847,60 @@ mod fact_index_tests {
         records.fact_visits.store(0, SeqCst);
         records.end_deferred_of_keys(&["k1"]);
         assert_eq!(records.fact_visits.load(SeqCst), 0, "a record emptied of asks stayed indexed");
+    }
+
+    fn fact_views_kernel() -> Arc<RuntimeKernel> {
+        let store = Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn crate::entity_source::EntitySource>;
+        let kernel = RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store, Default::default());
+        let machine = serde_json::json!({ "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "NOOP" }] });
+        let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({
+            "name": "views", "typeContractVersion": 1, "orbitals": [{
+                "name": "Ui",
+                "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [
+                    { "name": "View", "linkedEntity": "Note", "stateMachine": machine },
+                    { "name": "Other", "linkedEntity": "Note", "stateMachine": machine }
+                ]
+            }]
+        }))
+        .unwrap();
+        kernel.register_schema(schema).unwrap();
+        kernel
+    }
+
+    fn hold_in_row(kernel: &RuntimeKernel, trait_name: &str, row: &str) {
+        let trait_def = kernel.program().trait_definitions[trait_name].clone();
+        kernel.records.write_key(&ProcessKey::row("Owner", row), |record| {
+            record.states.get_or_create_state(&trait_def, Some(row), 0).expect("the instance is made");
+        });
+    }
+
+    #[test]
+    fn an_instance_listing_and_drop_lock_only_the_records_that_hold_an_instance() {
+        let kernel = fact_views_kernel();
+        for i in 0..40 {
+            kernel.host_turn(Some(&format!("tab-{i}"))).create_instance("View", RUNTIME_SINGLETON, 0).expect("the instance is made");
+        }
+        for i in 0..50 {
+            kernel.records.write_key(&ProcessKey::row("Owner", &format!("idle{i}")), |record| record.removed_rows.push("x".to_string()));
+        }
+        hold_in_row(&kernel, "View", "v1");
+        hold_in_row(&kernel, "View", "v2");
+        for row in ["o1", "o2", "o3"] {
+            hold_in_row(&kernel, "Other", row);
+        }
+        kernel.records.fact_visits.store(0, SeqCst);
+        let listed = kernel.records.instances_of(&SessionKey::Program, "View");
+        assert_eq!(listed.len(), 2, "the program lists the View instances its keyed rows hold");
+        assert_eq!(kernel.records.fact_visits.load(SeqCst), 5, "a listing locked records holding no instance, or the sessions the program does not own");
+        kernel.records.fact_visits.store(0, SeqCst);
+        kernel.records.drop_instances_of_traits(&SessionKey::Program, &["View".to_string()]);
+        assert_eq!(kernel.records.fact_visits.load(SeqCst), 5, "a drop locked records holding no instance");
+        assert!(kernel.records.instances_of(&SessionKey::Program, "View").is_empty(), "control: the dropped instances are gone");
+        kernel.records.fact_visits.store(0, SeqCst);
+        assert_eq!(kernel.records.instances_of(&SessionKey::Program, "Other").len(), 3, "control: another trait's instances stay");
+        assert_eq!(kernel.records.fact_visits.load(SeqCst), 3, "a record emptied by the drop stayed indexed");
+        assert_eq!(kernel.records.instances_of(&SessionKey::viewer("tab-7").expect("an ordinary viewer id"), "View").len(), 1, "control: a session lists its own instance");
     }
 
     #[test]

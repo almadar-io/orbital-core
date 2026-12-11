@@ -132,3 +132,11 @@ fn a_fold_body_that_is_the_bare_accumulator_answers_it_and_costs_what_a_read_ins
     let (bare, inside) = (allocs_of(json!("@acc")), allocs_of(json!(["if", false, 1, "@acc"])));
     assert!(bare < inside * 3, "a bare accumulator body allocated {bare} times against {inside} for the same read inside an if (G-ORBITAL-CORE-220)");
 }
+
+#[test]
+fn a_bare_accumulator_body_allocates_no_more_per_step_than_a_read_inside_an_if() {
+    allocs_of(json!("@acc"));
+    let (bare, inside) = (allocs_of(json!("@acc")), allocs_of(json!(["if", false, 1, "@acc"])));
+    assert!(bare <= inside, "a bare accumulator body allocated {bare} times against {inside} inside an if (G-ORBITAL-CORE-220)");
+    assert_eq!(eval(json!(["array/reduce", ["array/range", 3], 5, ["fn", ["acc", "acc"], "@acc"]])).as_f64(), Some(2.0), "a second parameter named like the first shadows it, so the body reads the element");
+}

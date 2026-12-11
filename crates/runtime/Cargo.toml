@@ -42,6 +42,7 @@ ts-rs = { version = "12.0.1", optional = true, features = ["no-serde-warnings"] 
 
 [features]
 default = ["std", "wire-drivers"]
+test-support = []
 std = [
     "orbital-core-base/std",
     "orbital-core-eval/std",

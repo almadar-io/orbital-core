@@ -175,6 +175,29 @@ pub struct ClientCore {
     next_await_token: u64,
     awaiting_motion: Option<std::time::Duration>,
     ticks_started: web_time::Instant,
+    on_screen_reported: HashMap<String, bool>,
+}
+
+/// The traits whose output decides `trait_name`'s presence: itself, or every trait sharing its `[shared]` entity's frame.
+pub fn presence_group(surfaces: &[(String, bool, String)], trait_name: &str) -> Vec<String> {
+    match surfaces.iter().find(|(name, _, _)| name == trait_name) {
+        Some((_, true, frame_key)) => surfaces.iter().filter(|(_, _, key)| key == frame_key).map(|(name, _, _)| name.clone()).collect(),
+        _ => vec![trait_name.to_string()],
+    }
+}
+
+/// Off screen only when some member of `group` has painted output and none of it is visible; a group with no painted
+/// output counts as on screen.
+pub fn group_on_screen(group: &[String], rendered: &HashMap<String, bool>) -> bool {
+    let mut painted = false;
+    for member in group {
+        match rendered.get(member) {
+            Some(true) => return true,
+            Some(false) => painted = true,
+            None => {}
+        }
+    }
+    !painted
 }
 
 /// What an input posted to the port was, for painting its outs.
@@ -271,6 +294,7 @@ impl ClientCore {
             next_await_token: 0,
             awaiting_motion: None,
             ticks_started: web_time::Instant::now(),
+            on_screen_reported: HashMap::new(),
         };
         match driver {
             Ok(driver) => {
@@ -354,16 +378,53 @@ impl ClientCore {
         Some(number)
     }
 
-    /// Open the kernel's first page (EXEC-ENDPOINT-3), or the page at `path` when the host was opened at one, and start
-    /// the live stream when the host has one. Every trait is reported on screen: this host reads no viewport (EXEC-TICK-4).
-    pub fn start(&mut self, path: Option<&str>) {
-        let traits: Vec<String> = self
-            .schema
+    fn trait_names(&self) -> Vec<String> {
+        self.schema
             .orbitals
             .iter()
             .flat_map(|orbital| orbital.traits.iter().filter_map(|t| t.trait_name().map(str::to_string)))
-            .collect();
-        for trait_name in traits {
+            .collect()
+    }
+
+    /// `(name, shared, frame key)` of every registered trait, as the kernel's program surface answers them.
+    fn presence_surfaces(&self) -> Vec<(String, bool, String)> {
+        let Some(kernel) = self.kernel() else { return Vec::new() };
+        let Ok(surface) = kernel.embedded().contract_query(crate::kernel::contract_query::ContractQuery::ProgramSurface) else {
+            return Vec::new();
+        };
+        let Some(traits) = surface.get("traits").and_then(serde_json::Value::as_array) else { return Vec::new() };
+        traits
+            .iter()
+            .filter_map(|entry| {
+                let name = entry.get("name")?.as_str()?.to_string();
+                let shared = entry.get("shared").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                let frame_key = entry.get("frameKey")?.as_str()?.to_string();
+                Some((name, shared, frame_key))
+            })
+            .collect()
+    }
+
+    /// The host's report of which traits' output is near the viewport: `rendered` holds a trait only while it has
+    /// elements painted, and says whether any is visible. Each trait's group (itself, or every trait sharing its
+    /// `[shared]` frame) decides, and a change posts [`ClientIn::OnScreen`] for that trait (the web's `presenceGroup`).
+    pub fn report_presence(&mut self, rendered: &HashMap<String, bool>) {
+        let surfaces = self.presence_surfaces();
+        for trait_name in self.trait_names() {
+            let group = presence_group(&surfaces, &trait_name);
+            let on_screen = group_on_screen(&group, rendered);
+            if self.on_screen_reported.get(&trait_name) == Some(&on_screen) {
+                continue;
+            }
+            self.on_screen_reported.insert(trait_name.clone(), on_screen);
+            self.post(ClientIn::OnScreen { trait_name, on_screen });
+        }
+    }
+
+    /// Open the kernel's first page (EXEC-ENDPOINT-3), or the page at `path` when the host was opened at one, and start
+    /// the live stream when the host has one. Every trait is reported on screen: this host reads no viewport (EXEC-TICK-4).
+    pub fn start(&mut self, path: Option<&str>) {
+        for trait_name in self.trait_names() {
+            self.on_screen_reported.insert(trait_name.clone(), true);
             self.post(ClientIn::OnScreen { trait_name, on_screen: true });
         }
         if self.driver.as_ref().is_some_and(PortDriver::feeds) {

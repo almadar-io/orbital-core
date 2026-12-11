@@ -305,6 +305,7 @@ impl RuntimeKernel {
                 }
             }
         }
+        register_fold_definitions(&mut next.fold_definitions, &schema)?;
         let expected: Vec<&orbital_core_base::schema::ExpectDeclaration> = schema
             .orbitals
             .iter()
@@ -579,6 +580,7 @@ impl RuntimeKernel {
             entity_policies: Arc::clone(&parent.entity_policies),
             identity_fields: Arc::clone(&parent.identity_fields),
             entity_definitions: Arc::clone(&parent.entity_definitions),
+            fold_definitions: Arc::clone(&parent.fold_definitions),
             entity_defaults: Arc::clone(&parent.entity_defaults),
             ..ProgramSnapshot::default()
         });
@@ -633,6 +635,7 @@ impl RuntimeKernel {
         Self::register_sealed_emit_fields(next, &trait_def);
         let scan = super::callsite_capture::scan(&trait_def);
         Arc::make_mut(&mut next.embedded_trait_refs).insert(trait_def.name.clone(), Arc::new(scan.refs.clone()));
+        Arc::make_mut(&mut next.gated_embeds).insert(trait_def.name.clone(), Arc::new(scan.gated.clone()));
         Arc::make_mut(&mut next.trait_definitions).insert(trait_def.name.clone(), trait_def);
         scan
     }
@@ -951,4 +954,40 @@ mod re_registration_tests {
         assert!(matches!(down, Down::ReRegistered(_)), "ended as {down:?}");
         assert!(down.contains("registered again"), "{down}");
     }
+}
+
+/// Parse each `tree/fold` declaration the registering schema writes into the snapshot's table, once per text, orbital by
+/// orbital so the transient JSON form of one orbital is all that is held at a time.
+fn register_fold_definitions(
+    table: &mut Arc<std::collections::HashMap<String, Arc<orbital_core_base::schema::types::FieldDefinition>>>,
+    schema: &OrbitalSchema,
+) -> Result<(), KernelError> {
+    fn collect(node: &serde_json::Value, found: &mut Vec<String>) {
+        match node {
+            serde_json::Value::Array(items) => {
+                if items.first().and_then(serde_json::Value::as_str) == Some("tree/fold") {
+                    if let Some(text) = items.get(4).and_then(serde_json::Value::as_str) {
+                        found.push(text.to_string());
+                    }
+                }
+                items.iter().for_each(|item| collect(item, found));
+            }
+            serde_json::Value::Object(fields) => fields.values().for_each(|item| collect(item, found)),
+            _ => {}
+        }
+    }
+    for orbital in &schema.orbitals {
+        let json = serde_json::to_value(orbital).map_err(|e| KernelError::Internal(e.to_string()))?;
+        let mut found = Vec::new();
+        collect(&json, &mut found);
+        for text in found {
+            if table.contains_key(&text) {
+                continue;
+            }
+            let parsed = orbital_core_eval::evaluator::operators::tree::parse_definition(&text)
+                .map_err(|e| KernelError::Internal(e.to_string()))?;
+            Arc::make_mut(table).insert(text, parsed);
+        }
+    }
+    Ok(())
 }

@@ -511,6 +511,8 @@ pub struct RuntimeKernel {
     sessions: Sessions,
     /// Each client session's live streams and running requests, and what freeing one drops (EXEC-DIST-9).
     session_lives: Arc<session_life::SessionLives>,
+    /// Each session's push order by frame version, for the live broadcast (EXEC-DIST-9).
+    live_order: Arc<orbital_core_base::sync::Mutex<std::collections::HashMap<String, live::SessionOrder>>>,
     /// Which traits each client has mounted: the mount-scoped ticks a server-role kernel runs (EXEC-TICK-4).
     mount_ledger: Arc<RwLock<mount_ledger::MountLedger>>,
     /// Each session's client view record: the frames last sent and a version (K5).
@@ -625,6 +627,8 @@ pub(crate) struct ProvisionalCommit {
     pub(crate) entity_id: String,
     pub(crate) from: TraitState,
     pub(crate) to: String,
+    /// The `@entity` the step read: its replay reads it again, whatever another dispatch wrote meanwhile (G-CROSS-1146).
+    pub(crate) entity_before: SharedEntity,
     /// The process whose record holds the instance: the one the step committed in.
     pub(super) process: Option<ProcessKey>,
 }
@@ -867,6 +871,7 @@ impl RuntimeKernel {
                 ended_sessions,
             },
             session_lives,
+            live_order: Arc::default(),
             mount_ledger,
             view_records,
             inbound_views: Arc::default(),
@@ -941,6 +946,11 @@ impl RuntimeKernel {
             .store(record, std::sync::atomic::Ordering::Relaxed);
     }
 
+    #[cfg(test)]
+    pub(crate) fn records_entity_after(&self) -> bool {
+        self.settings.record_entity_after.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Carry each executed hop's effects on an answer's `transitions`. Off by default: the client fold and a guest's
     /// moves read only which trait ran which event from which state, and a boot's effects can run to tens of MB (P-049).
     pub fn set_hop_effects(&self, carry: bool) {
@@ -992,7 +1002,9 @@ impl RuntimeKernel {
 
     /// The bytes each of this kernel's tables holds (EXEC-COST-2).
     pub fn held_bytes(&self) -> HeldTables {
-        self.held_into(&mut orbital_core_base::held::HeldBytes::default())
+        let mut tables = self.held_into(&mut orbital_core_base::held::HeldBytes::default());
+        tables.host = self.io.substrate_held();
+        tables
     }
 
     fn held_into(&self, held: &mut orbital_core_base::held::HeldBytes) -> HeldTables {
@@ -1008,15 +1020,21 @@ impl RuntimeKernel {
         });
         let frames = held.since(start);
         let start = held.bytes();
+        for schema in self.program().schemas.values() {
+            held.program(schema);
+        }
+        let program = held.since(start);
+        let start = held.bytes();
         for guest in self.guests.read().values() {
             guest.kernel.held_into(held);
+            guest.held_lazy(held);
             if let Some(source) = &guest.source {
                 source.held(held);
             }
         }
         let guests = held.since(start);
         let arenas = self.mem.read().held_bytes();
-        HeldTables { rows, frames, guests, arenas }
+        HeldTables { rows, frames, program, guests, arenas, host: 0 }
     }
 
     /// Get runtime statistics.
@@ -1527,8 +1545,11 @@ orbital_core_base::kernel_local! {
 pub struct HeldTables {
     pub rows: u64,
     pub frames: u64,
+    pub program: u64,
     pub guests: u64,
     pub arenas: u64,
+    /// What the substrate host keeps outside the kernel (its reopen cache of resolved programs); the same for every kernel of the process.
+    pub host: u64,
 }
 
 /// An open cost scope on this thread; scopes nest and the last one out closes it.

@@ -383,6 +383,7 @@
     "foreignKey": "foreignKey",
     "formPattern": "formPattern",
     "formatLocale": "formatLocale",
+    "currency": "currency",
     "forwardedFrom": "forwardedFrom",
     "from": "from",
     "fs": "fs",

@@ -395,6 +395,7 @@ mod tests {
                 request: IoRequest::ListRows {
                     entity_type: "Fixture".into(),
                     collection: "Fixture".into(),
+                    limit: None,
                 },
             },
         ];

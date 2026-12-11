@@ -110,6 +110,15 @@ impl BindingContextBuilder {
         self
     }
 
+    /// The `tree/fold` declarations the program wrote, parsed when it registered.
+    pub fn fold_definitions(
+        mut self,
+        definitions: Arc<HashMap<String, Arc<orbital_core_base::schema::types::FieldDefinition>>>,
+    ) -> Self {
+        self.context.fold_definitions = definitions;
+        self
+    }
+
     /// The program's declared entities, which `entity/relations` reads.
     pub fn entity_definitions(
         mut self,

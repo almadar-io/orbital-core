@@ -81,6 +81,7 @@ pub(super) struct LazyLoaded {
     orbitals: Vec<String>,
     orbital: String,
     file: String,
+    traits: Vec<String>,
 }
 
 /// What a host does with a lazy program the kernel has just registered (its per-schema declarations).
@@ -113,6 +114,27 @@ pub(super) fn require_stub_listeners_placed(program: &ProgramSnapshot, schema: &
             reason: format!("program '{schema}': it follows `{}`, which the program does not hold", stub.after.as_deref().unwrap_or("")),
         }),
         None => Ok(()),
+    }
+}
+
+/// A kernel that loads no lazy orbital itself (the browser) holds only each lazy page's record: the listens of its
+/// host-run traits join the snapshot's `server_listens`, so a step whose emit one of them hears is posted to the host as
+/// when the orbital is eager (EXEC-DIST-2).
+fn hear_lazy_server_listens(next: &mut ProgramSnapshot, schema: &OrbitalSchema) {
+    let listens: Vec<orbital_core_base::schema::types::ServerListen> = schema
+        .lazy_pages
+        .iter()
+        .flatten()
+        .flat_map(|page| {
+            page.traits
+                .iter()
+                .filter(|t| t.dispatch_mode != DispatchMode::HybridClientOnly)
+                .flat_map(|t| t.listens.iter())
+                .map(|listen| orbital_core_base::schema::types::ServerListen { orbital: page.orbital.clone(), listen: listen.clone() })
+        })
+        .collect();
+    if !listens.is_empty() {
+        Arc::make_mut(&mut next.server_listens).extend(listens);
     }
 }
 
@@ -149,6 +171,7 @@ impl RuntimeKernel {
         importer_file: &str,
     ) -> Result<Vec<String>, KernelError> {
         if self.lazy.source.read().is_none() {
+            hear_lazy_server_listens(next, schema);
             return Ok(Vec::new());
         }
         let mut boot = Vec::new();
@@ -327,7 +350,8 @@ impl RuntimeKernel {
         let schema = program.schema.name.clone();
         let orbitals = program.schema.orbitals.iter().map(|o| o.name.clone()).collect();
         self.register_schema_body(next, program.schema, &stub.file, false, landed)?;
-        landed.lazy.push(LazyLoaded { schema, orbitals, orbital: stub.orbital, file: stub.file });
+        let traits = stub.traits.iter().map(|t| t.name.clone()).collect();
+        landed.lazy.push(LazyLoaded { schema, orbitals, orbital: stub.orbital, file: stub.file, traits });
         Ok(true)
     }
 
@@ -336,11 +360,45 @@ impl RuntimeKernel {
     pub(super) fn lazy_landed(&self, loaded: Vec<LazyLoaded>) {
         let observer = self.lazy.observer.read().clone();
         for lazy in loaded {
+            self.refuse_held_frames_that_misfit(&lazy.traits);
             self.store_calls.end_driven_by(&lazy.orbitals);
             if let (Some(observer), Some(schema)) = (&observer, self.registered_schema(&lazy.schema)) {
                 observer(self, &schema);
             }
             info!(orbital = %lazy.orbital, file = %lazy.file, "loaded lazy orbital");
+        }
+    }
+
+    /// Every session's frames held for `traits` while their orbital was pending (EXEC-LOAD-2) meet the entity they now
+    /// have: a frame whose row does not fit it is refused, as `check_server_delta` refuses a declared frame's, and its removal is owed to the session's painter as a frame removal on the session's next seal (`removed_rows`).
+    fn refuse_held_frames_that_misfit(&self, traits: &[String]) {
+        let mut held: Vec<(ProcessKey, String, String, Value)> = Vec::new();
+        self.records.each(|key, record| {
+            if !matches!(key, ProcessKey::Session(_) | ProcessKey::Program) {
+                return;
+            }
+            for (slot, frame) in record.frames.iter().filter(|(slot, _)| traits.contains(&slot.0)) {
+                held.push((key.clone(), slot.0.clone(), slot.1.clone(), frame.to_value()));
+            }
+        });
+        for (key, trait_name, row, value) in held {
+            let Some((_, entity_type)) = self.frame_home_of(&trait_name) else { continue };
+            let keyed = match &value {
+                Value::Object(map) if !map.contains_key("id") => {
+                    let mut map = map.clone();
+                    map.insert(orbital_core_base::static_key!("id"), Value::string(RUNTIME_SINGLETON.to_string()));
+                    Value::Object(map)
+                }
+                _ => value.clone(),
+            };
+            if let Some(misfit) = self.rows_misfit(&entity_type, [&keyed]) {
+                tracing::warn!(trait_name = %trait_name, %misfit, "refused a frame held for a lazy page: it does not fit the page's entity");
+                let frame = if row == RUNTIME_SINGLETON { trait_name.clone() } else { format!("{trait_name}{}{row}", super::keyed_rows::ROW_FRAME_SEPARATOR) };
+                self.records.write_key(&key, |record| {
+                    record.frames.remove_at(&trait_name, &row);
+                    record.removed_rows.push(frame);
+                });
+            }
         }
     }
 

@@ -74,6 +74,22 @@ impl EffectExecutor {
         self
     }
 
+    /// The raw bounded read of `entity_type` through the persistence handler as the step `ctx` belongs to sees the host, when it
+    /// belongs to one (`store/sample`).
+    pub fn sample_rows(&self, entity_type: &str, limit: usize, ctx: Option<&BindingContext>) -> Result<Vec<Value>, String> {
+        match ctx.and_then(|ctx| ctx.step_role().ledger.as_ref()) {
+            Some(step) => self.in_step(step.as_ref()).sample_here(entity_type, limit),
+            None => self.sample_here(entity_type, limit),
+        }
+    }
+
+    fn sample_here(&self, entity_type: &str, limit: usize) -> Result<Vec<Value>, String> {
+        match &self.persistence {
+            Some(store) => store.sample(entity_type, limit),
+            None => Err("no store is configured".to_string()),
+        }
+    }
+
     /// Set the fetch handler
     pub fn with_fetch_handler(mut self, handler: Arc<dyn FetchHandler>) -> Self {
         self.fetch_handler = Some(handler);

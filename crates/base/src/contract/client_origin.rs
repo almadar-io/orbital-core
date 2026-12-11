@@ -721,6 +721,27 @@ mod tests {
     }
 
     #[test]
+    fn a_credentialed_client_step_and_a_credentialed_browser_tick_arm_are_refused_by_their_own_routes() {
+        let sign = serde_json::json!(["ed25519/sign", "@config.signingKey", "payload"]);
+        let traits = vec![
+            def(serde_json::json!({ "name": "Form", "dispatch": "client", "stateMachine": machine(serde_json::json!([
+                { "from": "idle", "to": "idle", "event": "SUBMIT", "effects": [sign.clone()] },
+                { "from": "idle", "to": "idle", "event": "PLAIN", "effects": [] }])) })),
+            def(serde_json::json!({ "name": "Beat",
+                "ticks": [{ "name": "beat", "interval": 1000, "effects": [["emit", "BEAT", {}]] }],
+                "stateMachine": machine(serde_json::json!([
+                    { "from": "idle", "to": "idle", "event": "BEAT", "effects": [sign] }])) })),
+        ];
+        let refs: Vec<&TraitDefinition> = traits.iter().collect();
+        let routed: HashSet<String> = ["Form", "Beat"].into_iter().map(str::to_string).collect();
+        let table = client_origin(&refs, &Residence::none(), &routed, []);
+        assert_eq!(table.origin("Form", "SUBMIT"), None);
+        assert_eq!(table.origin("Beat", "BEAT"), None);
+        assert_eq!(table.credential_refusals(), vec![("Beat", "BEAT", Origin::Tick), ("Form", "SUBMIT", Origin::ClientStep)]);
+        assert_eq!(table.origin("Form", "PLAIN"), Some(Origin::ClientStep), "control: an uncredentialed step of the same trait is sendable");
+    }
+
+    #[test]
     fn the_entries_are_sorted_by_trait_and_event() {
         let (traits, routed) = program();
         let refs: Vec<&TraitDefinition> = traits.iter().collect();

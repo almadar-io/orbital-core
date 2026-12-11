@@ -2,7 +2,7 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
 
 use orbital_core_base::sync::{Mutex, RwLock};
@@ -29,6 +29,9 @@ pub(crate) struct ProgramSettings {
     pub(super) guest_hosting: RwLock<Option<Arc<dyn super::guest_hosting::GuestHosting>>>,
     /// What the host runs once a guest's open or close has freed memory, to give the freed pages back (EXEC-CONC-7).
     pub(super) memory_settler: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// A step whose event payload held at least this many bytes settles memory once it returns; 0 never settles on size
+    /// ([`RuntimeKernel::set_memory_settle_threshold`]).
+    pub(super) memory_settle_threshold: AtomicU64,
     /// Whether the client's host holds a credential ([`RuntimeKernel::set_host_credential`]); `None` until it says.
     pub(super) host_credential: RwLock<Option<super::page_circuit::HostCredential>>,
     pub(super) dispatch_observer: RwLock<Option<Arc<crate::dispatch_trace::DispatchObserver>>>,

@@ -117,6 +117,11 @@ impl PersistenceHandler for EntitySourceHandler {
             .list(entity_type)
             .map(|rows| rows.iter().map(|row| (**row).clone()).collect())
     }
+    fn sample(&self, entity_type: &str, limit: usize) -> Result<Vec<Value>, String> {
+        self.source
+            .list_limited(entity_type, limit)
+            .map(|rows| rows.iter().map(|row| (**row).clone()).collect())
+    }
     fn write_where(&self, op: &RowWriteOp) -> Option<Result<RowWriteOutcome, String>> {
         if let Some(misfit) = self.op_misfit(op) {
             return Some(Err(misfit));

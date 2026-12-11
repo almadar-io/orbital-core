@@ -65,6 +65,8 @@ struct ListVerb<'a> {
     entity_type: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     collection: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -180,12 +182,13 @@ pub fn verb_for(
                 id,
             }),
         ),
-        IoRequest::ListRows { entity_type, .. } => (
+        IoRequest::ListRows { entity_type, limit, .. } => (
             ROW_LIST,
             to_value(&ListVerb {
                 key,
                 entity_type,
                 collection: collection_of(entity_type),
+                limit: *limit,
             }),
         ),
         IoRequest::QueryRows {
@@ -412,7 +415,7 @@ mod tests {
             value_to_json(&read.payload),
             serde_json::json!({"key": "k", "entityType": "Ticket", "collection": "tickets_tbl", "id": "t1"})
         );
-        let list = verb_for(&IoRequest::ListRows { entity_type: "Ticket".into(), collection: "Ticket".into() }, "k", &declared, &no_paths).unwrap();
+        let list = verb_for(&IoRequest::ListRows { entity_type: "Ticket".into(), collection: "Ticket".into(), limit: None }, "k", &declared, &no_paths).unwrap();
         assert_eq!(
             value_to_json(&list.payload),
             serde_json::json!({"key": "k", "entityType": "Ticket", "collection": "tickets_tbl"})
@@ -469,7 +472,7 @@ mod tests {
         let other = |_: &str| None;
         for verb in [
             verb_for(&read(), "k", &other, &no_paths).unwrap(),
-            verb_for(&IoRequest::ListRows { entity_type: "Ticket".into(), collection: "Ticket".into() }, "k", &other, &no_paths).unwrap(),
+            verb_for(&IoRequest::ListRows { entity_type: "Ticket".into(), collection: "Ticket".into(), limit: None }, "k", &other, &no_paths).unwrap(),
             verb_for(&take(false), "k", &other, &no_paths).unwrap(),
         ] {
             let payload = value_to_json(&verb.payload);

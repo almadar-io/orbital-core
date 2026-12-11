@@ -6,7 +6,7 @@
  * the source tree's `templates/` and `renderers/` aside while it runs. A control run with the packaged templates
  * removed must FAIL, which proves the fallback is not masking a missing template.
  *
- *   node check-packaged-shell.mjs --package <dir/platform> --binary <name[.exe]> --repo <shell repo root> --request <json>
+ *   node check-packaged-shell.mjs --package <dir/platform> --binary <name[.exe]> --repo <shell repo root> --request <json> [--meta <dir>]
  */
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -67,15 +67,18 @@ const templates = templateDirs(packageCopy);
 if (templates.length === 0) throw new Error(`${a.package} ships no templates/<name> directory`);
 if (a.binary === 'orb-shell-android' || a.binary === 'orb-shell-android.exe') {
   const nativeTemplate = path.join(packageCopy, 'templates/android-native-gpu/app/build.gradle.kts');
-  const bundle = path.join(packageCopy, 'native-gpu/android');
+  if (!a.meta) throw new Error('the Android shell ships its native GPU library once, in the meta package: pass --meta <dir>');
+  const bundle = path.join(a.meta, 'native-gpu/android');
+  if (fs.existsSync(path.join(packageCopy, 'native-gpu'))) throw new Error('the platform package carries a native-gpu copy; the library ships once, in the meta package (G-CROSS-912)');
   const contract = JSON.parse(fs.readFileSync(path.join(bundle, 'contract.json'), 'utf8'));
   const manifest = JSON.parse(fs.readFileSync(path.join(bundle, 'manifest.json'), 'utf8'));
   const library = fs.readFileSync(path.join(bundle, contract.abi, contract.library));
-  const packageVersion = JSON.parse(fs.readFileSync(path.join(packageCopy, 'package.json'), 'utf8')).version;
-  if (!fs.existsSync(nativeTemplate) || manifest.contractVersion !== contract.contractVersion || manifest.abi !== contract.abi
-    || manifest.shellVersion !== packageVersion || manifest.featureSet !== contract.productionFeatureSet
+  const builtVersion = /^\[package\]\s*$[\s\S]*?^version\s*=\s*"([^"]+)"/m.exec(fs.readFileSync(path.join(a.repo, 'Cargo.toml'), 'utf8'))?.[1];
+  if (!fs.existsSync(nativeTemplate) || manifest.contractVersion !== contract.contractVersion
+    || manifest.shellVersion !== builtVersion || manifest.featureSet !== contract.productionFeatureSet
     || library.toString('hex', 0, 6) !== '7f454c460201' || library.readUInt16LE(18) !== 183
-    || manifest.sha256 !== createHash('sha256').update(library).digest('hex')) {
+    || Object.keys(manifest).sort().join() !== 'contractVersion,featureSet,libraries,shellVersion'
+    || manifest.libraries[contract.abi] !== createHash('sha256').update(library).digest('hex')) {
     throw new Error('packaged Android native GPU template, library, or manifest is invalid');
   }
   console.log('ok: packaged Android native GPU template and arm64 library verified');

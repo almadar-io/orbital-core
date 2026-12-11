@@ -801,6 +801,103 @@ fn a_keyed_program_dispatch_runs_after_the_asking_dispatch_commits_and_its_compl
     assert_eq!(hits, 1.0, "the input ran once");
 }
 
+/// A service that holds each call until the test lets it answer, and says when one is in flight.
+struct HeldService {
+    entered: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl orbital_core_runtime::effects::ServiceHandler for HeldService {
+    fn call(&self, _: &str, _: &str, _: &Value, _: Option<&str>, _: Option<&orbital_core_runtime::effects::ServiceCaller>) -> Result<Value, String> {
+        self.entered.lock().unwrap().send(()).unwrap();
+        self.release.lock().unwrap().recv().unwrap();
+        Ok(from_json_value(&serde_json::json!({ "ok": true })).unwrap())
+    }
+
+    fn cancel(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// `asking_kernel(true)`'s twin for `call-service` (G-ORBITAL-CORE-040): `GO` asks a keyed, routed service the host runs on a
+/// worker; its `entered` fires when the service is in flight and `release` lets it answer.
+fn asking_service_kernel() -> (Asking, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    use orbital_core_runtime::os_host::completion::KernelCompletionSink;
+    let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
+        "name": "asking-service",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Tally", "persistence": "runtime", "fields": [
+                { "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0 },
+                { "name": "got", "type": "string" }, { "name": "answered", "type": "boolean", "default": false }] },
+            "traits": [{
+                "name": "Asker", "linkedEntity": "Tally",
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "done" }, { "name": "failed" }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "GO", "effects": [["call-service", "svc", "m", {}, { "key": "k1", "emit": { "success": "X_DONE", "failure": "X_FAILED" } }]] },
+                        { "from": "idle", "to": "done", "event": "X_DONE", "effects": [["set", "@entity.got", "@payload.key"], ["set", "@entity.answered", "@payload.value.ok"]] },
+                        { "from": "idle", "to": "failed", "event": "X_FAILED", "effects": [["set", "@entity.got", "@payload.error"]] }
+                    ]
+                }
+            }, {
+                "name": "Target", "linkedEntity": "Tally",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] }
+            }]
+        }]
+    })))
+    .unwrap();
+    let config = orbital_core_runtime::config::KernelConfig {
+        service_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>),
+        ..Default::default()
+    };
+    let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
+    kernel.register_schema(schema).unwrap();
+    let nested = Arc::new(Nested { kernel: kernel.clone() });
+    let (entered, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release) = std::sync::mpsc::channel();
+    let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
+    let native = Arc::new(
+        orbital_core_runtime::native_host::NativeHost::new(
+            store,
+            Arc::new(orbital_core_runtime::credentials::Credentials::from_env(Default::default())),
+            orbital_core_runtime::os_host::OsGrants::default(),
+            handles.clone(),
+        )
+        .with_service(Some(Arc::new(HeldService { entered: std::sync::Mutex::new(entered), release: std::sync::Mutex::new(release) }) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>)),
+    );
+    let (tx, completions) = std::sync::mpsc::channel();
+    let done: Done = std::sync::Mutex::new(tx);
+    let sink = Arc::new(KernelCompletionSink::new(
+        kernel.clone(),
+        Arc::new(move |request: &orbital_core_runtime::resumable::IoRequest| native.answer(request)),
+        Arc::new(move |_: &orbital_core_runtime::resumable::CallSite, event: &str, _: &orbital_core_base::value::Value, _: Option<&str>, result: Result<orbital_core_runtime::resumable::DispatchOutcomes, orbital_core_runtime::resumable::DispatchError>| {
+            let ran = result.unwrap().iter().filter(|(_, r)| r.executed).map(|(t, _)| t.clone()).collect();
+            done.lock().unwrap().send((event.to_string(), ran)).unwrap();
+        }),
+    ));
+    handles.completions.set_sink(sink.clone());
+    (Asking { kernel, _nested: nested, sink, completions }, entered_rx, release_tx)
+}
+
+#[test]
+fn a_keyed_service_call_runs_after_the_asking_dispatch_commits_and_its_completion_after_it() {
+    let (asking, entered, release) = asking_service_kernel();
+    let ran = go(&asking);
+    assert_eq!(ran, vec![("Asker".to_string(), "GO".to_string())], "GO committed alone, before its service answered");
+    entered.recv_timeout(std::time::Duration::from_secs(5)).expect("the service call was in flight on a worker when GO ended");
+    assert!(asking.completions.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "the completion ran before the service answered");
+    release.send(()).unwrap();
+    let (event, completion_ran) = asking.completions.recv_timeout(std::time::Duration::from_secs(5)).expect("the completion ran");
+    assert_eq!(event, "X_DONE");
+    assert_eq!(completion_ran, vec!["Asker".to_string()]);
+    let (state, entity, _) = tally(&asking.kernel);
+    assert_eq!(state, "done");
+    assert_eq!(entity["got"], "k1", "the completion echoes the ask's key");
+    assert_eq!(entity["answered"], true, "the completion carries the service's own answer");
+}
+
 // EXEC-CONC-3 (amended 2026-12-05): the unkeyed ask's host answers it from the thread that holds the asker, and the input it
 // dispatches to the asker's own process is admitted beside the parked asker, as a call: it runs, the answer comes back, and
 // GO ends on its success route, never hangs.

@@ -171,6 +171,9 @@ impl RowCheck<'_> {
     /// `answer` to `request`, with a row that does not fit its entity's declaration turned into the store failure
     /// the asking effect answers.
     pub(crate) fn checked_answer(&self, request: &IoRequest, answer: IoAnswer) -> IoAnswer {
+        if matches!(request, IoRequest::ListRows { limit: Some(_), .. }) {
+            return answer;
+        }
         let entity_type = match request {
             IoRequest::ReadRow { entity_type, .. }
             | IoRequest::ListRows { entity_type, .. }
