@@ -46,6 +46,9 @@ pub(crate) struct RunScratch {
     /// The identity change the running step made (session key, binding): applied when the step commits and dropped when
     /// it suspends or fails, so a replayed step starts from the identity the first attempt started from.
     pub(super) identity_change: RwLock<Option<(String, identity_session::IdentityBinding)>>,
+    /// The persistent identity rows the running step read for sessions holding none (session, subject, user): held when
+    /// the step commits, so a step that suspends replays reading what it read the first time (EXEC-IDENTITY-1).
+    pub(super) identity_reads: RwLock<Vec<(super::dispatch_scope::SessionKey, bool, Arc<str>, Value)>>,
     /// The theme change the running step made (session key, bound key or `None` for cleared), settled like `identity_change`.
     pub(super) theme_change: RwLock<Option<(String, Option<Arc<str>>)>>,
     /// The locale the running step bound (session key, locale), settled like `theme_change`.

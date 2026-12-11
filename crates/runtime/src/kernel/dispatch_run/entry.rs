@@ -1067,15 +1067,22 @@ impl crate::kernel::Turn<'_> {
             let run = self.run_of(vec![RuntimeKernel::tick_plan(trait_name, entity_id, tick_name, firing)]);
             return self.drive_entry(RuntimeKernel::continuation_of(run));
         }
-        let mut by_session: Vec<(Option<Arc<str>>, Vec<(String, String)>)> = Vec::new();
+        let mut by_session: Vec<(Option<Arc<str>>, Option<Arc<str>>, Vec<(String, String)>)> = Vec::new();
         for (session, state_entity, row) in due {
-            match by_session.iter_mut().find(|(held, _)| *held == session) {
-                Some((_, rows)) => rows.push((state_entity, row)),
-                None => by_session.push((session, vec![(state_entity, row)])),
+            let asker = match &session {
+                Some(_) => None,
+                None => self
+                    .records
+                    .take_deadline_armed_for(&super::dispatch_scope::SessionKey::Program, trait_name, &(state_entity.clone(), row.clone()))
+                    .filter(|asker| !self.session_ended(asker)),
+            };
+            match by_session.iter_mut().find(|(held, for_asker, _)| *held == session && *for_asker == asker) {
+                Some((_, _, rows)) => rows.push((state_entity, row)),
+                None => by_session.push((session, asker, vec![(state_entity, row)])),
             }
         }
         let mut runs: Vec<DispatchRun> = Vec::new();
-        for (session, rows) in by_session {
+        for (session, asker, rows) in by_session {
             let kept = self.send_tick_rows(trait_name, tick_name, session.clone(), rows, firing);
             if kept.is_empty() {
                 continue;
@@ -1084,6 +1091,7 @@ impl crate::kernel::Turn<'_> {
                 Some(session) => self.enter_session(session),
                 None => self.enter_program_session(),
             };
+            let _asker = asker.map(|asker| self.enter_asker(Some(asker)));
             runs.push(self.run_of(kept.iter().map(|(state_entity, row)| RuntimeKernel::due_tick_plan(trait_name, state_entity, row, tick_name)).collect()));
         }
         if runs.len() == 1 {

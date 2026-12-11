@@ -96,6 +96,9 @@ pub(super) struct ArmedDeadlines {
     pub(super) rows: std::collections::BTreeMap<(String, String), std::collections::BTreeMap<(String, String), f64>>,
     /// The instant each row last fired at: a row fires once per instant, so it re-arms only for another one.
     pub(super) fired: std::collections::BTreeMap<(String, String, (String, String)), f64>,
+    /// The viewer a program-session row was armed for, by `(trait, row)`: its tick fires working for that viewer, as a
+    /// completion does (EXEC-FIELD-3).
+    pub(super) armed_for: std::collections::BTreeMap<(String, (String, String)), Arc<str>>,
 }
 
 /// What a process is linked to: its end closes each (EXEC-DIST-9).
@@ -755,6 +758,30 @@ impl ProcessRecords {
                 self.write_existing(KeyRef::of(session), arm);
             }
         }
+    }
+
+    /// Records whom `row` of `trait_name` is armed for: the viewer `asker` the step that armed it worked for while any of
+    /// its deadline ticks is still armed, and no one otherwise.
+    pub(super) fn deadline_armed_for(&self, session: &SessionKey, trait_name: &str, row: (String, String), asker: Option<Arc<str>>) {
+        self.write_existing(KeyRef::of(session), |record| {
+            let deadlines = &mut record.deadlines;
+            let armed = deadlines.rows.iter().any(|((owner, _), rows)| owner == trait_name && rows.contains_key(&row));
+            let key = (trait_name.to_string(), row);
+            match asker.filter(|_| armed) {
+                Some(asker) => {
+                    deadlines.armed_for.insert(key, asker);
+                }
+                None => {
+                    deadlines.armed_for.remove(&key);
+                }
+            }
+        });
+    }
+
+    /// Takes whom a fired `row` of `trait_name` was armed for ([`Self::deadline_armed_for`]).
+    pub(super) fn take_deadline_armed_for(&self, session: &SessionKey, trait_name: &str, row: &(String, String)) -> Option<Arc<str>> {
+        let key = (trait_name.to_string(), row.clone());
+        self.write_existing(KeyRef::of(session), |record| record.deadlines.armed_for.remove(&key)).flatten()
     }
 
     /// Takes the rows of `tick` due by `now` off every process's table, each recorded as fired at its instant.

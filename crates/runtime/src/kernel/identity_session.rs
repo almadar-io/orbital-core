@@ -567,24 +567,19 @@ impl crate::kernel::Turn<'_> {
                 }
                 let row = found.map_err(KernelError::Internal)?;
                 let user = subject_user(&subject, row.as_deref());
-                if let (Some(run), true) = (&run, row.is_some()) {
-                    if let Some(viewer) = &steps_for {
-                        run.keep_user(viewer, &subject, &user);
-                    }
-                }
                 if row.is_some() {
+                    let kept_by_run = run.is_some();
                     let key = match &run {
                         Some(_) => steps_for.clone(),
                         None => self.user_key(),
                     };
                     if let Some(key) = key {
-                        self.records.identity_mut(&key, |binding| {
-                            if let IdentityBinding::Subject { subject: held, user: slot } = binding {
-                                if *held == subject && slot.is_none() {
-                                    *slot = Some(user.clone());
-                                }
-                            }
-                        });
+                        // A step that suspends replays reading what it read the first time: the row is held once it commits.
+                        if io.in_step() {
+                            self.scratch().identity_reads.write().push((key, kept_by_run, Arc::clone(&subject), user.clone()));
+                        } else {
+                            self.hold_identity_read(&key, kept_by_run, &subject, &user);
+                        }
                     }
                 }
                 Ok(user)
@@ -699,6 +694,12 @@ impl crate::kernel::Turn<'_> {
 
     /// End the step: its identity change takes hold when `committed`, and is dropped otherwise.
     pub(super) fn settle_identity(&self, committed: bool) {
+        let reads = std::mem::take(&mut *self.scratch().identity_reads.write());
+        if committed {
+            for (key, kept_by_run, subject, user) in &reads {
+                self.hold_identity_read(key, *kept_by_run, subject, user);
+            }
+        }
         let change = self.scratch().identity_change.write().take();
         if let (true, Some((session, binding))) = (committed, change) {
             let Ok(session) = SessionKey::from_record(&session) else {
@@ -709,6 +710,19 @@ impl crate::kernel::Turn<'_> {
             }
             self.records.set_identity(&session, binding);
         }
+    }
+
+    fn hold_identity_read(&self, key: &SessionKey, kept_by_run: bool, subject: &Arc<str>, user: &Value) {
+        if let (true, Some(run)) = (kept_by_run, self.run_identity()) {
+            run.keep_user(key, subject, user);
+        }
+        self.records.identity_mut(key, |binding| {
+            if let IdentityBinding::Subject { subject: held, user: slot } = binding {
+                if held == subject && slot.is_none() {
+                    *slot = Some(user.clone());
+                }
+            }
+        });
     }
 
     fn sign_in(&self, args: &[Value]) -> Result<(String, SessionKey), Refusal> {

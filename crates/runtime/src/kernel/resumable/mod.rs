@@ -48,7 +48,7 @@ pub(crate) use answer::{accept_replies, os_completion_cancelled};
 pub(crate) use answer::{drive_turn, drive_turn_asking, Asking, Turn};
 pub use answer::{answer_batch, answer_ports, drive_blocking, drive_concurrent};
 pub use asks::{
-    call_completion_event, call_key_session, completion_event, host_call_key, CallOutcome, program_call_key, substrate_answer_event, substrate_completion_event, CallRoutes, CallSite,
+    call_completion_event, call_key_session, call_key_trait, completion_event, host_call_key, CallOutcome, program_call_key, substrate_answer_event, substrate_completion_event, CallRoutes, CallSite,
     Asker, CallVerdict, CompletionKind, CompletionOutcome, CompletionPayload, GuestKernel, GuestWorkFn, GuestWorkOnce, GuestReply, IoAnswer, IoRequest, ModelFailure, ModelFailureKind, PageFacts, RequestId,
 };
 pub(crate) use asks::host_call_parts;

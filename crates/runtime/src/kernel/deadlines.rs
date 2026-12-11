@@ -338,6 +338,7 @@ impl crate::kernel::Turn<'_> {
             return;
         }
         let stepped_in = self.thread_session();
+        let stepped_for = stepped_in.clone().or_else(|| self.thread_asker());
         let now = self.clock_now();
         for (def, state_entity, entity_id) in touched {
             let session = match self.owner_class(&def.name) {
@@ -353,6 +354,10 @@ impl crate::kernel::Turn<'_> {
             for tick in def.ticks.iter().flatten().filter(|tick| tick.is_deadline()) {
                 let due = self.row_deadline(&def, tick, &state_entity, &entity_id, now);
                 self.records.rearm_deadline(&key, &def.name, &tick.name, (state_entity.clone(), entity_id.clone()), due);
+            }
+            // A program-session row armed by a step that worked for a viewer fires working for that viewer (EXEC-FIELD-3).
+            if session.is_none() {
+                self.records.deadline_armed_for(&key, &def.name, (state_entity, entity_id), stepped_for.clone());
             }
         }
         self.wake_moved();

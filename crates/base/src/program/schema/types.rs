@@ -114,6 +114,11 @@ pub struct OrbitalSchema {
     #[serde(default, rename = "formatLocale", skip_serializing_if = "Option::is_none")]
     pub format_locale: Option<String>,
 
+    /// `currency: "EUR"` — the ISO 4217 currency of the app's money values; `format: currency` renders in it.
+    /// Absent, money has no currency symbol rather than a guessed one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+
     /// `signUp: true` — the web sign-in page offers creating an account; absent, it is sign-in only.
     #[serde(default, rename = "signUp", skip_serializing_if = "is_false")]
     pub sign_up: bool,
