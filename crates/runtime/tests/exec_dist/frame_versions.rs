@@ -621,3 +621,46 @@ fn control_an_ordinary_client_id_is_admitted_and_its_frames_are_its_own() {
     assert_eq!(delta(&wrote).session.as_deref(), Some("tab"));
     assert!(server.kernel().program_turn().frames_since(0).is_none_or(|program| program.ops.iter().all(|op| !format!("{op:?}").contains("mine"))), "the tab's write reached the program session");
 }
+
+fn program_with_lazy_page() -> OrbitalSchema {
+    let mut program = serde_json::to_value(schema()).unwrap();
+    program["lazyPages"] = json!([{ "path": "/later", "orbital": "Later", "orbRef": "lazy/Later.orb",
+        "traits": [{ "name": "LaterView", "dispatchMode": "persistedAwaited" }] }]);
+    from_json_value(&program).unwrap()
+}
+
+fn later_program() -> OrbitalSchema {
+    from_json_value(&json!({
+        "name": "Later", "typeContractVersion": 1, "orbitals": [{
+            "name": "Later",
+            "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "v", "type": "string" }] },
+            "traits": [{ "name": "LaterView", "linkedEntity": "Note",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }],
+            "pages": [{ "name": "LaterPage", "path": "/later", "traits": [{ "ref": "LaterView" }] }]
+        }]
+    }))
+    .unwrap()
+}
+
+fn set_on(frame: &str, field: &str, value: &str) -> FrameOp {
+    FrameOp::Set {
+        frames: vec![(frame.into(), from_json_value(&json!({ field: value })).unwrap())],
+    }
+}
+
+#[test]
+fn g_cross_732_a_frame_of_a_lazy_page_not_loaded_here_waits_for_the_page_and_is_then_held() {
+    let k = EmbeddedKernel::with_lazy_source(program_with_lazy_page(), "tab", Some(std::sync::Arc::new(orbital_core_runtime::HostReadLazy))).unwrap();
+    k.apply_server_response(&answer(versioned(0, 1, vec![set_on("LaterView", "v", "seen")])), &HashSet::new())
+        .expect("the server ran the lazy page's listener; its frame is not refused");
+    k.load_lazy_orbital("Later", later_program()).unwrap();
+    let held = serde_json::to_value(k.kernel().program_turn().snapshot_trait("LaterView", None).entity).unwrap();
+    assert_eq!(held["v"], json!("seen"), "the frame waited for its page: {held}");
+}
+
+#[test]
+fn control_a_frame_no_page_of_the_program_declares_is_still_refused() {
+    let k = EmbeddedKernel::with_lazy_source(program_with_lazy_page(), "tab", Some(std::sync::Arc::new(orbital_core_runtime::HostReadLazy))).unwrap();
+    let refused = k.apply_server_response(&answer(versioned(0, 1, vec![set_on("Nowhere", "v", "x")])), &HashSet::new());
+    assert!(refused.is_err(), "{refused:?}");
+}

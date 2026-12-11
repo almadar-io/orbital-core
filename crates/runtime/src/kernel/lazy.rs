@@ -480,6 +480,10 @@ mod tests {
     }
 
     fn kernel_with(source: Option<Arc<Files>>, ticks: bool) -> Arc<RuntimeKernel> {
+        kernel_on(source.map(|s| s as Arc<dyn LazySource>), ticks)
+    }
+
+    fn kernel_on(source: Option<Arc<dyn LazySource>>, ticks: bool) -> Arc<RuntimeKernel> {
         let kernel = bare_kernel();
         if let Some(source) = source {
             kernel.set_lazy_source(source);
@@ -502,6 +506,47 @@ mod tests {
             ticks,
             missing,
         })
+    }
+
+    struct SlowFiles(AtomicUsize);
+
+    impl LazySource for SlowFiles {
+        fn read(&self, _file: &str) -> Result<LazyProgram, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            Ok(LazyProgram { schema: late_program(false) })
+        }
+    }
+
+    #[test]
+    fn concurrent_requests_for_a_lazy_orbital_load_it_once_and_each_finds_it() {
+        let source = Arc::new(SlowFiles(AtomicUsize::new(0)));
+        let kernel = kernel_on(Some(source.clone() as Arc<dyn LazySource>), false);
+        let gate = Arc::new(std::sync::Barrier::new(6));
+        let found: Vec<bool> = (0..6)
+            .map(|_| {
+                let (kernel, gate) = (kernel.clone(), gate.clone());
+                std::thread::spawn(move || {
+                    gate.wait();
+                    kernel.ensure_orbital_loaded("Late").unwrap();
+                    kernel.get_orbital("Late").is_some()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect();
+        assert_eq!(source.0.load(Ordering::SeqCst), 1, "the file is read once");
+        assert_eq!(found, vec![true; 6], "every request finds the orbital once its load returns");
+    }
+
+    #[test]
+    fn control_one_request_for_a_lazy_orbital_loads_it_and_finds_it() {
+        let source = Arc::new(SlowFiles(AtomicUsize::new(0)));
+        let kernel = kernel_on(Some(source.clone() as Arc<dyn LazySource>), false);
+        kernel.ensure_orbital_loaded("Late").unwrap();
+        assert!(kernel.get_orbital("Late").is_some());
+        assert_eq!(source.0.load(Ordering::SeqCst), 1);
     }
 
     #[test]

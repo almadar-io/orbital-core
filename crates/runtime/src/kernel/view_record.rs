@@ -856,12 +856,19 @@ impl RuntimeKernel {
         }
     }
 
+    /// Whether `frame` is the frame of a trait a still pending lazy orbital holds (EXEC-LOAD-2): a server that ran that
+    /// page writes it before this client loads the page's program, and it waits in the frames until then.
+    fn frame_of_pending_lazy_trait(&self, frame: &str) -> bool {
+        let trait_name = frame.split_once(super::keyed_rows::ROW_FRAME_SEPARATOR).map_or(frame, |(t, _)| t);
+        !frame.starts_with("$shared::") && super::lazy::holds_listeners_of(&self.program(), trait_name)
+    }
+
     /// Whether `delta` writes a frame a trait this program declares owns: a trait's own frame, a `[shared]` entity's
     /// frame, or a trait instance's state.
     pub(crate) fn delta_writes_declared_frame(&self, delta: &FrameDelta) -> bool {
         delta.ops.iter().any(|op| match op {
-            FrameOp::Put { frame, .. } | FrameOp::Del { frame } => self.frame_home(frame).is_some(),
-            FrameOp::Set { frames } => frames.iter().any(|(frame, _)| self.frame_home(frame).is_some()),
+            FrameOp::Put { frame, .. } | FrameOp::Del { frame } => self.frame_home(frame).is_some() || self.frame_of_pending_lazy_trait(frame),
+            FrameOp::Set { frames } => frames.iter().any(|(frame, _)| self.frame_home(frame).is_some() || self.frame_of_pending_lazy_trait(frame)),
             FrameOp::State { frame, .. } => {
                 let trait_name = frame.split_once(super::keyed_rows::ROW_FRAME_SEPARATOR).map_or(frame.as_str(), |(t, _)| t);
                 self.trait_dispatch_mode(trait_name).is_some()
@@ -924,6 +931,9 @@ impl RuntimeKernel {
                 continue;
             }
             let Some((_, entity_type)) = self.frame_home(frame) else {
+                if self.frame_of_pending_lazy_trait(frame) {
+                    continue;
+                }
                 return Err(KernelError::InvalidResponse(format!("it writes frame `{frame}`, which this program does not declare")));
             };
             let row = Value::object(fields.clone());
