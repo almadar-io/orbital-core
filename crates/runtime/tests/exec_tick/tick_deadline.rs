@@ -264,3 +264,103 @@ fn a_freed_sessions_deadline_is_dropped() {
     clock.store(1_800_000_000_500, Ordering::SeqCst);
     assert!(due(&kernel).is_empty());
 }
+
+/// A viewer's page (`Desk`, per session) kicks a boot timer (`Pinger`, one program-wide row); the timer's tick answers
+/// the page. `Desk` also answers an arming no viewer asked for, from the program session, to make the control.
+fn boot_timer_schema() -> OrbitalSchema {
+    from_json_value(&json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Item", "persistence": "runtime", "fields": [
+                { "name": "id", "type": "string" },
+                { "name": "dueAt", "type": "string" }
+            ] },
+            "traits": [
+                { "name": "Desk", "linkedEntity": "Item",
+                  "emits": [{ "event": "KICK", "scope": "external" }],
+                  "listens": [{ "event": "PINGED", "triggers": "PINGED", "source": { "kind": "trait", "trait": "Pinger" } }],
+                  "stateMachine": {
+                      "states": [{ "name": "idle", "isInitial": true }, { "name": "waiting" }, { "name": "done" }],
+                      "transitions": [
+                          { "from": "idle", "to": "waiting", "event": "GO", "effects": [["emit", "KICK"]] },
+                          { "from": "waiting", "to": "done", "event": "PINGED" }
+                      ]
+                  } },
+                { "name": "Pinger", "linkedEntity": "Item",
+                  "emits": [{ "event": "PINGED", "scope": "external" }],
+                  "listens": [{ "event": "KICK", "triggers": "ARM", "source": { "kind": "trait", "trait": "Desk" } }],
+                  "stateMachine": {
+                      "states": [{ "name": "idle", "isInitial": true }, { "name": "armed" }],
+                      "events": [{ "key": "ARM", "name": "ARM", "input": true }],
+                      "transitions": [
+                          { "from": "idle", "to": "armed", "event": "ARM", "effects": [["set", "@entity.dueAt", ["time/add", "@now", 500, "ms"]]] },
+                          { "from": "armed", "to": "armed", "event": "ARM", "effects": [["set", "@entity.dueAt", ["time/add", "@now", 500, "ms"]]] },
+                          { "from": "armed", "to": "idle", "event": "DUE", "effects": [["emit", "PINGED"]] }
+                      ]
+                  },
+                  "ticks": [
+                      { "name": "fire", "at": "@entity.dueAt", "runsInBackground": true, "appliesTo": ["armed"],
+                        "effects": [["emit", "DUE"]] }
+                  ] }
+            ],
+            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Desk" }] },
+                      { "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Pinger" }] }]
+        }]
+    }))
+    .unwrap()
+}
+
+fn boot_timer_kernel(clock: Arc<AtomicU64>) -> RuntimeKernel {
+    let now = Arc::clone(&clock);
+    crate::support::TestKernel::server()
+        .config(KernelConfig { clock: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)), ..KernelConfig::default() })
+        .register(boot_timer_schema())
+}
+
+fn fire_pinger(kernel: &RuntimeKernel) {
+    let progress = kernel.start_dispatch_tick("Pinger", None, "fire").unwrap();
+    let rows = kernel.entity_source();
+    orbital_core_runtime::resumable::drive_blocking(kernel, progress, &|request| {
+        orbital_core_runtime::resumable::BlockingHost { source: rows.as_ref(), service: None, substrate: None }.answer(request)
+    })
+    .unwrap();
+}
+
+fn desk_in(kernel: &RuntimeKernel, session: &str) -> Option<String> {
+    let _viewer = kernel.enter_session(session);
+    kernel.get_state("Desk", None).map(|state| state.current_state)
+}
+
+// EXEC-DIST-9 with EXEC-FIELD-3: a boot trait's deadline armed by a step that worked for a viewer fires working for
+// that viewer, as a completion does. Orb Coder's embed retry wait (std-delay, boot) fired as no one, so the agent's
+// answer stepped a chat no one has and the person's chat waited forever.
+#[test]
+fn a_boot_deadline_a_viewers_step_armed_fires_working_for_that_viewer() {
+    let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
+    let kernel = boot_timer_kernel(Arc::clone(&clock));
+    {
+        let _viewer = kernel.enter_session("ana");
+        kernel.dispatch("Desk", None, "GO", Value::Null).unwrap();
+    }
+    assert_eq!(desk_in(&kernel, "ana").as_deref(), Some("waiting"));
+    assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_000_500.0), "the boot timer is armed in the program session");
+    clock.store(1_800_000_000_500, Ordering::SeqCst);
+    fire_pinger(&kernel);
+    assert_eq!(desk_in(&kernel, "ana").as_deref(), Some("done"), "the tick's PINGED reaches the page of the viewer who armed it");
+}
+
+/// Control: the same timer re-armed by a step no viewer asked for fires as no one, and no viewer's page hears it.
+#[test]
+fn control_a_boot_deadline_rearmed_by_a_step_no_viewer_asked_for_fires_as_no_one() {
+    let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
+    let kernel = boot_timer_kernel(Arc::clone(&clock));
+    {
+        let _viewer = kernel.enter_session("ana");
+        kernel.dispatch("Desk", None, "GO", Value::Null).unwrap();
+    }
+    kernel.dispatch("Pinger", None, "ARM", Value::Null).unwrap();
+    clock.store(1_800_000_000_500, Ordering::SeqCst);
+    fire_pinger(&kernel);
+    assert_eq!(desk_in(&kernel, "ana").as_deref(), Some("waiting"), "ana's page hears nothing from a tick no one armed for her");
+}

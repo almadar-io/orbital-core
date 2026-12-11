@@ -650,7 +650,7 @@ impl RuntimeKernel {
         }
         let (session, due) = self.take_due_rows(trait_name, tick_name);
         let Some(session) = session else {
-            let plans = self.send_tick_rows(trait_name, tick_name, due).iter().map(|(state_entity, row)| Self::due_tick_plan(trait_name, state_entity, row, tick_name)).collect();
+            let plans = self.send_tick_rows(trait_name, tick_name, due).iter().map(|(state_entity, row)| self.due_tick_plan(trait_name, state_entity, row, tick_name, true)).collect();
             let run = self.run_of(plans);
             return self.drive_entry(lane, Self::continuation_of(run));
         };
@@ -684,7 +684,7 @@ impl RuntimeKernel {
         let _held_in = session.as_deref().map(|session| self.enter_session(session));
         let lane = self.lane.enter(None)?;
         self.ensure_trait_loaded(trait_name)?;
-        let plans = rows.iter().map(|(state_entity, row)| Self::due_tick_plan(trait_name, state_entity, row, tick_name)).collect();
+        let plans = rows.iter().map(|(state_entity, row)| self.due_tick_plan(trait_name, state_entity, row, tick_name, session.is_none())).collect();
         let mut continuation = Self::continuation_of(self.run_of(plans));
         continuation.session = session;
         self.drive_entry(lane, continuation)
@@ -701,10 +701,14 @@ impl RuntimeKernel {
     }
 
     /// The firing of a deadline tick on one row it took off the table: the row as the tick's run over every row would
-    /// have stepped it (EXEC-TICK-5), its state held under `state_entity`.
-    fn due_tick_plan(trait_name: &str, state_entity: &str, row: &str, tick_name: &str) -> SeedPlan {
+    /// have stepped it (EXEC-TICK-5), its state held under `state_entity`. A program-session row fires working for the
+    /// viewer its arming step worked for (EXEC-FIELD-3).
+    fn due_tick_plan(&self, trait_name: &str, state_entity: &str, row: &str, tick_name: &str, program: bool) -> SeedPlan {
         let mut plan = Self::tick_plan(trait_name, Some(state_entity), tick_name);
         plan.entity_id = (!row.is_empty() && row != crate::process_result::RUNTIME_SINGLETON).then(|| row.to_string());
+        if let (true, Some(seed)) = (program, plan.tick.as_mut()) {
+            seed.asker = self.deadline_fires_for(trait_name, state_entity, row);
+        }
         plan
     }
 
@@ -723,6 +727,7 @@ impl RuntimeKernel {
                     .unwrap_or(crate::process_result::RUNTIME_SINGLETON)
                     .to_string(),
                 all_rows: entity_id.is_none(),
+                asker: None,
             }),
             program: false,
         }

@@ -9,12 +9,21 @@ use std::collections::BTreeMap;
 /// One armed row: the session its state lives in (`None` for the program session), its state entity and entity id.
 pub(crate) type ArmedRow = (Option<Arc<str>>, String, String);
 
+/// One armed row of one trait.
+type TraitRow = (String, ArmedRow);
+
 /// The armed rows of every deadline tick: `(trait, tick)` to each row and its due instant.
 #[derive(Default)]
 pub(crate) struct Deadlines {
     rows: Mutex<HashMap<(String, String), BTreeMap<ArmedRow, f64>>>,
     /// The instant each row last fired at: a row fires once per instant, so it re-arms only for another one.
     fired: Mutex<HashMap<(String, String, ArmedRow), f64>>,
+    /// The viewer the last step of a program-session row worked for (EXEC-FIELD-3), taken when the row is read again.
+    stepped_for: Mutex<HashMap<TraitRow, Option<Arc<str>>>>,
+    /// The viewer a program-session row was armed for: its tick fires working for that viewer, as a completion does.
+    armed_for: Mutex<HashMap<TraitRow, Arc<str>>>,
+    /// Due rows taken off the table, `(trait, state entity, entity id)`, to the viewer their tick's seed works for.
+    firing_for: Mutex<HashMap<(String, String, String), Arc<str>>>,
 }
 
 impl Deadlines {
@@ -27,6 +36,22 @@ impl Deadlines {
 }
 
 impl RuntimeKernel {
+    /// Note the viewer a program-session step of a deadline tick's row works for: a tick that row arms fires for it.
+    pub(super) fn note_deadline_step(&self, trait_name: &str, state_entity: &str, entity_id: &str) {
+        let has_deadline = self.registry.trait_definitions.read().get(trait_name).is_some_and(|def| def.ticks.iter().flatten().any(|tick| tick.is_deadline()));
+        if has_deadline {
+            let row: ArmedRow = (None, state_entity.to_string(), entity_id.to_string());
+            self.deadlines.stepped_for.lock().insert((trait_name.to_string(), row), self.thread_asker());
+        }
+    }
+
+    /// The viewer a deadline tick's due program-session row fires for: the one its arming step worked for, while that
+    /// viewer's session lives.
+    pub(super) fn deadline_fires_for(&self, trait_name: &str, state_entity: &str, entity_id: &str) -> Option<Arc<str>> {
+        let key = (trait_name.to_string(), state_entity.to_string(), entity_id.to_string());
+        self.deadlines.firing_for.lock().remove(&key).filter(|asker| !self.session_ended(asker))
+    }
+
     /// Read again the deadlines of every row `outcomes` stepped, for each deadline tick of its trait.
     pub(super) fn rearm_deadlines<'a>(&self, outcomes: impl IntoIterator<Item = (&'a str, &'a ProcessEventResult)>, program: bool) {
         let defs = self.registry.trait_definitions.read();
@@ -87,6 +112,24 @@ impl RuntimeKernel {
                     }
                 }
             }
+            if row.0.is_none() {
+                let key = (def.name.clone(), row.clone());
+                let stepped = self.deadlines.stepped_for.lock().remove(&key);
+                let still_armed = {
+                    let rows = self.deadlines.rows.lock();
+                    def.ticks.iter().flatten().filter(|tick| tick.is_deadline()).any(|tick| rows.get(&(def.name.clone(), tick.name.clone())).is_some_and(|armed| armed.contains_key(&row)))
+                };
+                let mut armed_for = self.deadlines.armed_for.lock();
+                match (still_armed, stepped) {
+                    (true, Some(Some(asker))) => {
+                        armed_for.insert(key, asker);
+                    }
+                    (true, None) => {}
+                    _ => {
+                        armed_for.remove(&key);
+                    }
+                }
+            }
         }
     }
 
@@ -139,9 +182,14 @@ impl RuntimeKernel {
         let due: Vec<(ArmedRow, f64)> =
             armed.iter().filter(|(row, at)| row.0 == session && **at <= now).map(|(row, at)| (row.clone(), *at)).collect();
         let mut fired = self.deadlines.fired.lock();
+        let mut armed_for = self.deadlines.armed_for.lock();
+        let mut firing_for = self.deadlines.firing_for.lock();
         let mut taken = Vec::with_capacity(due.len());
         for (row, at) in due {
             armed.remove(&row);
+            if let Some(asker) = armed_for.remove(&(key.0.clone(), row.clone())) {
+                firing_for.insert((key.0.clone(), row.1.clone(), row.2.clone()), asker);
+            }
             fired.insert((key.0.clone(), key.1.clone(), row.clone()), at);
             taken.push((row.1, row.2));
         }

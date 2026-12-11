@@ -89,6 +89,8 @@ struct TickSeed {
     state_entity: String,
     /// Run over every row of the trait's entity (the plan's `entity_id` is the placeholder).
     all_rows: bool,
+    /// The viewer a program-session deadline row fires working for: the one its arming step worked for (EXEC-FIELD-3).
+    asker: Option<Arc<str>>,
 }
 
 struct SeedPlan {

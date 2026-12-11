@@ -95,10 +95,12 @@ impl RuntimeKernel {
         self.hold_origin(origin);
         let _deliver = in_flight.span.clone().entered();
         let viewerless_tick = in_flight.tick.is_some() && self.thread_session().is_none();
-        let asker = if in_flight.program { self.asking_session() } else { None };
+        // A program-session deadline row a viewer's step armed fires working for that viewer (EXEC-FIELD-3).
+        let tick_asker = in_flight.tick.as_ref().and_then(|tick| tick.asker.clone()).filter(|_| viewerless_tick);
+        let asker = if in_flight.program { self.asking_session() } else { tick_asker.clone() };
         let _program = (in_flight.program || *program).then(|| self.enter_program_session());
         let _asker = (in_flight.program || *program || viewerless_tick).then(|| self.enter_asker(asker));
-        let _seam = (*program || viewerless_tick).then(|| self.enter_store_seam());
+        let _seam = (*program || (viewerless_tick && tick_asker.is_none())).then(|| self.enter_store_seam());
         let _program_step = (in_flight.program || *program || viewerless_tick).then(crate::effects::executor::ProgramStepScope::enter);
         let _for_asker = in_flight.for_asker.as_ref().map(|asker| self.enter_session(asker));
         let stepped = self.step_seed(in_flight, outcomes, *isolated);
@@ -403,6 +405,9 @@ impl RuntimeKernel {
                     Err(Fault::Kernel(KernelError::TraitNotFound(_))) => None,
                     Err(fault) => return Err(fault),
                 };
+                if let Some(r) = result.as_ref().filter(|r| r.executed && self.thread_session().is_none()) {
+                    self.note_deadline_step(scope, &r.state_entity_id, &r.entity_id);
+                }
                 if let Some(refusal) = self.emit_rejection(scope, result.as_ref()) {
                     return Err(Fault::Kernel(KernelError::PayloadInvalid(refusal)));
                 }
@@ -855,6 +860,7 @@ impl RuntimeKernel {
         }
         if let Some(r) = result.as_ref().filter(|r| r.executed && self.thread_session().is_none()) {
             debug!(trait_name = %item.trait_name, event = %item.event, to = %r.new_state, item_asker = ?item.asker, thread_asker = ?self.thread_asker(), owner = ?self.owner_index, "delivery:stepped-in-program");
+            self.note_deadline_step(&item.trait_name, &r.state_entity_id, &r.entity_id);
         }
         if let Some(refusal) = self.emit_rejection(&item.trait_name, result.as_ref()) {
             return Err(Fault::Kernel(KernelError::PayloadInvalid(refusal)));
