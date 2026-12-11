@@ -246,12 +246,14 @@ impl GuestPrepare {
     }
 }
 
-/// Where a guest reads its lazy programs: none, the programs its opened value carried (`lazyPrograms`), or the installed
-/// behavior its value names (`lazySource`), which the host resolves one file at a time.
+/// Where a guest reads its lazy programs: none, the programs its opened value carried (`lazyPrograms`), the installed
+/// behavior its value names (`lazySource`), which the host resolves one file at a time, or the files beside the program
+/// it was opened from by `path`, which the host reads one at a time.
 enum LazyFrom {
     None,
     Carried(std::collections::HashMap<String, OrbitalSchema>),
     Behavior(Arc<dyn super::guest_hosting::GuestHosting>, String),
+    Beside(Arc<dyn super::guest_hosting::GuestHosting>, String),
 }
 
 /// A guest's lazy programs: each read once, when the guest or its viewer first needs it, and prepared as its own program is.
@@ -279,6 +281,13 @@ impl GuestLazy {
             LazyFrom::None => return Err(carried_none()),
             LazyFrom::Carried(programs) => programs.get(file).cloned().ok_or_else(carried_none)?,
             LazyFrom::Behavior(hosting, behavior) => hosting.lazy_program(behavior, file)?,
+            LazyFrom::Beside(hosting, program) => {
+                let beside = match program.rsplit_once('/') {
+                    Some((dir, _)) => format!("{dir}/{file}"),
+                    None => file.to_string(),
+                };
+                hosting.read_program(&beside)?.0
+            }
         };
         self.prepare.apply(&mut program);
         self.read.lock().insert(file.to_string(), program.clone());
@@ -1409,7 +1418,8 @@ impl RuntimeKernel {
         let settler = self.memory_settler.read().clone();
         let finish = move |mut schema: OrbitalSchema,
                            carried: Option<std::collections::HashMap<String, OrbitalSchema>>,
-                           lazy_behavior: Option<String>|
+                           lazy_behavior: Option<String>,
+                           opened_from: Option<String>|
               -> Result<Value, AgentPortFailure> {
             let declares_program = schema.os_grants.as_ref().is_some_and(|grants| grants.kernel_allows(KernelKind::Program, None));
             let give_program = give_program || (program_if_declared && declares_program);
@@ -1449,6 +1459,9 @@ impl RuntimeKernel {
                     orbital_core_base::os::OsErrorKind::Unsupported,
                     format!("program/open: `lazySource` names `{behavior}`, but this host offers no guest hosting to read its lazy programs"),
                 ))
+            }
+            (None, None, Some(hosting)) if opened_from.is_some() && schema.lazy_pages.as_ref().is_some_and(|pages| !pages.is_empty()) => {
+                LazyFrom::Beside(Arc::clone(hosting), opened_from.unwrap_or_default())
             }
             (None, None, _) => LazyFrom::None,
         };
@@ -1630,7 +1643,7 @@ impl RuntimeKernel {
         match path {
             None => {
                 let (schema, carried, lazy_behavior) = parse_open_program(program)?;
-                finish(schema, carried, lazy_behavior)
+                finish(schema, carried, lazy_behavior, None)
             }
             Some(path) => {
                 let hosting = self.guest_hosting().ok_or_else(|| guest_refusal(
@@ -1640,7 +1653,7 @@ impl RuntimeKernel {
                 let work = crate::resumable::GuestOpenWork::of(Box::new(move || {
                     let (schema, lazy) = hosting.read_program(&path)?;
                     let carried = (!lazy.is_empty()).then_some(lazy);
-                    finish(schema, carried, None).map_err(|refused| {
+                    finish(schema, carried, None, Some(path)).map_err(|refused| {
                         crate::effects::executor::SubstrateFailure {
                             message: refused.error,
                             errors: refused.errors,

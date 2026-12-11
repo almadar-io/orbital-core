@@ -394,6 +394,9 @@ impl RuntimeKernel {
 #[derive(Default)]
 pub(super) struct InboundViews {
     views: Mutex<HashMap<String, InboundView>>,
+    /// Frames a server wrote for traits of a lazy page this kernel has not loaded yet (EXEC-LOAD-2), by frame, with the
+    /// row id each names: written when that page's program registers.
+    held_lazy: Mutex<HashMap<String, (FrameWrite, String)>>,
 }
 
 #[derive(Default, Clone)]
@@ -445,6 +448,42 @@ impl RuntimeKernel {
                         .unwrap_or_else(|| def.name.clone()),
                 )
             }),
+        }
+    }
+
+    /// Whether `frame` is a trait a lazy page of a registered program declares, whose program is not loaded here yet.
+    fn frame_of_unloaded_lazy_page(&self, frame: &str) -> bool {
+        !frame.starts_with("$shared::")
+            && self.registry.schemas.read().values().any(|schema| {
+                schema.lazy_pages.iter().flatten().any(|page| page.traits.iter().any(|t| t.name == frame))
+            })
+    }
+
+    /// Writes the frames held for lazy pages whose traits this kernel now holds: called once a program registers.
+    pub(super) fn apply_held_lazy_frames(&self) {
+        let ready: Vec<(String, (FrameWrite, String))> = {
+            let mut held = self.inbound_views.held_lazy.lock();
+            if held.is_empty() {
+                return;
+            }
+            let names: Vec<String> = held.keys().filter(|frame| self.frame_home(frame).is_some()).cloned().collect();
+            names.into_iter().filter_map(|name| held.remove(&name).map(|write| (name, write))).collect()
+        };
+        for (frame, (write, id)) in ready {
+            let Some((trait_name, entity_type)) = self.frame_home(&frame) else { continue };
+            match write {
+                FrameWrite::Fields(fields) => {
+                    let mut row = fields.clone();
+                    row.entry(orbital_core_base::static_key!("id")).or_insert_with(|| Value::string(id.clone()));
+                    if let Some(misfit) = self.rows_misfit(&entity_type, [&Value::object(row)]) {
+                        tracing::warn!(frame = %frame, misfit = %misfit, "a held lazy-page frame does not fit its entity; not written");
+                        continue;
+                    }
+                    self.write_trait_frame(&trait_name, &entity_type, &id, &SharedEntity::from_value_ref(&Value::object(fields)));
+                }
+                FrameWrite::Removed => self.remove_trait_frame(&trait_name, &entity_type, &id),
+                FrameWrite::Replaced(_) => {}
+            }
         }
     }
 
@@ -554,6 +593,21 @@ impl RuntimeKernel {
                     applied.push((frame, FrameWrite::Fields(fields)));
                 }
                 other => applied.push((frame, other)),
+            }
+        }
+        let (applied, waiting): (Vec<(String, FrameWrite)>, Vec<(String, FrameWrite)>) = applied
+            .into_iter()
+            .partition(|(frame, _)| self.frame_home(frame).is_some() || !self.frame_of_unloaded_lazy_page(frame));
+        if !waiting.is_empty() {
+            let mut held_lazy = self.inbound_views.held_lazy.lock();
+            for (frame, write) in waiting {
+                let id = ids.get(&frame).cloned().unwrap_or_else(|| RUNTIME_SINGLETON.to_string());
+                match (held_lazy.get_mut(&frame), write) {
+                    (Some((FrameWrite::Fields(prior), _)), FrameWrite::Fields(fields)) => prior.extend(fields),
+                    (_, write) => {
+                        held_lazy.insert(frame, (write, id));
+                    }
+                }
             }
         }
         for (frame, write) in &applied {

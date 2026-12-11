@@ -56,6 +56,8 @@ pub(super) struct LazyOrbitals {
     source: RwLock<Option<Arc<dyn LazySource>>>,
     observer: RwLock<Option<Arc<LazyObserver>>>,
     pending: RwLock<Vec<Stub>>,
+    loading: orbital_core_base::sync::Mutex<()>,
+    loader: RwLock<Option<orbital_core_base::sync::ThreadKey>>,
 }
 
 fn joined(importer_file: &str, orb_ref: &str) -> String {
@@ -71,6 +73,8 @@ impl LazyOrbitals {
             source: RwLock::new(self.source.read().clone()),
             observer: RwLock::new(self.observer.read().clone()),
             pending: RwLock::new(self.pending.read().clone()),
+            loading: Default::default(),
+            loader: Default::default(),
         }
     }
 
@@ -254,6 +258,18 @@ impl RuntimeKernel {
 
     /// Load the lazy orbital `orbital` if it is still pending: read its file and register it as any program.
     pub fn ensure_orbital_loaded(&self, orbital: &str) -> Result<(), KernelError> {
+        let me = orbital_core_base::sync::current_thread();
+        if *self.lazy.loader.read() == Some(me) {
+            return self.load_pending_orbital(orbital);
+        }
+        let _loading = self.lazy.loading.lock();
+        *self.lazy.loader.write() = Some(me);
+        let loaded = self.load_pending_orbital(orbital);
+        *self.lazy.loader.write() = None;
+        loaded
+    }
+
+    fn load_pending_orbital(&self, orbital: &str) -> Result<(), KernelError> {
         if !self
             .lazy
             .pending
@@ -448,6 +464,10 @@ mod tests {
     }
 
     fn kernel_with(source: Option<Arc<Files>>, ticks: bool) -> RuntimeKernel {
+        kernel_on(source.map(|s| s as Arc<dyn LazySource>), ticks)
+    }
+
+    fn kernel_on(source: Option<Arc<dyn LazySource>>, ticks: bool) -> RuntimeKernel {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
@@ -474,6 +494,47 @@ mod tests {
             ticks,
             missing,
         })
+    }
+
+    struct SlowFiles(AtomicUsize);
+
+    impl LazySource for SlowFiles {
+        fn read(&self, _file: &str) -> Result<LazyProgram, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            Ok(LazyProgram { schema: late_program(false) })
+        }
+    }
+
+    #[test]
+    fn concurrent_requests_for_a_lazy_orbital_load_it_once_and_each_finds_it() {
+        let source = Arc::new(SlowFiles(AtomicUsize::new(0)));
+        let kernel = Arc::new(kernel_on(Some(source.clone() as Arc<dyn LazySource>), false));
+        let gate = Arc::new(std::sync::Barrier::new(6));
+        let found: Vec<bool> = (0..6)
+            .map(|_| {
+                let (kernel, gate) = (kernel.clone(), gate.clone());
+                std::thread::spawn(move || {
+                    gate.wait();
+                    kernel.ensure_orbital_loaded("Late").unwrap();
+                    kernel.get_orbital("Late").is_some()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect();
+        assert_eq!(source.0.load(Ordering::SeqCst), 1, "the file is read once");
+        assert_eq!(found, vec![true; 6], "every request finds the orbital once its load returns");
+    }
+
+    #[test]
+    fn control_one_request_for_a_lazy_orbital_loads_it_and_finds_it() {
+        let source = Arc::new(SlowFiles(AtomicUsize::new(0)));
+        let kernel = kernel_on(Some(source.clone() as Arc<dyn LazySource>), false);
+        kernel.ensure_orbital_loaded("Late").unwrap();
+        assert!(kernel.get_orbital("Late").is_some());
+        assert_eq!(source.0.load(Ordering::SeqCst), 1);
     }
 
     #[test]

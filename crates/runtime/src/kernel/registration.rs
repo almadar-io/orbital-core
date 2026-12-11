@@ -464,6 +464,7 @@ impl RuntimeKernel {
         }
 
         info!(schema = %schema_name, "Schema registered successfully");
+        self.apply_held_lazy_frames();
         boot_lazy
             .iter()
             .try_for_each(|orbital| self.ensure_orbital_loaded(orbital))?;
