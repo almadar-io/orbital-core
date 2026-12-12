@@ -301,6 +301,11 @@ impl RuntimeKernel {
         self.lazy.source.read().as_ref().is_some_and(|source| source.reads_in_place())
     }
 
+    /// A lazy source is installed and its host reads a page's file only when that page opens (the browser).
+    pub fn host_reads_lazy_files(&self) -> bool {
+        self.lazy.source.read().as_ref().is_some_and(|source| !source.reads_in_place())
+    }
+
     /// Read the still pending lazy orbital `orbital`'s file and register its program into `next`; `false` when it is
     /// no longer pending.
     pub(super) fn load_lazy_into(&self, next: &mut ProgramSnapshot, orbital: &str, landed: &mut super::registration::Landed) -> Result<bool, KernelError> {
@@ -1039,6 +1044,19 @@ mod tests {
         let main = orbital("Main", "Note", emitter(), serde_json::json!([{ "name": "Home", "path": "/", "traits": [{ "ref": "Emitter" }] }]));
         kernel.register_schema(program(vec![main], late_page(true))).expect("the host reads the page's file when it opens");
         assert_eq!(kernel.lazy_pending(), ["Late"]);
+    }
+
+    #[test]
+    fn a_listener_of_a_lazy_page_the_host_has_not_opened_gets_nothing_and_one_opened_gets_the_event() {
+        let kernel = bare_kernel();
+        kernel.set_lazy_source(Arc::new(HostReadLazy));
+        let main = orbital("Main", "Note", emitter(), serde_json::json!([{ "name": "Home", "path": "/", "traits": [{ "ref": "Emitter" }] }]));
+        kernel.register_schema(program(vec![main], late_page(false))).unwrap();
+        assert_eq!(fan_out(&kernel), ["Emitter"], "no page opened: the host-read stub is skipped, not delivered to");
+        assert_eq!(kernel.lazy_pending(), ["Late"]);
+        kernel.load_orbital_from("Late", LazyProgram { schema: late_program(false) }).unwrap();
+        assert_eq!(fan_out(&kernel), ["Emitter", "Hear"], "once the host opened the page the listener is delivered to");
+        assert_eq!(kernel.program_turn().get_state("Hear", None).unwrap().current_state, "heard");
     }
 
     struct Named(&'static str);

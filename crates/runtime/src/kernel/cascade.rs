@@ -455,11 +455,20 @@ impl crate::kernel::Turn<'_> {
     ) {
         let listeners = self.local_only(self.program().listeners.matching(event, source));
         let listeners = self.without_browser_listeners(listeners);
-        for listener in &listeners {
-            if let Err(error) = self.ensure_trait_loaded(&listener.trait_name) {
-                tracing::error!(trait_name = %listener.trait_name, %error, "lazy listener not loaded; its delivery fails");
-            }
-        }
+        let listeners: Vec<_> = listeners
+            .into_iter()
+            .filter(|listener| match self.ensure_trait_loaded(&listener.trait_name) {
+                Ok(()) => true,
+                Err(_) if self.host_reads_lazy_files() => {
+                    tracing::debug!(trait_name = %listener.trait_name, "lazy listener skipped: its host reads the page's file when it opens, and none opened");
+                    false
+                }
+                Err(error) => {
+                    tracing::error!(trait_name = %listener.trait_name, %error, "lazy listener not loaded; its delivery fails");
+                    true
+                }
+            })
+            .collect();
         if listeners.is_empty() {
             return;
         }
