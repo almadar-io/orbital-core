@@ -209,7 +209,7 @@ pub mod refusals;
 mod program_settings;
 pub(crate) mod program_snapshot;
 use program_snapshot::TableView;
-mod reply_wait;
+pub mod reply_wait;
 pub mod guest_hosting;
 pub use guests::{GuestSession, GuestTicks};
 #[cfg_attr(target_arch = "wasm32", allow(unused_imports))]

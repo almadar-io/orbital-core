@@ -18,6 +18,7 @@ fn navigate_carries_crumb_options() {
         options: Some(orbital_core_base::effect_types::NavigateOperands {
             crumb: Some(Value::string("@payload.title")),
             replace: None,
+            external: None,
         }),
     };
 
@@ -118,4 +119,44 @@ fn a_non_boolean_replace_fails_resolution() {
     .unwrap();
     let effect = orbital_core_base::effect_types::parse_effect(&expr).expect("table").expect("a navigate effect");
     assert!(resolve_effect_bindings(effect, &BindingContextBuilder::new().build()).is_err());
+}
+
+fn resolved_navigate(expr: serde_json::Value) -> Result<Effect, EvalError> {
+    let expr: orbital_core_base::schema::sexpr::SExpression = from_json_value(&expr).unwrap();
+    let effect = orbital_core_base::effect_types::parse_effect(&expr).expect("table").expect("a navigate effect");
+    resolve_effect_bindings(effect, &BindingContextBuilder::new().build())
+}
+
+#[test]
+fn an_external_navigate_to_an_http_address_resolves_with_external_set() {
+    let Ok(Effect::Navigate { path, options, .. }) =
+        resolved_navigate(serde_json::json!(["navigate", "https://docs.test/a", null, { "external": true }]))
+    else {
+        panic!("expected resolved navigate effect");
+    };
+    assert_eq!(path, Value::string("https://docs.test/a"));
+    assert_eq!(options.and_then(|o| o.external), Some(Value::Bool(true)));
+    assert!(
+        resolved_navigate(serde_json::json!(["navigate", "mailto:hi@docs.test", null, { "external": true }])).is_ok(),
+        "mailto is an outside address too"
+    );
+}
+
+#[test]
+fn an_external_navigate_to_another_scheme_or_an_app_path_is_refused() {
+    for path in ["javascript:alert(1)", "file:///etc/passwd", "/notes", "ftp://x.test"] {
+        assert!(
+            resolved_navigate(serde_json::json!(["navigate", path, null, { "external": true }])).is_err(),
+            "{path} is not an http, https or mailto address"
+        );
+    }
+}
+
+#[test]
+fn control_an_outside_address_without_external_is_refused_and_an_app_path_without_it_resolves() {
+    assert!(
+        resolved_navigate(serde_json::json!(["navigate", "https://docs.test/a"])).is_err(),
+        "leaving the app must be declared"
+    );
+    assert!(resolved_navigate(serde_json::json!(["navigate", "/notes"])).is_ok());
 }

@@ -524,7 +524,8 @@ impl crate::kernel::Turn<'_> {
                         && crate::effects::response::LifecycleEvent::parse(event_name).is_none()
                     {
                         for scope in seed_scopes.iter() {
-                            if self.is_keyed_row(scope, eid) && self.keyed_instance_missing(scope, eid) && self.keyed_row_absent(scope, eid)? {
+                            // Decided from the store's recorded answer only: a replayed pass holds state the first pass had not.
+                            if self.is_keyed_row(scope, eid) && self.keyed_row_absent(scope, eid)? {
                                 self.create_keyed_row(scope, eid)?;
                                 inits.push_back(RuntimeKernel::row_init(scope, eid.to_string()));
                             }

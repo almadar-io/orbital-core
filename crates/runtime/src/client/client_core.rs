@@ -145,6 +145,8 @@ pub struct ClientCore {
     pub pending_events: Vec<(String, Option<String>, Value)>,
     /// Ordered client-site asks handed to the host under EXEC-DIST-13.
     pub pending_host_asks: Vec<PendingHostAsk>,
+    /// Addresses an `external` navigate asked the host to open outside the app (system browser), in order.
+    pub pending_external_opens: Vec<String>,
     /// Entity currently being edited (for form pre-population).
     pub editing_entity: Option<Value>,
     /// Traits a host embeds (`traitEmbedIds`): they render at the host's `@trait.X` site,
@@ -277,6 +279,7 @@ impl ClientCore {
             mounting_traits: Vec::new(),
             pending_events: Vec::new(),
             pending_host_asks: Vec::new(),
+            pending_external_opens: Vec::new(),
             editing_entity: None,
             embedded,
             current_page: None,
@@ -1317,6 +1320,10 @@ impl ClientCore {
                         self.ui_slots.entry(slot).or_default().push(component);
                     }
                 }
+            }
+            ClientEffect::Navigate { path, options, .. } if options.as_ref().and_then(|o| o.external) == Some(true) => {
+                debug!(path = %path, "External navigate effect");
+                self.pending_external_opens.push(path.clone());
             }
             ClientEffect::Navigate { path, params, options } => {
                 debug!(path = %path, "Navigate effect");
