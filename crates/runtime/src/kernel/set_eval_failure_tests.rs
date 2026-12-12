@@ -6,7 +6,7 @@ use orbital_core_base::json_value::from_json_value;
 use super::*;
 use crate::entity_source::InMemoryEntityCache;
 
-fn kernel() -> RuntimeKernel {
+fn kernel() -> Arc<RuntimeKernel> {
     let broken = serde_json::json!(["set", "@entity.app", ["behavior/ref", "Indigo Pioneer"]]);
     let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
         "name": "SetFailure",
@@ -54,7 +54,7 @@ fn kernel() -> RuntimeKernel {
 
 fn run(event: &str) -> ProcessEventResult {
     let outcomes = kernel()
-        .dispatch("Preview", None, event, Value::Null)
+        .program_turn().dispatch("Preview", None, event, Value::Null)
         .unwrap();
     outcomes
         .into_iter()
@@ -233,5 +233,46 @@ fn the_failure_log_line_names_the_trait_and_orbital_of_the_effect() {
         failure[0].contains("trait Preview in orbital Page"),
         "{}",
         failure[0]
+    );
+}
+
+#[test]
+fn a_false_when_runs_no_body_and_records_no_failure() {
+    let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
+        "name": "FalseWhen",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Page",
+            "entity": { "name": "View", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{
+                "name": "Preview",
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "GO",
+                          "effects": [["when", false, ["emit", "KEPT", { "key": ["str/concat", "k:", "@entity.missing"] }]]] }
+                    ]
+                }
+            }]
+        }]
+    })))
+    .unwrap();
+    let kernel = RuntimeKernel::new(
+        RuntimeEnvironment::Server,
+        Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+        KernelConfig::default(),
+    );
+    kernel.register_schema(schema).unwrap();
+    let result = kernel
+        .program_turn()
+        .dispatch("Preview", None, "GO", Value::Null)
+        .unwrap()
+        .into_iter()
+        .find(|(t, _)| t == "Preview")
+        .expect("Preview ran")
+        .1;
+    assert!(
+        result.effect_results.iter().all(|r| !matches!(r.effect, Effect::Emit { .. }) && !matches!(r.outcome, EffectOutcome::Failed)),
+        "{:?}",
+        result.effect_results
     );
 }

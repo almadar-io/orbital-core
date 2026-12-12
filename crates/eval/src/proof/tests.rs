@@ -1183,13 +1183,13 @@ fn restating_a_term_the_transition_did_not_set_keeps_its_verdict() {
 }
 
 #[test]
-fn only_entropy_operators_are_marked_as_drawing_it() {
-    use crate::evaluator::operators::get_operator;
+fn only_entropy_operators_are_marked_as_drawing_it_in_the_operator_table() {
+    use orbital_core_base::language::registry::try_get_operator;
     for name in ["prob/flip", "prob/seed", "prob/posterior", "math/random", "math/randomInt", "array/shuffle"] {
-        assert!(get_operator(name).expect(name).draws_entropy(), "{name}");
+        assert!(try_get_operator(name).expect(name).draws_entropy, "{name}");
     }
     for name in ["time/add", "time/now", "+", "if", "math/abs", "array/sort"] {
-        assert!(!get_operator(name).expect(name).draws_entropy(), "{name}");
+        assert!(!try_get_operator(name).expect(name).draws_entropy, "{name}");
     }
 }
 
@@ -1479,7 +1479,7 @@ fn the_prove_report_prints_a_violated_row_proposition_with_its_counterexample_an
     assert_eq!(finding["verdict"], "violated", "{report}");
     assert_eq!(finding["proposition"]["kind"], "row", "{report}");
     assert_eq!(finding["proposition"]["entity"], "Order", "{report}");
-    assert_eq!(finding["proposition"]["expr"], json!([">=", "@entity.total", 0.0]), "{report}");
+    assert_eq!(finding["proposition"]["expr"], json!([">=", "@entity.total", 0]), "{report}");
     assert!(finding["counterexample"]["payload"]["total"].as_f64().unwrap() < 0.0, "{report}");
     assert_eq!(from_json_value::<ProveReport>(&report).unwrap(), prove_report(&program(
         json!([{ "from": "open", "to": "open", "event": "ADD",
@@ -1745,4 +1745,24 @@ fn control_a_run_time_batch_without_targets_owes_every_entity() {
         inv,
     );
     assert!(matches!(only(&schema), Verdict::Violated { .. }));
+}
+
+#[test]
+fn a_run_time_batch_reads_its_targets_through_a_config_knob() {
+    use orbital_core_base::schema::types::ConfigField;
+    let batch = json!([{ "from": "open", "to": "open", "event": "ADD", "effects": [
+        ["persist", "batch", ["array/concat", "@payload.ops", []], { "targets": "@config.seedTargets" }]
+    ] }]);
+    let with_knob = |entities: J| {
+        let mut schema = program(batch.clone(), J::Null, row_invariant(json!([">=", "@entity.total", 0])));
+        let TraitReference::Inline(td) = &mut schema.orbitals[0].traits[0] else { panic!() };
+        let knobs: orbital_core_base::collections::IndexMap<String, ConfigField> =
+            from_json_value(&json!({ "seedTargets": { "type": "array", "default": entities } })).unwrap();
+        std::sync::Arc::make_mut(td).config = Some(knobs);
+        schema
+    };
+    let elsewhere = with_knob(json!(["Invoice"]));
+    assert!(verdicts(&elsewhere).is_empty(), "{:#?}", verdicts(&elsewhere));
+    let listed = with_knob(json!(["Invoice", "Order"]));
+    assert!(!verdicts(&listed).is_empty(), "control: a knob that lists the entity still owes it");
 }

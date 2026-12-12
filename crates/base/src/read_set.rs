@@ -39,6 +39,19 @@ struct Open {
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+static IMMUTABLE_ROOTS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+
+/// Declares, once at host start, the roots whose files never change while the host runs: a path under one reads as
+/// unchanged without a stat. Answers the roots back when the host already declared its own.
+pub fn declare_immutable_roots(roots: Vec<PathBuf>) -> Result<(), Vec<PathBuf>> {
+    IMMUTABLE_ROOTS.set(roots)
+}
+
+/// Whether `path` is under a root the host declared unchanging for the run ([`declare_immutable_roots`]).
+pub fn is_immutable(path: &Path) -> bool {
+    IMMUTABLE_ROOTS.get().is_some_and(|roots| roots.iter().any(|root| path.starts_with(root)))
+}
+
 thread_local! {
     static OPEN: RefCell<Vec<Open>> = const { RefCell::new(Vec::new()) };
 }
@@ -83,6 +96,38 @@ pub fn end() -> ReadSet {
     reads
 }
 
+/// The state recorded for `path`: its [`stamp`], and for a regular file the SHA-256 of its content after a `#`. A stamp
+/// that no longer matches still reads as current when the content hash does (a restored or copied tree), so a stored
+/// result is keyed by the content of every file it read, not by when the file was written.
+fn recorded_state(path: &Path) -> Option<String> {
+    let fast = stamp(path)?;
+    Some(match content_hash(path) {
+        Some(hash) => format!("{fast}#{hash}"),
+        None => fast,
+    })
+}
+
+/// The SHA-256 of the regular file at `path`; `None` for a directory, a missing path or an unreadable file.
+fn content_hash(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    Some(Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Whether `path` is in the state `seen` records: its stamp is the one recorded, or it differs and the content hash the
+/// record holds equals the file's now. `now` is the stamp the path has now.
+fn state_matches(path: &Path, seen: &Option<String>, now: &Option<String>) -> bool {
+    let (Some(seen), Some(now)) = (seen, now) else { return seen.is_none() && now.is_none() };
+    let (fast, hash) = seen.split_once('#').unwrap_or((seen.as_str(), ""));
+    if fast == now {
+        return true;
+    }
+    !hash.is_empty() && content_hash(path).is_some_and(|now_hash| now_hash == hash)
+}
+
 /// Counts `path` (a file, a directory listed, or a path whose absence decided something) as read, stamped now.
 pub fn note(path: &Path) {
     OPEN.with(|open| {
@@ -93,7 +138,7 @@ pub fn note(path: &Path) {
         if open.iter().all(|o| o.reads.paths.contains_key(path)) {
             return;
         }
-        let stamp = stamp(path);
+        let stamp = if is_immutable(path) { None } else { recorded_state(path) };
         for o in open.iter_mut() {
             std::sync::Arc::make_mut(&mut o.reads.paths).entry(path.to_path_buf()).or_insert_with(|| stamp.clone());
         }
@@ -152,7 +197,7 @@ impl ReadSet {
         let mut verified = OPEN.with(|open| open.borrow().last().map(|o| o.merged.clone()).unwrap_or_default());
         let mut now: BTreeMap<&PathBuf, Option<String>> = BTreeMap::new();
         self.each_set(&mut verified, &mut |set| {
-            set.paths.iter().all(|(path, seen)| now.entry(path).or_insert_with(|| stamp(path)) == seen)
+            set.paths.iter().all(|(path, seen)| is_immutable(path) || state_matches(path, seen, now.entry(path).or_insert_with(|| stamp(path))))
         })
     }
 
@@ -163,7 +208,7 @@ impl ReadSet {
             recorded = set.paths.get(path);
             recorded.is_none()
         });
-        recorded.is_some_and(|seen| &stamp(path) == seen)
+        recorded.is_some_and(|seen| is_immutable(path) || state_matches(path, seen, &stamp(path)))
     }
 
     pub fn paths(&self) -> impl Iterator<Item = &PathBuf> {
@@ -194,6 +239,34 @@ mod tests {
         assert!(reads.is_current());
         std::fs::write(&present, "changed").unwrap();
         assert!(!reads.is_current());
+    }
+
+    #[test]
+    fn a_file_rewritten_with_the_same_content_reads_current_and_an_edit_of_the_same_size_reads_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "one").unwrap();
+        begin();
+        read_to_string(&file).unwrap();
+        let reads = end();
+        std::fs::write(&file, "one").unwrap();
+        assert!(reads.is_current(), "same content under a new stamp (a restored or copied tree) is the same input");
+        assert!(reads.path_is_current(&file));
+        std::fs::write(&file, "two").unwrap();
+        assert!(!reads.is_current(), "control: the same size with other content is changed");
+        assert!(!reads.path_is_current(&file));
+    }
+
+    #[test]
+    fn edge_a_set_stored_with_a_stamp_only_record_still_compares_the_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "one").unwrap();
+        let written = serde_json::json!({ file.to_string_lossy(): stamp(&file) });
+        let old: ReadSet = from_json_value(&written).unwrap();
+        assert!(old.is_current());
+        std::fs::write(&file, "one").unwrap();
+        assert!(!old.is_current(), "a record with no content hash cannot be matched by content");
     }
 
     #[test]
@@ -367,5 +440,35 @@ mod tests {
         let back: ReadSet = from_json_value(&written).unwrap();
         assert_eq!(serde_json::to_value(&back).unwrap(), written);
         assert!(back.is_current());
+    }
+
+    #[test]
+    fn a_changed_file_under_an_immutable_root_reads_current_with_no_stat_and_a_control_outside_it_reads_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (frozen, live) = (dir.path().join("frozen"), dir.path().join("live"));
+        std::fs::create_dir_all(&frozen).unwrap();
+        std::fs::create_dir_all(&live).unwrap();
+        let (inside, outside) = (frozen.join("a.txt"), live.join("b.txt"));
+        std::fs::write(&inside, "one").unwrap();
+        std::fs::write(&outside, "one").unwrap();
+        assert!(declare_immutable_roots(vec![frozen.clone()]).is_ok());
+        let before_notes = STAMPS.with(std::cell::Cell::get);
+        begin();
+        note(&inside);
+        let under_root = end();
+        assert_eq!(STAMPS.with(std::cell::Cell::get) - before_notes, 0, "noting a path under an immutable root takes no stat");
+        assert!(is_immutable(&inside) && !is_immutable(&outside));
+        begin();
+        note(&outside);
+        let control = end();
+        std::fs::write(&inside, "changed!").unwrap();
+        std::fs::write(&outside, "changed!").unwrap();
+        let before = STAMPS.with(std::cell::Cell::get);
+        assert!(under_root.is_current());
+        assert!(under_root.path_is_current(&inside));
+        assert_eq!(STAMPS.with(std::cell::Cell::get) - before, 0, "a path under an immutable root is not stat'ed");
+        assert!(!control.is_current(), "control: a path outside the root is re-stat'ed and seen changed");
+        assert_eq!(STAMPS.with(std::cell::Cell::get) - before, 1);
+        assert!(declare_immutable_roots(vec![live]).is_err(), "the roots are declared once");
     }
 }

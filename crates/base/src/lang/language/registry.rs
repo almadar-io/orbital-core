@@ -7,7 +7,7 @@
 //! plus running `cargo build` is enough to update the validator.
 //!
 //! See `docs/Lolo_Language_Spec_v3_PLAN.md` Section 8 for context.
-use crate::json_value::from_json_str;
+use crate::json_value::{from_json_str, from_json_value};
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
@@ -190,6 +190,9 @@ pub enum OperatorTypeRefKind {
     Fn {
         params: Vec<OperatorTypeRef>,
         returns: Box<OperatorTypeRef>,
+        /// The lambda must take exactly `params.len()` parameters; absent, it may take fewer (never more).
+        #[serde(default)]
+        exact: bool,
     },
     /// `key-of R`: an argument naming a field of record variable `of` (a dot path through nested records).
     #[serde(rename = "keyOf")]
@@ -247,6 +250,9 @@ pub struct EmbeddedOperatorEffect {
     /// What the effect puts on the bus when called with no `onMessage` route, where that differs from `produces`.
     #[serde(default)]
     pub unrouted: Option<OperatorTypeRef>,
+    /// The name of the failure answer this effect's `emit.failure` carries (`emit_contract::failure_shape_named`).
+    #[serde(default)]
+    pub failure: Option<String>,
     #[serde(default)]
     pub config: Option<HashMap<String, OperatorTypeRef>>,
 }
@@ -257,6 +263,21 @@ pub struct EmbeddedOperatorParam {
     pub name: String,
     #[serde(rename = "type")]
     pub ty: OperatorTypeRef,
+}
+
+/// An operand that carries a credential (std `credentialSlots`), by position after the operator; with `whenKeyForm`,
+/// only when that operand is the given literal.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CredentialSlot {
+    pub operand: usize,
+    #[serde(rename = "whenKeyForm", default)]
+    pub when_key_form: Option<CredentialKeyForm>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CredentialKeyForm {
+    pub operand: usize,
+    pub literal: String,
 }
 
 /// An operator's drawing metadata (std `visual`): its glyph as one SVG path in a unit box (-1..1, y down).
@@ -283,6 +304,22 @@ pub enum OperatorEvaluation {
     Form,
 }
 
+/// The grant needs this orb can read: a need naming a capability variant a newer language added is a typed skip, so a
+/// 1.x reader still loads a 1.y table (owner ruling 2026-11-08). The preflight refuses an unreadable need of an
+/// operator this orb carries.
+fn readable_grant_needs<'de, D>(deserializer: D) -> Result<Option<Vec<crate::os_grants::OsGrantNeed>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let entries = Option::<Vec<serde_json::Value>>::deserialize(deserializer)?;
+    Ok(entries.map(|entries| {
+        entries
+            .iter()
+            .filter_map(|entry| from_json_value::<crate::os_grants::OsGrantNeed>(entry).ok())
+            .collect()
+    }))
+}
+
 /// Metadata for a single operator parsed from `operators.json`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct EmbeddedOperator {
@@ -306,6 +343,9 @@ pub struct EmbeddedOperator {
     /// The answer also follows from the viewer's locale and the program's message catalogs.
     #[serde(rename = "readsLocale", default)]
     pub reads_locale: bool,
+    /// Two evaluations inside one dispatch can differ: the operator draws entropy.
+    #[serde(rename = "drawsEntropy", default)]
+    pub draws_entropy: bool,
     /// Input-dependent return-type tag (e.g. `union-of-args`); `None` for
     /// fixed-return operators.
     #[serde(rename = "returnSemantics", default)]
@@ -396,6 +436,9 @@ pub struct EmbeddedOperator {
     /// A `client` effect a server kernel ships to the client to carry out (`forwardedToClient` in the operator table). Pinned to `crate::runs_on::FORWARDED_TO_CLIENT` by `tests/it/runs_on_drift.rs`.
     #[serde(rename = "forwardedToClient", default)]
     pub forwarded_to_client: bool,
+    /// The operands that carry a credential (`credentialSlots`): a step that calls it so is never client-sendable (G-CROSS-959).
+    #[serde(rename = "credentialSlots", default)]
+    pub credential_slots: Vec<CredentialSlot>,
     /// Argument naming a data effect's target entity; the effect runs where that entity's rows live. Pinned to `crate::effects::ENTITY_ARGS` by `tests/it/runs_on_drift.rs`.
     #[serde(rename = "entityArgPosition", default)]
     pub entity_arg_position: Option<usize>,
@@ -404,7 +447,7 @@ pub struct EmbeddedOperator {
     pub host: Option<String>,
     /// What an `os/` or `kv/` call needs from the program's grants (`grant` in the operator table); `Some(vec![])` for
     /// a call on a handle, `None` on every other operator.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "readable_grant_needs")]
     pub grant: Option<Vec<crate::os_grants::OsGrantNeed>>,
     /// Set on the host effects (`closedCall` in the operator table): the validator holds the call to its declared
     /// arity, options and request.
@@ -774,7 +817,7 @@ pub use binding_contexts::{
 pub use patterns::{
     builtin_theme_names, get_pattern, installed_behavior_index_contains, is_known_behavior,
     is_known_pattern, package_behavior_names, patterns, patterns_json, EmbeddedCallbackArg,
-    EmbeddedPattern, EmbeddedPatternProp, EmbeddedPayloadField, RequiredFlag, PATTERNS,
+    EmbeddedPattern, EmbeddedPatternProp, EmbeddedPayloadField, PropDecoder, RequiredFlag, PATTERNS,
 };
 pub use services::{
     baked_service_actions, baked_service_catalog, baked_service_credentials, baked_service_registry, lolo_spelling,

@@ -650,7 +650,7 @@ mod strict_tests {
 
     fn run(args: serde_json::Value) -> Result<serde_json::Value, String> {
         let ctx = BindingContextBuilder::new().build();
-        let sexpr = serde_json::from_value(args).unwrap();
+        let sexpr = orbital_core_base::json_value::from_json_value(&args).unwrap();
         Evaluator::new()
             .evaluate(&sexpr, &ctx)
             .map(|v| serde_json::to_value(v).unwrap())
@@ -665,7 +665,7 @@ mod strict_tests {
         payload.insert("v".into(), Value::sealed("Verified", fields));
         let mut ctx = BindingContextBuilder::new().build();
         ctx.set_payload(Value::object(payload));
-        let sexpr = serde_json::from_value(expr).unwrap();
+        let sexpr = orbital_core_base::json_value::from_json_value(&expr).unwrap();
         Evaluator::new().evaluate(&sexpr, &ctx).map(|v| serde_json::to_value(v).unwrap()).map_err(|e| e.to_string())
     }
 
@@ -693,7 +693,7 @@ mod strict_tests {
         payload.insert("path".into(), Value::string("rec.c"));
         let mut ctx = BindingContextBuilder::new().build();
         ctx.set_payload(Value::object(payload));
-        let sexpr = serde_json::from_value(expr).unwrap();
+        let sexpr = orbital_core_base::json_value::from_json_value(&expr).unwrap();
         Evaluator::new().evaluate(&sexpr, &ctx).map(|v| serde_json::to_value(v).unwrap()).map_err(|e| e.to_string())
     }
 
@@ -718,10 +718,10 @@ mod strict_tests {
     #[test]
     fn a_computed_key_is_written_whole_by_object_set() {
         let set = map_run(json!(["object/set", "@payload.m", "@payload.dotted", 9])).unwrap();
-        assert_eq!(set["a.b"], json!(9.0));
+        assert_eq!(set["a.b"], json!(9));
         assert!(set.get("a").is_none());
         let literal = map_run(json!(["object/set", "@payload.m", "x.y", 9])).unwrap();
-        assert_eq!(literal["x"]["y"], json!(9.0));
+        assert_eq!(literal["x"]["y"], json!(9));
     }
 
     #[test]
@@ -735,11 +735,11 @@ mod strict_tests {
         assert_eq!(run(json!(["object/keys", {"a": 1}])).unwrap(), json!(["a"]));
         assert_eq!(
             run(json!(["object/values", {"a": 1}])).unwrap(),
-            json!([1.0])
+            json!([1])
         );
         assert_eq!(
             run(json!(["object/entries", {"a": 1}])).unwrap(),
-            json!([["a", 1.0]])
+            json!([["a", 1]])
         );
         assert_eq!(
             run(json!(["object/has", {"a": 1}, "a"])).unwrap(),
@@ -747,7 +747,7 @@ mod strict_tests {
         );
         assert_eq!(
             run(json!(["object/set", {"a": 1}, "b", 2])).unwrap(),
-            json!({"a": 1.0, "b": 2.0})
+            json!({"a": 1, "b": 2})
         );
         for op in [
             "object/keys",
@@ -766,11 +766,11 @@ mod strict_tests {
     fn merge_and_equals_take_objects_only() {
         assert_eq!(
             run(json!(["object/merge", {"a": 1}, {"b": 2}])).unwrap(),
-            json!({"a": 1.0, "b": 2.0})
+            json!({"a": 1, "b": 2})
         );
         assert_eq!(
             run(json!(["object/deepMerge", {"a": {"x": 1}}, {"a": {"y": 2}}])).unwrap(),
-            json!({"a": {"x": 1.0, "y": 2.0}})
+            json!({"a": {"x": 1, "y": 2}})
         );
         assert_eq!(
             run(json!(["object/equals", {"a": 1}, {"a": 1}])).unwrap(),
@@ -786,11 +786,11 @@ mod strict_tests {
     fn get_takes_a_number_path_only_on_an_array() {
         assert_eq!(
             run(json!(["object/get", [10, 20], "1"])).unwrap(),
-            json!(20.0)
+            json!(20)
         );
         assert_eq!(
             run(json!(["object/get", {"a": [10, 20]}, "a.1"])).unwrap(),
-            json!(20.0)
+            json!(20)
         );
         assert!(run(json!(["object/get", {"1": "x"}, 1])).is_err());
         assert!(run(json!(["object/get", [10, 20], -1])).is_err());
@@ -801,7 +801,7 @@ mod strict_tests {
     fn from_entries_demands_pairs() {
         assert_eq!(
             run(json!(["object/fromEntries", [["a", 1]]])).unwrap(),
-            json!({"a": 1.0})
+            json!({"a": 1})
         );
         assert!(run(json!(["object/fromEntries", [["a"]]])).is_err());
         assert!(run(json!(["object/fromEntries", ["a"]])).is_err());

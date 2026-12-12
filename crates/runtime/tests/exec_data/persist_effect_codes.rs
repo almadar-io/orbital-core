@@ -40,15 +40,19 @@ fn vector() -> Vector {
 }
 
 fn run(vector: &Vector, case: &Case) -> EventResponse {
-    let kernel = RuntimeKernel::new(
-        RuntimeEnvironment::Server,
-        Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        Default::default(),
-    );
+    let store = InMemoryEntityCache::new();
+    let schema = serde_json::to_value(&vector.schema).unwrap();
+    for orbital in schema["orbitals"].as_array().into_iter().flatten() {
+        let entity = &orbital["entity"];
+        for row in entity["instances"].as_array().into_iter().flatten() {
+            store.create(entity["name"].as_str().unwrap(), &from_json_value(row).unwrap()).unwrap();
+        }
+    }
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(store) as Arc<dyn EntitySource>, Default::default());
     kernel.register_schema(vector.schema.clone()).unwrap();
     let payload: Value = from_json_value(&case.payload).unwrap();
     let outcomes = kernel
-        .dispatch("Editor", None, &case.event, payload)
+        .program_turn().dispatch("Editor", None, &case.event, payload)
         .unwrap();
     EventResponse::from_process_results(&outcomes, "Editor", &case.event)
 }
@@ -113,12 +117,12 @@ fn mirror_batch_field() -> serde_json::Value {
         "ops": { "type": "array", "items": op },
         "entityType": text(),
         "indexes": { "type": "array", "items": index },
-        "fields": { "type": "array", "items": column },
+        "fields": { "type": "array", "items": column, "nullable": true },
     } })
 }
 
 fn store_program_json(bound: bool, seeded: bool, query: Option<bool>) -> serde_json::Value {
-    let mut ticket = serde_json::json!({ "name": "Ticket", "persistence": "persistent",
+    let mut ticket = serde_json::json!({ "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
         "fields": [{ "name": "id", "type": "string" }, { "name": "used", "type": "boolean" }] });
     if bound {
         ticket["store"] = serde_json::json!("Rows");
@@ -142,7 +146,7 @@ fn store_program_json(bound: bool, seeded: bool, query: Option<bool>) -> serde_j
                     { "from": "idle", "to": "idle", "event": "LOOK", "effects": [["fetch", "Ticket",
                         { "id": "@payload.id", "emit": { "success": "SEEN", "failure": "UNSEEN" } }]] }
                 ] } }] },
-        { "name": "Rows", "pages": [], "entity": { "name": "Mirror", "persistence": "persistent",
+        { "name": "Rows", "pages": [], "entity": { "name": "Mirror", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
             "fields": [{ "name": "id", "type": "string" }, mirror_batch_field()] },
           "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
             "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
@@ -182,31 +186,35 @@ fn store_run_program(program: OrbitalSchema, bound: bool, event: &str, id: &str)
         Default::default(),
     );
     kernel.register_schema(program).unwrap();
-    let host_rows = InMemoryEntityCache::new();
-    let asked = std::sync::Mutex::new(Vec::new());
+    let host_rows = Arc::new(InMemoryEntityCache::new());
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = crate::support::hosted(&kernel, {
+        let (host_rows, asked) = (Arc::clone(&host_rows), Arc::clone(&asked));
+        Arc::new(move |request: &IoRequest| {
+            let ticket = matches!(request, IoRequest::ReadRow { entity_type, .. } | IoRequest::DeleteRow { entity_type, .. } if entity_type == "Ticket");
+            assert!(!(bound && ticket), "a store-bound row ask reached the host: {request:?}");
+            asked.lock().unwrap().push(request.clone());
+            BlockingHost { source: &*host_rows, service: None, substrate: None }.answer(request)
+        })
+    });
     let payload: Value = from_json_value(&(serde_json::json!({ "id": id }))).unwrap();
-    let progress = kernel.start_dispatch("Desk", None, event, payload, None, None).unwrap();
-    let outcomes = orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| {
-        let ticket = matches!(request, IoRequest::ReadRow { entity_type, .. } | IoRequest::DeleteRow { entity_type, .. } if entity_type == "Ticket");
-        assert!(!(bound && ticket), "a store-bound row ask reached the host: {request:?}");
-        asked.lock().unwrap().push(request.clone());
-        BlockingHost { source: &host_rows, service: None, substrate: None }.answer(request)
-    })
-    .unwrap_or_else(|e| panic!("{event} {id}: {e:?}"));
+    let progress = kernel.program_turn().start_dispatch("Desk", None, event, payload, None, None).unwrap();
+    let outcomes = sink.drive(progress).unwrap_or_else(|e| panic!("{event} {id}: {e:?}"));
     let results = EventResponse::from_process_results(&outcomes, "Desk", event)
         .effect_results
         .iter()
         .flatten()
         .map(|r| serde_json::to_value(r).unwrap())
         .collect();
-    (results, asked.into_inner().unwrap())
+    let asked = asked.lock().unwrap().clone();
+    (results, asked)
 }
 
 fn mirrored_batches(asked: &[IoRequest]) -> Vec<serde_json::Value> {
     asked
         .iter()
         .filter_map(|r| match r {
-            IoRequest::CreateRow { entity_type, data } if entity_type == "Mirror" => {
+            IoRequest::CreateRow { entity_type, data, .. } if entity_type == "Mirror" => {
                 Some(orbital_core_base::json_value::value_to_json(data)["batch"].clone())
             }
             _ => None,
@@ -214,57 +222,39 @@ fn mirrored_batches(asked: &[IoRequest]) -> Vec<serde_json::Value> {
         .collect()
 }
 
+// P-074: the kernel seeds no declared `instances`; a program seeds by composing std-seed-instances.
 #[test]
-fn a_bound_entitys_instances_are_seeded_through_its_driver_never_dropped() {
+fn a_bound_entitys_declared_instances_are_not_seeded_by_the_kernel() {
     let (_, asked) = store_run_program(store_program_seeded(true, true), true, "LOOK", "t1");
-    let batches = mirrored_batches(&asked);
-    assert_eq!(batches.len(), 1, "{asked:?}");
-    let ops = batches[0]["ops"].as_array().unwrap();
-    assert_eq!(ops.len(), 1, "{batches:?}");
-    assert_eq!((ops[0]["kind"].as_str(), ops[0]["entityType"].as_str(), ops[0]["data"]["id"].as_str()), (Some("create"), Some("Ticket"), Some("t1")));
+    let creates: Vec<_> = mirrored_batches(&asked).iter().flat_map(|b| b["ops"].as_array().cloned().unwrap_or_default()).filter(|op| op["kind"] == "create").collect();
+    assert!(creates.is_empty(), "{asked:?}");
     let (_, unseeded) = store_run_program(store_program_seeded(true, false), true, "LOOK", "t1");
-    assert!(mirrored_batches(&unseeded).is_empty(), "{unseeded:?}");
+    assert!(mirrored_batches(&unseeded).is_empty(), "control: no instances, no batch: {unseeded:?}");
 }
 
-// The seed batch is a barrier: under the one dispatch lane (EXEC-CONC-0) a dispatch started while another's seed
-// leg is parked on the host waits for that dispatch to commit, so it never steps before the seed landed.
+// The seed batch is a barrier: a dispatch writes each unlanded seed before its first step (EXEC-STORE-4). A raw host start
+// holds its process until it ends and a second is refused busy (EXEC-CONC-1), so no dispatch steps while another's seed is
+// still being written; the next one finds it landed and writes it no more.
 #[test]
-fn a_dispatch_started_while_the_seed_is_in_flight_writes_the_seed_before_its_first_step() {
-    use orbital_core_runtime::resumable::Progress;
-    let kernel = Arc::new(RuntimeKernel::new(
+fn a_dispatch_writes_the_seed_before_its_first_step_and_a_later_one_finds_it_landed() {
+    let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
         Default::default(),
-    ));
+    );
     kernel.register_schema(store_program_seeded(true, true)).unwrap();
     let payload = || -> Value { from_json_value(&(serde_json::json!({ "id": "t1" }))).unwrap() };
-    let first = kernel.start_dispatch("Desk", None, "LOOK", payload(), None, None).unwrap();
-    let seed_asks = match &first {
-        Progress::Await { requests, .. } => requests
-            .iter()
-            .filter(|r| matches!(&r.request, IoRequest::ReadRow { entity_type, .. } if entity_type == "Mirror"))
-            .count(),
-        Progress::Done(_) => 0,
-    };
-    assert_eq!(seed_asks, 1, "{first:?}");
     let host_rows = Arc::new(InMemoryEntityCache::new());
-    let (tx, rx) = std::sync::mpsc::channel();
-    let second = std::thread::spawn({
-        let (kernel, host_rows) = (kernel.clone(), host_rows.clone());
-        move || {
-            let progress = kernel.start_dispatch("Desk", None, "LOOK", payload(), None, None).unwrap();
-            tx.send(()).unwrap();
-            let asked = std::sync::Mutex::new(Vec::new());
-            let outcomes = orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| {
-                asked.lock().unwrap().push(request.clone());
-                BlockingHost { source: host_rows.as_ref(), service: None, substrate: None }.answer(request)
-            })
-            .unwrap();
-            (outcomes, asked.into_inner().unwrap())
-        }
-    });
-    assert!(rx.recv_timeout(std::time::Duration::from_millis(250)).is_err(), "the second dispatch stepped while the seed was in flight");
-    let host = |request: &IoRequest| BlockingHost { source: host_rows.as_ref(), service: None, substrate: None }.answer(request);
+    let run = || {
+        let asked = std::sync::Mutex::new(Vec::new());
+        let progress = kernel.program_turn().start_dispatch("Desk", None, "LOOK", payload(), None, None).unwrap();
+        let outcomes = orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| {
+            asked.lock().unwrap().push(request.clone());
+            BlockingHost { source: host_rows.as_ref(), service: None, substrate: None }.answer(request)
+        })
+        .unwrap();
+        (outcomes, asked.into_inner().unwrap())
+    };
     let seen = |outcomes: &orbital_core_runtime::resumable::DispatchOutcomes| {
         EventResponse::from_process_results(outcomes, "Desk", "LOOK")
             .effect_results
@@ -272,9 +262,9 @@ fn a_dispatch_started_while_the_seed_is_in_flight_writes_the_seed_before_its_fir
             .flatten()
             .any(|r| serde_json::to_value(r).unwrap()["target"] == "SEEN")
     };
-    let outcomes = orbital_core_runtime::resumable::drive_blocking(&kernel, first, &host).unwrap();
-    assert!(seen(&outcomes));
-    let (outcomes, asked) = second.join().unwrap();
+    let (outcomes, _) = run();
+    assert!(seen(&outcomes), "the first dispatch's step read the seeded row");
+    let (outcomes, asked) = run();
     assert!(seen(&outcomes));
     assert!(mirrored_batches(&asked).is_empty(), "a landed seed is written once: {asked:?}");
 }
@@ -293,21 +283,30 @@ fn resolve_t1_in(program: OrbitalSchema, bound: bool) -> Result<orbital_core_run
     );
     kernel.register_schema(program).unwrap();
     let reference = from_json_value(&(serde_json::json!({ "entityType": "Ticket", "ids": ["t1"], "total": 1, "query": {} }))).unwrap();
-    let host_rows = InMemoryEntityCache::new();
-    let mut progress = kernel.start_resolve_rows(&reference, None).map_err(|e| e.to_string())?;
+    let host_rows = Arc::new(InMemoryEntityCache::new());
+    let _sink = crate::support::hosted(&kernel, {
+        let host_rows = Arc::clone(&host_rows);
+        Arc::new(move |request: &IoRequest| BlockingHost { source: &*host_rows, service: None, substrate: None }.answer(request))
+    });
+    let mut progress = kernel.program_turn().start_resolve_rows(&reference, None).map_err(|e| e.to_string())?;
     loop {
         match progress {
             ResolveProgress::Done(page) => return Ok(page),
             ResolveProgress::Await { continuation, requests } => {
+                if requests.is_empty() {
+                    let (landed, wait) = std::sync::mpsc::channel();
+                    continuation.when_reply_ready(Box::new(move || { let _ = landed.send(()); }));
+                    wait.recv().map_err(|e| e.to_string())?;
+                }
                 let replies = requests
                     .iter()
                     .map(|p| {
                         let ticket = matches!(&p.request, IoRequest::QueryRows { entity_type, .. } if entity_type == "Ticket");
                         assert!(!(bound && ticket), "a store-bound row ask reached the host: {p:?}");
-                        IoReply { id: p.id, answer: BlockingHost { source: &host_rows, service: None, substrate: None }.answer(&p.request) }
+                        IoReply { id: p.id, answer: BlockingHost { source: &*host_rows, service: None, substrate: None }.answer(&p.request) }
                     })
                     .collect();
-                progress = kernel.resume_resolve_rows(continuation, replies).map_err(|e| e.to_string())?;
+                progress = kernel.program_turn().resume_resolve_rows(continuation, replies).map_err(|e| e.to_string())?;
             }
         }
     }
@@ -419,9 +418,9 @@ fn look_in_session(boot: bool) -> Vec<serde_json::Value> {
     kernel.register_schema(two_step_driver_program(boot)).unwrap();
     assert_eq!(kernel.program_wide("RowsDriver"), boot);
     let host_rows = InMemoryEntityCache::new();
-    let _viewer = kernel.enter_session("tab-a");
+    let turn = kernel.host_turn(Some("tab-a"));
     let payload: Value = from_json_value(&(serde_json::json!({ "id": "t1" }))).unwrap();
-    let progress = kernel.start_dispatch("Desk", None, "LOOK", payload, None, None).unwrap();
+    let progress = turn.start_dispatch("Desk", None, "LOOK", payload, None, None).unwrap();
     let outcomes = orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| {
         BlockingHost { source: &host_rows, service: None, substrate: None }.answer(request)
     })
@@ -487,16 +486,17 @@ fn instances_after_looks(program: OrbitalSchema, looks: usize) -> (Vec<usize>, V
         Default::default(),
     );
     kernel.register_schema(program).unwrap();
-    let host_rows = InMemoryEntityCache::new();
+    let host_rows = Arc::new(InMemoryEntityCache::new());
+    let sink = crate::support::hosted(&kernel, {
+        let host_rows = Arc::clone(&host_rows);
+        Arc::new(move |request: &IoRequest| BlockingHost { source: &*host_rows, service: None, substrate: None }.answer(request))
+    });
     let mut counts = Vec::new();
     let mut seen = Vec::new();
     for _ in 0..looks {
         let payload: Value = from_json_value(&serde_json::json!({ "id": "t1" })).unwrap();
-        let progress = kernel.start_dispatch("Desk", None, "LOOK", payload, None, None).unwrap();
-        let outcomes = orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| {
-            BlockingHost { source: &host_rows, service: None, substrate: None }.answer(request)
-        })
-        .unwrap();
+        let progress = kernel.program_turn().start_dispatch("Desk", None, "LOOK", payload, None, None).unwrap();
+        let outcomes = sink.drive(progress).unwrap();
         let results = EventResponse::from_process_results(&outcomes, "Desk", "LOOK").effect_results;
         seen.push(results.iter().flatten().map(|r| serde_json::to_value(r).unwrap()).any(|r| r["effect"] == "emit" && r["target"] == "SEEN"));
         counts.push(kernel.stats().active_instances);
@@ -534,30 +534,33 @@ fn an_answered_store_asks_helper_still_closing_is_dropped_once_its_close_lands()
     };
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, config);
     kernel.register_schema(from_json_value(&program).unwrap()).unwrap();
-    let host_rows = InMemoryEntityCache::new();
+    let host_rows = Arc::new(InMemoryEntityCache::new());
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = crate::support::hosted(&kernel, {
+        let (host_rows, asked) = (Arc::clone(&host_rows), Arc::clone(&asked));
+        Arc::new(move |request: &IoRequest| {
+            asked.lock().unwrap().push(format!("{request:?}"));
+            match request {
+                IoRequest::CallService { .. } => orbital_core_runtime::resumable::IoAnswer::ServiceDeferred,
+                other => BlockingHost { source: &*host_rows, service: None, substrate: None }.answer(other),
+            }
+        })
+    });
     let payload: Value = from_json_value(&serde_json::json!({ "id": "t1" })).unwrap();
-    let progress = kernel.start_dispatch("Desk", None, "LOOK", payload, None, None).unwrap();
-    let asked = std::sync::Mutex::new(Vec::new());
-    let outcomes = orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| {
-        asked.lock().unwrap().push(format!("{request:?}"));
-        match request {
-            IoRequest::CallService { .. } => orbital_core_runtime::resumable::IoAnswer::ServiceDeferred,
-            other => BlockingHost { source: &host_rows, service: None, substrate: None }.answer(other),
-        }
-    })
-    .unwrap();
+    let progress = kernel.program_turn().start_dispatch("Desk", None, "LOOK", payload, None, None).unwrap();
+    let outcomes = sink.drive(progress).unwrap();
     let pending = kernel.pending_asks();
     assert!(!pending.is_empty(), "the helper's close is in flight: asked {:?}", asked.lock().unwrap());
     let seen = EventResponse::from_process_results(&outcomes, "Desk", "LOOK").effect_results;
     assert!(seen.iter().flatten().any(|r| r.target.as_deref() == Some("SEEN")), "the fetch read its row: {seen:?}");
     for close in &pending {
-        assert!(kernel.get_state("RowsHelper", Some(&close.key)).is_some(), "the helper waits for its close: {close:?}");
-        assert!(kernel.get_state("RowsDriver", Some(&close.key)).is_none(), "control: the driver itself is gone at once: {close:?}");
+        assert!(kernel.program_turn().get_state("RowsHelper", Some(&close.key)).is_some(), "the helper waits for its close: {close:?}");
+        assert!(kernel.program_turn().get_state("RowsDriver", Some(&close.key)).is_none(), "control: the driver itself is gone at once: {close:?}");
     }
     for close in &pending {
         let closed: Value = from_json_value(&serde_json::json!({ "key": close.key })).unwrap();
-        kernel.dispatch("RowsHelper", Some(&close.key), "CLOSED", closed).unwrap();
-        assert!(kernel.get_state("RowsHelper", Some(&close.key)).is_none(), "the close landed and the helper went: {close:?}");
+        kernel.program_turn().dispatch("RowsHelper", Some(&close.key), "CLOSED", closed).unwrap();
+        assert!(kernel.program_turn().get_state("RowsHelper", Some(&close.key)).is_none(), "the close landed and the helper went: {close:?}");
     }
 }
 
@@ -576,7 +579,7 @@ fn guarded_take(id: &str, guarded: bool) -> serde_json::Value {
     }
     let payload: Value = from_json_value(&(serde_json::json!({ "id": id }))).unwrap();
     let event = if guarded { "TAKE_UNUSED" } else { "TAKE" };
-    let outcomes = kernel.dispatch("Desk", None, event, payload).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Desk", None, event, payload).unwrap();
     let response = EventResponse::from_process_results(&outcomes, "Desk", event);
     let results: Vec<serde_json::Value> =
         response.effect_results.iter().flatten().map(|r| serde_json::to_value(r).unwrap()).collect();
@@ -654,17 +657,20 @@ fn run_events(program: OrbitalSchema, events: &[&str]) -> (Vec<Vec<serde_json::V
         Default::default(),
     );
     kernel.register_schema(program).unwrap();
-    let host_rows = InMemoryEntityCache::new();
-    let asked = std::sync::Mutex::new(Vec::new());
+    let host_rows = Arc::new(InMemoryEntityCache::new());
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = crate::support::hosted(&kernel, {
+        let (host_rows, asked) = (Arc::clone(&host_rows), Arc::clone(&asked));
+        Arc::new(move |request: &IoRequest| {
+            asked.lock().unwrap().push(request.clone());
+            BlockingHost { source: &*host_rows, service: None, substrate: None }.answer(request)
+        })
+    });
     let mut results = Vec::new();
     for event in events {
         let payload: Value = from_json_value(&(serde_json::json!({ "id": "t1" }))).unwrap();
-        let progress = kernel.start_dispatch("Desk", None, event, payload, None, None).unwrap();
-        let outcomes = orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| {
-            asked.lock().unwrap().push(request.clone());
-            BlockingHost { source: &host_rows, service: None, substrate: None }.answer(request)
-        })
-        .unwrap_or_else(|e| panic!("{event}: {e:?}"));
+        let progress = kernel.program_turn().start_dispatch("Desk", None, event, payload, None, None).unwrap();
+        let outcomes = sink.drive(progress).unwrap_or_else(|e| panic!("{event}: {e:?}"));
         results.push(
             EventResponse::from_process_results(&outcomes, "Desk", event)
                 .effect_results
@@ -674,7 +680,8 @@ fn run_events(program: OrbitalSchema, events: &[&str]) -> (Vec<Vec<serde_json::V
                 .collect(),
         );
     }
-    (results, asked.into_inner().unwrap())
+    let asked = asked.lock().unwrap().clone();
+    (results, asked)
 }
 
 fn ensured(asked: &[IoRequest]) -> Vec<serde_json::Value> {
@@ -789,14 +796,49 @@ fn counted_failing_ensure_program() -> OrbitalSchema {
     from_json_value(&program).unwrap()
 }
 
-/// The ensure verb ran once per `ensured` mirror batch the host was asked to create.
+/// The ensure verb ran once per `ensured` mirror batch the host was asked to create (G-ORBITAL-CORE-348): a failed
+/// ensure stays registered, so each run asks it again until a driver answers it.
 #[test]
-fn a_failed_ensure_is_asked_once() {
+fn a_failed_ensure_is_asked_again_by_every_run() {
     let (results, asked) = run_events(counted_failing_ensure_program(), &["TAKE", "TAKE", "TAKE"]);
-    assert_eq!(ensured(&asked).len(), 1, "{asked:?}");
+    assert_eq!(ensured(&asked).len(), 3, "{asked:?}");
     for result in &results {
         let text = serde_json::to_string(result).unwrap();
         assert!(text.contains("could not ensure the indexes"), "{text}");
+    }
+}
+
+/// An ensure that reads a host file before it answers, so the answer comes after the driver's own host ask.
+fn deferred_ensure_program() -> OrbitalSchema {
+    let mut program = indexed_store_json(Some("runtime"), false);
+    let driver = &mut program["orbitals"][1]["traits"][0]["stateMachine"];
+    driver["states"].as_array_mut().unwrap().push(serde_json::json!({ "name": "ensuring" }));
+    for key in ["RD_FILE", "RD_FILE_FAILED"] {
+        driver["events"].as_array_mut().unwrap().push(serde_json::json!({ "key": key, "name": key }));
+    }
+    let transitions = driver["transitions"].as_array_mut().unwrap();
+    transitions.retain(|t| t["event"] != "ROWS_ENSURE_INDEXES");
+    transitions.push(serde_json::json!({ "from": "ready", "to": "ensuring", "event": "ROWS_ENSURE_INDEXES",
+        "effects": [
+            ["persist", "create", "Mirror", { "id": "@payload.key", "batch": { "entityType": "@payload.entityType", "indexes": "@payload.indexes" } }],
+            ["os/read-file", { "anchor": "cwd", "path": "rows/Ticket.json" }, { "emit": { "success": "RD_FILE", "failure": "RD_FILE_FAILED" } }]
+        ] }));
+    for event in ["RD_FILE", "RD_FILE_FAILED"] {
+        transitions.push(serde_json::json!({ "from": "ensuring", "to": "ready", "event": event,
+            "effects": [["emit", "ROWS_INDEXES_ENSURED", { "key": "@entity.id" }]] }));
+    }
+    program["osGrants"] = serde_json::json!({ "anchored": { "fs": [{ "anchor": "cwd", "glob": "rows/**", "modes": ["read"] }] } });
+    from_json_value(&program).unwrap()
+}
+
+// G-CROSS-606: an ensure whose answer waits on the driver's own host I/O is asked once and the write that needed it passes.
+#[test]
+fn an_ensure_that_waits_on_host_io_is_asked_once_and_the_write_waiting_on_it_passes() {
+    let (results, asked) = run_events(deferred_ensure_program(), &["TAKE", "TAKE"]);
+    assert_eq!(ensured(&asked).len(), 1, "{asked:?}");
+    for result in &results {
+        let text = serde_json::to_string(result).unwrap();
+        assert!(!text.contains("could not ensure the indexes") && !result.is_empty(), "{text}");
     }
 }
 
@@ -831,6 +873,30 @@ fn file_reading_driver_program() -> OrbitalSchema {
     from_json_value(&program).unwrap()
 }
 
+// EXEC-CONC-3 (P-058 W19b-2): a store driver's frame turn that asks the host for a row or a file parks in its frame, and
+// the I/O pool answers the ask; the scheduler thread running the frame never waits on raw I/O itself.
+#[test]
+fn a_store_calls_host_asks_are_answered_on_the_io_pool_never_on_its_scheduler_thread() {
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+    kernel.register_schema(file_reading_driver_program()).unwrap();
+    let host_rows = Arc::new(InMemoryEntityCache::new());
+    let answered_on = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = crate::support::hosted(&kernel, {
+        let (host_rows, answered_on) = (Arc::clone(&host_rows), Arc::clone(&answered_on));
+        Arc::new(move |request: &IoRequest| {
+            let file = matches!(request, IoRequest::Os { op: orbital_core_base::os::OsOp::ReadFile, .. });
+            answered_on.lock().unwrap().push((file, std::thread::current().name().unwrap_or_default().to_string()));
+            BlockingHost { source: &*host_rows, service: None, substrate: None }.answer(request)
+        })
+    });
+    let payload: Value = from_json_value(&(serde_json::json!({ "id": "t1" }))).unwrap();
+    let progress = kernel.program_turn().start_dispatch("Desk", None, "LOOK", payload, None, None).unwrap();
+    sink.drive(progress).unwrap();
+    let answered_on = answered_on.lock().unwrap().clone();
+    assert!(answered_on.iter().any(|(file, _)| *file), "the driver's file read reached the host: {answered_on:?}");
+    assert!(answered_on.iter().all(|(_, thread)| thread == "os-worker"), "a frame's host ask was answered off the I/O pool: {answered_on:?}");
+}
+
 #[test]
 fn a_driver_that_reads_a_host_file_before_replying_answers_the_fetch() {
     let (seen, asked) = store_run_program(file_reading_driver_program(), true, "LOOK", "t1");
@@ -841,6 +907,84 @@ fn a_driver_that_reads_a_host_file_before_replying_answers_the_fetch() {
     assert!(seen.iter().any(|r| r["effect"] == "emit" && r["target"] == "SEEN"), "{seen:?}");
     let control = store_run(true, "LOOK", "t1");
     assert!(control.iter().any(|r| r["effect"] == "emit" && r["target"] == "SEEN"), "control: a driver that replies at once: {control:?}");
+}
+
+struct PanicOnMirror {
+    inner: InMemoryEntityCache,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl PanicOnMirror {
+    fn trip(&self, entity_type: &str) {
+        if entity_type == "Mirror" && self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+            panic!("the source's read panicked");
+        }
+    }
+}
+
+impl EntitySource for PanicOnMirror {
+    fn read(&self, entity_type: &str, id: &str) -> Result<Arc<Value>, String> {
+        self.trip(entity_type);
+        self.inner.read(entity_type, id)
+    }
+    fn write(&self, entity_type: &str, id: &str, data: &Value) -> Result<Value, String> {
+        self.inner.write(entity_type, id, data)
+    }
+    fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
+        self.inner.create(entity_type, data)
+    }
+    fn delete(&self, entity_type: &str, id: &str) -> Result<(), String> {
+        self.inner.delete(entity_type, id)
+    }
+    fn clear(&self) {
+        self.inner.clear()
+    }
+    fn count(&self) -> usize {
+        self.inner.count()
+    }
+    fn list(&self, entity_type: &str) -> Result<Vec<Arc<Value>>, String> {
+        self.trip(entity_type);
+        self.inner.list(entity_type)
+    }
+}
+
+// A host answers every ask a driver makes (the kernel reads no source itself): a host answer that panics ends the resolve it
+// was answering with no row, never a hang, and the kernel goes on to serve the next request.
+#[test]
+fn a_resolve_whose_host_source_read_panics_leaves_the_kernel_serving_the_next_request() {
+    use orbital_core_runtime::resumable::{IoReply, ResolveProgress};
+    let bound = std::time::Duration::from_secs(10);
+    let source = Arc::new(PanicOnMirror { inner: InMemoryEntityCache::new(), armed: std::sync::atomic::AtomicBool::new(true) });
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+    kernel.register_schema(store_program(true)).unwrap();
+    let _sink = crate::support::hosted(&kernel, {
+        let source = Arc::clone(&source);
+        Arc::new(move |request: &IoRequest| BlockingHost { source: source.as_ref(), service: None, substrate: None }.answer(request))
+    });
+    let reference: orbital_core_base::row_set::RowSetRef = from_json_value(&(serde_json::json!({ "entityType": "Ticket", "ids": ["t1"], "total": 1, "query": {} }))).unwrap();
+    let host = |request: &IoRequest| BlockingHost { source: source.as_ref(), service: None, substrate: None }.answer(request);
+    let resolve = || -> Result<orbital_core_runtime::row_query::RowPage, String> {
+        let mut progress = kernel.program_turn().start_resolve_rows(&reference, None).map_err(|e| e.to_string())?;
+        loop {
+            match progress {
+                ResolveProgress::Done(page) => return Ok(page),
+                ResolveProgress::Await { continuation, requests } => {
+                    if requests.is_empty() {
+                        let (landed, wait) = std::sync::mpsc::channel();
+                        continuation.when_reply_ready(Box::new(move || { let _ = landed.send(()); }));
+                        wait.recv_timeout(bound).unwrap_or_else(|_| panic!("the resolve's store ask never answered within {bound:?}"));
+                    }
+                    let replies = requests.iter().map(|ask| IoReply { id: ask.id, answer: host(&ask.request) }).collect();
+                    progress = kernel.program_turn().resume_resolve_rows(continuation, replies).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    };
+    let first = resolve();
+    assert!(first.as_ref().map_or(true, |page| page.rows.is_empty()), "the driver's Mirror read panicked in the host's answer, so no row: {first:?}");
+    source.armed.store(false, std::sync::atomic::Ordering::SeqCst);
+    let page = resolve().expect("control: the kernel serves the next request");
+    assert_eq!(page.rows.len(), 1, "{page:?}");
 }
 
 // EXEC-STORE-6: a driver declaring `schema` keeps a typed table per entity, so its ensure carries the entity's stored
@@ -867,7 +1011,8 @@ fn declared_columns() -> serde_json::Value {
     serde_json::json!([
         { "name": "id", "type": "string" }, { "name": "used", "type": "boolean" },
         { "name": "status", "type": "string" }, { "name": "owner", "type": "string" },
-        { "name": "seenAt", "type": "instant" }, { "name": "watchers", "type": "relation", "many": true }
+        { "name": "seenAt", "type": "instant" }, { "name": "watchers", "type": "relation", "many": true },
+        { "name": "label", "type": "string" }
     ])
 }
 
@@ -889,8 +1034,8 @@ fn a_schema_driver_is_sent_the_stored_fields_for_an_entity_declaring_no_paths() 
     assert!(results.iter().all(|r| saw(r, "SEEN")), "{results:?}");
 }
 
-// EXEC-STORE-6: a to-one relation whose target the same driver keeps is sent as a reference the driver enforces, with
-// the declared delete rule (undeclared is restrict); a list of ids, or a target the driver does not keep, is not.
+// P-074: a relation field is sent as its stored column only; the kernel hands no foreign key or delete rule to a driver,
+// whatever the relation declares (the write barrier is std-relation-guard's).
 fn related_columns() -> Vec<serde_json::Value> {
     let mut program = serde_json::to_value(schema_store_program(Some(true), true)).unwrap();
     let fields = program["orbitals"][0]["entity"]["fields"].as_array_mut().unwrap();
@@ -908,18 +1053,18 @@ fn column<'a>(columns: &'a [serde_json::Value], name: &str) -> &'a serde_json::V
 }
 
 #[test]
-fn a_to_one_relation_the_same_driver_keeps_is_sent_as_a_reference_with_its_delete_rule() {
+fn a_to_one_relation_the_same_driver_keeps_is_sent_with_no_reference_and_no_delete_rule() {
     let columns = related_columns();
-    assert_eq!(column(&columns, "parent")["references"]["entityType"], "Ticket");
-    assert_eq!(column(&columns, "parent")["references"]["onDelete"], "cascade");
-    assert_eq!(column(&columns, "holder")["references"]["onDelete"], "restrict", "undeclared is restrict");
+    for name in ["parent", "holder", "person", "watchers"] {
+        assert!(column(&columns, name).get("references").is_none(), "{name}: {columns:?}");
+    }
 }
 
 #[test]
-fn control_a_list_of_ids_or_a_target_the_driver_does_not_keep_carries_no_reference() {
+fn control_a_relation_column_is_still_sent_with_its_declared_type() {
     let columns = related_columns();
-    assert!(column(&columns, "watchers").get("references").is_none(), "{columns:?}");
-    assert!(column(&columns, "person").get("references").is_none(), "{columns:?}");
+    assert_eq!(column(&columns, "parent")["type"], "relation");
+    assert_eq!(column(&columns, "watchers")["many"], true);
 }
 
 #[test]

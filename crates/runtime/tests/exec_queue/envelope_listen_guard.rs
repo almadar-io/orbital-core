@@ -7,7 +7,7 @@ use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use serde_json::{json, Value as Json};
 
-fn kernel() -> RuntimeKernel {
+fn kernel() -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -40,6 +40,7 @@ fn envelope(id: &str, heard: Option<Json>) -> Envelope {
         payload: from_json_value(&json!({})).unwrap(),
         causal_id: "c".into(),
         hop: 1,
+        seq: 0,
         listen: heard.map(|payload| EnvelopeListen { event: "PING".into(), payload: from_json_value(&payload).unwrap() }),
     }
 }
@@ -47,13 +48,38 @@ fn envelope(id: &str, heard: Option<Json>) -> Envelope {
 #[test]
 fn a_listener_whose_guard_fails_on_the_heard_emit_takes_the_envelope_and_runs_nothing() {
     let kernel = kernel();
-    assert_eq!(kernel.dispatch_envelope(envelope("e1", Some(json!({ "n": 2 })))), EnvelopeVerdict::Accepted);
-    assert_ne!(kernel.snapshot_trait("Receiver", None).state, "heard", "the receiver never ran");
+    assert_eq!(kernel.program_turn().dispatch_envelope(envelope("e1", Some(json!({ "n": 2 })))), EnvelopeVerdict::Accepted);
+    assert_ne!(kernel.program_turn().snapshot_trait("Receiver", None).state, "heard", "the receiver never ran");
 }
 
 #[test]
 fn control_a_listener_whose_guard_passes_runs_its_trigger() {
     let kernel = kernel();
-    assert_eq!(kernel.dispatch_envelope(envelope("e1", Some(json!({ "n": 1 })))), EnvelopeVerdict::Accepted);
-    assert_eq!(kernel.snapshot_trait("Receiver", None).state, "heard");
+    assert_eq!(kernel.program_turn().dispatch_envelope(envelope("e1", Some(json!({ "n": 1 })))), EnvelopeVerdict::Accepted);
+    assert_eq!(kernel.program_turn().snapshot_trait("Receiver", None).state, "heard");
+}
+
+/// P-058 step 11 W13 (a routed unit is a kernel process): an envelope posted to a unit's kernel on the calling-thread
+/// scheduler is a message of its program process, run before the post returns, and its verdict lands on the reply; the
+/// same id posted again is the receiver's duplicate.
+#[test]
+fn a_posted_envelope_runs_as_a_message_of_the_units_program_process_on_the_calling_thread() {
+    let kernel = std::sync::Arc::new(kernel());
+    kernel.serve_here();
+    let (seen, heard) = (std::sync::Arc::new(std::sync::Mutex::new(Vec::new())), std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+    let into = std::sync::Arc::clone(&seen);
+    kernel.post_envelope(envelope("e1", Some(json!({ "n": 1 })))).when_ready(move |verdict| into.lock().unwrap().push(verdict));
+    assert_eq!(*seen.lock().unwrap(), [EnvelopeVerdict::Accepted], "the verdict landed before the post returned");
+    assert_eq!(kernel.program_turn().snapshot_trait("Receiver", None).state, "heard");
+    let into = std::sync::Arc::clone(&heard);
+    kernel.post_envelope(envelope("e1", Some(json!({ "n": 1 })))).when_ready(move |verdict| into.lock().unwrap().push(verdict));
+    assert_eq!(*heard.lock().unwrap(), [EnvelopeVerdict::Duplicate]);
+}
+
+/// Control: on a kernel no host serves, a posted envelope is judged and run where it is, with the same verdict.
+#[test]
+fn control_a_posted_envelope_on_a_kernel_no_host_serves_runs_where_it_is() {
+    let kernel = kernel();
+    assert_eq!(kernel.post_envelope(envelope("e1", Some(json!({ "n": 1 })))).wait(), EnvelopeVerdict::Accepted);
+    assert_eq!(kernel.program_turn().snapshot_trait("Receiver", None).state, "heard");
 }

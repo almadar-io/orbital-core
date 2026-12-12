@@ -1,6 +1,7 @@
 //! The host's worker threads for deferred asks (EXEC-CONC-3): a deferred ask runs on a worker that is waiting for work
-//! rather than on a thread started for it. A worker starts only when every worker is busy, so an ask that blocks never
-//! holds another back (the order and concurrency of asks are as with a thread each), and a worker idle for a while ends.
+//! rather than on a thread started for it. A worker starts only when every worker is busy, up to a bound
+//! ([`MAX_WORKERS`], P-058 W19b-2, G-ORBITAL-CORE-309): past it a job waits in arrival order for the next free worker,
+//! which no job blocks on, since no job waits on another job. A worker idle for a while ends.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -20,13 +21,22 @@ struct State {
 pub(crate) struct Workers {
     state: Mutex<State>,
     idle_for: Duration,
+    bound: usize,
 }
 
 const IDLE_FOR: Duration = Duration::from_secs(30);
 
+/// The most workers the process runs at once: raw I/O in flight beyond it queues (backpressure, as a bounded set of
+/// dirty I/O schedulers does).
+pub(crate) const MAX_WORKERS: usize = 64;
+
 impl Workers {
     pub(crate) fn new(idle_for: Duration) -> Arc<Self> {
-        Arc::new(Self { state: Mutex::new(State::default()), idle_for })
+        Self::bounded(idle_for, MAX_WORKERS)
+    }
+
+    pub(crate) fn bounded(idle_for: Duration, bound: usize) -> Arc<Self> {
+        Arc::new(Self { state: Mutex::new(State::default()), idle_for, bound: bound.max(1) })
     }
 
     /// The process's workers, shared by every kernel and guest host in it.
@@ -43,10 +53,17 @@ impl Workers {
             waiting.notify_one();
             return Ok(());
         }
+        if state.threads >= self.bound {
+            tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, workers = state.threads, queued = state.queue.len(), "os-worker:saturated");
+            return Ok(());
+        }
         state.threads += 1;
         drop(state);
         let workers = Arc::clone(self);
-        let started = std::thread::Builder::new().name("os-worker".to_string()).spawn(move || workers.work());
+        let started = super::supervise::spawn("os-worker".to_string(), move || {
+            Arc::clone(&workers).work();
+            super::supervise::Exit::Done
+        }, super::supervise::host_unhealthy);
         if let Err(error) = started {
             let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             state.threads -= 1;
@@ -115,6 +132,41 @@ mod tests {
         assert_eq!(workers.threads(), 1, "every job found the waiting worker");
     }
 
+    // G-ORBITAL-CORE-309: past its bound the pool starts no thread; the job waits for the next free worker and runs.
+    #[test]
+    fn a_job_past_the_bound_waits_for_a_free_worker_and_then_runs() {
+        let workers = Workers::bounded(Duration::from_secs(5), 2);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let started = Arc::new(AtomicUsize::new(0));
+        for _ in 0..3 {
+            let (gate, started) = (Arc::clone(&gate), Arc::clone(&started));
+            workers
+                .submit(move || {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    let (open, opened) = &*gate;
+                    let mut open = open.lock().unwrap();
+                    while !*open {
+                        open = opened.wait(open).unwrap();
+                    }
+                })
+                .unwrap();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while started.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(started.load(Ordering::SeqCst), 2, "the third job waits while both workers are held");
+        assert_eq!(workers.threads(), 2, "no thread past the bound");
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while started.load(Ordering::SeqCst) < 3 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(started.load(Ordering::SeqCst), 3, "the waiting job ran once a worker was free");
+    }
+
     #[test]
     fn jobs_that_block_each_get_a_worker_so_none_waits_on_another() {
         let workers = Workers::new(Duration::from_secs(5));
@@ -181,6 +233,15 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(workers.threads(), 1, "a job every 20 ms keeps one worker, the burst's others end");
+    }
+
+    // P-058 step 11 W8: a worker is started through `supervise`, so it is in the supervision table while it runs.
+    #[test]
+    fn a_worker_runs_as_a_supervised_thread() {
+        let workers = Workers::new(Duration::from_secs(5));
+        let (tx, rx) = mpsc::channel();
+        workers.submit(move || tx.send(super::super::supervise::thread_named("os-worker").is_some()).unwrap()).unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
     }
 
     #[test]

@@ -111,28 +111,35 @@ fn the_embedded_stream_preserves_effect_order_and_does_not_replay_the_previous_d
 
 #[test]
 fn substrate_completion_export_uses_the_native_result_and_failure_envelopes() {
-    use orbital_core_runtime::embed::substrate_completion_event_json;
-    let site = json!({ "trait": "Worker", "followOn": true, "emit": { "success": "DONE", "failure": "FAILED" } }).to_string();
+    let server = EmbeddedServer::new(schema()).unwrap();
+    let fired = |site: &serde_json::Value, op: &str, args: serde_json::Value, outcome: serde_json::Value| -> serde_json::Value {
+        let completion = json!({ "kind": "substrate", "site": site, "key": "job", "op": op, "args": args, "outcome": outcome });
+        let made: serde_json::Value = from_json_str(&server.completion_request_json(&completion.to_string()).unwrap()).unwrap();
+        if made.is_null() { made } else { json!({ "event": made["request"]["event"], "payload": made["request"]["payload"] }) }
+    };
+    let site = json!({ "orbital": "O", "trait": "Worker", "followOn": true, "emit": { "success": "DONE", "failure": "FAILED" } });
     let response = json!({ "success": true, "transitioned": true, "states": {}, "emittedEvents": [{ "event": "SAID", "payload": { "n": 1 } }] });
-    let request = json!(["O.Worker.GO", {}, { "orbital": "O", "event": "GO", "viewer": null }]).to_string();
-    let success: serde_json::Value = from_json_str(&substrate_completion_event_json(&site, "job", "program/dispatch", &request, &json!({ "ok": response }).to_string()).unwrap()).unwrap();
-    assert_eq!(success["payload"]["result"], json!({ "ok": true, "emitted": [{ "event": "SAID", "payload": { "n": 1 } }] }), "a deferred event request answers the dispatch outcome, as in place: {success}");
-    let wire = json!(["O.Worker.GO", {}, { "orbital": "O", "event": "GO", "wire": true }]).to_string();
-    let raw: serde_json::Value = from_json_str(&substrate_completion_event_json(&site, "job", "program/dispatch", &wire, &json!({ "ok": response }).to_string()).unwrap()).unwrap();
-    assert_eq!(raw["payload"]["result"]["transitioned"], json!(true), "control: a wire request answers the whole response: {raw}");
-    let failure: serde_json::Value = from_json_str(&substrate_completion_event_json(&site, "job", "program/dispatch", &request, &json!({ "error": { "message": "missing", "errors": [{ "code": "NOT_FOUND", "status": 404 }] } }).to_string()).unwrap()).unwrap();
+    let request = json!(["O.Worker.GO", {}, { "orbital": "O", "event": "GO", "viewer": null }]);
+    let success = fired(&site, "program/dispatch", request.clone(), json!({ "ok": response }));
+    assert_eq!(success["payload"]["value"], json!({ "ok": true, "emitted": [{ "event": "SAID", "payload": { "n": 1 } }] }), "a deferred event request answers the dispatch outcome, as in place: {success}");
+    let wire = json!(["O.Worker.GO", {}, { "orbital": "O", "event": "GO", "wire": true }]);
+    let raw = fired(&site, "program/dispatch", wire, json!({ "ok": response }));
+    assert_eq!(raw["payload"]["value"]["transitioned"], json!(true), "control: a wire request answers the whole response: {raw}");
+    let failure = fired(&site, "program/dispatch", request, json!({ "error": { "message": "missing", "errors": [{ "code": "NOT_FOUND", "status": 404 }] } }));
     assert_eq!((&failure["event"], &failure["payload"]["error"], &failure["payload"]["key"]), (&json!("FAILED"), &json!("missing"), &json!("job")), "{failure}");
     assert_eq!((failure["payload"]["errors"][0]["code"].as_str(), failure["payload"]["errors"][0]["status"].as_f64()), (Some("NOT_FOUND"), Some(404.0)), "{failure}");
-    let read: serde_json::Value = from_json_str(&substrate_completion_event_json(&site, "job", "program/read", "[\"x\"]", &json!({ "ok": { "answer": 42 } }).to_string()).unwrap()).unwrap();
-    assert_eq!((&read["event"], read["payload"]["result"]["answer"].as_f64(), &read["payload"]["key"]), (&json!("DONE"), Some(42.0), &json!("job")), "control: another op answers what the host answered: {read}");
-    let inert_site = json!({ "trait": "Worker", "followOn": true, "emit": {} }).to_string();
-    assert_eq!(substrate_completion_event_json(&inert_site, "job", "program/read", "[]", "{\"ok\":1}").unwrap(), "null");
+    let read = fired(&site, "program/read", json!(["x"]), json!({ "ok": { "answer": 42 } }));
+    assert_eq!((&read["event"], read["payload"]["value"]["answer"].as_f64(), &read["payload"]["key"]), (&json!("DONE"), Some(42.0), &json!("job")), "control: another op answers what the host answered: {read}");
+    let inert_site = json!({ "orbital": "O", "trait": "Worker", "followOn": true, "emit": {} });
+    assert!(fired(&inert_site, "program/read", json!([]), json!({ "ok": 1 })).is_null());
 }
 
 #[test]
 fn every_emit_of_a_client_dispatch_carries_its_emitters_orbital() {
     use orbital_core_runtime::embed::EmbeddedKernel;
-    let kernel = EmbeddedKernel::new(schema(), "c").unwrap();
+    let mut program = serde_json::to_value(schema()).unwrap();
+    program["orbitals"][0]["traits"][0]["dispatch"] = json!("client");
+    let kernel = EmbeddedKernel::new(from_json_value(&program).unwrap(), "c").unwrap();
     let wire = kernel
         .dispatch("Emitter", None, "GO", orbital_core_base::value::Value::Null)
         .unwrap();
@@ -143,6 +150,17 @@ fn every_emit_of_a_client_dispatch_carries_its_emitters_orbital() {
         assert_eq!(source.orbital.as_deref(), Some("Main"), "{emitted:?}");
         assert_eq!(source.orbital_id.as_deref(), Some("orb_A"), "{emitted:?}");
     }
+}
+
+#[test]
+fn control_a_browser_dispatch_of_a_server_emitter_emits_nothing_itself_and_posts_the_step() {
+    use orbital_core_runtime::embed::EmbeddedKernel;
+    let kernel = EmbeddedKernel::new(schema(), "c").unwrap();
+    let wire = kernel
+        .dispatch("Emitter", None, "GO", orbital_core_base::value::Value::Null)
+        .unwrap();
+    assert!(wire.response.emitted_events.is_empty(), "{:?}", wire.response.emitted_events);
+    assert_eq!(wire.server_legs.len(), 1);
 }
 
 #[test]
@@ -176,6 +194,6 @@ fn exec_eval_11_a_response_bound_for_javascript_refuses_an_int_beyond_2_53() {
         EmbeddedServer::new(schema).unwrap().start_json("Main", &request)
     };
     let refused = respond("9007199254740993").unwrap_err();
-    assert!(refused.contains("n is the int 9007199254740993, beyond 2^53"), "{refused}");
+    assert!(refused.message.contains("n is the int 9007199254740993, beyond 2^53"), "{refused}");
     assert!(respond("9007199254740992").unwrap().contains("9007199254740992"), "control: 2^53 crosses");
 }

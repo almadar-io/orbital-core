@@ -21,6 +21,8 @@ pub mod callsite_capture;
 pub mod dispatch_memory;
 #[path = "kernel/dispatch_trace.rs"]
 pub mod dispatch_trace;
+#[path = "kernel/host_contract.rs"]
+pub mod host_contract;
 #[path = "kernel/listener.rs"]
 pub mod listener;
 #[path = "kernel/mock_random.rs"]
@@ -41,8 +43,6 @@ pub mod relations;
 pub mod resumable;
 #[path = "kernel/step_replay.rs"]
 pub mod step_replay;
-#[path = "kernel/instances.rs"]
-pub mod instances;
 #[path = "kernel/server_leg.rs"]
 pub mod server_leg;
 pub use orbital_core_base::shared_entity;
@@ -138,17 +138,16 @@ pub use entity_access::{apply_read_access, check_mutation_access, collect_user_f
 pub use orbital_core_base::entity_vocabulary::{identity_field, user_field_of, vocabulary, EQUALITY_OPS};
 pub use entity_source::{EntitySource, InMemoryEntityCache, QueryAnswer};
 pub use kernel::{
-    already_delivered_from, AwaitingTrait, ClientDispatch, KernelError, Rerender, RuntimeKernel,
+    already_delivered_from, live_boot_id, AwaitingTrait, HostRan, LiveFrames, SENT_KEPT, ClientDispatch, KernelError, Rerender, RuntimeKernel,
     StatefulLeg, TickDispatch, TickEmit, TickRow, TraitSnapshot, CROSS_TRAIT_CASCADE_CAP, CROSS_TRAIT_DISPATCH_CAP,
 };
-pub use kernel::lazy::{FileLazySource, LazyObserver, LazyProgram, LazySource};
+pub use kernel::lazy::{FileLazySource, HostReadLazy, LazyObserver, LazyProgram, LazySource};
 pub use listener::{ListenerInfo, ListenerManager, TriggerCallback};
 pub use process_result::{
     CascadeCut, DeliveryEntry, EffectRun, EffectRunStatus, EntitySummary, OrbitalDetail, OrbitalInfo, ProcessEventResult,
     RuntimeStats,
 };
 pub use projected_payload::projected_payload;
-pub use instances::{instance_rows, mock_row_id};
 pub use orbital_core_base::policy::{identity_entity_def, identity_entity_name, owner_columns_from_policy, owner_fields_from_schema, stamp_owner};
 pub use server_leg::ServerLegCollector;
 pub use orbital_core_base::theme::{resolve_theme, ResolvedTheme, ThemeError, ThemeMode, ThemePresets};

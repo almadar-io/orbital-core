@@ -219,38 +219,50 @@ fn an_n_ary_sum_or_product_lowers_every_operand() {
 }
 
 #[test]
-fn an_n_ary_sum_folds_left_as_the_kernel_adds() {
-    let lowered = lower_sexpr(&call(
-        "+",
-        vec![
-            SExpression::Number(9.0),
-            SExpression::Number(4.0),
-            SExpression::Number(2.0),
-        ],
+fn an_n_ary_sum_or_product_stays_one_call_over_all_its_operands() {
+    for op in ["+", "*"] {
+        let lowered = lower_sexpr(&call(
+            op,
+            vec![SExpression::Number(9.0), SExpression::Number(4.0), SExpression::Number(2.0)],
+        ))
+        .expect("lowers");
+        let OirExpr::Call { function, args } = lowered else {
+            panic!("an n-ary {op} stays a call: {lowered:?}");
+        };
+        assert_eq!(function, op);
+        assert_eq!(args.len(), 3, "{op}");
+    }
+}
+
+#[test]
+fn control_a_two_operand_sum_is_a_binary_node_and_an_n_ary_or_still_folds() {
+    let sum = lower_sexpr(&call("+", vec![SExpression::Number(1.0), SExpression::Number(2.0)])).expect("lowers");
+    assert!(matches!(sum, OirExpr::BinaryOp { op: OirBinaryOp::Add, .. }), "{sum:?}");
+    let any = lower_sexpr(&call(
+        "or",
+        vec![SExpression::Bool(false), SExpression::Bool(false), SExpression::Bool(true)],
     ))
     .expect("lowers");
-    let OirExpr::BinaryOp {
-        op: OirBinaryOp::Add,
-        left,
-        right,
-    } = lowered
-    else {
-        panic!("a sum: {lowered:?}");
-    };
-    assert!(
-        matches!(*right, OirExpr::Number { value } if value == 2.0),
-        "{right:?}"
-    );
-    assert!(
-        matches!(
-            *left,
-            OirExpr::BinaryOp {
-                op: OirBinaryOp::Add,
-                ..
+    assert!(matches!(any, OirExpr::BinaryOp { op: OirBinaryOp::Or, .. }), "{any:?}");
+}
+
+#[test]
+fn every_table_operator_with_side_effects_and_no_evaluation_mode_lowers_to_an_effect_node() {
+    use orbital_core_base::language::registry::operators;
+    let mut calls: Vec<String> = Vec::new();
+    for (name, declared) in operators().iter() {
+        if !declared.has_side_effects || declared.evaluation.is_some() {
+            continue;
+        }
+        let args = (0..declared.min_arity).map(|_| SExpression::string("x")).collect();
+        if let Ok(lowered) = lower_sexpr(&call(name, args)) {
+            if !matches!(lowered, OirExpr::Effect { .. }) {
+                calls.push(name.clone());
             }
-        ),
-        "(9 + 4) + 2: {left:?}"
-    );
+        }
+    }
+    calls.sort_unstable();
+    assert!(calls.is_empty(), "effects lowered as plain nodes: {calls:?}");
 }
 
 #[test]
@@ -312,6 +324,12 @@ fn a_malformed_call_is_an_invalid_sexpr_error() {
             .starts_with("Failed to resolve S-expression: "),
         "{error}"
     );
+}
+
+#[test]
+fn a_head_with_a_namespace_separator_is_namespaced_and_a_plain_word_is_not() {
+    assert!(is_namespaced_head("almadar-behaviors/workflow"));
+    assert!(!is_namespaced_head("plain"));
 }
 
 #[test]
@@ -548,4 +566,95 @@ fn control_a_navigate_without_replace_lowers_none() {
     };
     assert!(replace.is_none());
     assert!(crumb.is_some());
+}
+
+#[test]
+fn a_batch_built_with_concat_wraps_every_op_tuple_like_a_literal_list() {
+    let lower = |ops: serde_json::Value| -> String {
+        let call: SExpression =
+            from_json_value(&serde_json::json!(["persist", "batch", ops])).unwrap();
+        format!("{:?}", lower_sexpr(&call).expect("lowers"))
+    };
+    let bare = lower(serde_json::json!([
+        "array/concat",
+        [["create", "A", {}]],
+        ["array/map", "@xs", ["fn", "s", ["create", "B", {}]]]
+    ]));
+    let marked = lower(serde_json::json!([
+        "array/concat",
+        [["list", "create", "A", {}]],
+        ["array/map", "@xs", ["fn", "s", ["list", "create", "B", {}]]]
+    ]));
+    assert_eq!(bare, marked);
+}
+
+#[test]
+fn control_a_batch_binding_lowers_untouched() {
+    let call: SExpression =
+        from_json_value(&serde_json::json!(["persist", "batch", "@payload.ops"])).unwrap();
+    assert!(lower_sexpr(&call).is_ok());
+}
+
+fn lowered_effect(json: serde_json::Value) -> Result<OirEffect, LowerError> {
+    let sexpr: SExpression = from_json_value(&json).expect("s-expression");
+    match lower_sexpr(&sexpr)? {
+        OirExpr::Effect { effect } => Ok(*effect),
+        other => panic!("not an effect: {other:?}"),
+    }
+}
+
+#[test]
+fn camera_host_asks_lower_with_their_facing_formats_and_three_routes() {
+    let routes = serde_json::json!({ "success": "GOT", "failure": "FAILED", "cancelled": "DISMISSED" });
+    let OirEffect::BrowserCameraCapture { facing, emit } =
+        lowered_effect(serde_json::json!(["browser/camera-capture", { "facing": "environment", "emit": routes }]))
+            .expect("lowers")
+    else {
+        panic!("not a camera capture")
+    };
+    assert_eq!(facing, OirExpr::string("environment"));
+    let emit = emit.expect("routes");
+    assert_eq!(emit.success.as_deref(), Some("GOT"));
+    assert_eq!(emit.failure.as_deref(), Some("FAILED"));
+    assert_eq!(emit.cancelled.as_deref(), Some("DISMISSED"));
+
+    let scan = lowered_effect(serde_json::json!([
+        "browser/scan-code",
+        { "facing": "user", "formats": ["qr_code", "ean_13"], "emit": routes }
+    ]))
+    .expect("lowers");
+    assert_eq!(scan.kind(), "browser/scan-code");
+    let OirEffect::BrowserScanCode { facing, formats, emit } = scan else {
+        panic!("not a scan")
+    };
+    assert_eq!(facing, OirExpr::string("user"));
+    assert_eq!(formats, OirExpr::array(vec![OirExpr::string("qr_code"), OirExpr::string("ean_13")]));
+    assert_eq!(emit.expect("routes").cancelled.as_deref(), Some("DISMISSED"));
+
+    let bound = lowered_effect(serde_json::json!(["browser/camera-capture", { "facing": "@config.facing" }]))
+        .expect("a bound facing lowers");
+    assert!(matches!(bound, OirEffect::BrowserCameraCapture { emit: None, .. }));
+
+    let wire = serde_json::to_value(&bound).expect("serializes");
+    let back: OirEffect = from_json_value(&wire).expect("round trips");
+    assert_eq!(back, bound);
+}
+
+#[test]
+fn control_a_camera_host_ask_with_a_bad_option_is_refused() {
+    for bad in [
+        serde_json::json!(["browser/camera-capture", { "facing": "sideways" }]),
+        serde_json::json!(["browser/camera-capture", {}]),
+        serde_json::json!(["browser/camera-capture", "environment"]),
+        serde_json::json!(["browser/scan-code", { "facing": "environment" }]),
+        serde_json::json!(["browser/scan-code", { "facing": "rear", "formats": ["qr_code"] }]),
+        serde_json::json!(["browser/scan-code", { "facing": "user", "formats": 7 }]),
+        serde_json::json!(["browser/camera-capture", { "facing": "user", "emit": { "success": 1 } }]),
+    ] {
+        assert!(lowered_effect(bad.clone()).is_err(), "{bad}");
+    }
+    assert!(
+        lowered_effect(serde_json::json!(["browser/scan-code", { "facing": "user", "formats": ["qr_code"] }])).is_ok(),
+        "control: the well-formed ask lowers"
+    );
 }

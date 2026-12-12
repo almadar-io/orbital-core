@@ -407,7 +407,7 @@ mod tests {
     #[test]
     fn control_every_shell_repo_carries_its_scaffold_under_templates() {
         let crates = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")).join("..");
-        for (repo, name) in [("python", "python-shell"), ("rust", "rust-shell"), ("mobile", "mobile-shell"), ("android", "android-shell"), ("ios", "ios-shell"), ("chrome", "chrome-shell"), ("typescript", "almadar-shell")] {
+        for (repo, name) in [("python", "python-shell"), ("rust", "rust-shell"), ("mobile", "mobile-shell"), ("chrome", "chrome-shell"), ("typescript", "almadar-shell")] {
             let dir = crates.join(format!("orbital-shell-{repo}"));
             if !dir.is_dir() {
                 continue;

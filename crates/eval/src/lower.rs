@@ -26,10 +26,14 @@ pub fn lower_sexpr(sexpr: &SExpression) -> Result<OirExpr, LowerError> {
 /// The existing lowering decision that distinguishes a registered call from literal array data.
 pub fn recognized_call_head(sexpr: &SExpression) -> Option<&str> {
     let op = sexpr.operator()?;
-    (orbital_core_base::language::registry::is_known_operator(op)
-        || crate::evaluator::operators::get_operator(op).is_some()
-        || orbital_core_base::effect_types::is_known_effect_name(op))
+    (orbital_core_base::effect_types::is_known_head(op) || crate::evaluator::operators::get_operator(op).is_some())
     .then_some(op)
+}
+
+/// A namespaced head is an operator by the language's naming rule, so an array that starts with one is a call
+/// and never data; the evaluator refuses one the installed table does not know.
+pub fn is_namespaced_head(head: &str) -> bool {
+    head.contains('/')
 }
 
 pub use orbital_core_base::schema::sexpr::strip_literal_list_marker;
@@ -385,29 +389,13 @@ impl NodeLowerer {
     }
 
     fn resolve_sexpr_call(&self, op: &str, args: &[SExpression]) -> Result<OirExpr, LowerError> {
-        // Enforce canonical maxArity (canonical-operators.json). Variadic ops
-        // (maxArity null) skip. Catches the silent-drop bug in binary_op /
-        // unary_op, which keep only the first 1–2 args and discard the rest
-        // (C-EMIT-MAX-ARITY-SILENT-DROP).
         if let Some(meta) = orbital_core_base::language::registry::get_operator(op) {
-            // Effect operators are async EFFECTS — like fetch/persist
-            // (EFFECT_OPERATORS) they carry a trailing `{ emit }` envelope
-            // that is not part of the operator's logical arity and have their
-            // own validation, so they skip the static value-operator
-            // max-arity check. Covers substrate ops (llm/*, workspace/*, …)
-            // and every registry op flagged `has_side_effects` (os/*,
-            // browser/*, set, …). Consistent with `get_arity_rule` (sexpr
-            // validator), which returns None for them (C-EMIT-SUBSTRATE).
-            if !orbital_core_base::ir::effects::is_substrate_operator(op) && !meta.has_side_effects
-            {
-                if let Some(max) = meta.max_arity {
-                    if (args.len() as u32) > max {
-                        return Err(LowerError::InvalidSExpr(format!(
-                            "Operator '{op}' takes at most {max} argument(s), got {}",
-                            args.len()
-                        )));
-                    }
-                }
+            if let Some(bound) = orbital_core_base::signature::Signature::of(meta).arity_breach(args) {
+                let side = if args.len() < bound { "at least" } else { "at most" };
+                return Err(LowerError::InvalidSExpr(format!(
+                    "Operator '{op}' takes {side} {bound} argument(s), got {}",
+                    args.len()
+                )));
             }
         }
 
@@ -434,9 +422,11 @@ impl NodeLowerer {
             "not" => self.unary_op(args, OirExpr::not),
 
             // Arithmetic operators
+            "+" if args.len() > 2 => self.n_ary_call(op, args),
             "+" => self.variadic_binary_op(args, OirExpr::add),
             "-" if args.len() == 1 => self.unary_op(args, OirExpr::neg),
             "-" => self.binary_op(args, OirExpr::sub),
+            "*" if args.len() > 2 => self.n_ary_call(op, args),
             "*" => self.variadic_binary_op(args, |l, r| OirExpr::BinaryOp {
                 op: OirBinaryOp::Mul,
                 left: Box::new(l),
@@ -681,6 +671,33 @@ impl NodeLowerer {
                     emit: emit_cfg,
                 }))
             }
+            "browser/camera-capture" => {
+                let options = self.camera_options("browser/camera-capture", args)?;
+                let facing = self.camera_facing("browser/camera-capture", options)?;
+                Ok(OirExpr::effect(OirEffect::BrowserCameraCapture {
+                    facing,
+                    emit: self.extract_emit_config(options)?,
+                }))
+            }
+            "browser/scan-code" => {
+                let options = self.camera_options("browser/scan-code", args)?;
+                let facing = self.camera_facing("browser/scan-code", options)?;
+                let formats = match options.get("formats") {
+                    Some(formats @ (SExpression::Array(_) | SExpression::String(_))) => {
+                        self.resolve_sexpr(formats)?
+                    }
+                    _ => {
+                        return Err(LowerError::InvalidSExpr(
+                            "browser/scan-code requires formats: a list of code formats".to_string(),
+                        ))
+                    }
+                };
+                Ok(OirExpr::effect(OirEffect::BrowserScanCode {
+                    facing,
+                    formats,
+                    emit: self.extract_emit_config(options)?,
+                }))
+            }
 
             op_name if orbital_core_base::os::OsOp::from_name(op_name).is_some() => {
                 self.resolve_os_effect(op_name, args)
@@ -692,6 +709,15 @@ impl NodeLowerer {
             // fall through to `OirExpr::Call` and produce invalid TS
             // (bare `llm/generate(...)` with a `/` in the function name).
             op_name if orbital_core_base::ir::effects::is_substrate_operator(op_name) => {
+                self.custom_effect_call(op_name, args)
+            }
+
+            // Any other table operator that declares side effects and no evaluation mode is an effect node too, so
+            // the OIR holds one representation of an effect.
+            op_name
+                if orbital_core_base::language::registry::try_get_operator(op_name)
+                    .is_some_and(|declared| declared.has_side_effects && declared.evaluation.is_none()) =>
+            {
                 self.custom_effect_call(op_name, args)
             }
 
@@ -786,6 +812,16 @@ impl NodeLowerer {
                 Ok(OirExpr::call(op, resolved_args))
             }
         }
+    }
+
+    /// A strict variadic call of three or more operands stays one n-ary call: every operand is evaluated before the
+    /// operator reads any (EXEC-EVAL-3b), which a left fold of pairs would not say.
+    fn n_ary_call(&self, op: &str, args: &[SExpression]) -> Result<OirExpr, LowerError> {
+        let operands = args
+            .iter()
+            .map(|a| self.resolve_sexpr(a))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(OirExpr::call(op, operands))
     }
 
     /// Left-fold a genuinely associative operator over ALL its arguments:

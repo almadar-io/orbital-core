@@ -8,7 +8,7 @@ use orbital_core_base::value::Value;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use serde_json::json;
 
-fn kernel(next_guard: Option<serde_json::Value>) -> RuntimeKernel {
+fn kernel(next_guard: Option<serde_json::Value>) -> std::sync::Arc<RuntimeKernel> {
     let mut next =
         json!({ "from": "idle", "to": "idle", "event": "POKE", "effects": [["emit", "FWD", {}]] });
     if let Some(guard) = next_guard {
@@ -56,7 +56,7 @@ fn kernel(next_guard: Option<serde_json::Value>) -> RuntimeKernel {
 
 fn front_leg(k: &RuntimeKernel) -> orbital_core_runtime::effects::EventRequest {
     let d = k
-        .dispatch_with_server_leg("Dash", "Map", None, "GO", Value::Null, Some("c1"))
+        .program_turn().dispatch_with_server_leg("Dash", "Map", None, "GO", Value::Null, Some("c1"))
         .unwrap();
     assert_eq!(d.server_legs.len(), 1, "{:?}", d.server_legs);
     let leg = d.server_legs.into_iter().next().unwrap();

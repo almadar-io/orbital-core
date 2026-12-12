@@ -13,7 +13,7 @@ use orbital_core_base::os::{OsError, OsOp};
 use orbital_core_base::tab::{TabAsk, TabFailure};
 use crate::row_query::{RowCommit, RowIdPage, RowPage, RowProjection, RowWriteBatch, RowWriteOutcome};
 use orbital_core_base::row_set::RowQuery;
-use crate::kernel::{AwaitingTrait, TraitSnapshot};
+use crate::kernel::AwaitingTrait;
 use orbital_core_base::dispatch_mode::DispatchMode;
 use orbital_core_base::theme::ResolvedTheme;
 use crate::effects::response::{EventRequest, EventResponse};
@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 /// A server leg and the orbital that owns the trait it is addressed to (the route it posts to).
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoutedLeg {
     pub orbital: String,
     pub leg: EventRequest,
@@ -39,29 +39,25 @@ pub struct SeedWire {
     pub event: String,
 }
 
-/// One dispatch: the local response, the legs to post, the mode, the pre-dispatch snapshot
-/// (`RuntimeOptimistic` only), the `(trait, event)` pairs already realized locally and the
-/// traits awaiting the legs.
+/// One dispatch: the local response, the legs to post, the mode, the `(trait, event)` pairs already realized
+/// locally and the traits awaiting the legs.
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DispatchWire {
     pub orbital: String,
     /// The flight this dispatch holds while it owes the host a leg: its answers fold in flight order
-    /// (`foldInOrder`) and the host ends it when the last is folded (`endFlight`). Absent when nothing is owed.
+    /// (the client port orders them) and the host ends it when the last is folded (`endFlight`). Absent when nothing is owed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flight: Option<u64>,
     pub seed: SeedWire,
     pub response: EventResponse,
     pub server_legs: Vec<RoutedLeg>,
     pub mode: DispatchMode,
-    pub snapshot: Option<TraitSnapshot>,
     pub already_delivered: Vec<(String, String)>,
     pub awaiting: Vec<AwaitingTrait>,
     /// The plain leg a stateful host is posted when the dispatch delegated no effect.
     pub stateful_leg: Option<StatefulLegWire>,
-    /// The traits whose pre-dispatch frame is the base a posted answer is folded against (`foldBase`).
-    pub fold_seeded: Vec<String>,
     /// The steps the dispatch ran, in order, for a mount batch to read as one cascade (EXEC-DIST-10).
     #[serde(skip)]
     #[cfg_attr(all(test, feature = "ts-export"), ts(skip))]
@@ -84,7 +80,7 @@ pub struct BatchStep {
 
 /// The leg of a server-backed dispatch that delegated nothing, and the traits awaiting its answer.
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatefulLegWire {
     pub orbital: String,
@@ -103,8 +99,6 @@ pub struct MountLegWire {
     /// The union of the seeds' already-realized `(trait, event)` pairs.
     pub already_delivered: Vec<(String, String)>,
     pub awaiting: Vec<AwaitingTrait>,
-    /// The seeds whose pre-dispatch frame is the fold base (`foldBase`).
-    pub fold_seeded: Vec<String>,
 }
 
 /// A mount batch: each seed's local dispatch and the legs to post, per host topology.
@@ -173,26 +167,10 @@ pub struct AppliedWire {
     /// `frames_since(since)` and fold the snapshot (EXEC-DIST-7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resync: Option<crate::kernel::FramesResync>,
-}
-
-/// Where an answer folded in flight order stands: folded, or queued behind an older flight.
-#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "status", rename_all = "camelCase")]
-#[expect(clippy::large_enum_variant, reason = "mirrors ServerProgressWire's unboxed layout")]
-pub enum FoldProgressWire {
-    Applied { fold: AppliedWire },
-    Queued { ticket: u64 },
-}
-
-/// A queued answer the kernel folded once its flight was the oldest open one, under the ticket `foldInOrder` answered with.
-#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "outcome", rename_all = "camelCase")]
-#[expect(clippy::large_enum_variant, reason = "mirrors NextWire's unboxed layout")]
-pub enum FoldedNextWire {
-    Applied { ticket: u64, fold: AppliedWire },
-    Failed { ticket: u64, error: String },
+    /// The fold's rejections the dispatch's caller hears ([`TransitionRejectionCode::is_failure`]).
+    ///
+    /// [`TransitionRejectionCode::is_failure`]: crate::effects::response::TransitionRejectionCode::is_failure
+    pub surfaced: Vec<crate::effects::response::TransitionRejection>,
 }
 
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
@@ -201,6 +179,16 @@ pub struct FiredTick {
     #[serde(rename = "trait")]
     pub trait_name: String,
     pub tick: String,
+}
+
+/// What one wake of the program's clock hands its host (P-058 step 11 W10): the ticks due, each started as a `runTick`
+/// request to the orbital that keys it, the relayed items whose window closed, and when to wake next.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Wake {
+    pub ticks: BTreeMap<String, Vec<FiredTick>>,
+    pub relayed: Vec<crate::effects::LiveBroadcastItem>,
+    pub next_wake_in_ms: Option<u64>,
 }
 
 /// The listener cascade of one tick `emit`.
@@ -289,6 +277,20 @@ pub struct CallSiteWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entity_id: Option<String>,
     pub emit: CallRoutesWire,
+    /// Who the asking dispatch served, stamped by the kernel on the ask: a deferred outcome's request is theirs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asker: Option<AskerWire>,
+}
+
+/// The tab and locale a deferred ask's outcome returns to (EXEC-QUEUE-10).
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS), ts(optional_fields))]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskerWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
 }
 
 /// A substrate operator's failure.

@@ -244,7 +244,6 @@ fn empty_result(new_state: &str, executed: bool) -> ProcessEventResult {
         effect_runs: Vec::new(),
         cascade_dropped: Vec::new(),
         cascade_cut: None,
-        collapsed: Vec::new(),
         consumed_emits: Vec::new(),
         emit_source: Default::default(),
         failure: None,
@@ -258,7 +257,7 @@ fn a_hop_names_its_fired_arm_without_entity_recording() {
     let mut fired = empty_result("editing", true);
     fired.event = Some("KEY".to_string());
     fired.fired_arm = Some(2);
-    let hops = TransitionHop::of_outcomes(&[("Modes".to_string(), fired)]);
+    let hops = TransitionHop::of_outcomes_owned(&[("Modes".to_string(), fired)], &[("session", false)], true);
     assert_eq!(hops.len(), 1);
     assert_eq!(hops[0].fired_arm, Some(2));
     assert_eq!(hops[0].observed, None);
@@ -288,23 +287,45 @@ fn fired_with_one_effect() -> ProcessEventResult {
 /// A hop names what ran (trait, from, to, event, arm) for the client fold; its effects are a verifier's (P-049).
 #[test]
 fn a_hop_without_effect_recording_carries_its_identity_and_no_effects() {
-    let hops = TransitionHop::of_outcomes_with(&[("Grid".to_string(), fired_with_one_effect())], false);
+    let hops = TransitionHop::of_outcomes_owned(&[("Grid".to_string(), fired_with_one_effect())], &[("session", false)], false);
     assert_eq!(hops.len(), 1);
-    assert_eq!((hops[0].trait_name.as_str(), hops[0].from.as_str(), hops[0].to.as_str(), hops[0].event.as_str()), ("Grid", "idle", "ready", "RASM_PLACE"));
+    assert_eq!((hops[0].trait_name.as_str(), hops[0].from.as_str(), hops[0].to.as_str(), hops[0].event.as_deref().unwrap_or_default()), ("Grid", "idle", "ready", "RASM_PLACE"));
     assert!(hops[0].effects.is_empty());
 }
 
 #[test]
 fn control_a_hop_with_effect_recording_carries_its_effects() {
-    let hops = TransitionHop::of_outcomes_with(&[("Grid".to_string(), fired_with_one_effect())], true);
+    let hops = TransitionHop::of_outcomes_owned(&[("Grid".to_string(), fired_with_one_effect())], &[("session", false)], true);
     assert_eq!(hops[0].effects.len(), 1);
+}
+
+#[test]
+fn a_hop_reports_a_compound_effects_nested_effects() {
+    use crate::process_result::{EffectRun, EffectRunStatus};
+    use orbital_core_base::schema::sexpr::SExpression as S;
+    let leaf = |name: &str| EffectRun {
+        effect: S::Array(vec![S::string(name)].into()),
+        status: EffectRunStatus::Executed,
+        error: None,
+        code: None,
+        routed: false,
+        nested: None,
+        cost: None,
+    };
+    let mut fired = empty_result("ready", true);
+    fired.event = Some("GO".to_string());
+    fired.effect_runs = vec![EffectRun { effect: S::Array(vec![S::string("do")].into()), nested: Some(vec![leaf("set"), leaf("emit")]), ..leaf("do") }, leaf("render-ui")];
+    let hops = TransitionHop::of_outcomes_owned(&[("Grid".to_string(), fired)], &[("session", false)], true);
+    let nested = hops[0].effects[0].nested.as_ref().expect("a compound carries its nested list");
+    assert_eq!(nested.iter().map(|e| e.effect_type.as_str()).collect::<Vec<_>>(), ["set", "emit"]);
+    assert_eq!(hops[0].effects[1].nested, None);
 }
 
 #[test]
 fn control_an_unfired_step_is_no_hop() {
     let mut blocked = empty_result("idle", false);
     blocked.event = Some("KEY".to_string());
-    assert!(TransitionHop::of_outcomes(&[("Modes".to_string(), blocked)]).is_empty());
+    assert!(TransitionHop::of_outcomes_owned(&[("Modes".to_string(), blocked)], &[("session", false)], true).is_empty());
 }
 
 fn bulk_value(rows: usize) -> Value {
@@ -571,7 +592,7 @@ fn bus_event_source_round_trip_uses_trait_key() {
 
 #[test]
 fn a_server_effect_result_code_round_trips_every_core_value() {
-    for code in ["not-found", "no-row-key", "duplicate-id", "denied", "derived-failed"] {
+    for code in ["not-found", "no-row-key", "duplicate-id", "denied", "derived-failed", "undeclared-entity"] {
         let wire = serde_json::json!({ "effect": "persist", "success": false, "code": code });
         let parsed: ServerEffectResult = from_json_value(&wire).expect("parses");
         assert_eq!(serde_json::to_value(&parsed).unwrap(), wire);
@@ -715,7 +736,7 @@ fn value_of(json: serde_json::Value) -> orbital_core_base::value::Value {
 #[test]
 fn a_delivery_record_reads_back_what_its_value_wrote() {
     let source = super::BusEventSource { orbital: Some("Sessions".into()), r#trait: Some("GuestSession".into()), dispatched: Some(true), ..Default::default() };
-    let record = super::DeliveryRecord { event: "GUEST_CLIENT".into(), payload: Some(value_of(serde_json::json!({ "guest": "g", "n": [1, 2] }))), source };
+    let record = super::DeliveryRecord { event: "GUEST_CLIENT".into(), payload: Some(value_of(serde_json::json!({ "guest": "g", "n": [1, 2] }))), source, ..Default::default() };
     assert_eq!(super::DeliveryRecord::from_value(&record.value()), Some(record));
 }
 
@@ -744,4 +765,88 @@ fn edge_a_delivery_record_reads_as_its_serde_form_did() {
         assert_eq!(super::DeliveryRecord::from_value(&value), record_by_serde(&value), "{json}");
     }
     assert_eq!(super::DeliveryRecord::from_value(&value_of(serde_json::json!(["E"]))), None, "a delivery record is an object; a list is not one");
+}
+
+#[test]
+fn every_client_sendable_request_field_is_a_dispatch_key_or_declared_host_only() {
+    let every_field = serde_json::json!({
+        "event": "E", "eventId": "id", "payload": {}, "entityId": "e", "targetTrait": "T", "clientId": "c", "locale": "en", "tick": "t",
+        "sourceTrait": "S", "runTick": { "trait": "T", "tick": "t" }, "traits": [{ "trait": "T", "from": "idle" }], "entityByTrait": {},
+        "behavior": "b", "delivery": { "event": "E" }, "dispatchLog": { "prevEvents": [], "prevStates": [] }, "mount": [], "unmount": ["T"],
+        "route": "/r", "crumb": "c", "residence": "server", "framesSince": 1, "framesProtocol": 2, "heldPayload": 1, "askedUnder": 7,
+    });
+    let request: super::EventRequest = from_json_value(&every_field).expect("every field parses");
+    let super::EventRequest {
+        event: _, event_id: _, payload: _, entity_id: _, target_trait: _, client_id: _, locale: _, tick: _, source_trait: _, run_tick: _,
+        traits: _, entity_by_trait: _, behavior: _, delivery: _, dispatch_log: _, mount: _, unmount: _, route: _, crumb: _, residence: _,
+        frames_since: _, frames_protocol: _, held_payload: _, asked_under: _,
+    } = super::EventRequest::default();
+    let wire = serde_json::to_value(&request).unwrap();
+    let sent: Vec<&String> = wire.as_object().unwrap().keys().collect();
+    assert_eq!(sent.len(), every_field.as_object().unwrap().len(), "a field the sample misses or the wire drops: {sent:?}");
+    let known: Vec<&str> = super::DISPATCH_REQUEST_KEYS.iter().copied().chain([super::DISPATCH_TRAITS_KEY]).chain(super::HOST_ONLY_REQUEST_KEYS).collect();
+    let unlisted: Vec<&&String> = sent.iter().filter(|key| !known.contains(&key.as_str())).collect();
+    assert!(unlisted.is_empty(), "request fields neither forwarded by program/dispatch nor declared host-only: {unlisted:?}");
+    assert!(
+        super::HOST_ONLY_REQUEST_KEYS.iter().all(|key| !super::DISPATCH_REQUEST_KEYS.contains(key)),
+        "control: a key is forwarded or host-only, not both"
+    );
+}
+
+#[test]
+fn a_dispatch_option_record_carries_the_frames_protocol_the_unmount_and_the_tick() {
+    let options = serde_json::json!({ "event": "$UNMOUNT", "unmount": ["T"], "framesProtocol": 2, "tick": "beat", "clientId": "c1" });
+    let request = super::EventRequest::from_dispatch(serde_json::json!({}), dispatch_options(options)).expect("parses");
+    assert_eq!(request.frames_protocol, 2);
+    assert_eq!(request.unmount, Some(vec!["T".to_string()]));
+    assert_eq!(request.tick.as_deref(), Some("beat"));
+    let bare = super::EventRequest::from_dispatch(serde_json::json!({}), dispatch_options(serde_json::json!({ "event": "SAVE" }))).expect("parses");
+    assert_eq!((bare.frames_protocol, bare.unmount, bare.tick), (0, None, None), "control: an option the request does not name stays absent");
+}
+
+#[test]
+fn a_response_stamps_the_hops_its_outcomes_ran_and_none_for_no_outcomes() {
+    let kernel = crate::kernel::RuntimeKernel::new(
+        orbital_core_base::effect_types::RuntimeEnvironment::Server,
+        std::sync::Arc::new(crate::entity_source::InMemoryEntityCache::new()),
+        crate::config::KernelConfig::default(),
+    );
+    let mut response = super::EventResponse::success("");
+    response.transitions = Some(Vec::new());
+    kernel.stamp_hops(&mut response, &[]);
+    assert!(response.transitions.is_none(), "no step ran, no hop is listed");
+}
+
+fn delivery_of(payload: Option<serde_json::Value>) -> super::DeliveryRecord {
+    super::DeliveryRecord { event: "SAVE".into(), payload: payload.map(value_of), ..Default::default() }
+}
+
+#[test]
+fn a_delivery_leaves_its_payload_to_the_request_that_carries_it() {
+    let payload = value_of(serde_json::json!({ "source": "x".repeat(64) }));
+    let compact = delivery_of(Some(serde_json::json!({ "source": "x".repeat(64) }))).compacted(Some(&payload));
+    assert!(compact.payload.is_none() && compact.payload_from_request, "the wire states the payload once");
+    assert!(!serde_json::to_string(&compact).unwrap().contains("xxxx"), "the delivery's own JSON carries no copy");
+    assert_eq!(compact.resolved(Some(&payload)).payload, Some(payload.clone()), "the host reads it back from the request");
+}
+
+#[test]
+fn the_awaiting_sidecar_of_a_leg_is_not_part_of_the_delivery_payload() {
+    let delivered = serde_json::json!({ "n": 1 });
+    let on_the_wire = value_of(serde_json::json!({ "n": 1, "_awaitingInit": ["T"] }));
+    let compact = delivery_of(Some(delivered.clone())).compacted(Some(&on_the_wire));
+    assert!(compact.payload_from_request);
+    assert_eq!(compact.resolved(Some(&on_the_wire)).payload, Some(value_of(delivered)), "resolved as the host dispatches the payload");
+}
+
+#[test]
+fn a_delivery_whose_payload_differs_from_the_requests_keeps_its_own() {
+    let mapped = value_of(serde_json::json!({ "n": 2 }));
+    let record = delivery_of(Some(serde_json::json!({ "n": 1 }))).compacted(Some(&mapped));
+    assert!(!record.payload_from_request && record.payload.is_some(), "control: a mapped payload is not the delivered one");
+    let empty = value_of(serde_json::json!({}));
+    let kept = delivery_of(Some(serde_json::json!({}))).compacted(Some(&empty));
+    assert!(!kept.payload_from_request, "edge: an empty object reads back as no payload, so it stays");
+    let none = delivery_of(None).compacted(None);
+    assert!(!none.payload_from_request && none.resolved(None).payload.is_none());
 }

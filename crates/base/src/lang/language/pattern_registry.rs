@@ -17,6 +17,7 @@ use std::prelude::v1::*;
 use serde::Deserialize;
 use std::collections::HashMap;
 use crate::sync::OnceLock;
+use super::registry::{patterns, EmbeddedPattern, EmbeddedPatternProp};
 
 fn language() -> &'static crate::language_data::LanguageData {
     crate::language_data::language_data_after_preflight()
@@ -36,140 +37,6 @@ pub struct ComponentMapping {
     /// Client identifier (e.g. "trait-wars") for game-specific patterns.
     #[serde(default)]
     pub client: Option<String>,
-}
-
-/// One field of an emit/listen payload schema mirrored into the registry by
-/// pattern-sync from the component's `EventEmit<P>` / `EventListen<P>` brand.
-#[derive(Debug, Clone, Deserialize)]
-pub struct RegistryPayloadField {
-    #[serde(default)]
-    pub name: String,
-    #[serde(default, rename = "type")]
-    pub field_type: String,
-    #[serde(default)]
-    pub required: bool,
-}
-
-/// One positional parameter of a React callback prop.
-#[derive(Debug, Clone, Deserialize)]
-pub struct CallbackArg {
-    #[serde(default)]
-    pub name: String,
-    #[serde(default, rename = "type")]
-    pub arg_type: String,
-}
-
-/// Recursive type schema for array elements and nested objects. Mirrors
-/// `PropTypeSchema` in `tools/almadar-pattern-sync/types.ts`. Lets codegen
-/// branch on element shape (string vs object) without name-based heuristics.
-#[derive(Debug, Clone, Deserialize)]
-pub struct PropTypeSchema {
-    #[serde(default)]
-    pub types: Vec<String>,
-    #[serde(rename = "enumValues", default)]
-    pub enum_values: Option<Vec<String>>,
-    #[serde(default)]
-    pub items: Option<Box<PropTypeSchema>>,
-    #[serde(default)]
-    pub properties: Option<HashMap<String, PropTypeSchema>>,
-    #[serde(default)]
-    pub required: Option<Vec<String>>,
-    /// Marks a recursive element reference (e.g. menu `subMenu` items are the
-    /// parent item shape). A structural literal can't express the recursion —
-    /// synthesized shapes emit `never` here, which stays assignable to the
-    /// component's named recursive type.
-    #[serde(default)]
-    pub cyclic: bool,
-    /// A member typed `T | null` without `?`: `.orb` data omits it, the TS type needs `null`.
-    #[serde(default)]
-    pub nullable: bool,
-    /// Elements are drawable descriptors (`draw-*` data the painter reads), not rendered children.
-    #[serde(rename = "drawableSlot", default)]
-    pub drawable_slot: bool,
-}
-
-/// A rich prop's typed decoder (see `PropSchema::decoder`).
-#[derive(Debug, Clone, Deserialize, PartialEq)]
-pub struct PropDecoder {
-    pub name: String,
-    pub from: String,
-    #[serde(rename = "acceptsString", default)]
-    pub accepts_string: bool,
-}
-
-/// Prop type definition.
-#[derive(Debug, Clone, Deserialize)]
-pub struct PropSchema {
-    #[serde(default)]
-    pub required: bool,
-    #[serde(default)]
-    pub types: Vec<String>,
-    #[serde(default)]
-    pub description: String,
-    /// F1 marker — see `embedded::EmbeddedPatternProp::kind`.
-    #[serde(default)]
-    pub kind: Option<String>,
-    /// For `kind: "callback"`: positional parameter list. C2 uses the names to
-    /// build a named-arg → object-payload wrapper at the dispatch site.
-    #[serde(rename = "callbackArgs", default)]
-    pub callback_args: Option<Vec<CallbackArg>>,
-    /// Numeric literal-union props (`cols: 1 | 2 | … | 6`). The TS codegen
-    /// asserts a `Number(...)` coercion down to this union so the component
-    /// prop typechecks; validation mirrors the string `enumValues` rule.
-    #[serde(rename = "numericEnumValues", default)]
-    pub numeric_enum_values: Option<Vec<f64>>,
-    /// For `kind: "event-ref"` from an `EventEmit<P>` brand.
-    #[serde(rename = "emitPayloadSchema", default)]
-    pub emit_payload_schema: Option<Vec<RegistryPayloadField>>,
-    /// Element shape for array-typed props (mirrors JSON Schema `items`).
-    #[serde(default)]
-    pub items: Option<PropTypeSchema>,
-    /// Per-key schemas for object-typed props sourced from a declared interface.
-    #[serde(default)]
-    pub properties: Option<HashMap<String, PropTypeSchema>>,
-    /// Required keys for object-typed props.
-    #[serde(rename = "propertyRequired", default)]
-    pub property_required: Option<Vec<String>>,
-    /// For entity-data props: `"record"` (single entity) or `"collection"`
-    /// (array). Drives the bind-site cast cardinality.
-    #[serde(default)]
-    pub cardinality: Option<String>,
-    /// The owning package's typed decoder a compiled app applies to a value reaching this prop
-    /// (G-CROSS-131): `{ name, from, acceptsString? }`.
-    #[serde(default)]
-    pub decoder: Option<PropDecoder>,
-    /// For entity-data props declared as `EntityWith<'a' | 'b'>`: the field
-    /// names the component requires.
-    #[serde(rename = "requiredFields", default)]
-    pub required_fields: Option<Vec<String>>,
-    /// The prop's declared default (from the component's TS default / `@default`).
-    #[serde(default)]
-    pub default: Option<serde_json::Value>,
-}
-
-/// Pattern definition from registry.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RegistryPattern {
-    #[serde(rename = "type")]
-    pub pattern_type: String,
-    pub category: String,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub props_schema: HashMap<String, PropSchema>,
-    /// Declared fields-consumption contract from the component's
-    /// `@fieldsContract` JSDoc tag: `"form"` = editable SchemaFields
-    /// (schema enrichment + relationsData), `"display"` = read-only
-    /// display fields ({key, header} + typed meta). THE capability the
-    /// codegen field-enrichment gates key on — never a pattern-name list.
-    #[serde(default)]
-    pub fields_contract: Option<String>,
-    /// Props that give the pattern its accessible name, from the component's
-    /// `@accessibleName` JSDoc tag. `ORB_A11Y_UNNAMED` requires one of them
-    /// (or `aria-label` / `aria-labelledby`) on every instance.
-    #[serde(default)]
-    pub accessible_name: Option<Vec<String>>,
 }
 
 /// Event payload schema.
@@ -213,11 +80,6 @@ struct EventContractsFile {
     contracts: HashMap<String, EventContract>,
 }
 
-#[derive(Debug, Deserialize)]
-struct PatternRegistryFile {
-    patterns: HashMap<String, RegistryPattern>,
-}
-
 fn component_mappings() -> &'static HashMap<String, ComponentMapping> {
     static PARSED: OnceLock<HashMap<String, ComponentMapping>> = OnceLock::new();
     PARSED.get_or_init(|| {
@@ -238,16 +100,6 @@ fn event_contracts() -> &'static HashMap<String, EventContract> {
     })
 }
 
-fn pattern_definitions() -> &'static HashMap<String, RegistryPattern> {
-    static PARSED: OnceLock<HashMap<String, RegistryPattern>> = OnceLock::new();
-    PARSED.get_or_init(|| {
-        let file: PatternRegistryFile =
-            from_json_str(&language().patterns)
-                .expect("installed patterns-registry.json is corrupt — reinstall @almadar/core");
-        file.patterns
-    })
-}
-
 /// Get component mapping for a pattern type.
 pub fn get_component_mapping(pattern_type: &str) -> Option<&'static ComponentMapping> {
     component_mappings().get(pattern_type)
@@ -258,15 +110,15 @@ pub fn get_event_contract(pattern_type: &str) -> Option<&'static EventContract> 
     event_contracts().get(pattern_type)
 }
 
-/// Get pattern definition (includes props schema).
-pub fn get_pattern_definition(pattern_type: &str) -> Option<&'static RegistryPattern> {
-    pattern_definitions().get(pattern_type)
+/// Get pattern definition (includes props schema): the one parse `registry::patterns()` holds.
+pub fn get_pattern_definition(pattern_type: &str) -> Option<&'static EmbeddedPattern> {
+    patterns().get(pattern_type)
 }
 
 /// Check if a pattern type is registered.
 /// The pattern's declared `@fieldsContract` (`"form"` | `"display"`), or
 /// None for patterns without entity-bound field lists. See
-/// [`RegistryPattern::fields_contract`].
+/// [`EmbeddedPattern::fields_contract`].
 pub fn get_fields_contract(pattern_type: &str) -> Option<&'static str> {
     get_pattern_definition(pattern_type)?
         .fields_contract
@@ -302,10 +154,8 @@ pub fn binds_single_record(pattern_type: &str) -> bool {
 }
 
 /// Get the props schema for a pattern type.
-pub fn get_props_schema(pattern_type: &str) -> Option<&'static HashMap<String, PropSchema>> {
-    pattern_definitions()
-        .get(pattern_type)
-        .map(|p| &p.props_schema)
+pub fn get_props_schema(pattern_type: &str) -> Option<&'static indexmap::IndexMap<String, EmbeddedPatternProp>> {
+    patterns().get(pattern_type).map(|p| &p.props_schema)
 }
 
 #[cfg(test)]
@@ -338,6 +188,16 @@ mod tests {
         assert_eq!(stats.category, "display");
         assert!(stats.props_schema.contains_key("label"));
         assert!(stats.props_schema.contains_key("value"));
+    }
+
+    #[test]
+    fn the_accessors_read_the_one_parse_the_registry_holds() {
+        let held = patterns().get("stat-card").expect("stat-card is registered");
+        assert!(std::ptr::eq(get_pattern_definition("stat-card").unwrap(), held), "one parse, not a second copy");
+        assert!(std::ptr::eq(get_props_schema("stat-card").unwrap(), &held.props_schema));
+        assert_eq!(get_fields_contract("stat-card"), held.fields_contract.as_deref());
+        assert_eq!(get_accessible_name("stat-card"), held.accessible_name.as_deref());
+        assert!(get_pattern_definition("no-such-pattern").is_none(), "control: an unregistered pattern has no definition");
     }
 
     #[test]

@@ -16,7 +16,7 @@
         "traits": [
           {
             "name": "Src",
-            "emits": [{ "event": "X" }],
+            "emits": [{ "event": "X", "payloadSchema": [{ "name": "n", "type": "number", "required": true, "nullable": false }] }],
             "stateMachine": {
               "states": [{ "name": "idle", "isInitial": true }],
               "events": [{ "key": "GO", "name": "GO" }],
@@ -35,7 +35,7 @@
           },
           {
             "name": "Sink",
-            "emits": [{ "event": "ACK" }],
+            "emits": [{ "event": "ACK", "scope": "external", "payloadSchema": [{ "name": "n", "type": "number", "required": true, "nullable": false }] }],
             "listens": [
               { "event": "X", "triggers": "GOT", "source": { "kind": "trait", "trait": "Src" } }
             ],
@@ -44,7 +44,7 @@
                 { "name": "waiting", "isInitial": true },
                 { "name": "done" }
               ],
-              "events": [{ "key": "GOT", "name": "GOT" }],
+              "events": [{ "key": "GOT", "name": "GOT", "payloadSchema": [{ "name": "n", "type": "number", "required": true, "nullable": false }] }],
               "transitions": [
                 {
                   "from": ["waiting", "done"],

@@ -20,11 +20,9 @@ fn grants() -> OsGrants {
 }
 
 fn call(g: &OsGrants, h: &OsHandles, op: OsOp, args: Vec<Value>) -> Result<Value, OsError> {
-    let on_event = |_: Option<&CallSite>, _: Value| {};
     let host = OsHost {
         grants: g,
         handles: h,
-        on_event: &on_event,
         secrets: None,
     };
     answer(op, &args, None, None, &host).expect("process op")
@@ -169,6 +167,27 @@ fn exit_code_propagates_and_wait_reaps_once() {
     assert_eq!(again.kind, OsErrorKind::Closed);
 }
 
+#[cfg(unix)]
+fn is_still_a_child(pid: i64) -> bool {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let r = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+    r == 0
+}
+
+#[cfg(unix)]
+#[test]
+fn a_child_that_exited_unwaited_is_freed_and_still_waitable() {
+    let (g, h) = (grants(), OsHandles::default());
+    let first = field(&call(&g, &h, OsOp::Spawn, sh("exit 3", &[])).expect("spawn"), "pid");
+    let Value::Number(first_pid) = first.clone() else { panic!("pid is a number") };
+    await_exit(first_pid as i64).expect("the child exits");
+    let second = field(&call(&g, &h, OsOp::Spawn, sh("exit 0", &[])).expect("spawn"), "pid");
+    assert!(!is_still_a_child(first_pid as i64), "the exited child was freed by the next spawn");
+    let done = call(&g, &h, OsOp::Wait, vec![first]).expect("its status is still waitable");
+    assert_eq!(field(&done, "code"), Value::Number(3.0));
+    call(&g, &h, OsOp::Wait, vec![second]).expect("wait");
+}
+
 #[test]
 fn kill_term_ends_a_sleeping_child_with_a_signal() {
     let (g, h) = (grants(), OsHandles::default());
@@ -188,7 +207,7 @@ fn kill_term_ends_a_sleeping_child_with_a_signal() {
         other => panic!("unexpected signal value: {other:?}"),
     };
     assert_eq!(
-        shape.iter().find(|field| field.name == "signal").unwrap().field_type,
+        shape.iter().find(|field| field.name == "value").unwrap().fields.iter().find(|field| field.name == "signal").unwrap().field_type,
         actual_type
     );
 }
@@ -539,6 +558,25 @@ fn close_all_kills_and_reaps_running_children() {
     assert!(h.process.children.lock().is_empty());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_host_dropped_kills_the_attached_child_it_spawned_and_leaves_a_detached_one() {
+    let g = grants();
+    let h = OsHandles::default();
+    let start = |detached: bool| {
+        let mut args = sh("exec sleep 30", &[]);
+        args.push(opts(vec![("detached", Value::Bool(detached))]));
+        int(field(&call(&g, &h, OsOp::Spawn, args).expect("spawn"), "pid"))
+    };
+    let (outliving, attached) = (start(true), start(false));
+    let alive = |pid: i64| unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+    assert!(alive(outliving) && alive(attached));
+    drop(h);
+    assert!(!alive(attached), "an attached child ends with the host that spawned it");
+    assert!(alive(outliving), "control: a detached child outlives it");
+    unsafe { libc::kill(outliving as libc::pid_t, libc::SIGKILL) };
+}
+
 type Completed = (String, String, Result<Value, OsError>);
 
 struct Recorder(Mutex<std::sync::mpsc::Sender<Completed>>);
@@ -579,11 +617,9 @@ fn ask_wait(
     key: Option<&str>,
     site: Option<CallSite>,
 ) -> IoAnswer {
-    let on_event = |_: Option<&CallSite>, _: Value| {};
     let host = OsHost {
         grants: g,
         handles: h,
-        on_event: &on_event,
         secrets: None,
     };
     answer_os(
@@ -794,6 +830,36 @@ fn next(events: &std::sync::mpsc::Receiver<(String, Value)>) -> (String, Value) 
 }
 
 #[test]
+fn a_cancelled_keyed_stdin_read_keeps_the_bytes_it_consumed_for_the_next_read() {
+    let h = OsHandles::default();
+    let (tx, events) = std::sync::mpsc::channel();
+    h.completions.set_sink(Arc::new(Replier(Mutex::new(tx))));
+    let mut site = stdin_site();
+    site.emit.on_message = None;
+    let (feed, rx) = std::sync::mpsc::channel();
+    route_stdin(Feed(rx), 16, "input", &site, &h.completions, &h.process).unwrap();
+    assert!(h.completions.cancel("input"));
+    feed.send(b"hello".to_vec()).unwrap();
+    assert!(events.recv_timeout(std::time::Duration::from_millis(400)).is_err(), "a cancelled read delivers nothing");
+    let (first, _) = read_kept_or(&h.process.stdin_kept, 3, &mut std::io::empty());
+    assert_eq!(field(&first.unwrap(), "data"), bytes_value(b"hel"), "the cancelled read's bytes come first");
+    let (rest, _) = read_kept_or(&h.process.stdin_kept, 16, &mut std::io::empty());
+    assert_eq!(field(&rest.unwrap(), "data"), bytes_value(b"lo"), "and nothing was lost after them");
+}
+
+#[test]
+fn control_an_uncancelled_keyed_stdin_read_keeps_nothing() {
+    let h = OsHandles::default();
+    let (tx, events) = std::sync::mpsc::channel();
+    h.completions.set_sink(Arc::new(Replier(Mutex::new(tx))));
+    let mut site = stdin_site();
+    site.emit.on_message = None;
+    route_stdin(std::io::Cursor::new(b"hello".to_vec()), 16, "input", &site, &h.completions, &h.process).unwrap();
+    assert_eq!(next(&events).0, "EOF");
+    assert!(h.process.stdin_kept.lock().is_empty());
+}
+
+#[test]
 fn stdin_without_message_route_completes_one_read_while_message_route_streams() {
     for streamed in [false, true] {
         let h = OsHandles::default();
@@ -803,7 +869,7 @@ fn stdin_without_message_route_completes_one_read_while_message_route_streams() 
         if !streamed {
             site.emit.on_message = None;
         }
-        route_stdin(std::io::Cursor::new(b"ab".to_vec()), 1, "input", &site, &h.completions).unwrap();
+        route_stdin(std::io::Cursor::new(b"ab".to_vec()), 1, "input", &site, &h.completions, &h.process).unwrap();
         if streamed {
             for byte in [b"a", b"b"] {
                 assert_eq!(next(&events), ("CHUNK".to_string(), object(vec![("data", bytes_value(byte))])));
@@ -1002,4 +1068,21 @@ fn a_process_this_program_did_not_spawn_is_stopped_under_the_grant_and_refused_w
     call(&granted, &handles, OsOp::Kill, vec![pid, Value::string("TERM".to_string())]).expect("signalled");
     let status = stranger.wait().expect("reaped");
     assert!(!status.success(), "ended by the signal");
+}
+
+#[test]
+fn a_stdin_read_started_after_a_cancelled_one_waits_for_it_and_sees_the_bytes_in_order() {
+    let h = OsHandles::default();
+    let (tx, events) = std::sync::mpsc::channel();
+    h.completions.set_sink(Arc::new(Replier(Mutex::new(tx))));
+    let mut site = stdin_site();
+    site.emit.on_message = None;
+    let (feed, rx) = std::sync::mpsc::channel();
+    route_stdin(Feed(rx), 16, "first", &site, &h.completions, &h.process).unwrap();
+    assert!(h.completions.cancel("first"));
+    route_stdin(std::io::empty(), 16, "second", &site, &h.completions, &h.process).unwrap();
+    feed.send(b"abc".to_vec()).unwrap();
+    let (event, payload) = next(&events);
+    assert_eq!(event, "EOF");
+    assert_eq!(field(&payload, "data"), bytes_value(b"abc"), "the new read sees the bytes the cancelled one consumed, in order");
 }

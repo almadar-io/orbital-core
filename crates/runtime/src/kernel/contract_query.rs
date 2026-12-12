@@ -51,6 +51,19 @@ pub enum ContractQuery {
         trait_name: String,
         event: String,
     },
+    /// An outside input to `trait.event` in `orbital`: `{ admitted: EventRequest }`, the request to send, when the
+    /// program declares it an external input, else `{ refused: EventResponse }`, the input channel's refusal.
+    #[serde(rename_all = "camelCase")]
+    AdmitInput {
+        orbital: String,
+        #[serde(rename = "trait")]
+        trait_name: String,
+        event: String,
+        #[serde(default)]
+        payload: Option<Value>,
+        #[serde(default)]
+        entity_id: Option<String>,
+    },
     /// The declared input a `listens`-addressed event names from the calling trait's position, or null.
     FindInputByAddress {
         address: String,
@@ -106,12 +119,31 @@ pub enum ContractQuery {
     /// Every registered trait's surface (transitions without their guards: `TraitSurface` answers those) and the entities
     /// whose rows live in the browser.
     ProgramSurface,
+    /// The store `entity`'s rows live in, which every row ask names (P-058 W19b-4): a host reading rows outside an ask
+    /// lists this store, never one it derives.
+    StoreOf { entity: String },
+    /// Every browser-stored entity and the store its rows live in: the object stores a browser host opens.
+    BrowserStores,
     /// `rows` of `entity` as `viewer` reads them: narrowed by the entity's declared `@read`, `@user` bound to the viewer
     /// (`null`: no viewer).
     ReadRows {
         entity: String,
         rows: Vec<Value>,
         viewer: serde_json::Value,
+    },
+    /// The answer a dispatch of `request` to `orbital` is owed by a kernel that holds no such orbital (a host with no
+    /// program, or mid-swap): the response `open_request` refuses it with. An orbital the kernel holds is no question
+    /// for this query; dispatch it.
+    #[serde(rename_all = "camelCase")]
+    DispatchRefusal {
+        orbital: String,
+        request: crate::effects::response::EventRequest,
+        #[serde(default)]
+        input: bool,
+        #[serde(default)]
+        wire: bool,
+        #[serde(default)]
+        client: Option<bool>,
     },
 }
 
@@ -249,6 +281,36 @@ impl RuntimeKernel {
                     .iter()
                     .find_map(|schema| find_external_input(schema, &orbital, &trait_name, &event)),
             ),
+            ContractQuery::AdmitInput { orbital, trait_name, event, payload, entity_id } => {
+                let declared = self
+                    .registered_programs()
+                    .iter()
+                    .any(|schema| find_external_input(schema, &orbital, &trait_name, &event).is_some());
+                if !declared {
+                    return json(&serde_json::json!({
+                        "refused": crate::effects::response::EventResponse::not_an_external_input(&trait_name, &event)
+                    }));
+                }
+                let admitted = crate::effects::response::EventRequest {
+                    event,
+                    payload: Some(payload.unwrap_or_else(|| Value::object(orbital_core_base::value::ValueMap::default()))),
+                    entity_id,
+                    target_trait: Some(trait_name),
+                    ..Default::default()
+                };
+                json(&serde_json::json!({ "admitted": admitted }))
+            }
+            ContractQuery::DispatchRefusal { orbital, request, input, wire, client } => {
+                if self.get_orbital(&orbital).is_some() {
+                    return Err(format!("dispatchRefusal: orbital {orbital} is registered"));
+                }
+                let caller = super::request::RequestCaller { wire, input, client };
+                match self.program_turn().open_request(&orbital, &request, caller) {
+                    Ok(super::request::Opened::Answered(answer)) => json(&answer),
+                    Ok(super::request::Opened::Run(_)) => Err(format!("dispatchRefusal: {orbital} opened to run")),
+                    Err(failure) => json(&crate::effects::response::EventResponse::error(failure.message)),
+                }
+            }
             ContractQuery::FindInputByAddress { address, caller } => {
                 let found = self.registered_programs().iter().find_map(|schema| {
                     let inputs = orbital_core_base::external_inputs::external_inputs_of(schema);
@@ -310,39 +372,36 @@ impl RuntimeKernel {
             ContractQuery::EntityOwner { entity } => json(&self.entity_owner_orbital(&entity)),
             ContractQuery::TraitSurface { trait_name } => json(&self.trait_surface(&trait_name)?),
             ContractQuery::ProgramSurface => json(&self.program_surface()?),
+            ContractQuery::StoreOf { entity } => json(&self.io.store_of(&entity)),
+            ContractQuery::BrowserStores => json(
+                &self
+                    .io
+                    .stores_of(self.program().entity_definitions.iter().filter(|(_, d)| d.browser).map(|(name, _)| name.as_str())),
+            ),
             ContractQuery::ReadRows {
                 entity,
                 rows,
                 viewer,
-            } => {
-                let bindings = if viewer.is_null() {
-                    serde_json::json!({ "state": "idle" })
-                } else {
-                    serde_json::json!({ "user": viewer, "state": "idle" })
-                };
-                let policy = self
-                    .registry
-                    .entity_policies
-                    .read()
-                    .get(&entity)
-                    .and_then(|p| p.read.clone());
-                let policy_json = match &policy {
-                    Some(policy) => Some(
-                        serde_json::to_string(policy)
-                            .map_err(|e| format!("serialize policy: {e}"))?,
-                    ),
-                    None => None,
-                };
-                let scoped = crate::embed::eval_wire::scope_rows_json(
-                    &bindings.to_string(),
-                    &serde_json::to_string(&rows).map_err(|e| format!("serialize rows: {e}"))?,
-                    policy_json.as_deref(),
-                    None,
-                    &entity,
-                )?;
-                from_json_str(&scoped).map_err(|e| format!("parse scoped rows: {e}"))
-            }
+            } => self.read_rows_as(&entity, &rows, &viewer),
         }
+    }
+
+    /// `rows` of `entity` narrowed by its declared `@read` (the one read gate), `@user` bound to `viewer` (`null`: no
+    /// viewer): the rows a viewer reads, as JSON.
+    pub(crate) fn read_rows_as(&self, entity: &str, rows: &[Value], viewer: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let bindings = if viewer.is_null() {
+            serde_json::json!({ "state": "idle" })
+        } else {
+            serde_json::json!({ "user": viewer, "state": "idle" })
+        };
+        let policy = crate::entity_access::read_gate(self.program().entity_policies.get(entity), entity, crate::entity_access::ReadSite::VIEWER)
+            .policy()
+            .cloned();
+        let ctx = crate::embed::eval_wire::context_of(&bindings.to_string())?;
+        let ctx = self.held_ctx(&policy.iter().collect::<Vec<_>>(), &ctx);
+        let scoped = crate::embed::eval_wire::scope_rows(rows.to_vec(), policy, None, Default::default(), &ctx, entity)?;
+        let scoped = orbital_core_base::js_readable::to_js_readable_json(&scoped)?;
+        from_json_str(&scoped).map_err(|e| format!("parse scoped rows: {e}"))
     }
 
     /// The surface of the registered trait `trait_name`; an unknown or ambiguous trait is an error.
@@ -359,8 +418,9 @@ impl RuntimeKernel {
         let orbital_name = scope.owners.owning_orbital(trait_name)?;
         let identity = self.emit_source(trait_name);
         let frame_key = self.trait_frame_key(trait_name);
-        let defs = self.registry.trait_definitions.read();
-        let def = defs
+        let registered = self.program();
+        let def = registered
+            .trait_definitions
             .get(trait_name)
             .ok_or_else(|| format!("unknown trait: {trait_name}"))?;
         let orbital = scope
@@ -375,9 +435,8 @@ impl RuntimeKernel {
         });
         let shared = entity.as_deref().is_some_and(|name| scope.shared_entities.contains(name));
         let browser = entity.as_deref().is_some_and(|name| {
-            self.registry
+            registered
                 .entity_definitions
-                .read()
                 .get(name)
                 .is_some_and(|d| d.browser)
         });
@@ -486,9 +545,8 @@ impl RuntimeKernel {
             .map(|(name, _)| self.trait_surface_with(&scope, name, false))
             .collect::<Result<Vec<_>, _>>()?;
         let mut browser_entities: Vec<String> = self
-            .registry
+            .program()
             .entity_definitions
-            .read()
             .iter()
             .filter(|(_, d)| d.browser)
             .map(|(name, _)| name.clone())
@@ -558,7 +616,7 @@ mod tests {
     use crate::kernel::{KernelConfig, RuntimeEnvironment};
     use serde_json::json;
 
-    fn kernel() -> RuntimeKernel {
+    fn kernel() -> Arc<RuntimeKernel> {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
@@ -596,6 +654,28 @@ mod tests {
         kernel
     }
 
+    // G-ORBITAL-SHELL-RUST-051: the reflection is built once per registration and shared by every read between them.
+    #[test]
+    fn the_inputs_reflection_is_built_once_per_registration() {
+        let k = kernel();
+        let first = k.program().reflection();
+        assert!(Arc::ptr_eq(&first, &k.program().reflection()));
+        assert_eq!(first.readable_entities, vec!["Note".to_string()]);
+        assert_eq!(k.external_inputs(), k.external_inputs());
+        let next = k.program().next();
+        assert!(!Arc::ptr_eq(&first, &next.reflection()));
+    }
+
+    #[test]
+    fn a_dispatch_to_an_orbital_the_kernel_does_not_hold_is_answered_with_the_kernels_404() {
+        let answer = contract_query_without_program(
+            from_json_value(&json!({ "kind": "dispatchRefusal", "orbital": "Gone", "request": { "event": "INIT" } })).expect("query"),
+        )
+        .expect("answer");
+        assert_eq!(answer["success"], json!(false));
+        assert_eq!(answer["error"], json!("Orbital not found: Gone"));
+    }
+
     fn ask(k: &RuntimeKernel, query: serde_json::Value) -> serde_json::Value {
         k.contract_query(from_json_value(&query).expect("query"))
             .expect("answer")
@@ -605,7 +685,7 @@ mod tests {
         json!({ "trait": "Panel", "slot": "main", "skeleton": { "shape": { "variant": "list", "rows": 3 } } })
     }
 
-    fn surface_kernel() -> RuntimeKernel {
+    fn surface_kernel() -> Arc<RuntimeKernel> {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
@@ -665,7 +745,7 @@ mod tests {
                 "emits": [],
                 "listens": [{ "event": "PING", "source": { "orbital": "Door", "trait": "Bell" } }],
                 "transitions": [
-                    { "from": "shut", "to": "open", "event": "OPEN", "guard": [">", "@entity.n", 1.0], "awaitRender": [await_render()] },
+                    { "from": "shut", "to": "open", "event": "OPEN", "guard": [">", "@entity.n", 1], "awaitRender": [await_render()] },
                     { "from": "open", "to": "shut", "event": "INIT" }
                 ],
                 "paintsGuestViews": false
@@ -790,6 +870,40 @@ mod tests {
     }
 
     #[test]
+    fn the_store_of_an_entity_is_its_declared_collection_and_otherwise_its_name() {
+        let kernel = surface_kernel();
+        let store = |entity: &str| kernel.contract_query(from_json_value(&json!({ "kind": "storeOf", "entity": entity })).expect("query")).unwrap();
+        assert_eq!(store("Lock"), json!("locks"));
+        assert_eq!(store("Undeclared"), json!("Undeclared"), "control: an entity declaring no collection is stored under its name");
+    }
+
+    #[test]
+    fn the_browser_stores_are_each_browser_entity_s_store() {
+        let kernel = surface_kernel();
+        let stores = |kernel: &RuntimeKernel| kernel.contract_query(from_json_value(&json!({ "kind": "browserStores" })).expect("query")).unwrap();
+        assert_eq!(stores(&kernel), json!({}), "control: a program with no browser-stored entity names no store");
+        let shelf: OrbitalSchema = from_json_value(&json!({
+            "name": "Shelves",
+            "typeContractVersion": 1,
+            "orbitals": [
+                {
+                    "name": "Shelf",
+                    "entity": { "name": "Book", "collection": "books", "browser": true, "fields": [{ "name": "id", "type": "string" }] },
+                    "traits": []
+                },
+                {
+                    "name": "Loose",
+                    "entity": { "name": "Note", "browser": true, "fields": [{ "name": "id", "type": "string" }] },
+                    "traits": []
+                }
+            ]
+        }))
+        .unwrap();
+        kernel.register_schema(shelf).unwrap();
+        assert_eq!(stores(&kernel), json!({ "Book": "books", "Note": "Note" }), "the declared collection, else the entity's name; Lock is not browser-stored");
+    }
+
+    #[test]
     fn a_program_surface_holds_every_trait_and_the_browser_entities() {
         let kernel = surface_kernel();
         let shelf: OrbitalSchema = from_json_value(&json!({
@@ -817,7 +931,7 @@ mod tests {
         let names: Vec<_> = traits.iter().map(|t| t["orbital"].clone()).collect();
         assert_eq!(names, vec![json!("Door"), json!("Shelf")]);
         let mut gate = ask(&kernel, json!({ "kind": "traitSurface", "trait": "Gate" }));
-        assert_eq!(gate["transitions"][0]["guard"], json!([">", "@entity.n", 1.0]), "one trait's surface carries its guards");
+        assert_eq!(gate["transitions"][0]["guard"], json!([">", "@entity.n", 1]), "one trait's surface carries its guards");
         assert!(traits[0]["transitions"][0].get("guard").is_none(), "the program surface every open reads leaves them out");
         for transition in gate["transitions"].as_array_mut().expect("transitions") {
             transition.as_object_mut().expect("transition").remove("guard");
@@ -921,6 +1035,33 @@ mod tests {
             "ADD"
         );
         assert!(ask(&k, json!({ "kind": "findExternalInput", "orbital": "Cal", "trait": "Push", "event": "PUSH" })).is_null());
+    }
+
+    // G-ORBITAL-SHELL-TYPESCRIPT-214: the kernel admits an outside input or refuses it, so no host builds the refusal.
+    #[test]
+    fn a_declared_input_is_admitted_as_the_request_to_send() {
+        let k = kernel();
+        assert_eq!(
+            ask(&k, json!({ "kind": "admitInput", "orbital": "Cal", "trait": "Push", "event": "ADD", "payload": { "title": "t" }, "entityId": "n1" })),
+            json!({ "admitted": { "event": "ADD", "payload": { "title": "t" }, "entityId": "n1", "targetTrait": "Push" } })
+        );
+    }
+
+    #[test]
+    fn control_an_undeclared_input_is_refused_in_the_kernels_wording() {
+        let refused = ask(&kernel(), json!({ "kind": "admitInput", "orbital": "Cal", "trait": "Push", "event": "PUSH" }));
+        assert_eq!(refused["refused"]["rejections"][0]["code"], "not-an-external-input", "{refused}");
+        assert_eq!(refused["refused"]["error"], "Push.PUSH is not a declared external input");
+        assert!(refused.get("admitted").is_none());
+    }
+
+    #[test]
+    fn edge_a_kernel_with_no_program_refuses_every_input() {
+        let refused = contract_query_without_program(
+            from_json_value(&json!({ "kind": "admitInput", "orbital": "Cal", "trait": "Push", "event": "ADD" })).expect("query"),
+        )
+        .expect("answer");
+        assert_eq!(refused["refused"]["rejections"][0]["code"], "not-an-external-input", "{refused}");
     }
 
     #[test]

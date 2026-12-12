@@ -76,7 +76,7 @@ fn a_shared_frame_is_one_frame_for_every_trait_bound_to_it() {
 fn a_private_frame_stays_with_its_trait_and_its_entitys_other_traits_do_not_see_it() {
     let server = EmbeddedServer::new(schema()).unwrap();
     let rows = rows(&run(&server, "COUNT", "Private"));
-    assert_eq!(rows["Private"]["n"], json!(3.0));
+    assert_eq!(rows["Private"]["n"], json!(3));
     assert!(rows.get("Bystander").is_none(), "{rows}");
 }
 
@@ -138,7 +138,7 @@ fn list_schema(bump_resets_the_list: bool) -> OrbitalSchema {
             "entity": { "name": "Ledger", "persistence": "runtime", "fields": [
                 { "name": "id", "type": "string" },
                 { "name": "count", "type": "number", "default": 0 },
-                { "name": "items", "type": "array", "default": items }
+                { "name": "items", "type": "array", "items": { "type": "object", "properties": { "k": { "type": "string" }, "pad": { "type": "string" } } }, "default": items }
             ] },
             "traits": [{ "name": "Holder", "linkedEntity": "Ledger",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
@@ -422,7 +422,23 @@ fn control_the_client_view_keeps_an_emit_a_client_run_trait_listens_to() {
     let server = EmbeddedServer::new(handoff_schema()).unwrap();
     let (_, view) = viewed(&server, "GO", "Source");
     let paint = view.emitted_events.iter().find(|e| e.event == "PAINT").expect("PAINT kept");
-    assert_eq!(serde_json::to_value(&paint.payload).unwrap(), json!({ "label": "for-the-client" }));
+    assert_eq!(serde_json::to_value(&paint.payload).unwrap(), json!({}), "the listener neither reads nor declares a field (G-CROSS-470)");
+}
+
+#[test]
+fn control_a_client_listener_keeps_the_payload_fields_its_event_declares_though_no_step_reads_them() {
+    let mut schema = serde_json::to_value(payload_schema(false)).unwrap();
+    let painter = &mut schema["orbitals"][0]["traits"][1];
+    painter["stateMachine"]["events"] = json!([{ "key": "SHOW", "payloadSchema": [{ "name": "reads", "type": "string", "required": true }] }]);
+    painter["stateMachine"]["transitions"][0]["effects"] = json!([]);
+    let server = EmbeddedServer::new(from_json_value(&schema).unwrap()).unwrap();
+    let mut full = run(&server, "GO", "Source");
+    server.kernel().stamp_emitted_sources(&mut full);
+    let view = server.kernel().client_view(full);
+    let paint = view.emitted_events.iter().find(|e| e.event == "PAINT").expect("PAINT kept");
+    let payload = serde_json::to_value(paint.payload.clone()).unwrap();
+    assert_eq!(payload["reads"], json!("a-large-blob"), "a declared field is validated on delivery: {payload}");
+    assert!(payload.get("label").is_none(), "{payload}");
 }
 
 #[test]
@@ -488,7 +504,7 @@ fn a_server_fetch_mount_keeps_its_external_emit_for_a_client_listener() {
             "name": "Main", "id": "orb_todo",
             "entity": { "name": "Todo", "persistence": "runtime", "fields": [
                 { "name": "id", "type": "string" }, { "name": "title", "type": "string" }
-            ], "instances": [{ "id": "one", "title": "First" }] },
+            ] },
             "auxiliaryEntities": [{ "name": "TodoScreen", "persistence": "runtime", "fields": [
                 { "name": "id", "type": "string" }
             ] }],
@@ -604,7 +620,7 @@ fn an_intrinsic_field_of_a_shared_entity_reaches_the_client_in_its_traits_own_fr
     .unwrap();
     let server = EmbeddedServer::new(schema).unwrap();
     let rows = rows(&run(&server, "NEXT", "A"));
-    assert_eq!(rows["A"]["page"], json!(2.0), "{rows}");
+    assert_eq!(rows["A"]["page"], json!(2), "{rows}");
     assert!(rows["$shared::Pg"].get("page").is_none(), "{rows}");
     assert_eq!(rows["$shared::Pg"]["tag"], json!("A"), "{rows}");
     assert!(rows.get("B").is_none(), "{rows}");
@@ -679,6 +695,32 @@ fn control_the_client_view_keeps_the_fields_a_render_or_a_browser_step_reads() {
     assert_eq!(shown["Holder"]["chained"], json!("c"), "a step INIT's browser-site emit reaches reads it: {shown}");
 }
 
+fn browser_view_naming_no_client(stateful: bool) -> Json {
+    let server = EmbeddedServer::new(held_schema()).unwrap();
+    server.set_stateful(stateful);
+    // A wire request on the program's own door: the gate is not what this view test measures (G-CROSS-959 deny by default).
+    let browser = orbital_core_runtime::kernel::request::RequestCaller { wire: true, client: Some(false), ..Default::default() };
+    let request = EventRequest { event: "GO".into(), target_trait: Some("Holder".into()), ..Default::default() };
+    let full = match server.start_as("Main", request, browser).unwrap() {
+        ServerProgress::Done(response) => response,
+        _ => panic!("GO asks the host nothing"),
+    };
+    rows(&server.kernel().client_view(full))
+}
+
+#[test]
+fn the_client_view_of_a_browser_request_naming_no_client_drops_a_held_field_on_a_stateful_server() {
+    let shown = browser_view_naming_no_client(true);
+    assert!(shown["Holder"].get("blob").is_none(), "{shown}");
+    assert_eq!(shown["Holder"]["label"], json!("shown"), "{shown}");
+}
+
+#[test]
+fn control_a_stateless_server_sends_every_field_the_browser_carries_back() {
+    let shown = browser_view_naming_no_client(false);
+    assert_eq!(shown["Holder"]["blob"], json!("a-large-held-value"), "{shown}");
+}
+
 #[test]
 fn the_client_view_keeps_only_what_a_client_trait_bound_to_a_shared_frame_reads() {
     let server = EmbeddedServer::new(held_schema()).unwrap();
@@ -705,4 +747,59 @@ fn control_an_unversioned_delta_reaches_the_browser_whole() {
     }
     let view = server.kernel().client_view(full);
     assert_eq!(rows(&view)["Holder"]["blob"], json!("a-large-held-value"), "a stateless host's browser carries the state back");
+}
+
+// EXEC-DIST-8 (G-CROSS-470): an emit kept for a client listener carries of its payload only the fields the browser's
+// listeners read; an emit kept for any other reason (a client emitter, a pattern prop, an external contract) is whole.
+
+fn payload_schema(whole: bool) -> OrbitalSchema {
+    let machine = |arms: Json| json!({ "states": [{ "name": "idle", "isInitial": true }], "transitions": arms });
+    let show = if whole {
+        json!([["emit", "FORWARD", "@payload"]])
+    } else {
+        json!([["set", "@entity.n", "@payload.label"]])
+    };
+    from_json_value(&json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "string" }] },
+            "traits": [
+                { "name": "Source", "linkedEntity": "Job",
+                  "stateMachine": machine(json!([{ "from": "idle", "to": "idle", "event": "GO", "effects": [
+                      ["emit", "PAINT", { "label": "for-the-client", "reads": "a-large-blob" }]] }])) },
+                { "name": "Painter", "linkedEntity": "Job", "dispatch": "client",
+                  "listens": [{ "event": "PAINT", "triggers": "SHOW", "source": { "kind": "trait", "trait": "Source" } }],
+                  "stateMachine": machine(json!([{ "from": "idle", "to": "idle", "event": "SHOW", "effects": show }])) }
+            ]
+        }]
+    }))
+    .unwrap()
+}
+
+fn painted_payload(whole: bool) -> (Json, Json) {
+    let server = EmbeddedServer::new(payload_schema(whole)).unwrap();
+    let mut full = run(&server, "GO", "Source");
+    server.kernel().stamp_emitted_sources(&mut full);
+    let view = server.kernel().client_view(full.clone());
+    let payload = |response: &EventResponse| {
+        let paint = response.emitted_events.iter().find(|e| e.event == "PAINT").expect("PAINT stays for the client listener");
+        serde_json::to_value(paint.payload.clone()).unwrap()
+    };
+    (payload(&full), payload(&view))
+}
+
+#[test]
+fn the_client_view_sends_an_emit_payload_only_the_fields_a_client_listener_reads() {
+    let (full, view) = painted_payload(false);
+    assert_eq!(full["reads"], json!("a-large-blob"), "in-process consumers keep the whole payload");
+    assert_eq!(view["label"], json!("for-the-client"), "{view}");
+    assert!(view.get("reads").is_none(), "no browser step reads it: {view}");
+}
+
+#[test]
+fn control_a_client_listener_that_reads_the_whole_payload_gets_every_field() {
+    let (_, view) = painted_payload(true);
+    assert_eq!(view["reads"], json!("a-large-blob"), "{view}");
+    assert_eq!(view["label"], json!("for-the-client"), "{view}");
 }

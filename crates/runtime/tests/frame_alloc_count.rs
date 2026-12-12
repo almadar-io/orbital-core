@@ -136,8 +136,10 @@ fn measure(ticking: usize, frames: u64) -> (usize, f64) {
 // (G-ORBITAL-CORE-225); 14676 / 146113.
 // 2026-12-02: a context's roots are one shared copy-on-write allocation and a fresh context shares one immutable null
 // instead of allocating its own (P-060), -8 per ticking trait; 13882 / 138119.
-const PINNED_100: usize = 13882;
-const PINNED_1000: usize = 138119;
+// 2026-12-10 (erlang, after the second main merge): +19 per ticking trait, re-pinned on the owner ruling, not attributed
+// (G-ORBITAL-CORE-225); 15778 / 157115.
+const PINNED_100: usize = 15778;
+const PINNED_1000: usize = 157115;
 
 #[test]
 fn frame_allocation_count_is_pinned() {
@@ -154,6 +156,24 @@ fn frame_allocation_count_is_pinned() {
         a1000 <= PINNED_1000,
         "1000-trait frame allocations rose: {a1000} > {PINNED_1000}"
     );
+}
+
+/// A host turn's birth allocates its context and nothing else: the run scratch (1568 bytes) is made only when the turn's
+/// work first writes it (G-ORBITAL-CORE-337).
+#[test]
+fn a_turn_birth_allocates_no_run_scratch() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let k = kernel(1);
+    let kernel = k.kernel();
+    drop(kernel.program_turn());
+    let before = alloc_meter::totals();
+    for _ in 0..100 {
+        drop(kernel.program_turn());
+    }
+    let spent = alloc_meter::totals();
+    let (allocs, bytes) = (spent.allocs - before.allocs, spent.bytes - before.bytes);
+    assert!(allocs <= 100, "100 turn births allocated {allocs} times: a birth allocates more than its context (G-ORBITAL-CORE-337)");
+    assert!(bytes < 100 * 1000, "100 turn births allocated {bytes} bytes: a run scratch (1568 bytes) is made at birth (G-ORBITAL-CORE-337)");
 }
 
 /// Profiling harness: `FRAME_PROFILE_SECS=10 cargo test -p orbital-core --test frame_alloc_count -- --ignored profile_loop`.
@@ -320,15 +340,20 @@ fn stage_breakdown() {
         k.frame(0).unwrap();
     }
     let kernel = k.kernel();
-    let (a, _) = allocs_of(|| kernel.process_tick("FrameTicker7", None, "frameTick").unwrap());
+    let turn = kernel.program_turn();
+    let (a, _) = allocs_of(|| turn.process_tick("FrameTicker7", None, "frameTick").unwrap());
     println!("process_tick one trait: {a}");
-    let (a, _) = allocs_of(|| kernel.process_tick("FrameTicker7", None, "frameTick").unwrap());
+    let turn = kernel.program_turn();
+    let (a, _) = allocs_of(|| turn.process_tick("FrameTicker7", None, "frameTick").unwrap());
     println!("process_tick one trait (again): {a}");
-    let (a, d) = allocs_of(|| kernel.dispatch_tick_unrepainted("TickCounterOrbital", "FrameTicker7", None, "frameTick", Some("bench")).unwrap());
+    let turn = kernel.program_turn();
+    let (a, d) = allocs_of(|| turn.dispatch_tick_unrepainted("TickCounterOrbital", "FrameTicker7", None, "frameTick", Some("bench")).unwrap());
     println!("dispatch_tick_unrepainted one trait: {a} (rerenders {})", d.rerenders.len());
-    let (a, r) = allocs_of(|| kernel.rerender_stale());
+    let turn = kernel.program_turn();
+    let (a, r) = allocs_of(|| turn.rerender_stale());
     println!("rerender_stale: {a} (rerenders {})", r.len());
-    let (a, _) = allocs_of(|| kernel.rerender_stale());
+    let turn = kernel.program_turn();
+    let (a, _) = allocs_of(|| turn.rerender_stale());
     println!("rerender_stale again: {a}");
     let (a, f) = allocs_of(|| k.frame(1000).unwrap().unwrap());
     println!("frame total: {a} ticks {}", fired_count(&f));
@@ -349,7 +374,8 @@ fn tick_alloc_sites() {
     }
     SITES.with(|s| s.borrow_mut().clear());
     SAMPLING.with(|s| s.set(true));
-    k.kernel().process_tick("FrameTicker7", None, "frameTick").unwrap();
+    let turn = k.kernel().program_turn();
+    turn.process_tick("FrameTicker7", None, "frameTick").unwrap();
     SAMPLING.with(|s| s.set(false));
     let mut tally: std::collections::BTreeMap<String, usize> = Default::default();
     let sites = SITES.with(|s| std::mem::take(&mut *s.borrow_mut()));
@@ -460,7 +486,7 @@ fn guest_open_memory_of_a_resolved_program() {
                 "states": [{ "name": "idle", "isInitial": true }],
                 "transitions": [
                     { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/open", "@payload.program", { "mount": true }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
-                    { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.result.guest"]] },
+                    { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
                     { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.guest", "@payload"]] }
                 ] } }]
         }]
@@ -473,11 +499,13 @@ fn guest_open_memory_of_a_resolved_program() {
     drop(text);
     let before = alloc_meter::totals().live;
     alloc_meter::reset_peak(before);
-    kernel.dispatch("Opener", None, "GO", program).expect("dispatches");
+    let turn = kernel.program_turn();
+    turn.dispatch("Opener", None, "GO", program).expect("dispatches");
     let t = alloc_meter::totals();
     println!("guest open+mount: live +{:.1} MB, peak +{:.1} MB", mb(t.live - before), mb(t.peak - before));
     println!("held after open: {:?}", kernel.held_bytes());
-    println!("opener: {}", serde_json::to_string(&kernel.snapshot_trait("Opener", None).entity).unwrap_or_default().chars().take(300).collect::<String>());
+    let turn = kernel.program_turn();
+    println!("opener: {}", serde_json::to_string(&turn.snapshot_trait("Opener", None).entity).unwrap_or_default().chars().take(300).collect::<String>());
 }
 
 /// Memory of brotli-compressing one answer body the way std-http-server does (quality 4, window 22), P-049. Diagnostic:
@@ -510,3 +538,11 @@ fn def_blob_size_of_a_resolved_program() {
     let back = orbital_core_base::blobs::blob_json(with_defs.as_bytes()).expect("reads back");
     assert_eq!(back, serde_json::from_str::<serde_json::Value>(&plain).unwrap());
 }
+
+
+
+
+
+
+
+

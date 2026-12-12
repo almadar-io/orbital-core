@@ -142,6 +142,7 @@ fn client_kind_matches_kinds() {
     assert_eq!(
         Effect::Fetch {
             entity_type: "User".into(),
+            entity_name: None,
             id: None,
             filter: None,
             limit: None,
@@ -303,4 +304,18 @@ fn g_orbital_core_138_a_table_missing_an_os_operator_is_a_typed_error_at_parse_e
     let fault = refused.expect_err("an operator the binary knows and the table lacks is a typed error");
     assert_eq!(fault.code(), crate::language_data::CODE_INVALID);
     assert!(fault.to_string().contains("gpu/device-open"), "{fault}");
+}
+
+#[test]
+fn a_head_is_known_when_the_table_declares_it_as_an_operator_or_an_effect() {
+    assert!(is_known_head("access-check"), "an effect");
+    assert!(is_known_head("str/concat"), "a pure operator");
+    assert!(!is_known_head("credential-purge"), "control: declared nowhere");
+    assert!(!is_known_head("concat"), "control: bare concat is no operator");
+}
+
+#[test]
+fn a_despawn_whose_id_is_a_call_parses_with_the_id_as_an_operand() {
+    let expr = from_json_str::<SExpression>(r#"["despawn", ["str/concat", "u-", "1"]]"#).unwrap();
+    assert!(matches!(parsed_effect(&expr), Some(Effect::Despawn { .. })));
 }

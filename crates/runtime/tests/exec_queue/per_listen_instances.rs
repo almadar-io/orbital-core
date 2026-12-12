@@ -76,7 +76,7 @@ fn schema(key: Option<Json>, with_init: bool) -> Json {
     })
 }
 
-fn kernel(key: Option<Json>, with_init: bool) -> (RuntimeKernel, Arc<InMemoryEntityCache>) {
+fn kernel(key: Option<Json>, with_init: bool) -> (std::sync::Arc<RuntimeKernel>, Arc<InMemoryEntityCache>) {
     let cache = Arc::new(InMemoryEntityCache::new());
     let k = crate::support::TestKernel::server()
         .source(cache.clone() as Arc<dyn EntitySource>)
@@ -123,20 +123,20 @@ fn emits(
 
 fn go(k: &RuntimeKernel, key: Json, n: i64) -> Vec<(String, Json)> {
     emits(
-        &k.dispatch("Caller", None, "GO", val(json!({ "key": key, "n": n })))
+        &k.program_turn().dispatch("Caller", None, "GO", val(json!({ "key": key, "n": n })))
             .unwrap(),
     )
 }
 
 fn back(k: &RuntimeKernel, key: Json) -> Vec<(String, Json)> {
     emits(
-        &k.dispatch("Caller", None, "BACK", val(json!({ "key": key })))
+        &k.program_turn().dispatch("Caller", None, "BACK", val(json!({ "key": key })))
             .unwrap(),
     )
 }
 
 fn state(k: &RuntimeKernel, row: Option<&str>) -> Option<String> {
-    k.get_state("PerKey", row).map(|s| s.current_state)
+    k.program_turn().get_state("PerKey", row).map(|s| s.current_state)
 }
 
 fn rows(cache: &InMemoryEntityCache) -> Vec<String> {
@@ -247,6 +247,33 @@ fn a_key_that_is_not_a_non_empty_string_is_refused_never_the_singleton() {
     }
 }
 
+fn host_start(k: &RuntimeKernel, row: &str, event: &str, payload: Json) -> Vec<(String, Json)> {
+    emits(&k.program_turn().dispatch("PerKey", Some(row), event, val(payload)).unwrap())
+}
+
+// G-ORBITAL-CORE-292: a host's entry addressed to a keyed row that is not made yet makes it as a delivery does: its id is
+// the key, its INIT steps first, and the entry's step reads the key as `@entity.id`.
+#[test]
+fn a_host_entry_to_an_unmade_keyed_row_makes_it_and_reads_its_key_as_the_entity_id() {
+    let (k, cache) = kernel(per_payload_key(), true);
+    let emitted = host_start(&k, "A", "SEND", json!({ "n": 4 }));
+    assert_eq!(named(&emitted, "INITED"), [json!({ "key": "A" })], "{emitted:?}");
+    assert_eq!(named(&emitted, "SENT"), [json!({ "key": "A", "val": 4 })], "{emitted:?}");
+    assert_eq!(rows(&cache), ["A"]);
+    assert_eq!(state(&k, Some("A")).as_deref(), Some("busy"));
+}
+
+// Control: an entry to a row that is already made steps it with its id and runs no INIT.
+#[test]
+fn control_a_host_entry_to_a_made_row_keeps_its_id_and_runs_no_init() {
+    let (k, cache) = kernel(per_payload_key(), true);
+    go(&k, json!("A"), 1);
+    let emitted = host_start(&k, "A", "REPLY", json!({}));
+    assert!(named(&emitted, "INITED").is_empty(), "{emitted:?}");
+    assert_eq!(named(&emitted, "REPLIED"), [json!({ "key": "A", "val": 1 })], "{emitted:?}");
+    assert!(rows(&cache).is_empty(), "idle with default fields: the row is dropped");
+}
+
 // EXEC-STEP-1b: a quiet keyed row is dropped, a later delivery recreates it from defaults.
 #[test]
 fn a_quiet_row_is_dropped_and_a_later_delivery_recreates_it_from_defaults() {
@@ -270,7 +297,7 @@ fn a_quiet_row_is_dropped_and_a_later_delivery_recreates_it_from_defaults() {
 }
 
 /// The Slot program with a `bytes` field (declared default `""`, base64 text) that SEND fills and REPLY writes back.
-fn kernel_with_bytes() -> (RuntimeKernel, Arc<InMemoryEntityCache>) {
+fn kernel_with_bytes() -> (std::sync::Arc<RuntimeKernel>, Arc<InMemoryEntityCache>) {
     let mut program = schema(per_payload_key(), false);
     let slot = &mut program["orbitals"][1];
     slot["entity"]["fields"].as_array_mut().unwrap().push(json!({ "name": "buf", "type": "bytes", "default": "" }));
@@ -332,7 +359,7 @@ fn a_refused_key_with_no_declared_listener_for_the_rejection_fails_the_dispatch(
     let mut program = schema(per_payload_key(), false);
     program["orbitals"][0]["traits"][0]["listens"] = json!([]);
     let k = crate::support::TestKernel::server().build(program);
-    let refused = k.dispatch("Caller", None, "GO", val(json!({ "key": "", "n": 1 })));
+    let refused = k.program_turn().dispatch("Caller", None, "GO", val(json!({ "key": "", "n": 1 })));
     let message = refused.unwrap_err().to_string();
     assert!(
         message.contains("key-invalid") && message.contains("DELIVERY_REJECTED"),
@@ -369,12 +396,12 @@ fn memory_program() -> Json {
     program
 }
 
-fn memory_kernel() -> RuntimeKernel {
+fn memory_kernel() -> std::sync::Arc<RuntimeKernel> {
     crate::support::TestKernel::server().build(memory_program())
 }
 
 fn dispatch_caller(k: &RuntimeKernel, event: &str) -> Vec<(String, Json)> {
-    emits(&k.dispatch("Caller", None, event, val(json!({}))).unwrap())
+    emits(&k.program_turn().dispatch("Caller", None, event, val(json!({}))).unwrap())
 }
 
 #[test]
@@ -536,7 +563,7 @@ mod keyed_completion {
         let held = |server: &EmbeddedServer| {
             server
                 .kernel()
-                .get_state("PerKey", Some("A"))
+                .program_turn().get_state("PerKey", Some("A"))
                 .map(|s| s.current_state)
         };
         assert_eq!(
@@ -872,7 +899,7 @@ mod keyed_completion {
     fn held(server: &EmbeddedServer, row: &str) -> Option<String> {
         server
             .kernel()
-            .get_state("PerKey", Some(row))
+            .program_turn().get_state("PerKey", Some(row))
             .map(|s| s.current_state)
     }
 
@@ -936,7 +963,7 @@ mod keyed_completion {
             Some("idle"),
             "the open stream keeps the row"
         );
-        server.kernel().end_keyed_ask("PerKey", "A", "A").unwrap();
+        server.kernel().program_turn().end_keyed_ask("PerKey", "A", "A").unwrap();
         assert_eq!(
             held(&server, "A"),
             None,
@@ -950,9 +977,9 @@ mod keyed_completion {
         run_deferring(&server, "GO", json!({ "key": "A", "n": 1 }));
         server
             .kernel()
-            .end_keyed_ask("PerKey", "A", "other")
+            .program_turn().end_keyed_ask("PerKey", "A", "other")
             .unwrap();
-        server.kernel().end_keyed_ask("PerKey", "B", "A").unwrap();
+        server.kernel().program_turn().end_keyed_ask("PerKey", "B", "A").unwrap();
         assert_eq!(
             held(&server, "A").as_deref(),
             Some("idle"),
@@ -964,6 +991,7 @@ mod keyed_completion {
     fn a_keyed_row_belongs_to_the_session_that_made_it_and_goes_with_it() {
         let server = EmbeddedServer::new(support_schema(schema(per_payload_key(), false))).unwrap();
         let stream = server.open_session_stream("tab-a");
+        crate::support::mount_session(&server, "CallerOrbital", "tab-a");
         let go = orbital_core_runtime::effects::response::EventRequest {
             event: "GO".to_string(),
             target_trait: Some("Caller".to_string()),
@@ -1108,19 +1136,19 @@ mod unkeyed_listener_of_a_keyed_row {
         p
     }
 
-    fn kernel_of(p: Json) -> RuntimeKernel {
+    fn kernel_of(p: Json) -> std::sync::Arc<RuntimeKernel> {
         crate::support::TestKernel::server()
             .source(Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>)
             .build(p)
     }
 
     fn reply_on_row(k: &RuntimeKernel, row: &str) {
-        k.dispatch("PerKey", Some(row), "REPLY", val(json!({ "key": row })))
+        k.program_turn().dispatch("PerKey", Some(row), "REPLY", val(json!({ "key": row })))
             .unwrap();
     }
 
     fn caller_state(k: &RuntimeKernel, row: Option<&str>) -> Option<String> {
-        k.get_state("Caller", row).map(|s| s.current_state)
+        k.program_turn().get_state("Caller", row).map(|s| s.current_state)
     }
 
     #[test]
@@ -1146,12 +1174,12 @@ mod unkeyed_listener_of_a_keyed_row {
         go(&k, json!("A"), 1);
         reply_on_row(&k, "A");
         assert_eq!(
-            k.get_state("Watcher", None).map(|s| s.current_state).as_deref(),
+            k.program_turn().get_state("Watcher", None).map(|s| s.current_state).as_deref(),
             Some("seen"),
             "Caller's emit, made on its singleton in a dispatch a keyed row started, reaches Watcher's singleton"
         );
         assert_ne!(
-            k.get_state("Watcher", Some("A")).map(|s| s.current_state).as_deref(),
+            k.program_turn().get_state("Watcher", Some("A")).map(|s| s.current_state).as_deref(),
             Some("seen")
         );
     }
@@ -1171,7 +1199,7 @@ mod unkeyed_listener_of_a_keyed_row {
 mod guard_before_key {
     use super::*;
 
-    fn guarded_kernel() -> RuntimeKernel {
+    fn guarded_kernel() -> std::sync::Arc<RuntimeKernel> {
         let mut program = schema(per_payload_key(), false);
         program["orbitals"][1]["traits"][0]["listens"][0]["guard"] = json!(["=", "@payload.n", 1]);
         crate::support::TestKernel::server().build(program)
@@ -1198,7 +1226,7 @@ mod guard_before_key {
         program["orbitals"][0]["traits"][0]["listens"] = json!([]);
         program["orbitals"][1]["traits"][0]["listens"][0]["guard"] = json!(["=", "@payload.n", 1]);
         let k = crate::support::TestKernel::server().build(program);
-        assert!(k.dispatch("Caller", None, "GO", val(json!({ "key": "", "n": 2 }))).is_ok());
+        assert!(k.program_turn().dispatch("Caller", None, "GO", val(json!({ "key": "", "n": 2 }))).is_ok());
     }
 }
 
@@ -1215,9 +1243,10 @@ fn input_request(trait_name: &str, event: &str, payload: Json, entity_id: Option
 }
 
 fn request(k: &RuntimeKernel, req: &orbital_core_runtime::effects::response::EventRequest) -> (Option<String>, Vec<(String, Json)>) {
-    let row = k.seed_carried_request(req);
+    let turn = k.program_turn();
+    let row = turn.seed_carried_request(req);
     let target = req.target_trait.clone().unwrap_or_default();
-    let out = emits(&k.dispatch(&target, row.as_deref(), &req.event, req.payload.clone().unwrap_or(Value::Null)).unwrap());
+    let out = emits(&turn.dispatch(&target, row.as_deref(), &req.event, req.payload.clone().unwrap_or(Value::Null)).unwrap());
     (row, out)
 }
 
@@ -1263,14 +1292,14 @@ fn control_an_event_no_per_listen_triggers_keeps_the_default_row() {
 fn an_addressed_dispatch_to_a_keyed_input_steps_the_row_its_per_listen_names() {
     let (k, _) = kernel(per_payload_key(), false);
     let payload = val(json!({ "key": "A", "n": 3 }));
-    let row = k.addressed_dispatch_row("PerKey", "SEND", &payload);
+    let row = k.program_turn().addressed_dispatch_row("PerKey", "SEND", &payload);
     assert_eq!(row, "A");
-    let emitted = emits(&k.dispatch("PerKey", Some(row.as_str()), "SEND", payload).unwrap());
+    let emitted = emits(&k.program_turn().dispatch("PerKey", Some(row.as_str()), "SEND", payload).unwrap());
     assert_eq!(named(&emitted, "SENT"), [json!({ "key": "A", "val": 3 })], "{emitted:?}");
 }
 
 #[test]
 fn control_an_addressed_dispatch_to_an_input_with_no_per_listen_stays_on_the_singleton() {
     let (k, _) = kernel(per_payload_key(), false);
-    assert_eq!(k.addressed_dispatch_row("Caller", "GO", &val(json!({ "key": "A" }))), orbital_core_runtime::process_result::RUNTIME_SINGLETON);
+    assert_eq!(k.program_turn().addressed_dispatch_row("Caller", "GO", &val(json!({ "key": "A" }))), orbital_core_runtime::process_result::RUNTIME_SINGLETON);
 }

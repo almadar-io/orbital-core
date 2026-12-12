@@ -27,6 +27,9 @@ pub mod shared_entity;
 #[cfg(feature = "std")]
 #[path = "program/held.rs"]
 pub mod held;
+#[cfg(feature = "std")]
+#[path = "program/program_ref.rs"]
+pub mod program_ref;
 #[path = "program/json_value.rs"]
 pub mod json_value;
 #[path = "program/type_compat/mod.rs"]
@@ -39,7 +42,9 @@ pub mod schema;
 pub mod slots;
 #[path = "program/stamp.rs"]
 pub mod stamp;
+pub mod failure;
 pub mod read_set;
+pub mod session_key;
 #[path = "program/signature/mod.rs"]
 pub mod signature;
 
@@ -79,6 +84,8 @@ pub mod wire_ts_export;
 pub mod language;
 #[path = "lang/i18n/mod.rs"]
 pub mod i18n;
+#[path = "lang/lolo_lexer.rs"]
+pub mod lolo_lexer;
 #[path = "lang/language_data.rs"]
 pub mod language_data;
 #[cfg(feature = "std")]
@@ -105,10 +112,14 @@ pub mod route;
 pub mod effect_row;
 #[path = "contract/emit_contract.rs"]
 pub mod emit_contract;
+#[path = "contract/refusals.rs"]
+pub mod refusals;
 #[path = "contract/persist_batch.rs"]
 pub mod persist_batch;
 #[path = "contract/runs_on.rs"]
 pub mod runs_on;
+#[path = "contract/client_hosts.rs"]
+pub mod client_hosts;
 #[path = "contract/expects/mod.rs"]
 pub mod expects;
 #[path = "contract/external_inputs.rs"]
@@ -135,6 +146,8 @@ pub mod sealed;
 pub mod validation_report;
 #[path = "contract/dispatch_mode.rs"]
 pub mod dispatch_mode;
+#[path = "contract/client_origin.rs"]
+pub mod client_origin;
 #[path = "contract/inbound.rs"]
 pub mod inbound;
 #[path = "contract/credential_admin.rs"]
@@ -143,12 +156,17 @@ pub mod credential_admin;
 pub mod sandbox_manifest;
 #[path = "contract/events/mod.rs"]
 pub mod events;
+#[rustfmt::skip]
+#[path = "generated/operator_options.rs"]
+pub mod operator_options;
 
 // host — the ask surface a host must be able to answer
 #[path = "host/os.rs"]
 pub mod os;
 #[path = "host/os_grants/mod.rs"]
 pub mod os_grants;
+#[path = "host/kv_wire.rs"]
+pub mod kv_wire;
 #[path = "host/gpu.rs"]
 pub mod gpu;
 #[cfg(feature = "wgsl")]

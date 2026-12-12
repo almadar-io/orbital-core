@@ -7,7 +7,9 @@ use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::sync::{Condvar, Mutex};
 use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
-use orbital_core_runtime::kernel::RuntimeKernel;
+use orbital_core_runtime::kernel::schedule::Schedule;
+use orbital_core_runtime::kernel::viewer_dispatch::{DispatchStart, PostTo, ViewerDispatch};
+use orbital_core_runtime::kernel::{RuntimeKernel, Turn};
 use orbital_core_runtime::os_host::completion::KernelCompletionSink;
 use orbital_core_runtime::resumable::DispatchOutcomes;
 use serde_json::json;
@@ -35,7 +37,7 @@ fn program_reading(keyed: bool, twice: bool) -> OrbitalSchema {
     };
     from_json_value(&json!({ "name": "overlap", "typeContractVersion": 1, "orbitals": [
         { "name": "Tickets",
-          "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows",
+          "entity": { "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "store": "Rows",
               "fields": [{ "name": "id", "type": "string" }, { "name": "used", "type": "boolean" }] },
           "traits": [], "pages": [] },
         { "name": "Work",
@@ -72,6 +74,8 @@ fn program_reading(keyed: bool, twice: bool) -> OrbitalSchema {
 /// The store's I/O: each read enters, then waits until the test opens the gate.
 #[derive(Default)]
 struct Gate {
+    /// Reads asked of the store, counted as each is served and before it is deferred.
+    asked: Mutex<usize>,
     entered: Mutex<usize>,
     permits: Mutex<usize>,
     changed: Condvar,
@@ -116,6 +120,7 @@ impl Gate {
 struct Run {
     gate: Arc<Gate>,
     done: std::sync::mpsc::Receiver<DispatchOutcomes>,
+    schedule: Arc<Schedule>,
 }
 
 fn go(keyed: bool) -> Run {
@@ -123,26 +128,37 @@ fn go(keyed: bool) -> Run {
 }
 
 fn go_reading(keyed: bool, twice: bool) -> Run {
-    go_with(program_reading(keyed, twice), |kernel| {
-        kernel.start_dispatch("Desk", None, "GO", Value::Null, None, None).unwrap()
-    })
+    go_with(program_reading(keyed, twice), |turn| turn.start_dispatch("Desk", None, "GO", Value::Null, None, None))
 }
 
 fn go_with(
     schema: OrbitalSchema,
-    start: impl FnOnce(&RuntimeKernel) -> orbital_core_runtime::resumable::Progress<DispatchOutcomes> + Send + 'static,
+    start: impl for<'k> FnOnce(&Turn<'k>) -> Result<orbital_core_runtime::resumable::Progress<DispatchOutcomes>, orbital_core_runtime::resumable::DispatchError> + Send + 'static,
+) -> Run {
+    go_following(schema, false, start)
+}
+
+/// `follow`: the program's kernel and its schedulers follow `Run::schedule` from before the dispatch starts.
+fn go_following(
+    schema: OrbitalSchema,
+    follow: bool,
+    start: impl for<'k> FnOnce(&Turn<'k>) -> Result<orbital_core_runtime::resumable::Progress<DispatchOutcomes>, orbital_core_runtime::resumable::DispatchError> + Send + 'static,
 ) -> Run {
     let gate = Arc::new(Gate::default());
     let (kernel, sink) = harness(schema, gate.clone());
+    let schedule = Schedule::new();
+    if follow {
+        kernel.follow_schedule(schedule.clone(), "program");
+    }
     let (tx, done) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _viewer = kernel.enter_session("tab-a");
-        let progress = start(&kernel);
-        if let Ok(outcomes) = sink.drive(progress) {
+        let turn = kernel.host_turn(Some("tab-a"));
+        let _sink = sink;
+        if let Ok(outcomes) = turn.post_dispatch(ViewerDispatch::new(None, None, Box::new(start)), PostTo::Viewer).wait() {
             let _ = tx.send(outcomes);
         }
     });
-    Run { gate, done }
+    Run { gate, done, schedule }
 }
 
 /// A server kernel over `schema` whose store I/O passes `gate`, and the completion sink that drives its dispatches.
@@ -153,11 +169,11 @@ fn harness(schema: OrbitalSchema, gate: Arc<Gate>) -> (Arc<RuntimeKernel>, Arc<K
         ..Default::default()
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = Arc::new(RuntimeKernel::new(
+    let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         store.clone(),
         config,
-    ));
+    );
     kernel.register_schema(schema).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(
@@ -168,11 +184,11 @@ fn harness(schema: OrbitalSchema, gate: Arc<Gate>) -> (Arc<RuntimeKernel>, Arc<K
             )),
             orbital_core_runtime::os_host::OsGrants::default(),
             handles.clone(),
-            Arc::new(|_: Option<&orbital_core_runtime::resumable::CallSite>, _: Value| {}),
         )
         .with_substrate_later(Some({
             let gate = gate.clone();
-            Arc::new(move |_: &str, _: &[Value], _: &str| {
+            Arc::new(move |_: &str, _: &[Value], _: &orbital_core_runtime::resumable::Asker| {
+                *gate.asked.lock() += 1;
                 let gate = gate.clone();
                 Box::new(move || {
                     gate.pass();
@@ -206,6 +222,41 @@ fn harness(schema: OrbitalSchema, gate: Arc<Gate>) -> (Arc<RuntimeKernel>, Arc<K
     (kernel, sink)
 }
 
+/// Wait for `ready`: a state another thread is about to reach, never a duration that is asserted on.
+fn until(what: &str, ready: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !ready() {
+        assert!(std::time::Instant::now() < deadline, "never reached: {what}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Let every kernel pass each point it stops at, one at a time, except a dispatch about to wait for a store leg's
+/// reply: answer that point once a dispatch is held there and `ready` holds.
+fn hold_at_reply_wait(schedule: &Schedule, ready: impl Fn() -> bool) -> String {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let parked = schedule.await_parked(0);
+        if let Some(held) = parked.iter().find(|p| p.ends_with(":reply-wait")) {
+            if ready() {
+                return held.clone();
+            }
+        }
+        match parked.iter().find(|p| !p.ends_with(":reply-wait")) {
+            Some(next) => {
+                let passes = |p: &str| schedule.passed().iter().filter(|q| q.as_str() == p).count();
+                let before = passes(next.as_str());
+                schedule.allow(next);
+                until(&format!("{next} passes"), || passes(next.as_str()) > before);
+            }
+            None => {
+                assert!(std::time::Instant::now() < deadline, "no dispatch was held waiting for a store reply: {parked:?}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+}
+
 fn worker_answers(outcomes: &DispatchOutcomes) -> usize {
     outcomes
         .iter()
@@ -232,12 +283,14 @@ fn two_keyed_rows_store_reads_are_in_flight_together() {
 
 #[test]
 fn control_an_unkeyed_boot_traits_deliveries_still_read_one_after_another() {
-    let run = go(false);
-    let first = run.gate.entered_within(2, Duration::from_millis(500));
+    let run = go_following(program(false), true, |turn| turn.start_dispatch("Desk", None, "GO", Value::Null, None, None));
+    let held = hold_at_reply_wait(&run.schedule, || *run.gate.entered.lock() >= 1);
+    let asked = *run.gate.asked.lock();
+    run.schedule.run_free();
     run.gate.release();
     assert_eq!(
-        first, 1,
-        "an unkeyed trait's second delivery started before the first was answered"
+        asked, 1,
+        "an unkeyed trait's second delivery asked its read before the first was answered (held at {held})"
     );
     run.done.recv_timeout(SETTLE).expect("GO ran to its end");
 }
@@ -256,8 +309,8 @@ fn answered_in_place(keyed: bool) -> DispatchOutcomes {
         .register_schema(from_json_value(&schema).unwrap())
         .unwrap();
     let rows = InMemoryEntityCache::new();
-    let _viewer = kernel.enter_session("tab-a");
-    let progress = kernel
+    let turn = kernel.program_turn();
+    let progress = turn
         .start_dispatch("Desk", None, "GO", Value::Null, None, None)
         .unwrap();
     orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| {
@@ -321,7 +374,7 @@ fn mount_program_reading(other: &str) -> OrbitalSchema {
             { "from": "reading", "to": "idle", "event": "MISSED" }] } });
     from_json_value(&json!({ "name": "mounted", "typeContractVersion": 1, "orbitals": [
         { "name": "Tickets",
-          "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows",
+          "entity": { "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "store": "Rows",
               "fields": [{ "name": "id", "type": "string" }, { "name": "used", "type": "boolean" }] },
           "traits": [], "pages": [] },
         { "name": "Work",
@@ -351,7 +404,7 @@ fn mount_seeds(traits: &[&str]) -> Vec<orbital_core_runtime::effects::response::
 
 #[test]
 fn a_mounts_seeds_on_two_traits_read_the_store_together() {
-    let run = go_with(mount_program(), |kernel| kernel.start_dispatch_mount(&mount_seeds(&["Reader", "Other"]), None, Value::Null).unwrap());
+    let run = go_with(mount_program(), |turn| turn.start_dispatch_mount(&mount_seeds(&["Reader", "Other"]), None, Value::Null));
     let together = run.gate.entered_within(2, SETTLE);
     run.gate.release();
     assert_eq!(together, 2, "the second seed's read waited for the first seed's");
@@ -362,19 +415,24 @@ fn a_mounts_seeds_on_two_traits_read_the_store_together() {
 
 #[test]
 fn control_a_mount_of_one_trait_reads_once() {
-    let run = go_with(mount_program(), |kernel| kernel.start_dispatch_mount(&mount_seeds(&["Reader"]), None, Value::Null).unwrap());
-    let entered = run.gate.entered_within(2, Duration::from_millis(500));
+    let run = go_following(mount_program(), true, |turn| turn.start_dispatch_mount(&mount_seeds(&["Reader"]), None, Value::Null));
+    let held = hold_at_reply_wait(&run.schedule, || *run.gate.entered.lock() >= 1);
+    let asked = *run.gate.asked.lock();
+    run.schedule.run_free();
     run.gate.release();
-    assert_eq!(entered, 1);
+    assert_eq!(asked, 1, "held at {held}");
     run.done.recv_timeout(SETTLE).expect("the mount ran to its end");
+    assert_eq!((*run.gate.asked.lock(), *run.gate.entered.lock()), (1, 1), "the one seed read once in all");
 }
 
 #[test]
 fn a_mounts_seeds_reading_the_same_row_share_one_driver_read() {
-    let run = go_with(mount_program_reading("t1"), |kernel| kernel.start_dispatch_mount(&mount_seeds(&["Reader", "Other"]), None, Value::Null).unwrap());
-    let entered = run.gate.entered_within(2, Duration::from_millis(500));
+    let run = go_following(mount_program_reading("t1"), true, |turn| turn.start_dispatch_mount(&mount_seeds(&["Reader", "Other"]), None, Value::Null));
+    let held = hold_at_reply_wait(&run.schedule, || *run.gate.entered.lock() >= 1);
+    let asked = *run.gate.asked.lock();
+    run.schedule.run_free();
     run.gate.release();
-    assert_eq!(entered, 1, "two identical reads in flight together each ran the driver");
+    assert_eq!(asked, 1, "two identical reads in flight together each ran the driver (held at {held})");
     let outcomes = run.done.recv_timeout(SETTLE).expect("the mount ran to its end");
     let got: Vec<&str> = outcomes.iter().filter(|(_, r)| r.executed && r.event.as_deref() == Some("GOT")).map(|(t, _)| t.as_str()).collect();
     assert_eq!(got.len(), 2, "each seed's fetch answered on its own route from the one read: {got:?}");
@@ -395,19 +453,23 @@ fn driver_answered_in_place(mounted: bool) -> DispatchOutcomes {
     };
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, config);
     kernel.register_schema(from_json_value(&schema).unwrap()).unwrap();
+    let rows = Arc::new(InMemoryEntityCache::new());
+    let sink = crate::support::hosted(&kernel, {
+        let rows = Arc::clone(&rows);
+        Arc::new(move |request: &orbital_core_runtime::resumable::IoRequest| match request {
+            orbital_core_runtime::resumable::IoRequest::Substrate { .. } => {
+                orbital_core_runtime::resumable::IoAnswer::Substrate(Ok(from_json_value(&json!({ "ok": true })).unwrap()))
+            }
+            other => orbital_core_runtime::resumable::BlockingHost { source: &*rows, service: None, substrate: None }.answer(other),
+        })
+    });
     if mounted {
-        kernel.mount_traits(["RowsDriver"]);
+        kernel.program_turn().mount_traits(["RowsDriver"]);
     }
-    let rows = InMemoryEntityCache::new();
-    let _viewer = kernel.enter_session("tab-a");
-    let progress = kernel.start_dispatch("Desk", None, "GO", Value::Null, None, None).unwrap();
-    orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| match request {
-        orbital_core_runtime::resumable::IoRequest::Substrate { .. } => {
-            orbital_core_runtime::resumable::IoAnswer::Substrate(Ok(from_json_value(&json!({ "ok": true })).unwrap()))
-        }
-        other => orbital_core_runtime::resumable::BlockingHost { source: &rows, service: None, substrate: None }.answer(other),
-    })
-    .unwrap()
+    let turn = kernel.host_turn(Some("tab-a"));
+    let start: DispatchStart = Box::new(|turn: &Turn<'_>| turn.start_dispatch("Desk", None, "GO", Value::Null, None, None));
+    let _sink = sink;
+    turn.post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait().unwrap()
 }
 
 #[test]
@@ -433,17 +495,17 @@ fn control_a_viewer_pages_delivery_to_a_trait_awaiting_its_init_is_still_held() 
     kernel.register_schema(from_json_value(&schema).unwrap()).unwrap();
     let rows = InMemoryEntityCache::new();
     let seen = |mounted: bool| {
-        let _viewer = kernel.enter_session(if mounted { "tab-a" } else { "tab-b" });
+        let turn = kernel.host_turn(Some(if mounted { "tab-a" } else { "tab-b" }));
         if mounted {
-            kernel.mount_traits(["Watcher"]);
+            turn.mount_traits(["Watcher"]);
         }
-        let progress = kernel.start_dispatch("Desk", None, "GO", Value::Null, None, None).unwrap();
+        let progress = turn.start_dispatch("Desk", None, "GO", Value::Null, None, None).unwrap();
         let outcomes = orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| {
             orbital_core_runtime::resumable::BlockingHost { source: &rows, service: None, substrate: None }.answer(request)
         })
         .unwrap();
         let ran = outcomes.iter().any(|(t, r)| t == "Watcher" && r.executed && r.event.as_deref() == Some("SEEN"));
-        kernel.unmount_traits(["Watcher"]);
+        turn.unmount_traits(["Watcher"]);
         ran
     };
     assert!(!seen(true), "the listen delivery to Watcher ran before Watcher's INIT");
@@ -475,11 +537,11 @@ fn ensuring(base: OrbitalSchema) -> OrbitalSchema {
 
 #[test]
 fn an_ensures_own_completions_send_no_further_ensure() {
-    let run = go_with(ensuring_program(), |kernel| kernel.start_dispatch("Desk", None, "GO", Value::Null, None, None).unwrap());
+    let run = go_with(ensuring_program(), |turn| turn.start_dispatch("Desk", None, "GO", Value::Null, None, None));
     run.gate.release();
-    let entered = run.gate.entered_within(6, Duration::from_millis(1500));
-    assert_eq!(entered, 3, "the driver ran the ensure once and the two reads; more is an ensure its own completions sent");
     let outcomes = run.done.recv_timeout(SETTLE).expect("GO ran to its end");
+    let entered = run.gate.entered_within(6, Duration::ZERO);
+    assert_eq!(entered, 3, "the driver ran the ensure once and the two reads; more is an ensure its own completions sent");
     assert_eq!(worker_answers(&outcomes), 2, "control: the reads after the ensure are answered");
 }
 
@@ -492,11 +554,10 @@ fn boot_mount_entries(ensure: bool) -> usize {
         .push(json!({ "from": "ready", "to": "ready", "event": "INIT", "effects": [] }));
     let schema = from_json_value(&schema).unwrap();
     let schema = if ensure { ensuring(schema) } else { schema };
-    let run = go_with(schema, |kernel| kernel.start_dispatch_mount(&mount_seeds(&["Reader", "RowsDriver"]), None, Value::Null).unwrap());
+    let run = go_with(schema, |turn| turn.start_dispatch_mount(&mount_seeds(&["Reader", "RowsDriver"]), None, Value::Null));
     run.gate.release();
-    let entered = run.gate.entered_within(3, Duration::from_millis(1000));
     run.done.recv_timeout(SETTLE).expect("the mount ran to its end");
-    entered
+    run.gate.entered_within(3, Duration::ZERO)
 }
 
 #[test]
@@ -528,10 +589,12 @@ fn two_mounts(schema: OrbitalSchema) -> (usize, Vec<usize>) {
     let (kernel, sink) = harness(schema, gate.clone());
     let (tx, done) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _viewer = kernel.enter_session("tab-a");
+        let turn = kernel.host_turn(Some("tab-a"));
+        let _sink = sink;
         for _ in 0..2 {
-            let progress = kernel.start_dispatch_mount(&mount_seeds(&["Reader"]), None, Value::Null).unwrap();
-            let _ = tx.send(sink.drive(progress).map_err(|e| e.to_string()));
+            let start = |turn: &Turn<'_>| turn.start_dispatch_mount(&mount_seeds(&["Reader"]), None, Value::Null);
+            let outcomes = turn.post_dispatch(ViewerDispatch::new(None, None, Box::new(start)), PostTo::Viewer).wait();
+            let _ = tx.send(outcomes.map_err(|e| format!("{e:?}")));
         }
     });
     let gots = (0..2)

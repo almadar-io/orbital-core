@@ -16,8 +16,7 @@ pub const RUNTIME_SINGLETON: &str = "\u{0}singleton";
 
 /// The one shared `Null` payload a step without a payload carries, so a tick or a repaint allocates none.
 pub(crate) fn null_payload() -> std::sync::Arc<Value> {
-    static NULL: std::sync::OnceLock<std::sync::Arc<Value>> = std::sync::OnceLock::new();
-    std::sync::Arc::clone(NULL.get_or_init(|| std::sync::Arc::new(Value::Null)))
+    Value::shared_null()
 }
 
 /// The id a wire names the runtime singleton by: `singleton`.
@@ -93,10 +92,6 @@ pub struct ProcessEventResult {
     /// Where `CROSS_TRAIT_CASCADE_CAP` cut the dispatch, carried on the same outcome as `cascade_dropped`; `None` when the whole
     /// worklist ran.
     pub cascade_cut: Option<CascadeCut>,
-
-    /// Deliveries this dispatch skipped under EXEC-QUEUE-4 because an identical (trait, event, from-state, payload, frame)
-    /// was already processed, carried on the last outcome processed before the skip; empty when none was.
-    pub collapsed: Vec<CollapsedVisit>,
 
     /// Positions in `effect_results` of the `emit`s this dispatch consumed itself: the emitter's own
     /// arm for the event, or a listener target. The response marks them `source.dispatched`.
@@ -237,14 +232,6 @@ pub struct RuntimeStats {
 
     /// Number of cached/stored entities.
     pub cached_entities: usize,
-}
-
-/// A delivery EXEC-QUEUE-4 skipped as an exact repeat within one dispatch: the trait and event it was for and its payload.
-#[derive(Debug, Clone, PartialEq)]
-pub struct CollapsedVisit {
-    pub trait_name: String,
-    pub event: String,
-    pub payload: std::sync::Arc<Value>,
 }
 
 /// The delivery a dispatch did not run because it reached its step cap: the cap and the trait and event it stopped at.

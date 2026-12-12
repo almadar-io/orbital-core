@@ -2,65 +2,416 @@
 
 use super::*;
 
+mod turn;
+pub use turn::{Turn, TurnFrame};
+
+const SCRATCH_PREFIX: &str = "scratch-";
+
+/// The page route work runs for and its params, as the dispatch that carried it opened it.
+#[derive(Debug, Clone)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct RouteFacts {
+    pub(crate) route: String,
+    pub(crate) params: Value,
+}
+
+/// The dispatch a piece of work belongs to: the id its run was started under, the reference a reply is matched by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct DispatchRef(u64);
+
+impl DispatchRef {
+    pub(crate) fn of(id: u64) -> Self {
+        DispatchRef(id)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn id(self) -> u64 {
+        self.0
+    }
+}
+
+/// Who a dispatch runs for: the session it was started in and the viewer that asked for it. The run carries it from
+/// its start and steps in it wherever and whenever it is driven, so a dispatch resumed on another thread, or by a
+/// completion, is still that viewer's (EXEC-DIST-9, EXEC-FIELD-3).
+#[derive(Default)]
+pub(crate) struct RunContext {
+    session: Option<Arc<str>>,
+    asker: Option<Arc<str>>,
+    /// The row the asking viewer's own step ran in when the ask began; it travels with `asker` (EXEC-DIST-9).
+    asker_row: Option<Arc<str>>,
+    /// Taken when the run is first driven, not built.
+    carried: std::sync::OnceLock<Carried>,
+    /// The run's open peak window, closed with the run (P-049).
+    peak: Option<super::dispatch_run::DispatchPeak>,
+    /// The host scope open on the thread that started the run ([`RuntimeKernel::open_host_scope`]): a unit the run calls
+    /// another owner for has its asks answered there.
+    host: Option<super::owners::HostHandle>,
+    /// The run steps one unit another owner called this kernel for: it is that owner's dispatch, not one of its own.
+    called: bool,
+    /// Who the run steps as, fixed when it starts (EXEC-FIELD-3); a called unit steps as its caller. `None` for a context
+    /// no run has fixed one for yet.
+    identity: Option<Arc<super::identity_session::RunIdentity>>,
+    /// The keyed asks the run is parked on, held as its own until it resumes or is dropped.
+    asks: Option<super::identity_session::AskHold>,
+    /// The run is a program-session step's, or continues one: it steps as the program (EXEC-FIELD-3, EXEC-FIELD-4).
+    program_step: bool,
+    /// The run steps on the seam, for no viewer: its `@user` is the anonymous viewer (EXEC-IDENTITY-1).
+    seam: bool,
+    /// The dispatch's one `now` when the context was sent or called (EXEC-QUEUE-4).
+    now: f64,
+    /// The dispatch's locale when the context was sent or called.
+    locale: Option<String>,
+    /// The page route the work runs for and its params, when a dispatch opened one.
+    route: Option<Arc<RouteFacts>>,
+    /// The dispatch the work belongs to; a unit a run sends or calls keeps its sender's.
+    dispatch: Option<DispatchRef>,
+    /// The ledger of the step the unit runs in: the asks the unit makes are journaled in it. A context a host keeps, or a
+    /// delivery's, holds none; the step that enters it mints its own.
+    step: Option<super::resumable::StepHandle>,
+    /// What the run writes while it steps; the run owns it, so it follows the run to whichever thread drives it.
+    scratch: std::sync::OnceLock<Arc<super::run_scratch::RunScratch>>,
+    /// The lineage of the delivery whose chain the work belongs to (EXEC-INBOUND-1): its awaited answer is read only from
+    /// the dispatches that carry it.
+    lineage: Option<Arc<super::mount_barrier::MountLineage>>,
+}
+
+impl std::fmt::Debug for RunContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunContext")
+            .field("session", &self.session)
+            .field("asker", &self.asker)
+            .field("carried", &self.carried)
+            .field("peak", &self.peak)
+            .field("host", &self.host.is_some())
+            .field("called", &self.called)
+            .field("identity", &self.identity)
+            .field("program_step", &self.program_step)
+            .field("seam", &self.seam)
+            .field("now", &self.now)
+            .field("locale", &self.locale)
+            .field("route", &self.route)
+            .field("dispatch", &self.dispatch)
+            .finish()
+    }
+}
+
+/// The detachment (EXEC-CONC-11) a run steps in.
+#[derive(Debug, Clone, Default)]
+struct Carried {
+    detached: bool,
+}
+
+impl RunContext {
+    /// The session the run steps in; `None` for the program session.
+    pub(crate) fn session(&self) -> Option<&str> {
+        self.session.as_deref()
+    }
+
+    /// The session the run steps in, as held; `None` for the program session.
+    pub(crate) fn session_held(&self) -> Option<&Arc<str>> {
+        self.session.as_ref()
+    }
+
+    /// What the run writes while it steps, whichever thread drives it.
+    pub(crate) fn run_scratch(&self) -> &Arc<super::run_scratch::RunScratch> {
+        self.scratch.get_or_init(Arc::default)
+    }
+
+    /// Who asked for the program-session step the run continues; `None` outside one.
+    pub(crate) fn asker(&self) -> Option<&Arc<str>> {
+        self.asker.as_ref()
+    }
+
+    /// The row that viewer's own step ran in; `None` outside a program-session step a viewer asked for.
+    pub(crate) fn asker_row(&self) -> Option<&Arc<str>> {
+        self.asker_row.as_ref()
+    }
+
+    /// This context working for the viewer it names, whose own step ran in `row`.
+    pub(crate) fn asking_from_row(self, row: Option<Arc<str>>) -> Self {
+        RunContext { asker_row: row, ..self }
+    }
+
+    /// Whether the step the run was started from, or resumes, is the program's own.
+    pub(crate) fn program_step(&self) -> bool {
+        self.program_step
+    }
+
+    /// The viewer a program seed of the run steps for: its session, else who asked for it.
+    pub(crate) fn viewer(&self) -> Option<Arc<str>> {
+        self.session.clone().or_else(|| self.asker.clone())
+    }
+
+    /// The viewer a keyed ask of this run names to the host: its session, else the viewer its program-session step works
+    /// for; a store driver's step (on the seam) names none (EXEC-DIST-9).
+    pub(crate) fn naming_session(&self) -> Option<Arc<str>> {
+        self.session.clone().or_else(|| if self.seam { None } else { self.asker.clone() })
+    }
+
+    /// Fix the run as detached unless it already carries a detachment.
+    pub(crate) fn carry_detached(&self) {
+        let _ = self.carried.get_or_init(|| Carried { detached: true });
+    }
+
+    pub(crate) fn hold_peak(&mut self, peak: super::dispatch_run::DispatchPeak) {
+        self.peak = Some(peak);
+    }
+
+    pub(crate) fn hold_asks(&mut self, asks: Option<super::identity_session::AskHold>) {
+        self.asks = asks;
+    }
+
+    pub(crate) fn take_asks(&mut self) -> Option<super::identity_session::AskHold> {
+        self.asks.take()
+    }
+
+    pub(crate) fn peak_key(&self) -> Option<(usize, u64)> {
+        self.peak.as_ref().map(super::dispatch_run::DispatchPeak::key)
+    }
+
+    /// A context holding `scratch` and nothing else: building one from [`Default`] would mint a scratch only to drop it.
+    pub(crate) fn with_scratch(scratch: Arc<super::run_scratch::RunScratch>) -> Self {
+        RunContext {
+            session: None,
+            asker: None,
+            asker_row: None,
+            carried: std::sync::OnceLock::new(),
+            peak: None,
+            host: None,
+            called: false,
+            identity: None,
+            asks: None,
+            program_step: false,
+            seam: false,
+            now: 0.0,
+            locale: None,
+            route: None,
+            dispatch: None,
+            step: None,
+            scratch: std::sync::OnceLock::from(scratch),
+            lineage: None,
+        }
+    }
+
+    /// This context stamped with the instant and locale of the dispatch it belongs to.
+    #[cfg(test)]
+    pub(crate) fn stamped(self, now: f64, locale: Option<String>) -> Self {
+        RunContext { now, locale, ..self }
+    }
+
+    /// The context of work no turn sent, born where it crossed into the kernel (a host thread's tick, a transport's session
+    /// end, a driver thread's completion): in `session`, asked by no viewer. It names no instant: the host's clock is a port,
+    /// read inside the turn that runs the work, where a crash of that read is contained.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn at_boundary(session: Option<Arc<str>>) -> Self {
+        RunContext { session, ..RunContext::default() }
+    }
+
+    /// This context stepping in `session`; a frame session has no asker, the program session keeps its own.
+    pub(crate) fn in_session(self, session: Option<Arc<str>>) -> Self {
+        let asker = if session.is_some() { None } else { self.asker.clone() };
+        let asker_row = asker.as_ref().and(self.asker_row.clone());
+        RunContext { session, asker, asker_row, ..self }
+    }
+
+    /// This context as the work of the page route `route` opened.
+    pub(crate) fn on_route(self, route: Option<Arc<RouteFacts>>) -> Self {
+        RunContext { route, ..self }
+    }
+
+    /// This context as the work of a request that entered in `locale`.
+    pub(crate) fn in_locale(self, locale: Option<String>) -> Self {
+        RunContext { locale, ..self }
+    }
+
+    /// This context as the work of the dispatch `dispatch`.
+    pub(crate) fn of_dispatch(self, dispatch: DispatchRef) -> Self {
+        RunContext { dispatch: Some(dispatch), ..self }
+    }
+
+    /// The context one unit steps in: its session and asker, who the run steps as, and the role of the unit itself.
+    pub(crate) fn unit(session: Option<Arc<str>>, asker: Option<Arc<str>>, identity: Option<Arc<super::identity_session::RunIdentity>>, program_step: bool, seam: bool) -> Self {
+        RunContext { session, asker, identity, program_step, seam, ..RunContext::default() }
+    }
+
+    /// This context serving the host scope `host` its run serves: a unit it calls another owner for is answered there.
+    pub(crate) fn serving(self, host: Option<super::owners::HostHandle>) -> Self {
+        RunContext { host, ..self }
+    }
+
+    /// This context as the unit of the step `step` names runs in it.
+    pub(crate) fn in_step(self, step: Option<super::resumable::StepHandle>) -> Self {
+        RunContext { step, ..self }
+    }
+
+    /// This context as the run of a unit another owner called this kernel for (`called`) or of a delivery it sent: the
+    /// sender's viewer, host scope, step, stamp and locale, with `identity` fixed. A delivery's run is a dispatch of its own,
+    /// observed as one.
+    pub(crate) fn as_run(&self, called: bool, identity: Arc<super::identity_session::RunIdentity>) -> Self {
+        RunContext { carried: std::sync::OnceLock::new(), called, identity: Some(identity), step: None, ..self.copied() }
+    }
+
+    /// This context as a host's turn for a viewer's dispatch enters it: the viewer, the sending thread's `detached` and who
+    /// it stepped as, on no seam and as no program step.
+    pub(crate) fn viewer_entry(&self, detached: bool) -> Self {
+        let carried = std::sync::OnceLock::new();
+        let _ = carried.set(Carried { detached });
+        RunContext { carried, host: None, called: false, program_step: false, seam: false, step: None, ..self.copied() }
+    }
+
+    /// This context for the completion of an ask this thread's step makes, detachment included.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn for_ask(&self, identity: Arc<super::identity_session::RunIdentity>, detached: bool) -> Self {
+        let carried = std::sync::OnceLock::new();
+        let _ = carried.set(Carried { detached });
+        RunContext { carried, host: None, called: false, identity: Some(identity), step: None, ..self.copied() }
+    }
+
+    /// This context with a scratch of its own, holding the stamp and locale the one it had held: a run another thread steps
+    /// (a store driver's pass, the first message of its frame) never writes the scratch of the run that asked, whose
+    /// other passes step at the same time.
+    pub(super) fn with_own_scratch(&mut self) {
+        let own = super::run_scratch::RunScratch::default();
+        let held = self.run_scratch();
+        *own.dispatch_now.write() = *held.dispatch_now.read();
+        *own.dispatch_locale.write() = held.dispatch_locale.read().clone();
+        self.scratch = std::sync::OnceLock::from(Arc::new(own));
+    }
+
+    /// Every field but the run's own peak window and asks, the detachment as it stands.
+    fn copied(&self) -> Self {
+        let carried = std::sync::OnceLock::new();
+        if let Some(held) = self.carried.get() {
+            let _ = carried.set(held.clone());
+        }
+        RunContext {
+            session: self.session.clone(),
+            asker: self.asker.clone(),
+            asker_row: self.asker_row.clone(),
+            carried,
+            peak: None,
+            host: self.host.clone(),
+            called: self.called,
+            identity: self.identity.clone(),
+            asks: None,
+            program_step: self.program_step,
+            seam: self.seam,
+            now: self.now,
+            locale: self.locale.clone(),
+            route: self.route.clone(),
+            dispatch: self.dispatch,
+            step: self.step.clone(),
+            lineage: self.lineage.clone(),
+            scratch: std::sync::OnceLock::from(Arc::clone(self.run_scratch())),
+        }
+    }
+
+    /// The context of work no viewer and no awaiting dispatch asked for: its cascade is nobody's answer (EXEC-CONC-11).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn detached() -> Self {
+        let carried = std::sync::OnceLock::new();
+        let _ = carried.set(Carried { detached: true });
+        RunContext { carried, ..RunContext::default() }
+    }
+
+    /// This context as a completion resumes it: stepping in `session` for `asker`, as the step that made the ask did,
+    /// with the run's identity, detachment (`detached` when the run carries none yet), and the `program_step` and `seam`
+    /// of that step. It holds no host scope, peak window or ask: it is a value a host keeps and enters again.
+    pub(crate) fn resumed_as(&self, session: Option<Arc<str>>, asker: Option<Arc<str>>, program_step: bool, seam: bool, detached: bool) -> Self {
+        let carried = std::sync::OnceLock::new();
+        let _ = carried.set(self.carried.get().cloned().unwrap_or(Carried { detached }));
+        // The row stays with the viewer it was asked for, whether that viewer is carried as the asker or as the session.
+        let same_viewer = asker.as_ref().or(session.as_ref()) == self.asker.as_ref().or(self.session.as_ref());
+        let asker_row = if same_viewer { self.asker_row.clone() } else { None };
+        RunContext { session, asker, asker_row, carried, peak: None, host: None, called: self.called, identity: self.identity.clone(), asks: None, program_step: self.program_step || program_step, seam: self.seam || seam, now: self.now, locale: self.locale.clone(), route: self.route.clone(), dispatch: self.dispatch, step: None, scratch: std::sync::OnceLock::from(Arc::clone(self.run_scratch())), lineage: self.lineage.clone() }
+    }
+
+    pub(crate) fn seam(&self) -> bool {
+        self.seam
+    }
+
+    pub(crate) fn now(&self) -> f64 {
+        self.now
+    }
+
+    pub(crate) fn locale(&self) -> Option<&String> {
+        self.locale.as_ref()
+    }
+
+    /// The page route the work runs for, when a dispatch opened one.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn route(&self) -> Option<&Arc<RouteFacts>> {
+        self.route.as_ref()
+    }
+
+    /// The dispatch the work belongs to.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn dispatch(&self) -> Option<DispatchRef> {
+        self.dispatch
+    }
+
+    pub(crate) fn host(&self) -> Option<&super::owners::HostHandle> {
+        self.host.as_ref()
+    }
+
+    /// The lineage of the delivery whose chain the work belongs to.
+    pub(crate) fn lineage(&self) -> Option<&Arc<super::mount_barrier::MountLineage>> {
+        self.lineage.as_ref()
+    }
+
+    /// This context as work of the delivery chain `lineage` names; `None` keeps the one it carries.
+    pub(crate) fn in_lineage(&self, lineage: Option<Arc<super::mount_barrier::MountLineage>>) -> Self {
+        RunContext { lineage: lineage.or_else(|| self.lineage.clone()), ..self.copied() }
+    }
+
+    /// Whether the work the context carries is detached (EXEC-CONC-11).
+    pub(crate) fn is_detached(&self) -> bool {
+        self.carried.get().is_some_and(|carried| carried.detached)
+    }
+
+    /// This context stepping in `session` for `asker`, detached when nobody awaits its cascade (EXEC-CONC-11): itself
+    /// when it already does, else a copy that does.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn stepping_as(self: &Arc<Self>, session: Option<Arc<str>>, asker: Option<Arc<str>>, detached: bool) -> Arc<Self> {
+        if self.session == session && self.asker == asker && self.carried.get().is_some_and(|carried| carried.detached == detached) {
+            return Arc::clone(self);
+        }
+        let mut context = self.resumed_as(session, asker, false, false, detached);
+        context.carried = std::sync::OnceLock::from(Carried { detached });
+        Arc::new(context)
+    }
+
+    pub(crate) fn is_called(&self) -> bool {
+        self.called
+    }
+
+    /// Who the run steps as; `None` for a context no run has fixed one for.
+    pub(crate) fn identity(&self) -> Option<&Arc<super::identity_session::RunIdentity>> {
+        self.identity.as_ref()
+    }
+}
+
+/// A scratch session one request made: its frames go with it when it drops.
+pub struct SessionEntry {
+    scratch: Option<(Arc<super::session_life::SessionLives>, String)>,
+}
+
+impl SessionEntry {
+    /// The id of the scratch session this entry made, for a turn that names it (P-058 step 11 2b).
+    pub fn scratch_id(&self) -> Option<&str> {
+        self.scratch.as_ref().map(|(_, id)| id.as_str())
+    }
+}
+
+impl Drop for SessionEntry {
+    fn drop(&mut self) {
+        if let Some((lives, session)) = self.scratch.take() {
+            lives.end(&session, false);
+        }
+    }
+}
+
 impl RuntimeKernel {
-    /// Dispatch in `session` from this thread until the guard drops (EXEC-DIST-9): the frames this thread's dispatches
-    /// read and write are that session's.
-    pub fn enter_session(&self, session: &str) -> SessionGuard {
-        let thread = orbital_core_base::sync::current_thread();
-        let outer = self.sessions.session_by_thread.write().insert(thread, Arc::from(session));
-        SessionGuard { slot: Arc::clone(&self.sessions.session_by_thread), thread, outer, scratch: None }
-    }
-
-    /// A session of its own for one request that names no client: its frames are dropped when the guard drops.
-    pub fn enter_scratch_session(&self) -> SessionGuard {
-        let id = format!(
-            "scratch-{}",
-            self.sessions.scratch_sessions.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
-        let mut guard = self.enter_session(&id);
-        self.view_records.mark_scratch(&id);
-        guard.scratch = Some((Arc::clone(&self.frames), Arc::clone(&self.carried_rows), Arc::clone(&self.state_manager), Arc::clone(&self.view_records), id));
-        guard
-    }
-
-    /// Whether `trait_name` is mounted only on a `boot` endpoint: one program-wide instance, stepped in the program
-    /// session whichever session reached it (EXEC-DIST-9).
-    pub fn program_wide(&self, trait_name: &str) -> bool {
-        self.registry.boot_traits.read().contains(trait_name)
-    }
-
-    /// Step in the program session from this thread until the guard drops: the deliveries a viewer's dispatch made to
-    /// the server's traits run on their one program-wide instance (EXEC-DIST-9).
-    pub(crate) fn enter_program_session(&self) -> SessionGuard {
-        let thread = orbital_core_base::sync::current_thread();
-        let outer = self.sessions.session_by_thread.write().remove(&thread);
-        SessionGuard { slot: Arc::clone(&self.sessions.session_by_thread), thread, outer, scratch: None }
-    }
-
-    /// Who asked for the work this thread runs (EXEC-FIELD-3): the session it is in, else the viewer the program-session
-    /// step it runs works for. `None` for work no viewer asked for (a store driver's run, a tick, a sign-in step).
-    pub fn asking_session(&self) -> Option<Arc<str>> {
-        self.thread_session().or_else(|| self.sessions.asker_by_thread.read().get(&orbital_core_base::sync::current_thread()).cloned())
-    }
-
-    /// The viewer the program-session step this thread runs works for, when one asked for it.
-    pub(super) fn thread_asker(&self) -> Option<Arc<str>> {
-        self.sessions.asker_by_thread.read().get(&orbital_core_base::sync::current_thread()).cloned()
-    }
-
-    /// Who asked for the program-session step this thread runs until the guard drops: `Some` for a delivery a viewer's
-    /// dispatch made to a program-wide trait, `None` for work no viewer asked for (a store driver's run, a tick).
-    /// A host enters it for work it runs off the asking thread that a program-session step asked for (EXEC-DIST-9).
-    pub fn enter_asker(&self, asker: Option<Arc<str>>) -> AskerGuard {
-        let thread = orbital_core_base::sync::current_thread();
-        let mut askers = self.sessions.asker_by_thread.write();
-        let outer = match asker {
-            Some(session) => askers.insert(thread, session),
-            None => askers.remove(&thread),
-        };
-        AskerGuard { slot: Arc::clone(&self.sessions.asker_by_thread), thread, outer }
-    }
-
     /// Remember that `asker`'s request opened `trait_name`'s program-session row `row` (EXEC-DIST-9).
     pub(super) fn remember_row_asker(&self, trait_name: &str, row: &str, asker: Arc<str>) {
         self.sessions.row_askers.write().insert((trait_name.to_string(), row.to_string()), asker);
@@ -75,34 +426,62 @@ impl RuntimeKernel {
         self.sessions.row_askers.write().remove(&(trait_name.to_string(), row.to_string()));
     }
 
-    /// Step work that belongs to no viewer from this thread until the guard drops: a store driver's run (EXEC-STORE-4) or
-    /// a program-session tick (EXEC-IDENTITY-1); its `@user` is the anonymous viewer.
-    pub(super) fn enter_store_seam(&self) -> SeamGuard {
-        let thread = orbital_core_base::sync::current_thread();
-        let entered = self.sessions.seam_threads.write().insert(thread);
-        SeamGuard { slot: Arc::clone(&self.sessions.seam_threads), thread, entered }
+    /// Take the locale and theme the run's own session is bound to now, unless an outer run already fixed them.
+    fn fix_starting_view(&self, context: &RunContext) {
+        let session = context.session.as_ref();
+        if let Some(identity) = &context.identity {
+            identity.fixed_locale(session, || self.live_locale(session));
+            identity.fixed_theme(session, || self.live_theme(session));
+        }
     }
 
-    /// The session this thread entered; `None` is the program session (ticks, boot, hooks, in-program asks).
-    pub fn thread_session(&self) -> Option<Arc<str>> {
-        self.sessions.session_by_thread
-            .read()
-            .get(&orbital_core_base::sync::current_thread())
-            .cloned()
+    /// A session of its own for one request that names no client: its frames are dropped when the guard drops. A turn
+    /// names it by [`SessionEntry::scratch_id`].
+    pub fn enter_scratch_session(&self) -> SessionEntry {
+        let id = format!(
+            "{SCRATCH_PREFIX}{}",
+            self.sessions.scratch_sessions.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        self.bind_session_ends();
+        self.view_records.mark_scratch(&id);
+        SessionEntry { scratch: Some((Arc::clone(&self.session_lives), id)) }
+    }
+
+    /// Whether `trait_name` is mounted only on a `boot` endpoint: one program-wide instance, stepped in the program
+    /// session whichever session reached it (EXEC-DIST-9).
+    pub fn program_wide(&self, trait_name: &str) -> bool {
+        self.program().boot_traits.contains(trait_name)
     }
 
     /// Free `session`'s trait states and frames and mark it ended (EXEC-DIST-9): a request but a mount to it is refused
-    /// until a mount revives it.
+    /// until a mount revives it. Once a host serves owners the end is a message to the session's scheduler, run in that
+    /// owner's turn after the dispatch in hand (EXEC-CONC-11); the caller returns at once.
     pub fn free_session(&self, session: &str) {
-        // A session's scheduler may be stepping it (EXEC-CONC-10): free it in that owner's turn.
-        let owner = self.viewer_owner(session);
-        let _turn = owner.as_ref().and_then(|owner| owner.lane.enter(None).ok());
-        self.session_lives.free(session);
+        self.bind_session_ends();
+        self.request_session_end(session);
     }
 
-    /// Whether `session` was freed and not revived since.
+    /// Whether the viewer `asker`'s session holds `trait_name` at `row`: the row its own step ran in travels with the ask
+    /// (`RunContext::asker_row`), and the delivery steps that instance only when the session still holds it there
+    /// (EXEC-DIST-9, G-CROSS-848).
+    pub(crate) fn asker_holds(&self, asker: &str, trait_name: &str, row: &str) -> bool {
+        let Ok(session) = orbital_core_base::session_key::SessionKey::viewer(asker) else { return false };
+        self.records.instances_of(&session, trait_name).iter().any(|(held, _)| held == row)
+    }
+
+    /// Whether `session` was freed and not revived since, or its end was asked for (its messages are dropped from then
+    /// on), or is a scratch session whose guard dropped: a scratch id is never reused, so it needs no ended mark.
     pub fn session_ended(&self, session: &str) -> bool {
-        self.sessions.ended_sessions.read().contains_key(session)
+        self.sessions.ended_sessions.read().contains_key(session) || self.session_lives.end_asked(session) || self.scratch_dropped(session)
+    }
+
+    /// Whether `session` is a scratch id this kernel issued whose guard has dropped.
+    fn scratch_dropped(&self, session: &str) -> bool {
+        let Some(digits) = session.strip_prefix(SCRATCH_PREFIX) else { return false };
+        let canonical = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && (digits == "0" || !digits.starts_with('0'));
+        let issued = canonical
+            && digits.parse::<u64>().is_ok_and(|n| n < self.sessions.scratch_sessions.load(std::sync::atomic::Ordering::Relaxed));
+        issued && !self.view_records.scratch_live(session)
     }
 
     /// Open an ended `session` again: a mount that carries the client's own copy rebuilds it.
@@ -112,51 +491,34 @@ impl RuntimeKernel {
 
     /// The sessions that hold a frame now, the program session excluded.
     pub fn frame_sessions(&self) -> Vec<String> {
-        let mut sessions: Vec<String> = self
-            .frames
-            .read()
-            .keys()
-            .filter_map(|(_, eid)| eid.split_once(SESSION_SEPARATOR).map(|(_, s)| s.to_string()))
-            .collect();
+        let mut sessions: Vec<String> = Vec::new();
+        self.records.each(|key, record| {
+            if let (Some(session), false) = (key.viewer_id(), record.frames.is_empty()) {
+                sessions.push(session.to_string());
+            }
+        });
         sessions.sort();
         sessions.dedup();
         sessions
     }
 
     /// The dispatch clock: the configured one, else the wall clock.
-    pub(crate) fn clock_now(&self) -> f64 {
+    pub fn clock_now(&self) -> f64 {
         match &self.config.clock {
             Some(clock) => clock(),
             None => orbital_core_base::time_util::now_millis_f64(),
         }
     }
 
-    /// Stamp `now` once for the dispatch this call starts; a nested call reuses the outer stamp.
-    pub(super) fn begin_dispatch(&self) -> DispatchStamp {
-        let mut slot = self.step.dispatch_now.write();
-        match *slot {
-            Some(now) => DispatchStamp { slot: None, now },
-            None => {
-                let now = self.clock_now();
-                *slot = Some(now);
-                DispatchStamp {
-                    slot: Some(Arc::clone(&self.step.dispatch_now)),
-                    now,
-                }
-            }
-        }
-    }
-
     /// Add a registered program's declared locales (the first registered stays the default) and its messages.
-    pub(super) fn install_messages(&self, schema: &OrbitalSchema) {
-        let mut i18n = self.i18n.write();
+    pub(super) fn install_messages(next: &mut super::program_snapshot::ProgramSnapshot, schema: &OrbitalSchema) {
         for locale in schema.locales.iter().flatten() {
-            if !i18n.locales.contains(locale) {
-                i18n.locales.push(locale.clone());
+            if !next.locales.contains(locale) {
+                Arc::make_mut(&mut next.locales).push(locale.clone());
             }
         }
         for (locale, messages) in schema.messages.iter().flatten() {
-            Arc::make_mut(Arc::make_mut(&mut i18n.catalogs).entry(locale.clone()).or_default())
+            Arc::make_mut(Arc::make_mut(&mut next.catalogs).entry(locale.clone()).or_default())
                 .extend(messages.iter().map(|(key, text)| (key.clone(), text.clone())));
         }
     }
@@ -171,22 +533,15 @@ impl RuntimeKernel {
         Ok(())
     }
 
-    /// Run the next dispatches as the viewer's `locale` until the guard drops. A program
-    /// that declares locales refuses one it does not declare; one without accepts any.
-    pub fn enter_locale(&self, locale: Option<&str>) -> Result<LocaleGuard, KernelError> {
-        if let Some(message) = self.locale_refusal(locale) {
-            return Err(KernelError::Internal(message));
-        }
-        *self.step.dispatch_locale.write() = locale.map(str::to_string);
-        Ok(LocaleGuard {
-            slot: Arc::clone(&self.step.dispatch_locale),
-        })
+    /// The page's locale ([`Self::set_viewer_locale`]), as the legs a client posts carry it.
+    pub fn viewer_locale(&self) -> Option<String> {
+        self.i18n.read().viewer.clone()
     }
 
     /// Why `locale` cannot be a viewer's: the program declares locales and this is not one of them.
     pub fn locale_refusal(&self, locale: Option<&str>) -> Option<String> {
         let locale = locale?;
-        let i18n = self.i18n.read();
+        let i18n = self.program();
         (!i18n.locales.is_empty() && !i18n.locales.iter().any(|l| l == locale)).then(|| {
             format!(
                 "locale \"{locale}\" is not one of the program's declared locales [{}]",
@@ -200,27 +555,27 @@ impl RuntimeKernel {
     /// refused with `client-circuit-state-refused` (EXEC-DIST-11). A stateless host (EXEC-DIST-5) leaves this off: its
     /// client's copy is the state.
     pub fn set_stateful(&self, stateful: bool) {
-        self.stateful.store(stateful, std::sync::atomic::Ordering::SeqCst);
+        self.settings.stateful.store(stateful, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// No browser runs this kernel's `[client]` traits (a guest session): it delivers to them and runs them itself
     /// instead of leaving them to a browser (EXEC-ENDPOINT-3a).
     pub fn set_runs_client_traits(&self, runs: bool) {
-        self.runs_client_traits.store(runs, std::sync::atomic::Ordering::SeqCst);
+        self.settings.runs_client_traits.store(runs, std::sync::atomic::Ordering::SeqCst);
         self.effect_executor.set_asks_viewer(runs);
     }
 
     pub fn runs_client_traits(&self) -> bool {
-        self.runs_client_traits.load(std::sync::atomic::Ordering::SeqCst)
+        self.settings.runs_client_traits.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Name the one trait whose `persist create` skips the `@create` policy: the seed writer a guest's opener declared.
     pub fn set_seed_writer(&self, trait_name: Option<String>) {
-        *self.seed_writer.lock() = trait_name;
+        *self.settings.seed_writer.lock() = trait_name;
     }
 
     pub(crate) fn is_seed_writer(&self, trait_name: &str) -> bool {
-        self.seed_writer.lock().as_deref() == Some(trait_name)
+        self.settings.seed_writer.lock().as_deref() == Some(trait_name)
     }
 
     /// Why a server-role host refuses `request` to `orbital` before it is admitted, the one admission every host calls:
@@ -235,7 +590,7 @@ impl RuntimeKernel {
         if let Some(refused) = self.channel_refusal(orbital, request, channel) {
             return Some(refused);
         }
-        if !self.stateful.load(std::sync::atomic::Ordering::SeqCst) {
+        if !self.settings.stateful.load(std::sync::atomic::Ordering::SeqCst) {
             return None;
         }
         let carries = request.traits.is_some() || request.entity_by_trait.is_some();
@@ -278,59 +633,59 @@ impl RuntimeKernel {
             return None;
         }
         let _ = self.ensure_orbital_loaded(orbital);
-        let sendable = match target {
-            Some(trait_name) => self.client_can_send(trait_name, &request.event),
-            None => self.traits_of_orbital(orbital).iter().any(|t| self.client_can_send(t, &request.event)),
-        };
-        (!sendable).then(|| EventResponse::not_client_sendable(target.unwrap_or_default(), &request.event))
+        match target {
+            Some(trait_name) => self.client_refusal(trait_name, &request.event),
+            None => (!self.traits_of_orbital(orbital).iter().any(|t| self.client_can_send(t, &request.event)))
+                .then(|| EventResponse::not_client_sendable("", &request.event)),
+        }
     }
 
     /// The trait names `orbital` lists, in every registered program.
     fn traits_of_orbital(&self, orbital: &str) -> Vec<String> {
-        self.registry
+        self.program()
             .schemas
-            .read()
             .values()
             .flat_map(|schema| schema.orbitals.iter().filter(|o| o.name == orbital))
             .flat_map(|o| o.traits.iter().filter_map(|t| t.trait_name().map(str::to_string)))
             .collect()
     }
 
-    /// The locale `i18n/t` and `@locale` resolve to now: the session's bound locale (`locale/set`), else the dispatch's,
-    /// else the viewer's, else the first declared.
-    pub fn effective_locale(&self) -> Option<String> {
-        let i18n = self.i18n.read();
-        self.session_locale()
-            .map(|locale| locale.to_string())
-            .or_else(|| self.step.dispatch_locale.read().clone())
-            .or_else(|| i18n.viewer.clone())
-            .or_else(|| i18n.locales.first().cloned())
-    }
+}
 
-    /// `@locale` and its catalog for `i18n/t`: the dispatch's locale, else the viewer's, else the first declared.
-    pub(super) fn with_viewer_i18n(&self, builder: BindingContextBuilder) -> BindingContextBuilder {
-        let locale = self.effective_locale();
-        let i18n = self.i18n.read();
-        match locale {
-            Some(locale) => {
-                let messages = i18n.catalogs.get(&locale).cloned().unwrap_or_default();
-                builder
-                    .locale(Value::string(locale))
-                    .messages_shared(messages)
-                    .catalogs(Arc::clone(&i18n.catalogs))
-            }
-            None => builder,
+impl crate::kernel::Turn<'_> {
+    /// A client request that starts a trait (a mount seed, or a lifecycle event) is refused unless a route page this
+    /// session's viewer may open binds that trait, itself or through `@trait.X`: a `boot` or endpoint trait, a trait of
+    /// a page the viewer is denied, or one no page binds never starts for a client (G-ORBITAL-CORE-351). Read once the
+    /// request's session is entered, so the verdict is that session's viewer's.
+    pub(crate) fn unmountable_start(&self, orbital: &str, request: &EventRequest) -> Option<EventResponse> {
+        let lifecycle = crate::effects::response::LifecycleEvent::parse(&request.event).is_some();
+        let started: Vec<(String, String)> = match request.mount_batch() {
+            Some(seeds) => seeds.iter().map(|seed| (seed.r#trait.clone(), seed.event.as_str().to_string())).collect(),
+            None if lifecycle => match &request.target_trait {
+                Some(target) => vec![(target.clone(), request.event.clone())],
+                None => self.traits_of_orbital(orbital).into_iter().map(|t| (t, request.event.clone())).collect(),
+            },
+            None => return None,
+        };
+        if started.is_empty() {
+            return None;
         }
+        let mountable = self.viewer_mountable_traits();
+        started
+            .into_iter()
+            .find(|(trait_name, _)| !mountable.contains(trait_name))
+            .map(|(trait_name, event)| {
+                EventResponse::refused(
+                    TransitionRejectionCode::NotClientSendable,
+                    &trait_name,
+                    &event,
+                    format!("{trait_name}.{event}: no page this viewer may open mounts {trait_name}, so a client cannot start it"),
+                )
+            })
     }
+}
 
-    /// [`Self::with_viewer_i18n`] for a context already built (a repaint reusing a recorded render's scope).
-    pub(super) fn apply_viewer_i18n(&self, ctx: &mut BindingContext) {
-        if let Some(locale) = self.effective_locale() {
-            let i18n = self.i18n.read();
-            let messages = i18n.catalogs.get(&locale).cloned().unwrap_or_default();
-            ctx.set_i18n(Value::string(locale), messages, Arc::clone(&i18n.catalogs));
-        }
-    }
+impl RuntimeKernel {
 
     /// Set the kernel's tracked light/dark toggle. Overrides the mode
     /// encoded in a declared theme's key suffix on every subsequent
@@ -349,61 +704,24 @@ impl RuntimeKernel {
         self.presentation.theme_mode.read().unwrap_or_default()
     }
 
-    /// Resolve the app-level `@currentTheme` (orbital precedence not
-    /// applied — see [`Self::current_theme_key_for_trait`] for the
-    /// per-trait resolution `process_event`/`process_tick` bind into
-    /// render-ui). Snapshot-facing: the FFI's `orbital_kernel_snapshot`
-    /// surfaces this as `"theme"`.
-    pub fn resolved_theme(&self) -> ResolvedTheme {
-        if let Some(bound) = self.session_resolved_theme() {
-            return bound;
-        }
-        let mode = *self.presentation.theme_mode.read();
-        match self.registry.schemas.read().values().next() {
-            Some(schema) => resolve_theme(schema, None, &self.presentation.theme_presets.read(), mode),
-            None => resolve_theme_default(&self.presentation.theme_presets.read(), mode.unwrap_or_default()),
-        }
-    }
-
-    /// The key of `@currentTheme` for the orbital that owns `trait_name`, applying session key → orbital → app → default
-    /// precedence (`resolve_theme`; the session key from `theme/set`). Walks the trait→orbital index rebuilt by
-    /// [`Self::register_schema`]. Only the key is decided: a step binds the key, so no theme is built per step.
-    pub(super) fn current_theme_key_for_trait(&self, trait_name: &str) -> String {
-        if let Some(bound) = self.session_theme_key() {
-            return bound;
-        }
-        let mode = *self.presentation.theme_mode.read();
-        let schemas = self.registry.schemas.read();
-        let homes = self.registry.trait_homes.read();
-        if let Some((schema_name, index)) = homes.get(trait_name) {
-            if let Some(schema) = schemas.get(schema_name) {
-                if let Some(orbital) = schema.orbitals.get(*index) {
-                    return orbital_core_base::theme::resolve_theme_key(
-                        schema,
-                        Some(&orbital.name),
-                        &self.presentation.theme_presets.read(),
-                        mode,
-                    );
-                }
-            }
-        }
-        orbital_core_base::theme::resolve_theme_default_key(&self.presentation.theme_presets.read(), mode.unwrap_or_default())
+    /// `ctx` with `@held` bound for `directives`, the memberships read from this kernel's own entity source.
+    pub(crate) fn held_ctx<'a>(&self, directives: &[&Value], ctx: &'a BindingContext) -> std::borrow::Cow<'a, BindingContext> {
+        crate::entity_access::bind_held(directives, &self.program().identity_fields, &*self.io, ctx)
     }
 
     /// Narrow `rows` to the ones `user` may read, using the entity's declared `@read` policy.
     ///
     /// Reuses `apply_read_access`, the one owner of read filtering, rather than re-deriving the predicate.
     pub fn retain_readable_by(&self, entity_type: &str, rows: &mut Vec<Value>, user: &Value) {
-        let policy = self
-            .registry.entity_policies
-            .read()
-            .get(entity_type)
-            .and_then(|p| p.read.clone());
+        let policy = crate::entity_access::read_gate(self.program().entity_policies.get(entity_type), entity_type, crate::entity_access::ReadSite::VIEWER)
+            .policy()
+            .cloned();
         if policy.is_none() {
             return;
         }
         let mut ctx = BindingContext::new();
         ctx.set_user(user.clone());
+        let ctx = self.held_ctx(&policy.iter().collect::<Vec<_>>(), &ctx);
         apply_read_access(rows, policy.as_ref(), None, &ctx, entity_type);
     }
 
@@ -430,5 +748,430 @@ impl RuntimeKernel {
         let mut rows = vec![row];
         self.retain_readable_by(&entity, &mut rows, viewer);
         !rows.is_empty()
+    }
+}
+
+
+impl crate::kernel::Turn<'_> {
+    /// The context this turn starts a fresh dispatch in: its session, asker, host scope and seam, who it steps as,
+    /// never its program step (a run's step is the program's only by its recorded context),
+    /// and the locale and theme its session is bound to now, all fixed for the run (EXEC-FIELD-3, EXEC-SEED-1). It
+    /// writes this turn's scratch ([`Turn::starts_in_its_scratch`]), else its own.
+    pub(super) fn starting_context(&self) -> RunContext {
+        let (session, asker) = (self.thread_session(), self.thread_asker());
+        let identity = self.starting_identity(asker.as_ref().or(session.as_ref()));
+        let scratch = if self.starts_in_its_scratch() { std::sync::OnceLock::from(self.scratch()) } else { std::sync::OnceLock::new() };
+        let (now, locale) = self.stamp();
+        let context = RunContext { session, asker, asker_row: self.thread_asker_row(), host: self.host_handle(), identity: Some(identity), seam: self.on_seam(), now, locale, route: self.thread_route(), dispatch: self.thread_dispatch(), lineage: self.thread_lineage(), scratch, ..RunContext::default() };
+        self.fix_starting_view(&context);
+        context
+    }
+
+    /// The locale `i18n/t` and `@locale` resolve to now: the locale the run in hand fixed when it started (a session's
+    /// bound `locale/set`; with no run, the session's binding now), else the dispatch's, else the viewer's, else the
+    /// first declared.
+    pub fn effective_locale(&self) -> Option<String> {
+        let i18n = self.i18n.read();
+        self.run_locale()
+            .map(|locale| locale.to_string())
+            .or_else(|| self.scratch().dispatch_locale.read().clone())
+            .or_else(|| self.session_request_locale())
+            .or_else(|| i18n.viewer.clone())
+            .or_else(|| self.program().locales.first().cloned())
+    }
+
+    /// `@locale` and its catalog for `i18n/t`: the dispatch's locale, else the viewer's, else the first declared. The
+    /// step's role is the unit's own here: the program acting or not, and the run it steps in (the effects' write and
+    /// read rules read them from the context, EXEC-FIELD-1, EXEC-FIELD-4).
+    pub(super) fn with_viewer_i18n(&self, builder: BindingContextBuilder) -> BindingContextBuilder {
+        use orbital_core_eval::evaluator::context::{StepRole, StepRun};
+        let builder = builder.step_role(StepRole {
+            program_step: self.program_step(),
+            run: self.run_identity().map(|run| run as Arc<dyn StepRun>),
+            ledger: self.step_handle().map(|step| Arc::new(step) as Arc<dyn orbital_core_eval::evaluator::context::StepLedgerRef>),
+            ..StepRole::default()
+        });
+        let locale = self.effective_locale();
+        let i18n = self.program();
+        let builder = builder
+            .entity_definitions(Arc::clone(&i18n.entity_definitions))
+            .fold_definitions(Arc::clone(&i18n.fold_definitions));
+        match locale {
+            Some(locale) => {
+                let messages = i18n.catalogs.get(&locale).cloned().unwrap_or_default();
+                builder
+                    .locale(Value::string(locale))
+                    .messages_shared(messages)
+                    .catalogs(Arc::clone(&i18n.catalogs))
+            }
+            None => builder,
+        }
+    }
+
+    /// [`Self::with_viewer_i18n`] for a context already built (a repaint reusing a recorded render's scope).
+    pub(super) fn apply_viewer_i18n(&self, ctx: &mut BindingContext) {
+        ctx.set_entity_definitions(Arc::clone(&self.program().entity_definitions));
+        ctx.set_fold_definitions(Arc::clone(&self.program().fold_definitions));
+        if let Some(locale) = self.effective_locale() {
+            let i18n = self.program();
+            let messages = i18n.catalogs.get(&locale).cloned().unwrap_or_default();
+            ctx.set_i18n(Value::string(locale), messages, Arc::clone(&i18n.catalogs));
+        }
+    }
+
+    /// Resolve the app-level `@currentTheme` (orbital precedence not
+    /// applied — see [`Self::current_theme_key_for_trait`] for the
+    /// per-trait resolution `process_event`/`process_tick` bind into
+    /// render-ui). Snapshot-facing: the FFI's `orbital_kernel_snapshot`
+    /// surfaces this as `"theme"`.
+    pub fn resolved_theme(&self) -> ResolvedTheme {
+        if let Some(bound) = self.session_resolved_theme() {
+            return bound;
+        }
+        let mode = *self.presentation.theme_mode.read();
+        match self.program().schemas.values().next() {
+            Some(schema) => resolve_theme(schema, None, &self.program().theme_presets, mode),
+            None => resolve_theme_default(&self.program().theme_presets, mode.unwrap_or_default()),
+        }
+    }
+
+    /// The key of `@currentTheme` for the orbital that owns `trait_name`, applying session key → orbital → app → default
+    /// precedence (`resolve_theme`; the session key from `theme/set`). Walks the trait→orbital index rebuilt by
+    /// [`Self::register_schema`]. Only the key is decided: a step binds the key, so no theme is built per step.
+    pub(super) fn current_theme_key_for_trait(&self, trait_name: &str) -> String {
+        if let Some(bound) = self.session_theme_key() {
+            return bound;
+        }
+        let mode = *self.presentation.theme_mode.read();
+        let registered = self.program();
+        let schemas = &registered.schemas;
+        let homes = &registered.trait_homes;
+        if let Some((schema_name, index)) = homes.get(trait_name) {
+            if let Some(schema) = schemas.get(schema_name) {
+                if let Some(orbital) = schema.orbitals.get(*index) {
+                    return orbital_core_base::theme::resolve_theme_key(
+                        schema,
+                        Some(&orbital.name),
+                        &self.program().theme_presets,
+                        mode,
+                    );
+                }
+            }
+        }
+        orbital_core_base::theme::resolve_theme_default_key(&self.program().theme_presets, mode.unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+mod program_step_tests {
+    use super::*;
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+
+    fn kernel() -> Arc<RuntimeKernel> {
+        RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default())
+    }
+
+    #[test]
+    fn a_unit_nested_in_the_programs_step_inherits_no_program_step() {
+        let kernel = kernel();
+        let turn = kernel.program_turn();
+        let _parent = turn.enter_unit(Arc::new(RunContext::unit(None, None, None, true, false)));
+        assert!(turn.program_step(), "control: the parent's own step is the program's");
+        {
+            let _nested = turn.enter_unit(Arc::new(RunContext::unit(Some(Arc::from("s1")), None, None, false, false)));
+            assert!(!turn.program_step(), "the nested unit is a viewer's step");
+        }
+        assert!(turn.program_step(), "control: the parent's step keeps it once the nested one ends");
+    }
+
+    #[test]
+    fn a_nested_in_place_run_that_is_not_the_programs_inherits_no_program_step() {
+        let kernel = kernel();
+        let turn = kernel.program_turn();
+        let _parent = turn.enter_program_step(true);
+        {
+            let _nested = turn.enter_program_step(false);
+            assert!(!turn.program_step());
+            let _session = turn.enter_session("s1");
+            assert!(!turn.program_step(), "a session entered in the nested step does not make it the program's");
+        }
+        assert!(turn.program_step(), "control: the parent's step keeps it");
+    }
+
+    #[test]
+    fn a_dispatch_started_inside_a_program_step_is_not_a_program_step_but_its_recorded_context_is() {
+        let kernel = kernel();
+        let turn = kernel.program_turn();
+        let _parent = turn.enter_program_step(true);
+        assert!(!turn.starting_context().program_step(), "a fresh nested dispatch is a viewer's step");
+        let recorded = turn.ask_context("k");
+        assert!(recorded.program_step(), "control: the context recorded for a completion of this step is the program's");
+    }
+
+    #[test]
+    fn a_sent_or_called_unit_carries_the_context_of_the_unit_that_sent_it_whole() {
+        let kernel = kernel();
+        let turn = kernel.program_turn();
+        let unit = Arc::new(RunContext::unit(Some(Arc::from("s1")), Some(Arc::from("s2")), None, true, true));
+        let _unit = turn.enter_unit(Arc::clone(&unit));
+        let carried = turn.carrier(&unit);
+        assert_eq!((carried.session(), carried.asker().map(|a| &**a)), (Some("s1"), Some("s2")));
+        assert!(carried.program_step() && carried.seam(), "the role the sender steps in travels with the message");
+    }
+
+    #[test]
+    fn a_turn_born_beside_one_that_entered_a_unit_installs_no_session_anywhere() {
+        let kernel = kernel();
+        let first = kernel.program_turn();
+        let _unit = first.enter_unit(Arc::new(RunContext::unit(Some(Arc::from("s1")), Some(Arc::from("s2")), None, true, true)));
+        assert_eq!((first.thread_session().as_deref(), first.on_seam()), (Some("s1"), true), "control: the first turn steps in its unit");
+        let second = kernel.program_turn();
+        assert_eq!((second.thread_session(), second.thread_asker(), second.on_seam(), second.run_identity().is_some()), (None, None, false, false));
+    }
+
+    #[test]
+    fn a_step_outside_any_program_step_is_not_the_programs() {
+        let kernel = kernel();
+        let turn = kernel.program_turn();
+        assert!(!turn.program_step());
+        let _session = turn.enter_session("s1");
+        assert!(!turn.program_step());
+    }
+
+    #[test]
+    fn a_step_context_carries_the_units_own_role() {
+        let kernel = kernel();
+        let turn = kernel.program_turn();
+        let _parent = turn.enter_program_step(true);
+        let program = turn.with_viewer_i18n(BindingContextBuilder::new()).build();
+        assert!(program.step_role().program_step);
+        let _nested = turn.enter_program_step(false);
+        let nested = turn.with_viewer_i18n(BindingContextBuilder::new()).build();
+        assert!(!nested.step_role().program_step, "the nested step's context is its own, not its parent's");
+        assert!(program.step_role().program_step, "control: the parent's context keeps its role");
+    }
+
+    #[test]
+    fn a_context_allocates_no_scratch_until_its_work_asks_for_one() {
+        let context = RunContext::default();
+        assert!(context.scratch.get().is_none(), "a birth that writes nothing allocates no scratch");
+        let first = Arc::clone(context.run_scratch());
+        assert!(Arc::ptr_eq(&first, context.run_scratch()), "the scratch the work first writes is the one it keeps");
+        let kernel = kernel();
+        let turn = kernel.program_turn();
+        assert!(Arc::ptr_eq(&turn.scratch(), &turn.scratch()));
+    }
+
+    #[test]
+    fn a_copied_context_shares_the_scratch_of_its_source_even_when_the_source_had_none_yet() {
+        let source = RunContext::default();
+        let copy = source.copied();
+        assert!(Arc::ptr_eq(source.run_scratch(), copy.run_scratch()));
+    }
+
+    fn sourced() -> RunContext {
+        let route = Arc::new(RouteFacts { route: "/desk".to_string(), params: Value::Null });
+        RunContext::unit(Some(Arc::from("s1")), None, None, false, false).stamped(7.0, Some("ar".to_string())).on_route(Some(route)).of_dispatch(DispatchRef::of(9))
+    }
+
+    fn carried(context: &RunContext) -> (f64, Option<&str>, Option<&str>, Option<DispatchRef>) {
+        (context.now(), context.locale().map(String::as_str), context.route().map(|route| route.route.as_str()), context.dispatch())
+    }
+
+    #[test]
+    fn every_builder_of_a_context_carries_the_stamp_locale_route_and_dispatch_of_its_source() {
+        let kernel = kernel();
+        let source = Arc::new(sourced());
+        let identity = kernel.program_turn().starting_identity(None);
+        let want = (7.0, Some("ar"), Some("/desk"), Some(DispatchRef::of(9)));
+        let built = [
+            ("copied", source.copied()),
+            ("as_run", source.as_run(false, Arc::clone(&identity))),
+            ("viewer_entry", source.viewer_entry(false)),
+            ("for_ask", source.for_ask(Arc::clone(&identity), false)),
+            ("resumed_as", source.resumed_as(None, None, false, false, false)),
+        ];
+        for (builder, context) in &built {
+            assert_eq!(carried(context), want, "{builder}");
+        }
+        assert_eq!(carried(&source.stepping_as(Some(Arc::from("s2")), None, true)), want, "stepping_as");
+    }
+
+    #[test]
+    fn control_a_context_nothing_stamped_carries_no_stamp_locale_route_or_dispatch() {
+        assert_eq!(carried(&RunContext::default()), (0.0, None, None, None));
+        assert_eq!(carried(&RunContext::at_boundary(None)), (0.0, None, None, None), "a boundary names its session and nothing else");
+    }
+
+    // G-CROSS-992: work a host begins for an ask runs in the asking run's locale, which the asker names.
+    #[test]
+    fn an_asker_names_the_locale_its_asking_run_steps_in() {
+        let asker = crate::resumable::Asker::new(Some(Arc::from("s1"))).in_context(Arc::new(RunContext::default().in_locale(Some("ar".to_string()))));
+        assert_eq!(asker.locale(), Some("ar"));
+        assert_eq!(crate::resumable::Asker::new(Some(Arc::from("s1"))).locale(), None, "control: an asker with no run names no locale");
+    }
+
+    #[test]
+    fn every_builder_on_a_turn_carries_the_turns_stamp_locale_route_and_dispatch() {
+        let kernel = kernel();
+        let turn = kernel.program_turn();
+        let _unit = turn.enter_unit(Arc::new(sourced()));
+        *turn.scratch().dispatch_now.write() = Some(5.0);
+        let _locale = turn.enter_locale(Some("fr")).expect("a program declaring no locales accepts any");
+        let unit = RunContext::unit(None, None, None, false, false);
+        let want = (5.0, Some("fr"), Some("/desk"), Some(DispatchRef::of(9)));
+        let built = [
+            ("envelope", turn.envelope()),
+            ("envelope_in", turn.envelope_in(Some(Arc::from("s2")))),
+            ("carrier", turn.carrier(&unit)),
+            ("starting_context", Arc::new(turn.starting_context())),
+            ("unit_context", Arc::new(turn.unit_context(None, None, None, false, false))),
+        ];
+        for (builder, context) in &built {
+            assert_eq!(carried(context), want, "{builder}");
+        }
+    }
+
+    #[test]
+    fn control_a_turn_with_no_route_or_dispatch_gives_every_context_none() {
+        let kernel = kernel();
+        let turn = kernel.program_turn();
+        *turn.scratch().dispatch_now.write() = Some(5.0);
+        let unit = RunContext::unit(None, None, None, false, false);
+        for (builder, context) in [("envelope", turn.envelope()), ("carrier", turn.carrier(&unit)), ("starting_context", Arc::new(turn.starting_context()))] {
+            assert_eq!((context.route().is_none(), context.dispatch(), context.now()), (true, None, 5.0), "{builder}");
+        }
+    }
+
+    #[test]
+    fn an_envelope_in_a_session_names_that_session_and_the_programs_keeps_its_asker() {
+        let kernel = kernel();
+        let turn = kernel.program_turn();
+        let _asker = turn.enter_asker(Some(Arc::from("bo")));
+        let program = turn.envelope_in(None);
+        assert_eq!((program.session(), program.asker().map(|asker| &**asker)), (None, Some("bo")));
+        let session = turn.envelope_in(Some(Arc::from("ana")));
+        assert_eq!((session.session(), session.asker()), (Some("ana"), None), "a frame session has no asker");
+    }
+
+    #[test]
+    fn a_called_units_context_names_the_dispatch_that_called_it() {
+        let kernel = kernel();
+        let turn = kernel.program_turn();
+        let identity = turn.starting_identity(None);
+        let _unit = turn.enter_unit(Arc::new(sourced()));
+        let sent = turn.carrier(&RunContext::unit(None, None, None, false, false));
+        let called = sent.as_run(true, identity);
+        assert_eq!(called.dispatch(), Some(DispatchRef::of(9)), "the called unit's work is attributed to its caller's dispatch");
+        assert!(called.is_called());
+    }
+
+    #[test]
+    fn control_a_dispatch_started_fresh_names_its_own() {
+        let kernel = kernel();
+        let (first, second) = (kernel.program_turn().idle_continuation(), kernel.program_turn().idle_continuation());
+        assert_eq!(first.run.dispatch(), Some(DispatchRef::of(first.run.dispatch_id())));
+        assert_ne!(first.run.dispatch(), second.run.dispatch(), "two dispatches share no reference");
+    }
+}
+
+/// A dispatch's stamp and locale are written on the scratch of the turn that starts it, never read off its thread.
+impl crate::kernel::Turn<'_> {
+    /// Stamp `now` once for the dispatch this call starts; a nested call reuses the outer stamp.
+    pub(in crate::kernel) fn begin_dispatch(&self) -> DispatchStamp {
+        let scratch = self.scratch();
+        let mut slot = scratch.dispatch_now.write();
+        match *slot {
+            Some(now) => DispatchStamp { scratch: None, now },
+            None => {
+                let now = self.clock_now();
+                *slot = Some(now);
+                drop(slot);
+                DispatchStamp { scratch: Some(scratch), now }
+            }
+        }
+    }
+
+    /// Run the next dispatches as the viewer's `locale` until the guard drops. A program
+    /// that declares locales refuses one it does not declare; one without accepts any.
+    pub fn enter_locale(&self, locale: Option<&str>) -> Result<LocaleGuard, KernelError> {
+        if let Some(message) = self.locale_refusal(locale) {
+            return Err(KernelError::Internal(message));
+        }
+        if let (Some(locale), Some(session)) = (locale, self.thread_session()) {
+            self.session_lives.remember_request_locale(&session, locale);
+        }
+        let scratch = self.scratch();
+        *scratch.dispatch_locale.write() = locale.map(str::to_string);
+        Ok(LocaleGuard { scratch })
+    }
+
+    /// The page route `route` and the params it opens, as the work a dispatch of it runs carries them.
+    pub(in crate::kernel) fn route_facts(&self, route: &str) -> Arc<RouteFacts> {
+        Arc::new(RouteFacts { route: route.to_string(), params: self.route_mount_payload(route) })
+    }
+
+    /// The instant and locale the work this turn steps carries: the dispatch's one `now` (the kernel's clock before it
+    /// has stamped one) and the locale the run fixed, else the dispatch's; never the viewer's global one.
+    pub(in crate::kernel) fn stamp(&self) -> (f64, Option<String>) {
+        let now = self.scratch().dispatch_now.read().unwrap_or_else(|| self.clock_now());
+        (now, self.stamp_locale())
+    }
+
+    /// The locale half of [`Self::stamp`], for a sender that must not read the host's clock.
+    pub(in crate::kernel) fn stamp_locale(&self) -> Option<String> {
+        self.run_locale().map(|locale| locale.to_string()).or_else(|| self.scratch().dispatch_locale.read().clone()).or_else(|| self.session_request_locale())
+    }
+
+    /// What every context this turn sends is born with: its session, asker, host scope, identity, role, stamp, route,
+    /// dispatch and delivery chain, in a scratch of its own.
+    fn birth_context(&self) -> RunContext {
+        let (now, locale) = self.stamp();
+        RunContext {
+            session: self.thread_session(),
+            asker: self.thread_asker(),
+            asker_row: self.thread_asker_row(),
+            host: self.host_handle(),
+            identity: self.run_identity(),
+            program_step: self.program_step(),
+            seam: self.on_seam(),
+            now,
+            locale,
+            route: self.thread_route(),
+            dispatch: self.thread_dispatch(),
+            lineage: self.thread_lineage(),
+            ..RunContext::default()
+        }
+    }
+
+    /// The context a message this turn sends is born with: what this turn steps in now. The receiver's turn starts from it.
+    pub(in crate::kernel) fn envelope(&self) -> Arc<RunContext> {
+        Arc::new(self.birth_context())
+    }
+
+    /// [`Self::envelope`] for a message whose work steps in `session` (`None` the program session), not in this turn's.
+    pub(in crate::kernel) fn envelope_in(&self, session: Option<Arc<str>>) -> Arc<RunContext> {
+        Arc::new(self.birth_context().in_session(session))
+    }
+
+    /// The context a unit this turn steps sends or calls with: `unit`'s viewer, and the role, identity, host scope, stamp,
+    /// locale, route and dispatch this turn steps in now. A callee or receiver steps as it, its detachment its own.
+    #[cfg(test)]
+    pub(in crate::kernel) fn carrier(&self, unit: &RunContext) -> Arc<RunContext> {
+        Arc::new(RunContext { session: unit.session.clone(), asker: unit.asker.clone(), asker_row: unit.asker_row.clone(), ..self.birth_context() })
+    }
+
+    /// [`Self::carrier`] for a delivery whose item names the viewer it works for: when the unit that sends it holds no
+    /// asker (a program-session step), the receiver steps for the item's asker, not for no one (G-CROSS-1142).
+    pub(in crate::kernel) fn carrier_for_item(&self, unit: &RunContext, asker: Option<&Arc<str>>, asker_row: Option<&Arc<str>>) -> Arc<RunContext> {
+        let carried = unit.asker.clone().or_else(|| asker.cloned());
+        let item_row = asker.is_none_or(|item| carried.as_ref() == Some(item)).then(|| asker_row.cloned()).flatten();
+        Arc::new(RunContext {
+            session: unit.session.clone(),
+            asker: carried,
+            asker_row: item_row.or_else(|| unit.asker_row.clone()),
+            ..self.birth_context()
+        })
     }
 }

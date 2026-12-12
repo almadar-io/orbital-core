@@ -2,6 +2,7 @@ use super::super::args::{arg_bool, arg_bytes, arg_i64, arg_opt, arg_str, bytes_v
 use super::super::completion::Completions;
 use crate::resumable::CallSite;
 use super::super::{OsHost, FIRST_HANDLE_ID};
+use super::super::read_gate::ReadTicket;
 use super::{FdEntry, FsTable, PipeEnd};
 use orbital_core_base::os::{OsError, OsErrorKind, OsOp};
 use orbital_core_base::os_grants::{AnchoredPath, FsMode, GrantAnchor, OsAnchors, OsGrants};
@@ -44,6 +45,7 @@ fn answer_context(cx: &Cx<'_>, args: &[Value]) -> Option<Result<Value, OsError>>
         if fd < FIRST_HANDLE_ID || !cx.fs.fds.contains(fd) {
             return None;
         }
+        cx.fs.kept.lock().remove(&fd);
         if let Some(entry) = cx.fs.fds.remove(fd) {
             entry.cancel_reads();
         }
@@ -242,6 +244,7 @@ fn io_os_error(op: OsOp, path: &Path, e: &io::Error) -> OsError {
         io::ErrorKind::AlreadyExists => OsErrorKind::Exists,
         io::ErrorKind::PermissionDenied => OsErrorKind::Denied,
         io::ErrorKind::TimedOut => OsErrorKind::Timeout,
+        io::ErrorKind::BrokenPipe => OsErrorKind::Closed,
         io::ErrorKind::InvalidInput
         | io::ErrorKind::InvalidData
         | io::ErrorKind::IsADirectory
@@ -264,8 +267,8 @@ fn invalid_os_code(code: Option<i32>) -> bool {
     matches!(code, Some(6 | 206 | 1921))
 }
 
-/// The blocking half of `os/read`: the pipe read (a file's bytes are already in `buf`), shaped as the reply.
-fn finish_read(op: OsOp, count: u64, pipe: Option<PipeEnd>, mut buf: Vec<u8>) -> Result<Value, OsError> {
+/// The blocking half of `os/read`: the pipe read (a file's bytes are already in `buf`), the bytes read.
+fn read_bytes(op: OsOp, count: u64, pipe: Option<PipeEnd>, mut buf: Vec<u8>) -> Result<Vec<u8>, OsError> {
     match pipe {
         Some(PipeEnd::Stdout(pipe)) => pipe_read(&pipe, count, &mut buf),
         Some(PipeEnd::Stderr(pipe)) => pipe_read(&pipe, count, &mut buf),
@@ -275,8 +278,24 @@ fn finish_read(op: OsOp, count: u64, pipe: Option<PipeEnd>, mut buf: Vec<u8>) ->
         io::ErrorKind::ConnectionAborted => OsError::new(OsErrorKind::Closed, format!("{}: fd closed during read", op.name())),
         _ => io_os_error(op, Path::new("fd"), &e),
     })?;
-    let eof = count > 0 && buf.is_empty();
-    Ok(obj([("data", bytes_value(&buf)), ("eof", Value::Bool(eof))]))
+    Ok(buf)
+}
+
+fn read_reply(count: u64, buf: &[u8]) -> Value {
+    obj([("data", bytes_value(buf)), ("eof", Value::Bool(count > 0 && buf.is_empty()))])
+}
+
+/// `os/read`'s answer: the bytes a cancelled read left with the descriptor come first; a pipe is read only when none are kept.
+fn finish_read(fs: &FsTable, fd: i64, op: OsOp, count: u64, pipe: Option<PipeEnd>, buf: Vec<u8>) -> (Result<Value, OsError>, Vec<u8>) {
+    if pipe.is_some() {
+        if let Some(bytes) = fs.take_kept(fd, count) {
+            return (Ok(read_reply(count, &bytes)), bytes);
+        }
+    }
+    match read_bytes(op, count, pipe, buf) {
+        Ok(bytes) => (Ok(read_reply(count, &bytes)), bytes),
+        Err(e) => (Err(e), Vec::new()),
+    }
 }
 
 pub(super) fn read_later(
@@ -286,10 +305,23 @@ pub(super) fn read_later(
     host: &OsHost<'_>,
 ) -> Result<(), OsError> {
     let cx = Cx::new(OsOp::Read, host);
+    let fd = cx.fd_arg(args, 0)?;
     let (count, pipe, buf) = cx.read_source(args)?;
-    Completions::run_later(&host.handles.completions, key, site, move || {
-        finish_read(OsOp::Read, count, pipe, buf)
-    })
+    let (fs, kept_fs) = (host.handles.fs.clone(), host.handles.fs.clone());
+    let turn = fs.reads.ticket(fd);
+    Completions::spawn_later_keeping(
+        &host.handles.completions,
+        key,
+        site,
+        |job| super::super::workers::Workers::shared().submit(job),
+        move |_| {
+            turn.wait();
+            let (outcome, bytes) = finish_read(&fs, fd, OsOp::Read, count, pipe, buf);
+            (outcome, bytes, turn)
+        },
+        |completions, key, site, (outcome, _, _): (Result<Value, OsError>, Vec<u8>, ReadTicket)| completions.deliver(key, site, outcome),
+        move |(_, bytes, _turn)| kept_fs.keep(fd, bytes),
+    )
     .map_err(|e| super::super::net::later_error(OsOp::Read, e, key))
 }
 
@@ -710,3 +742,16 @@ mod dirs;
 mod metadata;
 #[cfg(windows)]
 mod windows;
+
+#[cfg(test)]
+mod io_error_kind_tests {
+    use super::*;
+
+    #[test]
+    fn g_std_533_a_broken_pipe_reads_as_closed_and_a_control_other_error_reads_as_io() {
+        let broken = io_os_error(OsOp::Read, Path::new("fd"), &io::Error::from(io::ErrorKind::BrokenPipe));
+        assert_eq!(broken.kind, OsErrorKind::Closed);
+        let other = io_os_error(OsOp::Read, Path::new("fd"), &io::Error::from(io::ErrorKind::Interrupted));
+        assert_eq!(other.kind, OsErrorKind::Io, "control: an unmapped error stays io");
+    }
+}

@@ -1,7 +1,7 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 use super::CssVars;
-use crate::schema::types::{DensityTokens, DiagramTokens, ElevationTokens, EnterAnimation, GeometryTokens, IconFamily, IconographyTokens, IllustrationTokens, MotionDurationKey, MotionEasingKey, MotionIntent, MotionTokens, SceneTokens, SurfaceTokens, TypeIntent, TypeScaleTokens, TypeSizeKey, TypeWeight};
+use crate::schema::types::{DensityTokens, DiagramTokens, ElevationTokens, EnterAnimation, GeometryTokens, IconFamily, IconographyTokens, MotionDurationKey, MotionEasingKey, MotionIntent, MotionTokens, SceneTokens, SurfaceTokens, TypeIntent, TypeScaleTokens, TypeSizeKey, TypeWeight};
 
 fn put(vars: &mut CssVars, name: &str, value: Option<&str>) {
     if let Some(v) = value {
@@ -313,22 +313,6 @@ pub fn geometry(g: Option<&GeometryTokens>, vars: &mut CssVars) {
     for (n, v) in pairs {
         put(vars, n, v.as_deref());
     }
-}
-
-pub fn illustration(i: Option<&IllustrationTokens>, vars: &mut CssVars) {
-    let Some(asset) = i.and_then(|i| i.loading_asset.as_deref()) else {
-        return;
-    };
-    if asset.is_empty() {
-        return;
-    }
-    put(
-        vars,
-        "--illustration-loading",
-        Some(&format!("url(\"{asset}\")")),
-    );
-    put(vars, "--loader-mark-display", Some("inline-block"));
-    put(vars, "--loader-icon-display", Some("none"));
 }
 
 pub fn surface(s: Option<&SurfaceTokens>, vars: &mut CssVars) {

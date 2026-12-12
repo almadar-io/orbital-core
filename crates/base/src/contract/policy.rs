@@ -64,9 +64,15 @@ pub fn inline_entity_defs(schema: &OrbitalSchema) -> Vec<&EntityDefinition> {
 
 /// A field typed `@user` (the signed-in person who owns the row) names the program's `[identity]` entity once the
 /// program is composed: it becomes a relation to that entity, so owner policies and every check read an ordinary
-/// relation. A program with no identity entity has no person row to point at, so the field holds the viewer's id as text.
+/// relation. An atom that only expects a named identity binds to that name. A program with neither has no person row
+/// to point at, so the field holds the viewer's id as text.
 pub fn bind_user_relations(schema: &mut OrbitalSchema) {
-    let identity = identity_entity_def(schema).map(|def| (def.name.clone(), def.id.clone()));
+    let identity = identity_entity_def(schema).map(|def| (def.name.clone(), def.id.clone())).or_else(|| {
+        schema.orbitals.iter().flat_map(|orbital| orbital.expects.iter().flatten()).find_map(|expect| match expect {
+            crate::schema::types::ExpectDeclaration::Identity { name: Some(name), .. } => Some((name.clone(), None)),
+            _ => None,
+        })
+    });
     for orbital in &mut schema.orbitals {
         for er in std::iter::once(&mut orbital.entity).chain(orbital.auxiliary_entities.iter_mut().flatten()) {
             let EntityRef::Inline(def) = er else { continue };

@@ -188,6 +188,7 @@ impl StrictOperator for HashPbkdf2Op {
         else {
             return Ok(Value::Null);
         };
+        crate::evaluator::steps::charge(u64::from(iterations).saturating_mul(u64::from(length).div_ceil(32)))?;
         let key = codec::pbkdf2_hmac_sha256(password.as_bytes(), &salt, iterations, length as usize);
         Ok(Value::bytes(key))
     }
@@ -852,7 +853,7 @@ mod tests {
     use super::*;
 
     fn eval(form: serde_json::Value) -> EvalResult {
-        let expr: SExpression = serde_json::from_value(form).expect("s-expression");
+        let expr: SExpression = orbital_core_base::json_value::from_json_value(&form).expect("s-expression");
         eval_expr(&expr, &BindingContext::default())
     }
 
@@ -930,10 +931,10 @@ mod tests {
             serde_json::json!(["hash/sha", 256, 42, "hex"]),
         ] {
             let err = eval(form).expect_err("refused");
-            assert!(err.to_string().contains("expected string, got number"), "{err}");
+            assert!(err.to_string().contains("expected string, got int"), "{err}");
         }
         let err = eval(serde_json::json!(["hash/sha", 256, 42, "hex", "bytes"])).expect_err("refused");
-        assert!(err.to_string().contains("expected bytes, got number"), "{err}");
+        assert!(err.to_string().contains("expected bytes, got int"), "{err}");
         for form in [
             serde_json::json!(["hash/sha", 256, "abc", "hex", "utf16"]),
             serde_json::json!(["hash/sha", 256, "%%not base64", "hex", "bytes"]),
@@ -1293,13 +1294,13 @@ mod tests {
     }
 
     fn direct(ctx: &BindingContext, form: serde_json::Value) -> EvalResult {
-        let expr: SExpression = serde_json::from_value(form).expect("s-expression");
+        let expr: SExpression = orbital_core_base::json_value::from_json_value(&form).expect("s-expression");
         let SExpression::Array(items) = &expr else { panic!("a call form") };
         CredentialByteLengthOp.evaluate(&items[1..], ctx)
     }
 
     fn eval_in(ctx: &BindingContext, form: serde_json::Value) -> EvalResult {
-        let expr: SExpression = serde_json::from_value(form).expect("s-expression");
+        let expr: SExpression = orbital_core_base::json_value::from_json_value(&form).expect("s-expression");
         eval_expr(&expr, ctx)
     }
 

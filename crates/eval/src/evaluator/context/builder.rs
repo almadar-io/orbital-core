@@ -2,6 +2,34 @@
 
 use super::*;
 
+/// What every step of the circuit reads, whichever site builds it: a transition, a tick, a listener's `when` guard, a
+/// `per` key or a payload mapping (EXEC-STEP-1a). A site that needs less leaves the rest unread.
+#[derive(Debug, Clone)]
+pub struct StepFacts {
+    /// The dispatch stamp `@now` reads.
+    pub now: f64,
+    pub payload: Value,
+    pub state: Value,
+    pub user: Value,
+    pub current_theme: Value,
+    pub pages: Value,
+    pub config: Value,
+}
+
+impl BindingContext {
+    /// The one recipe for a step's context; the caller adds what only it holds (locale and catalogs, entity, hooks).
+    pub fn for_step(facts: StepFacts) -> BindingContextBuilder {
+        BindingContextBuilder::new()
+            .payload(facts.payload)
+            .state(facts.state)
+            .user(facts.user)
+            .now(facts.now)
+            .current_theme(facts.current_theme)
+            .pages(facts.pages)
+            .config(facts.config)
+    }
+}
+
 /// Builder for creating binding contexts
 #[derive(Debug, Default)]
 pub struct BindingContextBuilder {
@@ -53,6 +81,11 @@ impl BindingContextBuilder {
         self
     }
 
+    pub fn step_role(mut self, role: StepRole) -> Self {
+        self.context.step_role = role;
+        self
+    }
+
     pub fn locale(mut self, locale: Value) -> Self {
         self.context.locale = Arc::new(locale);
         self
@@ -74,6 +107,24 @@ impl BindingContextBuilder {
         catalogs: Arc<HashMap<String, Arc<HashMap<String, String>>>>,
     ) -> Self {
         self.context.catalogs = catalogs;
+        self
+    }
+
+    /// The `tree/fold` declarations the program wrote, parsed when it registered.
+    pub fn fold_definitions(
+        mut self,
+        definitions: Arc<HashMap<String, Arc<orbital_core_base::schema::types::FieldDefinition>>>,
+    ) -> Self {
+        self.context.fold_definitions = definitions;
+        self
+    }
+
+    /// The program's declared entities, which `entity/relations` reads.
+    pub fn entity_definitions(
+        mut self,
+        entities: Arc<HashMap<String, Arc<orbital_core_base::schema::types::EntityDefinition>>>,
+    ) -> Self {
+        self.context.entity_definitions = entities;
         self
     }
 

@@ -930,15 +930,74 @@ pub fn locale_direction(locale: &str) -> &'static str {
     }
 }
 
-/// The locale a page path renders under: the declared locale its first
-/// segment names, else the first declared one (`None` with no locales).
-pub fn locale_of_path<'a>(locales: &'a [String], path: &str) -> Option<&'a str> {
-    let first = path.trim_start_matches('/').split('/').next().unwrap_or("");
-    locales
-        .iter()
-        .find(|l| l.as_str() == first)
+/// The CLDR plural category (`zero`, `one`, `two`, `few`, `many`, `other`) of a count in a locale; a fraction is `other`.
+/// A locale with no rule here reads `one` for 1, else `other`.
+pub fn plural_category(locale: &str, count: f64) -> &'static str {
+    if count.fract() != 0.0 || count < 0.0 {
+        return "other";
+    }
+    let n = count as u64;
+    let language = locale.split(['-', '_']).next().unwrap_or(locale);
+    match language {
+        "ar" => match (n, n % 100) {
+            (0, _) => "zero",
+            (1, _) => "one",
+            (2, _) => "two",
+            (_, 3..=10) => "few",
+            (_, 11..=99) => "many",
+            _ => "other",
+        },
+        "sl" => match n % 100 {
+            1 => "one",
+            2 => "two",
+            3 | 4 => "few",
+            _ => "other",
+        },
+        _ => {
+            if n == 1 {
+                "one"
+            } else {
+                "other"
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod plural_tests {
+    use super::plural_category;
+
+    #[test]
+    fn slovenian_arabic_and_english_categories() {
+        assert_eq!(plural_category("sl", 1.0), "one");
+        assert_eq!(plural_category("sl", 2.0), "two");
+        assert_eq!(plural_category("sl", 4.0), "few");
+        assert_eq!(plural_category("sl", 5.0), "other");
+        assert_eq!(plural_category("sl", 101.0), "one");
+        assert_eq!(plural_category("ar", 0.0), "zero");
+        assert_eq!(plural_category("ar", 7.0), "few");
+        assert_eq!(plural_category("ar", 11.0), "many");
+        assert_eq!(plural_category("ar", 100.0), "other");
+        assert_eq!(plural_category("en", 1.0), "one");
+        assert_eq!(plural_category("en", 2.0), "other");
+        assert_eq!(plural_category("en", 1.5), "other");
+    }
+}
+
+/// The locale a page path renders under: the declared locale its first segment names, else the viewer's when it is a
+/// declared one, else the first declared (`None` with no locales).
+pub fn viewer_locale_of_path<'a>(locales: &'a [String], path: &str, viewer: Option<&str>) -> Option<&'a str> {
+    let first = path.split(['?', '#']).next().unwrap_or("").trim_start_matches('/').split('/').next().unwrap_or("");
+    let declared = |name: &str| locales.iter().find(|l| l.as_str() == name);
+    declared(first)
+        .or_else(|| viewer.and_then(declared))
         .or_else(|| locales.first())
         .map(String::as_str)
+}
+
+/// The locale a page path belongs to with no viewer: the one its first segment names, else the first declared.
+pub fn locale_of_path<'a>(locales: &'a [String], path: &str) -> Option<&'a str> {
+    viewer_locale_of_path(locales, path, None)
 }
 
 /// Every explicit translation group (`translationOf`) in which one locale holds

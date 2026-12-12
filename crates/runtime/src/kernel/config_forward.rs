@@ -26,14 +26,17 @@ pub(super) fn config_defaults_value<T: std::borrow::Borrow<TraitDefinition>>(
 impl RuntimeKernel {
     /// [`config_defaults_value`] of a registered trait, built once per registered program.
     pub(super) fn trait_config_defaults(&self, trait_def: &TraitDefinition) -> Value {
-        if let Some(built) = self.registry.config_defaults.read().get(&trait_def.name) {
+        let program = self.program();
+        if let Some(built) = program.config_defaults.read().get(&trait_def.name) {
             return built.clone();
         }
-        let built = config_defaults_value(trait_def, &self.registry.trait_definitions.read());
-        self.registry.config_defaults.write().insert(trait_def.name.clone(), built.clone());
+        let built = config_defaults_value(trait_def, &program.trait_definitions);
+        program.config_defaults.write().insert(trait_def.name.clone(), built.clone());
         built
     }
+}
 
+impl crate::kernel::Turn<'_> {
     /// The `@config` a step of `trait_def` binds: its defaults, each wired field whose knobs the trait that composes it
     /// (its direct embedding host) declares evaluated with that trait's config as `@config` and the payload that
     /// composed this one as `@callsitePayload`; then `@user` forwards bound.
@@ -60,10 +63,7 @@ impl RuntimeKernel {
         let ctx_config = composer_config.clone();
         let mut ctx = BindingContextBuilder::new().config(composer_config).user(user.clone()).build();
         let callsite = self
-            .composed_callsite
-            .read()
-            .get(trait_def.name.as_str())
-            .cloned()
+            .composed_of(trait_def.name.as_str())
             .unwrap_or_else(|| Value::object(ValueMap::default()));
         ctx.set_callsite_payload(callsite);
         let Value::Object(mut map) = defaults else {
@@ -91,8 +91,9 @@ impl RuntimeKernel {
 
     /// The trait that composes `child`: its direct embedding host ([`EmbedIndex::ancestors`]).
     fn composer_of(&self, child: &str) -> Option<Arc<TraitDefinition>> {
-        let host = self.registry.embed_index.read().ancestors(child).first().cloned()?;
-        self.registry.trait_definitions.read().get(&host).cloned()
+        let program = self.program();
+        let host = program.embed_index.ancestors(child).first().cloned()?;
+        program.trait_definitions.get(&host).cloned()
     }
 }
 

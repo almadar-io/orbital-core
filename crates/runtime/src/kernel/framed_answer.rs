@@ -15,7 +15,7 @@ impl RuntimeKernel {
     ) -> Result<(EventResponse, Vec<u8>), String> {
         let mut head = response.clone();
         let mut blobs = Vec::new();
-        let definitions = self.registry.trait_definitions.read();
+        let definitions = self.program().trait_definitions.clone();
         for emitted in &mut head.emitted_events {
             let Some(trait_name) = emitted.source.as_ref().and_then(|s| s.r#trait.as_deref())
             else {

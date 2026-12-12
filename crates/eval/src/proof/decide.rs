@@ -967,4 +967,33 @@ mod tests {
         let f = Translator::new(&v).truthy(&both).unwrap();
         assert_eq!(decide(&f, &v), Outcome::Unsat);
     }
+
+    #[test]
+    fn a_subterm_outside_the_fragment_is_one_named_unknown_number() {
+        let v = num(&["@a", "@b"]);
+        assert_eq!(
+            valid(
+                r#"true"#,
+                r#"["<=", ["+", ["-", ["math/floor", "@a"], 16], 16], ["math/floor", "@a"]]"#,
+                &v
+            ),
+            Outcome::Unsat
+        );
+        assert_eq!(
+            valid(r#"true"#, r#"["<=", ["math/min", ["math/floor", "@a"], "@b"], "@b"]"#, &v),
+            Outcome::Unsat
+        );
+    }
+
+    #[test]
+    fn control_an_unknown_number_is_not_assumed_to_be_anything_else() {
+        let v = num(&["@a", "@b"]);
+        assert!(matches!(
+            valid(r#"true"#, r#"["<=", ["math/floor", "@a"], "@b"]"#, &v),
+            Outcome::Sat(_)
+        ));
+        let mut t = Translator::new(&v);
+        t.truthy(&parse(r#"["<=", ["math/floor", "@a"], "@b"]"#)).unwrap();
+        assert_eq!(t.terms.borrow().len(), 1);
+    }
 }

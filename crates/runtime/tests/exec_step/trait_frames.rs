@@ -22,7 +22,7 @@ fn from(trait_name: &str, event: &str, triggers: &str) -> Json {
     json!({ "event": event, "triggers": triggers, "source": { "kind": "trait", "trait": trait_name } })
 }
 
-fn kernel() -> (RuntimeKernel, Arc<InMemoryEntityCache>) {
+fn kernel() -> (Arc<RuntimeKernel>, Arc<InMemoryEntityCache>) {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "frames",
         "typeContractVersion": 1, "orbitals": [{
@@ -56,7 +56,7 @@ fn kernel() -> (RuntimeKernel, Arc<InMemoryEntityCache>) {
 
 /// `v` of every `event` emitted by one `Starter.GO` dispatch, in order.
 fn seen(k: &RuntimeKernel, event: &str) -> Vec<Json> {
-    k.dispatch("Starter", None, "GO", Value::Null)
+    k.program_turn().dispatch("Starter", None, "GO", Value::Null)
         .unwrap()
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())
@@ -124,16 +124,16 @@ fn a_private_frame_persists_across_dispatches() {
 #[test]
 fn snapshot_and_restore_round_trip_a_private_frame() {
     let (k, _) = kernel();
-    let before = k.snapshot_trait("OwnB", None);
+    let before = k.program_turn().snapshot_trait("OwnB", None);
     seen(&k, "OWN_SEEN");
     let v = |k: &RuntimeKernel| {
-        k.snapshot_trait("OwnB", None)
+        k.program_turn().snapshot_trait("OwnB", None)
             .entity
             .as_object()
             .and_then(|o| o.get("v").cloned())
     };
     assert_eq!(v(&k), Some(Value::String("b".into())));
-    k.restore_trait("OwnB", None, before);
+    k.program_turn().restore_trait("OwnB", None, before);
     assert_eq!(v(&k), None);
 }
 
@@ -147,7 +147,7 @@ fn an_unwritten_private_field_reads_its_declared_default_not_a_siblings_write() 
 fn the_primary_entitys_defaults_never_reach_a_trait_bound_to_another_entity() {
     let (k, _) = kernel();
     let payload = k
-        .dispatch("Starter", None, "GO", Value::Null)
+        .program_turn().dispatch("Starter", None, "GO", Value::Null)
         .unwrap()
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())
@@ -166,7 +166,7 @@ fn the_primary_entitys_defaults_never_reach_a_trait_bound_to_another_entity() {
 fn control_a_trait_bound_to_the_primary_entity_reads_its_default() {
     let (k, _) = kernel();
     let payload = k
-        .dispatch("Starter", None, "GO", Value::Null)
+        .program_turn().dispatch("Starter", None, "GO", Value::Null)
         .unwrap()
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())
@@ -178,7 +178,7 @@ fn control_a_trait_bound_to_the_primary_entity_reads_its_default() {
     assert_eq!(payload["v"], json!("start"));
 }
 
-fn intrinsic_kernel() -> RuntimeKernel {
+fn intrinsic_kernel() -> Arc<RuntimeKernel> {
     let paged = |name: &str| {
         listener(name, "Page", json!([]), json!([
             arm("NEXT", json!([["set", "@entity.browsePage", ["+", "@entity.browsePage", 1]], ["set", "@entity.tag", name]])),
@@ -207,7 +207,7 @@ fn intrinsic_kernel() -> RuntimeKernel {
 }
 
 fn seen_by(k: &RuntimeKernel, trait_name: &str) -> Json {
-    k.dispatch(trait_name, None, "READ", Value::Null)
+    k.program_turn().dispatch(trait_name, None, "READ", Value::Null)
         .unwrap()
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())
@@ -221,44 +221,44 @@ fn seen_by(k: &RuntimeKernel, trait_name: &str) -> Json {
 #[test]
 fn an_intrinsic_field_of_a_shared_entity_is_each_traits_own_frame() {
     let k = intrinsic_kernel();
-    k.dispatch("A", None, "NEXT", Value::Null).unwrap();
-    k.dispatch("A", None, "NEXT", Value::Null).unwrap();
-    assert_eq!(seen_by(&k, "A")["page"], json!(3.0));
-    assert_eq!(seen_by(&k, "B")["page"], json!(1.0), "paging A leaves B's page at its default");
-    k.dispatch("B", None, "NEXT", Value::Null).unwrap();
-    assert_eq!(seen_by(&k, "B")["page"], json!(2.0));
-    assert_eq!(seen_by(&k, "A")["page"], json!(3.0));
+    k.program_turn().dispatch("A", None, "NEXT", Value::Null).unwrap();
+    k.program_turn().dispatch("A", None, "NEXT", Value::Null).unwrap();
+    assert_eq!(seen_by(&k, "A")["page"], json!(3));
+    assert_eq!(seen_by(&k, "B")["page"], json!(1), "paging A leaves B's page at its default");
+    k.program_turn().dispatch("B", None, "NEXT", Value::Null).unwrap();
+    assert_eq!(seen_by(&k, "B")["page"], json!(2));
+    assert_eq!(seen_by(&k, "A")["page"], json!(3));
 }
 
 #[test]
 fn a_non_intrinsic_field_of_a_shared_entity_stays_shared() {
     let k = intrinsic_kernel();
-    k.dispatch("A", None, "NEXT", Value::Null).unwrap();
+    k.program_turn().dispatch("A", None, "NEXT", Value::Null).unwrap();
     assert_eq!(seen_by(&k, "B")["tag"], json!("A"));
 }
 
 #[test]
 fn snapshot_and_restore_round_trip_both_halves_of_a_shared_trait_frame() {
     let k = intrinsic_kernel();
-    let before = k.snapshot_trait("A", None);
-    k.dispatch("A", None, "NEXT", Value::Null).unwrap();
-    assert_eq!(seen_by(&k, "A")["page"], json!(2.0));
-    k.restore_trait("A", None, before);
+    let before = k.program_turn().snapshot_trait("A", None);
+    k.program_turn().dispatch("A", None, "NEXT", Value::Null).unwrap();
+    assert_eq!(seen_by(&k, "A")["page"], json!(2));
+    k.program_turn().restore_trait("A", None, before);
     let after = seen_by(&k, "A");
-    assert_eq!(after["page"], json!(1.0));
+    assert_eq!(after["page"], json!(1));
     assert_eq!(after["tag"], json!("none"));
 }
 
 // An emit whose contract is `external` still reaches a listener of the same program, from a plain step and from a
 // fetch completion step (std-api-gateway's HomeFigures never heard HomeFigureFetcher.HomeFiguresLoaded).
 
-fn external_kernel(external: bool) -> RuntimeKernel {
+fn external_kernel(external: bool) -> Arc<RuntimeKernel> {
     let scope = if external { json!("external") } else { Json::Null };
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "external-listen",
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
-            "entity": { "name": "Item", "persistence": "persistent", "collection": "items", "fields": [{ "name": "id", "type": "string" }, { "name": "name", "type": "string" }] },
+            "entity": { "name": "Item", "persistence": "persistent", "collection": "items", "fields": [{ "name": "id", "type": "string" }, { "name": "name", "type": "string" }], "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" } },
             "auxiliaryEntities": [{ "name": "Tally", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0 }] }],
             "traits": [
                 {
@@ -286,7 +286,7 @@ fn external_kernel(external: bool) -> RuntimeKernel {
 }
 
 fn counted(k: &RuntimeKernel, event: &str) -> Json {
-    let outcomes = k.dispatch("Fetcher", None, event, Value::Null).unwrap();
+    let outcomes = k.program_turn().dispatch("Fetcher", None, event, Value::Null).unwrap();
     outcomes
         .iter()
         .find(|(t, r)| t == "Counter" && r.executed)

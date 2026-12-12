@@ -21,19 +21,29 @@ pub trait DirectOs: Send + Sync {
 const SEEDED_DRAWS: [&str; 3] = ["math/random", "math/randomInt", "array/shuffle"];
 
 pub(crate) struct IoPort {
+    shared: Arc<PortShared>,
+    /// The step this view of the port asks for; `None` is a view outside any step.
+    step: Option<StepHandle>,
+    /// The run whose turn asks through this view ([`Self::view_in`]); its scratch holds the call facts of asks made outside
+    /// a step and the answerer its drive installed.
+    run: Option<Arc<crate::kernel::run_scratch::RunScratch>>,
+}
+
+impl std::ops::Deref for IoPort {
+    type Target = PortShared;
+
+    fn deref(&self) -> &PortShared {
+        &self.shared
+    }
+}
+
+/// What every view of one port shares: its host handlers and tables.
+pub(crate) struct PortShared {
     pub(super) source: Arc<dyn EntitySource>,
     pub(super) service: Option<Arc<dyn ServiceHandler>>,
     pub(super) substrate: Option<Arc<dyn SubstrateHandler>>,
-    pub(super) ledger: Mutex<Option<StepLedger>>,
-    pub(super) gate: Mutex<()>,
-    /// The call site the effect being run belongs to, stamped on the `call-service` it makes.
-    pub(super) site: Mutex<Option<CallSite>>,
-    /// How the host settled the last `call-service`, when not by a result or an error.
-    pub(super) verdict: Mutex<Option<CallVerdict>>,
-    /// The ask the host deferred, as the kernel put it: kept with the `Deferred` verdict until the kernel records it.
-    pub(super) deferred_call: Mutex<Option<DeferredCall>>,
-    /// The `key` of the substrate op being run, stamped on its ask with `site`.
-    pub(super) substrate_key: Mutex<Option<String>>,
+    /// The call facts of an ask made outside any step; a step keeps its own.
+    pub(super) outside: Scratch,
     /// What the host's query push-down honours, per entity type; an entity not listed is never sent a query.
     pub(super) query_capabilities: Arc<RwLock<HashMap<String, QueryCapabilities>>>,
     /// What the host's conditional writes honour, per entity type; an entity not listed is never sent `WriteRows`.
@@ -46,7 +56,10 @@ pub(crate) struct IoPort {
     /// `array/shuffle` take their 32 bytes from it. Every other sealed operator still draws fresh entropy.
     pub(super) draws: Arc<Mutex<Option<rand_chacha::ChaCha20Rng>>>,
     /// `[runtime]` entities live in `memory` and are never a host ask, when the kernel is configured to own them.
-    pub(super) runtime_in_kernel: bool,
+    pub(super) runtime_in_kernel: std::sync::atomic::AtomicBool,
+    /// No host drives the kernel ([`Self::set_rows_in_kernel`]); with a source that holds rows, the kernel answers its row
+    /// asks itself. A fact of the kernel, never of the drive a step runs in, so a step and its replay make the same asks.
+    pub(super) rows_in_kernel: std::sync::atomic::AtomicBool,
     /// Entity -> why its driver could not ensure its declared indexes (EXEC-STORE-6).
     pub(super) index_failures: Arc<RwLock<HashMap<String, String>>>,
     pub(super) runtime_types: Arc<RwLock<HashSet<String>>>,
@@ -60,30 +73,90 @@ pub(crate) struct IoPort {
     pub(super) store_seq: Arc<std::sync::atomic::AtomicU64>,
     /// Where a sealed operator's fresh entropy comes from; never journaled.
     pub(super) entropy: Arc<dyn Fn() -> Result<[u8; 32], String> + Send + Sync>,
-    /// Who the step in flight asks for, read when a keyed ask is handed to the host ([`Self::host_key`]).
-    pub(super) call_scope: Option<CallScope>,
+    /// Whether a keyed ask is scoped to its step's owner when handed to the host ([`Self::host_key`]); a port outside a
+    /// kernel hands the host the program's key as it stands.
+    pub(super) scoped_keys: bool,
     /// Answers the `os/` asks made with no journal in flight ([`DirectOs`]).
     pub(super) direct_os: Arc<RwLock<Option<Arc<dyn DirectOs>>>>,
+    /// The answerer the driving host installed for its drive ([`Self::answer_now`]).
+    pub(super) now: Mutex<Option<NowCall>>,
 }
 
-/// The kernel's view of the step in flight a keyed ask belongs to: the session this thread entered and the trait and
-/// frame the step runs on (EXEC-QUEUE-10).
-pub(crate) struct CallScope {
-    pub(crate) sessions: Arc<RwLock<HashMap<orbital_core_base::sync::ThreadKey, Arc<str>>>>,
-    pub(crate) askers: Arc<RwLock<HashMap<orbital_core_base::sync::ThreadKey, Arc<str>>>>,
-    pub(crate) seam_threads: Arc<RwLock<std::collections::HashSet<orbital_core_base::sync::ThreadKey>>>,
-    pub(crate) step_site: Arc<RwLock<Option<(String, bool)>>>,
-    pub(crate) step_frame: Arc<RwLock<Option<String>>>,
+/// The answerer a driving host installs: an answer to an ask, or `None` when it cannot answer at once.
+pub type NowFn = dyn Fn(&IoRequest) -> Option<IoAnswer> + Send + Sync;
+
+/// Who answers: a host's closure, or the kernel itself ([`IoPort::answer_here`]) with the row check of its registry.
+#[derive(Clone)]
+pub(crate) enum NowCall {
+    Host(Arc<NowFn>),
+    Kernel(KernelRowChecks),
 }
 
-pub(super) struct Installed<'a> {
-    pub(super) port: &'a IoPort,
-    pub(super) _gate: MutexGuard<'a, ()>,
+/// The tables the kernel's own answerer checks the rows it answers against, shared with the kernel's registry.
+#[derive(Clone)]
+pub(crate) struct KernelRowChecks {
+    pub(crate) program: crate::kernel::program_snapshot::ProgramSlot,
+    /// The answerer stands for a guest with no host of its own: an ask that would start a guest kernel is refused unprovided, as a native dispatch into it is.
+    pub(crate) contained: bool,
 }
 
-impl Drop for Installed<'_> {
+/// An answerer installed on a port: a step gives it the asks no journal entry answers, at the ask point, and journals
+/// its answers. It is removed, and the one it replaced restored, when dropped.
+pub struct AnswerNow<'a> {
+    port: &'a IoPort,
+    previous: Option<NowCall>,
+    slot: NowSlot,
+}
+
+/// The call facts an ask is stamped with: its step's, else, outside any step, its run's ([`IoPort::view_in`]), else the
+/// port's own.
+pub(super) enum ScratchRef<'a> {
+    Step(&'a Scratch),
+    Run(&'a Arc<crate::kernel::run_scratch::RunScratch>),
+}
+
+impl std::ops::Deref for ScratchRef<'_> {
+    type Target = Scratch;
+    fn deref(&self) -> &Scratch {
+        match self {
+            ScratchRef::Step(scratch) => scratch,
+            ScratchRef::Run(run) => &run.outside,
+        }
+    }
+}
+
+/// Where a port keeps its installed answerer: on the scratch of the run that drives, so a drive's answerer answers only the
+/// asks of its own run; on the port itself for a port with no run, outside any kernel.
+enum NowSlot {
+    Port,
+    Run(Arc<crate::kernel::run_scratch::RunScratch>),
+}
+
+/// Whether answering `request` cannot start a dispatch on a kernel: rows, `os`, the clock, randomness, secrets and plain
+/// service calls. A guest, substrate, agent, `program/*` or any other ask goes down the park path.
+fn cannot_enter_a_kernel(request: &IoRequest) -> bool {
+    matches!(
+        request,
+        IoRequest::ReadRow { .. }
+            | IoRequest::ListRows { .. }
+            | IoRequest::QueryRows { .. }
+            | IoRequest::CreateRow { .. }
+            | IoRequest::WriteRow { .. }
+            | IoRequest::DeleteRow { .. }
+            | IoRequest::WriteRows { .. }
+            | IoRequest::CommitRows { .. }
+            | IoRequest::Os { .. }
+            | IoRequest::Clock
+            | IoRequest::Random { .. }
+            | IoRequest::Secret { .. }
+            | IoRequest::CallService { .. }
+    )
+}
+
+impl Drop for AnswerNow<'_> {
     fn drop(&mut self) {
-        *self.port.ledger.lock() = None;
+        let previous = self.previous.take();
+        self.port.with_now(&self.slot, |now| *now = previous);
     }
 }
 
@@ -93,22 +166,18 @@ impl IoPort {
         service: Option<Arc<dyn ServiceHandler>>,
         substrate: Option<Arc<dyn SubstrateHandler>>,
     ) -> Self {
-        Self {
+        Self::of(PortShared {
             source,
             service,
             substrate,
-            ledger: Mutex::new(None),
-            gate: Mutex::new(()),
-            site: Mutex::new(None),
-            verdict: Mutex::new(None),
-            deferred_call: Mutex::new(None),
-            substrate_key: Mutex::new(None),
+            outside: Scratch::default(),
             query_capabilities: Arc::default(),
             write_capabilities: Arc::default(),
             noticed: Arc::default(),
             clock: None,
             draws: Arc::default(),
-            runtime_in_kernel: false,
+            runtime_in_kernel: std::sync::atomic::AtomicBool::new(false),
+            rows_in_kernel: std::sync::atomic::AtomicBool::new(false),
             index_failures: Arc::default(),
             runtime_types: Arc::default(),
             memory: Arc::new(crate::entity_source::InMemoryEntityCache::new()),
@@ -117,42 +186,60 @@ impl IoPort {
             index_paths: Arc::default(),
             store_seq: Arc::default(),
             entropy: Arc::new(fresh_entropy),
-            call_scope: None,
+            scoped_keys: false,
             direct_os: Arc::default(),
+            now: Mutex::new(None),
+        })
+    }
+
+    fn of(shared: PortShared) -> Self {
+        Self { shared: Arc::new(shared), step: None, run: None }
+    }
+
+    /// The port configured while it is still the only view of its tables.
+    fn configured(&mut self) -> &mut PortShared {
+        Arc::get_mut(&mut self.shared).expect("a port is configured before any view of it is taken")
+    }
+
+    /// This port seen from the step `step` names (`None`: from outside any step). A step's asks go through the view of it;
+    /// they belong to the run its asker names, else to this view's run.
+    pub(crate) fn view(&self, step: Option<StepHandle>) -> IoPort {
+        let run = step.as_ref().and_then(Self::run_of).or_else(|| self.run.clone());
+        IoPort { shared: Arc::clone(&self.shared), step, run }
+    }
+
+    /// The run a step's asks belong to: the run its asker names.
+    #[cfg_attr(not(feature = "std"), allow(unused_variables))]
+    fn run_of(step: &StepHandle) -> Option<Arc<crate::kernel::run_scratch::RunScratch>> {
+        #[cfg(feature = "std")]
+        if let Some(context) = step.asker().context() {
+            return Some(Arc::clone(context.run_scratch()));
+        }
+        None
+    }
+
+    /// [`Self::view`] for a turn: the asks made outside a step, and the answerer, are the scratch of the run `run`.
+    pub(crate) fn view_in(&self, step: Option<StepHandle>, run: Arc<crate::kernel::run_scratch::RunScratch>) -> IoPort {
+        IoPort { shared: Arc::clone(&self.shared), step, run: Some(run) }
+    }
+
+    /// The step this view asks for.
+    pub(crate) fn step_handle(&self) -> Option<&StepHandle> {
+        self.step.as_ref()
+    }
+
+    /// The call facts of the step this view asks for, or of an ask outside any step.
+    pub(super) fn scratch(&self) -> ScratchRef<'_> {
+        match (&self.step, &self.run) {
+            (Some(step), _) => ScratchRef::Step(&step.0.scratch),
+            (None, Some(run)) => ScratchRef::Run(run),
+            (None, None) => ScratchRef::Step(&self.shared.outside),
         }
     }
 
-    /// The port of an owner kernel (EXEC-CONC-10): the step in flight, its journal and its call site are its own, and
-    /// every table is the parent's (the rows the kernel holds, its store bindings, its host's answerers), so an
-    /// owner reads and writes the same rows as every other owner, as Erlang processes share ETS tables.
-    pub(crate) fn owner_port(&self, call_scope: CallScope) -> Self {
-        Self {
-            source: Arc::clone(&self.source),
-            service: self.service.clone(),
-            substrate: self.substrate.clone(),
-            ledger: Mutex::new(None),
-            gate: Mutex::new(()),
-            site: Mutex::new(None),
-            verdict: Mutex::new(None),
-            deferred_call: Mutex::new(None),
-            substrate_key: Mutex::new(None),
-            query_capabilities: Arc::clone(&self.query_capabilities),
-            write_capabilities: Arc::clone(&self.write_capabilities),
-            noticed: Arc::clone(&self.noticed),
-            clock: self.clock.clone(),
-            draws: Arc::clone(&self.draws),
-            runtime_in_kernel: self.runtime_in_kernel,
-            index_failures: Arc::clone(&self.index_failures),
-            runtime_types: Arc::clone(&self.runtime_types),
-            memory: Arc::clone(&self.memory),
-            store_drivers: Arc::clone(&self.store_drivers),
-            collections: Arc::clone(&self.collections),
-            index_paths: Arc::clone(&self.index_paths),
-            store_seq: Arc::clone(&self.store_seq),
-            entropy: Arc::clone(&self.entropy),
-            call_scope: Some(call_scope),
-            direct_os: Arc::clone(&self.direct_os),
-        }
+    /// The step this view asks for, taken as the type the evaluator carries it as.
+    pub(crate) fn step_of(step: &dyn StepLedgerRef) -> Option<StepHandle> {
+        step.as_any().downcast_ref::<StepHandle>().cloned()
     }
 
     /// Answer the `os/` asks made with no journal in flight through `direct`; `None` leaves them unanswered.
@@ -161,31 +248,138 @@ impl IoPort {
     }
 
     /// Keyed asks name the kernel's step in flight to the host.
-    pub(crate) fn with_call_scope(mut self, scope: CallScope) -> Self {
-        self.call_scope = Some(scope);
+    pub(crate) fn with_scoped_keys(mut self) -> Self {
+        self.configured().scoped_keys = true;
         self
+    }
+
+    /// The session of the step this view asks for and the scratch of the run it asks in: the view's own turn run, else the
+    /// one minted with the step, so a step recorded on one thread and replayed on another keys its asks alike
+    /// (G-ORBITAL-CORE-319, G-ORBITAL-CORE-327). A view with no step
+    /// context has the program session and the run it was taken for, if any.
+    fn step_context(&self) -> (Option<Arc<str>>, Option<Arc<crate::kernel::run_scratch::RunScratch>>) {
+        #[cfg(feature = "std")]
+        if let Some(context) = self.step.as_ref().and_then(|step| step.asker().context()) {
+            return (context.naming_session(), self.run.clone().or_else(|| Some(Arc::clone(context.run_scratch()))));
+        }
+        (None, self.run.clone())
+    }
+
+    /// The trait and row the step in flight runs a transition of: the step's own stamp, else the run's scratch. The
+    /// singleton frame is the empty row: its reserved key holds a NUL a host thread name refuses, and a row id is never
+    /// empty (EXEC-STEP-1a), so no row reads as it.
+    fn step_site_of(&self, scratch: Option<&crate::kernel::run_scratch::RunScratch>) -> (String, String) {
+        let (trait_name, row) = match self.scratch().owner.lock().clone() {
+            Some(owner) => owner,
+            None => scratch
+                .map(|scratch| {
+                    (
+                        scratch.step_site.read().as_ref().map(|(name, _)| name.clone()).unwrap_or_default(),
+                        scratch.step_frame.read().clone().unwrap_or_default(),
+                    )
+                })
+                .unwrap_or_default(),
+        };
+        let row = if row == crate::process_result::RUNTIME_SINGLETON { String::new() } else { row };
+        (trait_name, row)
     }
 
     /// The key a keyed ask of the step in flight carries to the host ([`host_call_key`]); a port outside a kernel hands
     /// the host the program's key as it stands.
     pub(crate) fn host_key(&self, key: &str) -> String {
-        let Some(scope) = &self.call_scope else { return key.to_string() };
-        let thread = orbital_core_base::sync::current_thread();
-        // A program-session step a viewer asked for names that viewer (EXEC-DIST-9); a store driver's step names none.
-        let session = scope.sessions.read().get(&thread).cloned().or_else(|| {
-            (!scope.seam_threads.read().contains(&thread)).then(|| scope.askers.read().get(&thread).cloned()).flatten()
-        });
-        let trait_name = scope.step_site.read().as_ref().map(|(name, _)| name.clone()).unwrap_or_default();
-        // The singleton frame is the empty row: its reserved key holds a NUL a host thread name refuses, and a row id is
-        // never empty (EXEC-STEP-1a), so no row reads as it.
-        let row = scope.step_frame.read().clone().filter(|frame| frame != crate::process_result::RUNTIME_SINGLETON).unwrap_or_default();
+        if !self.scoped_keys {
+            return key.to_string();
+        }
+        let (session, run) = self.step_context();
+        let (trait_name, row) = self.step_site_of(run.as_deref());
         host_call_key(session.as_deref(), &trait_name, &row, key)
+    }
+
+    /// [`Self::host_key`] for a turn: the session and run it names, never the thread's.
+    pub(crate) fn host_key_in(&self, session: Option<&str>, run: &crate::kernel::run_scratch::RunScratch, key: &str) -> String {
+        let (trait_name, row) = self.step_site_of(Some(run));
+        host_call_key(session, &trait_name, &row, key)
+    }
+
+    /// The owner the step in flight runs for, in `session` and `run`, scoped as [`Self::host_key`] scopes its keys.
+    #[cfg(feature = "wire-drivers")]
+    pub(crate) fn step_owner_in(&self, session: Option<&str>, run: &crate::kernel::run_scratch::RunScratch) -> Option<OwnerLabel> {
+        let (trait_name, row) = self.step_site_of(Some(run));
+        if trait_name.is_empty() {
+            return None;
+        }
+        Some(OwnerLabel { session: session.map(Arc::from), trait_name, row })
+    }
+
+    /// The configured clock's time in epoch milliseconds, when the kernel has one ([`Self::clock`] reads it first).
+    #[cfg(feature = "wire-drivers")]
+    pub(crate) fn configured_now(&self) -> Option<i64> {
+        self.clock.as_ref().map(|clock| clock() as i64)
+    }
+
+    /// Whether this view asks for a resumable step, so its asks are journaled.
+    pub(crate) fn in_step(&self) -> bool {
+        self.step.is_some()
+    }
+
+    /// The ledger of the step this view asks for; `None` outside any step.
+    fn ledger(&self) -> Option<MutexGuard<'_, StepLedger>> {
+        self.step.as_ref().map(StepHandle::ledger)
+    }
+
+    /// An `os/` operation on a socket the kernel owns, journaled as the program asked it. With no answer yet it is the
+    /// step's one pending request, marked as a socket call: the dispatch hands it to the socket's connection actor and
+    /// journals the actor's answer, so the replayed step reads it and never reaches the socket again.
+    #[cfg(feature = "wire-drivers")]
+    pub(crate) fn socket_os(
+        &self,
+        op: OsOp,
+        args: &[Value],
+        key: Option<&str>,
+        principal: Option<&str>,
+        orbital: Option<&str>,
+        owner: Option<OwnerLabel>,
+    ) -> Result<Value, OsError> {
+        let request = IoRequest::Os {
+            op,
+            args: args.to_vec(),
+            key: key.map(str::to_string),
+            site: self.os_site(op, key),
+            principal: principal.map(str::to_string),
+            orbital: orbital.map(str::to_string),
+        };
+        let answer = match self.ask(|| request.clone()) {
+            Asked::Answer(answer) => answer,
+            Asked::Withheld => {
+                if let Some(mut ledger) = self.ledger() {
+                    if ledger.diverged.is_none() && ledger.pending.len() == 1 && ledger.pending[0] == request {
+                        ledger.socket_call = Some(SocketCall { owner });
+                    }
+                }
+                return Err(OsError::new(OsErrorKind::Io, self.withheld_error()));
+            }
+        };
+        match answer {
+            IoAnswer::Os(out) => out
+                .map(Secret::into_inner)
+                .and_then(|answer| orbital_core_base::os::answer_with_declared_bytes(op, answer)),
+            IoAnswer::ServiceDeferred => {
+                *self.scratch().verdict.lock() = Some(CallVerdict::Deferred);
+                *self.scratch().deferred_call.lock() = Some(DeferredCall { operator: op.name().to_string(), args: args.to_vec() });
+                Ok(Value::Null)
+            }
+            IoAnswer::ServiceCancelled => {
+                *self.scratch().verdict.lock() = Some(CallVerdict::Cancelled);
+                Err(OsError::new(OsErrorKind::Closed, CALL_CANCELLED))
+            }
+            _ => Err(OsError::new(OsErrorKind::Io, self.withheld_error())),
+        }
     }
 
     /// This port draws a sealed operator's entropy from `entropy`.
     #[cfg(test)]
     pub(crate) fn with_entropy(mut self, entropy: impl Fn() -> Result<[u8; 32], String> + Send + Sync + 'static) -> Self {
-        self.entropy = Arc::new(entropy);
+        self.configured().entropy = Arc::new(entropy);
         self
     }
 
@@ -200,8 +394,8 @@ impl IoPort {
     pub(crate) fn sealed(&self, op: &str, args: &[Value], compute: &mut dyn FnMut([u8; 32]) -> Value) -> Result<Value, String> {
         let request = IoRequest::Sealed { op: op.to_string(), args: args.to_vec() };
         let in_step = {
-            let mut slot = self.ledger.lock();
-            match slot.as_mut().filter(|ledger| ledger.thread == orbital_core_base::sync::current_thread()) {
+            let mut slot = self.ledger();
+            match slot.as_deref_mut() {
                 None => false,
                 Some(ledger) => {
                     if let Some(diverged) = &ledger.diverged {
@@ -244,28 +438,13 @@ impl IoPort {
         };
         let output = compute(entropy);
         if in_step {
-            if let Some(ledger) = self.ledger.lock().as_mut() {
+            if let Some(ledger) = self.ledger().as_deref_mut() {
                 ledger.journal.push(Exchange::new(request, IoAnswer::Sealed(Ok(output.clone()))));
                 let at = ledger.journal.len() - 1;
                 ledger.claimed.claim(at);
             }
         }
         Ok(output)
-    }
-
-    /// The create batch that writes `rows` of a store-bound `entity_type` through its driver; `None` when unbound.
-    pub(crate) fn store_seed(&self, entity_type: &str, rows: Vec<Value>) -> Option<StoreAsk> {
-        let driver = self.store_drivers.read().get(entity_type).cloned()?;
-        let ops = rows
-            .into_iter()
-            .map(|data| RowWriteOp::Create { entity_type: entity_type.to_string(), data })
-            .collect();
-        Some(StoreAsk {
-            driver,
-            key: self.next_store_key(),
-            request: IoRequest::WriteRows { batch: RowWriteBatch { ops, on_failure: RowWriteFailureMode::Stop } },
-            ensure: None,
-        })
     }
 
     /// The ask that sends the driver of `entity_type` its declared `indexes` and stored `fields`; `None` when unbound.
@@ -279,7 +458,7 @@ impl IoPort {
         Some(StoreAsk {
             driver,
             key: self.next_store_key(),
-            request: IoRequest::ListRows { entity_type: entity_type.to_string() },
+            request: IoRequest::ListRows { entity_type: entity_type.to_string(), collection: self.store_of(entity_type), limit: None },
             ensure: Some(EnsureIndexes { entity_type: entity_type.to_string(), indexes, fields }),
         })
     }
@@ -318,6 +497,22 @@ impl IoPort {
         self.collections.read().get(entity_type).cloned()
     }
 
+    /// The store `entity_type`'s rows live in, which every row ask names: its declared collection, else its name. The
+    /// kernel decides it once here; a host keys its storage by it (P-058 W19b-4).
+    pub(crate) fn store_of(&self, entity_type: &str) -> String {
+        self.collection_of(entity_type).unwrap_or_else(|| entity_type.to_string())
+    }
+
+    /// [`Self::store_of`] for each of `entity_types`.
+    pub(crate) fn stores_of<'a>(&self, entity_types: impl IntoIterator<Item = &'a str>) -> std::collections::BTreeMap<String, String> {
+        entity_types.into_iter().map(|entity| (entity.to_string(), self.store_of(entity))).collect()
+    }
+
+    /// [`Self::store_of`] for each entity `batch` writes.
+    pub(crate) fn stores_of_batch(&self, batch: &RowWriteBatch) -> std::collections::BTreeMap<String, String> {
+        self.stores_of(batch.ops.iter().map(RowWriteOp::entity_type))
+    }
+
     /// `data` for a create on a store-bound entity: a row naming no id is minted a UUID v4 drawn from the host's
     /// journaled randomness, so ids stay unique across restarts of a persistent store (EXEC-STEP-8, create versus
     /// upsert). A replay keeps the id its journaled create already carries, or re-reads the journaled draw.
@@ -326,7 +521,7 @@ impl IoPort {
             return Ok(std::borrow::Cow::Borrowed(data));
         };
         if !self.store_bound(entity_type)
-            || self.direct()
+            || !self.in_step()
             || fields.get("id").and_then(Value::as_str).is_some_and(|id| !id.is_empty())
         {
             return Ok(std::borrow::Cow::Borrowed(data));
@@ -342,10 +537,10 @@ impl IoPort {
 
     /// The id the next unclaimed journal entry already minted for this very create, when it is one.
     fn journaled_mint(&self, entity_type: &str, fields: &orbital_core_base::value::ValueMap) -> Option<String> {
-        let slot = self.ledger.lock();
-        let ledger = slot.as_ref()?;
+        let slot = self.ledger()?;
+        let ledger = &*slot;
         let next = (0..ledger.journal.len()).find(|i| !ledger.claimed.has(*i))?;
-        let IoRequest::WriteRows { batch } = &ledger.journal[next].request else {
+        let IoRequest::WriteRows { batch, .. } = &ledger.journal[next].request else {
             return None;
         };
         let [RowWriteOp::Create { entity_type: recorded, data: Value::Object(row) }] = batch.ops.as_slice() else {
@@ -372,9 +567,9 @@ impl IoPort {
         let drivers = self.store_drivers.read();
         match request {
             IoRequest::ReadRow { entity_type, .. }
-            | IoRequest::ListRows { entity_type }
+            | IoRequest::ListRows { entity_type, .. }
             | IoRequest::QueryRows { entity_type, .. } => drivers.get(entity_type).cloned(),
-            IoRequest::WriteRows { batch } => {
+            IoRequest::WriteRows { batch, .. } => {
                 let mut ops = batch.ops.iter().map(|op| drivers.get(op.entity_type()));
                 let first = ops.next()??;
                 ops.all(|d| d == Some(first)).then(|| first.clone())
@@ -393,34 +588,39 @@ impl IoPort {
         if !self.store_bound(entity_type) {
             return None;
         }
-        if self.direct() {
+        if !self.in_step() {
             return Some(Err(self.store_off_path(entity_type)));
         }
         let batch = RowWriteBatch { ops: vec![op()], on_failure: RowWriteFailureMode::Stop };
-        Some(match self.ask(|| IoRequest::WriteRows { batch }) {
+        let collections = self.stores_of_batch(&batch);
+        Some(match self.ask(|| IoRequest::WriteRows { batch, collections }) {
             Asked::Answer(IoAnswer::Wrote(outcomes)) => {
                 self.forget_reads(entity_type);
                 outcomes.and_then(|mut o| o.pop().ok_or_else(|| "the store driver answered a write with no outcome".to_string()))
             }
-            Asked::Direct | Asked::Answer(_) | Asked::Withheld => Err(self.withheld_error()),
+            Asked::Answer(_) | Asked::Withheld => Err(self.withheld_error()),
         })
     }
 
     /// Serve the rows of `[runtime]` entities from the kernel's own memory instead of asking the host.
-    pub(crate) fn with_runtime_rows(mut self, in_kernel: bool) -> Self {
-        self.runtime_in_kernel = in_kernel;
+    pub(crate) fn with_runtime_rows(self, in_kernel: bool) -> Self {
+        self.serve_runtime_rows(in_kernel);
         self
+    }
+
+    /// [`Self::with_runtime_rows`] for a port already built: a host that answers this kernel's I/O through its completion
+    /// sink turns it on whenever it attaches, whatever order the schema was registered in.
+    pub(crate) fn serve_runtime_rows(&self, in_kernel: bool) {
+        self.runtime_in_kernel.store(in_kernel, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// `entity_type` is a `[runtime]` entity: its rows live in the kernel when the kernel owns them.
     pub(crate) fn claim_runtime(&self, entity_type: &str) {
-        if self.runtime_in_kernel {
-            self.runtime_types.write().insert(entity_type.to_string());
-        }
+        self.runtime_types.write().insert(entity_type.to_string());
     }
 
     pub(super) fn local(&self, entity_type: &str) -> bool {
-        self.runtime_in_kernel && self.runtime_types.read().contains(entity_type)
+        self.runtime_in_kernel.load(std::sync::atomic::Ordering::Relaxed) && self.runtime_types.read().contains(entity_type)
     }
 
     /// Where the rows of `entity_type` are read and written when no resumable step is in flight.
@@ -434,13 +634,13 @@ impl IoPort {
 
     /// The entity a row request addresses, when it is one a kernel-owned `[runtime]` entity answers itself.
     pub(super) fn local_entity<'r>(&self, request: &'r IoRequest) -> Option<&'r str> {
-        if let IoRequest::WriteRows { batch } = request {
+        if let IoRequest::WriteRows { batch, .. } = request {
             let first = batch.ops.first()?.entity_type();
             return batch.ops.iter().all(|op| self.local(op.entity_type())).then_some(first);
         }
         let entity = match request {
             IoRequest::ReadRow { entity_type, .. }
-            | IoRequest::ListRows { entity_type }
+            | IoRequest::ListRows { entity_type, .. }
             | IoRequest::QueryRows { entity_type, .. }
             | IoRequest::CreateRow { entity_type, .. }
             | IoRequest::WriteRow { entity_type, .. }
@@ -452,7 +652,7 @@ impl IoPort {
 
     /// This port reads time from `clock`, the kernel's configured dispatch clock (`KernelConfig.clock`).
     pub(crate) fn with_clock(mut self, clock: Option<crate::config::DispatchClock>) -> Self {
-        self.clock = clock;
+        self.configured().clock = clock;
         self
     }
 
@@ -499,32 +699,129 @@ impl IoPort {
         }
     }
 
-    /// Whether I/O right now goes straight to the host handlers (no resumable step in flight on this thread).
-    pub(super) fn direct(&self) -> bool {
-        match self.ledger.lock().as_ref() {
-            None => true,
-            Some(ledger) => ledger.thread != orbital_core_base::sync::current_thread(),
+    /// Install `answer` for the steps this port's views run, until the guard drops: a port with no run answers here.
+    #[cfg(test)]
+    pub(crate) fn answer_now(&self, answer: Arc<NowFn>) -> AnswerNow<'_> {
+        self.install_now(self.now_slot(), NowCall::Host(answer))
+    }
+
+    /// Install `answer` on the scratch of `run`: the asks of the views [`Self::view_in`] gave that run's turns.
+    pub(crate) fn answer_now_in(&self, run: Arc<crate::kernel::run_scratch::RunScratch>, answer: Arc<NowFn>) -> AnswerNow<'_> {
+        self.install_now(NowSlot::Run(run), NowCall::Host(answer))
+    }
+
+    /// Install the kernel's own answerer ([`Self::answer_here`]) on the scratch of `run`, until the guard drops. Every
+    /// answer passes the row check of `checks`, as a resumed reply does.
+    pub(crate) fn answer_kernel_in(&self, run: Arc<crate::kernel::run_scratch::RunScratch>, checks: KernelRowChecks) -> AnswerNow<'_> {
+        self.install_now(NowSlot::Run(run), NowCall::Kernel(checks))
+    }
+
+    fn install_now(&self, slot: NowSlot, call: NowCall) -> AnswerNow<'_> {
+        let previous = self.with_now(&slot, |now| now.replace(call));
+        AnswerNow { port: self, previous, slot }
+    }
+
+    fn now_slot(&self) -> NowSlot {
+        match &self.run {
+            Some(run) => NowSlot::Run(Arc::clone(run)),
+            None => NowSlot::Port,
+        }
+    }
+
+    fn with_now<R>(&self, slot: &NowSlot, f: impl FnOnce(&mut Option<NowCall>) -> R) -> R {
+        match slot {
+            NowSlot::Port => f(&mut self.now.lock()),
+            NowSlot::Run(scratch) => f(&mut scratch.answerer.lock()),
+        }
+    }
+
+    /// Whether the kernel's own answerer is installed: it answers from the port's source, so the source's own query and
+    /// batch writes are used where the host declared no capabilities.
+    pub(crate) fn kernel_answers(&self) -> bool {
+        self.rows_in_kernel.load(std::sync::atomic::Ordering::Relaxed) && self.source.holds_rows()
+    }
+
+    pub(crate) fn set_rows_in_kernel(&self, in_kernel: bool) {
+        self.rows_in_kernel.store(in_kernel, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn now_installed(&self) -> bool {
+        self.with_now(&self.now_slot(), |now| now.is_some())
+    }
+
+    /// The installed answerer's answer to `request`, or `None` when none is installed, the ask is of a kind that can start
+    /// a dispatch (it parks instead), the answerer cannot answer at once, or its answer is not the kind the request calls
+    /// for. The answerer is out of the port while it answers, so the I/O it makes goes to the host handlers.
+    fn answer_installed(&self, request: &IoRequest) -> Option<IoAnswer> {
+        if self.contained_guest_ask(request) {
+            return Some(super::hosts::unprovided_answer(request));
+        }
+        if !cannot_enter_a_kernel(request) || self.local_entity(request).is_some() {
+            return None;
+        }
+        let slot = self.now_slot();
+        let installed = self.with_now(&slot, Option::take)?;
+        let answered = match &installed {
+            NowCall::Host(call) => call(request),
+            // A host's port asks are its host's, never the kernel's answerer's (EXEC-BOUND); an `os/` ask the kernel's
+            // own direct answerer takes (a held `gpu/` ask) is the one exception.
+            NowCall::Kernel(_) if matches!(request, IoRequest::CallService { .. }) && self.service.as_ref().is_some_and(|service| service.answered_by_host()) => None,
+            NowCall::Kernel(_) if super::hosts::is_port_ask(request) => match request {
+                IoRequest::Os { .. } => {
+                    let direct = self.direct_os.read().clone();
+                    direct.and_then(|direct| direct.ask(request.clone(), self.scratch().site.lock().clone()))
+                }
+                _ => None,
+            },
+            NowCall::Kernel(checks) => {
+                let program = Arc::clone(&checks.program.read());
+                let check = crate::kernel::row_intake::RowCheck { program: &program };
+                Some(check.checked_answer(request, self.answer_here(request)))
+            }
+        };
+        self.with_now(&slot, |now| *now = Some(installed));
+        answered.filter(|answer| answer.answers(request))
+    }
+
+    /// Whether `request` starts a guest kernel while the installed answerer is a host-less guest's own: no host starts one, so it ends unprovided instead of parking.
+    fn contained_guest_ask(&self, request: &IoRequest) -> bool {
+        matches!(request, IoRequest::Guest { .. } | IoRequest::GuestWork { .. })
+            && self.with_now(&self.now_slot(), |now| matches!(now, Some(NowCall::Kernel(checks)) if checks.contained))
+    }
+
+    /// Whether a row ask is the port's own to answer from its source: this view asks for no step and no answerer is
+    /// installed.
+    pub(super) fn at_hand(&self) -> bool {
+        !self.in_step() && !self.now_installed()
+    }
+
+    /// Stamp the trait and row whose transition the step `step` runs while its effects run; `None` clears it.
+    pub(crate) fn stamp_step_owner(step: &dyn orbital_core_eval::evaluator::context::StepLedgerRef, owner: Option<(&str, &str)>) {
+        if let Some(step) = Self::step_of(step) {
+            *step.0.scratch.owner.lock() = owner.map(|(trait_name, row)| (trait_name.to_string(), row.to_string()));
         }
     }
 
     /// Stamp `site` on the `call-service` made while it is set.
     pub(crate) fn set_call_site(&self, site: Option<CallSite>) {
-        *self.site.lock() = site;
-        *self.verdict.lock() = None;
-        *self.substrate_key.lock() = None;
+        let scratch = self.scratch();
+        *scratch.site.lock() = site;
+        *scratch.verdict.lock() = None;
+        *scratch.substrate_key.lock() = None;
     }
 
     /// Stamp `site` and `key` on the substrate op run while they are set.
     pub(crate) fn set_substrate_call(&self, site: Option<CallSite>, key: Option<String>) {
-        *self.site.lock() = site;
-        *self.verdict.lock() = None;
-        *self.substrate_key.lock() = key;
+        let scratch = self.scratch();
+        *scratch.site.lock() = site;
+        *scratch.verdict.lock() = None;
+        *scratch.substrate_key.lock() = key;
     }
 
     /// A keyed substrate op with a declared route: the key and site its ask carries, else neither.
     pub(super) fn substrate_site(&self) -> (Option<String>, Option<CallSite>) {
-        let key = self.substrate_key.lock().clone();
-        let site = self.site.lock().clone().filter(|site| {
+        let key = self.scratch().substrate_key.lock().clone();
+        let site = self.scratch().site.lock().clone().filter(|site| {
             site.emit.success.is_some() || site.emit.failure.is_some() || site.emit.on_message.is_some()
         });
         match (key, site) {
@@ -533,14 +830,19 @@ impl IoPort {
         }
     }
 
+    /// Whether the host deferred the call in hand: its answer arrives later, as the call site's keyed completion.
+    pub(crate) fn call_deferred(&self) -> bool {
+        *self.scratch().verdict.lock() == Some(CallVerdict::Deferred)
+    }
+
     /// How the host settled the last `call-service`, when not by a result or an error.
     pub(crate) fn take_call_verdict(&self) -> Option<CallVerdict> {
-        self.verdict.lock().take()
+        self.scratch().verdict.lock().take()
     }
 
     /// The ask the host deferred (operator and evaluated arguments), once.
     pub(crate) fn take_deferred_call(&self) -> Option<DeferredCall> {
-        self.deferred_call.lock().take()
+        self.scratch().deferred_call.lock().take()
     }
 
     pub(crate) fn has_service(&self) -> bool {
@@ -551,157 +853,110 @@ impl IoPort {
         self.substrate.is_some()
     }
 
-    /// Whether the step in flight on this thread has asked for I/O it has no answer for yet, or
+    /// What the substrate host keeps outside this kernel (EXEC-COST-2).
+    pub(crate) fn substrate_held(&self) -> u64 {
+        self.substrate.as_ref().map_or(0, |substrate| substrate.held_bytes())
+    }
+
+    /// Whether the step this view asks for has asked for I/O it has no answer for yet, or
     /// diverged from its record: the step's result is garbage and must be rolled back.
     pub(crate) fn suspended(&self) -> bool {
-        self.ledger.lock().as_ref().is_some_and(|l| {
-            l.thread == orbital_core_base::sync::current_thread()
-                && (!l.pending.is_empty() || !l.store_asks.is_empty() || l.diverged.is_some())
-        })
+        self.ledger().is_some_and(|l| !l.pending.is_empty() || !l.store_asks.is_empty() || l.diverged.is_some())
     }
 
-    /// Whether this thread runs a step under a journal, whose replay must read what its first attempt read.
-    pub(crate) fn in_step(&self) -> bool {
-        self.ledger.lock().as_ref().is_some_and(|l| l.thread == orbital_core_base::sync::current_thread())
-    }
-
-    /// How many journal entries, in order from the first, the step in flight has claimed; 0 outside a step.
+    /// How many journal entries, in order from the first, the step this view asks for has claimed; 0 outside a step.
     pub(crate) fn claimed_prefix(&self) -> usize {
-        self.ledger
-            .lock()
-            .as_ref()
-            .filter(|ledger| ledger.thread == orbital_core_base::sync::current_thread())
-            .map_or(0, |ledger| ledger.claimed.prefix)
+        self.ledger().map_or(0, |ledger| ledger.claimed.prefix)
     }
 
     /// The error of an ask the step could not have answered: the divergence from the journal when the replay asked
     /// differently than it recorded, else [`AWAITING_HOST`].
     pub(crate) fn withheld_error(&self) -> String {
-        self.ledger
-            .lock()
-            .as_ref()
-            .filter(|l| l.thread == orbital_core_base::sync::current_thread())
+        self.ledger()
             .and_then(|l| l.diverged.as_ref().map(ToString::to_string))
             .unwrap_or_else(|| AWAITING_HOST.to_string())
     }
 
-    /// Whether the step in flight is waiting on host or store answers, and has not diverged from its record.
+    /// Whether the step this view asks for is waiting on host or store answers, and has not diverged from its record.
     pub(crate) fn awaiting_host(&self) -> bool {
-        self.ledger.lock().as_ref().is_some_and(|l| {
-            l.thread == orbital_core_base::sync::current_thread()
-                && l.diverged.is_none()
-                && (!l.pending.is_empty() || !l.store_asks.is_empty())
-        })
+        self.ledger().is_some_and(|l| l.diverged.is_none() && (!l.pending.is_empty() || !l.store_asks.is_empty()))
     }
 
-    /// Run `step` with `journal` as the answers its I/O is served from. Steps from different threads
-    /// take turns; I/O from threads that are not running a step goes straight to the host handlers.
+    /// Run `step` with `journal` as the answers its I/O is served from. The step gets the view of this port that names
+    /// its own ledger: what it asks through the view is journaled into the step, what it asks any other way is not.
     pub(crate) fn run_step<R>(
         &self,
         journal: Vec<Exchange>,
-        step: impl FnOnce() -> R,
+        step: impl FnOnce(&IoPort) -> R,
     ) -> (R, StepEnd) {
-        self.run_step_reading(journal, Arc::default(), step)
+        self.run_step_reading(journal, Reads::default(), step)
     }
 
     /// [`Self::run_step`] with the rows the dispatch has already read: the step reads them without asking.
     pub(crate) fn run_step_reading<R>(
         &self,
         journal: Vec<Exchange>,
-        reads: Arc<ReadCache>,
-        step: impl FnOnce() -> R,
+        reads: Reads,
+        step: impl FnOnce(&IoPort) -> R,
     ) -> (R, StepEnd) {
-        let gate = self.gate.lock();
-        *self.ledger.lock() = Some(StepLedger {
-            thread: orbital_core_base::sync::current_thread(),
-            claimed: Claimed::default(),
-            reads_at_start: reads.clone(),
-            reads,
-            journal,
-            pending: Asks::new(),
-            store_asks: Vec::new(),
-            keys: HashSet::new(),
-            blocked: false,
-            diverged: None,
-        });
-        let installed = Installed {
-            port: self,
-            _gate: gate,
-        };
-        let result = step();
-        let ledger = installed.port.ledger.lock().take();
-        drop(installed);
-        let end = match ledger {
-            Some(l) => StepEnd {
-                reads: if l.pending.is_empty() && l.store_asks.is_empty() && l.diverged.is_none() {
-                    l.reads
-                } else {
-                    l.reads_at_start
-                },
-                journal: l.journal,
-                pending: l.pending,
-                store_asks: l.store_asks,
-                diverged: l.diverged,
-            },
-            None => StepEnd {
-                reads: Arc::default(),
-                journal: Vec::new(),
-                pending: Asks::new(),
-                store_asks: Vec::new(),
-                diverged: None,
-            },
-        };
-        (result, end)
+        self.run_step_as(journal, reads, Asker::default(), step)
     }
 
-    /// The row the dispatch already read from the host, when the step in flight may answer from it.
+    /// [`Self::run_step_reading`] for a step that works for `asker`: every ask it makes carries it.
+    pub(crate) fn run_step_as<R>(
+        &self,
+        journal: Vec<Exchange>,
+        reads: Reads,
+        asker: Asker,
+        step: impl FnOnce(&IoPort) -> R,
+    ) -> (R, StepEnd) {
+        let handle = StepHandle::mint(journal, reads, asker);
+        let result = step(&self.view(Some(handle.clone())));
+        (result, handle.finish())
+    }
+
+    /// Who the step this view asks for works for; outside a step, the program session.
+    pub(super) fn asker(&self) -> Asker {
+        self.step.as_ref().map(|step| step.asker().clone()).unwrap_or_default()
+    }
+
+    /// The row the dispatch already read from the host, when the step this view asks for may answer from it.
     pub(super) fn read_before(&self, entity_type: &str, id: &str) -> Option<Option<Arc<Value>>> {
-        let slot = self.ledger.lock();
-        let ledger = slot.as_ref()?;
-        if ledger.thread != orbital_core_base::sync::current_thread() || ledger.blocked || ledger.diverged.is_some() {
+        let ledger = self.ledger()?;
+        if ledger.blocked || ledger.diverged.is_some() {
             return None;
         }
-        ledger.reads.get(&(entity_type.to_string(), id.to_string())).cloned()
+        ledger.reads.lookup(entity_type, id)
     }
 
     pub(super) fn remember_read(&self, entity_type: &str, id: &str, row: Option<Arc<Value>>) {
         if self.local(entity_type) {
             return;
         }
-        if let Some(ledger) = self.ledger.lock().as_mut() {
-            if ledger.thread == orbital_core_base::sync::current_thread() {
-                Arc::make_mut(&mut ledger.reads).insert((entity_type.to_string(), id.to_string()), row);
-            }
+        if let Some(mut ledger) = self.ledger() {
+            ledger.reads.remember(entity_type, id, row);
         }
     }
 
     /// The kernel wrote `entity_type`: what the dispatch read of it is no longer what the host holds.
     pub(super) fn forget_reads(&self, entity_type: &str) {
-        if let Some(ledger) = self.ledger.lock().as_mut() {
-            if ledger.thread == orbital_core_base::sync::current_thread() && ledger.reads.keys().any(|(t, _)| t == entity_type) {
-                Arc::make_mut(&mut ledger.reads).retain(|(t, _), _| t != entity_type);
-            }
+        if let Some(mut ledger) = self.ledger() {
+            ledger.reads.forget(entity_type);
         }
     }
 
     /// Serve `request` from the journal, or record it. A keyed `call-service` is matched to its recorded
     /// answer by key and, with no answer yet, is recorded as one more pending request while the call
     /// returns the deferred value, so the step goes on and a later keyed call is asked in the same step.
-    /// Every other ask is matched to the first unclaimed journal entry and, with no answer yet, is the
-    /// step's one pending request; any further ask of that kind is withheld unrecorded.
+    /// Every other ask is matched to the first unclaimed journal entry and, with no answer yet, is answered at the
+    /// ask point by the answerer the driver installed ([`Self::answer_now`]) and journaled while the step goes on, or
+    /// else is the step's one pending request; any further ask of that kind is withheld unrecorded.
     pub(super) fn ask(&self, request: impl FnOnce() -> IoRequest) -> Asked {
-        let mut slot = self.ledger.lock();
-        let direct = match slot.as_ref() {
-            None => true,
-            Some(ledger) => ledger.thread != orbital_core_base::sync::current_thread(),
+        let Some(step) = &self.step else {
+            return Asked::Answer(self.answer_outside_a_step(&request()));
         };
-        if direct {
-            drop(slot);
-            return self.direct_ask(request);
-        }
-        let Some(ledger) = slot.as_mut() else {
-            return Asked::Direct;
-        };
+        let mut slot = step.ledger();
+        let ledger = &mut *slot;
         if ledger.diverged.is_some() || (ledger.blocked && ledger.claimed.covers(ledger.journal.len())) {
             return Asked::Withheld;
         }
@@ -737,6 +992,29 @@ impl IoPort {
             ledger.blocked = true;
             return Asked::Withheld;
         }
+        if at.is_none()
+            && keyed.is_none()
+            && !ledger.blocked
+            && ledger.pending.is_empty()
+            && ledger.store_asks.is_empty()
+            && self.local_entity(&request).is_none()
+            && self.now_installed()
+        {
+            drop(slot);
+            let answered = self.answer_installed(&request);
+            slot = step.ledger();
+            if let Some(answer) = answered {
+                let ledger = &mut *slot;
+                if ledger.journal.capacity() == 0 {
+                    ledger.journal.reserve_exact(2);
+                }
+                ledger.journal.push(Exchange::new(request, answer.clone()));
+                let at = ledger.journal.len() - 1;
+                ledger.claimed.claim(at);
+                return Asked::Answer(answer);
+            }
+        }
+        let ledger = &mut *slot;
         match at {
             Some(i) => {
                 let recorded = &ledger.journal[i];
@@ -753,7 +1031,7 @@ impl IoPort {
                 }
             }
             None if !ledger.blocked && self.local_entity(&request).is_some() => {
-                let answer = BlockingHost { source: &*self.memory, service: None, substrate: None }.answer(&request);
+                let answer = self.answer_local(&request);
                 ledger.journal.push(Exchange::new(request, answer.clone()));
                 let at = ledger.journal.len() - 1;
                 ledger.claimed.claim(at);
@@ -773,6 +1051,11 @@ impl IoPort {
         }
     }
 
+    /// The kernel's own answer to a row ask on an entity it holds itself.
+    fn answer_local(&self, request: &IoRequest) -> IoAnswer {
+        BlockingHost { source: &*self.memory, service: None, substrate: None }.answer(request)
+    }
+
     /// The failed answer of a row ask on an entity whose declared indexes the driver could not ensure.
     pub(super) fn index_failure_answer(&self, request: &IoRequest) -> Option<IoAnswer> {
         let failures = self.index_failures.read();
@@ -783,22 +1066,51 @@ impl IoPort {
         crate::store_driver::failed_answer(request, message.clone())
     }
 
-    /// An ask with no step in flight runs in place, except a row ask on a store-bound entity, which fails.
-    pub(super) fn direct_ask(&self, request: impl FnOnce() -> IoRequest) -> Asked {
-        if self.store_drivers.read().is_empty() {
-            return Asked::Direct;
+    /// An ask with no step in flight is answered in place: by the answerer installed on the port when it answers, else
+    /// by the port's own source, service, substrate and `os` answerer, except a row ask on a store-bound entity, which fails.
+    fn answer_outside_a_step(&self, request: &IoRequest) -> IoAnswer {
+        if let Some(entity) = request_entity(request).filter(|entity| self.store_bound(entity)) {
+            if let Some(answer) = crate::store_driver::failed_answer(request, self.store_off_path(entity)) {
+                return answer;
+            }
         }
-        let request = request();
-        let Some(entity) = request_entity(&request) else {
-            return Asked::Direct;
+        match self.answer_installed(request) {
+            Some(answer) => answer,
+            None => self.answer_here(request),
+        }
+    }
+
+    /// The kernel's own answer to `request`: its source for rows, its service and substrate handlers, its `os` answerer,
+    /// its clock; every other ask is [`BlockingHost::answer_at`]'s, so a kernel and a blocking host answer one way. What a
+    /// dispatch started by a host that serves no asks of its own is answered with.
+    pub(crate) fn answer_here(&self, request: &IoRequest) -> IoAnswer {
+        if let Some(entity) = request_entity(request).filter(|entity| self.store_bound(entity)) {
+            if let Some(answer) = crate::store_driver::failed_answer(request, self.store_off_path(entity)) {
+                return answer;
+            }
+        }
+        let own = |source: &dyn EntitySource| {
+            BlockingHost { source, service: self.service.clone(), substrate: self.substrate.as_deref() }.answer_at(self.clock.as_ref(), request)
         };
-        if !self.store_bound(entity) {
-            return Asked::Direct;
-        }
-        let message = self.store_off_path(entity);
-        match crate::store_driver::failed_answer(&request, message) {
-            Some(answer) => Asked::Answer(answer),
-            None => Asked::Direct,
+        match request {
+            IoRequest::ReadRow { .. }
+            | IoRequest::ListRows { .. }
+            | IoRequest::QueryRows { .. }
+            | IoRequest::CreateRow { .. }
+            | IoRequest::WriteRow { .. }
+            | IoRequest::DeleteRow { .. }
+            | IoRequest::WriteRows { .. }
+            | IoRequest::CommitRows { .. } => match request_entity(request) {
+                Some(entity) => own(self.source_for(entity)),
+                None => own(self.source.as_ref()),
+            },
+            IoRequest::Os { .. } => {
+                let direct = self.direct_os.read().clone();
+                direct
+                    .and_then(|direct| direct.ask(request.clone(), self.scratch().site.lock().clone()))
+                    .unwrap_or_else(|| IoAnswer::Os(Err(OsError::new(OsErrorKind::Unsupported, super::hosts::unprovided(request).message))))
+            }
+            _ => own(self.source.as_ref()),
         }
     }
 
@@ -806,14 +1118,10 @@ impl IoPort {
     /// `false` when the step has no such pending call (or can no longer trust its own state); the cancel is
     /// then an ask of its own.
     pub(super) fn withdraw_pending_call(&self, key: &str) -> bool {
-        let mut slot = self.ledger.lock();
-        let Some(ledger) = slot.as_mut() else {
+        let Some(mut ledger) = self.ledger() else {
             return false;
         };
-        if ledger.thread != orbital_core_base::sync::current_thread()
-            || ledger.blocked
-            || ledger.diverged.is_some()
-        {
+        if ledger.blocked || ledger.diverged.is_some() {
             return false;
         }
         let Some(at) = ledger.pending.iter().position(|pending| {
@@ -835,4 +1143,50 @@ fn uuid_v4(raw: &[u8]) -> Result<String, String> {
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     let hex = orbital_core_base::codec::hex(&bytes);
     Ok(format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scoped_port() -> IoPort {
+        IoPort::new(Arc::new(HostAnswered), None, None).with_scoped_keys()
+    }
+
+    fn scheduler_run() -> Arc<crate::kernel::run_scratch::RunScratch> {
+        let run = Arc::new(crate::kernel::run_scratch::RunScratch::default());
+        *run.step_site.write() = Some(("Worker".to_string(), false));
+        run
+    }
+
+    fn step() -> StepHandle {
+        StepHandle::mint(Vec::new(), Reads::default(), Asker::default())
+    }
+
+    #[test]
+    fn a_keyed_os_ask_on_a_scheduler_place_keys_alike_through_the_thread_and_the_explicit_run() {
+        let port = scoped_port();
+        let run = scheduler_run();
+        let view = port.view_in(Some(step()), Arc::clone(&run));
+        assert_eq!(view.host_key("list"), view.host_key_in(None, &run, "list"));
+        assert_eq!(view.host_key_in(None, &run, "list"), host_call_key(None, "Worker", "", "list"));
+    }
+
+    #[test]
+    fn control_a_view_with_no_run_has_no_site_to_key_on() {
+        let port = scoped_port();
+        let view = port.view(Some(step()));
+        assert_eq!(view.host_key("list"), host_call_key(None, "", "", "list"));
+    }
+
+    #[test]
+    fn control_a_step_with_an_owner_stamp_keys_alike_through_both() {
+        let port = scoped_port();
+        let run = scheduler_run();
+        let step = step();
+        IoPort::stamp_step_owner(&step, Some(("Owner", "r1")));
+        let view = port.view(Some(step));
+        assert_eq!(view.host_key("list"), view.host_key_in(None, &run, "list"));
+        assert_eq!(view.host_key("list"), host_call_key(None, "Owner", "r1", "list"));
+    }
 }

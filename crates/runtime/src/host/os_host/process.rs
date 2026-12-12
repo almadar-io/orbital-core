@@ -4,6 +4,7 @@ use std::prelude::v1::*;
 
 use super::args::{arg_bytes, arg_i64, arg_opt, arg_str, bytes_value, denied};
 use super::fs::FdEntry;
+use super::supervise::Exit;
 use super::OsHost;
 use crate::resumable::CallSite;
 use orbital_core_base::os::{OsError, OsErrorKind, OsOp};
@@ -17,15 +18,41 @@ use std::sync::Arc;
 
 const STDIN_CAP: usize = 64 * 1024;
 const STDIN_CHUNK: usize = 8 * 1024;
+const STDIN_LINE: i64 = 0;
 
 /// Children this program spawned, by pid, and the program's environment overlay (`None` = unset).
 #[derive(Default)]
 pub struct ProcTable {
     pub(super) children: Arc<Mutex<HashMap<i64, std::process::Child>>>,
     pub(super) env: Mutex<HashMap<String, Option<String>>>,
+    outliving: Mutex<BTreeSet<i64>>,
+    /// Bytes a cancelled keyed `os/stdin-read` had already consumed, handed to the next stdin read.
+    pub(super) stdin_kept: Arc<Mutex<Vec<u8>>>,
+    /// The stdin reads in the order they were asked: a read starts only once the earlier ones have kept their bytes.
+    pub(super) stdin_reads: super::read_gate::ReadGate,
+}
+
+impl Drop for ProcTable {
+    fn drop(&mut self) {
+        let outliving = self.outliving.lock().clone();
+        let mut children = self.children.lock();
+        for (pid, child) in children.iter_mut() {
+            if !outliving.contains(pid) {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
 }
 
 impl ProcTable {
+    /// Free the zombie of every child that already exited; its status stays in the table for `os/wait`.
+    pub(super) fn reap_exited(&self) {
+        for child in self.children.lock().values_mut() {
+            let _ = child.try_wait();
+        }
+    }
+
     pub(super) fn clear(&self) {
         let mut children = self.children.lock();
         for child in children.values_mut() {
@@ -34,6 +61,7 @@ impl ProcTable {
         }
         children.clear();
         self.env.lock().clear();
+        self.stdin_kept.lock().clear();
     }
 }
 
@@ -331,6 +359,10 @@ fn spawn(args: &[Value], host: &OsHost<'_>) -> Result<Value, OsError> {
             number(fds.insert(FdEntry::ChildStderr(Arc::new(super::fs::ReadPipe::new(s))))),
         ));
     }
+    if detached {
+        host.handles.process.outliving.lock().insert(pid);
+    }
+    host.handles.process.reap_exited();
     host.handles.process.children.lock().insert(pid, child);
     Ok(object(fields))
 }
@@ -351,6 +383,9 @@ fn await_exit(pid: i64) -> std::io::Result<()> {
             return Ok(());
         }
         let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::ECHILD) {
+            return Ok(());
+        }
         if e.kind() != std::io::ErrorKind::Interrupted {
             return Err(e);
         }
@@ -425,18 +460,27 @@ pub(super) fn wait_later(
         return Err(invalid(op, format!("key {key} already has a completion pending")));
     };
     let (key, site) = (key.to_string(), site.clone());
+    let gave_up = {
+        let (completions, key, site) = (completions.clone(), key.clone(), site.clone());
+        move || {
+            if completions.claim_current(&key, lease) {
+                completions.deliver(&key, &site, Err(err(OsErrorKind::Crashed, op, format!("the exit watcher of pid {pid} crashed too often and was given up on"))));
+            }
+        }
+    };
     let watcher = {
         let (completions, key) = (completions.clone(), key.clone());
-        std::thread::Builder::new()
-            .name(format!("os-wait-{pid}"))
-            .spawn(move || {
+        super::supervise::spawn(
+            format!("os-wait-{pid}"),
+            move || {
                 let awaited = await_exit(pid).map_err(|e| io_error(op, &e));
-                if !completions.claim_current(&key, lease) {
-                    return;
+                if completions.claim_current(&key, lease) {
+                    completions.deliver(&key, &site, awaited.and_then(|()| reap(pid, &table)));
                 }
-                let outcome = awaited.and_then(|()| reap(pid, &table));
-                completions.deliver(&key, &site, outcome);
-            })
+                Exit::Done
+            },
+            gave_up,
+        )
     };
     watcher.map(drop).map_err(|e| {
         completions.cancel_current(&key, lease);
@@ -736,22 +780,46 @@ fn stdin_count(args: &[Value], host: &OsHost<'_>) -> Result<usize, OsError> {
 /// `os/stdin-read` answered in place: one read of at most `count` bytes, `{ data, eof }`.
 fn stdin_read(args: &[Value], host: &OsHost<'_>) -> Result<Value, OsError> {
     let count = stdin_count(args, host)?;
-    read_once(&mut std::io::stdin().lock(), count)
+    let turn = host.handles.process.stdin_reads.ticket(STDIN_LINE);
+    turn.wait();
+    read_kept_or(&host.handles.process.stdin_kept, count, &mut std::io::stdin().lock()).0
 }
 
 fn read_once(reader: &mut impl Read, count: usize) -> Result<Value, OsError> {
+    read_bytes_once(reader, count).map(|buf| stdin_reply(&buf))
+}
+
+fn stdin_reply(buf: &[u8]) -> Value {
+    object(vec![("data", bytes_value(buf)), ("eof", Value::Bool(buf.is_empty()))])
+}
+
+fn read_bytes_once(reader: &mut impl Read, count: usize) -> Result<Vec<u8>, OsError> {
     let mut buf = vec![0u8; count.min(STDIN_CAP)];
     loop {
         match reader.read(&mut buf) {
             Ok(n) => {
-                return Ok(object(vec![
-                    ("data", bytes_value(&buf[..n])),
-                    ("eof", Value::Bool(n == 0)),
-                ]))
+                buf.truncate(n);
+                return Ok(buf);
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => return Err(io_error(OsOp::StdinRead, &e)),
         }
+    }
+}
+
+/// The bytes a cancelled read left with stdin come first; the reader is read only when none are kept.
+fn read_kept_or(kept: &Mutex<Vec<u8>>, count: usize, reader: &mut impl Read) -> (Result<Value, OsError>, Vec<u8>) {
+    {
+        let mut held = kept.lock();
+        if !held.is_empty() {
+            let take = count.min(STDIN_CAP).min(held.len());
+            let taken: Vec<u8> = held.drain(..take).collect();
+            return (Ok(stdin_reply(&taken)), taken);
+        }
+    }
+    match read_bytes_once(reader, count) {
+        Ok(bytes) => (Ok(stdin_reply(&bytes)), bytes),
+        Err(e) => (Err(e), Vec::new()),
     }
 }
 
@@ -763,7 +831,7 @@ pub(super) fn stdin_later(
     host: &OsHost<'_>,
 ) -> Result<(), OsError> {
     let count = stdin_count(args, host)?;
-    route_stdin(std::io::stdin(), count, key, site, &host.handles.completions)
+    route_stdin(std::io::stdin(), count, key, site, &host.handles.completions, &host.handles.process)
 }
 
 fn route_stdin<R: Read + Send + 'static>(
@@ -772,10 +840,25 @@ fn route_stdin<R: Read + Send + 'static>(
     key: &str,
     site: &CallSite,
     completions: &Arc<super::completion::Completions>,
+    process: &ProcTable,
 ) -> Result<(), OsError> {
     if site.emit.on_message.is_none() {
-        return super::completion::Completions::run_later(completions, key, site, move || read_once(&mut reader, count))
-            .map_err(|error| super::net::later_error(OsOp::StdinRead, error, key));
+        let (held, keep) = (process.stdin_kept.clone(), process.stdin_kept.clone());
+        let turn = process.stdin_reads.ticket(STDIN_LINE);
+        return super::completion::Completions::spawn_later_keeping(
+            completions,
+            key,
+            site,
+            |job| super::workers::Workers::shared().submit(job),
+            move |_| {
+                turn.wait();
+                let (outcome, bytes) = read_kept_or(&held, count, &mut reader);
+                (outcome, bytes, turn)
+            },
+            |completions, key, site, (outcome, _, _): (Result<Value, OsError>, Vec<u8>, super::read_gate::ReadTicket)| completions.deliver(key, site, outcome),
+            move |(_, bytes, _turn)| keep.lock().splice(0..0, bytes).for_each(drop),
+        )
+        .map_err(|error| super::net::later_error(OsOp::StdinRead, error, key));
     }
     stream_stdin(reader, count, key, site, completions)
 }
@@ -792,36 +875,46 @@ fn stream_stdin<R: Read + Send + 'static>(
         return Err(invalid(op, format!("key {key} already has a stream open")));
     };
     let (owned_key, owned_site) = (key.to_string(), site.clone());
-    let started = std::thread::Builder::new()
-        .name(format!("os-stdin-{key}"))
-        .spawn({
+    let gave_up = {
+        let (completions, key, site) = (completions.clone(), owned_key.clone(), owned_site.clone());
+        move || {
+            if completions.claim_current(&key, lease) {
+                completions.deliver(&key, &site, Err(err(OsErrorKind::Crashed, op, "the stdin reader crashed too often and was given up on")));
+            }
+        }
+    };
+    let started = super::supervise::spawn(
+        format!("os-stdin-{key}"),
+        {
             let completions = completions.clone();
+            let mut buf = vec![0u8; count.min(STDIN_CAP)];
             move || {
-                let (key, site) = (owned_key, owned_site);
-                let mut buf = vec![0u8; count.min(STDIN_CAP)];
+                let (key, site) = (&owned_key, &owned_site);
                 loop {
-                    if !completions.is_current(&key, lease) {
-                        return;
+                    if !completions.is_current(key, lease) {
+                        return Exit::Done;
                     }
                     let outcome = match reader.read(&mut buf) {
                         Ok(0) => Ok(object(vec![("eof", Value::Bool(true))])),
                         Ok(n) => {
                             let chunk = object(vec![("data", bytes_value(&buf[..n]))]);
-                            if completions.message(&key, lease, &site, chunk) {
+                            if completions.message(key, lease, site, chunk, super::completion::Taken::unawaited()) {
                                 continue;
                             }
-                            return;
+                            return Exit::Done;
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(e) => Err(io_error(op, &e)),
                     };
-                    if completions.claim_current(&key, lease) {
-                        completions.deliver(&key, &site, outcome);
+                    if completions.claim_current(key, lease) {
+                        completions.deliver(key, site, outcome);
                     }
-                    return;
+                    return Exit::Done;
                 }
             }
-        });
+        },
+        gave_up,
+    );
     started.map(drop).map_err(|e| {
         completions.cancel_current(key, lease);
         io_error(op, &e)

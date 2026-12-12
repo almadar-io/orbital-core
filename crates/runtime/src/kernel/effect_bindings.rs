@@ -21,6 +21,9 @@ pub(super) fn resolve_effect_bindings(effect: Effect, ctx: &BindingContext) -> R
                 content: resolved,
             }
         }
+        Effect::Despawn { entity_id } => Effect::Despawn {
+            entity_id: ctx.resolve_data_checked(&entity_id)?.into_owned(),
+        },
         Effect::Emit { event, payload } => Effect::Emit {
             event,
             payload: ctx.resolve_data_checked(&payload)?.into_owned(),
@@ -219,7 +222,7 @@ pub(super) fn resolved_or_failed(
     match resolve_effect_bindings(effect.clone(), ctx) {
         Ok(resolved) => Some(resolved),
         Err(fault) => {
-            tracing::error!(site = %site(), effect = %effect.operator(), error = %fault, "kernel: effect arguments failed to evaluate");
+            tracing::error!(site = %site(), from = ctx.from_state.as_deref().unwrap_or_default(), to = ctx.to_state.as_deref().unwrap_or_default(), effect = %effect.operator(), error = %fault, "kernel: effect arguments failed to evaluate");
             effect_results.push(EffectResult::failed(
                 effect.clone(),
                 &OrbitalError::Eval(fault).to_string(),
@@ -241,7 +244,11 @@ pub(super) fn resolve_effect_result(result: EffectResult, ctx: &BindingContext) 
             result.effect = effect;
             result
         }
-        Err(fault) => EffectResult::failed(result.effect, &OrbitalError::Eval(fault).to_string()),
+        Err(fault) => {
+            let reason = OrbitalError::Eval(fault).to_string();
+            tracing::warn!(target: "almadar::kernel", effect = %result.effect.operator(), reason = %reason, "kernel.effect.resolve-failed");
+            EffectResult::failed(result.effect, &reason)
+        }
     }
 }
 
@@ -252,6 +259,8 @@ pub(super) fn resolved_when_run(effect: &Effect) -> bool {
     matches!(
         effect,
         Effect::Emit { .. }
+            | Effect::Navigate { .. }
+            | Effect::Despawn { .. }
             | Effect::Log { .. }
             | Effect::CallService { .. }
             | Effect::Os { .. }

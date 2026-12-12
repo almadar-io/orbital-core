@@ -4,6 +4,7 @@
 pub use orbital_core_base::behavior_index;
 pub use orbital_core_base::behavior_packages;
 pub use orbital_core_base::collections;
+pub use orbital_core_base::num_width;
 pub use orbital_core_base::read_set;
 pub use orbital_core_base::value_key;
 pub use orbital_core_runtime::sidecar_store;
@@ -16,6 +17,7 @@ pub mod codec {
 }
 pub use orbital_core_base::cron;
 pub use orbital_core_base::drawable;
+pub use orbital_core_base::client_hosts;
 pub mod effects {
     pub use orbital_core_base::effect_row;
     pub use orbital_core_base::emit_contract;
@@ -27,6 +29,7 @@ pub use orbital_core_base::error;
 pub use orbital_core_base::event_wires;
 pub use orbital_core_base::events;
 pub use orbital_core_base::expects;
+pub use orbital_core_base::failure;
 pub use orbital_core_base::fixtures;
 pub use orbital_core_base::generate;
 pub use orbital_core_base::i18n;
@@ -48,6 +51,7 @@ pub mod language_data {
 pub use orbital_core_base::identity;
 pub use orbital_core_base::ir;
 pub use orbital_core_base::js_readable;
+pub use orbital_core_base::held;
 pub use orbital_core_base::held_values;
 pub use orbital_core_base::blobs;
 pub use orbital_core_base::logging;
@@ -101,6 +105,7 @@ pub mod runtime {
     }
     pub use orbital_core_runtime::mock_random;
     pub use orbital_core_runtime::motion;
+    pub use orbital_core_runtime::host_contract;
     pub use orbital_core_runtime::payload_validation;
     pub use orbital_core_runtime::process_result;
     pub use orbital_core_runtime::projected_payload;
@@ -150,8 +155,6 @@ pub mod runtime {
     pub use orbital_core_runtime::entity_access::EntityAccessTable;
     pub use orbital_core_runtime::entity_source::EntitySource;
     pub use orbital_core_runtime::entity_source::InMemoryEntityCache;
-    pub use orbital_core_runtime::instances::instance_rows;
-    pub use orbital_core_runtime::instances::mock_row_id;
     pub use orbital_core_runtime::kernel::already_delivered_from;
     pub use orbital_core_runtime::kernel::lazy::FileLazySource;
     pub use orbital_core_runtime::kernel::lazy::LazyObserver;
@@ -199,6 +202,9 @@ pub mod credential_admin {
     };
 }
 pub use orbital_core_base::json_value;
+pub use orbital_core_base::kv_wire;
+pub use orbital_core_base::program_ref;
+pub use orbital_core_base::operator_options;
 pub use orbital_core_base::native_bundle;
 pub use orbital_core_base::sandbox_manifest;
 pub use orbital_core_base::shell;
@@ -303,13 +309,11 @@ pub use orbital_core_runtime::config::KernelConfig;
 pub use orbital_core_runtime::desktop_protocol;
 pub use orbital_core_runtime::effects::executor::EffectDelegate;
 pub use orbital_core_runtime::effects::executor::EffectExecutor;
+pub use orbital_core_runtime::effects::executor::FetchError;
 pub use orbital_core_runtime::effects::executor::FetchHandler;
 pub use orbital_core_runtime::effects::executor::FetchPage;
-pub use orbital_core_runtime::effects::executor::GameEntityHandler;
 pub use orbital_core_runtime::effects::executor::InMemoryPersistence;
-pub use orbital_core_runtime::effects::executor::NavigationHandler;
 pub use orbital_core_runtime::effects::executor::PersistenceHandler;
-pub use orbital_core_runtime::effects::executor::RenderHandler;
 pub use orbital_core_runtime::effects::executor::ServiceHandler;
 pub use orbital_core_runtime::effects::live_push::StreamItem;
 pub use orbital_core_runtime::effects::live_push::{LiveBroadcastItem, LiveTarget};
@@ -328,6 +332,7 @@ pub use orbital_core_runtime::kernel::already_delivered_from;
 pub use orbital_core_runtime::kernel::ClientDispatch;
 pub use orbital_core_runtime::kernel::KernelError;
 pub use orbital_core_runtime::kernel::RuntimeKernel;
+pub use orbital_core_runtime::kernel::HostWake;
 pub use orbital_core_runtime::kernel::TickDispatch;
 pub use orbital_core_runtime::kernel::TraitSnapshot;
 pub use orbital_core_runtime::listener::ListenerInfo;
@@ -335,6 +340,7 @@ pub use orbital_core_runtime::listener::ListenerManager;
 pub use orbital_core_runtime::listener::TriggerCallback;
 pub use orbital_core_runtime::process_result::ProcessEventResult;
 pub use orbital_core_runtime::process_result::{public_entity_id, RUNTIME_SINGLETON};
+pub use orbital_core_runtime::kernel::HostRan;
 pub use orbital_core_runtime::program_machine;
 pub use orbital_core_runtime::render_report;
 pub use orbital_core_runtime::server_leg::ServerLegCollector;

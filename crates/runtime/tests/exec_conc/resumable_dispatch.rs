@@ -12,7 +12,7 @@ use orbital_core_runtime::resumable::{drive_blocking, BlockingHost, DispatchCont
 use {orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache}, orbital_core_runtime::config::KernelConfig, orbital_core_runtime::kernel::RuntimeKernel};
 use {orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::effect_types::RuntimeEnvironment, orbital_core_base::value::Value};
 use serde_json::{json, Value as Json};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 // ---------------------------------------------------------------------------------------------
 // Fixtures
@@ -65,7 +65,7 @@ fn persist_success() -> Setup {
         "name": "persist-success",
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
-            "entity": { "name": "Note", "persistence": "persistent", "collection": "notes", "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+            "entity": { "name": "Note", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "notes", "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
             "traits": [{
                 "name": "Notes", "linkedEntity": "Note",
                 "stateMachine": {
@@ -98,7 +98,7 @@ fn moves_then_writes() -> Setup {
         "name": "moves",
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
-            "entity": { "name": "Note", "persistence": "persistent", "collection": "notes", "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+            "entity": { "name": "Note", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "notes", "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
             "traits": [{
                 "name": "Draft", "linkedEntity": "Note",
                 "stateMachine": {
@@ -399,7 +399,7 @@ fn stamped() -> Setup {
         "name": "stamp",
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
-            "entity": { "name": "Note", "persistence": "persistent", "collection": "notes", "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+            "entity": { "name": "Note", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "notes", "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
             "traits": [
                 { "name": "First", "linkedEntity": "Note",
                   "stateMachine": {
@@ -475,7 +475,7 @@ impl EntitySource for FailingCreates {
 }
 
 /// A kernel and the store its rows live in. `resumable` kernels hand service and substrate calls to the host.
-fn build(setup: &Setup, resumable: bool) -> (RuntimeKernel, Arc<dyn EntitySource>) {
+fn build(setup: &Setup, resumable: bool) -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
     let store: Arc<dyn EntitySource> = if setup.fail_creates {
         Arc::new(FailingCreates(InMemoryEntityCache::new()))
     } else {
@@ -504,7 +504,7 @@ fn build(setup: &Setup, resumable: bool) -> (RuntimeKernel, Arc<dyn EntitySource
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     let schema: OrbitalSchema = from_json_value(&setup.schema).unwrap();
     kernel.register_schema(schema).unwrap();
-    kernel.mount_traits(setup.mounted.iter().copied());
+    kernel.program_turn().mount_traits(setup.mounted.iter().copied());
     (kernel, store)
 }
 
@@ -520,10 +520,10 @@ fn seeds(list: &[(&str, &str)]) -> Vec<MountSeed> {
 fn blocking_step(kernel: &RuntimeKernel, step: &Step) -> DispatchOutcomes {
     match step {
         Step::Dispatch { trait_name, event } => kernel
-            .dispatch_continuing(trait_name, None, event, Value::Null, None, None)
+            .program_turn().dispatch_continuing(trait_name, None, event, Value::Null, None, None)
             .unwrap(),
         Step::Mount(list) => kernel
-            .dispatch_mount(&seeds(list), None, Value::Null)
+            .program_turn().dispatch_mount(&seeds(list), None, Value::Null)
             .unwrap(),
     }
 }
@@ -531,10 +531,10 @@ fn blocking_step(kernel: &RuntimeKernel, step: &Step) -> DispatchOutcomes {
 fn start_step(kernel: &RuntimeKernel, step: &Step) -> Progress<DispatchOutcomes> {
     match step {
         Step::Dispatch { trait_name, event } => kernel
-            .start_dispatch(trait_name, None, event, Value::Null, None, None)
+            .program_turn().start_dispatch(trait_name, None, event, Value::Null, None, None)
             .unwrap(),
         Step::Mount(list) => kernel
-            .start_dispatch_mount(&seeds(list), None, Value::Null)
+            .program_turn().start_dispatch_mount(&seeds(list), None, Value::Null)
             .unwrap(),
     }
 }
@@ -585,7 +585,7 @@ fn world_of(setup: &Setup, kernel: &RuntimeKernel, store: &Arc<dyn EntitySource>
     for orbital in &schema.orbitals {
         for t in &orbital.traits {
             if let Some(name) = t.trait_name() {
-                let snap = kernel.snapshot_trait(name, None);
+                let snap = kernel.program_turn().snapshot_trait(name, None);
                 states.insert(
                     name.to_string(),
                     json!({ "state": snap.state, "frame": j(&snap.entity) }),
@@ -619,36 +619,82 @@ fn host_answers(setup: &Setup, store: &Arc<dyn EntitySource>) -> impl Fn(&IoRequ
     move |request: &IoRequest| {
         BlockingHost {
             source: store.as_ref(),
-            service: service.as_deref(),
+            service: service.clone(),
             substrate: substrate.as_deref(),
         }
         .answer(request)
     }
 }
 
+type WrongAnswer = fn(usize, &IoRequest) -> Option<IoAnswer>;
+
+fn served_host(
+    setup: &Setup,
+    store: &Arc<dyn EntitySource>,
+    log: impl Fn(&IoRequest) + Send + Sync + 'static,
+    wrong: Option<Arc<Mutex<(WrongAnswer, usize)>>>,
+) -> Arc<orbital_core_runtime::os_host::completion::CompletionAnswerer> {
+    let store = store.clone();
+    let service = setup.service.clone();
+    let substrate = setup.substrate.clone();
+    Arc::new(move |request: &IoRequest| {
+        log(request);
+        if let Some(slot) = &wrong {
+            let (wrong, at) = *slot.lock().unwrap();
+            if let Some(answer) = wrong(at, request) {
+                return answer;
+            }
+        }
+        BlockingHost {
+            source: store.as_ref(),
+            service: service.clone(),
+            substrate: substrate.as_deref(),
+        }
+        .answer(request)
+    })
+}
+
 struct Flight {
     setup: Setup,
-    kernel: RuntimeKernel,
+    kernel: Arc<RuntimeKernel>,
+    _sink: Arc<orbital_core_runtime::os_host::completion::KernelCompletionSink>,
+    wrong: Arc<Mutex<(WrongAnswer, usize)>>,
     store: Arc<dyn EntitySource>,
     next: usize,
     traces: Vec<Json>,
     awaiting: Option<(DispatchContinuation, Vec<PendingRequest>)>,
     awaits: usize,
-    log: Vec<IoRequest>,
+    log: Arc<Mutex<Vec<IoRequest>>>,
 }
 
 impl Flight {
     fn new(setup: &Setup) -> Self {
         let (kernel, store) = build(setup, true);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let wrong = Arc::new(Mutex::new((no_wrong_answers as WrongAnswer, 0)));
+        let _sink = crate::support::hosted(
+            &kernel,
+            served_host(
+                setup,
+                &store,
+                {
+                    let log = Arc::clone(&log);
+                    move |request| log.lock().unwrap().push(request.clone())
+                },
+                Some(Arc::clone(&wrong)),
+            ),
+        );
         Self {
             setup: setup.clone(),
             kernel,
+            _sink,
+            wrong,
             store,
             next: 0,
             traces: Vec::new(),
             awaiting: None,
             awaits: 0,
-            log: Vec::new(),
+            log,
         }
     }
 
@@ -663,7 +709,7 @@ impl Flight {
                 requests,
             } => {
                 self.awaits += 1;
-                self.log.extend(requests.iter().map(|p| p.request.clone()));
+                self.log.lock().unwrap().extend(requests.iter().map(|p| p.request.clone()));
                 self.awaiting = Some((continuation, requests));
             }
         }
@@ -709,12 +755,15 @@ impl Shuffle {
 
 /// Run every flight at once; each round answers a pseudo-randomly chosen pending await, so an answer
 /// arrives after other dispatches have gone on and in no fixed order.
-fn fly(flights: &mut [Flight], seed: u64, wrong: &dyn Fn(usize, &IoRequest) -> Option<IoAnswer>) {
+fn fly(flights: &mut [Flight], seed: u64, wrong: WrongAnswer) {
     type HostAnswer = Box<dyn Fn(&IoRequest) -> IoAnswer>;
     let answers: Vec<HostAnswer> = flights
         .iter()
         .map(|f| Box::new(host_answers(&f.setup, &f.store)) as HostAnswer)
         .collect();
+    for (i, flight) in flights.iter().enumerate() {
+        *flight.wrong.lock().unwrap() = (wrong, i);
+    }
     let mut shuffle = Shuffle(seed);
     loop {
         let waiting: Vec<usize> = (0..flights.len())
@@ -749,7 +798,7 @@ fn answers_given_later_and_shuffled_produce_the_blocking_trace_for_every_fixture
         0xFFFF_FFFF_FFFF_FFF1,
     ] {
         let mut flights: Vec<Flight> = fixtures.iter().map(|(_, s)| Flight::new(s)).collect();
-        fly(&mut flights, seed, &no_wrong_answers);
+        fly(&mut flights, seed, no_wrong_answers);
         for ((name, setup), (flight, (traces, world))) in
             fixtures.iter().zip(flights.iter().zip(expected.iter()))
         {
@@ -787,18 +836,18 @@ fn drive_blocking_answers_every_await_at_once_and_matches_the_blocking_run() {
 fn a_cascade_awaits_once_per_row_and_list_and_every_await_is_a_typed_request() {
     let setup = fetch_success();
     let mut flight = Flight::new(&setup);
-    fly(std::slice::from_mut(&mut flight), 3, &no_wrong_answers);
+    fly(std::slice::from_mut(&mut flight), 3, no_wrong_answers);
     assert!(
         flight.awaits >= 2,
         "the frame row is asked once for the dispatch and the list once: {}",
         flight.awaits
     );
-    assert!(flight
-        .log
+    let log = flight.log.lock().unwrap();
+    assert!(log
         .iter()
-        .any(|r| matches!(r, IoRequest::ListRows { entity_type } if entity_type == "Item")));
-    assert!(flight.log.iter().any(
-        |r| matches!(r, IoRequest::ReadRow { entity_type, id } if entity_type == "Item" && id == "singleton")
+        .any(|r| matches!(r, IoRequest::ListRows { entity_type, .. } if entity_type == "Item")));
+    assert!(log.iter().any(
+        |r| matches!(r, IoRequest::ReadRow { entity_type, id, .. } if entity_type == "Item" && id == "singleton")
     ));
 }
 
@@ -806,15 +855,14 @@ fn a_cascade_awaits_once_per_row_and_list_and_every_await_is_a_typed_request() {
 fn a_write_is_asked_for_exactly_once_however_often_the_step_is_replayed() {
     let setup = persist_success();
     let mut flight = Flight::new(&setup);
-    fly(std::slice::from_mut(&mut flight), 11, &no_wrong_answers);
-    let creates = flight
-        .log
+    fly(std::slice::from_mut(&mut flight), 11, no_wrong_answers);
+    let log = flight.log.lock().unwrap();
+    let creates = log
         .iter()
-        .filter(|r| matches!(r, IoRequest::CreateRow { entity_type, data } if entity_type == "Note" && j(data)["id"] == json!("n1")))
+        .filter(|r| matches!(r, IoRequest::CreateRow { entity_type, data, .. } if entity_type == "Note" && j(data)["id"] == json!("n1")))
         .count();
     assert_eq!(creates, 1);
-    let deletes = flight
-        .log
+    let deletes = log
         .iter()
         .filter(|r| matches!(r, IoRequest::DeleteRow { .. }))
         .count();
@@ -830,7 +878,7 @@ fn control_a_wrong_answer_changes_the_trace() {
         IoRequest::ListRows { .. } => Some(IoAnswer::Rows(Ok(Vec::new()))),
         _ => None,
     };
-    fly(std::slice::from_mut(&mut flight), 5, &empty_lists);
+    fly(std::slice::from_mut(&mut flight), 5, empty_lists);
     assert_ne!(flight.traces, expected);
 }
 
@@ -860,7 +908,7 @@ fn an_error_answer_takes_the_declared_failure_path() {
         IoRequest::CreateRow { .. } => Some(IoAnswer::Row(Err("boom".to_string()))),
         _ => None,
     };
-    fly(std::slice::from_mut(&mut flight), 9, &refuse);
+    fly(std::slice::from_mut(&mut flight), 9, refuse);
     assert_eq!(flight.traces, expected);
     assert_eq!(
         world_of(&setup, &flight.kernel, &flight.store),
@@ -1072,7 +1120,7 @@ fn blocking_responses(setup: &Setup) -> Vec<Json> {
             };
             // A mount carries whole rows (EXEC-DIST-7); every other dispatch carries only what it wrote.
             let mut response = orbital_core_runtime::effects::response::EventResponse::from_process_results(&outcomes, t, e);
-            kernel.seal_outcomes(&mut response, &outcomes, None, matches!(step, Step::Mount(_)));
+            kernel.program_turn().seal_outcomes(&mut response, &outcomes, None, matches!(step, Step::Mount(_)));
             serde_json::to_value(response).unwrap()
         })
         .collect()
@@ -1107,7 +1155,7 @@ fn json_answers(setup: &Setup, store: &Arc<dyn EntitySource>, requests: &[Json])
             let request = IoRequest::from(wire);
             let answer = BlockingHost {
                 source: store,
-                service: setup.service.as_deref(),
+                service: setup.service.clone(),
                 substrate: setup.substrate.as_deref(),
             }
             .answer(&request);
@@ -1363,14 +1411,17 @@ fn the_embedded_server_refuses_what_it_cannot_run() {
     assert!(server
         .start_json("Nowhere", &json!({ "event": "CREATE" }).to_string())
         .unwrap_err()
+        .message
         .contains("Orbital not found"));
     assert!(server
         .resume_json(99, "[]")
         .unwrap_err()
+        .message
         .contains("flight 99"));
     assert!(server
         .start_json("Main", "{")
         .unwrap_err()
+        .message
         .contains("parse request_json"));
 }
 
@@ -1387,7 +1438,7 @@ fn a_flight_resumed_with_a_wrong_kind_of_answer_is_refused_and_forgotten() {
     };
     let wrong = json!([{ "id": requests[0]["id"], "answer": { "kind": "deleted", "result": { "ok": null } } }]);
     let err = server.resume_json(flight, &wrong.to_string()).unwrap_err();
-    assert!(err.contains("not the kind"), "{err}");
+    assert!(err.message.contains("not the kind"), "{err}");
     assert_eq!(server.in_flight(), 0);
 
     let Wire::Await(flight, _) = wire_of(
@@ -1409,22 +1460,28 @@ fn the_wire_round_trips_every_request_and_answer() {
         IoRequest::ReadRow {
             entity_type: "N".into(),
             id: "1".into(),
+            collection: "N".into(),
         },
         IoRequest::ListRows {
             entity_type: "N".into(),
+            collection: "N".into(),
+            limit: None,
         },
         IoRequest::CreateRow {
             entity_type: "N".into(),
             data: Value::Null,
+            collection: "N".into(),
         },
         IoRequest::WriteRow {
             entity_type: "N".into(),
             id: "1".into(),
             data: Value::Bool(true),
+            collection: "N".into(),
         },
         IoRequest::DeleteRow {
             entity_type: "N".into(),
             id: "1".into(),
+            collection: "N".into(),
         },
         IoRequest::CallService {
             service: "s".into(),
@@ -1462,6 +1519,7 @@ fn the_wire_round_trips_every_request_and_answer() {
             args: vec![Value::Null],
             key: None,
             site: None,
+            asker: Default::default(),
         },
         IoRequest::Substrate {
             op: "program/dispatch".into(),
@@ -1479,6 +1537,7 @@ fn the_wire_round_trips_every_request_and_answer() {
                     on_message: None,
                 },
             }),
+            asker: Default::default(),
         },
         IoRequest::Deliver {
             envelope: sample_envelope(),
@@ -1631,7 +1690,19 @@ impl Flown {
 fn fly_ordered(setup: &Setup, order: &[usize]) -> Flown {
     let (kernel, store) = build(setup, true);
     let answer = host_answers(setup, &store);
-    let mut batches = Vec::new();
+    let batches = Arc::new(Mutex::new(Vec::new()));
+    let _sink = crate::support::hosted(
+        &kernel,
+        served_host(
+            setup,
+            &store,
+            {
+                let batches = Arc::clone(&batches);
+                move |request| batches.lock().unwrap().push(vec![request.clone()])
+            },
+            None,
+        ),
+    );
     let mut progress = start_step(&kernel, &setup.steps[0]);
     loop {
         match progress {
@@ -1639,14 +1710,14 @@ fn fly_ordered(setup: &Setup, order: &[usize]) -> Flown {
                 return Flown {
                     trace: trace_of(&outcomes),
                     world: world_of(setup, &kernel, &store),
-                    batches,
+                    batches: batches.lock().unwrap().clone(),
                 }
             }
             Progress::Await {
                 continuation,
                 requests,
             } => {
-                batches.push(requests.iter().map(|p| p.request.clone()).collect());
+                batches.lock().unwrap().push(requests.iter().map(|p| p.request.clone()).collect());
                 let replies: Vec<IoReply> = requests
                     .iter()
                     .map(|p| IoReply {
@@ -1668,7 +1739,7 @@ fn fly_ordered(setup: &Setup, order: &[usize]) -> Flown {
 }
 
 type Calls = (
-    RuntimeKernel,
+    Arc<RuntimeKernel>,
     Arc<dyn EntitySource>,
     DispatchContinuation,
     Vec<PendingRequest>,
@@ -1990,7 +2061,7 @@ fn control_a_read_after_a_keyed_call_is_withheld_until_the_call_is_answered() {
         flown.batches[call_at + 1..]
             .iter()
             .flatten()
-            .any(|r| matches!(r, IoRequest::ListRows { entity_type } if entity_type == "Run")),
+            .any(|r| matches!(r, IoRequest::ListRows { entity_type, .. } if entity_type == "Run")),
         "the read is asked after the call: {:?}",
         flown.batches
     );
@@ -2118,6 +2189,7 @@ fn sample_envelope() -> Envelope {
         payload: Value::Bool(true),
         causal_id: "c".into(),
         hop: 3,
+        seq: 0,
         listen: None,
     }
 }
@@ -2164,7 +2236,7 @@ fn api_web() -> Json {
     json!({ "api": ["Src"], "web": ["Dst"] })
 }
 
-fn placed_kernel(program: &Json, unit: Option<&str>) -> (RuntimeKernel, Arc<dyn EntitySource>) {
+fn placed_kernel(program: &Json, unit: Option<&str>) -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
     let store: Arc<dyn EntitySource> = Arc::new(InMemoryEntityCache::new());
     let config = KernelConfig { unit: unit.map(str::to_string), ..KernelConfig::default() };
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
@@ -2209,7 +2281,7 @@ fn accept_all(_: &Envelope) -> Result<Accepted, DeliverRefusal> {
 }
 
 fn go(kernel: &RuntimeKernel, store: &Arc<dyn EntitySource>, decide: &dyn Fn(&Envelope) -> Result<Accepted, DeliverRefusal>) -> (DispatchOutcomes, Vec<Envelope>) {
-    let progress = kernel.start_dispatch("Sender", None, "GO", Value::Null, None, None).unwrap();
+    let progress = kernel.program_turn().start_dispatch("Sender", None, "GO", Value::Null, None, None).unwrap();
     fly_placed(kernel, store, progress, decide)
 }
 
@@ -2230,7 +2302,7 @@ fn a_cross_unit_emit_is_one_deliver_ask_with_its_hop_causal_id_and_a_replay_stab
     assert_eq!(envelope.from, InstanceRef { instance: "api".into(), orbital: "Src".into(), trait_name: Some("Sender".into()) });
     assert_eq!(envelope.to, InstanceRef { instance: "web".into(), orbital: "Dst".into(), trait_name: Some("Receiver".into()) });
     assert_eq!(envelope.event, "GOT");
-    assert_eq!(j(&envelope.payload), json!({ "n": 1.0 }));
+    assert_eq!(j(&envelope.payload), json!({ "n": 1 }));
     assert!(ran(&outcomes, "Sender") && !ran(&outcomes, "Receiver"), "the remote listener is not on the local worklist");
 
     let (replayed_kernel, replayed_store) = placed_kernel(&program, Some("api"));
@@ -2266,7 +2338,7 @@ fn a_guarded_remote_listeners_envelope_carries_the_emit_it_heard() {
     let (_, asked) = go(&kernel, &store, &accept_all);
     let heard = asked.first().and_then(|e| e.listen.clone()).expect("the envelope carries the heard emit");
     assert_eq!(heard.event, "PING");
-    assert_eq!(j(&heard.payload), json!({ "n": 1.0 }));
+    assert_eq!(j(&heard.payload), json!({ "n": 1 }));
     let (plain_kernel, plain_store) = placed_kernel(&placed_program(api_web(), false), Some("api"));
     let (_, plain) = go(&plain_kernel, &plain_store, &accept_all);
     assert!(plain.iter().all(|e| e.listen.is_none()), "control: an unguarded listener's envelope stays as it was");
@@ -2287,6 +2359,15 @@ fn control_same_unit_no_deployment_and_no_unit_keep_the_emit_on_the_local_workli
     }
 }
 
+// G-ORB-326: an emit whose listener is placed in another unit is never dropped silently, whichever entry ran the step.
+#[test]
+fn a_blocking_entry_never_silently_drops_a_cross_unit_emit() {
+    let (kernel, _store) = placed_kernel(&placed_program(api_web(), false), Some("api"));
+    let result = kernel.host_turn(Some("s1")).process_event("Sender", None, "GO", Value::Null);
+    let shown = format!("{result:?}");
+    assert!(shown.contains("another unit") || shown.contains("refused") || shown.contains("Refused"), "{shown}");
+}
+
 #[test]
 fn the_hop_cap_allows_sixteen_and_refuses_the_seventeenth() {
     let program = placed_program(api_web(), true);
@@ -2298,11 +2379,12 @@ fn the_hop_cap_allows_sixteen_and_refuses_the_seventeenth() {
         payload: Value::Null,
         causal_id: "root".into(),
         hop,
+        seq: 0,
         listen: None,
     };
     let run = |hop: u32| {
         let (kernel, store) = placed_kernel(&program, Some("api"));
-        match kernel.start_dispatch_envelope(inbound(hop)) {
+        match kernel.program_turn().start_dispatch_envelope(inbound(hop)) {
             InboundStart::Admitted(progress) => fly_placed(&kernel, &store, (*progress).unwrap(), &accept_all),
             InboundStart::Declined(verdict) => panic!("declined: {verdict:?}"),
         }
@@ -2323,10 +2405,10 @@ fn the_hop_cap_allows_sixteen_and_refuses_the_seventeenth() {
 
     let (kernel, _) = placed_kernel(&program, Some("api"));
     assert_eq!(
-        kernel.dispatch_envelope(inbound(17)),
+        kernel.program_turn().dispatch_envelope(inbound(17)),
         EnvelopeVerdict::Rejected(DeliverRefusal { kind: DeliverRefusalKind::HopCap, id: "in-17".into() })
     );
-    assert_eq!(kernel.dispatch_envelope(inbound(16)), EnvelopeVerdict::Accepted, "control: hop 16 is admitted inbound");
+    assert_eq!(kernel.program_turn().dispatch_envelope(inbound(16)), EnvelopeVerdict::Accepted, "control: hop 16 is admitted inbound");
 }
 
 fn arrival(id: &str, instance: &str, orbital: &str, trait_name: Option<&str>) -> Envelope {
@@ -2338,6 +2420,7 @@ fn arrival(id: &str, instance: &str, orbital: &str, trait_name: Option<&str>) ->
         payload: Value::Null,
         causal_id: "c".into(),
         hop: 1,
+        seq: 0,
         listen: None,
     }
 }
@@ -2345,29 +2428,29 @@ fn arrival(id: &str, instance: &str, orbital: &str, trait_name: Option<&str>) ->
 #[test]
 fn an_inbound_envelope_is_accepted_once_then_duplicate_and_unknown_targets_are_rejected() {
     let (kernel, _) = placed_kernel(&placed_program(api_web(), false), Some("web"));
-    let state = || kernel.snapshot_trait("Receiver", None).state;
+    let state = || kernel.program_turn().snapshot_trait("Receiver", None).state;
 
-    assert_eq!(kernel.dispatch_envelope(arrival("a", "web", "Dst", Some("Receiver"))), EnvelopeVerdict::Accepted);
+    assert_eq!(kernel.program_turn().dispatch_envelope(arrival("a", "web", "Dst", Some("Receiver"))), EnvelopeVerdict::Accepted);
     assert_eq!(state(), "got");
-    assert_eq!(kernel.dispatch_envelope(arrival("a", "web", "Dst", Some("Receiver"))), EnvelopeVerdict::Duplicate);
+    assert_eq!(kernel.program_turn().dispatch_envelope(arrival("a", "web", "Dst", Some("Receiver"))), EnvelopeVerdict::Duplicate);
     assert_eq!(state(), "got", "a duplicate is not dispatched");
-    assert_eq!(kernel.dispatch_envelope(arrival("b", "web", "Dst", Some("Receiver"))), EnvelopeVerdict::Accepted, "control: a new id from the same sender runs");
+    assert_eq!(kernel.program_turn().dispatch_envelope(arrival("b", "web", "Dst", Some("Receiver"))), EnvelopeVerdict::Accepted, "control: a new id from the same sender runs");
     assert_eq!(state(), "twice");
 
     let mut other_sender = arrival("a", "web", "Dst", Some("Receiver"));
     other_sender.from.instance = "other".into();
-    assert_eq!(kernel.dispatch_envelope(other_sender), EnvelopeVerdict::Accepted, "control: dedupe is per sender");
+    assert_eq!(kernel.program_turn().dispatch_envelope(other_sender), EnvelopeVerdict::Accepted, "control: dedupe is per sender");
 
     let unknown = |id: &str, instance: &str, orbital: &str, trait_name: Option<&str>| {
         EnvelopeVerdict::Rejected(DeliverRefusal { kind: DeliverRefusalKind::UnknownInstance, id: id.into() })
-            == kernel.dispatch_envelope(arrival(id, instance, orbital, trait_name))
+            == kernel.program_turn().dispatch_envelope(arrival(id, instance, orbital, trait_name))
     };
     assert!(unknown("u1", "web", "Nope", None), "an undeclared orbital");
     assert!(unknown("u2", "web", "Dst", Some("Nope")), "an undeclared trait");
     assert!(unknown("u3", "web", "Src", Some("Sender")), "an orbital placed in another unit");
     assert!(unknown("u4", "api", "Dst", Some("Receiver")), "an envelope addressed to another instance");
     assert_eq!(
-        kernel.dispatch_envelope(arrival("u1", "web", "Dst", Some("Receiver"))),
+        kernel.program_turn().dispatch_envelope(arrival("u1", "web", "Dst", Some("Receiver"))),
         EnvelopeVerdict::Accepted,
         "control: a rejected id was not journaled"
     );
@@ -2380,7 +2463,7 @@ fn a_refusal_fires_delivery_rejected_at_a_listening_trait() {
     let (outcomes, asked) = go(&kernel, &store, &refuse);
     assert_eq!(asked.len(), 1);
     assert!(ran(&outcomes, "Watch"));
-    assert_eq!(kernel.snapshot_trait("Watch", None).state, "refused");
+    assert_eq!(kernel.program_turn().snapshot_trait("Watch", None).state, "refused");
     let (_, watch) = outcomes.iter().find(|(name, _)| name == "Watch").unwrap();
     assert_eq!(
         j(&watch.payload),
@@ -2397,7 +2480,7 @@ fn a_refusal_fires_delivery_rejected_at_a_listening_trait() {
 
     let (kernel, store) = placed_kernel(&placed_program(api_web(), true), Some("api"));
     let (outcomes, _) = go(&kernel, &store, &accept_all);
-    assert!(!ran(&outcomes, "Watch") && kernel.snapshot_trait("Watch", None).state != "refused", "control: an accepted delivery rejects nothing");
+    assert!(!ran(&outcomes, "Watch") && kernel.program_turn().snapshot_trait("Watch", None).state != "refused", "control: an accepted delivery rejects nothing");
 }
 
 #[test]
@@ -2419,7 +2502,7 @@ fn a_refusal_nobody_listens_for_is_a_visible_failure_of_the_emitting_step() {
 #[test]
 fn a_blocking_dispatch_has_no_router_so_the_delivery_is_refused_down() {
     let (kernel, _) = placed_kernel(&placed_program(api_web(), true), Some("api"));
-    let outcomes = kernel.dispatch("Sender", None, "GO", Value::Null).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Sender", None, "GO", Value::Null).unwrap();
     let (_, watch) = outcomes.iter().find(|(name, _)| name == "Watch").expect("the refusal is delivered");
     assert_eq!(j(&watch.payload)["reason"], json!("down"));
 }
@@ -2475,12 +2558,12 @@ fn each_hop_of_a_cascade_records_the_entity_before_and_after_it() {
         ],
         "hop 2 starts where hop 1 ended"
     );
-    let hops = orbital_core_runtime::effects::response::TransitionHop::of_outcomes(&outcomes);
+    let hops = kernel.hops_of(&outcomes, true);
     let seen: Vec<Json> = hops.iter().map(|h| serde_json::to_value(&h.observed).unwrap()).collect();
-    assert_eq!(seen[0]["entityBefore"]["score"], json!(0.0));
-    assert_eq!(seen[0]["entityAfter"]["score"], json!(1.0));
+    assert_eq!(seen[0]["entityBefore"]["score"], json!(0));
+    assert_eq!(seen[0]["entityAfter"]["score"], json!(1));
     assert_eq!(serde_json::to_value(&hops[0]).unwrap()["firedArm"], json!(0));
-    assert_eq!(seen[1]["entityAfter"]["score"], json!(101.0), "the listener hop carries its own views");
+    assert_eq!(seen[1]["entityAfter"]["score"], json!(101), "the listener hop carries its own views");
 }
 
 #[test]
@@ -2489,7 +2572,7 @@ fn control_without_the_record_a_step_carries_no_after_view() {
     let (kernel, store) = build(&setup, true);
     let outcomes = drive_blocking(&kernel, start_step(&kernel, &setup.steps[0]), &host_answers(&setup, &store)).unwrap();
     assert!(entity_views(&outcomes, "score").iter().all(|(_, _, after)| after.is_none()));
-    let hops = orbital_core_runtime::effects::response::TransitionHop::of_outcomes(&outcomes);
+    let hops = kernel.hops_of(&outcomes, true);
     assert!(hops.iter().all(|h| h.observed.is_none()), "an ordinary dispatch's wire is unchanged");
 }
 
@@ -2499,7 +2582,7 @@ fn the_after_view_reads_the_row_a_step_persisted() {
         "name": "views-row",
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
-            "entity": { "name": "Note", "persistence": "persistent", "collection": "notes",
+            "entity": { "name": "Note", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "notes",
                 "fields": [{ "name": "id", "type": "string" }, { "name": "hits", "type": "number", "default": 0 }] },
             "traits": [{ "name": "Notes", "linkedEntity": "Note", "stateMachine": {
                 "states": [{ "name": "idle", "isInitial": true }],

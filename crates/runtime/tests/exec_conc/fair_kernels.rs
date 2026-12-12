@@ -1,14 +1,14 @@
 //! EXEC-CONC-9 (P-057 Phase 5): fairness between owners comes from the OS scheduler, not from a reduction budget. Each
-//! kernel runs on whatever thread holds its lane, and threads are preempted by the OS, so one kernel's long dispatch
-//! never holds another kernel's request. Inside one kernel the lane still runs one dispatch at a time.
+//! kernel runs on whatever thread serves it, and threads are preempted by the OS, so one kernel's long dispatch
+//! never holds another kernel's request, nor another request of the same kernel (a kernel is no unit of exclusion).
 
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
+use orbital_core_runtime::kernel::schedule::Schedule;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use serde_json::json;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 fn program() -> OrbitalSchema {
     from_json_value(&json!({ "name": "fair", "typeContractVersion": 1, "orbitals": [{
@@ -24,56 +24,56 @@ fn program() -> OrbitalSchema {
 }
 
 fn kernel() -> Arc<RuntimeKernel> {
-    Arc::new(crate::support::TestKernel::server().register(program()))
+    crate::support::TestKernel::server().register(program())
 }
 
-fn heavy(kernel: &RuntimeKernel, n: u64) -> Duration {
-    let started = Instant::now();
-    kernel.dispatch("Desk", None, "HEAVY", from_json_value(&json!({ "n": n })).unwrap()).unwrap();
-    started.elapsed()
+fn heavy(kernel: &RuntimeKernel, n: u64) {
+    kernel.program_turn().dispatch("Desk", None, "HEAVY", from_json_value(&json!({ "n": n })).unwrap()).unwrap();
 }
 
-fn light(kernel: &RuntimeKernel) -> Duration {
-    let started = Instant::now();
-    kernel.dispatch("Desk", None, "LIGHT", Value::Null).unwrap();
-    started.elapsed()
-}
-
-/// A size of HEAVY that takes at least `at_least` on this machine, so the test holds on a fast and a slow host alike.
-fn heavy_size(kernel: &RuntimeKernel, at_least: Duration) -> u64 {
-    let mut n = 20_000;
-    while heavy(kernel, n) < at_least && n < 50_000_000 {
-        n *= 2;
-    }
-    n
+fn light(kernel: &RuntimeKernel) {
+    kernel.program_turn().dispatch("Desk", None, "LIGHT", Value::Null).unwrap();
 }
 
 #[test]
-fn a_long_dispatch_in_one_kernel_does_not_hold_a_request_to_another() {
+fn a_held_dispatch_in_one_kernel_does_not_hold_a_request_to_another() {
     let (busy, other) = (kernel(), kernel());
-    let n = heavy_size(&busy, Duration::from_millis(300));
+    let schedule = Schedule::new();
+    busy.follow_schedule(schedule.clone(), "busy");
+    other.follow_schedule(schedule.clone(), "other");
+    schedule.let_pass("other");
     let worker = {
         let busy = Arc::clone(&busy);
-        std::thread::spawn(move || heavy(&busy, n))
+        std::thread::spawn(move || heavy(&busy, 1_000))
     };
-    std::thread::sleep(Duration::from_millis(30));
-    let waited = light(&other);
-    let took = worker.join().unwrap();
-    assert!(took >= Duration::from_millis(200), "the long dispatch ran long ({took:?})");
-    assert!(waited < took / 4, "a light request to another kernel waited {waited:?} behind a {took:?} dispatch");
+    schedule.await_at("busy:unit-begin");
+    light(&other);
+    let passed = schedule.passed();
+    assert!(passed.contains(&"other:unit-end".to_string()), "the light request ran its unit: {passed:?}");
+    assert!(!passed.contains(&"busy:unit-begin".to_string()), "a light request to another kernel waited behind the held dispatch: {passed:?}");
+    schedule.run_free();
+    worker.join().unwrap();
 }
 
-/// Control: inside one kernel the lane runs one dispatch at a time, so a light request waits for the long one.
+/// S9 (owner 2026-12-02) under one process (owner 2026-12-05): inside one kernel a light request to the process another
+/// thread's dispatch holds is never refused: it runs once the held unit ends.
 #[test]
-fn control_inside_one_kernel_a_light_request_waits_for_the_long_dispatch() {
+fn inside_one_process_a_light_request_is_never_refused_and_runs_after_the_held_unit() {
     let busy = kernel();
-    let n = heavy_size(&busy, Duration::from_millis(300));
+    let schedule = Schedule::new();
+    busy.follow_schedule(schedule.clone(), "k");
     let worker = {
         let busy = Arc::clone(&busy);
-        std::thread::spawn(move || heavy(&busy, n))
+        std::thread::spawn(move || heavy(&busy, 1_000))
     };
-    std::thread::sleep(Duration::from_millis(30));
-    let waited = light(&busy);
-    let took = worker.join().unwrap();
-    assert!(waited >= took / 2, "a light request in the same kernel waited {waited:?}, the long dispatch took {took:?}");
+    schedule.await_at("k:unit-begin");
+    let waiter = {
+        let busy = Arc::clone(&busy);
+        std::thread::spawn(move || busy.program_turn().dispatch("Desk", None, "LIGHT", Value::Null).is_ok())
+    };
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!waiter.is_finished(), "the light request stepped Desk's process while its held unit ran");
+    schedule.run_free();
+    worker.join().unwrap();
+    assert!(waiter.join().unwrap(), "a light request in the same kernel was refused while another dispatch was inside its unit");
 }

@@ -27,25 +27,10 @@ pub struct TraceTransition {
     pub guard_results: Vec<TraceGuard>,
     pub effects: Vec<TraceEffect>,
     pub emits: Vec<TraceEmit>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
-    pub collapsed: Option<Vec<TraceCollapsed>>,
     pub failure: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
     pub cost: Option<orbital_core_base::cost::StepCost>,
-}
-
-/// A delivery EXEC-QUEUE-4 skipped as an exact repeat within the dispatch: the trait and event it was for and its payload.
-#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TraceCollapsed {
-    #[serde(rename = "trait")]
-    pub trait_name: String,
-    pub event: String,
-    #[cfg_attr(all(test, feature = "ts-export"), ts(type = "JsonValue"))]
-    pub payload: serde_json::Value,
 }
 
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
@@ -158,17 +143,6 @@ pub fn transition_of(
                 _ => None,
             })
             .collect(),
-        collapsed: (!result.collapsed.is_empty()).then(|| {
-            result
-                .collapsed
-                .iter()
-                .map(|c| TraceCollapsed {
-                    trait_name: c.trait_name.clone(),
-                    event: c.event.clone(),
-                    payload: serde_json::to_value(&*c.payload).unwrap_or(serde_json::Value::Null),
-                })
-                .collect()
-        }),
         failure: result.failure.clone(),
         cost: result.cost,
     }
@@ -212,7 +186,7 @@ impl DispatchTraceRecord {
     }
 }
 
-/// Runs before the dispatch lane releases; observers must not dispatch into the kernel.
+/// Runs before the dispatch ends; observers must not dispatch into the kernel.
 pub struct DispatchObserver {
     pub enabled: Box<dyn Fn() -> bool + Send + Sync>,
     /// Whether an enabled observer's subscribers asked for cost (EXEC-COST-1): the kernel then measures the dispatch.
@@ -345,7 +319,10 @@ impl AnswerContext {
 
 impl Drop for AnswerContext {
     fn drop(&mut self) {
-        ANSWER_DISPATCH.with(|current| current.set(self.0));
+        let answering = ANSWER_DISPATCH.with(|current| current.replace(self.0));
+        if let Some(dispatch) = answering {
+            crate::kernel::dispatch_run::note_answer_unwound(dispatch);
+        }
     }
 }
 
@@ -417,6 +394,8 @@ mod tests {
                 id: crate::resumable::RequestId::from_raw(2),
                 request: IoRequest::ListRows {
                     entity_type: "Fixture".into(),
+                    collection: "Fixture".into(),
+                    limit: None,
                 },
             },
         ];

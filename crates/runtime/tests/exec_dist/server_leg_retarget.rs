@@ -43,6 +43,12 @@ fn listener(name: &str, heard: &str, trigger: &str, effects: Json) -> Json {
     })
 }
 
+fn client_listener(name: &str, heard: &str, trigger: &str, effects: Json) -> Json {
+    let mut trait_json = listener(name, heard, trigger, effects);
+    trait_json["dispatch"] = json!("client");
+    trait_json
+}
+
 fn schema(traits: Vec<Json>) -> OrbitalSchema {
     from_json_value(&json!({
         "name": "App",
@@ -58,7 +64,7 @@ fn schema(traits: Vec<Json>) -> OrbitalSchema {
     .unwrap()
 }
 
-fn client(schema: OrbitalSchema) -> RuntimeKernel {
+fn client(schema: OrbitalSchema) -> std::sync::Arc<RuntimeKernel> {
     let collector = Arc::new(ServerLegCollector::new());
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Client,
@@ -79,7 +85,7 @@ fn payload(id: &str) -> Value {
 
 fn dispatch(schema: OrbitalSchema, trait_name: &str, event: &str) -> ClientDispatch {
     client(schema)
-        .dispatch_with_server_leg("App", trait_name, None, event, payload("n1"), None)
+        .program_turn().dispatch_with_server_leg("App", trait_name, None, event, payload("n1"), None)
         .unwrap()
 }
 
@@ -122,13 +128,7 @@ fn an_emit_only_seed_whose_listener_persists_yields_a_leg_to_the_listener() {
         .expect("a continuation carries its delivery");
     assert_eq!(delivery.event, "EDIT");
     assert_eq!(delivery.source.r#trait.as_deref(), Some("Browse"));
-    let traits = leg.traits.as_ref().expect("executed deliveries");
-    assert!(traits
-        .iter()
-        .any(|t| t.r#trait == "NoteEdit" && t.from == "ready"));
-    assert!(traits
-        .iter()
-        .any(|t| t.r#trait == "Browse" && t.from == "browsing"));
+    assert!(leg.traits.is_none(), "the browser stepped no server trait, so no steps are carried: {leg:?}");
 }
 
 #[test]
@@ -184,8 +184,8 @@ fn two_server_bound_listeners_of_one_emit_yield_two_legs() {
 fn control_a_listener_that_stays_on_the_client_owes_no_leg() {
     let d = dispatch(
         schema(vec![
-            browse(json!([])),
-            listener(
+            client_browse(),
+            client_listener(
                 "NoteEdit",
                 "EDIT",
                 "NOTE_EDIT",
@@ -304,59 +304,50 @@ fn opening(name: &str, heard: &str, source: &str, effects: Json) -> Json {
     })
 }
 
-fn carried_from(d: &ClientDispatch, name: &str) -> String {
-    d.server_legs[0]
-        .traits
-        .as_ref()
-        .expect("carried traits")
-        .iter()
-        .find(|t| t.r#trait == name)
-        .unwrap_or_else(|| panic!("{name} is carried: {:?}", d.server_legs[0].traits))
-        .from
-        .clone()
-}
-
-/// EXEC-DIST-10: the host runs `Form` in its cascade from the leg's target, so the leg carries the state that step starts
-/// from; carried where the client left it, the host finds no arm and the form's server work never runs.
+/// EXEC-DIST-10: the host runs `Form` in its cascade from the leg's target and holds its state, so the leg is the target's
+/// alone and carries no steps.
 #[test]
-fn a_listener_riding_a_delivery_leg_is_carried_from_the_state_its_step_starts_in() {
+fn a_listener_riding_a_delivery_leg_is_the_hosts_and_the_leg_carries_no_steps() {
     let form = opening("Form", "HOPPED", "Hop", json!([["persist", "create", "Note", { "title": "s" }]]));
     let d = dispatch(schema(vec![client_browse(), hop(), form]), "Browse", "EDIT_ROW");
     assert_eq!(d.server_legs.len(), 1, "{:?}", d.server_legs);
     assert_eq!(d.server_legs[0].target_trait.as_deref(), Some("Hop"));
-    assert_eq!(carried_from(&d, "Form"), "closed");
+    assert!(d.server_legs[0].traits.is_none(), "{:?}", d.server_legs[0].traits);
 }
 
+/// `Bystander` is server-run, so its hop is the host's too (G-CROSS-862); it posts its own leg beside `Hop`'s, which
+/// carries no steps.
 #[test]
-fn control_a_moved_trait_outside_the_legs_cascade_is_carried_where_the_client_left_it() {
+fn control_a_server_trait_outside_the_legs_cascade_posts_its_own_hop() {
     let form = opening("Form", "HOPPED", "Hop", json!([["persist", "create", "Note", { "title": "s" }]]));
     let bystander = opening("Bystander", "EDIT", "Browse", json!([["set", "@entity.title", "x"]]));
     let d = dispatch(schema(vec![client_browse(), bystander, hop(), form]), "Browse", "EDIT_ROW");
-    assert_eq!(d.server_legs.len(), 1, "{:?}", d.server_legs);
-    assert_eq!(d.server_legs[0].target_trait.as_deref(), Some("Hop"));
-    assert_eq!(carried_from(&d, "Bystander"), "open");
-    assert_eq!(carried_from(&d, "Form"), "closed");
+    let mut targets: Vec<&str> = d.server_legs.iter().map(|l| l.target_trait.as_deref().unwrap()).collect();
+    targets.sort();
+    assert_eq!(targets, vec!["Bystander", "Hop"], "{:?}", d.server_legs);
+    let hop_leg = d.server_legs.iter().find(|l| l.target_trait.as_deref() == Some("Hop")).unwrap();
+    assert!(hop_leg.traits.is_none(), "{:?}", hop_leg.traits);
 }
 
 #[test]
-fn edge_a_client_only_listener_of_the_legs_target_is_carried_where_the_client_left_it() {
+fn edge_a_client_only_listener_of_the_legs_target_adds_no_leg_and_no_carried_steps() {
     let form = opening("Form", "HOPPED", "Hop", json!([["persist", "create", "Note", { "title": "s" }]]));
     let mut panel = opening("Panel", "HOPPED", "Hop", json!([["set", "@entity.title", "x"]]));
     panel["dispatch"] = json!("client");
     let d = dispatch(schema(vec![client_browse(), hop(), panel, form]), "Browse", "EDIT_ROW");
     assert_eq!(d.server_legs.len(), 1, "{:?}", d.server_legs);
-    assert_eq!(carried_from(&d, "Panel"), "open");
-    assert_eq!(carried_from(&d, "Form"), "closed");
+    assert_eq!(d.server_legs[0].target_trait.as_deref(), Some("Hop"));
+    assert!(d.server_legs[0].traits.is_none(), "{:?}", d.server_legs[0].traits);
 }
 
 #[test]
-fn edge_a_listener_two_hops_below_the_legs_target_is_carried_from_its_starting_state() {
+fn edge_a_listener_two_hops_below_the_legs_target_rides_the_hosts_cascade() {
     let form = opening("Form", "HOPPED", "Hop", json!([["emit", "FORM_OPENED", {}]]));
     let loader = opening("Loader", "FORM_OPENED", "Form", json!([["persist", "create", "Note", { "title": "s" }]]));
     let d = dispatch(schema(vec![client_browse(), hop(), form, loader]), "Browse", "EDIT_ROW");
     assert_eq!(d.server_legs.len(), 1, "{:?}", d.server_legs);
-    assert_eq!(carried_from(&d, "Form"), "closed");
-    assert_eq!(carried_from(&d, "Loader"), "closed");
+    assert_eq!(d.server_legs[0].target_trait.as_deref(), Some("Hop"));
+    assert!(d.server_legs[0].traits.is_none(), "{:?}", d.server_legs[0].traits);
 }
 
 #[test]
@@ -378,8 +369,8 @@ fn already_delivered_names_the_seed_and_each_leg_target() {
 fn control_without_a_leg_the_seed_is_not_claimed_as_delivered() {
     let d = dispatch(
         schema(vec![
-            browse(json!([])),
-            listener(
+            client_browse(),
+            client_listener(
                 "NoteEdit",
                 "EDIT",
                 "NOTE_EDIT",
@@ -396,8 +387,8 @@ fn control_without_a_leg_the_seed_is_not_claimed_as_delivered() {
 fn a_self_loop_listen_delivery_is_among_the_dispatch_outcomes() {
     let d = dispatch(
         schema(vec![
-            browse(json!([])),
-            listener(
+            client_browse(),
+            client_listener(
                 "NoteEdit",
                 "EDIT",
                 "NOTE_EDIT",
@@ -430,8 +421,8 @@ fn a_self_loop_listen_delivery_is_among_the_dispatch_outcomes() {
 fn control_a_listener_of_an_event_nobody_emitted_has_no_outcome() {
     let d = dispatch(
         schema(vec![
-            browse(json!([])),
-            listener(
+            client_browse(),
+            client_listener(
                 "NoteDelete",
                 "DELETE",
                 "NOTE_DELETE",
@@ -497,16 +488,21 @@ fn form_trait(node: Json) -> Json {
     })
 }
 
+fn client_form(node: Json) -> Json {
+    let mut form = form_trait(node);
+    form["dispatch"] = json!("client");
+    form
+}
+
 fn open_form(schema: OrbitalSchema) -> ClientDispatch {
     client(schema)
-        .dispatch_with_server_leg("App", "Form", None, "OPEN", Value::Null, None)
+        .program_turn().dispatch_with_server_leg("App", "Form", None, "OPEN", Value::Null, None)
         .unwrap()
 }
 
-/// The browser holds no rows of a server-stored entity, so the options of a relation field are the host's to give
-/// (`relationsData`): a step that paints a form naming one is posted, and the host paints it.
+/// A server-run trait's step is the host's whatever it paints; a relation field adds no leg of its own (P-074).
 #[test]
-fn a_step_that_paints_a_relation_field_of_server_rows_is_posted_to_the_host() {
+fn a_server_trait_that_paints_a_relation_field_of_server_rows_is_posted_to_the_host_as_any_server_step() {
     let node = json!({ "type": "form-section", "fields": ["title", "assignee"] });
     let d = open_form(relation_form_schema(person(json!({})), form_trait(node)));
     let shapes: Vec<(&str, Option<&str>)> = d.server_legs.iter().map(|l| (l.event.as_str(), l.target_trait.as_deref())).collect();
@@ -516,31 +512,29 @@ fn a_step_that_paints_a_relation_field_of_server_rows_is_posted_to_the_host() {
 #[test]
 fn control_a_form_with_no_relation_field_stays_in_the_browser() {
     let node = json!({ "type": "form-section", "fields": ["title"] });
-    let d = open_form(relation_form_schema(person(json!({})), form_trait(node)));
+    let d = open_form(relation_form_schema(person(json!({})), client_form(node)));
     assert!(d.server_legs.is_empty(), "{:?}", d.server_legs);
 }
 
 #[test]
 fn control_a_relation_to_browser_stored_rows_stays_in_the_browser() {
     let node = json!({ "type": "form-section", "fields": ["title", "assignee"] });
-    let d = open_form(relation_form_schema(person(json!({ "browser": true })), form_trait(node)));
+    let d = open_form(relation_form_schema(person(json!({ "browser": true })), client_form(node)));
     assert!(d.server_legs.is_empty(), "{:?}", d.server_legs);
 }
 
 #[test]
-fn edge_authored_relation_options_need_no_host() {
+fn edge_a_client_form_with_authored_relation_options_needs_no_host() {
     let node = json!({ "type": "form-section", "fields": ["title", "assignee"],
         "relationsData": { "assignee": [{ "value": "p1", "label": "Ana" }] } });
-    let d = open_form(relation_form_schema(person(json!({})), form_trait(node)));
+    let d = open_form(relation_form_schema(person(json!({})), client_form(node)));
     assert!(d.server_legs.is_empty(), "{:?}", d.server_legs);
 }
 
 #[test]
 fn edge_a_client_trait_painting_a_relation_field_posts_nothing() {
     let node = json!({ "type": "form-section", "fields": ["title", "assignee"] });
-    let mut form = form_trait(node);
-    form["dispatch"] = json!("client");
-    let d = open_form(relation_form_schema(person(json!({})), form));
+    let d = open_form(relation_form_schema(person(json!({})), client_form(node)));
     assert!(d.server_legs.is_empty(), "{:?}", d.server_legs);
 }
 
@@ -568,45 +562,89 @@ fn carried_title(d: &ClientDispatch, name: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// EXEC-DIST-10: the host runs `NoteEdit` in its cascade from the seed's leg, so the leg carries the row that step
-/// starts from; without it the host runs the step over defaults and a guard on what the browser stashed refuses.
+/// EXEC-DIST-10: a `[client]` listener's own server work leaves as its own leg replaying that step, carrying the row the
+/// step ran from; without it the host runs the step over defaults and a guard on what the browser stashed refuses.
 #[test]
-fn a_seed_leg_carries_the_row_of_a_listener_the_host_runs_in_its_cascade() {
-    let k = client(schema(vec![browse(json!([])), stashing_listener()]));
-    k.dispatch_with_server_leg("App", "NoteEdit", None, "STASH", Value::Null, None).unwrap();
-    let d = k.dispatch_with_server_leg("App", "Browse", None, "EDIT_ROW", payload("n1"), None).unwrap();
+fn a_client_listeners_leg_carries_the_row_the_step_ran_from() {
+    let mut edit = stashing_listener();
+    edit["dispatch"] = json!("client");
+    let k = client(schema(vec![client_browse(), edit]));
+    k.program_turn().dispatch_with_server_leg("App", "NoteEdit", None, "STASH", Value::Null, None).unwrap();
+    let d = k.program_turn().dispatch_with_server_leg("App", "Browse", None, "EDIT_ROW", payload("n1"), None).unwrap();
     assert_eq!(d.server_legs.len(), 1, "{:?}", d.server_legs);
-    assert_eq!(d.server_legs[0].target_trait.as_deref(), Some("Browse"));
+    assert_eq!(d.server_legs[0].target_trait.as_deref(), Some("NoteEdit"));
     assert_eq!(carried_title(&d, "NoteEdit").as_deref(), Some("kept"));
 }
 
 #[test]
-fn a_delivery_leg_carries_the_row_of_a_listener_the_host_runs_below_its_target() {
-    let relay = json!({
-        "name": "Relay", "linkedEntity": "Note",
-        "listens": [{ "event": "EDIT", "triggers": "RELAY", "source": { "kind": "trait", "trait": "Browse" } }],
-        "stateMachine": {
-            "states": [{ "name": "ready", "isInitial": true }],
-            "transitions": [{ "from": "ready", "to": "ready", "event": "RELAY", "effects": [["emit", "RELAYED", {}]] }]
-        }
-    });
-    let mut sink = stashing_listener();
-    sink["listens"] = json!([{ "event": "RELAYED", "triggers": "NOTE_EDIT", "source": { "kind": "trait", "trait": "Relay" } }]);
-    let k = client(schema(vec![client_browse(), relay, sink]));
-    k.dispatch_with_server_leg("App", "NoteEdit", None, "STASH", Value::Null, None).unwrap();
-    let d = k.dispatch_with_server_leg("App", "Browse", None, "EDIT_ROW", payload("n1"), None).unwrap();
+fn control_a_server_listener_the_browser_does_not_step_carries_no_row() {
+    let k = client(schema(vec![client_browse(), stashing_listener()]));
+    k.program_turn().dispatch_with_server_leg("App", "NoteEdit", None, "STASH", Value::Null, None).unwrap();
+    let d = k.program_turn().dispatch_with_server_leg("App", "Browse", None, "EDIT_ROW", payload("n1"), None).unwrap();
     assert_eq!(d.server_legs.len(), 1, "{:?}", d.server_legs);
-    assert_eq!(d.server_legs[0].target_trait.as_deref(), Some("Relay"));
-    assert_eq!(carried_title(&d, "NoteEdit").as_deref(), Some("kept"));
+    assert_eq!(d.server_legs[0].target_trait.as_deref(), Some("NoteEdit"));
+    assert_eq!(carried_title(&d, "NoteEdit"), None, "the host holds the server trait's rows, the browser's copy never ran");
 }
 
 #[test]
 fn control_a_listener_with_no_row_of_its_own_adds_no_carried_row() {
     let d = dispatch(
-        schema(vec![browse(json!([])), listener("NoteEdit", "EDIT", "NOTE_EDIT", persist_update())]),
+        schema(vec![client_browse(), listener("NoteEdit", "EDIT", "NOTE_EDIT", persist_update())]),
         "Browse",
         "EDIT_ROW",
     );
     assert_eq!(d.server_legs.len(), 1);
     assert_eq!(carried_title(&d, "NoteEdit"), None);
+}
+
+fn saver(name: &str) -> Json {
+    json!({
+        "name": name, "linkedEntity": "Note", "dispatch": "client",
+        "stateMachine": {
+            "states": [{ "name": "ready", "isInitial": true }],
+            "transitions": [{ "from": "ready", "to": "ready", "event": "SAVE", "effects": persist_update_of_payload() }]
+        }
+    })
+}
+
+fn persist_update_of_payload() -> Json {
+    json!([["persist", "update", "Note", "@payload.id", { "title": "x" }]])
+}
+
+fn client_with_collector(schema: OrbitalSchema) -> (std::sync::Arc<RuntimeKernel>, Arc<ServerLegCollector>) {
+    let collector = Arc::new(ServerLegCollector::new());
+    let kernel = RuntimeKernel::new(
+        RuntimeEnvironment::Client,
+        Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+        KernelConfig { environment: RuntimeEnvironment::Client, delegate: Some(collector.clone() as Arc<dyn EffectDelegate>), ..KernelConfig::default() },
+    );
+    kernel.register_schema(schema).unwrap();
+    (kernel, collector)
+}
+
+fn save_from_thread(kernel: std::sync::Arc<RuntimeKernel>, collector: Arc<ServerLegCollector>, trait_name: &'static str, times: usize) -> std::thread::JoinHandle<Vec<String>> {
+    std::thread::spawn(move || {
+        for _ in 0..times {
+            kernel.program_turn().dispatch(trait_name, None, "SAVE", payload("n1")).unwrap();
+        }
+        collector.drain_attributed().1.into_iter().collect()
+    })
+}
+
+// Two kernels' units delegating at once on two threads are each attributed to their own trait.
+#[test]
+fn units_delegating_at_once_on_two_threads_are_attributed_to_their_own_traits() {
+    let (a, collect_a) = client_with_collector(schema(vec![saver("SaverA")]));
+    let (b, collect_b) = client_with_collector(schema(vec![saver("SaverB")]));
+    let first = save_from_thread(a, collect_a, "SaverA", 200);
+    let second = save_from_thread(b, collect_b, "SaverB", 200);
+    assert_eq!(first.join().unwrap(), vec!["SaverA".to_string()]);
+    assert_eq!(second.join().unwrap(), vec!["SaverB".to_string()]);
+}
+
+// Control: one unit alone is attributed to its trait.
+#[test]
+fn control_one_unit_delegating_is_attributed_to_its_trait() {
+    let (kernel, collector) = client_with_collector(schema(vec![saver("SaverA")]));
+    assert_eq!(save_from_thread(kernel, collector, "SaverA", 1).join().unwrap(), vec!["SaverA".to_string()]);
 }

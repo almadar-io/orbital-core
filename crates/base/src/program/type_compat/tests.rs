@@ -1,5 +1,23 @@
+// G-ORBITAL-CORE-338: missing is not null; a `T?` member may hold null, which a `T` member refuses even when unrequired.
 #[test]
-fn a_member_left_optional_either_way_is_the_same_member() {
+fn a_member_declared_t_and_wrapped_only_because_it_may_be_missing_is_still_t() {
+    use crate::ir::types::{OirField, OirType};
+    let record = |id: OirField| OirType::Struct { additional: None, fields: vec![id].into() };
+    let plain = {
+        let mut id = OirField::new("id", OirType::String);
+        id.required = false;
+        id
+    };
+    let mut wrapped = OirField::optional("id", OirType::String);
+    wrapped.declared = Some(serde_json::json!({ "name": "id", "type": "string", "nullable": false }));
+    assert!(super::assignable(&record(wrapped), &record(plain.clone())), "a may-be-missing view of `id : string` is `id : string`");
+    let mut authored = OirField::optional("id", OirType::String);
+    authored.declared = Some(serde_json::json!({ "name": "id", "type": "string", "nullable": true }));
+    assert!(!super::assignable(&record(authored), &record(plain)), "control: an authored `string?` member still carries null");
+}
+
+#[test]
+fn an_unrequired_t_member_does_not_take_a_t_optional_member() {
     use crate::ir::types::{OirField, OirType};
     let record = |id: OirField| OirType::Struct {
         additional: None,
@@ -17,12 +35,12 @@ fn a_member_left_optional_either_way_is_the_same_member() {
     };
     let wrapped = OirField::optional("id", OirType::String);
     assert!(
-        super::assignable(&record(wrapped.clone()), &record(plain.clone())),
-        "an optional member read as T? fits the same member read as T"
+        !super::assignable(&record(wrapped.clone()), &record(plain.clone())),
+        "a member read as T? may carry null, which the same member read as T refuses"
     );
     assert!(
         super::assignable(&record(plain), &record(wrapped)),
-        "and the other way"
+        "control: a T member fits a T? member"
     );
     let mut required = OirField::new("id", OirType::String);
     required.required = true;

@@ -28,7 +28,7 @@ struct DecodedStep {
 }
 
 struct FloorSession {
-    kernel: RuntimeKernel,
+    kernel: Arc<RuntimeKernel>,
     steps: Vec<DecodedStep>,
     cursor: Cell<usize>,
 }

@@ -7,6 +7,10 @@ use serde_json::json;
 use std::collections::HashSet;
 
 fn kernel(local: bool) -> EmbeddedKernel {
+    kernel_counting(local, json!([["fetch", "Invoice", {}]]))
+}
+
+fn kernel_counting(local: bool, count: serde_json::Value) -> EmbeddedKernel {
     let dispatch = if local { json!("client") } else { json!(null) };
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "books",
@@ -27,7 +31,7 @@ fn kernel(local: bool) -> EmbeddedKernel {
                   "listens": [{ "event": "ADDED", "source": { "kind": "trait", "trait": "InvoiceList" }, "triggers": "COUNT" }],
                   "stateMachine": {
                     "states": [{ "name": "idle", "isInitial": true }, { "name": "counting" }],
-                    "transitions": [{ "from": "idle", "to": "counting", "event": "COUNT", "effects": [["fetch", "Invoice", {}]] }] } }
+                    "transitions": [{ "from": "idle", "to": "counting", "event": "COUNT", "effects": count }] } }
             ]
         }, {
             "name": "Desk",
@@ -62,6 +66,23 @@ fn fold(k: &EmbeddedKernel) -> orbital_core_runtime::embed::wire::AppliedWire {
     k.apply_server_response(&added(), &HashSet::new()).unwrap()
 }
 
+// The kernel names the fold's rejections its caller hears: a failed effect surfaces, an event that moved nothing does not.
+#[test]
+fn a_fold_whose_listener_effect_fails_surfaces_that_failure_to_its_caller() {
+    let applied = fold(&kernel_counting(true, json!([["set", "@entity.app", ["behavior/ref", "Indigo Pioneer"]]])));
+    let codes: Vec<_> = applied.surfaced.iter().map(|r| (r.code, r.trait_name.as_deref())).collect();
+    assert_eq!(codes, vec![(orbital_core_runtime::effects::response::TransitionRejectionCode::EffectFailed, Some("Tally"))]);
+    assert!(
+        applied.response.rejections.iter().flatten().all(|r| !r.code.is_failure() || applied.surfaced.contains(r)),
+        "every failure in the fold is surfaced"
+    );
+}
+
+#[test]
+fn control_a_clean_fold_surfaces_nothing() {
+    assert!(fold(&kernel(true)).surfaced.is_empty());
+}
+
 #[test]
 fn a_trait_continuing_its_own_emit_with_browser_data_gets_its_leg_back() {
     let applied = fold(&kernel(true));
@@ -91,6 +112,26 @@ fn a_trait_continuing_its_own_emit_with_server_data_also_gets_its_leg_back() {
     assert_eq!(own.len(), 1);
 }
 
+// G-ORBITAL-CORE-269: a residence-routed host sends a leg by `residence` alone, so every leg a fold hands back names where it runs.
+#[test]
+fn every_leg_a_fold_hands_back_names_its_residence() {
+    use orbital_core_runtime::effects::response::LegResidence;
+    let browser = fold(&kernel(true));
+    assert!(!browser.server_legs.is_empty());
+    assert!(
+        browser.server_legs.iter().all(|r| r.leg.residence == Some(LegResidence::Browser)),
+        "browser-stored rows run against the browser store: {:?}",
+        browser.server_legs.iter().map(|r| (&r.leg.target_trait, r.leg.residence)).collect::<Vec<_>>()
+    );
+    let server = fold(&kernel(false));
+    assert!(!server.server_legs.is_empty());
+    assert!(
+        server.server_legs.iter().all(|r| r.leg.residence == Some(LegResidence::Server)),
+        "control: server data runs on the host: {:?}",
+        server.server_legs.iter().map(|r| (&r.leg.target_trait, r.leg.residence)).collect::<Vec<_>>()
+    );
+}
+
 #[test]
 fn control_a_listener_whose_data_lives_on_the_server_is_not_posted_from_a_fold() {
     let applied = fold(&kernel(false));
@@ -117,7 +158,7 @@ fn control_a_fold_that_delegates_nothing_has_no_legs() {
 
 #[test]
 fn the_delegated_effects_of_a_fold_do_not_ride_the_next_dispatch() {
-    let k = kernel(false);
+    let k = kernel(true);
     fold(&k);
     let next = k
         .dispatch("InvoiceList", None, "NOTE", Value::Null)
@@ -126,6 +167,17 @@ fn the_delegated_effects_of_a_fold_do_not_ride_the_next_dispatch() {
         next.server_legs.is_empty(),
         "a state-only arm owes the host no delegated work"
     );
+}
+
+#[test]
+fn control_a_server_traits_dispatch_posts_only_its_own_leg_after_a_fold() {
+    let k = kernel(false);
+    fold(&k);
+    let next = k
+        .dispatch("InvoiceList", None, "NOTE", Value::Null)
+        .unwrap();
+    let posted: Vec<_> = next.server_legs.iter().map(|r| (r.leg.event.as_str(), r.leg.target_trait.as_deref())).collect();
+    assert_eq!(posted, vec![("NOTE", Some("InvoiceList"))], "the fold's own effects do not ride along");
 }
 
 /// A client-run `Pager` hears the host's `ANSWERED` and asks again; `Fetcher` (server data) hears the ask in the fold.
@@ -187,7 +239,7 @@ fn a_server_listener_a_client_step_reaches_in_the_fold_is_posted() {
         .collect();
     assert_eq!(legs.len(), 1, "the ask a client step made in the fold reaches the host");
     assert_eq!(legs[0].leg.event, "LOAD");
-    assert_eq!(serde_json::to_value(&legs[0].leg.payload).unwrap(), json!({ "page": 2.0 }));
+    assert_eq!(serde_json::to_value(&legs[0].leg.payload).unwrap(), json!({ "page": 2 }));
 }
 
 /// The http client's shape: the host's `Client` hands bytes (`FRAME`) to the client-run `Framer`, whose `DRAINED`
@@ -253,10 +305,17 @@ fn a_fold_posts_the_server_listener_a_client_step_reaches_when_only_its_own_late
     assert_eq!(legs, vec![("DRAINED".to_string(), Some("Client".to_string()), Some("Framer".to_string()))]);
 }
 
+/// G-CROSS-862: `Client` is server-run, so the hop the client-run `Framer` delivers to it is the host's to decide even when
+/// its chain needs no server; the deeper step still rides that hop.
 #[test]
-fn control_a_fold_whose_reached_server_chain_needs_no_server_posts_nothing() {
+fn control_a_fold_whose_reached_server_chain_needs_no_server_still_posts_the_hop() {
     let applied = framed(false).apply_server_response(&host_framed(), &HashSet::new()).unwrap();
-    assert!(applied.server_legs.is_empty());
+    let legs: Vec<(String, Option<String>, Option<String>)> = applied
+        .server_legs
+        .iter()
+        .map(|r| (r.leg.event.clone(), r.leg.target_trait.clone(), r.leg.source_trait.clone()))
+        .collect();
+    assert_eq!(legs, vec![("DRAINED".to_string(), Some("Client".to_string()), Some("Framer".to_string()))]);
 }
 
 #[test]
@@ -314,7 +373,7 @@ fn host_answered_resolve(k: &EmbeddedKernel, seeded: &[&str]) -> String {
         emitted_events: vec![EmittedEvent {
             event: "VM_RESOLVE".to_string(),
             payload: None,
-            source: Some(BusEventSource { r#trait: Some("Match".to_string()), ..Default::default() }),
+            source: Some(BusEventSource { orbital: Some("Finder".to_string()), r#trait: Some("Match".to_string()), ..Default::default() }),
         }],
         ..Default::default()
     };
@@ -368,7 +427,7 @@ fn host_read() -> EventResponse {
         emitted_events: vec![EmittedEvent {
             event: "FIGURES_READ".to_string(),
             payload: Some(from_json_value(&json!({ "count": 3 })).unwrap()),
-            source: Some(BusEventSource { r#trait: Some("Fetcher".to_string()), ..Default::default() }),
+            source: Some(BusEventSource { orbital: Some("Home".to_string()), r#trait: Some("Fetcher".to_string()), ..Default::default() }),
         }],
         ..Default::default()
     }

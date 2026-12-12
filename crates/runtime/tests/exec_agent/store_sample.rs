@@ -1,0 +1,104 @@
+// EXEC-STORE-9: `store/sample { entity, fields, limit }` (G-CROSS-850): up to `limit` raw rows of a persisted entity as cells, read through
+// the app's store with no row-shape check. Only a program-session step may ask; a client session's step is refused.
+
+use orbital_core_base::effect_types::RuntimeEnvironment;
+use orbital_core_base::json_value::from_json_value;
+use orbital_core_base::schema::types::OrbitalSchema;
+use orbital_core_base::value::Value;
+use orbital_core_runtime::config::KernelConfig;
+use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
+use orbital_core_runtime::kernel::RuntimeKernel;
+use serde_json::json;
+use std::sync::Arc;
+
+fn as_value(json: &serde_json::Value) -> Value {
+    from_json_value(json).unwrap()
+}
+
+fn kernel() -> Arc<RuntimeKernel> {
+    let sample = |event: &str, request: serde_json::Value| {
+        json!({ "from": "idle", "to": "idle", "event": event, "effects": [
+            ["store/sample", request, { "emit": { "success": "SAMPLED", "failure": "REFUSED" } }]
+        ] })
+    };
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "Sample",
+        "typeContractVersion": 1,
+        "orbitals": [
+            { "name": "Notes",
+              "entity": { "name": "Note", "persistence": "persistent", "read_policy": ["!=", "@user.id", ""],
+                  "fields": [{ "name": "id", "type": "string" }, { "name": "due", "type": "string" }] },
+              "traits": [{ "name": "NoteList", "linkedEntity": "Note",
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }] },
+            { "name": "Probe",
+              "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
+              "traits": [{ "name": "Sampler", "linkedEntity": "Run",
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                      sample("SAMPLE", json!({ "entity": "Note", "fields": ["due", "missing"], "limit": 3 })),
+                      sample("SAMPLE_GHOST", json!({ "entity": "Ghost", "fields": ["due"], "limit": 2 })),
+                      sample("SAMPLE_NO_LIMIT", json!({ "entity": "Note", "fields": ["due"], "limit": 0 })),
+                      { "from": "idle", "to": "idle", "event": "SAMPLED", "effects": [["set", "@entity.got", "@payload.value"]] },
+                      { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] }
+                  ] } }] }
+        ]
+    }))
+    .unwrap();
+    let cache = Arc::new(InMemoryEntityCache::new());
+    for row in [
+        json!({ "id": "n1", "due": "2026-12-01" }),
+        json!({ "id": "n2", "due": 7 }),
+        json!({ "id": "n3", "due": "later" }),
+    ] {
+        cache.write("Note", row["id"].as_str().unwrap(), &as_value(&row)).unwrap();
+    }
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache as Arc<dyn EntitySource>, KernelConfig::default());
+    kernel.register_schema(schema).unwrap();
+    kernel
+}
+
+fn after(session: Option<&str>, event: &str) -> serde_json::Value {
+    let kernel = kernel();
+    let turn = match session {
+        Some(session) => kernel.host_turn(Some(session)),
+        None => kernel.program_turn(),
+    };
+    turn.dispatch("Sampler", None, event, Value::Null).unwrap();
+    serde_json::to_value(&turn.snapshot_trait("Sampler", None).entity).unwrap()
+}
+
+#[test]
+fn a_program_step_reads_raw_bounded_cells_whatever_their_stored_shape() {
+    let state = after(None, "SAMPLE");
+    assert!(state.get("refused").is_none_or(serde_json::Value::is_null), "{state}");
+    let cells = state["got"]["cells"].as_array().cloned().unwrap_or_default();
+    assert_eq!(cells.len(), 6, "three rows, two fields each: {state}");
+    assert!(cells.iter().all(|cell| cell["entity"] == "Note"), "{state}");
+    assert!(cells.iter().any(|cell| cell["field"] == "due" && cell["value"] == 7.0), "a number in a string field is read, not refused: {state}");
+    let misfits = state["got"]["misfits"].as_array().cloned().unwrap_or_default();
+    assert_eq!(misfits.len(), 1, "the kernel names the one row its declaration does not fit: {state}");
+    assert_eq!(misfits[0]["id"], "n2", "{state}");
+    assert!(misfits[0]["reason"].as_str().is_some_and(|reason| reason.contains("Note")), "{state}");
+    assert!(cells.iter().any(|cell| cell["field"] == "missing" && cell["value"].is_null()), "a field a row lacks reads null: {state}");
+}
+
+#[test]
+fn control_a_client_sessions_step_is_refused_and_reads_nothing() {
+    let state = after(Some("tab-1"), "SAMPLE");
+    let error = state["refused"]["error"].as_str().unwrap_or_default();
+    assert!(error.contains("not-program-session"), "{state}");
+    assert!(state.get("got").is_none_or(serde_json::Value::is_null), "{state}");
+}
+
+#[test]
+fn edge_an_entity_the_program_does_not_persist_is_refused_by_name() {
+    let state = after(None, "SAMPLE_GHOST");
+    let error = state["refused"]["error"].as_str().unwrap_or_default();
+    assert!(error.contains("'Ghost' is not a persisted entity"), "{state}");
+}
+
+#[test]
+fn edge_a_limit_below_one_is_refused() {
+    let state = after(None, "SAMPLE_NO_LIMIT");
+    let error = state["refused"]["error"].as_str().unwrap_or_default();
+    assert!(error.contains("limit"), "{state}");
+}

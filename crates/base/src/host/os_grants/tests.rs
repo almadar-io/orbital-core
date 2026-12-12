@@ -2902,6 +2902,74 @@ mod static_check {
         json!({ "fs": [{ "glob": "/data/**", "modes": ["read"] }] })
     }
 
+    // A write that may create its target (`write_target` asks for `create` when the target is missing) uses `create`.
+    #[test]
+    fn a_write_that_may_create_its_target_uses_the_create_mode() {
+        let wc = json!({ "fs": [{ "glob": "/data/**", "modes": ["write", "create"] }] });
+        for effects in [
+            json!([["os/write-file", "/data/a", "x"]]),
+            json!([["os/append-file", "/data/a", "x"]]),
+            json!([["os/copy", "/data/a", "/data/b"]]),
+        ] {
+            let grants = json!({ "fs": [{ "glob": "/data/**", "modes": ["read", "write", "create"] }] });
+            let found = final_of(grants, None, effects.clone(), json!({}));
+            let labels: Vec<&str> = found.iter().filter_map(|f| f.entry.as_deref()).collect();
+            assert!(labels.iter().all(|l| !l.contains("create")), "create is used: {labels:?}");
+        }
+        let found = final_of(wc.clone(), None, json!([["os/write-file", "/data/a", "x"]]), json!({}));
+        assert!(!has(&found, OsGrantFindingCode::Unused), "{found:?}");
+        let found = final_of(wc, None, json!([["os/write-file", ["str/concat", "/data/", "@payload.name"], "x"]]), json!({}));
+        assert!(!has(&found, OsGrantFindingCode::Unused), "{found:?}");
+    }
+
+    #[test]
+    fn control_create_stays_unused_for_a_call_that_never_creates_and_read_stays_unused_beside_a_write() {
+        let wc = json!({ "fs": [{ "glob": "/data/**", "modes": ["write", "create"] }] });
+        let found = final_of(wc.clone(), None, json!([["os/read-file", "/data/a"]]), json!({}));
+        assert!(
+            found.iter().any(|f| f.code == OsGrantFindingCode::Unused && f.entry.as_deref().is_some_and(|e| e.contains("create"))),
+            "{found:?}"
+        );
+        let rwc = json!({ "fs": [{ "glob": "/data/**", "modes": ["read", "write", "create"] }] });
+        let found = final_of(rwc, None, json!([["os/write-file", "/data/a", "x"]]), json!({}));
+        let unused: Vec<&str> = found
+            .iter()
+            .filter(|f| f.code == OsGrantFindingCode::Unused)
+            .filter_map(|f| f.entry.as_deref())
+            .collect();
+        assert!(unused.len() == 1 && unused[0].contains("read"), "{unused:?}");
+    }
+
+    #[test]
+    fn a_write_under_a_write_only_grant_misses_nothing_and_a_create_less_grant_is_not_asked_for_create() {
+        let found = final_of(
+            json!({ "fs": [{ "glob": "/data/**", "modes": ["write"] }] }),
+            None,
+            json!([["os/write-file", "/data/a", "x"], ["os/append-file", "/data/a", "x"]]),
+            json!({}),
+        );
+        assert!(!has(&found, OsGrantFindingCode::Missing), "{found:?}");
+        let copied = final_of(
+            json!({ "fs": [{ "glob": "/data/**", "modes": ["read", "write"] }] }),
+            None,
+            json!([["os/copy", "/data/a", "/data/b"]]),
+            json!({}),
+        );
+        assert!(!has(&copied, OsGrantFindingCode::Missing), "{copied:?}");
+    }
+
+    // G-CROSS-265: the entry a missing grant suggests is one the entry check accepts: an absolute glob, never a relative path.
+    #[test]
+    fn a_relative_path_suggests_an_absolute_glob_not_a_relative_entry() {
+        let relative = one(json!(null), json!([["os/read-file", "."]]));
+        let f = relative.iter().find(|f| f.code == OsGrantFindingCode::Missing).expect("a missing finding");
+        let grant = f.grant.as_deref().unwrap();
+        assert!(grant.contains("absolute glob") && !grant.starts_with("fs: { \".\""), "{grant}");
+        let absolute = one(json!(null), json!([["os/read-file", "/etc/passwd"]]));
+        let control = absolute.iter().find(|f| f.code == OsGrantFindingCode::Missing).expect("a missing finding");
+        assert_eq!(control.grant.as_deref(), Some("fs: { \"/etc/passwd\": [read] }"), "control");
+    }
+
     // EXEC-GRANTS-1: the kernel static grant check behind program/os-grants.
     #[test]
     fn a_call_outside_the_grants_is_missing_and_inside_is_not() {
@@ -2984,6 +3052,56 @@ mod static_check {
         json!({ "net": [{ "target": target, "kinds": ["tcp"] }] })
     }
 
+    // An empty host knob is the remote-box-off value: it names no address, so no grant can cover it and none is asked.
+    #[test]
+    fn an_empty_config_host_asks_no_net_grant() {
+        let run = |host: &str| {
+            findings(
+                &program(
+                    json!(null),
+                    vec![orbital(
+                        "Fleet",
+                        json!(null),
+                        None,
+                        json!([["os/tcp-connect", "@config.host", "@config.port"]]),
+                        json!({ "host": { "type": "string", "default": host }, "port": { "type": "number", "default": 443 } }),
+                    )],
+                ),
+                OsGrantPass::Final,
+            )
+        };
+        assert!(run("").is_empty(), "{:?}", run(""));
+        assert!(has(&run("central.example.test"), OsGrantFindingCode::Missing), "control: a set host still asks its grant");
+    }
+
+    #[test]
+    fn a_missing_finding_says_whether_its_target_is_literal_or_chosen_per_call() {
+        let per_call = one(json!(null), json!([["os/tcp-connect", "@payload.host", 443]]));
+        let f = per_call.iter().find(|f| f.code == OsGrantFindingCode::Missing).unwrap();
+        assert_eq!(f.bounded, Some(false));
+        let literal = one(json!(null), json!([["os/tcp-connect", "api.example.test", 80, {}]]));
+        let f = literal.iter().find(|f| f.code == OsGrantFindingCode::Missing).unwrap();
+        assert_eq!(f.bounded, Some(true));
+        let fed = final_of(
+            json!(null),
+            None,
+            json!([["os/tcp-connect", knob_let(json!("127.0.0.1")), knob_let(json!(8080)), {}]]),
+            json!({}),
+        );
+        let f = fed.iter().find(|f| f.code == OsGrantFindingCode::Missing).unwrap();
+        assert_eq!((f.via, f.bounded), (Some(OsGrantVia::Config), Some(true)));
+        let fed_pattern = final_of(
+            json!(null),
+            None,
+            json!([["os/tcp-connect", "@payload.host", knob_let(json!(443)), {}]]),
+            json!({}),
+        );
+        let f = fed_pattern.iter().find(|f| f.code == OsGrantFindingCode::Missing).unwrap();
+        assert_eq!(f.bounded, Some(false));
+        let json = serde_json::to_value(&per_call[0]).unwrap();
+        assert_eq!(json["bounded"], false);
+    }
+
     // G-ORBITAL-CORE-096: a host chosen per call is covered by a declared host-pattern grant at its port.
     #[test]
     fn a_dynamic_host_is_covered_only_by_a_host_pattern_grant_at_its_port() {
@@ -3007,6 +3125,19 @@ mod static_check {
         assert!(exact_ok.is_empty(), "control: exact grants unchanged");
         let dynamic_port = one(pattern, json!([["os/tcp-connect", "@payload.host", "@payload.port"]]));
         assert!(has(&dynamic_port, OsGrantFindingCode::TargetNotStatic), "control: a dynamic port stays not static");
+    }
+
+    #[test]
+    fn a_per_call_host_at_a_port_uses_every_net_entry_at_that_port_and_transport() {
+        let connect = json!([["os/tcp-connect", "@payload.host", 443]]);
+        assert!(!unused_final(net_pattern("upload.wikimedia.org:443"), connect.clone()), "the literal entry is reachable by the per-call host");
+        assert!(unused_final(net_pattern("upload.wikimedia.org:80"), connect.clone()), "control: another port stays unused");
+        let udp = json!({ "net": [{ "target": "upload.wikimedia.org:443", "kinds": ["udp"] }] });
+        assert!(unused_final(udp, connect), "control: another transport stays unused");
+        assert!(
+            unused_final(net_pattern("upload.wikimedia.org:443"), json!([["os/tcp-connect", "db.internal", 443]])),
+            "control: a literal-host call uses only its own entry"
+        );
     }
 
     // G-ORBITAL-CORE-096: a connect whose literal host is itself a pattern (a dynamic-host client's config host) is covered by that same pattern grant.
@@ -3273,6 +3404,38 @@ mod static_check {
         assert_eq!(f.orbital, None);
     }
 
+    fn signed(name: serde_json::Value) -> serde_json::Value {
+        json!([["let", [["sig", ["hmac/sha", 256, "credential", name, "@payload.m", "hex"]]], ["emit", "OK", { "sig": "@sig" }]]])
+    }
+
+    #[test]
+    fn a_credential_a_knob_names_uses_its_env_grant() {
+        let knob = json!({ "key": { "type": "secret", "default": "STORAGE_SECRET" } });
+        let found = final_of(json!({ "env": ["STORAGE_SECRET"] }), None, signed(json!("@config.key")), knob.clone());
+        assert!(!has(&found, OsGrantFindingCode::Unused), "{found:?}");
+        let other = final_of(json!({ "env": ["OTHER_SECRET"] }), None, signed(json!("@config.key")), knob);
+        assert!(has(&other, OsGrantFindingCode::Unused), "control: a grant the knob does not name stays unused");
+    }
+
+    #[test]
+    fn an_env_name_a_guest_is_opened_with_from_a_knob_uses_its_grant() {
+        let open = json!([["program/open", "@entity.source", { "grants": { "env": "@config.guestEnv" } }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]]);
+        let knob = json!({ "guestEnv": { "type": "array", "default": ["PERSONA_OWNS"] } });
+        let found = final_of(json!({ "kernel": [{ "target": "guest", "kinds": ["spawn"] }], "env": ["PERSONA_OWNS"] }), None, open.clone(), knob.clone());
+        assert!(!has(&found, OsGrantFindingCode::Unused), "{found:?}");
+        let other = final_of(json!({ "kernel": [{ "target": "guest", "kinds": ["spawn"] }], "env": ["OTHER"] }), None, open, knob);
+        assert!(has(&other, OsGrantFindingCode::Unused), "control: a name the guest is not opened with stays unused");
+        let literal = json!([["program/open", "@entity.source", { "grants": { "env": ["list", "PERSONA_OWNS"] } }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]]);
+        assert!(!unused_final(json!({ "kernel": [{ "target": "guest", "kinds": ["spawn"] }], "env": ["PERSONA_OWNS"] }), literal));
+    }
+
+    #[test]
+    fn a_literal_hmac_credential_uses_its_env_grant() {
+        assert!(!unused_final(json!({ "env": ["STORAGE_SECRET"] }), signed(json!("STORAGE_SECRET"))));
+        let text_key = json!([["let", [["sig", ["hmac/sha", 256, "text", "STORAGE_SECRET", "@payload.m", "hex"]]], ["emit", "OK", { "sig": "@sig" }]]]);
+        assert!(unused_final(json!({ "env": ["STORAGE_SECRET"] }), text_key), "control: a text key names no credential");
+    }
+
     #[test]
     fn an_inherited_spawn_env_entry_uses_and_needs_its_env_grant() {
         let spawn = json!([["os/spawn", "git", [], { "env": { "PATH": null } }]]);
@@ -3294,6 +3457,21 @@ mod static_check {
         let path = one(json!({ "exec": ["git"] }), json!([["os/spawn", "git", [], { "env": { "PATH": "/bin" } }]]));
         assert!(has(&path, OsGrantFindingCode::Missing), "a literal PATH needs its env grant");
         assert!(one(json!({ "exec": ["git"], "env": ["PATH"] }), json!([["os/spawn", "git", [], { "env": { "PATH": "/bin" } }]])).is_empty());
+    }
+
+    #[test]
+    fn a_read_whose_path_is_fed_by_config_may_use_any_read_grant_its_prefix_reaches() {
+        let config = json!({ "appsDir": { "type": "string", "default": "/srv/orb/apps" } });
+        let read = json!([["os/read-file", ["str/concat", "@config.appsDir", "/", "@entity.id", "/app.env"], {"emit": {"success": "INIT"}}]]);
+        let unused = |grants: serde_json::Value| has(&final_of(grants, None, read.clone(), config.clone()), OsGrantFindingCode::Unused);
+        for glob in ["/**/app.env", "/**/*.orb", "/srv/**/app.env", "/srv/orb/apps/**/*.env"] {
+            assert!(!unused(json!({ "fs": [{ "glob": glob, "modes": ["read"] }] })), "{glob} is reachable");
+        }
+        assert!(!unused(json!({ "anchored": { "fs": [{ "anchor": "cwd", "glob": "**/*.lolo", "modes": ["read"] }] } })));
+        assert!(unused(json!({ "fs": [{ "glob": "/**/app.env", "modes": ["write"] }] })), "control: another mode");
+        assert!(unused(json!({ "fs": [{ "glob": "/etc/**", "modes": ["read"] }] })), "control: a prefix the path cannot reach");
+        assert!(unused(json!({ "fs": [{ "glob": "/srv/orb", "modes": ["read"] }] })), "control: a grant above the root names no file under it");
+        assert!(unused(json!({ "anchored": { "fs": [{ "anchor": "cwd", "glob": "**/*.lolo", "modes": ["write"] }] } })), "control: anchored, another mode");
     }
 
     #[test]
@@ -3449,6 +3627,82 @@ mod static_check {
         );
         let idle = run(".orb/rows/", OsGrantPass::Final, json!([]));
         assert!(has(&idle, OsGrantFindingCode::Unused), "control: no call at all");
+    }
+
+    fn run_final(grant: serde_json::Value, effects: serde_json::Value, config: serde_json::Value) -> Vec<OsGrantFinding> {
+        final_of(grant, None, effects, config)
+    }
+
+    #[test]
+    fn an_object_merge_over_a_knob_is_decided_by_the_knob_value_in_the_finished_pass() {
+        let grant = json!({"anchored": {"fs": [{"anchor": "cwd", "glob": "work/**", "modes": ["read"]}]}});
+        let effects = json!([["os/read-file", ["object/merge", "@config.root", {"path": "work/a.txt"}]]]);
+        let root = |anchor: &str| json!({ "root": { "type": "object", "default": {"anchor": anchor, "path": "."} } });
+        let covered = run_final(grant.clone(), effects.clone(), root("cwd"));
+        assert!(!covered.iter().any(|f| f.code == OsGrantFindingCode::TargetNotStatic), "{covered:?}");
+        assert!(covered.is_empty(), "{covered:?}");
+        let other = run_final(grant, effects, root("exe-dir"));
+        assert!(has(&other, OsGrantFindingCode::Missing), "control: another anchor is not covered: {other:?}");
+    }
+
+    #[test]
+    fn a_grant_a_guest_open_uses_is_not_unused() {
+        let grant = json!({"kernel": [{"target": "guest", "kinds": ["spawn", "declared", "program"]}]});
+        let open = json!([["program/open", "App", {"declared": true, "program": true}]]);
+        assert!(run_final(grant.clone(), open, json!({})).is_empty());
+        let idle = run_final(grant, json!([]), json!({}));
+        assert!(has(&idle, OsGrantFindingCode::Unused), "control: no call at all");
+    }
+
+    // G-CROSS-598: a guest open whose options ask for grants is missing the guest grant when none covers it.
+    #[test]
+    fn a_guest_open_without_the_guest_grant_is_missing() {
+        let open = json!([["program/open", "App", {"declared": true, "program": true}]]);
+        let bare = run_final(json!(null), open.clone(), json!({}));
+        let missing: Vec<_> = bare.iter().filter(|f| f.code == OsGrantFindingCode::Missing).collect();
+        assert!(missing.iter().all(|f| f.call.as_deref() == Some("program/open")), "{bare:?}");
+        assert!(missing.iter().any(|f| f.grant.as_deref() == Some("kernel: { \"guest\": [spawn] }")), "{bare:?}");
+        let grant = json!({"kernel": [{"target": "guest", "kinds": ["spawn", "declared", "program"]}]});
+        assert!(!has(&run_final(grant, open, json!({})), OsGrantFindingCode::Missing), "control: the guest grant covers it");
+        let plain = json!([["program/open", "App", {"route": "/"}]]);
+        assert!(!has(&run_final(json!(null), plain, json!({})), OsGrantFindingCode::Missing), "control: options that ask for no grant need none");
+        let computed = json!([["program/open", "App", "@payload.options"]]);
+        assert!(!has(&run_final(json!(null), computed, json!({})), OsGrantFindingCode::Missing), "control: computed options are not decided here");
+    }
+
+    #[test]
+    fn an_env_grant_a_credential_names_is_not_unused() {
+        let grant = json!({"env": ["OPEN_ROUTER_API_KEY"]});
+        let send = json!([["emit", "ASK", {"auth": {"credential": "OPEN_ROUTER_API_KEY"}}]]);
+        assert!(run_final(grant.clone(), send, json!({})).is_empty());
+        let other = json!([["emit", "ASK", {"auth": {"credential": "OTHER"}}]]);
+        assert!(has(&run_final(grant, other, json!({})), OsGrantFindingCode::Unused), "control: another credential");
+    }
+
+    #[test]
+    fn an_arena_grant_is_used_by_an_arena_made_with_a_capacity_the_call_does_not_state() {
+        let grant = json!({"mem": [{"target": "arena:1024", "kinds": ["create"]}]});
+        let make = json!([["mem/arena-new", "private", "@payload.bytes"]]);
+        let found = run_final(grant, make, json!({}));
+        assert!(!has(&found, OsGrantFindingCode::Unused), "{found:?}");
+    }
+
+    #[test]
+    fn an_env_named_net_grant_covers_a_host_chosen_per_call_at_its_port() {
+        let allowed = OsGrants {
+            anchored: AnchoredGrants {
+                net: vec![AnchoredNetGrant {
+                    host: NetPart::Anchor(GrantAnchor::Env("EMULATOR_HOST".into())),
+                    port: NetPart::Literal("8080".into()),
+                    kinds: vec![NetKind::Tcp],
+                }],
+                ..AnchoredGrants::default()
+            },
+            ..OsGrants::default()
+        };
+        assert!(allowed.net_pattern_allows(8080, &[NetKind::Tcp]));
+        assert!(!allowed.net_pattern_allows(9090, &[NetKind::Tcp]), "control: another port");
+        assert!(!allowed.net_pattern_allows(8080, &[NetKind::Udp]), "control: another kind");
     }
 
     #[test]
@@ -3808,6 +4062,260 @@ mod static_check {
         assert!(unused_final(json!({ "sys": ["self-signal"] }), json!([["os/kill", 4242, "TERM"]])));
     }
 
+
+    fn unused_entries(found: &[OsGrantFinding]) -> Vec<&str> {
+        found.iter().filter(|f| f.code == OsGrantFindingCode::Unused).filter_map(|f| f.entry.as_deref()).collect()
+    }
+
+    #[test]
+    fn a_recursive_mkdir_uses_create_on_each_ancestor_of_its_target() {
+        let grants = json!({"anchored": {"fs": [
+            {"anchor": {"env": "HOME"}, "glob": ".almadar", "modes": ["create"]},
+            {"anchor": {"env": "HOME"}, "glob": ".almadar/slides", "modes": ["create"]},
+            {"anchor": {"env": "HOME"}, "glob": ".other", "modes": ["create"]},
+            {"anchor": {"env": "HOME"}, "glob": ".almadar/slides/chrome", "modes": ["create"]}
+        ]}});
+        let target = json!({"anchor": {"env": "HOME"}, "path": ".almadar/slides/chrome"});
+        let found = final_of(grants.clone(), None, json!([["os/mkdir", target.clone(), true]]), json!({}));
+        let unused = unused_entries(&found);
+        assert!(unused.len() == 1 && unused[0].contains(".other"), "{unused:?}");
+        let flat = final_of(grants.clone(), None, json!([["os/mkdir", target.clone()]]), json!({}));
+        assert!(unused_entries(&flat).iter().any(|e| e.contains("\".almadar\"")), "control: a flat mkdir uses only its target: {flat:?}");
+        let absolute = final_of(
+            json!({"fs": [{"glob": "/data", "modes": ["create"]}, {"glob": "/data/a/b", "modes": ["create"]}, {"glob": "/etc", "modes": ["create"]}]}),
+            None,
+            json!([["os/mkdir", "/data/a/b", true]]),
+            json!({}),
+        );
+        let unused = unused_entries(&absolute);
+        assert!(unused.len() == 1 && unused[0].contains("/etc"), "{unused:?}");
+    }
+
+    #[test]
+    fn a_knob_fed_write_target_possibly_creates() {
+        let knob = json!({ "cachePath": { "type": "string", "default": "/data/cache.json" } });
+        let grants = json!({"fs": [{"glob": "/data/**", "modes": ["write", "create"]}]});
+        for effects in [
+            json!([["os/write-file", "@config.cachePath", "x"]]),
+            json!([["os/append-file", "@config.cachePath", "x"]]),
+            json!([["os/copy", "/data/a", "@config.cachePath"]]),
+        ] {
+            let found = final_of(grants.clone(), None, effects, knob.clone());
+            assert!(!has(&found, OsGrantFindingCode::Unused), "{found:?}");
+        }
+        let elsewhere = json!({"fs": [{"glob": "/data/**", "modes": ["write"]}, {"glob": "/other/**", "modes": ["create"]}]});
+        let found = final_of(elsewhere, None, json!([["os/write-file", "@config.cachePath", "x"]]), knob.clone());
+        let unused = unused_entries(&found);
+        assert!(unused.len() == 1 && unused[0].contains("/other"), "control: a create grant elsewhere stays unused: {unused:?}");
+        let reads = final_of(json!({"fs": [{"glob": "/data/**", "modes": ["create"]}]}), None, json!([["os/read-file", "@config.cachePath"]]), knob);
+        assert!(has(&reads, OsGrantFindingCode::Unused), "control: a read never creates: {reads:?}");
+    }
+
+    #[test]
+    fn a_declared_guest_open_uses_the_fs_env_and_net_entries_of_its_opener() {
+        let grants = json!({
+            "kernel": [{"target": "guest", "kinds": ["spawn", "declared"]}],
+            "env": ["PERSONA_OWNS"],
+            "fs": [{"glob": "/data/**", "modes": ["read"]}],
+            "anchored": {"fs": [{"anchor": "cwd", "glob": "**/*.lolo", "modes": ["read"]}]}
+        });
+        let declared = json!([["program/open", "App", {"declared": true}]]);
+        let found = final_of(grants.clone(), None, declared, json!({}));
+        assert!(!has(&found, OsGrantFindingCode::Unused), "{found:?}");
+        let route = json!([["program/open", "App", {"route": "/"}]]);
+        let found = final_of(grants.clone(), None, route, json!({}));
+        let unused = unused_entries(&found);
+        assert!(unused.iter().any(|e| e.contains("PERSONA_OWNS")) && unused.iter().any(|e| e.contains("/data/")), "control: no declared open: {found:?}");
+        let idle = final_of(grants, None, json!([]), json!({}));
+        assert!(has(&idle, OsGrantFindingCode::Unused), "control: no call at all");
+    }
+
+    // EXEC-CONC-7: a declared guest's grants are narrowed to its opener's, so the opener's `mem` and `exec` entries are
+    // used through the ceiling as `fs`, `env` and `net` are.
+    #[test]
+    fn a_declared_guest_open_uses_the_mem_and_exec_entries_of_its_opener() {
+        let grants = json!({
+            "kernel": [{"target": "guest", "kinds": ["spawn", "declared"]}],
+            "exec": ["git"],
+            "mem": [{"target": "arena:4096", "kinds": ["create"]}]
+        });
+        let declared = json!([["program/open", "App", {"declared": true}]]);
+        let found = final_of(grants.clone(), None, declared, json!({}));
+        assert!(!has(&found, OsGrantFindingCode::Unused), "{found:?}");
+        let route = json!([["program/open", "App", {"route": "/"}]]);
+        let found = final_of(grants, None, route, json!({}));
+        let unused = unused_entries(&found);
+        assert!(unused.iter().any(|e| e.contains("git")) && unused.iter().any(|e| e.contains("arena")), "control: no declared open leaves both unused: {found:?}");
+    }
+
+    // G-CROSS-1128: what the inline phase stamped as needed behind a knob-gated guard counts as used, and a grant
+    // no stamp and no call names is still unused.
+    #[test]
+    fn a_stamped_knob_gated_need_keeps_its_grant_used_under_a_statically_false_guard() {
+        let call = json!([["os/getenv", "GATED_VAR", {"emit": {"success": "INIT", "failure": "INIT"}}]]);
+        let bare = json!({"env": ["GATED_VAR", "NEVER_CALLED"]});
+        let found = final_of(bare, Some(json!(false)), call.clone(), json!({}));
+        assert_eq!(unused_entries(&found).len(), 2, "control: a dead guard with no stamp leaves both unused: {found:?}");
+        let stamped = json!({"env": ["GATED_VAR", "NEVER_CALLED"], "configGated": [{"need": {"need": "env", "name": "GATED_VAR"}, "knobs": ["on"]}]});
+        let found = final_of(stamped, Some(json!(false)), call, json!({}));
+        let unused = unused_entries(&found);
+        assert!(unused.len() == 1 && unused[0].contains("NEVER_CALLED"), "only the grant no call names is unused: {found:?}");
+    }
+
+    #[test]
+    fn a_knob_guarded_transition_names_its_knob_in_the_stamp() {
+        let trait_def: crate::schema::TraitDefinition = from_json_value(&json!({
+            "name": "Gated", "linkedEntity": "Widget",
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [{ "key": "LOAD" }],
+                "transitions": [
+                    { "from": "idle", "to": "idle", "event": "LOAD", "guard": ["and", "@config.on", "@config.mode"], "effects": [["os/getenv", "GATED_VAR", {}]] },
+                    { "from": "idle", "to": "idle", "event": "LOAD", "effects": [["os/getenv", "OPEN_VAR", {}]] }
+                ] }
+        })).expect("trait parses");
+        let guarded = config_guarded_transitions(&trait_def);
+        assert_eq!(guarded, vec![0]);
+        let knobs = config_guard_knobs(&trait_def, &guarded);
+        assert_eq!(knobs, vec!["mode".to_string(), "on".to_string()]);
+        let uses = config_gated_uses(&trait_def, &guarded, &knobs).expect("reads");
+        assert_eq!(uses.len(), 1, "{uses:?}");
+        assert!(uses[0].knobs == knobs, "{uses:?}");
+    }
+
+    fn vendor_trait(name: &str, events: &[&str], transitions: serde_json::Value, listens: serde_json::Value) -> serde_json::Value {
+        let events: Vec<_> = events.iter().map(|e| json!({ "key": e })).collect();
+        json!({
+            "name": name, "linkedEntity": "MailRow",
+            "listens": listens,
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": events, "transitions": transitions }
+        })
+    }
+
+    fn mail_findings(grants: serde_json::Value, sendgrid_guard: Option<serde_json::Value>, listen_guard: Option<serde_json::Value>) -> Vec<OsGrantFinding> {
+        let mut sendgrid_emit = json!({ "from": "idle", "to": "idle", "event": "EMAIL_SEND", "effects": [["emit", "SENDGRID_SEND", {}]] });
+        if let Some(guard) = sendgrid_guard {
+            sendgrid_emit["guard"] = guard;
+        }
+        let resend_emit = json!({ "from": "idle", "to": "idle", "event": "EMAIL_SEND", "effects": [["emit", "RESEND_SEND", {}]] });
+        let mailer = vendor_trait("Mailer", &["EMAIL_SEND"], json!([sendgrid_emit, resend_emit]), json!([{ "event": "EMAIL_SEND" }]));
+        let client = |name: &str, host: &str, wake: &str| {
+            let mut listen = json!({ "event": wake, "triggers": "HTTP_SEND", "source": { "kind": "trait", "trait": "Mailer" } });
+            if let Some(guard) = &listen_guard {
+                listen["guard"] = guard.clone();
+            }
+            vendor_trait(
+                name,
+                &["INIT", "HTTP_SEND", "HC_DONE"],
+                json!([
+                    { "from": "idle", "to": "idle", "event": "INIT" },
+                    { "from": "idle", "to": "idle", "event": "HTTP_SEND", "effects": [["os/tcp-connect", host, 443, { "emit": { "success": "HC_DONE", "failure": "HC_DONE" } }]] },
+                    { "from": "idle", "to": "idle", "event": "HC_DONE" }
+                ]),
+                json!([listen]),
+            )
+        };
+        let mut orbital = json!({
+            "name": "Mail",
+            "entity": { "name": "MailRow", "persistence": "runtime", "fields": [{ "name": "id", "type": "string", "required": true }] },
+            "traits": [mailer, client("SendgridHttp", "api.sendgrid.com", "SENDGRID_SEND"), client("ResendHttp", "api.resend.com", "RESEND_SEND")],
+            "pages": []
+        });
+        orbital["osGrants"] = grants;
+        let schema = program(json!(null), vec![orbital]);
+        let mut all = findings(&schema, OsGrantPass::Written);
+        all.extend(findings(&schema, OsGrantPass::Final));
+        all
+    }
+
+    fn missing_hosts(found: &[OsGrantFinding]) -> Vec<String> {
+        found.iter().filter(|f| f.code == OsGrantFindingCode::Missing).map(|f| format!("{:?} {}", f.grant, f.site)).collect()
+    }
+
+    // G-CROSS-1128: a vendor client whose only way in is an emit under a statically false guard needs no grant.
+    #[test]
+    fn a_client_woken_only_by_a_statically_false_emit_needs_no_grant() {
+        let resend_only = json!({ "net": [{ "target": "api.resend.com:443", "kinds": ["tcp"] }] });
+        let found = mail_findings(resend_only.clone(), Some(json!(["=", "resend", "sendgrid"])), None);
+        assert!(missing_hosts(&found).is_empty(), "the unselected vendor's client is unreachable: {found:?}");
+        let found = mail_findings(json!({}), Some(json!(["=", "resend", "sendgrid"])), None);
+        let hosts = missing_hosts(&found);
+        assert!(!hosts.is_empty() && hosts.iter().all(|h| h.contains("resend")), "control: the selected vendor's missing grant is reported: {found:?}");
+        let found = mail_findings(resend_only.clone(), None, None);
+        assert!(missing_hosts(&found).iter().any(|h| h.contains("sendgrid")), "control: both emits live keeps the requirement: {found:?}");
+        let live_guard = json!(["=", "@payload.vendor", "sendgrid"]);
+        let found = mail_findings(resend_only, Some(live_guard.clone()), None);
+        assert!(missing_hosts(&found).iter().any(|h| h.contains("sendgrid")), "control: a guard that is not statically false keeps the requirement: {found:?}");
+    }
+
+    fn tick_client_findings(send_guard: Option<serde_json::Value>, applies_to: Option<serde_json::Value>) -> Vec<OsGrantFinding> {
+        let mut emit = json!({ "from": "idle", "to": "idle", "event": "EMAIL_SEND", "effects": [["emit", "SENDGRID_SEND", {}]] });
+        if let Some(guard) = send_guard {
+            emit["guard"] = guard;
+        }
+        let mailer = vendor_trait("Mailer", &["EMAIL_SEND"], json!([emit]), json!([{ "event": "EMAIL_SEND" }]));
+        let mut client = vendor_trait(
+            "SendgridHttp",
+            &["INIT", "HTTP_SEND", "HC_DONE"],
+            json!([
+                { "from": "idle", "to": "idle", "event": "INIT" },
+                { "from": "idle", "to": "sent", "event": "HTTP_SEND" },
+                { "from": "sent", "to": "sent", "event": "HC_DONE" }
+            ]),
+            json!([{ "event": "SENDGRID_SEND", "triggers": "HTTP_SEND", "source": { "kind": "trait", "trait": "Mailer" } }]),
+        );
+        client["stateMachine"]["states"] = json!([{ "name": "idle", "isInitial": true }, { "name": "sent" }]);
+        let mut tick = json!({ "name": "retry", "interval": 1000, "effects": [["os/tcp-connect", "api.sendgrid.com", 443, { "emit": { "success": "HC_DONE", "failure": "HC_DONE" } }]] });
+        if let Some(states) = applies_to {
+            tick["appliesTo"] = states;
+        }
+        client["ticks"] = json!([tick]);
+        let mut orbital = json!({
+            "name": "Mail",
+            "entity": { "name": "MailRow", "persistence": "runtime", "fields": [{ "name": "id", "type": "string", "required": true }] },
+            "traits": [mailer, client],
+            "pages": []
+        });
+        orbital["osGrants"] = json!({});
+        let schema = program(json!(null), vec![orbital]);
+        let mut all = findings(&schema, OsGrantPass::Written);
+        all.extend(findings(&schema, OsGrantPass::Final));
+        all
+    }
+
+    // G-CROSS-1128: a tick that runs only in a state reached through an unreachable transition is itself unreachable.
+    #[test]
+    fn a_tick_applying_only_to_a_state_behind_an_unreachable_send_needs_no_grant() {
+        let never = json!(["=", "resend", "sendgrid"]);
+        let found = tick_client_findings(Some(never.clone()), Some(json!(["sent"])));
+        assert!(missing_hosts(&found).is_empty(), "the retry tick's state is never entered: {found:?}");
+        let found = tick_client_findings(None, Some(json!(["sent"])));
+        assert!(missing_hosts(&found).iter().any(|h| h.contains("sendgrid")), "control: a live send enters the tick's state: {found:?}");
+        let found = tick_client_findings(Some(never.clone()), None);
+        assert!(missing_hosts(&found).iter().any(|h| h.contains("sendgrid")), "control: a tick with no appliesTo runs in the initial state: {found:?}");
+        let found = tick_client_findings(Some(never), Some(json!(["idle"])));
+        assert!(missing_hosts(&found).iter().any(|h| h.contains("sendgrid")), "control: a tick on the initial state runs: {found:?}");
+    }
+
+    #[test]
+    fn a_listen_guard_that_is_not_statically_false_keeps_the_client_reachable() {
+        let resend_only = json!({ "net": [{ "target": "api.resend.com:443", "kinds": ["tcp"] }] });
+        let found = mail_findings(resend_only, None, Some(json!(["=", "@payload.host", "api.sendgrid.com"])));
+        assert!(missing_hosts(&found).iter().any(|h| h.contains("sendgrid")), "control: a payload guard does not rule the client out: {found:?}");
+    }
+
+    #[test]
+    fn a_knob_listed_inherit_env_uses_and_needs_those_env_grants() {
+        let config = json!({"inheritEnv": {"type": "array", "default": ["HOME"]}});
+        let spawn = json!([["os/spawn", "git", [], {"env": ["object/fromEntries", ["array/map", "@config.inheritEnv", ["fn", "n", ["list", "@n", null]]]]}]]);
+        let found = final_of(json!({"exec": ["git"], "env": ["HOME"]}), None, spawn.clone(), config.clone());
+        assert!(found.is_empty(), "the inherited HOME is used and granted: {found:?}");
+        let found = final_of(json!({"exec": ["git"]}), None, spawn.clone(), config.clone());
+        assert!(has(&found, OsGrantFindingCode::Missing), "an inherited variable with no env grant is missing: {found:?}");
+        let found = final_of(json!({"exec": ["git"], "env": ["HOME", "OTHER"]}), None, spawn.clone(), config);
+        let unused = unused_entries(&found);
+        assert!(unused.len() == 1 && unused[0].contains("OTHER"), "control: an env grant the list does not name stays unused: {found:?}");
+        let unresolved = final_of(json!({"exec": ["git"]}), None, spawn, json!({"inheritEnv": {"type": "array"}}));
+        assert!(has(&unresolved, OsGrantFindingCode::TargetNotStatic), "a knob with no value is not static: {unresolved:?}");
+    }
 }
 
 #[test]
@@ -3831,6 +4339,7 @@ fn the_grants_report_prints_codes_and_via_in_kebab_case_and_reads_back() {
         app: None,
         argument: Some(1),
         via: Some(OsGrantVia::ConfigUnresolvable),
+        bounded: None,
     };
     let report = OsGrantsReport {
         findings: vec![finding],
@@ -4111,6 +4620,32 @@ fn union_adds_the_passed_set_to_the_narrowed_one_without_duplicates() {
     let a = grants_of(json!({ "env": ["HOME"] }));
     let b = grants_of(json!({ "env": ["HOME", "AUTH_EMULATOR_HOST"] }));
     assert_eq!(union(&a, &b), grants_of(json!({ "env": ["HOME", "AUTH_EMULATOR_HOST"] })));
+}
+
+fn origins(list: &[&str]) -> Vec<String> {
+    list.iter().map(|origin| origin.to_string()).collect()
+}
+
+#[test]
+fn narrowing_egress_keeps_only_the_origins_the_opener_holds() {
+    let held = origins(&["https://api.example.com"]);
+    let declared = origins(&["https://api.example.com", "https://evil.example.com"]);
+    assert_eq!(narrow_egress(&held, &declared), origins(&["https://api.example.com"]));
+}
+
+#[test]
+fn edge_narrowing_egress_matches_scheme_host_and_port_exactly() {
+    let held = origins(&["https://api.example.com"]);
+    let declared = origins(&["http://api.example.com", "https://api.example.com:8443", "https://api.example.com"]);
+    assert_eq!(narrow_egress(&held, &declared), origins(&["https://api.example.com"]));
+    assert!(narrow_egress(&[], &declared).is_empty(), "an opener holding none gives none");
+}
+
+#[test]
+fn a_program_with_no_egress_declared_stays_without_after_narrowing() {
+    let mut schema: crate::schema::types::OrbitalSchema = from_json_value(&json!({ "name": "p", "typeContractVersion": 1, "orbitals": [] })).unwrap();
+    narrow_program_egress(&mut schema, &origins(&["https://api.example.com"]));
+    assert_eq!(schema.egress, None);
 }
 
 #[test]

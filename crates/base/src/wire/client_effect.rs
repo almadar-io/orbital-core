@@ -76,6 +76,10 @@ pub struct HostAskCompletion {
     pub failure: Option<String>,
     #[serde(default, rename = "onMessage", skip_serializing_if = "Option::is_none")]
     pub on_message: Option<String>,
+    /// A generic `host/ask`'s declared reply shape (the `HOST_REPLY` fields, as JSON text), which the kernel checks the
+    /// host's `{ ok }` against before the route fires (EXEC-DIST-13b).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
 }
 
 impl HostAskCompletion {
@@ -93,6 +97,10 @@ impl HostAskCompletion {
         if success.is_none() && failure.is_none() && on_message.is_none() {
             return None;
         }
+        let reply = match effect {
+            Effect::Custom { name, args, .. } if name == "host/ask" => args.get(2).and_then(Value::as_str).map(str::to_string),
+            _ => None,
+        };
         Some(Self {
             trait_name: trait_name.to_string(),
             entity_id: entity_id.map(str::to_string),
@@ -100,6 +108,7 @@ impl HostAskCompletion {
             success,
             failure,
             on_message,
+            reply,
         })
     }
 
@@ -122,6 +131,7 @@ impl HostAskCompletion {
             success: text("success")?,
             failure: text("failure")?,
             on_message: text("onMessage")?,
+            reply: text("reply")?,
         })
     }
 }
@@ -195,7 +205,7 @@ impl ClientEffect {
                 params,
                 options,
             } => Some(ClientEffect::Navigate {
-                path: path.to_string_value(),
+                path: fill_route_template(&path.to_string_value(), params.as_ref()),
                 params: params.as_ref().map(|p| Value::object(p.clone())),
                 options: options.as_ref().map(|o| NavigateOptions {
                     crumb: o.crumb.as_ref().map(Value::to_string_value),
@@ -206,6 +216,29 @@ impl ClientEffect {
             _ => None,
         }
     }
+}
+
+/// A route template's `:name` segments filled from the navigate payload, so the address carries the concrete path.
+/// A segment whose payload value is missing or not a string or number stays as written.
+fn fill_route_template(path: &str, params: Option<&crate::value::ValueMap>) -> String {
+    let Some(params) = params else { return path.to_string() };
+    let (route, tail) = match path.find(['?', '#']) {
+        Some(at) => path.split_at(at),
+        None => (path, ""),
+    };
+    let filled: Vec<String> = route
+        .split('/')
+        .map(|segment| {
+            let Some(name) = segment.strip_prefix(':') else { return segment.to_string() };
+            match params.get(name) {
+                Some(value @ (Value::String(_) | Value::Number(_) | Value::Int(_))) => {
+                    crate::codec::encode_uri_component(&value.to_string_value())
+                }
+                _ => segment.to_string(),
+            }
+        })
+        .collect();
+    format!("{}{}", filled.join("/"), tail)
 }
 
 /// `Some(value)` serializes as itself; `None` serializes as JSON `null` — the array
@@ -442,6 +475,14 @@ mod tests {
     }
 
     #[test]
+    fn navigate_template_is_filled_from_the_payload() {
+        let params = ValueMap::from_iter([("id".into(), Value::String("a b".to_string().into()))]);
+        assert_eq!(fill_route_template("/notes/:id/edit?x=1", Some(&params)), "/notes/a%20b/edit?x=1");
+        assert_eq!(fill_route_template("/notes/:other", Some(&params)), "/notes/:other");
+        assert_eq!(fill_route_template("/notes/:id", None), "/notes/:id");
+    }
+
+    #[test]
     fn navigate_arity_3_null_params() {
         let effect = ClientEffect::Navigate {
             path: "/notes".to_string(),
@@ -621,6 +662,7 @@ mod tests {
                 success: Some("SIGNED_IN".to_string()),
                 failure: Some("SIGN_IN_FAILED".to_string()),
                 on_message: None,
+                reply: None,
             }),
         };
         roundtrip(
@@ -656,6 +698,7 @@ mod tests {
                     success: Some("OK".to_string()),
                     failure: Some("BAD".to_string()),
                     on_message: None,
+                    reply: None,
                 }),
             })
         );

@@ -223,12 +223,12 @@ impl Relation<'_> {
                             if field.required && !found.required && found.default.is_none() {
                                 return None;
                             }
-                            // A member neither side requires may be missing either way, whether it reads as `T?` or `T`.
-                            let found_type =
-                                match (&found.field_type, field.required || found.required) {
-                                    (OirType::Optional { inner }, false) => inner.as_ref(),
-                                    (other, _) => other,
-                                };
+                            // Missing is not null: a `T?` member carries null, which a `T` member refuses (G-ORBITAL-CORE-338).
+                            // A member declared `T` that a view wrapped as `T?` only because it may be missing is still `T`.
+                            let found_type = match &found.field_type {
+                                OirType::Optional { inner } if wrapped_missing(found) => inner.as_ref(),
+                                other => other,
+                            };
                             if self.checked || !is_unknowable(found_type) {
                                 explicit |= self
                                     .sub(found_type, &field.field_type, progress + 1)?
@@ -362,6 +362,11 @@ impl Relation<'_> {
             // Enum/Trait are erased to "string"; a string-kind source is the
             // kind-level equality the legacy predicate admitted.
             OirType::Enum { .. } | OirType::Trait => match src {
+                OirType::String
+                    if matches!(dst, OirType::Enum { name } if literal_union_members(name).is_some()) =>
+                {
+                    Some(Coercion::Explicit)
+                }
                 _ if is_string_kind(src) => Some(Coercion::Identity),
                 _ => None,
             },
@@ -541,4 +546,16 @@ impl Relation<'_> {
             },
         }
     }
+}
+
+/// A member not required whose `T?` is only the wrapper a view puts on a member that may be missing: its declaration
+/// says it is not nullable.
+fn wrapped_missing(field: &crate::ir::OirField) -> bool {
+    !field.required
+        && field
+            .declared
+            .as_ref()
+            .and_then(|declared| declared.get("nullable"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
 }

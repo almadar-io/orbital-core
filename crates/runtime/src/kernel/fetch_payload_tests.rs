@@ -12,12 +12,7 @@ fn loaded(fetch: serde_json::Value) -> Option<Value> {
             "name": "Items",
             "entity": {
                 "name": "Item",
-                "fields": [{ "name": "id", "type": "string" }, { "name": "kind", "type": "string" }],
-                "instances": [
-                    { "id": "a", "kind": "x" },
-                    { "id": "b", "kind": "y" },
-                    { "id": "c", "kind": "x" }
-                ]
+                "fields": [{ "name": "id", "type": "string" }, { "name": "kind", "type": "string" }]
             },
             "traits": [{
                 "name": "Loader",
@@ -30,13 +25,18 @@ fn loaded(fetch: serde_json::Value) -> Option<Value> {
         }]
     })))
     .unwrap();
+    let cache = Arc::new(InMemoryEntityCache::new());
+    for (id, kind) in [("a", "x"), ("b", "y"), ("c", "x")] {
+        let row: Value = from_json_value(&serde_json::json!({ "id": id, "kind": kind })).unwrap();
+        cache.write("Item", id, &row).unwrap();
+    }
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
-        Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+        cache as Arc<dyn EntitySource>,
         KernelConfig::default(),
     );
     kernel.register_schema(schema).unwrap();
-    let out = kernel.dispatch("Loader", None, "GO", Value::Null).unwrap();
+    let out = kernel.program_turn().dispatch("Loader", None, "GO", Value::Null).unwrap();
     out.iter().find_map(|(_, r)| {
         r.effect_results.iter().find_map(|er| match &er.effect {
             orbital_core_base::effect_types::Effect::Emit { event, payload }

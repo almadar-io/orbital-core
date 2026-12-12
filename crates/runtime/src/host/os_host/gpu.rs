@@ -27,7 +27,7 @@ pub(super) fn answer(op: OsOp, args: &[Value], host: &OsHost<'_>) -> Result<Valu
 }
 
 /// A deferring `gpu/` op under a completion route runs on a thread of its own, so a device request, a queue wait or a
-/// map-read holds that thread and not the lane.
+/// map-read holds that thread and not its process.
 pub(super) fn later(
     op: OsOp,
     args: &[Value],

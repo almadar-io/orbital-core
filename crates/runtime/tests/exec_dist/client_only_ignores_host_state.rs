@@ -8,7 +8,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-fn kernel() -> RuntimeKernel {
+fn kernel() -> Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "split",
         "typeContractVersion": 1, "orbitals": [
@@ -69,11 +69,11 @@ fn host_row() -> EventResponse {
 fn a_host_state_for_a_client_only_trait_is_ignored() {
     let k = kernel();
     let d = k
-        .dispatch_with_server_leg("split", "Searcher", None, "GO", Value::Null, None)
+        .program_turn().dispatch_with_server_leg("split", "Searcher", None, "GO", Value::Null, None)
         .unwrap();
-    k.apply_server_response(&host_answer(), &already_delivered_from(&d))
+    k.program_turn().apply_server_response(&host_answer(), &already_delivered_from(&d))
         .unwrap();
-    let state = |t: &str| k.get_state(t, None).map(|s| s.current_state);
+    let state = |t: &str| k.program_turn().get_state(t, None).map(|s| s.current_state);
     assert_eq!(state("Searcher").as_deref(), Some("searching"));
 }
 
@@ -81,21 +81,21 @@ fn a_host_state_for_a_client_only_trait_is_ignored() {
 fn a_host_state_for_a_trait_that_awaits_the_host_is_still_folded() {
     let k = kernel();
     let d = k
-        .dispatch_with_server_leg("split", "Searcher", None, "GO", Value::Null, None)
+        .program_turn().dispatch_with_server_leg("split", "Searcher", None, "GO", Value::Null, None)
         .unwrap();
-    k.apply_server_response(&host_answer(), &already_delivered_from(&d))
+    k.program_turn().apply_server_response(&host_answer(), &already_delivered_from(&d))
         .unwrap();
-    let state = k.get_state("Responder", None).map(|s| s.current_state);
+    let state = k.program_turn().get_state("Responder", None).map(|s| s.current_state);
     assert_eq!(state.as_deref(), Some("answering"));
 }
 
 #[test]
 fn a_host_row_for_a_client_only_trait_is_ignored() {
     let k = kernel();
-    k.apply_server_response(&host_row(), &Default::default())
+    k.program_turn().apply_server_response(&host_row(), &Default::default())
         .unwrap();
-    assert_eq!(k.snapshot_trait("Searcher", None).entity, Value::Null);
-    assert_eq!(k.snapshot_trait("Searcher", Some("q1")).entity, Value::Null);
+    assert_eq!(k.program_turn().snapshot_trait("Searcher", None).entity, Value::Null);
+    assert_eq!(k.program_turn().snapshot_trait("Searcher", Some("q1")).entity, Value::Null);
 }
 
 #[test]
@@ -108,21 +108,29 @@ fn a_host_row_for_a_trait_that_awaits_the_host_is_still_folded() {
         frames: Some(orbital_core_runtime::effects::FrameDelta::absolute([("Responder".to_string(), row.as_object().unwrap().clone())])),
         ..EventResponse::default()
     };
-    k.apply_server_response(&response, &Default::default())
+    k.program_turn().apply_server_response(&response, &Default::default())
         .unwrap();
-    assert_eq!(k.snapshot_trait("Responder", None).entity, row);
+    assert_eq!(k.program_turn().snapshot_trait("Responder", None).entity, row);
 }
 
 // std-confirmation-shaped: Delete runs CONFIRM in the browser, a listener persists through the host. The leg carries
 // Delete at its pre-dispatch `from`, and the host echoes that held state back without running Delete.
-fn confirm_kernel() -> RuntimeKernel {
+fn confirm_kernel() -> Arc<RuntimeKernel> {
+    confirm_kernel_as("server")
+}
+
+fn confirm_client_kernel() -> Arc<RuntimeKernel> {
+    confirm_kernel_as("client")
+}
+
+fn confirm_kernel_as(delete: &str) -> Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "crm",
         "typeContractVersion": 1, "orbitals": [
             { "name": "ContactOrbital",
-              "entity": { "name": "Contact", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }] },
+              "entity": { "name": "Contact", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [{ "name": "id", "type": "string" }] },
               "traits": [
-                { "name": "Delete", "linkedEntity": "Contact",
+                { "name": "Delete", "linkedEntity": "Contact", "dispatch": delete,
                   "emits": [{ "event": "CONFIRM", "scope": "external" }],
                   "stateMachine": {
                       "states": [{ "name": "idle", "isInitial": true }, { "name": "confirming" }],
@@ -155,10 +163,12 @@ fn confirm_kernel() -> RuntimeKernel {
 
 fn persistor_hop() -> orbital_core_runtime::effects::response::TransitionHop {
     orbital_core_runtime::effects::response::TransitionHop {
+        owner: "session".into(),
+        crossing: false,
         trait_name: "Persistor".to_string(),
         from: "idle".to_string(),
         to: "idle".to_string(),
-        event: "DO_DELETE".to_string(),
+        event: Some("DO_DELETE".to_string()),
         fired_arm: None,
         guard_result: None,
         effects: Vec::new(),
@@ -181,35 +191,32 @@ fn echoed_answer(hops: Vec<orbital_core_runtime::effects::response::TransitionHo
 
 fn confirmed(k: &RuntimeKernel) -> orbital_core_runtime::kernel::ClientDispatch {
     let payload: Value = from_json_value(&json!({ "id": "c1" })).unwrap();
-    k.dispatch_with_server_leg("crm", "Delete", None, "REQUEST", payload.clone(), None).unwrap();
-    let d = k.dispatch_with_server_leg("crm", "Delete", None, "CONFIRM", payload, None).unwrap();
+    k.program_turn().dispatch_with_server_leg("crm", "Delete", None, "REQUEST", payload.clone(), None).unwrap();
+    let d = k.program_turn().dispatch_with_server_leg("crm", "Delete", None, "CONFIRM", payload, None).unwrap();
     assert!(!d.server_legs.is_empty(), "the persist must leave as a server leg");
     d
 }
 
-fn carried(d: &orbital_core_runtime::kernel::ClientDispatch, target: &str) -> HashMap<String, String> {
-    let leg = d.server_legs.iter().find(|l| l.target_trait.as_deref() == Some(target)).expect("a leg for that trait");
-    leg.traits.iter().flatten().map(|c| (c.r#trait.clone(), c.from.clone())).collect()
+/// EXEC-DIST-2: a `[client]` emitter's listener that only the host runs is the leg, addressed to that listener; the
+/// browser never steps it and carries no state for it.
+#[test]
+fn a_client_emitters_server_listener_is_the_leg_posted_to_the_host() {
+    let k = confirm_client_kernel();
+    let d = confirmed(&k);
+    let shapes: Vec<(&str, Option<&str>)> = d.server_legs.iter().map(|l| (l.event.as_str(), l.target_trait.as_deref())).collect();
+    assert_eq!(shapes, vec![("DO_DELETE", Some("Persistor"))]);
+    assert_eq!(d.server_legs[0].source_trait.as_deref(), Some("Delete"));
+    assert!(d.server_legs[0].traits.is_none(), "{:?}", d.server_legs[0].traits);
+    assert_eq!(k.program_turn().get_state("Persistor", None).map(|s| s.current_state), None, "the browser holds no state for a server trait");
 }
 
-/// EXEC-DIST-10 / EXEC-DIST-2: the server emitter that moved is the leg, so a stateful host, which is carried no states,
-/// runs its step too; its listener rides the host's cascade from it.
 #[test]
-fn a_server_emitter_that_moved_is_the_leg_and_replays_from_where_it_was() {
+fn control_a_server_emitter_is_the_leg_itself_and_its_listener_rides_the_hosts_cascade() {
     let k = confirm_kernel();
     let d = confirmed(&k);
     let shapes: Vec<(&str, Option<&str>)> = d.server_legs.iter().map(|l| (l.event.as_str(), l.target_trait.as_deref())).collect();
     assert_eq!(shapes, vec![("CONFIRM", Some("Delete"))]);
-    assert_eq!(carried(&d, "Delete").get("Delete").map(String::as_str), Some("confirming"));
-}
-
-#[test]
-fn control_the_emitter_leg_carries_its_listener_at_the_state_the_host_cascades_it_from() {
-    let k = confirm_kernel();
-    let d = confirmed(&k);
-    let leg = d.server_legs.iter().find(|l| l.target_trait.as_deref() == Some("Delete")).unwrap();
-    let listener = leg.traits.iter().flatten().find(|c| c.r#trait == "Persistor").expect("the listener is carried");
-    assert_eq!((listener.from.as_str(), listener.event.as_deref()), ("idle", Some("DO_DELETE")));
+    assert!(d.server_legs[0].traits.is_none(), "{:?}", d.server_legs[0].traits);
 }
 
 #[test]
@@ -217,10 +224,12 @@ fn the_hosts_echo_of_the_emitter_leg_does_not_revert_the_emitter() {
     let k = confirm_kernel();
     let d = confirmed(&k);
     let host_ran_delete = orbital_core_runtime::effects::response::TransitionHop {
+        owner: "session".into(),
+        crossing: false,
         trait_name: "Delete".to_string(),
         from: "confirming".to_string(),
         to: "idle".to_string(),
-        event: "CONFIRM".to_string(),
+        event: Some("CONFIRM".to_string()),
         fired_arm: None,
         guard_result: None,
         effects: Vec::new(),
@@ -233,8 +242,8 @@ fn the_hosts_echo_of_the_emitter_leg_does_not_revert_the_emitter() {
         transitions: Some(vec![host_ran_delete, persistor_hop()]),
         ..EventResponse::default()
     };
-    k.apply_server_response(&echo, &already_delivered_from(&d)).unwrap();
-    assert_eq!(k.get_state("Delete", None).map(|s| s.current_state).as_deref(), Some("idle"));
+    k.program_turn().apply_server_response(&echo, &already_delivered_from(&d)).unwrap();
+    assert_eq!(k.program_turn().get_state("Delete", None).map(|s| s.current_state).as_deref(), Some("idle"));
 }
 
 #[test]
@@ -242,27 +251,29 @@ fn control_a_host_state_for_a_delivered_trait_the_host_ran_is_folded() {
     let k = confirm_kernel();
     let d = confirmed(&k);
     let host_ran_delete = orbital_core_runtime::effects::response::TransitionHop {
+        owner: "session".into(),
+        crossing: false,
         trait_name: "Delete".to_string(),
         from: "idle".to_string(),
         to: "confirming".to_string(),
-        event: "CONFIRM".to_string(),
+        event: Some("CONFIRM".to_string()),
         fired_arm: None,
         guard_result: None,
         effects: Vec::new(),
         observed: None,
     };
-    k.apply_server_response(&echoed_answer(vec![persistor_hop(), host_ran_delete]), &already_delivered_from(&d)).unwrap();
-    assert_eq!(k.get_state("Delete", None).map(|s| s.current_state).as_deref(), Some("confirming"));
+    k.program_turn().apply_server_response(&echoed_answer(vec![persistor_hop(), host_ran_delete]), &already_delivered_from(&d)).unwrap();
+    assert_eq!(k.program_turn().get_state("Delete", None).map(|s| s.current_state).as_deref(), Some("confirming"));
 }
 
 #[test]
 fn control_a_host_state_outside_the_clients_own_dispatch_is_folded() {
     let k = confirm_kernel();
-    k.apply_server_response(&echoed_answer(vec![persistor_hop()]), &Default::default()).unwrap();
-    assert_eq!(k.get_state("Delete", None).map(|s| s.current_state).as_deref(), Some("confirming"));
+    k.program_turn().apply_server_response(&echoed_answer(vec![persistor_hop()]), &Default::default()).unwrap();
+    assert_eq!(k.program_turn().get_state("Delete", None).map(|s| s.current_state).as_deref(), Some("confirming"));
 }
 
-fn server_kernel(view_dispatch: &str, view_page: serde_json::Value) -> RuntimeKernel {
+fn server_kernel(view_dispatch: &str, view_page: serde_json::Value) -> Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "loader",
         "typeContractVersion": 1, "orbitals": [{ "name": "Play",
@@ -292,7 +303,7 @@ fn server_kernel(view_dispatch: &str, view_page: serde_json::Value) -> RuntimeKe
 #[test]
 fn a_server_never_runs_a_client_only_listener_a_route_page_places() {
     let k = server_kernel("client", json!({ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }));
-    let outcomes = k.dispatch("Loader", None, "GO", Value::Null).unwrap();
+    let outcomes = k.program_turn().dispatch("Loader", None, "GO", Value::Null).unwrap();
     assert!(outcomes.iter().all(|(t, _)| t != "View"), "the browser runs View's steps (EXEC-ENDPOINT-3a)");
     let response = EventResponse::from_process_results(&outcomes, "Loader", "GO");
     let loaded = response.emitted_events.iter().find(|e| e.event == "LOADED").expect("LOADED is answered");
@@ -300,22 +311,22 @@ fn a_server_never_runs_a_client_only_listener_a_route_page_places() {
 }
 
 #[test]
-fn control_a_server_runs_an_optimistic_listener_of_its_emit() {
-    let k = server_kernel("optimistic", json!({ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }));
-    let outcomes = k.dispatch("Loader", None, "GO", Value::Null).unwrap();
+fn control_a_server_runs_a_server_listener_of_its_emit() {
+    let k = server_kernel("server", json!({ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }));
+    let outcomes = k.program_turn().dispatch("Loader", None, "GO", Value::Null).unwrap();
     assert!(outcomes.iter().any(|(t, r)| t == "View" && r.new_state == "open"), "{outcomes:?}");
 }
 
 #[test]
 fn control_a_host_runs_a_client_only_listener_no_route_places_as_a_cli_host_runs_std_args() {
     let k = server_kernel("client", json!({ "name": "Cli", "path": "", "protocol": "boot", "traits": [{ "ref": "View" }] }));
-    let outcomes = k.dispatch("Loader", None, "GO", Value::Null).unwrap();
+    let outcomes = k.program_turn().dispatch("Loader", None, "GO", Value::Null).unwrap();
     assert!(outcomes.iter().any(|(t, r)| t == "View" && r.new_state == "open"), "no browser runs it, so the host does: {outcomes:?}");
 }
 
 /// `View` (`[client]`) hears `Loader.LOADED`; it is on no page itself, but `Frame` embeds it with `@trait.View`, and
 /// `frame_page` places `Frame`.
-fn embedded_view_kernel(frame_page: serde_json::Value) -> RuntimeKernel {
+fn embedded_view_kernel(frame_page: serde_json::Value) -> Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "loader",
         "typeContractVersion": 1, "orbitals": [{ "name": "Play",
@@ -350,14 +361,14 @@ fn embedded_view_kernel(frame_page: serde_json::Value) -> RuntimeKernel {
 #[test]
 fn a_server_never_runs_a_client_only_listener_a_route_page_trait_embeds() {
     let k = embedded_view_kernel(json!({ "name": "Home", "path": "/", "traits": [{ "ref": "Frame" }] }));
-    let outcomes = k.dispatch("Loader", None, "GO", Value::Null).unwrap();
+    let outcomes = k.program_turn().dispatch("Loader", None, "GO", Value::Null).unwrap();
     assert!(outcomes.iter().all(|(t, _)| t != "View"), "the browser runs the embedded View (EXEC-DIST-1, EXEC-EVAL-9): {outcomes:?}");
 }
 
 #[test]
 fn control_a_host_runs_a_client_only_listener_only_a_boot_trait_embeds() {
     let k = embedded_view_kernel(json!({ "name": "Cli", "path": "", "protocol": "boot", "traits": [{ "ref": "Frame" }] }));
-    let outcomes = k.dispatch("Loader", None, "GO", Value::Null).unwrap();
+    let outcomes = k.program_turn().dispatch("Loader", None, "GO", Value::Null).unwrap();
     assert!(outcomes.iter().any(|(t, r)| t == "View" && r.new_state == "open"), "no browser shows it, so the host runs it: {outcomes:?}");
 }
 
@@ -377,7 +388,7 @@ fn embedded_stage_schema() -> OrbitalSchema {
                           { "from": "idle", "to": "idle", "event": "OPEN", "effects": [
                               ["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "OPEN_FAILED" } }]
                           ] },
-                          { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["emit", "PAINTED", { "guest": "@payload.result.guest" }]] },
+                          { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["emit", "PAINTED", { "guest": "@payload.value.guest" }]] },
                           { "from": "idle", "to": "idle", "event": "OPEN_FAILED" }
                       ] } },
                 { "name": "Frame", "linkedEntity": "Run", "dispatch": "client",
@@ -406,7 +417,7 @@ fn twin_a_server_emit_reaches_the_browsers_embedded_client_listener_which_runs_i
         KernelConfig { environment: RuntimeEnvironment::Server, ..KernelConfig::default() },
     );
     server.register_schema(embedded_stage_schema()).unwrap();
-    let outcomes = server.dispatch("Session", None, "GO", Value::Null).unwrap();
+    let outcomes = server.program_turn().dispatch("Session", None, "GO", Value::Null).unwrap();
     assert!(outcomes.iter().all(|(t, _)| t != "Stage"), "the server leaves Stage to the browser: {outcomes:?}");
     let answer = server.client_view(EventResponse::from_process_results(&outcomes, "Session", "GO"));
     assert!(answer.emitted_events.iter().any(|e| e.event == "PAINTED"), "the browser is told PAINTED: {answer:?}");
@@ -430,7 +441,6 @@ fn twin_a_server_legs_emit_reaches_the_browsers_embedded_client_listener_when_th
         KernelConfig::for_environment(RuntimeEnvironment::Client),
     );
     browser.register_schema(embedded_stage_schema()).unwrap();
-    browser.set_host_fans_out(true);
     let guest: Value = from_json_value(&json!({ "program": {
         "name": "Tiny", "typeContractVersion": 1,
         "orbitals": [{ "name": "Tiny", "entity": { "name": "T", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
@@ -439,14 +449,14 @@ fn twin_a_server_legs_emit_reaches_the_browsers_embedded_client_listener_when_th
             "pages": [{ "name": "TinyPage", "path": "/tiny", "traits": [{ "ref": "TinyView" }] }] }]
     } }))
     .unwrap();
-    let d = browser.dispatch_with_server_leg("stage", "Session", None, "OPEN", guest.clone(), None).unwrap();
-    let outcomes = server.dispatch("Session", None, "OPEN", guest).unwrap();
+    let d = browser.program_turn().dispatch_with_server_leg("stage", "Session", None, "OPEN", guest.clone(), None).unwrap();
+    let outcomes = server.program_turn().dispatch("Session", None, "OPEN", guest).unwrap();
     assert!(outcomes.iter().all(|(t, _)| t != "Stage"), "the server leaves Stage to the browser: {outcomes:?}");
     let answer = server.client_view(EventResponse::from_process_results(&outcomes, "Session", "OPEN"));
     assert!(answer.emitted_events.iter().any(|e| e.event == "PAINTED"), "the browser is told PAINTED: {answer:?}");
-    browser.apply_server_response(&answer, &already_delivered_from(&d)).unwrap();
+    browser.program_turn().apply_server_response(&answer, &already_delivered_from(&d)).unwrap();
     assert_eq!(
-        browser.get_state("Stage", None).map(|s| s.current_state).as_deref(),
+        browser.program_turn().get_state("Stage", None).map(|s| s.current_state).as_deref(),
         Some("shown"),
         "the browser's Stage ran the leg's PAINTED"
     );
@@ -485,7 +495,7 @@ fn painted_answer() -> EventResponse {
         KernelConfig { environment: RuntimeEnvironment::Server, ..KernelConfig::default() },
     );
     server.register_schema(stage_with_init_schema()).unwrap();
-    let outcomes = server.dispatch("Session", None, "GO", Value::Null).unwrap();
+    let outcomes = server.program_turn().dispatch("Session", None, "GO", Value::Null).unwrap();
     server.client_view(EventResponse::from_process_results(&outcomes, "Session", "GO"))
 }
 
@@ -523,8 +533,8 @@ fn the_browser_view_carries_no_render_of_a_client_only_trait_and_keeps_the_other
         KernelConfig { environment: RuntimeEnvironment::Server, ..KernelConfig::default() },
     );
     server.register_schema(embedded_stage_schema()).unwrap();
-    let mut outcomes = server.dispatch("Frame", None, "INIT", Value::Null).unwrap();
-    outcomes.extend(server.dispatch("Stage", None, "PAINTED", from_json_value(&json!({ "guest": "g" })).unwrap()).unwrap());
+    let mut outcomes = server.program_turn().dispatch("Frame", None, "INIT", Value::Null).unwrap();
+    outcomes.extend(server.program_turn().dispatch("Stage", None, "PAINTED", from_json_value(&json!({ "guest": "g" })).unwrap()).unwrap());
     let full = EventResponse::from_process_results(&outcomes, "Frame", "INIT");
     let painted = |r: &EventResponse| r.client_effects_by_trait.iter().flatten().map(|e| e.trait_name.clone()).collect::<Vec<_>>();
     assert!(painted(&full).iter().any(|t| t == "Frame"), "control: the host painted the client trait in process: {:?}", painted(&full));
@@ -539,8 +549,7 @@ fn fetched_rows_schema(reader_dispatch: &str, view_entity: &str) -> OrbitalSchem
         "name": "rows",
         "typeContractVersion": 1, "orbitals": [
             { "name": "Events",
-              "entity": { "name": "Event", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }],
-                  "instances": [{ "id": "e1" }, { "id": "e2" }] },
+              "entity": { "name": "Event", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [{ "name": "id", "type": "string" }] },
               "traits": [{ "name": "Reader", "linkedEntity": "Event", "dispatch": reader_dispatch,
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                       "transitions": [{ "from": "idle", "to": "idle", "event": "READ", "effects": [["fetch", "Event", {}]] }] } }] },
@@ -555,13 +564,18 @@ fn fetched_rows_schema(reader_dispatch: &str, view_entity: &str) -> OrbitalSchem
 }
 
 fn read_view(reader_dispatch: &str, view_entity: &str) -> EventResponse {
+    let cache = Arc::new(InMemoryEntityCache::new());
+    for id in ["e1", "e2"] {
+        let row: Value = from_json_value(&json!({ "id": id })).unwrap();
+        cache.write("Event", id, &row).unwrap();
+    }
     let server = RuntimeKernel::new(
         RuntimeEnvironment::Server,
-        Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+        cache as Arc<dyn EntitySource>,
         KernelConfig { environment: RuntimeEnvironment::Server, ..KernelConfig::default() },
     );
     server.register_schema(fetched_rows_schema(reader_dispatch, view_entity)).unwrap();
-    let outcomes = server.dispatch("Reader", None, "READ", Value::Null).unwrap();
+    let outcomes = server.program_turn().dispatch("Reader", None, "READ", Value::Null).unwrap();
     let full = EventResponse::from_process_results(&outcomes, "Reader", "READ");
     assert_eq!(full.data.as_ref().and_then(|d| d.get("Event")).map(Vec::len), Some(2), "the host's own response keeps the rows: {full:?}");
     server.client_view(full)
@@ -580,7 +594,7 @@ fn rows_only_a_server_trait_fetched_stay_off_the_browser() {
 
 #[test]
 fn control_rows_a_browser_run_trait_fetched_reach_the_browser() {
-    let view = read_view("optimistic", "BoardRun");
+    let view = read_view("client", "BoardRun");
     assert_eq!(view.data.as_ref().and_then(|d| d.get("Event")).map(Vec::len), Some(2), "{view:?}");
 }
 
@@ -618,7 +632,9 @@ fn front_schema() -> OrbitalSchema {
 }
 
 fn front_server() -> orbital_core_runtime::embed::EmbeddedServer {
-    orbital_core_runtime::embed::EmbeddedServer::new(front_schema()).unwrap()
+    let server = orbital_core_runtime::embed::EmbeddedServer::new(front_schema()).unwrap();
+    crate::support::mount_session(&server, "Main", "tab");
+    server
 }
 
 fn front_send(server: &orbital_core_runtime::embed::EmbeddedServer, request: serde_json::Value) -> EventResponse {
@@ -650,7 +666,7 @@ fn control_a_remount_runs_a_server_traits_lifecycle_from_the_host_state() {
     assert_ne!(remounted.states.get("Worker").map(String::as_str), Some("elsewhere"), "a server trait's carried copy is ignored: {remounted:?}");
 }
 
-fn front_client() -> RuntimeKernel {
+fn front_client() -> Arc<RuntimeKernel> {
     let collector = Arc::new(ServerLegCollector::new());
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Client,
@@ -663,7 +679,9 @@ fn front_client() -> RuntimeKernel {
 
 fn front_hop(from: &str, to: &str, event: &str) -> orbital_core_runtime::effects::response::TransitionHop {
     orbital_core_runtime::effects::response::TransitionHop {
-        trait_name: "Front".to_string(), from: from.to_string(), to: to.to_string(), event: event.to_string(),
+        owner: "session".into(),
+        crossing: false,
+        trait_name: "Front".to_string(), from: from.to_string(), to: to.to_string(), event: Some(event.to_string()),
         fired_arm: None, guard_result: None, effects: Vec::new(), observed: None,
     }
 }
@@ -681,17 +699,17 @@ fn front_reply(state: &str, hop: orbital_core_runtime::effects::response::Transi
 #[test]
 fn a_host_hop_the_browser_has_moved_past_does_not_roll_a_browser_run_trait_back() {
     let k = front_client();
-    k.dispatch_with_server_leg("fronted", "Front", None, "ASK", Value::Null, None).unwrap();
-    assert_eq!(k.get_state("Front", None).map(|s| s.current_state).as_deref(), Some("busy"));
-    k.apply_server_response(&front_reply("idle", front_hop("idle", "idle", "INIT")), &Default::default()).unwrap();
-    assert_eq!(k.get_state("Front", None).map(|s| s.current_state).as_deref(), Some("busy"), "the INIT echo is older than the browser's ASK");
+    k.program_turn().dispatch_with_server_leg("fronted", "Front", None, "ASK", Value::Null, None).unwrap();
+    assert_eq!(k.program_turn().get_state("Front", None).map(|s| s.current_state).as_deref(), Some("busy"));
+    k.program_turn().apply_server_response(&front_reply("idle", front_hop("idle", "idle", "INIT")), &Default::default()).unwrap();
+    assert_eq!(k.program_turn().get_state("Front", None).map(|s| s.current_state).as_deref(), Some("busy"), "the INIT echo is older than the browser's ASK");
 }
 
 #[test]
 fn control_a_host_hop_from_the_browsers_state_is_folded() {
     let k = front_client();
-    k.apply_server_response(&front_reply("busy", front_hop("idle", "busy", "ASK")), &Default::default()).unwrap();
-    assert_eq!(k.get_state("Front", None).map(|s| s.current_state).as_deref(), Some("busy"));
+    k.program_turn().apply_server_response(&front_reply("busy", front_hop("idle", "busy", "ASK")), &Default::default()).unwrap();
+    assert_eq!(k.program_turn().get_state("Front", None).map(|s| s.current_state).as_deref(), Some("busy"));
 }
 
 // A boot-mounted worker steps in the program session (EXEC-FIELD-3), so the row it writes is never the viewer's: a leg's
@@ -725,6 +743,7 @@ fn worker_schema(keyed: bool) -> OrbitalSchema {
 
 fn leg_frames(keyed: bool) -> Vec<String> {
     let server = orbital_core_runtime::embed::EmbeddedServer::new(worker_schema(keyed)).unwrap();
+    crate::support::mount_session(&server, "Main", "tab");
     let request: orbital_core_runtime::effects::response::EventRequest = from_json_value(&json!({ "event": "ASK", "targetTrait": "Front", "clientId": "tab",
         "traits": [{ "trait": "Front", "from": "idle", "event": "ASK" }] })).unwrap();
     let response = match server.start("Main", request).unwrap() {
@@ -734,7 +753,7 @@ fn leg_frames(keyed: bool) -> Vec<String> {
     response.frames.iter().flat_map(|delta| delta.ops.iter()).flat_map(|op| match op {
         orbital_core_runtime::effects::frame_delta::FrameOp::Put { frame, .. } | orbital_core_runtime::effects::frame_delta::FrameOp::Del { frame } => vec![frame.clone()],
         orbital_core_runtime::effects::frame_delta::FrameOp::Set { frames } => frames.iter().map(|(f, _)| f.clone()).collect(),
-        orbital_core_runtime::effects::frame_delta::FrameOp::Clear => Vec::new(),
+        orbital_core_runtime::effects::frame_delta::FrameOp::Clear | orbital_core_runtime::effects::frame_delta::FrameOp::State { .. } => Vec::new(),
     }).collect()
 }
 
@@ -760,9 +779,9 @@ fn control_a_leg_answer_still_carries_the_asking_traits_own_frame() {
 /// browser and posts no leg); a host that never ran it reports its never-run default, which must not undo the step.
 #[test]
 fn a_host_state_for_an_awaited_trait_the_client_stepped_and_the_host_did_not_run_is_ignored() {
-    let k = confirm_kernel();
+    let k = confirm_client_kernel();
     let payload: Value = from_json_value(&json!({ "id": "c1" })).unwrap();
-    let d = k.dispatch_with_server_leg("crm", "Delete", None, "REQUEST", payload, None).unwrap();
+    let d = k.program_turn().dispatch_with_server_leg("crm", "Delete", None, "REQUEST", payload, None).unwrap();
     assert!(d.server_legs.is_empty(), "REQUEST owes the host nothing");
     let report = EventResponse {
         success: true,
@@ -771,20 +790,22 @@ fn a_host_state_for_an_awaited_trait_the_client_stepped_and_the_host_did_not_run
         transitions: Some(vec![persistor_hop()]),
         ..EventResponse::default()
     };
-    k.apply_server_response(&report, &Default::default()).unwrap();
-    assert_eq!(k.get_state("Delete", None).map(|s| s.current_state).as_deref(), Some("confirming"));
+    k.program_turn().apply_server_response(&report, &Default::default()).unwrap();
+    assert_eq!(k.program_turn().get_state("Delete", None).map(|s| s.current_state).as_deref(), Some("confirming"));
 }
 
 #[test]
 fn control_a_host_state_for_an_awaited_trait_the_host_ran_from_the_clients_state_is_folded() {
-    let k = confirm_kernel();
+    let k = confirm_client_kernel();
     let payload: Value = from_json_value(&json!({ "id": "c1" })).unwrap();
-    k.dispatch_with_server_leg("crm", "Delete", None, "REQUEST", payload, None).unwrap();
+    k.program_turn().dispatch_with_server_leg("crm", "Delete", None, "REQUEST", payload, None).unwrap();
     let host_ran_delete = orbital_core_runtime::effects::response::TransitionHop {
+        owner: "session".into(),
+        crossing: false,
         trait_name: "Delete".to_string(),
         from: "confirming".to_string(),
         to: "idle".to_string(),
-        event: "CONFIRM".to_string(),
+        event: Some("CONFIRM".to_string()),
         fired_arm: None,
         guard_result: None,
         effects: Vec::new(),
@@ -797,8 +818,88 @@ fn control_a_host_state_for_an_awaited_trait_the_host_ran_from_the_clients_state
         transitions: Some(vec![host_ran_delete]),
         ..EventResponse::default()
     };
-    k.apply_server_response(&report, &Default::default()).unwrap();
-    assert_eq!(k.get_state("Delete", None).map(|s| s.current_state).as_deref(), Some("idle"));
+    k.program_turn().apply_server_response(&report, &Default::default()).unwrap();
+    assert_eq!(k.program_turn().get_state("Delete", None).map(|s| s.current_state).as_deref(), Some("idle"));
+}
+
+fn repaint_of(trait_name: &str) -> orbital_core_runtime::effects::response::ClientEffectByTrait {
+    orbital_core_runtime::effects::response::ClientEffectByTrait {
+        trait_name: trait_name.to_string(),
+        effect: orbital_core_base::client_effect::ClientEffect::RenderUi { slot: "main".to_string(), config: None },
+        event: None,
+        from_state: None,
+        callsite_payload: None,
+        repaint: None,
+    }
+}
+
+/// G-CROSS-1105, EXEC-DIST-4 under P-071: the browser never steps a server trait, so the host's repaint of it is its own and is kept.
+#[test]
+fn a_server_traits_repaint_is_kept_because_the_browser_never_stepped_it() {
+    let k = confirm_kernel_as("server");
+    let payload: Value = from_json_value(&json!({ "id": "c1" })).unwrap();
+    k.program_turn().dispatch_with_server_leg("crm", "Delete", None, "REQUEST", payload, None).unwrap();
+    assert_ne!(k.program_turn().get_state("Delete", None).map(|s| s.current_state).as_deref(), Some("confirming"));
+    let report = EventResponse {
+        success: true,
+        transitions: Some(vec![persistor_hop()]),
+        client_effects_by_trait: Some(vec![repaint_of("Delete")]),
+        ..EventResponse::default()
+    };
+    assert!(!k.program_turn().stale_host_paints(&report).contains(&0));
+}
+
+#[test]
+fn control_a_host_repaint_with_no_step_list_is_not_stale() {
+    let k = confirm_kernel_as("server");
+    let payload: Value = from_json_value(&json!({ "id": "c1" })).unwrap();
+    k.program_turn().dispatch_with_server_leg("crm", "Delete", None, "REQUEST", payload, None).unwrap();
+    let report = EventResponse {
+        success: true,
+        client_effects_by_trait: Some(vec![repaint_of("Delete")]),
+        ..EventResponse::default()
+    };
+    assert!(k.program_turn().stale_host_paints(&report).is_empty());
+}
+
+fn host_kernel() -> Arc<RuntimeKernel> {
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "opt",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "MachineOrbital",
+            "entity": { "name": "Machine", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] },
+            "traits": [
+                { "name": "Peer", "linkedEntity": "Machine", "dispatch": "server",
+                  "stateMachine": {
+                      "states": [{ "name": "idle", "isInitial": true }, { "name": "answering" }],
+                      "transitions": [{ "from": "idle", "to": "answering", "event": "ASK", "effects": [["fetch", "Machine", {}]] }] } }
+            ]
+        }]
+    }))
+    .unwrap();
+    let collector = Arc::new(ServerLegCollector::new());
+    let k = RuntimeKernel::new(
+        RuntimeEnvironment::Client,
+        Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+        KernelConfig { environment: RuntimeEnvironment::Client, delegate: Some(collector as Arc<dyn EffectDelegate>), ..KernelConfig::default() },
+    );
+    k.register_schema(schema).unwrap();
+    k
+}
+
+fn states_only(states: &[(&str, &str)]) -> EventResponse {
+    EventResponse {
+        success: true,
+        states: states.iter().map(|(t, s)| (t.to_string(), s.to_string())).collect(),
+        ..EventResponse::default()
+    }
+}
+
+#[test]
+fn control_a_host_state_with_no_steps_for_a_trait_that_awaits_the_host_is_folded() {
+    let k = host_kernel();
+    k.program_turn().apply_server_response(&states_only(&[("Peer", "answering")]), &Default::default()).unwrap();
+    assert_eq!(k.program_turn().get_state("Peer", None).map(|s| s.current_state).as_deref(), Some("answering"));
 }
 
 // G-ORBITAL-CORE-240, EXEC-DIST-1: a host-run dispatch the browser folds may name a trait the browser's program does not

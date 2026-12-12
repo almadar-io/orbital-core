@@ -20,8 +20,8 @@ fn try_rewrite_rebuilds_bottom_up_in_walk_order_and_keeps_what_enter_keeps() {
     let order: Vec<String> = entered.iter().map(|n| serde_json::to_string(n).unwrap()).collect();
     assert_eq!(order[1], "\"a\"");
     assert_eq!(order[2], "[\"quote\",[\"a\"]]", "a kept node's children are never entered");
-    assert_eq!(order[3], "{\"k\":[\"a\",1.0],\"j\":\"a\"}");
-    assert_eq!(order[4], "[\"a\",1.0]", "an object's values are entered in key order, depth first");
+    assert_eq!(order[3], "{\"k\":[\"a\",1],\"j\":\"a\"}");
+    assert_eq!(order[4], "[\"a\",1]", "an object's values are entered in key order, depth first");
     assert_eq!(order.last().unwrap(), "\"b\"");
 }
 
@@ -58,9 +58,8 @@ fn try_rewrite_of_a_tree_deeper_than_a_small_stack_completes() {
                 at = &items[1];
             }
             let leaf = at.clone();
-            // Comparing or dropping a tree this deep recurses, so both are leaked on purpose.
-            std::mem::forget(out);
-            std::mem::forget(deep);
+            out.drop_deep();
+            deep.drop_deep();
             (depth, leaf)
         })
         .unwrap()
@@ -296,7 +295,7 @@ fn canonical_json_sorts_object_keys_so_emission_is_byte_stable() {
             "canonical JSON must not vary between renders"
         );
     }
-    assert_eq!(first, r#"["=",{"alpha":true,"middle":"x","zebra":1.0}]"#);
+    assert_eq!(first, r#"["=",{"alpha":true,"middle":"x","zebra":1}]"#);
 }
 
 #[test]
@@ -814,15 +813,18 @@ fn a_resolved_program_round_trips_to_the_same_bytes_and_shares_its_strings() {
         let tree: SExpression = from_json_str(text).unwrap();
         let bytes = serde_json::to_string(&tree).unwrap();
         let mut plain: serde_json::Value = from_json_str(text).unwrap();
-        fn as_floats(value: &mut serde_json::Value) {
+        fn as_canonical_numbers(value: &mut serde_json::Value) {
             match value {
-                serde_json::Value::Number(n) => *value = serde_json::json!(n.as_f64().unwrap()),
-                serde_json::Value::Array(items) => items.iter_mut().for_each(as_floats),
-                serde_json::Value::Object(map) => map.values_mut().for_each(as_floats),
+                serde_json::Value::Number(n) => {
+                    let f = n.as_f64().unwrap();
+                    *value = if f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_992.0 && !(f == 0.0 && f.is_sign_negative()) { serde_json::json!(f as i64) } else { serde_json::json!(f) };
+                }
+                serde_json::Value::Array(items) => items.iter_mut().for_each(as_canonical_numbers),
+                serde_json::Value::Object(map) => map.values_mut().for_each(as_canonical_numbers),
                 _ => {}
             }
         }
-        as_floats(&mut plain);
+        as_canonical_numbers(&mut plain);
         assert_eq!(bytes, serde_json::to_string(&plain).unwrap(), "an interned read writes the bytes a plain read writes");
     }
 }
@@ -974,6 +976,22 @@ fn writing_through_one_holder_of_a_shared_node_leaves_the_other_untouched() {
     assert!(crate::value::Shared::ptr_eq(list_of(&items[0]), list_of(&items[1])));
     let SExpression::Array(first) = &mut items[0] else { panic!("array") };
     first.push(SExpression::Number(9.0));
-    assert_eq!(serde_json::to_string(&items[0]).unwrap(), r#"["a",1.0,9.0]"#);
-    assert_eq!(serde_json::to_string(&items[1]).unwrap(), r#"["a",1.0]"#);
+    assert_eq!(serde_json::to_string(&items[0]).unwrap(), r#"["a",1,9]"#);
+    assert_eq!(serde_json::to_string(&items[1]).unwrap(), r#"["a",1]"#);
+}
+
+#[test]
+fn a_whole_number_literal_is_written_and_evaluated_as_an_int_and_a_fraction_stays_a_float() {
+    use crate::value::{literal_number, Value};
+    let written = |n: f64| serde_json::to_string(&SExpression::Number(n)).unwrap();
+    assert_eq!(written(2.0), "2");
+    assert_eq!(written(-3.0), "-3");
+    assert_eq!(written(0.5), "0.5");
+    assert_eq!(written(-0.0), "-0.0", "negative zero keeps its sign");
+    assert_eq!(literal_number(2.0), Value::Int(2));
+    assert!(matches!(literal_number(2.0), Value::Int(2)));
+    assert!(matches!(literal_number(0.5), Value::Number(_)));
+    assert!(matches!(literal_number(18_014_398_509_481_984.0), Value::Number(_)), "beyond 2^53 stays a float");
+    assert!(matches!(Value::from(SExpression::Number(7.0)), Value::Int(7)));
+    assert_eq!(SExpression::Number(2.0).to_canonical_json(), serde_json::json!(2));
 }

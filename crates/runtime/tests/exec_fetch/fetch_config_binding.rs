@@ -13,7 +13,7 @@ fn thread_loads(initial_filter_value: &str, active_channel: &str) -> Vec<String>
         "name": "Chat",
         "typeContractVersion": 1, "orbitals": [{
             "name": "ChatOrbital",
-            "entity": { "name": "Message", "persistence": "persistent", "shared": true, "fields": [
+            "entity": { "name": "Message", "persistence": "persistent", "shared": true, "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [
                 { "name": "id", "type": "string" }, { "name": "channel", "type": "string" },
                 { "name": "content", "type": "string" }, { "name": "activeChannel", "type": "string" }
             ] },
@@ -62,8 +62,8 @@ fn thread_loads(initial_filter_value: &str, active_channel: &str) -> Vec<String>
         Default::default(),
     );
     k.register_schema(schema).unwrap();
-    k.dispatch("Composer", None, "PICK", Value::Null).unwrap();
-    let outcomes = k.dispatch("Thread", None, "INIT", Value::Null).unwrap();
+    k.program_turn().dispatch("Composer", None, "PICK", Value::Null).unwrap();
+    let outcomes = k.program_turn().dispatch("Thread", None, "INIT", Value::Null).unwrap();
     outcomes
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())
@@ -115,7 +115,7 @@ fn scoped_loads_with(config: serde_json::Value) -> Vec<String> {
         "name": "Chat",
         "typeContractVersion": 1, "orbitals": [{
             "name": "ChatOrbital",
-            "entity": { "name": "Message", "persistence": "persistent", "shared": true, "fields": [
+            "entity": { "name": "Message", "persistence": "persistent", "shared": true, "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [
                 { "name": "id", "type": "string" }, { "name": "channel", "type": "string" }
             ] },
             "traits": [
@@ -139,7 +139,7 @@ fn scoped_loads_with(config: serde_json::Value) -> Vec<String> {
     }
     let k = RuntimeKernel::new(RuntimeEnvironment::Server, source as Arc<dyn EntitySource>, Default::default());
     k.register_schema(schema).unwrap();
-    let outcomes = k.dispatch("Thread", None, "INIT", Value::Null).unwrap();
+    let outcomes = k.program_turn().dispatch("Thread", None, "INIT", Value::Null).unwrap();
     let mut ids: Vec<String> = outcomes
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())

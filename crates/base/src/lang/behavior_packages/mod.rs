@@ -448,7 +448,7 @@ impl DiscoveryStamp {
     pub fn is_current(&self) -> bool {
         self.0
             .iter()
-            .all(|(path, modified)| Self::modified(path) == *modified)
+            .all(|(path, modified)| crate::read_set::is_immutable(path) || Self::modified(path) == *modified)
     }
 }
 

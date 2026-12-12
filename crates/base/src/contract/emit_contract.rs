@@ -69,14 +69,23 @@ pub struct ShapeField {
     pub open: bool,
     /// The producer always sets this field; a consumer may read it as present.
     pub required: bool,
+    /// The producer may leave this field out; a consumer declaring it `!` is refused the delivery that lacks it. A
+    /// field neither `required` nor `omittable` states nothing about its presence.
+    pub omittable: bool,
+    /// The closed set of strings the field holds; empty when the field is not a literal union.
+    pub values: &'static [&'static str],
 }
 
 const fn field(name: &'static str, field_type: &'static str) -> ShapeField {
-    ShapeField { name, field_type, fields: &[], open: false, required: false }
+    ShapeField { name, field_type, fields: &[], open: false, required: false, omittable: false, values: &[] }
 }
 
 const fn required_field(name: &'static str, field_type: &'static str) -> ShapeField {
-    ShapeField { name, field_type, fields: &[], open: false, required: true }
+    ShapeField { name, field_type, fields: &[], open: false, required: true, omittable: false, values: &[] }
+}
+
+const fn omittable_field(name: &'static str, field_type: &'static str) -> ShapeField {
+    ShapeField { name, field_type, fields: &[], open: false, required: false, omittable: true, values: &[] }
 }
 
 /// What distinguishes a call site within one operator's contract.
@@ -91,6 +100,43 @@ pub enum CallVariant<'a> {
     PersistAction(&'a str),
     /// A single `persist` declaring `before: true`: its success carries the outcome and the row as it was.
     PersistBefore(&'a str),
+    /// An `os/spawn` call and the standard streams its literal stdio modes pipe.
+    Spawn(SpawnPiped),
+}
+
+/// Which of a spawn's standard streams the call site pipes by a literal `"pipe"` mode. The host answers a stream's
+/// handle exactly when its mode is `"pipe"`; an absent, other or computed mode leaves it out or may.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SpawnPiped {
+    pub stdin: bool,
+    pub stdout: bool,
+    pub stderr: bool,
+}
+
+impl SpawnPiped {
+    /// The streams an `os/spawn` call's positional arguments (`command`, `args`, `config`) pipe by a literal mode.
+    pub fn of_call(positional: &[crate::schema::sexpr::SExpression]) -> Self {
+        let config = positional.get(2).and_then(|c| c.as_object());
+        let piped = |stream: &str| {
+            config
+                .and_then(|o| o.get(stream))
+                .is_some_and(|mode| matches!(mode, crate::schema::sexpr::SExpression::String(s) if s.as_str() == "pipe"))
+        };
+        Self { stdin: piped("stdin"), stdout: piped("stdout"), stderr: piped("stderr") }
+    }
+
+    fn index(self) -> usize {
+        usize::from(self.stdin) | usize::from(self.stdout) << 1 | usize::from(self.stderr) << 2
+    }
+
+    fn pipes(self, stream: &str) -> bool {
+        match stream {
+            "stdin" => self.stdin,
+            "stdout" => self.stdout,
+            "stderr" => self.stderr,
+            _ => false,
+        }
+    }
 }
 
 /// `persist delete` hands back the deleted row's id plus a tombstone flag —
@@ -149,12 +195,15 @@ pub const TAB_WATCH_SHAPE: &[ShapeField] = &[field("watchId", "string"), field("
 /// `browser/tab-unwatch` hands back whether the watch was kept and the call's key.
 pub const TAB_UNWATCH_SHAPE: &[ShapeField] = &[field("stopped", "boolean"), field("key", "string")];
 
+/// The treatments `browser/tab-apply` takes and hands back.
+pub const TAB_TREATMENTS: &[&str] = &["hide", "blur", "highlight", "label", "restore"];
+
 /// `browser/tab-apply` hands back whether the element took the treatment, where, and the call's key.
 pub const TAB_APPLY_SHAPE: &[ShapeField] = &[
     field("applied", "boolean"),
     field("tab", "number"),
     field("elementId", "string"),
-    field("treatment", "string"),
+    ShapeField { values: TAB_TREATMENTS, ..field("treatment", "string") },
     field("key", "string"),
 ];
 
@@ -206,6 +255,28 @@ pub const EMBED_SHAPE: &[ShapeField] = &[field("embeddings", "array"), field("ke
 pub const MODEL_FAILURE_SHAPE: &[ShapeField] =
     &[field("error", "string"), field("kind", "string"), field("key", "string")];
 
+/// `browser/camera-capture` hands back the photo as a data URL with its mime type and pixel size.
+pub const CAMERA_CAPTURE_SHAPE: &[ShapeField] =
+    &[field("dataUrl", "string"), field("mime", "string"), field("width", "number"), field("height", "number")];
+
+/// `browser/scan-code` hands back the decoded text and the format the code was read as.
+pub const SCAN_CODE_SHAPE: &[ShapeField] = &[field("text", "string"), field("format", "string")];
+
+/// A camera host ask failure: the message and its kind, one of `unavailable` (no camera or detector), `denied` (the
+/// person refused permission) or `failed`. A dismissed camera is not a failure: `cancelled` fires with `{}`.
+pub const CAMERA_FAILURE_SHAPE: &[ShapeField] = &[
+    field("error", "string"),
+    ShapeField {
+        name: "kind",
+        field_type: "string",
+        fields: &[],
+        open: false,
+        required: false,
+        omittable: false,
+        values: &["unavailable", "denied", "failed"],
+    },
+];
+
 /// `random-bytes` hands back the bytes as base64url without padding; a keyed call adds its `key`.
 pub const RANDOM_BYTES_SHAPE: &[ShapeField] = &[field("value", "string")];
 
@@ -228,6 +299,24 @@ pub const THEME_SHAPE: &[ShapeField] = &[field("theme", "string")];
 /// `locale/set` hands back the locale it bound.
 pub const LOCALE_SHAPE: &[ShapeField] = &[field("locale", "string")];
 
+/// What a `program/*` or `behavior/*` effect emits on success (EXEC-QUEUE-10): the host's answer under `value`, typed
+/// as the operator table's return kind, beside the call's `key` (absent unkeyed). Never a `result` member.
+pub const PROGRAM_UNION_SHAPE: &[ShapeField] = &[field("value", "union"), field("key", "string")];
+pub const PROGRAM_OBJECT_SHAPE: &[ShapeField] = &[field("value", "object"), field("key", "string")];
+pub const PROGRAM_ARRAY_SHAPE: &[ShapeField] = &[field("value", "array"), field("key", "string")];
+pub const PROGRAM_SEXPR_SHAPE: &[ShapeField] = &[field("value", "sexpr"), field("key", "string")];
+
+/// The success shape of a `program/*` or `behavior/*` effect the native program host answers, `None` for any other op.
+fn program_success(operator: &str) -> Option<&'static [ShapeField]> {
+    Some(match operator {
+        "program/read" | "program/print" | "program/eval" | "program/validate" | "behavior/source" | "behavior/resolve" => PROGRAM_UNION_SHAPE,
+        "behavior/describe" | "behavior/dependencies" | "program/prove" | "program/os-grants" => PROGRAM_OBJECT_SHAPE,
+        "behavior/catalog" | "behavior/packages" | "program/step" => PROGRAM_ARRAY_SHAPE,
+        "program/compose" => PROGRAM_SEXPR_SHAPE,
+        _ => return None,
+    })
+}
+
 /// A host effect's failure: the message.
 pub const HOST_FAILURE_SHAPE: &[ShapeField] = &[field("error", "string")];
 
@@ -236,23 +325,47 @@ pub const KEYED_CALL_FAILURE_SHAPE: &[ShapeField] = &[field("error", "string"), 
 
 /// A `persist` failure: the message and the store's code (`duplicate-id`, `not-found`, `no-row-key`; absent for
 /// any other cause, such as an access denial).
-pub const PERSIST_FAILURE_SHAPE: &[ShapeField] = &[required_field("error", "string"), field("code", "string")];
+pub const PERSIST_FAILURE_SHAPE: &[ShapeField] = &[required_field("error", "string"), omittable_field("code", "string")];
 
 /// A `fetch` failure: the message and the code (`not-found` for a by-id miss; absent for any other cause, until
 /// the read contract gains a typed refusal, `G-ORB-334`).
-pub const FETCH_FAILURE_SHAPE: &[ShapeField] = &[required_field("error", "string"), field("code", "string")];
+pub const FETCH_FAILURE_SHAPE: &[ShapeField] = &[required_field("error", "string"), omittable_field("code", "string")];
 
 /// A keyed `fetch` failure: the unkeyed failure with the call's `key` beside it (EXEC-FETCH-3).
 pub const KEYED_FETCH_FAILURE_SHAPE: &[ShapeField] =
-    &[required_field("error", "string"), field("code", "string"), field("key", "string")];
+    &[required_field("error", "string"), omittable_field("code", "string"), field("key", "string")];
 
-/// An agent-port or program-host failure: the message, and a program's validator issues when it has any.
-pub const SUBSTRATE_FAILURE_SHAPE: &[ShapeField] = &[required_field("error", "string"), field("errors", "array")];
+/// One typed issue of a failure's `errors`, whatever made it: the kernel's own refusals (`{ kind, message }`, a closed
+/// session `{ code, status, trait, event }`, a refused key `{ code, trait, event }`), a payload misfit
+/// (`{ path, reason, expected, received }`), a validator finding (`{ code, message, path, suggestion, line, column }`)
+/// and a host's coded refusal. Every
+/// member is optional because no one member is on every producer.
+pub const FAILURE_ISSUE_SHAPE: &[ShapeField] = &[
+    omittable_field("code", "string"),
+    omittable_field("column", "number"),
+    omittable_field("event", "string"),
+    omittable_field("expected", "string"),
+    omittable_field("kind", "string"),
+    omittable_field("line", "number"),
+    omittable_field("message", "string"),
+    omittable_field("path", "string"),
+    omittable_field("reason", "string"),
+    omittable_field("received", "string"),
+    omittable_field("status", "number"),
+    omittable_field("suggestion", "string"),
+    omittable_field("trait", "string"),
+];
 
-/// A keyed agent-port or program op's failure: the substrate failure with the call's `key` beside it, and the failure's
-/// `kind` when the host names one (`crashed` when the host's work for the call panicked, EXEC-CONC-3).
+const ISSUES_FIELD: ShapeField = ShapeField { fields: FAILURE_ISSUE_SHAPE, ..omittable_field("errors", "array") };
+
+/// An agent-port or program-host failure, keyed or not: the message, its typed issues when it has any, and the first
+/// issue's `kind` (`crashed` when the host's work for the call panicked, EXEC-CONC-3).
+pub const SUBSTRATE_FAILURE_SHAPE: &[ShapeField] =
+    &[required_field("error", "string"), ISSUES_FIELD, omittable_field("kind", "string")];
+
+/// A keyed agent-port or program op's failure: the substrate failure with the call's `key` beside it.
 pub const KEYED_SUBSTRATE_FAILURE_SHAPE: &[ShapeField] =
-    &[required_field("error", "string"), field("errors", "array"), field("key", "string"), field("kind", "string")];
+    &[required_field("error", "string"), ISSUES_FIELD, omittable_field("kind", "string"), field("key", "string")];
 
 /// A `persist batch` failure: the persist failure (message and the failing operation's store code, absent for a cause
 /// that has none), the failing operation's position in the batch (absent when no single operation is at fault, such
@@ -260,8 +373,8 @@ pub const KEYED_SUBSTRATE_FAILURE_SHAPE: &[ShapeField] =
 /// that runs the batch atomically).
 pub const PERSIST_BATCH_FAILURE_SHAPE: &[ShapeField] = &[
     required_field("error", "string"),
-    field("code", "string"),
-    field("index", "number"),
+    omittable_field("code", "string"),
+    omittable_field("index", "number"),
     field("completedCount", "number"),
 ];
 
@@ -269,11 +382,14 @@ pub const PERSIST_BATCH_FAILURE_SHAPE: &[ShapeField] = &[
 pub const PERSIST_BATCH_FIELDS: &[&str] = &["operations", "completedCount", "totalCount"];
 
 /// An `os/` failure: the message and its closed kind (`denied`, `not-found`, `exists`, `invalid`, `io`,
-/// `timeout`, `unsupported`, `closed`).
-pub const OS_FAILURE_SHAPE: &[ShapeField] = &[field("error", "string"), field("kind", "string")];
+/// `timeout`, `unsupported`, `closed`). Both are always set: the kernel builds every os failure from an `OsError`.
+pub const OS_FAILURE_SHAPE: &[ShapeField] = &[required_field("error", "string"), required_field("kind", "string")];
+
+/// A host effect's failure that names its kind (`credential-connect`, `theme/*`, `locale/set`).
+pub const KIND_FAILURE_SHAPE: &[ShapeField] = &[field("error", "string"), field("kind", "string")];
 
 /// What one `os/` or `kv/` operation emits, read from the operator table's `effect` (`produces`, `events`,
-/// `unrouted`): its final answer on `emit.success`, each event of a stream on `emit.onMessage` and, for a stream op,
+/// `unrouted`) and wrapped as `{ value, key }` by [`answered`]: its final answer on `emit.success`, each event of a stream on `emit.onMessage` and, for a stream op,
 /// its answer when called with no `onMessage` route. A payload the table does not declare is opaque.
 struct OsContract {
     success: ProducedPayload,
@@ -285,13 +401,14 @@ fn table_payload(op: &str, declared: Option<&OperatorTypeRef>) -> ProducedPayloa
     let Some(declared) = declared else {
         return ProducedPayload::Opaque;
     };
-    let OperatorTypeRef::Tagged(OperatorTypeRefKind::Object { fields, .. }) = declared else {
+    let OperatorTypeRef::Tagged(OperatorTypeRefKind::Object { fields, optional, .. }) = declared else {
         panic!("the operator table declares a payload for `{op}` that is not an object");
     };
-    ProducedPayload::Shape(shape_of_fields(fields))
+    ProducedPayload::Shape(shape_of_fields(fields, optional))
 }
 
-fn shape_of_fields(fields: &HashMap<String, OperatorTypeRef>) -> &'static [ShapeField] {
+/// The table's object fields as a shape: a field the table does not list as `optional` is always produced.
+fn shape_of_fields(fields: &HashMap<String, OperatorTypeRef>, optional: &[String]) -> &'static [ShapeField] {
     let mut names: Vec<&String> = fields.keys().collect();
     names.sort_unstable();
     let shape: Vec<ShapeField> = names
@@ -301,7 +418,9 @@ fn shape_of_fields(fields: &HashMap<String, OperatorTypeRef>) -> &'static [Shape
             field_type: Box::leak(fields[name].kind_name().to_string().into_boxed_str()),
             fields: nested_shape(&fields[name]),
             open: nested_open(&fields[name]),
-            required: false,
+            required: !optional.contains(name),
+            omittable: optional.contains(name),
+            values: &[],
         })
         .collect();
     Box::leak(shape.into_boxed_slice())
@@ -317,7 +436,7 @@ fn nested_open(declared: &OperatorTypeRef) -> bool {
 
 fn nested_shape(declared: &OperatorTypeRef) -> &'static [ShapeField] {
     match declared {
-        OperatorTypeRef::Tagged(OperatorTypeRefKind::Object { fields, .. }) => shape_of_fields(fields),
+        OperatorTypeRef::Tagged(OperatorTypeRefKind::Object { fields, optional, .. }) => shape_of_fields(fields, optional),
         OperatorTypeRef::Tagged(OperatorTypeRefKind::Array { of }) => nested_shape(of),
         _ => &[],
     }
@@ -346,6 +465,23 @@ fn credential_success(operator: &str) -> Option<ProducedPayload> {
     CREDENTIAL_OPS.iter().position(|op| *op == operator).map(|at| payloads[at].clone())
 }
 
+/// The field a host-answered call's success payload carries the answer in (EXEC-QUEUE-10): the kernel's completion,
+/// this contract and the compiler's build-time answers all write it.
+pub const ANSWER_FIELD: &str = "value";
+
+/// A host answer as its route reads it (EXEC-QUEUE-10): the op's record under `value`, beside the call's `key`. An op
+/// whose table record is only the key answers nothing, so its payload is `{ key }`.
+fn answered(declared: ProducedPayload) -> ProducedPayload {
+    let ProducedPayload::Shape(fields) = declared else { return declared };
+    let record: Vec<ShapeField> = fields.iter().filter(|f| f.name != "key").copied().collect();
+    let mut shape = Vec::with_capacity(2);
+    if !record.is_empty() {
+        shape.push(ShapeField { name: ANSWER_FIELD, field_type: "object", fields: Box::leak(record.into_boxed_slice()), open: false, required: true, omittable: false, values: &[] });
+    }
+    shape.push(field("key", "string"));
+    ProducedPayload::Shape(Box::leak(shape.into_boxed_slice()))
+}
+
 fn os_contract(op: OsOp) -> &'static OsContract {
     static CONTRACTS: OnceLock<Vec<OsContract>> = OnceLock::new();
     let contracts = CONTRACTS.get_or_init(|| {
@@ -354,18 +490,49 @@ fn os_contract(op: OsOp) -> &'static OsContract {
             .map(|op| {
                 let effect = get_operator(op.name()).and_then(|operator| operator.effect.as_ref());
                 OsContract {
-                    success: table_payload(op.name(), effect.and_then(|e| e.produces.as_ref())),
-                    event: table_payload(op.name(), effect.and_then(|e| e.events.as_ref())),
-                    unrouted: match effect.and_then(|e| e.unrouted.as_ref()) {
+                    success: answered(table_payload(op.name(), effect.and_then(|e| e.produces.as_ref()))),
+                    event: answered(table_payload(op.name(), effect.and_then(|e| e.events.as_ref()))),
+                    unrouted: answered(match effect.and_then(|e| e.unrouted.as_ref()) {
                         Some(unrouted) => table_payload(op.name(), Some(unrouted)),
                         None => table_payload(op.name(), effect.and_then(|e| e.produces.as_ref())),
-                    },
+                    }),
                 }
             })
             .collect()
     });
     let at = OsOp::ALL.iter().position(|candidate| *candidate == op).expect("every OsOp is in ALL");
     &contracts[at]
+}
+
+/// `os/spawn`'s answer at a call site: each stream the call pipes is always in `value`.
+fn spawn_success(piped: SpawnPiped) -> ProducedPayload {
+    static PAYLOADS: OnceLock<Vec<ProducedPayload>> = OnceLock::new();
+    let payloads = PAYLOADS.get_or_init(|| {
+        (0..8)
+            .map(|at| {
+                let piped = SpawnPiped { stdin: at & 1 != 0, stdout: at & 2 != 0, stderr: at & 4 != 0 };
+                let ProducedPayload::Shape(shape) = os_contract(OsOp::Spawn).unrouted.clone() else {
+                    return ProducedPayload::Opaque;
+                };
+                let narrowed: Vec<ShapeField> = shape
+                    .iter()
+                    .map(|outer| {
+                        if outer.name != "value" {
+                            return *outer;
+                        }
+                        let members: Vec<ShapeField> = outer
+                            .fields
+                            .iter()
+                            .map(|m| if piped.pipes(m.name) { ShapeField { required: true, omittable: false, ..*m } } else { *m })
+                            .collect();
+                        ShapeField { fields: Box::leak(members.into_boxed_slice()), ..*outer }
+                    })
+                    .collect();
+                ProducedPayload::Shape(Box::leak(narrowed.into_boxed_slice()))
+            })
+            .collect()
+    });
+    payloads[piped.index()].clone()
 }
 
 /// What `operator` emits on success at a call site.
@@ -377,6 +544,9 @@ fn os_contract(op: OsOp) -> &'static OsContract {
 /// would report against the wrong contract).
 pub fn success_payload(operator: &str, variant: CallVariant) -> ProducedPayload {
     if let Some(op) = OsOp::from_name(operator) {
+        if let (OsOp::Spawn, CallVariant::Spawn(piped)) = (op, variant) {
+            return spawn_success(piped);
+        }
         let contract = os_contract(op);
         return if variant == CallVariant::StdinStream { contract.success.clone() } else { contract.unrouted.clone() };
     }
@@ -385,6 +555,9 @@ pub fn success_payload(operator: &str, variant: CallVariant) -> ProducedPayload 
     }
     if let Some(payload) = credential_success(operator) {
         return payload;
+    }
+    if let Some(shape) = program_success(operator) {
+        return ProducedPayload::Shape(shape);
     }
     match operator {
         "persist" => match variant {
@@ -398,6 +571,8 @@ pub fn success_payload(operator: &str, variant: CallVariant) -> ProducedPayload 
         "browser/page-facts" => ProducedPayload::Shape(PAGE_FACTS_SHAPE),
         "browser/prompt" => ProducedPayload::Shape(PROMPT_SHAPE),
         "browser/embed" => ProducedPayload::Shape(EMBED_SHAPE),
+        "browser/camera-capture" => ProducedPayload::Shape(CAMERA_CAPTURE_SHAPE),
+        "browser/scan-code" => ProducedPayload::Shape(SCAN_CODE_SHAPE),
         "random-bytes" => ProducedPayload::Shape(RANDOM_BYTES_SHAPE),
         "access-check" => ProducedPayload::Shape(ACCESS_CHECK_SHAPE),
         "identity/sign-in" | "identity/sign-out" => ProducedPayload::Shape(IDENTITY_SHAPE),
@@ -408,10 +583,44 @@ pub fn success_payload(operator: &str, variant: CallVariant) -> ProducedPayload 
     }
 }
 
-/// What `operator` emits on `emit.failure`. `keyed` = the call site carries a
-/// `key`: only a keyed `call-service` failure has a known shape (`{ error, key }`);
-/// an unkeyed one stays opaque.
+/// The failure answer the operator table names for `operator` (`effect.failure`), if it names one.
+fn declared_failure(operator: &str) -> Option<&'static str> {
+    crate::language::registry::try_get_operator(operator)?.effect.as_ref()?.failure.as_deref()
+}
+
+/// The failure answer a table name stands for. `None` for a name this contract does not know.
+pub fn failure_shape_named(name: &str, variant: CallVariant, keyed: bool) -> Option<ProducedPayload> {
+    let shape = match name {
+        "os" => OS_FAILURE_SHAPE,
+        "tab" => TAB_FAILURE_SHAPE,
+        "model" => MODEL_FAILURE_SHAPE,
+        "host" => HOST_FAILURE_SHAPE,
+        "host-keyed" if keyed => KEYED_CALL_FAILURE_SHAPE,
+        "host-keyed" => HOST_FAILURE_SHAPE,
+        "identity" => IDENTITY_FAILURE_SHAPE,
+        "kind" => KIND_FAILURE_SHAPE,
+        "camera" => CAMERA_FAILURE_SHAPE,
+        "credential-admin" => CREDENTIAL_ADMIN_FAILURE_SHAPE,
+        "persist" => match variant {
+            CallVariant::PersistAction("batch") => PERSIST_BATCH_FAILURE_SHAPE,
+            _ => PERSIST_FAILURE_SHAPE,
+        },
+        "fetch" if keyed => KEYED_FETCH_FAILURE_SHAPE,
+        "fetch" => FETCH_FAILURE_SHAPE,
+        "substrate" if keyed => KEYED_SUBSTRATE_FAILURE_SHAPE,
+        "substrate" => SUBSTRATE_FAILURE_SHAPE,
+        _ => return None,
+    };
+    Some(ProducedPayload::Shape(shape))
+}
+
+/// What `operator` emits on `emit.failure`. The operator table's `effect.failure` names the answer; an operator the
+/// table does not yet name keeps the predicates below. `keyed` = the call site carries a `key`: only a keyed
+/// `call-service` failure has a known shape (`{ error, key }`); an unkeyed one stays opaque.
 pub fn failure_payload(operator: &str, variant: CallVariant, keyed: bool) -> ProducedPayload {
+    if let Some(declared) = declared_failure(operator) {
+        return failure_shape_named(declared, variant, keyed).unwrap_or(ProducedPayload::Opaque);
+    }
     if OsOp::from_name(operator).is_some() {
         return ProducedPayload::Shape(OS_FAILURE_SHAPE);
     }
@@ -420,12 +629,13 @@ pub fn failure_payload(operator: &str, variant: CallVariant, keyed: bool) -> Pro
     }
     match operator {
         "browser/prompt" | "browser/embed" => ProducedPayload::Shape(MODEL_FAILURE_SHAPE),
+        "browser/camera-capture" | "browser/scan-code" => ProducedPayload::Shape(CAMERA_FAILURE_SHAPE),
         "browser/page-facts" | "random-bytes" if keyed => ProducedPayload::Shape(KEYED_CALL_FAILURE_SHAPE),
         "random-bytes" | "credential-status" | "credential-forget" | "access-check" | "browser/page-facts" => {
             ProducedPayload::Shape(HOST_FAILURE_SHAPE)
         }
         "identity/sign-in" | "identity/sign-out" => ProducedPayload::Shape(IDENTITY_FAILURE_SHAPE),
-        "credential-connect" | "theme/set" | "theme/clear" | "locale/set" => ProducedPayload::Shape(OS_FAILURE_SHAPE),
+        "credential-connect" | "theme/set" | "theme/clear" | "locale/set" => ProducedPayload::Shape(KIND_FAILURE_SHAPE),
         "credential-list" | "credential-set" | "credential-remove" | "credential-test" | "credential-mode"
         | "credential-rotate" => ProducedPayload::Shape(CREDENTIAL_ADMIN_FAILURE_SHAPE),
         "persist" => match variant {
@@ -435,7 +645,7 @@ pub fn failure_payload(operator: &str, variant: CallVariant, keyed: bool) -> Pro
         "fetch" if keyed => ProducedPayload::Shape(KEYED_FETCH_FAILURE_SHAPE),
         "fetch" => ProducedPayload::Shape(FETCH_FAILURE_SHAPE),
         _ if crate::agent_ports::is_agent_port_operator(operator)
-            || crate::language::registry::is_program_host_effect(operator) =>
+            || crate::ir::is_substrate_operator(operator) =>
         {
             ProducedPayload::Shape(if keyed { KEYED_SUBSTRATE_FAILURE_SHAPE } else { SUBSTRATE_FAILURE_SHAPE })
         }
@@ -510,19 +720,22 @@ mod tests {
             let ProducedPayload::Shape(shape) = success_payload(operator, CallVariant::Plain) else {
                 panic!("{operator} must declare its payload");
             };
-            assert_eq!(shape.iter().find(|f| f.name == "data").unwrap().field_type, "bytes", "{operator}");
+            let record = shape.iter().find(|f| f.name == "value").unwrap();
+            assert_eq!(record.fields.iter().find(|f| f.name == "data").unwrap().field_type, "bytes", "{operator}");
         }
         let ProducedPayload::Shape(shape) = message_payload("os/stdin-read") else {
             panic!("stdin chunks must declare their payload");
         };
-        assert_eq!(pairs(ProducedPayload::Shape(shape)), Pairs(&[("data", "bytes"), ("key", "string")]));
-        assert_eq!(pairs(success_payload("os/getenv", CallVariant::Plain)), Pairs(&[("key", "string"), ("value", "string")]));
+        assert_eq!(pairs(ProducedPayload::Shape(shape)), Pairs(&[("value", "object"), ("key", "string")]));
+        assert_eq!(pairs(success_payload("os/getenv", CallVariant::Plain)), Pairs(&[("value", "object"), ("key", "string")]));
+        let ProducedPayload::Shape(shape) = success_payload("os/read-file", CallVariant::Plain) else { panic!("a shape") };
+        assert_eq!(undeclared_reads(&["data"], &ProducedPayload::Shape(shape), &[]), vec!["data"], "a read of a record field at the payload root is refused");
     }
 
     #[test]
     fn device_calls_declare_an_int_register_value_and_an_irq_line() {
-        assert_eq!(pairs(success_payload("os/mmio-read", CallVariant::Plain)), Pairs(&[("key", "string"), ("value", "int")]));
-        assert_eq!(pairs(success_payload("os/irq-wait", CallVariant::Plain)), Pairs(&[("irq", "int"), ("key", "string")]));
+        assert_eq!(pairs(success_payload("os/mmio-read", CallVariant::Plain)), Pairs(&[("value", "object"), ("key", "string")]));
+        assert_eq!(pairs(success_payload("os/irq-wait", CallVariant::Plain)), Pairs(&[("value", "object"), ("key", "string")]));
         for operator in ["os/mmio-write", "os/irq-ack"] {
             assert_eq!(pairs(success_payload(operator, CallVariant::Plain)), Pairs(&[("key", "string")]), "{operator}");
         }
@@ -532,8 +745,8 @@ mod tests {
     #[test]
     fn stdin_success_is_narrowed_between_single_read_and_stream_end() {
         assert_eq!(pairs(success_payload("os/stdin-read", CallVariant::Plain)), pairs(success_payload("os/read", CallVariant::Plain)));
-        assert_eq!(pairs(success_payload("os/stdin-read", CallVariant::StdinStream)), Pairs(&[("eof", "boolean"), ("key", "string")]));
-        assert_eq!(pairs(message_payload("os/stdin-read")), Pairs(&[("data", "bytes"), ("key", "string")]));
+        assert_eq!(pairs(success_payload("os/stdin-read", CallVariant::StdinStream)), Pairs(&[("value", "object"), ("key", "string")]));
+        assert_eq!(pairs(message_payload("os/stdin-read")), Pairs(&[("value", "object"), ("key", "string")]));
     }
 
     #[test]
@@ -566,7 +779,8 @@ mod tests {
     #[test]
     fn a_file_event_carries_its_instant_as_text() {
         let ProducedPayload::Shape(shape) = message_payload("os/watch-files") else { panic!("file events declare a payload") };
-        assert_eq!(shape.iter().find(|f| f.name == "timestamp").map(|f| f.field_type), Some("string"));
+        let record = shape.iter().find(|f| f.name == "value").expect("the event record");
+        assert_eq!(record.fields.iter().find(|f| f.name == "timestamp").map(|f| f.field_type), Some("string"));
     }
 
     #[test]
@@ -584,8 +798,8 @@ mod tests {
     #[test]
     fn current_exe_answers_a_path_like_cwd() {
         assert_eq!(pairs(success_payload("os/current-exe", CallVariant::Plain)), pairs(success_payload("os/cwd", CallVariant::Plain)));
-        assert_eq!(undeclared_reads(&["path"], &success_payload("os/current-exe", CallVariant::Plain), &[]), Vec::<&str>::new());
-        assert_eq!(undeclared_reads(&["exe"], &success_payload("os/current-exe", CallVariant::Plain), &[]), vec!["exe"]);
+        assert_eq!(undeclared_reads(&["value"], &success_payload("os/current-exe", CallVariant::Plain), &[]), Vec::<&str>::new());
+        assert_eq!(undeclared_reads(&["path"], &success_payload("os/current-exe", CallVariant::Plain), &[]), vec!["path"]);
     }
 
     #[test]
@@ -602,7 +816,7 @@ mod tests {
     fn theme_effects_emit_the_theme_in_effect_and_fail_with_a_kind() {
         for op in ["theme/set", "theme/clear"] {
             assert_eq!(success_payload(op, CallVariant::Plain), ProducedPayload::Shape(THEME_SHAPE), "{op}");
-            assert_eq!(failure_payload(op, CallVariant::Plain, false), ProducedPayload::Shape(OS_FAILURE_SHAPE), "{op}");
+            assert_eq!(failure_payload(op, CallVariant::Plain, false), ProducedPayload::Shape(KIND_FAILURE_SHAPE), "{op}");
         }
         assert_eq!(success_payload("theme/other", CallVariant::Plain), ProducedPayload::Opaque, "control: another name is not a theme effect");
     }
@@ -610,8 +824,26 @@ mod tests {
     #[test]
     fn locale_set_emits_the_bound_locale_and_fails_with_a_kind() {
         assert_eq!(success_payload("locale/set", CallVariant::Plain), ProducedPayload::Shape(LOCALE_SHAPE));
-        assert_eq!(failure_payload("locale/set", CallVariant::Plain, false), ProducedPayload::Shape(OS_FAILURE_SHAPE));
+        assert_eq!(failure_payload("locale/set", CallVariant::Plain, false), ProducedPayload::Shape(KIND_FAILURE_SHAPE));
         assert_eq!(success_payload("locale/clear", CallVariant::Plain), ProducedPayload::Opaque, "control: no other locale effect exists");
+    }
+
+    #[test]
+    fn program_and_behavior_effects_emit_their_answer_under_value_and_never_a_result() {
+        let kinds = |op: &str| match success_payload(op, CallVariant::Plain) {
+            ProducedPayload::Shape(shape) => shape.iter().map(|f| (f.name, f.field_type, f.required)).collect::<Vec<_>>(),
+            other => panic!("{op}: {other:?}"),
+        };
+        for op in ["program/read", "program/print", "program/eval", "behavior/source", "behavior/resolve"] {
+            assert_eq!(kinds(op), vec![("value", "union", false), ("key", "string", false)], "{op}");
+        }
+        assert_eq!(kinds("program/compose")[0], ("value", "sexpr", false));
+        assert_eq!(kinds("behavior/catalog")[0], ("value", "array", false));
+        assert_eq!(kinds("behavior/describe")[0], ("value", "object", false));
+        assert_eq!(undeclared_reads(&["behavior"], &success_payload("program/eval", CallVariant::Plain), &[]), vec!["behavior"]);
+        assert_eq!(undeclared_reads(&["result"], &success_payload("program/eval", CallVariant::Plain), &[]), vec!["result"]);
+        assert!(undeclared_reads(&["value", "key"], &success_payload("program/eval", CallVariant::Plain), &[]).is_empty());
+        assert_eq!(success_payload("program/dispatch", CallVariant::Plain), ProducedPayload::Opaque, "control: an agent port keeps its own answer");
     }
 
     #[test]
@@ -625,7 +857,7 @@ mod tests {
         for op in ["credential-status", "credential-forget"] {
             assert_eq!(failure_payload(op, CallVariant::Plain, false), ProducedPayload::Shape(HOST_FAILURE_SHAPE));
         }
-        assert_eq!(failure_payload("credential-connect", CallVariant::Plain, false), ProducedPayload::Shape(OS_FAILURE_SHAPE), "a connect failure names its kind");
+        assert_eq!(failure_payload("credential-connect", CallVariant::Plain, false), ProducedPayload::Shape(KIND_FAILURE_SHAPE), "a connect failure names its kind");
         for op in ["credential-list", "credential-set", "credential-remove", "credential-test", "credential-mode", "credential-rotate"] {
             assert_eq!(failure_payload(op, CallVariant::Plain, false), ProducedPayload::Shape(CREDENTIAL_ADMIN_FAILURE_SHAPE), "{op}");
         }
@@ -666,6 +898,19 @@ mod tests {
             emitted.sort_unstable();
             assert_eq!(emitted, table, "{op}");
         }
+    }
+
+    #[test]
+    fn camera_host_asks_emit_their_closed_payloads() {
+        assert_eq!(success_payload("browser/camera-capture", CallVariant::Plain), ProducedPayload::Shape(CAMERA_CAPTURE_SHAPE));
+        assert_eq!(success_payload("browser/scan-code", CallVariant::Plain), ProducedPayload::Shape(SCAN_CODE_SHAPE));
+        for op in ["browser/camera-capture", "browser/scan-code"] {
+            assert_eq!(failure_payload(op, CallVariant::Plain, false), ProducedPayload::Shape(CAMERA_FAILURE_SHAPE), "{op}");
+        }
+        assert!(undeclared_reads(&["dataUrl", "mime", "width", "height"], &success_payload("browser/camera-capture", CallVariant::Plain), &[]).is_empty());
+        assert_eq!(undeclared_reads(&["text", "dataUrl"], &success_payload("browser/scan-code", CallVariant::Plain), &[]), vec!["dataUrl"]);
+        assert_eq!(undeclared_reads(&["error", "key"], &failure_payload("browser/scan-code", CallVariant::Plain, false), &[]), vec!["key"]);
+        assert_eq!(failure_payload("browser/push-subscribe", CallVariant::Plain, false), ProducedPayload::Opaque, "control: another host ask keeps its opaque failure");
     }
 
     #[test]
@@ -795,6 +1040,24 @@ mod tests {
     }
 
     #[test]
+    fn every_failure_the_operator_table_names_is_a_shape_this_contract_knows() {
+        for (name, operator) in crate::language::registry::operators().iter() {
+            let Some(declared) = operator.effect.as_ref().and_then(|e| e.failure.as_deref()) else { continue };
+            assert!(failure_shape_named(declared, CallVariant::Plain, false).is_some(), "{name} names `{declared}`");
+        }
+    }
+
+    #[test]
+    fn a_substrate_op_failure_carries_the_substrate_shape_and_its_issues_are_one_closed_record() {
+        let failure = failure_payload("audio/clock", CallVariant::Plain, false);
+        assert_eq!(failure, ProducedPayload::Shape(SUBSTRATE_FAILURE_SHAPE));
+        let ProducedPayload::Shape(shape) = failure else { unreachable!() };
+        let issues = shape.iter().find(|f| f.name == "errors").map(|f| f.fields.iter().map(|m| m.name).collect::<Vec<_>>());
+        assert_eq!(issues, Some(vec!["code", "column", "event", "expected", "kind", "line", "message", "path", "reason", "received", "status", "suggestion", "trait"]));
+        assert_eq!(failure_payload("kernel/commit", CallVariant::Plain, false), ProducedPayload::Shape(OS_FAILURE_SHAPE), "control: an os op keeps its own failure");
+    }
+
+    #[test]
     fn a_keyed_agent_port_or_program_failure_echoes_its_key() {
         for op in crate::agent_ports::AGENT_PORT_OPERATORS.iter().copied().chain(["program/eval", "program/validate"]) {
             let keyed = failure_payload(op, CallVariant::Plain, true);
@@ -842,8 +1105,47 @@ mod tests {
         ] {
             assert_eq!(required(shape), vec!["error"]);
         }
-        for shape in [HOST_FAILURE_SHAPE, KEYED_CALL_FAILURE_SHAPE, OS_FAILURE_SHAPE, TAB_FAILURE_SHAPE, MODEL_FAILURE_SHAPE] {
+        for shape in [HOST_FAILURE_SHAPE, KEYED_CALL_FAILURE_SHAPE, KIND_FAILURE_SHAPE, TAB_FAILURE_SHAPE, MODEL_FAILURE_SHAPE] {
             assert!(required(shape).is_empty(), "control: an unproven builder stays optional");
         }
+        assert_eq!(required(OS_FAILURE_SHAPE), vec!["error", "kind"], "every os failure is built from an OsError");
+    }
+
+    #[test]
+    fn a_spawn_answers_the_handle_of_each_stream_its_literal_mode_pipes() {
+        use crate::schema::sexpr::SExpression;
+        let call = |config: &str| -> Vec<SExpression> {
+            let json: serde_json::Value = serde_json::from_str(&format!(r#"["git",[],{config}]"#)).expect("a call");
+            match crate::json_value::from_json_value::<SExpression>(&json).expect("an s-expression") {
+                SExpression::Array(items) => items.into_iter().collect(),
+                other => panic!("a call is an array, got {other:?}"),
+            }
+        };
+        let streams = |config: &str| -> Vec<(&'static str, bool, bool)> {
+            let ProducedPayload::Shape(shape) = success_payload("os/spawn", CallVariant::Spawn(SpawnPiped::of_call(&call(config)))) else {
+                panic!("a shape")
+            };
+            let value = shape.iter().find(|f| f.name == "value").expect("value");
+            value.fields.iter().filter(|m| m.name.starts_with("std")).map(|m| (m.name, m.required, m.omittable)).collect()
+        };
+        assert_eq!(
+            streams(r#"{"stdout":"pipe","stderr":"pipe"}"#),
+            vec![("stderr", true, false), ("stdin", false, true), ("stdout", true, false)]
+        );
+        assert_eq!(
+            streams(r#"{"stdout":"inherit","stdin":"null"}"#),
+            vec![("stderr", false, true), ("stdin", false, true), ("stdout", false, true)],
+            "control: a stream not piped may be left out"
+        );
+        assert_eq!(
+            streams(r#"{"stdout":"@payload.mode"}"#),
+            vec![("stderr", false, true), ("stdin", false, true), ("stdout", false, true)],
+            "edge: a computed mode may not pipe"
+        );
+        assert_eq!(
+            success_payload("os/spawn", CallVariant::Spawn(SpawnPiped::default())),
+            success_payload("os/spawn", CallVariant::Plain),
+            "control: no piped stream is the table's answer"
+        );
     }
 }

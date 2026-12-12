@@ -7,21 +7,30 @@ impl EffectExecutor {
     pub fn new(environment: RuntimeEnvironment) -> Self {
         Self {
             environment,
-            event_bus: None,
             persistence: None,
             fetch_handler: None,
             stream_fetch_handler: None,
             service_handler: None,
             call_canceller: None,
             substrate_handler: None,
-            render_handler: None,
-            navigation_handler: None,
-            game_handler: None,
             delegate: None,
             entity_policies: None,
             trait_modes: None,
             host_streams: Arc::default(),
             asks_viewer: Arc::default(),
+            host_contracts: None,
+        }
+    }
+
+    /// This executor as the step `step` names it sees the host: every handler that asks the host asks it for that step.
+    pub(super) fn in_step(&self, step: &dyn StepLedgerRef) -> Self {
+        Self {
+            persistence: self.persistence.as_ref().map(|handler| handler.in_step(step).unwrap_or_else(|| Arc::clone(handler))),
+            fetch_handler: self.fetch_handler.as_ref().map(|handler| handler.in_step(step).unwrap_or_else(|| Arc::clone(handler))),
+            service_handler: self.service_handler.as_ref().map(|handler| handler.in_step(step).unwrap_or_else(|| Arc::clone(handler))),
+            call_canceller: self.call_canceller.as_ref().map(|handler| handler.in_step(step).unwrap_or_else(|| Arc::clone(handler))),
+            substrate_handler: self.substrate_handler.as_ref().map(|handler| handler.in_step(step).unwrap_or_else(|| Arc::clone(handler))),
+            ..self.clone()
         }
     }
 
@@ -29,6 +38,19 @@ impl EffectExecutor {
     /// List this kernel's client host asks for the opener's viewer instead of running them as substrate asks (a guest).
     pub fn set_asks_viewer(&self, asks: bool) {
         self.asks_viewer.store(asks, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Share the program's `asks_viewer` flag and host-held stream keys: every kernel of one program reads one of each.
+    pub(crate) fn with_program_streams(mut self, asks_viewer: Arc<std::sync::atomic::AtomicBool>, host_streams: Arc<orbital_core_base::sync::Mutex<std::collections::HashSet<String>>>) -> Self {
+        self.asks_viewer = asks_viewer;
+        self.host_streams = host_streams;
+        self
+    }
+
+    /// Set where the host contracts a generic `host/ask` is checked against are read.
+    pub fn with_host_contracts(mut self, check: Arc<super::HostContractCheck>) -> Self {
+        self.host_contracts = Some(check);
+        self
     }
 
     pub fn with_trait_modes(mut self, modes: Arc<TraitModes>) -> Self {
@@ -46,16 +68,26 @@ impl EffectExecutor {
         Self::new(RuntimeEnvironment::Client)
     }
 
-    /// Set the event bus
-    pub fn with_event_bus(mut self, bus: SharedEventBus) -> Self {
-        self.event_bus = Some(bus);
-        self
-    }
-
     /// Set the persistence handler
     pub fn with_persistence(mut self, handler: Arc<dyn PersistenceHandler>) -> Self {
         self.persistence = Some(handler);
         self
+    }
+
+    /// The raw bounded read of `entity_type` through the persistence handler as the step `ctx` belongs to sees the host, when it
+    /// belongs to one (`store/sample`).
+    pub fn sample_rows(&self, entity_type: &str, limit: usize, ctx: Option<&BindingContext>) -> Result<Vec<Value>, String> {
+        match ctx.and_then(|ctx| ctx.step_role().ledger.as_ref()) {
+            Some(step) => self.in_step(step.as_ref()).sample_here(entity_type, limit),
+            None => self.sample_here(entity_type, limit),
+        }
+    }
+
+    fn sample_here(&self, entity_type: &str, limit: usize) -> Result<Vec<Value>, String> {
+        match &self.persistence {
+            Some(store) => store.sample(entity_type, limit),
+            None => Err("no store is configured".to_string()),
+        }
     }
 
     /// Set the fetch handler
@@ -87,24 +119,6 @@ impl EffectExecutor {
         self
     }
 
-    /// Set the render handler
-    pub fn with_render_handler(mut self, handler: Arc<dyn RenderHandler>) -> Self {
-        self.render_handler = Some(handler);
-        self
-    }
-
-    /// Set the navigation handler
-    pub fn with_navigation_handler(mut self, handler: Arc<dyn NavigationHandler>) -> Self {
-        self.navigation_handler = Some(handler);
-        self
-    }
-
-    /// Set the game entity handler
-    pub fn with_game_handler(mut self, handler: Arc<dyn GameEntityHandler>) -> Self {
-        self.game_handler = Some(handler);
-        self
-    }
-
     /// Set the delegate for cross-environment effects
     pub fn with_delegate(mut self, delegate: Arc<dyn EffectDelegate>) -> Self {
         self.delegate = Some(delegate);
@@ -114,7 +128,12 @@ impl EffectExecutor {
     /// Set the schema-derived entity access policy table, shared with the
     /// kernel's `FetchHandler` so both the read and write sides check the
     /// same declared directives.
-    pub fn with_entity_policies(mut self, table: Arc<RwLock<Arc<EntityAccessTable>>>) -> Self {
+    pub fn with_entity_policies(self, table: Arc<RwLock<Arc<EntityAccessTable>>>) -> Self {
+        self.with_policy_view(crate::kernel::program_snapshot::TableView::cell(table))
+    }
+
+    /// [`Self::with_entity_policies`] read through a view: the kernel's is the registered program's table.
+    pub(crate) fn with_policy_view(mut self, table: crate::kernel::program_snapshot::TableView<EntityAccessTable>) -> Self {
         self.entity_policies = Some(table);
         self
     }

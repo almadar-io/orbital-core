@@ -447,6 +447,7 @@ impl StrictOperator for StrPadStartOp {
             return Ok(Value::string(s));
         }
 
+        crate::evaluator::steps::charge((target_len - current_len) as u64)?;
         let padding: String = std::iter::repeat_n(pad_char, target_len - current_len).collect();
         Ok(Value::string(format!("{}{}", padding, s)))
     }
@@ -471,6 +472,7 @@ impl StrictOperator for StrPadEndOp {
             return Ok(Value::string(s));
         }
 
+        crate::evaluator::steps::charge((target_len - current_len) as u64)?;
         let padding: String = std::iter::repeat_n(pad_char, target_len - current_len).collect();
         Ok(Value::string(format!("{}{}", s, padding)))
     }
@@ -552,6 +554,7 @@ impl StrictOperator for StrRepeatOp {
         require_arity!(args, "str/repeat", >= 2);
         let s = args[0].text()?.to_string();
         let n = count_arg(args[1])?;
+        crate::evaluator::steps::charge((s.len() as u64).saturating_mul(n as u64))?;
 
         Ok(Value::string(s.repeat(n)))
     }
@@ -792,6 +795,9 @@ fn regex_class_atom(chars: &[char], at: usize) -> Option<(ClassAtom, usize)> {
         'd' => Some((ClassAtom::Set("0-9".into()), at + 2)),
         'w' => Some((ClassAtom::Set("0-9A-Za-z_".into()), at + 2)),
         's' => Some((ClassAtom::Set(REGEX_JS_SPACE.into()), at + 2)),
+        'D' => Some((ClassAtom::Set("[^0-9]".into()), at + 2)),
+        'W' => Some((ClassAtom::Set("[^0-9A-Za-z_]".into()), at + 2)),
+        'S' => Some((ClassAtom::Set(format!("[^{REGEX_JS_SPACE}]")), at + 2)),
         'p' | 'P' => {
             let end = regex_property_end(chars, at + 1)?;
             let text: String = chars[at + 1..end].iter().collect();

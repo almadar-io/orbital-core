@@ -61,14 +61,16 @@ pub trait GuestHost: Send + Sync {
     fn deferred_denials(&self) -> Vec<(String, u64)>;
     fn register(&self, schema: OrbitalSchema) -> Result<(), String>;
     /// The route mount of `route` (`$MOUNT` first, its deferred work settled), then `seeds`.
-    fn mount(&self, route: Option<&str>, seeds: &[MountSeed], payload: Value) -> Result<DispatchOutcomes, String>;
-    /// `event` to `trait_name` on the keyed row `row` names (`None`: its default row).
+    fn mount(&self, route: Option<&str>, crumb: Option<&str>, seeds: &[MountSeed], payload: Value) -> Result<DispatchOutcomes, String>;
+    /// `event` to `trait_name` on the keyed row `row` names (`None`: its default row). With `viewer`, the run steps as
+    /// the host's viewer that made the dispatch ([`super::Turn::enter_host_viewer`]); its binding lives in that run only.
     fn dispatch(
         &self,
         trait_name: &str,
         row: Option<&str>,
         event: &str,
         payload: Value,
+        viewer: Option<&super::HostViewer>,
     ) -> Result<DispatchOutcomes, String>;
     /// A split guest's server leg: `payload` with the request `options` a viewer kernel posts, answered as this host
     /// answers a served program's events request (the `EventResponse` wire for `wire: true`).
@@ -87,9 +89,10 @@ pub trait GuestHost: Send + Sync {
     /// hosted guest's step to (EXEC-METAL-7). A host that runs no single step refuses.
     ///
     /// With `leg` (a leg `begin_leg` opened), the step runs in that leg's session and commits: its outcome joins the
-    /// leg's, for `finish_leg` to answer.
-    fn step(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, leg: Option<&str>) -> Result<DispatchOutcomes, String> {
-        let _ = (trait_name, row, event, payload, tick, leg);
+    /// leg's, for `finish_leg` to answer. With `held` too, it runs as that held completion of the leg (its tab), which
+    /// [`Self::settle_leg`] handed out; without, as the leg's own request or completion (P-058 step 11 W9).
+    fn step(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, leg: Option<&str>, held: Option<&str>) -> Result<DispatchOutcomes, String> {
+        let _ = (trait_name, row, event, payload, tick, leg, held);
         Err("this guest's host runs no single step".to_string())
     }
     /// A split guest's server leg up to its dispatch, for a `.lolo` kernel to run the dispatch (`program/dispatch
@@ -111,13 +114,13 @@ pub trait GuestHost: Send + Sync {
         let _ = leg;
         Err("this guest's host opens no .lolo leg".to_string())
     }
-    /// Run `run` in the open leg's session, origin and locale.
+    /// Run `run` in the open leg's session and locale.
     fn in_leg(&self, leg: &str, run: Box<dyn FnOnce() -> Result<Value, String> + '_>) -> Result<Value, String> {
         let _ = (leg, run);
         Err("this guest's host opens no .lolo leg".to_string())
     }
     /// Run `step` inside the open leg as the held completion `run` that [`Self::settle_leg`] handed it: in that
-    /// completion's session and asker, in the leg's lineage.
+    /// completion's session and asker.
     fn in_leg_run(&self, leg: &str, run: &str, step: Box<dyn FnOnce() -> Result<Value, String> + '_>) -> Result<Value, String> {
         let _ = (leg, run, step);
         Err("this guest's host opens no .lolo leg".to_string())
@@ -142,9 +145,18 @@ pub trait GuestHost: Send + Sync {
         let _ = (leg, error);
         Err("this guest's host opens no .lolo leg".to_string())
     }
-    /// One tick pass of the guest on its host's clock: every due tick of a trait the guest's page holds, `[client]` ones
-    /// included since a guest has no browser (EXEC-ENDPOINT-3a), and every due `[background]` tick; what they moved.
+    /// One viewer pass of the guest: what its host's deferred completions moved since the last pass. The due ticks run
+    /// in the guest kernel ([`Self::due`]); the kernel adds what they moved while this viewer watched.
     fn tick_pass(&self) -> Result<DispatchOutcomes, String>;
+    /// The guest kernel's own clock found `due` (trait, tick) ticks due: each goes to the guest kernel's mailbox as a
+    /// message of its own (P-058 L4), and what it moves goes to the guest's outbox while a viewer watches. A host
+    /// overrides this only to hold ticks a `.lolo` kernel runs instead.
+    fn due(&self, due: Vec<(orbital_core_base::value::Shared<String>, orbital_core_base::value::Shared<String>)>) {
+        let kernel = self.kernel();
+        for (trait_name, tick) in due {
+            kernel.send_due_tick(trait_name.as_str(), tick.as_str());
+        }
+    }
     /// The dispatches this guest's host ran on its own for a viewer since the last call (a completion that ran in a
     /// viewer's session), each `{ clientId, orbitalName, request, response }` as the host's live stream carries it: a
     /// split guest's viewer folds them as it folds a served app's host-run dispatches (EXEC-DIST-8).
@@ -183,21 +195,63 @@ impl RuntimeKernel {
 
     /// Host the guests this kernel opens with `hosting` from now on.
     pub fn set_guest_hosting(&self, hosting: Arc<dyn GuestHosting>) {
-        *self.guest_hosting.write() = Some(hosting);
+        *self.settings.guest_hosting.write() = Some(hosting);
     }
 
     pub(super) fn guest_hosting(&self) -> Option<Arc<dyn GuestHosting>> {
-        self.guest_hosting.read().clone()
+        self.settings.guest_hosting.read().clone()
     }
 
     /// Run `settle` after each guest open and close: the open builds the program in transient forms and the close drops a
     /// whole kernel, and a host whose allocator keeps freed pages gives them back here.
     pub fn set_memory_settler(&self, settle: Arc<dyn Fn() + Send + Sync>) {
-        *self.memory_settler.write() = Some(settle);
+        *self.settings.memory_settler.write() = Some(settle);
+    }
+
+    /// Settle memory (the settler of [`Self::set_memory_settler`]) after every step whose event payload held at least
+    /// `bytes`: a step over a file-sized payload leaves large transient frees the allocator would keep mapped. 0 turns it off.
+    pub fn set_memory_settle_threshold(&self, bytes: u64) {
+        self.settings.memory_settle_threshold.store(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The bytes of value data `payload` holds when a threshold is declared, else 0 (nothing is walked).
+    pub(super) fn payload_weight(&self, payload: &Value) -> u64 {
+        if self.settings.memory_settle_threshold.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return 0;
+        }
+        let mut held = orbital_core_base::held::HeldBytes::default();
+        held.value(payload);
+        held.bytes()
+    }
+
+    /// The bytes of value data the step's own effect results held (what its `set`s, emits and answered asks produced and
+    /// it then dropped), when a threshold is declared.
+    pub(super) fn results_weight(&self, result: Option<&crate::process_result::ProcessEventResult>) -> u64 {
+        if self.settings.memory_settle_threshold.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return 0;
+        }
+        let mut held = orbital_core_base::held::HeldBytes::default();
+        for effect_result in result.into_iter().flat_map(|r| r.effect_results.iter()) {
+            if let Some(returned) = effect_result.return_value.as_ref() {
+                held.value(returned);
+            }
+            if let orbital_core_base::effect_types::Effect::Set { value, .. } = &effect_result.effect {
+                held.value(value);
+            }
+        }
+        held.bytes()
+    }
+
+    /// Settle memory when a step's payload weighed at least the declared threshold.
+    pub(super) fn settle_after_heavy_step(&self, weight: u64) {
+        let threshold = self.settings.memory_settle_threshold.load(std::sync::atomic::Ordering::Relaxed);
+        if threshold > 0 && weight >= threshold {
+            self.settle_memory();
+        }
     }
 
     pub(super) fn settle_memory(&self) {
-        let settle = self.memory_settler.read().clone();
+        let settle = self.settings.memory_settler.read().clone();
         if let Some(settle) = settle {
             settle();
         }

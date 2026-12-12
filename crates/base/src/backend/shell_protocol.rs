@@ -551,6 +551,25 @@ pub fn ship_kernel_beside_program(
     )
 }
 
+/// `to` as a hard link of `from` (a copy when they sit on different volumes): a scaffold of a served program shares the
+/// installed kernel and web client instead of holding ~100 MB of its own. An existing `to` is unlinked first, so writing
+/// it again never reaches the shared file.
+pub fn link_or_copy(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    replace_with(to, || std::fs::hard_link(from, to).or_else(|_| std::fs::copy(from, to).map(|_| ())))
+}
+
+/// `to` as its own copy of `from`, unlinking an existing `to` first so a hard link there keeps its bytes.
+pub fn copy_replacing(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    replace_with(to, || std::fs::copy(from, to).map(|_| ()))
+}
+
+fn replace_with(to: &std::path::Path, write: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+    if to.symlink_metadata().is_ok() {
+        std::fs::remove_file(to)?;
+    }
+    write()
+}
+
 fn ship_kernel_from(
     file: &str,
     output: &std::path::Path,
@@ -577,7 +596,7 @@ fn ship_kernel_from(
             format!("create {}: {e}", target.display()),
         )
     })?;
-    std::fs::copy(&source, target.join(file)).map_err(|e| {
+    link_or_copy(&source, &target.join(file)).map_err(|e| {
         ShellFailure::new(
             CODE_GENERATE_FAILED,
             format!("copy {}: {e}", source.display()),
@@ -1004,5 +1023,27 @@ mod tests {
             std::fs::read_to_string(output.path().join("kernel/kernel.node")).unwrap(),
             "addon"
         );
+    }
+
+    #[test]
+    fn a_shipped_kernel_is_a_link_of_the_installed_one_and_rewriting_it_leaves_the_source_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("kernel.node"), dir.path().join("out/kernel.node"));
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::write(&from, "installed").unwrap();
+        link_or_copy(&from, &to).unwrap();
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "installed");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(std::fs::metadata(&from).unwrap().ino(), std::fs::metadata(&to).unwrap().ino(), "same file, no second copy");
+        }
+        let other = dir.path().join("other");
+        std::fs::write(&other, "overlay").unwrap();
+        copy_replacing(&other, &to).unwrap();
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "overlay");
+        assert_eq!(std::fs::read_to_string(&from).unwrap(), "installed", "writing the scaffold never reaches the installed file");
+        link_or_copy(&from, &to).unwrap();
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "installed", "a second ship replaces the first");
     }
 }

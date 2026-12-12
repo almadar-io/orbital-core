@@ -99,11 +99,7 @@ fn persisted_awaited_with_watcher_schema() -> OrbitalSchema {
     .unwrap()
 }
 
-/// `LocalToggle` declares `dispatch: "client"` but still
-/// carries a `persist` effect — same deliberately-malformed fixture
-/// `orbital-core`'s own `client_env_hybrid_local_trait_never_produces_server_leg`
-/// uses, reproduced here so the ClientKernel-level test proves the bridge is
-/// never even consulted, not just that the leg comes back empty.
+/// `LocalToggle` is a `[client]` trait whose `CREATE` step persists, so it owes the host that one step.
 fn hybrid_with_stray_persist_schema() -> OrbitalSchema {
     from_json_value(&(serde_json::json!({
         "name": "App",
@@ -124,45 +120,6 @@ fn hybrid_with_stray_persist_schema() -> OrbitalSchema {
                         {
                             "from": "idle", "to": "created", "event": "CREATE",
                             "effects": [["persist", "create", "Note", {}]]
-                        }
-                    ]
-                }
-            }]
-        }]
-    })))
-    .unwrap()
-}
-
-/// `Move` declares `dispatch: "optimistic"` (RuntimeOptimistic).
-/// Its `MOVE` transition carries a `call-service` alongside the `set`, so it DOES
-/// still produce a server leg despite the entity being runtime-only (e.g. a
-/// multiplayer sync call) — the scenario `RuntimeOptimistic` rollback exists for.
-fn runtime_optimistic_with_call_service_schema() -> OrbitalSchema {
-    from_json_value(&(serde_json::json!({
-        "name": "App",
-        "typeContractVersion": 1, "orbitals": [{
-            "name": "Main",
-            "entity": {
-                "name": "Cursor", "persistence": "runtime",
-                "fields": [{ "name": "id", "type": "string" }, { "name": "x", "type": "number" }]
-            },
-            "traits": [{
-                "name": "Move",
-                "linkedEntity": "Cursor",
-                "dispatch": "optimistic",
-                "stateMachine": {
-                    "states": [
-                        { "name": "idle", "isInitial": true },
-                        { "name": "moved" }
-                    ],
-                    "transitions": [
-                        { "from": "idle", "to": "idle", "event": "INIT" },
-                        {
-                            "from": "idle", "to": "moved", "event": "MOVE",
-                            "effects": [
-                                ["set", "@entity.x", 5],
-                                ["call-service", "SyncService", "move", {}]
-                            ]
                         }
                     ]
                 }
@@ -233,9 +190,13 @@ impl ServerBridge for ScriptedBridge {
 }
 
 #[test]
-fn client_kernel_hybrid_local_never_posts() {
-    let bridge: Arc<dyn ServerBridge> = Arc::new(PanicBridge);
-    let kernel = ClientKernel::new(hybrid_with_stray_persist_schema(), Some(bridge)).unwrap();
+fn client_kernel_hybrid_persist_posts_one_leg_replaying_its_step() {
+    let bridge = Arc::new(ScriptedBridge::new(vec![Ok(EventResponse::success(""))]));
+    let kernel = ClientKernel::new(
+        hybrid_with_stray_persist_schema(),
+        Some(Arc::clone(&bridge) as Arc<dyn ServerBridge>),
+    )
+    .unwrap();
     let response = kernel
         .dispatch("LocalToggle", None, "CREATE", Value::Null)
         .unwrap();
@@ -244,6 +205,20 @@ fn client_kernel_hybrid_local_never_posts() {
         response.states.get("LocalToggle"),
         Some(&"created".to_string())
     );
+    let calls = bridge.calls.lock();
+    assert_eq!(calls.len(), 1, "the step's own server work is posted once");
+    assert_eq!(calls[0].target_trait.as_deref(), Some("LocalToggle"));
+    assert_eq!(calls[0].event, "CREATE");
+}
+
+#[test]
+fn control_a_hybrid_step_with_no_server_work_never_posts() {
+    let bridge: Arc<dyn ServerBridge> = Arc::new(PanicBridge);
+    let kernel = ClientKernel::new(hybrid_with_stray_persist_schema(), Some(bridge)).unwrap();
+    let response = kernel
+        .dispatch("LocalToggle", None, "INIT", Value::Null)
+        .unwrap();
+    assert!(response.success);
 }
 
 /// A `local` seed whose cascade reaches a listener that needs the server posts that
@@ -281,9 +256,6 @@ fn a_local_seed_posts_the_server_work_its_cascade_reaches() {
         .dispatch("Composer", None, "INIT", Value::Null)
         .unwrap();
     kernel
-        .dispatch("Persistor", None, "INIT", Value::Null)
-        .unwrap();
-    kernel
         .dispatch("Composer", None, "SUBMIT", Value::Null)
         .unwrap();
     let calls = server.calls.lock();
@@ -302,33 +274,35 @@ fn client_kernel_persisted_awaited_posts_leg_and_folds() {
     let server_response = EventResponse {
         success: true,
         data: Some(data),
-        // Echo of the SAME event this client already delivered locally
-        // (`CREATED` from `Persistor`) — must be deduped, not re-dispatched.
-        emitted_events: vec![EmittedEvent {
-            event: "CREATED".to_string(),
-            payload: None,
-            source: Some(BusEventSource::from_trait("Persistor")),
-        }],
         ..Default::default()
     };
-    let bridge: Arc<dyn ServerBridge> = Arc::new(ScriptedBridge::new(vec![Ok(server_response)]));
-    let kernel = ClientKernel::new(persisted_awaited_with_watcher_schema(), Some(bridge)).unwrap();
+    let bridge = Arc::new(ScriptedBridge::new(vec![Ok(server_response)]));
+    let kernel = ClientKernel::new(
+        persisted_awaited_with_watcher_schema(),
+        Some(Arc::clone(&bridge) as Arc<dyn ServerBridge>),
+    )
+    .unwrap();
 
     let response = kernel
         .dispatch("Persistor", None, "CREATE", Value::Null)
         .unwrap();
 
-    // The PRESENTED response is the local one (fold lands data for the next
-    // render, it doesn't replace what THIS call returns).
+    // A server trait runs nothing in the browser: its event is posted as one leg to it.
     assert!(response.success);
     assert!(
         response.data.is_none(),
         "presented response stays the local one, not the server's"
     );
-    assert_eq!(
-        response.states.get("Persistor"),
-        Some(&"created".to_string())
+    assert!(
+        !response.states.contains_key("Persistor"),
+        "the browser holds no state for a server trait: {:?}",
+        response.states
     );
+    let calls = bridge.calls.lock();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].target_trait.as_deref(), Some("Persistor"));
+    assert_eq!(calls[0].event, "CREATE");
+    drop(calls);
 
     // The fold landed the server's data into the entity source.
     let folded = kernel.embedded.entities().read("Note", "n-1").unwrap();
@@ -337,13 +311,9 @@ fn client_kernel_persisted_awaited_posts_leg_and_folds() {
         Some(&Value::string("From server"))
     );
 
-    // The echoed CREATED was already locally delivered (it cascaded to Watcher
-    // as part of the SAME local dispatch that built the leg) — the fold must
-    // not re-fire Watcher's listener a second time.
-    let watcher_state = kernel.embedded.kernel().get_state("Watcher", None).unwrap();
-    assert_eq!(
-        watcher_state.current_state, "watched",
-        "an echoed already-delivered event must not re-dispatch and advance Watcher again"
+    assert!(
+        kernel.embedded.kernel().program_turn().get_state("Watcher", None).is_none(),
+        "control: a server listener is never stepped in the browser"
     );
 }
 
@@ -361,10 +331,12 @@ fn begin_paints_locally_and_posts_nothing_until_settle() {
     let begun = kernel
         .begin("Persistor", None, "CREATE", Value::Null)
         .unwrap();
-    assert_eq!(
-        begun.local.states.get("Persistor"),
-        Some(&"created".to_string())
+    assert!(
+        !begun.local.states.contains_key("Persistor"),
+        "a server trait paints nothing before its answer: {:?}",
+        begun.local.states
     );
+    assert!(begun.has_legs());
     assert!(
         bridge.calls.lock().is_empty(),
         "nothing posted before settle"
@@ -445,9 +417,28 @@ fn dropping_an_unsettled_flight_releases_the_next_one() {
     let later = kernel
         .begin("InvoiceList", None, "ADD", Value::Null)
         .unwrap();
+    let abandoned_number = abandoned.flight.as_ref().unwrap().number;
+    let later_number = later.flight.as_ref().unwrap().number;
     drop(abandoned);
     kernel.settle(&later).unwrap();
     assert_eq!(bridge.calls.lock().len(), 1);
+    assert!(!kernel.embedded.end_flight(abandoned_number), "the dropped flight is ended once");
+    assert!(!kernel.embedded.end_flight(later_number), "the settled flight is ended once");
+}
+
+#[test]
+fn a_dispatchs_planned_flight_and_its_place_in_the_order_are_one_number() {
+    let bridge = Arc::new(ScriptedBridge::new(vec![]));
+    let kernel = ClientKernel::new(books_schema(), Some(bridge as Arc<dyn ServerBridge>)).unwrap();
+    let first = kernel.begin("InvoiceList", None, "ADD", Value::Null).unwrap();
+    let second = kernel.begin("InvoiceList", None, "ADD", Value::Null).unwrap();
+    let first_number = first.flight.as_ref().unwrap().number;
+    let second_number = second.flight.as_ref().unwrap().number;
+    assert!(first_number < second_number);
+    assert_eq!(first.planned.by.carries.layer, Some(first_number));
+    assert_eq!(second.planned.by.carries.layer, Some(second_number));
+    assert!(kernel.embedded.end_flight(first_number), "the flight's number is an open flight of the embedded kernel");
+    assert!(kernel.embedded.end_flight(second_number), "the flight's number is an open flight of the embedded kernel");
 }
 
 fn settled_effect_results(
@@ -494,139 +485,90 @@ fn control_a_server_answer_with_no_outcomes_adds_no_server_results() {
     assert!(results.iter().flatten().all(|r| r.denied.is_none()));
 }
 
-#[test]
-fn client_kernel_runtime_optimistic_restores_on_error() {
-    let server_response = EventResponse::error("sync rejected");
-    let bridge: Arc<dyn ServerBridge> = Arc::new(ScriptedBridge::new(vec![Ok(server_response)]));
-    let kernel =
-        ClientKernel::new(runtime_optimistic_with_call_service_schema(), Some(bridge)).unwrap();
-
-    // INIT first so the pre-MOVE snapshot captures a real prior state
-    // ("idle") rather than the empty default for a trait that has never run.
-    kernel.dispatch("Move", None, "INIT", Value::Null).unwrap();
-
-    // Local optimistic commit.
-    let response = kernel.dispatch("Move", None, "MOVE", Value::Null).unwrap();
-    assert!(
-        !response.success,
-        "the presented response is the server's success:false"
-    );
-    assert_eq!(
-        kernel
-            .embedded
-            .kernel()
-            .get_state("Move", None)
-            .unwrap()
-            .current_state,
-        "idle",
-        "RuntimeOptimistic must restore the pre-dispatch snapshot on a disagreeing response"
-    );
-    assert!(
-        kernel
-            .embedded
-            .entities()
-            .read("Cursor", "singleton")
-            .is_err(),
-        "rollback must leave the entity absent, matching the pre-dispatch snapshot"
-    );
-}
-
-fn optimistic_with_bound_sibling_schema() -> OrbitalSchema {
-    from_json_value(&(serde_json::json!({
+/// `Remote` declares nothing (a server trait); `Local` is `[client]`. Both set `note` on `PING`.
+fn frames_only_schema() -> OrbitalSchema {
+    let ping = |name: &str, dispatch: Option<&str>| {
+        let mut declared = serde_json::json!({
+            "name": name,
+            "linkedEntity": "Note",
+            "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }, { "name": "pinged" }],
+                "transitions": [
+                    { "from": "idle", "to": "idle", "event": "INIT" },
+                    { "from": "idle", "to": "pinged", "event": "PING", "effects": [["set", "@entity.title", "ping"]] }
+                ]
+            }
+        });
+        if let Some(dispatch) = dispatch {
+            declared["dispatch"] = serde_json::json!(dispatch);
+        }
+        declared
+    };
+    from_json_value(&serde_json::json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
-            "entity": {
-                "name": "Cursor", "persistence": "runtime", "shared": true,
-                "fields": [{ "name": "id", "type": "string" }, { "name": "x", "type": "number", "default": 0 }]
-            },
-            "traits": [
-                {
-                    "name": "Move", "linkedEntity": "Cursor", "dispatch": "optimistic",
-                    "stateMachine": {
-                        "states": [{ "name": "idle", "isInitial": true }, { "name": "moved" }],
-                        "transitions": [
-                            { "from": "idle", "to": "idle", "event": "INIT" },
-                            { "from": "idle", "to": "moved", "event": "MOVE", "effects": [
-                                ["set", "@entity.x", 5],
-                                ["call-service", "SyncService", "move", {}]
-                            ] }
-                        ]
-                    }
-                },
-                {
-                    "name": "Hud", "linkedEntity": "Cursor", "dispatch": "client",
-                    "stateMachine": {
-                        "states": [{ "name": "idle", "isInitial": true }],
-                        "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": [
-                            ["render-ui", "hud", { "type": "typography", "content": "@entity.x" }]
-                        ] }]
-                    }
-                }
-            ]
+            "entity": { "name": "Note", "persistence": "runtime", "fields": [
+                { "name": "id", "type": "string" },
+                { "name": "title", "type": "string" }
+            ] },
+            "traits": [ping("Remote", None), ping("Local", Some("client"))]
         }]
-    })))
+    }))
     .unwrap()
 }
 
-fn hud_paints(response: &EventResponse) -> Vec<f64> {
-    response
-        .client_effects_by_trait
-        .iter()
-        .flatten()
-        .filter(|e| e.trait_name == "Hud")
-        .filter_map(|e| e.effect.render_ui_value())
-        .filter_map(|v| serde_json::to_value(v).ok()?["content"].as_f64())
-        .collect()
-}
-
-fn mounted_optimistic(server: Result<EventResponse, String>) -> ClientKernel {
-    let bridge: Arc<dyn ServerBridge> = Arc::new(ScriptedBridge::new(vec![server]));
-    let kernel = ClientKernel::new(optimistic_with_bound_sibling_schema(), Some(bridge)).unwrap();
-    kernel.dispatch("Hud", None, "INIT", Value::Null).unwrap();
-    kernel.dispatch("Move", None, "INIT", Value::Null).unwrap();
-    kernel
+#[test]
+fn a_server_traits_event_is_sent_up_and_no_state_is_created_for_it_here() {
+    let ok = Ok(EventResponse { success: true, ..Default::default() });
+    let bridge = Arc::new(ScriptedBridge::new(vec![ok]));
+    let kernel = ClientKernel::new(frames_only_schema(), Some(bridge.clone() as Arc<dyn ServerBridge>)).unwrap();
+    kernel.dispatch("Remote", None, "PING", Value::Null).unwrap();
+    let posted: Vec<(Option<String>, String)> = bridge.calls.lock().iter().map(|c| (c.target_trait.clone(), c.event.clone())).collect();
+    assert_eq!(posted, [(Some("Remote".to_string()), "PING".to_string())]);
+    let held = kernel.snapshot_trait("Remote", None);
+    assert!(held.state.is_empty(), "the browser holds no state for a server trait: {}", held.state);
+    assert!(held.entity.is_null(), "the browser holds no row for a server trait: {:?}", held.entity);
 }
 
 #[test]
-fn a_failed_optimistic_leg_repaints_the_bound_sibling_with_the_restored_value() {
-    let kernel = mounted_optimistic(Ok(EventResponse::error("sync rejected")));
-    let response = kernel.dispatch("Move", None, "MOVE", Value::Null).unwrap();
-    assert!(!response.success);
-    assert_eq!(
-        hud_paints(&response),
-        vec![0.0],
-        "the rolled-back value, not the optimistic 5"
-    );
+fn control_a_client_traits_event_steps_here_and_posts_nothing() {
+    let kernel = ClientKernel::new(frames_only_schema(), Some(Arc::new(PanicBridge) as Arc<dyn ServerBridge>)).unwrap();
+    let response = kernel.dispatch("Local", None, "PING", Value::Null).unwrap();
+    assert_eq!(response.states.get("Local"), Some(&"pinged".to_string()));
+    let held = serde_json::to_value(kernel.snapshot_trait("Local", None).entity).unwrap();
+    assert_eq!(held["title"], serde_json::json!("ping"), "{held}");
 }
 
-#[test]
-fn a_transport_failure_leaves_the_restored_repaint_for_the_next_response() {
-    let kernel = mounted_optimistic(Err("down".into()));
-    assert!(kernel.dispatch("Move", None, "MOVE", Value::Null).is_err());
-    let mut next = EventResponse::default();
-    next.fold_rerenders(&kernel.embedded.kernel().rerender_stale());
-    assert_eq!(
-        hud_paints(&next),
-        vec![0.0],
-        "nothing was consumed with no response to carry it"
-    );
-}
-
-#[test]
-fn control_a_successful_optimistic_leg_adds_no_repaint_beyond_the_commit() {
-    let kernel = mounted_optimistic(Ok(EventResponse {
+fn host_frames(frame: &str, title: &str) -> EventResponse {
+    EventResponse {
         success: true,
+        frames: Some(crate::effects::FrameDelta::absolute([(
+            frame.to_string(),
+            from_json_value::<ValueMap>(&serde_json::json!({ "id": "n1", "title": title })).unwrap(),
+        )])),
         ..Default::default()
-    }));
-    let response = kernel.dispatch("Move", None, "MOVE", Value::Null).unwrap();
-    assert!(response.success);
-    assert_eq!(
-        hud_paints(&response),
-        vec![5.0],
-        "one repaint, the committed value"
-    );
-    assert!(kernel.embedded.kernel().rerender_stale().is_empty());
+    }
+}
+
+#[test]
+fn a_frame_received_for_a_server_trait_is_painted_as_the_host_sent_it() {
+    let kernel = ClientKernel::new(frames_only_schema(), None).unwrap();
+    kernel.embedded().apply_server_response(&host_frames("Remote", "from the host"), &std::collections::HashSet::new()).unwrap();
+    let held = serde_json::to_value(kernel.snapshot_trait("Remote", None).entity).unwrap();
+    assert_eq!(held["title"], serde_json::json!("from the host"), "{held}");
+    kernel.embedded().apply_server_response(&host_frames("Remote", "again"), &std::collections::HashSet::new()).unwrap();
+    let held = serde_json::to_value(kernel.snapshot_trait("Remote", None).entity).unwrap();
+    assert_eq!(held["title"], serde_json::json!("again"), "the newest frame replaces the one painted: {held}");
+}
+
+#[test]
+fn control_a_frame_received_for_a_client_trait_keeps_the_clients_value() {
+    let kernel = ClientKernel::new(frames_only_schema(), None).unwrap();
+    kernel.dispatch("Local", None, "PING", Value::Null).unwrap();
+    kernel.embedded().apply_server_response(&host_frames("Local", "from the host"), &std::collections::HashSet::new()).unwrap();
+    let held = serde_json::to_value(kernel.snapshot_trait("Local", None).entity).unwrap();
+    assert_eq!(held["title"], serde_json::json!("ping"), "a `[client]` trait's frame is the client's: {held}");
 }
 
 #[test]
@@ -636,9 +578,10 @@ fn client_kernel_offline_returns_local_response() {
         .dispatch("Persistor", None, "CREATE", Value::Null)
         .unwrap();
     assert!(response.success);
-    assert_eq!(
-        response.states.get("Persistor"),
-        Some(&"created".to_string())
+    assert!(
+        !response.states.contains_key("Persistor"),
+        "offline, a server trait has no answer to paint: {:?}",
+        response.states
     );
     // Offline: nothing was ever posted, so the server-assigned row never lands.
     assert!(kernel.embedded.entities().read("Note", "n-1").is_err());
@@ -763,7 +706,7 @@ fn a_tick_emit_fans_out_to_its_listener() {
         kernel
             .embedded
             .kernel()
-            .get_state("Listener", None)
+            .program_turn().get_state("Listener", None)
             .unwrap()
             .current_state,
         "heard"
@@ -783,7 +726,7 @@ fn control_a_tick_without_an_emit_leaves_the_listener_idle() {
     assert!(kernel
         .embedded
         .kernel()
-        .get_state("Listener", None)
+        .program_turn().get_state("Listener", None)
         .is_none_or(|s| s.current_state == "idle"));
 }
 
@@ -966,7 +909,7 @@ fn mount_schema() -> OrbitalSchema {
                     "transitions": [
                         { "from": "loading", "to": "loading", "event": "LOAD", "effects": [["fetch", "Item", {}], loading("stats")] }
                     ] } },
-                { "name": "Title", "stateMachine": {
+                { "name": "Title", "dispatch": "client", "stateMachine": {
                     "states": [{ "name": "idle", "isInitial": true }],
                     "transitions": [
                         { "from": "idle", "to": "idle", "event": "INIT", "effects": [loading("title")] }
@@ -1159,7 +1102,7 @@ fn books_schema() -> OrbitalSchema {
     from_json_value(&(serde_json::json!({
         "name": "books", "typeContractVersion": 1, "orbitals": [{
             "name": "Books",
-            "entity": { "name": "Invoice", "persistence": "persistent", "collection": "invoices",
+            "entity": { "name": "Invoice", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "invoices",
                 "fields": [{ "name": "id", "type": "string" }] },
             "traits": [{ "name": "InvoiceList", "linkedEntity": "Invoice",
                 "emits": [{ "event": "ADDED", "scope": "external" }],
@@ -1296,8 +1239,8 @@ fn control_an_event_nobody_listens_to_delivers_nothing() {
         .all(|(t, s)| t != "RouteCreate" || s == "closed"));
 }
 
-/// The server's own render of a trait and an emit the client never ran reach the settled response (the host paints
-/// them); an echo of an emit the client already delivered does not.
+/// The server's own render of a trait and its emits reach the settled response (the host paints them): the browser
+/// ran no step of a server trait, so none of its emits is an echo of one the client delivered.
 #[test]
 fn a_settled_answer_carries_the_servers_own_renders_and_undelivered_emits() {
     let render = crate::effects::response::ClientEffectByTrait {
@@ -1331,7 +1274,7 @@ fn a_settled_answer_carries_the_servers_own_renders_and_undelivered_emits() {
     assert!(rendered.contains(&"From server".to_string()), "{rendered:?}");
     let emitted: Vec<&str> = response.emitted_events.iter().map(|e| e.event.as_str()).collect();
     assert_eq!(emitted.iter().filter(|e| **e == "SERVER_ONLY").count(), 1, "{emitted:?}");
-    assert!(!emitted.contains(&"CREATED"), "an echo of the CREATED this client delivered is not carried: {emitted:?}");
+    assert_eq!(emitted.iter().filter(|e| **e == "CREATED").count(), 1, "control: the browser delivered no CREATED, so it is carried: {emitted:?}");
 }
 
 /// `Link` (`[client]`) INIT emits LINKED; `Home` (`[client]`) hears it and emits WANT; `Data` (server) hears WANT (or,
@@ -1342,7 +1285,7 @@ fn browser_chain_kernel(direct: bool) -> (ClientKernel, Arc<RecordingBridge>) {
         "name": "linked",
         "typeContractVersion": 1, "orbitals": [{
             "name": "Links",
-            "entity": { "name": "Person", "persistence": "persistent", "collection": "people",
+            "entity": { "name": "Person", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "people",
                 "fields": [{ "name": "id", "type": "string" }] },
             "traits": [
                 { "name": "Link", "dispatch": "client",
@@ -1384,13 +1327,14 @@ fn a_settled_mount_posts_the_hop_a_browser_run_trait_delivered_after_its_mount_l
     assert_eq!(posts.iter().filter(|(_, e)| e == "LOAD").count(), 1, "{posts:?}");
 }
 
+/// P-071: the host never runs `Link`, so its emit straight to `Data` leaves as a hop too, once.
 #[test]
-fn control_a_settled_mount_whose_seed_emits_straight_to_the_server_trait_posts_no_hop() {
+fn control_a_settled_mount_whose_seed_emits_straight_to_the_server_trait_posts_the_hop_once() {
     let (kernel, bridge) = browser_chain_kernel(true);
     let begun = kernel.begin_mount(&[seed("Home", "INIT"), seed("Data", "INIT"), seed("Link", "INIT")], Value::Null).unwrap();
     kernel.settle_mount(&begun).unwrap();
     let posts = bridge.posts.lock().clone();
-    assert!(posts.iter().all(|(_, e)| e != "LOAD"), "the replay of Link reaches Data itself: {posts:?}");
+    assert_eq!(posts, vec![("Links".to_string(), "INIT".to_string()), ("Links".to_string(), "LOAD".to_string())]);
 }
 
 /// G-ORBITAL-CORE-146 + EXEC-SEED-7: the native client kernel delivers a route's `$MOUNT` to its `[client]` route
@@ -1400,7 +1344,7 @@ fn mount_announce_schema() -> OrbitalSchema {
         "name": "Trail",
         "typeContractVersion": 1, "orbitals": [{
             "name": "Docs",
-            "entity": { "name": "Person", "persistence": "persistent", "collection": "people", "fields": [{ "name": "id", "type": "string" }] },
+            "entity": { "name": "Person", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "people", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [
                 { "name": "Nav", "dispatch": "client", "linkedEntity": "Trail",
                   "listens": [{ "event": "$MOUNT", "triggers": "SEEN" }],
@@ -1470,7 +1414,7 @@ fn library_kernel(emits_read: bool) -> (ClientKernel, Arc<RecordingServer>, Orbi
     let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
         "name": "library", "typeContractVersion": 1, "orbitals": [{
             "name": "LibraryPage",
-            "entity": { "name": "Playlist", "persistence": "persistent", "collection": "playlists",
+            "entity": { "name": "Playlist", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "playlists",
                 "fields": [{ "name": "id", "type": "string" }] },
             "traits": [
                 { "name": "Library", "dispatch": "client",
@@ -1533,7 +1477,7 @@ fn control_a_client_seed_that_emits_nothing_leaves_its_page_waiting() {
 }
 
 /// The in-process server behind a bridge that ends the client's session once: the first request that is not a mount,
-/// after `end_after` requests, is refused `SESSION_ENDED` (EXEC-DIST-9), as `orb serve` answers 409 once a session's streams
+/// after `end_after` requests, is refused `SESSION_ENDED` (EXEC-DIST-19), as `orb serve` answers 409 once a session's streams
 /// dropped. A mount is always admitted, since it revives the session.
 struct EndingServer {
     server: crate::client::bridge::KernelBridge,
@@ -1599,6 +1543,116 @@ fn control_a_live_session_posts_the_leg_once() {
     assert_eq!(posted(&server), ["mount List,Stats", "LOAD"]);
 }
 
+/// A host that sets a client's session up only on a mount (G-CROSS-706): a request but a mount before one is refused
+/// `SESSION_ENDED`; with `always`, every request but a mount is, as a host whose session never takes.
+struct AdmittingServer {
+    server: crate::client::bridge::KernelBridge,
+    sent: Mutex<Vec<crate::effects::response::EventRequest>>,
+    set_up: Mutex<bool>,
+    always: bool,
+}
+impl ServerBridge for AdmittingServer {
+    fn send_event_with_options(&self, _: &str, _: &str, _: Option<&str>, _: Option<&str>, _: Value) -> Result<EventResponse, BridgeError> {
+        panic!("AdmittingServer only answers send_request");
+    }
+    fn send_request(&self, orbital: &str, request: &crate::effects::response::EventRequest) -> Result<EventResponse, BridgeError> {
+        self.sent.lock().push(request.clone());
+        if crate::kernel::RuntimeKernel::request_mounts(request) {
+            *self.set_up.lock() = true;
+        } else if self.always || !*self.set_up.lock() {
+            return Err(BridgeError::SessionEnded("session never set up: mount first".into()));
+        }
+        self.server.send_request(orbital, request)
+    }
+}
+
+/// `Saver`'s `SAVE` (no lifecycle event) fetches a server-held row, so it posts a leg; `/` is its page.
+fn saving_schema() -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "SaveApp", "typeContractVersion": 1, "orbitals": [{
+            "name": "PageOrbital",
+            "entity": { "name": "Item", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Saver", "linkedEntity": "Item", "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [
+                    { "from": "idle", "to": "idle", "event": "INIT" },
+                    { "from": "idle", "to": "idle", "event": "SAVE", "effects": [["fetch", "Item", {}]] }
+                ] } }],
+            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Saver" }] }]
+        }]
+    }))
+    .unwrap()
+}
+
+fn admitting_kernel(always: bool) -> (ClientKernel, Arc<AdmittingServer>) {
+    let server = Arc::new(AdmittingServer {
+        server: crate::client::bridge::KernelBridge::new(saving_schema()).unwrap(),
+        sent: Mutex::new(Vec::new()),
+        set_up: Mutex::new(false),
+        always,
+    });
+    let kernel = ClientKernel::new(saving_schema(), Some(Arc::clone(&server) as Arc<dyn ServerBridge>)).unwrap();
+    (kernel, server)
+}
+
+fn admitted_posts(server: &AdmittingServer) -> Vec<String> {
+    server
+        .sent
+        .lock()
+        .iter()
+        .map(|r| match (&r.mount, &r.route) {
+            (Some(seeds), route) => format!("{} mount [{}] {}", r.event, seeds.iter().map(|s| s.r#trait.as_str()).collect::<Vec<_>>().join(","), route.as_deref().unwrap_or("-")),
+            (None, _) => r.event.clone(),
+        })
+        .collect()
+}
+
+/// G-CROSS-706: a client holding nothing to mount whose first leg the host refuses sets its session up with an empty
+/// `$MOUNT` and posts the leg once more.
+#[test]
+fn g_cross_706_a_client_with_nothing_mounted_sets_its_session_up_and_resends_the_refused_leg() {
+    let (kernel, server) = admitting_kernel(false);
+    let begun = kernel.begin("Saver", None, "SAVE", Value::Null).unwrap();
+    let settled = kernel.settle(&begun).expect("the leg lands once the session is set up");
+    assert!(settled.success, "{settled:?}");
+    assert_eq!(admitted_posts(&server), ["SAVE", "$MOUNT mount [] -", "SAVE"]);
+}
+
+/// The empty mount names the route the client last opened, so the host announces the page it is on.
+#[test]
+fn g_cross_706_the_empty_mount_names_the_route_the_client_last_opened() {
+    let (kernel, server) = admitting_kernel(false);
+    let opened = kernel.begin_route_mount(Some("/"), &[], Value::Null).unwrap();
+    kernel.settle_mount(&opened).unwrap();
+    let begun = kernel.begin("Saver", None, "SAVE", Value::Null).unwrap();
+    kernel.settle(&begun).expect("the leg lands once the session is set up");
+    let posts = admitted_posts(&server);
+    assert_eq!(posts[posts.len() - 3..], ["SAVE", "$MOUNT mount [] /", "SAVE"]);
+}
+
+/// A second refusal is the caller's: the leg is posted twice, never in a loop.
+#[test]
+fn g_cross_706_a_second_refusal_surfaces_after_one_retry() {
+    let (kernel, server) = admitting_kernel(true);
+    let begun = kernel.begin("Saver", None, "SAVE", Value::Null).unwrap();
+    let refused = kernel.settle(&begun).expect_err("a host that refuses again is answered as is");
+    assert!(matches!(refused, BridgeError::SessionEnded(_)), "{refused:?}");
+    assert_eq!(admitted_posts(&server), ["SAVE", "$MOUNT mount [] -", "SAVE"]);
+}
+
+/// Control: a client that mounted seeds there mounts them again, not an empty mount.
+#[test]
+fn g_cross_706_control_a_client_holding_seeds_mounts_them_again() {
+    let (kernel, server) = admitting_kernel(false);
+    let mounted = kernel.begin_mount(&[seed("Saver", "INIT")], Value::Null).unwrap();
+    kernel.settle_mount(&mounted).unwrap();
+    *server.set_up.lock() = false;
+    server.sent.lock().clear();
+    let begun = kernel.begin("Saver", None, "SAVE", Value::Null).unwrap();
+    kernel.settle(&begun).expect("the leg lands after the remount");
+    assert_eq!(admitted_posts(&server), ["SAVE", "INIT mount [Saver] -", "SAVE"]);
+}
+
 /// A bridge that counts the live streams it opens and how many are still held.
 struct FeedCounter {
     opened: Arc<std::sync::atomic::AtomicUsize>,
@@ -1606,7 +1660,7 @@ struct FeedCounter {
 }
 struct CountedFeed(Arc<std::sync::atomic::AtomicUsize>);
 impl crate::client::http::HostFeed for CountedFeed {
-    fn drain(&self) -> Vec<crate::client::http::FeedItem> {
+    fn drain(&self) -> Vec<crate::client::http::FeedEvent> {
         Vec::new()
     }
 }
@@ -1622,7 +1676,7 @@ impl ServerBridge for FeedCounter {
     fn send_request(&self, _: &str, _: &crate::effects::response::EventRequest) -> Result<EventResponse, BridgeError> {
         Ok(EventResponse::success(""))
     }
-    fn open_feed(&self, _: &str) -> Option<Box<dyn crate::client::http::HostFeed>> {
+    fn open_feed(&self, _: &str, _: Option<&str>) -> Option<Box<dyn crate::client::http::HostFeed>> {
         self.opened.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.live.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Some(Box::new(CountedFeed(Arc::clone(&self.live))))
@@ -1636,18 +1690,22 @@ fn a_second_page_mount_keeps_the_live_stream_it_opened() {
     let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let bridge = Arc::new(FeedCounter { opened: Arc::clone(&opened), live: Arc::clone(&live) });
-    let kernel = ClientKernel::new(mount_schema(), Some(bridge as Arc<dyn ServerBridge>)).unwrap();
-    assert!(kernel.open_feed());
-    assert!(kernel.open_feed());
+    let driver = PortDriver::new(mount_schema(), "c1", Some(bridge as Arc<dyn ServerBridge>), None).unwrap();
+    driver.post(ClientIn::FeedStart);
+    driver.run_blocking(0);
     assert_eq!(opened.load(std::sync::atomic::Ordering::SeqCst), 1, "one stream per client");
+    driver.post(ClientIn::FeedStart);
+    driver.run_blocking(0);
+    assert_eq!(opened.load(std::sync::atomic::Ordering::SeqCst), 1, "a second ask opens no second stream");
     assert_eq!(live.load(std::sync::atomic::Ordering::SeqCst), 1, "the stream stays held");
 }
 
 #[test]
-fn control_a_bridge_with_no_stream_opens_none() {
-    let kernel = ClientKernel::new(mount_schema(), None).unwrap();
-    assert!(!kernel.open_feed());
-    assert!(!kernel.open_feed());
+fn control_a_driver_with_no_bridge_opens_no_stream() {
+    let driver = PortDriver::new(mount_schema(), "c1", None, None).unwrap();
+    assert!(!driver.feeds());
+    driver.post(ClientIn::FeedStart);
+    driver.run_blocking(0);
 }
 
 /// G-ORBITAL-SHELL-RUST-071: `Reader` (`[client]`) asks `Vault` (server) for a part with LOAD; the vault's read finishes
@@ -1657,7 +1715,7 @@ fn vault_chain_kernel() -> (ClientKernel, Arc<RecordingServer>) {
     let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
         "name": "vault", "typeContractVersion": 1, "orbitals": [{
             "name": "LivePage",
-            "entity": { "name": "Track", "persistence": "persistent", "collection": "tracks",
+            "entity": { "name": "Track", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "tracks",
                 "fields": [{ "name": "id", "type": "string" }] },
             "traits": [
                 { "name": "Reader", "dispatch": "client",
@@ -1747,6 +1805,456 @@ fn control_a_pushed_dispatch_nobody_here_listens_to_posts_nothing() {
     assert_eq!(kernel.snapshot_trait("Reader", None).state, "loading");
 }
 
+fn remount_payload(payload: Value) -> Option<serde_json::Value> {
+    let server = Arc::new(EndingServer {
+        server: crate::client::bridge::KernelBridge::new(mount_schema()).unwrap(),
+        sent: Mutex::new(Vec::new()),
+        end_after: Some(1),
+    });
+    let kernel = ClientKernel::new(mount_schema(), Some(Arc::clone(&server) as Arc<dyn ServerBridge>)).unwrap();
+    let mounted = kernel.begin_mount(&[seed("List", "INIT"), seed("Stats", "LOAD")], payload).unwrap();
+    kernel.settle_mount(&mounted).unwrap();
+    let begun = kernel.begin("Stats", None, "LOAD", Value::Null).unwrap();
+    kernel.settle(&begun).unwrap();
+    let sent = server.sent.lock();
+    let mounts: Vec<&crate::effects::response::EventRequest> = sent.iter().filter(|r| r.mount.is_some()).collect();
+    assert_eq!(mounts.len(), 2, "the mount, then the one that revives the session: {sent:?}");
+    mounts[1].payload.as_ref().map(|p| serde_json::to_value(p).unwrap())
+}
+
+/// A mount that revives an ended session sends no payload when the page was mounted with none, as the web's `remount`.
+#[test]
+fn a_remount_of_a_page_mounted_without_a_payload_sends_none() {
+    assert_eq!(remount_payload(Value::Null), None);
+}
+
+#[test]
+fn control_a_remount_carries_the_payload_the_page_was_mounted_with() {
+    let payload: Value = from_json_value(&serde_json::json!({ "page": 2.0 })).unwrap();
+    assert_eq!(remount_payload(payload), Some(serde_json::json!({ "page": 2.0 })));
+}
+
+/// A host of a declared topology that answers each request with `answer` and records it.
+struct TopologyHost {
+    topology: HostTopology,
+    /// The program names the client told the host when it asked for its topology.
+    registered: Mutex<Vec<String>>,
+    sent: Mutex<Vec<crate::effects::response::EventRequest>>,
+    answer: fn(&crate::effects::response::EventRequest) -> EventResponse,
+}
+impl ServerBridge for TopologyHost {
+    fn register(&self, schema: &OrbitalSchema) -> Result<HostTopology, BridgeError> {
+        self.registered.lock().push(schema.name.clone());
+        Ok(self.topology)
+    }
+    fn send_event_with_options(&self, _: &str, _: &str, _: Option<&str>, _: Option<&str>, _: Value) -> Result<EventResponse, BridgeError> {
+        panic!("TopologyHost only answers send_request");
+    }
+    fn send_request(&self, _orbital: &str, request: &crate::effects::response::EventRequest) -> Result<EventResponse, BridgeError> {
+        self.sent.lock().push(request.clone());
+        Ok((self.answer)(request))
+    }
+}
+
+fn answered(_: &crate::effects::response::EventRequest) -> EventResponse {
+    EventResponse { success: true, ..Default::default() }
+}
+
+fn topology_kernel(
+    schema: OrbitalSchema,
+    topology: HostTopology,
+    answer: fn(&crate::effects::response::EventRequest) -> EventResponse,
+) -> (ClientKernel, Arc<TopologyHost>) {
+    let host = Arc::new(TopologyHost { topology, registered: Mutex::new(Vec::new()), sent: Mutex::new(Vec::new()), answer });
+    let kernel = ClientKernel::new(schema, Some(Arc::clone(&host) as Arc<dyn ServerBridge>)).unwrap();
+    (kernel, host)
+}
+
+/// `Lister`'s `OPEN` is server-backed and delegates nothing; `LOAD` fetches; `Badge` is client-only.
+fn shop_schema() -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "shop", "typeContractVersion": 1, "orbitals": [{
+            "name": "Shop",
+            "entity": { "name": "Item", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "items",
+                "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "Lister", "linkedEntity": "Item", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "open" }],
+                    "transitions": [
+                        { "from": "idle", "to": "open", "event": "INIT", "effects": [] },
+                        { "from": "idle", "to": "open", "event": "OPEN", "effects": [] },
+                        { "from": "open", "to": "open", "event": "LOAD", "effects": [["fetch", "Item", {}]] }] } },
+                { "name": "Loader", "linkedEntity": "Item", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "ready" }],
+                    "transitions": [{ "from": "idle", "to": "ready", "event": "INIT", "effects": [["fetch", "Item", {}]] }] } },
+                { "name": "Badge", "linkedEntity": "Scratch", "dispatch": "client", "stateMachine": {
+                    "states": [{ "name": "off", "isInitial": true }, { "name": "on" }],
+                    "transitions": [
+                        { "from": "off", "to": "on", "event": "INIT", "effects": [] },
+                        { "from": "off", "to": "on", "event": "FLIP", "effects": [] }] } }
+            ]
+        }, {
+            "name": "Scratchpad",
+            "entity": { "name": "Scratch", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": []
+        }]
+    }))
+    .unwrap()
+}
+
+fn posted_events(host: &TopologyHost) -> Vec<(String, Option<String>)> {
+    host.sent.lock().iter().map(|r| (r.event.clone(), r.target_trait.clone())).collect()
+}
+
+/// A host that holds the circuit state is posted the event of a server-backed dispatch that delegated nothing, so its
+/// copy moves (EXEC-DIST-11, the web's `planDispatch`).
+#[test]
+fn a_host_that_holds_the_circuit_state_is_posted_the_stateful_leg_of_a_dispatch_that_delegated_nothing() {
+    let (kernel, host) = topology_kernel(shop_schema(), HostTopology::HoldsCircuitState, answered);
+    let begun = kernel.begin("Lister", None, "OPEN", Value::Null).unwrap();
+    assert!(begun.has_legs());
+    assert_eq!(begun.awaiting().iter().map(|a| a.trait_name.as_str()).collect::<Vec<_>>(), ["Lister"]);
+    kernel.settle(&begun).unwrap();
+    assert_eq!(posted_events(&host), [("OPEN".to_string(), Some("Lister".to_string()))]);
+}
+
+/// The client learns the topology from the host's answer to its program, once, and posts the legs that answer selects
+/// (G-CROSS-923): no builder names it.
+#[test]
+fn a_client_posts_the_stateful_leg_once_the_host_it_registered_with_declares_it_holds_the_circuit_state() {
+    let (kernel, host) = topology_kernel(shop_schema(), HostTopology::HoldsCircuitState, answered);
+    assert!(host.registered.lock().is_empty(), "nothing is asked before the first leg is planned");
+    kernel.dispatch("Lister", None, "OPEN", Value::Null).unwrap();
+    kernel.dispatch("Lister", None, "LOAD", Value::Null).unwrap();
+    assert_eq!(*host.registered.lock(), ["shop"], "asked once");
+    assert_eq!(posted_events(&host), [("OPEN".to_string(), Some("Lister".to_string())), ("LOAD".to_string(), Some("Lister".to_string()))]);
+}
+
+/// Control: a host that carries the circuit state is posted nothing for it, as before, and a client-only dispatch posts
+/// nothing on either topology.
+#[test]
+fn control_a_host_that_carries_the_circuit_state_is_posted_the_same_seed_leg_and_a_client_dispatch_posts_nothing() {
+    let (kernel, host) = topology_kernel(shop_schema(), HostTopology::CarriesCircuitState, answered);
+    let begun = kernel.begin("Lister", None, "OPEN", Value::Null).unwrap();
+    assert!(begun.has_legs());
+    kernel.settle(&begun).unwrap();
+    assert_eq!(posted_events(&host), [("OPEN".to_string(), Some("Lister".to_string()))]);
+    kernel.dispatch("Badge", None, "FLIP", Value::Null).unwrap();
+    assert_eq!(host.sent.lock().len(), 1, "control: the client-only dispatch posts nothing");
+    let (kernel, host) = topology_kernel(shop_schema(), HostTopology::HoldsCircuitState, answered);
+    kernel.dispatch("Badge", None, "FLIP", Value::Null).unwrap();
+    assert!(host.sent.lock().is_empty());
+}
+
+fn posted_load(topology: HostTopology) -> (crate::effects::response::EventRequest, serde_json::Value, ClientKernel) {
+    let (kernel, host) = topology_kernel(shop_schema(), topology, answered);
+    kernel.dispatch("Lister", None, "OPEN", Value::Null).unwrap();
+    let begun = kernel.begin("Lister", None, "LOAD", Value::Null).unwrap();
+    let planned = begun.planned.by.get(topology).legs[0].leg.clone();
+    kernel.settle(&begun).unwrap();
+    let sent = serde_json::to_value(host.sent.lock().last().unwrap()).unwrap();
+    (planned, sent, kernel)
+}
+
+/// A server leg posted to a host that holds the circuit state is shaped for it: no carried states (`stateful_leg`).
+#[test]
+fn a_host_that_holds_the_circuit_state_is_posted_the_server_leg_without_the_states_it_carries() {
+    let (planned, sent, kernel) = posted_load(HostTopology::HoldsCircuitState);
+    assert_eq!(sent, serde_json::to_value(kernel.embedded.stateful_leg(planned)).unwrap());
+    assert!(sent.get("traits").is_none_or(serde_json::Value::is_null), "{sent}");
+}
+
+#[test]
+fn control_a_host_that_carries_the_circuit_state_is_posted_the_server_leg_as_planned() {
+    let (planned, sent, _) = posted_load(HostTopology::CarriesCircuitState);
+    assert_eq!(sent, serde_json::to_value(planned).unwrap());
+}
+
+fn mounted_traits(topology: HostTopology) -> Vec<Vec<String>> {
+    let (kernel, host) = topology_kernel(shop_schema(), topology, answered);
+    let seeds = [seed("Lister", "INIT"), seed("Loader", "INIT"), seed("Badge", "INIT")];
+    let begun = kernel.begin_mount(&seeds, Value::Null).unwrap();
+    kernel.settle_mount(&begun).unwrap();
+    let sent = host.sent.lock();
+    sent.iter()
+        .filter_map(|r| r.mount.as_ref())
+        .map(|seeds| seeds.iter().map(|s| s.r#trait.clone()).collect())
+        .collect()
+}
+
+/// A host that holds the circuit state is posted the mount of every server-backed seed, the one that delegated nothing
+/// included (`MountWire.stateful_legs`, the web's `settleMount`).
+#[test]
+fn a_host_that_holds_the_circuit_state_is_posted_the_mount_of_the_seed_that_delegated_nothing() {
+    assert_eq!(mounted_traits(HostTopology::HoldsCircuitState), [vec!["Lister".to_string(), "Loader".to_string()]]);
+}
+
+#[test]
+fn control_a_host_that_carries_the_circuit_state_is_posted_the_mount_of_every_server_seed_too() {
+    assert_eq!(mounted_traits(HostTopology::CarriesCircuitState), [vec!["Lister".to_string(), "Loader".to_string()]]);
+}
+
+/// `Editor`'s `SAVE` writes the note locally and fetches, so its leg carries the row it was dispatched from.
+fn editor_schema() -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "EditApp", "typeContractVersion": 1, "orbitals": [{
+            "name": "Desk",
+            "entity": { "name": "Item", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "items", "fields": [
+                { "name": "id", "type": "string" }, { "name": "note", "type": "string" }, { "name": "count", "type": "number" }] },
+            "traits": [{ "name": "Editor", "linkedEntity": "Item", "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "SAVE",
+                    "effects": [["set", "@entity.note", "@payload.note"], ["fetch", "Item", {}]] }] } }]
+        }]
+    }))
+    .unwrap()
+}
+
+/// The host answers as a host that ran SAVE from the row the leg carried does: the note SAVE set, and a field of its own
+/// changed (a seal sends each written field as the frame holds it, EXEC-DIST-7).
+fn echo_carried(request: &crate::effects::response::EventRequest) -> EventResponse {
+    let rows = serde_json::to_value(&request.entity_by_trait).unwrap();
+    let mut row = rows["Editor"].clone();
+    assert!(row.is_object(), "the leg carries the row it was dispatched from: {rows}");
+    row["note"] = serde_json::to_value(&request.payload).unwrap()["note"].clone();
+    row["count"] = serde_json::json!(4.0);
+    EventResponse {
+        success: true,
+        frames: Some(crate::effects::FrameDelta::absolute([("Editor".to_string(), from_json_value::<ValueMap>(&row).unwrap())])),
+        ..Default::default()
+    }
+}
+
+/// A server trait's frame is painted as the host sent it, whatever the client holds of the row.
+#[test]
+fn a_hosts_answer_is_painted_as_received() {
+    let (kernel, _) = topology_kernel(editor_schema(), HostTopology::CarriesCircuitState, echo_carried);
+    let old = serde_json::json!({ "id": "i1", "note": "old", "count": 1.0 });
+    kernel.seed_trait("Editor", "idle", old.as_object()).unwrap();
+    let note: Value = from_json_value(&serde_json::json!({ "note": "new" })).unwrap();
+    kernel.dispatch("Editor", None, "SAVE", note).unwrap();
+    let row = serde_json::to_value(kernel.snapshot_trait("Editor", None).entity).unwrap();
+    assert_eq!(row["note"], serde_json::json!("new"), "the host's note is the one SAVE set: {row}");
+    assert_eq!(row["count"].as_f64(), Some(4.0), "the field the host changed folds: {row}");
+}
+
+/// `Writer`'s `LOAD` fetches, so it posts a leg whose answer carries a frame delta.
+fn writer_schema() -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "WriteApp", "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Doc", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "docs", "fields": [
+                { "name": "id", "type": "string" }, { "name": "v", "type": "string" }] },
+            "traits": [{ "name": "Writer", "linkedEntity": "Doc", "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "LOAD", "effects": [["fetch", "Doc", {}]] }] } }]
+        }]
+    }))
+    .unwrap()
+}
+
+/// The leg's answer starts past the version held (frames 1 and 2 were lost); `$FRAMES` answers the snapshot.
+fn gap_then_snapshot(request: &crate::effects::response::EventRequest) -> EventResponse {
+    let fields = |v: &str| from_json_value::<ValueMap>(&serde_json::json!({ "v": v })).unwrap();
+    let frames = if request.event == "$FRAMES" {
+        crate::effects::FrameDelta {
+            session: Some("host-session".into()),
+            from: 0,
+            to: 3,
+            ops: vec![crate::effects::FrameOp::Clear, crate::effects::FrameOp::Put { frame: "Writer".into(), fields: fields("three") }],
+            ..Default::default()
+        }
+    } else {
+        crate::effects::FrameDelta {
+            session: Some("host-session".into()),
+            from: 2,
+            to: 3,
+            ops: vec![crate::effects::FrameOp::Set { frames: vec![("Writer".into(), fields("three"))] }],
+            ..Default::default()
+        }
+    };
+    EventResponse { success: true, frames: Some(frames), ..Default::default() }
+}
+
+/// A fold that finds the host numbered frames past the version held posts `$FRAMES` for the frames since that version
+/// under the leg's client id and folds the snapshot (EXEC-DIST-7, the web's `resyncFrames`).
+#[test]
+fn a_fold_past_the_version_held_resyncs_the_frames_since_it() {
+    let (kernel, host) = topology_kernel(writer_schema(), HostTopology::CarriesCircuitState, gap_then_snapshot);
+    kernel.dispatch("Writer", None, "LOAD", Value::Null).unwrap();
+    let sent = host.sent.lock();
+    assert_eq!(sent.iter().map(|r| r.event.as_str()).collect::<Vec<_>>(), ["LOAD", "$FRAMES"]);
+    assert_eq!(sent[1].frames_since, Some(0));
+    assert_eq!(sent[1].client_id.as_deref(), Some(kernel.embedded.client_id()));
+    let row = serde_json::to_value(kernel.snapshot_trait("Writer", None).entity).unwrap();
+    assert_eq!(row["v"], serde_json::json!("three"));
+}
+
+/// Control: an answer at the version held is folded and nothing more is posted.
+#[test]
+fn control_a_fold_at_the_version_held_posts_no_resync() {
+    fn in_order(_: &crate::effects::response::EventRequest) -> EventResponse {
+        let fields = from_json_value::<ValueMap>(&serde_json::json!({ "v": "one" })).unwrap();
+        let frames = crate::effects::FrameDelta {
+            session: Some("host-session".into()),
+            from: 0,
+            to: 1,
+            ops: vec![crate::effects::FrameOp::Set { frames: vec![("Writer".into(), fields)] }],
+            ..Default::default()
+        };
+        EventResponse { success: true, frames: Some(frames), ..Default::default() }
+    }
+    let (kernel, host) = topology_kernel(writer_schema(), HostTopology::CarriesCircuitState, in_order);
+    kernel.dispatch("Writer", None, "LOAD", Value::Null).unwrap();
+    assert_eq!(host.sent.lock().iter().map(|r| r.event.clone()).collect::<Vec<_>>(), ["LOAD"]);
+    let row = serde_json::to_value(kernel.snapshot_trait("Writer", None).entity).unwrap();
+    assert_eq!(row["v"], serde_json::json!("one"));
+}
+
+fn frames_at_version_one() -> LegAnswer {
+    let delta = crate::effects::FrameDelta {
+        session: Some("port-test".into()),
+        from: 0,
+        to: 1,
+        ops: vec![crate::effects::FrameOp::Set { frames: vec![("InvoiceList".into(), ValueMap::default())] }],
+        ..Default::default()
+    };
+    as_http(Ok(EventResponse { success: true, frames: Some(delta), ..Default::default() }))
+}
+
+fn frames_posts(outs: &[ClientOut]) -> Vec<(String, Option<u64>, Option<String>)> {
+    outs.iter()
+        .filter_map(|out| match out {
+            ClientOut::Post { orbital, leg, .. } if leg.event == "$FRAMES" => Some((orbital.clone(), leg.frames_since, leg.client_id.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A `resync` live frame tells a reader that fell behind to refetch: it fetches its frames since the version it holds,
+/// from each orbital it mounted, under its own client id (EXEC-DIST-7).
+#[test]
+fn a_resync_live_frame_makes_the_client_fetch_its_frames_since_the_version_it_holds() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    port.post_registered(Ok(HostTopology::CarriesCircuitState));
+    port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("InvoiceList", "INIT")], payload: None });
+    port.post(add_invoice());
+    answered_by(&port, frames_at_version_one);
+    assert_eq!(port.kernel().embedded.held_frames().iter().map(|h| (h.session.as_str(), h.since)).collect::<Vec<_>>(), [("port-test", 1)]);
+    port.post(ClientIn::FeedFrame { id: None, data: serde_json::json!({ "type": "resync" }).to_string() });
+    port.run(0);
+    assert_eq!(frames_posts(&taken(&port)), vec![("Books".to_string(), Some(1), Some("port-test".to_string()))]);
+}
+
+/// Control: a frame type the client does not read still does nothing.
+#[test]
+fn control_an_unknown_live_frame_type_fetches_no_frames() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    port.post_registered(Ok(HostTopology::CarriesCircuitState));
+    port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("InvoiceList", "INIT")], payload: None });
+    port.post(add_invoice());
+    answered_by(&port, frames_at_version_one);
+    let input = port.post(ClientIn::FeedFrame { id: None, data: serde_json::json!({ "type": "elsewhere" }).to_string() });
+    port.run(0);
+    let outs = taken(&port);
+    assert!(frames_posts(&outs).is_empty(), "{outs:?}");
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Done { input: i, .. } if *i == input)), "{outs:?}");
+}
+
+/// Control: a client that holds no versioned record has no gap to fetch.
+#[test]
+fn control_a_resync_live_frame_to_a_client_holding_no_record_fetches_nothing() {
+    let port = registered_port();
+    let input = port.post(ClientIn::FeedFrame { id: None, data: serde_json::json!({ "type": "resync" }).to_string() });
+    port.run(0);
+    let outs = taken(&port);
+    assert!(frames_posts(&outs).is_empty(), "{outs:?}");
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Done { input: i, .. } if *i == input)), "{outs:?}");
+}
+
+/// `Alpha` (orbital `First`) and `Beta` (orbital `Second`) each fetch on `INIT`: one mount group each.
+fn two_group_schema() -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "TwoGroups", "typeContractVersion": 1, "orbitals": [{
+            "name": "First",
+            "entity": { "name": "Item", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "items", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Alpha", "linkedEntity": "Item", "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }, { "name": "ready" }],
+                "transitions": [{ "from": "idle", "to": "ready", "event": "INIT", "effects": [["fetch", "Item", {}]] }] } }]
+        }, {
+            "name": "Second",
+            "entity": { "name": "Thing", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "things", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Beta", "linkedEntity": "Thing", "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }, { "name": "ready" }],
+                "transitions": [{ "from": "idle", "to": "ready", "event": "INIT", "effects": [["fetch", "Thing", {}]] }] } }]
+        }]
+    }))
+    .unwrap()
+}
+
+/// The host refuses the mount that carries `Alpha`.
+fn refuses_alpha(request: &crate::effects::response::EventRequest) -> EventResponse {
+    let alpha = request.mount.iter().flatten().any(|s| s.r#trait == "Alpha");
+    EventResponse { success: !alpha, error: alpha.then(|| "refused".to_string()), ..Default::default() }
+}
+
+/// A mount group the host refuses has its refusal folded and the next group still goes (the web's `sendLegs` for a
+/// mount): the mount reports the failure, and the browser holds no state for the refused server trait.
+#[test]
+fn a_refused_mount_group_is_folded_and_the_next_group_is_still_posted() {
+    let (kernel, host) = topology_kernel(two_group_schema(), HostTopology::CarriesCircuitState, refuses_alpha);
+    let begun = kernel.begin_mount(&[seed("Alpha", "INIT"), seed("Beta", "INIT")], Value::Null).unwrap();
+    let settled = kernel.settle_mount(&begun).unwrap();
+    let mounted: Vec<Vec<String>> =
+        host.sent.lock().iter().filter_map(|r| r.mount.as_ref()).map(|m| m.iter().map(|s| s.r#trait.clone()).collect()).collect();
+    assert_eq!(mounted, [vec!["Alpha".to_string()], vec!["Beta".to_string()]]);
+    assert!(!settled.success);
+    assert_eq!(settled.error.as_deref(), Some("refused"));
+    assert!(kernel.snapshot_trait("Alpha", None).state.is_empty(), "the browser holds no state for a server trait");
+}
+
+#[test]
+fn control_a_mount_the_host_takes_posts_every_group_and_keeps_its_steps() {
+    let (kernel, host) = topology_kernel(two_group_schema(), HostTopology::CarriesCircuitState, answered);
+    let begun = kernel.begin_mount(&[seed("Alpha", "INIT"), seed("Beta", "INIT")], Value::Null).unwrap();
+    let settled = kernel.settle_mount(&begun).unwrap();
+    assert_eq!(host.sent.lock().iter().filter(|r| r.mount.is_some()).count(), 2);
+    assert!(settled.success);
+}
+
+fn group(orbital: &str, seeds: &[&str]) -> MountLegWire {
+    MountLegWire {
+        orbital: orbital.to_string(),
+        seeds: seeds
+            .iter()
+            .map(|t| crate::embed::wire::SeedWire { trait_name: t.to_string(), event: "INIT".to_string() })
+            .collect(),
+        leg: Default::default(),
+        already_delivered: Vec::new(),
+        awaiting: Vec::new(),
+    }
+}
+
+fn orbitals(groups: &[MountLegWire]) -> Vec<&str> {
+    groups.iter().map(|g| g.orbital.as_str()).collect()
+}
+
+/// Mount groups go in the order of their oldest seed's flight, as the web posts them: a group whose first seed opened
+/// no flight goes by its oldest seed that did.
+#[test]
+fn mount_groups_go_in_the_order_of_their_oldest_flight() {
+    let seeds = [("Quiet", false), ("Early", true), ("Late", true)].map(|(t, flown)| (t.to_string(), "INIT".to_string(), flown));
+    let groups = in_flight_order(vec![group("A", &["Quiet", "Late"]), group("B", &["Early"]), group("C", &[])], &seeds);
+    assert_eq!(orbitals(&groups), ["B", "A", "C"]);
+}
+
+#[test]
+fn control_groups_already_in_flight_order_keep_it() {
+    let seeds = [("One", true), ("Two", true)].map(|(t, flown)| (t.to_string(), "INIT".to_string(), flown));
+    let groups = in_flight_order(vec![group("A", &["One"]), group("B", &["Two"])], &seeds);
+    assert_eq!(orbitals(&groups), ["A", "B"]);
+}
+
 /// G-ORB-676: a control's event that its own server-run trait routes to itself (`Panel.ADD -> HIDE`) while another
 /// server-run trait listens too (`Panel.ADD -> PICK`) must reach both (EXEC-SEED-3, EXEC-QUEUE-2). The web client sent
 /// only `HIDE`, so Friday's people picker never opened ("adding people to chat does not work").
@@ -1787,8 +2295,1961 @@ fn g_orb_676_a_self_routed_control_event_reaches_every_listener() {
 fn control_a_seed_whose_listeners_need_no_server_posts_nothing() {
     let ok = || Ok(EventResponse { success: true, ..Default::default() });
     let bridge = Arc::new(ScriptedBridge::new(vec![ok(), ok()]));
-    let kernel = ClientKernel::new(self_routed_control_schema(), Some(bridge.clone() as Arc<dyn ServerBridge>)).unwrap();
+    let mut raw = serde_json::to_value(self_routed_control_schema()).unwrap();
+    raw["orbitals"][0]["traits"][0]["dispatch"] = serde_json::json!("client");
+    let schema: OrbitalSchema = from_json_value(&raw).unwrap();
+    let kernel = ClientKernel::new(schema, Some(bridge.clone() as Arc<dyn ServerBridge>)).unwrap();
     kernel.dispatch("Panel", None, "HIDE", Value::Null).unwrap();
     let posted: Vec<(Option<String>, String)> = bridge.calls.lock().iter().map(|c| (c.target_trait.clone(), c.event.clone())).collect();
     assert!(posted.is_empty(), "control: an arm with no server work stays in the browser: {posted:?}");
+}
+
+fn as_http(answer: Result<EventResponse, BridgeError>) -> LegAnswer {
+    match answer {
+        Ok(response) => LegAnswer::Answered { status: 200, body: serde_json::to_string(&response).unwrap() },
+        Err(BridgeError::SessionEnded(reason)) => {
+            LegAnswer::Answered { status: 409, body: serde_json::json!({ "code": "SESSION_ENDED", "error": reason }).to_string() }
+        }
+        Err(BridgeError::Network(message)) => LegAnswer::Unreachable { message },
+        Err(other) => LegAnswer::Answered { status: 500, body: other.to_string() },
+    }
+}
+
+fn taken(port: &ClientPort) -> Vec<ClientOut> {
+    std::iter::from_fn(|| port.take()).collect()
+}
+
+/// A host on the port: it answers the register as a host with no register route, and posts every leg raw to `server`.
+fn host_on(port: &ClientPort, server: &dyn ServerBridge) -> Vec<ClientOut> {
+    let mut seen = Vec::new();
+    loop {
+        port.run(0);
+        let outs = taken(port);
+        if !outs.iter().any(|out| matches!(out, ClientOut::Register | ClientOut::Post { .. })) {
+            seen.extend(outs);
+            return seen;
+        }
+        for out in &outs {
+            match out {
+                ClientOut::Register => {
+                    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+                }
+                ClientOut::Post { ask, orbital, leg } => {
+                    port.post(ClientIn::Answer { ask: *ask, answer: as_http(server.send_request(orbital, leg)) });
+                }
+                _ => {}
+            }
+        }
+        seen.extend(outs);
+    }
+}
+
+fn add_invoice() -> ClientIn {
+    ClientIn::Dispatch { trait_name: "InvoiceList".into(), entity_id: None, event: "ADD".into(), payload: None }
+}
+
+fn ok_answer() -> LegAnswer {
+    as_http(Ok(EventResponse { success: true, ..Default::default() }))
+}
+
+/// P-058 W12, Track B ask n: the port asks the host for its register answer first; meanwhile every input paints and
+/// only its posts wait (the web's legacy client painted every local arm at once).
+#[test]
+fn a_port_paints_before_the_register_answer_and_holds_only_its_posts() {
+    let port = ClientPort::new(books_schema(), "port-test").unwrap();
+    let input = port.post(add_invoice());
+    port.run(0);
+    let first = taken(&port);
+    assert!(matches!(first.first(), Some(ClientOut::Register)), "{first:?}");
+    assert!(first.iter().any(|out| matches!(out, ClientOut::Local { input: i, .. } if *i == input)), "it paints now: {first:?}");
+    assert!(!first.iter().any(|out| matches!(out, ClientOut::Post { .. })), "nothing is posted yet: {first:?}");
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.run(0);
+    let answered = taken(&port);
+    assert!(answered.iter().any(|out| matches!(out, ClientOut::Post { .. })), "control: its leg goes once answered: {answered:?}");
+    assert!(!answered.iter().any(|out| matches!(out, ClientOut::Local { .. })), "control: it does not paint again: {answered:?}");
+}
+
+/// Track B ask n: a mount paints its seeds before the register answer; its legs go after it.
+#[test]
+fn a_port_mounts_before_the_register_answer_and_posts_after_it() {
+    let port = ClientPort::new(two_group_schema(), "port-test").unwrap();
+    let input = port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("Alpha", "INIT")], payload: None });
+    port.run(0);
+    let first = taken(&port);
+    assert!(first.iter().any(|out| matches!(out, ClientOut::Mounted { input: i, .. } if *i == input)), "{first:?}");
+    assert!(!first.iter().any(|out| matches!(out, ClientOut::Post { .. })), "{first:?}");
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.run(0);
+    let answered = taken(&port);
+    assert!(answered.iter().any(|out| matches!(out, ClientOut::Post { .. })), "control: {answered:?}");
+}
+
+/// A host that could not register the program fails each input waiting on it with the refusal, so no page waits on a
+/// host that is not there; the next input asks again.
+#[test]
+fn an_unreachable_register_fails_the_inputs_that_waited_on_it_and_the_next_input_asks_again() {
+    let port = ClientPort::new(books_schema(), "port-test").unwrap();
+    let input = port.post(add_invoice());
+    port.run(0);
+    taken(&port);
+    port.post(ClientIn::Registered { answer: LegAnswer::Unreachable { message: "connection refused".into() } });
+    port.run(0);
+    let outs = taken(&port);
+    assert!(
+        outs.iter().any(|out| matches!(out, ClientOut::Failed { input: i, cause: Some(FailedCause::Unreachable { .. }), .. } if *i == input)),
+        "{outs:?}"
+    );
+    port.post(add_invoice());
+    port.run(0);
+    let again = taken(&port);
+    assert!(matches!(again.first(), Some(ClientOut::Register)), "control: the next input asks again: {again:?}");
+}
+
+/// Track B ask n + P-071: a server dispatch names what it awaits when it paints, on every host, so a host that declares
+/// after the input began that it holds the circuit state is told nothing more; the input's leg still leaves.
+#[test]
+fn a_stateful_register_answer_names_nothing_beyond_what_an_earlier_input_painted() {
+    let outs = registered_after_open(LegAnswer::Answered { status: 200, body: r#"{"success":true,"topology":"stateful"}"#.into() });
+    assert!(!outs.iter().any(|out| matches!(out, ClientOut::Awaiting { .. })), "{outs:?}");
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Post { .. })), "{outs:?}");
+}
+
+#[test]
+fn control_a_stateless_register_answer_names_nothing_more() {
+    let outs = registered_after_open(LegAnswer::Answered { status: 404, body: String::new() });
+    assert!(!outs.iter().any(|out| matches!(out, ClientOut::Awaiting { .. })), "{outs:?}");
+}
+
+fn registered_after_open(answer: LegAnswer) -> Vec<ClientOut> {
+    let port = ClientPort::new(shop_schema(), "port-test").unwrap();
+    port.post(ClientIn::Dispatch { trait_name: "Lister".into(), entity_id: None, event: "OPEN".into(), payload: None });
+    port.run(0);
+    taken(&port);
+    port.post(ClientIn::Registered { answer });
+    port.run(0);
+    taken(&port)
+}
+
+/// Track B ask o: a leg the host refused fails its input with the refusal's status and body, so a host tells a refusal
+/// from a missing answer without reading the message.
+#[test]
+fn a_refused_leg_fails_its_input_with_the_refusal() {
+    let port = ClientPort::new(books_schema(), "port-test").unwrap();
+    let input = port.post(add_invoice());
+    let outs = answered_by(&port, || LegAnswer::Answered { status: 429, body: r#"{"error":"Too many requests"}"#.into() });
+    assert!(
+        outs.iter().any(|out| matches!(out, ClientOut::Failed { input: i, cause: Some(FailedCause::Refused { status: 429, .. }), .. } if *i == input)),
+        "{outs:?}"
+    );
+}
+
+#[test]
+fn control_an_unanswered_leg_fails_its_input_as_unreachable() {
+    let port = ClientPort::new(books_schema(), "port-test").unwrap();
+    let input = port.post(add_invoice());
+    let outs = answered_by(&port, || LegAnswer::Unreachable { message: "offline".into() });
+    assert!(
+        outs.iter().any(|out| matches!(out, ClientOut::Failed { input: i, cause: Some(FailedCause::Unreachable { .. }), .. } if *i == input)),
+        "{outs:?}"
+    );
+}
+
+/// P-058 W12: a later dispatch's leg is handed out only after the earlier dispatch settled, with no thread waiting.
+#[test]
+fn a_later_dispatch_posts_only_after_the_earlier_one_settled() {
+    let port = ClientPort::new(books_schema(), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    let first = port.post(add_invoice());
+    let second = port.post(add_invoice());
+    port.run(0);
+    let outs = taken(&port);
+    let painted: Vec<u64> = outs.iter().filter_map(|out| if let ClientOut::Local { input, .. } = out { Some(*input) } else { None }).collect();
+    assert_eq!(painted, [first, second], "both paint at once: {outs:?}");
+    let asks: Vec<u64> = outs.iter().filter_map(|out| if let ClientOut::Post { ask, .. } = out { Some(*ask) } else { None }).collect();
+    assert_eq!(asks.len(), 1, "only the earlier dispatch's leg is out: {outs:?}");
+    port.post(ClientIn::Answer { ask: asks[0], answer: ok_answer() });
+    port.run(0);
+    let after = taken(&port);
+    assert!(matches!(after.first(), Some(ClientOut::Folded { input, .. }) if *input == first), "the answer paints as it folds: {after:?}");
+    assert!(matches!(after.get(1), Some(ClientOut::Done { input, .. }) if *input == first), "{after:?}");
+    assert!(after.iter().any(|out| matches!(out, ClientOut::Post { .. })), "control: the later leg goes once the earlier settled: {after:?}");
+    assert!(!after.iter().any(|out| matches!(out, ClientOut::Done { input, .. } if *input == second)), "{after:?}");
+}
+
+/// P-058 W12, G-CROSS-994: a ported client revives a session the host ended and posts the leg again, the same posts the
+/// blocking client makes (`g_cross_706_a_client_with_nothing_mounted_sets_its_session_up_and_resends_the_refused_leg`).
+#[test]
+fn a_ported_client_revives_an_ended_session_and_resends_the_leg() {
+    let (_, server) = admitting_kernel(false);
+    let port = ClientPort::new(saving_schema(), "port-test").unwrap();
+    let input = port.post(ClientIn::Dispatch { trait_name: "Saver".into(), entity_id: None, event: "SAVE".into(), payload: None });
+    let seen = host_on(&port, server.as_ref());
+    assert!(seen.iter().any(|out| matches!(out, ClientOut::Done { input: done, .. } if *done == input)), "{seen:?}");
+    assert_eq!(admitted_posts(&server), ["SAVE", "$MOUNT mount [] -", "SAVE"]);
+}
+
+/// Control: a second refusal fails the input after one retry, as the blocking client's does.
+#[test]
+fn control_a_ported_client_fails_the_input_on_a_second_refusal() {
+    let (_, server) = admitting_kernel(true);
+    let port = ClientPort::new(saving_schema(), "port-test").unwrap();
+    let input = port.post(ClientIn::Dispatch { trait_name: "Saver".into(), entity_id: None, event: "SAVE".into(), payload: None });
+    let seen = host_on(&port, server.as_ref());
+    assert!(seen.iter().any(|out| matches!(out, ClientOut::Failed { input: failed, .. } if *failed == input)), "{seen:?}");
+    assert_eq!(admitted_posts(&server), ["SAVE", "$MOUNT mount [] -", "SAVE"]);
+}
+
+/// Edge: a leg the network never answered fails its input, and the next dispatch's leg goes.
+#[test]
+fn edge_an_unreachable_host_fails_the_input_and_releases_the_next() {
+    let port = ClientPort::new(books_schema(), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    let first = port.post(add_invoice());
+    port.post(add_invoice());
+    port.run(0);
+    let ask = taken(&port).into_iter().find_map(|out| if let ClientOut::Post { ask, .. } = out { Some(ask) } else { None }).unwrap();
+    port.post(ClientIn::Answer { ask, answer: LegAnswer::Unreachable { message: "offline".into() } });
+    port.run(0);
+    let after = taken(&port);
+    assert!(matches!(after.first(), Some(ClientOut::Failed { input, .. }) if *input == first), "{after:?}");
+    assert!(after.iter().any(|out| matches!(out, ClientOut::Post { .. })), "{after:?}");
+}
+
+/// The port's messages are kind-tagged JSON a host writes and reads; an absent optional field is none.
+#[test]
+fn a_port_message_reads_from_its_kind_tagged_json() {
+    let read: ClientIn = serde_json::from_str(r#"{"kind":"dispatch","trait":"Saver","event":"SAVE"}"#).unwrap();
+    assert_eq!(read, ClientIn::Dispatch { trait_name: "Saver".into(), entity_id: None, event: "SAVE".into(), payload: None });
+    let answer: ClientIn = serde_json::from_str(r#"{"kind":"answer","ask":3,"answer":{"kind":"unreachable","message":"x"}}"#).unwrap();
+    assert_eq!(answer, ClientIn::Answer { ask: 3, answer: LegAnswer::Unreachable { message: "x".into() } });
+    let wake = serde_json::to_value(ClientOut::NextWake { in_ms: Some(5) }).unwrap();
+    assert_eq!(wake, serde_json::json!({ "kind": "nextWake", "inMs": 5 }));
+}
+
+fn registered_port() -> ClientPort {
+    let port = ClientPort::new(books_schema(), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.run(0);
+    taken(&port);
+    port
+}
+
+fn opens(outs: &[ClientOut]) -> Vec<Option<String>> {
+    outs.iter().filter_map(|out| if let ClientOut::OpenFeed { since } = out { Some(since.clone()) } else { None }).collect()
+}
+
+fn next_wake(outs: &[ClientOut]) -> Option<Option<u64>> {
+    outs.iter().rev().find_map(|out| if let ClientOut::NextWake { in_ms } = out { Some(*in_ms) } else { None })
+}
+
+fn failed_dispatch_frame() -> String {
+    serde_json::json!({ "type": "dispatch", "orbitalName": "Books", "request": { "event": "SAVE" }, "response": { "success": false } }).to_string()
+}
+
+/// P-058 W12: the port owns the live stream's reopen: a dropped stream is asked for again after the reopen delay, named as
+/// the next wake, resuming after the last numbered frame.
+#[test]
+fn a_port_reopens_a_dropped_stream_after_the_delay_resuming_after_the_last_frame() {
+    let port = registered_port();
+    port.post(ClientIn::FeedStart);
+    port.run(0);
+    assert_eq!(opens(&taken(&port)), vec![None]);
+    port.post(ClientIn::FeedOpened);
+    port.post(ClientIn::FeedFrame { id: Some("boot-1".into()), data: serde_json::json!({ "type": "ping" }).to_string() });
+    port.post(ClientIn::FeedClosed { refused: false });
+    port.run(10);
+    let outs = taken(&port);
+    assert!(opens(&outs).is_empty(), "control: nothing reopens before the delay: {outs:?}");
+    assert_eq!(next_wake(&outs), Some(Some(1_000)), "{outs:?}");
+    port.run(1_009);
+    assert!(opens(&taken(&port)).is_empty(), "edge: one millisecond early");
+    port.run(1_010);
+    assert_eq!(opens(&taken(&port)), vec![Some("boot-1".to_string())]);
+}
+
+#[test]
+fn a_replayed_frame_is_dropped_and_a_new_one_folds() {
+    let port = registered_port();
+    for id in ["boot-2", "boot-2", "boot-1", "boot-3"] {
+        port.post(ClientIn::FeedFrame { id: Some(id.into()), data: failed_dispatch_frame() });
+    }
+    port.run(0);
+    let done: Vec<usize> =
+        taken(&port).iter().filter_map(|out| if let ClientOut::Done { responses, .. } = out { Some(responses.len()) } else { None }).collect();
+    assert_eq!(done, vec![1, 0, 0, 1], "a replay and an older frame fold nothing; a later one folds");
+}
+
+#[test]
+fn a_refused_open_backs_off_doubling_up_to_the_cap() {
+    let port = registered_port();
+    port.post(ClientIn::FeedStart);
+    let mut now = 0;
+    port.run(now);
+    taken(&port);
+    let mut waits = Vec::new();
+    for _ in 0..7 {
+        port.post(ClientIn::FeedClosed { refused: true });
+        port.run(now);
+        let wait = next_wake(&taken(&port)).flatten().unwrap();
+        waits.push(wait);
+        now += wait;
+        port.run(now);
+        assert_eq!(opens(&taken(&port)).len(), 1);
+    }
+    assert_eq!(waits, vec![1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]);
+    port.post(ClientIn::FeedOpened);
+    port.post(ClientIn::FeedClosed { refused: true });
+    port.run(now);
+    assert_eq!(next_wake(&taken(&port)), Some(Some(1_000)), "control: an open stream resets the backoff");
+}
+
+#[test]
+fn a_page_away_past_the_delay_closes_the_stream_and_reopens_it_when_back() {
+    let port = registered_port();
+    port.post(ClientIn::FeedStart);
+    port.post(ClientIn::FeedOpened);
+    port.post(ClientIn::Presence { away: true });
+    port.run(0);
+    taken(&port);
+    port.post(ClientIn::Presence { away: false });
+    port.post(ClientIn::Presence { away: true });
+    port.run(30_000);
+    assert_eq!(next_wake(&taken(&port)), Some(Some(60_000)), "control: coming back restarts the away delay");
+    port.run(89_999);
+    assert!(!taken(&port).iter().any(|out| matches!(out, ClientOut::CloseFeed)), "edge: one millisecond early");
+    port.run(90_000);
+    assert!(taken(&port).iter().any(|out| matches!(out, ClientOut::CloseFeed)));
+    port.post(ClientIn::Presence { away: false });
+    port.run(95_000);
+    assert_eq!(opens(&taken(&port)), vec![None]);
+}
+
+/// P-058 W12: the host's background and foreground are inputs, ordered with the rest: a paused clock names no wake for its
+/// ticks, and a resumed one names one again.
+#[test]
+fn a_paused_port_names_no_tick_wake_and_a_resumed_one_does() {
+    let schema = schema_of(vec![orbital("Main", "Note", vec![ticker_trait(ticks(QUIET_TICK)), listener_trait()])]);
+    let port = ClientPort::new(schema, "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(ClientIn::Dispatch { trait_name: "Ticker".into(), entity_id: None, event: "INIT".into(), payload: None });
+    port.post(ClientIn::Wake);
+    port.run(0);
+    let armed = next_wake(&taken(&port)).flatten();
+    assert!(armed.is_some(), "control: a running clock names its next tick");
+    port.post(ClientIn::Pause);
+    port.run(10);
+    assert_eq!(next_wake(&taken(&port)), Some(None));
+    port.post(ClientIn::Resume);
+    port.run(20);
+    assert!(next_wake(&taken(&port)).flatten().is_some());
+}
+
+/// Books with a client `Tally` that counts each `ADDED` with `count`, and an `INIT` on `InvoiceList` for a mount.
+fn books_with_tally(count: serde_json::Value) -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "books", "typeContractVersion": 1, "orbitals": [{
+            "name": "Books",
+            "entity": { "name": "Invoice", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "invoices",
+                "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "InvoiceList", "linkedEntity": "Invoice",
+                  "emits": [{ "event": "ADDED", "scope": "external" }],
+                  "stateMachine": {
+                    "states": [{ "name": "browsing", "isInitial": true }],
+                    "transitions": [
+                        { "from": "browsing", "to": "browsing", "event": "INIT", "effects": [] },
+                        { "from": "browsing", "to": "browsing", "event": "ADDED", "effects": [] },
+                        { "from": "browsing", "to": "browsing", "event": "ADD", "effects": [["persist", "create", "Invoice", {}, { "emit": { "success": "ADDED" } }]] }] } }]
+        }, {
+            "name": "Counter",
+            "entity": { "name": "Count", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "app", "type": "string" }] },
+            "traits": [
+                { "name": "Tally", "linkedEntity": "Count", "dispatch": "client",
+                  "listens": [{ "event": "ADDED", "source": { "kind": "orbital", "orbital": "Books", "trait": "InvoiceList" }, "triggers": "COUNT" }],
+                  "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "counting" }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "INIT", "effects": [] },
+                        { "from": "idle", "to": "counting", "event": "COUNT", "effects": count }] } }]
+        }]
+    }))
+    .unwrap()
+}
+
+/// Run `port` until it asks nothing more, answering the register as a host with no register route and each post with
+/// `answer`; every out, in order.
+fn answered_by(port: &ClientPort, answer: impl Fn() -> LegAnswer) -> Vec<ClientOut> {
+    let mut seen = Vec::new();
+    loop {
+        port.run(0);
+        let outs = taken(port);
+        if !outs.iter().any(|out| matches!(out, ClientOut::Register | ClientOut::Post { .. })) {
+            seen.extend(outs);
+            return seen;
+        }
+        for out in &outs {
+            match out {
+                ClientOut::Register => {
+                    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+                }
+                ClientOut::Post { ask, .. } => {
+                    port.post(ClientIn::Answer { ask: *ask, answer: answer() });
+                }
+                _ => {}
+            }
+        }
+        seen.extend(outs);
+    }
+}
+
+/// P-058 W12 (Track B's batch 2): an answer paints as it folds: its addition goes out as `folded` before the input's next
+/// post, and `done` carries only what the input added past its folds.
+#[test]
+fn a_ported_answer_paints_as_it_folds_and_done_carries_only_the_rest() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    port.post(tally_init());
+    let input = port.post(add_invoice());
+    let outs = answered_by(&port, || as_http(Ok(added_answer())));
+    let folded: Vec<&EventResponse> =
+        outs.iter().filter_map(|out| if let ClientOut::Folded { input: i, response } = out { (*i == input).then_some(response) } else { None }).collect();
+    assert_eq!(folded.len(), 1, "{outs:?}");
+    assert_eq!(folded[0].states.get("Tally").map(String::as_str), Some("counting"), "the fold's cascade is in its own out: {folded:?}");
+    let Some(ClientOut::Done { responses, .. }) = outs.iter().find(|out| matches!(out, ClientOut::Done { input: i, .. } if *i == input)) else {
+        panic!("{outs:?}");
+    };
+    assert!(responses.iter().all(|r| !r.states.contains_key("Tally")), "control: done does not paint the fold again: {responses:?}");
+    assert!(responses.last().is_some_and(|r| r.success), "{responses:?}");
+}
+
+/// P-058 W12 (Track B's batch 2): the rejections a fold surfaced close the input with it, in fold order.
+#[test]
+fn a_ported_fold_whose_listener_effect_fails_ends_its_input_with_that_rejection() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([["set", "@entity.app", ["behavior/ref", "Indigo Pioneer"]]])), "port-test").unwrap();
+    port.post(tally_init());
+    let input = port.post(add_invoice());
+    let outs = answered_by(&port, || as_http(Ok(added_answer())));
+    let Some(ClientOut::Done { rejections, .. }) = outs.iter().find(|out| matches!(out, ClientOut::Done { input: i, .. } if *i == input)) else {
+        panic!("{outs:?}");
+    };
+    let codes: Vec<_> = rejections.iter().map(|r| (r.code, r.trait_name.as_deref())).collect();
+    assert_eq!(codes, vec![(crate::effects::response::TransitionRejectionCode::EffectFailed, Some("Tally"))]);
+}
+
+#[test]
+fn control_a_clean_ported_fold_ends_its_input_with_no_rejection() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    port.post(tally_init());
+    let input = port.post(add_invoice());
+    let outs = answered_by(&port, || as_http(Ok(added_answer())));
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Done { input: i, rejections, .. } if *i == input && rejections.is_empty())), "{outs:?}");
+}
+
+/// P-058 W12 (Track B's batch 2): a mount's local paint is its own out, one entry per lifecycle event it ran, with the
+/// trait's dispatch mode.
+#[test]
+fn a_ported_mount_paints_each_seed_with_its_event_and_mode() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    let input = port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("InvoiceList", "INIT")], payload: None });
+    let outs = answered_by(&port, ok_answer);
+    let Some(ClientOut::Mounted { seeds, .. }) = outs.iter().find(|out| matches!(out, ClientOut::Mounted { input: i, .. } if *i == input)) else {
+        panic!("{outs:?}");
+    };
+    let named: Vec<_> = seeds.iter().map(|s| (s.trait_name.as_str(), s.event.as_str(), s.mode)).collect();
+    assert_eq!(named, vec![("InvoiceList", "INIT", DispatchMode::PersistedAwaited)]);
+    assert!(!outs.iter().any(|out| matches!(out, ClientOut::Local { input: i, .. } if *i == input)), "control: a mount paints as mounted only: {outs:?}");
+}
+
+/// P-058 W12 (Track B's batch 2): an input whose request failed names the orbital it was posted to.
+#[test]
+fn a_ported_input_whose_request_fails_names_its_orbital() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    let input = port.post(add_invoice());
+    let outs = answered_by(&port, || LegAnswer::Unreachable { message: "offline".into() });
+    assert!(
+        outs.iter().any(|out| matches!(out, ClientOut::Failed { input: i, orbital: Some(o), .. } if *i == input && o == "Books")),
+        "{outs:?}"
+    );
+}
+
+#[test]
+fn control_an_input_that_fails_before_any_request_names_no_orbital() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    let input = port.post(ClientIn::Dispatch { trait_name: "Nowhere".into(), entity_id: None, event: "ADD".into(), payload: None });
+    let outs = answered_by(&port, ok_answer);
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Failed { input: i, orbital: None, .. } if *i == input)), "{outs:?}");
+}
+
+fn tally_init() -> ClientIn {
+    ClientIn::Dispatch { trait_name: "Tally".into(), entity_id: None, event: "INIT".into(), payload: None }
+}
+
+/// The blocking twin of `a_ported_answer_paints_as_it_folds_and_done_carries_only_the_rest`: the same fold settles into
+/// the one response.
+#[test]
+fn a_blocking_dispatch_settles_the_fold_the_port_paints_as_it_folds() {
+    let bridge: Arc<dyn ServerBridge> = Arc::new(ScriptedBridge::new(vec![Ok(added_answer())]));
+    let kernel = ClientKernel::new(books_with_tally(serde_json::json!([])), Some(bridge)).unwrap();
+    kernel.dispatch("Tally", None, "INIT", Value::Null).unwrap();
+    let response = kernel.dispatch("InvoiceList", None, "ADD", Value::Null).unwrap();
+    assert_eq!(response.states.get("Tally").map(String::as_str), Some("counting"), "{response:?}");
+}
+
+fn enter(key: &str, traits: &[&str]) -> ClientIn {
+    ClientIn::Enter { route: None, mount_key: key.into(), traits: traits.iter().map(|t| t.to_string()).collect() }
+}
+
+fn release_posts(outs: &[ClientOut]) -> Vec<(u64, String)> {
+    outs.iter().filter_map(|out| if let ClientOut::Post { ask, orbital, .. } = out { Some((*ask, orbital.clone())) } else { None }).collect()
+}
+
+/// P-058 W12: a page entered under a new key answers the traits that left, and the port posts the legs that release them
+/// on their hosts; their answers fold nothing, and a failed one fails no input.
+#[test]
+fn a_ported_page_entered_under_a_new_key_releases_the_traits_the_old_page_held() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(enter("a", &["InvoiceList", "Tally"]));
+    port.run(0);
+    assert!(release_posts(&taken(&port)).is_empty(), "a first page releases nothing");
+    let input = port.post(enter("b", &["Tally"]));
+    port.run(0);
+    let outs = taken(&port);
+    assert!(
+        outs.iter().any(|out| matches!(out, ClientOut::Entered { input: i, left, .. } if *i == input && left == &["InvoiceList".to_string()])),
+        "{outs:?}"
+    );
+    let posts = release_posts(&outs);
+    assert_eq!(posts.iter().map(|(_, orbital)| orbital.as_str()).collect::<Vec<_>>(), ["Books"], "{outs:?}");
+    port.post(ClientIn::Answer { ask: posts[0].0, answer: LegAnswer::Unreachable { message: "offline".into() } });
+    port.run(0);
+    let after = taken(&port);
+    assert!(!after.iter().any(|out| matches!(out, ClientOut::Failed { .. } | ClientOut::Folded { .. })), "{after:?}");
+}
+
+/// P-058 W12: a page that closes posts the legs that release what it entered; a page closing after another entered
+/// leaves nothing.
+#[test]
+fn a_ported_page_that_closes_releases_its_traits() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(enter("a", &["Tally"]));
+    port.post(enter("b", &["Tally", "InvoiceList"]));
+    port.run(0);
+    taken(&port);
+    port.post(ClientIn::Leave { mount_key: Some("a".into()) });
+    port.run(0);
+    assert!(release_posts(&taken(&port)).is_empty(), "control: the page that entered first already left");
+    port.post(ClientIn::Leave { mount_key: Some("b".into()) });
+    port.run(0);
+    let mut released: Vec<String> = release_posts(&taken(&port)).into_iter().map(|(_, orbital)| orbital).collect();
+    released.sort();
+    assert_eq!(released, ["Books", "Counter"]);
+}
+
+fn bus_frame(event: &str, trait_name: &str, target: Option<&str>) -> ClientIn {
+    let mut frame = serde_json::json!({ "type": "bus", "event": event, "source": { "orbital": "Counter", "trait": trait_name } });
+    if let Some(target) = target {
+        frame["target"] = serde_json::json!(target);
+    }
+    ClientIn::FeedFrame { id: None, data: frame.to_string() }
+}
+
+fn responses_of(outs: &[ClientOut], input: u64) -> Vec<&EventResponse> {
+    outs.iter()
+        .flat_map(|out| match out {
+            ClientOut::Folded { input: i, response } if *i == input => vec![response],
+            ClientOut::Done { input: i, responses, .. } if *i == input => responses.iter().collect(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+/// P-058 step 11 (Track B's ask d): a live message of this client's own running call runs as the caller's own event while
+/// that call is still in flight, and its done names what it folded.
+#[test]
+fn a_live_message_of_the_running_call_runs_as_the_callers_event_while_the_call_is_in_flight() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    let init = port.post(tally_init());
+    let add = port.post(add_invoice());
+    port.run(0);
+    let first = taken(&port);
+    assert!(first.iter().any(|out| matches!(out, ClientOut::Post { .. })), "the call is in flight: {first:?}");
+    assert!(first.iter().any(|out| matches!(out, ClientOut::Done { input, item: None, .. } if *input == init)), "control: a dispatch's done names no frame: {first:?}");
+    let live = port.post(bus_frame("COUNT", "Tally", Some("origin")));
+    port.run(0);
+    let outs = taken(&port);
+    assert!(
+        outs.iter().any(|out| matches!(out, ClientOut::Done { input, item: Some(FeedFolded::Peer { event, target: crate::effects::LiveTarget::Origin, trait_name: Some(t) }), .. }
+            if *input == live && event == "COUNT" && t == "Tally")),
+        "{outs:?}"
+    );
+    assert!(responses_of(&outs, live).iter().any(|r| r.states.get("Tally").map(String::as_str) == Some("counting")), "{outs:?}");
+    assert!(!outs.iter().any(|out| matches!(out, ClientOut::Done { input, .. } if *input == add)), "the call is still open: {outs:?}");
+}
+
+#[test]
+fn control_a_peer_frame_of_the_same_event_reaches_listeners_only() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(tally_init());
+    port.run(0);
+    taken(&port);
+    let live = port.post(bus_frame("COUNT", "Tally", None));
+    port.run(0);
+    let outs = taken(&port);
+    assert!(
+        outs.iter().any(|out| matches!(out, ClientOut::Done { input, item: Some(FeedFolded::Peer { target: crate::effects::LiveTarget::Peers, trait_name: None, .. }), .. } if *input == live)),
+        "{outs:?}"
+    );
+    assert!(!responses_of(&outs, live).iter().any(|r| r.states.get("Tally").map(String::as_str) == Some("counting")), "{outs:?}");
+}
+
+/// P-058 step 11 (Track B's ask g): a mount whose seed's own lifecycle event failed here names that seed.
+#[test]
+fn a_ported_mount_whose_seed_fails_here_names_the_seed() {
+    let port = registered_port();
+    let input = port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("Nowhere", "INIT")], payload: None });
+    port.run(0);
+    let outs = taken(&port);
+    assert!(
+        outs.iter().any(|out| matches!(out, ClientOut::Failed { input: i, trait_name: Some(t), event: Some(e), .. } if *i == input && t == "Nowhere" && e == "INIT")),
+        "{outs:?}"
+    );
+}
+
+#[test]
+fn control_a_failed_dispatch_names_no_seed() {
+    let port = registered_port();
+    let input = port.post(ClientIn::Dispatch { trait_name: "Nowhere".into(), entity_id: None, event: "INIT".into(), payload: None });
+    port.run(0);
+    let outs = taken(&port);
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Failed { input: i, trait_name: None, event: None, .. } if *i == input)), "{outs:?}");
+}
+
+/// P-058 step 11 (Track B's ask e): a host dispatch is in view when it writes a frame a declared trait owns: the trait's
+/// own frame, its `[shared]` entity's frame, or a trait instance's state.
+#[test]
+fn a_delta_writing_a_frame_a_declared_trait_owns_is_in_view() {
+    use crate::effects::frame_delta::{FrameDelta, FrameOp};
+    let kernel = ClientKernel::new(books_with_tally(serde_json::json!([])), None).unwrap();
+    let writes = |op: FrameOp| kernel.embedded.kernel().delta_writes_declared_frame(&FrameDelta { ops: vec![op], ..Default::default() });
+    assert!(writes(FrameOp::Put { frame: "Tally".into(), fields: ValueMap::default() }));
+    assert!(writes(FrameOp::Set { frames: vec![("$shared::Count".into(), ValueMap::default())] }));
+    assert!(writes(FrameOp::State { frame: "Tally\u{1e}r1".into(), state: "counting".into() }));
+    assert!(!writes(FrameOp::Put { frame: "Elsewhere".into(), fields: ValueMap::default() }), "control");
+    assert!(!writes(FrameOp::Set { frames: vec![("$shared::Elsewhere".into(), ValueMap::default())] }), "control");
+    assert!(!writes(FrameOp::State { frame: "Elsewhere\u{1e}r1".into(), state: "x".into() }), "control");
+    assert!(!writes(FrameOp::Clear), "control: a clear writes no frame");
+}
+
+/// Track B's ask p: a fold reports the state each `state` op of the answer moved, since a host paints states only from
+/// what an out reports.
+#[test]
+fn a_folded_answer_reports_the_states_its_state_ops_moved() {
+    let folded = loaded_with(vec![crate::effects::frame_delta::FrameOp::State { frame: "Loader".into(), state: "ready".into() }]);
+    assert_eq!(folded.states.get("Loader").map(String::as_str), Some("ready"), "{folded:?}");
+}
+
+#[test]
+fn control_an_answer_with_no_state_op_reports_no_state_it_did_not_move() {
+    let folded = loaded_with(Vec::new());
+    assert!(!folded.states.contains_key("Loader"), "{folded:?}");
+}
+
+/// Track B's ask p: a host whose record is not versioned answers `states`; the states the fold adopts from them are
+/// reported too.
+#[test]
+fn a_folded_answer_reports_the_states_it_adopted_from_an_unversioned_host() {
+    let folded = loaded_by(EventResponse { success: true, states: [("Loader".to_string(), "ready".to_string())].into_iter().collect(), ..Default::default() });
+    assert_eq!(folded.states.get("Loader").map(String::as_str), Some("ready"), "{folded:?}");
+}
+
+fn loaded_with(ops: Vec<crate::effects::frame_delta::FrameOp>) -> EventResponse {
+    let frames = (!ops.is_empty()).then(|| crate::effects::frame_delta::FrameDelta { from: 0, to: 1, ops, ..Default::default() });
+    loaded_by(EventResponse { success: true, frames, ..Default::default() })
+}
+
+fn loaded_by(answer: EventResponse) -> EventResponse {
+    let port = ClientPort::new(shop_schema(), "port-test").unwrap();
+    let input = port.post(ClientIn::Dispatch { trait_name: "Lister".into(), entity_id: None, event: "LOAD".into(), payload: None });
+    let outs = answered_by(&port, || as_http(Ok(answer.clone())));
+    outs.iter()
+        .find_map(|out| if let ClientOut::Folded { input: i, response } = out { (*i == input).then(|| response.clone()) } else { None })
+        .unwrap_or_else(|| panic!("no fold: {outs:?}"))
+}
+
+fn books_in_two_locales() -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "books", "locales": ["en", "sl"], "typeContractVersion": 1, "orbitals": [{
+            "name": "Books",
+            "entity": { "name": "Invoice", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "invoices",
+                "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "InvoiceList", "linkedEntity": "Invoice",
+                  "stateMachine": {
+                    "states": [{ "name": "browsing", "isInitial": true }],
+                    "transitions": [
+                        { "from": "browsing", "to": "browsing", "event": "ADD", "effects": [["persist", "create", "Invoice", {}]] }] } }]
+        }]
+    }))
+    .unwrap()
+}
+
+fn posted_locales(outs: &[ClientOut]) -> Vec<(u64, Option<String>)> {
+    outs.iter().filter_map(|out| if let ClientOut::Post { ask, leg, .. } = out { Some((*ask, leg.locale.clone())) } else { None }).collect()
+}
+
+/// P-058 step 11 (Track B's ask h): every leg carries the page's locale in force when its input was posted; a locale
+/// change is ordered with the dispatches around it.
+#[test]
+fn a_ported_leg_carries_the_page_locale_its_input_was_posted_under() {
+    let port = ClientPort::new(books_in_two_locales(), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(add_invoice());
+    port.post(add_invoice());
+    port.post(ClientIn::ViewerLocale { locale: Some("sl".into()) });
+    port.post(add_invoice());
+    let mut locales = Vec::new();
+    port.run(0);
+    loop {
+        let posted = posted_locales(&taken(&port));
+        if posted.is_empty() {
+            break;
+        }
+        for (ask, locale) in posted {
+            locales.push(locale);
+            port.post(ClientIn::Answer { ask, answer: ok_answer() });
+        }
+        port.run(0);
+    }
+    assert_eq!(locales, vec![None, None, Some("sl".to_string())], "control: the two legs queued before the change keep the old locale");
+}
+
+#[test]
+fn edge_a_locale_the_program_does_not_declare_fails_its_input() {
+    let port = ClientPort::new(books_in_two_locales(), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    let input = port.post(ClientIn::ViewerLocale { locale: Some("fr".into()) });
+    port.run(0);
+    let outs = taken(&port);
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Failed { input: i, .. } if *i == input)), "{outs:?}");
+}
+
+/// P-058 step 11 (Track B's ask i): a host that declares it has no host gets the local paint and no post, and the input
+/// settles.
+#[test]
+fn a_port_whose_host_declares_no_host_paints_and_settles_without_posting() {
+    let port = ClientPort::new(books_schema(), "port-test").unwrap();
+    let input = port.post(add_invoice());
+    port.run(0);
+    let mut outs = taken(&port);
+    port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
+    port.run(0);
+    let later = taken(&port);
+    assert!(!later.iter().any(|out| matches!(out, ClientOut::Local { .. })), "it painted before the answer: {later:?}");
+    outs.extend(later);
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Local { input: i, .. } if *i == input)), "{outs:?}");
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Done { input: i, .. } if *i == input)), "{outs:?}");
+    assert!(!outs.iter().any(|out| matches!(out, ClientOut::Post { .. })), "{outs:?}");
+}
+
+#[test]
+fn control_no_host_answers_only_the_register() {
+    let port = registered_port();
+    port.post(add_invoice());
+    port.run(0);
+    let ask = taken(&port).into_iter().find_map(|out| if let ClientOut::Post { ask, .. } = out { Some(ask) } else { None }).unwrap();
+    port.post(ClientIn::Answer { ask, answer: LegAnswer::NoHost });
+    port.run(0);
+    let outs = taken(&port);
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Failed { .. })), "{outs:?}");
+}
+
+/// P-058 step 11 (Track B's ask j): an emit raised on the page outside any trait runs its source trait's own arm, then
+/// every other listener hears it.
+#[test]
+fn a_page_emit_runs_its_source_traits_own_arm() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(tally_init());
+    port.run(0);
+    taken(&port);
+    let source = BusEventSource { r#trait: Some("Tally".into()), ..Default::default() };
+    let input = port.post(ClientIn::Emit { event: "COUNT".into(), payload: None, source: Some(source) });
+    port.run(0);
+    let outs = taken(&port);
+    assert!(responses_of(&outs, input).iter().any(|r| r.states.get("Tally").map(String::as_str) == Some("counting")), "{outs:?}");
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Done { input: i, .. } if *i == input)), "{outs:?}");
+}
+
+#[test]
+fn control_a_page_emit_with_no_source_reaches_listeners_only() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(tally_init());
+    port.run(0);
+    taken(&port);
+    let input = port.post(ClientIn::Emit { event: "COUNT".into(), payload: None, source: None });
+    port.run(0);
+    let outs = taken(&port);
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Done { input: i, .. } if *i == input)), "{outs:?}");
+    assert!(!responses_of(&outs, input).iter().any(|r| r.states.get("Tally").map(String::as_str) == Some("counting")), "{outs:?}");
+}
+
+/// P-058 step 11 (Track B's ask k): a ported dispatch's local paint carries the hops it ran, as the legacy wire did, for
+/// the host's transition observer.
+#[test]
+fn a_ported_dispatchs_local_paint_carries_the_hops_it_ran() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    let input = port.post(tally_init());
+    port.run(0);
+    let outs = taken(&port);
+    let Some(ClientOut::Local { responses, .. }) = outs.iter().find(|out| matches!(out, ClientOut::Local { input: i, .. } if *i == input)) else {
+        panic!("{outs:?}");
+    };
+    let hops = responses[0].transitions.as_ref().expect("the local paint names its hops");
+    assert!(hops.iter().any(|hop| hop.trait_name == "Tally" && hop.event.as_deref() == Some("INIT")), "{hops:?}");
+}
+
+fn wakes(outs: &[ClientOut]) -> Vec<Option<u64>> {
+    outs.iter().filter_map(|out| if let ClientOut::NextWake { in_ms } = out { Some(*in_ms) } else { None }).collect()
+}
+
+/// P-058 step 11 (Track B's ask l): a tick of a trait not on the page never asks for a wake, and every wake names the
+/// next one, so a page's tick mounted after the clock started is woken at its beat.
+#[test]
+fn a_ported_tick_mounted_after_the_clock_started_is_woken_at_its_beat() {
+    let schema = schema_of(vec![orbital("Main", "Note", vec![ticker_trait(ticks(QUIET_TICK)), listener_trait()])]);
+    let port = ClientPort::new(schema, "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(ClientIn::Enter { route: None, mount_key: "a".into(), traits: vec!["Listener".into()] });
+    port.post(ClientIn::Wake);
+    port.run(0);
+    let before = wakes(&taken(&port));
+    assert!(!before.contains(&Some(0)), "control: a tick off the page asks for no wake now: {before:?}");
+    port.post(ClientIn::Enter { route: None, mount_key: "b".into(), traits: vec!["Ticker".into(), "Listener".into()] });
+    port.post(ClientIn::Wake);
+    port.run(0);
+    port.post(ClientIn::Wake);
+    port.run(0);
+    let named = wakes(&taken(&port));
+    assert_eq!(named.last(), Some(&Some(1_000)), "the mounted tick is named at its beat: {named:?}");
+}
+
+/// A client `Editor` whose `autosave` tick runs `effects` beside a browser-stored `Notes`.
+fn browser_store_ticker(effects: serde_json::Value) -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "App", "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Draft", "persistence": "runtime",
+                "fields": [{ "name": "id", "type": "string" }, { "name": "saved", "type": "number" }] },
+            "auxiliaryEntities": [
+                { "name": "Notes", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "notes", "browser": true,
+                  "fields": [{ "name": "id", "type": "string" }, { "name": "text", "type": "string" }] }
+            ],
+            "traits": [{
+                "name": "Editor", "linkedEntity": "Draft", "dispatch": "client",
+                "stateMachine": { "states": [{ "name": "editing", "isInitial": true }], "transitions": [] },
+                "ticks": [{ "name": "autosave", "interval": 0, "effects": effects }]
+            }]
+        }]
+    }))
+    .unwrap()
+}
+
+fn woken_posts(effects: serde_json::Value) -> Vec<(String, crate::effects::response::EventRequest)> {
+    let port = ClientPort::new(browser_store_ticker(effects), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(ClientIn::Wake);
+    port.run(0);
+    taken(&port)
+        .into_iter()
+        .filter_map(|out| if let ClientOut::Post { orbital, leg, .. } = out { Some((orbital, leg)) } else { None })
+        .collect()
+}
+
+/// P-058 step 12 (Track B's tick-browser-store): a woken tick's own write to browser-stored data is posted as its
+/// `runTick` leg, so the host that owns the store applies it; the frame used to keep the leg and the port dropped it.
+#[test]
+fn a_woken_tick_posts_its_browser_store_write_as_its_run_tick_leg() {
+    let posts = woken_posts(serde_json::json!([["persist", "create", "Notes", { "text": "x" }]]));
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    let (orbital, leg) = &posts[0];
+    assert_eq!(orbital, "Main");
+    let run_tick = leg.run_tick.as_ref().expect("a runTick leg");
+    assert_eq!((run_tick.trait_name.as_str(), run_tick.tick.as_str()), ("Editor", "autosave"));
+}
+
+#[test]
+fn control_a_woken_tick_that_writes_only_its_frame_posts_nothing() {
+    assert!(woken_posts(serde_json::json!([["set", "@entity.saved", 1]])).is_empty());
+}
+
+fn routed_program() -> OrbitalSchema {
+    let shows = |title: &str| {
+        serde_json::json!([
+            { "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": "page-header", "title": title }]] }
+        ])
+    };
+    from_json_value(&serde_json::json!({
+        "name": "App", "typeContractVersion": 1, "locales": ["en", "ar"], "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Note", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "ListTrait", "dispatch": "client", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": shows("list") } },
+                { "name": "DetailTrait", "dispatch": "client", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": shows("@payload.id") } }
+            ],
+            "pages": [
+                { "name": "ListPage", "path": "/notes", "traits": [{ "ref": "ListTrait" }] },
+                { "name": "DetailPage", "path": "/notes/:id", "traits": [{ "ref": "DetailTrait" }] },
+                { "name": "ArabicList", "path": "/ar/notes", "traits": [{ "ref": "ListTrait" }] },
+                { "name": "MissingPage", "path": "/missing", "isNotFound": true, "traits": [{ "ref": "ListTrait" }] }
+            ]
+        }]
+    }))
+    .unwrap()
+}
+
+fn routed_port() -> ClientPort {
+    let port = ClientPort::new(routed_program(), "nav-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
+    port.run(0);
+    taken(&port);
+    port
+}
+
+fn navigate(path: &str) -> ClientIn {
+    ClientIn::Navigate { path: path.into(), params: None, crumb: None, replace: None }
+}
+
+/// The page each `Page` out names, with its history step and params.
+fn pages_opened(outs: &[ClientOut]) -> Vec<(Option<String>, HistoryStep, Value)> {
+    outs.iter()
+        .filter_map(|out| if let ClientOut::Page { page, history, params, .. } = out { Some((page.clone(), *history, params.clone())) } else { None })
+        .collect()
+}
+
+fn seeds_mounted(outs: &[ClientOut]) -> Vec<String> {
+    outs.iter()
+        .filter_map(|out| if let ClientOut::Mounted { seeds, .. } = out { Some(seeds.iter().map(|seed| seed.trait_name.clone()).collect::<Vec<_>>()) } else { None })
+        .flatten()
+        .collect()
+}
+
+/// P-058 W19b-5: a port host opens pages by path; the kernel resolves the page and its params, keeps the history,
+/// enters and mounts the page, and tells the host how to move its address.
+#[test]
+fn a_ported_navigate_opens_the_page_the_kernel_resolves_and_mounts_it() {
+    let port = routed_port();
+    port.post(navigate("/notes"));
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(pages_opened(&outs), [(Some("ListPage".to_string()), HistoryStep::Replace, Value::object(ValueMap::default()))], "{outs:?}");
+    assert_eq!(seeds_mounted(&outs), ["ListTrait"], "{outs:?}");
+    port.post(navigate("/notes/42"));
+    port.run(0);
+    let outs = taken(&port);
+    let mut id = ValueMap::default();
+    id.insert("id".into(), Value::string("42"));
+    assert_eq!(pages_opened(&outs), [(Some("DetailPage".to_string()), HistoryStep::Push, Value::object(id))], "{outs:?}");
+    assert_eq!(seeds_mounted(&outs), ["DetailTrait"], "{outs:?}");
+    port.post(ClientIn::Back);
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(pages_opened(&outs), [(Some("ListPage".to_string()), HistoryStep::Back, Value::object(ValueMap::default()))], "back returns to the page left: {outs:?}");
+    assert_eq!(seeds_mounted(&outs), ["ListTrait"], "{outs:?}");
+}
+
+/// The page's params are its seeds' lifecycle payload, as a host mounting the page itself passes them.
+#[test]
+fn a_ported_navigate_mounts_the_page_with_its_params_as_the_payload() {
+    let port = ClientPort::new(routed_program(), "nav-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
+    port.post(navigate("/notes/42"));
+    port.run(0);
+    let outs = taken(&port);
+    let painted = serde_json::to_string(&outs.iter().find_map(|out| if let ClientOut::Mounted { seeds, .. } = out { Some(seeds.clone()) } else { None })).unwrap();
+    assert!(painted.contains("\"title\":\"42\""), "{painted}");
+}
+
+/// Control: the open page with the same params opens nothing; explicit params win over the route's.
+#[test]
+fn control_a_ported_navigate_to_the_open_page_opens_nothing() {
+    let port = routed_port();
+    port.post(navigate("/notes/42"));
+    port.run(0);
+    taken(&port);
+    let input = port.post(navigate("/notes/42"));
+    port.run(0);
+    let outs = taken(&port);
+    assert!(pages_opened(&outs).is_empty() && seeds_mounted(&outs).is_empty(), "{outs:?}");
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Done { input: i, .. } if *i == input)), "{outs:?}");
+    port.post(ClientIn::Navigate { path: "/notes/42".into(), params: Some(serde_json::from_value::<Value>(serde_json::json!({ "id": "7" })).unwrap()), crumb: None, replace: None });
+    port.run(0);
+    let outs = taken(&port);
+    let mut id = ValueMap::default();
+    id.insert("id".into(), Value::string("7"));
+    assert_eq!(pages_opened(&outs), [(Some("DetailPage".to_string()), HistoryStep::Push, Value::object(id))], "explicit params win: {outs:?}");
+}
+
+/// A replacing navigation to a `?query` path on the open page rewrites its address in place: one `Page` out answering a
+/// `Replace` for the same page and the whole new path, no mount; a second `?` rewrites from the page's path, not from
+/// the first query. Control: the same without `replace` opens nothing (the page and params are the open ones).
+#[test]
+fn a_replacing_query_navigation_rewrites_the_open_address_without_mounting_and_control_a_push_opens_nothing() {
+    let port = routed_port();
+    port.post(navigate("/notes/42"));
+    port.run(0);
+    taken(&port);
+    let replace = |path: &str| ClientIn::Navigate { path: path.into(), params: None, crumb: None, replace: Some(true) };
+    let paths = |outs: &[ClientOut]| -> Vec<(String, HistoryStep)> {
+        outs.iter().filter_map(|out| if let ClientOut::Page { path, history, .. } = out { Some((path.clone(), *history)) } else { None }).collect()
+    };
+    port.post(ClientIn::Navigate { path: "?open=task:7".into(), params: None, crumb: None, replace: None });
+    port.run(0);
+    let outs = taken(&port);
+    assert!(pages_opened(&outs).is_empty() && seeds_mounted(&outs).is_empty(), "control: {outs:?}");
+    port.post(replace("?open=task:7"));
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(paths(&outs), [("/notes/42?open=task:7".to_string(), HistoryStep::Replace)], "{outs:?}");
+    assert_eq!(pages_opened(&outs)[0].0.as_deref(), Some("DetailPage"), "{outs:?}");
+    assert!(seeds_mounted(&outs).is_empty(), "no mount, so no new INIT: {outs:?}");
+    port.post(replace("?tab=b"));
+    port.run(0);
+    assert_eq!(paths(&taken(&port)), [("/notes/42?tab=b".to_string(), HistoryStep::Replace)]);
+    port.post(replace("?"));
+    port.run(0);
+    assert_eq!(paths(&taken(&port)), [("/notes/42".to_string(), HistoryStep::Replace)], "an empty `?` removes the query");
+}
+
+/// A `?` path with no page open has no path to take: the input fails. Control: a replace to another path of another page
+/// still opens that page and mounts it.
+#[test]
+fn a_query_navigation_with_no_page_open_fails_and_control_a_replace_to_another_page_mounts_it() {
+    let port = routed_port();
+    let input = port.post(ClientIn::Navigate { path: "?open=1".into(), params: None, crumb: None, replace: Some(true) });
+    port.run(0);
+    let outs = taken(&port);
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Failed { input: i, .. } if *i == input)), "{outs:?}");
+    port.post(ClientIn::Navigate { path: "/notes".into(), params: None, crumb: None, replace: Some(true) });
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(pages_opened(&outs).len(), 1, "{outs:?}");
+    assert_eq!(seeds_mounted(&outs), ["ListTrait"], "{outs:?}");
+}
+
+/// Edge: an unmatched path opens the declared not-found page; an address the host moved itself asks no address
+/// change; back with no page before fails its input.
+#[test]
+fn edge_a_ported_unmatched_path_opens_the_not_found_page_and_back_with_no_history_fails() {
+    let port = routed_port();
+    let input = port.post(ClientIn::Back);
+    port.run(0);
+    let outs = taken(&port);
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Failed { input: i, .. } if *i == input)), "{outs:?}");
+    port.post(navigate("/nowhere"));
+    port.run(0);
+    let outs = taken(&port);
+    assert!(
+        outs.iter().any(|out| matches!(out, ClientOut::Page { page: Some(page), not_found: true, .. } if page == "MissingPage")),
+        "{outs:?}"
+    );
+    port.post(ClientIn::Location { path: "/notes".into() });
+    port.run(0);
+    assert_eq!(pages_opened(&taken(&port)), [(Some("ListPage".to_string()), HistoryStep::Keep, Value::object(ValueMap::default()))]);
+}
+
+/// The route's locale is followed when a page opens (the native `navigating_sets_the_viewer_locale_from_the_route`).
+#[test]
+fn a_ported_navigate_follows_the_routes_locale() {
+    let port = routed_port();
+    port.post(navigate("/ar/notes"));
+    port.run(0);
+    taken(&port);
+    assert_eq!(port.kernel().effective_locale().as_deref(), Some("ar"));
+}
+
+/// The start page is the kernel's: with no `[initial]` page, the first route page.
+#[test]
+fn a_ported_start_opens_the_programs_first_page() {
+    let port = routed_port();
+    port.post(ClientIn::Start);
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(pages_opened(&outs), [(Some("ListPage".to_string()), HistoryStep::Replace, Value::object(ValueMap::default()))], "{outs:?}");
+    assert_eq!(seeds_mounted(&outs), ["ListTrait"], "{outs:?}");
+}
+
+fn two_orbital_port() -> ClientPort {
+    let shows = |title: &str| {
+        serde_json::json!([
+            { "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": "page-header", "title": title }]] }
+        ])
+    };
+    let client_trait = |name: &str| {
+        serde_json::json!({ "name": name, "dispatch": "client", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": shows(name) } })
+    };
+    let entity = |name: &str| serde_json::json!({ "name": name, "fields": [{ "name": "id", "type": "string" }] });
+    let program = from_json_value(&serde_json::json!({
+        "name": "App", "typeContractVersion": 1, "orbitals": [
+            {
+                "name": "Main", "entity": entity("Note"), "traits": [client_trait("MainTrait")],
+                "pages": [{ "name": "ListPage", "path": "/notes", "traits": [{ "ref": "MainTrait" }] }]
+            },
+            {
+                "name": "Other", "entity": entity("Thing"), "traits": [client_trait("OtherTrait")],
+                "pages": [
+                    { "name": "OtherFirst", "path": "/other-a", "traits": [{ "ref": "OtherTrait" }] },
+                    { "name": "OtherInitial", "path": "/other-b", "isInitial": true, "traits": [{ "ref": "OtherTrait" }] }
+                ]
+            }
+        ]
+    }))
+    .unwrap();
+    let port = ClientPort::new(program, "orbital-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
+    port.run(0);
+    taken(&port);
+    port
+}
+
+/// An orbital opens on its own first page by the rule `Start` uses for the program; an unknown orbital fails the input.
+#[test]
+fn a_ported_open_orbital_opens_that_orbitals_initial_page_else_its_first() {
+    let port = two_orbital_port();
+    port.post(ClientIn::OpenOrbital { orbital: "Other".into() });
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(pages_opened(&outs), [(Some("OtherInitial".to_string()), HistoryStep::Replace, Value::object(ValueMap::default()))], "the first page opened replaces the host's entry: {outs:?}");
+    assert_eq!(seeds_mounted(&outs), ["OtherTrait"], "{outs:?}");
+    port.post(ClientIn::OpenOrbital { orbital: "Main".into() });
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(pages_opened(&outs).into_iter().map(|(page, step, _)| (page, step)).collect::<Vec<_>>(), [(Some("ListPage".to_string()), HistoryStep::Push)], "a later orbital pushes: {outs:?}");
+    let input = port.post(ClientIn::OpenOrbital { orbital: "Nope".into() });
+    port.run(0);
+    let outs = taken(&port);
+    assert!(pages_opened(&outs).is_empty() && outs.iter().any(|o| matches!(o, ClientOut::Failed { input: i, .. } if *i == input)), "{outs:?}");
+}
+
+/// A changed viewer enters the open page again as a new mount, keeping the address; control: with no page open it
+/// opens nothing.
+#[test]
+fn a_ported_viewer_change_mounts_the_open_page_again() {
+    let port = routed_port();
+    let input = port.post(ClientIn::ViewerChanged);
+    port.run(0);
+    let outs = taken(&port);
+    assert!(pages_opened(&outs).is_empty() && outs.iter().any(|out| matches!(out, ClientOut::Done { input: i, .. } if *i == input)), "{outs:?}");
+    port.post(navigate("/notes"));
+    port.run(0);
+    taken(&port);
+    port.post(ClientIn::ViewerChanged);
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(pages_opened(&outs), [(Some("ListPage".to_string()), HistoryStep::Keep, Value::object(ValueMap::default()))], "{outs:?}");
+    assert_eq!(seeds_mounted(&outs), ["ListTrait"], "the page runs from the top: {outs:?}");
+}
+
+/// G-ORB-668 (EXEC-DIST-18): a persona switch or an ended session changes the viewer; the page it enters again runs its
+/// `INIT` with the params the page was mounted with, as on its first mount.
+#[test]
+fn g_orb_668_a_ported_viewer_change_mounts_a_parameterised_page_again_with_its_params() {
+    let port = routed_port();
+    port.post(navigate("/notes/42"));
+    port.run(0);
+    taken(&port);
+    port.post(ClientIn::ViewerChanged);
+    port.run(0);
+    let outs = taken(&port);
+    let mut id = ValueMap::default();
+    id.insert("id".into(), Value::string("42"));
+    assert_eq!(pages_opened(&outs), [(Some("DetailPage".to_string()), HistoryStep::Keep, Value::object(id))], "{outs:?}");
+    let painted = serde_json::to_string(&outs.iter().find_map(|out| if let ClientOut::Mounted { seeds, .. } = out { Some(seeds.clone()) } else { None })).unwrap();
+    assert!(painted.contains("\"title\":\"42\""), "the second INIT carries the route params: {painted}");
+}
+
+/// The host's own sign-in route is no program page: the port names it so, mounts nothing, and back leaves it.
+#[test]
+fn a_ported_navigate_to_the_host_sign_in_route_names_the_hosts_screen() {
+    let port = routed_port();
+    port.post(navigate("/notes"));
+    port.run(0);
+    taken(&port);
+    port.post(navigate("/login"));
+    port.run(0);
+    let outs = taken(&port);
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Page { host_sign_in: true, page: None, history: HistoryStep::Push, .. })), "{outs:?}");
+    assert!(seeds_mounted(&outs).is_empty(), "{outs:?}");
+    port.post(ClientIn::Back);
+    port.run(0);
+    assert_eq!(pages_opened(&taken(&port)), [(Some("ListPage".to_string()), HistoryStep::Back, Value::object(ValueMap::default()))]);
+}
+
+fn lazy_routed_port() -> ClientPort {
+    let mut program = serde_json::to_value(routed_program()).unwrap();
+    program["lazyPages"] = serde_json::json!([{ "path": "/late", "orbital": "Late", "orbRef": "lazy/Late.orb", "traits": [{ "name": "LateTrait", "dispatchMode": "hybridClientOnly" }] }]);
+    let port = ClientPort::new(from_json_value(&program).unwrap(), "nav-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
+    port.run(0);
+    taken(&port);
+    port
+}
+
+fn late_program_text() -> String {
+    serde_json::json!({
+        "name": "Late", "typeContractVersion": 1, "orbitals": [{
+            "name": "Late",
+            "entity": { "name": "Memo", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "LateTrait", "dispatch": "client", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                { "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": "page-header", "title": "late" }]] }
+            ] } }],
+            "pages": [{ "name": "LatePage", "path": "/late", "traits": [{ "ref": "LateTrait" }] }]
+        }]
+    })
+    .to_string()
+}
+
+/// A page whose program is lazy and whose host reads files asynchronously: the port asks the host to read the file,
+/// opens nothing until it answers, then loads the program and opens and mounts the page.
+#[test]
+fn a_ported_navigate_to_a_lazy_page_asks_the_host_to_read_it_then_opens_it() {
+    let port = lazy_routed_port();
+    port.post(navigate("/late"));
+    port.run(0);
+    let outs = taken(&port);
+    let ask = outs.iter().find_map(|out| if let ClientOut::ReadLazy { ask, file } = out { Some((*ask, file.clone())) } else { None });
+    let (ask, file) = ask.unwrap_or_else(|| panic!("the port asks for the lazy file: {outs:?} pending {:?}", port.kernel().embedded.kernel().lazy_pending()));
+    assert_eq!(file, "lazy/Late.orb");
+    assert!(pages_opened(&outs).is_empty(), "nothing opens before the program is read: {outs:?}");
+    port.post(ClientIn::LazyRead { ask, answer: LazyAnswer::Read { text: late_program_text() } });
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(pages_opened(&outs), [(Some("LatePage".to_string()), HistoryStep::Replace, Value::object(ValueMap::default()))], "{outs:?}");
+    assert_eq!(seeds_mounted(&outs), ["LateTrait"], "{outs:?}");
+    port.post(navigate("/notes"));
+    port.run(0);
+    taken(&port);
+    port.post(navigate("/late"));
+    port.run(0);
+    let outs = taken(&port);
+    assert!(!outs.iter().any(|out| matches!(out, ClientOut::ReadLazy { .. })), "a loaded program is read once: {outs:?}");
+    assert_eq!(pages_opened(&outs).len(), 1, "{outs:?}");
+}
+
+/// Edge: a lazy file the host could not read fails the navigation by name and opens nothing; control: an eager page
+/// asks for no file.
+#[test]
+fn edge_an_unreadable_lazy_file_fails_the_navigation_and_an_eager_page_asks_for_none() {
+    let port = lazy_routed_port();
+    let input = port.post(navigate("/late"));
+    port.run(0);
+    let ask = taken(&port).iter().find_map(|out| if let ClientOut::ReadLazy { ask, .. } = out { Some(*ask) } else { None }).unwrap();
+    port.post(ClientIn::LazyRead { ask, answer: LazyAnswer::Unreadable { message: "404".into() } });
+    port.run(0);
+    let outs = taken(&port);
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Failed { input: i, message, .. } if *i == input && message.contains("/late") && message.contains("404"))), "{outs:?}");
+    assert!(pages_opened(&outs).is_empty(), "{outs:?}");
+    port.post(navigate("/notes"));
+    port.run(0);
+    let outs = taken(&port);
+    assert!(!outs.iter().any(|out| matches!(out, ClientOut::ReadLazy { .. })) && pages_opened(&outs).len() == 1, "{outs:?}");
+}
+
+/// The page opened names the traits of the page left that no longer run, so the host clears their paint; control: the
+/// first page opened leaves none.
+#[test]
+fn a_ported_page_names_the_traits_its_predecessor_left() {
+    let port = routed_port();
+    port.post(navigate("/notes"));
+    port.run(0);
+    let first = taken(&port);
+    assert!(first.iter().any(|out| matches!(out, ClientOut::Page { left, .. } if left.is_empty())), "{first:?}");
+    port.post(navigate("/notes/7"));
+    port.run(0);
+    let outs = taken(&port);
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Page { left, .. } if left == &["ListTrait".to_string()])), "{outs:?}");
+}
+
+fn trail_of(outs: &[ClientOut]) -> Option<Vec<(String, String)>> {
+    outs.iter().rev().find_map(|out| match out {
+        ClientOut::Page { trail, .. } | ClientOut::Trail { trail, .. } => Some(trail.iter().map(|c| (c.href.clone(), c.label.clone())).collect()),
+        _ => None,
+    })
+}
+
+fn pairs(entries: &[(&str, &str)]) -> Vec<(String, String)> {
+    entries.iter().map(|(h, l)| (h.to_string(), l.to_string())).collect()
+}
+
+/// EXEC-NAV-1: the port keeps each orbital's trail: a deep link starts from the page's declared ancestors, a crumbed navigate names
+/// its entry, and `navigate-back` opens the entry before the last, popping the history when it is the page left.
+#[test]
+fn a_ported_trail_starts_from_the_ancestors_and_navigate_back_follows_it() {
+    let port = routed_port();
+    port.post(navigate("/notes/42"));
+    port.run(0);
+    assert_eq!(trail_of(&taken(&port)), Some(pairs(&[("/notes", "ListPage"), ("/notes/42", "DetailPage")])));
+    port.post(ClientIn::NavigateBack);
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(pages_opened(&outs), [(Some("ListPage".to_string()), HistoryStep::Push, Value::object(ValueMap::default()))], "{outs:?}");
+    assert_eq!(trail_of(&outs), Some(pairs(&[("/notes", "ListPage")])));
+    port.post(ClientIn::Navigate { path: "/notes/7".into(), params: None, crumb: Some("Groceries".into()), replace: None });
+    port.run(0);
+    assert_eq!(trail_of(&taken(&port)), Some(pairs(&[("/notes", "ListPage"), ("/notes/7", "Groceries")])));
+    port.post(ClientIn::NavigateBack);
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(pages_opened(&outs).first().map(|(_, step, _)| *step), Some(HistoryStep::Back), "the page left is popped: {outs:?}");
+}
+
+/// The open page relabels its entry, the shell's navigation items label the entries that have no label of their own,
+/// and a later start takes the kept trails; edge: `navigate-back` from a trail's first page opens nothing.
+#[test]
+fn a_ported_trail_takes_labels_and_kept_trails_and_edge_back_from_the_root_opens_nothing() {
+    let port = routed_port();
+    port.post(navigate("/notes"));
+    port.run(0);
+    taken(&port);
+    port.post(ClientIn::NavigateBack);
+    port.run(0);
+    assert!(pages_opened(&taken(&port)).is_empty());
+    port.post(navigate("/notes/42"));
+    port.run(0);
+    taken(&port);
+    port.post(ClientIn::NavLabel { label: "Shopping".into() });
+    port.post(ClientIn::NavItems { items: vec![NavItem { href: "/notes".into(), label: "All notes".into() }] });
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(trail_of(&outs), Some(pairs(&[("/notes", "All notes"), ("/notes/42", "Shopping")])));
+    let kept = outs.iter().rev().find_map(|out| if let ClientOut::KeepTrails { trails } = out { Some(trails.clone()) } else { None }).expect("trails kept");
+
+    let next = routed_port();
+    next.post(ClientIn::Kept { identity: None, locale: None, trails: Some(kept), unread: None });
+    next.post(navigate("/notes/42"));
+    next.run(0);
+    assert_eq!(trail_of(&taken(&next)), Some(pairs(&[("/notes", "ListPage"), ("/notes/42", "Shopping")])), "kept labels return; item labels are the shell's to send again");
+}
+
+fn gated_port() -> ClientPort {
+    let mut program = serde_json::to_value(routed_program()).unwrap();
+    program["site"] = serde_json::json!({ "signIn": "/notes" });
+    program["orbitals"][0]["pages"].as_array_mut().unwrap().push(serde_json::json!({ "name": "Vault", "path": "/vault", "access": "authenticated", "traits": [{ "ref": "DetailTrait" }] }));
+    let port = ClientPort::new(from_json_value(&program).unwrap(), "gate-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
+    port.run(0);
+    taken(&port);
+    port
+}
+
+fn verdicts(outs: &[ClientOut]) -> Vec<(Option<String>, &'static str)> {
+    use crate::kernel::page_circuit::PageAccessVerdict as V;
+    outs.iter()
+        .filter_map(|out| match out {
+            ClientOut::Page { page, access, .. } => Some((page.clone(), match access { V::Admitted { .. } => "admitted", V::Denied { .. } => "denied", V::Pending => "pending" })),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A client kernel decides an `access: authenticated` page from whether its host holds a credential: until the host
+/// says, the page is pending and mounts nothing; a held credential opens it where it waits.
+#[test]
+fn a_ported_gated_page_waits_for_the_hosts_credential_then_opens() {
+    use crate::kernel::page_circuit::HostCredential;
+    let port = gated_port();
+    port.post(navigate("/vault"));
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(verdicts(&outs), [(Some("Vault".to_string()), "pending")]);
+    assert!(seeds_mounted(&outs).is_empty(), "{outs:?}");
+    port.post(ClientIn::Credential { credential: HostCredential::Held });
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(verdicts(&outs), [(Some("Vault".to_string()), "admitted")]);
+    assert_eq!(seeds_mounted(&outs), ["DetailTrait"]);
+    port.post(ClientIn::Credential { credential: HostCredential::Held });
+    port.run(0);
+    assert!(verdicts(&taken(&port)).is_empty(), "control: an unchanged credential opens nothing");
+}
+
+/// Edge: a host that holds no credential has the gated page denied and its declared sign-in page opened instead.
+#[test]
+fn edge_a_ported_gated_page_with_no_credential_opens_the_sign_in_page() {
+    use crate::kernel::page_circuit::HostCredential;
+    let port = gated_port();
+    port.post(ClientIn::Credential { credential: HostCredential::Absent });
+    port.post(navigate("/vault"));
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(verdicts(&outs), [(Some("Vault".to_string()), "denied"), (Some("ListPage".to_string()), "admitted")]);
+    assert_eq!(seeds_mounted(&outs), ["ListTrait"]);
+    let return_to = Value::object([("returnTo".to_string().into(), Value::string("/vault"))].into_iter().collect::<ValueMap>());
+    assert_eq!(pages_opened(&outs)[1].2, return_to, "the sign-in page reads the path to return to");
+}
+
+/// A gated address the host shows is replaced by the sign-in page's; control: a navigation to it pushes the sign-in page.
+#[test]
+fn a_ported_gated_address_is_replaced_by_the_sign_in_page_and_control_a_navigation_pushes_it() {
+    use crate::kernel::page_circuit::HostCredential;
+    let steps = |posted: ClientIn| {
+        let port = gated_port();
+        port.post(ClientIn::Credential { credential: HostCredential::Absent });
+        port.post(posted);
+        port.run(0);
+        pages_opened(&taken(&port)).into_iter().map(|(page, step, _)| (page, step)).collect::<Vec<_>>()
+    };
+    assert_eq!(steps(ClientIn::Location { path: "/vault".into() }), [(Some("Vault".to_string()), HistoryStep::Keep), (Some("ListPage".to_string()), HistoryStep::Replace)]);
+    assert_eq!(steps(navigate("/vault")), [(Some("Vault".to_string()), HistoryStep::Keep), (Some("ListPage".to_string()), HistoryStep::Replace)], "the first page opened replaces the host's entry");
+}
+
+/// When the declared sign-in is the host's own route, the host's screen is named with the path to return to.
+#[test]
+fn edge_a_ported_gated_page_whose_sign_in_is_the_hosts_route_names_it_with_the_return_path() {
+    use crate::kernel::page_circuit::HostCredential;
+    let mut program = serde_json::to_value(routed_program()).unwrap();
+    program["site"] = serde_json::json!({ "signIn": orbital_core_base::schema::types::HOST_SIGN_IN_ROUTE });
+    program["orbitals"][0]["pages"].as_array_mut().unwrap().push(serde_json::json!({ "name": "Vault", "path": "/vault", "access": "authenticated", "traits": [{ "ref": "DetailTrait" }] }));
+    let port = ClientPort::new(from_json_value(&program).unwrap(), "host-sign-in-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
+    port.post(ClientIn::Credential { credential: HostCredential::Absent });
+    port.post(navigate("/vault"));
+    port.run(0);
+    let outs = taken(&port);
+    let named = outs.iter().find_map(|out| match out {
+        ClientOut::Page { host_sign_in: true, params, .. } => Some(params.clone()),
+        _ => None,
+    });
+    assert_eq!(named, Some(Value::object([("returnTo".to_string().into(), Value::string("/vault"))].into_iter().collect::<ValueMap>())), "{outs:?}");
+    assert!(seeds_mounted(&outs).is_empty(), "{outs:?}");
+}
+
+/// A host that signs in without leaving the app (native) says the credential is held while its own sign-in screen is
+/// open: the port opens the page the viewer was sent from, replacing the screen. Control: an absent credential there
+/// keeps the screen.
+#[test]
+fn a_held_credential_on_the_hosts_sign_in_screen_opens_the_return_path() {
+    use crate::kernel::page_circuit::HostCredential;
+    let signed_out = || {
+        let mut program = serde_json::to_value(routed_program()).unwrap();
+        program["site"] = serde_json::json!({ "signIn": orbital_core_base::schema::types::HOST_SIGN_IN_ROUTE });
+        program["orbitals"][0]["pages"].as_array_mut().unwrap().push(serde_json::json!({ "name": "Vault", "path": "/vault", "access": "authenticated", "traits": [{ "ref": "DetailTrait" }] }));
+        let port = ClientPort::new(from_json_value(&program).unwrap(), "host-sign-in-return").unwrap();
+        port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
+        port.post(ClientIn::Credential { credential: HostCredential::Absent });
+        port.post(navigate("/vault"));
+        port.run(0);
+        taken(&port);
+        port
+    };
+    let port = signed_out();
+    port.post(ClientIn::Credential { credential: HostCredential::Held });
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(pages_opened(&outs).into_iter().map(|(page, step, _)| (page, step)).collect::<Vec<_>>(), [(Some("Vault".to_string()), HistoryStep::Replace)], "{outs:?}");
+    assert_eq!(seeds_mounted(&outs), ["DetailTrait"]);
+    let port = signed_out();
+    port.post(ClientIn::Credential { credential: HostCredential::Absent });
+    port.run(0);
+    assert!(pages_opened(&taken(&port)).is_empty(), "control: still signed out, the screen stays");
+}
+
+/// While the host restores a stored sign-in, a page that declares no access waits too, so it never mounts as anonymous
+/// and again as the viewer; control: a page declared `access: public` opens at once.
+#[test]
+fn a_ported_page_with_no_access_waits_while_the_host_restores_and_control_a_public_page_does_not() {
+    use crate::kernel::page_circuit::HostCredential;
+    let mut program = serde_json::to_value(routed_program()).unwrap();
+    program["orbitals"][0]["pages"].as_array_mut().unwrap().push(serde_json::json!({ "name": "Open", "path": "/open", "access": "public", "traits": [{ "ref": "DetailTrait" }] }));
+    let restoring = || {
+        let port = ClientPort::new(from_json_value(&program).unwrap(), "restore-test").unwrap();
+        port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
+        port.post(ClientIn::Credential { credential: HostCredential::Restoring });
+        port.run(0);
+        taken(&port);
+        port
+    };
+    let port = restoring();
+    port.post(navigate("/notes"));
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(verdicts(&outs), [(Some("ListPage".to_string()), "pending")]);
+    assert!(seeds_mounted(&outs).is_empty(), "{outs:?}");
+    port.post(ClientIn::Credential { credential: HostCredential::Absent });
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(verdicts(&outs), [(Some("ListPage".to_string()), "admitted")]);
+    assert_eq!(seeds_mounted(&outs), ["ListTrait"]);
+    let port = restoring();
+    port.post(navigate("/open"));
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(verdicts(&outs), [(Some("Open".to_string()), "admitted")]);
+}
+
+/// A navigation to the open path with new params mounts the page again with them (its seeds read the new payload);
+/// control: the same params in another order open nothing.
+#[test]
+fn a_ported_navigation_with_new_params_on_the_open_path_mounts_again_and_control_equal_params_do_not() {
+    let port = routed_port();
+    let with = |pairs: &[(&str, &str)]| ClientIn::Navigate {
+        path: "/notes".into(),
+        params: Some(Value::object(pairs.iter().map(|(k, v)| (k.to_string().into(), Value::string(*v))).collect::<ValueMap>())),
+        crumb: None,
+        replace: None,
+    };
+    port.post(with(&[("tab", "x"), ("id", "a")]));
+    port.run(0);
+    assert_eq!(seeds_mounted(&taken(&port)), ["ListTrait"]);
+    port.post(with(&[("id", "a"), ("tab", "x")]));
+    port.run(0);
+    assert!(seeds_mounted(&taken(&port)).is_empty(), "equal params are the open page");
+    port.post(with(&[("id", "b"), ("tab", "x")]));
+    port.run(0);
+    assert_eq!(seeds_mounted(&taken(&port)), ["ListTrait"], "new params mount the page again");
+}
+
+/// A prefetch asks for a lazy page's file once however often it comes, and the navigation that follows finds the page
+/// loaded and reads nothing; control: a prefetch of a loaded page asks for nothing.
+#[test]
+fn a_ported_prefetch_reads_a_lazy_page_once_and_the_navigation_reads_nothing_and_control_a_loaded_page_asks_nothing() {
+    let port = lazy_routed_port();
+    port.post(ClientIn::Prefetch { path: "/notes".into() });
+    port.run(0);
+    assert!(!taken(&port).iter().any(|out| matches!(out, ClientOut::ReadLazy { .. })), "control: a loaded page asks for nothing");
+    port.post(ClientIn::Prefetch { path: "/late".into() });
+    port.post(ClientIn::Prefetch { path: "/late".into() });
+    port.run(0);
+    let outs = taken(&port);
+    let asks: Vec<u64> = outs.iter().filter_map(|out| if let ClientOut::ReadLazy { ask, .. } = out { Some(*ask) } else { None }).collect();
+    assert_eq!(asks.len(), 1, "{outs:?}");
+    assert!(pages_opened(&outs).is_empty(), "a prefetch opens nothing: {outs:?}");
+    port.post(ClientIn::LazyRead { ask: asks[0], answer: LazyAnswer::Read { text: late_program_text() } });
+    port.run(0);
+    taken(&port);
+    port.post(navigate("/late"));
+    port.run(0);
+    let outs = taken(&port);
+    assert!(!outs.iter().any(|out| matches!(out, ClientOut::ReadLazy { .. })), "{outs:?}");
+    assert_eq!(pages_opened(&outs).len(), 1, "{outs:?}");
+}
+
+struct RegisterCountingBridge {
+    registers: Mutex<u32>,
+}
+impl ServerBridge for RegisterCountingBridge {
+    fn register(&self, _schema: &OrbitalSchema) -> Result<crate::client::bridge::HostTopology, BridgeError> {
+        *self.registers.lock() += 1;
+        Ok(crate::client::bridge::HostTopology::CarriesCircuitState)
+    }
+    fn send_event_with_options(&self, _: &str, _: &str, _: Option<&str>, _: Option<&str>, _: Value) -> Result<EventResponse, BridgeError> {
+        Ok(EventResponse { success: true, ..Default::default() })
+    }
+}
+
+/// P-058 W19b-5: a native host drives the port through [`PortDriver`]: the program registers on the host's bridge once,
+/// however many pages open, and the host paints the pages the port opens from its outs; control: a driver with no bridge
+/// registers nowhere and opens the same pages.
+#[test]
+fn a_driven_port_registers_on_its_bridge_once_and_control_a_driver_with_no_bridge_opens_the_pages_alone() {
+    let bridge = Arc::new(RegisterCountingBridge { registers: Mutex::new(0) });
+    let driver = PortDriver::new(routed_program(), "driver-test", Some(bridge.clone() as Arc<dyn ServerBridge>), None).unwrap();
+    let opened = |driver: &PortDriver| {
+        driver.post(navigate("/notes"));
+        driver.post(navigate("/notes/42"));
+        let outs = driver.run_blocking(0);
+        assert_eq!(seeds_mounted(&outs), ["ListTrait", "DetailTrait"], "{outs:?}");
+        pages_opened(&outs).into_iter().map(|(page, ..)| page).collect::<Vec<_>>()
+    };
+    let pages = [Some("ListPage".to_string()), Some("DetailPage".to_string())];
+    assert_eq!(opened(&driver), pages);
+    assert_eq!(*bridge.registers.lock(), 1);
+    assert_eq!(opened(&PortDriver::new(routed_program(), "driver-test", None, None).unwrap()), pages);
+}
+
+/// Edge: a driven host with no lazy source fails a navigation to a lazy page by name and opens nothing.
+#[test]
+fn edge_a_driven_port_with_no_lazy_source_fails_a_lazy_page_by_name() {
+    let mut program = serde_json::to_value(routed_program()).unwrap();
+    program["lazyPages"] = serde_json::json!([{ "path": "/late", "orbital": "Late", "orbRef": "lazy/Late.orb", "traits": [{ "name": "LateTrait", "dispatchMode": "hybridClientOnly" }] }]);
+    let driver = PortDriver::new(from_json_value(&program).unwrap(), "driver-test", None, None).unwrap();
+    driver.post(navigate("/late"));
+    let outs = driver.run_blocking(0);
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Failed { message, .. } if message.contains("lazy/Late.orb"))), "{outs:?}");
+    assert!(pages_opened(&outs).is_empty(), "{outs:?}");
+}
+
+/// EXEC-CONC-2 analogue for the client port: a post waits for the register answer while a later local input runs, and
+/// once the answer is in the later input's job runs ahead of the earlier post.
+#[test]
+fn a_post_input_before_the_register_answer_waits_and_a_later_local_input_runs_first() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    let add = port.post(add_invoice());
+    port.run(0);
+    let mut outs = taken(&port);
+    let init = port.post(tally_init());
+    port.run(0);
+    outs.extend(taken(&port));
+    assert!(!outs.iter().any(|out| matches!(out, ClientOut::Post { .. })), "nothing posts before the register answer: {outs:?}");
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.run(0);
+    outs.extend(taken(&port));
+    let at = |wanted: &dyn Fn(&ClientOut) -> bool| outs.iter().position(wanted);
+    let local = at(&|out| matches!(out, ClientOut::Local { input, .. } if *input == init)).expect("the later input paints");
+    let done = at(&|out| matches!(out, ClientOut::Done { input, .. } if *input == init)).expect("the later input settles");
+    let post = at(&|out| matches!(out, ClientOut::Post { .. })).expect("the earlier post goes once registered");
+    assert!(local < post && done < post, "the later local input ran first: {outs:?}");
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Local { input, .. } if *input == add)), "{outs:?}");
+}
+
+/// EXEC-CONC-1 analogue for the client port: a dispatch behind an older open flight keeps its place while a later
+/// arrival that waits for no flight runs, and goes once the older one settles.
+#[test]
+fn an_input_behind_an_older_open_flight_keeps_its_place_ahead_of_later_arrivals() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    let first = port.post(add_invoice());
+    let second = port.post(add_invoice());
+    let init = port.post(tally_init());
+    port.run(0);
+    let outs = taken(&port);
+    let asks: Vec<u64> = outs.iter().filter_map(|out| if let ClientOut::Post { ask, .. } = out { Some(*ask) } else { None }).collect();
+    assert_eq!(asks.len(), 1, "only the oldest flight's leg is out: {outs:?}");
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Done { input, .. } if *input == init)), "the later arrival ran: {outs:?}");
+    port.post(ClientIn::Answer { ask: asks[0], answer: ok_answer() });
+    port.run(0);
+    let after = taken(&port);
+    let done = after.iter().position(|out| matches!(out, ClientOut::Done { input, .. } if *input == first)).expect("the first settles");
+    let post = after.iter().position(|out| matches!(out, ClientOut::Post { .. })).expect("the second goes after it");
+    assert!(done < post, "{after:?}");
+    assert!(!after.iter().any(|out| matches!(out, ClientOut::Done { input, .. } if *input == second)), "{after:?}");
+}
+
+fn posted_asks(outs: &[ClientOut]) -> Vec<u64> {
+    outs.iter().filter_map(|out| if let ClientOut::Post { ask, .. } = out { Some(*ask) } else { None }).collect()
+}
+
+fn done_at(outs: &[ClientOut], input: u64) -> Option<usize> {
+    outs.iter().position(|out| matches!(out, ClientOut::Done { input: i, .. } if *i == input))
+}
+
+/// EXEC-CONC-8 on the port (D2): the later dispatch's leg is not out while the earlier flight is open, so its answer
+/// cannot arrive first; it settles after the earlier one, and the host orders nothing.
+#[test]
+fn a_later_flights_answer_posted_first_folds_after_the_earlier_one_through_the_port() {
+    let port = registered_port();
+    let first = port.post(add_invoice());
+    let second = port.post(add_invoice());
+    port.run(0);
+    let outs = taken(&port);
+    let asks = posted_asks(&outs);
+    assert_eq!(asks.len(), 1, "only the earlier flight's leg is out: {outs:?}");
+    assert!(done_at(&outs, second).is_none(), "{outs:?}");
+    port.post(ClientIn::Answer { ask: asks[0], answer: ok_answer() });
+    port.run(0);
+    let after = taken(&port);
+    let done = done_at(&after, first).expect("the earlier flight settles first");
+    let post = after.iter().position(|out| matches!(out, ClientOut::Post { .. })).expect("then the later flight's leg goes");
+    assert!(done < post && done_at(&after, second).is_none(), "{after:?}");
+}
+
+#[test]
+fn answers_in_dispatch_order_fold_at_once() {
+    let port = registered_port();
+    let first = port.post(add_invoice());
+    let second = port.post(add_invoice());
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        port.run(0);
+        let outs = taken(&port);
+        for ask in posted_asks(&outs) {
+            port.post(ClientIn::Answer { ask, answer: ok_answer() });
+        }
+        seen.extend(outs);
+    }
+    port.run(0);
+    seen.extend(taken(&port));
+    let first_done = done_at(&seen, first).expect("the first settles");
+    let second_done = done_at(&seen, second).expect("the second settles");
+    assert!(first_done < second_done, "{seen:?}");
+    assert!(!seen.iter().any(|out| matches!(out, ClientOut::Failed { .. })), "{seen:?}");
+}
+
+#[test]
+fn a_flight_the_host_abandons_frees_the_ones_behind_it() {
+    let port = registered_port();
+    let first = port.post(add_invoice());
+    let second = port.post(add_invoice());
+    port.run(0);
+    let asks = posted_asks(&taken(&port));
+    port.post(ClientIn::Answer { ask: asks[0], answer: LegAnswer::Unreachable { message: "offline".into() } });
+    port.run(0);
+    let after = taken(&port);
+    assert!(after.iter().any(|out| matches!(out, ClientOut::Failed { input, .. } if *input == first)), "{after:?}");
+    assert_eq!(posted_asks(&after).len(), 1, "the later flight's leg goes: {after:?}");
+    assert!(done_at(&after, second).is_none(), "{after:?}");
+}
+
+#[test]
+fn a_flight_of_no_legs_opens_no_flight() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    let init = port.post(tally_init());
+    port.run(0);
+    let outs = taken(&port);
+    assert!(done_at(&outs, init).is_some(), "{outs:?}");
+    assert!(posted_asks(&outs).is_empty(), "{outs:?}");
+    assert!(!port.kernel().embedded.end_flight(0), "no flight was opened for it");
+}
+
+fn self_listening_port() -> ClientPort {
+    let schema: OrbitalSchema = from_json_value(&serde_json::json!({
+        "name": "app", "typeContractVersion": 1, "orbitals": [{
+            "name": "O",
+            "entity": { "name": "E", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "Caller", "linkedEntity": "E", "dispatch": "client", "emits": [{ "event": "PROGRESS" }],
+                  "listens": [{ "event": "PROGRESS", "triggers": "PROGRESS", "source": { "kind": "trait", "trait": "Caller" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "once" }, { "name": "twice" }],
+                      "transitions": [
+                          { "from": "idle", "to": "once", "event": "PROGRESS", "effects": [] },
+                          { "from": "once", "to": "twice", "event": "PROGRESS", "effects": [] }] } },
+                { "name": "Watcher", "linkedEntity": "E", "dispatch": "client",
+                  "listens": [{ "event": "PROGRESS", "triggers": "SEEN", "source": { "kind": "trait", "trait": "Caller" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "seen" }],
+                      "transitions": [{ "from": "idle", "to": "seen", "event": "SEEN", "effects": [] }] } }
+            ]
+        }]
+    }))
+    .unwrap();
+    let port = ClientPort::new(schema, "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port
+}
+
+fn caller_progress_frame(target: Option<&str>) -> ClientIn {
+    let mut frame = serde_json::json!({ "type": "bus", "event": "PROGRESS", "source": { "orbital": "O", "trait": "Caller" } });
+    if let Some(target) = target {
+        frame["target"] = serde_json::json!(target);
+    }
+    ClientIn::FeedFrame { id: None, data: frame.to_string() }
+}
+
+fn state_of(port: &ClientPort, trait_name: &str) -> String {
+    port.kernel().embedded.get_state(trait_name, None)
+}
+
+/// A live message of the running call runs the caller's own arm once and does not run a self-listening caller a second
+/// time through its own listener route; every other listener hears it.
+#[test]
+fn an_origin_frame_does_not_run_a_self_listening_caller_a_second_time() {
+    let port = self_listening_port();
+    port.post(caller_progress_frame(Some("origin")));
+    port.run(0);
+    taken(&port);
+    assert_eq!(state_of(&port, "Caller"), "once");
+    assert_eq!(state_of(&port, "Watcher"), "seen");
+}
+
+#[test]
+fn control_a_peer_frame_after_the_callers_own_arm_ran_runs_the_self_route_again() {
+    let port = self_listening_port();
+    port.post(ClientIn::Dispatch { trait_name: "Caller".into(), entity_id: None, event: "PROGRESS".into(), payload: None });
+    port.run(0);
+    taken(&port);
+    assert_eq!(state_of(&port, "Caller"), "once");
+    port.post(caller_progress_frame(None));
+    port.run(0);
+    taken(&port);
+    assert_eq!(state_of(&port, "Caller"), "twice", "the double run the origin delivery removes");
+    assert_eq!(state_of(&port, "Watcher"), "seen");
+}
+
+fn guest_stage_schema() -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "Session", "linkedEntity": "Run",
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "transitions": [
+                          { "from": "idle", "to": "idle", "event": "INIT", "effects": [["fetch", "Run", {}]] },
+                          { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["persist", "create", "Run", {}]] }
+                      ] } },
+                { "name": "Stage", "dispatch": "client",
+                  "listens": [{ "event": "PAINTS", "triggers": "PAINTS", "source": { "kind": "trait", "trait": "Session" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "shown" }],
+                      "transitions": [
+                          { "from": "idle", "to": "idle", "event": "INIT" },
+                          { "from": "idle", "to": "idle", "event": "PAINTS", "effects": [["emit", "SHOWN", {}]] },
+                          { "from": "idle", "to": "shown", "event": "SHOWN", "effects": [["render-ui", "main", { "type": "typography", "content": "guest" }]] }
+                      ] } }
+            ]
+        }]
+    }))
+    .unwrap()
+}
+
+#[test]
+fn a_server_emit_heard_by_a_client_trait_paints_in_the_same_settle() {
+    use orbital_core_base::bus_event::{BusEventSource, EmittedEvent};
+    let answer = EventResponse {
+        success: true,
+        emitted_events: vec![EmittedEvent {
+            event: "PAINTS".to_string(),
+            payload: None,
+            source: Some(BusEventSource { r#trait: Some("Session".to_string()), orbital: Some("Main".to_string()), ..Default::default() }),
+        }],
+        ..Default::default()
+    };
+    let bridge = Arc::new(ScriptedBridge::new(vec![Ok(answer)]));
+    let kernel = ClientKernel::new(guest_stage_schema(), Some(bridge.clone() as Arc<dyn ServerBridge>)).unwrap();
+    kernel.dispatch("Stage", None, "INIT", Value::Null).unwrap();
+    let begun = kernel.begin("Session", None, "OPEN", Value::Null).unwrap();
+    let delta = kernel.settle(&begun).unwrap();
+    assert_eq!(bridge.calls.lock().len(), 1);
+    assert_eq!(delta.states.get("Stage"), Some(&"shown".to_string()), "states: {:?}", delta.states);
+    let painted = delta.client_effects_by_trait.as_ref().is_some_and(|by| by.iter().any(|t| t.trait_name == "Stage"));
+    assert!(painted, "Stage's render-ui comes back in this settle: {:?}", delta.client_effects_by_trait);
+}
+
+#[test]
+fn a_server_emit_heard_by_a_client_trait_paints_in_the_ports_fold_for_that_dispatch() {
+    use orbital_core_base::bus_event::{BusEventSource, EmittedEvent};
+    let port = ClientPort::new(guest_stage_schema(), "port-test").unwrap();
+    port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("Session", "INIT"), seed("Stage", "INIT")], payload: None });
+    answered_by(&port, || as_http(Ok(EventResponse { success: true, ..Default::default() })));
+    let input = port.post(ClientIn::Dispatch { trait_name: "Session".into(), entity_id: None, event: "OPEN".into(), payload: None });
+    let outs = answered_by(&port, || {
+        as_http(Ok(EventResponse {
+            success: true,
+            emitted_events: vec![EmittedEvent {
+                event: "PAINTS".to_string(),
+                payload: None,
+                source: Some(BusEventSource { r#trait: Some("Session".to_string()), orbital: Some("Main".to_string()), ..Default::default() }),
+            }],
+            ..Default::default()
+        }))
+    });
+    let painted = outs.iter().any(|out| match out {
+        ClientOut::Folded { input: i, response } if *i == input => {
+            response.client_effects_by_trait.as_ref().is_some_and(|by| by.iter().any(|t| t.trait_name == "Stage"))
+        }
+        _ => false,
+    });
+    assert!(painted, "Stage paints in the fold of the dispatch that brought PAINTS: {outs:#?}");
+}
+
+#[test]
+fn a_server_emit_in_a_mount_answer_paints_the_client_listener_in_that_mount() {
+    use orbital_core_base::bus_event::{BusEventSource, EmittedEvent};
+    let port = ClientPort::new(guest_stage_schema(), "port-test").unwrap();
+    let input = port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("Session", "INIT"), seed("Stage", "INIT")], payload: None });
+    let outs = answered_by(&port, || {
+        as_http(Ok(EventResponse {
+            success: true,
+            emitted_events: vec![EmittedEvent {
+                event: "PAINTS".to_string(),
+                payload: None,
+                source: Some(BusEventSource { r#trait: Some("Session".to_string()), orbital: Some("Main".to_string()), ..Default::default() }),
+            }],
+            ..Default::default()
+        }))
+    });
+    let painted = outs.iter().any(|out| match out {
+        ClientOut::Folded { input: i, response } if *i == input => {
+            response.client_effects_by_trait.as_ref().is_some_and(|by| by.iter().any(|t| t.trait_name == "Stage" && t.event.as_deref() == Some("SHOWN")))
+        }
+        _ => false,
+    });
+    assert!(painted, "Stage paints SHOWN in the mount's fold: {outs:#?}");
+}
+
+/// `Host` (server) is pushed a dispatch that emits KICK; `Opener` (client) hears it, paints, and emits GO; `Session`
+/// (server) hears GO and owes the host a leg, whose answer emits PAINTS; `Stage` (client) hears PAINTS and paints.
+fn pushed_cascade_schema() -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "Host", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }, { "from": "idle", "to": "idle", "event": "PUSHED", "effects": [["emit", "KICK", {}]] }] } },
+                { "name": "Opener", "dispatch": "client",
+                  "listens": [{ "event": "KICK", "triggers": "KICK", "source": { "kind": "trait", "trait": "Host" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "opening" }],
+                      "transitions": [
+                          { "from": "idle", "to": "idle", "event": "INIT" },
+                          { "from": "idle", "to": "opening", "event": "KICK", "effects": [["render-ui", "main", { "type": "typography", "content": "opening" }], ["emit", "GO", {}]] }
+                      ] } },
+                { "name": "Session", "linkedEntity": "Run",
+                  "listens": [{ "event": "GO", "triggers": "GO", "source": { "kind": "trait", "trait": "Opener" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }, { "from": "idle", "to": "idle", "event": "GO", "effects": [["persist", "create", "Run", {}]] }] } },
+                { "name": "Stage", "dispatch": "client",
+                  "listens": [{ "event": "PAINTS", "triggers": "PAINTS", "source": { "kind": "trait", "trait": "Session" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "shown" }],
+                      "transitions": [
+                          { "from": "idle", "to": "idle", "event": "INIT" },
+                          { "from": "idle", "to": "shown", "event": "PAINTS", "effects": [["render-ui", "main", { "type": "typography", "content": "guest" }]] }
+                      ] } }
+            ]
+        }]
+    }))
+    .unwrap()
+}
+
+fn painted_in_order(outs: &[ClientOut], input: u64) -> Vec<String> {
+    let mut seen = Vec::new();
+    for out in outs {
+        let responses: Vec<&EventResponse> = match out {
+            ClientOut::Folded { input: i, response } if *i == input => vec![response],
+            ClientOut::Done { input: i, responses, .. } if *i == input => responses.iter().collect(),
+            _ => continue,
+        };
+        for response in responses {
+            for effect in response.client_effects_by_trait.iter().flatten() {
+                seen.push(effect.trait_name.clone());
+            }
+        }
+    }
+    seen
+}
+
+/// A live frame's own fold is handed out before the folds of the legs it owed: what painted first in the kernel paints
+/// first on the host, so a later fold is never overwritten by the earlier one.
+#[test]
+fn a_live_frames_own_fold_is_handed_out_before_the_folds_of_the_legs_it_owed() {
+    use orbital_core_base::bus_event::{BusEventSource, EmittedEvent};
+    let port = ClientPort::new(pushed_cascade_schema(), "port-test").unwrap();
+    port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("Opener", "INIT"), seed("Stage", "INIT")], payload: None });
+    answered_by(&port, || as_http(Ok(EventResponse { success: true, ..Default::default() })));
+    let frame = serde_json::json!({
+        "type": "dispatch",
+        "orbitalName": "Main",
+        "request": { "event": "PUSHED", "targetTrait": "Host" },
+        "response": { "success": true, "transitioned": true, "states": { "Host": "idle" },
+            "emittedEvents": [{ "event": "KICK", "source": { "trait": "Host", "orbital": "Main" } }] }
+    });
+    let input = port.post(ClientIn::FeedFrame { id: None, data: frame.to_string() });
+    let outs = answered_by(&port, || {
+        as_http(Ok(EventResponse {
+            success: true,
+            emitted_events: vec![EmittedEvent {
+                event: "PAINTS".to_string(),
+                payload: None,
+                source: Some(BusEventSource { r#trait: Some("Session".to_string()), orbital: Some("Main".to_string()), ..Default::default() }),
+            }],
+            ..Default::default()
+        }))
+    });
+    assert_eq!(painted_in_order(&outs, input), ["Opener", "Stage"], "{outs:#?}");
 }

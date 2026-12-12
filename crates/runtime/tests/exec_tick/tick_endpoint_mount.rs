@@ -77,3 +77,53 @@ fn control_a_route_trait_s_tick_waits_for_a_client_and_a_trait_on_no_page_never_
     server.mount_client("tab", "Main", vec!["Routed".to_string()]);
     assert_eq!(emitted(&server, "Routed"), ["Routed_PULSE"]);
 }
+
+// P-058 step 11 W7, one clock: the server names how long its host may sleep; a pass at that instant fires the tick, and a
+// pass before it fires nothing.
+#[test]
+fn the_server_names_the_instant_its_next_tick_pass_fires() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    assert_eq!(server.next_wake_in_ms(0), Some(0), "an uncaptured tick asks for a pass now");
+    server.tick_pass(0);
+    assert_eq!(server.next_wake_in_ms(4), Some(6));
+    assert!(server.tick_pass(9).is_empty(), "a pass before the named instant fired a tick");
+    let woke: Vec<String> = server.tick_pass(10).into_values().flatten().map(|t| t.trait_name).collect();
+    assert_eq!(woke, ["Booted"]);
+}
+
+// P-058 step 11 W8: a host on the port only wakes the kernel at the instant it named; the kernel fires the due tick
+// itself and the host takes its reply and the next instant.
+#[test]
+fn a_wake_on_the_port_fires_the_due_tick_and_names_the_next_instant() {
+    use orbital_core_runtime::embed::host_port::{HostPort, Origin, PortIn, PortOut};
+    let port = HostPort::new(EmbeddedServer::new(schema()).unwrap());
+    port.post(PortIn::Wake, 0);
+    std::iter::from_fn(|| port.take()).for_each(drop);
+    port.post(PortIn::Wake, 10);
+    let out: Vec<PortOut> = std::iter::from_fn(|| port.take()).collect();
+    let [PortOut::Reply { origin: Origin::Tick { orbital, trait_name, tick }, result: Ok(response), .. }, PortOut::NextWake { in_ms: Some(10) }] = out.as_slice() else {
+        panic!("one tick reply, then the next instant: {out:?}");
+    };
+    assert_eq!((orbital.as_str(), trait_name.as_str(), tick.as_str()), ("Main", "Booted", "beat"));
+    assert_eq!(response.emitted_events.iter().map(|e| e.event.as_str()).collect::<Vec<_>>(), ["Booted_PULSE"]);
+}
+
+// Control: a wake before the named instant fires nothing.
+#[test]
+fn control_a_wake_before_the_named_instant_fires_nothing() {
+    use orbital_core_runtime::embed::host_port::{HostPort, PortIn, PortOut};
+    let port = HostPort::new(EmbeddedServer::new(schema()).unwrap());
+    port.post(PortIn::Wake, 0);
+    std::iter::from_fn(|| port.take()).for_each(drop);
+    port.post(PortIn::Wake, 4);
+    let out: Vec<PortOut> = std::iter::from_fn(|| port.take()).collect();
+    assert!(matches!(out.as_slice(), [PortOut::NextWake { in_ms: Some(6) }]), "{out:?}");
+}
+
+// Control: a paused clock with no deadline armed names no instant: the host sleeps until told otherwise.
+#[test]
+fn control_a_paused_server_names_no_wake() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    server.tick_pause();
+    assert_eq!(server.next_wake_in_ms(0), None);
+}

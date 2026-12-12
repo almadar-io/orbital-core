@@ -887,14 +887,13 @@ fn test_dispatch_mode_client_is_client_only_whatever_the_entity() {
 }
 
 #[test]
-fn test_dispatch_mode_optimistic_is_declared() {
-    let entity = OirEntity::new("Draft");
-    let mut t = OirTrait::new("Edit");
-    t.dispatch = Some(crate::schema::types::DispatchMode::Optimistic);
-    assert_eq!(
-        t.dispatch_mode(Some(&entity), &crate::runs_on::Residence::none()),
-        OirDispatchMode::RuntimeOptimistic
-    );
+fn test_oir_trait_optimistic_dispatch_is_refused_and_client_accepted() {
+    let refused = from_json_str::<OirTrait>(r#"{"name":"Edit","dispatch":"optimistic"}"#).unwrap_err().to_string();
+    assert!(refused.contains("`[optimistic]` retired (P-071)"), "{refused}");
+    let mut value = serde_json::to_value(OirTrait::new("Edit")).unwrap();
+    value["dispatch"] = serde_json::json!("client");
+    let accepted: OirTrait = serde_json::from_value(value).unwrap();
+    assert_eq!(accepted.dispatch, Some(crate::schema::types::DispatchMode::Client));
 }
 
 #[test]

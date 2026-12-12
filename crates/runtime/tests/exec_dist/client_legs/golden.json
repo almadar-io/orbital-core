@@ -1,0 +1,1553 @@
+{
+  "bench-current-server-copy": {
+    "carrying": {
+      "client": {
+        "Gate": "open",
+        "Page": "ready",
+        "Workflow": "running"
+      },
+      "steps": [
+        {
+          "posted": [
+            {
+              "answer": {
+                "states": {
+                  "Gate": "open",
+                  "Page": "ready",
+                  "Workflow": "running"
+                },
+                "success": true
+              },
+              "orbital": "Bench",
+              "request": {
+                "clientId": "tab",
+                "event": "INIT",
+                "framesProtocol": 2,
+                "mount": [
+                  {
+                    "event": "INIT",
+                    "trait": "Gate"
+                  },
+                  {
+                    "event": "INIT",
+                    "trait": "Workflow"
+                  }
+                ],
+                "payload": {
+                  "_awaitingInit": [
+                    "Gate",
+                    "Workflow"
+                  ]
+                },
+                "residence": "server"
+              }
+            }
+          ]
+        },
+        {
+          "host": {
+            "skipped": "a host that carries no circuit state holds no session to run a completion in (EXEC-DIST-5)"
+          },
+          "posted": []
+        },
+        {
+          "posted": [
+            {
+              "answer": {
+                "states": {
+                  "Gate": "open",
+                  "Page": "ready",
+                  "Workflow": "running"
+                },
+                "success": true
+              },
+              "orbital": "Bench",
+              "request": {
+                "clientId": "tab",
+                "delivery": {
+                  "event": "BENCH_APPROVE",
+                  "payload": {},
+                  "source": {
+                    "orbital": "Bench",
+                    "trait": "Page"
+                  }
+                },
+                "event": "APPROVE",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Page",
+                "targetTrait": "Gate",
+                "traits": [
+                  {
+                    "event": "APPROVE",
+                    "from": "open",
+                    "trait": "Gate"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "stateful": {
+      "client": {
+        "Gate": "open",
+        "Page": "ready",
+        "Workflow": "approved"
+      },
+      "steps": [
+        {
+          "posted": [
+            {
+              "answer": {
+                "states": {
+                  "Gate": "open",
+                  "Page": "ready",
+                  "Workflow": "running"
+                },
+                "success": true
+              },
+              "orbital": "Bench",
+              "request": {
+                "clientId": "tab",
+                "event": "INIT",
+                "framesProtocol": 2,
+                "mount": [
+                  {
+                    "event": "INIT",
+                    "trait": "Gate"
+                  },
+                  {
+                    "event": "INIT",
+                    "trait": "Workflow"
+                  }
+                ],
+                "payload": {
+                  "_awaitingInit": [
+                    "Gate",
+                    "Workflow"
+                  ]
+                },
+                "residence": "server"
+              }
+            }
+          ]
+        },
+        {
+          "host": {
+            "answer": {
+              "states": {
+                "Gate": "open",
+                "Page": "ready",
+                "Workflow": "awaitingApproval"
+              },
+              "success": true
+            },
+            "orbital": "Bench",
+            "request": {
+              "clientId": "tab",
+              "event": "MODEL_DONE",
+              "targetTrait": "Workflow"
+            }
+          },
+          "posted": []
+        },
+        {
+          "posted": [
+            {
+              "answer": {
+                "states": {
+                  "Gate": "open",
+                  "Page": "ready",
+                  "Workflow": "approved"
+                },
+                "success": true
+              },
+              "orbital": "Bench",
+              "request": {
+                "clientId": "tab",
+                "delivery": {
+                  "event": "BENCH_APPROVE",
+                  "payload": {},
+                  "source": {
+                    "orbital": "Bench",
+                    "trait": "Page"
+                  }
+                },
+                "event": "APPROVE",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Page",
+                "targetTrait": "Gate",
+                "traits": [
+                  {
+                    "event": "APPROVE",
+                    "from": "open",
+                    "trait": "Gate"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "bench-stale-server-copy": {
+    "carrying": {
+      "client": {
+        "Gate": "open",
+        "Page": "ready",
+        "Workflow": "running"
+      },
+      "steps": [
+        {
+          "posted": [
+            {
+              "answer": {
+                "states": {
+                  "Gate": "open",
+                  "Page": "ready",
+                  "Workflow": "running"
+                },
+                "success": true
+              },
+              "orbital": "Bench",
+              "request": {
+                "clientId": "tab",
+                "event": "INIT",
+                "framesProtocol": 2,
+                "mount": [
+                  {
+                    "event": "INIT",
+                    "trait": "Gate"
+                  },
+                  {
+                    "event": "INIT",
+                    "trait": "Workflow"
+                  }
+                ],
+                "payload": {
+                  "_awaitingInit": [
+                    "Gate",
+                    "Workflow"
+                  ]
+                },
+                "residence": "server"
+              }
+            }
+          ]
+        },
+        {
+          "host": {
+            "skipped": "a host that carries no circuit state holds no session to run a completion in (EXEC-DIST-5)"
+          },
+          "posted": []
+        },
+        {
+          "posted": [
+            {
+              "answer": {
+                "states": {
+                  "Gate": "open",
+                  "Page": "ready",
+                  "Workflow": "running"
+                },
+                "success": true
+              },
+              "orbital": "Bench",
+              "request": {
+                "clientId": "tab",
+                "delivery": {
+                  "event": "BENCH_APPROVE",
+                  "payload": {},
+                  "source": {
+                    "orbital": "Bench",
+                    "trait": "Page"
+                  }
+                },
+                "event": "APPROVE",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Page",
+                "targetTrait": "Gate",
+                "traits": [
+                  {
+                    "event": "APPROVE",
+                    "from": "open",
+                    "trait": "Gate"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "stateful": {
+      "client": {
+        "Gate": "open",
+        "Page": "ready",
+        "Workflow": "approved"
+      },
+      "steps": [
+        {
+          "posted": [
+            {
+              "answer": {
+                "states": {
+                  "Gate": "open",
+                  "Page": "ready",
+                  "Workflow": "running"
+                },
+                "success": true
+              },
+              "orbital": "Bench",
+              "request": {
+                "clientId": "tab",
+                "event": "INIT",
+                "framesProtocol": 2,
+                "mount": [
+                  {
+                    "event": "INIT",
+                    "trait": "Gate"
+                  },
+                  {
+                    "event": "INIT",
+                    "trait": "Workflow"
+                  }
+                ],
+                "payload": {
+                  "_awaitingInit": [
+                    "Gate",
+                    "Workflow"
+                  ]
+                },
+                "residence": "server"
+              }
+            }
+          ]
+        },
+        {
+          "host": {
+            "answer": {
+              "states": {
+                "Gate": "open",
+                "Page": "ready",
+                "Workflow": "awaitingApproval"
+              },
+              "success": true
+            },
+            "orbital": "Bench",
+            "request": {
+              "clientId": "tab",
+              "event": "MODEL_DONE",
+              "targetTrait": "Workflow"
+            }
+          },
+          "posted": []
+        },
+        {
+          "posted": [
+            {
+              "answer": {
+                "states": {
+                  "Gate": "open",
+                  "Page": "ready",
+                  "Workflow": "approved"
+                },
+                "success": true
+              },
+              "orbital": "Bench",
+              "request": {
+                "clientId": "tab",
+                "delivery": {
+                  "event": "BENCH_APPROVE",
+                  "payload": {},
+                  "source": {
+                    "orbital": "Bench",
+                    "trait": "Page"
+                  }
+                },
+                "event": "APPROVE",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Page",
+                "targetTrait": "Gate",
+                "traits": [
+                  {
+                    "event": "APPROVE",
+                    "from": "open",
+                    "trait": "Gate"
+                  }
+                ]
+              }
+            },
+            {
+              "answer": {
+                "states": {},
+                "success": true
+              },
+              "orbital": "Bench",
+              "request": {
+                "clientId": "tab",
+                "event": "$FRAMES",
+                "framesProtocol": 2,
+                "framesSince": 1
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "notes-listener-retarget": {
+    "carrying": {
+      "client": {
+        "Browse": "browsing",
+        "NoteEdit": "ready"
+      },
+      "steps": [
+        {
+          "posted": [
+            {
+              "orbital": "Main",
+              "refused": true,
+              "request": {
+                "clientId": "tab",
+                "delivery": {
+                  "event": "EDIT",
+                  "payload": {
+                    "id": "n1"
+                  },
+                  "source": {
+                    "orbital": "Main",
+                    "trait": "Browse"
+                  }
+                },
+                "event": "NOTE_EDIT",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": [],
+                  "noteId": "n1"
+                },
+                "residence": "server",
+                "sourceTrait": "Browse",
+                "targetTrait": "NoteEdit"
+              }
+            },
+            {
+              "answer": {
+                "states": {},
+                "success": true
+              },
+              "orbital": "Main",
+              "request": {
+                "clientId": "tab",
+                "event": "$MOUNT",
+                "framesProtocol": 2,
+                "mount": []
+              }
+            },
+            {
+              "answer": {
+                "states": {
+                  "Browse": "browsing",
+                  "NoteEdit": "ready"
+                },
+                "success": true
+              },
+              "orbital": "Main",
+              "request": {
+                "clientId": "tab",
+                "delivery": {
+                  "event": "EDIT",
+                  "payload": {
+                    "id": "n1"
+                  },
+                  "source": {
+                    "orbital": "Main",
+                    "trait": "Browse"
+                  }
+                },
+                "event": "NOTE_EDIT",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": [],
+                  "noteId": "n1"
+                },
+                "residence": "server",
+                "sourceTrait": "Browse",
+                "targetTrait": "NoteEdit"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "stateful": {
+      "client": {
+        "Browse": "browsing",
+        "NoteEdit": "ready"
+      },
+      "steps": [
+        {
+          "posted": [
+            {
+              "orbital": "Main",
+              "refused": true,
+              "request": {
+                "clientId": "tab",
+                "delivery": {
+                  "event": "EDIT",
+                  "payload": {
+                    "id": "n1"
+                  },
+                  "source": {
+                    "orbital": "Main",
+                    "trait": "Browse"
+                  }
+                },
+                "event": "NOTE_EDIT",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": [],
+                  "noteId": "n1"
+                },
+                "residence": "server",
+                "sourceTrait": "Browse",
+                "targetTrait": "NoteEdit"
+              }
+            },
+            {
+              "answer": {
+                "states": {},
+                "success": true
+              },
+              "orbital": "Main",
+              "request": {
+                "clientId": "tab",
+                "event": "$MOUNT",
+                "framesProtocol": 2,
+                "mount": []
+              }
+            },
+            {
+              "answer": {
+                "states": {
+                  "Browse": "browsing",
+                  "NoteEdit": "ready"
+                },
+                "success": true
+              },
+              "orbital": "Main",
+              "request": {
+                "clientId": "tab",
+                "delivery": {
+                  "event": "EDIT",
+                  "payload": {
+                    "id": "n1"
+                  },
+                  "source": {
+                    "orbital": "Main",
+                    "trait": "Browse"
+                  }
+                },
+                "event": "NOTE_EDIT",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": [],
+                  "noteId": "n1"
+                },
+                "residence": "server",
+                "sourceTrait": "Browse",
+                "targetTrait": "NoteEdit"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "pager-fold-follow-on": {
+    "carrying": {
+      "client": {
+        "Fetcher": "idle",
+        "Pager": "idle"
+      },
+      "steps": [
+        {
+          "posted": [
+            {
+              "answer": {
+                "states": {
+                  "Fetcher": "idle",
+                  "Pager": "idle"
+                },
+                "success": true
+              },
+              "orbital": "Board",
+              "request": {
+                "clientId": "tab",
+                "delivery": {
+                  "event": "ASK",
+                  "payloadFromRequest": true,
+                  "source": {
+                    "orbital": "Board",
+                    "trait": "Pager"
+                  }
+                },
+                "event": "LOAD",
+                "framesProtocol": 2,
+                "payload": {
+                  "page": 2
+                },
+                "residence": "server",
+                "sourceTrait": "Pager",
+                "targetTrait": "Fetcher"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "stateful": {
+      "client": {
+        "Fetcher": "idle",
+        "Pager": "idle"
+      },
+      "steps": [
+        {
+          "posted": [
+            {
+              "answer": {
+                "states": {
+                  "Fetcher": "idle",
+                  "Pager": "idle"
+                },
+                "success": true
+              },
+              "orbital": "Board",
+              "request": {
+                "clientId": "tab",
+                "delivery": {
+                  "event": "ASK",
+                  "payloadFromRequest": true,
+                  "source": {
+                    "orbital": "Board",
+                    "trait": "Pager"
+                  }
+                },
+                "event": "LOAD",
+                "framesProtocol": 2,
+                "payload": {
+                  "page": 2
+                },
+                "residence": "server",
+                "sourceTrait": "Pager",
+                "targetTrait": "Fetcher"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "push-frames-gap-resync": {
+    "carrying": {
+      "client": {
+        "Fetcher": "",
+        "Pager": ""
+      },
+      "steps": [
+        {
+          "posted": [
+            {
+              "orbital": "Board",
+              "refused": true,
+              "request": {
+                "clientId": "tab",
+                "event": "$FRAMES",
+                "framesProtocol": 2,
+                "framesSince": 0
+              }
+            },
+            {
+              "answer": {
+                "states": {},
+                "success": true
+              },
+              "orbital": "Board",
+              "request": {
+                "clientId": "tab",
+                "event": "$MOUNT",
+                "framesProtocol": 2,
+                "mount": []
+              }
+            },
+            {
+              "answer": {
+                "states": {},
+                "success": true
+              },
+              "orbital": "Board",
+              "request": {
+                "clientId": "tab",
+                "event": "$FRAMES",
+                "framesProtocol": 2,
+                "framesSince": 0
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "stateful": {
+      "client": {
+        "Fetcher": "",
+        "Pager": ""
+      },
+      "steps": [
+        {
+          "posted": [
+            {
+              "orbital": "Board",
+              "refused": true,
+              "request": {
+                "clientId": "tab",
+                "event": "$FRAMES",
+                "framesProtocol": 2,
+                "framesSince": 0
+              }
+            },
+            {
+              "answer": {
+                "states": {},
+                "success": true
+              },
+              "orbital": "Board",
+              "request": {
+                "clientId": "tab",
+                "event": "$MOUNT",
+                "framesProtocol": 2,
+                "mount": []
+              }
+            },
+            {
+              "answer": {
+                "states": {},
+                "success": true
+              },
+              "orbital": "Board",
+              "request": {
+                "clientId": "tab",
+                "event": "$FRAMES",
+                "framesProtocol": 2,
+                "framesSince": 0
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "setup-browser-draft-and-run-button": {
+    "carrying": {
+      "client": {
+        "Fit": "measuring",
+        "Page": "resting"
+      },
+      "steps": [
+        {
+          "posted": [
+            {
+              "orbital": "Setup",
+              "refused": true,
+              "request": {
+                "clientId": "tab",
+                "event": "CHECK",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "browser",
+                "sourceTrait": "Page",
+                "targetTrait": "Page",
+                "traits": [
+                  {
+                    "event": "CHECK",
+                    "from": "resting",
+                    "trait": "Page"
+                  }
+                ]
+              }
+            },
+            {
+              "answer": {
+                "states": {},
+                "success": true
+              },
+              "orbital": "Setup",
+              "request": {
+                "clientId": "tab",
+                "event": "$MOUNT",
+                "framesProtocol": 2,
+                "mount": []
+              }
+            },
+            {
+              "answer": {
+                "states": {
+                  "Fit": "measuring",
+                  "Page": "resting"
+                },
+                "success": true
+              },
+              "orbital": "Setup",
+              "request": {
+                "clientId": "tab",
+                "event": "CHECK",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "browser",
+                "sourceTrait": "Page",
+                "targetTrait": "Page",
+                "traits": [
+                  {
+                    "event": "CHECK",
+                    "from": "resting",
+                    "trait": "Page"
+                  }
+                ]
+              }
+            },
+            {
+              "answer": {
+                "states": {
+                  "Fit": "measuring",
+                  "Page": "resting"
+                },
+                "success": true
+              },
+              "orbital": "Setup",
+              "request": {
+                "clientId": "tab",
+                "delivery": {
+                  "event": "MODEL_FIT",
+                  "payload": {},
+                  "source": {
+                    "orbital": "Setup",
+                    "trait": "Page"
+                  }
+                },
+                "event": "MEASURE",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Page",
+                "targetTrait": "Fit"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "stateful": {
+      "client": {
+        "Fit": "measuring",
+        "Page": "resting"
+      },
+      "steps": [
+        {
+          "posted": [
+            {
+              "orbital": "Setup",
+              "refused": true,
+              "request": {
+                "clientId": "tab",
+                "event": "CHECK",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "browser",
+                "sourceTrait": "Page",
+                "targetTrait": "Page",
+                "traits": [
+                  {
+                    "event": "CHECK",
+                    "from": "resting",
+                    "trait": "Page"
+                  }
+                ]
+              }
+            },
+            {
+              "answer": {
+                "states": {},
+                "success": true
+              },
+              "orbital": "Setup",
+              "request": {
+                "clientId": "tab",
+                "event": "$MOUNT",
+                "framesProtocol": 2,
+                "mount": []
+              }
+            },
+            {
+              "answer": {
+                "states": {
+                  "Fit": "measuring",
+                  "Page": "resting"
+                },
+                "success": true
+              },
+              "orbital": "Setup",
+              "request": {
+                "clientId": "tab",
+                "event": "CHECK",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "browser",
+                "sourceTrait": "Page",
+                "targetTrait": "Page",
+                "traits": [
+                  {
+                    "event": "CHECK",
+                    "from": "resting",
+                    "trait": "Page"
+                  }
+                ]
+              }
+            },
+            {
+              "answer": {
+                "states": {
+                  "Fit": "measuring",
+                  "Page": "resting"
+                },
+                "success": true
+              },
+              "orbital": "Setup",
+              "request": {
+                "clientId": "tab",
+                "delivery": {
+                  "event": "MODEL_FIT",
+                  "payload": {},
+                  "source": {
+                    "orbital": "Setup",
+                    "trait": "Page"
+                  }
+                },
+                "event": "MEASURE",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Page",
+                "targetTrait": "Fit"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "setup-browser-run-button": {
+    "carrying": {
+      "client": {
+        "Fit": "decided",
+        "Page": "resting",
+        "Stats": "reading"
+      },
+      "steps": [
+        {
+          "posted": [
+            {
+              "orbital": "Setup",
+              "refused": true,
+              "request": {
+                "clientId": "tab",
+                "delivery": {
+                  "event": "MODEL_FIT",
+                  "payload": {},
+                  "source": {
+                    "orbital": "Setup",
+                    "trait": "Page"
+                  }
+                },
+                "event": "MEASURE",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Page",
+                "targetTrait": "Fit"
+              }
+            },
+            {
+              "answer": {
+                "states": {},
+                "success": true
+              },
+              "orbital": "Setup",
+              "request": {
+                "clientId": "tab",
+                "event": "$MOUNT",
+                "framesProtocol": 2,
+                "mount": []
+              }
+            },
+            {
+              "answer": {
+                "states": {
+                  "Fit": "measuring",
+                  "Page": "resting",
+                  "Stats": "reading"
+                },
+                "success": true
+              },
+              "orbital": "Setup",
+              "request": {
+                "clientId": "tab",
+                "delivery": {
+                  "event": "MODEL_FIT",
+                  "payload": {},
+                  "source": {
+                    "orbital": "Setup",
+                    "trait": "Page"
+                  }
+                },
+                "event": "MEASURE",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Page",
+                "targetTrait": "Fit"
+              }
+            }
+          ]
+        },
+        {
+          "posted": [
+            {
+              "answer": {
+                "states": {
+                  "Fit": "decided",
+                  "Page": "resting",
+                  "Stats": "reading"
+                },
+                "success": true
+              },
+              "orbital": "Setup",
+              "request": {
+                "clientId": "tab",
+                "event": "READ",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Stats",
+                "targetTrait": "Stats"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "stateful": {
+      "client": {
+        "Fit": "decided",
+        "Page": "resting",
+        "Stats": "reading"
+      },
+      "steps": [
+        {
+          "posted": [
+            {
+              "orbital": "Setup",
+              "refused": true,
+              "request": {
+                "clientId": "tab",
+                "delivery": {
+                  "event": "MODEL_FIT",
+                  "payload": {},
+                  "source": {
+                    "orbital": "Setup",
+                    "trait": "Page"
+                  }
+                },
+                "event": "MEASURE",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Page",
+                "targetTrait": "Fit"
+              }
+            },
+            {
+              "answer": {
+                "states": {},
+                "success": true
+              },
+              "orbital": "Setup",
+              "request": {
+                "clientId": "tab",
+                "event": "$MOUNT",
+                "framesProtocol": 2,
+                "mount": []
+              }
+            },
+            {
+              "answer": {
+                "states": {
+                  "Fit": "measuring",
+                  "Page": "resting",
+                  "Stats": "reading"
+                },
+                "success": true
+              },
+              "orbital": "Setup",
+              "request": {
+                "clientId": "tab",
+                "delivery": {
+                  "event": "MODEL_FIT",
+                  "payload": {},
+                  "source": {
+                    "orbital": "Setup",
+                    "trait": "Page"
+                  }
+                },
+                "event": "MEASURE",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Page",
+                "targetTrait": "Fit"
+              }
+            }
+          ]
+        },
+        {
+          "posted": [
+            {
+              "answer": {
+                "states": {
+                  "Fit": "decided",
+                  "Page": "resting",
+                  "Stats": "reading"
+                },
+                "success": true
+              },
+              "orbital": "Setup",
+              "request": {
+                "clientId": "tab",
+                "event": "READ",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Stats",
+                "targetTrait": "Stats"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "setup-server-run-button": {
+    "carrying": {
+      "client": {
+        "Fit": "decided",
+        "Page": "resting",
+        "Stats": "reading"
+      },
+      "steps": [
+        {
+          "posted": [
+            {
+              "orbital": "Setup",
+              "refused": true,
+              "request": {
+                "clientId": "tab",
+                "event": "CHECK",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Page",
+                "targetTrait": "Page"
+              }
+            },
+            {
+              "answer": {
+                "states": {},
+                "success": true
+              },
+              "orbital": "Setup",
+              "request": {
+                "clientId": "tab",
+                "event": "$MOUNT",
+                "framesProtocol": 2,
+                "mount": []
+              }
+            },
+            {
+              "answer": {
+                "states": {
+                  "Fit": "measuring",
+                  "Page": "resting",
+                  "Stats": "reading"
+                },
+                "success": true
+              },
+              "orbital": "Setup",
+              "request": {
+                "clientId": "tab",
+                "event": "CHECK",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Page",
+                "targetTrait": "Page"
+              }
+            }
+          ]
+        },
+        {
+          "posted": [
+            {
+              "answer": {
+                "states": {
+                  "Fit": "decided",
+                  "Page": "resting",
+                  "Stats": "reading"
+                },
+                "success": true
+              },
+              "orbital": "Setup",
+              "request": {
+                "clientId": "tab",
+                "event": "READ",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Stats",
+                "targetTrait": "Stats"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "stateful": {
+      "client": {
+        "Fit": "decided",
+        "Page": "resting",
+        "Stats": "reading"
+      },
+      "steps": [
+        {
+          "posted": [
+            {
+              "orbital": "Setup",
+              "refused": true,
+              "request": {
+                "clientId": "tab",
+                "event": "CHECK",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Page",
+                "targetTrait": "Page"
+              }
+            },
+            {
+              "answer": {
+                "states": {},
+                "success": true
+              },
+              "orbital": "Setup",
+              "request": {
+                "clientId": "tab",
+                "event": "$MOUNT",
+                "framesProtocol": 2,
+                "mount": []
+              }
+            },
+            {
+              "answer": {
+                "states": {
+                  "Fit": "measuring",
+                  "Page": "resting",
+                  "Stats": "reading"
+                },
+                "success": true
+              },
+              "orbital": "Setup",
+              "request": {
+                "clientId": "tab",
+                "event": "CHECK",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Page",
+                "targetTrait": "Page"
+              }
+            }
+          ]
+        },
+        {
+          "posted": [
+            {
+              "answer": {
+                "states": {
+                  "Fit": "decided",
+                  "Page": "resting",
+                  "Stats": "reading"
+                },
+                "success": true
+              },
+              "orbital": "Setup",
+              "request": {
+                "clientId": "tab",
+                "event": "READ",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Stats",
+                "targetTrait": "Stats"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "shop-stateful-leg": {
+    "carrying": {
+      "client": {
+        "Badge": "on",
+        "Lister": "open"
+      },
+      "steps": [
+        {
+          "posted": [
+            {
+              "orbital": "Shop",
+              "refused": true,
+              "request": {
+                "clientId": "tab",
+                "event": "OPEN",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": [],
+                  "q": 1
+                },
+                "residence": "server",
+                "sourceTrait": "Lister",
+                "targetTrait": "Lister"
+              }
+            },
+            {
+              "answer": {
+                "states": {},
+                "success": true
+              },
+              "orbital": "Shop",
+              "request": {
+                "clientId": "tab",
+                "event": "$MOUNT",
+                "framesProtocol": 2,
+                "mount": []
+              }
+            },
+            {
+              "answer": {
+                "states": {
+                  "Badge": "off",
+                  "Lister": "open"
+                },
+                "success": true
+              },
+              "orbital": "Shop",
+              "request": {
+                "clientId": "tab",
+                "event": "OPEN",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": [],
+                  "q": 1
+                },
+                "residence": "server",
+                "sourceTrait": "Lister",
+                "targetTrait": "Lister"
+              }
+            }
+          ]
+        },
+        {
+          "posted": [
+            {
+              "answer": {
+                "states": {
+                  "Badge": "off",
+                  "Lister": "open"
+                },
+                "success": true
+              },
+              "orbital": "Shop",
+              "request": {
+                "clientId": "tab",
+                "event": "LOAD",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Lister",
+                "targetTrait": "Lister"
+              }
+            }
+          ]
+        },
+        {
+          "posted": []
+        }
+      ]
+    },
+    "stateful": {
+      "client": {
+        "Badge": "on",
+        "Lister": "open"
+      },
+      "steps": [
+        {
+          "posted": [
+            {
+              "orbital": "Shop",
+              "refused": true,
+              "request": {
+                "clientId": "tab",
+                "event": "OPEN",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": [],
+                  "q": 1
+                },
+                "residence": "server",
+                "sourceTrait": "Lister",
+                "targetTrait": "Lister"
+              }
+            },
+            {
+              "answer": {
+                "states": {},
+                "success": true
+              },
+              "orbital": "Shop",
+              "request": {
+                "clientId": "tab",
+                "event": "$MOUNT",
+                "framesProtocol": 2,
+                "mount": []
+              }
+            },
+            {
+              "answer": {
+                "states": {
+                  "Badge": "off",
+                  "Lister": "open"
+                },
+                "success": true
+              },
+              "orbital": "Shop",
+              "request": {
+                "clientId": "tab",
+                "event": "OPEN",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": [],
+                  "q": 1
+                },
+                "residence": "server",
+                "sourceTrait": "Lister",
+                "targetTrait": "Lister"
+              }
+            }
+          ]
+        },
+        {
+          "posted": [
+            {
+              "answer": {
+                "states": {
+                  "Badge": "off",
+                  "Lister": "open"
+                },
+                "success": true
+              },
+              "orbital": "Shop",
+              "request": {
+                "clientId": "tab",
+                "event": "LOAD",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Lister",
+                "targetTrait": "Lister"
+              }
+            }
+          ]
+        },
+        {
+          "posted": []
+        }
+      ]
+    }
+  }
+}

@@ -622,10 +622,20 @@ impl RenderItemLambda<'_> {
     }
 
     fn eval_expr(&self, node: &Value, ctx: &BindingContext, item: &Value, index: &Value) -> Value {
-        SExpression::try_from(node.clone())
-            .ok()
-            .and_then(|expr| Evaluator::new().evaluate(&expr, ctx).ok())
-            .unwrap_or_else(|| self.structural(node, item, index))
+        let Ok(expr) = SExpression::try_from(node.clone()) else {
+            return self.structural(node, item, index);
+        };
+        match Evaluator::new().evaluate(&expr, ctx) {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::error!(
+                    target: "almadar::client",
+                    expression = ?node, error = %error,
+                    "a row expression failed to evaluate; its structural render stands in",
+                );
+                self.structural(node, item, index)
+            }
+        }
     }
 }
 
@@ -662,11 +672,28 @@ pub fn evaluate_row_action_lambda(
         .map_err(|error| error.to_string())
 }
 
+/// What a row action's lambda may read besides its row: the viewer (anonymous when absent) and the host's `@entity` / `@config`.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct RowActionBindings {
+    #[serde(default)]
+    pub user: Option<Value>,
+    #[serde(default)]
+    pub entity: Option<Value>,
+    #[serde(default)]
+    pub config: Option<Value>,
+}
+
+impl RowActionBindings {
+    fn evaluate(&self, lambda: &Value, row: &Value) -> Result<Value, String> {
+        evaluate_row_action_lambda(lambda, row, self.user.as_ref(), self.entity.as_ref(), self.config.as_ref())
+    }
+}
+
 /// Resolve a row action destination through the same evaluator as its condition and payload.
 pub fn row_action_route(
     action: &Value,
     row: &Value,
-    user: Option<&Value>,
+    bindings: &RowActionBindings,
 ) -> Result<Option<String>, String> {
     let Some(destination) = action.get("navigatesTo") else {
         return Ok(None);
@@ -677,7 +704,7 @@ pub fn row_action_route(
     let value = if let Some(route) = destination.as_str() {
         Value::string(parse_route_literal(route).map_err(|error| error.to_string())?)
     } else {
-        evaluate_row_action_lambda(destination, row, user, None, None)?
+        bindings.evaluate(destination, row)?
     };
     value
         .as_str()
@@ -686,21 +713,18 @@ pub fn row_action_route(
 }
 
 /// A malformed or failing authored condition is never treated as permission to show an action.
-pub fn row_action_is_shown(action: &Value, row: &Value, user: Option<&Value>) -> bool {
+pub fn row_action_is_shown(action: &Value, row: &Value, bindings: &RowActionBindings) -> bool {
     let Some(when) = action.get("when") else {
         return true;
     };
-    matches!(
-        evaluate_row_action_lambda(when, row, user, None, None),
-        Ok(Value::Bool(true))
-    )
+    matches!(bindings.evaluate(when, row), Ok(Value::Bool(true)))
 }
 
 /// The event payload every row action emits, including its authored payload fields.
 pub fn row_action_payload(
     action: &Value,
     row: &Value,
-    user: Option<&Value>,
+    bindings: &RowActionBindings,
 ) -> Result<Value, String> {
     let mut fields = ValueMap::default();
     if let Some(id) = row.get("id") {
@@ -708,7 +732,7 @@ pub fn row_action_payload(
     }
     fields.insert("row".into(), row.clone());
     if let Some(declared) = action.get("payload") {
-        let Value::Object(extra) = evaluate_row_action_lambda(declared, row, user, None, None)
+        let Value::Object(extra) = bindings.evaluate(declared, row)
             .map_err(|error| format!("row action payload: {error}"))?
         else {
             return Err("row action payload must evaluate to an object".into());
@@ -1057,28 +1081,6 @@ pub fn inject_entity_data(pattern: &mut Value, entity_type: &str, data: &[Value]
             }
         }
     }
-}
-
-/// Build a payload object from form data
-pub fn build_form_payload(form_data: &HashMap<String, String>) -> Value {
-    let mut payload = ValueMap::default();
-
-    for (key, value) in form_data {
-        // Try to parse as number or boolean
-        let parsed_value = if value == "true" {
-            Value::Bool(true)
-        } else if value == "false" {
-            Value::Bool(false)
-        } else if let Ok(num) = value.parse::<f64>() {
-            Value::Number(num)
-        } else {
-            Value::string(value.clone())
-        };
-
-        payload.insert(key.clone().into(), parsed_value);
-    }
-
-    Value::object(payload)
 }
 
 /// Convert serde_json::Value to crate::Value
@@ -1463,25 +1465,14 @@ mod tests {
     }
 
     #[test]
-    fn test_build_form_payload() {
-        let mut form_data = HashMap::new();
-        form_data.insert("name".to_string(), "Alice".to_string());
-        form_data.insert("age".to_string(), "30".to_string());
-        form_data.insert("active".to_string(), "true".to_string());
-
-        let payload = build_form_payload(&form_data);
-        let obj = payload.as_object().unwrap();
-
-        assert_eq!(obj.get("name"), Some(&Value::string("Alice")));
-        assert_eq!(obj.get("age"), Some(&Value::Number(30.0)));
-        assert_eq!(obj.get("active"), Some(&Value::Bool(true)));
-    }
-
-    #[test]
     fn collection_display_keeps_a_single_resolved_entity_row() {
         let row = json_value(r#"{"id":"todo-1","title":"Write tests"}"#);
         let props = json_value(r#"{"entity":{"id":"todo-1","title":"Write tests"}}"#);
         assert_eq!(get_entity_rows_from(&props, &HashMap::new()), vec![row]);
+    }
+
+    fn viewer(user: &Value) -> RowActionBindings {
+        RowActionBindings { user: Some(user.clone()), ..Default::default() }
     }
 
     #[test]
@@ -1495,9 +1486,9 @@ mod tests {
         );
         let alice = json_value(r#"{"id":"alice","role":"member"}"#);
         let bob = json_value(r#"{"id":"bob","role":"member"}"#);
-        assert!(row_action_is_shown(&action, &row, Some(&alice)));
-        assert!(!row_action_is_shown(&action, &row, Some(&bob)));
-        let payload = row_action_payload(&action, &row, Some(&alice)).unwrap();
+        assert!(row_action_is_shown(&action, &row, &viewer(&alice)));
+        assert!(!row_action_is_shown(&action, &row, &viewer(&bob)));
+        let payload = row_action_payload(&action, &row, &viewer(&alice)).unwrap();
         assert_eq!(payload.get("id"), row.get("id"));
         assert_eq!(payload.get("row"), Some(&row));
         assert_eq!(payload.get("completed"), Some(&Value::Bool(true)));
@@ -1508,12 +1499,12 @@ mod tests {
     fn row_action_payload_reports_a_failing_or_non_object_payload() {
         let row = json_value(r#"{"id":"todo-1"}"#);
         let two_params = json_value(r#"{"payload":["fn",["a","b"],{"x":1}]}"#);
-        assert!(row_action_payload(&two_params, &row, None)
+        assert!(row_action_payload(&two_params, &row, &RowActionBindings::default())
             .unwrap_err()
             .starts_with("row action payload:"));
         let scalar = json_value(r#"{"payload":["fn","row","@row.id"]}"#);
-        assert!(row_action_payload(&scalar, &row, None).is_err());
-        assert!(row_action_payload(&json_value("{}"), &row, None).is_ok());
+        assert!(row_action_payload(&scalar, &row, &RowActionBindings::default()).is_err());
+        assert!(row_action_payload(&json_value("{}"), &row, &RowActionBindings::default()).is_ok());
     }
 
     #[test]
@@ -1523,21 +1514,21 @@ mod tests {
         let dynamic =
             json_value(r#"{"navigatesTo":["fn","row",["str/concat","/tasks/","@row.id"]]}"#);
         assert_eq!(
-            row_action_route(&literal, &row, None),
+            row_action_route(&literal, &row, &RowActionBindings::default()),
             Ok(Some("/tasks".into()))
         );
         assert_eq!(
-            row_action_route(&dynamic, &row, None),
+            row_action_route(&dynamic, &row, &RowActionBindings::default()),
             Ok(Some("/tasks/todo-1".into()))
         );
-        assert_eq!(row_action_route(&json_value("{}"), &row, None), Ok(None));
+        assert_eq!(row_action_route(&json_value("{}"), &row, &RowActionBindings::default()), Ok(None));
         assert_eq!(
-            row_action_route(&json_value(r#"{"navigatesTo":null}"#), &row, None),
+            row_action_route(&json_value(r#"{"navigatesTo":null}"#), &row, &RowActionBindings::default()),
             Ok(None)
         );
         let invalid = json_value(r#"{"navigatesTo":["fn","row",true]}"#);
-        assert!(row_action_route(&invalid, &row, None).is_err());
+        assert!(row_action_route(&invalid, &row, &RowActionBindings::default()).is_err());
         let template = json_value(r#"{"navigatesTo":"/tasks/{{row.id}}"}"#);
-        assert!(row_action_route(&template, &row, None).is_err());
+        assert!(row_action_route(&template, &row, &RowActionBindings::default()).is_err());
     }
 }

@@ -216,6 +216,22 @@ pub fn semantic_kind(t: &OirType) -> Option<SemanticStringKind> {
     }
 }
 
+/// True when both types are closed literal sets with no member in common, so an equality between them is never true.
+pub fn literal_sets_never_equal(left: &OirType, right: &OirType) -> bool {
+    let members = |t: &OirType| match t {
+        OirType::Enum { name } => literal_union_members(name),
+        OirType::Optional { inner } => match &**inner {
+            OirType::Enum { name } => literal_union_members(name),
+            _ => None,
+        },
+        _ => None,
+    };
+    match (members(left), members(right)) {
+        (Some(left), Some(right)) => left.iter().all(|member| !right.contains(member)),
+        _ => false,
+    }
+}
+
 /// True when `dst` is a union of primitive kinds (`string | number`) and `src` fits one member.
 pub fn primitive_union_member(dst: &OirType, src: &OirType) -> bool {
     let OirType::Union { variants } = dst else {
@@ -270,6 +286,57 @@ pub fn sub(src: &OirType, dst: &OirType) -> Option<Coercion> {
         checked: false,
     }
     .sub(src, dst, 0)
+}
+
+/// How two entity fields declared under one name read when their entities are merged (an `entities { A: B }`
+/// map, a `-> Entity` rebind): the declared type, an enum's value domain, and an array's item type must be the
+/// same, or one declaration would silently stand in for the other and the kernel would refuse the rows the
+/// other one writes. `Some((first, second))` names both declarations when they disagree; requiredness and
+/// nullability are not part of the type and do not count.
+pub fn field_declarations_disagree(
+    first: &crate::schema::types::FieldDefinition,
+    second: &crate::schema::types::FieldDefinition,
+) -> Option<(String, String)> {
+    if narrows_plain(first, second) || narrows_plain(second, first) {
+        return None;
+    }
+    let (first, second) = (declared_shape_of(first), declared_shape_of(second));
+    (first != second).then_some((first, second))
+}
+
+/// One side names a value domain or a money tag over the other side's plain type: the entity's own declaration is the
+/// one that stands, so the narrower one is enforced where it was declared and nothing is silently replaced.
+fn narrows_plain(narrow: &crate::schema::types::FieldDefinition, plain: &crate::schema::types::FieldDefinition) -> bool {
+    let name = |field: &crate::schema::types::FieldDefinition| match serde_json::to_value(&field.field_type) {
+        Ok(serde_json::Value::String(name)) => name,
+        _ => String::new(),
+    };
+    let (narrow_type, plain_type) = (name(narrow), name(plain));
+    let plain_is_bare = plain.values.is_none() && plain.items.is_none();
+    let domain_over_string = narrow.values.is_some() && matches!(narrow_type.as_str(), "enum" | "string") && plain_type == "string";
+    let money_over_number = narrow_type == "money" && plain_type == "number";
+    plain_is_bare && (domain_over_string || money_over_number)
+}
+
+fn declared_shape_of(field: &crate::schema::types::FieldDefinition) -> String {
+    let mut shape = match serde_json::to_value(&field.field_type) {
+        Ok(serde_json::Value::String(name)) => name,
+        _ => format!("{:?}", field.field_type),
+    };
+    // A relation holds the id of the row it names, so its rows are the rows a string field holds.
+    if shape == "relation" {
+        shape = "string".to_string();
+    }
+    if let Some(values) = field.values.as_ref() {
+        let mut domain: Vec<&str> = values.iter().map(String::as_str).collect();
+        domain.sort_unstable();
+        domain.dedup();
+        shape.push_str(&format!(" ({})", domain.join(" | ")));
+    }
+    if let Some(items) = field.items.as_deref() {
+        shape.push_str(&format!(" of {}", declared_shape_of(items)));
+    }
+    shape
 }
 
 mod compat_type;

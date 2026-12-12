@@ -104,7 +104,7 @@ pub struct OirTrait {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_trait: Option<String>,
 
-    /// Declared dispatch mode (`[client]` / `[optimistic]`). See
+    /// Declared dispatch mode (`[client]`). See
     /// [`OirTrait::dispatch_mode`]. Absent means server-gated dispatch.
     /// Never inferred from effects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -226,7 +226,7 @@ impl OirTrait {
     }
 
     /// Client dispatch strategy for this trait's transitions — a pure LOOKUP
-    /// of the trait's declared `dispatch`: `client`, `optimistic`, else server.
+    /// of the trait's declared `dispatch`: `client`, else server.
     pub fn dispatch_mode(
         &self,
         _entity: Option<&OirEntity>,

@@ -14,8 +14,7 @@ use std::prelude::v1::*;
 use orbital_core_base::effect_types::{Effect, RuntimeEnvironment};
 use crate::effects::executor::EffectDelegate;
 use orbital_core_base::sync::Mutex;
-use std::collections::{BTreeSet, HashMap};
-use orbital_core_base::sync::ThreadKey as ThreadId;
+use std::collections::BTreeSet;
 
 /// Collects effects delegated to the server environment. `drain()` takes
 /// everything collected since the last drain, leaving the collector empty —
@@ -24,28 +23,8 @@ use orbital_core_base::sync::ThreadKey as ThreadId;
 #[derive(Debug, Default)]
 pub struct ServerLegCollector {
     effects: Mutex<Vec<Effect>>,
-    /// The trait whose effects are running, per thread (a kernel may be
-    /// dispatched from several threads; delegation happens on the running one).
-    running: Mutex<HashMap<ThreadId, Vec<String>>>,
     /// Traits whose own effects were delegated since the last drain.
     sources: Mutex<BTreeSet<String>>,
-}
-
-struct AttributionGuard<'a> {
-    collector: &'a ServerLegCollector,
-    thread: ThreadId,
-}
-
-impl Drop for AttributionGuard<'_> {
-    fn drop(&mut self) {
-        let mut running = self.collector.running.lock();
-        if let Some(stack) = running.get_mut(&self.thread) {
-            stack.pop();
-            if stack.is_empty() {
-                running.remove(&self.thread);
-            }
-        }
-    }
 }
 
 impl ServerLegCollector {
@@ -53,19 +32,9 @@ impl ServerLegCollector {
         Self::default()
     }
 
-    /// Attribute every effect delegated while `run` executes to `trait_name`.
-    pub fn attribute<R>(&self, trait_name: &str, run: impl FnOnce() -> R) -> R {
-        let thread = orbital_core_base::sync::current_thread();
-        self.running
-            .lock()
-            .entry(thread)
-            .or_default()
-            .push(trait_name.to_string());
-        let _guard = AttributionGuard {
-            collector: self,
-            thread,
-        };
-        run()
+    /// Record that `trait_name`'s own effects were delegated: the unit that ran them says so when its effects end.
+    pub fn attribute(&self, trait_name: &str) {
+        self.sources.lock().insert(trait_name.to_string());
     }
 
     /// Collect `effect` as `trait_name`'s own server work, outside its effect run: an emit only a server-only orbital
@@ -94,14 +63,6 @@ impl EffectDelegate for ServerLegCollector {
     fn delegate(&self, effect: &Effect, target: RuntimeEnvironment) -> Result<(), String> {
         if target.is_server() {
             self.effects.lock().push(effect.clone());
-            let source = self
-                .running
-                .lock()
-                .get(&orbital_core_base::sync::current_thread())
-                .and_then(|stack| stack.last().cloned());
-            if let Some(source) = source {
-                self.sources.lock().insert(source);
-            }
         }
         Ok(())
     }
@@ -153,14 +114,12 @@ mod tests {
     }
 
     #[test]
-    fn attributes_delegated_effects_to_the_running_trait() {
+    fn attributes_delegated_effects_to_the_trait_that_ran_them() {
         let collector = ServerLegCollector::new();
-        collector.attribute("Composer", || ());
-        collector.attribute("Persistor", || {
-            collector
-                .delegate(&persist_effect(), RuntimeEnvironment::Server)
-                .unwrap();
-        });
+        collector
+            .delegate(&persist_effect(), RuntimeEnvironment::Server)
+            .unwrap();
+        collector.attribute("Persistor");
         let (effects, sources) = collector.drain_attributed();
         assert_eq!(effects.len(), 1);
         assert_eq!(

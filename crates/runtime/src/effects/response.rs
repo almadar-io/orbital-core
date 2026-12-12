@@ -178,7 +178,7 @@ pub enum LegResidence {
 
 /// Client → server event dispatch request. Mirror of `OrbitalEventRequest` (`bus.ts`).
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS), ts(optional_fields))]
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EventRequest {
     pub event: String,
@@ -242,15 +242,40 @@ pub struct EventRequest {
     /// is a response carrying only `frames`, a snapshot unless the client is current (EXEC-DIST-7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frames_since: Option<u64>,
+    /// The frame protocol the client folds (EXEC-DIST-7): `2` declares it reads a delta's `epoch` and takes a
+    /// `framesSince` answer merged from the record's log; 0 (absent) or 1 is protocol 1, sent exactly what it was
+    /// before epochs.
+    #[serde(default, skip_serializing_if = "frames_protocol_1")]
+    #[cfg_attr(all(test, feature = "ts-export"), ts(as = "Option<u8>", optional))]
+    pub frames_protocol: u8,
     /// The payload is one the server holds under this ticket: a deferred `gpu/` completion whose bytes never left the
     /// kernel's memory (`answerGpu`). The server puts it in place of `payload` when the request starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_payload: Option<u64>,
+    /// The parked dispatch (its flight) whose host asks the host was answering when it made this request: a service that
+    /// dispatch called, dispatching back. The server refuses it when that dispatch holds the process it would run in,
+    /// since the dispatch waits on this request's answer (EXEC-CONC-2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_under: Option<u64>,
+}
+
+fn frames_protocol_1(protocol: &u8) -> bool {
+    *protocol <= 1
 }
 
 /// The option keys of a `program/dispatch` event request that become request fields as they are named.
-const DISPATCH_REQUEST_KEYS: [&str; 13] =
-    ["event", "entityId", "targetTrait", "clientId", "locale", "delivery", "dispatchLog", "mount", "unmount", "route", "crumb", "entityByTrait", "framesSince"];
+const DISPATCH_REQUEST_KEYS: [&str; 15] = [
+    "event", "entityId", "targetTrait", "clientId", "locale", "delivery", "dispatchLog", "mount", "unmount", "route", "crumb", "entityByTrait",
+    "framesSince", "framesProtocol", "tick",
+];
+
+/// The option key carrying the traits a delegated leg carries: kept when it is not null, so an empty list stays.
+const DISPATCH_TRAITS_KEY: &str = "traits";
+
+/// The `EventRequest` fields no `program/dispatch` option names: the payload is its own argument, and the rest are
+/// set by the host or the kernel, never sent by a client.
+#[cfg(test)]
+const HOST_ONLY_REQUEST_KEYS: [&str; 8] = ["payload", "eventId", "sourceTrait", "runTick", "behavior", "residence", "heldPayload", "askedUnder"];
 
 /// An empty text, record or list in an event request is absent, as the HTTP routes read it.
 fn dispatch_option_present(value: &serde_json::Value) -> bool {
@@ -278,8 +303,11 @@ impl EventRequest {
                 request.insert(key.to_string(), value);
             }
         }
-        if let Some(traits) = option("traits").filter(|v| !v.is_null()) {
-            request.insert("traits".to_string(), traits);
+        if let Some(traits) = option(DISPATCH_TRAITS_KEY).filter(|v| !v.is_null()) {
+            request.insert(DISPATCH_TRAITS_KEY.to_string(), traits);
+        }
+        if option("mount").is_some_and(|mount| mount.as_array().is_some_and(Vec::is_empty)) {
+            request.entry("mount".to_string()).or_insert_with(|| serde_json::Value::Array(Vec::new()));
         }
         // A route opens a mount batch (EXEC-SEED-7): an absent mount is the mount of no traits, whose event is none.
         if request.contains_key("route") {
@@ -289,8 +317,21 @@ impl EventRequest {
         if option("viewer").is_some_and(|v| !v.is_null()) {
             return Err("program/dispatch: `viewer` is retired; a session's `@user` is its bound identity (identity/sign-in)".to_string());
         }
-        from_json_value(&serde_json::Value::Object(request))
-            .map_err(|e| format!("program/dispatch: not an event request: {e}"))
+        let mut request: Self = from_json_value(&serde_json::Value::Object(request))
+            .map_err(|e| format!("program/dispatch: not an event request: {e}"))?;
+        if request.mount_batch().is_none() {
+            request.mount = None;
+        }
+        Ok(request)
+    }
+
+    /// The mount batch the request runs (EXEC-SEED-7): its seeds, or a mount of no traits for an empty list on a request
+    /// that names a route, a lifecycle event or no event. On a request naming any other event an empty list mounts
+    /// nothing: the request is the event it names, and is no mount.
+    pub fn mount_batch(&self) -> Option<&[MountSeed]> {
+        let seeds = self.mount.as_deref()?;
+        let names_an_event = !self.event.is_empty() && LifecycleEvent::parse(&self.event).is_none();
+        (!seeds.is_empty() || self.route.is_some() || !names_an_event).then_some(seeds)
     }
 }
 
@@ -345,9 +386,45 @@ pub struct DeliveryRecord {
     pub payload: Option<Value>,
     #[serde(default)]
     pub source: BusEventSource,
+    /// The payload of this delivery is the payload of the request that carries it: the wire states it once, as the
+    /// request's, and the receiver reads it back from there ([`Self::resolved`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub payload_from_request: bool,
+}
+
+/// A request's payload as the host dispatches it: with the client's `_awaitingInit` sidecar split off.
+fn request_payload_dispatched(payload: &Value) -> std::borrow::Cow<'_, Value> {
+    match payload {
+        Value::Object(fields) if fields.contains_key("_awaitingInit") => {
+            std::borrow::Cow::Owned(crate::kernel::take_awaiting_sidecar(payload.clone()).0)
+        }
+        other => std::borrow::Cow::Borrowed(other),
+    }
 }
 
 impl DeliveryRecord {
+    /// This record for a request whose payload is `request_payload`: a payload equal to the request's, less the
+    /// `_awaitingInit` sidecar every client leg carries and the host splits off before it dispatches, is left to the
+    /// request. An empty object is never left: the split reads it back as no payload.
+    pub fn compacted(mut self, request_payload: Option<&Value>) -> Self {
+        let dispatched = request_payload.map(request_payload_dispatched);
+        let empty_object = matches!(&self.payload, Some(Value::Object(fields)) if fields.is_empty());
+        if !empty_object && self.payload.is_some() && self.payload.as_ref() == dispatched.as_deref() {
+            self.payload = None;
+            self.payload_from_request = true;
+        }
+        self
+    }
+
+    /// The inverse of [`Self::compacted`]: the payload the record leaves to its request is read from it, as the host
+    /// dispatches it.
+    pub fn resolved(mut self, request_payload: Option<&Value>) -> Self {
+        if std::mem::take(&mut self.payload_from_request) {
+            self.payload = request_payload.map(request_payload_dispatched).map(std::borrow::Cow::into_owned).filter(|payload| !payload.is_null());
+        }
+        self
+    }
+
     /// The inverse of [`Self::value`]; `None` for a value that is not a delivery record.
     pub fn from_value(value: &Value) -> Option<Self> {
         let Value::Object(fields) = value else { return None };
@@ -357,7 +434,7 @@ impl DeliveryRecord {
             None => BusEventSource::default(),
             Some(source) => serde_json::to_value(source).and_then(|v| from_json_value(&v)).ok()?,
         };
-        Some(Self { event, payload, source })
+        Some(Self { event, payload, source, payload_from_request: false })
     }
 
     pub fn value(&self) -> Value {
@@ -486,6 +563,14 @@ pub enum TransitionRejectionCode {
     NotClientSendable,
 }
 
+impl TransitionRejectionCode {
+    /// Whether a fold's rejection of this code is a failure the dispatch's caller hears: something authored ran and
+    /// failed or was cut off, as opposed to an event that simply moved nothing.
+    pub fn is_failure(self) -> bool {
+        matches!(self, Self::EffectFailed | Self::RepaintFailed | Self::CascadeCapped)
+    }
+}
+
 /// Who sent a request to a server-role kernel, which decides what [`crate::RuntimeKernel::refusal`] admits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestChannel {
@@ -546,6 +631,9 @@ pub struct HopEffect {
     pub status: HopEffectStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The body effects a compound (`let` / `do` / `if` / `when`) ran, in order; absent for a leaf effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested: Option<Vec<HopEffect>>,
 }
 
 /// One executed hop of a dispatch (the seed's, a same-trait cascade step's, a listener delivery's), in
@@ -558,7 +646,13 @@ pub struct TransitionHop {
     pub trait_name: String,
     pub from: String,
     pub to: String,
-    pub event: String,
+    /// The event the step ran on; absent for a tick's step, which has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<String>,
+    /// The owner class the step ran on (`session`, `shared`, `row`), as `RuntimeKernel::outcome_owners` decides it.
+    pub owner: String,
+    /// Whether the step ran on another owner than its dispatch's first step (EXEC-CONC-10).
+    pub crossing: bool,
     /// The arm that fired, by its position among the state's arms for the event (declaration order).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fired_arm: Option<usize>,
@@ -587,27 +681,25 @@ pub struct HopObservation {
 }
 
 impl TransitionHop {
-    /// The executed hops among `outcomes`, in order, each with its effects.
-    pub fn of_outcomes(outcomes: &[(String, crate::process_result::ProcessEventResult)]) -> Vec<Self> {
-        Self::of_outcomes_with(outcomes, true)
-    }
-
-    /// [`Self::of_outcomes`], each hop carrying its effects only `with_effects` (P-049).
-    pub fn of_outcomes_with(outcomes: &[(String, crate::process_result::ProcessEventResult)], with_effects: bool) -> Vec<Self> {
+    /// The executed hops among `outcomes`, in order, each with its owner from `owners` (one per outcome, decided over
+    /// them all: `RuntimeKernel::hops_of`) and its effects only `with_effects` (P-049).
+    pub fn of_outcomes_owned(outcomes: &[(String, crate::process_result::ProcessEventResult)], owners: &[(&'static str, bool)], with_effects: bool) -> Vec<Self> {
         outcomes
             .iter()
-            .filter(|(_, result)| result.executed)
-            .filter_map(|(trait_name, result)| {
-                let event = result.event.clone()?;
+            .zip(owners)
+            .filter(|((_, result), _)| result.executed)
+            .map(|((trait_name, result), (owner, crossing))| {
                 let guard_result = result
                     .fired_arm
                     .and_then(|arm| result.guards.iter().find(|g| g.arm == arm))
                     .map(|_| true);
-                Some(Self {
+                Self {
                     trait_name: trait_name.clone(),
                     from: result.previous_state.clone(),
                     to: result.new_state.clone(),
-                    event,
+                    event: result.event.clone(),
+                    owner: owner.to_string(),
+                    crossing: *crossing,
                     fired_arm: result.fired_arm,
                     guard_result,
                     effects: if with_effects { result.effect_runs.iter().map(HopEffect::of_run).collect() } else { Vec::new() },
@@ -618,7 +710,7 @@ impl TransitionHop {
                             entity_after: entry.entity_after.as_ref()?.to_value(),
                         })
                     }),
-                })
+                }
             })
             .collect()
     }
@@ -649,6 +741,7 @@ impl HopEffect {
                 EffectRunStatus::Skipped => HopEffectStatus::Skipped,
             },
             error: run.error.clone(),
+            nested: run.nested.as_ref().map(|runs| runs.iter().map(Self::of_run).collect()),
         }
     }
 }
@@ -1045,6 +1138,14 @@ impl EventResponse {
                 .extend(server.iter().cloned());
         }
         self
+    }
+
+    /// This response's outcome (success, transition, error) apart from what it carries; `None` for the carried part when it
+    /// carries nothing past its outcome.
+    pub(crate) fn split_outcome(self) -> (EventResponse, Option<EventResponse>) {
+        let outcome = EventResponse { success: self.success, transitioned: self.transitioned, error: self.error.clone(), ..Default::default() };
+        let carried = if self == outcome { None } else { Some(self) };
+        (outcome, carried)
     }
 
     /// Append the ordered result of folding one server answer into the client kernel.

@@ -33,6 +33,17 @@ pub enum GrantErrorKind {
     Malformed,
 }
 
+impl GrantErrorKind {
+    /// The class this kind belongs to.
+    pub fn failure(self) -> crate::failure::FailureKind {
+        use crate::failure::FailureKind;
+        match self {
+            GrantErrorKind::InvalidGrant | GrantErrorKind::InvalidClient | GrantErrorKind::Refused => FailureKind::Denied,
+            GrantErrorKind::Malformed => FailureKind::Invalid,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrantError {
     pub kind: GrantErrorKind,

@@ -4,7 +4,7 @@ use orbital_core_base::json_value::from_json_value;
 use super::*;
 use crate::entity_source::InMemoryEntityCache;
 
-fn kernel() -> RuntimeKernel {
+fn kernel() -> Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
         "name": "Steps",
         "typeContractVersion": 1, "orbitals": [{
@@ -32,7 +32,7 @@ fn kernel() -> RuntimeKernel {
     kernel
 }
 
-fn traced() -> (RuntimeKernel, Arc<crate::dispatch_trace::TraceFeed>) {
+fn traced() -> (Arc<RuntimeKernel>, Arc<crate::dispatch_trace::TraceFeed>) {
     let kernel = kernel();
     let feed = Arc::new(crate::dispatch_trace::TraceFeed::default());
     kernel.set_dispatch_observer(Some(Arc::new(feed.observer())));
@@ -41,7 +41,7 @@ fn traced() -> (RuntimeKernel, Arc<crate::dispatch_trace::TraceFeed>) {
 }
 
 fn save(kernel: &RuntimeKernel, text: &str) {
-    kernel.dispatch("Note", None, "SAVE", from_json_value(&serde_json::json!({ "text": text })).unwrap()).unwrap();
+    kernel.program_turn().dispatch("Note", None, "SAVE", from_json_value(&serde_json::json!({ "text": text })).unwrap()).unwrap();
 }
 
 #[test]
@@ -105,7 +105,7 @@ fn steps_a_singleton_seed_named_by_the_kernels_row_key_names_no_row() {
     let (kernel, feed) = traced();
     feed.set_steps(true);
     let payload = from_json_value(&serde_json::json!({ "text": "first" })).unwrap();
-    kernel.dispatch("Note", Some(crate::process_result::RUNTIME_SINGLETON), "SAVE", payload).unwrap();
+    kernel.program_turn().dispatch("Note", Some(crate::process_result::RUNTIME_SINGLETON), "SAVE", payload).unwrap();
     let items = feed.take_views();
     let steps = items[0].steps.as_ref().expect("steps on");
     assert!(steps[0].get("entityId").is_none(), "the browser names its singleton by the kernel's row key: {steps}");
@@ -116,7 +116,7 @@ fn steps_control_a_keyed_seed_names_its_row() {
     let (kernel, feed) = traced();
     feed.set_steps(true);
     let payload = from_json_value(&serde_json::json!({ "text": "first" })).unwrap();
-    kernel.dispatch("Note", Some("n1"), "SAVE", payload).unwrap();
+    kernel.program_turn().dispatch("Note", Some("n1"), "SAVE", payload).unwrap();
     let items = feed.take_views();
     let steps = items[0].steps.as_ref().expect("steps on");
     assert_eq!(steps[0]["entityId"], "n1");

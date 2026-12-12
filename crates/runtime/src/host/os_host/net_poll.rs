@@ -1,18 +1,20 @@
-//! The host's one socket poller (unix): a keyed read on a socket waits here for the socket to be readable, holding no
-//! thread, and only then runs on a worker ([`super::workers::Workers`]), so an idle connection costs no thread.
+//! The host's one socket poller (unix): a keyed read on a socket, and a listener waiting for its next connection, waits
+//! here for the socket to be readable, holding no thread, and only then runs on a worker ([`super::workers::Workers`]),
+//! so an idle connection or listener costs no thread.
 
+use super::supervise::{self, Exit};
 use super::workers::Workers;
 use mio::unix::SourceFd;
 use mio::{Events, Interest, Poll, Registry, Token};
 use std::collections::HashMap;
-use std::net::TcpStream;
 use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
 struct Waiter {
-    socket: TcpStream,
+    socket: Box<dyn AsRawFd + Send>,
     job: Job,
 }
 
@@ -20,46 +22,97 @@ pub(crate) struct NetPoll {
     registry: Registry,
     waiting: Mutex<HashMap<Token, Waiter>>,
     next: std::sync::atomic::AtomicUsize,
+    given_up: AtomicBool,
+    #[cfg(test)]
+    fail_polls: std::sync::atomic::AtomicUsize,
 }
 
 impl NetPoll {
     /// The process's poller, or `None` when the system refused one (each read then runs on a worker at once).
     pub(crate) fn shared() -> Option<&'static Arc<NetPoll>> {
         static SHARED: OnceLock<Option<Arc<NetPoll>>> = OnceLock::new();
-        SHARED
-            .get_or_init(|| {
-                let poll = Poll::new().map_err(|error| tracing::error!(%error, "no socket poller; reads take a worker each")).ok()?;
-                let registry = poll.registry().try_clone().ok()?;
-                let shared = Arc::new(NetPoll { registry, waiting: Mutex::new(HashMap::new()), next: std::sync::atomic::AtomicUsize::new(1) });
-                let running = Arc::clone(&shared);
-                std::thread::Builder::new().name("net-poll".to_string()).spawn(move || running.run(poll)).ok()?;
-                Some(shared)
-            })
-            .as_ref()
+        SHARED.get_or_init(|| Self::start("net-poll".to_string())).as_ref()
     }
 
-    /// Run `job` on a worker once `socket` is readable (data, end of stream or an error is waiting).
-    pub(crate) fn when_readable(&self, socket: TcpStream, job: Job) -> std::io::Result<()> {
+    /// A poller on a supervised thread named `name`: a `poll` that fails restarts the loop, its registrations kept.
+    fn start(name: String) -> Option<Arc<NetPoll>> {
+        let mut poll = Poll::new().map_err(|error| tracing::error!(%error, "no socket poller; reads take a worker each")).ok()?;
+        let registry = poll.registry().try_clone().ok()?;
+        let shared = Arc::new(NetPoll {
+            registry,
+            waiting: Mutex::new(HashMap::new()),
+            next: std::sync::atomic::AtomicUsize::new(1),
+            given_up: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_polls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let running = Arc::clone(&shared);
+        let mut events = Events::with_capacity(256);
+        let heard_by = Arc::clone(&running);
+        supervise::spawn(name, move || running.run(&mut poll, &mut events), move || heard_by.give_up()).ok()?;
+        Some(shared)
+    }
+
+    /// The poller crashed too often and is given up on: no watch is kept, so every read it held runs on a worker now, as
+    /// a read does with no poller, and its asker hears that read's outcome rather than waiting on a poller that is gone.
+    fn give_up(&self) {
+        let held: Vec<Waiter> = {
+            let mut waiting = self.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.given_up.store(true, Ordering::SeqCst);
+            waiting.drain().map(|(_, waiter)| waiter).collect()
+        };
+        for Waiter { socket, job } in held {
+            let _ = self.registry.deregister(&mut SourceFd(&socket.as_raw_fd()));
+            drop(socket);
+            if let Err(error) = Workers::shared().submit(job) {
+                tracing::error!(%error, "a read the given-up socket poller held could not start");
+            }
+        }
+    }
+
+    /// Run `job` on a worker once `socket` is readable (data, end of stream, an error or a connection is waiting). The
+    /// poller holds `socket` until then; the token names the watch for [`Self::forget`].
+    pub(crate) fn when_readable(&self, socket: impl AsRawFd + Send + 'static, job: Job) -> std::io::Result<Token> {
         let token = Token(self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let fd = socket.as_raw_fd();
         let mut waiting = self.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        waiting.insert(token, Waiter { socket, job });
+        if self.given_up.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("the socket poller crashed too often and was given up on"));
+        }
+        waiting.insert(token, Waiter { socket: Box::new(socket), job });
         if let Err(error) = self.registry.register(&mut SourceFd(&fd), token, Interest::READABLE) {
             waiting.remove(&token);
             return Err(error);
         }
-        Ok(())
+        Ok(token)
     }
 
-    fn run(self: Arc<Self>, mut poll: Poll) {
-        let mut events = Events::with_capacity(256);
+    /// Drop the watch `token` names and the socket it holds, so a closed listener stops at once; its job is handed back
+    /// for the caller to run now.
+    pub(crate) fn forget(&self, token: Token) -> Option<Job> {
+        let waiter = self.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&token);
+        waiter.map(|Waiter { socket, job }| {
+            let _ = self.registry.deregister(&mut SourceFd(&socket.as_raw_fd()));
+            job
+        })
+    }
+
+    fn poll_once(&self, poll: &mut Poll, events: &mut Events) -> std::io::Result<()> {
+        let polled = poll.poll(events, None);
+        #[cfg(test)]
+        if polled.is_ok() && self.fail_polls.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+            return Err(std::io::Error::other("an injected poll failure"));
+        }
+        polled
+    }
+
+    fn run(&self, poll: &mut Poll, events: &mut Events) -> Exit {
         loop {
-            if let Err(error) = poll.poll(&mut events, None) {
+            if let Err(error) = self.poll_once(poll, events) {
                 if error.kind() == std::io::ErrorKind::Interrupted {
                     continue;
                 }
-                tracing::error!(%error, "the socket poller stopped");
-                return;
+                return Exit::Failed(format!("the socket poller's poll failed: {error}"));
             }
             for event in events.iter() {
                 let waiter = self.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&event.token());
@@ -78,8 +131,9 @@ impl NetPoll {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::net::TcpStream;
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     fn pair() -> (TcpStream, TcpStream) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -118,5 +172,62 @@ mod tests {
         poll.when_readable(server.try_clone().unwrap(), Box::new(move || tx.send(()).unwrap())).unwrap();
         drop(client);
         rx.recv_timeout(Duration::from_secs(5)).expect("end of stream is readable");
+    }
+
+    #[test]
+    fn a_failed_poll_restarts_the_poller_and_a_socket_registered_afterwards_still_reads() {
+        let name = "net-poll-test-restart";
+        let poll = NetPoll::start(name.to_string()).expect("a poller");
+        let (tx, rx) = mpsc::channel();
+        let (mut before_client, before_server) = pair();
+        let before = tx.clone();
+        poll.when_readable(before_server, Box::new(move || before.send("before").unwrap())).unwrap();
+        before_client.write_all(b"x").unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok("before"));
+        assert_eq!(supervise::thread_named(name).map(|t| t.restarts), Some(0), "control: a poll that succeeds is no crash");
+
+        poll.fail_polls.store(1, Ordering::SeqCst);
+        let (mut lost_client, lost_server) = pair();
+        let lost = tx.clone();
+        poll.when_readable(lost_server, Box::new(move || lost.send("lost").unwrap())).unwrap();
+        lost_client.write_all(b"x").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while supervise::thread_named(name).map(|t| t.restarts) != Some(1) {
+            assert!(Instant::now() < deadline, "the failed poll was not restarted: {:?}", supervise::thread_named(name));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let (mut after_client, after_server) = pair();
+        poll.when_readable(after_server, Box::new(move || tx.send("after").unwrap())).unwrap();
+        after_client.write_all(b"x").unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok("after"), "the restarted poller still serves new sockets");
+        let row = supervise::thread_named(name).expect("still running");
+        assert!(!row.given_up && row.last_crash.as_deref().is_some_and(|c| c.contains("an injected poll failure")), "{row:?}");
+    }
+
+    #[test]
+    fn a_poller_given_up_on_runs_the_reads_it_held_on_workers() {
+        let name = "net-poll-test-give-up";
+        let poll = NetPoll::start(name.to_string()).expect("a poller");
+        poll.fail_polls.store(supervise::MAX_RESTARTS + 1, Ordering::SeqCst);
+        let (tx, rx) = mpsc::channel();
+        let mut clients = Vec::new();
+        for n in 0..=supervise::MAX_RESTARTS {
+            let (mut client, server) = pair();
+            let held = tx.clone();
+            poll.when_readable(server, Box::new(move || held.send(n).unwrap())).unwrap();
+            client.write_all(b"x").unwrap();
+            clients.push(client);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !supervise::thread_named(name).is_some_and(|t| t.restarts > n as u64 || t.given_up) {
+                assert!(Instant::now() < deadline, "the injected failure {n} was not seen: {:?}", supervise::thread_named(name));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let mut ran: Vec<usize> = (0..=supervise::MAX_RESTARTS).map(|_| rx.recv_timeout(Duration::from_secs(5)).expect("a read the poller held never ran")).collect();
+        ran.sort_unstable();
+        assert_eq!(ran, (0..=supervise::MAX_RESTARTS).collect::<Vec<_>>());
+        let (_client, server) = pair();
+        assert!(poll.when_readable(server, Box::new(|| {})).is_err(), "a read was accepted by a given-up poller");
     }
 }

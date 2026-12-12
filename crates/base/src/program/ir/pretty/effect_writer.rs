@@ -252,6 +252,20 @@ impl PrettyPrinter {
             OirEffect::BrowserPushSubscribe { .. } => {
                 self.write("browser/push-subscribe()");
             }
+            OirEffect::BrowserCameraCapture { facing, .. } => {
+                self.write("browser/camera-capture(");
+                self.write_expr(facing);
+                self.write(")");
+            }
+            OirEffect::BrowserScanCode {
+                facing, formats, ..
+            } => {
+                self.write("browser/scan-code(");
+                self.write_expr(facing);
+                self.write(", ");
+                self.write_expr(formats);
+                self.write(")");
+            }
             OirEffect::BrowserPageFacts { fields, .. } => {
                 let words: Vec<&str> = fields.iter().map(|f| f.as_str()).collect();
                 self.write(&format!("browser/page-facts([{}])", words.join(", ")));

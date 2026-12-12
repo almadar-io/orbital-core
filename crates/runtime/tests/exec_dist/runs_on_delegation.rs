@@ -49,6 +49,7 @@ fn server_ops() -> Vec<Effect> {
         },
         Effect::Fetch {
             entity_type: "T".into(),
+            entity_name: None,
             id: None,
             filter: None,
             limit: None,
@@ -131,7 +132,7 @@ fn without_a_delegate_a_client_skips_a_server_effect_by_name() {
     assert!(format!("{:?}", result.outcome).contains("random-bytes is server-only"));
 }
 
-fn host_ask_kernel(env_client: bool, effect: serde_json::Value) -> orbital_core_runtime::kernel::RuntimeKernel {
+fn host_ask_kernel(env_client: bool, effect: serde_json::Value) -> std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel> {
     let schema = serde_json::json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -148,7 +149,7 @@ fn host_ask_kernel(env_client: bool, effect: serde_json::Value) -> orbital_core_
 }
 
 fn host_asks(kernel: &orbital_core_runtime::kernel::RuntimeKernel, payload: Value) -> (Vec<orbital_core_base::client_effect::ClientEffect>, Vec<orbital_core_runtime::EffectRunStatus>) {
-    let outcomes = kernel.dispatch("Chrome", None, "SIGN_OUT", payload).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Chrome", None, "SIGN_OUT", payload).unwrap();
     let response = orbital_core_runtime::effects::response::EventResponse::from_process_results(&outcomes, "Chrome", "SIGN_OUT");
     let statuses = outcomes.iter().flat_map(|(_, r)| r.effect_runs.iter().map(|run| run.status.clone())).collect();
     (response.client_effects().into_iter().cloned().collect(), statuses)
@@ -264,6 +265,7 @@ fn a_host_ask_that_declares_emit_routes_carries_its_return_address() {
             success: Some("SIGNED_IN".into()),
             failure: Some("SIGN_IN_FAILED".into()),
             on_message: None,
+            reply: None,
         })
     );
     assert_eq!(statuses, vec![orbital_core_runtime::EffectRunStatus::Executed]);
@@ -307,7 +309,7 @@ fn a_host_ask_cannot_declare_a_cancelled_or_streaming_route() {
     assert!(exec.execute(&empty_key, &BindingContext::new()).error.as_deref().is_some_and(|e| e.contains("non-empty")));
 }
 
-fn mic_kernel(effects: serde_json::Value) -> orbital_core_runtime::kernel::RuntimeKernel {
+fn mic_kernel(effects: serde_json::Value) -> std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel> {
     let schema = serde_json::json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -347,7 +349,7 @@ fn control_a_streamed_client_ask_without_a_key_or_with_a_cancelled_route_is_refu
     ] {
         let listen = serde_json::json!(["os/audio-in", {}, emit]);
         let kernel = mic_kernel(serde_json::json!([listen]));
-        let outcomes = kernel.dispatch("Chrome", None, "SIGN_OUT", Value::Null).unwrap();
+        let outcomes = kernel.program_turn().dispatch("Chrome", None, "SIGN_OUT", Value::Null).unwrap();
         let errors: Vec<String> = outcomes.iter().flat_map(|(_, r)| r.effect_runs.iter().filter_map(|run| run.error.clone())).collect();
         assert!(errors.iter().any(|e| e.contains("os/audio-in")), "{errors:?}");
     }
@@ -390,6 +392,7 @@ fn an_auth_consent_ask_hands_the_authorize_url_to_the_host_with_its_return_addre
             success: Some("CONSENT_GRANTED".into()),
             failure: Some("CONSENT_FAILED".into()),
             on_message: None,
+            reply: None,
         })
     );
     assert_eq!(statuses, vec![orbital_core_runtime::EffectRunStatus::Executed]);
@@ -406,7 +409,7 @@ fn control_a_server_kernel_lists_no_host_ask_for_a_routed_auth_consent() {
 }
 
 // EXEC-DIST-14: a trace subscription runs on the site of the traits it observes.
-fn trace_kernel(env_client: bool, watched: serde_json::Value) -> orbital_core_runtime::kernel::RuntimeKernel {
+fn trace_kernel(env_client: bool, watched: serde_json::Value) -> std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel> {
     let subscribe = serde_json::json!(["program/live", { "kind": "trace", "traits": watched }, { "key": "watch", "emit": { "onMessage": "MOVED", "failure": "WATCH_FAILED" } }]);
     let machine = |name: &str, dispatch: Option<&str>, effects: serde_json::Value| {
         let mut t = serde_json::json!({ "name": name, "linkedEntity": "Shell",
@@ -432,7 +435,7 @@ fn trace_kernel(env_client: bool, watched: serde_json::Value) -> orbital_core_ru
 }
 
 fn watch(kernel: &orbital_core_runtime::kernel::RuntimeKernel) -> (Vec<orbital_core_base::client_effect::ClientEffect>, Vec<Option<String>>) {
-    let outcomes = kernel.dispatch("Watcher", None, "GO", Value::Null).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Watcher", None, "GO", Value::Null).unwrap();
     let response = orbital_core_runtime::effects::response::EventResponse::from_process_results(&outcomes, "Watcher", "GO");
     let errors = outcomes.iter().flat_map(|(_, r)| r.effect_runs.iter().map(|run| run.error.clone())).collect();
     (response.client_effects().into_iter().cloned().collect(), errors)

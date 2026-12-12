@@ -1,0 +1,1521 @@
+{
+  "cases": [
+    {
+      "name": "bench-stale-server-copy",
+      "pins": "exec_dist::client_stale_server_copy::a_browser_whose_copy_of_a_server_trait_is_stale_still_sends_the_event_and_the_server_decides",
+      "program": {
+        "name": "course",
+        "typeContractVersion": 1,
+        "orbitals": [
+          {
+            "name": "Bench",
+            "entity": {
+              "name": "Run",
+              "persistence": "persistent",
+              "access_waivers": {
+                "read": "test fixture: access is not under test",
+                "create": "test fixture: access is not under test",
+                "update": "test fixture: access is not under test",
+                "delete": "test fixture: access is not under test"
+              },
+              "collection": "runs",
+              "fields": [
+                {
+                  "name": "id",
+                  "type": "string"
+                },
+                {
+                  "name": "decision",
+                  "type": "string"
+                }
+              ]
+            },
+            "traits": [
+              {
+                "name": "Page",
+                "dispatch": "client",
+                "emits": [
+                  {
+                    "event": "BENCH_APPROVE",
+                    "scope": "external"
+                  }
+                ],
+                "stateMachine": {
+                  "states": [
+                    {
+                      "name": "ready",
+                      "isInitial": true
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "from": "ready",
+                      "to": "ready",
+                      "event": "INIT"
+                    },
+                    {
+                      "from": "ready",
+                      "to": "ready",
+                      "event": "APPROVE_CLICK",
+                      "effects": [
+                        [
+                          "emit",
+                          "BENCH_APPROVE",
+                          {}
+                        ]
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "name": "Gate",
+                "linkedEntity": "Run",
+                "emits": [
+                  {
+                    "event": "RUN_APPROVE",
+                    "scope": "internal"
+                  }
+                ],
+                "listens": [
+                  {
+                    "event": "BENCH_APPROVE",
+                    "triggers": "APPROVE",
+                    "source": {
+                      "kind": "trait",
+                      "trait": "Page"
+                    }
+                  }
+                ],
+                "stateMachine": {
+                  "states": [
+                    {
+                      "name": "open",
+                      "isInitial": true
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "from": "open",
+                      "to": "open",
+                      "event": "INIT"
+                    },
+                    {
+                      "from": "open",
+                      "to": "open",
+                      "event": "APPROVE",
+                      "effects": [
+                        [
+                          "emit",
+                          "RUN_APPROVE",
+                          {}
+                        ]
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "name": "Workflow",
+                "linkedEntity": "Run",
+                "listens": [
+                  {
+                    "event": "RUN_APPROVE",
+                    "triggers": "WORKFLOW_APPROVED",
+                    "source": {
+                      "kind": "trait",
+                      "trait": "Gate"
+                    }
+                  }
+                ],
+                "stateMachine": {
+                  "states": [
+                    {
+                      "name": "running",
+                      "isInitial": true
+                    },
+                    {
+                      "name": "awaitingApproval"
+                    },
+                    {
+                      "name": "approved"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "from": "running",
+                      "to": "running",
+                      "event": "INIT"
+                    },
+                    {
+                      "from": "running",
+                      "to": "awaitingApproval",
+                      "event": "MODEL_DONE",
+                      "effects": []
+                    },
+                    {
+                      "from": "awaitingApproval",
+                      "to": "approved",
+                      "event": "WORKFLOW_APPROVED",
+                      "effects": [
+                        [
+                          "persist",
+                          "create",
+                          "Run",
+                          {
+                            "decision": "approved"
+                          }
+                        ]
+                      ]
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "steps": [
+        {
+          "mount": [
+            "Page",
+            "Gate",
+            "Workflow"
+          ]
+        },
+        {
+          "host": {
+            "orbital": "Bench",
+            "trait": "Workflow",
+            "event": "MODEL_DONE"
+          },
+          "fold": false
+        },
+        {
+          "dispatch": {
+            "trait": "Page",
+            "event": "APPROVE_CLICK"
+          }
+        }
+      ],
+      "expect": [
+        {
+          "topology": "both",
+          "step": 2,
+          "posts": [
+            [
+              "APPROVE",
+              "Gate"
+            ]
+          ]
+        },
+        {
+          "topology": "stateful",
+          "step": 2,
+          "answered": {
+            "Workflow": "approved"
+          }
+        }
+      ]
+    },
+    {
+      "name": "bench-current-server-copy",
+      "pins": "exec_dist::client_stale_server_copy::control_a_browser_whose_copy_is_current_sends_the_same_leg",
+      "program": {
+        "name": "course",
+        "typeContractVersion": 1,
+        "orbitals": [
+          {
+            "name": "Bench",
+            "entity": {
+              "name": "Run",
+              "persistence": "persistent",
+              "access_waivers": {
+                "read": "test fixture: access is not under test",
+                "create": "test fixture: access is not under test",
+                "update": "test fixture: access is not under test",
+                "delete": "test fixture: access is not under test"
+              },
+              "collection": "runs",
+              "fields": [
+                {
+                  "name": "id",
+                  "type": "string"
+                },
+                {
+                  "name": "decision",
+                  "type": "string"
+                }
+              ]
+            },
+            "traits": [
+              {
+                "name": "Page",
+                "dispatch": "client",
+                "emits": [
+                  {
+                    "event": "BENCH_APPROVE",
+                    "scope": "external"
+                  }
+                ],
+                "stateMachine": {
+                  "states": [
+                    {
+                      "name": "ready",
+                      "isInitial": true
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "from": "ready",
+                      "to": "ready",
+                      "event": "INIT"
+                    },
+                    {
+                      "from": "ready",
+                      "to": "ready",
+                      "event": "APPROVE_CLICK",
+                      "effects": [
+                        [
+                          "emit",
+                          "BENCH_APPROVE",
+                          {}
+                        ]
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "name": "Gate",
+                "linkedEntity": "Run",
+                "emits": [
+                  {
+                    "event": "RUN_APPROVE",
+                    "scope": "internal"
+                  }
+                ],
+                "listens": [
+                  {
+                    "event": "BENCH_APPROVE",
+                    "triggers": "APPROVE",
+                    "source": {
+                      "kind": "trait",
+                      "trait": "Page"
+                    }
+                  }
+                ],
+                "stateMachine": {
+                  "states": [
+                    {
+                      "name": "open",
+                      "isInitial": true
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "from": "open",
+                      "to": "open",
+                      "event": "INIT"
+                    },
+                    {
+                      "from": "open",
+                      "to": "open",
+                      "event": "APPROVE",
+                      "effects": [
+                        [
+                          "emit",
+                          "RUN_APPROVE",
+                          {}
+                        ]
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "name": "Workflow",
+                "linkedEntity": "Run",
+                "listens": [
+                  {
+                    "event": "RUN_APPROVE",
+                    "triggers": "WORKFLOW_APPROVED",
+                    "source": {
+                      "kind": "trait",
+                      "trait": "Gate"
+                    }
+                  }
+                ],
+                "stateMachine": {
+                  "states": [
+                    {
+                      "name": "running",
+                      "isInitial": true
+                    },
+                    {
+                      "name": "awaitingApproval"
+                    },
+                    {
+                      "name": "approved"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "from": "running",
+                      "to": "running",
+                      "event": "INIT"
+                    },
+                    {
+                      "from": "running",
+                      "to": "awaitingApproval",
+                      "event": "MODEL_DONE",
+                      "effects": []
+                    },
+                    {
+                      "from": "awaitingApproval",
+                      "to": "approved",
+                      "event": "WORKFLOW_APPROVED",
+                      "effects": [
+                        [
+                          "persist",
+                          "create",
+                          "Run",
+                          {
+                            "decision": "approved"
+                          }
+                        ]
+                      ]
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "steps": [
+        {
+          "mount": [
+            "Page",
+            "Gate",
+            "Workflow"
+          ]
+        },
+        {
+          "host": {
+            "orbital": "Bench",
+            "trait": "Workflow",
+            "event": "MODEL_DONE"
+          },
+          "fold": true
+        },
+        {
+          "dispatch": {
+            "trait": "Page",
+            "event": "APPROVE_CLICK"
+          }
+        }
+      ],
+      "expect": [
+        {
+          "topology": "both",
+          "step": 2,
+          "posts": [
+            [
+              "APPROVE",
+              "Gate"
+            ]
+          ]
+        },
+        {
+          "topology": "stateful",
+          "step": 2,
+          "answered": {
+            "Workflow": "approved"
+          }
+        }
+      ]
+    },
+    {
+      "name": "setup-browser-run-button",
+      "pins": "exec_dist::client_stale_server_copy::a_server_trait_a_browser_run_button_starts_moves_on_the_server_so_the_next_reading_lands",
+      "program": {
+        "name": "orb",
+        "typeContractVersion": 1,
+        "orbitals": [
+          {
+            "name": "Setup",
+            "entity": {
+              "name": "Probe",
+              "persistence": "runtime",
+              "fields": [
+                {
+                  "name": "id",
+                  "type": "string"
+                }
+              ]
+            },
+            "traits": [
+              {
+                "name": "Page",
+                "dispatch": "client",
+                "emits": [
+                  {
+                    "event": "MODEL_FIT",
+                    "scope": "external"
+                  }
+                ],
+                "stateMachine": {
+                  "states": [
+                    {
+                      "name": "resting",
+                      "isInitial": true
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "from": "resting",
+                      "to": "resting",
+                      "event": "CHECK",
+                      "effects": [
+                        [
+                          "emit",
+                          "MODEL_FIT",
+                          {}
+                        ]
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "name": "Fit",
+                "listens": [
+                  {
+                    "event": "MODEL_FIT",
+                    "triggers": "MEASURE",
+                    "source": {
+                      "kind": "trait",
+                      "trait": "Page"
+                    }
+                  },
+                  {
+                    "event": "STATS_READ",
+                    "triggers": "STATS_READ",
+                    "source": {
+                      "kind": "trait",
+                      "trait": "Stats"
+                    }
+                  }
+                ],
+                "stateMachine": {
+                  "states": [
+                    {
+                      "name": "idle",
+                      "isInitial": true
+                    },
+                    {
+                      "name": "measuring"
+                    },
+                    {
+                      "name": "decided"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "from": "idle",
+                      "to": "measuring",
+                      "event": "MEASURE",
+                      "effects": []
+                    },
+                    {
+                      "from": "measuring",
+                      "to": "decided",
+                      "event": "STATS_READ",
+                      "effects": []
+                    }
+                  ]
+                }
+              },
+              {
+                "name": "Stats",
+                "emits": [
+                  {
+                    "event": "STATS_READ",
+                    "scope": "internal"
+                  }
+                ],
+                "stateMachine": {
+                  "states": [
+                    {
+                      "name": "reading",
+                      "isInitial": true
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "from": "reading",
+                      "to": "reading",
+                      "event": "READ",
+                      "effects": [
+                        [
+                          "emit",
+                          "STATS_READ",
+                          {}
+                        ]
+                      ]
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "steps": [
+        {
+          "dispatch": {
+            "trait": "Page",
+            "event": "CHECK"
+          }
+        },
+        {
+          "dispatch": {
+            "trait": "Stats",
+            "event": "READ"
+          }
+        }
+      ],
+      "expect": [
+        {
+          "topology": "both",
+          "step": 0,
+          "posts": [
+            [
+              "MEASURE",
+              "Fit"
+            ]
+          ]
+        },
+        {
+          "topology": "stateful",
+          "step": 1,
+          "answered": {
+            "Fit": "decided"
+          }
+        }
+      ]
+    },
+    {
+      "name": "setup-server-run-button",
+      "pins": "exec_dist::client_stale_server_copy::control_a_server_run_button_moves_the_hosts_copy_through_its_own_cascade",
+      "program": {
+        "name": "orb",
+        "typeContractVersion": 1,
+        "orbitals": [
+          {
+            "name": "Setup",
+            "entity": {
+              "name": "Probe",
+              "persistence": "runtime",
+              "fields": [
+                {
+                  "name": "id",
+                  "type": "string"
+                }
+              ]
+            },
+            "traits": [
+              {
+                "name": "Page",
+                "emits": [
+                  {
+                    "event": "MODEL_FIT",
+                    "scope": "external"
+                  }
+                ],
+                "stateMachine": {
+                  "states": [
+                    {
+                      "name": "resting",
+                      "isInitial": true
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "from": "resting",
+                      "to": "resting",
+                      "event": "CHECK",
+                      "effects": [
+                        [
+                          "emit",
+                          "MODEL_FIT",
+                          {}
+                        ]
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "name": "Fit",
+                "listens": [
+                  {
+                    "event": "MODEL_FIT",
+                    "triggers": "MEASURE",
+                    "source": {
+                      "kind": "trait",
+                      "trait": "Page"
+                    }
+                  },
+                  {
+                    "event": "STATS_READ",
+                    "triggers": "STATS_READ",
+                    "source": {
+                      "kind": "trait",
+                      "trait": "Stats"
+                    }
+                  }
+                ],
+                "stateMachine": {
+                  "states": [
+                    {
+                      "name": "idle",
+                      "isInitial": true
+                    },
+                    {
+                      "name": "measuring"
+                    },
+                    {
+                      "name": "decided"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "from": "idle",
+                      "to": "measuring",
+                      "event": "MEASURE",
+                      "effects": []
+                    },
+                    {
+                      "from": "measuring",
+                      "to": "decided",
+                      "event": "STATS_READ",
+                      "effects": []
+                    }
+                  ]
+                }
+              },
+              {
+                "name": "Stats",
+                "emits": [
+                  {
+                    "event": "STATS_READ",
+                    "scope": "internal"
+                  }
+                ],
+                "stateMachine": {
+                  "states": [
+                    {
+                      "name": "reading",
+                      "isInitial": true
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "from": "reading",
+                      "to": "reading",
+                      "event": "READ",
+                      "effects": [
+                        [
+                          "emit",
+                          "STATS_READ",
+                          {}
+                        ]
+                      ]
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "steps": [
+        {
+          "dispatch": {
+            "trait": "Page",
+            "event": "CHECK"
+          }
+        },
+        {
+          "dispatch": {
+            "trait": "Stats",
+            "event": "READ"
+          }
+        }
+      ],
+      "expect": [
+        {
+          "topology": "stateful",
+          "step": 1,
+          "answered": {
+            "Fit": "decided"
+          }
+        }
+      ]
+    },
+    {
+      "name": "shop-stateful-leg",
+      "pins": "exec_dist::client_stateful_leg::a_server_backed_dispatch_with_no_delegated_effect_has_a_stateful_leg",
+      "program": {
+        "name": "shop",
+        "typeContractVersion": 1,
+        "orbitals": [
+          {
+            "name": "Shop",
+            "entity": {
+              "name": "Item",
+              "persistence": "persistent",
+              "access_waivers": {
+                "read": "test fixture: access is not under test",
+                "create": "test fixture: access is not under test",
+                "update": "test fixture: access is not under test",
+                "delete": "test fixture: access is not under test"
+              },
+              "collection": "items",
+              "fields": [
+                {
+                  "name": "id",
+                  "type": "string"
+                }
+              ]
+            },
+            "traits": [
+              {
+                "name": "Lister",
+                "linkedEntity": "Item",
+                "stateMachine": {
+                  "states": [
+                    {
+                      "name": "idle",
+                      "isInitial": true
+                    },
+                    {
+                      "name": "open"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "from": "idle",
+                      "to": "open",
+                      "event": "OPEN",
+                      "effects": []
+                    },
+                    {
+                      "from": "open",
+                      "to": "open",
+                      "event": "LOAD",
+                      "effects": [
+                        [
+                          "fetch",
+                          "Item",
+                          {}
+                        ]
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "name": "Badge",
+                "linkedEntity": "Scratch",
+                "dispatch": "client",
+                "stateMachine": {
+                  "states": [
+                    {
+                      "name": "off",
+                      "isInitial": true
+                    },
+                    {
+                      "name": "on"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "from": "off",
+                      "to": "on",
+                      "event": "FLIP",
+                      "effects": []
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "name": "Scratchpad",
+            "entity": {
+              "name": "Scratch",
+              "persistence": "runtime",
+              "fields": [
+                {
+                  "name": "id",
+                  "type": "string"
+                }
+              ]
+            },
+            "traits": []
+          }
+        ]
+      },
+      "steps": [
+        {
+          "dispatch": {
+            "trait": "Lister",
+            "event": "OPEN",
+            "payload": {
+              "q": 1
+            }
+          }
+        },
+        {
+          "dispatch": {
+            "trait": "Lister",
+            "event": "LOAD"
+          }
+        },
+        {
+          "dispatch": {
+            "trait": "Badge",
+            "event": "FLIP"
+          }
+        }
+      ],
+      "expect": [
+        {
+          "topology": "both",
+          "step": 0,
+          "posts": [
+            [
+              "OPEN",
+              "Lister"
+            ]
+          ]
+        },
+        {
+          "topology": "both",
+          "step": 1,
+          "posts": [
+            [
+              "LOAD",
+              "Lister"
+            ]
+          ]
+        },
+        {
+          "topology": "both",
+          "step": 2,
+          "posts": []
+        }
+      ]
+    },
+    {
+      "name": "notes-listener-retarget",
+      "pins": "exec_dist::server_leg_retarget::an_emit_only_seed_whose_listener_persists_yields_a_leg_to_the_listener",
+      "program": {
+        "name": "App",
+        "typeContractVersion": 1,
+        "orbitals": [
+          {
+            "name": "Main",
+            "entity": {
+              "name": "Note",
+              "fields": [
+                {
+                  "name": "id",
+                  "type": "string"
+                },
+                {
+                  "name": "title",
+                  "type": "string"
+                }
+              ]
+            },
+            "traits": [
+              {
+                "name": "Browse",
+                "linkedEntity": "Note",
+                "dispatch": "client",
+                "stateMachine": {
+                  "states": [
+                    {
+                      "name": "browsing",
+                      "isInitial": true
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "from": "browsing",
+                      "to": "browsing",
+                      "event": "EDIT_ROW",
+                      "effects": [
+                        [
+                          "emit",
+                          "EDIT",
+                          {
+                            "id": "@payload.id"
+                          }
+                        ]
+                      ]
+                    },
+                    {
+                      "from": "browsing",
+                      "to": "browsing",
+                      "event": "DELETE_ROW",
+                      "effects": [
+                        [
+                          "emit",
+                          "DELETE",
+                          {
+                            "id": "@payload.id"
+                          }
+                        ]
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "name": "NoteEdit",
+                "linkedEntity": "Note",
+                "listens": [
+                  {
+                    "event": "EDIT",
+                    "triggers": "NOTE_EDIT",
+                    "source": {
+                      "kind": "trait",
+                      "trait": "Browse"
+                    },
+                    "payloadMapping": {
+                      "noteId": "@payload.id"
+                    }
+                  }
+                ],
+                "stateMachine": {
+                  "states": [
+                    {
+                      "name": "ready",
+                      "isInitial": true
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "from": "ready",
+                      "to": "ready",
+                      "event": "NOTE_EDIT",
+                      "effects": [
+                        [
+                          "persist",
+                          "update",
+                          "Note",
+                          "@payload.noteId",
+                          {
+                            "title": "x"
+                          }
+                        ]
+                      ]
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "steps": [
+        {
+          "dispatch": {
+            "trait": "Browse",
+            "event": "EDIT_ROW",
+            "payload": {
+              "id": "n1"
+            }
+          }
+        }
+      ],
+      "expect": [
+        {
+          "topology": "both",
+          "step": 0,
+          "posts": [
+            [
+              "NOTE_EDIT",
+              "NoteEdit"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "name": "pager-fold-follow-on",
+      "pins": "exec_dist::embed_fold_follow_on::a_server_listener_a_client_step_reaches_in_the_fold_is_posted",
+      "program": {
+        "name": "paging",
+        "typeContractVersion": 1,
+        "orbitals": [
+          {
+            "name": "Board",
+            "entity": {
+              "name": "Invoice",
+              "persistence": "persistent",
+              "access_waivers": {
+                "read": "test fixture: access is not under test",
+                "create": "test fixture: access is not under test",
+                "update": "test fixture: access is not under test",
+                "delete": "test fixture: access is not under test"
+              },
+              "collection": "invoices",
+              "fields": [
+                {
+                  "name": "id",
+                  "type": "string"
+                }
+              ]
+            },
+            "traits": [
+              {
+                "name": "Pager",
+                "linkedEntity": "Invoice",
+                "dispatch": "client",
+                "emits": [
+                  {
+                    "event": "ASK",
+                    "scope": "external"
+                  }
+                ],
+                "listens": [
+                  {
+                    "event": "ANSWERED",
+                    "source": {
+                      "kind": "trait",
+                      "trait": "Fetcher"
+                    },
+                    "triggers": "NEXT"
+                  }
+                ],
+                "stateMachine": {
+                  "states": [
+                    {
+                      "name": "idle",
+                      "isInitial": true
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "from": "idle",
+                      "to": "idle",
+                      "event": "NEXT",
+                      "effects": [
+                        [
+                          "emit",
+                          "ASK",
+                          {
+                            "page": 2
+                          }
+                        ]
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "name": "Fetcher",
+                "linkedEntity": "Invoice",
+                "emits": [
+                  {
+                    "event": "ANSWERED",
+                    "scope": "external"
+                  }
+                ],
+                "listens": [
+                  {
+                    "event": "ASK",
+                    "source": {
+                      "kind": "trait",
+                      "trait": "Pager"
+                    },
+                    "triggers": "LOAD"
+                  }
+                ],
+                "stateMachine": {
+                  "states": [
+                    {
+                      "name": "idle",
+                      "isInitial": true
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "from": "idle",
+                      "to": "idle",
+                      "event": "LOAD",
+                      "effects": [
+                        [
+                          "fetch",
+                          "Invoice",
+                          {}
+                        ]
+                      ]
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "steps": [
+        {
+          "push": {
+            "orbital": "Board",
+            "request": {
+              "event": "LOAD",
+              "targetTrait": "Fetcher",
+              "clientId": "tab"
+            },
+            "response": {
+              "success": true,
+              "transitioned": true,
+              "states": {},
+              "emittedEvents": [
+                {
+                  "event": "ANSWERED",
+                  "source": {
+                    "orbital": "Board",
+                    "trait": "Fetcher",
+                    "dispatched": true
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "expect": [
+        {
+          "topology": "both",
+          "step": 0,
+          "posts": [
+            [
+              "LOAD",
+              "Fetcher"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "name": "setup-browser-draft-and-run-button",
+      "pins": "exec_dist::owner_decided_residence::a_dispatch_that_saves_browser_rows_and_reaches_a_host_owned_trait_posts_a_leg_to_each_place",
+      "program": {
+        "name": "orb",
+        "typeContractVersion": 1,
+        "orbitals": [
+          {
+            "name": "Setup",
+            "entity": {
+              "name": "Probe",
+              "persistence": "runtime",
+              "fields": [
+                {
+                  "name": "id",
+                  "type": "string"
+                }
+              ]
+            },
+            "auxiliaryEntities": [
+              {
+                "name": "Draft",
+                "persistence": "persistent",
+                "access_waivers": {
+                  "read": "test fixture: access is not under test",
+                  "create": "test fixture: access is not under test",
+                  "update": "test fixture: access is not under test",
+                  "delete": "test fixture: access is not under test"
+                },
+                "collection": "drafts",
+                "browser": true,
+                "fields": [
+                  {
+                    "name": "id",
+                    "type": "string"
+                  },
+                  {
+                    "name": "title",
+                    "type": "string"
+                  }
+                ]
+              }
+            ],
+            "traits": [
+              {
+                "name": "Page",
+                "dispatch": "client",
+                "emits": [
+                  {
+                    "event": "MODEL_FIT",
+                    "scope": "external"
+                  }
+                ],
+                "stateMachine": {
+                  "states": [
+                    {
+                      "name": "resting",
+                      "isInitial": true
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "from": "resting",
+                      "to": "resting",
+                      "event": "CHECK",
+                      "effects": [
+                        [
+                          "persist",
+                          "create",
+                          "Draft",
+                          {
+                            "title": "x"
+                          }
+                        ],
+                        [
+                          "emit",
+                          "MODEL_FIT",
+                          {}
+                        ]
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "name": "Fit",
+                "listens": [
+                  {
+                    "event": "MODEL_FIT",
+                    "triggers": "MEASURE",
+                    "source": {
+                      "kind": "trait",
+                      "trait": "Page"
+                    }
+                  }
+                ],
+                "stateMachine": {
+                  "states": [
+                    {
+                      "name": "idle",
+                      "isInitial": true
+                    },
+                    {
+                      "name": "measuring"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "from": "idle",
+                      "to": "measuring",
+                      "event": "MEASURE",
+                      "effects": []
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "steps": [
+        {
+          "dispatch": {
+            "trait": "Page",
+            "event": "CHECK"
+          }
+        }
+      ],
+      "expect": [
+        {
+          "topology": "both",
+          "step": 0,
+          "posts": [
+            [
+              "CHECK",
+              "Page"
+            ],
+            [
+              "MEASURE",
+              "Fit"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "name": "push-frames-gap-resync",
+      "pins": "exec_dist::frame_sync (EXEC-DIST-7): a pushed delta numbered past the version held makes the client post $FRAMES since the version it holds",
+      "program": {
+        "name": "paging",
+        "typeContractVersion": 1,
+        "orbitals": [
+          {
+            "name": "Board",
+            "entity": {
+              "name": "Invoice",
+              "persistence": "persistent",
+              "access_waivers": {
+                "read": "test fixture: access is not under test",
+                "create": "test fixture: access is not under test",
+                "update": "test fixture: access is not under test",
+                "delete": "test fixture: access is not under test"
+              },
+              "collection": "invoices",
+              "fields": [
+                {
+                  "name": "id",
+                  "type": "string"
+                }
+              ]
+            },
+            "traits": [
+              {
+                "name": "Pager",
+                "linkedEntity": "Invoice",
+                "dispatch": "client",
+                "emits": [
+                  {
+                    "event": "ASK",
+                    "scope": "external"
+                  }
+                ],
+                "listens": [
+                  {
+                    "event": "ANSWERED",
+                    "source": {
+                      "kind": "trait",
+                      "trait": "Fetcher"
+                    },
+                    "triggers": "NEXT"
+                  }
+                ],
+                "stateMachine": {
+                  "states": [
+                    {
+                      "name": "idle",
+                      "isInitial": true
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "from": "idle",
+                      "to": "idle",
+                      "event": "NEXT",
+                      "effects": [
+                        [
+                          "emit",
+                          "ASK",
+                          {
+                            "page": 2
+                          }
+                        ]
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "name": "Fetcher",
+                "linkedEntity": "Invoice",
+                "emits": [
+                  {
+                    "event": "ANSWERED",
+                    "scope": "external"
+                  }
+                ],
+                "listens": [
+                  {
+                    "event": "ASK",
+                    "source": {
+                      "kind": "trait",
+                      "trait": "Pager"
+                    },
+                    "triggers": "LOAD"
+                  }
+                ],
+                "stateMachine": {
+                  "states": [
+                    {
+                      "name": "idle",
+                      "isInitial": true
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "from": "idle",
+                      "to": "idle",
+                      "event": "LOAD",
+                      "effects": [
+                        [
+                          "fetch",
+                          "Invoice",
+                          {}
+                        ]
+                      ]
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "steps": [
+        {
+          "push": {
+            "orbital": "Board",
+            "request": {
+              "event": "LOAD",
+              "targetTrait": "Fetcher",
+              "clientId": "tab"
+            },
+            "response": {
+              "success": true,
+              "transitioned": true,
+              "states": {},
+              "emittedEvents": [],
+              "frames": {
+                "session": "tab",
+                "from": 2,
+                "to": 3,
+                "ops": [
+                  [
+                    "set",
+                    {
+                      "Fetcher": {}
+                    }
+                  ]
+                ]
+              }
+            }
+          }
+        }
+      ],
+      "expect": [
+        {
+          "topology": "both",
+          "step": 0,
+          "posts": []
+        }
+      ]
+    }
+  ]
+}

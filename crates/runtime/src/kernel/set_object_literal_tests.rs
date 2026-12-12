@@ -27,7 +27,7 @@ fn row(effect: serde_json::Value) -> Value {
     kernel.register_schema(schema).unwrap();
     let payload: Value =
         from_json_value(&(serde_json::json!({ "data": { "id": "abc", "n": 3 } }))).unwrap();
-    let outcomes = kernel.dispatch("Holder", None, "GO", payload).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Holder", None, "GO", payload).unwrap();
     outcomes
         .into_iter()
         .find(|(t, _)| t == "Holder")

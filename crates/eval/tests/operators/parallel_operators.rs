@@ -80,3 +80,25 @@ fn the_first_error_in_index_order_is_the_one_returned() {
         assert_eq!(run(reduce.clone()).unwrap_err().to_string(), reduced);
     }
 }
+
+#[test]
+fn pmap_over_a_lambda_that_runs_a_tree_fold_finishes_and_equals_map() {
+    let declaration = json!({"name":"Value","type":"union","values":["string","array"],"properties":{
+        "string":{"type":"string"},
+        "array":{"type":"array","items":{"type":"union","values":["Value"]}}
+    }})
+    .to_string();
+    let quoted = json!(["quote", r#"["a",["b",["c"]],"d"]"#]);
+    let lambda = json!([
+        "fn",
+        ["x", "i"],
+        ["array/append",
+            ["tree/fold", quoted, ["fn", ["n", "k"], ["if", ["validate/array", "@n"], ["array/flatten", "@k"], ["list", "@n"]]], "Value", declaration],
+            "@x"]
+    ]);
+    let items = ints(200);
+    let parallel = run(json!(["array/pmap", items.clone(), lambda.clone()])).unwrap();
+    let sequential = run(json!(["array/map", items, lambda])).unwrap();
+    assert_eq!(parallel, sequential);
+    assert_eq!(parallel.as_array().unwrap().len(), 200);
+}

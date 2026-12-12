@@ -86,13 +86,22 @@ pub fn dispatch_outcome(response: &EventResponse) -> Value {
 }
 
 /// A `program/*` answer as its asker reads it, answered in place or deferred alike: a `program/dispatch` declared
-/// input or event request answers the dispatch outcome ([`dispatch_outcome`]); a `wire` request and an inbound
-/// delivery answer what the host answered, as does every other op. `args` is the ask the host was given.
+/// input or event request answers the dispatch outcome ([`dispatch_outcome`]); a `wire` request answers the whole response, plus `failure` (the text [`dispatch_failure`] gives) when the
+/// dispatch did not take effect, and an inbound delivery answers what the host answered, as does every other op. `args` is the ask the host was given.
 pub fn program_answer(op: &str, args: &[Value], answer: Value) -> Result<Value, crate::effects::executor::SubstrateFailure> {
     let raw = op != "program/dispatch"
         || matches!(args, [Value::Object(_)])
         || matches!(args.get(2), Some(Value::Object(options)) if options.get("wire") == Some(&Value::Bool(true)));
     if raw {
+        let wire = op == "program/dispatch" && matches!(args.get(2), Some(Value::Object(options)) if options.get("wire") == Some(&Value::Bool(true)));
+        if wire {
+            if let Ok(response) = orbital_core_base::value_deserialize::from_value::<EventResponse>(&answer) {
+                if let (Some(failure), Value::Object(mut map)) = (dispatch_failure(&response), answer.clone()) {
+                    map.insert("failure".into(), Value::string(failure));
+                    return Ok(Value::Object(map));
+                }
+            }
+        }
         return Ok(answer);
     }
     let response: EventResponse = orbital_core_base::value_deserialize::from_value(&answer).map_err(|e| {
@@ -101,18 +110,14 @@ pub fn program_answer(op: &str, args: &[Value], answer: Value) -> Result<Value, 
     Ok(dispatch_outcome(&response))
 }
 
-/// The success payload of a substrate or program op's completion, in place or deferred: `{ result }`. No text copy rides
-/// with it: a caller that hands the result on as text (to a model) writes `json/stringify` where it does.
-pub fn completion_result(_op: &str, value: Value) -> Value {
-    let mut payload = ValueMap::default();
-    payload.insert("result".into(), value);
-    Value::object(payload)
-}
-
-/// The failure payload of a substrate or program op's completion: `{ error }`, plus `errors` when the op gave any.
+/// The failure payload of every substrate, program or guest op, keyed or not: `{ error, kind?, errors? }`, `kind` the
+/// first typed issue's, the issues kept so a coded refusal (`SESSION_ENDED`) reaches the asker.
 pub fn failure_payload(failure: &crate::effects::executor::SubstrateFailure) -> Value {
     let mut payload = ValueMap::default();
     payload.insert("error".into(), Value::string(failure.message.clone()));
+    if let Some(kind) = guest_failure_kind(&failure.errors) {
+        payload.insert("kind".into(), kind);
+    }
     if !failure.errors.is_empty() {
         payload.insert("errors".into(), Value::array(failure.errors.clone()));
     }
@@ -142,19 +147,6 @@ pub fn no_host_failure(message: impl Into<String>) -> crate::effects::executor::
 /// The `kind` a [`guest_failure`] names, from its typed issues.
 pub fn guest_failure_kind(errors: &[Value]) -> Option<Value> {
     errors.first().and_then(|issue| issue.get("kind")).filter(|kind| kind.as_str().is_some()).cloned()
-}
-
-/// The failure payload of a guest dispatch's completion: `{ error, kind?, errors? }`, the issues kept so a coded refusal (`SESSION_ENDED`) reaches the asker.
-pub fn guest_failure_payload(failure: &crate::effects::executor::SubstrateFailure) -> Value {
-    let mut payload = ValueMap::default();
-    payload.insert("error".into(), Value::string(failure.message.clone()));
-    if let Some(kind) = guest_failure_kind(&failure.errors) {
-        payload.insert("kind".into(), kind);
-    }
-    if !failure.errors.is_empty() {
-        payload.insert("errors".into(), Value::array(failure.errors.clone()));
-    }
-    Value::object(payload)
 }
 
 #[cfg(test)]
@@ -219,6 +211,8 @@ mod tests {
         counted.insert("from".into(), text("idle"));
         counted.insert("to".into(), text("idle"));
         counted.insert("event".into(), text("GO"));
+        counted.insert("owner".into(), text("session"));
+        counted.insert("crossing".into(), Value::Bool(false));
         counted.insert("firedArm".into(), Value::Number(1.0));
         counted.insert("effects".into(), Value::array(Vec::new()));
         let Value::Object(mut with_arm) = response() else { panic!("a response is a record") };
@@ -231,6 +225,29 @@ mod tests {
     }
 
     #[test]
+    fn a_wire_answer_of_a_refused_dispatch_carries_the_failure_text() {
+        let text = |s: &str| Value::string(s.to_string());
+        let object = |json: Json| from_json_value::<Value>(&json).unwrap();
+        let refused = EventResponse { guard_failed: Some("T.GO".to_string()), ..EventResponse::default() };
+        let answer = from_json_value::<Value>(&serde_json::to_value(&refused).unwrap()).unwrap();
+        let args = vec![text("O.T.GO"), object(serde_json::json!({})), object(serde_json::json!({ "orbital": "O", "event": "GO", "wire": true }))];
+        let shaped = program_answer("program/dispatch", &args, answer).unwrap();
+        assert_eq!(shaped.get("failure").and_then(Value::as_str), Some("guard failed: T.GO"), "{shaped:?}");
+        assert!(shaped.get("emittedEvents").is_some(), "the whole response is kept: {shaped:?}");
+    }
+
+    #[test]
+    fn control_a_wire_answer_of_a_dispatch_that_took_effect_carries_no_failure() {
+        let object = |json: Json| from_json_value::<Value>(&json).unwrap();
+        let taken = EventResponse { success: true, transitioned: true, ..EventResponse::default() };
+        let answer = from_json_value::<Value>(&serde_json::to_value(&taken).unwrap()).unwrap();
+        let args = vec![Value::string("O.T.GO".to_string()), object(serde_json::json!({})), object(serde_json::json!({ "orbital": "O", "event": "GO", "wire": true }))];
+        let shaped = program_answer("program/dispatch", &args, answer.clone()).unwrap();
+        assert!(shaped.get("failure").is_none(), "{shaped:?}");
+        assert_eq!(shaped, answer);
+    }
+
+    #[test]
     fn control_a_scripted_response_with_no_failure_is_not_reported_as_one() {
         let response = EventResponse {
             success: true,
@@ -238,6 +255,21 @@ mod tests {
             ..EventResponse::default()
         };
         assert_eq!(dispatch_failure(&response), None);
+    }
+
+    #[test]
+    fn a_host_answered_failure_names_its_first_issues_kind_as_an_in_place_failure_does() {
+        let failure = guest_failure(orbital_core_base::os::OsErrorKind::Denied, "no".to_string());
+        let payload = failure_payload(&failure);
+        assert_eq!(payload.get("kind").and_then(Value::as_str), Some("denied"), "{payload:?}");
+        assert_eq!(payload.get("error").and_then(Value::as_str), Some("no"));
+        assert!(payload.get("errors").is_some(), "the issues are kept: {payload:?}");
+    }
+
+    #[test]
+    fn control_a_failure_with_no_typed_issue_names_no_kind() {
+        let payload = failure_payload(&crate::effects::executor::SubstrateFailure { message: "bad".to_string(), errors: Vec::new() });
+        assert!(payload.get("kind").is_none() && payload.get("errors").is_none(), "{payload:?}");
     }
 }
 

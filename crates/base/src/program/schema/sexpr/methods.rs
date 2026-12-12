@@ -146,9 +146,12 @@ impl SExpression {
         match self {
             SExpression::Null => serde_json::Value::Null,
             SExpression::Bool(b) => serde_json::Value::Bool(*b),
-            SExpression::Number(n) => serde_json::Number::from_f64(*n)
-                .map(serde_json::Value::Number)
-                .unwrap_or(serde_json::Value::Null),
+            SExpression::Number(n) => match crate::value::literal_number(*n) {
+                crate::value::Value::Int(i) => serde_json::Value::from(i),
+                _ => serde_json::Number::from_f64(*n)
+                    .map(serde_json::Value::Number)
+                    .unwrap_or(serde_json::Value::Null),
+            },
             SExpression::String(s) => serde_json::Value::String(s.clone().into_inner()),
             SExpression::Array(items) => {
                 serde_json::Value::Array(items.iter().map(Self::to_canonical_json).collect())

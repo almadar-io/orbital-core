@@ -31,17 +31,74 @@ pub(crate) struct Inbound {
 
 #[derive(Default)]
 pub(crate) struct Deliveries {
-    deployment: HashMap<String, String>,
-    seen: HashMap<String, HashSet<String>>,
+    seen: HashMap<String, SenderWindow>,
     seq: u64,
-    held: Option<Origin>,
+}
+
+/// How many of one sender's dispatches the receiver remembers envelope ids for.
+pub(crate) const ENVELOPE_WINDOW: usize = 1024;
+
+/// What a receiver remembers of one sender: the ids it accepted for its most recent dispatches, and the newest
+/// dispatch sequence it let go of. An envelope from a dispatch at or below that floor is refused as a duplicate.
+#[derive(Default)]
+pub(crate) struct SenderWindow {
+    floor: Option<u64>,
+    ids: std::collections::BTreeMap<u64, HashSet<String>>,
+}
+
+impl SenderWindow {
+    fn admit(&mut self, seq: u64, id: &str) -> bool {
+        if self.floor.is_some_and(|floor| seq <= floor) {
+            return false;
+        }
+        if !self.ids.entry(seq).or_default().insert(id.to_string()) {
+            return false;
+        }
+        while self.ids.len() > ENVELOPE_WINDOW {
+            let Some((oldest, _)) = self.ids.pop_first() else { break };
+            self.floor = Some(oldest);
+        }
+        true
+    }
+
+    fn len(&self) -> usize {
+        self.ids.values().map(HashSet::len).sum()
+    }
+
+    fn release(&mut self, seq: u64, id: &str) {
+        if let Some(ids) = self.ids.get_mut(&seq) {
+            ids.remove(id);
+            if ids.is_empty() {
+                self.ids.remove(&seq);
+            }
+        }
+    }
+}
+
+/// An admitted envelope whose dispatch failed: its id is forgotten, so the sender's retry is admitted, not `Duplicate`.
+#[derive(Clone)]
+pub(crate) struct AdmittedId {
+    deliveries: Arc<RwLock<Deliveries>>,
+    sender: String,
+    seq: u64,
+    id: String,
+}
+
+impl AdmittedId {
+    pub(crate) fn new(deliveries: Arc<RwLock<Deliveries>>, sender: &str, seq: u64, id: &str) -> Self {
+        Self { deliveries, sender: sender.to_string(), seq, id: id.to_string() }
+    }
+
+    pub(crate) fn release(&self) {
+        if let Some(window) = self.deliveries.write().seen.get_mut(&self.sender) {
+            window.release(self.seq, &self.id);
+        }
+    }
 }
 
 impl Deliveries {
-    /// The program's unit placement, which a fresh session of the same program keeps; what was seen and sent is the
-    /// session's own.
-    pub(crate) fn copy_placement(&mut self, from: &Deliveries) {
-        self.deployment = from.deployment.clone();
+    pub(crate) fn seen_count(&self) -> usize {
+        self.seen.values().map(SenderWindow::len).sum()
     }
 }
 
@@ -49,6 +106,24 @@ impl Deliveries {
 pub(super) struct Admitted {
     pub(super) targets: Vec<String>,
     pub(super) inbound: Inbound,
+}
+
+/// What a listen's `with` mapping reads besides the payload: the viewer and the entity of the step that emitted.
+pub(super) struct ListenFacts<'a> {
+    pub(super) user: &'a Value,
+    pub(super) emitted_by: &'a ProcessEventResult,
+}
+
+impl crate::kernel::Turn<'_> {
+    /// The context a listen's `with` mapping is evaluated in: the emitted payload, the dispatch's instant and, when a
+    /// step emitted it, that step's `@user` and `@entity`.
+    pub(super) fn listen_mapping_context(&self, source_payload: &Value, facts: Option<&ListenFacts<'_>>) -> BindingContext {
+        let builder = BindingContextBuilder::new().payload(source_payload.clone()).now(self.entry_ms() as f64);
+        match facts {
+            Some(facts) => builder.user(facts.user.clone()).entity(facts.emitted_by.entity_data.to_value()).build(),
+            None => builder.build(),
+        }
+    }
 }
 
 /// `source_payload` through a listener's `with` mapping: the payload the listener's trigger is delivered with.
@@ -73,14 +148,14 @@ pub(crate) fn mapped_listen_payload(
 }
 
 impl RuntimeKernel {
-    pub(super) fn register_placement(&self, schema: &OrbitalSchema) {
+    pub(super) fn register_placement(next: &mut super::program_snapshot::ProgramSnapshot, schema: &OrbitalSchema) {
         let Some(deployment) = &schema.deployment else {
             return;
         };
-        let mut deliveries = self.deliveries.write();
+        let placement = Arc::make_mut(&mut next.placement);
         for (unit, orbitals) in deployment {
             for orbital in orbitals {
-                deliveries.deployment.insert(orbital.clone(), unit.clone());
+                placement.insert(orbital.clone(), unit.clone());
             }
         }
     }
@@ -91,11 +166,7 @@ impl RuntimeKernel {
         let Some(unit) = self.config.unit.as_deref() else {
             return false;
         };
-        self.deliveries
-            .read()
-            .deployment
-            .get(orbital)
-            .is_some_and(|placed| placed != unit)
+        self.program().placement.get(orbital).is_some_and(|placed| placed != unit)
     }
 
     /// `listeners` without those placed in another unit: those are reached by an envelope, never by the worklist.
@@ -119,18 +190,45 @@ impl RuntimeKernel {
         }
     }
 
+    fn orbital_traits(&self, orbital: &str) -> Option<Vec<String>> {
+        self.program().schemas.values().find_map(|schema| {
+            schema.orbitals.iter().find(|o| o.name == orbital).map(|o| {
+                o.traits
+                    .iter()
+                    .filter_map(|reference| reference.trait_name().map(str::to_string))
+                    .collect()
+            })
+        })
+    }
+
+}
+
+impl crate::kernel::Turn<'_> {
+    /// The last keyed delivery refused in this turn's session, taken: `{ code, trait, event }`, the refusal's reason and where
+    /// it was going, apart from its envelope id, which numbers the dispatch it was refused in and so differs between kernels.
+    pub(super) fn take_key_refusal(&self) -> Option<Value> {
+        let session = self.session_key()?;
+        let refused = self.records.write_existing(super::process::KeyRef::of(&session), |record| record.key_refused.take()).flatten()?;
+        let mut issue = ValueMap::default();
+        issue.insert("code".into(), Value::string(refused.reason.as_str().to_string()));
+        issue.insert("trait".into(), Value::string(refused.to.trait_name.unwrap_or_default()));
+        issue.insert("event".into(), Value::string(refused.event));
+        Some(Value::object(issue))
+    }
+
+
     /// The sequence number of the dispatch whose unit is running, `None` outside one.
     pub(super) fn held_dispatch(&self) -> Option<u64> {
-        self.deliveries.read().held.as_ref().map(|origin| origin.seq)
+        self.scratch().held_origin.read().as_ref().map(|origin| origin.seq)
     }
 
     pub(super) fn hold_origin(&self, origin: &mut Origin) {
-        self.deliveries.write().held = Some(std::mem::take(origin));
+        *self.scratch().held_origin.write() = Some(std::mem::take(origin));
     }
 
     /// Give the held origin back to its run. A unit that did not commit hands back the delivery count it began with.
     pub(super) fn release_origin(&self, origin: &mut Origin, committed_from: u32, committed: bool) {
-        let mut held = self.deliveries.write().held.take().unwrap_or_default();
+        let mut held = self.scratch().held_origin.write().take().unwrap_or_default();
         if !committed {
             held.emits = committed_from;
         }
@@ -139,10 +237,18 @@ impl RuntimeKernel {
 
     /// The refusal of a delivery whose `per` key is not a non-empty string.
     pub(super) fn key_refusal(&self, trait_name: &str, event: &str) -> DeliveryRefused {
+        let refused = self.refusal_of(trait_name, event, DeliverRefusalKind::KeyInvalid);
+        if let Some(session) = self.session_key() {
+            self.records.write(&session, |record| record.key_refused = Some(refused.clone()));
+        }
+        refused
+    }
+
+    /// The refusal of a delivery of `event` to `trait_name` for `reason`, numbered in the dispatch whose unit is running.
+    pub(super) fn refusal_of(&self, trait_name: &str, event: &str, reason: DeliverRefusalKind) -> DeliveryRefused {
         let instance = self.config.unit.clone().unwrap_or_default();
         let (seq, ordinal) = {
-            let mut deliveries = self.deliveries.write();
-            match deliveries.held.as_mut() {
+            match self.scratch().held_origin.write().as_mut() {
                 Some(held) => {
                     let at = (held.seq, held.emits);
                     held.emits += 1;
@@ -160,9 +266,14 @@ impl RuntimeKernel {
                 trait_name: Some(trait_name.to_string()),
             },
             event: event.to_string(),
-            reason: DeliverRefusalKind::KeyInvalid,
+            reason,
             causal_id,
         }
+    }
+
+    /// Queue the `DELIVERY_REJECTED` of `refused` for the declared listeners of `emitter`, whose emit `source` names.
+    pub(super) fn queue_refusal(&self, source: &BusEventSource, emitter: &str, refused: &DeliveryRefused, out: &mut Vec<CascadeItem>) {
+        self.collect_listener_targets(source, emitter, DELIVERY_REJECTED, &refused.payload(), &[], out);
     }
 
     /// Ask the host to deliver each `emit` of the step whose declared listener is placed in another unit, in
@@ -176,6 +287,28 @@ impl RuntimeKernel {
         self.deliver_remote_emits(trait_name, false, &mut seed)
     }
 
+    /// A step that runs outside a dispatch unit has no origin to number an envelope with, so an emit whose declared
+    /// listener is placed in another unit cannot be delivered: the step fails naming it, never dropping it silently (G-ORB-326).
+    fn refuse_unoriginated_remote_emits(&self, trait_name: &str, results: &[EffectResult]) -> Option<String> {
+        let source = self.emit_source(trait_name);
+        let undelivered: Vec<&str> = results
+            .iter()
+            .filter_map(|result| match &result.effect {
+                Effect::Emit { event, .. } => Some(event.as_str()),
+                _ => None,
+            })
+            .filter(|event| {
+                self.program().listeners.matching(event, &source).iter().any(|listener| self.is_remote(&listener.orbital))
+            })
+            .collect();
+        (!undelivered.is_empty()).then(|| {
+            format!(
+                "emit of '{}' has a listener placed in another unit, but this step runs outside a dispatch unit and carries no delivery origin, so it was not delivered",
+                undelivered.join("', '")
+            )
+        })
+    }
+
     pub(super) fn deliver_remote_emits(
         &self,
         trait_name: &str,
@@ -183,13 +316,16 @@ impl RuntimeKernel {
         results: &mut [EffectResult],
     ) -> Option<String> {
         let unit = self.config.unit.as_deref()?;
-        let (seq, base, inbound) = {
-            let deliveries = self.deliveries.read();
-            if deliveries.deployment.is_empty() {
-                return None;
-            }
-            let held = deliveries.held.as_ref()?;
-            (held.seq, held.emits, held.inbound.clone())
+        if self.program().placement.is_empty() {
+            return None;
+        }
+        let origin = {
+            let scratch = self.scratch();
+            let held = scratch.held_origin.read();
+            held.as_ref().map(|held| (held.seq, held.emits, held.inbound.clone()))
+        };
+        let Some((seq, base, inbound)) = origin else {
+            return self.refuse_unoriginated_remote_emits(trait_name, results);
         };
         let source = self.emit_source(trait_name);
         let from_orbital = source.orbital.clone()?;
@@ -202,7 +338,8 @@ impl RuntimeKernel {
                 continue;
             };
             let remote: Vec<ListenerInfo> = self
-                .listener_manager
+                .program()
+                .listeners
                 .matching(event, &source)
                 .into_iter()
                 .filter(|listener| self.is_remote(&listener.orbital))
@@ -215,12 +352,7 @@ impl RuntimeKernel {
                 .payload(payload.clone())
                 .build();
             for listener in remote {
-                let Some(to_unit) = self
-                    .deliveries
-                    .read()
-                    .deployment
-                    .get(&listener.orbital)
-                    .cloned()
+                let Some(to_unit) = self.program().placement.get(&listener.orbital).cloned()
                 else {
                     continue;
                 };
@@ -248,6 +380,7 @@ impl RuntimeKernel {
                     ),
                     causal_id: causal,
                     hop,
+                    seq,
                     listen: listener.guard.as_ref().map(|_| orbital_core_base::envelope::EnvelopeListen { event: event.clone(), payload: payload.clone() }),
                 };
                 ordinal += 1;
@@ -264,7 +397,7 @@ impl RuntimeKernel {
                         entity_id: crate::process_result::RUNTIME_SINGLETON.to_string(),
                         emit: CallRoutes::default(),
                     };
-                    match self.io.deliver(&envelope, site) {
+                    match self.step_io().deliver(&envelope, site) {
                         DeliverAsk::Suspended => return None,
                         DeliverAsk::Answered(Ok(Accepted)) => None,
                         DeliverAsk::Answered(Err(refusal)) => Some(refusal),
@@ -284,14 +417,14 @@ impl RuntimeKernel {
                 }
             }
         }
-        if let Some(held) = self.deliveries.write().held.as_mut() {
+        if let Some(held) = self.scratch().held_origin.write().as_mut() {
             held.emits = ordinal;
         }
         if refusals.is_empty() {
             return None;
         }
         let heard = !self
-            .local_only(self.listener_manager.matching(DELIVERY_REJECTED, &source))
+            .local_only(self.program().listeners.matching(DELIVERY_REJECTED, &source))
             .is_empty();
         let failure = (!heard).then(|| {
             refusals
@@ -325,27 +458,9 @@ impl RuntimeKernel {
     ) {
         for emit in &result.effect_results {
             for refused in &emit.refused {
-                self.collect_listener_targets(
-                    source,
-                    trait_name,
-                    DELIVERY_REJECTED,
-                    &refused.payload(),
-                    &[],
-                    fanned,
-                );
+                self.queue_refusal(source, trait_name, refused, fanned);
             }
         }
-    }
-
-    fn orbital_traits(&self, orbital: &str) -> Option<Vec<String>> {
-        self.registry.schemas.read().values().find_map(|schema| {
-            schema.orbitals.iter().find(|o| o.name == orbital).map(|o| {
-                o.traits
-                    .iter()
-                    .filter_map(|reference| reference.trait_name().map(str::to_string))
-                    .collect()
-            })
-        })
     }
 
     /// Judge an inbound envelope: `hop-cap` past [`HOP_CAP`]; `unknown-instance` when its orbital (or trait) is not
@@ -379,6 +494,7 @@ impl RuntimeKernel {
             self.payload_rejection(targets.iter().map(|t| (t.as_str(), envelope.event.as_str())), &envelope.payload)
         {
             tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, id = %envelope.id, %refusal, "envelope:payload-invalid");
+            self.refusals.note(super::refusals::RefusalKind::EntryPayload);
             return Err(refuse(DeliverRefusalKind::PayloadInvalid));
         }
         let first = self
@@ -387,7 +503,7 @@ impl RuntimeKernel {
             .seen
             .entry(envelope.from.instance.clone())
             .or_default()
-            .insert(envelope.id.clone());
+            .admit(envelope.seq, &envelope.id);
         if !first {
             return Err(EnvelopeVerdict::Duplicate);
         }
@@ -398,5 +514,33 @@ impl RuntimeKernel {
                 hop: envelope.hop,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    #[test]
+    fn a_senders_window_holds_a_bounded_number_of_dispatches_and_refuses_what_it_let_go_of() {
+        let mut window = SenderWindow::default();
+        for seq in 1..=(ENVELOPE_WINDOW as u64 + 10) {
+            assert!(window.admit(seq, &format!("e{seq}")), "dispatch {seq} is new");
+        }
+        assert_eq!(window.len(), ENVELOPE_WINDOW, "the window keeps only its most recent dispatches");
+        assert!(!window.admit(3, "e3"), "a dispatch the window let go of is a duplicate, not new");
+        assert!(!window.admit(ENVELOPE_WINDOW as u64 + 10, &format!("e{}", ENVELOPE_WINDOW + 10)), "control: a remembered id is a duplicate");
+        assert!(window.admit(ENVELOPE_WINDOW as u64 + 10, "other"), "control: a second envelope of a remembered dispatch is new");
+    }
+
+    // G-ORB-326: an envelope whose dispatch failed is forgotten, so the sender's retry is admitted.
+    #[test]
+    fn a_released_envelope_id_is_admitted_again_and_an_unreleased_one_stays_a_duplicate() {
+        let deliveries: Arc<RwLock<Deliveries>> = Arc::default();
+        let admit = |id: &str| deliveries.write().seen.entry("a".to_string()).or_default().admit(1, id);
+        assert!(admit("e1") && admit("e2"));
+        AdmittedId::new(Arc::clone(&deliveries), "a", 1, "e1").release();
+        assert!(admit("e1"), "the released id is new again");
+        assert!(!admit("e2"), "control: an id never released stays a duplicate");
     }
 }

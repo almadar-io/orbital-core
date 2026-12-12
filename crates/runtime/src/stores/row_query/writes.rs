@@ -50,6 +50,18 @@ pub enum RowWriteOp {
 }
 
 impl RowWriteOp {
+    /// The op keyed by `store`, the store its row lives in, for a source that keys its storage by store.
+    pub fn in_store(mut self, store: String) -> Self {
+        match &mut self {
+            Self::Create { entity_type, .. }
+            | Self::Upsert { entity_type, .. }
+            | Self::Update { entity_type, .. }
+            | Self::Delete { entity_type, .. }
+            | Self::Rekey { entity_type, .. } => *entity_type = store,
+        }
+        self
+    }
+
     pub fn entity_type(&self) -> &str {
         match self {
             Self::Create { entity_type, .. }

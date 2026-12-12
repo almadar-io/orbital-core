@@ -43,11 +43,9 @@ fn safe_desktop() -> OsGrants {
 
 fn ask(grants: OsGrants, op: OsOp, args: &[Value]) -> Result<Value, OsError> {
     let handles = OsHandles::default();
-    let on_event = |_: Option<&CallSite>, _: Value| {};
     let host = OsHost {
         grants: &grants,
         handles: &handles,
-        on_event: &on_event,
         secrets: None,
     };
     answer(op, args, None, None, &host).expect("sys answers this op")

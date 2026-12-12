@@ -84,7 +84,7 @@ fn self_forward_terminates() {
     );
 }
 
-fn kernel_with(defs: Vec<TraitDefinition>) -> RuntimeKernel {
+fn kernel_with(defs: Vec<TraitDefinition>) -> Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(crate::entity_source::InMemoryEntityCache::new()),
@@ -153,14 +153,8 @@ fn a_listener_guard_reads_the_built_config_table() {
     let t = trait_with_config("Theme", &[("preset", "naqsh")]);
     let kernel = kernel_with(vec![t.clone()]);
     let step = kernel.trait_config_defaults(&t);
-    let Ok(guard) = kernel.listener_config("Theme") else { panic!("reads") };
+    let guard = bind_user_forwards(kernel.trait_config_defaults(&t), &Value::Null);
     assert_eq!(guard.as_object().unwrap().get("preset"), Some(&Value::string("naqsh")));
     assert!(orbital_core_base::value::Shared::ptr_eq(shared_map(&step), shared_map(&guard)));
 }
 
-/// Control: a listener no registered trait names reads no config.
-#[test]
-fn a_listener_guard_of_an_unknown_trait_reads_null() {
-    let kernel = kernel_with(vec![trait_with_config("Theme", &[("preset", "naqsh")])]);
-    assert!(matches!(kernel.listener_config("Missing"), Ok(Value::Null)));
-}

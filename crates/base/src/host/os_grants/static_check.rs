@@ -9,7 +9,9 @@ use super::{
 };
 use crate::collections::IndexMap;
 use crate::os::{split_envelope, OsOp};
-use crate::schema::{ConfigField, OrbitalSchema, SExpression, TraitDefinition, TraitReference};
+use crate::schema::types::{ListenDefinition, ListenSource, TickDefinition, TransitionDefinition};
+use crate::schema::{ConfigField, Orbital, OrbitalSchema, SExpression, TraitDefinition, TraitReference};
+use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 #[cfg(not(feature = "std"))]
@@ -30,7 +32,9 @@ pub enum OsGrantFindingCode {
 /// One finding. `entry` is what the call needs (`missing`), the granted entry (`unused`) or the problem
 /// (`entry-invalid`); `grant` is the entry to add for a `missing` one and `app` says the app-level bracket takes it
 /// too; `argument` is the 1-based argument of a `target-not-static` call; `via` says how a finding of the finished
-/// program arose (`config`, `config-unresolvable`, `computed-path`) and is absent for one of the program as written.
+/// program arose (`config`, `config-unresolvable`, `computed-path`) and is absent for one of the program as written;
+/// `bounded` is set on a `missing` finding: `false` when the need's target is chosen per call (a host-pattern `net`
+/// need), `true` when the need names a literal target.
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS), ts(optional_fields))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,6 +55,8 @@ pub struct OsGrantFinding {
     pub argument: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub via: Option<OsGrantVia>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bounded: Option<bool>,
 }
 
 /// How a finding of the finished program arose.
@@ -214,13 +220,19 @@ fn anchored_path_values(
     Some(built.into_iter().map(SExpression::array).collect())
 }
 
-fn effect_sites<'a>(trait_def: &'a TraitDefinition, path: &str) -> Vec<(&'a SExpression, String)> {
+fn sites_where<'a>(
+    trait_def: &'a TraitDefinition,
+    path: &str,
+    transition_runs: impl Fn(&TransitionDefinition) -> bool,
+    tick_runs: impl Fn(&TickDefinition) -> bool,
+) -> Vec<(&'a SExpression, String)> {
     let mut sites = Vec::new();
     for (i, transition) in trait_def.state_machine.transitions.iter().enumerate() {
         if transition
             .guard
             .as_ref()
             .is_some_and(SExpression::is_statically_false)
+            || !transition_runs(transition)
         {
             continue;
         }
@@ -232,11 +244,141 @@ fn effect_sites<'a>(trait_def: &'a TraitDefinition, path: &str) -> Vec<(&'a SExp
         }
     }
     for (i, tick) in trait_def.ticks.iter().flatten().enumerate() {
+        if !tick_runs(tick) {
+            continue;
+        }
         for (j, effect) in tick.effects.iter().enumerate() {
             sites.push((effect, format!("{path}.ticks[{i}].effects[{j}]")));
         }
     }
     sites
+}
+
+fn mentions(expr: &SExpression, out: &mut BTreeSet<String>) {
+    match expr {
+        SExpression::String(_) => out.extend(expr.as_str().map(str::to_string)),
+        SExpression::Array(items) => items.iter().for_each(|item| mentions(item, out)),
+        SExpression::Object(fields) => fields.values().for_each(|value| mentions(value, out)),
+        _ => {}
+    }
+}
+
+fn is_lifecycle(event: &str) -> bool {
+    event == "INIT" || event.starts_with('$')
+}
+
+struct Reach {
+    events: BTreeSet<String>,
+    states: BTreeSet<String>,
+    any_state: bool,
+}
+
+impl Reach {
+    fn in_state(&self, state: &str) -> bool {
+        self.any_state || state == "*" || self.states.contains(state)
+    }
+
+    fn tick_runs(&self, tick: &TickDefinition) -> bool {
+        match tick.applies_to.as_deref() {
+            None | Some([]) => true,
+            Some(states) => states.iter().any(|state| self.in_state(state)),
+        }
+    }
+
+    fn transition_runs(&self, transition: &TransitionDefinition) -> bool {
+        self.events.contains(&transition.event) && transition.from.states().into_iter().any(|from| self.in_state(from))
+    }
+}
+
+/// The events and states of `trait_def` that can run in the finished program. An event with a `listens` edge runs
+/// only when one edge is live: its source is outside the orbital or unnamed, or a sibling trait whose effects
+/// (outside a statically false guard) or ticks name the event. A transition runs when its event is live and one of
+/// its `from` states is reachable (the initial state, or a `to` of a running transition); a tick runs when it names
+/// no state or a reachable one. What a running transition or tick effect names becomes a live event, until nothing
+/// new runs. An event no edge triggers and no effect of the trait names is an entry, as is a lifecycle event. A
+/// machine with no initial state counts every state as reachable.
+fn live_reach(orbital: &Orbital, trait_def: &TraitDefinition) -> Reach {
+    let listens: Vec<&ListenDefinition> = trait_def.listens.iter().flat_map(|l| l.iter()).collect();
+    let trait_named = |name: &str| {
+        orbital.traits.iter().find_map(|reference| match reference {
+            TraitReference::Inline(td) if td.name == name => Some(td),
+            _ => None,
+        })
+    };
+    let raised_by = |source: &TraitDefinition| {
+        let mut named = BTreeSet::new();
+        for transition in source.state_machine.transitions.iter() {
+            if transition.guard.as_ref().is_some_and(SExpression::is_statically_false) {
+                continue;
+            }
+            transition.effects.iter().flatten().for_each(|effect| mentions(effect, &mut named));
+        }
+        for tick in source.ticks.iter().flatten() {
+            tick.effects.iter().for_each(|effect| mentions(effect, &mut named));
+        }
+        named
+    };
+    let mut live: BTreeSet<String> = BTreeSet::new();
+    let mut listened: BTreeSet<&str> = BTreeSet::new();
+    for listen in &listens {
+        let trigger = listen.triggers.as_deref().unwrap_or(listen.event.as_str());
+        listened.insert(trigger);
+        let reaches = match &listen.source {
+            Some(ListenSource::Trait { trait_name, .. }) => match trait_named(trait_name) {
+                Some(source) => raised_by(source).contains(&listen.event),
+                None => true,
+            },
+            _ => true,
+        };
+        if reaches {
+            live.insert(trigger.to_string());
+        }
+    }
+    let mut named_here = BTreeSet::new();
+    for transition in trait_def.state_machine.transitions.iter() {
+        transition.effects.iter().flatten().for_each(|effect| mentions(effect, &mut named_here));
+    }
+    for tick in trait_def.ticks.iter().flatten() {
+        tick.effects.iter().for_each(|effect| mentions(effect, &mut named_here));
+    }
+    for transition in trait_def.state_machine.transitions.iter() {
+        let event = transition.event.as_str();
+        if is_lifecycle(event) || !(listened.contains(event) || named_here.contains(event)) {
+            live.insert(event.to_string());
+        }
+    }
+    let initial: Vec<&str> = trait_def.state_machine.states.iter().filter(|s| s.is_initial == Some(true)).map(|s| s.name.as_str()).collect();
+    let mut reach = Reach {
+        events: live,
+        states: initial.iter().map(|s| s.to_string()).collect(),
+        any_state: initial.is_empty(),
+    };
+    loop {
+        let before = (reach.events.len(), reach.states.len());
+        let mut raised = BTreeSet::new();
+        let mut entered = BTreeSet::new();
+        for transition in trait_def.state_machine.transitions.iter() {
+            if reach.transition_runs(transition) && !transition.guard.as_ref().is_some_and(SExpression::is_statically_false) {
+                transition.effects.iter().flatten().for_each(|effect| mentions(effect, &mut raised));
+                entered.insert(transition.to.clone());
+            }
+        }
+        for tick in trait_def.ticks.iter().flatten() {
+            if reach.tick_runs(tick) {
+                tick.effects.iter().for_each(|effect| mentions(effect, &mut raised));
+            }
+        }
+        reach.events.extend(raised);
+        reach.states.extend(entered);
+        if (reach.events.len(), reach.states.len()) == before {
+            return reach;
+        }
+    }
+}
+
+fn reachable_effect_sites<'a>(orbital: &Orbital, trait_def: &'a TraitDefinition, path: &str) -> Vec<(&'a SExpression, String)> {
+    let reach = live_reach(orbital, trait_def);
+    sites_where(trait_def, path, |transition| reach.transition_runs(transition), |tick| reach.tick_runs(tick))
 }
 
 fn trait_path(
@@ -313,6 +455,14 @@ fn describe(need: &OsRequirement) -> String {
 /// The grant entry that would cover `need`, and whether the app-level bracket takes it as well as the orbital's.
 fn grant_entry(need: &OsRequirement) -> (String, bool) {
     match need {
+        OsRequirement::Fs { path, mode } if !path.starts_with('/') => (
+            format!("fs: {{ \"<absolute glob covering {path}>\": [{}] }} (a grant entry is an absolute glob; {path:?} is relative)", mode.name()),
+            true,
+        ),
+        OsRequirement::FsTree { root, mode } if !root.starts_with('/') => (
+            format!("fs: {{ \"<absolute glob covering {root}**>\": [{}] }} (a grant entry is an absolute glob; {root:?} is relative)", mode.name()),
+            true,
+        ),
         OsRequirement::Fs { path, mode } => {
             (format!("fs: {{ {path:?}: [{}] }}", mode.name()), true)
         }
@@ -429,8 +579,181 @@ fn dev_grant_target(resource: &DevResource) -> String {
     }
 }
 
-fn used_by_any(atom: &OsGrants, needs: &[OsRequirement]) -> bool {
-    needs.iter().any(|need| atom.allows(need))
+/// The guest grants a `program/open` or `program/dispatch` whose options are written literally needs, each with the call
+/// that needs it. A call whose options are computed is left out: what it needs is not decidable here.
+fn guest_needs(expr: &SExpression, out: &mut Vec<(&'static str, OsRequirement)>) {
+    let SExpression::Array(items) = expr else {
+        if let SExpression::Object(fields) = expr {
+            fields.iter().for_each(|(_, value)| guest_needs(value, out));
+        }
+        return;
+    };
+    let kernel = |kind| OsRequirement::Kernel { kind, operator: None };
+    let literal = |at: usize| match items.get(at) {
+        Some(SExpression::Object(fields)) => Some(fields),
+        _ => None,
+    };
+    match items.first() {
+        Some(SExpression::String(head)) if head == "program/open" => {
+            if let Some(options) = literal(2) {
+                let held = |key: &str| options.get(key).is_some();
+                if ["grants", "arenas", "declared", "program", "env"].iter().any(|key| held(key)) {
+                    out.push(("program/open", kernel(KernelKind::Spawn)));
+                }
+                if held("declared") {
+                    out.push(("program/open", kernel(KernelKind::Declared)));
+                }
+                if held("program") {
+                    out.push(("program/open", kernel(KernelKind::Program)));
+                }
+            }
+        }
+        Some(SExpression::String(head)) if head == "program/dispatch" => {
+            if literal(3).is_some_and(|options| options.get("guest").is_some()) {
+                out.push(("program/dispatch", kernel(KernelKind::Spawn)));
+            }
+        }
+        _ => {}
+    }
+    items.iter().for_each(|item| guest_needs(item, out));
+}
+
+/// A guest opened `declared: true` under a `kernel: { guest: [declared] }` grant may declare any `fs`, `env` or `net`
+/// entry its opener holds (the host narrows the guest's declared grants to the opener's), so each such entry is used.
+fn declared_ceiling_uses(atom: &OsGrants) -> bool {
+    !(atom.fs.is_empty()
+        && atom.exec.is_empty()
+        && atom.env.is_empty()
+        && atom.net.is_empty()
+        && atom.mem.is_empty()
+        && atom.anchored.fs.is_empty()
+        && atom.anchored.exec.is_empty()
+        && atom.anchored.net.is_empty())
+}
+
+fn opens_declared_guest(expr: &SExpression) -> bool {
+    match expr {
+        SExpression::Array(items) => {
+            let declared = items.first().and_then(SExpression::as_str) == Some("program/open")
+                && match items.get(2) {
+                    Some(SExpression::Object(options)) => options.get("declared").is_some(),
+                    None => false,
+                    Some(_) => true,
+                };
+            declared || items.iter().any(opens_declared_guest)
+        }
+        SExpression::Object(fields) => fields.iter().any(|(_, value)| opens_declared_guest(value)),
+        _ => false,
+    }
+}
+
+fn used_by_any(atom: &OsGrants, needs: &[OsRequirement], declared_guest: bool) -> bool {
+    (declared_guest && declared_ceiling_uses(atom)) || needs.iter().any(|need| {
+        atom.allows(need)
+            || matches!(need, OsRequirement::Mem { kind: MemKind::Create, capacity: None } if atom.mem_may_create())
+            || matches!(need, OsRequirement::FsTree { root, mode } if atom.fs_tree_reachable(std::path::Path::new(root), *mode))
+            || matches!(need, OsRequirement::NetPattern { port, kinds } if atom.net_port_reachable(*port, kinds))
+    })
+}
+
+/// What a call that is not an `os/` call uses of the grants: a guest it opens, reads or dispatches into
+/// (`kernel: { guest: [...] }`) and a credential it names (the `env` grant of the same name), literally or through the
+/// knob the composing call site sets.
+fn program_uses(expr: &SExpression, config: &IndexMap<String, ConfigField>, out: &mut Vec<OsRequirement>) {
+    match expr {
+        SExpression::Array(items) => {
+            if let Some(SExpression::String(head)) = items.first() {
+                let kernel = |kind| OsRequirement::Kernel { kind, operator: None };
+                let option = |at: usize, key: &str| matches!(items.get(at), Some(SExpression::Object(fields)) if fields.get(key).is_some());
+                match head.as_str() {
+                    "program/open" => {
+                        let opaque = !matches!(items.get(2), None | Some(SExpression::Object(_)));
+                        let held = |key: &str| opaque || option(2, key);
+                        if ["grants", "arenas", "declared", "program", "env"].iter().any(|key| held(key)) {
+                            out.push(kernel(KernelKind::Spawn));
+                        }
+                        if held("declared") {
+                            out.push(kernel(KernelKind::Declared));
+                        }
+                        if held("program") {
+                            out.push(kernel(KernelKind::Program));
+                        }
+                        if let Some(SExpression::Object(options)) = items.get(2) {
+                            if let Some(grants) = options.get("grants") {
+                                forwarded_env_uses(grants, config, out);
+                            }
+                        }
+                    }
+                    "program/dispatch" if option(3, "guest") || !matches!(items.get(3), None | Some(SExpression::Object(_))) => {
+                        out.push(kernel(KernelKind::Spawn));
+                    }
+                    "program/inputs" => {
+                        out.push(kernel(KernelKind::Spawn));
+                        out.push(kernel(KernelKind::Declared));
+                    }
+                    "hmac/sha" if items.get(2).and_then(SExpression::as_str) == Some("credential") => {
+                        if let Some(name) = items.get(3) {
+                            credential_uses(name, config, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            items.iter().for_each(|item| program_uses(item, config, out));
+        }
+        SExpression::Object(fields) => {
+            for (key, value) in fields.iter() {
+                match key.as_str() {
+                    "credential" => credential_uses(value, config, out),
+                    _ => program_uses(value, config, out),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The `env` grant a credential operand names: the literal, or each value the knob it reads is set to.
+fn credential_uses(name: &SExpression, config: &IndexMap<String, ConfigField>, out: &mut Vec<OsRequirement>) {
+    match name {
+        SExpression::String(literal) if !literal.starts_with('@') => out.push(OsRequirement::Env { name: literal.to_string() }),
+        _ => {
+            for value in config_values(name, config).unwrap_or_default() {
+                if let SExpression::String(resolved) = value {
+                    if !resolved.is_empty() {
+                        out.push(OsRequirement::Env { name: resolved.to_string() });
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The `env` grants a guest is opened with: the opener uses each name it forwards, written in place or read from a knob.
+fn forwarded_env_uses(grants: &SExpression, config: &IndexMap<String, ConfigField>, out: &mut Vec<OsRequirement>) {
+    let resolved = |expr: &SExpression| match expr {
+        SExpression::Object(_) => vec![expr.clone()],
+        SExpression::Array(_) if expr.operator() == Some("list") => vec![expr.clone()],
+        _ => config_values(expr, config).unwrap_or_default(),
+    };
+    for granted in resolved(grants) {
+        let SExpression::Object(fields) = granted else { continue };
+        let Some(env) = fields.get("env") else { continue };
+        for names in resolved(env) {
+            let SExpression::Array(items) = names else { continue };
+            let listed = match items.first().and_then(SExpression::as_str) {
+                Some("list") => &items[1..],
+                _ => &items[..],
+            };
+            for name in listed {
+                if let SExpression::String(name) = name {
+                    if !name.is_empty() && !name.starts_with('@') {
+                        out.push(OsRequirement::Env { name: name.to_string() });
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn missing(
@@ -440,17 +763,28 @@ fn missing(
     site: &str,
     via: Option<OsGrantVia>,
 ) -> OsGrantFinding {
+    missing_call(orbital, op.name(), need, site, via)
+}
+
+fn missing_call(
+    orbital: &str,
+    call: &str,
+    need: &OsRequirement,
+    site: &str,
+    via: Option<OsGrantVia>,
+) -> OsGrantFinding {
     let (grant, app) = grant_entry(need);
     OsGrantFinding {
         code: OsGrantFindingCode::Missing,
         orbital: Some(orbital.to_string()),
-        call: Some(op.name().to_string()),
+        call: Some(call.to_string()),
         entry: Some(describe(need)),
         site: site.to_string(),
         grant: Some(grant),
         app: Some(app),
         argument: None,
         via,
+        bounded: Some(!matches!(need, OsRequirement::NetPattern { .. })),
     }
 }
 
@@ -471,6 +805,7 @@ fn not_static(
         app: None,
         argument: Some(argument),
         via,
+        bounded: None,
     }
 }
 
@@ -485,6 +820,7 @@ fn unused(site: String, label: &str, orbital: Option<&str>) -> OsGrantFinding {
         app: None,
         argument: None,
         via: None,
+        bounded: None,
     }
 }
 
@@ -505,6 +841,7 @@ fn check_entries(
             app: None,
             argument: None,
             via: None,
+            bounded: None,
         });
     }
 }
@@ -523,6 +860,7 @@ fn shader_invalid(orbital: &str, source: &str, site: &str) -> Option<OsGrantFind
         app: None,
         argument: Some(2),
         via: None,
+        bounded: None,
     })
 }
 
@@ -558,7 +896,7 @@ fn written(schema: &OrbitalSchema) -> Result<Vec<OsGrantFinding>, crate::languag
                 continue;
             };
             let path = trait_path(i, &orbital.name, j, trait_ref);
-            for (effect, site) in effect_sites(trait_def, &path) {
+            for (effect, site) in reachable_effect_sites(orbital, trait_def, &path) {
                 each_os_call(effect, &mut |op, args| {
                     let (positional, _) = split_envelope(op, args)?;
                     #[cfg(feature = "wgsl")]
@@ -613,6 +951,29 @@ pub(super) fn config_values(
                             }
                             _ => found.extend(items),
                         }
+                    }
+                    Some(found)
+                }
+                "object/merge" => {
+                    let overlays = arr
+                        .get(2..)?
+                        .iter()
+                        .map(|overlay| match overlay {
+                            SExpression::Object(fields) => Some(fields),
+                            _ => None,
+                        })
+                        .collect::<Option<Vec<_>>>()?;
+                    let mut found = Vec::new();
+                    for source in config_values(arr.get(1)?, config)? {
+                        let SExpression::Object(mut fields) = source else {
+                            return None;
+                        };
+                        for overlay in &overlays {
+                            for (key, value) in overlay.iter() {
+                                fields.insert(key.clone(), value.clone());
+                            }
+                        }
+                        found.push(SExpression::Object(fields));
                     }
                     Some(found)
                 }
@@ -679,172 +1040,381 @@ fn concat_roots(
     Some(roots.into_iter().map(SExpression::array).collect())
 }
 
+/// The positional index and list of each `array/map` in a `spawn` options object's `env` that maps every element `n` to
+/// `[n null]` (as `object/fromEntries` turns into variables the child inherits from the host): the names it inherits
+/// are the list's elements, known only when the list is a literal or a knob the composer sets.
+fn env_inherit_lists<'a>(op: OsOp, positional: &'a [SExpression]) -> Vec<(usize, &'a SExpression)> {
+    fn collect<'a>(expr: &'a SExpression, at: usize, out: &mut Vec<(usize, &'a SExpression)>) {
+        let SExpression::Array(items) = expr else {
+            return;
+        };
+        if items.len() == 3 && items[0].as_str() == Some("array/map") && inherits_each(&items[2]) {
+            out.push((at, &items[1]));
+            return;
+        }
+        items.iter().for_each(|item| collect(item, at, out));
+    }
+    let Ok(table) = super::try_os_grant_needs(op) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for need in table {
+        if let super::OsGrantNeed::Exec { options, .. } = need {
+            if let Some(SExpression::Object(fields)) = positional.get(*options) {
+                fields.get("env").iter().for_each(|env| collect(env, *options, &mut found));
+            }
+        }
+    }
+    found
+}
+
+/// A lambda `(fn n [n null])`.
+fn inherits_each(lambda: &SExpression) -> bool {
+    let Some([SExpression::String(head), params, body]) = lambda.as_array().map(|a| a.as_slice()) else {
+        return false;
+    };
+    let param = match params {
+        SExpression::String(name) => name.as_str(),
+        SExpression::Array(names) => match names.as_slice() {
+            [SExpression::String(name)] => name.as_str(),
+            _ => return false,
+        },
+        _ => return false,
+    };
+    let Some(entry) = body.as_array().map(|a| a.as_slice()) else {
+        return false;
+    };
+    let entry = match entry.first().and_then(SExpression::as_str) {
+        Some("list") => &entry[1..],
+        _ => entry,
+    };
+    head == "fn" && matches!(entry, [SExpression::String(name), SExpression::Null] if name.strip_prefix('@') == Some(param))
+}
+
+/// The strings of a literal list (`["list", "A", "B"]` or `["A", "B"]`); `None` when it holds anything else.
+fn list_of_names(list: &SExpression) -> Option<Vec<String>> {
+    let items = list.as_array()?.as_slice();
+    let items = match items.first().and_then(SExpression::as_str) {
+        Some("list") => &items[1..],
+        _ => items,
+    };
+    items.iter().map(|item| item.as_str().map(str::to_string)).collect()
+}
+
+/// The needs of one trait's `sites` against `grants`, with the findings a config-fed target or a missing guest grant
+/// raises; shared by the finished-program pass and the stamp of the sites a knob-gated guard hides.
+fn trait_needs(
+    orbital_name: &str,
+    grants: &OsGrants,
+    trait_def: &TraitDefinition,
+    sites: Vec<(&SExpression, String)>,
+    needs: &mut Vec<OsRequirement>,
+    declared_guest: &mut bool,
+    out: &mut Vec<OsGrantFinding>,
+) -> Result<(), crate::language_data::LanguageDataError> {
+    let config = trait_def.config.clone().unwrap_or_default();
+    for (effect, site) in sites {
+        program_uses(effect, &config, needs);
+        *declared_guest |= opens_declared_guest(effect);
+        let mut guest = Vec::new();
+        guest_needs(effect, &mut guest);
+        for (call, need) in guest {
+            if !grants.allows(&need) {
+                let finding = missing_call(orbital_name, call, &need, &site, None);
+                if !out.contains(&finding) {
+                    out.push(finding);
+                }
+            }
+        }
+        each_os_call(effect, &mut |op, args| {
+            let (positional, _) = split_envelope(op, args)?;
+            let as_written = os_requirements_deferring(op, positional, &knob_fed)
+                .unwrap_or_default();
+            needs.extend(as_written.iter().cloned());
+            needs.extend(os_possible_uses(op, positional));
+            needs.extend(deferred_reach(op, positional));
+    for (at, list) in env_inherit_lists(op, positional) {
+        let names = if knob_fed(list) {
+            config_values(list, &config).filter(|values| !values.is_empty()).and_then(|values| values.iter().map(list_of_names).collect::<Option<Vec<_>>>())
+        } else {
+            list_of_names(list).map(|names| vec![names])
+        };
+        let Some(names) = names else {
+            if knob_fed(list) {
+                out.push(not_static(orbital_name, op, at + 1, &site, Some(OsGrantVia::ConfigUnresolvable)));
+            }
+            continue;
+        };
+        for name in names.into_iter().flatten() {
+            let need = OsRequirement::inherited_env(&name);
+            needs.push(need.clone());
+            if !grants.allows(&need) {
+                let finding = missing(orbital_name, op, &need, &site, Some(OsGrantVia::Config));
+                if !out.contains(&finding) {
+                    out.push(finding);
+                }
+            }
+        }
+    }
+            #[cfg(feature = "wgsl")]
+            if op == OsOp::GpuShaderCreate && literal_wgsl(op, positional).is_none() {
+                for value in positional.get(1).and_then(|arg| config_values(arg, &config)).unwrap_or_default() {
+                    if let SExpression::String(source) = value {
+                        out.extend(shader_invalid(orbital_name, &source, &site));
+                    }
+                }
+            }
+            for (at, arg) in positional.iter().enumerate() {
+                for (key, anchored) in anchored_slots(arg) {
+                    let Some(path) = deferred_anchored_path(anchored) else {
+                        continue;
+                    };
+                    let SExpression::Object(anchored_fields) = anchored else {
+                        continue;
+                    };
+                    let Some(values) = anchored_path_values(path, &config) else {
+                        out.push(not_static(
+                            orbital_name,
+                            op,
+                            at + 1,
+                            &site,
+                            Some(OsGrantVia::ConfigUnresolvable),
+                        ));
+                        continue;
+                    };
+                    for value in values {
+                        let mut fields = anchored_fields.clone();
+                        fields.insert("path".to_string().into(), value);
+                        let mut substituted = positional.to_vec();
+                        substituted[at] = match (key, arg) {
+                            (Some(key), SExpression::Object(options)) => {
+                                let mut options = options.clone();
+                                options.insert(key.to_string().into(), SExpression::Object(fields));
+                                SExpression::Object(options)
+                            }
+                            _ => SExpression::Object(fields),
+                        };
+                        let Ok(found) =
+                            os_requirements_deferring(op, &substituted, &knob_fed)
+                        else {
+                            continue;
+                        };
+                        needs.extend(found.iter().cloned());
+                        needs.extend(os_possible_uses(op, &substituted));
+                        for need in found.into_iter().filter(|need| !as_written.contains(need))
+                        {
+                            if !grants.allows(&need) {
+                                out.push(missing(
+                                    orbital_name,
+                                    op,
+                                    &need,
+                                    &site,
+                                    Some(OsGrantVia::Config),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            for (at, arg) in positional.iter().enumerate().filter(|(_, a)| {
+                knob_fed(a)
+                    || concat_static_prefix(a, &config_rooted)
+                        .is_some_and(|prefix| prefix.iter().any(config_rooted))
+            }) {
+                let concat = concat_static_prefix(arg, &config_rooted).is_some();
+                let resolved = if concat {
+                    concat_roots(arg, &config)
+                } else {
+                    config_values(arg, &config)
+                };
+                let Some(values) = resolved else {
+                    out.push(not_static(
+                        orbital_name,
+                        op,
+                        at + 1,
+                        &site,
+                        Some(OsGrantVia::ConfigUnresolvable),
+                    ));
+                    continue;
+                };
+                let later: Vec<(usize, Vec<SExpression>)> = positional
+                    .iter()
+                    .enumerate()
+                    .skip(at + 1)
+                    .filter(|(_, a)| knob_fed(a))
+                    .filter_map(|(i, a)| Some((i, config_values(a, &config)?)))
+                    .collect();
+                let mut combos: Vec<Vec<SExpression>> = values.into_iter().map(|v| vec![v]).collect();
+                for (_, options) in &later {
+                    combos = combos
+                        .into_iter()
+                        .flat_map(|prefix| {
+                            options.iter().map(move |o| {
+                                let mut next = prefix.clone();
+                                next.push(o.clone());
+                                next
+                            })
+                        })
+                        .collect();
+                }
+                for combo in combos {
+                    let mut substituted = positional.to_vec();
+                    substituted[at] = combo[0].clone();
+                    for ((i, _), value) in later.iter().zip(&combo[1..]) {
+                        substituted[*i] = value.clone();
+                    }
+                    let found =
+                        match os_requirements_deferring(op, &substituted, &knob_fed) {
+                            Ok(found) if !(concat && found.is_empty()) => found,
+                            Err(_) if !concat => continue,
+                            _ => {
+                                out.push(not_static(
+                                    orbital_name,
+                                    op,
+                                    at + 1,
+                                    &site,
+                                    Some(OsGrantVia::ComputedPath),
+                                ));
+                                break;
+                            }
+                        };
+                    needs.extend(found.iter().cloned());
+                    needs.extend(os_possible_uses(op, &substituted));
+                    for need in found.into_iter().filter(|need| !as_written.contains(need))
+                    {
+                        if !grants.allows(&need) {
+                            let finding = missing(orbital_name, op, &need, &site, Some(OsGrantVia::Config));
+                            if !out.contains(&finding) {
+                                out.push(finding);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// Whether a guard reads a knob: a `@config.<knob>` binding anywhere in it.
+fn reads_config(expr: &SExpression) -> bool {
+    match expr {
+        SExpression::String(text) => text.starts_with("@config."),
+        SExpression::Array(items) => items.iter().any(reads_config),
+        SExpression::Object(fields) => fields.iter().any(|(_, value)| reads_config(value)),
+        _ => false,
+    }
+}
+
+/// The transitions of a trait whose guard reads `@config`: under some knob value their effects run. Read before the
+/// inline phase folds the knobs to their defaults, after which such a guard can look statically false.
+pub fn config_guarded_transitions(trait_def: &TraitDefinition) -> Vec<usize> {
+    trait_def
+        .state_machine
+        .transitions
+        .iter()
+        .enumerate()
+        .filter(|(_, transition)| transition.guard.as_ref().is_some_and(reads_config))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The knobs the guards of the transitions at `guarded` read, sorted and unique.
+pub fn config_guard_knobs(trait_def: &TraitDefinition, guarded: &[usize]) -> Vec<String> {
+    let mut knobs = BTreeSet::new();
+    guarded
+        .iter()
+        .filter_map(|i| trait_def.state_machine.transitions.get(*i))
+        .filter_map(|transition| transition.guard.as_ref())
+        .for_each(|guard| config_reads(guard, &mut knobs));
+    knobs.into_iter().collect()
+}
+
+fn config_reads(expr: &SExpression, out: &mut BTreeSet<String>) {
+    match expr {
+        SExpression::String(text) => {
+            if let Some(rest) = text.strip_prefix("@config.") {
+                out.insert(rest.split('.').next().unwrap_or(rest).to_string());
+            }
+        }
+        SExpression::Array(items) => items.iter().for_each(|item| config_reads(item, out)),
+        SExpression::Object(fields) => fields.iter().for_each(|(_, value)| config_reads(value, out)),
+        _ => {}
+    }
+}
+
+/// What the `os/` calls of the transitions at `guarded` need (the result of [`config_guarded_transitions`] read before
+/// the fold, `trait_def` read after it so the targets are literals). The inline phase stamps it on the orbital's grants
+/// (`OsGrants::config_gated`) so the unused-entry check counts the entries that cover it as used.
+pub fn config_gated_uses(trait_def: &TraitDefinition, guarded: &[usize], knobs: &[String]) -> Result<Vec<super::ConfigGatedUse>, crate::language_data::LanguageDataError> {
+    // The chain a gated transition starts (the events its effects raise, and theirs) is gated by the same knob.
+    let transitions = &trait_def.state_machine.transitions;
+    let mut chain: BTreeSet<usize> = guarded.iter().copied().filter(|i| *i < transitions.len()).collect();
+    loop {
+        let mut raised = BTreeSet::new();
+        chain.iter().for_each(|i| transitions[*i].effects.iter().flatten().for_each(|effect| mentions(effect, &mut raised)));
+        let before = chain.len();
+        chain.extend(transitions.iter().enumerate().filter(|(_, t)| raised.contains(&t.event)).map(|(i, _)| i));
+        if chain.len() == before {
+            break;
+        }
+    }
+    let sites: Vec<(&SExpression, String)> = chain
+        .iter()
+        .filter_map(|i| trait_def.state_machine.transitions.get(*i).map(|transition| (*i, transition)))
+        .flat_map(|(i, transition)| {
+            transition
+                .effects
+                .iter()
+                .flatten()
+                .enumerate()
+                .map(move |(j, effect)| (effect, format!("stateMachine.transitions[{i}].effects[{j}]")))
+        })
+        .collect();
+    let (mut needs, mut declared_guest, mut findings) = (Vec::new(), false, Vec::new());
+    trait_needs("", &OsGrants::default(), trait_def, sites, &mut needs, &mut declared_guest, &mut findings)?;
+    let mut unique: Vec<OsRequirement> = Vec::new();
+    for need in needs {
+        if !unique.contains(&need) {
+            unique.push(need);
+        }
+    }
+    Ok(unique.into_iter().map(|need| super::ConfigGatedUse { need, knobs: knobs.to_vec() }).collect())
+}
+
 /// The findings of the finished program: a config-fed `os/` target is a literal once the program is composed, so
 /// every value it can take is checked against the orbital's grants like a written one; one the pass cannot resolve
 /// is not static.
-fn finished_with_needs(schema: &OrbitalSchema) -> Result<(Vec<OsGrantFinding>, Vec<Vec<OsRequirement>>), crate::language_data::LanguageDataError> {
+fn finished_with_needs(
+    schema: &OrbitalSchema,
+) -> Result<(Vec<OsGrantFinding>, Vec<Vec<OsRequirement>>, Vec<bool>), crate::language_data::LanguageDataError> {
     let mut out = Vec::new();
     let mut needs_by_orbital: Vec<Vec<OsRequirement>> = Vec::new();
+    let mut declared_by_orbital: Vec<bool> = Vec::new();
     for (i, orbital) in schema.orbitals.iter().enumerate() {
         let grants = schema.orbital_os_grants(orbital);
         let mut needs: Vec<OsRequirement> = Vec::new();
+        let mut declared_guest = false;
         for (j, trait_ref) in orbital.traits.iter().enumerate() {
             let TraitReference::Inline(trait_def) = trait_ref else {
                 continue;
             };
-            let config = trait_def.config.clone().unwrap_or_default();
             let path = trait_path(i, &orbital.name, j, trait_ref);
-            for (effect, site) in effect_sites(trait_def, &path) {
-                each_os_call(effect, &mut |op, args| {
-                    let (positional, _) = split_envelope(op, args)?;
-                    let as_written = os_requirements_deferring(op, positional, &knob_fed)
-                        .unwrap_or_default();
-                    needs.extend(as_written.iter().cloned());
-                    needs.extend(os_possible_uses(op, positional));
-                    needs.extend(deferred_reach(op, positional));
-                    #[cfg(feature = "wgsl")]
-                    if op == OsOp::GpuShaderCreate && literal_wgsl(op, positional).is_none() {
-                        for value in positional.get(1).and_then(|arg| config_values(arg, &config)).unwrap_or_default() {
-                            if let SExpression::String(source) = value {
-                                out.extend(shader_invalid(&orbital.name, &source, &site));
-                            }
-                        }
-                    }
-                    for (at, arg) in positional.iter().enumerate() {
-                        for (key, anchored) in anchored_slots(arg) {
-                            let Some(path) = deferred_anchored_path(anchored) else {
-                                continue;
-                            };
-                            let SExpression::Object(anchored_fields) = anchored else {
-                                continue;
-                            };
-                            let Some(values) = anchored_path_values(path, &config) else {
-                                out.push(not_static(
-                                    &orbital.name,
-                                    op,
-                                    at + 1,
-                                    &site,
-                                    Some(OsGrantVia::ConfigUnresolvable),
-                                ));
-                                continue;
-                            };
-                            for value in values {
-                                let mut fields = anchored_fields.clone();
-                                fields.insert("path".to_string().into(), value);
-                                let mut substituted = positional.to_vec();
-                                substituted[at] = match (key, arg) {
-                                    (Some(key), SExpression::Object(options)) => {
-                                        let mut options = options.clone();
-                                        options.insert(key.to_string().into(), SExpression::Object(fields));
-                                        SExpression::Object(options)
-                                    }
-                                    _ => SExpression::Object(fields),
-                                };
-                                let Ok(found) =
-                                    os_requirements_deferring(op, &substituted, &knob_fed)
-                                else {
-                                    continue;
-                                };
-                                needs.extend(found.iter().cloned());
-                                for need in found.into_iter().filter(|need| !as_written.contains(need))
-                                {
-                                    if !grants.allows(&need) {
-                                        out.push(missing(
-                                            &orbital.name,
-                                            op,
-                                            &need,
-                                            &site,
-                                            Some(OsGrantVia::Config),
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    for (at, arg) in positional.iter().enumerate().filter(|(_, a)| {
-                        knob_fed(a)
-                            || concat_static_prefix(a, &config_rooted)
-                                .is_some_and(|prefix| prefix.iter().any(config_rooted))
-                    }) {
-                        let concat = concat_static_prefix(arg, &config_rooted).is_some();
-                        let resolved = if concat {
-                            concat_roots(arg, &config)
-                        } else {
-                            config_values(arg, &config)
-                        };
-                        let Some(values) = resolved else {
-                            out.push(not_static(
-                                &orbital.name,
-                                op,
-                                at + 1,
-                                &site,
-                                Some(OsGrantVia::ConfigUnresolvable),
-                            ));
-                            continue;
-                        };
-                        let later: Vec<(usize, Vec<SExpression>)> = positional
-                            .iter()
-                            .enumerate()
-                            .skip(at + 1)
-                            .filter(|(_, a)| knob_fed(a))
-                            .filter_map(|(i, a)| Some((i, config_values(a, &config)?)))
-                            .collect();
-                        let mut combos: Vec<Vec<SExpression>> = values.into_iter().map(|v| vec![v]).collect();
-                        for (_, options) in &later {
-                            combos = combos
-                                .into_iter()
-                                .flat_map(|prefix| {
-                                    options.iter().map(move |o| {
-                                        let mut next = prefix.clone();
-                                        next.push(o.clone());
-                                        next
-                                    })
-                                })
-                                .collect();
-                        }
-                        for combo in combos {
-                            let mut substituted = positional.to_vec();
-                            substituted[at] = combo[0].clone();
-                            for ((i, _), value) in later.iter().zip(&combo[1..]) {
-                                substituted[*i] = value.clone();
-                            }
-                            let found =
-                                match os_requirements_deferring(op, &substituted, &knob_fed) {
-                                    Ok(found) if !(concat && found.is_empty()) => found,
-                                    Err(_) if !concat => continue,
-                                    _ => {
-                                        out.push(not_static(
-                                            &orbital.name,
-                                            op,
-                                            at + 1,
-                                            &site,
-                                            Some(OsGrantVia::ComputedPath),
-                                        ));
-                                        break;
-                                    }
-                                };
-                            needs.extend(found.iter().cloned());
-                            for need in found.into_iter().filter(|need| !as_written.contains(need))
-                            {
-                                if !grants.allows(&need) {
-                                    let finding = missing(&orbital.name, op, &need, &site, Some(OsGrantVia::Config));
-                                    if !out.contains(&finding) {
-                                        out.push(finding);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Ok(())
-                })?;
+            let config = trait_def.config.clone().unwrap_or_default();
+            for knob in config.values() {
+                knob.default.iter().for_each(|default| program_uses(default, &config, &mut needs));
             }
+            trait_needs(&orbital.name, &grants, trait_def, reachable_effect_sites(orbital, trait_def, &path), &mut needs, &mut declared_guest, &mut out)?;
         }
+        needs.extend(grants.config_gated.iter().map(|gated| gated.need.clone()));
         needs_by_orbital.push(needs);
+        declared_by_orbital.push(declared_guest);
     }
     for (i, orbital) in schema.orbitals.iter().enumerate() {
         if let Some(own) = &orbital.os_grants {
             for atom in own.atoms() {
-                if !used_by_any(&atom.grants, &needs_by_orbital[i]) {
+                if !used_by_any(&atom.grants, &needs_by_orbital[i], declared_by_orbital[i]) {
                     out.push(unused(
                         format!("orbitals[{i} ({})].osGrants.{}", orbital.name, atom.path),
                         &atom.label,
@@ -856,13 +1426,14 @@ fn finished_with_needs(schema: &OrbitalSchema) -> Result<(Vec<OsGrantFinding>, V
     }
     if let Some(app) = &schema.os_grants {
         let all: Vec<OsRequirement> = needs_by_orbital.iter().flatten().cloned().collect();
+        let any_declared = declared_by_orbital.iter().any(|d| *d);
         for atom in app.atoms() {
-            if !used_by_any(&atom.grants, &all) {
+            if !used_by_any(&atom.grants, &all, any_declared) {
                 out.push(unused(format!("osGrants.{}", atom.path), &atom.label, None));
             }
         }
     }
-    Ok((out, needs_by_orbital))
+    Ok((out, needs_by_orbital, declared_by_orbital))
 }
 
 fn finished(schema: &OrbitalSchema) -> Result<Vec<OsGrantFinding>, crate::language_data::LanguageDataError> {
@@ -874,17 +1445,17 @@ fn finished(schema: &OrbitalSchema) -> Result<Vec<OsGrantFinding>, crate::langua
 /// itself wrote on that orbital: those stay (an unused one is still reported by the final pass). The use is the
 /// final pass's own: the same per-orbital needs that `ORB_OS_GRANT_UNUSED` reads.
 pub fn prune_composed_unused_grants(schema: &mut OrbitalSchema, authored: &IndexMap<String, OsGrants>) -> Result<(), crate::language_data::LanguageDataError> {
-    let (_, needs) = finished_with_needs(schema)?;
-    for (orbital, needs) in schema.orbitals.iter_mut().zip(needs) {
+    let (_, needs, declared) = finished_with_needs(schema)?;
+    for ((orbital, needs), declared) in schema.orbitals.iter_mut().zip(needs).zip(declared) {
         let Some(own) = orbital.os_grants.as_ref() else {
             continue;
         };
         let written = authored.get(&orbital.name).map(OsGrants::atoms).unwrap_or_default();
-        let mut kept = OsGrants::default();
+        let mut kept = OsGrants { config_gated: own.config_gated.clone(), ..OsGrants::default() };
         let mut dropped = false;
         for atom in own.atoms() {
             let stays = written.iter().any(|w| w.grants == atom.grants)
-                || used_by_any(&atom.grants, &needs);
+                || used_by_any(&atom.grants, &needs, declared);
             if stays {
                 kept.union(&atom.grants);
             } else {

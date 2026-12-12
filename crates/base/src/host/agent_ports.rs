@@ -13,13 +13,14 @@ use std::prelude::v1::*;
 
 use crate::external_inputs::ExternalInput;
 pub use crate::payload_check::{find_input_by_address, PayloadIssue, PayloadIssueReason};
-use crate::schema::types::{EntityRef, OrbitalSchema, PayloadField, Persistence};
+use crate::schema::types::{OrbitalSchema, PayloadField};
 use crate::value::{Value, ValueMap};
 
-pub const AGENT_PORT_OPERATORS: [&str; 8] = [
+pub const AGENT_PORT_OPERATORS: [&str; 9] = [
     "program/inputs",
     "program/dispatch",
     "persist/read-named",
+    "store/sample",
     "program/self",
     "program/open",
     "program/navigate",
@@ -544,7 +545,9 @@ fn request_option_error(key: &str, value: &Value) -> Option<String> {
         "traits" => value.is_null() || list_of_records(value, &["trait", "from"], &["event"]),
         "mount" => list_of_records(value, &["trait", "event"], &[]),
         "delivery" | "dispatchLog" | "viewer" | "entityByTrait" => matches!(value, Value::Object(_) | Value::Null),
-        "framesSince" => value.is_null() || value.as_int().is_some_and(|n| n >= 0),
+        "framesSince" | "framesProtocol" => value.is_null() || value.as_int().is_some_and(|n| n >= 0),
+        "tick" | "crumb" => value.is_null() || value.as_str().is_some(),
+        "unmount" => value.is_null() || value.as_array().is_some_and(|items| items.iter().all(|item| item.as_str().is_some())),
         _ => return Some(format!("program/dispatch: unsupported option \"{key}\"")),
     };
     (!ok).then(|| format!("program/dispatch: option \"{key}\" has the wrong shape"))
@@ -650,6 +653,12 @@ pub fn plan_dispatch(
             None,
         ));
     };
+    if input.client_only {
+        return DispatchPlan::Refused(refusal(
+            &format!("'{address}' is an input of a [client] trait: its state lives in the viewer's browser, which a server-side dispatch cannot reach (EXEC-DIST-1)"),
+            None,
+        ));
+    }
     let Arguments::Payload(payload) = parsed else {
         return DispatchPlan::Refused(refusal(REFUSED_ARGUMENTS, None));
     };
@@ -691,6 +700,74 @@ pub fn read_named_target(args: &[Value], readable: &[String]) -> Result<String, 
             ("message", Value::string(message)),
         ])],
     })
+}
+
+/// What a `store/sample { entity, fields, limit }` asks for: the entity, the fields to read of each row and how many rows at most.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoreSample {
+    pub entity: String,
+    pub fields: Vec<String>,
+    pub limit: usize,
+}
+
+/// The request a `store/sample` names, when its entity is one of `readable` and its fields and limit are well formed; otherwise the typed failure.
+pub fn store_sample_target(args: &[Value], readable: &[String]) -> Result<StoreSample, AgentPortFailure> {
+    let [Value::Object(options)] = args else {
+        return Err(AgentPortFailure::plain("store/sample: expected one record { entity, fields, limit }"));
+    };
+    let Some(Value::String(name)) = options.get("entity") else {
+        return Err(AgentPortFailure::plain("store/sample: the entity name must be text"));
+    };
+    let name = name.to_string();
+    if !readable.contains(&name) {
+        let message = format!("store/sample: '{name}' is not a persisted entity of this program");
+        return Err(AgentPortFailure {
+            error: message.clone(),
+            errors: vec![object([("code", text(UNKNOWN_ENTITY_CODE)), ("message", Value::string(message))])],
+        });
+    }
+    let Some(Value::Array(listed)) = options.get("fields") else {
+        return Err(AgentPortFailure::plain("store/sample: fields must be a list of field names"));
+    };
+    let mut fields = Vec::new();
+    for field in listed.iter() {
+        let Value::String(field) = field else {
+            return Err(AgentPortFailure::plain("store/sample: fields must be a list of field names"));
+        };
+        fields.push(field.to_string());
+    }
+    let limit = match options.get("limit").and_then(Value::as_number) {
+        Some(n) if n >= 1.0 && n.fract() == 0.0 => n as usize,
+        _ => return Err(AgentPortFailure::plain("store/sample: limit must be a whole number of at least 1")),
+    };
+    Ok(StoreSample { entity: name, fields, limit })
+}
+
+/// A sampled row the program's declaration does not fit: its entity, its id and the kernel's reason.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SampleMisfit {
+    pub id: String,
+    pub reason: String,
+}
+
+/// `store/sample`'s result: one cell `{ entity, field, value }` per requested field of each sampled row (a field the row lacks a
+/// null value), and `misfits`, `{ entity, id, reason }` for each sampled row the declaration does not fit.
+pub fn store_sample_result(sample: &StoreSample, rows: &[Value], misfits: &[SampleMisfit]) -> Value {
+    let mut cells = Vec::new();
+    for row in rows {
+        for field in &sample.fields {
+            let value = match row {
+                Value::Object(map) => map.get(field.as_str()).cloned().unwrap_or(Value::Null),
+                _ => Value::Null,
+            };
+            cells.push(object([("entity", text(&sample.entity)), ("field", text(field)), ("value", value)]));
+        }
+    }
+    let misfits: Vec<Value> = misfits
+        .iter()
+        .map(|misfit| object([("entity", text(&sample.entity)), ("id", text(&misfit.id)), ("reason", text(&misfit.reason))]))
+        .collect();
+    object([("cells", Value::array(cells)), ("misfits", Value::array(misfits))])
 }
 
 /// `persist/read-named`'s result: the entity, how many rows, and the rows.
@@ -812,6 +889,52 @@ mod tests {
             }
         }
         assert!(seen > 10, "the corpus carries the dispatch cases");
+    }
+
+    fn dispatch_schema(dispatch: Option<&str>) -> OrbitalSchema {
+        let mut run = serde_json::json!({
+            "name": "Run", "linkedEntity": "Note",
+            "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "events": [{ "key": "PROPOSE", "name": "Propose", "input": true }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "PROPOSE" }]
+            }
+        });
+        if let Some(mode) = dispatch {
+            run["dispatch"] = Json::from(mode);
+        }
+        from_json_value(&serde_json::json!({
+            "name": "App", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Desk",
+                "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [run],
+                "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Run" }] }]
+            }]
+        }))
+        .expect("a program")
+    }
+
+    // EXEC-DIST-1, EXEC-AGENT-1 (G-ORBITAL-CORE-188): a server-side dispatch to a [client] trait's input is refused.
+    #[test]
+    fn a_dispatch_to_an_input_of_a_client_trait_is_refused_with_the_reason() {
+        let inputs = external_inputs_of(&dispatch_schema(Some("client")));
+        assert!(inputs[0].client_only, "{inputs:?}");
+        let args = [from_json_value::<Value>(&Json::from("Desk.Run.PROPOSE")).unwrap()];
+        let DispatchPlan::Refused(answer) = plan_dispatch(&args, &inputs, Some("Desk"), "Chat") else {
+            panic!("a [client] trait's input was dispatched on the server");
+        };
+        let answer = as_json(&answer);
+        assert_eq!(answer["ok"], false, "{answer}");
+        assert!(answer["error"].as_str().unwrap_or_default().contains("input of a [client] trait"), "{answer}");
+    }
+
+    #[test]
+    fn control_a_dispatch_to_an_input_of_a_server_trait_is_planned() {
+        let inputs = external_inputs_of(&dispatch_schema(None));
+        assert!(!inputs[0].client_only, "{inputs:?}");
+        let args = [from_json_value::<Value>(&Json::from("Desk.Run.PROPOSE")).unwrap()];
+        assert!(matches!(plan_dispatch(&args, &inputs, Some("Desk"), "Chat"), DispatchPlan::Dispatch { .. }));
     }
 
     #[test]
@@ -983,6 +1106,36 @@ mod tests {
     }
 
     #[test]
+    fn a_store_sample_names_its_entity_fields_and_limit_and_answers_one_cell_per_field_of_each_row() {
+        let readable = vec!["Task".to_string()];
+        let request = value(serde_json::json!({ "entity": "Task", "fields": ["due", "gone"], "limit": 2 }));
+        let sample = store_sample_target(&[request], &readable).unwrap();
+        assert_eq!(sample, StoreSample { entity: "Task".into(), fields: vec!["due".into(), "gone".into()], limit: 2 });
+        let rows = [value(serde_json::json!({ "id": "t1", "due": 7 }))];
+        let misfit = SampleMisfit { id: "t1".into(), reason: "Task.due is a number".into() };
+        let answer = norm(crate::json_value::value_to_json(&store_sample_result(&sample, &rows, &[misfit])));
+        assert_eq!(
+            answer,
+            serde_json::json!({ "cells": [
+                { "entity": "Task", "field": "due", "value": 7 },
+                { "entity": "Task", "field": "gone", "value": null }
+            ], "misfits": [{ "entity": "Task", "id": "t1", "reason": "Task.due is a number" }] })
+        );
+        let clean = norm(crate::json_value::value_to_json(&store_sample_result(&sample, &rows, &[])));
+        assert_eq!(clean["misfits"], serde_json::json!([]), "control: a row that fits names no misfit");
+    }
+
+    #[test]
+    fn a_store_sample_refuses_an_unknown_entity_a_non_list_of_fields_and_a_limit_below_one() {
+        let readable = vec!["Task".to_string()];
+        let refused = |request: Json| store_sample_target(&[value(request)], &readable).unwrap_err().error;
+        assert!(refused(serde_json::json!({ "entity": "Ghost", "fields": [], "limit": 1 })).contains("'Ghost' is not a persisted entity"));
+        assert!(refused(serde_json::json!({ "entity": "Task", "fields": "due", "limit": 1 })).contains("fields"));
+        assert!(refused(serde_json::json!({ "entity": "Task", "fields": ["due"], "limit": 0 })).contains("limit"));
+        assert!(store_sample_target(&[], &readable).is_err());
+    }
+
+    #[test]
     fn only_the_agent_port_operators_are_named() {
         assert!(AGENT_PORT_OPERATORS
             .iter()
@@ -1052,6 +1205,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn program_dispatch_refuses_an_input_of_a_client_trait() {
+        let schema: OrbitalSchema = from_json_value(&serde_json::json!({
+            "name": "App",
+            "orbitals": [{
+                "name": "Desk",
+                "entity": { "name": "Note", "fields": [{ "name": "id", "type": "string", "required": true }] },
+                "traits": [
+                    { "name": "Browserside", "dispatch": "client", "linkedEntity": "Note",
+                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "PROPOSE", "name": "Propose", "input": true }],
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "PROPOSE" }] } },
+                    { "name": "Serverside", "linkedEntity": "Note",
+                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "ADD", "name": "Add", "input": true }],
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "ADD" }] } }
+                ],
+                "pages": []
+            }]
+        }))
+        .expect("schema");
+        let inputs = external_inputs_of(&schema);
+        let refused = plan_dispatch(&[text("Desk.Browserside.PROPOSE"), value(serde_json::json!({}))], &inputs, None, "Chat");
+        assert!(matches!(&refused, DispatchPlan::Refused(_)), "{refused:?}");
+        let control = plan_dispatch(&[text("Desk.Serverside.ADD"), value(serde_json::json!({}))], &inputs, None, "Chat");
+        assert!(matches!(&control, DispatchPlan::Dispatch { .. }), "control: {control:?}");
+    }
+
     fn request(extra: Json) -> Json {
         let mut options = serde_json::json!({ "orbital": "Desk", "targetTrait": "Chat", "event": "ADD_NOTE" });
         for (k, v) in extra.as_object().unwrap() {
@@ -1084,6 +1265,10 @@ mod tests {
             ("dispatchLog", serde_json::json!({ "prevEvents": [], "prevStates": [] })),
             ("viewer", serde_json::json!({ "id": "u1" })),
             ("framesSince", serde_json::json!(3)),
+            ("framesProtocol", serde_json::json!(2)),
+            ("tick", serde_json::json!("t1")),
+            ("crumb", serde_json::json!("c1")),
+            ("unmount", serde_json::json!(["Chat"])),
             ("entityByTrait", serde_json::json!({ "Chat": { "id": "n1" } })),
         ] {
             let mut extra = serde_json::Map::new();

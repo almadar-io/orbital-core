@@ -213,9 +213,11 @@ fn judge(o: &obligations::Obligation) -> Verdict {
                 for e in o.assumptions.iter().chain(std::iter::once(&o.goal)) {
                     formula::non_negative_calls(e, &mut sign_only);
                 }
+                let terms = t.terms.borrow();
                 let undecided: Vec<String> = t
                     .opaque
                     .values()
+                    .chain(terms.values())
                     .chain(sign_only.iter())
                     .map(orbital_core_base::schema::format_sexpr)
                     .collect();

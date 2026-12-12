@@ -9,6 +9,7 @@ mod delivery_payload;
 mod envelope_listen_guard;
 mod dispatch_roots;
 mod emit_marked_dispatched;
+mod listen_guard_reads_entity;
 mod listen_source_identity;
 mod listener_delivery_does_not_refan;
 mod own_emit_fans_out_once;

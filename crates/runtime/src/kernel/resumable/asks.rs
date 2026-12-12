@@ -21,16 +21,16 @@ impl PartialEq for GuestKernel {
     }
 }
 
-/// The work of a `program/open { path }` (EXEC-CONC-7): read the program, then build, register and mount the guest,
-/// run once by the host off the asking lane. Like [`GuestKernel`] it is live state that rides beside the ask and is
-/// never serialized; two asks are equal whatever work they carry.
-pub type GuestOpenFn = Box<dyn FnOnce() -> Result<Value, crate::effects::executor::SubstrateFailure> + Send>;
+/// A guest's work the host runs once, off the asking dispatch when keyed (EXEC-CONC-7): a `program/open { path }` reads,
+/// builds, registers and mounts the guest; a `kernel/commit` steps it. Like [`GuestKernel`] it is live state that rides beside
+/// the ask and is never serialized; two asks are equal whatever work they carry.
+pub type GuestWorkFn = Box<dyn FnOnce() -> Result<Value, crate::effects::executor::SubstrateFailure> + Send>;
 
 #[derive(Clone, Default)]
-pub struct GuestOpenWork(pub Arc<orbital_core_base::sync::Mutex<Option<GuestOpenFn>>>);
+pub struct GuestWorkOnce(pub Arc<orbital_core_base::sync::Mutex<Option<GuestWorkFn>>>);
 
-impl GuestOpenWork {
-    pub fn of(work: GuestOpenFn) -> Self {
+impl GuestWorkOnce {
+    pub fn of(work: GuestWorkFn) -> Self {
         Self(Arc::new(orbital_core_base::sync::Mutex::new(Some(work))))
     }
 
@@ -40,19 +40,19 @@ impl GuestOpenWork {
             Some(work) => work(),
             None => Err(crate::agent_ports::guest_failure(
                 orbital_core_base::os::OsErrorKind::Invalid,
-                "program/open: this open already ran",
+                "this guest work already ran",
             )),
         }
     }
 }
 
-impl std::fmt::Debug for GuestOpenWork {
+impl std::fmt::Debug for GuestWorkOnce {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("GuestOpenWork")
+        f.write_str("GuestWorkOnce")
     }
 }
 
-impl PartialEq for GuestOpenWork {
+impl PartialEq for GuestWorkOnce {
     fn eq(&self, _: &Self) -> bool {
         true
     }
@@ -92,15 +92,27 @@ pub struct GuestReply {
 pub enum IoRequest {
     ReadRow {
         entity_type: String,
+        /// The store the row lives in: its entity's declared collection, else its name. The kernel decides it, a host keys
+        /// its storage by it and never by the entity (P-058 W19b-4).
+        collection: String,
         id: String,
     },
     ListRows {
         entity_type: String,
+        /// The store the row lives in: its entity's declared collection, else its name. The kernel decides it, a host keys
+        /// its storage by it and never by the entity (P-058 W19b-4).
+        collection: String,
+        /// At most this many rows, in the store's own order, when the asker needs no more; absent, every row. Only `store/sample` sets it, and its rows
+        /// are read raw: they are not checked against the declaration on arrival, the kernel judges them afterwards.
+        limit: Option<usize>,
     },
     /// A query the host runs where the data lives: only the page (or its ids) crosses. Sent only to a host
     /// that declared capabilities covering `query`.
     QueryRows {
         entity_type: String,
+        /// The store the row lives in: its entity's declared collection, else its name. The kernel decides it, a host keys
+        /// its storage by it and never by the entity (P-058 W19b-4).
+        collection: String,
         query: RowQuery,
         project: RowProjection,
     },
@@ -108,23 +120,36 @@ pub enum IoRequest {
     /// `stop` (a run of plain persists). Sent only to a host that declared write capabilities covering it.
     WriteRows {
         batch: RowWriteBatch,
+        /// Each entity the batch writes, to the store its rows live in, decided by the kernel (P-058 W19b-4).
+        collections: std::collections::BTreeMap<String, String>,
     },
     /// Rows the kernel decided, committed together only if every one still equals the version read
     /// (EXEC-STORE-5). Sent only to a host that declared `commitRows`.
     CommitRows {
         rows: Vec<RowCommit>,
+        /// Each entity the commit writes, to the store its rows live in, decided by the kernel (P-058 W19b-4).
+        collections: std::collections::BTreeMap<String, String>,
     },
     CreateRow {
         entity_type: String,
+        /// The store the row lives in: its entity's declared collection, else its name. The kernel decides it, a host keys
+        /// its storage by it and never by the entity (P-058 W19b-4).
+        collection: String,
         data: Value,
     },
     WriteRow {
         entity_type: String,
+        /// The store the row lives in: its entity's declared collection, else its name. The kernel decides it, a host keys
+        /// its storage by it and never by the entity (P-058 W19b-4).
+        collection: String,
         id: String,
         data: Value,
     },
     DeleteRow {
         entity_type: String,
+        /// The store the row lives in: its entity's declared collection, else its name. The kernel decides it, a host keys
+        /// its storage by it and never by the entity (P-058 W19b-4).
+        collection: String,
         id: String,
     },
     CallService {
@@ -146,6 +171,8 @@ pub enum IoRequest {
         args: Vec<Value>,
         key: Option<String>,
         site: Option<CallSite>,
+        /// Who the asking step works for: a host that answers by stepping the kernel again steps as it.
+        asker: Asker,
     },
     /// A `program/dispatch` into the guest session `guest` that the host runs (EXEC-CONC-7): `event` with `payload` (a copy)
     /// to each of `targets` in the session `kernel`, its asks answered by a host holding only `grants`. Keyed, the host runs
@@ -154,23 +181,25 @@ pub enum IoRequest {
     /// split guest's viewer kernel, the guest's host answers `payload` as a served events request instead (EXEC-CONC-7).
     Guest {
         guest: String,
-        kernel: GuestKernel,
+        kernel: Box<GuestKernel>,
         targets: Vec<String>,
         event: String,
         payload: Value,
         /// `options.entityId`: the keyed row each target's delivery steps (EXEC-STEP-1a); `None` steps its default row.
         row: Option<String>,
-        grants: OsGrants,
+        grants: Box<OsGrants>,
         leg: Option<Value>,
         key: Option<String>,
         site: Option<CallSite>,
         /// `options.reply`: the dispatch answers once the guest emits one of these events for the same request.
         reply: Option<GuestReply>,
     },
-    /// A `program/open { path }`: the host runs `work` (read, build, register, mount) and answers the open's answer;
-    /// keyed with a declared route it runs off the lane and settles through the call site's routes.
-    GuestOpen {
-        work: GuestOpenWork,
+    /// The guest work `op` asks for (`program/open { path }`, `kernel/commit`): the host runs `work` and answers what it
+    /// answers; keyed with a declared route it runs off the dispatch and settles through the call site's routes, so the
+    /// asker's turn never waits on the guest (G-ORBITAL-CORE-290).
+    GuestWork {
+        op: &'static str,
+        work: GuestWorkOnce,
         key: Option<String>,
         site: Option<CallSite>,
     },
@@ -294,7 +323,135 @@ pub enum IoRequest {
     },
 }
 
+impl IoRequest {
+    /// The `WriteRows` ask for `batch`, each entity it writes named to the store `store` gives.
+    pub fn write_rows_in(batch: RowWriteBatch, store: impl Fn(&str) -> String) -> Self {
+        let collections = batch.ops.iter().map(|op| (op.entity_type().to_string(), store(op.entity_type()))).collect();
+        Self::WriteRows { batch, collections }
+    }
+
+    /// The `CommitRows` ask for `rows`, each entity it writes named to the store `store` gives.
+    pub fn commit_rows_in(rows: Vec<RowCommit>, store: impl Fn(&str) -> String) -> Self {
+        let collections = rows.iter().map(|row| (row.entity_type.clone(), store(&row.entity_type))).collect();
+        Self::CommitRows { rows, collections }
+    }
+}
+
+impl IoRequest {
+    /// Whether answering this ask never waits on I/O: a keyed ask at a call site completes later (the host books it and
+    /// answers deferred), a cancel withdraws one, and a draw or the clock reads no device. An `os` op completes later only
+    /// when its port declares it does ([`OsOp::defers_completion`]) or it is a stream; a keyed call of any other op (a
+    /// connect, a spawn, a `kv` write) is answered when it is made. Every other ask is synchronous host I/O, which a
+    /// scheduler thread hands to the I/O pool (S9, P-058 W19b-2).
+    pub fn answers_without_io(&self) -> bool {
+        match self {
+            IoRequest::CallService { key, site, .. } => key.is_some() && site.is_some(),
+            IoRequest::CancelCall { .. } | IoRequest::Random { .. } | IoRequest::Clock => true,
+            _ => self.completes_later().is_some(),
+        }
+    }
+
+    /// The one rule for an ask whose outcome arrives after the dispatch that asked it: its key, its call site, and whether
+    /// it opens a stream. An `os` op qualifies when it defers or streams ([`OsOp::defers_completion`], [`OsOp::is_stream`]);
+    /// a substrate, guest or guest-work ask qualifies when keyed and at a call site, and a substrate ask routed `onMessage`
+    /// is a stream (EXEC-QUEUE-13).
+    pub fn completes_later(&self) -> Option<(&String, &CallSite, bool)> {
+        match self {
+            IoRequest::Os { op, key: Some(key), site: Some(site), .. } if op.defers_completion() || op.is_stream() => Some((key, site, op.is_stream())),
+            IoRequest::Substrate { key: Some(key), site: Some(site), .. } => Some((key, site, site.emit.on_message.is_some())),
+            IoRequest::Guest { key: Some(key), site: Some(site), .. } | IoRequest::GuestWork { key: Some(key), site: Some(site), .. } => Some((key, site, false)),
+            _ => None,
+        }
+    }
+}
+
 /// The events a `call-service` call site routes its outcome and live messages to.
+/// Who an ask is made for, carried by the ask (P-058 step 11): the session the asking step runs in, or for a program-session
+/// step the viewer it works for (EXEC-FIELD-3). `None` is the program session.
+/// The kernel's sink adds the tab the asking dispatch serves and the route mount whose work it is (P-058 step 11 W9), so
+/// work a host begins for the ask runs for them without reading its own thread.
+#[derive(Clone, Default)]
+pub struct Asker {
+    session: Option<Arc<str>>,
+    client: Option<Arc<str>>,
+    #[cfg(feature = "std")]
+    lineage: Option<Arc<crate::kernel::mount_barrier::MountLineage>>,
+    /// The context of the asking run: work a host begins for the ask steps in it ([`crate::kernel::RuntimeKernel::asked_turn`]).
+    #[cfg(feature = "std")]
+    context: Option<Arc<crate::kernel::viewer_dispatch::RunContext>>,
+}
+
+impl Asker {
+    pub(crate) fn new(session: Option<Arc<str>>) -> Self {
+        Asker { session, ..Asker::default() }
+    }
+
+    /// This asker for a run stepping in `context`.
+    #[cfg(feature = "std")]
+    pub(crate) fn in_context(self, context: Arc<crate::kernel::viewer_dispatch::RunContext>) -> Self {
+        Asker { context: Some(context), ..self }
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn context(&self) -> Option<&Arc<crate::kernel::viewer_dispatch::RunContext>> {
+        self.context.as_ref()
+    }
+
+    /// The asking session; `None` is the program session.
+    pub fn session(&self) -> Option<&str> {
+        self.session.as_deref()
+    }
+
+    /// The tab the asking dispatch serves, when one does.
+    pub fn client(&self) -> Option<&str> {
+        self.client.as_deref()
+    }
+
+    /// The locale the asking run steps in: work a host begins for the ask runs in it.
+    #[cfg(feature = "std")]
+    pub fn locale(&self) -> Option<&str> {
+        self.context.as_ref().and_then(|context| context.locale()).map(String::as_str)
+    }
+
+    /// The route mount whose work the asking dispatch is (EXEC-SEED-7).
+    #[cfg(feature = "std")]
+    pub fn lineage(&self) -> Option<&Arc<crate::kernel::mount_barrier::MountLineage>> {
+        self.lineage.as_ref()
+    }
+
+    /// This asker for the dispatch serving `client` in the route mount `lineage`.
+    #[cfg(feature = "std")]
+    pub(crate) fn serving(self, client: Option<&str>, lineage: Option<Arc<crate::kernel::mount_barrier::MountLineage>>) -> Self {
+        Asker { client: client.map(Arc::from), lineage, ..self }
+    }
+}
+
+impl std::fmt::Debug for Asker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut asker = f.debug_struct("Asker");
+        asker.field("session", &self.session).field("client", &self.client);
+        #[cfg(feature = "std")]
+        asker.field("mounting", &self.lineage.is_some());
+        asker.finish()
+    }
+}
+
+impl PartialEq for Asker {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(feature = "std")]
+        let same_mount = match (&self.lineage, &other.lineage) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        #[cfg(not(feature = "std"))]
+        let same_mount = true;
+        self.session == other.session && self.client == other.client && same_mount
+    }
+}
+
+impl Eq for Asker {}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CallRoutes {
     pub success: Option<String>,
@@ -331,17 +488,45 @@ pub fn host_call_key(session: Option<&str>, trait_name: &str, row: &str, key: &s
     scoped
 }
 
+/// The owner a step runs for, as a [`host_call_key`] scopes it: the session it entered (none for the program session),
+/// the trait it steps and that trait's row (empty for the singleton frame).
+#[cfg(feature = "wire-drivers")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct OwnerLabel {
+    pub(crate) session: Option<Arc<str>>,
+    pub(crate) trait_name: String,
+    pub(crate) row: String,
+}
+
+#[cfg(feature = "wire-drivers")]
+impl std::fmt::Display for OwnerLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let row = if self.row.is_empty() { "singleton" } else { self.row.as_str() };
+        match &self.session {
+            Some(session) => write!(f, "{} row {} in session {}", self.trait_name, row, session),
+            None => write!(f, "{} row {} in the program session", self.trait_name, row),
+        }
+    }
+}
+
 /// The program's key a [`host_call_key`] carries. A key the kernel did not scope (one a host made itself) is
 /// returned as it stands.
 pub fn program_call_key(host_key: &str) -> &str {
+    host_call_parts(host_key).map_or(host_key, |(_, key)| key)
+}
+
+/// The session (empty for the program session), trait and row a [`host_call_key`] names, and the program's key; `None`
+/// for a key the kernel did not scope.
+pub(crate) fn host_call_parts(host_key: &str) -> Option<([&str; 3], &str)> {
+    let mut parts = [""; 3];
     let mut rest = host_key;
-    for _ in 0..3 {
-        let Some((len, tail)) = rest.split_once(':') else { return host_key };
-        let Ok(len) = len.parse::<usize>() else { return host_key };
-        let Some(after) = tail.get(len..) else { return host_key };
-        rest = after;
+    for part in &mut parts {
+        let (len, tail) = rest.split_once(':')?;
+        let len = len.parse::<usize>().ok()?;
+        *part = tail.get(..len)?;
+        rest = tail.get(len..)?;
     }
-    rest
+    Some((parts, rest))
 }
 
 /// The session of the step that made a [`host_call_key`] ask: `Some(None)` for the program session, `Some(Some(session))`
@@ -357,6 +542,49 @@ pub fn call_key_session(host_key: &str) -> Option<Option<&str>> {
     Some((!session.is_empty()).then_some(session))
 }
 
+/// Which ask a completion answers; the one place its payload is shaped is [`CompletionPayload::shape`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionKind {
+    Os,
+    CallService,
+    Substrate,
+    Fetch,
+}
+
+/// How an ask settled: an answer, a failure (a record carrying `error`, and `kind`, `errors` or `code` when the ask
+/// has them; a failure that is not a record is the `error` text), or a `cancel-call`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CompletionOutcome {
+    Answered(Value),
+    Failed(Value),
+    Cancelled,
+}
+
+/// The one payload a host answer reaches its route as (EXEC-QUEUE-10, EXEC-QUEUE-13), whatever asked.
+pub struct CompletionPayload;
+
+impl CompletionPayload {
+    /// Every host answer (`os/`, `call-service`, substrate, `program/*`) is `{ value, key }` (no answer is `{ key }`); only
+    /// a `fetch`'s own `{ data, totalCount }` wrapper keeps its fields and gains `key`. A failure is its record
+    /// (`{ error, kind?, key }`). A cancel is `{ key }`, only for a keyed `call-service`. `key` is the program's key; a
+    /// keyless call adds none.
+    pub fn shape(kind: CompletionKind, outcome: CompletionOutcome, key: Option<&str>) -> Option<Value> {
+        let mut fields = match outcome {
+            CompletionOutcome::Failed(Value::Object(fields)) => fields,
+            CompletionOutcome::Answered(Value::Object(fields)) if kind == CompletionKind::Fetch => fields,
+            CompletionOutcome::Answered(Value::Null) => ValueMap::new().into(),
+            CompletionOutcome::Answered(value) => ValueMap::from_iter([(orbital_core_base::emit_contract::ANSWER_FIELD.into(), value)]).into(),
+            CompletionOutcome::Failed(error) => ValueMap::from_iter([("error".into(), error)]).into(),
+            CompletionOutcome::Cancelled if kind == CompletionKind::CallService && key.is_some() => ValueMap::new().into(),
+            CompletionOutcome::Cancelled => return None,
+        };
+        if let Some(key) = key {
+            fields.insert("key".into(), Value::string(key.to_string()));
+        }
+        Some(Value::Object(fields))
+    }
+}
+
 /// The trait whose step made a [`host_call_key`] ask, `None` for a key the kernel did not scope.
 pub fn call_key_trait(host_key: &str) -> Option<&str> {
     if program_call_key(host_key) == host_key {
@@ -370,18 +598,25 @@ pub fn call_key_trait(host_key: &str) -> Option<&str> {
 
 /// The event and payload `outcome` fires on `site`'s routes.
 pub fn substrate_completion_event(site: &CallSite, key: &str, outcome: Result<Value, Value>) -> Option<(String, Value)> {
-    let (event, payload) = match outcome {
-        Ok(payload) => (site.emit.success.clone()?, payload),
-        Err(payload) => (site.emit.failure.clone()?, payload),
+    let (event, outcome) = match outcome {
+        Ok(payload) => (site.emit.success.clone()?, CompletionOutcome::Answered(payload)),
+        Err(payload) => (site.emit.failure.clone()?, CompletionOutcome::Failed(payload)),
     };
-    let payload = match payload {
-        Value::Object(mut fields) => {
-            fields.insert("key".into(), Value::string(program_call_key(key).to_string()));
-            Value::Object(fields)
-        }
-        other => other,
-    };
-    Some((event, payload))
+    Some((event, CompletionPayload::shape(CompletionKind::Substrate, outcome, Some(program_call_key(key)))?))
+}
+
+/// A substrate or `program/*` op's settled answer as its route reads it: the op's answer (`program_answer`) or the failure's `{ error, errors? }`, then shaped by [`substrate_completion_event`].
+pub fn substrate_answer_event(
+    site: &CallSite,
+    key: &str,
+    op: &str,
+    args: &[Value],
+    outcome: Result<Value, crate::effects::executor::SubstrateFailure>,
+) -> Option<(String, Value)> {
+    let outcome = outcome
+        .and_then(|value| crate::agent_ports::program_answer(op, args, value))
+        .map_err(|failure| crate::agent_ports::failure_payload(&failure));
+    substrate_completion_event(site, key, outcome)
 }
 
 pub fn completion_event(
@@ -389,28 +624,17 @@ pub fn completion_event(
     key: &str,
     outcome: Result<Value, OsError>,
 ) -> Option<(String, Value)> {
-    let key = Value::string(program_call_key(key).to_string());
-    match outcome {
-        Ok(result) => {
-            let mut fields = match result {
-                Value::Object(fields) => fields,
-                other => ValueMap::from_iter([("value".into(), other)]).into(),
-            };
-            fields.insert("key".into(), key);
-            Some((site.emit.success.clone()?, Value::Object(fields)))
-        }
-        Err(error) => Some((
+    let (event, outcome) = match outcome {
+        Ok(result) => (site.emit.success.clone()?, CompletionOutcome::Answered(result)),
+        Err(error) => (
             site.emit.failure.clone()?,
-            Value::object(ValueMap::from_iter([
+            CompletionOutcome::Failed(Value::object(ValueMap::from_iter([
                 ("error".into(), Value::String(error.message.into())),
-                (
-                    "kind".into(),
-                    Value::String(error.kind.as_str().to_string().into()),
-                ),
-                ("key".into(), key),
-            ])),
-        )),
-    }
+                ("kind".into(), Value::String(error.kind.as_str().to_string().into())),
+            ]))),
+        ),
+    };
+    Some((event, CompletionPayload::shape(CompletionKind::Os, outcome, Some(program_call_key(key)))?))
 }
 
 /// How a deferred keyed `call-service` settled on its host.
@@ -421,26 +645,19 @@ pub enum CallOutcome {
     Cancelled,
 }
 
-/// The event a deferred keyed `call-service` outcome fires on its call site (EXEC-QUEUE-10), its payload carrying the
-/// program's key: the answer (a record gains `key`; any other value is passed as it stands), `{ error, key }`, or
-/// `{ key }`. `None` when the site declares no route for the outcome.
+/// The event a deferred keyed `call-service` outcome fires on its call site (EXEC-QUEUE-10), its payload shaped by
+/// [`CompletionPayload::shape`]. `None` when the site declares no route for the outcome.
 pub fn call_completion_event(site: &CallSite, key: Option<&str>, outcome: CallOutcome) -> Option<(String, Value)> {
-    let key = key.map(|k| Value::string(program_call_key(k).to_string()));
-    let with_key = |payload: Value| match (payload, &key) {
-        (Value::Object(mut fields), Some(key)) => {
-            fields.insert("key".into(), key.clone());
-            Value::Object(fields)
-        }
-        (other, _) => other,
-    };
-    match outcome {
-        CallOutcome::Answered(value) => Some((site.emit.success.clone()?, with_key(value))),
-        CallOutcome::Failed(message) => Some((
+    let key = key.map(program_call_key);
+    let (event, outcome) = match outcome {
+        CallOutcome::Answered(value) => (site.emit.success.clone()?, CompletionOutcome::Answered(value)),
+        CallOutcome::Failed(message) => (
             site.emit.failure.clone()?,
-            with_key(Value::object(ValueMap::from_iter([("error".into(), Value::String(message.into()))]))),
-        )),
-        CallOutcome::Cancelled => Some((site.emit.cancelled.clone()?, with_key(Value::object(ValueMap::new())))).filter(|_| key.is_some()),
-    }
+            CompletionOutcome::Failed(Value::object(ValueMap::from_iter([("error".into(), Value::String(message.into()))]))),
+        ),
+        CallOutcome::Cancelled => (site.emit.cancelled.clone()?, CompletionOutcome::Cancelled),
+    };
+    Some((event, CompletionPayload::shape(CompletionKind::CallService, outcome, key)?))
 }
 
 /// How a host settled a `call-service` other than by a result or an error.
@@ -499,6 +716,9 @@ pub enum IoAnswer {
     CredentialModeRead(Result<Option<String>, String>),
     CredentialModeWrite(Result<String, String>),
     Deliver(Result<Accepted, DeliverRefusal>),
+    /// The host provides nothing for this ask. A reply carrying it is replaced, on acceptance, by the answer the kernel's
+    /// one table gives the request (`unprovided_answer`); the kernel never journals it.
+    Unprovided,
 }
 
 /// Why the on-device model or embedder gave no answer.
@@ -519,6 +739,15 @@ impl ModelFailureKind {
             Self::Unconfigured => "unconfigured",
             Self::Unavailable => "unavailable",
             Self::Failed => "failed",
+        }
+    }
+
+    /// The class this kind belongs to.
+    pub fn failure(self) -> orbital_core_base::failure::FailureKind {
+        use orbital_core_base::failure::FailureKind;
+        match self {
+            Self::Unconfigured | Self::Unavailable => FailureKind::Unavailable,
+            Self::Failed => FailureKind::Failed,
         }
     }
 }
@@ -551,19 +780,13 @@ impl IoAnswer {
         if let (IoRequest::Os { op, key, site, .. }, IoAnswer::ServiceDeferred) = (request, self) {
             return key.is_some() && (site.is_some() || !op.defers_completion());
         }
-        if let (IoRequest::Substrate { key, site, .. }, IoAnswer::ServiceDeferred) = (request, self) {
-            return key.is_some() && site.is_some();
-        }
-        if let (IoRequest::Guest { key, site, .. }, IoAnswer::ServiceDeferred) = (request, self) {
-            return key.is_some() && site.is_some();
+        if let (IoRequest::Substrate { .. } | IoRequest::Guest { .. } | IoRequest::GuestWork { .. }, IoAnswer::ServiceDeferred) = (request, self) {
+            return request.completes_later().is_some();
         }
         if let (IoRequest::Guest { .. }, IoAnswer::Substrate(_)) = (request, self) {
             return true;
         }
-        if let (IoRequest::GuestOpen { key, site, .. }, IoAnswer::ServiceDeferred) = (request, self) {
-            return key.is_some() && site.is_some();
-        }
-        if let (IoRequest::GuestOpen { .. }, IoAnswer::Substrate(_)) = (request, self) {
+        if let (IoRequest::GuestWork { .. }, IoAnswer::Substrate(_)) = (request, self) {
             return true;
         }
         matches!(
@@ -669,7 +892,7 @@ mod call_completion_tests {
         let answer = Value::object(ValueMap::from_iter([("answer".into(), Value::from(42.0))]));
         let (event, payload) = call_completion_event(&at, Some(&host_key), CallOutcome::Answered(answer)).expect("success route");
         assert_eq!((event.as_str(), key_of(&payload)), ("DONE", Some("job")));
-        assert_eq!(payload.get("answer").and_then(|v| v.number().ok()), Some(42.0));
+        assert_eq!(payload.get("value").and_then(|v| v.get("answer")).and_then(|v| v.number().ok()), Some(42.0));
         let (event, payload) = call_completion_event(&at, Some(&host_key), CallOutcome::Failed("model down".into())).expect("failure route");
         assert_eq!((event.as_str(), key_of(&payload)), ("FAILED", Some("job")));
         assert_eq!(payload.get("error").and_then(Value::as_str), Some("model down"));
@@ -678,10 +901,11 @@ mod call_completion_tests {
     }
 
     #[test]
-    fn edge_an_answer_that_is_not_a_record_is_passed_as_it_stands_and_a_key_the_kernel_did_not_scope_is_kept() {
+    fn edge_an_answer_that_is_not_a_record_is_wrapped_as_value_and_a_key_the_kernel_did_not_scope_is_kept() {
         let at = site(Some("DONE"), None, None);
         let (_, payload) = call_completion_event(&at, Some("plain"), CallOutcome::Answered(Value::from(7.0))).expect("success route");
-        assert_eq!(payload.number().ok(), Some(7.0));
+        assert_eq!(payload.get("value").and_then(|v| v.number().ok()), Some(7.0));
+        assert_eq!(key_of(&payload), Some("plain"));
         let (_, payload) = call_completion_event(&at, Some("plain"), CallOutcome::Answered(Value::object(ValueMap::new()))).expect("success route");
         assert_eq!(key_of(&payload), Some("plain"));
         let (_, payload) = call_completion_event(&at, None, CallOutcome::Answered(Value::object(ValueMap::new()))).expect("success route");
@@ -690,9 +914,84 @@ mod call_completion_tests {
     }
 
     #[test]
+    fn one_answer_reaches_its_route_as_one_payload_whichever_ask_made_it() {
+        let at = site(Some("DONE"), Some("FAILED"), None);
+        let host_key = host_call_key(None, "Keyed", "r1", "job");
+        let os = completion_event(&at, &host_key, Ok(Value::from(3.0))).expect("os").1;
+        let call = call_completion_event(&at, Some(&host_key), CallOutcome::Answered(Value::from(3.0))).expect("call").1;
+        let substrate = substrate_completion_event(&at, &host_key, Ok(Value::from(3.0))).expect("substrate").1;
+        assert_eq!(os, call);
+        assert_eq!(os, substrate);
+        assert_eq!(os.get("value").and_then(|v| v.number().ok()), Some(3.0));
+        assert_eq!(key_of(&os), Some("job"));
+        let record = Value::object(ValueMap::from_iter([("answer".into(), Value::from(1.0))]));
+        let substrate = substrate_completion_event(&at, &host_key, Ok(record.clone())).expect("substrate").1;
+        assert_eq!((substrate.get("value").and_then(|v| v.get("answer")).and_then(|v| v.number().ok()), key_of(&substrate)), (Some(1.0), Some("job")));
+        for payload in [
+            completion_event(&at, &host_key, Ok(record.clone())).expect("os").1,
+            call_completion_event(&at, Some(&host_key), CallOutcome::Answered(record.clone())).expect("call").1,
+        ] {
+            assert_eq!(payload, substrate);
+            assert_eq!((payload.get("value").and_then(|v| v.get("answer")).and_then(|v| v.number().ok()), key_of(&payload), payload.get("answer").is_none()), (Some(1.0), Some("job"), true));
+        }
+    }
+
+    #[test]
+    fn one_failure_rule_error_kind_when_the_ask_has_one_and_key() {
+        let at = site(Some("DONE"), Some("FAILED"), None);
+        let host_key = host_call_key(None, "Keyed", "r1", "job");
+        let os = completion_event(&at, &host_key, Err(OsError::new(orbital_core_base::os::OsErrorKind::Denied, "no"))).expect("os").1;
+        assert_eq!((os.get("error").and_then(Value::as_str), os.get("kind").and_then(Value::as_str), key_of(&os)), (Some("no"), Some("denied"), Some("job")));
+        let call = call_completion_event(&at, Some(&host_key), CallOutcome::Failed("no".into())).expect("call").1;
+        assert_eq!((call.get("error").and_then(Value::as_str), call.get("kind").is_none(), key_of(&call)), (Some("no"), true, Some("job")));
+        let failure = Value::object(ValueMap::from_iter([("error".into(), Value::string("no".to_string())), ("kind".into(), Value::string("io".to_string()))]));
+        let substrate = substrate_completion_event(&at, &host_key, Err(failure)).expect("substrate").1;
+        assert_eq!((substrate.get("kind").and_then(Value::as_str), key_of(&substrate)), (Some("io"), Some("job")));
+    }
+
+    #[test]
     fn control_an_outcome_whose_route_is_not_declared_fires_nothing() {
         let at = site(Some("DONE"), None, None);
         assert!(call_completion_event(&at, Some("k"), CallOutcome::Failed("x".into())).is_none());
         assert!(call_completion_event(&at, Some("k"), CallOutcome::Cancelled).is_none());
+    }
+
+    fn keyed_os(op: OsOp) -> IoRequest {
+        IoRequest::Os { op, args: Vec::new(), key: Some("k".into()), site: Some(site(Some("DONE"), None, None)), principal: None, orbital: None }
+    }
+
+    #[test]
+    fn a_keyed_routed_os_call_the_port_answers_when_made_is_io_a_scheduler_thread_hands_off() {
+        assert!(!keyed_os(OsOp::TcpConnect).answers_without_io(), "a connect is answered when made, however it is keyed");
+        assert!(!keyed_os(OsOp::Spawn).answers_without_io(), "a spawn is answered when made");
+    }
+
+    #[test]
+    fn control_a_keyed_routed_os_call_the_port_defers_or_streams_waits_on_no_io() {
+        assert!(keyed_os(OsOp::Wait).answers_without_io(), "a keyed wait completes later");
+        assert!(keyed_os(OsOp::ReadFile).answers_without_io(), "a keyed file read completes later");
+        assert!(keyed_os(OsOp::TcpListen).answers_without_io(), "a listener streams");
+    }
+
+    #[test]
+    fn edge_an_unkeyed_or_unrouted_deferring_os_call_is_io() {
+        let unkeyed = IoRequest::Os { op: OsOp::Wait, args: Vec::new(), key: None, site: Some(site(Some("DONE"), None, None)), principal: None, orbital: None };
+        assert!(!unkeyed.answers_without_io());
+        let unrouted = IoRequest::Os { op: OsOp::Wait, args: Vec::new(), key: Some("k".into()), site: None, principal: None, orbital: None };
+        assert!(!unrouted.answers_without_io());
+    }
+
+    #[test]
+    fn completes_later_is_keyed_and_site_and_an_os_op_that_defers_or_streams() {
+        let wait = keyed_os(OsOp::Wait);
+        let (key, _, stream) = wait.completes_later().expect("a keyed wait");
+        assert_eq!((key.as_str(), stream), ("k", false));
+        assert_eq!(keyed_os(OsOp::TcpListen).completes_later().map(|(_, _, stream)| stream), Some(true));
+        assert!(keyed_os(OsOp::TcpConnect).completes_later().is_none(), "a connect is answered when made");
+        let at = site(Some("DONE"), None, None);
+        let substrate = IoRequest::Substrate { op: "o".into(), args: Vec::new(), key: Some("k".into()), site: Some(at.clone()), asker: Asker::default() };
+        assert_eq!(substrate.completes_later().map(|(key, _, stream)| (key.as_str(), stream)), Some(("k", false)));
+        let unkeyed = IoRequest::Substrate { op: "o".into(), args: Vec::new(), key: None, site: Some(at), asker: Asker::default() };
+        assert!(unkeyed.completes_later().is_none());
     }
 }

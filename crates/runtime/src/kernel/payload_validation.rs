@@ -2,7 +2,7 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use orbital_core_base::ir::types::{payload_field_shape_with_entity, DeclaredShape, OirType, ShapeError};
+use orbital_core_base::ir::types::{payload_field_shape_with_entity, payload_view, rows_inlined, DeclaredShape, OirType, ShapeError};
 use orbital_core_base::schema::types::PayloadField;
 use orbital_core_base::value::Value;
 use orbital_core_eval::evaluator::operators::arg_types::misfit_detail_of_shape;
@@ -61,53 +61,6 @@ pub fn validate_event_payload_with_types(
     )
 }
 
-/// `ty` with each entity row it holds (as a list or an optional too) replaced by that entity's row shape.
-fn rows_inlined(
-    ty: OirType,
-    entity_row: &dyn Fn(&str) -> Option<Result<OirType, ShapeError>>,
-) -> Result<OirType, ShapeError> {
-    Ok(match ty {
-        OirType::Row { entity } => match entity_row(&entity) {
-            Some(row) => row?,
-            None => OirType::Row { entity },
-        },
-        OirType::Array { inner } => OirType::array(rows_inlined(*inner, entity_row)?),
-        OirType::Optional { inner } => OirType::optional(rows_inlined(*inner, entity_row)?),
-        other => other,
-    })
-}
-
-/// `ty` with every record member declared without `!` admitting null: in a payload a member that may be missing is
-/// null when it is (EXEC-EVAL-9, G-ORBITAL-CORE-207), so null and absent are one thing there. A member declared `!`
-/// keeps its type, and an entity row is not walked (a row is checked as every row is).
-fn missing_is_null(ty: OirType) -> OirType {
-    let members = |fields: &[orbital_core_base::ir::types::OirField], wrap: bool| -> Vec<orbital_core_base::ir::types::OirField> {
-        fields
-            .iter()
-            .cloned()
-            .map(|mut field| {
-                field.field_type = missing_is_null(field.field_type);
-                if wrap && !field.required && !matches!(field.field_type, OirType::Optional { .. }) {
-                    field.field_type = OirType::optional(field.field_type);
-                }
-                field
-            })
-            .collect()
-    };
-    match ty {
-        OirType::Struct { fields, additional } => OirType::Struct {
-            fields: members(&fields, true).into(),
-            additional: additional.map(|value| Box::new(missing_is_null(*value))),
-        },
-        OirType::Union { variants } => OirType::Union { variants: members(&variants, false).into() },
-        OirType::Array { inner } => OirType::array(missing_is_null(*inner)),
-        OirType::Optional { inner } => OirType::optional(missing_is_null(*inner)),
-        OirType::Tuple { items } => OirType::Tuple { items: items.into_iter().map(missing_is_null).collect() },
-        OirType::Map { key, value } => OirType::Map { key, value: Box::new(missing_is_null(*value)) },
-        other => other,
-    }
-}
-
 /// `entity_row` answers a registered entity's row shape: a field typed by that entity is its row, checked as every row
 /// is (EXEC-EVAL-10), and never through a program alias that happens to share the entity's name.
 pub(crate) fn validate_event_payload_with_context(
@@ -137,9 +90,9 @@ pub(crate) fn validate_event_payload_with_context(
             Some(Value::Null) if field.required != Some(true) => {}
             Some(value) => {
                 let declared = payload_field_shape_with_entity(field, &|name| entity_row(name).is_some())
-                    .map(missing_is_null)
+                    .map(payload_view)
                     .and_then(|shape| rows_inlined(shape, entity_row))
-                    .and_then(|shape| DeclaredShape::with_resolver(None, shape, &|name: &str| Ok(resolve(name)?.map(missing_is_null))));
+                    .and_then(|shape| DeclaredShape::with_resolver(None, shape, &|name: &str| Ok(resolve(name)?.map(payload_view))));
                 let declared = match declared {
                     Ok(declared) => declared,
                     Err(error) => {

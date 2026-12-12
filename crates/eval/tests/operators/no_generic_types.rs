@@ -34,7 +34,7 @@ fn walk(ty: &OperatorTypeRef, path: &str, visit: &mut dyn FnMut(&OperatorTypeRef
         K::Binding { shape: Some(shape) } => walk(shape, &format!("{path}.shape"), visit),
         K::Sexpr { of: Some(of) } => walk(of, &format!("{path}.of"), visit),
         K::Var { bound: Some(bound), .. } => walk(bound, &format!("{path}.bound"), visit),
-        K::Fn { params, returns } => {
+        K::Fn { params, returns, .. } => {
             params.iter().enumerate().for_each(|(i, m)| walk(m, &format!("{path}.p{i}"), visit));
             walk(returns, &format!("{path}.returns"), visit);
         }

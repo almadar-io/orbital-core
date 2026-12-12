@@ -8,11 +8,12 @@ use super::*;
 pub struct MountPlan {
     pub unseeded: Vec<crate::effects::MountSeed>,
     pub restored_rows: ValueMap,
+    /// The browser-run seeds the browser posted because their step owes this host (EXEC-DIST-2): they run here.
+    pub owed: HashSet<String>,
 }
 
-/// A client dispatch begun by [`RuntimeKernel::begin_client_dispatch`]: its lane held until it is finished.
+/// A client dispatch begun by [`RuntimeKernel::begin_client_dispatch`]: what its cascade and its leg start from.
 pub(crate) struct ClientDispatchBegun {
-    lane: super::lane::LaneGuard,
     trait_name: String,
     eid: String,
     entity_id: Option<String>,
@@ -20,11 +21,446 @@ pub(crate) struct ClientDispatchBegun {
     payload: Value,
     client_id: Option<String>,
     mode: DispatchMode,
-    snapshot: Option<TraitSnapshot>,
     seed_row: Value,
 }
 
 impl RuntimeKernel {
+    /// Why a row of `response`'s data does not fit its entity's declaration, when one does not: the one intake check a
+    /// client applies to a served response and a guest applies to its own step's answer (G-ORBITAL-CORE-134).
+    pub(crate) fn response_rows_misfit(&self, response: &EventResponse) -> Option<String> {
+        response.data.iter().flatten().find_map(|(entity_type, rows)| {
+            let keyed: Vec<std::borrow::Cow<'_, Value>> = rows.iter().map(keyed_row).collect();
+            self.rows_misfit(entity_type, keyed.iter().map(|row| row.as_ref()))
+        })
+    }
+
+
+    /// The legs posted, since the process started, only because the host owns the state of the trait they reach: the
+    /// browser's own run predicted they needed no server (G-CROSS-862, G-CROSS-851).
+    pub fn owner_decided_legs(&self) -> usize {
+        OWNER_DECIDED_LEGS.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn host_owns(&self, trait_name: &str) -> bool {
+        self.trait_dispatch_mode(trait_name) == Some(DispatchMode::PersistedAwaited)
+    }
+
+    /// Whether `result` is a step of a server-run trait that a browser-run trait's emit delivered: the host owns its state,
+    /// so the host decides it, whatever the browser's copy did.
+    fn owner_decides_step(&self, trait_name: &str, result: &ProcessEventResult) -> bool {
+        result.executed
+            && self.host_owns(trait_name)
+            && delivery_emitter(result).is_some_and(|emitter| {
+                emitter != trait_name && self.trait_dispatch_mode(&emitter) == Some(DispatchMode::HybridClientOnly)
+            })
+    }
+
+    /// Whether every effect is a data effect on a browser-stored entity (the host's store holds the data).
+    /// Where a leg whose own work is the delegated `effects` runs, and whether they mix browser-stored rows with server
+    /// work (refused): in the browser only when they reach browser-stored rows alone; a leg with none is posted because
+    /// the host decides, and runs where that state is (EXEC-DIST-6, -17).
+    pub(super) fn leg_residence<'e>(&self, effects: impl IntoIterator<Item = &'e Effect>) -> (LegResidence, bool) {
+        let residence = orbital_core_base::runs_on::Residence::of_entities(
+            self.program().entity_definitions.values(),
+        );
+        let touch = effects
+            .into_iter()
+            .fold(orbital_core_base::runs_on::LegTouch::NONE, |acc, e| {
+                acc.then(orbital_core_base::runs_on::LegTouch::of_effect(
+                    e, &residence,
+                ))
+            });
+        let at = if touch.browser_rows && !touch.server_work {
+            LegResidence::Browser
+        } else {
+            LegResidence::Server
+        };
+        (at, touch.is_mixed())
+    }
+
+
+    /// Each non-local trait a dispatch's local run executed, by its first firing (the web
+    /// client kernel's `awaitingEntries`).
+    pub(super) fn awaiting_of(
+        &self,
+        outcomes: &[(String, ProcessEventResult)],
+    ) -> Vec<AwaitingTrait> {
+        let defs = self.program().trait_definitions.clone();
+        let mut out: Vec<AwaitingTrait> = Vec::new();
+        for (name, result) in outcomes {
+            let Some(event) = result.event.as_ref().filter(|_| result.executed) else {
+                continue;
+            };
+            if out.iter().any(|a| &a.trait_name == name) {
+                continue;
+            }
+            let local = defs.get(name).is_some_and(|def| {
+                matches!(self.dispatch_mode_of(def), DispatchMode::HybridClientOnly)
+            });
+            if local {
+                continue;
+            }
+            out.push(AwaitingTrait {
+                trait_name: name.clone(),
+                event: event.clone(),
+                from: result.previous_state.clone(),
+            });
+        }
+        out
+    }
+
+    /// Downcast the configured [`EffectDelegate`] to the concrete
+    /// [`ServerLegCollector`] every client-role kernel is configured with
+    /// (`KernelConfig.delegate`) and take everything it collected since the
+    /// last drain. Empty when no delegate is configured (e.g. a Server-env
+    /// kernel, or a Client-env kernel under test with no delegate wired).
+    /// Whether an arm of `trait_name` for `event` guards on the viewer (`@user`).
+    pub(super) fn guards_read_viewer(&self, trait_name: &str, event: &str) -> bool {
+        self.program()
+            .trait_definitions
+            .get(trait_name)
+            .is_some_and(|def| {
+                def.state_machine.transitions.iter().any(|t| {
+                    t.event == event
+                        && t.guard.as_ref().is_some_and(|g| {
+                            g.any_string(|s| s == "@user" || s.starts_with("@user."))
+                        })
+                })
+            })
+    }
+
+    pub(super) fn drain_server_leg_collector(&self) -> (Vec<Effect>, BTreeSet<String>) {
+        self.server_leg_collector()
+            .map(ServerLegCollector::drain_attributed)
+            .unwrap_or_default()
+    }
+
+    pub(super) fn server_leg_collector(&self) -> Option<&ServerLegCollector> {
+        self.effect_executor
+            .delegate()
+            .and_then(|d| d.as_any())
+            .and_then(|a| a.downcast_ref::<ServerLegCollector>())
+    }
+
+    /// A stateful host's browser holds only the fields it reads of a frame (EXEC-DIST-8), so of a carried row only those
+    /// fold; the fields the host holds alone stay as the session left them. `None` folds the whole row (a stateless host,
+    /// whose browser carries all of the state, or a trait the table does not narrow).
+    fn browser_held(&self, trait_name: &str, row: &Value) -> Option<Value> {
+        if !self.settings.stateful.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        self.narrow_to_browser_held(trait_name, row)
+    }
+
+    /// `row` less the fields the browser neither reads nor writes (the table of [`Self::browser_held`]); a leg to a
+    /// stateful host carries only these, since the host folds only these (EXEC-DIST-11). `None` when the table does not
+    /// narrow `trait_name`.
+    pub fn narrow_to_browser_held(&self, trait_name: &str, row: &Value) -> Option<Value> {
+        let facts = self.browser_facts();
+        // A shared frame holds what every trait reading it holds, not only this trait's share.
+        let key = if self.reads_shared_frame(trait_name) { self.trait_frame_key(trait_name) } else { trait_name.to_string() };
+        let read = facts.reads.get(&key)?;
+        let fields = row.as_object()?;
+        Some(Value::Object(
+            fields
+                .iter()
+                .filter(|(field, _)| read.keeps(field.as_str()))
+                .map(|(field, value)| (field.clone(), value.clone()))
+                .collect(),
+        ))
+    }
+
+    /// Commit a replayed step's transition from the state it left, in one write, unless another dispatch moved the
+    /// trait off the state the step entered (EXEC-QUEUE-11: the moved state stands). Readers never see `from`.
+    pub(crate) fn commit_replayed(&self, commit: ProvisionalCommit, new_state: &str, at_millis: i64) {
+        let Some(process) = commit.process.as_ref() else { return };
+        self.records.write_existing(process.key_ref(), |record| {
+            if let Some(held) = record.states.get_state_mut(&commit.trait_name, Some(commit.entity_id.as_str())) {
+                if held.current_state == commit.to {
+                    *held = commit.from.clone();
+                    held.transition_to(new_state, at_millis);
+                }
+            }
+        });
+    }
+
+    /// Put a trait whose replayed step ended without its transition back to the state the step left, unless another
+    /// dispatch moved it meanwhile.
+    pub(crate) fn return_unmoved(&self, commit: &ProvisionalCommit) {
+        super::dispatch_run::unmove(&self.records, commit);
+    }
+
+    /// The browser's view of `response` (EXEC-DIST-8): the one projection a response takes on its way to a browser. An
+    /// emit stays when the browser can use it: a client-run trait listens to it, its emitter is
+    /// client-run, its contract is `external`, it carries a persist success, or a pattern prop of some `render-ui`
+    /// names it. An emit only server traits hear is dropped. A render of a `client` trait is dropped: the browser runs
+    /// that trait and paints it itself (EXEC-DIST-4), so a host's paint of it is stale. In-process consumers keep the
+    /// full response; call this after [`stamp_emitted_sources`](Self::stamp_emitted_sources).
+    pub fn client_view(&self, mut response: EventResponse) -> EventResponse {
+        if let Some(delta) = response.frames.as_mut() {
+            self.browser_frames(delta);
+        }
+        self.browser_rows(&mut response);
+        if let Some(effects) = response.client_effects_by_trait.as_mut() {
+            let defs = self.program().trait_definitions.clone();
+            effects.retain(|e| {
+                defs.get(&e.trait_name)
+                    .is_none_or(|d| self.dispatch_mode_of(d) != DispatchMode::HybridClientOnly)
+            });
+        }
+        if response.emitted_events.is_empty() {
+            return response;
+        }
+        let mut facts: Option<Arc<super::browser_reads::BrowserFacts>> = None;
+        let emitted = std::mem::take(&mut response.emitted_events);
+        response.emitted_events = emitted
+            .into_iter()
+            .filter(|e| match self.browser_hears(e) {
+                Some(heard) => heard,
+                None => facts
+                    .get_or_insert_with(|| self.browser_facts())
+                    .pattern_events
+                    .contains(&e.event),
+            })
+            .collect();
+        for e in &mut response.emitted_events {
+            let Some(keep) = self.browser_payload_reads(e) else { continue };
+            if let Some(fields) = e.payload.as_mut().and_then(|p| p.as_object_mut()) {
+                fields.retain(|field, _| keep.contains(field.as_str()));
+            }
+        }
+        response
+    }
+
+    /// The fetched rows the browser can use: an entity's rows stay when a browser-run trait fetched them or is bound to
+    /// that entity; the rows only server-run traits fetched are the host's, dropped from `data` and from their fetch
+    /// results. Rows of an entity with no recorded fetcher stay.
+    fn browser_rows(&self, response: &mut EventResponse) {
+        if response.fetched_by.is_empty() {
+            return;
+        }
+        let defs = self.program().trait_definitions.clone();
+        let client_run = |name: &str| {
+            defs.get(name)
+                .is_some_and(|d| self.dispatch_mode_of(d) != DispatchMode::PersistedAwaited)
+        };
+        let bound: HashSet<&str> = defs
+            .values()
+            .filter(|d| self.dispatch_mode_of(d) != DispatchMode::PersistedAwaited)
+            .filter_map(|d| d.linked_entity.as_deref())
+            .collect();
+        let held: HashSet<String> = response
+            .fetched_by
+            .iter()
+            .filter(|(entity, fetchers)| {
+                !bound.contains(entity.as_str()) && !fetchers.iter().any(|t| client_run(t))
+            })
+            .map(|(entity, _)| entity.clone())
+            .collect();
+        if held.is_empty() {
+            return;
+        }
+        if let Some(data) = response.data.as_mut() {
+            data.retain(|entity, _| !held.contains(entity));
+            if data.is_empty() {
+                response.data = None;
+            }
+        }
+        for result in response.effect_results.iter_mut().flatten() {
+            if result.effect == crate::effects::response::ServerEffectKind::Fetch
+                && result
+                    .entity_type
+                    .as_ref()
+                    .is_some_and(|entity| held.contains(entity))
+            {
+                result.data = None;
+            }
+        }
+    }
+
+    /// `Some(true)` when the browser hears `emitted` by a rule that needs no program scan, `None` when only a pattern
+    /// prop could name it.
+    pub(super) fn browser_hears(
+        &self,
+        emitted: &orbital_core_base::bus_event::EmittedEvent,
+    ) -> Option<bool> {
+        let Some(source) = emitted.source.as_ref() else {
+            return Some(true);
+        };
+        if source.persist_success == Some(true) {
+            return Some(true);
+        }
+        let Some(emitter) = source.r#trait.as_deref() else {
+            return Some(true);
+        };
+        let defs = self.program().trait_definitions.clone();
+        let client_run = |name: &str| {
+            defs.get(name)
+                .is_some_and(|d| self.dispatch_mode_of(d) != DispatchMode::PersistedAwaited)
+        };
+        let browser_listener = |name: &str| client_run(name) && !self.program_wide(name);
+        let external = defs
+            .get(emitter)
+            .and_then(|d| d.emits.as_ref())
+            .is_some_and(|contracts| {
+                contracts.iter().any(|c| {
+                    c.event == emitted.event
+                        && matches!(
+                            c.scope,
+                            Some(orbital_core_base::schema::types::EventScope::External)
+                        )
+                })
+            });
+        let listeners = self.program().listeners.matching(&emitted.event, source);
+        let heard = client_run(emitter)
+            || (external && listeners.is_empty())
+            || listeners.iter().any(|l| browser_listener(&l.trait_name));
+        heard.then_some(true)
+    }
+
+    /// The emits of `response` whose emitter is program-wide (mounted only on `boot`, EXEC-DIST-9) and that a client-run
+    /// trait listens to: such work belongs to no client, so the host sends them to every browser, which delivers each
+    /// to its own listeners. A boot-only trait never runs in a browser, so its listen is not one a browser hears
+    /// (EXEC-DIST-8).
+    pub fn program_wide_emits(
+        &self,
+        response: &EventResponse,
+    ) -> Vec<orbital_core_base::bus_event::EmittedEvent> {
+        if response.emitted_events.is_empty() {
+            return Vec::new();
+        }
+        let browser_run_traits = self.browser_run_traits();
+        let browser_run = |name: &str| browser_run_traits.contains(name);
+        response
+            .emitted_events
+            .iter()
+            .filter(|emitted| {
+                let Some(source) = emitted.source.as_ref() else {
+                    return false;
+                };
+                source
+                    .r#trait
+                    .as_deref()
+                    .is_some_and(|emitter| self.program_wide(emitter))
+                    && self
+                        .program()
+                        .listeners
+                        .matching(&emitted.event, source)
+                        .iter()
+                        .any(|l| browser_run(&l.trait_name))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Whether a browser runs `trait_name`: no browser runs a store driver orbital's trait (EXEC-STORE-4) or a boot-only
+    /// program-wide one (EXEC-DIST-9), so a host never pushes their dispatches.
+    /// A client-only trait steps only here: the host's report of it is the continuation of this client's state only
+    /// when the host ran it from `now` (EXEC-DIST-4).
+    fn committed_here(&self, trait_name: &str) -> bool {
+        self.program()
+            .trait_definitions
+            .get(trait_name)
+            .is_some_and(|d| self.dispatch_mode_of(d) == DispatchMode::HybridClientOnly)
+    }
+
+    fn host_ran_from<'r>(trait_name: &str, response: &'r EventResponse) -> Option<&'r str> {
+        response
+            .transitions
+            .iter()
+            .flatten()
+            .find(|hop| hop.trait_name == trait_name)
+            .map(|hop| hop.from.as_str())
+    }
+
+    /// The first of the host's steps of `trait_name`, counted among that trait's own, that it ran from `now`: its
+    /// report continues from there. A leg carries the state before the client's own step, so a lifecycle step that
+    /// moves the trait puts the host's first step before `now` and a later one at it (EXEC-DIST-4).
+    fn host_reached(trait_name: &str, now: Option<&str>, response: &EventResponse) -> Option<usize> {
+        let mut hops = response
+            .transitions
+            .iter()
+            .flatten()
+            .filter(|hop| hop.trait_name == trait_name);
+        match now {
+            None => hops.next().map(|_| 0),
+            Some(now) => hops.position(|hop| hop.from == now),
+        }
+    }
+
+    /// Whether the host's report of `trait_name` (its state, its paint) continues from `now`: a host answering from its
+    /// own copy of every trait (the in-process browser store) reports traits it never ran, and repaints the render it
+    /// holds for them against a carried row (EXEC-RENDER-1), which this kernel repaints itself from the folded frames.
+    pub(crate) fn host_report_continues(
+        &self,
+        trait_name: &str,
+        now: Option<&str>,
+        response: &EventResponse,
+    ) -> bool {
+        if !self.committed_here(trait_name) {
+            return true;
+        }
+        Self::host_reached(trait_name, now, response).is_some()
+    }
+
+    /// The response a host sends the tab that asked for a deferred completion (EXEC-QUEUE-10, EXEC-DIST-9): `None` when no
+    /// browser runs the completing trait or any trait the completion stepped; else the response, less the program-wide
+    /// emits the host already sends to every browser on their own, so a browser hears each once.
+    pub fn completion_push(&self, completing: &str, mut response: EventResponse) -> Option<EventResponse> {
+        if self.browser_runs(completing) {
+            return Some(response);
+        }
+        let stepped_for_browser = response.transitions.iter().flatten().any(|hop| self.browser_runs(&hop.trait_name));
+        if !stepped_for_browser {
+            return None;
+        }
+        let program_wide = self.program_wide_emits(&response);
+        response.emitted_events.retain(|emitted| !program_wide.contains(emitted));
+        Some(response)
+    }
+
+    pub fn browser_runs(&self, trait_name: &str) -> bool {
+        !self.program_wide(trait_name)
+            && !self
+                .orbital_of_trait(trait_name)
+                .is_some_and(|orbital| self.io.is_store_driver(&orbital))
+    }
+
+    /// The payload a deferred completion's push carries to the browser (EXEC-QUEUE-10): the payload when the completing
+    /// trait runs on the client, `Null` (no payload) when it runs on the server.
+    pub fn browser_completion_payload(&self, trait_name: &str, payload: &Value) -> Value {
+        let server_run = self
+            .program()
+            .trait_definitions
+            .get(trait_name)
+            .is_some_and(|d| self.dispatch_mode_of(d) == DispatchMode::PersistedAwaited);
+        if server_run {
+            Value::Null
+        } else {
+            payload.clone()
+        }
+    }
+}
+
+impl crate::kernel::Turn<'_> {
+    /// The server-backed traits of the client's mount still awaiting their lifecycle event, as the
+    /// `_awaitingInit` a leg carries: a client-only trait's INIT never posts, so the host would hold its
+    /// deliveries forever (twin of `withMountedSet`, `almadar-runtime/src/evaluation/client-role.ts`).
+    pub fn awaiting_init_value(&self) -> Value {
+        let defs = self.program().trait_definitions.clone();
+        let mut names: Vec<String> = self
+            .mount_awaiting()
+            .into_iter()
+            .filter(|name| {
+                defs.get(name.as_str()).is_none_or(|def| {
+                    !matches!(self.dispatch_mode_of(def), DispatchMode::HybridClientOnly)
+                })
+            })
+            .collect();
+        names.sort();
+        Value::Array(names.into_iter().map(Value::string).collect())
+    }
+
     /// Dispatch through the SEED trait's declared [`DispatchMode`], collecting
     /// whatever server-only effects (`persist`/`fetch`/`call-service`) the
     /// `EffectExecutor` delegated instead of executing — the `RuntimeEnvironment::
@@ -55,36 +491,50 @@ impl RuntimeKernel {
         payload: Value,
         client_id: Option<&str>,
     ) -> Result<ClientDispatch, KernelError> {
-        let begun = self.begin_client_dispatch(orbital, trait_name, entity_id, event, payload, client_id)?;
+        self.contain_dispatch(move || self.dispatch_with_server_leg_uncontained(orbital, trait_name, entity_id, event, payload, client_id))
+    }
+
+    fn dispatch_with_server_leg_uncontained(
+        &self,
+        orbital: &str,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        event: &str,
+        payload: Value,
+        client_id: Option<&str>,
+    ) -> Result<ClientDispatch, KernelError> {
+        let begin = (orbital.to_string(), trait_name.to_string(), entity_id.map(str::to_string), event.to_string(), client_id.map(str::to_string));
+        let begun = self.run_entry(move |kernel| kernel.begin_client_dispatch(&begin.0, &begin.1, begin.2.as_deref(), &begin.3, payload, begin.4.as_deref()))?;
         let through = self
+            .program()
             .dispatch_kernel
-            .read()
             .as_ref()
             .filter(|kernel| kernel.trait_name != trait_name && !kernel.mount.iter().any(|name| name == trait_name))
             .map(|kernel| kernel.trait_name.clone());
+        let host_runs = self.effect_executor.environment().is_client() && !matches!(begun.mode, DispatchMode::HybridClientOnly);
         let outcomes = match through {
+            _ if host_runs => Vec::new(),
             Some(kernel_trait) => self.run_client_dispatch_through(&begun, &kernel_trait)?,
             None => self.run_client_dispatch(&begun)?,
         };
-        Ok(self.finish_begun_client_dispatch(begun, &outcomes))
+        self.run_entry(move |kernel| Ok(kernel.finish_begun_client_dispatch(begun, &outcomes)))
     }
 
     /// A begun client dispatch run by the program's `.lolo` kernel (`dispatchKernel`): KERNEL_DISPATCH to `kernel_trait`
-    /// under the dispatch's lane turn, which steps this kernel's traits with `kernel/step "self"`. The dispatch's outcomes
-    /// are those steps', never the `.lolo` kernel's own.
+    /// as a message of the program's mailbox, which steps this kernel's traits with `kernel/step "self"`. The dispatch's
+    /// outcomes are those steps', never the `.lolo` kernel's own.
     pub(crate) fn run_client_dispatch_through(&self, begun: &ClientDispatchBegun, kernel_trait: &str) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
         let mut request = ValueMap::default();
         request.insert("trait".into(), Value::string(begun.trait_name.as_str()));
         request.insert("event".into(), Value::string(begun.event.as_str()));
         request.insert("payload".into(), begun.payload.clone());
-        *self.client_run.write() = Some(Vec::new());
-        let ran = self.dispatch_in_turn(begun.lane.turn(), kernel_trait, None, "KERNEL_DISPATCH", Value::object(request));
-        let outcomes = self.client_run.write().take().unwrap_or_default();
+        *self.introspect.client_run.lock() = Some(Vec::new());
+        let ran = self.dispatch(kernel_trait, None, "KERNEL_DISPATCH", Value::object(request));
+        let outcomes = self.introspect.client_run.lock().take().unwrap_or_default();
         ran.map(|_| outcomes)
     }
 
-    /// A client dispatch up to its cascade: the lane held, the dispatch mode read, the optimistic snapshot taken before
-    /// anything commits (DIST-3) and the pre-dispatch row its leg replays from (DIST-2).
+    /// A client dispatch up to its cascade: the dispatch mode read and the pre-dispatch row its leg replays from (DIST-2).
     pub(crate) fn begin_client_dispatch(
         &self,
         orbital: &str,
@@ -94,21 +544,15 @@ impl RuntimeKernel {
         payload: Value,
         client_id: Option<&str>,
     ) -> Result<ClientDispatchBegun, KernelError> {
-        let lane = self.lane.enter(None)?;
+        self.admit_entry()?;
         let eid = entity_id.unwrap_or(RUNTIME_SINGLETON).to_string();
         let trait_def = self
-            .registry
+            .program()
             .trait_definitions
-            .read()
             .get(trait_name)
             .cloned()
             .ok_or_else(|| KernelError::TraitNotFound(trait_name.to_string()))?;
         let mode = self.dispatch_mode_of(&trait_def);
-        let snapshot = if matches!(mode, DispatchMode::RuntimeOptimistic) {
-            Some(self.snapshot_trait(trait_name, Some(&eid)))
-        } else {
-            None
-        };
         let seed_row = self.snapshot_trait(trait_name, Some(&eid)).entity;
         debug!(
             target: "almadar::kernel",
@@ -116,7 +560,6 @@ impl RuntimeKernel {
             "dispatch_with_server_leg",
         );
         Ok(ClientDispatchBegun {
-            lane,
             trait_name: trait_name.to_string(),
             eid,
             entity_id: entity_id.map(str::to_string),
@@ -124,14 +567,13 @@ impl RuntimeKernel {
             payload,
             client_id: client_id.map(str::to_string),
             mode,
-            snapshot,
             seed_row,
         })
     }
 
-    /// A begun client dispatch's cascade, run natively under its lane turn.
+    /// A begun client dispatch's cascade, run natively in its turn.
     pub(crate) fn run_client_dispatch(&self, begun: &ClientDispatchBegun) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        self.dispatch_in_turn(begun.lane.turn(), &begun.trait_name, Some(&begun.eid), &begun.event, begun.payload.clone())
+        self.dispatch(&begun.trait_name, Some(&begun.eid), &begun.event, begun.payload.clone())
     }
 
     /// A begun client dispatch settled from the outcomes its cascade made: the response, its rerenders and its legs.
@@ -146,12 +588,10 @@ impl RuntimeKernel {
             client_id: begun.client_id.as_deref(),
             tick: None,
             mode: begun.mode,
-            snapshot: begun.snapshot,
             seed_row: &begun.seed_row,
             outcomes,
             response,
         });
-        drop(begun.lane);
         dispatched
     }
 
@@ -177,7 +617,6 @@ impl RuntimeKernel {
             client_id,
             tick: None,
             mode: DispatchMode::HybridClientOnly,
-            snapshot: None,
             seed_row: &Value::Null,
             outcomes: &outcomes,
             response,
@@ -196,369 +635,123 @@ impl RuntimeKernel {
             client_id,
             tick,
             mode,
-            snapshot,
             seed_row,
             outcomes,
             response,
         } = seed;
-        let (drained, mut delegating_traits) = self.drain_server_leg_collector();
-        let (residence, mixed) = self.leg_residence(&drained);
+        let (_, delegating_traits) = self.drain_server_leg_collector();
         let mut response = response;
-        if mixed {
-            response.success = false;
-            response.error = Some(format!(
-                "residence: one dispatch of {trait_name} on {event} reaches browser-stored data and server data; split it with an emit and a listen"
-            ));
-        }
+        // EXEC-DIST-6: one leg whose own work reaches browser-stored rows and server work refuses the dispatch.
+        let mut mixed = false;
         let hybrid = matches!(mode, DispatchMode::HybridClientOnly);
-        // EXEC-DIST-2b: only the host knows the viewer, so a step it does not leave to the browser that guards on `@user` is its to decide.
-        let viewer_decided = !hybrid
-            && self.effect_executor.environment().is_client()
-            && self.guards_read_viewer(trait_name, event);
-        if viewer_decided {
-            delegating_traits.insert(trait_name.to_string());
-        }
-        let viewer_listeners: Vec<String> = if self.effect_executor.environment().is_client() {
-            outcomes
-                .iter()
-                .filter(|(t, r)| {
-                    t != trait_name
-                        && r.executed
-                        && r.event
-                            .as_deref()
-                            .is_some_and(|e| self.guards_read_viewer(t, e))
-                        && !self
-                            .registry
-                            .trait_definitions
-                            .read()
-                            .get(t.as_str())
-                            .is_some_and(|def| {
-                                matches!(self.dispatch_mode_of(def), DispatchMode::HybridClientOnly)
-                            })
-                })
-                .map(|(t, _)| t.clone())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let viewer_decided = viewer_decided || !viewer_listeners.is_empty();
-        delegating_traits.extend(viewer_listeners);
-        // The browser holds no rows of a host-stored entity, so the options of a relation field are the host's to give:
-        // a step of a trait the host reports that paints one is the host's to paint.
-        let relation_painters: Vec<String> = if self.effect_executor.environment().is_client() {
-            let defs = self.registry.entity_definitions.read();
-            let residence = orbital_core_base::runs_on::Residence::of_entities(defs.values());
-            outcomes
-                .iter()
-                .filter(|(t, r)| {
-                    r.executed
-                        && !self.committed_here(t)
-                        && r.effect_results.iter().any(|result| match &result.effect {
-                            Effect::RenderUi { content, .. } => super::relations::owes_relation_options(
-                                &defs,
-                                &r.linked_entity,
-                                content,
-                                &|entity| !residence.is_client(entity),
-                            ),
-                            _ => false,
-                        })
-                })
-                .map(|(t, _)| t.clone())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let viewer_decided = viewer_decided || !relation_painters.is_empty();
-        delegating_traits.extend(relation_painters);
-        // A local seed never needs the server for its OWN effects, but the
-        // traits its cascade reached (a persistor, a refetching list) may.
-        let downstream_needs_server = delegating_traits.iter().any(|t| t != trait_name);
-
-        // The client's mount rides every leg so the host holds a seed
-        // for a trait this client has not initialized yet.
+        let client = self.effect_executor.environment().is_client();
+        let mut owner_legs = 0usize;
+        // The client's mount rides every leg so the host holds a seed for a trait this client has not initialized yet.
         let awaiting = self.awaiting_init_value();
         let with_awaiting = |payload: Value| match payload {
             Value::Object(mut map) => {
                 map.insert("_awaitingInit".into(), awaiting.clone());
                 Some(Value::Object(map))
             }
-            Value::Null => Some(Value::object(ValueMap::from_iter([(
-                "_awaitingInit".into(),
-                awaiting.clone(),
-            )]))),
+            Value::Null => Some(Value::object(ValueMap::from_iter([("_awaitingInit".into(), awaiting.clone())]))),
             other => Some(other),
         };
-        let mut server_legs = if mixed {
-            Vec::new()
-        } else if self.effect_executor.environment().is_client()
-            && (!drained.is_empty() || viewer_decided)
-        {
-            let only_emits = drained.iter().all(|e| matches!(e, Effect::Emit { .. }));
-            if hybrid && !downstream_needs_server && !self.all_browser_data(&drained) && !only_emits
-            {
-                // A `local` trait's OWN effects should be client-only by construction;
-                // a server-only effect the seed itself delegated is a validator bug
-                // (§7 declares `local` legal only where nothing needs the server), not
-                // something to silently ship as a leg. Report and drop. Data in the
-                // browser store is the exception: the host runs that leg against the store, and so is an emit only an
-                // orbital the client program leaves out hears (EXEC-DIST-10).
-                tracing::error!(
-                    trait_name = %trait_name, event = %event, drained = drained.len(),
-                    "HybridClientOnly trait delegated server-only effects — dropping the server leg",
-                );
-                Vec::new()
-            } else {
-                // A trait the browser stepped more than once is carried from its first step: the host replays the
-                // cascade from the pre-dispatch state (EXEC-DIST-2), not from where a later step left it.
-                let mut traits: Vec<TraitFrom> = Vec::new();
-                for (t, r) in outcomes
-                    .iter()
-                    .filter(|(t, r)| r.executed || t == trait_name)
-                {
-                    if !traits.iter().any(|c| &c.r#trait == t) {
-                        traits.push(TraitFrom {
-                            r#trait: t.clone(),
-                            from: r.previous_state.clone(),
-                            event: r.event.clone(),
-                        });
-                    }
-                }
-                let traits = (!traits.is_empty()).then_some(traits);
-                let client_only = |name: &str| {
-                    self.registry
-                        .trait_definitions
-                        .read()
-                        .get(name)
-                        .is_some_and(|def| {
-                            matches!(self.dispatch_mode_of(def), DispatchMode::HybridClientOnly)
-                        })
-                };
-                // The steps the host runs in its cascade from `target` (EXEC-DIST-10).
-                let rides_leg_of = |target: &str| -> HashSet<String> {
-                    let mut rides: HashSet<String> = HashSet::from_iter([target.to_string()]);
-                    for (name, ran) in outcomes.iter() {
-                        if !ran.executed || client_only(name) {
-                            continue;
-                        }
-                        let emitter = ran
-                            .entry
-                            .as_ref()
-                            .and_then(|entry| DeliveryRecord::from_value(&entry.view.event))
-                            .and_then(|d| d.source.r#trait);
-                        if emitter.is_some_and(|e| rides.contains(&e)) {
-                            rides.insert(name.clone());
-                        }
-                    }
-                    rides
-                };
-                // The rows the steps riding `target`'s leg start from: the host runs them over what the browser holds.
-                let rider_rows = |target: &str| -> ValueMap {
-                    let rides = rides_leg_of(target);
-                    let mut rows = ValueMap::new();
-                    for (name, ran) in outcomes.iter().filter(|(name, ran)| {
-                        name != target && ran.executed && rides.contains(name)
-                    }) {
-                        if rows.contains_key(name.as_str()) {
-                            continue;
-                        }
-                        if let Some(entry) = ran
-                            .entry
-                            .as_ref()
-                            .filter(|entry| !entry.entity_before.is_null())
-                        {
-                            rows.insert(name.clone().into(), entry.entity_before.to_value());
-                        }
-                    }
-                    rows
-                };
-                let delivery_leg = |t: &String, r: &ProcessEventResult| -> Option<EventRequest> {
-                    let entry = r.entry.as_ref().filter(|_| r.executed)?;
-                    let delivered = r.event.clone()?;
-                    let delivery = DeliveryRecord::from_value(&entry.view.event);
-                    let emitter = delivery.as_ref().and_then(|d| d.source.r#trait.clone());
-                    let rides = rides_leg_of(t);
-                    Some(EventRequest {
-                        event: delivered.clone(),
-                        tick: tick.map(str::to_string),
-                        payload: with_awaiting(Value::clone(&r.payload)),
-                        entity_id: raw_entity_id.map(str::to_string),
-                        target_trait: Some(t.clone()),
-                        client_id: client_id.map(|s| s.to_string()),
-                        source_trait: emitter,
-                        // The target and the steps the host cascades from it replay there, from the state each
-                        // starts in; every other carried trait is held where the client left it, or the host's
-                        // state echo would revert it.
-                        traits: traits.as_ref().map(|carried| {
-                            carried
-                                .iter()
-                                .map(|c| {
-                                    if &c.r#trait == t {
-                                        return TraitFrom {
-                                            r#trait: t.clone(),
-                                            from: r.previous_state.clone(),
-                                            event: Some(delivered.clone()),
-                                        };
-                                    }
-                                    match outcomes.iter().find(|(name, _)| name == &c.r#trait) {
-                                        Some((_, ran)) if !rides.contains(&c.r#trait) => TraitFrom {
-                                            from: ran.new_state.clone(),
-                                            ..c.clone()
-                                        },
-                                        _ => c.clone(),
-                                    }
-                                })
-                                .collect()
-                        }),
-                        entity_by_trait: {
-                            let mut rows = rider_rows(t);
-                            if !entry.entity_before.is_null() {
-                                rows.insert(t.clone().into(), entry.entity_before.to_value());
-                            }
-                            (!rows.is_empty()).then_some(rows)
-                        },
-                        dispatch_log: dispatch_log_of(self, t, entry),
-                        delivery,
-                        ..Default::default()
-                    })
-                };
-                // The seed replays from its pre-dispatch row and the host cascades the rest itself.
-                // A never-written shared frame replays from the view the step read (its defaults), as the
-                // stateful leg carries it, so the host's echo of those defaults is not taken for a write.
-                let seed_replay = || {
-                    let replayed_from = if seed_row.is_null() && self.reads_shared_frame(trait_name)
-                    {
-                        outcomes
-                            .iter()
-                            .find(|(t, r)| t == trait_name && r.executed)
-                            .and_then(|(_, r)| r.entry.as_ref())
-                            .map(|entry| entry.entity_before.to_value())
-                            .unwrap_or(Value::Null)
-                    } else {
-                        seed_row.clone()
-                    };
-                    let mut rows = rider_rows(trait_name);
-                    if !replayed_from.is_null() {
-                        rows.insert(trait_name.into(), replayed_from);
-                    }
-                    let entity_by_trait = (!rows.is_empty()).then_some(rows);
-                    EventRequest {
-                        event: event.to_string(),
-                        tick: tick.map(str::to_string),
-                        payload: with_awaiting(payload.clone()),
-                        entity_id: raw_entity_id.map(str::to_string),
-                        target_trait: Some(trait_name.to_string()),
-                        client_id: client_id.map(|s| s.to_string()),
-                        source_trait: Some(trait_name.to_string()),
-                        traits: traits.clone(),
-                        entity_by_trait,
-                        ..Default::default()
-                    }
-                };
-                if delegating_traits.contains(trait_name) {
-                    let mut legs = vec![seed_replay()];
-                    // A delivery held for the seed's INIT (EXEC-SEED-2) from a client-only trait is no part of the
-                    // host's cascade from this replay: the host never runs that emitter (EXEC-DIST-10). Nor does it run a
-                    // client-only listener, so that listener's own server work leaves as its own leg (EXEC-DIST-2).
-                    legs.extend(
-                        outcomes
-                            .iter()
-                            .filter(|(t, r)| {
-                                delegating_traits.contains(t)
-                                    && r.entry
-                                        .as_ref()
-                                        .filter(|_| r.executed)
-                                        .and_then(|entry| {
-                                            DeliveryRecord::from_value(&entry.view.event)
-                                        })
-                                        .and_then(|d| d.source.r#trait)
-                                        .is_some_and(|emitter| {
-                                            emitter != *t
-                                                && if client_only(t) {
-                                                    self.step_owes_host(t, r)
-                                                } else {
-                                                    client_only(&emitter)
-                                                }
-                                        })
-                            })
-                            .filter_map(|(t, r)| delivery_leg(t, r)),
-                    );
-                    legs
+        let delegated_by = |name: &str| {
+            outcomes
+                .iter()
+                .filter(|(t, r)| r.executed && t == name)
+                .flat_map(|(_, r)| r.effect_results.iter())
+                .filter(|ran| matches!(ran.outcome, EffectOutcome::Delegated(_)))
+                .map(|ran| &ran.effect)
+                .collect::<Vec<&Effect>>()
+        };
+        // EXEC-DIST-1, -2 (P-071): the browser steps only `[client]` traits. A server seed is posted as its event; a
+        // `[client]` step's own server work is posted as that step; a delivery a `[client]` step made to a server trait is
+        // posted to it. The host holds every server trait's state and answers with frames.
+        let mut server_legs: Vec<EventRequest> = Vec::new();
+        if client {
+            let seed_owes = tick.is_none() && (!hybrid || delegating_traits.contains(trait_name) || outcomes.iter().any(|(t, r)| t == trait_name && self.step_owes_host(t, r)));
+            if seed_owes {
+                let replayed_from = if seed_row.is_null() && self.reads_shared_frame(trait_name) {
+                    outcomes
+                        .iter()
+                        .find(|(t, r)| t == trait_name && r.executed)
+                        .and_then(|(_, r)| r.entry.as_ref())
+                        .map(|entry| entry.entity_before.to_value())
+                        .unwrap_or(Value::Null)
                 } else {
-                    // The seed's own effects need no server. A server trait the client ran, the seed included, is
-                    // posted when it, or a trait its own emits reach later in the cascade, needs the server: the host
-                    // then runs the cascade from it (EXEC-DIST-10). A stateful host is carried no states (EXEC-DIST-2),
-                    // so a seed posted only through its listener's leg would never move on the host.
-                    let steps: Vec<(&String, &ProcessEventResult, Option<String>)> = outcomes
-                        .iter()
-                        .filter(|(_, r)| r.executed && r.entry.is_some())
-                        .map(|(t, r)| {
-                            let emitter = r
-                                .entry
-                                .as_ref()
-                                .and_then(|entry| DeliveryRecord::from_value(&entry.view.event))
-                                .and_then(|d| d.source.r#trait);
-                            (t, r, emitter)
-                        })
-                        .collect();
-                    let chain: Vec<(&str, Option<&str>)> = steps
-                        .iter()
-                        .map(|(t, _, emitter)| (t.as_str(), emitter.as_deref()))
-                        .collect();
-                    let reaches_server = |from: usize| {
-                        chain_needs_server(&chain, from, |j| delegating_traits.contains(chain[j].0))
-                    };
-                    let mut covered: HashSet<&str> = HashSet::new();
-                    let mut legs = Vec::new();
-                    // A seed with no arm still acts as its listeners' source (EXEC-SEED-3): when that cascade reaches the
-                    // server, the host replays the seed and routes it to every listener; posting only the first
-                    // listener's step would leave the others unreached (G-ORB-676).
-                    let seed_ran = steps.iter().any(|(t, _, emitter)| *t == trait_name && emitter.is_none());
-                    if !seed_ran
-                        && !client_only(trait_name)
-                        && steps.iter().enumerate().any(|(i, (_, _, emitter))| {
-                            emitter.as_deref() == Some(trait_name) && reaches_server(i)
-                        })
-                    {
-                        covered.insert(trait_name);
-                        legs.push(seed_replay());
+                    seed_row.clone()
+                };
+                let seed_from = outcomes
+                    .iter()
+                    .find(|(t, r)| t == trait_name && r.executed)
+                    .map(|(_, r)| r.previous_state.clone());
+                server_legs.push(EventRequest {
+                    event: event.to_string(),
+                    tick: tick.map(str::to_string),
+                    payload: with_awaiting(payload.clone()),
+                    entity_id: raw_entity_id.map(str::to_string),
+                    target_trait: Some(trait_name.to_string()),
+                    client_id: client_id.map(str::to_string),
+                    source_trait: Some(trait_name.to_string()),
+                    traits: seed_from.map(|from| {
+                        vec![TraitFrom { r#trait: trait_name.to_string(), from, event: Some(event.to_string()) }]
+                    }),
+                    entity_by_trait: (!replayed_from.is_null()).then(|| ValueMap::from_iter([(trait_name.into(), replayed_from)])),
+                    ..Default::default()
+                });
+            }
+            let seed_step = outcomes.iter().position(|(t, r)| r.executed && t == trait_name);
+            for (_, (t, r)) in outcomes.iter().enumerate().filter(|(i, (_, r))| r.executed && Some(*i) != seed_step) {
+                let Some(entry) = r.entry.as_ref() else { continue };
+                if !self.step_owes_host(t, r) {
+                    continue;
+                }
+                let Some(delivered) = r.event.clone() else { continue };
+                let delivery = DeliveryRecord::from_value(&entry.view.event);
+                let payload = with_awaiting(Value::clone(&r.payload));
+                server_legs.push(EventRequest {
+                    event: delivered,
+                    tick: tick.map(str::to_string),
+                    payload: payload.clone(),
+                    entity_id: raw_entity_id.map(str::to_string),
+                    target_trait: Some(t.clone()),
+                    client_id: client_id.map(str::to_string),
+                    source_trait: delivery.as_ref().and_then(|d| d.source.r#trait.clone()),
+                    entity_by_trait: (!entry.entity_before.is_null()).then(|| ValueMap::from_iter([(t.clone().into(), entry.entity_before.to_value())])),
+                    dispatch_log: dispatch_log_of(self.kernel(), t, entry),
+                    delivery: delivery.map(|delivery| delivery.compacted(payload.as_ref())),
+                    ..Default::default()
+                });
+            }
+            for (t, r) in outcomes.iter() {
+                for unheard in self.unheard_deliveries(t, r, outcomes) {
+                    let mut leg = self.unheard_leg(t, unheard, raw_entity_id, client_id);
+                    leg.tick = tick.map(str::to_string);
+                    leg.payload = with_awaiting(leg.payload.take().unwrap_or(Value::Null));
+                    if !server_legs.iter().any(|posted| same_hop(posted, &leg)) {
+                        owner_legs += 1;
+                        server_legs.push(leg);
                     }
-                    for (i, (t, r, emitter)) in steps.iter().enumerate() {
-                        let emitter_covered =
-                            emitter.as_deref().is_some_and(|e| covered.contains(e));
-                        if emitter_covered && !client_only(t) {
-                            covered.insert(t.as_str());
-                            continue;
-                        }
-                        // A client-only step is posted only for its own server work (a delegated effect, or an emit
-                        // only a server-only orbital hears, EXEC-DIST-2); the host runs no copy of it, even from a
-                        // covered emitter's leg (EXEC-DIST-10).
-                        let own_server_work = self.step_owes_host(t, r);
-                        if emitter.is_none()
-                            && *t == trait_name
-                            && !client_only(t)
-                            && reaches_server(i)
-                        {
-                            covered.insert(t.as_str());
-                            legs.push(seed_replay());
-                            continue;
-                        }
-                        if emitter.is_none()
-                            || (client_only(t) && !own_server_work)
-                            || !reaches_server(i)
-                        {
-                            continue;
-                        }
-                        covered.insert(t.as_str());
-                        legs.extend(delivery_leg(t, r));
-                    }
-                    legs
                 }
             }
-        } else {
-            Vec::new()
-        };
-        for leg in &mut server_legs {
-            leg.residence = Some(residence);
+            // EXEC-DIST-6: each leg runs where its own work is.
+            for leg in &mut server_legs {
+                let target = leg.target_trait.clone().unwrap_or_else(|| trait_name.to_string());
+                let (at, mixes) = self.leg_residence(delegated_by(&target));
+                leg.residence = Some(at);
+                mixed |= mixes;
+            }
+        }
+        if mixed {
+            response.success = false;
+            response.error = Some(format!(
+                "residence: one dispatch of {trait_name} on {event} reaches browser-stored data and server data; split it with an emit and a listen"
+            ));
+            server_legs.clear();
+        }
+        if !server_legs.is_empty() {
+            OWNER_DECIDED_LEGS.fetch_add(owner_legs, core::sync::atomic::Ordering::Relaxed);
         }
 
         // The host holds the circuit state but not a client-side write into a `[shared]` frame: the leg carries the
@@ -590,12 +783,27 @@ impl RuntimeKernel {
                     },
                     awaiting: if tick.is_some() {
                         Vec::new()
+                    } else if outcomes.is_empty() {
+                        vec![AwaitingTrait {
+                            trait_name: trait_name.to_string(),
+                            event: event.to_string(),
+                            from: self
+                                .get_state(trait_name, raw_entity_id)
+                                .map(|held| held.current_state.to_string())
+                                .unwrap_or_default(),
+                        }]
                     } else {
                         self.awaiting_of(outcomes)
                     },
                 });
         let awaiting = if tick.is_some() || server_legs.is_empty() {
             Vec::new()
+        } else if !hybrid {
+            vec![AwaitingTrait {
+                trait_name: trait_name.to_string(),
+                event: event.to_string(),
+                from: self.get_state(trait_name, raw_entity_id).map(|held| held.current_state.to_string()).unwrap_or_default(),
+            }]
         } else {
             self.awaiting_of(outcomes)
         };
@@ -605,31 +813,92 @@ impl RuntimeKernel {
             outcomes: outcomes.to_vec(),
             seed: (trait_name.to_string(), event.to_string()),
             mode,
-            snapshot,
             awaiting,
             stateful_leg,
         }
     }
 
-    /// The server-backed traits of the client's mount still awaiting their lifecycle event, as the
-    /// `_awaitingInit` a leg carries: a client-only trait's INIT never posts, so the host would hold its
-    /// deliveries forever (twin of `withMountedSet`, `almadar-runtime/src/evaluation/client-role.ts`).
-    pub fn awaiting_init_value(&self) -> Value {
-        let defs = self.registry.trait_definitions.read();
-        let mut names: Vec<String> = self
-            .mount
-            .read()
-            .awaiting
-            .iter()
-            .filter(|name| {
-                defs.get(name.as_str()).is_none_or(|def| {
-                    !matches!(self.dispatch_mode_of(def), DispatchMode::HybridClientOnly)
-                })
-            })
-            .cloned()
-            .collect();
-        names.sort();
-        Value::Array(names.into_iter().map(Value::string).collect())
+    /// The deliveries the browser-run step `result` of `trait_name` emitted to server-run traits that the browser did not
+    /// step (its copy had no arm, or a guard read it): the host owns their state, so they are the host's to decide.
+    /// A keyed edge and a delivery held for its listener's lifecycle step (EXEC-SEED-2) stay the browser's.
+    fn unheard_deliveries(
+        &self,
+        trait_name: &str,
+        result: &ProcessEventResult,
+        outcomes: &[(String, ProcessEventResult)],
+    ) -> Vec<UnheardDelivery> {
+        if !result.executed || self.trait_dispatch_mode(trait_name) != Some(DispatchMode::HybridClientOnly) {
+            return Vec::new();
+        }
+        let source = self.emit_source_on(trait_name, &result.entity_id);
+        let mut unheard: Vec<UnheardDelivery> = Vec::new();
+        for effect in result.effect_results.iter().filter(|effect| !effect.is_failed()) {
+            let Effect::Emit { event, payload } = &effect.effect else {
+                continue;
+            };
+            for listener in self.local_only(self.program().listeners.matching(event, &source)) {
+                let stepped = outcomes.iter().any(|(name, ran)| {
+                    *name == listener.trait_name
+                        && ran.executed
+                        && ran.event.as_deref() == Some(listener.triggers.as_str())
+                        && delivery_emitter(ran).as_deref() == Some(trait_name)
+                });
+                let repeated = unheard.iter().any(|seen| {
+                    seen.listener.trait_name == listener.trait_name && seen.listener.triggers == listener.triggers
+                });
+                if listener.key.is_none() && self.host_owns(&listener.trait_name) && !stepped && !repeated {
+                    unheard.push(UnheardDelivery {
+                        listener,
+                        event: event.clone(),
+                        payload: payload.clone(),
+                        source: source.clone(),
+                    });
+                }
+            }
+        }
+        unheard
+    }
+
+    /// The leg that hands `unheard`, emitted by `emitter`, to the host: its mapped payload, and the browser's copy of
+    /// the target, which a host that holds the state ignores.
+    fn unheard_leg(
+        &self,
+        emitter: &str,
+        unheard: UnheardDelivery,
+        entity_id: Option<&str>,
+        client_id: Option<&str>,
+    ) -> EventRequest {
+        let UnheardDelivery { listener, event, payload, source } = unheard;
+        let mapped = match listener.payload_mapping.as_deref() {
+            Some(mapping) => envelope::mapped_listen_payload(
+                &Evaluator::new(),
+                &BindingContextBuilder::new().payload(payload.clone()).now(self.entry_ms() as f64).build(),
+                Some(mapping),
+                &payload,
+            ),
+            None => payload.clone(),
+        };
+        let held = self.snapshot_trait(&listener.trait_name, entity_id);
+        let mapped = (!mapped.is_null()).then_some(mapped);
+        EventRequest {
+            event: listener.triggers.clone(),
+            payload: mapped.clone(),
+            entity_id: entity_id.map(str::to_string),
+            target_trait: Some(listener.trait_name.clone()),
+            client_id: client_id.map(str::to_string),
+            source_trait: Some(emitter.to_string()),
+            traits: (!held.state.is_empty()).then(|| {
+                vec![TraitFrom {
+                    r#trait: listener.trait_name.clone(),
+                    from: held.state.clone(),
+                    event: Some(listener.triggers.clone()),
+                }]
+            }),
+            entity_by_trait: (!held.entity.is_null())
+                .then(|| ValueMap::from_iter([(listener.trait_name.clone().into(), held.entity.clone())])),
+            delivery: DeliveryRecord::from_value(&delivery_record_value(&event, &payload, &source)).map(|delivery| delivery.compacted(mapped.as_ref())),
+            ..Default::default()
+        }
     }
 
     /// The legs a fold's own arms owe the host, one per trait whose arm delegated an effect: a trait
@@ -647,10 +916,22 @@ impl RuntimeKernel {
         pushed: bool,
         host_left: &[String],
     ) -> Result<Vec<EventRequest>, KernelError> {
-        let _lane = self.lane.enter(None)?;
+        let (outcomes, client_id, host_left) = (outcomes.to_vec(), client_id.map(str::to_string), host_left.to_vec());
+        self.run_entry(move |kernel| kernel.fold_follow_on_legs_in_turn(&outcomes, client_id.as_deref(), pushed, &host_left))
+    }
+
+    fn fold_follow_on_legs_in_turn(
+        &self,
+        outcomes: &[(String, ProcessEventResult)],
+        client_id: Option<&str>,
+        pushed: bool,
+        host_left: &[String],
+    ) -> Result<Vec<EventRequest>, KernelError> {
+        self.admit_entry()?;
         let _ = self.drain_server_leg_collector();
+        let registered = self.program();
         let residence = orbital_core_base::runs_on::Residence::of_entities(
-            self.registry.entity_definitions.read().values(),
+            registered.entity_definitions.values(),
         );
         let delegates = |result: &ProcessEventResult| {
             result.executed
@@ -691,14 +972,16 @@ impl RuntimeKernel {
             })
             .collect();
         let client_only = |name: &str| {
-            self.registry
-                .trait_definitions
-                .read()
+            registered.trait_definitions
                 .get(name)
                 .is_some_and(|def| {
                     matches!(self.dispatch_mode_of(def), DispatchMode::HybridClientOnly)
                 })
         };
+        let unheard_at: Vec<Vec<UnheardDelivery>> =
+            steps.iter().map(|(t, r, _, _)| self.unheard_deliveries(t, r, outcomes)).collect();
+        let owner_at: Vec<bool> = steps.iter().map(|(t, r, _, _)| self.owner_decides_step(t, r)).collect();
+        let mut owner_legs = 0usize;
         // A server trait a client-run step reaches is the leg when it or a step its emits reach later needs the server;
         // the steps of its cascade are the host's from it, never legs of their own (EXEC-DIST-10).
         let mut covered: HashSet<&str> = HashSet::new();
@@ -721,9 +1004,13 @@ impl RuntimeKernel {
             } else if emitter == Some(trait_name.as_str()) {
                 self.step_owes_host(trait_name, result)
             } else if emitter.is_some_and(|e| ran_client_side.contains(e)) {
-                self.step_owes_host(trait_name, result)
+                let before = self.step_owes_host(trait_name, result)
                     || (!client_only(trait_name)
-                        && chain_needs_server(&chain, i, |j| self.step_owes_host(steps[j].0, steps[j].1)))
+                        && chain_needs_server(&chain, i, |j| self.step_owes_host(steps[j].0, steps[j].1)));
+                let owned = !client_only(trait_name)
+                    && chain_needs_server(&chain, i, |j| owner_at[j] || !unheard_at[j].is_empty());
+                owner_legs += usize::from(!before && owned);
+                before || owned
             } else if client_only(trait_name) {
                 // The host leaves a browser-run listener to the browser (EXEC-ENDPOINT-3a): its server work is the browser's to post.
                 self.step_owes_host(trait_name, result)
@@ -739,9 +1026,10 @@ impl RuntimeKernel {
                 continue;
             };
             covered.insert(trait_name.as_str());
+            let leg_payload = (!result.payload.is_null()).then(|| Value::clone(&result.payload));
             legs.push(EventRequest {
                 event: event.clone(),
-                payload: (!result.payload.is_null()).then(|| Value::clone(&result.payload)),
+                payload: leg_payload.clone(),
                 target_trait: Some(trait_name.to_string()),
                 source_trait: Some(emitter.unwrap_or(trait_name).to_string()),
                 client_id: client_id.map(str::to_string),
@@ -756,104 +1044,27 @@ impl RuntimeKernel {
                         entry.entity_before.to_value(),
                     )])
                 }),
-                delivery: delivery.clone(),
-                dispatch_log: dispatch_log_of(self, trait_name, entry),
+                delivery: delivery.clone().map(|delivery| delivery.compacted(leg_payload.as_ref())),
+                dispatch_log: dispatch_log_of(self.kernel(), trait_name, entry),
+                residence: Some(self.leg_residence(delegated.iter().copied()).0),
                 ..Default::default()
             });
         }
-        Ok(legs)
-    }
-
-    /// Whether every effect is a data effect on a browser-stored entity (the host's store holds the data).
-    /// Where a leg carrying `effects` runs, and whether it mixes browser-stored rows with server work (refused).
-    pub(super) fn leg_residence(&self, effects: &[Effect]) -> (LegResidence, bool) {
-        let residence = orbital_core_base::runs_on::Residence::of_entities(
-            self.registry.entity_definitions.read().values(),
-        );
-        let touch = effects
-            .iter()
-            .fold(orbital_core_base::runs_on::LegTouch::NONE, |acc, e| {
-                acc.then(orbital_core_base::runs_on::LegTouch::of_effect(
-                    e, &residence,
-                ))
-            });
-        let at = if touch.server_work {
-            LegResidence::Server
-        } else {
-            LegResidence::Browser
-        };
-        (at, touch.is_mixed())
-    }
-
-    pub(super) fn all_browser_data(&self, effects: &[Effect]) -> bool {
-        let residence = orbital_core_base::runs_on::Residence::of_entities(
-            self.registry.entity_definitions.read().values(),
-        );
-        effects.iter().all(|e| browser_data_effect(e, &residence))
-    }
-
-    /// Each non-local trait a dispatch's local run executed, by its first firing (the web
-    /// client kernel's `awaitingEntries`).
-    pub(super) fn awaiting_of(
-        &self,
-        outcomes: &[(String, ProcessEventResult)],
-    ) -> Vec<AwaitingTrait> {
-        let defs = self.registry.trait_definitions.read();
-        let mut out: Vec<AwaitingTrait> = Vec::new();
-        for (name, result) in outcomes {
-            let Some(event) = result.event.as_ref().filter(|_| result.executed) else {
-                continue;
-            };
-            if out.iter().any(|a| &a.trait_name == name) {
+        for (i, (trait_name, _, _, _)) in steps.iter().enumerate() {
+            if covered.contains(trait_name.as_str()) {
                 continue;
             }
-            let local = defs.get(name).is_some_and(|def| {
-                matches!(self.dispatch_mode_of(def), DispatchMode::HybridClientOnly)
-            });
-            if local {
-                continue;
+            for unheard in unheard_at[i].iter().cloned() {
+                let mut leg = self.unheard_leg(trait_name, unheard, None, client_id);
+                if !legs.iter().any(|posted| same_hop(posted, &leg)) {
+                    leg.residence = Some(self.leg_residence(core::iter::empty()).0);
+                    owner_legs += 1;
+                    legs.push(leg);
+                }
             }
-            out.push(AwaitingTrait {
-                trait_name: name.clone(),
-                event: event.clone(),
-                from: result.previous_state.clone(),
-            });
         }
-        out
-    }
-
-    /// Downcast the configured [`EffectDelegate`] to the concrete
-    /// [`ServerLegCollector`] every client-role kernel is configured with
-    /// (`KernelConfig.delegate`) and take everything it collected since the
-    /// last drain. Empty when no delegate is configured (e.g. a Server-env
-    /// kernel, or a Client-env kernel under test with no delegate wired).
-    /// Whether an arm of `trait_name` for `event` guards on the viewer (`@user`).
-    fn guards_read_viewer(&self, trait_name: &str, event: &str) -> bool {
-        self.registry
-            .trait_definitions
-            .read()
-            .get(trait_name)
-            .is_some_and(|def| {
-                def.state_machine.transitions.iter().any(|t| {
-                    t.event == event
-                        && t.guard.as_ref().is_some_and(|g| {
-                            g.any_string(|s| s == "@user" || s.starts_with("@user."))
-                        })
-                })
-            })
-    }
-
-    pub(super) fn drain_server_leg_collector(&self) -> (Vec<Effect>, BTreeSet<String>) {
-        self.server_leg_collector()
-            .map(ServerLegCollector::drain_attributed)
-            .unwrap_or_default()
-    }
-
-    pub(super) fn server_leg_collector(&self) -> Option<&ServerLegCollector> {
-        self.effect_executor
-            .delegate()
-            .and_then(|d| d.as_any())
-            .and_then(|a| a.downcast_ref::<ServerLegCollector>())
+        OWNER_DECIDED_LEGS.fetch_add(owner_legs, core::sync::atomic::Ordering::Relaxed);
+        Ok(legs)
     }
 
     /// Fold a server [`EventResponse`] into this kernel: `data`/`entity_by_trait`
@@ -876,30 +1087,18 @@ impl RuntimeKernel {
         response: &EventResponse,
         already_delivered: &HashSet<(String, String)>,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        self.apply_server_response_with(response, already_delivered, None)
+        self.apply_server_response_with(response, already_delivered)
             .map(|(outcomes, _)| outcomes)
     }
 
-    /// [`Self::apply_server_response`], also reporting what the response's frame delta did to this kernel's frames
-    /// (`base`: the rows the leg carried, by frame, which the host's echo of them must not clobber).
+    /// [`Self::apply_server_response`], also reporting what the response's frame delta did to this kernel's frames.
     pub fn apply_server_response_with(
         &self,
         response: &EventResponse,
         already_delivered: &HashSet<(String, String)>,
-        base: Option<&HashMap<String, ValueMap>>,
     ) -> Result<(Vec<(String, ProcessEventResult)>, FramesApplied), KernelError> {
-        let misfit = response
-            .data
-            .iter()
-            .flatten()
-            .find_map(|(entity_type, rows)| {
-                let keyed: Vec<std::borrow::Cow<'_, Value>> = rows.iter().map(keyed_row).collect();
-                self.rows_misfit(entity_type, keyed.iter().map(|row| row.as_ref()))
-            });
-        if let Some(misfit) = misfit {
-            return Err(KernelError::Internal(format!(
-                "server response refused: {misfit}"
-            )));
+        if let Some(misfit) = self.response_rows_misfit(response) {
+            return Err(KernelError::InvalidResponse(misfit));
         }
         if let Some(data) = &response.data {
             for (entity_type, rows) in data {
@@ -977,16 +1176,15 @@ impl RuntimeKernel {
                 if let orbital_core_base::client_effect::ClientEffect::RenderUi { slot, config } =
                     &painted.effect
                 {
-                    renders.host_painted(&painted.trait_name, slot, config.as_ref());
+                    self.with_render_viewer(|viewer| renders.host_painted(viewer, &painted.trait_name, slot, config.as_ref()));
                 }
             }
         }
 
         let client_only: HashSet<String> = {
             let defs: Vec<Arc<TraitDefinition>> = self
-                .registry
+                .program()
                 .trait_definitions
-                .read()
                 .values()
                 .cloned()
                 .collect();
@@ -996,53 +1194,37 @@ impl RuntimeKernel {
                 .collect()
         };
 
-        let frames_applied = match &response.frames {
-            Some(delta) => {
-                let key = self.state_key(Some(RUNTIME_SINGLETON));
-                // A snapshot that lists no steps is the session's record as the host holds it (a frames-since answer).
-                let record = delta.is_snapshot() && response.transitions.is_none();
-                let kept_here = |t: &str| {
-                    let states = self.state_manager.read();
-                    let now = states
-                        .get_state(t, key.as_deref())
-                        .map(|s| s.current_state.as_str());
-                    client_only.contains(t)
-                        || (!record && !self.host_report_continues(t, now, response))
-                };
-                self.apply_server_frames(delta, &kept_here, base)?
-            }
-            None => FramesApplied::default(),
-        };
+        let frames_applied = self.apply_server_frames(response.frames.as_ref())?;
 
+        // A host that numbers its record's epoch sends its own traits' states as `state` ops in version order
+        // (EXEC-DIST-4); `states` then speaks only for the traits this client commits itself.
+        let versioned = self.inbound_views.versioned();
+        let mut moved: Vec<(String, String)> = Vec::new();
         {
-            let mut state_manager = self.state_manager.write();
+            let now_ms = self.entry_ms();
             for (trait_name, state_name) in &response.states {
+                if versioned && !self.committed_here(trait_name) {
+                    continue;
+                }
                 let frame_id = frames_applied.ids.get(&self.trait_frame_key(trait_name));
-                let entity_id =
-                    self.state_key(Some(frame_id.map_or(RUNTIME_SINGLETON, String::as_str)));
-                let now = state_manager
-                    .get_state(trait_name, entity_id.as_deref())
-                    .map(|s| s.current_state.as_str());
-                if !self.host_report_continues(trait_name, now, response) {
+                let row = frame_id.map_or(RUNTIME_SINGLETON, String::as_str);
+                let now = self.with_held_state(trait_name, row, |s| s.current_state.clone());
+                if !self.host_report_continues(trait_name, now.as_deref(), response) {
                     continue;
                 }
                 // A step that owed the host nothing ran here; a host that did not run the trait reports its own copy.
                 if now.is_some()
                     && response.transitions.is_some()
-                    && Self::host_ran_from(trait_name, response).is_none()
+                    && RuntimeKernel::host_ran_from(trait_name, response).is_none()
                 {
                     continue;
                 }
-                if state_manager
-                    .get_or_create_state(trait_name, entity_id.as_deref())
-                    .is_ok()
-                {
-                    if let Some(state) =
-                        state_manager.get_state_mut(trait_name, entity_id.as_deref())
-                    {
-                        state.transition_to(state_name);
+                let _ = self.create_instance_then(trait_name, row, now_ms, |state| {
+                    if state.current_state != *state_name {
+                        moved.push((trait_name.clone(), state_name.clone()));
                     }
-                }
+                    state.transition_to(state_name, now_ms);
+                });
             }
         }
 
@@ -1079,6 +1261,7 @@ impl RuntimeKernel {
                     listen_key: None,
                     row: None,
                     asker: None,
+                    asker_row: None,
                     own: false,
                 });
                 continue;
@@ -1096,11 +1279,7 @@ impl RuntimeKernel {
             // this response); a client-only listener is the exception, its host run being dropped, and so is a listener
             // the client keeps its own copy of that the host's step list shows it did not run (its copy had no arm
             // for it); a response with no step list is no evidence against the stamp.
-            if host_ran
-                && self
-                    .host_fans_out
-                    .load(std::sync::atomic::Ordering::Relaxed)
-            {
+            if host_ran {
                 let mut reached = fanned.split_off(before);
                 reached.retain(|item| {
                     if client_only.contains(&item.trait_name) {
@@ -1109,7 +1288,7 @@ impl RuntimeKernel {
                     let unrun = self.committed_here(&item.trait_name)
                         && response.transitions.as_ref().is_some_and(|hops| {
                             !hops.iter().any(|hop| {
-                                hop.trait_name == item.trait_name && hop.event == item.event
+                                hop.trait_name == item.trait_name && hop.event.as_deref() == Some(&*item.event)
                             })
                         });
                     if unrun {
@@ -1132,14 +1311,15 @@ impl RuntimeKernel {
             &mut DispatchMemory::default(),
             &mut outcomes,
         )?;
-        self.rearm_deadlines(outcomes.iter().map(|(t, r)| (t.as_str(), r)), false);
+        self.rearm_deadlines(&outcomes);
         let mut frames_applied = frames_applied;
         frames_applied.host_left = host_left;
+        frames_applied.states.extend(moved);
         Ok((outcomes, frames_applied))
     }
 
     /// Deliver an emit to its declared listeners only: guards and payload mapping run, the emitter's own arm does not,
-    /// and neither `host_fans_out` nor the emit's `dispatched` stamp narrows who hears it (the push of another
+    /// and the emit's `dispatched` stamp narrows who hears it (the push of another
     /// client's emit, which must run the listeners here and nothing else).
     pub fn deliver_emit_to_listeners(
         &self,
@@ -1187,7 +1367,7 @@ impl RuntimeKernel {
             &mut DispatchMemory::default(),
             &mut outcomes,
         )?;
-        self.rearm_deadlines(outcomes.iter().map(|(t, r)| (t.as_str(), r)), false);
+        self.rearm_deadlines(&outcomes);
         Ok(outcomes)
     }
 
@@ -1234,8 +1414,9 @@ impl RuntimeKernel {
         }
         // A browser-run seed's host copy is stale once the browser took its own steps, so its lifecycle event runs from
         // the state and row the mount carries, the browser's (EXEC-DIST-9).
+        let registered = self.program();
         let browser_seeds: Vec<TraitFrom> = {
-            let defs = self.registry.trait_definitions.read();
+            let defs = &registered.trait_definitions;
             traits
                 .into_iter()
                 .flatten()
@@ -1262,7 +1443,7 @@ impl RuntimeKernel {
         // A browser-run trait that is no seed of this mount still runs here when a seed's cascade reaches it
         // (EXEC-DIST-10): the row its lifecycle step wrote in the browser is folded, or it runs over defaults.
         let riders: ValueMap = {
-            let defs = self.registry.trait_definitions.read();
+            let defs = &registered.trait_definitions;
             entity_by_trait
                 .iter()
                 .flat_map(|rows| rows.iter())
@@ -1280,18 +1461,18 @@ impl RuntimeKernel {
         }
         // A restored trait still waiting on an ask the ended session deferred will never hear its answer: its stale
         // asks are dropped and it hears its lifecycle event from the restored state (owner 2026-11-12, G-CROSS-388).
-        let row = self.session_eid(entity_id.unwrap_or(RUNTIME_SINGLETON));
-        let orphaned: HashSet<String> = {
-            let mut asks = self.deferred_asks.write();
-            carried
-                .iter()
-                .filter(|name| {
-                    asks.remove(&((*name).clone(), row.clone()))
-                        .is_some_and(|list| !list.is_empty())
-                })
-                .cloned()
-                .collect()
-        };
+        let bare_row = entity_id.unwrap_or(RUNTIME_SINGLETON);
+        let row = self.session_eid(bare_row);
+        let session = self.session_key();
+        let orphaned: HashSet<String> = carried
+            .iter()
+            .filter(|name| {
+                let key = ((*name).clone(), row.clone());
+                let left_waiting = self.session_lives.take_left_waiting(&key);
+                session.as_ref().is_some_and(|session| self.records.take_deferred(session, name, bare_row)) || left_waiting
+            })
+            .cloned()
+            .collect();
         MountPlan {
             unseeded: seeds
                 .iter()
@@ -1299,6 +1480,7 @@ impl RuntimeKernel {
                 .cloned()
                 .collect(),
             restored_rows,
+            owed: browser_seeds.iter().map(|t| t.r#trait.clone()).collect(),
         }
     }
 
@@ -1370,34 +1552,19 @@ impl RuntimeKernel {
         entity_by_trait: Option<&ValueMap>,
         entity_id: Option<&str>,
     ) {
+        let registered = self.program();
         let eid = entity_id.unwrap_or(RUNTIME_SINGLETON);
         for carried in traits {
-            if !self
-                .registry
-                .trait_definitions
-                .read()
+            if !registered.trait_definitions
                 .contains_key(&carried.r#trait)
             {
                 continue;
             }
-            let mut state_manager = self.state_manager.write();
-            let state_key = self.state_key(Some(eid));
-            if state_manager
-                .get_or_create_state(&carried.r#trait, state_key.as_deref())
-                .is_ok()
-            {
-                if let Some(state) =
-                    state_manager.get_state_mut(&carried.r#trait, state_key.as_deref())
-                {
-                    state.transition_to(&carried.from);
-                }
-            }
+            let now_ms = self.entry_ms();
+            let _ = self.create_instance_then(&carried.r#trait, eid, now_ms, |state| state.transition_to(&carried.from, now_ms));
         }
         for (trait_name, row) in entity_by_trait.into_iter().flatten() {
-            let entity_type = match self
-                .registry
-                .trait_definitions
-                .read()
+            let entity_type = match registered.trait_definitions
                 .get(trait_name.as_str())
             {
                 Some(def) => def
@@ -1416,20 +1583,15 @@ impl RuntimeKernel {
                 .map(str::to_string);
             // A persisted `[shared]` entity's frame is its one working instance: a detail row's id never addresses it.
             // A `[runtime]` row has no store behind it, so the client's copy is the row and always folds.
-            let persisted_shared = self
-                .registry
+            let persisted_shared = registered
                 .entity_definitions
-                .read()
                 .get(&entity_type)
                 .is_some_and(|d| d.shared && d.persistence != Some(Persistence::Runtime));
             if persisted_shared && carried_id.is_some() {
                 continue;
             }
             let slot = self.frame_slot(trait_name, &entity_type, eid);
-            match carried_id {
-                Some(id) => self.carried_rows.write().insert(slot, id),
-                None => self.carried_rows.write().remove(&slot),
-            };
+            self.set_carried_row(slot.clone(), carried_id);
             let held = self.browser_held(trait_name, row);
             self.write_trait_frame(
                 trait_name,
@@ -1437,266 +1599,8 @@ impl RuntimeKernel {
                 eid,
                 &SharedEntity::from_value_ref(held.as_ref().unwrap_or(row)),
             );
+            self.hold_client_copy(&slot, held.as_ref().unwrap_or(row));
         }
-    }
-
-    /// A stateful host's browser holds only the fields it reads of a frame (EXEC-DIST-8), so of a carried row only those
-    /// fold; the fields the host holds alone stay as the session left them. `None` folds the whole row (a stateless host,
-    /// whose browser carries all of the state, or a trait the table does not narrow).
-    fn browser_held(&self, trait_name: &str, row: &Value) -> Option<Value> {
-        if !self.stateful.load(std::sync::atomic::Ordering::SeqCst) {
-            return None;
-        }
-        let facts = self.browser_facts();
-        let read = facts.reads.get(trait_name)?;
-        let fields = row.as_object()?;
-        Some(Value::Object(
-            fields
-                .iter()
-                .filter(|(field, _)| read.keeps(field.as_str()))
-                .map(|(field, value)| (field.clone(), value.clone()))
-                .collect(),
-        ))
-    }
-
-    /// Get the current state for an entity.
-    /// Put a suspended step's trait back to the state it is replayed from; returns the state another dispatch moved it to
-    /// meanwhile (`None` when it still holds the state the step entered).
-    pub(crate) fn rewind_provisional(&self, commit: &ProvisionalCommit) -> Option<TraitState> {
-        let mut state_manager = self.state_manager.write();
-        let state_key = self.state_key(Some(&commit.entity_id));
-        let held = state_manager.get_state_mut(&commit.trait_name, state_key.as_deref())?;
-        let moved = (held.current_state != commit.to).then(|| held.clone());
-        *held = commit.from.clone();
-        moved
-    }
-
-    /// Hold `state` as `trait_name`'s state under `entity_id`.
-    pub(crate) fn set_held_state(&self, trait_name: &str, entity_id: &str, state: TraitState) {
-        let mut state_manager = self.state_manager.write();
-        let state_key = self.state_key(Some(entity_id));
-        if state_manager
-            .get_or_create_state(trait_name, state_key.as_deref())
-            .is_ok()
-        {
-            if let Some(held) = state_manager.get_state_mut(trait_name, state_key.as_deref()) {
-                *held = state;
-            }
-        }
-    }
-
-    /// The browser's view of `response` (EXEC-DIST-8): the one projection a response takes on its way to a browser. An
-    /// emit stays when the browser can use it: a client-run trait (client or optimistic) listens to it, its emitter is
-    /// client-run, its contract is `external`, it carries a persist success, or a pattern prop of some `render-ui`
-    /// names it. An emit only server traits hear is dropped. A render of a `client` trait is dropped: the browser runs
-    /// that trait and paints it itself (EXEC-DIST-4), so a host's paint of it is stale. In-process consumers keep the
-    /// full response; call this after [`stamp_emitted_sources`](Self::stamp_emitted_sources).
-    pub fn client_view(&self, mut response: EventResponse) -> EventResponse {
-        if let Some(delta) = response.frames.as_mut() {
-            self.browser_frames(delta);
-        }
-        self.browser_rows(&mut response);
-        if let Some(effects) = response.client_effects_by_trait.as_mut() {
-            let defs = self.registry.trait_definitions.read();
-            effects.retain(|e| {
-                defs.get(&e.trait_name)
-                    .is_none_or(|d| self.dispatch_mode_of(d) != DispatchMode::HybridClientOnly)
-            });
-        }
-        if response.emitted_events.is_empty() {
-            return response;
-        }
-        let mut facts: Option<Arc<super::browser_reads::BrowserFacts>> = None;
-        let emitted = std::mem::take(&mut response.emitted_events);
-        response.emitted_events = emitted
-            .into_iter()
-            .filter(|e| match self.browser_hears(e) {
-                Some(heard) => heard,
-                None => facts
-                    .get_or_insert_with(|| self.browser_facts())
-                    .pattern_events
-                    .contains(&e.event),
-            })
-            .collect();
-        response
-    }
-
-    /// The fetched rows the browser can use: an entity's rows stay when a browser-run trait fetched them or is bound to
-    /// that entity; the rows only server-run traits fetched are the host's, dropped from `data` and from their fetch
-    /// results. Rows of an entity with no recorded fetcher stay.
-    fn browser_rows(&self, response: &mut EventResponse) {
-        if response.fetched_by.is_empty() {
-            return;
-        }
-        let defs = self.registry.trait_definitions.read();
-        let client_run = |name: &str| {
-            defs.get(name)
-                .is_some_and(|d| self.dispatch_mode_of(d) != DispatchMode::PersistedAwaited)
-        };
-        let bound: HashSet<&str> = defs
-            .values()
-            .filter(|d| self.dispatch_mode_of(d) != DispatchMode::PersistedAwaited)
-            .filter_map(|d| d.linked_entity.as_deref())
-            .collect();
-        let held: HashSet<String> = response
-            .fetched_by
-            .iter()
-            .filter(|(entity, fetchers)| {
-                !bound.contains(entity.as_str()) && !fetchers.iter().any(|t| client_run(t))
-            })
-            .map(|(entity, _)| entity.clone())
-            .collect();
-        if held.is_empty() {
-            return;
-        }
-        if let Some(data) = response.data.as_mut() {
-            data.retain(|entity, _| !held.contains(entity));
-            if data.is_empty() {
-                response.data = None;
-            }
-        }
-        for result in response.effect_results.iter_mut().flatten() {
-            if result.effect == crate::effects::response::ServerEffectKind::Fetch
-                && result
-                    .entity_type
-                    .as_ref()
-                    .is_some_and(|entity| held.contains(entity))
-            {
-                result.data = None;
-            }
-        }
-    }
-
-    /// `Some(true)` when the browser hears `emitted` by a rule that needs no program scan, `None` when only a pattern
-    /// prop could name it.
-    pub(super) fn browser_hears(
-        &self,
-        emitted: &orbital_core_base::bus_event::EmittedEvent,
-    ) -> Option<bool> {
-        let Some(source) = emitted.source.as_ref() else {
-            return Some(true);
-        };
-        if source.persist_success == Some(true) {
-            return Some(true);
-        }
-        let Some(emitter) = source.r#trait.as_deref() else {
-            return Some(true);
-        };
-        let defs = self.registry.trait_definitions.read();
-        let client_run = |name: &str| {
-            defs.get(name)
-                .is_some_and(|d| self.dispatch_mode_of(d) != DispatchMode::PersistedAwaited)
-        };
-        let browser_listener = |name: &str| client_run(name) && !self.program_wide(name);
-        let external = defs
-            .get(emitter)
-            .and_then(|d| d.emits.as_ref())
-            .is_some_and(|contracts| {
-                contracts.iter().any(|c| {
-                    c.event == emitted.event
-                        && matches!(
-                            c.scope,
-                            Some(orbital_core_base::schema::types::EventScope::External)
-                        )
-                })
-            });
-        let listeners = self.listener_manager.matching(&emitted.event, source);
-        let heard = client_run(emitter)
-            || (external && listeners.is_empty())
-            || listeners.iter().any(|l| browser_listener(&l.trait_name));
-        heard.then_some(true)
-    }
-
-    /// The emits of `response` whose emitter is program-wide (mounted only on `boot`, EXEC-DIST-9) and that a client-run
-    /// trait listens to: such work belongs to no client, so the host sends them to every browser, which delivers each
-    /// to its own listeners. A boot-only trait never runs in a browser, so its listen is not one a browser hears
-    /// (EXEC-DIST-8).
-    pub fn program_wide_emits(
-        &self,
-        response: &EventResponse,
-    ) -> Vec<orbital_core_base::bus_event::EmittedEvent> {
-        let defs = self.registry.trait_definitions.read();
-        let browser_run = |name: &str| {
-            !self.program_wide(name)
-                && defs
-                    .get(name)
-                    .is_some_and(|d| self.dispatch_mode_of(d) != DispatchMode::PersistedAwaited)
-        };
-        response
-            .emitted_events
-            .iter()
-            .filter(|emitted| {
-                let Some(source) = emitted.source.as_ref() else {
-                    return false;
-                };
-                source
-                    .r#trait
-                    .as_deref()
-                    .is_some_and(|emitter| self.program_wide(emitter))
-                    && self
-                        .listener_manager
-                        .matching(&emitted.event, source)
-                        .iter()
-                        .any(|l| browser_run(&l.trait_name))
-            })
-            .cloned()
-            .collect()
-    }
-
-    /// Whether a browser runs `trait_name`: no browser runs a store driver orbital's trait (EXEC-STORE-4) or a boot-only
-    /// program-wide one (EXEC-DIST-9), so a host never pushes their dispatches.
-    /// A client-only trait steps only here and an optimistic one commits here first (EXEC-DIST-3): the host's report
-    /// of either is the continuation of this client's state only when the host ran it from `now` (EXEC-DIST-4).
-    fn committed_here(&self, trait_name: &str) -> bool {
-        self.registry
-            .trait_definitions
-            .read()
-            .get(trait_name)
-            .is_some_and(|d| {
-                matches!(
-                    self.dispatch_mode_of(d),
-                    DispatchMode::HybridClientOnly | DispatchMode::RuntimeOptimistic
-                )
-            })
-    }
-
-    fn host_ran_from<'r>(trait_name: &str, response: &'r EventResponse) -> Option<&'r str> {
-        response
-            .transitions
-            .iter()
-            .flatten()
-            .find(|hop| hop.trait_name == trait_name)
-            .map(|hop| hop.from.as_str())
-    }
-
-    /// The first of the host's steps of `trait_name`, counted among that trait's own, that it ran from `now`: its
-    /// report continues from there. A leg carries the state before the client's own step, so a lifecycle step that
-    /// moves the trait puts the host's first step before `now` and a later one at it (EXEC-DIST-4).
-    fn host_reached(trait_name: &str, now: Option<&str>, response: &EventResponse) -> Option<usize> {
-        let mut hops = response
-            .transitions
-            .iter()
-            .flatten()
-            .filter(|hop| hop.trait_name == trait_name);
-        match now {
-            None => hops.next().map(|_| 0),
-            Some(now) => hops.position(|hop| hop.from == now),
-        }
-    }
-
-    /// Whether the host's report of `trait_name` (its state, its paint) continues from `now`: a host answering from its
-    /// own copy of every trait (the in-process browser store) reports traits it never ran, and repaints the render it
-    /// holds for them against a carried row (EXEC-RENDER-1), which this kernel repaints itself from the folded frames.
-    pub(crate) fn host_report_continues(
-        &self,
-        trait_name: &str,
-        now: Option<&str>,
-        response: &EventResponse,
-    ) -> bool {
-        if !self.committed_here(trait_name) {
-            return true;
-        }
-        Self::host_reached(trait_name, now, response).is_some()
     }
 
     /// The positions in `response.clientEffectsByTrait` of the host paints that do not continue from this client's
@@ -1704,8 +1608,6 @@ impl RuntimeKernel {
     /// the steps the host ran before it reached the client's state. A paint names its step by `event` and `fromState`;
     /// one that names none belongs to the trait's first step.
     pub fn stale_host_paints(&self, response: &EventResponse) -> HashSet<usize> {
-        let key = self.state_key(Some(RUNTIME_SINGLETON));
-        let states = self.state_manager.read();
         let mut cursors: HashMap<&str, usize> = HashMap::new();
         let mut stale = HashSet::new();
         for (index, paint) in response.client_effects_by_trait.iter().flatten().enumerate() {
@@ -1713,10 +1615,8 @@ impl RuntimeKernel {
             if !self.committed_here(trait_name) {
                 continue;
             }
-            let now = states
-                .get_state(trait_name, key.as_deref())
-                .map(|s| s.current_state.as_str());
-            let Some(reached) = Self::host_reached(trait_name, now, response) else {
+            let now = self.with_held_state(trait_name, RUNTIME_SINGLETON, |s| s.current_state.clone());
+            let Some(reached) = RuntimeKernel::host_reached(trait_name, now.as_deref(), response) else {
                 stale.insert(index);
                 continue;
             };
@@ -1729,7 +1629,7 @@ impl RuntimeKernel {
                     .filter(|hop| hop.trait_name == trait_name)
                     .enumerate()
                     .skip(*cursor)
-                    .find(|(_, hop)| hop.event == event && hop.from == from)
+                    .find(|(_, hop)| hop.event.as_deref() == Some(event) && hop.from == from)
                     .map(|(at, _)| at);
                 if let Some(at) = step {
                     *cursor = at;
@@ -1741,50 +1641,35 @@ impl RuntimeKernel {
         }
         stale
     }
+}
 
-    /// The response a host sends the tab that asked for a deferred completion (EXEC-QUEUE-10, EXEC-DIST-9): `None` when no
-    /// browser runs the completing trait or any trait the completion stepped; else the response, less the program-wide
-    /// emits the host already sends to every browser on their own, so a browser hears each once.
-    pub fn completion_push(&self, completing: &str, mut response: EventResponse) -> Option<EventResponse> {
-        if self.browser_runs(completing) {
-            return Some(response);
-        }
-        let stepped_for_browser = response.transitions.iter().flatten().any(|hop| self.browser_runs(&hop.trait_name));
-        if !stepped_for_browser {
-            return None;
-        }
-        let program_wide = self.program_wide_emits(&response);
-        response.emitted_events.retain(|emitted| !program_wide.contains(emitted));
-        Some(response)
-    }
+static OWNER_DECIDED_LEGS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-    pub fn browser_runs(&self, trait_name: &str) -> bool {
-        !self.program_wide(trait_name)
-            && !self
-                .orbital_of_trait(trait_name)
-                .is_some_and(|orbital| self.io.is_store_driver(&orbital))
-    }
+/// A delivery a browser-run step emitted to a server-run trait that the browser did not step.
+#[derive(Clone)]
+struct UnheardDelivery {
+    listener: crate::listener::ListenerInfo,
+    event: String,
+    payload: Value,
+    source: BusEventSource,
+}
 
-    /// The payload a deferred completion's push carries to the browser (EXEC-QUEUE-10): the payload when the completing
-    /// trait runs on the client, `Null` (no payload) when it runs on the server.
-    pub fn browser_completion_payload(&self, trait_name: &str, payload: &Value) -> Value {
-        let server_run = self
-            .registry
-            .trait_definitions
-            .read()
-            .get(trait_name)
-            .is_some_and(|d| self.dispatch_mode_of(d) == DispatchMode::PersistedAwaited);
-        if server_run {
-            Value::Null
-        } else {
-            payload.clone()
-        }
-    }
+/// The trait whose emit delivered the step `result` ran.
+fn delivery_emitter(result: &ProcessEventResult) -> Option<String> {
+    result
+        .entry
+        .as_ref()
+        .and_then(|entry| DeliveryRecord::from_value(&entry.view.event))
+        .and_then(|delivery| delivery.source.r#trait)
+}
+
+fn same_hop(posted: &EventRequest, leg: &EventRequest) -> bool {
+    posted.target_trait == leg.target_trait && posted.event == leg.event && posted.source_trait == leg.source_trait
 }
 
 /// Whether the cascade from `chain[from]`, a `(trait, emitter)` step list in run order, reaches a step that `needs` the
 /// server: the step itself, or one its emits reach later (EXEC-DIST-10). A client dispatch and a fold both ask it.
-pub(crate) fn chain_needs_server(
+pub(super) fn chain_needs_server(
     chain: &[(&str, Option<&str>)],
     from: usize,
     needs: impl Fn(usize) -> bool,
@@ -1825,5 +1710,60 @@ fn wire_row_id(row: &Value) -> String {
     {
         Some("singleton") | None => RUNTIME_SINGLETON.to_string(),
         Some(id) => id.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod intake_twin_tests {
+    use super::*;
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+    use orbital_core_base::json_value::from_json_value;
+    use serde_json::json;
+
+    fn kernel(environment: RuntimeEnvironment) -> Arc<RuntimeKernel> {
+        let schema = from_json_value(&json!({
+            "name": "App", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Ticket", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] },
+                "traits": [{ "name": "Board", "linkedEntity": "Ticket",
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }] } }]
+            }]
+        }))
+        .unwrap();
+        let kernel = RuntimeKernel::new(
+            environment,
+            Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+            crate::config::KernelConfig { environment, ..Default::default() },
+        );
+        kernel.register_schema(schema).unwrap();
+        kernel
+    }
+
+    fn answering(n: Value) -> EventResponse {
+        let mut response = EventResponse::from_process_results(&[], "Board", "INIT");
+        let mut row = ValueMap::default();
+        row.insert("id".into(), Value::string("t1"));
+        row.insert("n".into(), n);
+        response.data = Some(HashMap::from([("Ticket".to_string(), vec![Value::object(row)])]));
+        response
+    }
+
+    #[test]
+    fn a_row_the_declaration_refuses_is_a_misfit_for_the_client_fold_and_for_the_guest_alike() {
+        let kernel = kernel(RuntimeEnvironment::Client);
+        let refused = answering(Value::string("not a number"));
+        assert!(kernel.response_rows_misfit(&refused).is_some());
+        let folded = kernel.program_turn().apply_server_response(&refused, &HashSet::new());
+        assert!(matches!(folded, Err(KernelError::InvalidResponse(_))), "{folded:?}");
+    }
+
+    #[test]
+    fn control_a_row_the_declaration_admits_is_no_misfit() {
+        let kernel = kernel(RuntimeEnvironment::Client);
+        let admitted = answering(Value::Number(3.0));
+        assert!(kernel.response_rows_misfit(&admitted).is_none());
+        assert!(kernel.program_turn().apply_server_response(&admitted, &HashSet::new()).is_ok());
     }
 }

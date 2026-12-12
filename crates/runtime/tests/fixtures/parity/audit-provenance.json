@@ -35,6 +35,10 @@
             "id": "ent_01KXG04F0MSA7QDPSYJHC2YPRH",
             "collection": "audit_entries",
             "persistence": "persistent",
+            "read_policy": ["or", ["=", "@user.roster", false], ["!=", "@user.role", "anonymous"]],
+            "create_policy": ["or", ["=", "@user.roster", false], ["!=", "@user.role", "anonymous"]],
+            "update_policy": ["or", ["=", "@user.roster", false], ["!=", "@user.role", "anonymous"]],
+            "delete_policy": ["or", ["=", "@user.roster", false], ["!=", "@user.role", "anonymous"]],
             "fields": [
               {
                 "name": "id",
@@ -72,6 +76,7 @@
               {
                 "name": "before",
                 "type": "object",
+                "properties": { "id": { "type": "string" }, "name": { "type": "string" } },
                 "default": {},
                 "description": "The state of the entity prior to the modification.",
                 "synonyms": "previous, original, old value"
@@ -79,6 +84,7 @@
               {
                 "name": "after",
                 "type": "object",
+                "properties": { "id": { "type": "string" }, "name": { "type": "string" } },
                 "default": {},
                 "description": "The state of the entity after a modification.",
                 "synonyms": "new, updated, post, subsequent"
@@ -676,6 +682,7 @@
                 {
                   "name": "before",
                   "type": "object",
+                  "properties": { "id": { "type": "string" }, "name": { "type": "string" } },
                   "default": {},
                   "description": "The state of the entity prior to the modification.",
                   "synonyms": "previous, original, old value"
@@ -683,6 +690,7 @@
                 {
                   "name": "after",
                   "type": "object",
+                  "properties": { "id": { "type": "string" }, "name": { "type": "string" } },
                   "default": {},
                   "description": "The state of the entity after a modification.",
                   "synonyms": "new, updated, post, subsequent"

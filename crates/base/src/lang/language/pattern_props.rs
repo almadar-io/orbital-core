@@ -313,6 +313,27 @@ pub fn get_prop_enum_values(
         .copied()
 }
 
+/// Remove, from every pattern node of a finalized `render-ui` tree, each key that holds null and that the
+/// registry marks optional: null on an optional prop means "absent" (G-ORBITAL-CORE-210). Objects whose `type`
+/// does not name a registry pattern are data and keep their nulls.
+pub fn strip_null_optional_props(node: &mut crate::value::Value) {
+    use crate::value::Value;
+    match node {
+        Value::Array(items) => items.iter_mut().for_each(strip_null_optional_props),
+        Value::Object(map) => {
+            let Some(def) = map.get("type").and_then(Value::as_str).and_then(|t| patterns_map().get(t)) else { return };
+            map.retain(|key, value| !(matches!(value, Value::Null) && def.props_schema.get(&**key).is_some_and(|prop| !prop.required.required_on_parent())));
+            // Only a prop the registry types as a node or a render function holds UI nodes; every other prop is data.
+            for (key, value) in map.iter_mut() {
+                if def.props_schema.get(&**key).is_some_and(|prop| prop.types.iter().any(|t| t == "node" || t == "function")) {
+                    strip_null_optional_props(value);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -87,6 +87,11 @@ impl Lang {
         })
     }
 
+    /// A `@root` read as a binding: `sigils` only, never `annotations` (`@key` in a lambda body is the author's name).
+    pub fn localize_sigil(&self, english: &str) -> Option<&str> {
+        guarded(&self.def.sigils, english, |n| self.canon_sigil_or_annotation(n))
+    }
+
     /// An event name: only the reserved lifecycle event has a translation;
     /// every other event name is the author's and passes through.
     pub fn localize_event_name(&self, english: &str) -> Option<&str> {

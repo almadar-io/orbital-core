@@ -15,7 +15,7 @@ fn emitted_dispatched(orbitals: Json) -> Option<bool> {
         Default::default(),
     );
     k.register_schema(schema).unwrap();
-    let outcomes = k.dispatch("Source", None, "GO", Value::Null).unwrap();
+    let outcomes = k.program_turn().dispatch("Source", None, "GO", Value::Null).unwrap();
     let response = EventResponse::from_process_results(&outcomes, "Source", "GO");
     let emitted = response
         .emitted_events
@@ -112,7 +112,7 @@ fn quoted_emit(env: RuntimeEnvironment) -> (Vec<String>, Option<Json>) {
     .unwrap();
     let k = RuntimeKernel::new(env, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
     k.register_schema(schema).unwrap();
-    let outcomes = k.dispatch("Source", None, "GO", Value::Null).unwrap();
+    let outcomes = k.program_turn().dispatch("Source", None, "GO", Value::Null).unwrap();
     let response = EventResponse::from_process_results(&outcomes, "Source", "GO");
     let failures = outcomes.iter().flat_map(|(_, r)| r.effect_results.iter()).filter(|r| r.is_failed()).map(|r| r.error.clone().unwrap_or_default()).collect();
     let payload = response.emitted_events.iter().find(|e| e.event == "LOADED").map(|e| serde_json::to_value(&e.payload).unwrap());

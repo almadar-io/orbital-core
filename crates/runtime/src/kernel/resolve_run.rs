@@ -6,11 +6,37 @@ use std::prelude::v1::*;
 
 use super::*;
 use crate::resumable::{
-    accept_into, accept_replies, number_requests, DispatchError, Exchange, IoAnswer, IoReply, IoRequest, Progress,
-    ResolveContinuation, ResolveProgress, StoreLeg,
+    accept_into, accept_replies, number_requests, DispatchError, DispatchOutcomes, Exchange, IoAnswer, IoReply, IoRequest, Progress,
+    ResolveContinuation, ResolveProgress, ServiceRead, StoreLeg,
 };
 
 impl RuntimeKernel {
+
+}
+
+impl crate::kernel::Turn<'_> {
+    /// [`Self::resolve_rows`] with the reads it makes asked for the step `io` views: the store's handler asks through `io`.
+    fn resolve_rows_in(&self, reference: &RowSetRef, io: &crate::resumable::IoPort) -> Result<RowPage, String> {
+        let viewer = self.session_viewer().map_err(|e| e.to_string())?;
+        let mut ctx = BindingContext::new();
+        ctx.set_user(viewer);
+        match io.step_handle().and_then(|step| self.rows.stepped(step)) {
+            Some(rows) => rows.resolve_rows(reference, &ctx),
+            None => self.rows.resolve_rows(reference, &ctx),
+        }
+    }
+
+    /// A service read's rows: listed through the step `io` (the ask names the entity's store) and narrowed by the one `@read` fold.
+    fn read_service_rows_in(&self, read: &ServiceRead, io: &crate::resumable::IoPort) -> Result<RowPage, String> {
+        let listed = match io.step_handle().and_then(|step| self.rows.stepped(step)) {
+            Some(rows) => crate::effects::executor::PersistenceHandler::list(&*rows, &read.entity),
+            None => crate::effects::executor::PersistenceHandler::list(&*self.rows, &read.entity),
+        }?;
+        let scoped = self.read_rows_as(&read.entity, &listed, &read.viewer)?;
+        let rows: Vec<Value> = orbital_core_base::json_value::from_json_value(&scoped).map_err(|e| format!("parse scoped rows: {e}"))?;
+        Ok(RowPage { total: rows.len(), rows })
+    }
+
     /// [`Self::resolve_rows`] as a resumable step, read in `session` (the program session when `None`): it returns [`ResolveProgress::Await`] at the first read the
     /// host has not answered, and [`ResolveProgress::Done`] with the page once every read is answered.
     pub fn start_resolve_rows(
@@ -26,6 +52,26 @@ impl RuntimeKernel {
             next_id: 0,
             store: None,
             seeds: None,
+            service_read: None,
+        })
+    }
+
+    /// Every row of `entity` as `viewer` (`None`: no viewer) reads it, asked of the store `entity` is bound to and narrowed by its
+    /// declared `@read` as a contract `ReadRows` is: a resumable step, resumed with [`Self::resume_resolve_rows`].
+    pub fn start_read_service_rows(
+        &self,
+        entity: &str,
+        viewer: Option<&serde_json::Value>,
+    ) -> Result<ResolveProgress, DispatchError> {
+        self.drive_resolve(ResolveContinuation {
+            reference: RowSetRef { entity_type: entity.to_string(), ids: Vec::new(), total: 0, query: RowQuery::default() },
+            session: None,
+            journal: Vec::new(),
+            pending: Vec::new(),
+            next_id: 0,
+            store: None,
+            seeds: None,
+            service_read: Some(Box::new(ServiceRead { entity: entity.to_string(), viewer: viewer.cloned().unwrap_or(serde_json::Value::Null) })),
         })
     }
 
@@ -61,11 +107,28 @@ impl RuntimeKernel {
                 }
             }
             let Some(leg) = c.store.take() else { break };
-            let StoreLeg { ask, driver, seed, wait } = *leg;
-            let driver = driver.expect("a resolve's store leg waits inline, never parked on a reply");
-            let driven = {
-                let _leg = wait.enter();
-                self.drive_resumable(driver)?
+            let StoreLeg { ask, driver, seed, call } = *leg;
+            let Some(driver) = driver else {
+                // The driver's pass runs on its frame's worker; a resolve holds no thread: it parks until the reply lands.
+                if !call.ready() {
+                    c.store = Some(Box::new(StoreLeg { ask, driver: None, seed, call }));
+                    return Ok(ResolveProgress::Await { continuation: c, requests: Vec::new() });
+                }
+                let reply = call.reply().unwrap_or_else(|| Ok(DispatchOutcomes::default()));
+                if let Some(error) = super::store_park::driver_failure(&reply) {
+                    self.end_store_call(call.key());
+                    return Err(error);
+                }
+                self.resolve_answered(&mut c, ask, seed, reply);
+                continue;
+            };
+            let driven = match self.contain_dispatch(|| self.drive_resumable(driver)) {
+                Ok(driven) => driven,
+                Err(error) => {
+                    self.store_calls.land(call.key(), &DispatchOutcomes::default());
+                    self.end_store_call(call.key());
+                    return Err(error);
+                }
             };
             match driven {
                 Progress::Await {
@@ -77,30 +140,31 @@ impl RuntimeKernel {
                         ask,
                         driver: Some(continuation),
                         seed,
-                        wait,
+                        call,
                     }));
                     return Ok(ResolveProgress::Await {
                         continuation: c,
                         requests,
                     });
                 }
-                Progress::Done(mut outcomes) => {
-                    if wait.has_open_work() && !super::store_park::carries_reply(&ask.key, &outcomes) {
-                        wait.wait();
-                        outcomes = wait.take_reply().unwrap_or_default();
-                    }
-                    let answer = self.store_reply(&ask, &outcomes);
-                    match seed {
-                        Some(origin) => self.seed_landed(&ask, &answer, &origin),
-                        None => c.journal.push(Exchange::new(ask.request, answer)),
-                    }
+                Progress::Done(outcomes) => {
+                    let reply = if super::store_park::carries_reply(call.key(), &outcomes) {
+                        self.store_calls.land(call.key(), &outcomes);
+                        Ok(outcomes)
+                    } else {
+                        self.store_calls.park(&call);
+                        c.store = Some(Box::new(StoreLeg { ask, driver: None, seed, call }));
+                        continue;
+                    };
+                    self.resolve_answered(&mut c, ask, seed, reply);
                 }
             }
         }
         let journal = std::mem::take(&mut c.journal);
-        let (result, end) = self
-            .io
-            .run_step(journal, || self.resolve_rows(&c.reference));
+        let (result, end) = self.io.run_step(journal, |io| match &c.service_read {
+            Some(read) => self.read_service_rows_in(read, io),
+            None => self.resolve_rows_in(&c.reference, io),
+        });
         if let Some(diverged) = end.diverged {
             return Err(DispatchError::Resume(diverged));
         }
@@ -113,11 +177,11 @@ impl RuntimeKernel {
             c.journal = end.journal;
             c.store = match self.store_driver_run(&ask) {
                 Ok(driver) => {
-                    let wait = self.shared_reads.own(&ask.key);
-                    Some(Box::new(StoreLeg { ask, driver: Some(driver), seed: None, wait }))
+                    let call = self.store_calls.own(&ask);
+                    Some(Box::new(self.store_leg(ask, driver, None, call, self.envelope())))
                 }
                 Err(message) => {
-                    let answer = Self::store_failed(&ask, message);
+                    let answer = RuntimeKernel::store_failed(&ask, message);
                     c.journal.push(Exchange::new(ask.request, answer));
                     None
                 }
@@ -141,5 +205,17 @@ impl RuntimeKernel {
         result
             .map(ResolveProgress::Done)
             .map_err(|e| DispatchError::Kernel(KernelError::Internal(e)))
+    }
+
+    /// The driver's reply to a resolve's store ask, journaled as the asking step's answer or checked as a seed's.
+    fn resolve_answered(&self, c: &mut ResolveContinuation, ask: crate::resumable::StoreAsk, seed: Option<String>, reply: super::store_park::CallReply) {
+        let answer = match reply {
+            Ok(outcomes) => self.store_reply(&ask, &outcomes),
+            Err(ended) => self.store_ended(&ask, ended.to_string()),
+        };
+        match seed {
+            Some(origin) => self.seed_landed(&ask, &answer, &origin),
+            None => c.journal.push(Exchange::new(ask.request, answer)),
+        }
     }
 }

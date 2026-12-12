@@ -143,6 +143,8 @@ impl StrictOperator for GridCellsInRadiusOp {
         let rf = r.floor();
         let ri = rf as i64;
         let r2 = r * r;
+        let side = u64::try_from(ri.max(0)).unwrap_or(0).saturating_mul(2).saturating_add(1);
+        crate::evaluator::steps::charge(side.saturating_mul(side))?;
         let mut out = Vec::new();
         let mut dy = -ri;
         while dy <= ri {
@@ -179,6 +181,7 @@ impl StrictOperator for GridLineOp {
         let mut err = dx + dy;
         let mut out = Vec::new();
         loop {
+            crate::evaluator::steps::step()?;
             out.push(cell(x0 as f64, y0 as f64));
             if x0 == x1 && y0 == y1 {
                 break;

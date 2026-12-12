@@ -84,7 +84,7 @@ fn kernel_with(answered_from: &str) -> Arc<RuntimeKernel> {
     ] }))
     .expect("the schema parses");
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store, KernelConfig::default()));
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, KernelConfig::default());
     kernel.register_schema(schema).expect("registered");
     kernel
 }
@@ -94,18 +94,16 @@ fn keyed(key: &str) -> Value {
 }
 
 fn ask_as(kernel: &RuntimeKernel, session: &str, key: &str) {
-    let _session = kernel.enter_session(session);
-    kernel.dispatch("Asker", None, "GO", keyed(key)).expect("the viewer asked");
+    kernel.host_turn(Some(session)).dispatch("Asker", None, "GO", keyed(key)).expect("the viewer asked");
 }
 
 /// A program-session dispatch no viewer asked for, as a frame read off a standing socket read is.
 fn frame(kernel: &RuntimeKernel, event: &str, key: &str) {
-    kernel.dispatch("Svc", None, event, keyed(key)).expect("the frame was stepped");
+    kernel.program_turn().dispatch("Svc", None, event, keyed(key)).expect("the frame was stepped");
 }
 
 fn asker_in(kernel: &RuntimeKernel, session: Option<&str>) -> (String, serde_json::Value) {
-    let _session = session.map(|s| kernel.enter_session(s));
-    let snapshot = kernel.snapshot_trait("Asker", None);
+    let snapshot = kernel.host_turn(session).snapshot_trait("Asker", None);
     let entity = serde_json::to_value(&snapshot.entity).expect("an entity");
     (snapshot.state, entity)
 }
@@ -172,35 +170,38 @@ fn edge_a_request_the_viewer_makes_while_hearing_a_reply_opens_a_row_that_answer
     assert_eq!(entity["got"], serde_json::json!("again"));
 }
 
-fn key_session(kernel: &RuntimeKernel) -> Option<String> {
-    let key = kernel.io.host_key("ask-1");
+fn key_session(kernel: &RuntimeKernel, turn: &crate::kernel::Turn<'_>) -> Option<String> {
+    let key = kernel.io.host_key_in(turn.naming_session().as_deref(), &turn.scratch(), "ask-1");
     crate::resumable::call_key_session(&key).flatten().map(str::to_string)
 }
 
 #[test]
 fn exec_dist_9_an_ask_a_program_step_makes_for_a_viewer_names_that_viewer() {
     let kernel = kernel_with("Calls");
-    let _asker = kernel.enter_asker(Some(Arc::from("tab-1")));
-    assert_eq!(key_session(&kernel).as_deref(), Some("tab-1"));
+    let turn = kernel.program_turn();
+    let _asker = turn.enter_asker(Some(Arc::from("tab-1")));
+    assert_eq!(key_session(&kernel, &turn).as_deref(), Some("tab-1"));
 }
 
 #[test]
 fn control_an_ask_a_program_step_makes_for_no_viewer_names_none() {
     let kernel = kernel_with("Calls");
-    assert_eq!(key_session(&kernel), None);
+    let turn = kernel.program_turn();
+    assert_eq!(key_session(&kernel, &turn), None);
 }
 
 #[test]
 fn control_a_store_drivers_ask_names_no_viewer_even_inside_a_viewers_step() {
     let kernel = kernel_with("Calls");
-    let _asker = kernel.enter_asker(Some(Arc::from("tab-1")));
-    let _seam = kernel.enter_store_seam();
-    assert_eq!(key_session(&kernel), None);
+    let turn = kernel.program_turn();
+    let _asker = turn.enter_asker(Some(Arc::from("tab-1")));
+    let _seam = turn.enter_store_seam();
+    assert_eq!(key_session(&kernel, &turn), None);
 }
 
 #[test]
 fn control_an_ask_a_viewers_own_step_makes_names_its_session() {
     let kernel = kernel_with("Calls");
-    let _session = kernel.enter_session("tab-2");
-    assert_eq!(key_session(&kernel).as_deref(), Some("tab-2"));
+    let turn = kernel.host_turn(Some("tab-2"));
+    assert_eq!(key_session(&kernel, &turn).as_deref(), Some("tab-2"));
 }

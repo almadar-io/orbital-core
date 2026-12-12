@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 fn run_rows(entity_extra: serde_json::Value, fetch_cfg: serde_json::Value) -> Vec<Value> {
     let mut entity = json!({ "name": "Ticket", "persistence": "persistent",
+        "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
         "fields": [{ "name": "id", "type": "string" }, { "name": "score", "type": "number", "required": true }] });
     for (k, v) in entity_extra.as_object().unwrap() {
         entity[k] = v.clone();
@@ -36,7 +37,7 @@ fn run_rows(entity_extra: serde_json::Value, fetch_cfg: serde_json::Value) -> Ve
             from_json_value(&json!({ "id": format!("t{i}"), "score": i })).unwrap();
         cache.write("Ticket", &format!("t{i}"), &row).unwrap();
     }
-    let out = k.dispatch("T", None, "LIST", Value::Null).unwrap();
+    let out = k.program_turn().dispatch("T", None, "LIST", Value::Null).unwrap();
     out.iter()
         .flat_map(|(_, r)| r.effect_results.iter())
         .filter_map(|er| er.return_value.as_ref()?.as_array().cloned())
@@ -89,7 +90,7 @@ fn collection_declared_entity_reads_the_entity_name_key() {
 fn missed_fetch(fetch_cfg: serde_json::Value) -> orbital_core_base::effect_types::EffectResult {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "sf", "typeContractVersion": 1, "orbitals": [{ "name": "Main",
-            "entity": { "name": "Ticket", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }] },
+            "entity": { "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [{ "name": "id", "type": "string" }] },
             "traits": [{ "name": "T", "linkedEntity": "Ticket", "stateMachine": {
                 "states": [{ "name": "loading", "isInitial": true }, { "name": "error" }],
                 "transitions": [
@@ -100,7 +101,7 @@ fn missed_fetch(fetch_cfg: serde_json::Value) -> orbital_core_base::effect_types
     .unwrap();
     let k = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
     k.register_schema(schema).unwrap();
-    let out = k.dispatch("T", None, "OPEN", Value::Null).unwrap();
+    let out = k.program_turn().dispatch("T", None, "OPEN", Value::Null).unwrap();
     out.iter()
         .flat_map(|(_, r)| r.effect_results.iter())
         .find(|er| matches!(er.effect, orbital_core_base::effect_types::Effect::Fetch { .. }))
@@ -126,7 +127,7 @@ fn control_a_missed_fetch_with_no_failure_route_reports_none() {
 fn fetched_ids(rows: serde_json::Value, filter: serde_json::Value, payload: serde_json::Value) -> Vec<String> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "sf", "typeContractVersion": 1, "orbitals": [{ "name": "Main",
-            "entity": { "name": "Ticket", "persistence": "persistent", "fields": [
+            "entity": { "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [
                 { "name": "id", "type": "string" }, { "name": "projectId", "type": "string" },
                 { "name": "status", "type": "string" }, { "name": "score", "type": "number", "required": true }] },
             "traits": [{ "name": "T", "linkedEntity": "Ticket", "stateMachine": {
@@ -148,7 +149,7 @@ fn fetched_ids(rows: serde_json::Value, filter: serde_json::Value, payload: serd
         cache.write("Ticket", &id, &row).unwrap();
     }
     let payload: Value = from_json_value(&payload).unwrap();
-    let out = k.dispatch("T", None, "LIST", payload).unwrap();
+    let out = k.program_turn().dispatch("T", None, "LIST", payload).unwrap();
     out.iter()
         .flat_map(|(_, r)| r.effect_results.iter())
         .filter_map(|er| er.return_value.as_ref()?.as_array().cloned())
@@ -217,7 +218,9 @@ fn an_object_filter_with_no_keys_is_the_empty_conjunction_and_admits_every_row()
 fn persisted_then_fetched(persistence: &str, row: serde_json::Value) -> Vec<String> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "rt", "typeContractVersion": 1, "orbitals": [{ "name": "Main",
-            "entity": { "name": "Card", "persistence": persistence, "fields": [
+            "entity": { "name": "Card", "persistence": persistence,
+                "access_waivers": if persistence == "persistent" { json!({ "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }) } else { json!(null) },
+                "fields": [
                 { "name": "id", "type": "string" }, { "name": "label", "type": "string" }] },
             "traits": [{ "name": "T", "linkedEntity": "Card", "stateMachine": {
                 "states": [{ "name": "idle", "isInitial": true }],
@@ -232,8 +235,8 @@ fn persisted_then_fetched(persistence: &str, row: serde_json::Value) -> Vec<Stri
         orbital_core_runtime::config::KernelConfig { runtime_rows_in_kernel: true, ..Default::default() },
     );
     k.register_schema(schema).unwrap();
-    k.dispatch("T", None, "SAVE", Value::Null).unwrap();
-    let out = k.dispatch("T", None, "LIST", Value::Null).unwrap();
+    k.program_turn().dispatch("T", None, "SAVE", Value::Null).unwrap();
+    let out = k.program_turn().dispatch("T", None, "LIST", Value::Null).unwrap();
     out.iter()
         .flat_map(|(_, r)| r.effect_results.iter())
         .filter_map(|er| er.return_value.as_ref()?.as_array().cloned())
@@ -262,7 +265,7 @@ fn control_a_runtime_row_persisted_without_an_id_is_fetched() {
 fn fetch_completions(fetch_cfg: serde_json::Value, payload: serde_json::Value) -> Vec<(String, serde_json::Value)> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "sf", "typeContractVersion": 1, "orbitals": [{ "name": "Main",
-            "entity": { "name": "Ticket", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }] },
+            "entity": { "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [{ "name": "id", "type": "string" }] },
             "traits": [{ "name": "T", "linkedEntity": "Ticket", "stateMachine": {
                 "states": [{ "name": "idle", "isInitial": true }],
                 "transitions": [{ "from": "idle", "to": "idle", "event": "OPEN", "effects": [["fetch", "Ticket", fetch_cfg]] }] } }] }]
@@ -272,7 +275,7 @@ fn fetch_completions(fetch_cfg: serde_json::Value, payload: serde_json::Value) -
     let k = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, Default::default());
     k.register_schema(schema).unwrap();
     cache.write("Ticket", "t0", &from_json_value(&json!({ "id": "t0" })).unwrap()).unwrap();
-    let out = k.dispatch("T", None, "OPEN", from_json_value(&payload).unwrap()).unwrap();
+    let out = k.program_turn().dispatch("T", None, "OPEN", from_json_value(&payload).unwrap()).unwrap();
     out.iter()
         .flat_map(|(_, r)| r.effect_results.iter())
         .filter_map(|er| match &er.effect {
@@ -349,7 +352,7 @@ fn an_unsigned_session_fetches_and_resolves_as_the_anonymous_viewer() {
     let policy = json!(["or", ["!=", f("kind"), "memory"], ["=", f("ownerId"), "@user.id"]]);
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "g365", "typeContractVersion": 1, "orbitals": [{ "name": "Main",
-            "entity": { "name": "Chunk", "persistence": "persistent", "read_policy": policy,
+            "entity": { "name": "Chunk", "persistence": "persistent", "read_policy": policy, "access_waivers": { "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
                 "fields": [{ "name": "id", "type": "string" }, { "name": "kind", "type": "string" }, { "name": "ownerId", "type": "string" }] },
             "traits": [{ "name": "T", "linkedEntity": "Chunk", "stateMachine": {
                 "states": [{ "name": "idle", "isInitial": true }],
@@ -369,7 +372,7 @@ fn an_unsigned_session_fetches_and_resolves_as_the_anonymous_viewer() {
         let id = row["id"].as_str().unwrap().to_string();
         cache.write("Chunk", &id, &from_json_value::<Value>(&row).unwrap()).unwrap();
     }
-    let out = k.dispatch("T", None, "LIST", Value::Null).unwrap();
+    let out = k.program_turn().dispatch("T", None, "LIST", Value::Null).unwrap();
     let ids = |out: &[(String, orbital_core_runtime::process_result::ProcessEventResult)]| {
         let mut ids: Vec<String> = out
             .iter()
@@ -384,7 +387,7 @@ fn an_unsigned_session_fetches_and_resolves_as_the_anonymous_viewer() {
     assert_eq!(ids(&out), vec!["anon", "lesson"], "dispatch fetch");
     let reference: orbital_core_base::row_set::RowSetRef = from_json_value(&json!({ "entityType": "Chunk", "ids": ["lesson", "anon", "theirs", "orphan"], "total": 4, "query": {} }))
     .unwrap();
-    let page = k.resolve_rows(&reference).unwrap();
+    let page = k.program_turn().resolve_rows(&reference).unwrap();
     let mut resolved: Vec<String> = page.rows.iter().map(orbital_core_runtime::row_query::row_id).collect();
     resolved.sort();
     assert_eq!(resolved, vec!["anon", "lesson"], "row-set resolve");

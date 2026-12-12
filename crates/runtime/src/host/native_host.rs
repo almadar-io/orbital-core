@@ -2,51 +2,32 @@
 //! entity source, `os/` under the program's declared grants, credentials, random and clock from the secret source and
 //! the operating system. Each piece is the existing answerer (`BlockingHost`, `PortHost`,
 //! `answer_os`); this owns them so a host can share one answerer across threads and rebuild it when a program registers.
-use orbital_core_base::json_value::from_json_value;
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use crate::effects::executor::{ServiceCaller, ServiceHandler, SubstrateFailure, SubstrateHandler};
+use crate::effects::executor::{ServiceHandler, SubstrateFailure, SubstrateHandler};
 use crate::entity_source::EntitySource;
 use crate::secret_source::SecretSource;
 use crate::os_host::{OsGrantTable, OsHandles, OsHost};
-use crate::resumable::{BlockingHost, CallSite, PortHost, IoAnswer, IoRequest};
+use crate::resumable::{BlockingHost, PortHost, IoAnswer, IoRequest};
 use crate::agent_ports::guest_failure;
 use orbital_core_base::os::OsErrorKind;
 use orbital_core_base::value::Value;
 use std::sync::Arc;
 
-/// Receives each event of a stream, with the call site whose `onMessage` route it belongs to.
-pub type StreamEvents = dyn Fn(Option<&CallSite>, Value) + Send + Sync;
-
 /// The work of one keyed substrate op answered as a dispatch of its own (R-a), built on the asking thread and run off
 /// it; a host that serves the op as the asking viewer captures that viewer when it builds the work.
 pub type SubstrateWork = Box<dyn FnOnce() -> Result<Value, SubstrateFailure> + Send>;
 
-/// Builds the [`SubstrateWork`] of a deferred op from its name, its arguments and its `host_call_key`,
-/// which names the session of the step that asked (EXEC-DIST-9).
-pub type SubstrateLater = dyn Fn(&str, &[Value], &str) -> SubstrateWork + Send + Sync;
+/// Builds the [`SubstrateWork`] of a deferred op from its name, its arguments and who asked for it (its session, tab and
+/// route mount, EXEC-SEED-7): a dispatch the work runs is begun as that asker, in that lineage.
+pub type SubstrateLater = dyn Fn(&str, &[Value], &crate::resumable::Asker) -> SubstrateWork + Send + Sync;
 
 /// The source of one substrate stream, polled off the asking thread.
 pub type SubstrateSource = Box<dyn FnMut() -> crate::os_host::completion::StreamPoll + Send>;
 
 /// Opens the [`SubstrateSource`] of a streaming op from its name and arguments; `None` for an op that does not stream.
 pub type SubstrateStreams = dyn Fn(&str, &[Value]) -> Option<SubstrateSource> + Send + Sync;
-
-/// The refusal every `call-service` gets from a native host: it has no provider for any service (hosting and the registry
-/// are `@almadar-io/hosting`'s, answered by the JS host; see G-CROSS-170). The wording is the JS host's `NOT_CONFIGURED`
-/// integration error, so a program sees one refusal on every host.
-struct NoProviders;
-
-impl ServiceHandler for NoProviders {
-    fn call(&self, service: &str, method: &str, _: &Value, _: Option<&str>, _: Option<&ServiceCaller>) -> Result<Value, String> {
-        Err(format!("Integration not configured: {service}.{method}"))
-    }
-
-    fn cancel(&self, _: &str) -> Result<(), String> {
-        Ok(())
-    }
-}
 
 /// The credentials a guest kernel holds: none.
 struct NoSecrets;
@@ -70,7 +51,9 @@ fn run_guest(request: &IoRequest) -> Result<Value, SubstrateFailure> {
     };
     match &session.source {
         Some(source) => {
-            let host = NativeHost::new(source.clone(), Arc::new(NoSecrets), grants.clone(), Arc::new(OsHandles::default()), Arc::new(|_: Option<&CallSite>, _: Value| {}));
+            let handles = Arc::new(OsHandles::default());
+            session.kernel.set_os_anchors(handles.anchors.clone());
+            let host = NativeHost::new(source.clone(), Arc::new(NoSecrets), (**grants).clone(), handles);
             crate::kernel::run_guest_session(session, targets, event, payload, row, leg, reply, &|request: &IoRequest| host.answer(request))
         }
         None => crate::kernel::run_guest_session(session, targets, event, payload, row, leg, reply, &|_: &IoRequest| {
@@ -85,8 +68,8 @@ pub struct NativeHost {
     secrets: Arc<dyn SecretSource>,
     grants: OsGrantTable,
     handles: Arc<OsHandles>,
-    on_event: Arc<StreamEvents>,
     substrate: Option<Arc<dyn SubstrateHandler>>,
+    service: Option<Arc<dyn ServiceHandler>>,
     substrate_later: Option<Arc<SubstrateLater>>,
     substrate_streams: Option<Arc<SubstrateStreams>>,
 }
@@ -97,7 +80,6 @@ impl NativeHost {
         secrets: Arc<dyn SecretSource>,
         grants: impl Into<OsGrantTable>,
         handles: Arc<OsHandles>,
-        on_event: Arc<StreamEvents>,
     ) -> Self {
         let (grants, problems) = grants.into().resolve_anchors(&handles.anchors);
         for problem in problems {
@@ -108,8 +90,8 @@ impl NativeHost {
             secrets,
             grants,
             handles,
-            on_event,
             substrate: None,
+            service: None,
             substrate_later: None,
             substrate_streams: None,
         }
@@ -124,6 +106,12 @@ impl NativeHost {
     /// Answer the substrate operators (`program/*`, `behavior/*`) through `handler`; without one they fail.
     pub fn with_substrate(mut self, handler: Option<Arc<dyn SubstrateHandler>>) -> Self {
         self.substrate = handler;
+        self
+    }
+
+    /// Answer `call-service` asks through `handler`; without one every call is refused as an integration not configured.
+    pub fn with_service(mut self, handler: Option<Arc<dyn ServiceHandler>>) -> Self {
+        self.service = handler;
         self
     }
 
@@ -142,7 +130,7 @@ impl NativeHost {
     /// A keyed substrate op with a declared route, when a completion sink is installed, runs as a dispatch of its own
     /// (R-a): the ask is answered `ServiceDeferred` and its outcome settles through the sink.
     fn defer_substrate(&self, request: &IoRequest) -> Option<IoAnswer> {
-        let IoRequest::Substrate { op, args, key: Some(key), site: Some(site) } = request else {
+        let IoRequest::Substrate { op, args, key: Some(key), site: Some(site), asker } = request else {
             return None;
         };
         self.handles.completions.sink()?;
@@ -152,21 +140,35 @@ impl NativeHost {
             }
         }
         let work = match (&self.substrate_later, &self.substrate) {
-            (Some(later), _) => later(op, args, key),
+            (Some(later), _) => later(op, args, asker),
             (None, Some(handler)) => {
-                let (handler, op, args) = (handler.clone(), op.clone(), args.clone());
-                Box::new(move || handler.run(&op, &args)) as SubstrateWork
+                let (handler, op, args, asker) = (handler.clone(), op.clone(), args.clone(), asker.clone());
+                Box::new(move || handler.run_as(&asker, &op, &args)) as SubstrateWork
             }
             (None, None) => return None,
         };
         Some(crate::os_host::completion::Completions::defer_substrate(&self.handles.completions, key, site, op, args, work))
     }
 
+    /// A keyed `call-service` with a declared route, when a completion sink is installed, runs as a dispatch of its own
+    /// (R-a): the ask is answered `ServiceDeferred` and the handler's outcome settles through the sink.
+    fn defer_service(&self, request: &IoRequest) -> Option<IoAnswer> {
+        let IoRequest::CallService { service, method, args, key: Some(key), caller, site: Some(site) } = request else {
+            return None;
+        };
+        let handler = self.service.clone()?;
+        self.handles.completions.sink()?;
+        let (service, method, args, call_key, caller) = (service.clone(), method.clone(), args.clone(), key.clone(), caller.clone());
+        Some(crate::os_host::completion::Completions::defer_service(&self.handles.completions, key, site, move || {
+            handler.call(&service, &method, &args, Some(&call_key), caller.as_ref())
+        }))
+    }
+
     /// A guest session dispatch. Keyed, when a completion sink is installed, it runs on a thread of its own and its outcome
     /// settles through the sink; without a sink there is nothing to answer later, and the blocking answer refuses it.
     /// Unkeyed, it runs here and answers in place.
     fn answer_guest(&self, request: &IoRequest) -> Option<IoAnswer> {
-        if let IoRequest::GuestOpen { work, key, site } = request {
+        if let IoRequest::GuestWork { work, key, site, .. } = request {
             let (Some(key), Some(site)) = (key, site) else {
                 return Some(IoAnswer::Substrate(work.run()));
             };
@@ -186,10 +188,14 @@ impl NativeHost {
     }
 
     pub fn answer(&self, request: &IoRequest) -> IoAnswer {
-        if let Some(deferred) = self.defer_substrate(request).or_else(|| self.answer_guest(request)) {
+        if let Some(deferred) = self.defer_substrate(request).or_else(|| self.defer_service(request)).or_else(|| self.answer_guest(request)) {
             return deferred;
         }
-        let on_event = |site: Option<&CallSite>, event: Value| (self.on_event)(site, event);
+        if let (IoRequest::CancelCall { key }, Some(service)) = (request, &self.service) {
+            if let Err(message) = service.cancel(key) {
+                return IoAnswer::Cancelled(Err(message));
+            }
+        }
         let asking = match request {
             IoRequest::Os { orbital, .. } => orbital.as_deref(),
             _ => None,
@@ -197,17 +203,15 @@ impl NativeHost {
         let os = OsHost {
             grants: self.grants.for_orbital(asking),
             handles: &self.handles,
-            on_event: &on_event,
             secrets: Some(self.secrets.as_ref()),
         };
         let ports = PortHost {
             secrets: self.secrets.as_ref(),
-            on_event: &on_event,
             os: Some(&os),
         };
         BlockingHost {
             source: self.source.as_ref(),
-            service: Some(&NoProviders),
+            service: self.service.clone(),
             substrate: self.substrate.as_deref(),
         }
         .answer_with_ports(&ports, request)
@@ -217,6 +221,8 @@ impl NativeHost {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::resumable::CallSite;
+    use orbital_core_base::json_value::from_json_value;
     use crate::effects::executor::SubstrateFailure;
     use crate::entity_source::InMemoryEntityCache;
     use crate::kernel::RuntimeKernel;
@@ -237,12 +243,11 @@ pub(crate) mod tests {
             Arc::new(crate::credentials::Credentials::from_env(Default::default())),
             OsGrantTable::default(),
             Arc::new(OsHandles::default()),
-            Arc::new(|_: Option<&CallSite>, _: Value| {}),
         )
     }
 
     fn ask(host: &NativeHost) -> IoAnswer {
-        host.answer(&IoRequest::Substrate { op: "program/read".to_string(), args: vec![Value::Null], key: None, site: None })
+        host.answer(&IoRequest::Substrate { op: "program/read".to_string(), args: vec![Value::Null], key: None, site: None, asker: Default::default() })
     }
 
     #[test]
@@ -255,7 +260,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_program_prove_ask_reaches_the_handler_and_a_host_without_one_names_it() {
-        let prove = || IoRequest::Substrate { op: "program/prove".to_string(), args: vec![Value::Null, Value::Null], key: None, site: None };
+        let prove = || IoRequest::Substrate { op: "program/prove".to_string(), args: vec![Value::Null, Value::Null], key: None, site: None, asker: Default::default() };
         match host().with_substrate(Some(Arc::new(Echo))).answer(&prove()) {
             IoAnswer::Substrate(Ok(Value::String(answer))) => assert_eq!(answer, "program/prove/2"),
             other => panic!("expected the handler's answer, got {other:?}"),
@@ -295,7 +300,6 @@ pub(crate) mod tests {
             Arc::new(crate::credentials::Credentials::from_env(Default::default())),
             OsGrantTable::default(),
             handles,
-            Arc::new(|_: Option<&CallSite>, _: Value| {}),
         )
         .with_substrate(Some(Arc::new(Echo)));
         (host, rx)
@@ -313,6 +317,7 @@ pub(crate) mod tests {
                 entity_id: "singleton".to_string(),
                 emit: crate::resumable::CallRoutes { success: Some("DONE".to_string()), ..Default::default() },
             }),
+            asker: Default::default(),
         }
     }
 
@@ -326,7 +331,7 @@ pub(crate) mod tests {
         assert!(matches!(host.answer(&keyed("program/read", Some("k1"))), IoAnswer::ServiceDeferred));
         let (key, outcome) = settled.recv_timeout(std::time::Duration::from_secs(2)).expect("the deferred op settles");
         assert_eq!(key, "k1");
-        assert_eq!(outcome, Ok(object(&[("result", Value::string("program/read/1"))])));
+        assert_eq!(outcome, Ok(Value::string("program/read/1")));
     }
 
     #[test]
@@ -374,7 +379,7 @@ pub(crate) mod tests {
         release.send(()).unwrap();
         let (key, outcome) = settled.recv_timeout(std::time::Duration::from_secs(2)).expect("the keyed read settles");
         assert_eq!(key, "deps");
-        assert_eq!(outcome, Ok(object(&[("result", Value::string("behavior/dependencies"))])));
+        assert_eq!(outcome, Ok(Value::string("behavior/dependencies")));
     }
 
     #[test]
@@ -406,7 +411,106 @@ pub(crate) mod tests {
         assert!(matches!(host.answer(&ask), IoAnswer::ServiceDeferred));
         let (_, outcome) = settled.recv_timeout(std::time::Duration::from_secs(2)).expect("the deferred op settles");
         let answer = Value::string("program/dispatch/1");
-        assert_eq!(outcome, Ok(object(&[("result", answer)])), "the result once, with no text copy");
+        assert_eq!(outcome, Ok(answer), "the result once, with no text copy");
+    }
+
+
+    use crate::effects::executor::{ServiceCaller, ServiceHandler};
+
+    struct GatedService {
+        entered: std::sync::mpsc::Sender<Option<ServiceCaller>>,
+        release: orbital_core_base::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        cancelled: std::sync::mpsc::Sender<String>,
+        fail: bool,
+    }
+
+    impl ServiceHandler for GatedService {
+        fn call(&self, service: &str, method: &str, _: &Value, _: Option<&str>, caller: Option<&ServiceCaller>) -> Result<Value, String> {
+            self.entered.send(caller.cloned()).unwrap();
+            self.release.lock().recv().unwrap();
+            if self.fail {
+                return Err(format!("{service}.{method} refused"));
+            }
+            Ok(Value::string(format!("{service}.{method}")))
+        }
+
+        fn cancel(&self, key: &str) -> Result<(), String> {
+            self.cancelled.send(key.to_string()).unwrap();
+            Ok(())
+        }
+    }
+
+    type ServiceRig = (
+        NativeHost,
+        std::sync::mpsc::Receiver<Option<ServiceCaller>>,
+        std::sync::mpsc::Sender<()>,
+        std::sync::mpsc::Receiver<(String, Result<Value, Value>)>,
+        std::sync::mpsc::Receiver<String>,
+    );
+
+    fn service_host(sink: bool, fail: bool) -> ServiceRig {
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        let (cancelled, cancelled_rx) = std::sync::mpsc::channel();
+        let (host, settled) = sinking_host(sink);
+        let service = GatedService { entered, release: orbital_core_base::sync::Mutex::new(release), cancelled, fail };
+        (host.with_service(Some(Arc::new(service))), entered_rx, release_tx, settled, cancelled_rx)
+    }
+
+    fn service_ask(key: Option<&str>) -> IoRequest {
+        let IoRequest::Substrate { site, .. } = keyed("program/read", key) else { unreachable!() };
+        IoRequest::CallService {
+            service: "mail".to_string(),
+            method: "send".to_string(),
+            args: Value::Null,
+            key: key.map(str::to_string),
+            caller: Some(ServiceCaller { principal: "u1".to_string(), role: None }),
+            site: key.and(site),
+        }
+    }
+
+    #[test]
+    fn a_keyed_routed_service_ask_is_answered_later_through_the_sink_and_does_not_hold_the_asker() {
+        let (host, entered, release, settled, _) = service_host(true, false);
+        assert!(matches!(host.answer(&service_ask(Some("k1"))), IoAnswer::ServiceDeferred), "the asking dispatch is released before the service answers");
+        let caller = entered.recv_timeout(std::time::Duration::from_secs(2)).expect("the service call is in flight");
+        assert_eq!(caller, Some(ServiceCaller { principal: "u1".to_string(), role: None }), "the call runs as the asking user");
+        assert!(settled.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "nothing settles before the service answers");
+        release.send(()).unwrap();
+        let (key, outcome) = settled.recv_timeout(std::time::Duration::from_secs(2)).expect("the deferred call settles");
+        assert_eq!(key, "k1");
+        assert_eq!(outcome, Ok(Value::string("mail.send")));
+    }
+
+    #[test]
+    fn a_keyed_routed_service_failure_settles_as_an_error_payload() {
+        let (host, _entered, release, settled, _) = service_host(true, true);
+        assert!(matches!(host.answer(&service_ask(Some("k1"))), IoAnswer::ServiceDeferred));
+        release.send(()).unwrap();
+        let (_, outcome) = settled.recv_timeout(std::time::Duration::from_secs(2)).expect("the failure settles");
+        assert_eq!(outcome, Err(object(&[("error", Value::string("mail.send refused"))])));
+    }
+
+    #[test]
+    fn control_an_unkeyed_service_ask_and_a_keyed_one_with_no_sink_are_answered_in_place() {
+        let (host, _entered, release, settled, _) = service_host(true, false);
+        release.send(()).unwrap();
+        assert!(matches!(host.answer(&service_ask(None)), IoAnswer::Service(Ok(_))));
+        assert!(settled.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "nothing settles later");
+        let (host, _entered, release, _settled, _) = service_host(false, false);
+        release.send(()).unwrap();
+        assert!(matches!(host.answer(&service_ask(Some("k1"))), IoAnswer::Service(Ok(_))));
+    }
+
+    #[test]
+    fn cancel_call_of_a_service_ask_in_flight_reaches_the_handler_and_drops_its_outcome() {
+        let (host, entered, release, settled, cancelled) = service_host(true, false);
+        assert!(matches!(host.answer(&service_ask(Some("k1"))), IoAnswer::ServiceDeferred));
+        entered.recv_timeout(std::time::Duration::from_secs(2)).expect("the service call is in flight");
+        assert!(matches!(host.answer(&IoRequest::CancelCall { key: "k1".to_string() }), IoAnswer::Cancelled(Ok(()))));
+        assert_eq!(cancelled.recv_timeout(std::time::Duration::from_secs(2)).expect("the handler hears the cancel"), "k1");
+        release.send(()).unwrap();
+        assert!(settled.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "a cancelled call's outcome is never delivered");
     }
 
     use crate::resumable::GuestKernel;
@@ -420,7 +524,7 @@ pub(crate) mod tests {
             crate::config::KernelConfig { environment: RuntimeEnvironment::Server, runtime_rows_in_kernel: true, ..Default::default() },
         );
         kernel.register_schema(schema).unwrap();
-        GuestKernel(Some(crate::kernel::GuestSession::fresh(Arc::new(kernel), source, None)))
+        GuestKernel(Some(crate::kernel::GuestSession::fresh(kernel, source, None)))
     }
 
     fn guest_ask(kernel: GuestKernel, target: &str, key: Option<&str>) -> IoRequest {
@@ -430,7 +534,7 @@ pub(crate) mod tests {
         });
         IoRequest::Guest {
             guest: "guest-1".to_string(),
-            kernel,
+            kernel: Box::new(kernel),
             targets: vec![target.to_string()],
             event: "GO".to_string(),
             payload: object(&[("n", Value::Int(1))]),
@@ -470,10 +574,10 @@ pub(crate) mod tests {
         let (key, outcome) = settled.recv_timeout(std::time::Duration::from_secs(10)).expect("the guest settles");
         assert_eq!(key, "g1");
         let outcome = outcome.expect("the guest dispatch succeeded");
-        assert_eq!(moved_to(outcome.get("result").expect("a result")), Some(Value::string("done")));
+        assert_eq!(moved_to(&outcome), Some(Value::string("done")));
         assert!(outcome.get("text").is_none(), "the result arrives once, with no text copy");
         let Some(live) = session.0.as_ref() else { unreachable!() };
-        assert_eq!(live.kernel.get_state("Work", None).map(|state| state.current_state), Some("done".to_string()), "the session kept the move");
+        assert_eq!(live.kernel.program_turn().get_state("Work", None).map(|state| state.current_state), Some("done".to_string()), "the session kept the move");
     }
 
     #[test]
@@ -500,7 +604,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// A split guest's host that answers every request leg as an ended session, as a served host does (EXEC-DIST-9).
+    /// A split guest's host that answers every request leg as an ended session, as a served host does (EXEC-DIST-19).
     struct EndedSessionHost(Arc<RuntimeKernel>);
 
     impl crate::kernel::guest_hosting::GuestHost for EndedSessionHost {
@@ -519,10 +623,10 @@ pub(crate) mod tests {
         fn register(&self, _schema: OrbitalSchema) -> Result<(), String> {
             Ok(())
         }
-        fn mount(&self, _route: Option<&str>, _seeds: &[crate::effects::response::MountSeed], _payload: Value) -> Result<crate::resumable::DispatchOutcomes, String> {
+        fn mount(&self, _route: Option<&str>, _crumb: Option<&str>, _seeds: &[crate::effects::response::MountSeed], _payload: Value) -> Result<crate::resumable::DispatchOutcomes, String> {
             Ok(Vec::new())
         }
-        fn dispatch(&self, _trait_name: &str, _row: Option<&str>, _event: &str, _payload: Value) -> Result<crate::resumable::DispatchOutcomes, String> {
+        fn dispatch(&self, _trait_name: &str, _row: Option<&str>, _event: &str, _payload: Value, _viewer: Option<&crate::kernel::HostViewer>) -> Result<crate::resumable::DispatchOutcomes, String> {
             Ok(Vec::new())
         }
         fn request(&self, _payload: &Value, _options: &orbital_core_base::value::ValueMap) -> Result<Value, SubstrateFailure> {

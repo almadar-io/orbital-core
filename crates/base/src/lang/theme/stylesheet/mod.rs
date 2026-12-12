@@ -18,9 +18,11 @@ mod config;
 mod css;
 mod defaults;
 mod emitters;
+mod sheet;
 mod tokens;
 
 pub use config::{client_themes, ClientTheme};
+pub use sheet::{ThemeBlock, ThemeSheet, THEME_SHEET_CSS_FILE, THEME_SHEET_FILES_FILE, THEME_SHEET_OPTION};
 pub use css::{generate_theme_css, program_themes, program_themes_css, theme_font_files, theme_font_imports};
 
 #[cfg(test)]
@@ -60,6 +62,7 @@ mod tests {
                 density: None,
                 type_scale: None,
                 motion: None,
+                interaction: None,
                 iconography: None,
                 elevation: None,
                 geometry: None,
@@ -83,6 +86,7 @@ mod tests {
                 density: None,
                 type_scale: None,
                 motion: None,
+                interaction: None,
                 iconography: None,
                 elevation: None,
                 geometry: None,
@@ -256,6 +260,7 @@ mod tests {
             density: Some(density),
             type_scale: Some(type_scale),
             motion: Some(motion),
+            interaction: None,
             iconography: Some(iconography),
             elevation: Some(elevation),
             geometry: Some(geometry),
@@ -331,7 +336,7 @@ mod tests {
         from_json_value(&json).expect("range fixture deserializes")
     }
 
-    /// The served stylesheet and the runtime var map (`css_axes` through `css_vars`) say the same thing: every skin
+    /// The served stylesheet and the runtime var map (`css_axes`) say the same thing: every skin
     /// var the stylesheet writes for an installed preset is in the runtime map with the same value, and the reverse.
     #[test]
     fn every_installed_preset_writes_the_same_skin_vars_as_the_runtime_map() {
@@ -621,5 +626,88 @@ mod tests {
             !css.contains("--motion-popover"),
             "control: unset shapes emit nothing"
         );
+    }
+    // G-ORBITAL-CORE-304: every declared token reaches the served stylesheet, `spacing` included.
+    #[test]
+    fn a_themes_spacing_tokens_reach_the_served_stylesheet_in_both_modes() {
+        let mut theme = create_test_theme();
+        theme.tokens.spacing = Some(crate::schema::ThemeMap::from_iter([("1".to_string(), "2px".to_string())]));
+        let css = generate_theme_css(&theme);
+        assert_eq!(css.matches("--space-1: 2px;").count(), 2, "light and dark: {css}");
+    }
+
+    #[test]
+    fn a_dark_variant_spacing_replaces_the_base_spacing_in_dark_mode_only() {
+        let mut theme = create_test_theme();
+        theme.tokens.spacing = Some(crate::schema::ThemeMap::from_iter([("1".to_string(), "2px".to_string())]));
+        theme.variants.as_mut().unwrap().get_mut("dark").unwrap().spacing = Some(crate::schema::ThemeMap::from_iter([("1".to_string(), "3px".to_string())]));
+        let css = generate_theme_css(&theme);
+        let (light, dark) = css.split_once("DARK MODE").unwrap();
+        assert!(light.contains("--space-1: 2px;") && !light.contains("--space-1: 3px;"), "{light}");
+        assert!(dark.contains("--space-1: 3px;") && !dark.contains("--space-1: 2px;"), "{dark}");
+    }
+
+    #[test]
+    fn control_a_theme_declaring_no_spacing_emits_no_space_variable() {
+        assert!(!generate_theme_css(&create_test_theme()).contains("--space-"));
+    }
+
+    fn typography_of(pairs: &[(&str, &str)]) -> crate::schema::ThemeMap {
+        crate::schema::ThemeMap::from_iter(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())))
+    }
+
+    #[test]
+    fn a_themes_motion_and_interaction_axes_replace_the_defaults_and_add_their_own() {
+        let mut theme = create_test_theme();
+        theme.tokens.motion = Some(
+            crate::json_value::from_json_value(&serde_json::json!({ "durations": { "fast": "140ms" } })).unwrap(),
+        );
+        theme.tokens.interaction = Some(
+            crate::json_value::from_json_value(&serde_json::json!({
+                "hoverTranslateY": "0",
+                "activeScale": "0.94",
+                "focusRingWidth": "3px",
+                "focusRingColor": "#2e27a6",
+                "iconColor": "#112233"
+            }))
+            .unwrap(),
+        );
+        theme.variants.as_mut().unwrap().get_mut("dark").unwrap().interaction = Some(
+            crate::json_value::from_json_value(&serde_json::json!({ "focusRingColor": "#ffe45c" })).unwrap(),
+        );
+        let css = generate_theme_css(&theme);
+        let (light, dark) = css.split_once("DARK MODE").unwrap();
+        for line in [
+            "--transition-fast: 140ms;",
+            "--hover-translate-y: 0;",
+            "--active-scale: 0.94;",
+            "--focus-ring-width: 3px;",
+            "--focus-ring-color: #2e27a6;",
+            "--icon-color: #112233;",
+            "--transition-slow: 300ms;",
+            "--hover-scale: 1.02;",
+        ] {
+            assert!(light.contains(line), "{line}\n{light}");
+        }
+        assert!(!light.contains("--transition-fast: 100ms;") && !light.contains("--hover-translate-y: -2px;"), "{light}");
+        assert!(dark.contains("--focus-ring-color: #ffe45c;") && !dark.contains("#2e27a6"), "{dark}");
+        assert!(dark.contains("--hover-translate-y: -2px;") && dark.contains("--icon-color: currentColor;"), "{dark}");
+        assert!(dark.contains("--transition-fast: 140ms;"), "{dark}");
+    }
+
+    #[test]
+    fn control_a_typography_key_a_typed_axis_owns_is_not_served() {
+        let mut theme = create_test_theme();
+        theme.tokens.typography = Some(typography_of(&[("transition-fast", "140ms"), ("hover-scale", "1.57")]));
+        let css = generate_theme_css(&theme);
+        assert!(css.contains("--transition-fast: 100ms;") && css.contains("--hover-scale: 1.02;"), "{css}");
+        assert!(!css.contains("140ms") && !css.contains("1.57"), "{css}");
+    }
+
+    #[test]
+    fn control_a_theme_declaring_no_typography_keeps_every_default_and_adds_no_focus_ring_color() {
+        let css = generate_theme_css(&create_test_theme());
+        assert!(css.contains("--transition-fast: 100ms;") && css.contains("--hover-translate-y: -2px;"));
+        assert!(!css.contains("--focus-ring-color"));
     }
 }

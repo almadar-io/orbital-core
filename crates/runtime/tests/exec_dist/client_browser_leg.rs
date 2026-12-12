@@ -17,7 +17,7 @@ use {
     orbital_core_runtime::kernel::RuntimeKernel,
 };
 
-fn kernel(effects: serde_json::Value, local: bool) -> RuntimeKernel {
+fn kernel(effects: serde_json::Value, local: bool) -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "books",
         "typeContractVersion": 1, "orbitals": [{
@@ -35,7 +35,7 @@ fn kernel(effects: serde_json::Value, local: bool) -> RuntimeKernel {
 }
 
 fn init(k: &RuntimeKernel) -> orbital_core_runtime::kernel::ClientDispatch {
-    k.dispatch_with_server_leg(
+    k.program_turn().dispatch_with_server_leg(
         "Books",
         "InvoiceList",
         None,
@@ -77,7 +77,7 @@ fn control_a_server_entity_fetch_still_posts_its_leg() {
 
 // The host ran the browser leg's cascade on a client-only trait (`LOADED` after `INIT`): its reported state continues from
 // the state the leg carried, so the client adopts it. A host that reports a client-only trait it never ran keeps no say.
-fn cascade_kernel() -> RuntimeKernel {
+fn cascade_kernel() -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "books",
         "typeContractVersion": 1, "orbitals": [{
@@ -104,7 +104,7 @@ fn cascade_kernel() -> RuntimeKernel {
         },
     );
     k.register_schema(schema).unwrap();
-    k.dispatch_with_server_leg(
+    k.program_turn().dispatch_with_server_leg(
         "Books",
         "InvoiceList",
         None,
@@ -130,17 +130,17 @@ fn host_answer(
 }
 
 fn state_of(k: &RuntimeKernel) -> Option<String> {
-    k.get_state("InvoiceList", None).map(|s| s.current_state)
+    k.program_turn().get_state("InvoiceList", None).map(|s| s.current_state)
 }
 
 #[test]
 fn a_client_only_trait_adopts_the_state_the_host_ran_it_to() {
     let k = cascade_kernel();
     assert_eq!(state_of(&k).as_deref(), Some("loading"));
-    k.apply_server_response(
+    k.program_turn().apply_server_response(
         &host_answer(json!([
-            { "trait": "InvoiceList", "from": "loading", "to": "loading", "event": "INIT", "effects": [] },
-            { "trait": "InvoiceList", "from": "loading", "to": "browsing", "event": "LOADED", "effects": [] }
+            { "trait": "InvoiceList", "from": "loading", "to": "loading", "event": "INIT", "owner": "session", "crossing": false, "effects": [] },
+            { "trait": "InvoiceList", "from": "loading", "to": "browsing", "event": "LOADED", "owner": "session", "crossing": false, "effects": [] }
         ])),
         &Default::default(),
     )
@@ -151,7 +151,7 @@ fn a_client_only_trait_adopts_the_state_the_host_ran_it_to() {
 #[test]
 fn control_a_client_only_trait_the_host_did_not_run_keeps_its_own_state() {
     let k = cascade_kernel();
-    k.apply_server_response(&host_answer(json!([])), &Default::default())
+    k.program_turn().apply_server_response(&host_answer(json!([])), &Default::default())
         .unwrap();
     assert_eq!(state_of(&k).as_deref(), Some("loading"));
 }
@@ -175,14 +175,14 @@ fn control_a_persist_batch_on_a_server_entity_posts_a_server_leg() {
     assert_eq!(d.server_legs[0].residence, Some(LegResidence::Server));
 }
 
-fn two_entity_kernel(effects: serde_json::Value) -> RuntimeKernel {
+fn two_entity_kernel(effects: serde_json::Value) -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "books",
         "typeContractVersion": 1, "orbitals": [{
             "name": "Books",
             "entity": { "name": "Invoice", "persistence": "persistent", "collection": "invoices", "browser": true,
                 "fields": [{ "name": "id", "type": "string" }] },
-            "traits": [{ "name": "InvoiceList", "linkedEntity": "Invoice",
+            "traits": [{ "name": "InvoiceList", "linkedEntity": "Invoice", "dispatch": "client",
                 "stateMachine": {
                     "states": [{ "name": "idle", "isInitial": true }],
                     "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": effects }] } }]
@@ -250,7 +250,7 @@ fn control_a_browser_leaves_a_guest_without_local_to_the_host() {
 // A `[client]` list reloads when a `[client]` form saves (the Orb docs notes example, G-CROSS-789): the list's fetch of
 // browser-stored rows is its own server work, posted as its own leg wherever its emitter ran (EXEC-DIST-2, EXEC-DIST-10),
 // whether the form's own step delegates (a persist) or only emits. Twin: `OrbPreview.browser-store-sibling-reload`.
-fn sibling_reload_kernel(form_persists: bool, list_fetches: bool) -> RuntimeKernel {
+fn sibling_reload_kernel(form_persists: bool, list_fetches: bool) -> std::sync::Arc<RuntimeKernel> {
     let save = if form_persists {
         json!([["persist", "create", "Note", {}], ["emit", "NOTE_SAVED", {}]])
     } else {
@@ -281,8 +281,8 @@ fn sibling_reload_kernel(form_persists: bool, list_fetches: bool) -> RuntimeKern
 }
 
 fn save(k: &RuntimeKernel) -> Vec<(String, Option<String>, Option<String>)> {
-    k.mount_traits(["NoteList", "NoteForm"]);
-    k.dispatch_with_server_leg("Notes", "NoteForm", None, "SAVE", Value::Null, Some("c1"))
+    k.program_turn().mount_traits(["NoteList", "NoteForm"]);
+    k.program_turn().dispatch_with_server_leg("Notes", "NoteForm", None, "SAVE", Value::Null, Some("c1"))
         .unwrap()
         .server_legs
         .iter()

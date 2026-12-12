@@ -14,8 +14,8 @@ use orbital_core_base::json_value::from_json_value;
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use crate::client::client_kernel::{BegunDispatch, BegunFrame, BegunMount, ClientKernel};
-use crate::client::helpers::{format_value, get_string, SlotContent};
+use crate::client::client_kernel::{ClientIn, ClientKernel, ClientOut, HistoryStep, PortDriver, PortWork};
+use crate::client::helpers::{get_string, SlotContent};
 use crate::client::http::BridgeError;
 use crate::effects::response::EventResponse;
 use orbital_core_base::client_effect::{ClientEffect, HostAskCompletion};
@@ -56,7 +56,38 @@ pub struct PendingHostAsk {
 
 /// How a client host turns its answer to one of its kernel's asks into the asking trait's route event and payload
 /// (EXEC-DIST-13): base's one implementation, the same a guest relay returns through.
-pub use orbital_core_base::host_ask::{return_route as host_ask_route, RelayedAnswer as HostAskOutcome};
+pub use orbital_core_base::host_ask::RelayedAnswer as HostAskOutcome;
+
+/// The route event and payload a host's outcome fires: an `unprovided` outcome is worded from the kernel's one table
+/// and fires the failure route typed `unavailable`.
+pub fn host_ask_route(completion: &HostAskCompletion, outcome: &HostAskOutcome) -> Option<(String, Value)> {
+    let settled = match &completion.reply {
+        Some(reply) => crate::host_contract::HostContracts::settle_against_reply_text(reply, outcome.clone()),
+        None => outcome.clone(),
+    };
+    let worded = settled.refuse_unprovided(|op| crate::resumable::unprovided_message(op));
+    orbital_core_base::host_ask::return_route(completion, &worded)
+}
+
+/// The dispatch a client host's answer to a host ask starts: the asking trait and row, and the route event and payload
+/// its outcome fires (EXEC-DIST-13).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct HostAskRoute {
+    #[serde(rename = "trait")]
+    pub trait_name: String,
+    #[serde(rename = "entityId", skip_serializing_if = "Option::is_none")]
+    pub entity_id: Option<String>,
+    pub event: String,
+    pub payload: Value,
+}
+
+/// [`host_ask_route`] over JSON, the one door every client host returns a host ask through: `completion_json` is the
+/// ask's [`HostAskCompletion`], `outcome_json` its [`HostAskOutcome`]; `None` when the ask declared no route for it.
+pub fn host_ask_route_json(completion_json: &str, outcome_json: &str) -> Result<Option<HostAskRoute>, String> {
+    let completion: HostAskCompletion = orbital_core_base::json_value::parse_deep_json(completion_json, "completion_json")?;
+    let outcome: HostAskOutcome = orbital_core_base::json_value::parse_deep_json(outcome_json, "outcome_json")?;
+    Ok(host_ask_route(&completion, &outcome).map(|(event, payload)| HostAskRoute { trait_name: completion.trait_name, entity_id: completion.entity_id, event, payload }))
+}
 
 /// A page mount whose trait failed to start (the web paints it as the `error-state` named by `TRAIT_MOUNT_ERROR_TESTID`).
 #[derive(Debug, Clone, PartialEq)]
@@ -78,16 +109,8 @@ pub const MOUNT_ERROR_SOURCE: &str = "$mount";
 pub struct ClientCore {
     /// Orbital schema (resolved).
     pub schema: OrbitalSchema,
-    /// Server bridge (HTTP or in-process kernel) for the closed circuit. Legacy
-    /// path — a core constructed with [`ClientKernel::new`] (`Self::client_kernel`
-    /// is `Some`) drives `drive_blocking`/`drive_ticks_blocking` through the client
-    /// kernel instead; this field stays populated ONLY for `KernelBridge`/verify
-    /// callers ([`ClientCore::new`]), which never set `client_kernel`.
-    pub server_bridge: Option<Arc<dyn crate::client::bridge::ServerBridge>>,
-    /// The client-role kernel (Client env + `ServerLegCollector` + mode-aware
-    /// post/fold), when this core was built with [`ClientCore::with_client_kernel`].
-    /// `drive_blocking`/`drive_ticks_blocking` prefer this over `server_bridge`.
-    pub client_kernel: Option<Arc<ClientKernel>>,
+    /// The kernel's client port and the host I/O it asks for; `None` when the kernel refused the program.
+    driver: Option<PortDriver>,
     /// Active orbital index.
     pub current_orbital_idx: usize,
     /// Active trait name.
@@ -135,43 +158,75 @@ pub struct ClientCore {
     /// The current page's route params (`:param` segments, then the navigate params, which win):
     /// the payload its traits' INIT runs with (the web router's `initPayload`).
     pub route_params: ValueMap,
-    /// Set when a `navigate` entered a page: the host mounts it ([`Self::mount_page_blocking`]).
-    pub page_entered: bool,
-    page_history: Vec<PageVisit>,
+    /// The traits the open page's mount entered, as the kernel answered them.
+    page_scope: Option<HashSet<String>>,
+    /// The path the open page is at.
+    pub page_path: Option<String>,
+    /// The open page's trail, root first (EXEC-NAV-1).
+    pub trail: Vec<crate::client::client_kernel::Crumb>,
+    /// The kernel opened the host's own sign-in screen, with the path to return to; the host takes it.
+    pub sign_in: Option<Option<String>>,
+    asked: HashMap<u64, Asked>,
+    awaiting_by_input: HashMap<u64, Vec<u64>>,
+    next_wake_ms: Option<u64>,
+    painted: bool,
     await_rows: Vec<orbital_core_base::ir::types::AwaitRenderRow>,
     awaiting: Vec<AwaitingEntry>,
     next_await_token: u64,
     awaiting_motion: Option<std::time::Duration>,
     ticks_started: web_time::Instant,
-    /// Where the program's lazy pages are read from (EXEC-LOAD-2); `None` opens no lazy page.
-    lazy_source: Option<Arc<dyn crate::LazySource>>,
+    on_screen_reported: HashMap<String, bool>,
 }
 
-#[derive(Debug, Clone)]
-pub enum PendingPageMount {
-    Batch(BegunMount),
-    Single(BegunDispatch),
+/// The traits whose output decides `trait_name`'s presence: itself, or every trait sharing its `[shared]` entity's frame.
+pub fn presence_group(surfaces: &[(String, bool, String)], trait_name: &str) -> Vec<String> {
+    match surfaces.iter().find(|(name, _, _)| name == trait_name) {
+        Some((_, true, frame_key)) => surfaces.iter().filter(|(_, _, key)| key == frame_key).map(|(name, _, _)| name.clone()).collect(),
+        _ => vec![trait_name.to_string()],
+    }
 }
 
-impl PendingPageMount {
-    pub fn awaiting(&self) -> Vec<crate::kernel::AwaitingTrait> {
-        match self {
-            Self::Batch(begun) => begun.awaiting().cloned().collect(),
-            Self::Single(begun) => begun.awaiting().to_vec(),
+/// Off screen only when some member of `group` has painted output and none of it is visible; a group with no painted
+/// output counts as on screen.
+pub fn group_on_screen(group: &[String], rendered: &HashMap<String, bool>) -> bool {
+    let mut painted = false;
+    for member in group {
+        match rendered.get(member) {
+            Some(true) => return true,
+            Some(false) => painted = true,
+            None => {}
         }
     }
+    !painted
+}
 
-    pub fn has_legs(&self) -> bool {
-        match self {
-            Self::Batch(begun) => begun.has_legs(),
-            Self::Single(begun) => begun.has_legs(),
-        }
-    }
+/// What an input posted to the port was, for painting its outs.
+enum Asked {
+    Dispatch { trait_name: String, event: String },
+    Mount { traits: Vec<String> },
+    Frame,
+}
 
-    pub fn settle(&self, kernel: &ClientKernel) -> Result<EventResponse, BridgeError> {
+/// I/O that blocks, for the host to do off the thread that paints ([`ClientCore::run`]).
+#[derive(Debug)]
+pub enum HostCall {
+    Register { schema: OrbitalSchema },
+    Leg { ask: u64, orbital: String, leg: crate::effects::response::EventRequest },
+}
+
+/// A [`HostCall`]'s answer.
+#[derive(Debug)]
+pub enum HostAnswer {
+    Registered(Result<crate::client::bridge::HostTopology, BridgeError>),
+    Leg { ask: u64, response: Result<EventResponse, BridgeError> },
+}
+
+impl HostCall {
+    /// Do the call on `bridge`; any thread.
+    pub fn call(self, bridge: &dyn crate::client::bridge::ServerBridge) -> HostAnswer {
         match self {
-            Self::Batch(begun) => kernel.settle_mount(begun),
-            Self::Single(begun) => kernel.settle(begun),
+            Self::Register { schema } => HostAnswer::Registered(bridge.register(&schema)),
+            Self::Leg { ask, orbital, leg } => HostAnswer::Leg { ask, response: bridge.send_request(&orbital, &leg) },
         }
     }
 }
@@ -183,30 +238,31 @@ struct AwaitingEntry {
 }
 
 impl ClientCore {
-    /// Build a core for `schema` wired to an optional bridge, seeded with the first
-    /// orbital's first trait as the active trait.
-    pub fn new(
+    /// A core for `schema` on the kernel's client port, its legs posted through `bridge` (none: a host with no server).
+    pub fn new(schema: OrbitalSchema, server_bridge: Option<Arc<dyn crate::client::bridge::ServerBridge>>) -> Self {
+        Self::reading(schema, server_bridge, None)
+    }
+
+    /// [`Self::new`] reading the program's lazy pages through `lazy` (EXEC-LOAD-2; none: they cannot open here, and say
+    /// so). A program the kernel refuses has no circuit: the core paints the refusal ([`Self::circuit_fault_content`]).
+    pub fn reading(
         schema: OrbitalSchema,
         server_bridge: Option<Arc<dyn crate::client::bridge::ServerBridge>>,
+        lazy: Option<Arc<dyn crate::LazySource>>,
     ) -> Self {
-        let (start_idx, current_page) = match default_page(&schema) {
-            Some((idx, page)) => (idx, Some(page)),
-            None => (0, None),
-        };
+        let driver = PortDriver::new(schema.clone(), crate::client::client_kernel::next_client_id(), server_bridge, lazy);
         let current_trait_name = schema
             .orbitals
-            .get(start_idx)
+            .first()
             .and_then(|orbital| orbital.traits.first())
             .and_then(|t| t.trait_name())
             .map(|s| s.to_string())
             .unwrap_or_else(|| "Unknown".to_string());
         let embedded = embedded_traits(&schema);
-
-        Self {
+        let mut core = Self {
             schema,
-            server_bridge,
-            client_kernel: None,
-            current_orbital_idx: start_idx,
+            driver: None,
+            current_orbital_idx: 0,
             current_trait_name,
             current_state: "browsing".to_string(),
             ui_slots: HashMap::new(),
@@ -223,113 +279,407 @@ impl ClientCore {
             pending_host_asks: Vec::new(),
             editing_entity: None,
             embedded,
-            current_page,
+            current_page: None,
+            page_scope: None,
+            page_path: None,
             route_params: ValueMap::default(),
-            page_entered: false,
-            page_history: Vec::new(),
+            trail: Vec::new(),
+            sign_in: None,
+            asked: HashMap::new(),
+            awaiting_by_input: HashMap::new(),
+            next_wake_ms: None,
+            painted: false,
             await_rows: Vec::new(),
             awaiting: Vec::new(),
             next_await_token: 0,
             awaiting_motion: None,
             ticks_started: web_time::Instant::now(),
-            lazy_source: None,
-        }
-    }
-
-    /// Declare where this client reads its program's lazy pages from (EXEC-LOAD-2), as the web preview's lazy loader.
-    pub fn set_lazy_source(&mut self, source: Arc<dyn crate::LazySource>) {
-        self.lazy_source = Some(source);
-    }
-
-    /// When a lazy page not loaded yet is the best match for `path` among the route pages and the lazy pages (the web's
-    /// one ranking), load its program into the client kernel and add its orbitals to this client's program. `false` when
-    /// it could not be loaded; the status says why.
-    fn load_lazy_route(&mut self, path: &str) -> bool {
-        let loaded = |schema: &OrbitalSchema, orbital: &str| schema.orbitals.iter().any(|o| o.name == orbital);
-        let pending: Vec<orbital_core_base::schema::types::LazyPage> = self
-            .schema
-            .lazy_pages
-            .iter()
-            .flatten()
-            .filter(|page| page.protocol.is_none() && !loaded(&self.schema, &page.orbital))
-            .cloned()
-            .collect();
-        if pending.is_empty() {
-            return true;
-        }
-        let routes: Vec<String> = (0..self.schema.orbitals.len())
-            .flat_map(|idx| route_pages_of(&self.schema, idx).map(|p| p.path.clone()))
-            .chain(pending.iter().map(|page| page.path.clone()))
-            .collect();
-        let Some(best) = orbital_core_base::route::best_path_match(path, routes.iter().map(String::as_str)) else {
-            return true;
+            on_screen_reported: HashMap::new(),
         };
-        let Some(page) = pending.iter().find(|page| page.path == best) else {
-            return true;
-        };
-        let failed = |reason: String| (format!("Could not open {} ({}): {reason}", page.path, page.orb_ref), true);
-        let Some(source) = self.lazy_source.clone() else {
-            tracing::warn!(target: "almadar::client", path = %path, file = %page.orb_ref, "navigate: no lazy source for a lazy page");
-            self.status_message = Some(failed("this host loads no lazy pages".into()));
-            return false;
-        };
-        let program = match source.read(&page.orb_ref) {
-            Ok(program) => program.schema,
-            Err(reason) => {
-                tracing::warn!(target: "almadar::client", path = %path, file = %page.orb_ref, %reason, "navigate: lazy page not read");
-                self.status_message = Some(failed(reason));
-                return false;
+        match driver {
+            Ok(driver) => {
+                core.awaiting_motion = driver.port().kernel().awaiting_motion();
+                core.driver = Some(driver);
             }
-        };
-        if let Some(kernel) = &self.client_kernel {
-            if let Err(error) = kernel.register_lazy(program.clone()) {
-                self.status_message = Some(failed(error.to_string()));
-                return false;
-            }
-        }
-        let added: Vec<_> = program.orbitals.into_iter().filter(|o| !loaded(&self.schema, &o.name)).collect();
-        self.schema.orbitals.extend(added);
-        true
-    }
-
-    /// A row-set reference resolved for the viewer it is signed in as, by the store's location: the client-role
-    /// kernel when there is one, else the server bridge (the server holds the rows and applies `@read`); `Err`
-    /// when this core has neither. Renderers reach `@read`-checked rows only through here.
-    pub fn resolve_rows(
-        &self,
-        reference: &orbital_core_base::row_set::RowSetRef,
-    ) -> Result<crate::row_query::RowPage, String> {
-        match (&self.client_kernel, &self.server_bridge) {
-            (Some(kernel), _) => kernel.resolve_rows(reference),
-            (None, Some(bridge)) => bridge.resolve_rows(reference).map_err(|e| e.to_string()),
-            (None, None) => Err("no store to resolve a row set against".to_string()),
-        }
-    }
-
-    /// Build a core driven by the client-role kernel (`client_kernel.rs`) instead
-    /// of a bare [`crate::client::bridge::ServerBridge`] — `drive_blocking`/
-    /// `drive_ticks_blocking` route through [`ClientKernel::dispatch`]/[`ClientKernel::frame`],
-    /// which apply the mode-aware post/fold circuit (`HybridClientOnly` never
-    /// posts, `RuntimeOptimistic` snapshots + rolls back, `PersistedAwaited` folds
-    /// before presenting). `server_bridge` stays `None` on this path.
-    pub fn with_client_kernel(schema: OrbitalSchema, client_kernel: Arc<ClientKernel>) -> Self {
-        let mut core = Self::new(schema, None);
-        core.awaiting_motion = client_kernel.awaiting_motion();
-        core.client_kernel = Some(client_kernel);
-        if let Some(route) = core.page_mount_route() {
-            core.set_route_locale(&route);
+            Err(error) => core.refuse_circuit(error.to_string()),
         }
         core
     }
 
-    /// Whether this core has a live transport — a `client_kernel` core reads its
-    /// own [`ClientKernel::is_online`] (its `server_bridge` field stays `None`),
-    /// a legacy bridge core reads `server_bridge.is_some()` directly.
-    pub fn is_online(&self) -> bool {
-        match &self.client_kernel {
-            Some(k) => k.is_online(),
-            None => self.server_bridge.is_some(),
+    /// Keep what the port asks to keep across a restart (identity, locale) in `keeper`, and hand back what it kept.
+    pub fn keeping(mut self, keeper: Arc<dyn crate::client::client_kernel::PortKeeper>) -> Self {
+        if let Some(driver) = self.driver.take() {
+            driver.post(keeper.kept());
+            self.driver = Some(driver.keeping(keeper));
         }
+        self
+    }
+
+    /// The client kernel the port runs, for the reads a host makes directly (theme, ticks, rows); `None` when the kernel
+    /// refused the program.
+    pub fn kernel(&self) -> Option<&ClientKernel> {
+        self.driver.as_ref().map(|driver| driver.port().kernel())
+    }
+
+    /// The bridge legs are posted through.
+    pub fn bridge(&self) -> Option<Arc<dyn crate::client::bridge::ServerBridge>> {
+        self.driver.as_ref().and_then(PortDriver::bridge)
+    }
+
+    /// Store `rows` of `entity_type` on the kernel that steps `reader`, the trait that reads them: this client's when its
+    /// dispatch mode steps in the browser, else the server's (as [`Self::seed_trait`]).
+    pub fn seed_rows(&self, reader: &str, entity_type: &str, rows: Vec<Value>) -> Result<(), String> {
+        let kernel = self.kernel().ok_or_else(|| "this core has no client kernel to seed".to_string())?;
+        if kernel.embedded().dispatch_mode(reader)?.steps_in_browser() {
+            return kernel.seed(entity_type, rows);
+        }
+        let bridge = self.bridge().ok_or_else(|| format!("{reader} is stepped by a server, and this core has none"))?;
+        bridge.seed_rows(entity_type, rows).map_err(|e| e.to_string())
+    }
+
+    /// Hold `trait_name` in `from` with `entity` written over its row on every kernel that holds its state: this client's,
+    /// which checks each event against it before any leg, and the server's too when the server steps the trait.
+    pub fn seed_trait(
+        &self,
+        trait_name: &str,
+        from: &str,
+        entity: Option<&serde_json::Map<String, serde_json::Value>>,
+    ) -> Result<(), String> {
+        let kernel = self.kernel().ok_or_else(|| "this core has no client kernel to seed".to_string())?;
+        kernel.seed_trait(trait_name, from, entity)?;
+        if kernel.embedded().dispatch_mode(trait_name)?.steps_in_browser() {
+            return Ok(());
+        }
+        let bridge = self.bridge().ok_or_else(|| format!("{trait_name} is stepped by a server, and this core has none"))?;
+        bridge.seed_trait(trait_name, from, entity).map_err(|e| e.to_string())
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.ticks_started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Post `input` to the port; the next [`Self::run`] answers it. `None` when there is no circuit.
+    pub fn post(&mut self, input: ClientIn) -> Option<u64> {
+        let asked = match &input {
+            ClientIn::Dispatch { trait_name, event, .. } => Asked::Dispatch { trait_name: trait_name.clone(), event: event.clone() },
+            ClientIn::Mount { seeds, .. } => Asked::Mount { traits: seeds.iter().map(|seed| seed.r#trait.clone()).collect() },
+            ClientIn::Start
+            | ClientIn::Navigate { .. }
+            | ClientIn::OpenOrbital { .. }
+            | ClientIn::Location { .. }
+            | ClientIn::Back
+            | ClientIn::NavigateBack
+            | ClientIn::ViewerChanged
+            | ClientIn::Credential { .. } => Asked::Mount { traits: Vec::new() },
+            _ => Asked::Frame,
+        };
+        let number = self.driver.as_ref()?.post(input);
+        self.asked.insert(number, asked);
+        Some(number)
+    }
+
+    fn trait_names(&self) -> Vec<String> {
+        self.schema
+            .orbitals
+            .iter()
+            .flat_map(|orbital| orbital.traits.iter().filter_map(|t| t.trait_name().map(str::to_string)))
+            .collect()
+    }
+
+    /// `(name, shared, frame key)` of every registered trait, as the kernel's program surface answers them.
+    fn presence_surfaces(&self) -> Vec<(String, bool, String)> {
+        let Some(kernel) = self.kernel() else { return Vec::new() };
+        let Ok(surface) = kernel.embedded().contract_query(crate::kernel::contract_query::ContractQuery::ProgramSurface) else {
+            return Vec::new();
+        };
+        let Some(traits) = surface.get("traits").and_then(serde_json::Value::as_array) else { return Vec::new() };
+        traits
+            .iter()
+            .filter_map(|entry| {
+                let name = entry.get("name")?.as_str()?.to_string();
+                let shared = entry.get("shared").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                let frame_key = entry.get("frameKey")?.as_str()?.to_string();
+                Some((name, shared, frame_key))
+            })
+            .collect()
+    }
+
+    /// The host's report of which traits' output is near the viewport: `rendered` holds a trait only while it has
+    /// elements painted, and says whether any is visible. Each trait's group (itself, or every trait sharing its
+    /// `[shared]` frame) decides, and a change posts [`ClientIn::OnScreen`] for that trait (the web's `presenceGroup`).
+    pub fn report_presence(&mut self, rendered: &HashMap<String, bool>) {
+        let surfaces = self.presence_surfaces();
+        for trait_name in self.trait_names() {
+            let group = presence_group(&surfaces, &trait_name);
+            let on_screen = group_on_screen(&group, rendered);
+            if self.on_screen_reported.get(&trait_name) == Some(&on_screen) {
+                continue;
+            }
+            self.on_screen_reported.insert(trait_name.clone(), on_screen);
+            self.post(ClientIn::OnScreen { trait_name, on_screen });
+        }
+    }
+
+    /// Open the kernel's first page (EXEC-ENDPOINT-3), or the page at `path` when the host was opened at one, and start
+    /// the live stream when the host has one. Every trait is reported on screen: this host reads no viewport (EXEC-TICK-4).
+    pub fn start(&mut self, path: Option<&str>) {
+        for trait_name in self.trait_names() {
+            self.on_screen_reported.insert(trait_name.clone(), true);
+            self.post(ClientIn::OnScreen { trait_name, on_screen: true });
+        }
+        if self.driver.as_ref().is_some_and(PortDriver::feeds) {
+            self.post(ClientIn::FeedStart);
+        }
+        self.post(match path {
+            Some(path) => ClientIn::Location { path: path.to_string() },
+            None => ClientIn::Start,
+        });
+    }
+
+    /// Run what was posted and paint every out; hand back the I/O that blocks (register, legs) for the host to do off the
+    /// thread that paints and answer with [`Self::answer`]. A core with no bridge answers its legs here, as unreachable.
+    pub fn run(&mut self) -> Vec<HostCall> {
+        let mut calls = Vec::new();
+        loop {
+            let Some(driver) = self.driver.as_ref() else { return calls };
+            let now = self.now_ms();
+            let work = driver.run(now);
+            if work.is_empty() {
+                return calls;
+            }
+            let bridged = driver.bridge().is_some();
+            let mut again = false;
+            for item in work {
+                match item {
+                    PortWork::Register => calls.push(HostCall::Register { schema: self.schema.clone() }),
+                    PortWork::Leg { ask, .. } if !bridged => {
+                        again = true;
+                        if let Some(driver) = &self.driver {
+                            driver.answer(ask, Err(BridgeError::Network("this host has no server".to_string())));
+                        }
+                    }
+                    PortWork::Leg { ask, orbital, leg } => calls.push(HostCall::Leg { ask, orbital, leg }),
+                    PortWork::Out(out) => {
+                        again = true;
+                        self.fold(out, now);
+                    }
+                }
+            }
+            if !again {
+                return calls;
+            }
+        }
+    }
+
+    /// The answer to a [`HostCall`]; the next [`Self::run`] paints what it led to.
+    pub fn answer(&mut self, answer: HostAnswer) {
+        let Some(driver) = &self.driver else { return };
+        match answer {
+            HostAnswer::Registered(topology) => driver.registered(topology),
+            HostAnswer::Leg { ask, response } => driver.answer(ask, response),
+        }
+    }
+
+    /// [`Self::run`] doing the I/O on the calling thread until nothing waits on the bridge: a terminal, a probe, a test.
+    /// A register the host refused is asked once per call: the port asks again on a later run.
+    pub fn run_blocking(&mut self) {
+        let mut refused = false;
+        loop {
+            let calls = self.run();
+            if calls.is_empty() {
+                return;
+            }
+            let Some(bridge) = self.bridge() else { return };
+            for call in calls {
+                if refused && matches!(call, HostCall::Register { .. }) {
+                    return;
+                }
+                let answer = call.call(bridge.as_ref());
+                refused |= matches!(answer, HostAnswer::Registered(Err(_)));
+                self.answer(answer);
+            }
+        }
+    }
+
+    /// Whether anything was painted since the last call (the host repaints then).
+    pub fn take_painted(&mut self) -> bool {
+        std::mem::take(&mut self.painted)
+    }
+
+    /// When the port next wants a [`ClientIn::Wake`], in milliseconds from now (`None`: nothing is due).
+    pub fn next_wake_in_ms(&self) -> Option<u64> {
+        self.next_wake_ms.map(|at| at.saturating_sub(self.now_ms()))
+    }
+
+    /// Post the port's wake when it is due; `true` when one was posted. A frame loop calls it each frame.
+    pub fn wake_if_due(&mut self) -> bool {
+        if self.next_wake_in_ms() != Some(0) {
+            return false;
+        }
+        self.next_wake_ms = None;
+        self.post(ClientIn::Wake).is_some()
+    }
+
+    /// Paint one out of the port.
+    fn fold(&mut self, out: ClientOut, now_ms: u64) {
+        match out {
+            ClientOut::Page { input, path, page, params, host_sign_in, left, trail, history, .. } => {
+                self.trail = trail;
+                let query_less = |path: &str| path.split(['?', '#']).next().unwrap_or("").to_string();
+                let rewritten_in_place = history == HistoryStep::Replace
+                    && !host_sign_in
+                    && left.is_empty()
+                    && page.is_some()
+                    && self.current_page == page
+                    && self.page_path.as_deref().is_some_and(|open| open != path && query_less(open) == query_less(&path));
+                if rewritten_in_place {
+                    self.page_path = Some(path);
+                    self.route_params = match params {
+                        Value::Object(map) => map.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                        _ => ValueMap::default(),
+                    };
+                    return;
+                }
+                if host_sign_in {
+                    let return_to = params.get("returnTo").and_then(|v| v.as_str()).map(str::to_string);
+                    self.sign_in = Some(return_to);
+                    return;
+                }
+                let Some(page) = page else {
+                    tracing::warn!(target: "almadar::client", path = %path, "navigate: no page matches");
+                    self.status_message = Some((format!("No page at {path}"), true));
+                    return;
+                };
+                for contents in self.ui_slots.values_mut() {
+                    contents.retain(|content| content.source_trait.as_ref().is_none_or(|source| !left.contains(source)));
+                }
+                for gone in &left {
+                    self.trait_content.shift_remove(gone.as_str());
+                    self.trait_rendered_empty.remove(gone);
+                }
+                let scope: Vec<String> = self
+                    .kernel()
+                    .and_then(|kernel| kernel.page_mounts(&page).ok())
+                    .map(|seeds| seeds.into_iter().map(|seed| seed.r#trait).collect())
+                    .unwrap_or_default();
+                if let Some(idx) = (0..self.schema.orbitals.len()).find(|&idx| pages_of(&self.schema, idx).any(|p| p.name == page)) {
+                    self.current_orbital_idx = idx;
+                }
+                if let Some(first) = scope.first() {
+                    self.current_trait_name = first.clone();
+                }
+                self.page_scope = Some(scope.iter().cloned().collect());
+                self.current_page = Some(page);
+                self.page_path = Some(path);
+                self.route_params = match params {
+                    Value::Object(map) => map.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                    _ => ValueMap::default(),
+                };
+                self.asked.insert(input, Asked::Mount { traits: scope.clone() });
+                self.begin_mount(scope);
+                self.painted = true;
+            }
+            ClientOut::Mounted { input, seeds, awaiting } => {
+                if let Some(Asked::Mount { traits }) = self.asked.get(&input) {
+                    if traits.is_empty() {
+                        let entered: Vec<String> = seeds.iter().map(|seed| seed.trait_name.clone()).collect();
+                        self.asked.insert(input, Asked::Mount { traits: entered.clone() });
+                        self.begin_mount(entered);
+                    }
+                }
+                for seed in seeds {
+                    self.process_response("INIT", Some(seed.trait_name), seed.response);
+                }
+                self.await_input(input, &awaiting);
+            }
+            ClientOut::Local { input, responses, awaiting } => {
+                for response in responses {
+                    self.fold_response(input, response);
+                }
+                self.await_input(input, &awaiting);
+            }
+            ClientOut::Awaiting { input, awaiting } => self.await_input(input, &awaiting),
+            ClientOut::Folded { input, response } => self.fold_response(input, response),
+            ClientOut::Done { input, responses, item, .. } => {
+                for response in responses {
+                    if item.is_some() && !response.success {
+                        tracing::warn!(target: "almadar::client", ?item, error = ?response.error, "a dispatch the host ran on its own was refused; nothing applied");
+                        continue;
+                    }
+                    self.fold_response(input, response);
+                }
+                self.painted |= item.is_some();
+                self.end_input(input);
+            }
+            ClientOut::Failed { input, message, item: Some(item), .. } => {
+                tracing::warn!(target: "almadar::client", ?item, %message, "a live frame was not applied");
+                self.painted = true;
+                self.end_input(input);
+            }
+            ClientOut::Failed { input, message, trait_name, .. } => {
+                tracing::error!(target: "almadar::client", input, trait = ?trait_name, %message, "port input failed");
+                match self.asked.get(&input) {
+                    Some(Asked::Mount { traits }) if !traits.is_empty() => self.fail_mount(message.clone()),
+                    _ => {}
+                }
+                self.status_message = Some((format!("Error: {message}"), true));
+                self.painted = true;
+                self.end_input(input);
+            }
+            ClientOut::Trail { trail, .. } => {
+                self.trail = trail;
+                self.painted = true;
+            }
+            ClientOut::NextWake { in_ms } => self.next_wake_ms = in_ms.map(|ms| now_ms.saturating_add(ms)),
+            ClientOut::Entered { .. } => {}
+            other => tracing::debug!(target: "almadar::client", out = ?other, "port out with nothing to paint"),
+        }
+    }
+
+    fn fold_response(&mut self, input: u64, response: EventResponse) {
+        let (event, trait_name) = match self.asked.get(&input) {
+            Some(Asked::Dispatch { trait_name, event }) => (event.clone(), Some(trait_name.clone())),
+            Some(Asked::Mount { .. }) => ("INIT".to_string(), None),
+            _ => ("frame".to_string(), None),
+        };
+        self.process_response(&event, trait_name, response);
+    }
+
+    fn await_input(&mut self, input: u64, awaiting: &[crate::kernel::AwaitingTrait]) {
+        if awaiting.is_empty() {
+            return;
+        }
+        if let Some(token) = self.begin_awaiting(awaiting, web_time::Instant::now()) {
+            self.awaiting_by_input.entry(input).or_default().push(token);
+        }
+    }
+
+    fn end_input(&mut self, input: u64) {
+        self.asked.remove(&input);
+        for token in self.awaiting_by_input.remove(&input).unwrap_or_default() {
+            self.end_awaiting(token);
+        }
+    }
+
+    /// A row-set reference resolved for the viewer it is signed in as, by the store's location: a server-held entity's
+    /// rows by the bridge (the server holds them and applies `@read`), the rest by the client kernel. Renderers reach
+    /// `@read`-checked rows only through here.
+    pub fn resolve_rows(
+        &self,
+        reference: &orbital_core_base::row_set::RowSetRef,
+    ) -> Result<crate::row_query::RowPage, String> {
+        let bridge = self.bridge();
+        match self.kernel() {
+            Some(kernel) => kernel.resolve_rows_through(reference, bridge.as_deref()),
+            None => Err("no store to resolve a row set against".to_string()),
+        }
+    }
+
+
+
+    /// Whether this core posts to a server.
+    pub fn is_online(&self) -> bool {
+        self.driver.as_ref().is_some_and(PortDriver::feeds)
     }
 
     /// The active orbital's name (server addressing).
@@ -364,11 +714,12 @@ impl ClientCore {
             .position(|o| o.traits.iter().any(|t| t.trait_name() == Some(trait_name)))
     }
 
-    /// Fire `INIT` for every trait of the active orbital, synchronously (no thread).
-    /// Used by `GameApp` and the Layer-2 verifier.
+    /// Mount every trait of the active orbital and paint it, synchronously (the Layer-2 verifier walks orbitals so).
     pub fn init_all_traits_blocking(&mut self) {
         let seeds = init_seeds(&self.current_orbital_traits());
-        self.mount_seeds_blocking(&seeds, Value::Null, None);
+        self.begin_mount(seeds.iter().map(|seed| seed.r#trait.clone()).collect());
+        self.post(ClientIn::Mount { route: None, crumb: None, seeds, payload: None });
+        self.run_blocking();
     }
 
     fn begin_mount(&mut self, traits: Vec<String>) {
@@ -439,216 +790,30 @@ impl ClientCore {
         })
     }
 
-    fn mount_seeds_blocking(
-        &mut self,
-        seeds: &[crate::effects::response::MountSeed],
-        payload: Value,
-        route: Option<String>,
-    ) {
-        self.begin_mount(if seeds.is_empty() {
-            vec![self.current_trait_name.clone()]
-        } else {
-            seeds.iter().map(|seed| seed.r#trait.clone()).collect()
-        });
-        if seeds.is_empty() {
-            self.drive_blocking("INIT", None, payload);
-            return;
-        }
-        if let Some(client_kernel) = self.client_kernel.clone() {
-            client_kernel.remount(seeds.iter().map(|seed| seed.r#trait.clone()));
-            let settled = client_kernel
-                .begin_route_mount(route.as_deref(), &seeds, payload)
-                .and_then(|begun| {
-                    for (trait_name, local) in begun.locals() {
-                        self.process_response("INIT", Some(trait_name.to_string()), local.clone());
-                    }
-                    client_kernel.settle_mount(&begun)
-                });
-            match settled {
-                Ok(response) => self.process_response("INIT", None, response),
-                Err(e) => {
-                    tracing::error!(target: "almadar::client", error = %e, "mount refused");
-                    self.fail_mount(e.to_string());
-                    self.status_message = Some((format!("Error: {e}"), true));
-                }
-            }
-            self.mount_entered_page();
-            return;
-        }
-        for seed in seeds {
-            self.drive_blocking("INIT", Some(&seed.r#trait), payload.clone());
-        }
-    }
-
-    /// Mount the page a `navigate` just entered.
-    fn mount_entered_page(&mut self) {
-        if std::mem::take(&mut self.page_entered) {
-            self.mount_page_blocking();
-        }
-    }
-
-    /// The seeds a page mount runs: the kernel's mounts of the current page (its traits, then the
-    /// traits they embed); the orbital's traits' INITs when it declares no pages.
-    pub fn page_mount_seeds(&self) -> Vec<crate::effects::response::MountSeed> {
-        let mounts = self
-            .client_kernel
-            .as_ref()
-            .zip(self.current_page.as_deref())
-            .and_then(|(kernel, page)| kernel.page_mounts(page).ok())
-            .filter(|seeds| !seeds.is_empty());
-        mounts.unwrap_or_else(|| init_seeds(&self.page_mount_traits()))
-    }
-
-    /// The traits a page mount runs: the current page's, in its declared order (the orbital's
-    /// every trait when it declares no pages).
-    pub fn page_mount_traits(&self) -> Vec<String> {
-        let page = self.current_page.as_deref().and_then(|name| {
-            pages_of(&self.schema, self.current_orbital_idx).find(|p| p.name == name)
-        });
-        match page {
-            Some(def) => def
-                .traits
-                .iter()
-                .flatten()
-                .filter_map(|t| t.trait_name().map(str::to_string))
-                .collect(),
-            None => self.current_orbital_traits(),
-        }
-    }
-
-    /// The INIT payload of a page mount: its route params (`null` when it has none).
-    pub fn page_mount_payload(&self) -> Value {
-        if self.route_params.is_empty() {
-            Value::Null
-        } else {
-            Value::object(self.route_params.clone())
-        }
-    }
-
-    /// Mount the current page: its traits' INIT in one round trip, with the route params.
-    pub fn mount_page_blocking(&mut self) {
-        let seeds = self.page_mount_seeds();
-        let payload = self.page_mount_payload();
-        let route = self.page_mount_route();
-        self.mount_seeds_blocking(&seeds, payload, route);
-    }
-
-    /// The path the current page is open at: its declared path with each `:param` segment filled from the route
-    /// params (`None` when the orbital declares no such page).
-    pub fn page_mount_route(&self) -> Option<String> {
-        let name = self.current_page.as_deref()?;
-        let page = pages_of(&self.schema, self.current_orbital_idx).find(|p| p.name == name)?;
-        Some(fill_route(&page.path, &self.route_params))
-    }
-
-    /// Run a page's local mount now; the caller settles its server flight off the UI thread.
-    pub fn begin_mount_page(&mut self) -> Result<PendingPageMount, BridgeError> {
-        let kernel = self.client_kernel.clone().ok_or_else(|| {
-            BridgeError::InvalidRequest("split page mount needs a client kernel".into())
-        })?;
-        let seeds = self.page_mount_seeds();
-        let payload = self.page_mount_payload();
-        self.begin_mount(if seeds.is_empty() {
-            vec![self.current_trait_name.clone()]
-        } else {
-            seeds.iter().map(|seed| seed.r#trait.clone()).collect()
-        });
-        self.page_entered = false;
-        if seeds.is_empty() {
-            let begun = kernel.begin(&self.current_trait_name, None, "INIT", payload)?;
-            self.process_response(
-                "INIT",
-                Some(self.current_trait_name.clone()),
-                begun.local.clone(),
-            );
-            return Ok(PendingPageMount::Single(begun));
-        }
-        kernel.remount(seeds.iter().map(|seed| seed.r#trait.clone()));
-        let route = self.page_mount_route();
-        let begun = kernel.begin_route_mount(route.as_deref(), &seeds, payload)?;
-        for (trait_name, local) in begun.locals() {
-            self.process_response("INIT", Some(trait_name.to_string()), local.clone());
-        }
-        Ok(PendingPageMount::Batch(begun))
-    }
-
-    pub fn finish_mount_page(&mut self, result: Result<EventResponse, BridgeError>) {
-        match result {
-            Ok(response) => self.process_response("INIT", None, response),
-            Err(error) => {
-                self.fail_mount(error.to_string());
-                self.status_message = Some((format!("Error: {error}"), true));
-            }
-        }
-    }
-
-    pub fn needs_page_mount(&self) -> bool {
-        self.page_entered
-    }
-
     /// Dispatch a control's event as the trait whose content rendered it (`source`), or the
-    /// active trait when the content carries none.
+    /// active trait when the content carries none, and paint its answer.
     pub fn dispatch_control(&mut self, event: &str, source: Option<&str>, payload: Value) {
-        let origin = source
-            .map(str::to_string)
-            .unwrap_or_else(|| self.current_trait_name.clone());
-        self.drive_blocking(event, Some(&origin), payload);
+        self.drive_blocking(event, source, payload);
     }
 
-    /// Drive a control's local cascade and paint it before its server leg is posted.
-    pub fn begin_control(
-        &mut self,
-        event: &str,
-        source: Option<&str>,
-        payload: Value,
-    ) -> Result<BegunDispatch, BridgeError> {
-        let kernel = self.client_kernel.clone().ok_or_else(|| {
-            BridgeError::InvalidRequest("split control dispatch needs a client kernel".into())
-        })?;
-        let origin = source.unwrap_or(&self.current_trait_name).to_string();
+    /// Post a control's event as the trait whose content rendered it (`source`, else the active trait); the next
+    /// [`Self::run`] paints its local half and hands back its legs.
+    pub fn post_control(&mut self, event: &str, source: Option<&str>, payload: Value) -> Option<u64> {
+        let trait_name = source.map(str::to_string).unwrap_or_else(|| self.current_trait_name.clone());
         let entity_id = extract_entity_id(&payload);
-        let begun = kernel.begin(&origin, entity_id.as_deref(), event, payload)?;
-        self.process_response(event, Some(origin), begun.local.clone());
-        Ok(begun)
+        let payload = (!payload.is_null()).then_some(payload);
+        self.post(ClientIn::Dispatch { trait_name, entity_id, event: event.to_string(), payload })
     }
 
     /// Return a host-ask outcome to its authored trait and row address.
-    pub fn begin_host_completion(
-        &mut self,
-        completion: &HostAskCompletion,
-        event: &str,
-        payload: Value,
-    ) -> Result<BegunDispatch, BridgeError> {
-        let kernel = self.client_kernel.clone().ok_or_else(|| {
-            BridgeError::InvalidRequest("host completion needs a client kernel".into())
-        })?;
-        let begun = kernel.begin(
-            &completion.trait_name,
-            completion.entity_id.as_deref(),
-            event,
+    pub fn post_host_completion(&mut self, completion: &HostAskCompletion, event: &str, payload: Value) -> Option<u64> {
+        let payload = (!payload.is_null()).then_some(payload);
+        self.post(ClientIn::Dispatch {
+            trait_name: completion.trait_name.clone(),
+            entity_id: completion.entity_id.clone(),
+            event: event.to_string(),
             payload,
-        )?;
-        self.process_response(
-            event,
-            Some(completion.trait_name.clone()),
-            begun.local.clone(),
-        );
-        Ok(begun)
-    }
-
-    pub fn finish_control(
-        &mut self,
-        begun: &BegunDispatch,
-        result: Result<EventResponse, BridgeError>,
-    ) {
-        match result {
-            Ok(response) => self.process_response(
-                begun.event(),
-                Some(begun.trait_name().to_string()),
-                response,
-            ),
-            Err(error) => self.status_message = Some((format!("Error: {error}"), true)),
-        }
+        })
     }
 
     /// What a host paints in `slot`: `main` holds the current page's writers only.
@@ -676,174 +841,26 @@ impl ClientCore {
         }
     }
 
-    /// Drive one event synchronously through the client kernel (preferred) or the
-    /// legacy bridge, and process the response.
+    /// Dispatch one event through the port and paint its answer, doing its legs on this thread.
     pub fn drive_blocking(&mut self, event: &str, trait_name: Option<&str>, payload: Value) {
-        if let Some(client_kernel) = self.client_kernel.clone() {
-            // `ClientKernel::dispatch` requires an explicit trait — fall back to
-            // the active trait, mirroring the bridge path's server-side default.
-            let target_trait = trait_name
-                .map(str::to_string)
-                .unwrap_or_else(|| self.current_trait_name.clone());
-            let entity_id = extract_entity_id(&payload);
-            tracing::debug!(
-                target: "almadar::client",
-                event = %event, trait = %target_trait, entity_id = ?entity_id,
-                "drive_blocking: client_kernel dispatch"
-            );
-            match client_kernel.dispatch(&target_trait, entity_id.as_deref(), event, payload) {
-                Ok(response) => {
-                    self.process_response(event, trait_name.map(|s| s.to_string()), response);
-                    self.mount_entered_page();
-                }
-                Err(e) => {
-                    tracing::error!(target: "almadar::client", event = %event, trait = %target_trait, error = %e, "drive_blocking: dispatch refused");
-                    self.status_message = Some((format!("Error: {e}"), true));
-                }
-            }
-            return;
-        }
-
-        let Some(bridge) = self.server_bridge.clone() else {
-            tracing::debug!(target: "almadar::client", event = %event, "drive_blocking: offline (no bridge)");
-            self.handle_offline_event(event);
-            return;
-        };
-        let orbital_name = self.orbital_name();
-        let entity_id = extract_entity_id(&payload);
-        tracing::debug!(
-            target: "almadar::client",
-            orbital = %orbital_name,
-            event = %event,
-            trait = ?trait_name,
-            entity_id = ?entity_id,
-            "drive_blocking: dispatch"
-        );
-        if let Ok(response) = bridge.send_event_with_options(
-            &orbital_name,
-            event,
-            entity_id.as_deref(),
-            trait_name,
-            payload,
-        ) {
-            tracing::debug!(
-                target: "almadar::client",
-                event = %event,
-                success = response.success,
-                client_effects = response.client_effects_by_trait.as_ref().map_or(0, |e| e.len()),
-                "drive_blocking: response"
-            );
-            self.process_response(event, trait_name.map(|s| s.to_string()), response);
-            tracing::debug!(
-                target: "almadar::client",
-                event = %event,
-                state = %self.current_state,
-                ui_slots = ?self.ui_slots.keys().collect::<Vec<_>>(),
-                trait_content = ?self.trait_content.keys().collect::<Vec<_>>(),
-                "drive_blocking: applied"
-            );
+        if self.post_control(event, trait_name, payload).is_some() {
+            self.run_blocking();
         }
     }
 
-    /// Report every trait as on screen. EXEC-TICK-4: a presence group with no rendered output is not off screen, and
-    /// this host reads no viewport, so neither what it shows nor a trait that paints nothing is off screen (the web
-    /// host's `on-screen` and `absent`). Call before each frame.
-    pub fn report_presence(&self) {
-        let Some(kernel) = &self.client_kernel else {
-            return;
-        };
-        for orbital in &self.schema.orbitals {
-            for reference in &orbital.traits {
-                if let Some(name) = reference.trait_name() {
-                    kernel.set_trait_on_screen(name, true);
-                }
-            }
-        }
-    }
 
-    /// Whether the schema declares any tick: a host requests continuous repaint then, since the client is otherwise
-    /// event-reactive and `set`-effect loops (`gameflowTick every 33ms`) would never advance.
+
+    /// Whether the schema declares any tick: a host requests continuous repaint then.
     pub fn has_ticks(&self) -> bool {
-        self.client_kernel
-            .as_ref()
-            .is_some_and(|kernel| kernel.tick_count() > 0)
+        self.kernel().is_some_and(|kernel| kernel.tick_count() > 0)
     }
 
-    /// One host frame of the kernel's tick clock through the client kernel ([`ClientKernel::frame`]): every due tick
-    /// runs once and the responses are painted. Answers whether any tick ran, so the host repaints only when state may
-    /// have advanced. A core without a client kernel runs no ticks.
+    /// One host frame: when the port's next wake is due, post it and paint what ran, legs on this thread. Answers whether
+    /// anything was painted.
     pub fn drive_ticks_blocking(&mut self) -> bool {
-        let Some(kernel) = self.client_kernel.clone() else {
-            return false;
-        };
-        self.report_presence();
-        let now_ms = u64::try_from(self.ticks_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        match kernel.frame(now_ms) {
-            Ok(responses) => {
-                let ran = !responses.is_empty();
-                for response in responses {
-                    self.process_response("frame", None, response);
-                }
-                ran
-            }
-            Err(error) => {
-                tracing::error!(target: "almadar::client", %error, "frame failed");
-                false
-            }
-        }
-    }
-
-    /// Run due ticks locally and paint their results before a worker settles server legs.
-    pub fn begin_frame(&mut self) -> Result<Option<BegunFrame>, BridgeError> {
-        let kernel = self.client_kernel.clone().ok_or_else(|| {
-            BridgeError::InvalidRequest("split frame needs a client kernel".into())
-        })?;
-        self.report_presence();
-        let now_ms = u64::try_from(self.ticks_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let Some(begun) = kernel.begin_frame(now_ms)? else {
-            return Ok(None);
-        };
-        for response in begun.local() {
-            self.process_response("frame", None, response.clone());
-        }
-        Ok(Some(begun))
-    }
-
-    pub fn finish_frame(&mut self, result: Result<Vec<EventResponse>, BridgeError>) {
-        match result {
-            Ok(responses) => {
-                for response in responses {
-                    self.process_response("frame", None, response);
-                }
-            }
-            Err(error) => self.status_message = Some((format!("Error: {error}"), true)),
-        }
-    }
-
-    /// Fold everything the live stream carried since the last call and paint each answer, in arrival order: a dispatch the
-    /// host ran on its own (`ClientKernel::fold_host_dispatch`), and another client's persist, delivered to the listeners
-    /// declared here (`ClientKernel::fold_peer_emit`). `true` when anything arrived, so the host repaints.
-    pub fn drain_host_feed(&mut self) -> bool {
-        use crate::client::http::FeedItem;
-        let Some(kernel) = self.client_kernel.clone() else { return false };
-        let items = kernel.drain_feed();
-        for item in &items {
-            match item {
-                FeedItem::Dispatch(dispatch) if dispatch.response.success => {
-                    let target = dispatch.request.target_trait.clone();
-                    match kernel.fold_host_dispatch(dispatch) {
-                        Ok(response) => self.process_response(&dispatch.request.event, target, response),
-                        Err(error) => self.status_message = Some((format!("Error: {error}"), true)),
-                    }
-                }
-                FeedItem::Dispatch(_) => {}
-                FeedItem::Peer(emitted) => match kernel.fold_peer_emit(emitted) {
-                    Ok(response) => self.process_response(&emitted.event, None, response),
-                    Err(error) => self.status_message = Some((format!("Error: {error}"), true)),
-                },
-            }
-        }
-        !items.is_empty()
+        self.wake_if_due();
+        self.run_blocking();
+        self.take_painted()
     }
 
     /// Drive and display `trait_name` (its orbital and page), clearing what was shown.
@@ -872,6 +889,7 @@ impl ClientCore {
             self.trait_content.clear();
             self.trait_rendered_empty.clear();
             self.current_page = initial_page(&self.schema, idx);
+            self.page_scope = None;
             self.route_params.clear();
         }
     }
@@ -893,8 +911,11 @@ impl ClientCore {
             .collect()
     }
 
-    /// The current page's trait names, or `None` when there is no page to scope by.
+    /// The current page's trait names (those its mount enters), or `None` when there is no page to scope by.
     pub fn page_traits(&self) -> Option<std::collections::HashSet<String>> {
+        if let Some(scope) = &self.page_scope {
+            return Some(scope.clone());
+        }
         let page = self.current_page.as_deref()?;
         let def = pages_of(&self.schema, self.current_orbital_idx).find(|p| p.name == page)?;
         Some(
@@ -917,117 +938,29 @@ impl ClientCore {
             })
             .map(|p| p.name.clone());
         if page.is_some() {
+            self.page_scope = None;
             self.current_page = page;
-        }
-    }
-
-    /// Move to the page whose path matches `path` (`:param` segments match any value), in this
-    /// orbital first, then any other, with its route params merged under `params` (explicit wins,
-    /// as the web router merges them); an unknown path keeps the page and says so.
-    pub fn navigate_to(&mut self, path: &str, params: Option<&Value>) {
-        if !self.load_lazy_route(path) {
-            return;
-        }
-        let most_specific = |idx: usize| {
-            let paths: Vec<String> = route_pages_of(&self.schema, idx).map(|p| p.path.clone()).collect();
-            let best = orbital_core_base::route::best_path_match(path, paths.iter().map(String::as_str))?.to_string();
-            route_pages_of(&self.schema, idx).find(|p| p.path == best).and_then(|p| orbital_core_base::route::route_params(&p.path, path).map(|r| (idx, p.name.clone(), r)))
-        };
-        let found = most_specific(self.current_orbital_idx).or_else(|| (0..self.schema.orbitals.len()).find_map(most_specific));
-        let Some((idx, page, mut route)) = found.or_else(|| self.not_found_target()) else {
-            tracing::warn!(target: "almadar::client", path = %path, "navigate: no page matches");
-            self.status_message = Some((format!("No page at {path}"), true));
-            return;
-        };
-        if let Some(Value::Object(explicit)) = params {
-            route.extend(explicit.iter().map(|(k, v)| (k.clone(), v.clone())));
-        }
-        // The web's page mount key: the same page with the same params continues the mount.
-        if idx == self.current_orbital_idx && Some(&page) == self.current_page.as_ref() && route == self.route_params {
-            return;
-        }
-        self.page_history.push(PageVisit {
-            orbital_idx: self.current_orbital_idx,
-            page: self.current_page.clone(),
-            params: std::mem::take(&mut self.route_params),
-        });
-        self.set_route_locale(path);
-        self.enter_page(idx, Some(page), route);
-    }
-
-    /// The viewer's locale follows the route, as the web's `LocaleRoot` does: the declared locale the path names, else
-    /// the first declared; a program that declares none keeps the kernel's default.
-    fn set_route_locale(&self, path: &str) {
-        let (Some(kernel), Some(locales)) = (&self.client_kernel, self.schema.locales.as_ref()) else {
-            return;
-        };
-        if let Some(locale) = orbital_core_base::messages::locale_of_path(locales, path) {
-            if let Err(error) = kernel.set_viewer_locale(Some(locale.to_string())) {
-                tracing::warn!(target: "almadar::client", path = %path, "route locale refused: {error}");
-            }
         }
     }
 
     /// The locale this client paints in (the kernel's effective one); `None` for a program that declares no locales.
     pub fn locale(&self) -> Option<String> {
-        self.client_kernel.as_ref().and_then(|kernel| kernel.effective_locale())
-    }
-
-    /// The page declared `[notFound]` (the resolver guarantees at most one), searched orbital by orbital.
-    fn not_found_target(&self) -> Option<(usize, String, ValueMap)> {
-        (0..self.schema.orbitals.len()).find_map(|idx| {
-            route_pages_of(&self.schema, idx)
-                .find(|p| p.is_not_found == Some(true))
-                .map(|p| (idx, p.name.clone(), ValueMap::default()))
-        })
-    }
-
-    /// Return to the previous page and its params (`navigate-back`); with no history the page stays.
-    pub fn navigate_back(&mut self) {
-        let Some(visit) = self.page_history.pop() else {
-            tracing::warn!(target: "almadar::client", "navigate-back: no previous page");
-            self.status_message = Some(("No previous page".to_string(), true));
-            return;
-        };
-        self.enter_page(visit.orbital_idx, visit.page, visit.params);
-    }
-
-    fn enter_page(&mut self, idx: usize, page: Option<String>, params: ValueMap) {
-        if idx != self.current_orbital_idx {
-            self.set_orbital(idx);
-        }
-        self.current_page = page;
-        self.route_params = params;
-        self.page_entered = true;
-    }
-
-    /// Minimal offline handling (no bridge): keep the circuit coherent without a server.
-    pub fn handle_offline_event(&mut self, event: &str) {
-        match event {
-            "INIT" => self.ui_slots.clear(),
-            "CANCEL" => {
-                self.form_data.clear();
-                self.editing_entity = None;
-            }
-            _ => {}
-        }
+        self.kernel().and_then(|kernel| kernel.effective_locale())
     }
 
     /// The kernel's `canvasTheme`, when this core is driven by a [`ClientKernel`].
     pub fn canvas_theme(&self) -> Option<serde_json::Value> {
-        self.client_kernel
-            .as_ref()
+        self.kernel()
             .map(|kernel| kernel.canvas_theme())
     }
 
     pub fn resolved_theme(&self) -> Option<orbital_core_base::theme::ResolvedTheme> {
-        self.client_kernel
-            .as_ref()
+        self.kernel()
             .map(|kernel| kernel.resolved_theme())
     }
 
     pub fn set_theme_mode(&self, mode: orbital_core_base::theme::ThemeMode) {
-        if let Some(kernel) = &self.client_kernel {
+        if let Some(kernel) = self.kernel() {
             kernel.set_theme_mode(mode);
         }
     }
@@ -1207,14 +1140,12 @@ impl ClientCore {
         }
     }
 
-    /// Process a server response into state/entities/slots. `req_trait` = the trait the
-    /// event was fired for (`None` = the active trait). A background per-trait INIT for
-    /// `@trait` indexing must not disturb the active trait's view, but still completes
-    /// its closed circuit (re-queued emits).
+    /// Process a server response into state/entities/slots. `_req_trait` is the trait the event was fired for; the
+    /// kernel already attributed every effect and delivered every emit.
     pub fn process_response(
         &mut self,
         event: &str,
-        req_trait: Option<String>,
+        _req_trait: Option<String>,
         response: EventResponse,
     ) {
         if !response.success {
@@ -1227,12 +1158,25 @@ impl ClientCore {
             return;
         }
 
-        let effective_trait = req_trait.unwrap_or_else(|| self.current_trait_name.clone());
         let active = self.current_trait_name.clone();
 
         for (entity_type, entities) in response.data.iter().flatten() {
             debug!(entity_type = %entity_type, count = entities.len(), "Caching entities");
             self.entities.insert(entity_type.clone(), entities.clone());
+        }
+        // Rows the client kernel holds are its own: a fold lands a server's rows there, not in the response it presents.
+        if let Some(kernel) = self.driver.as_ref().map(|driver| driver.port().kernel()) {
+            let held: Vec<(String, Vec<Value>)> = self
+                .schema
+                .orbitals
+                .iter()
+                .flat_map(|o| std::iter::once(&o.entity).chain(o.auxiliary_entities.iter().flatten()))
+                .filter_map(|entity| match entity {
+                    orbital_core_base::schema::types::EntityRef::Inline(def) => kernel.held_rows(&def.name).map(|rows| (def.name.clone(), rows)),
+                    _ => None,
+                })
+                .collect();
+            self.entities.extend(held);
         }
 
         // The trait that produced each client effect: `clientEffectsByTrait` is the one spelling of source attribution.
@@ -1281,25 +1225,6 @@ impl ClientCore {
         // clobber the view the user is looking at).
         if let Some(new_state) = response.states.get(&active) {
             self.current_state = new_state.clone();
-        }
-
-        // Track the edited entity for form pre-population.
-        if event == "EDIT" || event == "VIEW" {
-            for (_entity_type, entities) in response.data.iter().flatten() {
-                if entities.len() == 1 {
-                    self.editing_entity = Some(entities[0].clone());
-                    if let Some(obj) = entities[0].as_object() {
-                        self.form_data.clear();
-                        for (key, value) in obj {
-                            self.form_data.insert(key.to_string(), format_value(value));
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-        if event == "CANCEL" || event == "SAVE" || event == "INIT" {
-            self.editing_entity = None;
         }
 
         // Clear the non-`main` slots about to be re-rendered; `main` is per source (below).
@@ -1353,24 +1278,8 @@ impl ClientCore {
             }
         }
 
-        // `emit` no longer appears in `clientEffects` (§156) — it surfaces as
-        // `emittedEvents`, each carrying its own producing trait via `source.trait`, so
-        // a cascade's follow-up re-dispatches to the trait that actually emitted it
-        // (falling back to this response's trait only when unattributed).
-        // A core on the client kernel queues none: the kernel delivered every emit its response carries (the emitter's
-        // own arm and its listeners, a server answer's emits included), so a second dispatch would run them twice.
-        let delivered = self.client_kernel.is_some();
-        for emitted in response.emitted_events.into_iter().filter(|_| !delivered) {
-            let origin = emitted
-                .source
-                .and_then(|s| s.r#trait)
-                .unwrap_or_else(|| effective_trait.clone());
-            self.pending_events.push((
-                emitted.event,
-                Some(origin),
-                emitted.payload.unwrap_or(Value::Null),
-            ));
-        }
+        // `emit` no longer appears in `clientEffects` (§156): the kernel delivered every emit its response carries (the
+        // emitter's own arm and its listeners, a server answer's emits included), so the core queues none.
 
         if event == "INIT" {
             let failure = response.rejections.iter().flatten().find(|r| {
@@ -1391,6 +1300,7 @@ impl ClientCore {
         }
 
         self.status_message = None;
+        self.painted = true;
     }
 
     /// Execute a non-render client-side effect (navigate/navigate-back → status).
@@ -1408,13 +1318,15 @@ impl ClientCore {
                     }
                 }
             }
-            ClientEffect::Navigate { path, params, .. } => {
+            ClientEffect::Navigate { path, params, options } => {
                 debug!(path = %path, "Navigate effect");
-                self.navigate_to(path, params.as_ref());
+                let crumb = options.as_ref().and_then(|o| o.crumb.clone());
+                let replace = options.as_ref().and_then(|o| o.replace);
+                self.post(ClientIn::Navigate { path: path.clone(), params: params.clone(), crumb, replace });
             }
             ClientEffect::NavigateBack => {
                 debug!("Navigate-back effect");
-                self.navigate_back();
+                self.post(ClientIn::NavigateBack);
             }
             ClientEffect::HostAsk {
                 op,
@@ -1487,45 +1399,11 @@ fn route_pages_of(
     pages_of(schema, idx).filter(|p| p.is_route())
 }
 
-/// The page the app opens on, as the web's `defaultPage`: the first route page marked initial, else the first route
-/// page of the first orbital that declares one.
-fn default_page(schema: &OrbitalSchema) -> Option<(usize, String)> {
-    let routes = || (0..schema.orbitals.len()).flat_map(|idx| route_pages_of(schema, idx).map(move |p| (idx, p)));
-    routes()
-        .find(|(_, p)| p.is_initial == Some(true))
-        .or_else(|| routes().next())
-        .map(|(idx, p)| (idx, p.name.clone()))
-}
-
 /// The page an orbital opens on: the one marked initial, else its first.
 fn initial_page(schema: &OrbitalSchema, idx: usize) -> Option<String> {
     let pages: Vec<_> = route_pages_of(schema, idx).collect();
     orbital_core_base::ir::types::initial_of(&pages, |p| p.is_initial == Some(true))
         .map(|p| p.name.clone())
-}
-
-/// The page a visit was on, for `navigate-back`.
-#[derive(Debug, Clone)]
-struct PageVisit {
-    orbital_idx: usize,
-    page: Option<String>,
-    params: ValueMap,
-}
-
-/// `pattern` with each `:param` segment replaced by that param's value (the inverse of [`route_params`]); a param
-/// with no value keeps its segment.
-fn fill_route(pattern: &str, params: &ValueMap) -> String {
-    pattern
-        .split('/')
-        .map(
-            |segment| match segment.strip_prefix(':').and_then(|name| params.get(name)) {
-                Some(Value::String(value)) => value.to_string(),
-                Some(other) => other.to_string(),
-                None => segment.to_string(),
-            },
-        )
-        .collect::<Vec<_>>()
-        .join("/")
 }
 
 /// A route pattern matched against a path segment by segment: a `:param` segment matches any

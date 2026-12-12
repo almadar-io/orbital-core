@@ -54,17 +54,28 @@ impl TestKernel {
         self
     }
 
-    pub fn build(self, schema_json: Json) -> RuntimeKernel {
+    pub fn build(self, schema_json: Json) -> std::sync::Arc<RuntimeKernel> {
         self.register(schema(schema_json))
     }
 
-    pub fn register(self, schema: OrbitalSchema) -> RuntimeKernel {
+    pub fn register(self, schema: OrbitalSchema) -> std::sync::Arc<RuntimeKernel> {
         let kernel = RuntimeKernel::new(self.environment, self.source, self.config);
         kernel
             .register_schema(schema)
             .expect("test schema registers");
         kernel
     }
+}
+
+/// Set `client`'s session up on an embedded server the way a client does before its first request that is no mount
+/// (EXEC-DIST-19, G-CROSS-706): an empty mount batch, which runs nothing.
+pub fn mount_session(server: &orbital_core_runtime::embed::EmbeddedServer, orbital: &str, client: &str) {
+    let request = orbital_core_runtime::effects::response::EventRequest {
+        client_id: Some(client.to_string()),
+        mount: Some(Vec::new()),
+        ..Default::default()
+    };
+    server.start(orbital, request).expect("an empty mount sets the session up");
 }
 
 /// Signing a session in under test: a program fragment holding a `[runtime]` `[identity]` entity and a trait whose
@@ -127,28 +138,30 @@ pub mod identity {
             .expect("the sign-in program registers");
     }
 
-    /// Sign the session this thread is in as `subject`, its claims carrying the identity row's fields.
-    pub fn sign_in(kernel: &RuntimeKernel, subject: &str, claims: Json) {
+    /// Sign the session `turn` steps in as `subject`, its claims carrying the identity row's fields.
+    pub fn sign_in(turn: &orbital_core_runtime::kernel::Turn<'_>, subject: &str, claims: Json) {
         let payload: Value =
             from_json_value(&json!({ "token": token(subject, claims) })).expect("payload");
-        kernel
+        turn
             .dispatch(SIGNER, None, "SIGN_IN", payload)
             .expect("the sign-in dispatches");
     }
 
     /// [`sign_in`] in the session `client`.
     pub fn sign_in_as(kernel: &RuntimeKernel, client: &str, subject: &str, claims: Json) {
-        let _session = kernel.enter_session(client);
-        sign_in(kernel, subject, claims);
+        let turn = kernel.host_turn(Some(client));
+        sign_in(&turn, subject, claims);
     }
 
-    /// Sign the client session `client` of an embedded server in as `subject`; the server must have run [`enable`] on its kernel. Answers the sign-in's response.
+    /// Sign the client session `client` of an embedded server in as `subject`, once a mount set the session up; the
+    /// server must have run [`enable`] on its kernel. Answers the sign-in's response.
     pub fn sign_in_server(
         server: &orbital_core_runtime::embed::EmbeddedServer,
         client: &str,
         subject: &str,
         claims: Json,
     ) -> orbital_core_runtime::effects::response::EventResponse {
+        super::mount_session(server, "TestIdentityOrbital", client);
         signer_request(
             server,
             client,
@@ -188,4 +201,17 @@ pub mod identity {
             _ => panic!("the identity request never asks the host"),
         }
     }
+}
+
+/// `kernel` served by a host whose `answer` answers every ask its dispatches make: the host's runner is the kernel's, as a
+/// served host's is (P-058 W19b, P4). Hold the sink for as long as the kernel is driven.
+pub fn hosted(
+    kernel: &Arc<RuntimeKernel>,
+    answer: Arc<orbital_core_runtime::os_host::completion::CompletionAnswerer>,
+) -> Arc<orbital_core_runtime::os_host::completion::KernelCompletionSink> {
+    use orbital_core_runtime::os_host::completion::{KernelCompletionSink, OsCompletionSink};
+    let done = Arc::new(|_: &orbital_core_runtime::resumable::CallSite, _: &str, _: &orbital_core_base::value::Value, _: Option<&str>, _: Result<orbital_core_runtime::resumable::DispatchOutcomes, orbital_core_runtime::resumable::DispatchError>| {});
+    let sink = Arc::new(KernelCompletionSink::new(Arc::clone(kernel), answer, done));
+    Arc::clone(&sink).attached();
+    sink
 }

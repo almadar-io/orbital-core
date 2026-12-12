@@ -332,23 +332,39 @@ impl OsErrorKind {
         }
     }
 
+    /// The class this kind belongs to.
+    pub fn failure(self) -> crate::failure::FailureKind {
+        use crate::failure::FailureKind;
+        match self {
+            OsErrorKind::Denied => FailureKind::Denied,
+            OsErrorKind::NotFound => FailureKind::NotFound,
+            OsErrorKind::Exists | OsErrorKind::Invalid => FailureKind::Invalid,
+            OsErrorKind::Io | OsErrorKind::Tls => FailureKind::Io,
+            OsErrorKind::Timeout => FailureKind::Timeout,
+            OsErrorKind::Unsupported => FailureKind::Unavailable,
+            OsErrorKind::Closed => FailureKind::Ended,
+            OsErrorKind::Borrowed => FailureKind::Failed,
+            OsErrorKind::Crashed => FailureKind::Crashed,
+        }
+    }
+
+    pub const ALL: [OsErrorKind; 11] = [
+        OsErrorKind::Denied,
+        OsErrorKind::NotFound,
+        OsErrorKind::Exists,
+        OsErrorKind::Invalid,
+        OsErrorKind::Io,
+        OsErrorKind::Timeout,
+        OsErrorKind::Unsupported,
+        OsErrorKind::Closed,
+        OsErrorKind::Tls,
+        OsErrorKind::Borrowed,
+        OsErrorKind::Crashed,
+    ];
+
     /// The inverse of [`Self::as_str`]; `None` for a spelling no host sends.
     pub fn from_name(name: &str) -> Option<Self> {
-        [
-            OsErrorKind::Denied,
-            OsErrorKind::NotFound,
-            OsErrorKind::Exists,
-            OsErrorKind::Invalid,
-            OsErrorKind::Io,
-            OsErrorKind::Timeout,
-            OsErrorKind::Unsupported,
-            OsErrorKind::Closed,
-            OsErrorKind::Tls,
-            OsErrorKind::Borrowed,
-            OsErrorKind::Crashed,
-        ]
-        .into_iter()
-        .find(|kind| kind.as_str() == name)
+        Self::ALL.into_iter().find(|kind| kind.as_str() == name)
     }
 }
 
@@ -366,6 +382,11 @@ impl OsError {
             kind,
             message: message.into(),
         }
+    }
+
+    /// The refusal of `op` on a kernel with no os host: the one wording every answerer gives.
+    pub fn no_os_host(op: OsOp) -> Self {
+        Self::new(OsErrorKind::Unsupported, format!("{}: no os host configured", op.name()))
     }
 }
 

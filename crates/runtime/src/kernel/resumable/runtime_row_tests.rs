@@ -61,12 +61,12 @@ fn a_runtime_batch_is_listed_and_never_reaches_the_host_source() {
 fn a_runtime_row_written_in_a_step_is_listed_in_the_same_step_and_in_a_replay() {
     let (port, host) = ports();
     let step = |port: &IoPort| (port.write_where(&create("Card", "c1")), ids(port, "Card"));
-    let (first, end) = port.run_step(Vec::new(), || step(&port));
+    let (first, end) = port.run_step(Vec::new(), |port| step(port));
     assert!(matches!(first.0, Some(Ok(_))), "{:?}", first.0);
     assert_eq!(first.1, ["c1"]);
     assert!(end.pending.is_empty() && end.diverged.is_none());
     assert_eq!(host.count(), 0);
-    let (replayed, end) = port.run_step(end.journal.clone(), || step(&port));
+    let (replayed, end) = port.run_step(end.journal.clone(), |port| step(port));
     assert!(matches!(replayed.0, Some(Ok(_))), "{:?}", replayed.0);
     assert_eq!(replayed.1, ["c1"]);
     assert!(end.pending.is_empty() && end.diverged.is_none());

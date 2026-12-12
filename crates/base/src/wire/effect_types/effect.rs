@@ -152,7 +152,7 @@ pub enum Effect {
     Spawn { entity_type: String, props: Value },
 
     /// Despawn a game entity (client/game only)
-    Despawn { entity_id: String },
+    Despawn { entity_id: Value },
 
     /// Log a message: text, or an expression the kernel evaluates when the effect runs (`(log (str/concat …))`).
     Log {
@@ -174,6 +174,11 @@ pub enum Effect {
     Fetch {
         /// The entity type to fetch (e.g., "User", "Connection")
         entity_type: String,
+        /// `entityName:` (an expression, evaluated at execution to a declared entity's name): the entity this fetch
+        /// reads, in place of `entity_type`, which then only anchors the effect (EXEC-FETCH-7). The kernel resolves it
+        /// before the effect runs, so an executor sees it absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entity_name: Option<Value>,
         /// Optional entity ID to fetch a single entity (an expression, evaluated at execution)
         id: Option<Value>,
         /// Optional filter expression (S-expression format)

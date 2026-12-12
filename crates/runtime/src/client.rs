@@ -8,13 +8,15 @@ pub mod bridge;
 pub mod calendar;
 pub mod client_core;
 pub mod client_kernel;
+pub mod feed;
 pub mod helpers;
 pub mod http;
 pub mod recurse;
+pub mod refusal;
 pub mod render_probe;
 pub mod runtime;
 
-pub use client_kernel::ClientKernel;
+pub use client_kernel::{ClientIn, ClientKernel, ClientOut, ClientPort, LegAnswer, MountedSeed};
 #[cfg(feature = "client-http")]
 pub use http::SyncServerBridge;
 pub use http::{BridgeError, ServerBridgeBuilder};

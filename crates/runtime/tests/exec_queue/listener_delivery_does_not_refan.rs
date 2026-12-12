@@ -61,6 +61,7 @@ fn answered(trigger_is_listened_name: bool) -> (Option<f64>, bool) {
         .register_schema(schema(trigger_is_listened_name))
         .unwrap();
     let outcomes = kernel
+        .program_turn()
         .dispatch("Searcher", None, "SEARCH", orbital_core_base::value::Value::Null)
         .unwrap();
     let truncated = outcomes.iter().any(|(_, r)| !r.cascade_dropped.is_empty());

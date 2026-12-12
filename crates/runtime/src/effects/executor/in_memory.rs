@@ -122,7 +122,7 @@ impl FetchHandler for InMemoryPersistence {
         offset: Option<usize>,
         _include: Option<&Vec<String>>,
         ctx: &BindingContext,
-    ) -> Result<FetchPage, String> {
+    ) -> Result<FetchPage, FetchError> {
         let mut entities: Vec<Value> = {
             let store = self.data.read();
             let collection = store.get(entity_type);
@@ -137,16 +137,16 @@ impl FetchHandler for InMemoryPersistence {
                     .unwrap_or_default(),
             }
         };
-        let policy = if super::ProgramStepScope::active() {
-            None
-        } else {
-            self.entity_policies
-                .as_ref()
-                .and_then(|table| table.read().get(entity_type).and_then(|p| p.read.clone()))
+        let scope = match &self.entity_policies {
+            Some(table) => crate::entity_access::read_gate(table.read().get(entity_type), entity_type, crate::entity_access::ReadSite::of(ctx)),
+            None => crate::entity_access::ReadScope::Unscoped,
         };
+        if let crate::entity_access::ReadScope::Refused(message) = &scope {
+            return Err(FetchError::Denied(message.clone()));
+        }
         let total = scope_fetched_rows(
             &mut entities,
-            policy.as_ref(),
+            scope.policy(),
             filter,
             limit,
             offset,

@@ -18,7 +18,7 @@ use super::RuntimeKernel;
 use crate::effects::executor::SubstrateHandler;
 use orbital_core_base::agent_ports::{
     inputs_reads, plan_dispatch, plan_inputs, read_named_result, read_named_target,
-    readable_entities_of, AgentPortFailure, DispatchPlan, InputsReads,
+    store_sample_result, store_sample_target, AgentPortFailure, SampleMisfit, DispatchPlan, InputsReads,
 };
 use orbital_core_base::effect_types::{
     Effect, EffectOutcome, EffectResult, FetchDeliver, FetchEmit,
@@ -58,6 +58,23 @@ fn leaves_unresolved(
     }
 }
 
+/// `program/inputs`'s options without `session`, and the client session it names: its `state` read lists that session's
+/// instances (EXEC-DIST-9), so it needs `state`.
+pub(super) fn inputs_session(args: &[Value]) -> Result<(Vec<Value>, Option<String>), AgentPortFailure> {
+    let viewer = super::guests::session_option(args.first(), "program/inputs")?;
+    let Some(name) = viewer else {
+        return Ok((args.to_vec(), None));
+    };
+    let mut own = args.to_vec();
+    if let Some(Value::Object(options)) = own.first_mut() {
+        if !options.contains_key("state") {
+            return Err(AgentPortFailure::plain("program/inputs: session names whose instances the state read lists; it needs state"));
+        }
+        options.shift_remove("session");
+    }
+    Ok((own, Some(name)))
+}
+
 fn failure_result(effect: &Effect, failure: AgentPortFailure) -> EffectResult {
     let mut result = EffectResult::failed(effect.clone(), &failure.error);
     if !failure.errors.is_empty() {
@@ -69,20 +86,180 @@ fn failure_result(effect: &Effect, failure: AgentPortFailure) -> EffectResult {
 impl RuntimeKernel {
     /// The persisted entities of every registered program, once, in schema order.
     pub fn readable_entities(&self) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for schema in self.registry.schemas.read().values() {
-            for name in readable_entities_of(schema) {
-                if !out.contains(&name) {
-                    out.push(name);
-                }
-            }
+        self.program().readable_entities()
+    }
+
+    /// `program/inputs { stats }`'s `traits`: every trait holding an instance, by name, with its instance count, the
+    /// sessions they are held under, the entities they key and how many sit in each state, so a count that keeps climbing
+    /// names its trait and where its instances stopped.
+    pub(super) fn instances_by_trait(&self) -> Vec<Value> {
+        let mut names: Vec<String> = self.program().trait_definitions.keys().cloned().collect();
+        names.sort();
+        #[derive(Default)]
+        struct Held {
+            instances: usize,
+            sessions: std::collections::BTreeSet<String>,
+            entities: std::collections::BTreeSet<String>,
+            in_state: std::collections::BTreeMap<String, usize>,
         }
-        out
+        let mut held: std::collections::BTreeMap<String, Held> = std::collections::BTreeMap::new();
+        self.records.each(|process, record| {
+            for state in record.states.instances() {
+                let at = held.entry(state.trait_name.clone()).or_default();
+                at.instances += 1;
+                *at.in_state.entry(state.current_state.clone()).or_default() += 1;
+                at.sessions.insert(process.viewer_id().unwrap_or_default().to_string());
+                at.entities.insert(state.entity_id.clone().unwrap_or_default());
+            }
+        });
+        names
+            .into_iter()
+            .filter_map(|name| {
+                let held = held.remove(&name)?;
+                let mut row = ValueMap::default();
+                row.insert("trait".into(), Value::string(name));
+                row.insert("instances".into(), Value::Number(held.instances as f64));
+                row.insert("sessions".into(), Value::Number(held.sessions.len() as f64));
+                row.insert("entities".into(), Value::Number(held.entities.len() as f64));
+                let states: Vec<Value> = held
+                    .in_state
+                    .into_iter()
+                    .map(|(name, count)| {
+                        let mut at = ValueMap::default();
+                        at.insert("state".into(), Value::string(name));
+                        at.insert("instances".into(), Value::Number(count as f64));
+                        Value::object(at)
+                    })
+                    .collect();
+                row.insert("states".into(), Value::array(states));
+                Some(Value::object(row))
+            })
+            .collect()
+    }
+
+    /// The cells `store/sample` reads of this kernel's own store.
+    fn sample_cells(&self, effect: &Effect, args: &[Value], ctx: Option<&BindingContext>) -> EffectResult {
+        let sample = match store_sample_target(args, &self.readable_entities()) {
+            Ok(sample) => sample,
+            Err(failure) => return failure_result(effect, failure),
+        };
+        match self.effect_executor.sample_rows(&sample.entity, sample.limit, ctx) {
+            Ok(rows) => {
+                let misfits: Vec<SampleMisfit> = rows
+                    .iter()
+                    .filter_map(|row| {
+                        let reason = self.rows_misfit(&sample.entity, std::iter::once(row))?;
+                        let id = row.get_path("id").and_then(Value::as_str).unwrap_or_default().to_string();
+                        Some(SampleMisfit { id, reason })
+                    })
+                    .collect();
+                EffectResult::executed_with_value(effect.clone(), store_sample_result(&sample, &rows, &misfits))
+            }
+            Err(error) => EffectResult::failed(effect.clone(), &format!("store/sample: {error}")),
+        }
+    }
+
+    fn run_read_named(
+        &self,
+        effect: &Effect,
+        args: &[Value],
+        ctx: &BindingContext,
+    ) -> EffectResult {
+        let entity = match read_named_target(args, &self.readable_entities()) {
+            Ok(entity) => entity,
+            Err(failure) => return failure_result(effect, failure),
+        };
+        let fetch = Effect::Fetch {
+            entity_type: entity.clone(),
+            entity_name: None,
+            id: None,
+            filter: None,
+            limit: None,
+            offset: None,
+            order_by: None,
+            include: None,
+            deliver: FetchDeliver::Rows,
+            total: None,
+            nearest: None,
+            key: None,
+            emit: None,
+        };
+        let fetched = self.effect_executor.execute(&fetch, ctx);
+        match (&fetched.outcome, fetched.return_value) {
+            (EffectOutcome::Executed, Some(Value::Array(rows))) => {
+                EffectResult::executed_with_value(
+                    effect.clone(),
+                    read_named_result(&entity, rows.into_inner()),
+                )
+            }
+            (EffectOutcome::Executed, _) => EffectResult::failed(
+                effect.clone(),
+                &format!("persist/read-named: reading '{entity}' returned no rows"),
+            ),
+            (EffectOutcome::Failed, _) => EffectResult::failed(
+                effect.clone(),
+                &fetched
+                    .error
+                    .unwrap_or_else(|| format!("persist/read-named: reading '{entity}' failed")),
+            ),
+            (_, _) => EffectResult::failed(
+                effect.clone(),
+                &format!(
+                    "persist/read-named: '{entity}' cannot be read here: no store is configured"
+                ),
+            ),
+        }
+    }
+
+}
+
+impl crate::kernel::Turn<'_> {
+    /// `persist/read-named entity { guest, session? }`: the guest's rows under the guest's own `@read`, read as the
+    /// asking viewer (`@user` of the asking step, carried in its context) or as the client session `session` names (G-STD-451).
+    fn read_named_of_guest(&self, effect: &Effect, args: &[Value], handle: &Value, asker: &BindingContext) -> EffectResult {
+        let session = match self.guest(handle, "persist/read-named") {
+            Ok(session) => session,
+            Err(failure) => return failure_result(effect, failure),
+        };
+        let viewer = match super::guests::session_option(args.get(1), "persist/read-named") {
+            Ok(viewer) => viewer,
+            Err(failure) => return failure_result(effect, failure),
+        };
+        let guest = session.kernel.clone();
+        let user = match (&viewer, &*asker.user) {
+            (None, asking) if !matches!(asking, Value::Null) => asking.clone(),
+            _ => match guest.host_turn(viewer.as_deref()).session_user() {
+                Ok(user) => user,
+                Err(fault) => return EffectResult::failed(effect.clone(), &format!("persist/read-named: the guest's viewer could not be read: {}", fault.into_kernel())),
+            },
+        };
+        let mut ctx = BindingContext::new();
+        ctx.set_user(user);
+        guest.run_read_named(effect, args.get(..1).unwrap_or(&[]), &ctx)
+    }
+
+    /// `store/sample { entity, fields, limit, guest? }`: up to `limit` raw rows of the entity through the store (the guest's when
+    /// `guest` names one), the named fields of each as cells, with no policy and no row-shape check. Only a program-session step
+    /// may ask; a client is refused.
+    fn run_store_sample(&self, effect: &Effect, args: &[Value], ctx: &BindingContext) -> EffectResult {
+        if self.thread_session().is_some() {
+            return failure_result(
+                effect,
+                AgentPortFailure::plain("store/sample: only a program-session step may sample the store (not-program-session)"),
+            );
+        }
+        match super::guests::guest_option("store/sample", args) {
+            Some(handle) => match self.guest(handle, "store/sample") {
+                Ok(session) => session.kernel.sample_cells(effect, args, None),
+                Err(failure) => failure_result(effect, failure),
+            },
+            None => self.sample_cells(effect, args, Some(ctx)),
+        }
     }
 
     /// The orbital and trait whose step is running: the position a relative address resolves from.
     pub(super) fn caller_position(&self) -> (Option<String>, String) {
-        let (caller_trait, _) = self.step.step_site.read().clone().unwrap_or_default();
+        let (caller_trait, _) = self.scratch().step_site.read().clone().unwrap_or_default();
         let caller_orbital = self.emit_source(&caller_trait).orbital;
         (caller_orbital, caller_trait)
     }
@@ -153,6 +330,11 @@ impl RuntimeKernel {
             }
             "program/inputs" => {
                 let (caller_orbital, caller_trait) = self.caller_position();
+                let (resolved, viewer) = match inputs_session(&resolved) {
+                    Ok(taken) => taken,
+                    Err(failure) => return failure_result(effect, failure),
+                };
+                let _viewer = viewer.as_deref().map(|name| self.enter_session(name));
                 match plan_inputs(
                     &resolved,
                     &self.external_inputs(),
@@ -169,12 +351,16 @@ impl RuntimeKernel {
             }
             "program/tick" if super::guests::guest_option(name.as_str(), &resolved).is_some() => {
                 let handle = super::guests::guest_option(name.as_str(), &resolved).cloned().unwrap_or(Value::Null);
-                match self.tick_guest(&handle) {
+                match self.tick_guest(&resolved, &handle) {
                     Ok(answer) => EffectResult::executed_with_value(effect.clone(), answer),
                     Err(failure) => failure_result(effect, failure),
                 }
             }
-            "persist/read-named" => self.run_read_named(effect, &resolved, ctx),
+            "persist/read-named" => match super::guests::guest_option(name.as_str(), &resolved) {
+                Some(handle) => self.read_named_of_guest(effect, &resolved, handle, ctx),
+                None => self.run_read_named(effect, &resolved, ctx),
+            },
+            "store/sample" => self.run_store_sample(effect, &resolved, ctx),
             "program/self"
                 if orbital_core_base::runs_on::is_mounted_reflection(name, &resolved)
                     && super::guests::guest_option(name.as_str(), &resolved).is_some() =>
@@ -240,34 +426,14 @@ impl RuntimeKernel {
             let mut traits = Vec::new();
             for trait_name in &detail.traits {
                 // The instance table is a hash map: a trait's rows are answered in the order of their ids, never in table order.
-                let mut instances: Vec<(Option<String>, String)> = self
-                    .state_manager
-                    .read()
-                    .get_instances_for_trait(trait_name)
-                    .into_iter()
-                    .filter_map(|s| {
-                        Some((
-                            self.session_instance_id(s.entity_id.as_deref())?,
-                            s.current_state.clone(),
-                        ))
-                    })
-                    .collect();
+                let mut instances: Vec<(String, String)> = self.session_key().map(|session| self.records.instances_of(&session, trait_name)).unwrap_or_default();
                 instances.sort();
                 for (entity_id, state) in instances {
-                    let snapshot = self.snapshot_trait(trait_name, entity_id.as_deref());
-                    let entity = match (reads.frames, &entity_id) {
-                        (true, id) => self.step_frame(trait_name, id.as_deref().unwrap_or(crate::process_result::RUNTIME_SINGLETON)).to_value(),
-                        (false, _) => snapshot.entity,
-                    };
+                    let snapshot = self.snapshot_trait(trait_name, Some(entity_id.as_str()));
+                    let entity = if reads.frames { self.step_frame(trait_name, &entity_id).to_value() } else { snapshot.entity };
                     let mut row = ValueMap::default();
                     row.insert("trait".into(), Value::string(trait_name.clone()));
-                    row.insert(
-                        "entityId".into(),
-                        Value::string(entity_id.map_or_else(
-                            || "singleton".to_string(),
-                            |id| crate::process_result::public_entity_id(&id).to_string(),
-                        )),
-                    );
+                    row.insert("entityId".into(), Value::string(crate::process_result::public_entity_id(&entity_id).to_string()));
                     row.insert("state".into(), Value::string(state));
                     row.insert("entity".into(), entity);
                     traits.push(Value::object(row));
@@ -290,10 +456,7 @@ impl RuntimeKernel {
                 let mut row = ValueMap::default();
                 row.insert("owner".into(), Value::string(owner));
                 row.insert("entries".into(), Value::Number(t.entries as f64));
-                row.insert("waits".into(), Value::Number(t.waits as f64));
-                row.insert("waitedMs".into(), Value::Number(t.waited_ns as f64 / 1e6));
                 row.insert("heldMs".into(), Value::Number(t.held_ns as f64 / 1e6));
-                row.insert("parkedMs".into(), Value::Number(t.parked_ns as f64 / 1e6));
                 Value::object(row)
             });
             answer.insert("turns".into(), Value::array(turns.collect::<Vec<_>>()));
@@ -307,6 +470,7 @@ impl RuntimeKernel {
                 Value::object(row)
             });
             answer.insert("steps".into(), Value::array(steps.collect::<Vec<_>>()));
+            answer.insert("tables".into(), self.tables_fact());
         }
         if reads.stats {
             let stats = self.stats();
@@ -321,7 +485,7 @@ impl RuntimeKernel {
             }
             let held = self.held_bytes();
             let mut tables = ValueMap::default();
-            for (name, bytes) in [("rows", held.rows), ("frames", held.frames), ("guests", held.guests), ("arenas", held.arenas)] {
+            for (name, bytes) in [("rows", held.rows), ("frames", held.frames), ("program", held.program), ("guests", held.guests), ("arenas", held.arenas), ("resolvedCacheBytes", held.host)] {
                 tables.insert(name.to_string().into(), Value::Number(bytes as f64));
             }
             counters.insert("heldBytes".to_string().into(), Value::object(tables));
@@ -332,7 +496,7 @@ impl RuntimeKernel {
             let mut ask = ValueMap::default();
             ask.insert("trace".into(), Value::Number(steps as f64));
             let trace = self
-                .io
+                .step_io()
                 .run("program/inputs", &[Value::object(ask)])
                 .map_err(|failure| AgentPortFailure {
                     error: failure.message,
@@ -343,122 +507,28 @@ impl RuntimeKernel {
         Ok(Value::Object(answer))
     }
 
-    /// `program/inputs { stats }`'s `traits`: every trait holding an instance, by name, with its instance count, the
-    /// sessions they are held under, the entities they key and how many sit in each state, so a count that keeps climbing
-    /// names its trait and where its instances stopped.
-    fn instances_by_trait(&self) -> Vec<Value> {
-        let mut names: Vec<String> = self.registry.trait_definitions.read().keys().cloned().collect();
-        names.sort();
-        let manager = self.state_manager.read();
-        names
-            .into_iter()
-            .filter_map(|name| {
-                let held = manager.get_instances_for_trait(&name);
-                if held.is_empty() {
-                    return None;
-                }
-                let mut sessions = std::collections::BTreeSet::new();
-                let mut entities = std::collections::BTreeSet::new();
-                let mut in_state: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
-                for state in &held {
-                    *in_state.entry(state.current_state.as_str()).or_default() += 1;
-                    let key = state.entity_id.as_deref().unwrap_or_default();
-                    let (entity, session) = key.split_once(super::dispatch_scope::SESSION_SEPARATOR).unwrap_or((key, ""));
-                    sessions.insert(session.to_string());
-                    entities.insert(entity.to_string());
-                }
-                let mut row = ValueMap::default();
-                row.insert("trait".into(), Value::string(name));
-                row.insert("instances".into(), Value::Number(held.len() as f64));
-                row.insert("sessions".into(), Value::Number(sessions.len() as f64));
-                row.insert("entities".into(), Value::Number(entities.len() as f64));
-                let states: Vec<Value> = in_state
-                    .into_iter()
-                    .map(|(name, count)| {
-                        let mut at = ValueMap::default();
-                        at.insert("state".into(), Value::string(name.to_string()));
-                        at.insert("instances".into(), Value::Number(count as f64));
-                        Value::object(at)
-                    })
-                    .collect();
-                row.insert("states".into(), Value::array(states));
-                Some(Value::object(row))
-            })
-            .collect()
-    }
-
     /// `program/self`: the resolved program the calling orbital belongs to, as a value.
     fn running_program(&self) -> Result<Value, String> {
         let (caller_orbital, _) = self.caller_position();
         let orbital = caller_orbital.ok_or("program/self: no orbital is running")?;
+        let program = self.program();
         let (key, schema) = {
-            let schemas = self.registry.schemas.read();
-            schemas
+            program
+                .schemas
                 .iter()
                 .find(|(_, schema)| schema.orbitals.iter().any(|o| o.name == orbital))
                 .map(|(key, schema)| (key.clone(), std::sync::Arc::clone(schema)))
                 .ok_or_else(|| format!("program/self: '{orbital}' belongs to no registered program"))?
         };
-        if let Some((held, value)) = self.registry.program_values.read().get(&key) {
+        if let Some((held, value)) = program.program_values.read().get(&key) {
             if std::sync::Arc::ptr_eq(held, &schema) {
                 return Ok(value.clone());
             }
         }
         let value = orbital_core_base::value_serialize::to_value(schema.as_ref())
             .map_err(|e| format!("program/self: the program does not serialize: {e}"))?;
-        self.registry.program_values.write().insert(key, (schema, value.clone()));
+        program.program_values.write().insert(key, (schema, value.clone()));
         Ok(value)
-    }
-
-    fn run_read_named(
-        &self,
-        effect: &Effect,
-        args: &[Value],
-        ctx: &BindingContext,
-    ) -> EffectResult {
-        let entity = match read_named_target(args, &self.readable_entities()) {
-            Ok(entity) => entity,
-            Err(failure) => return failure_result(effect, failure),
-        };
-        let fetch = Effect::Fetch {
-            entity_type: entity.clone(),
-            id: None,
-            filter: None,
-            limit: None,
-            offset: None,
-            order_by: None,
-            include: None,
-            deliver: FetchDeliver::Rows,
-            total: None,
-            nearest: None,
-            key: None,
-            emit: None,
-        };
-        let fetched = self.effect_executor.execute(&fetch, ctx);
-        match (&fetched.outcome, fetched.return_value) {
-            (EffectOutcome::Executed, Some(Value::Array(rows))) => {
-                EffectResult::executed_with_value(
-                    effect.clone(),
-                    read_named_result(&entity, rows.into_inner()),
-                )
-            }
-            (EffectOutcome::Executed, _) => EffectResult::failed(
-                effect.clone(),
-                &format!("persist/read-named: reading '{entity}' returned no rows"),
-            ),
-            (EffectOutcome::Failed, _) => EffectResult::failed(
-                effect.clone(),
-                &fetched
-                    .error
-                    .unwrap_or_else(|| format!("persist/read-named: reading '{entity}' failed")),
-            ),
-            (_, _) => EffectResult::failed(
-                effect.clone(),
-                &format!(
-                    "persist/read-named: '{entity}' cannot be read here: no store is configured"
-                ),
-            ),
-        }
     }
 
     fn run_dispatch(&self, effect: &Effect, args: &[Value]) -> EffectResult {
@@ -474,13 +544,12 @@ impl RuntimeKernel {
             DispatchPlan::Refused(answer) => {
                 return EffectResult::executed_with_value(effect.clone(), answer)
             }
-            DispatchPlan::Dispatch { input, payload } => vec![
-                Value::string(format!(
-                    "{}.{}.{}",
-                    input.orbital, input.trait_name, input.event
-                )),
-                payload,
-            ],
+            DispatchPlan::Dispatch { input, payload } => {
+                vec![
+                    Value::string(format!("{}.{}.{}", input.orbital, input.trait_name, input.event)),
+                    payload,
+                ]
+            }
             DispatchPlan::Request { payload, options } => {
                 vec![
                     args.first().cloned().unwrap_or(Value::Null),
@@ -500,10 +569,10 @@ impl RuntimeKernel {
                 vec![Value::object(orbital_core_base::agent_ports::inbound_ask_of(name, body, headers, client_id))]
             }
         };
-        match self
-            .io
+        let io = self.step_io();
+        match io
             .run("program/dispatch", &ask)
-            .and_then(|answer| crate::agent_ports::program_answer("program/dispatch", &ask, answer))
+            .and_then(|answer| if io.call_deferred() { Ok(answer) } else { crate::agent_ports::program_answer("program/dispatch", &ask, answer) })
         {
             Ok(answer) => EffectResult::executed_with_value(effect.clone(), answer),
             Err(failure) => failure_result(
@@ -517,7 +586,7 @@ impl RuntimeKernel {
     }
 }
 
-/// An agent-port effect's declared completion: `emit.success` carries `{ result }` (the one writing both paths share),
+/// An agent-port effect's declared completion: `emit.success` carries the answer (the one writing both paths share),
 /// `emit.failure` `{ error, errors? }`.
 pub(super) fn agent_port_completion_emit(
     emit: &FetchEmit,
@@ -526,26 +595,13 @@ pub(super) fn agent_port_completion_emit(
 ) -> Option<EffectResult> {
     match &result.outcome {
         EffectOutcome::Executed => {
-            let op = match &result.effect {
-                Effect::Custom { name, .. } => name.as_str(),
-                _ => "",
-            };
             let value = result.return_value.clone().unwrap_or(Value::Null);
             Some(EffectResult::executed(Effect::Emit {
                 event: emit.success.clone()?,
-                payload: super::with_key(crate::agent_ports::completion_result(op, value), key),
+                payload: super::keyed(crate::resumable::CompletionKind::Substrate, false, value, key),
             }))
         }
-        EffectOutcome::Failed => super::substrate_completion_emit(emit, result, key).map(|mut done| {
-            let kind = match &result.return_value {
-                Some(Value::Array(issues)) => crate::agent_ports::guest_failure_kind(issues),
-                _ => None,
-            };
-            if let (Effect::Emit { payload: Value::Object(fields), .. }, Some(kind)) = (&mut done.effect, kind) {
-                fields.insert("kind".into(), kind);
-            }
-            done
-        }),
+        EffectOutcome::Failed => super::substrate_completion_emit(emit, result, key),
         EffectOutcome::NoOp(_) | EffectOutcome::Delegated(_) | EffectOutcome::HostAsked => None,
     }
 }

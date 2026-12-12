@@ -8,12 +8,10 @@ use orbital_core_base::bus_event::ServerEffectCode;
 use orbital_core_base::runs_on::{runs_on, RunsOn};
 use orbital_core_base::effect_types::{call_key_text, Effect, EffectResult, FetchDeliver, LogLevel, PersistOperation, RuntimeEnvironment};
 use orbital_core_base::value::ValueMap;
-use orbital_core_eval::evaluator::context::BindingContext;
+use orbital_core_eval::evaluator::context::{BindingContext, StepLedgerRef};
 use orbital_core_eval::evaluator::Evaluator;
 use orbital_core_base::value::Value;
-use orbital_core_base::events::types::Event;
-use orbital_core_base::events::bus::SharedEventBus;
-use crate::entity_access::{apply_derived, changed_fields, changes_only_server_fields, check_field_updates, check_mutation_access, missing_required_fields, scope_fetched_rows, EntityAccessTable};
+use crate::entity_access::{scope_fetched_rows, EntityAccessTable};
 use crate::row_query::{compare_rows, compile_predicate, default_row_order, lower_object_filter, PredicateRole, RowWriteBatch, RowWriteFailureMode, RowWriteOp, RowWriteOutcome};
 use orbital_core_base::row_set::{nearest_rows, RowDirection, RowNearest, RowOrder, RowPredicate, RowSetRef, RowTotalMode};
 use orbital_core_base::schema::sexpr::SExpression;
@@ -44,6 +42,13 @@ pub trait PersistenceHandler: Send + Sync {
     fn delete(&self, entity_type: &str, id: &str) -> Result<(), String>;
     /// List all entities of a type (for fetch without ID)
     fn list(&self, entity_type: &str) -> Result<Vec<Value>, String>;
+    /// At most `limit` rows of `entity_type` exactly as the store holds them: no policy, no row-shape check, no order. The
+    /// default lists the table and keeps the first `limit`; a store that can read no more than `limit` rows overrides it.
+    fn sample(&self, entity_type: &str, limit: usize) -> Result<Vec<Value>, String> {
+        let mut rows = self.list(entity_type)?;
+        rows.truncate(limit);
+        Ok(rows)
+    }
     /// One conditional write: the row is tested against the op's guard (on its pre-image) and written in one
     /// step. `None` = this store cannot, and nothing was written; the caller takes the read-then-write path.
     fn write_where(&self, _op: &RowWriteOp) -> Option<Result<RowWriteOutcome, String>> {
@@ -57,6 +62,38 @@ pub trait PersistenceHandler: Send + Sync {
     /// Whether the step in flight is awaiting host I/O (a replay divergence is not): an `Err` it just returned is "no answer yet", not a failure.
     fn suspended(&self) -> bool {
         false
+    }
+    /// This handler as the step `step` names it sees the host: the handler an effect of that step runs through. `None`
+    /// when the handler asks the host for nothing.
+    fn in_step(&self, _step: &dyn StepLedgerRef) -> Option<Arc<dyn PersistenceHandler>> {
+        None
+    }
+    /// `ctx` with `@held` bound for the access `directives` of a write (`entity_access::bind_held`). A handler that holds
+    /// no store of memberships leaves the binding unresolved, so a directive naming `@held` refuses.
+    fn bind_held<'a>(&self, _directives: &[&Value], ctx: &'a BindingContext) -> std::borrow::Cow<'a, BindingContext> {
+        std::borrow::Cow::Borrowed(ctx)
+    }
+}
+
+/// Why a fetch did not answer. `Denied` is a read the declared access refuses (EXEC-FETCH-3: the failure completion
+/// carries `code`); `Failed` is any other failure and carries no code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchError {
+    Denied(String),
+    Failed(String),
+}
+
+impl From<String> for FetchError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl std::fmt::Display for FetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Denied(message) | Self::Failed(message) => f.write_str(message),
+        }
     }
 }
 
@@ -92,7 +129,7 @@ pub trait FetchHandler: Send + Sync {
         offset: Option<usize>,
         include: Option<&Vec<String>>,
         ctx: &BindingContext,
-    ) -> Result<FetchPage, String>;
+    ) -> Result<FetchPage, FetchError>;
 
     /// `fetch` with an `orderBy`: the page is the window of the matches ordered by `order` (ties by `id`
     /// ascending; with no `order`, by `createdAt` then `id`, EXEC-FETCH-1). The default fetches every match and orders them here; a handler that can order where the
@@ -110,11 +147,11 @@ pub trait FetchHandler: Send + Sync {
         total: RowTotalMode,
         nearest: Option<&RowNearest>,
         ctx: &BindingContext,
-    ) -> Result<FetchPage, String> {
+    ) -> Result<FetchPage, FetchError> {
         let _ = total;
         if let Some(nearest) = nearest {
             let page = self.fetch(entity_type, id, filter, None, None, include, ctx)?;
-            let rows = nearest_rows(page.rows.into_iter().map(Arc::new).collect(), nearest)?;
+            let rows = nearest_rows(page.rows.into_iter().map(Arc::new).collect(), nearest).map_err(FetchError::Failed)?;
             let rows: Vec<Value> = rows.iter().map(|row| (**row).clone()).collect();
             return Ok(FetchPage { total: rows.len(), rows });
         }
@@ -149,14 +186,18 @@ pub trait FetchHandler: Send + Sync {
         _total: RowTotalMode,
         _nearest: Option<&RowNearest>,
         _ctx: &BindingContext,
-    ) -> Result<RowSetRef, String> {
-        Err(format!(
+    ) -> Result<RowSetRef, FetchError> {
+        Err(FetchError::Failed(format!(
             "{entity_type}: this fetch handler cannot deliver rows by reference"
-        ))
+        )))
     }
     /// Whether the step in flight is awaiting host I/O (a replay divergence is not): an `Err` it just returned is "no answer yet", not a failure.
     fn suspended(&self) -> bool {
         false
+    }
+    /// This handler as the step `step` names it sees the host ([`PersistenceHandler::in_step`]).
+    fn in_step(&self, _step: &dyn StepLedgerRef) -> Option<Arc<dyn FetchHandler>> {
+        None
     }
 }
 
@@ -215,6 +256,17 @@ pub trait ServiceHandler: Send + Sync {
     /// Abort the in-flight call started with `key`. A call that already
     /// finished (or never started) is not an error.
     fn cancel(&self, key: &str) -> Result<(), String>;
+
+    /// Whether this handler only marks that the host answers calls itself (through `Progress::Await`): the kernel never
+    /// answers a call with it.
+    fn answered_by_host(&self) -> bool {
+        false
+    }
+
+    /// This handler as the step `step` names it sees the host ([`PersistenceHandler::in_step`]).
+    fn in_step(&self, _step: &dyn StepLedgerRef) -> Option<Arc<dyn ServiceHandler>> {
+        None
+    }
 }
 
 /// A substrate operator's failure: the message, plus any structured issues (a program's
@@ -232,36 +284,28 @@ pub trait SubstrateHandler: Send + Sync {
     /// Run one op with its positional arguments (the trailing `{ emit }` already split off).
     fn run(&self, op: &str, args: &[Value]) -> Result<Value, SubstrateFailure>;
 
+    /// [`Self::run`] for the step `asker` names: a host that answers by stepping the kernel again steps as it.
+    fn run_as(&self, _asker: &crate::resumable::Asker, op: &str, args: &[Value]) -> Result<Value, SubstrateFailure> {
+        self.run(op, args)
+    }
+
     /// The resolved program at the absolute `path`, and each lazy program it resolved under the file (`orbRef`) its
     /// lazy page names: what `program/open { path }` opens, typed, so a host builds no value of the program between
     /// the file and the kernel. A handler that reads no programs refuses.
     fn resolved_program(&self, path: &str) -> Result<(orbital_core_base::schema::OrbitalSchema, HashMap<String, orbital_core_base::schema::OrbitalSchema>), SubstrateFailure> {
         Err(SubstrateFailure { message: format!("program/open: this host's program port reads no program, so not {path}"), errors: Vec::new() })
     }
-}
 
-/// Handler for UI rendering (client-only)
-pub trait RenderHandler: Send + Sync {
-    fn render(&self, slot: &str, content: &Value) -> Result<(), String>;
-    fn clear(&self, slot: &str) -> Result<(), String>;
-}
-
-/// Handler for navigation (client-only)
-pub trait NavigationHandler: Send + Sync {
-    fn navigate(&self, path: &str, params: Option<&ValueMap>) -> Result<(), String>;
-
-    /// Pop the navigation stack and return to the previous entry. Hosts
-    /// without a stack (headless verify harnesses) keep the default noop-ish
-    /// error, which the executor reports as a noop rather than a failure.
-    fn navigate_back(&self) -> Result<(), String> {
-        Err("no navigation stack".to_string())
+    /// This handler as the step `step` names it sees the host ([`PersistenceHandler::in_step`]).
+    fn in_step(&self, _step: &dyn StepLedgerRef) -> Option<Arc<dyn SubstrateHandler>> {
+        None
     }
-}
 
-/// Handler for game entities (client/game only)
-pub trait GameEntityHandler: Send + Sync {
-    fn spawn(&self, entity_type: &str, props: &Value) -> Result<String, String>;
-    fn despawn(&self, entity_id: &str) -> Result<(), String>;
+    /// The bytes this host keeps for the programs it serves outside any kernel (its reopen cache), reported with the
+    /// kernel's held bytes (EXEC-COST-2).
+    fn held_bytes(&self) -> u64 {
+        0
+    }
 }
 
 /// Handler for streaming fetch operations (server-only).
@@ -296,12 +340,10 @@ pub trait EffectDelegate: Send + Sync {
 
 
 /// Effect executor with environment-aware routing
+#[derive(Clone)]
 pub struct EffectExecutor {
     /// Current runtime environment
     environment: RuntimeEnvironment,
-
-    /// Event bus for emit effects
-    event_bus: Option<SharedEventBus>,
 
     /// Persistence handler
     persistence: Option<Arc<dyn PersistenceHandler>>,
@@ -316,15 +358,6 @@ pub struct EffectExecutor {
     call_canceller: Option<Arc<dyn ServiceHandler>>,
     substrate_handler: Option<Arc<dyn SubstrateHandler>>,
 
-    /// Render handler (client-only)
-    render_handler: Option<Arc<dyn RenderHandler>>,
-
-    /// Navigation handler (client-only)
-    navigation_handler: Option<Arc<dyn NavigationHandler>>,
-
-    /// Game entity handler (client/game only)
-    game_handler: Option<Arc<dyn GameEntityHandler>>,
-
     /// Streaming fetch handler (server-only)
     stream_fetch_handler: Option<Arc<dyn StreamFetchHandler>>,
 
@@ -335,7 +368,7 @@ pub struct EffectExecutor {
     /// entity name. Checked in `do_persist` before every mutation — the
     /// un-bypassable twin of the read-side policy `FetchHandler`s apply via
     /// `apply_read_access`. `None` when no kernel has wired a schema yet.
-    entity_policies: Option<Arc<RwLock<Arc<EntityAccessTable>>>>,
+    entity_policies: Option<crate::kernel::program_snapshot::TableView<EntityAccessTable>>,
 
     /// The dispatch mode of a registered trait by name: what places a trace subscription (EXEC-DIST-14).
     trait_modes: Option<Arc<TraitModes>>,
@@ -344,7 +377,12 @@ pub struct EffectExecutor {
     /// This kernel stands in for a browser that is not there (a guest session): its client host asks are listed for
     /// the opener's viewer to answer, as a browser kernel lists them for its host (EXEC-ENDPOINT-3a).
     asks_viewer: Arc<std::sync::atomic::AtomicBool>,
+    /// Checks a `host/ask` call's resolved arguments against the host contracts the program's std declares.
+    host_contracts: Option<Arc<HostContractCheck>>,
 }
+
+/// The kernel's check of one generic host ask: the contract's declared reply (JSON text), or the refusal's wording.
+pub type HostContractCheck = dyn Fn(&[orbital_core_base::value::Value]) -> Result<String, String> + Send + Sync;
 
 /// The dispatch mode of the registered trait a name names; `None` when no such trait is registered.
 pub type TraitModes = dyn Fn(&str) -> Option<orbital_core_base::dispatch_mode::DispatchMode> + Send + Sync;
@@ -360,7 +398,6 @@ impl std::fmt::Debug for EffectExecutor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EffectExecutor")
             .field("environment", &self.environment)
-            .field("has_event_bus", &self.event_bus.is_some())
             .field("has_persistence", &self.persistence.is_some())
             .field("has_fetch_handler", &self.fetch_handler.is_some())
             .finish()
@@ -378,7 +415,6 @@ mod persist_types;
 use in_memory::*;
 use persist_types::*;
 pub use in_memory::InMemoryPersistence;
-pub(crate) use persist::{ProgramStepScope, SeedWriteScope};
 pub(crate) use persist_types::page_ordered_rows;
 
 #[cfg(test)]

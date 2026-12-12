@@ -302,7 +302,7 @@ fn test_not() {
     let err = eval_err(r#"["not", 0]"#);
     assert_eq!(
         err,
-        "Evaluation error: Type mismatch: expected boolean, got number"
+        "Evaluation error: Type mismatch: expected boolean, got int"
     );
 }
 
@@ -582,7 +582,7 @@ fn json_parse_invalid_text_is_null_a_non_string_input_null_included_is_a_type_er
     assert!(eval_err(r#"["as", 1, ["list"]]"#).contains("expected a type name (string literal)"));
     assert_eq!(
         eval_err(r#"["json/parse", 42, "Row"]"#),
-        "Evaluation error: Type mismatch: expected string, got number"
+        "Evaluation error: Type mismatch: expected string, got int"
     );
     assert_eq!(
         eval_err(r#"["json/parse", [1, 2], "Row"]"#),
@@ -2954,7 +2954,7 @@ fn control_group_by_a_key_function_still_works() {
     assert_eq!(groups.len(), 2);
     assert!(
         eval_err(r#"["array/groupBy", [1, 2, 3, 4], ["fn", "n", ["%", "@n", 2]]]"#)
-            .contains("expected string, got number"),
+            .contains("expected string, got int"),
         "a key function returns text"
     );
 }
@@ -3195,7 +3195,7 @@ fn str_collate_orders_by_the_root_collation() {
     assert!(eval_err(r#"["str/collate", null, "a"]"#).contains("Type mismatch"));
     let mistyped = eval_err(r#"["str/collate", 1, "a"]"#);
     assert!(
-        mistyped.contains("string") && mistyped.contains("number"),
+        mistyped.contains("string") && mistyped.contains("int"),
         "{mistyped}"
     );
     eval_err(r#"["str/collate", "a"]"#);
@@ -3691,6 +3691,148 @@ fn row_matches_decides_a_typed_predicate() {
             .contains("not a RowPredicate"),
         "a value that is not a RowPredicate is an error"
     );
+}
+
+fn store_entity(fields: serde_json::Value) -> serde_json::Value {
+    store_entity_as("persistent", fields)
+}
+
+fn store_entity_as(persistence: &str, fields: serde_json::Value) -> serde_json::Value {
+    let entity = serde_json::json!({ "name": "Leave", "persistence": persistence, "fields": fields });
+    let program = serde_json::json!({
+        "name": "app",
+        "orbitals": [{ "name": "LeaveOrbital", "entity": entity, "traits": [] }]
+    });
+    serde_json::Value::String(program.to_string())
+}
+
+fn row_fits(stored: serde_json::Value, declared: serde_json::Value) -> serde_json::Value {
+    let ctx = crate::evaluator::context::BindingContextBuilder::new()
+        .payload(json_value(serde_json::json!({ "stored": stored, "declared": declared })))
+        .build();
+    orbital_core_base::json_value::value_to_json(&eval_with_ctx(
+        r#"["row/fits", "@payload.stored", "@payload.declared"]"#,
+        &ctx,
+    ))
+}
+
+#[test]
+fn row_fits_accepts_a_declaration_the_stored_rows_still_fit() {
+    let stored = store_entity(serde_json::json!([
+        { "name": "id", "type": "string", "required": true },
+        { "name": "startDate", "type": "datetime", "required": true },
+        { "name": "note", "type": "string" }
+    ]));
+    let declared = store_entity(serde_json::json!([
+        { "name": "id", "type": "string", "required": true },
+        { "name": "startDate", "type": "datetime", "required": true },
+        { "name": "note", "type": "string" },
+        { "name": "reason", "type": "string" }
+    ]));
+    assert_eq!(row_fits(stored, declared), serde_json::json!({ "fits": true, "misfits": [], "changed": [] }));
+}
+
+#[test]
+fn row_fits_names_a_removed_required_field() {
+    let stored = store_entity(serde_json::json!([
+        { "name": "id", "type": "string", "required": true },
+        { "name": "startDate", "type": "datetime", "required": true }
+    ]));
+    let declared = store_entity(serde_json::json!([{ "name": "id", "type": "string", "required": true }]));
+    let answer = row_fits(stored, declared);
+    assert_eq!(answer["fits"], serde_json::json!(false));
+    assert_eq!(answer["misfits"][0]["entity"], serde_json::json!("Leave"));
+    assert_eq!(answer["misfits"][0]["field"], serde_json::json!("startDate"));
+    assert_eq!(answer["misfits"][0]["reason"], serde_json::json!("removed"));
+    assert_eq!(answer["misfits"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn row_fits_names_a_retyped_field() {
+    let stored = store_entity(serde_json::json!([
+        { "name": "id", "type": "string", "required": true },
+        { "name": "startDate", "type": "datetime", "required": true }
+    ]));
+    let declared = store_entity(serde_json::json!([
+        { "name": "id", "type": "string", "required": true },
+        { "name": "startDate", "type": "date", "required": true }
+    ]));
+    let answer = row_fits(stored, declared);
+    assert_eq!(answer["fits"], serde_json::json!(false));
+    assert_eq!(answer["misfits"][0]["field"], serde_json::json!("startDate"));
+    assert_eq!(answer["misfits"][0]["reason"], serde_json::json!("retyped"));
+}
+
+#[test]
+fn row_fits_names_a_new_required_field_with_no_default() {
+    let stored = store_entity(serde_json::json!([{ "name": "id", "type": "string", "required": true }]));
+    let declared = store_entity(serde_json::json!([
+        { "name": "id", "type": "string", "required": true },
+        { "name": "owner", "type": "string", "required": true }
+    ]));
+    let answer = row_fits(stored, declared);
+    assert_eq!(answer["misfits"][0]["field"], serde_json::json!("owner"));
+    assert_eq!(answer["misfits"][0]["reason"], serde_json::json!("added"));
+}
+
+#[test]
+fn control_row_fits_accepts_a_safe_widening() {
+    let stored = store_entity(serde_json::json!([{ "name": "count", "type": "int", "required": true }]));
+    let declared = store_entity(serde_json::json!([{ "name": "count", "type": "number", "required": true }]));
+    assert_eq!(
+        row_fits(stored, declared),
+        serde_json::json!({ "fits": true, "misfits": [], "changed": [{
+            "entity": "Leave", "field": "count",
+            "from": "{\"name\":\"count\",\"type\":\"int\",\"required\":true}",
+            "to": "{\"name\":\"count\",\"type\":\"number\",\"required\":true}"
+        }] })
+    );
+}
+
+#[test]
+fn control_row_fits_leaves_runtime_entities_and_a_removed_optional_field_alone() {
+    let stored = store_entity(serde_json::json!([
+        { "name": "id", "type": "string", "required": true },
+        { "name": "note", "type": "string" }
+    ]));
+    let dropped_optional = store_entity(serde_json::json!([{ "name": "id", "type": "string", "required": true }]));
+    assert_eq!(
+        row_fits(stored, dropped_optional),
+        serde_json::json!({ "fits": true, "misfits": [], "changed": [] })
+    );
+    let runtime = |fields: serde_json::Value| store_entity_as("runtime", fields);
+    assert_eq!(
+        row_fits(
+            runtime(serde_json::json!([{ "name": "startDate", "type": "datetime", "required": true }])),
+            runtime(serde_json::json!([{ "name": "startDate", "type": "date", "required": true }]))
+        ),
+        serde_json::json!({ "fits": true, "misfits": [], "changed": [] })
+    );
+}
+
+#[test]
+fn row_fits_lists_every_persistent_field_whose_type_or_values_changed_misfit_or_not() {
+    let stored = store_entity(serde_json::json!([
+        { "name": "id", "type": "string", "required": true },
+        { "name": "days", "type": "int" },
+        { "name": "kind", "type": "enum", "values": ["a", "b"] },
+        { "name": "note", "type": "string" }
+    ]));
+    let declared = store_entity(serde_json::json!([
+        { "name": "id", "type": "string", "required": true },
+        { "name": "days", "type": "number" },
+        { "name": "kind", "type": "enum", "values": ["a"] },
+        { "name": "note", "type": "string" }
+    ]));
+    let answer = row_fits(stored, declared);
+    let changed: Vec<(String, String)> = answer["changed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["entity"].as_str().unwrap().to_string(), c["field"].as_str().unwrap().to_string()))
+        .collect();
+    assert_eq!(changed, vec![("Leave".to_string(), "days".to_string()), ("Leave".to_string(), "kind".to_string())]);
+    assert_eq!(answer["fits"], serde_json::json!(false), "the narrowed enum is a misfit, the widening int is only a change: {answer}");
 }
 
 #[test]
@@ -4308,7 +4450,7 @@ fn int_arithmetic_stays_int_and_an_overflow_is_an_error_never_a_wrap() {
     assert!(matches!(eval_with_ctx(r#"["+", "@a", "@b"]"#, &ctx), Value::Int(n) if n == (1 << 60) + 2));
     assert!(matches!(eval_with_ctx(r#"["-", "@a", "@b"]"#, &ctx), Value::Int(n) if n == (1 << 60) - 2));
     assert!(matches!(eval_with_ctx(r#"["*", "@b", "@b"]"#, &ctx), Value::Int(4)));
-    assert!(matches!(eval_with_ctx(r#"["%", "@b", 7]"#, &ctx), Value::Number(n) if n == 2.0), "control: an int with a number literal is a number");
+    assert!(matches!(eval_with_ctx(r#"["%", "@b", 7]"#, &ctx), Value::Int(2)), "an int with a whole literal is an int");
     assert!(matches!(eval_with_ctx(r#"["%", "@max", "@b"]"#, &ctx), Value::Int(1)));
     assert!(matches!(eval_with_ctx(r#"["-", "@b"]"#, &ctx), Value::Int(-2)));
     assert!(matches!(eval_with_ctx(r#"["math/abs", ["-", "@b"]]"#, &ctx), Value::Int(2)));

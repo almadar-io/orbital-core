@@ -7,15 +7,15 @@ use orbital_core_base::value::Value;
 use orbital_core_runtime::kernel::{KernelError, RuntimeKernel};
 use serde_json::{json, Value as Json};
 
-fn kernel(sent: Json) -> RuntimeKernel {
+fn kernel(sent: Json) -> std::sync::Arc<RuntimeKernel> {
     kernel_declaring(sent, json!([{ "event": "PING", "payloadSchema": [{ "name": "n", "type": "number" }] }]))
 }
 
-fn kernel_declaring(sent: Json, emits: Json) -> RuntimeKernel {
+fn kernel_declaring(sent: Json, emits: Json) -> std::sync::Arc<RuntimeKernel> {
     kernel_with_types(sent, emits, json!({}))
 }
 
-fn kernel_with_types(sent: Json, emits: Json, types: Json) -> RuntimeKernel {
+fn kernel_with_types(sent: Json, emits: Json, types: Json) -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -42,7 +42,7 @@ fn kernel_with_types(sent: Json, emits: Json, types: Json) -> RuntimeKernel {
 
 #[test]
 fn an_emit_that_contradicts_its_emitters_declaration_refuses_the_dispatch() {
-    let refused = kernel(json!({ "n": "one" })).dispatch("Sender", None, "GO", Value::Null);
+    let refused = kernel(json!({ "n": "one" })).program_turn().dispatch("Sender", None, "GO", Value::Null);
     assert!(
         matches!(&refused, Err(KernelError::PayloadInvalid(m)) if m.contains("Sender emitted") && m.contains("PING")),
         "{refused:?}"
@@ -51,7 +51,7 @@ fn an_emit_that_contradicts_its_emitters_declaration_refuses_the_dispatch() {
 
 #[test]
 fn an_emit_whose_payload_fails_to_evaluate_reports_that_failure_not_a_check_of_the_unevaluated_expression() {
-    let outcomes = kernel(json!({ "n": ["+", 1, "x"] })).dispatch("Sender", None, "GO", Value::Null);
+    let outcomes = kernel(json!({ "n": ["+", 1, "x"] })).program_turn().dispatch("Sender", None, "GO", Value::Null);
     let outcomes = outcomes.unwrap_or_else(|e| panic!("the dispatch must carry the evaluation failure, got {e:?}"));
     let failed = outcomes
         .iter()
@@ -62,14 +62,14 @@ fn an_emit_whose_payload_fails_to_evaluate_reports_that_failure_not_a_check_of_t
 
 #[test]
 fn a_listeners_narrower_view_is_not_checked_at_delivery() {
-    let outcomes = kernel_declaring(json!({ "n": "one" }), json!([])).dispatch("Sender", None, "GO", Value::Null).unwrap();
+    let outcomes = kernel_declaring(json!({ "n": "one" }), json!([])).program_turn().dispatch("Sender", None, "GO", Value::Null).unwrap();
     assert!(outcomes.iter().any(|(name, r)| name == "Receiver" && r.new_state == "heard"), "{outcomes:?}");
 }
 
 #[test]
 fn control_a_delivery_that_fits_reaches_the_receiver() {
     let outcomes = kernel(json!({ "n": 1 }))
-        .dispatch("Sender", None, "GO", Value::Null)
+        .program_turn().dispatch("Sender", None, "GO", Value::Null)
         .unwrap();
     assert!(
         outcomes
@@ -97,6 +97,7 @@ fn envelope(id: &str, payload: Json) -> orbital_core_base::envelope::Envelope {
         payload: from_json_value(&payload).unwrap(),
         causal_id: "c".into(),
         hop: 1,
+        seq: 0,
         listen: None,
     }
 }
@@ -106,26 +107,26 @@ fn an_inbound_envelope_whose_payload_contradicts_the_event_is_rejected_as_payloa
     use orbital_core_base::envelope::{DeliverRefusal, DeliverRefusalKind, EnvelopeVerdict};
     let kernel = kernel(json!({ "n": 1 }));
     assert_eq!(
-        kernel.dispatch_envelope(envelope("e1", json!({ "n": "one" }))),
+        kernel.program_turn().dispatch_envelope(envelope("e1", json!({ "n": "one" }))),
         EnvelopeVerdict::Rejected(DeliverRefusal {
             kind: DeliverRefusalKind::PayloadInvalid,
             id: "e1".into()
         })
     );
     assert_ne!(
-        kernel.snapshot_trait("Receiver", None).state,
+        kernel.program_turn().snapshot_trait("Receiver", None).state,
         "heard",
         "the refused envelope ran nothing"
     );
     assert_eq!(
-        kernel.dispatch_envelope(envelope("e1", json!({ "n": 1 }))),
+        kernel.program_turn().dispatch_envelope(envelope("e1", json!({ "n": 1 }))),
         EnvelopeVerdict::Accepted,
         "control: a fitting payload under the refused id runs, the refusal was not journaled"
     );
-    assert_eq!(kernel.snapshot_trait("Receiver", None).state, "heard");
+    assert_eq!(kernel.program_turn().snapshot_trait("Receiver", None).state, "heard");
 }
 
-fn qualified_badge_kernel(sent: Json) -> RuntimeKernel {
+fn qualified_badge_kernel(sent: Json) -> std::sync::Arc<RuntimeKernel> {
     kernel_with_types(
         sent,
         json!([{ "event": "PING", "payloadSchema": [{ "name": "b", "type": "Atom::Badge" }] }]),
@@ -135,17 +136,17 @@ fn qualified_badge_kernel(sent: Json) -> RuntimeKernel {
 
 #[test]
 fn an_emit_naming_a_qualified_type_is_checked_against_that_types_shape() {
-    let refused = qualified_badge_kernel(json!({ "b": { "id": 1 } })).dispatch("Sender", None, "GO", Value::Null);
+    let refused = qualified_badge_kernel(json!({ "b": { "id": 1 } })).program_turn().dispatch("Sender", None, "GO", Value::Null);
     assert!(matches!(&refused, Err(KernelError::PayloadInvalid(m)) if m.contains("PING")), "{refused:?}");
 }
 
 #[test]
 fn control_an_emit_fitting_a_qualified_type_is_delivered() {
-    let outcomes = qualified_badge_kernel(json!({ "b": { "id": "x" } })).dispatch("Sender", None, "GO", Value::Null).unwrap();
+    let outcomes = qualified_badge_kernel(json!({ "b": { "id": "x" } })).program_turn().dispatch("Sender", None, "GO", Value::Null).unwrap();
     assert!(outcomes.iter().any(|(name, _)| name == "Sender"), "{outcomes:?}");
 }
 
-fn completing_kernel(sent: Json) -> RuntimeKernel {
+fn completing_kernel(sent: Json) -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -197,7 +198,7 @@ fn row_asks(request: &orbital_core_runtime::resumable::IoRequest) -> orbital_cor
 #[test]
 fn a_completion_whose_cascade_emits_a_refused_payload_is_rerouted_to_its_failure_route() {
     let k = completing_kernel(json!({ "n": "one" }));
-    let delivered = k.dispatch_route(&completing_site(), "k1", "DONE".to_string(), from_json_value::<Value>(&json!({ "n": 1 })).unwrap(), false, &row_asks);
+    let delivered = k.program_turn().dispatch_route(&completing_site(), "k1", "DONE".to_string(), from_json_value::<Value>(&json!({ "n": 1 })).unwrap(), false, &row_asks);
     assert_eq!((delivered.event.as_str(), delivered.failed), ("FAILED", true));
     assert!(delivered.result.is_ok(), "{:?}", delivered.result.as_ref().err());
     let error = delivered.payload.get_path("error").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -207,12 +208,12 @@ fn a_completion_whose_cascade_emits_a_refused_payload_is_rerouted_to_its_failure
 #[test]
 fn control_a_completion_whose_own_payload_breaks_its_route_fires_the_failure_route() {
     let k = completing_kernel(json!({ "n": 1 }));
-    let delivered = k.dispatch_route(&completing_site(), "k1", "DONE".to_string(), from_json_value::<Value>(&json!({ "n": "one" })).unwrap(), false, &row_asks);
+    let delivered = k.program_turn().dispatch_route(&completing_site(), "k1", "DONE".to_string(), from_json_value::<Value>(&json!({ "n": "one" })).unwrap(), false, &row_asks);
     assert_eq!((delivered.event.as_str(), delivered.failed), ("FAILED", true));
     assert!(delivered.result.is_ok(), "{:?}", delivered.result.as_ref().err());
 }
 
-fn completing_kernel_running(done_effects: Json) -> RuntimeKernel {
+fn completing_kernel_running(done_effects: Json) -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -242,20 +243,52 @@ fn completing_kernel_running(done_effects: Json) -> RuntimeKernel {
 #[test]
 fn a_completion_whose_step_effect_fails_is_undone_and_rerouted_to_its_failure_route() {
     let k = completing_kernel_running(json!([["set", "@entity.n", ["+", 1, "x"]]]));
-    let delivered = k.dispatch_route(&completing_site(), "k1", "DONE".to_string(), from_json_value::<Value>(&json!({ "n": 1 })).unwrap(), false, &row_asks);
+    let delivered = k.program_turn().dispatch_route(&completing_site(), "k1", "DONE".to_string(), from_json_value::<Value>(&json!({ "n": 1 })).unwrap(), false, &row_asks);
     assert_eq!((delivered.event.as_str(), delivered.failed), ("FAILED", true));
     let error = delivered.payload.get_path("error").and_then(Value::as_str).unwrap_or_default().to_string();
     assert!(error.contains("DONE"), "the failure names the failed step: {error}");
-    let snapshot = k.snapshot_trait("Asker", Some(orbital_core_runtime::process_result::RUNTIME_SINGLETON));
+    let snapshot = k.program_turn().snapshot_trait("Asker", Some(orbital_core_runtime::process_result::RUNTIME_SINGLETON));
     assert_eq!(snapshot.state, "failed", "the failure route ran from the waiting state");
 }
 
 #[test]
 fn control_a_completion_whose_step_effects_run_stays_on_its_success_route() {
     let k = completing_kernel_running(json!([["set", "@entity.n", ["+", 1, 2]]]));
-    let delivered = k.dispatch_route(&completing_site(), "k1", "DONE".to_string(), from_json_value::<Value>(&json!({ "n": 1 })).unwrap(), false, &row_asks);
+    let delivered = k.program_turn().dispatch_route(&completing_site(), "k1", "DONE".to_string(), from_json_value::<Value>(&json!({ "n": 1 })).unwrap(), false, &row_asks);
     assert_eq!((delivered.event.as_str(), delivered.failed), ("DONE", false));
-    let snapshot = k.snapshot_trait("Asker", Some(orbital_core_runtime::process_result::RUNTIME_SINGLETON));
+    let snapshot = k.program_turn().snapshot_trait("Asker", Some(orbital_core_runtime::process_result::RUNTIME_SINGLETON));
     assert_eq!(snapshot.state, "done");
 }
 
+
+fn refused(kernel: &RuntimeKernel, table: &str) -> f64 {
+    let tables = orbital_core_base::json_value::value_to_json(&kernel.tables_fact());
+    tables.as_array().unwrap().iter().find(|t| t["table"] == table).unwrap_or_else(|| panic!("no table {table}: {tables}"))["entries"]
+        .as_f64()
+        .unwrap()
+}
+
+// I8: a refusal at a declared boundary is counted by kind in the kernel's tables, so a corpus run censuses it.
+#[test]
+fn refusal_census_a_misfit_emit_counts_one_emit_payload_refusal() {
+    let kernel = kernel(json!({ "n": "one" }));
+    assert!(kernel.program_turn().dispatch("Sender", None, "GO", Value::Null).is_err());
+    assert_eq!(refused(&kernel, "refusedEmitPayloads"), 1.0);
+}
+
+#[test]
+fn refusal_census_a_misfit_entry_payload_counts_one_entry_refusal() {
+    let kernel = kernel(json!({ "n": 1 }));
+    let payload: Value = from_json_value(&json!({ "n": "one" })).unwrap();
+    assert!(kernel.program_turn().dispatch("Receiver", None, "RECEIVE", payload).is_err());
+    assert_eq!(refused(&kernel, "refusedEntryPayloads"), 1.0);
+}
+
+#[test]
+fn refusal_census_control_a_fitting_run_counts_no_refusal() {
+    let kernel = kernel(json!({ "n": 1 }));
+    kernel.program_turn().dispatch("Sender", None, "GO", Value::Null).unwrap();
+    for table in ["refusedEmitPayloads", "refusedEntryPayloads", "refusedNullFields"] {
+        assert_eq!(refused(&kernel, table), 0.0, "{table}");
+    }
+}

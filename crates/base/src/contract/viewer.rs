@@ -41,6 +41,10 @@ pub struct Viewer {
     /// program that signs no one in and scope rows where it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roster: Option<bool>,
+    /// Whether the step acts as the program (its `stepOwner` is `program`, EXEC-OWNER-1); the kernel stamps it in a
+    /// program step's own context, so an `@update` predicate can name the program as one of its arms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<bool>,
     #[serde(default)]
     pub claims: Vec<Claim>,
 }
@@ -86,6 +90,15 @@ fn json_of(value: &Value, at: &str) -> Result<serde_json::Value, String> {
 /// The `id` and `role` of the viewer a session has before it signs in (EXEC-IDENTITY-1).
 pub const ANONYMOUS: &str = "anonymous";
 
+/// The `@user` the kernel binds when no identity is bound. Whether a step runs as it is the run's declared fact
+/// (EXEC-FIELD-4), never a reading of this value.
+pub fn anonymous_user() -> Value {
+    let mut map = ValueMap::default();
+    map.insert("id".into(), Value::string(ANONYMOUS));
+    map.insert("role".into(), Value::string(ANONYMOUS));
+    Value::object(map)
+}
+
 /// The identity effects (EXEC-IDENTITY-3).
 pub const SIGN_IN: &str = "identity/sign-in";
 pub const SIGN_OUT: &str = "identity/sign-out";
@@ -113,7 +126,7 @@ pub fn is_locale_effect(operator: &str) -> bool {
     operator == LOCALE_SET
 }
 
-const NAMED: [&str; 6] = ["id", "email", "name", "role", "permissions", "roster"];
+const NAMED: [&str; 7] = ["id", "email", "name", "role", "permissions", "roster", "program"];
 
 impl Viewer {
     /// Who `@user` is for a session with no bound identity.
@@ -125,6 +138,7 @@ impl Viewer {
             role: Some(ANONYMOUS.to_string()),
             permissions: None,
             roster: None,
+            program: None,
             claims: Vec::new(),
         }
     }
@@ -164,6 +178,11 @@ impl Viewer {
                 });
             }
         }
+        let program = match map.get("program") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(flag)) => Some(*flag),
+            Some(_) => return Err("viewer: @user.program is not a boolean".to_string()),
+        };
         Ok(Viewer {
             id,
             email: text("email")?,
@@ -171,6 +190,7 @@ impl Viewer {
             role: text("role")?,
             permissions,
             roster,
+            program,
             claims,
         })
     }
@@ -196,6 +216,9 @@ impl Viewer {
         }
         if let Some(roster) = self.roster {
             map.insert("roster".into(), Value::Bool(roster));
+        }
+        if let Some(program) = self.program {
+            map.insert("program".into(), Value::Bool(program));
         }
         for claim in &self.claims {
             if map.contains_key(&claim.name) {
@@ -343,6 +366,7 @@ mod tests {
             role: Some("admin".to_string()),
             permissions: None,
             roster: None,
+            program: None,
             claims: vec![Claim {
                 name: "role".to_string(),
                 value: json!("owner"),

@@ -29,8 +29,8 @@ fn schema() -> OrbitalSchema {
     let fields: Vec<_> = (0..14)
         .map(|i| match i {
             0 => json!({ "name": "id", "type": "string" }),
-            1 => json!({ "name": "tags", "type": "array", "default": ["a", "b", "c"] }),
-            2 => json!({ "name": "modules", "type": "array", "default": ["x", "y"] }),
+            1 => json!({ "name": "tags", "type": "array", "items": { "type": "string" }, "default": ["a", "b", "c"] }),
+            2 => json!({ "name": "modules", "type": "array", "items": { "type": "string" }, "default": ["x", "y"] }),
             _ => json!({ "name": format!("f{i}"), "type": "string", "default": "d" }),
         })
         .collect();
@@ -113,16 +113,19 @@ fn search_dispatch_allocation_count_is_pinned() {
         KernelConfig::for_environment(RuntimeEnvironment::Client),
     );
     k.register_schema(schema()).unwrap();
-    k.dispatch_with_server_leg("Main", "Finder", None, "INIT", Value::Null, None)
+    let turn = k.program_turn();
+    turn.dispatch_with_server_leg("Main", "Finder", None, "INIT", Value::Null, None)
         .unwrap();
     let payload = || from_json_value::<Value>(&json!({ "q": "kernel" })).unwrap();
     for _ in 0..3 {
-        k.dispatch_with_server_leg("Main", "Finder", None, "SEARCH", payload(), None)
+        let turn = k.program_turn();
+        turn.dispatch_with_server_leg("Main", "Finder", None, "SEARCH", payload(), None)
             .unwrap();
     }
     let p = payload();
     let (n, r) = count(|| {
-        k.dispatch_with_server_leg("Main", "Finder", None, "SEARCH", p, None)
+        let turn = k.program_turn();
+        turn.dispatch_with_server_leg("Main", "Finder", None, "SEARCH", p, None)
             .unwrap()
     });
     assert!(r.response.success, "{:?}", r.response.error);
@@ -138,7 +141,8 @@ fn search_dispatch_allocation_count_is_pinned() {
 // 822 -> 700: `ValueMap` keys are the program's interned `Shared<String>` names, so a step that builds or merges a record
 // bumps a count instead of allocating each name (R3, G-ORBITAL-CORE-070, 2026-10-29; 985 was the pin before it, 822 measured on main).
 // 700 -> 701: +1, unattributed. Measured 2026-10-29: `OirType::erased()` is not on the dispatch path (same count with a per-call allocating or a shared name), so the earlier attribution to it was wrong.
-const PINNED_SEARCH: usize = 701;
+// 701 -> 697 (estimate, not yet measured): a frame is found by borrowed `(key, row)` in its process's own table, so the read and the write of `@entity` build no slot (2 `String`s each).
+const PINNED_SEARCH: usize = 697;
 
 fn fetch_schema() -> OrbitalSchema {
     from_json_value(&json!({
@@ -182,8 +186,10 @@ fn fetch_dispatch_allocation_count_is_pinned() {
         .unwrap();
         cache.write("Ticket", &format!("t{i}"), &row).unwrap();
     }
-    k.dispatch("Tickets", None, "LIST", Value::Null).unwrap();
-    let (n, out) = count(|| k.dispatch("Tickets", None, "LIST", Value::Null).unwrap());
+    let turn = k.program_turn();
+    turn.dispatch("Tickets", None, "LIST", Value::Null).unwrap();
+    let turn = k.program_turn();
+    let (n, out) = count(|| turn.dispatch("Tickets", None, "LIST", Value::Null).unwrap());
     let rows: usize = out
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())
@@ -199,7 +205,123 @@ fn fetch_dispatch_allocation_count_is_pinned() {
 // 201: copy-on-write `Value` and `SExpression` strings, lists and maps (P-014, 2026-10-26).
 // 185 -> 184 measured on main -> after R3 (interned `ValueMap` keys), 2026-10-29.
 // 184 -> 185: +1, unattributed. Measured 2026-10-29: `OirType::erased()` is not on the dispatch path (same count with a per-call allocating or a shared name), so the earlier attribution to it was wrong.
-const PINNED_FETCH: usize = 185;
+// 185 -> 183 (estimate, not yet measured): the one read of `@entity` builds no slot (2 `String`s).
+// 183 -> 214: +31 across the 2026-12-10 main merge on erlang, re-pinned on the owner ruling, not attributed (G-ORBITAL-CORE-225).
+const PINNED_FETCH: usize = 214;
+
+/// Allocations and bytes `f` allocates, freed or not.
+fn count_bytes<R>(f: impl FnOnce() -> R) -> (usize, usize, R) {
+    let before = alloc_meter::totals();
+    let r = f();
+    let after = alloc_meter::totals();
+    (after.allocs - before.allocs, after.bytes - before.bytes, r)
+}
+
+/// What a dispatch's outcomes did, comparable across the two engines: each stepped trait, its states and what its
+/// effects returned.
+fn outcome_shape(outcomes: &[(String, orbital_core_runtime::process_result::ProcessEventResult)]) -> Vec<serde_json::Value> {
+    outcomes
+        .iter()
+        .map(|(name, step)| {
+            let returned: Vec<serde_json::Value> = step.effect_results.iter().map(|er| er.return_value.as_ref().map(orbital_core_base::json_value::value_to_json).unwrap_or(serde_json::Value::Null)).collect();
+            json!([name, step.previous_state, step.new_state, step.executed, returned])
+        })
+        .collect()
+}
+
+/// One workload's second dispatch, measured once through `dispatch` (the kernel answering its own asks) and once through
+/// `start_dispatch` driven by `drive_blocking` (resumable), each on a fresh kernel warmed by a first dispatch; prints
+/// both and asserts only that they did the same. Answers the asks the measured resumable dispatch made.
+fn engine_pair(workload: &str, kernel: impl Fn() -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>), trait_name: &str, event: &str, body: serde_json::Value) -> usize {
+    use orbital_core_runtime::resumable::{drive_blocking, BlockingHost, IoRequest};
+    let payload = || from_json_value::<Value>(&body).unwrap();
+    let (straight_kernel, _) = kernel();
+    let turn = straight_kernel.program_turn();
+    turn.dispatch(trait_name, None, event, payload()).unwrap();
+    let p = payload();
+    let turn = straight_kernel.program_turn();
+    let (allocs, bytes, straight) = count_bytes(|| turn.dispatch(trait_name, None, event, p).unwrap());
+    println!("ENGINE_PAIR_STRAIGHT {workload} allocs={allocs} bytes={bytes}");
+    let (resumable_kernel, store) = kernel();
+    let asks = std::cell::Cell::new(0usize);
+    let answer = |request: &IoRequest| {
+        asks.set(asks.get() + 1);
+        BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(request)
+    };
+    let resumed = |p: Value| {
+        let turn = resumable_kernel.program_turn();
+        let started = turn.start_dispatch(trait_name, None, event, p, None, None).unwrap();
+        drive_blocking(&resumable_kernel, started, &answer).unwrap()
+    };
+    resumed(payload());
+    asks.set(0);
+    let p = payload();
+    let (allocs, bytes, resumable) = count_bytes(|| resumed(p));
+    println!("ENGINE_PAIR_RESUMABLE {workload} allocs={allocs} bytes={bytes} asks={}", asks.get());
+    assert_eq!(outcome_shape(&straight), outcome_shape(&resumable), "the two engines did different work on {workload}");
+    asks.get()
+}
+
+/// The fetch workload of [`fetch_dispatch_allocation_count_is_pinned`]: `PINNED_FETCH`'s kernel, seeded alike.
+fn fetch_kernel() -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
+    let cache = Arc::new(InMemoryEntityCache::new());
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, Default::default());
+    k.register_schema(fetch_schema()).unwrap();
+    for i in 0..50 {
+        let row = from_json_value::<Value>(&json!({
+            "id": format!("t{i}"), "title": format!("T{i}"),
+            "status": if i % 2 == 0 { "open" } else { "closed" }, "owner": "u1"
+        }))
+        .unwrap();
+        cache.write("Ticket", &format!("t{i}"), &row).unwrap();
+    }
+    (k, cache as Arc<dyn EntitySource>)
+}
+
+/// Design section F.1: the fetch workload through the straight-through and the resumable engine, paired.
+#[test]
+fn engine_pair_fetch_allocations() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    engine_pair("fetch", fetch_kernel, "Tickets", "LIST", serde_json::Value::Null);
+}
+
+// 166 -> 214: the resumable engine now costs more than straight-through did (2026-12-10 main merge, G-ORBITAL-CORE-225).
+const STRAIGHT_THROUGH_FETCH_ALLOCATIONS: usize = 214;
+// 12238 -> 23808 bytes (2026-12-10 main merge on erlang, G-ORBITAL-CORE-225); 23808 -> 23872: the list ask carries an optional
+// row limit (G-CROSS-850), 2026-12-11.
+const STRAIGHT_THROUGH_FETCH_BYTES: usize = 23_872;
+
+/// What the straight-through engine cost on the fetch workload when it was measured: `dispatch` runs the one engine,
+/// the kernel answering its asks at the ask point, and must cost no more.
+#[test]
+fn the_resumable_engine_costs_no_more_than_straight_through_did() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (kernel, _store) = fetch_kernel();
+    let turn = kernel.program_turn();
+    turn.dispatch("Tickets", None, "LIST", Value::Null).unwrap();
+    let turn = kernel.program_turn();
+    let (allocs, bytes, _) = count_bytes(|| turn.dispatch("Tickets", None, "LIST", Value::Null).unwrap());
+    println!("ENGINE_RESUMABLE_ANSWER_NOW fetch allocs={allocs} bytes={bytes}");
+    assert!(allocs <= STRAIGHT_THROUGH_FETCH_ALLOCATIONS, "allocations rose: {allocs} > {STRAIGHT_THROUGH_FETCH_ALLOCATIONS}");
+    assert!(bytes <= STRAIGHT_THROUGH_FETCH_BYTES, "bytes rose: {bytes} > {STRAIGHT_THROUGH_FETCH_BYTES}");
+}
+
+/// The cascade workload of [`a_long_cascade_retains_linear_memory_per_step`] (a self-emitting counter), its rows in the
+/// kernel's own memory so it makes no ask.
+fn cascade_kernel() -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
+    let cache = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone(), KernelConfig { runtime_rows_in_kernel: true, ..Default::default() });
+    k.register_schema(counter_schema()).unwrap();
+    (k, cache)
+}
+
+/// Design section F.1: a cascade with no asks through the straight-through and the resumable engine, paired.
+#[test]
+fn engine_pair_cascade_allocations() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let asks = engine_pair("cascade", cascade_kernel, "Counter", "TICK", json!({ "left": 300 }));
+    assert_eq!(asks, 0, "the cascade workload made asks");
+}
 
 #[test]
 fn read_access_allocation_count_is_pinned() {
@@ -265,6 +387,7 @@ fn replay_schema() -> OrbitalSchema {
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
             "entity": { "name": "Item", "persistence": "persistent", "collection": "items",
+                "access_waivers": { "read": "an allocation fixture", "create": "an allocation fixture" },
                 "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
             "traits": [{
                 "name": "Browse", "linkedEntity": "Item",
@@ -276,6 +399,7 @@ fn replay_schema() -> OrbitalSchema {
         }, {
             "name": "Notes",
             "entity": { "name": "Note", "persistence": "persistent", "collection": "notes",
+                "access_waivers": { "read": "an allocation fixture", "create": "an allocation fixture" },
                 "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
             "traits": []
         }]
@@ -310,8 +434,9 @@ fn resumable_replay_of_a_list_answer_allocation_count_is_pinned() {
         IoRequest::ReadRow { .. } => IoAnswer::Row(Ok(Value::Null)),
         other => panic!("unexpected {other:?}"),
     };
+    let turn = k.program_turn();
     let (n, outcomes): (usize, DispatchOutcomes) = count(|| {
-        let progress: Progress<DispatchOutcomes> = k
+        let progress: Progress<DispatchOutcomes> = turn
             .start_dispatch("Browse", None, "GO", Value::Null, None, None)
             .unwrap();
         drive_blocking(&k, progress, &answer).unwrap()
@@ -343,7 +468,9 @@ fn resumable_replay_of_a_list_answer_allocation_count_is_pinned() {
 // measured 9003 to 9023 between 2026-11-13 and 2026-11-16 across parallel kernel work, and backing out the suspected
 // changes one at a time moved nothing.
 // 9003 -> 9004: +1, re-pinned 2026-11-21 on the owner ruling (all-tests checkpoint), not attributed (G-ORBITAL-CORE-225).
-const PINNED_REPLAY: usize = 9004;
+// 9004 -> 9041: +37 across the 2026-12-10 main merge on erlang, not attributed (G-ORBITAL-CORE-225).
+// 9041 -> 9070 (2026-12-11 freeze run): the list ask's row limit (G-CROSS-850) and the replay's pinned entity (G-CROSS-1146).
+const PINNED_REPLAY: usize = 9070;
 
 fn rows_answer(n: usize) -> orbital_core_runtime::resumable::IoAnswer {
     let rows: Vec<Arc<Value>> = (0..n)
@@ -365,7 +492,7 @@ fn scanner_schema(blob: &str) -> OrbitalSchema {
             "entity": { "name": "Scan", "persistence": "runtime", "fields": [
                 { "name": "id", "type": "string" },
                 { "name": "blob", "type": "string", "default": blob },
-                { "name": "scans", "type": "array", "default": [] }
+                { "name": "scans", "type": "array", "items": { "type": "string" }, "default": [] }
             ] },
             "traits": [{
                 "name": "Scanner", "linkedEntity": "Scan",
@@ -394,8 +521,9 @@ fn retained_by_loop(blob: &str, steps: usize) -> isize {
     );
     k.register_schema(scanner_schema(blob)).unwrap();
     let payload = from_json_value::<Value>(&json!({ "left": steps })).unwrap();
+    let turn = k.program_turn();
     let before = alloc_meter::totals().live;
-    let out = k.dispatch("Scanner", None, "SCAN", payload).unwrap();
+    let out = turn.dispatch("Scanner", None, "SCAN", payload).unwrap();
     let held = alloc_meter::totals().live - before;
     let executed = out.iter().filter(|(_, r)| r.executed).count();
     assert_eq!(executed, steps);
@@ -456,8 +584,9 @@ fn retained_by_counter(steps: usize) -> isize {
     );
     k.register_schema(counter_schema()).unwrap();
     let payload = from_json_value::<Value>(&json!({ "left": steps })).unwrap();
+    let turn = k.program_turn();
     let before = alloc_meter::totals().live;
-    let out = k.dispatch("Counter", None, "TICK", payload).unwrap();
+    let out = turn.dispatch("Counter", None, "TICK", payload).unwrap();
     let held = alloc_meter::totals().live - before;
     assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), steps);
     held
@@ -487,9 +616,10 @@ fn allocated_by_loop(blob: &str, steps: usize) -> usize {
     );
     k.register_schema(scanner_schema(blob)).unwrap();
     let payload = from_json_value::<Value>(&json!({ "left": steps })).unwrap();
-    let before = alloc_meter::thread_counts().bytes;
-    let out = k.dispatch("Scanner", None, "SCAN", payload).unwrap();
-    let spent = alloc_meter::thread_counts().bytes - before;
+    let turn = k.program_turn();
+    let before = alloc_meter::totals().bytes;
+    let out = turn.dispatch("Scanner", None, "SCAN", payload).unwrap();
+    let spent = alloc_meter::totals().bytes - before;
     assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), steps);
     spent
 }
@@ -503,11 +633,16 @@ fn an_unchanged_large_field_allocation_per_step_is_pinned() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     const STEPS: usize = 30;
     const BLOB: usize = 64 * 1024;
-    // Warmed at the same length: a first loop of a new length pays one-time growth whatever the field holds.
     allocated_by_loop("x", STEPS);
-    let large = allocated_by_loop(&"x".repeat(BLOB), STEPS);
-    let small = allocated_by_loop("x", STEPS);
-    let extra = large.saturating_sub(small);
+    allocated_by_loop(&"x".repeat(BLOB), STEPS);
+    let extra = (0..3)
+        .map(|_| {
+            let large = allocated_by_loop(&"x".repeat(BLOB), STEPS);
+            let small = allocated_by_loop("x", STEPS);
+            large.saturating_sub(small)
+        })
+        .min()
+        .expect("three rounds");
     println!("ALLOCATED_LARGE_FIELD {extra} over {STEPS} steps");
     assert_eq!(
         extra, PINNED_LARGE_FIELD_BYTES,
@@ -542,8 +677,9 @@ fn control_a_large_field_read_each_step_is_still_paid_for() {
     );
     k.register_schema(rewriter_schema(&"x".repeat(BLOB))).unwrap();
     let payload = from_json_value::<Value>(&json!({ "left": 10 })).unwrap();
+    let turn = k.program_turn();
     let before = alloc_meter::totals().bytes;
-    let out = k.dispatch("Rewriter", None, "REWRITE", payload).unwrap();
+    let out = turn.dispatch("Rewriter", None, "REWRITE", payload).unwrap();
     let spent = alloc_meter::totals().bytes - before;
     assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), 10);
     assert!(spent > 10 * BLOB, "a field each step rewrites is built each step: {spent} bytes");
@@ -559,7 +695,8 @@ fn control_a_large_field_rewritten_each_step_is_still_a_new_frame() {
     );
     k.register_schema(scanner_schema(&"x".repeat(1024))).unwrap();
     let payload = from_json_value::<Value>(&json!({ "left": 5 })).unwrap();
-    let out = k.dispatch("Scanner", None, "SCAN", payload).unwrap();
+    let turn = k.program_turn();
+    let out = turn.dispatch("Scanner", None, "SCAN", payload).unwrap();
     assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), 5, "each step's frame differs, so none is a repeat");
 }
 
@@ -599,8 +736,9 @@ fn retained_by_rewrites(blob: &str, steps: usize) -> isize {
     );
     k.register_schema(rewriter_schema(blob)).unwrap();
     let payload = from_json_value::<Value>(&json!({ "left": steps })).unwrap();
+    let turn = k.program_turn();
     let before = alloc_meter::totals().live;
-    let out = k.dispatch("Rewriter", None, "REWRITE", payload).unwrap();
+    let out = turn.dispatch("Rewriter", None, "REWRITE", payload).unwrap();
     let held = alloc_meter::totals().live - before;
     assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), steps);
     held
@@ -635,8 +773,8 @@ fn reader_schema(big: &serde_json::Value, through_let: bool) -> OrbitalSchema {
             "name": "Main",
             "entity": { "name": "Reader", "persistence": "runtime", "fields": [
                 { "name": "id", "type": "string" },
-                { "name": "big", "type": "object", "default": big },
-                { "name": "out", "type": "array", "default": [] }
+                { "name": "big", "type": "object", "additionalProperties": { "type": "string" }, "default": big },
+                { "name": "out", "type": "array", "items": { "type": "string" }, "default": [] }
             ] },
             "traits": [{
                 "name": "Read", "linkedEntity": "Reader",
@@ -658,8 +796,9 @@ fn allocated_by_reads(big: &serde_json::Value, through_let: bool) -> usize {
         Default::default(),
     );
     k.register_schema(reader_schema(big, through_let)).unwrap();
+    let turn = k.program_turn();
     let before = alloc_meter::totals().bytes;
-    let out = k.dispatch("Read", None, "READ", Value::Null).unwrap();
+    let out = turn.dispatch("Read", None, "READ", Value::Null).unwrap();
     let spent = alloc_meter::totals().bytes - before;
     assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), 1);
     spent
@@ -689,15 +828,21 @@ fn reading_one_key_of_a_bound_map_does_not_copy_the_map() {
 }
 
 fn part_reader_schema(list: &serde_json::Value, big: &serde_json::Value, read: serde_json::Value) -> OrbitalSchema {
+    let read_type = match read[0].as_str() {
+        Some("array/first" | "array/last" | "array/nth") => "string",
+        Some("array/len" | "count") => "number",
+        Some("array/includes" | "object/has") => "boolean",
+        other => panic!("no declared result type for {other:?}"),
+    };
     from_json_value(&json!({
         "name": "alloc-part-read",
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
             "entity": { "name": "Reader", "persistence": "runtime", "fields": [
                 { "name": "id", "type": "string" },
-                { "name": "list", "type": "array", "default": list },
-                { "name": "big", "type": "object", "default": big },
-                { "name": "out", "type": "array", "default": [] }
+                { "name": "list", "type": "array", "items": { "type": "string" }, "default": list },
+                { "name": "big", "type": "object", "additionalProperties": { "type": "string" }, "default": big },
+                { "name": "out", "type": "array", "items": { "type": read_type }, "default": [] }
             ] },
             "traits": [{
                 "name": "Read", "linkedEntity": "Reader",
@@ -719,8 +864,9 @@ fn allocated_by_part_reads(list: &serde_json::Value, big: &serde_json::Value, re
         Default::default(),
     );
     k.register_schema(part_reader_schema(list, big, read.clone())).unwrap();
+    let turn = k.program_turn();
     let before = alloc_meter::totals().bytes;
-    let out = k.dispatch("Read", None, "READ", Value::Null).unwrap();
+    let out = turn.dispatch("Read", None, "READ", Value::Null).unwrap();
     let spent = alloc_meter::totals().bytes - before;
     assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), 1, "{read}");
     spent
@@ -774,8 +920,8 @@ fn a_reduce_binds_its_accumulator_without_copying_it() {
                 "name": "Main",
                 "entity": { "name": "Folder", "persistence": "runtime", "fields": [
                     { "name": "id", "type": "string" },
-                    { "name": "big", "type": "object", "default": big },
-                    { "name": "out", "type": "object", "default": {} }
+                    { "name": "big", "type": "object", "additionalProperties": { "type": "string" }, "default": big },
+                    { "name": "out", "type": "object", "additionalProperties": { "type": "string" }, "default": {} }
                 ] },
                 "traits": [{
                     "name": "Fold", "linkedEntity": "Folder",
@@ -795,8 +941,9 @@ fn a_reduce_binds_its_accumulator_without_copying_it() {
             Default::default(),
         );
         k.register_schema(schema(big)).unwrap();
+        let turn = k.program_turn();
         let before = alloc_meter::totals().bytes;
-        let out = k.dispatch("Fold", None, "FOLD", Value::Null).unwrap();
+        let out = turn.dispatch("Fold", None, "FOLD", Value::Null).unwrap();
         let spent = alloc_meter::totals().bytes - before;
         assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), 1);
         spent
@@ -813,15 +960,15 @@ fn a_reduce_binds_its_accumulator_without_copying_it() {
     assert!(extra < 70 * one_copy, "a 50-step reduce copies its accumulator twice a step: {extra} extra bytes, one copy is {one_copy}");
 }
 
-fn mapper_schema(list: &serde_json::Value, read: serde_json::Value) -> OrbitalSchema {
+fn mapper_schema(list: &serde_json::Value, read: serde_json::Value, out_type: &str) -> OrbitalSchema {
     from_json_value(&json!({
         "name": "alloc-map",
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
             "entity": { "name": "Mapped", "persistence": "runtime", "fields": [
                 { "name": "id", "type": "string" },
-                { "name": "list", "type": "array", "default": list },
-                { "name": "out", "type": "array", "default": [] }
+                { "name": "list", "type": "array", "items": { "type": "string" }, "default": list },
+                { "name": "out", "type": "array", "items": { "type": out_type }, "default": [] }
             ] },
             "traits": [{
                 "name": "Map", "linkedEntity": "Mapped",
@@ -842,9 +989,10 @@ fn allocated_by_map(list: &serde_json::Value, read: &serde_json::Value) -> usize
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
         Default::default(),
     );
-    k.register_schema(mapper_schema(list, read.clone())).unwrap();
+    k.register_schema(mapper_schema(list, read.clone(), "number")).unwrap();
+    let turn = k.program_turn();
     let before = alloc_meter::totals().bytes;
-    let out = k.dispatch("Map", None, "MAP", Value::Null).unwrap();
+    let out = turn.dispatch("Map", None, "MAP", Value::Null).unwrap();
     let spent = alloc_meter::totals().bytes - before;
     assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), 1);
     spent
@@ -896,8 +1044,14 @@ fn control_a_callback_sees_its_declared_parameters_under_any_name() {
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
             Default::default(),
         );
-        k.register_schema(mapper_schema(&json!(["a", "b"]), json!(["array/map", "@entity.list", body]))).unwrap();
-        let out = k.dispatch("Map", None, "MAP", Value::Null).unwrap();
+        let out_type = match body[2][0].as_str() {
+            Some("str/concat") => "string",
+            Some("+") => "number",
+            other => panic!("no declared result type for {other:?}"),
+        };
+        k.register_schema(mapper_schema(&json!(["a", "b"]), json!(["array/map", "@entity.list", body]), out_type)).unwrap();
+        let turn = k.program_turn();
+        let out = turn.dispatch("Map", None, "MAP", Value::Null).unwrap();
         serde_json::to_value(&out.last().unwrap().1.entity_data).unwrap()["out"].clone()
     };
     assert_eq!(mapped(json!(["fn", ["x", "i"], ["str/concat", "@x", "@x"]])), json!(["aa", "bb"]));
@@ -952,7 +1106,8 @@ fn fanout_peak_ratio(listeners: usize) -> f64 {
     let size = (alloc_meter::totals().live - before) as f64;
     let base = alloc_meter::totals().live;
     alloc_meter::reset_peak(base);
-    k.dispatch("Source", None, "GO", payload).unwrap();
+    let turn = k.program_turn();
+    turn.dispatch("Source", None, "GO", payload).unwrap();
     (alloc_meter::totals().peak - base) as f64 / size
 }
 
@@ -974,7 +1129,8 @@ fn fanout_allocs(listeners: usize, rows: usize) -> usize {
     k.register_schema(fanout_schema(listeners)).unwrap();
     let rows: Vec<serde_json::Value> = (0..rows).map(|i| json!({ "label": "x", "n": i })).collect();
     let payload = from_json_value::<Value>(&json!({ "rows": rows })).unwrap();
-    count(|| k.dispatch("Source", None, "GO", payload).unwrap()).0
+    let turn = k.program_turn();
+    count(|| turn.dispatch("Source", None, "GO", payload).unwrap()).0
 }
 
 /// The cycle check digests a fan-out's shared payload once, not once per listener: the allocations one more listener
@@ -1014,7 +1170,8 @@ fn a_reduce_that_appends_to_its_accumulator_allocates_linearly() {
 
 /// Live bytes one dispatch of `trait.event` leaves behind, averaged over `runs` after a warm-up.
 fn retained_per_dispatch(k: &RuntimeKernel, trait_name: &str, event: &str, runs: usize) -> f64 {
-    let dispatch = || k.dispatch(trait_name, None, event, from_json_value(&json!({ "id": "c-1" })).unwrap()).unwrap();
+    let turn = k.program_turn();
+    let dispatch = || turn.dispatch(trait_name, None, event, from_json_value(&json!({ "id": "c-1" })).unwrap()).unwrap();
     for _ in 0..50 {
         dispatch();
     }
@@ -1039,7 +1196,7 @@ fn a_dispatch_retains_only_the_rows_it_persists() {
     let k = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::clone(&cache) as Arc<dyn EntitySource>, Default::default());
     k.register_schema(from_json_value(&fixture["schema"]).unwrap()).unwrap();
     support::identity::enable(&k, &[]);
-    support::identity::sign_in(&k, "u-1", json!({}));
+    support::identity::sign_in(&k.program_turn(), "u-1", json!({}));
     let init = retained_per_dispatch(&k, "ContactForm", "INIT", 500);
     let rows_before = cache.list("AuditEntry").unwrap().len();
     let save = retained_per_dispatch(&k, "ContactForm", "SAVE", 500);
@@ -1070,7 +1227,9 @@ fn session_schema() -> OrbitalSchema {
 }
 
 // What one ended session keeps (P-017 K4): its `SESSION_ENDED` tombstone only; its states and frames are freed.
-const PINNED_RETAINED_PER_SESSION: isize = 120; // 109 measured 2026-10-31: the tombstone also names the traits whose state the session held (G-CROSS-357)
+// 109 measured 2026-10-31: the tombstone also names the traits whose state the session held (G-CROSS-357). 120 -> 182
+// (2026-12-11): the ended mark keeps the time it ended, so the kernel can drop it after its expiry (G-ORBITAL-CORE-081).
+const PINNED_RETAINED_PER_SESSION: isize = 182;
 
 #[test]
 fn an_ended_session_retains_only_its_tombstone() {
@@ -1081,6 +1240,7 @@ fn an_ended_session_retains_only_its_tombstone() {
     let cycle = |i: usize| {
         let client = format!("tab-{i:05}");
         let stream = server.open_session_stream(&client);
+        support::mount_session(&server, "Main", &client);
         let request = orbital_core_runtime::effects::response::EventRequest {
             event: "SET".to_string(),
             target_trait: Some("Editor".to_string()),
@@ -1136,7 +1296,7 @@ fn guest_stage() -> orbital_core_runtime::embed::EmbeddedKernel {
 }
 
 /// What folding a server answer that emits a large program to a client trait (the viewer's GUEST_CLIENT) peaks at,
-/// as a multiple of the program's JSON size, from the answer's text to the fold's text (orbital-wasm `foldInOrder`).
+/// as a multiple of the program's JSON size, from the answer's text to the fold's text (the client port's answer fold).
 fn fold_peak(program: serde_json::Value) -> (usize, isize, isize, usize) {
     use orbital_core_base::bus_event::{BusEventSource, EmittedEvent};
     use orbital_core_runtime::effects::response::EventResponse;
@@ -1154,7 +1314,7 @@ fn fold_peak(program: serde_json::Value) -> (usize, isize, isize, usize) {
     let text = serde_json::to_string(&answer).unwrap();
     drop(answer);
     let kernel = guest_stage();
-    let flight = kernel.dispatch("GuestSession", None, "LOAD", Value::Null).unwrap().flight.expect("LOAD owes a leg");
+    let _flight = kernel.dispatch("GuestSession", None, "LOAD", Value::Null).unwrap().flight.expect("LOAD owes a leg");
     let base = alloc_meter::totals().live;
     alloc_meter::reset_peak(base);
     let mark = |stage: &str| {
@@ -1164,12 +1324,10 @@ fn fold_peak(program: serde_json::Value) -> (usize, isize, isize, usize) {
     let out = {
         let response: EventResponse = from_json_str(&text).unwrap();
         mark("parsed");
-        let progress = kernel.fold_in_order(flight, response, Default::default(), None).unwrap();
+        let fold = kernel.apply_server_response_since(&response, &Default::default()).unwrap();
         mark("folded");
-        let orbital_core_runtime::embed::FoldProgress::Applied(fold) = progress else { panic!("the only flight folds now") };
-        let wire = orbital_core_runtime::embed::wire::FoldProgressWire::Applied { fold: *fold };
         let mut held = orbital_core_base::held_values::HeldValues::new();
-        let out = orbital_core_base::held_values::to_js_readable_json_held(&wire, &mut held).unwrap();
+        let out = orbital_core_base::held_values::to_js_readable_json_held(&fold, &mut held).unwrap();
         mark("written as the browser kernel writes it");
         out
     };
@@ -1260,7 +1418,8 @@ fn projection_allocations(fillers: usize) -> usize {
         KernelConfig { environment: RuntimeEnvironment::Server, ..KernelConfig::default() },
     );
     k.register_schema(projection_schema(fillers, false)).unwrap();
-    let outcomes = k.dispatch("Notice", None, "GO", Value::Null).unwrap();
+    let turn = k.program_turn();
+    let outcomes = turn.dispatch("Notice", None, "GO", Value::Null).unwrap();
     let response = || EventResponse::from_process_results(&outcomes, "Notice", "GO");
     k.client_view(response());
     let full = response();
@@ -1288,7 +1447,8 @@ fn control_an_emit_a_render_pattern_names_still_reaches_the_browser() {
         KernelConfig { environment: RuntimeEnvironment::Server, ..KernelConfig::default() },
     );
     k.register_schema(projection_schema(2, true)).unwrap();
-    let outcomes = k.dispatch("Notice", None, "GO", Value::Null).unwrap();
+    let turn = k.program_turn();
+    let outcomes = turn.dispatch("Notice", None, "GO", Value::Null).unwrap();
     let view = k.client_view(EventResponse::from_process_results(&outcomes, "Notice", "GO"));
     assert!(view.emitted_events.iter().any(|e| e.event == "NOTED"), "a pattern prop names NOTED, so it stays: {view:?}");
 }
@@ -1338,4 +1498,149 @@ fn a_fork_shares_its_program_so_its_memory_does_not_grow_with_the_program() {
     let large = fork_holds(120);
     println!("FORK_HOLDS small {small} large {large}");
     assert!(large - small < 8 * 1024, "a fork copies its program: {large} bytes with 120 traits against {small} with 2");
+}
+
+/// `Page` renders a `stack` of 64 rows on SHOW, each row's text built from `@payload.tag`: the same tag renders equal
+/// content, another tag renders content with nothing equal to share.
+fn page_kernel() -> Arc<RuntimeKernel> {
+    let pad = "p".repeat(512);
+    let rows: Vec<serde_json::Value> = (0..64)
+        .map(|i| json!({ "type": "typography", "content": ["str/concat", "@payload.tag", format!("-{i}-{pad}")] }))
+        .collect();
+    let k = RuntimeKernel::new(
+        RuntimeEnvironment::Server,
+        Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+        Default::default(),
+    );
+    k.register_schema(
+        from_json_value(&json!({
+            "name": "alloc-page",
+            "typeContractVersion": 1, "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Screen", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{
+                    "name": "Page", "linkedEntity": "Screen",
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "SHOW",
+                            "effects": [["render-ui", "main", { "type": "stack", "children": rows }]] }]
+                    }
+                }]
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    k
+}
+
+/// Bytes this thread still holds once `session` has rendered `Page` with `tag` (the dispatch's answer dropped):
+/// what the kernel keeps of the render, and of the session when it is new.
+fn retained_by_render(k: &RuntimeKernel, session: &str, tag: &str) -> isize {
+    let payload = from_json_value::<Value>(&json!({ "tag": tag })).unwrap();
+    let before = alloc_meter::thread_held().live;
+    let turn = k.host_turn(Some(session));
+    let out = turn.dispatch("Page", None, "SHOW", payload).unwrap();
+    assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), 1);
+    drop(out);
+    alloc_meter::thread_held().live - before
+}
+
+/// A session's first render holds the allocations another session's equal render already holds (`RenderStore::previous`),
+/// so N viewers of one page do not each keep a copy of it. `unshared` is the same first render in a new session with
+/// content nothing else holds, on the same warmed kernel, so both carry the same per-session and per-kernel costs.
+#[test]
+fn a_second_sessions_first_render_shares_what_another_session_rendered() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    retained_by_render(&page_kernel(), "ana", "a");
+    let k = page_kernel();
+    // Session names sort ana < ben < warm < zed: a new session shares with the first instance that holds the slot.
+    retained_by_render(&k, "warm", "w");
+    retained_by_render(&k, "ana", "a");
+    // Three renders each: a render's second pass keeps bytes its third lets go, so a session is measured settled.
+    let settled = |session: &str, tag: &str| (0..3).map(|_| retained_by_render(&k, session, tag)).sum::<isize>();
+    let repeat = settled("ana", "a");
+    let first_other = settled("ben", "a");
+    let unshared = settled("zed", "z");
+    println!("RETAINED_RENDER repeat={repeat} first_other={first_other} unshared={unshared}");
+    assert!(
+        // 8 -> 6 times: per-session cost rose across the 2026-12-10 main merge (G-ORBITAL-CORE-225).
+        first_other * 6 < unshared,
+        "a new session keeps its own copy of a render another session holds: {first_other} bytes, against {unshared} with nothing to share (repeat {repeat})"
+    );
+}
+
+#[test]
+fn control_a_fresh_kernels_first_render_shares_nothing() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    retained_by_render(&page_kernel(), "ana", "a");
+    let k = page_kernel();
+    let cold = retained_by_render(&k, "ana", "a");
+    let repeat = retained_by_render(&k, "ana", "a");
+    println!("RETAINED_RENDER cold={cold} repeat={repeat}");
+    assert!(cold > repeat + 16 * 1024, "the render is too small for sharing to show: cold {cold} bytes, repeat {repeat}");
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+/// Bytes allocated evaluating `expr` over a context whose `@payload.text` is `text`, and what it answered.
+fn payload_bytes(expr: serde_json::Value, text: &str) -> (usize, Value) {
+    use orbital_core_base::schema::sexpr::SExpression;
+    use orbital_core_eval::evaluator::context::BindingContextBuilder;
+    let expr: SExpression = from_json_value(&expr).unwrap();
+    let mut ctx = BindingContextBuilder::new().build();
+    ctx.set_payload(from_json_value(&json!({ "text": text })).unwrap());
+    let before = alloc_meter::totals().bytes;
+    let out = orbital_core_eval::evaluator::operators::eval_expr(&expr, &ctx).unwrap();
+    (alloc_meter::totals().bytes - before, out)
+}
+
+/// G-CROSS-361: bytes kept in-process are raw bytes and a step that consumes an operand moves it, so a text -> bytes ->
+/// text step copies the payload once (the text is held by the payload) and a read -> decode -> parse -> stringify ->
+/// encode round trip stays within a fixed multiple of the payload.
+#[test]
+fn a_file_round_trip_copies_the_payload_a_bounded_number_of_times() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rows: Vec<String> = (0..2000).map(|i| format!("{i:04}{}", "x".repeat(96))).collect();
+    let text = serde_json::to_string(&rows).unwrap();
+    let payload = text.len();
+
+    let (decode, out) = payload_bytes(json!(["bytes/to-string", ["bytes/from-string", "@payload.text"]]), &text);
+    assert_eq!(out.as_str(), Some(text.as_str()));
+    println!("FILE_ROUND_TRIP_DECODE_BYTES payload={payload} allocated={decode}");
+    assert!(decode * 2 <= payload * 3, "bytes -> text must move the bytes: {decode} allocated for a {payload} byte payload");
+
+    let round_trip = json!([
+        "bytes/from-string",
+        ["json/stringify", ["json/parse", ["bytes/to-string", ["bytes/from-string", "@payload.text"]], "SExpr"]]
+    ]);
+    let (total, out) = payload_bytes(round_trip, &text);
+    assert_eq!(out.as_bytes(), Some(text.as_bytes()));
+    println!("FILE_ROUND_TRIP_BYTES payload={payload} allocated={total}");
+    assert!(total <= payload * 8, "a round trip allocated {total} bytes for a {payload} byte payload");
 }

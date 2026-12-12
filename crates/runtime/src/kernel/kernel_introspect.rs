@@ -5,7 +5,6 @@ use super::*;
 use orbital_core_base::os::OsOp;
 use orbital_core_base::os_grants::{KernelKind, OsRequirement};
 use orbital_core_eval::evaluator::context::KernelIntrospect;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone)]
 struct WorklistEntry {
@@ -16,7 +15,7 @@ struct WorklistEntry {
 
 /// Where the running step stands, recorded when it begins and only while a loaded program declares a `kernel` grant.
 #[derive(Debug, Default)]
-struct Position {
+pub(super) struct Position {
     trait_name: String,
     state: String,
     event: String,
@@ -25,19 +24,37 @@ struct Position {
     now: f64,
     dispatch: u64,
     step: u64,
-    worklist: Arc<Vec<WorklistEntry>>,
+    worklist: Option<Arc<Vec<WorklistEntry>>>,
 }
 
-/// What a step's pure `kernel/*` reads see; one instance serves every step.
-pub(super) struct StepKernel {
-    enabled: AtomicBool,
-    position: RwLock<Position>,
+/// What every step's `kernel/*` reads share: the kernel's port, program, guests and step reader. Each run's [`Position`] is
+/// held by its own scratch and read through a [`StepKernel`].
+pub(super) struct KernelState {
     io: Arc<IoPort>,
-    grants: Arc<RwLock<Arc<OsGrantTable>>>,
+    /// The registered program: its os grants answer each read, and a declared `kernel` grant turns the reads on.
+    program: super::program_snapshot::ProgramSlot,
     /// The kernel's open guests, which `kernel/step` steps (EXEC-METAL-7).
     guests: std::sync::Weak<RwLock<HashMap<String, super::guests::GuestSession>>>,
     /// The kernel this is the step reader of, which `kernel/step "self"` steps; set once the kernel is shared.
     owner: std::sync::OnceLock<std::sync::Weak<RuntimeKernel>>,
+    /// The outcomes of the steps a `.lolo` kernel took with `kernel/step "self"` in the client dispatch it runs now: the
+    /// client dispatch's own collector, which the message running the `.lolo` kernel's step reaches from its own scratch.
+    pub(super) client_run: orbital_core_base::sync::Mutex<Option<Vec<(String, ProcessEventResult)>>>,
+    /// The scratch of every unit a turn of this kernel steps now, one entry per unit entered; the introspection counts
+    /// sum each scratch once.
+    live: orbital_core_base::sync::Mutex<Vec<Arc<super::run_scratch::RunScratch>>>,
+}
+
+impl std::fmt::Debug for KernelState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KernelState").finish_non_exhaustive()
+    }
+}
+
+/// What a pure `kernel/*` read sees in one step: the shared kernel state and the scratch of the run the step belongs to.
+pub(super) struct StepKernel {
+    state: Arc<KernelState>,
+    scratch: Arc<super::run_scratch::RunScratch>,
 }
 
 impl std::fmt::Debug for StepKernel {
@@ -46,25 +63,68 @@ impl std::fmt::Debug for StepKernel {
     }
 }
 
-impl StepKernel {
+impl std::ops::Deref for StepKernel {
+    type Target = KernelState;
+
+    fn deref(&self) -> &KernelState {
+        &self.state
+    }
+}
+
+impl KernelState {
     pub(super) fn new(
         io: Arc<IoPort>,
-        grants: Arc<RwLock<Arc<OsGrantTable>>>,
+        program: super::program_snapshot::ProgramSlot,
         guests: std::sync::Weak<RwLock<HashMap<String, super::guests::GuestSession>>>,
     ) -> Self {
-        Self { enabled: AtomicBool::new(false), position: RwLock::new(Position::default()), io, grants, guests, owner: std::sync::OnceLock::new() }
+        Self { io, program, guests, owner: std::sync::OnceLock::new(), client_run: orbital_core_base::sync::Mutex::new(None), live: orbital_core_base::sync::Mutex::new(Vec::new()) }
     }
 
     pub(super) fn set_owner(&self, owner: std::sync::Weak<RuntimeKernel>) {
         let _ = self.owner.set(owner);
     }
 
-    pub(super) fn enable(&self) {
-        self.enabled.store(true, Ordering::SeqCst);
+    /// A registered program declares a `kernel` grant: each step records the position its reads answer from.
+    pub(super) fn enabled(&self) -> bool {
+        self.program.read().kernel_grants
     }
 
-    pub(super) fn enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
+    fn grants(&self) -> Arc<OsGrantTable> {
+        Arc::clone(&self.program.read().os_grants)
+    }
+
+    fn enter_scratch(&self, scratch: &Arc<super::run_scratch::RunScratch>) {
+        self.live.lock().push(Arc::clone(scratch));
+    }
+
+    fn leave_scratch(&self, scratch: &Arc<super::run_scratch::RunScratch>) {
+        let mut live = self.live.lock();
+        if let Some(at) = live.iter().rposition(|held| Arc::ptr_eq(held, scratch)) {
+            live.swap_remove(at);
+        }
+    }
+
+    /// The scratch of every unit stepping now, each once.
+    fn live_scratches(&self) -> Vec<Arc<super::run_scratch::RunScratch>> {
+        let live = self.live.lock();
+        let mut alive: Vec<Arc<super::run_scratch::RunScratch>> = Vec::with_capacity(live.len());
+        for held in live.iter() {
+            if !alive.iter().any(|seen| Arc::ptr_eq(seen, held)) {
+                alive.push(Arc::clone(held));
+            }
+        }
+        alive
+    }
+}
+
+impl StepKernel {
+    fn position<R>(&self, read: impl FnOnce(&Position) -> R) -> R {
+        let position = self.scratch.position.read();
+        read(&position)
+    }
+
+    pub(super) fn note(&self, write: impl FnOnce(&mut Position)) {
+        write(&mut self.scratch.position.write());
     }
 
 }
@@ -83,15 +143,15 @@ fn count(value: u64) -> Value {
 
 impl KernelIntrospect for StepKernel {
     fn may_read(&self) -> bool {
-        self.enabled() && self.grants.read().allows(self.position.read().orbital.as_deref(), &read_need())
+        self.enabled() && self.position(|position| self.grants().allows(position.orbital.as_deref(), &read_need()))
     }
 
     fn worklist(&self) -> Value {
-        let position = self.position.read();
+        let worklist = self.position(|position| position.worklist.clone());
         Value::Array(
-            position
-                .worklist
+            worklist
                 .iter()
+                .flat_map(|entries| entries.iter())
                 .map(|entry| {
                     record([
                         ("event", Value::string(entry.event.as_str())),
@@ -105,28 +165,30 @@ impl KernelIntrospect for StepKernel {
     }
 
     fn frame(&self) -> Value {
-        let position = self.position.read();
-        record([
-            ("trait", Value::string(position.trait_name.as_str())),
-            ("state", Value::string(position.state.as_str())),
-            ("event", Value::string(position.event.as_str())),
-            ("entityId", Value::string(position.entity_id.as_str())),
-        ])
+        self.position(|position| {
+            record([
+                ("trait", Value::string(position.trait_name.as_str())),
+                ("state", Value::string(position.state.as_str())),
+                ("event", Value::string(position.event.as_str())),
+                ("entityId", Value::string(position.entity_id.as_str())),
+            ])
+        })
     }
 
     fn stamp(&self) -> Value {
-        let position = self.position.read();
-        record([
-            ("now", Value::Int(position.now as i64)),
-            ("dispatch", count(position.dispatch)),
-            ("step", count(position.step)),
-            ("journal", count(self.io.claimed_prefix() as u64)),
-        ])
+        self.position(|position| {
+            record([
+                ("now", Value::Int(position.now as i64)),
+                ("dispatch", count(position.dispatch)),
+                ("step", count(position.step)),
+                ("journal", count(self.io.claimed_prefix() as u64)),
+            ])
+        })
     }
 
     fn may_apply(&self, operator: &str) -> bool {
         let need = OsRequirement::Kernel { kind: KernelKind::Call, operator: Some(operator.to_string()) };
-        self.grants.read().allows(self.position.read().orbital.as_deref(), &need)
+        self.position(|position| self.grants().allows(position.orbital.as_deref(), &need))
     }
 
     fn step(&self, guest: &Value, request: &Value) -> Result<Value, String> {
@@ -135,15 +197,16 @@ impl KernelIntrospect for StepKernel {
 }
 
 impl StepKernel {
-    /// `kernel/commit`: `kernel/step`'s request, the step kept.
-    pub(super) fn commit(&self, guest: &Value, request: &Value) -> Result<Value, String> {
-        self.stepped(guest, request, true)
+    fn stepped(&self, guest: &Value, request: &Value, committing: bool) -> Result<Value, String> {
+        (self.prepared(guest, request, committing)?.run)()
     }
 
-    fn stepped(&self, guest: &Value, request: &Value, committing: bool) -> Result<Value, String> {
+    /// A step read and checked in the asking step, where its grant and position are, ready to run where it is or, for a
+    /// guest's commit, wherever the host runs it.
+    fn prepared(&self, guest: &Value, request: &Value, committing: bool) -> Result<PreparedStep, String> {
         let op = if committing { "kernel/commit" } else { "kernel/step" };
         let need = OsRequirement::Kernel { kind: KernelKind::Step, operator: None };
-        if !(self.enabled() && self.grants.read().allows(self.position.read().orbital.as_deref(), &need)) {
+        if !(self.enabled() && self.position(|position| self.grants().allows(position.orbital.as_deref(), &need))) {
             return Err(format!("{op}: denied: no `kernel: {{ \"guest\": [step] }}` grant covers it"));
         }
         let Value::String(handle) = guest else {
@@ -171,15 +234,23 @@ impl StepKernel {
                 .ok_or_else(|| format!("{op}: no open guest '{}' (it was never opened or is closed)", handle.as_str()))?;
             (Arc::clone(&session.kernel), session.host.clone(), session.embedded_traits())
         };
-        let text = |field: &str| {
-            request
-                .get(field)
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .ok_or_else(|| format!("{op}: the request's `{field}` must be a string"))
+        use orbital_core_base::operator_options::{KernelCommitRequest, KernelStepRequest, OptionError};
+        let read = if committing {
+            KernelCommitRequest::read(Some(request))
+        } else {
+            KernelStepRequest::read(Some(request)).map(|dry| {
+                let KernelStepRequest { r#trait, from, event, payload, entity, entity_id, now, entry, delivery, mount, emitter, tick, facts } = dry;
+                KernelCommitRequest { r#trait, from, event, payload, entity, entity_id, now, entry, delivery, mount, emitter, tick, facts, leg: None, run: None, session: None, request: None, route: None }
+            })
         };
-        let delivery = match request.get("delivery") {
-            None | Some(Value::Null) => None,
+        let request = read.map_err(|error| match &error {
+            OptionError::Unknown { field, .. } if !committing && KernelCommitRequest::FIELDS.contains(&field.as_str()) => {
+                format!("{op}: `{field}` is kernel/commit's, as a dry step never keeps a step; step it with kernel/commit")
+            }
+            _ => error.to_string(),
+        })?;
+        let delivery = match &request.delivery {
+            None => None,
             Some(named) => Some(
                 named
                     .get("at")
@@ -189,47 +260,62 @@ impl StepKernel {
                     .ok_or_else(|| format!("{op}: the request's `delivery.at` must be the listen's position, a whole number"))?,
             ),
         };
-        let leg = match request.get("leg") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(_)) if !committing => return Err(format!("{op}: a leg's steps commit; step it with kernel/commit")),
-            Some(Value::String(leg)) if step_host.is_some() && !stepping_self => Some(leg.to_string()),
-            Some(Value::String(_)) => return Err(format!("{op}: a leg is a hosted split guest's; this guest has no host")),
-            Some(_) => return Err(format!("{op}: the request's `leg` must be the handle program/dispatch {{ lolo: \"begin\" }} answered")),
+        let leg = match &request.leg {
+            None => None,
+            Some(leg) if step_host.is_some() && !stepping_self => Some(leg.clone()),
+            Some(_) => return Err(format!("{op}: a leg is a hosted split guest's; this guest has no host")),
         };
-        let held_run = match request.get("run") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(run)) if leg.is_some() => Some(run.to_string()),
-            Some(Value::String(_)) => return Err(format!("{op}: a held completion's `run` is stepped inside the leg settle handed it to; name `leg`")),
-            Some(_) => return Err(format!("{op}: the request's `run` must be the handle program/dispatch {{ lolo: \"settle\" }} answered")),
+        let held_run = match &request.run {
+            None => None,
+            Some(run) if leg.is_some() => Some(run.clone()),
+            Some(_) => return Err(format!("{op}: a held completion's `run` is stepped inside the leg settle handed it to; name `leg`")),
         };
-        if !matches!(request.get("commit"), None | Some(Value::Null)) {
-            return Err(format!("{op}: a request names no `commit`: kernel/step never keeps a step and kernel/commit always does"));
-        }
+        // EXEC-DIST-9: the step runs in that client session, as a guest dispatch naming it does (G-ORBITAL-CORE-266).
+        let session = match &request.session {
+            None => None,
+            Some(name) if name.is_empty() => {
+                return Err(format!("{op}: the request's `session` names a client session, as non-empty text"))
+            }
+            Some(_) if stepping_self || step_host.is_some() => {
+                return Err(format!("{op}: `session` names the client session a step runs in on a guest with no host"))
+            }
+            Some(name) => Some(name.clone()),
+        };
+        let requested = match (request.request, &request.route) {
+            (None | Some(false), None) => None,
+            (Some(true), None) if session.is_some() => Some(None),
+            (Some(true), Some(route)) if session.is_some() => Some(Some(route.clone())),
+            (Some(true), _) if session.is_none() => {
+                return Err(format!("{op}: `request` steps a client session's request; name its `session`"))
+            }
+            _ => return Err(format!("{op}: a request's step is `request: true`, with the `route` its mount opens when it names one")),
+        };
         let commit = committing;
-        let trait_name = text("trait")?;
-        let from = match (&leg, request.get("from")) {
-            (Some(_), None | Some(Value::Null)) => None,
-            (None, None | Some(Value::Null)) if stepping_self => None,
-            _ => Some(text("from")?),
+        let trait_name = request.r#trait.clone();
+        let from = match (&leg, &request.from) {
+            (_, Some(from)) => Some(from.clone()),
+            (Some(_), None) => None,
+            (None, None) if stepping_self => None,
+            (None, None) => return Err(format!("{op}: the request's `from` must be a string")),
         };
-        let tick = match request.get("tick") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(name)) if delivery.is_none() => Some(name.to_string()),
-            Some(Value::String(_)) => return Err(format!("{op}: a tick is not a delivery; name `tick` or `delivery`, not both")),
-            Some(_) => return Err(format!("{op}: the request's `tick` must be the tick's name")),
+        let tick = match &request.tick {
+            None => None,
+            Some(name) if delivery.is_none() => Some(name.clone()),
+            Some(_) => return Err(format!("{op}: a tick is not a delivery; name `tick` or `delivery`, not both")),
         };
-        let event = match (delivery, &tick) {
-            (Some(_), _) | (None, Some(_)) => request.get("event").and_then(Value::as_str).unwrap_or_default().to_string(),
-            (None, None) => text("event")?,
+        let event = match (delivery, &tick, &request.event) {
+            (Some(_), _, event) | (None, Some(_), event) => event.clone().unwrap_or_default(),
+            (None, None, Some(event)) => event.clone(),
+            (None, None, None) => return Err(format!("{op}: the request's `event` must be a string")),
         };
-        let entry = match request.get("entry") {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(flag)) if !*flag || delivery.is_none() => *flag,
-            Some(Value::Bool(_)) => return Err(format!("{op}: a delivery is not an entry; `entry` names a dispatch's own event")),
-            Some(_) => return Err(format!("{op}: the request's `entry` must be a boolean")),
+        let entry = match request.entry {
+            None => false,
+            Some(flag) if !flag || delivery.is_none() => flag,
+            Some(_) => return Err(format!("{op}: a delivery is not an entry; `entry` names a dispatch's own event")),
         };
-        let mount = match request.get("mount") {
-            None | Some(Value::Null) => None,
+        let facts = request.facts.unwrap_or(false);
+        let mount = match &request.mount {
+            None => None,
             Some(_) if delivery.is_none() => return Err(format!("{op}: `mount` names the route a `$MOUNT` delivery announces; it needs `delivery`")),
             Some(named) => Some((
                 named.get("route").and_then(Value::as_str).map(str::to_string).ok_or_else(|| format!("{op}: the request's `mount.route` must be a string"))?,
@@ -240,59 +326,99 @@ impl StepKernel {
                 },
             )),
         };
-        let emitter = match request.get("emitter") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(name)) if delivery.is_some() => Some(name.to_string()),
-            Some(Value::String(_)) => return Err(format!("{op}: `emitter` names the trait a delivery's emit came from; it needs `delivery`")),
-            Some(_) => return Err(format!("{op}: the request's `emitter` must be a string")),
+        let emitter = match &request.emitter {
+            None => None,
+            Some(name) if delivery.is_some() => Some(name.clone()),
+            Some(_) => return Err(format!("{op}: `emitter` names the trait a delivery's emit came from; it needs `delivery`")),
         };
-        let entity_id = match request.get("entityId") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(id)) => Some(id.to_string()),
-            Some(_) => return Err(format!("{op}: the request's `entityId` must be a string")),
+        let entity_id = request.entity_id.clone();
+        let now = match request.now {
+            None => self.position(|position| position.now),
+            Some(now) => now,
         };
-        let now = match request.get("now") {
-            None | Some(Value::Null) => self.position.read().now,
-            Some(value) => value.as_number().ok_or_else(|| format!("{op}: the request's `now` must be a number of ms"))?,
+        let payload = request.payload.clone().unwrap_or(Value::Null);
+        let entity = request.entity.clone();
+        let entered = step_kernel.host_turn(session.as_deref());
+        // A client request's lifecycle step runs with the payload the host's request runs with (EXEC-DIST-18): the params
+        // of the `route` its mount opens, which the session keeps; with none, those of the page the session opened.
+        let payload = match &requested {
+            Some(route) => {
+                if let Some(route) = route {
+                    entered.record_route_page(route)?;
+                }
+                let asked = crate::effects::response::EventRequest {
+                    event: event.clone(),
+                    target_trait: Some(trait_name.clone()),
+                    client_id: session.clone(),
+                    route: route.clone(),
+                    ..Default::default()
+                };
+                entered.request_payload(&asked, payload)
+            }
+            None => payload,
         };
-        let payload = request.get("payload").cloned().unwrap_or(Value::Null);
-        let entity = request.get("entity").cloned();
+        drop(entered);
         let kernel = step_kernel;
         let host = step_host;
         let in_leg_host = host.clone();
+        let held = held_run.clone();
         let run = move || {
-            let from = match from {
-                Some(from) => from,
-                None => kernel.current_state_name(&trait_name, entity_id.as_deref()),
+            // A step of "self" is the asking process's own work inside its own turn (EXEC-METAL-7): it runs on that turn,
+            // never as a message to the mailbox the turn holds. A hosted guest's step is posted by its host as the
+            // guest's message; any other kernel's step is that kernel's message.
+            let posted_by_host = stepping_self || host.is_some();
+            let step = move |process: &crate::kernel::Turn<'_>| -> Result<_, KernelError> {
+                let _session = session.as_deref().map(|name| process.enter_session(name));
+                let from = match from {
+                    Some(from) => from,
+                    None => process.current_state_name(&trait_name, entity_id.as_deref()),
+                };
+                let input = IsolatedStep {
+                    contained: host.is_none(),
+                    own: stepping_self,
+                    host: host.clone(),
+                    embedded,
+                    delivery,
+                    entry,
+                    facts,
+                    mount,
+                    tick: tick.as_deref(),
+                    emitter: emitter.as_deref(),
+                    leg: leg.as_deref(),
+                    held: held.as_deref(),
+                    commit,
+                    trait_name: &trait_name,
+                    entity_id: entity_id.as_deref(),
+                    from: &from,
+                    event: &event,
+                    payload,
+                    entity,
+                    now,
+                };
+                Ok(process.step_isolated(input))
             };
-            let input = IsolatedStep {
-                contained: host.is_none(),
-                host: host.clone(),
-                embedded,
-                delivery,
-                entry,
-                mount,
-                tick: tick.as_deref(),
-                emitter: emitter.as_deref(),
-                leg: leg.as_deref(),
-                commit,
-                trait_name: &trait_name,
-                entity_id: entity_id.as_deref(),
-                from: &from,
-                event: &event,
-                payload,
-                entity,
-                now,
-            };
-            kernel.step_isolated(input)
+            let sent = if posted_by_host { step(&kernel.program_turn()) } else { kernel.program_turn().run_entry(step) };
+            sent.map_err(|error| error.to_string()).and_then(|answer| answer)
         };
-        match (in_leg_host, request.get("leg").and_then(Value::as_str), held_run.as_deref()) {
-            (Some(host), Some(leg), Some(held)) => host.in_leg_run(leg, held, Box::new(run)),
-            (Some(host), Some(leg), None) => host.in_leg(leg, Box::new(run)),
-            _ => run(),
-        }
-        .map_err(|error| format!("{op}: {error}"))
+        let in_leg = request.leg.clone();
+        let run = move || {
+            match (in_leg_host, in_leg.as_deref(), held_run.as_deref()) {
+                (Some(host), Some(leg), Some(held)) => host.in_leg_run(leg, held, Box::new(run)),
+                (Some(host), Some(leg), None) => host.in_leg(leg, Box::new(run)),
+                _ => run(),
+            }
+            .map_err(|error| format!("{op}: {error}"))
+        };
+        Ok(PreparedStep { guest: committing && !stepping_self, run: Box::new(run) })
     }
+}
+
+/// A `kernel/step` or `kernel/commit` read and checked in the asking step.
+pub(super) struct PreparedStep {
+    /// A commit into an opened guest: its run may wait on the guest's own owners, so a keyed, routed call is handed to
+    /// the host to run off the asking dispatch (G-ORBITAL-CORE-290).
+    guest: bool,
+    run: Box<dyn FnOnce() -> Result<Value, String> + Send>,
 }
 
 /// The kernel a step runs on, as the host of its own `kernel/step "self"`: each step runs isolated on it, committed,
@@ -321,10 +447,10 @@ impl super::guest_hosting::GuestHost for SelfHost {
     fn register(&self, _: OrbitalSchema) -> Result<(), String> {
         Err("a kernel stepping itself registers nothing".to_string())
     }
-    fn mount(&self, _: Option<&str>, _: &[crate::effects::MountSeed], _: Value) -> Result<crate::resumable::DispatchOutcomes, String> {
+    fn mount(&self, _: Option<&str>, _: Option<&str>, _: &[crate::effects::MountSeed], _: Value) -> Result<crate::resumable::DispatchOutcomes, String> {
         Err("a kernel stepping itself mounts nothing".to_string())
     }
-    fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value) -> Result<crate::resumable::DispatchOutcomes, String> {
+    fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value, _: Option<&super::HostViewer>) -> Result<crate::resumable::DispatchOutcomes, String> {
         Err("a kernel stepping itself runs no whole dispatch".to_string())
     }
     fn request(&self, _: &Value, _: &orbital_core_base::value::ValueMap) -> Result<Value, crate::effects::executor::SubstrateFailure> {
@@ -333,13 +459,15 @@ impl super::guest_hosting::GuestHost for SelfHost {
     fn tick_pass(&self) -> Result<crate::resumable::DispatchOutcomes, String> {
         Ok(Vec::new())
     }
-    fn step(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, _leg: Option<&str>) -> Result<crate::resumable::DispatchOutcomes, String> {
-        self.owner()?.step_self_run(trait_name, row, event, payload, tick)
+    fn step(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, _leg: Option<&str>, _held: Option<&str>) -> Result<crate::resumable::DispatchOutcomes, String> {
+        self.owner()?.program_turn().step_self_run(trait_name, row, event, payload, tick)
     }
 }
 
 /// One `kernel/step` request, read from its record.
 pub(super) struct IsolatedStep<'a> {
+    /// The step is of `"self"`: the kernel's own, inside the client dispatch its `.lolo` kernel runs, so it runs in place.
+    own: bool,
     /// The guest has no host: its own rows answer its fetches and persists and every other ask fails in place, as a
     /// native dispatch into it does, so a step may run anything. A hosted guest's asks reach its host and are refused.
     contained: bool,
@@ -353,6 +481,8 @@ pub(super) struct IsolatedStep<'a> {
     /// The step is a dispatch's own event entering the kernel: its payload is checked against the event the trait
     /// declares first, as a dispatch's entry does (EXEC-EVAL-10), and a misfit runs nothing.
     entry: bool,
+    /// The answer also reports what a client's leg planner decides from (`facts: true`), as this kernel computed it.
+    facts: bool,
     /// The delivery is a route mount's `$MOUNT` (EXEC-SEED-7): its payload is the announcement of this route (and crumb),
     /// built by the guest as a native route mount builds it, in place of `payload`.
     mount: Option<(String, Option<String>)>,
@@ -362,6 +492,8 @@ pub(super) struct IsolatedStep<'a> {
     /// The open server leg this step commits into (`program/dispatch { lolo: "begin" }`): the step runs in the leg's
     /// session, its writes stay and its outcome joins the leg's.
     leg: Option<&'a str>,
+    /// The held completion of the leg this step runs as (`run`, which settle handed it).
+    held: Option<&'a str>,
     /// The step's writes and moves stay (`commit: true`, or a `leg`): nothing is restored after it.
     commit: bool,
     /// The trait whose emit this delivery carries: a refused `per` key is answered to it as `DELIVERY_REJECTED`, as a
@@ -411,14 +543,17 @@ fn asks_in(expr: &SExpression, out: &mut Vec<String>) {
 }
 
 impl RuntimeKernel {
+
+}
+
+impl crate::kernel::Turn<'_> {
     /// `kernel/step` on this (guest) kernel: the trait set to `from` and `entity`, one `event` processed with no cascade,
     /// then the trait restored and its renders dropped, so the guest holds nothing a step left. A transition whose
     /// `from --event-->` arms hold an ask is refused before anything runs.
     pub(super) fn step_isolated(&self, mut input: IsolatedStep<'_>) -> Result<Value, String> {
         let trait_def = self
-            .registry
+            .program()
             .trait_definitions
-            .read()
             .get(input.trait_name)
             .cloned()
             .ok_or_else(|| format!("the guest has no trait \"{}\"", input.trait_name))?;
@@ -429,6 +564,7 @@ impl RuntimeKernel {
             }
         }
         let mut keyed: Option<String> = None;
+        let mut delivery_view: Option<DispatchView> = None;
         let trigger: String;
         if let Some(at) = input.delivery {
             let listen = trait_def
@@ -438,26 +574,32 @@ impl RuntimeKernel {
                 .ok_or_else(|| format!("trait \"{}\" has no listen at position {at}", input.trait_name))?;
             trigger = listen.triggers.clone().unwrap_or_else(|| listen.event.clone());
             let passes = |guard: &SExpression| -> Result<bool, String> {
-                let config = self.listener_config(input.trait_name).map_err(|fault| fault.into_kernel().to_string())?;
-                Ok(listen_guard_passes(guard, &input.payload, input.from, config, &DispatchView::default()))
+                let viewer = self.session_user().map_err(|fault| fault.into_kernel().to_string())?;
+                // EXEC-EVAL-13: a listen's guard and its `per` key are units on the step budget, as the native cascade runs them.
+                let _steps = self.enter_unit_steps(input.trait_name, &trigger, input.entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON));
+                Ok(self.listen_guard_passes(guard, input.trait_name, input.entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON), &input.payload, input.from, input.now, &viewer, &DispatchView::default()))
             };
             if let Some(expr) = &listen.key {
                 let user = self.session_user().map_err(|fault| fault.into_kernel().to_string())?;
                 let key = ListenKey { expr: Arc::new(expr.clone()), emitter: String::new() };
-                match self.resolve_listen_key(&key, &input.payload, user) {
-                    Ok(row) => match input.entity_id {
+                let key_steps = self.enter_unit_steps(input.trait_name, &trigger, input.entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON));
+                match self.resolve_listen_key(&key, input.trait_name, &input.payload, user) {
+                    Ok(row) => {
+                        drop(key_steps);
+                        match input.entity_id {
                         None => return Ok(key_required(&input, &row)),
                         Some(named) if named != row => {
                             return Err(format!("the delivery's per key names row \"{row}\", not the row \"{named}\" the request names"))
                         }
                         Some(_) => keyed = Some(row),
-                    },
+                        }
+                    }
                     Err(reason) => {
                         let blocked = match &listen.guard {
                             Some(guard) => {
-                                let config = self.listener_config(input.trait_name).map_err(|fault| fault.into_kernel().to_string())?;
+                                let viewer = self.session_user().map_err(|fault| fault.into_kernel().to_string())?;
                                 let initial = self.get_initial_state(input.trait_name).unwrap_or_default();
-                                !listen_guard_passes(guard, &input.payload, &initial, config, &DispatchView::default())
+                                !self.listen_guard_passes(guard, input.trait_name, input.entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON), &input.payload, &initial, input.now, &viewer, &DispatchView::default())
                             }
                             None => false,
                         };
@@ -467,8 +609,16 @@ impl RuntimeKernel {
                         let Some(emitter) = input.emitter else {
                             return Ok(not_delivered(&input, Some(reason)));
                         };
-                        return Ok(match self.refuse_key_of(input.trait_name, &trigger, emitter, &reason, &mut Vec::new()) {
-                            Err(refusal) => rejected(&input, refusal.to_string()),
+                        let refused = self.refuse_key_of(input.trait_name, &trigger, emitter, &reason, &mut Vec::new());
+                        let refusal = self.take_key_refusal();
+                        return Ok(match refused {
+                            Err(failure) => {
+                                let mut answer = rejected(&input, failure.to_string());
+                                if let (Some(refusal), Value::Object(fields)) = (refusal, &mut answer) {
+                                    fields.insert("refusal".into(), refusal);
+                                }
+                                answer
+                            }
                             Ok(payload) => {
                                 let mut answer = not_delivered(&input, Some(reason));
                                 if let Value::Object(fields) = &mut answer {
@@ -494,6 +644,11 @@ impl RuntimeKernel {
                     return Ok(answer);
                 }
             }
+            let source = input.emitter.map(|emitter| self.emit_source(emitter)).unwrap_or_default();
+            delivery_view = Some(DispatchView {
+                event: Arc::new(crate::effects::response::delivery_record_value(&listen.event, &input.payload, &source)),
+                ..DispatchView::default()
+            });
             if let Some(mapping) = listen.payload_mapping.as_ref() {
                 let ctx = BindingContextBuilder::new().payload(input.payload.clone()).build();
                 input.payload = super::envelope::mapped_listen_payload(&Evaluator::new(), &ctx, Some(mapping), &input.payload);
@@ -550,8 +705,19 @@ impl RuntimeKernel {
                 ("rejected", Value::Null),
             ]));
         }
-        let _lane = self.lane.enter(None).map_err(|e| e.to_string())?;
+        if !input.own && self.inside_unit() {
+            return Err("a guest step nested inside a run of this kernel is refused: a crossing is a message to its process, never a step in place".to_string());
+        }
         let commit = input.commit;
+        // EXEC-SEED-8: a mount's lifecycle seed enters its trait from the top, as `mount_traits` starts it natively.
+        if commit
+            && input.entry
+            && !input.own
+            && entity_id.is_none()
+            && crate::effects::response::LifecycleEvent::parse(event).is_some()
+        {
+            self.start_from_initial(&[input.trait_name.to_string()]);
+        }
         let held = self.snapshot_trait(input.trait_name, entity_id);
         let unmounted = held.state.is_empty();
         let held = if held.state.is_empty() {
@@ -580,15 +746,32 @@ impl RuntimeKernel {
         };
         if !commit {
             self.restore_trait(input.trait_name, entity_id, TraitSnapshot { state: input.from.to_string(), entity: before.clone() });
-            self.renders.write().forget_traits([input.trait_name]);
+            self.with_render_viewer(|viewer| self.renders.write().forget_traits(viewer, [input.trait_name]));
         }
-        *self.step.dispatch_now.write() = Some(input.now);
-        self.step.queue_directives.write().clear();
-        self.step.isolated_directives.write().clear();
+        *self.scratch().dispatch_now.write() = Some(input.now);
+        self.scratch().queue_directives.write().clear();
+        self.scratch().isolated_directives.write().clear();
         let row = entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON);
+        // EXEC-FIELD-4: the step is this kernel's, so whether it is the program acting and who it steps as are this
+        // kernel's own, never those of the run that asked for it on this thread.
+        let program = match input.tick {
+            Some(_) => self.thread_session().is_none(),
+            None => {
+                let (acting, continues) = self.program_session_step(input.trait_name);
+                acting || continues
+            }
+        };
+        let _program_step = self.enter_program_step(program);
+        let _identity = self
+            .run_identity()
+            .is_none()
+            .then(|| self.enter_run_identity(self.starting_identity(self.thread_asker().as_ref().or(self.thread_session().as_ref()))));
+        let _kernel_answers = input.host.is_none().then(|| self.kernel().answer_contained_now_in(self.scratch()));
         let ran = match (&input.host, input.tick) {
-            (Some(host), tick) => host
-                .step(input.trait_name, if tick.is_some() { Some(row) } else { entity_id }, event, input.payload, tick, input.leg)
+            (Some(host), tick) => {
+                let _host_answers = self.answer_now_in(self.scratch(), Arc::new(|_: &crate::resumable::IoRequest| None));
+                host
+                .step(input.trait_name, if tick.is_some() { Some(row) } else { entity_id }, event, input.payload, tick, input.leg, input.held)
                 .and_then(|outcomes| {
                     outcomes
                         .into_iter()
@@ -596,26 +779,59 @@ impl RuntimeKernel {
                         .map(|(_, result)| result)
                         .ok_or_else(|| format!("the host ran no step of {}", input.trait_name))
                 })
-                .map_err(|error| Fault::Kernel(KernelError::Internal(error))),
+                .map_err(|error| Fault::Kernel(KernelError::Internal(error)))
+            }
             (None, Some(tick)) => self.process_tick_in_dispatch(input.trait_name, row, row, tick),
-            (None, None) => self.process_event_in_dispatch(input.trait_name, entity_id, event, Arc::new(input.payload), None, false),
+            (None, None) => self.process_event_in_dispatch(input.trait_name, entity_id, event, Arc::new(input.payload), delivery_view.as_ref(), false),
         };
-        *self.step.dispatch_now.write() = None;
+        let framed = (input.host.is_none() && ran.is_ok()).then(|| self.step_frame(input.trait_name, row));
+        drop(_kernel_answers);
+        self.settle_mem(commit && ran.is_ok());
+        self.settle_gpu(commit && ran.is_ok());
+        *self.scratch().dispatch_now.write() = None;
         let mut directed = self.take_queue_directives();
-        directed.extend(std::mem::take(&mut *self.step.isolated_directives.write()));
+        directed.extend(std::mem::take(&mut *self.scratch().isolated_directives.write()));
         if !commit {
             self.restore_trait(input.trait_name, entity_id, held);
             if unmounted {
-                let state_key = self.state_key(Some(row));
-                self.state_manager.write().remove_trait_instance(input.trait_name, state_key.as_deref());
+                self.remove_instance(input.trait_name, row);
             }
-            self.renders.write().forget_traits([input.trait_name]);
+            self.with_render_viewer(|viewer| self.renders.write().forget_traits(viewer, [input.trait_name]));
         }
         let result = ran.map_err(|fault| fault.into_kernel().to_string())?;
-        let mut answer = step_answer(&result, keyed.as_deref(), before);
-        let ran = [(input.trait_name.to_string(), result.clone())];
+        let residence = input
+            .facts
+            .then(|| orbital_core_base::runs_on::Residence::of_entities(self.program().entity_definitions.values()));
+        let mut answer = step_answer(&result, keyed.as_deref(), before, residence.as_ref());
+        if let (Some(framed), Value::Object(fields)) = (framed, &mut answer) {
+            fields.insert("entity".into(), result.entity_data.merged(&framed).to_value());
+        }
+        if let (true, Value::Object(fields)) = (input.facts, &mut answer) {
+            fields.insert("owesHost".into(), Value::Bool(self.step_owes_host(input.trait_name, &result)));
+            fields.insert("entryBefore".into(), result.entry.as_ref().map_or(Value::Null, |entry| entry.entity_before.to_value()));
+            fields.insert("payload".into(), Value::clone(&result.payload));
+            fields.insert("trait".into(), Value::string(input.trait_name));
+            fields.insert("event".into(), Value::string(event));
+            fields.insert("emitter".into(), input.emitter.map_or(Value::Null, Value::string));
+            fields.insert("viewerGuarded".into(), Value::Bool(self.guards_read_viewer(input.trait_name, event)));
+        }
+        let repainted = self.step_repaints(input.trait_name, row, &result, commit)?;
+        if let Value::Object(fields) = &mut answer {
+            let repaints = repainted.iter().map(|(child, ran)| {
+                record([
+                    ("trait", Value::string(child.as_str())),
+                    ("event", ran.event.as_deref().map_or(Value::Null, Value::string)),
+                    ("from", Value::string(ran.previous_state.as_str())),
+                    ("to", Value::string(ran.new_state.as_str())),
+                    ("fired", Value::Bool(ran.executed)),
+                    ("callsite", ran.callsite_payload.clone().unwrap_or(Value::Null)),
+                ])
+            });
+            fields.insert("repaints".into(), Value::array(repaints.collect::<Vec<Value>>()));
+        }
+        let ran: Vec<(String, ProcessEventResult)> = std::iter::once((input.trait_name.to_string(), result.clone())).chain(repainted).collect();
         let response = crate::effects::response::EventResponse::from_process_results(&ran, input.trait_name, event);
-        let (rendered, navigations) = super::guests::paints_of(&response, &super::guests::painter_orbitals(self, &ran), &input.embedded);
+        let (rendered, navigations) = super::guests::paints_of(&response, &super::guests::painter_orbitals(self.kernel(), &ran), &input.embedded);
         if let Value::Object(fields) = &mut answer {
             let seen = |emit: &Value| -> Value {
                 let Value::Object(emit) = emit else { return emit.clone() };
@@ -644,6 +860,51 @@ impl RuntimeKernel {
             fields.insert("rejected".into(), Value::string(message));
         }
         Ok(answer)
+    }
+
+    /// The call-site repaints a step's composition calls for (EXEC-RENDER-8), run on this guest as a native dispatch
+    /// runs them right after the step; a step that is not kept leaves every child it repainted as it was.
+    fn step_repaints(&self, trait_name: &str, row: &str, result: &ProcessEventResult, commit: bool) -> Result<crate::resumable::DispatchOutcomes, String> {
+        let capture_children = Arc::clone(&self.program().capture_children);
+        if !result.executed || !capture_children.contains_key(trait_name) {
+            return Ok(Vec::new());
+        }
+        let mut reached: Vec<String> = Vec::new();
+        let mut walk = vec![trait_name.to_string()];
+        while let Some(name) = walk.pop() {
+            for child in capture_children.get(&name).cloned().unwrap_or_default() {
+                if !reached.contains(&child) {
+                    reached.push(child.clone());
+                    walk.push(child);
+                }
+            }
+        }
+        let entity_id = (row != crate::process_result::RUNTIME_SINGLETON).then_some(row);
+        let held: Vec<(String, TraitSnapshot, Option<Value>)> = if commit {
+            Vec::new()
+        } else {
+            reached
+                .iter()
+                .map(|child| {
+                    let composed = self.composed_of(child);
+                    (child.clone(), self.snapshot_trait(child, entity_id), composed)
+                })
+                .collect()
+        };
+        let walked = self.repaint_walk(row, trait_name, result).map_err(|fault| fault.into_kernel().to_string());
+        for (child, mut snapshot, composed) in held {
+            let unmounted = snapshot.state.is_empty();
+            if unmounted {
+                snapshot.state = self.get_initial_state(&child).unwrap_or_default();
+            }
+            self.restore_trait(&child, entity_id, snapshot);
+            if unmounted {
+                self.remove_instance(&child, row);
+            }
+            self.set_composed(&child, composed);
+            self.with_render_viewer(|viewer| self.renders.write().forget_traits(viewer, [child.as_str()]));
+        }
+        walked
     }
 }
 
@@ -713,17 +974,26 @@ fn not_delivered(input: &IsolatedStep<'_>, key_refused: Option<String>) -> Value
     ])
 }
 
-fn step_answer(result: &ProcessEventResult, key: Option<&str>, before: Value) -> Value {
+fn step_answer(
+    result: &ProcessEventResult,
+    key: Option<&str>,
+    before: Value,
+    facts: Option<&orbital_core_base::runs_on::Residence>,
+) -> Value {
     let emits = result
         .effect_results
         .iter()
         .filter(|ran| !ran.is_failed())
         .filter_map(|ran| match &ran.effect {
-            Effect::Emit { event, payload } => Some(record([
-                ("event", Value::string(event.as_str())),
-                ("payload", payload.clone()),
-                ("completion", Value::Bool(ran.completion)),
-            ])),
+            Effect::Emit { event, payload } => Some(with_outcome(
+                record([
+                    ("event", Value::string(event.as_str())),
+                    ("payload", payload.clone()),
+                    ("completion", Value::Bool(ran.completion)),
+                ]),
+                ran,
+                facts,
+            )),
             _ => None,
         })
         .collect::<Vec<Value>>();
@@ -740,7 +1010,8 @@ fn step_answer(result: &ProcessEventResult, key: Option<&str>, before: Value) ->
             other => serde_json::to_value(other)
                 .ok()
                 .and_then(|json| orbital_core_base::json_value::from_json_value::<Value>(&json).ok()),
-        })
+        }
+        .map(|entry| with_outcome(entry, ran, facts)))
         .collect::<Vec<Value>>();
     let guards = result
         .guards
@@ -768,6 +1039,28 @@ fn step_answer(result: &ProcessEventResult, key: Option<&str>, before: Value) ->
     ])
 }
 
+/// An effect's entry with what became of it (`facts: true`): ran, skipped, delegated, asked or failed; a delegated one
+/// also says where its leg runs and whether it touches browser-stored rows (`LegTouch::of_effect`, EXEC-DIST-6).
+fn with_outcome(mut entry: Value, ran: &EffectResult, facts: Option<&orbital_core_base::runs_on::Residence>) -> Value {
+    let Some(residence) = facts else { return entry };
+    if let Value::Object(fields) = &mut entry {
+        let outcome = match &ran.outcome {
+            EffectOutcome::Executed => "ran",
+            EffectOutcome::NoOp(_) => "skipped",
+            EffectOutcome::Delegated(_) => "delegated",
+            EffectOutcome::HostAsked => "asked",
+            EffectOutcome::Failed => "failed",
+        };
+        fields.insert("outcome".into(), Value::string(outcome));
+        if matches!(ran.outcome, EffectOutcome::Delegated(_)) {
+            let touch = orbital_core_base::runs_on::LegTouch::of_effect(&ran.effect, residence);
+            fields.insert("residence".into(), Value::string(if touch.server_work { "server" } else { "browser" }));
+            fields.insert("browserRows".into(), Value::Bool(touch.browser_rows));
+        }
+    }
+    entry
+}
+
 /// `queue` with every item whose event is `event` moved to the front (or back), keeping their relative order.
 fn moved(queue: VecDeque<CascadeItem>, event: &str, front: bool) -> VecDeque<CascadeItem> {
     let (moving, rest): (VecDeque<CascadeItem>, VecDeque<CascadeItem>) = queue.into_iter().partition(|item| item.event == event);
@@ -775,26 +1068,231 @@ fn moved(queue: VecDeque<CascadeItem>, event: &str, front: bool) -> VecDeque<Cas
     first.into_iter().chain(second).collect()
 }
 
-impl RuntimeKernel {
-    /// What a step's pure `kernel/*` reads see.
+impl crate::kernel::Turn<'_> {
+    /// What this turn's pure `kernel/*` reads see: the shared kernel state over its own run's scratch.
+    pub(super) fn step_kernel(&self) -> StepKernel {
+        StepKernel { state: Arc::clone(&self.introspect), scratch: self.scratch() }
+    }
+
     pub(super) fn kernel_introspect(&self) -> Arc<dyn KernelIntrospect> {
-        self.introspect.clone()
+        Arc::new(self.step_kernel())
+    }
+}
+
+impl RuntimeKernel {
+    /// Note the scratch of a unit a turn enters, so the introspection counts see it while the unit steps.
+    pub(crate) fn enter_scratch(&self, scratch: &Arc<super::run_scratch::RunScratch>) {
+        self.introspect.enter_scratch(scratch);
     }
 
-    /// A loaded program declares a `kernel` grant: from now on each step records the position its reads answer from.
-    pub(super) fn note_kernel_grants(&self, schema: &OrbitalSchema) {
-        let declared = |grants: &Option<OsGrants>| grants.as_ref().is_some_and(|grants| !grants.kernel.is_empty());
-        if declared(&schema.os_grants) || schema.orbitals.iter().any(|orbital| declared(&orbital.os_grants)) {
-            self.introspect.enable();
+    /// The unit [`Self::enter_scratch`] noted has ended.
+    pub(crate) fn leave_scratch(&self, scratch: &Arc<super::run_scratch::RunScratch>) {
+        self.introspect.leave_scratch(scratch);
+    }
+
+    /// `program/inputs { turns }`'s `tables`: `[{ table, entries }]`, how many entries each kernel table holds now. The
+    /// owner kernels share these tables, so the program kernel's are the whole program's. One lock at a time.
+    pub fn tables_fact(&self) -> Value {
+        let (renders, render_maps) = {
+            let store = self.renders.read();
+            (store.instance_count(), store.map_count())
+        };
+        let frames = self.records.count(|record| record.frames.len());
+        let states = self.records.state_count();
+        let deferred_asks: usize = self.records.deferred_count();
+        let sessions = self.records.count(|record| usize::from(record.identity.is_some()));
+        let ended_sessions = self.sessions.ended_sessions.read().len();
+        let mailboxes = self.waiting_messages();
+        let deadlines = self.armed_rows();
+        let mut counted: Vec<(&'static str, usize)> = vec![
+            ("renders", renders),
+            ("renderMaps", render_maps),
+            ("frames", frames),
+            ("states", states),
+            ("deferredAsks", deferred_asks),
+            ("sessions", sessions),
+            ("endedSessions", ended_sessions),
+            ("mailboxes", mailboxes),
+            ("deadlines", deadlines),
+        ];
+        counted.extend(self.more_tables());
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        counted.extend(crate::os_host::supervise::supervised_tables());
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        counted.extend(super::scheduler::scheduler_tables());
+        let tables: Vec<Value> = counted
+        .into_iter()
+        .map(|(table, entries)| record([("table", Value::string(table)), ("entries", Value::Number(entries as f64))]))
+        .collect();
+        Value::array(tables)
+    }
+
+    /// The rest of `tables_fact`'s rows: the tables a session, an ask, a row, a thread or a dispatch keys, the shared
+    /// ones read once, each owner kernel's own summed over the program's kernels, then the host's. One lock at a time.
+    fn more_tables(&self) -> Vec<(&'static str, usize)> {
+        let session_lives = self.session_lives.life_count();
+        let left_waiting = self.session_lives.left_waiting_count();
+        let themes = self.records.count(|record| usize::from(record.theme.is_some()));
+        let locales = self.records.count(|record| usize::from(record.locale.is_some()));
+        let pages = self.records.count(|record| usize::from(record.page.is_some()));
+        let view_records = self.view_records.retained();
+        let view_record_frames = self.view_records.frame_count();
+        let view_record_bytes = usize::try_from(self.view_records.frame_bytes()).unwrap_or(usize::MAX);
+        let scratch_sessions = self.view_records.scratch_count();
+        let inbound_views = self.inbound_views.view_count();
+        let mount_clients = self.mount_ledger.read().client_count();
+        let mounted_traits = self.mount_ledger.read().mounted_count();
+        let deadlines_fired = self.fired_rows();
+        let deadline_instants_failed = self.failed_instants();
+        let keyed_parks = self.keyed_open_count();
+        let completions_dropped = self.keyed_parks.completions_dropped();
+        let shared_reads = self.store_calls.in_flight_count();
+        let store_call_bookings = self.store_calls.booking_count();
+        let store_call_mailboxes = self.store_call_mailbox_count();
+        let deliveries_seen = self.deliveries.read().seen_count();
+        let (store_calls, retired_store_asks) = self.records.frame_counts();
+        let store_seeds = self.store_seeds.lock().len();
+        let carried_rows = self.records.count(|record| record.carried_rows.len());
+        let composed_callsite = self.records.count(|record| record.composed.len());
+        let composed_callsite_bytes = {
+            let mut held = orbital_core_base::held::HeldBytes::default();
+            self.records.count(|record| {
+                for value in record.composed.values() {
+                    held.value(value);
+                }
+                0
+            });
+            usize::try_from(held.bytes()).unwrap_or(usize::MAX)
+        };
+        let repaint_seen = self.records.count(|record| record.repaint_seen.values().map(HashMap::len).sum());
+        let removed_rows = self.records.count(|record| record.removed_rows.len());
+        let capture_children: usize = self.program().capture_children.values().map(Vec::len).sum();
+        let guests = self.guests.read().len();
+        let reply_waiters = self.reply_waiters.lock().len();
+        let render_slots = self.renders.read().slot_count();
+        let render_host_paints = self.renders.read().host_paint_count();
+        let render_rows_written = self.renders.read().rows_written_count();
+        let mem_entries = self.mem.read().entry_count();
+        let gpu_entries = self.gpu.entry_count();
+        let lazy_pending = self.lazy_pending().len();
+        let rows = self.entity_source.count();
+        let mut counted: Vec<(&'static str, usize)> = vec![
+            ("sessionLives", session_lives),
+            ("leftWaiting", left_waiting),
+            ("sessionsEnding", self.session_lives.ending_count()),
+            ("askIdentities", self.session_lives.ask_identity_count()),
+            ("themes", themes),
+            ("locales", locales),
+            ("pages", pages),
+            ("viewRecords", view_records),
+            ("viewRecordFrames", view_record_frames),
+            ("viewRecordBytes", view_record_bytes),
+            ("scratchSessions", scratch_sessions),
+            ("inboundViews", inbound_views),
+            ("mountClients", mount_clients),
+            ("mountedTraits", mounted_traits),
+            ("deadlinesFired", deadlines_fired),
+            ("deadlineInstantsFailed", deadline_instants_failed),
+            ("keyedParks", keyed_parks),
+            ("completionsDropped", completions_dropped),
+            ("sharedReads", shared_reads),
+            ("storeCallBookings", store_call_bookings),
+            ("storeFrameMailboxes", store_call_mailboxes),
+            ("deliveriesSeen", deliveries_seen),
+            ("storeAskFrames", store_calls),
+            ("retiredStoreAsks", retired_store_asks),
+            ("storeSeeds", store_seeds),
+            ("carriedRows", carried_rows),
+            ("composedCallsite", composed_callsite),
+            ("composedCallsiteBytes", composed_callsite_bytes),
+            ("repaintSeen", repaint_seen),
+            ("removedRows", removed_rows),
+            ("captureChildren", capture_children),
+            ("guests", guests),
+            ("replyWaiters", reply_waiters),
+            ("renderSlots", render_slots),
+            ("renderHostPaints", render_host_paints),
+            ("renderRowsWritten", render_rows_written),
+            ("memEntries", mem_entries),
+            ("gpuEntries", gpu_entries),
+            ("lazyPending", lazy_pending),
+            ("rows", rows),
+        ];
+        #[cfg(feature = "wire-drivers")]
+        {
+            let tls_sockets = self.tls.open_count();
+            let tls_pending = self.tls.pending_count();
+            let tls_parks = self.tls.parks_count();
+            let tls_tombstones = self.tls.tombstone_count();
+            let plain_socket_holds = self.tls.plain_hold_count();
+            counted.extend([
+                ("tlsSockets", tls_sockets),
+                ("tlsPending", tls_pending),
+                ("tlsParks", tls_parks),
+                ("tlsTombstones", tls_tombstones),
+                ("plainSocketHolds", plain_socket_holds),
+            ]);
+        }
+        let (mount_held, mount_awaiting) = self.records.mount_counts();
+        let (mut program_inbox, mut asker_inbox) = (0, 0);
+        let (mut settled_rows, mut render_scopes, mut step_costs, mut dispatch_peaks) = (0, 0, 0, 0);
+        let client_run = self.introspect.client_run.lock().as_ref().map_or(0, Vec::len);
+        for scratch in self.introspect.live_scratches() {
+            program_inbox += scratch.program_inbox.read().len();
+            asker_inbox += scratch.asker_inbox.read().len();
+            render_scopes += scratch.render_scopes.read().len();
+            settled_rows += scratch.settled_rows.read().len();
+        }
+        step_costs += self.step_costs.lock().len();
+        dispatch_peaks += self.dispatch_peaks_count();
+        counted.extend([
+            ("mountHeld", mount_held),
+            ("mountAwaiting", mount_awaiting),
+            ("programInbox", program_inbox),
+            ("askerInbox", asker_inbox),
+            ("settledRows", settled_rows),
+            ("renderScopes", render_scopes),
+            ("clientRun", client_run),
+            ("stepCosts", step_costs),
+            ("dispatchPeaks", dispatch_peaks),
+        ]);
+        let (sessions_waiting, dispatches_waiting) = self.session_call_counts();
+        counted.extend([("sessionsWaitingOnCalls", sessions_waiting), ("dispatchesWaitingOnSessions", dispatches_waiting)]);
+        let (calls_open, callers_waiting) = self.owner_call_counts();
+        counted.extend([("ownerCallsOpen", calls_open), ("ownerCallersWaiting", callers_waiting)]);
+        counted.extend(self.session_lives.pending_tables());
+        counted.push(("storeCallsOldestMs", self.store_calls.oldest_age_ms()));
+        counted.push(("ownerDecidedLegs", self.owner_decided_legs()));
+        counted.push(("yieldedTurns", self.yielded_turn_count()));
+        counted.push(("unitStepsPeak", usize::try_from(self.unit_steps_peak()).unwrap_or(usize::MAX)));
+        let (viewer_open, viewer_queued) = self.viewer_dispatch_counts();
+        counted.extend([("viewerDispatchesOpen", viewer_open), ("viewerDispatchesQueued", viewer_queued)]);
+        counted.push(("parkedCalls", self.parked_call_count()));
+        counted.push(("parkedOwnerCalls", self.parked_owner_call_count()));
+        counted.extend(self.park_tables());
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        counted.extend(super::scheduler::run_next_tables());
+        counted.push(("dispatchesCrashed", self.dispatches_crashed()));
+        counted.push(("ownersHeldByParks", self.owner_hold_count()));
+        counted.push(("rowChecksSkippedNoShape", self.rows.unchecked.count()));
+        counted.extend(self.refusals.tables());
+        counted.push(("viewRecordLogEntries", self.view_records.log_entries()));
+        counted.push(("viewRecordLogBytes", usize::try_from(self.view_records.log_bytes()).unwrap_or(usize::MAX)));
+        counted.extend(self.load_check_tables());
+        counted.extend(self.due_tick_tables());
+        counted.push(("droppedAsks", self.dropped_ask_count()));
+        counted.push(("rowInstancesHeldByParks", self.row_hold_count()));
+        counted
+    }
+
+    pub(super) fn reorder_queue(&self, queue: &mut VecDeque<CascadeItem>, directives: Vec<(String, bool)>) {
+        for (event, front) in &directives {
+            *queue = moved(std::mem::take(queue), event, *front);
         }
     }
+}
 
-    pub(super) fn copy_kernel_grants(&self, from: &Self) {
-        if from.introspect.enabled() {
-            self.introspect.enable();
-        }
-    }
-
+impl crate::kernel::Turn<'_> {
     /// The step about to run is the `step`th delivery of its dispatch, with `pending` still on the worklist. Only an
     /// orbital whose grants cover `kernel/*` reads gets the worklist copied.
     pub(super) fn note_step<'a>(&self, trait_name: &str, step: usize, pending: impl Iterator<Item = &'a CascadeItem>) {
@@ -802,7 +1300,7 @@ impl RuntimeKernel {
             return;
         }
         let orbital = self.emit_source(trait_name).orbital;
-        let worklist: Vec<WorklistEntry> = if self.grants.os_grants.read().allows(orbital.as_deref(), &read_need()) {
+        let worklist: Vec<WorklistEntry> = if self.program().os_grants.allows(orbital.as_deref(), &read_need()) {
             pending
                 .map(|item| WorklistEntry {
                     event: item.event.clone(),
@@ -813,9 +1311,10 @@ impl RuntimeKernel {
         } else {
             Vec::new()
         };
-        let mut position = self.introspect.position.write();
-        position.step = step as u64;
-        position.worklist = Arc::new(worklist);
+        self.step_kernel().note(|position| {
+            position.step = step as u64;
+            position.worklist = Some(Arc::new(worklist));
+        });
     }
 
     /// The frame the step about to run stands on.
@@ -825,29 +1324,29 @@ impl RuntimeKernel {
         }
         let orbital = self.emit_source(trait_name).orbital;
         let dispatch = self.held_dispatch().unwrap_or(0);
-        let mut position = self.introspect.position.write();
-        position.trait_name = trait_name.to_string();
-        position.state = state.to_string();
-        position.event = event.to_string();
-        position.entity_id = if entity_id == crate::process_result::RUNTIME_SINGLETON { String::new() } else { entity_id.to_string() };
-        position.orbital = orbital;
-        position.now = now;
-        position.dispatch = dispatch;
+        self.step_kernel().note(|position| {
+            position.trait_name = trait_name.to_string();
+            position.state = state.to_string();
+            position.event = event.to_string();
+            position.entity_id = if entity_id == crate::process_result::RUNTIME_SINGLETON { String::new() } else { entity_id.to_string() };
+            position.orbital = orbital;
+            position.now = now;
+            position.dispatch = dispatch;
+        });
     }
 
     /// A step ended, committed or not: what it staged for the worklist is dropped and its snapshot cleared.
     pub(super) fn settle_kernel_step(&self) {
-        self.step.queue_directives.write().clear();
+        self.scratch().queue_directives.write().clear();
         if self.introspect.enabled() {
-            let mut position = self.introspect.position.write();
-            if !position.worklist.is_empty() {
-                position.worklist = Arc::default();
-            }
+            self.step_kernel().note(|position| {
+                position.worklist = None;
+            });
         }
     }
 
-    /// Answer a `kernel/*` op the kernel owns. `None` for an op outside the family.
-    pub(super) fn kernel_os(&self, op: OsOp, args: &[Value], orbital: Option<&str>) -> Option<Result<Value, OsError>> {
+    /// Answer a `kernel/*` op the kernel owns. `None` for an op outside the family. `key` is the call's host key.
+    pub(super) fn kernel_os(&self, op: OsOp, args: &[Value], orbital: Option<&str>, key: Option<&str>) -> Option<Result<Value, OsError>> {
         let front = match op {
             OsOp::QueueFront => true,
             OsOp::QueueBack => false,
@@ -855,43 +1354,108 @@ impl RuntimeKernel {
                 let (Some(guest), Some(request)) = (args.first(), args.get(1)) else {
                     return Some(Err(OsError::new(OsErrorKind::Invalid, "kernel/commit: takes the guest handle and the request")));
                 };
+                let prepared = match self.step_kernel().prepared(guest, request, true) {
+                    Ok(prepared) => prepared,
+                    Err(failure) => return Some(Err(OsError::new(OsErrorKind::Invalid, failure))),
+                };
                 // The answer goes under `step`: its own `key` (a keyed delivery's row) is not the call's key.
-                return Some(
-                    self.introspect
-                        .commit(guest, request)
-                        .map(|step| record([("step", step)]))
-                        .map_err(|failure| OsError::new(OsErrorKind::Invalid, failure)),
-                );
+                let run = prepared.run;
+                let answered = move || run().map(|step| record([("step", step)]));
+                // A commit into a guest is a host ask the asker parks on, never a run in its turn (EXEC-CONC-14): the guest
+                // may call back into the asker's process. Keyed and routed, its answer arrives as the call site's keyed
+                // route (G-ORBITAL-CORE-290).
+                if !prepared.guest {
+                    return Some(answered().map_err(|failure| OsError::new(OsErrorKind::Invalid, failure)));
+                }
+                let (key, site) = key.zip(self.step_io().routed_os_site()).map(|(key, site)| (Some(key.to_string()), Some(site))).unwrap_or_default();
+                let work = crate::resumable::GuestWorkOnce::of(Box::new(move || {
+                    answered().map_err(|failure| crate::agent_ports::guest_failure(OsErrorKind::Invalid, failure))
+                }));
+                return Some(match self.step_io().guest_work_at("kernel/commit", work, args.to_vec(), key, site) {
+                    Ok(answer) => Ok(answer.unwrap_or(Value::Null)),
+                    Err(failure) => Err(OsError::new(OsErrorKind::Invalid, failure.message)),
+                });
             }
             _ => return None,
         };
         let stage = || -> Result<Value, OsError> {
             let need = OsRequirement::Kernel { kind: KernelKind::Reorder, operator: None };
-            if !self.grants.os_grants.read().allows(orbital, &need) {
+            if !self.program().os_grants.allows(orbital, &need) {
                 return Err(OsError::new(OsErrorKind::Denied, "no kernel grant covers it"));
             }
             let Some(Value::String(event)) = args.first() else {
                 return Err(OsError::new(OsErrorKind::Invalid, "the event must be text"));
             };
-            self.step.queue_directives.write().push((event.to_string(), front));
+            self.scratch().queue_directives.write().push((event.to_string(), front));
             Ok(Value::object(ValueMap::default()))
         };
         Some(stage().map_err(|error| OsError::new(error.kind, format!("{}: {}", op.name(), error.message))))
     }
 
-    /// Apply what the step that just ran asked of the worklist, after its own emits and listeners are queued.
-    pub(super) fn apply_queue_directives(&self, queue: &mut VecDeque<CascadeItem>) {
-        let directives = self.take_queue_directives();
-        self.reorder_queue(queue, directives);
-    }
-
     pub(super) fn take_queue_directives(&self) -> Vec<(String, bool)> {
-        std::mem::take(&mut *self.step.queue_directives.write())
+        std::mem::take(&mut *self.scratch().queue_directives.write())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+
+    fn kernel() -> Arc<RuntimeKernel> {
+        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+        RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default())
     }
 
-    pub(super) fn reorder_queue(&self, queue: &mut VecDeque<CascadeItem>, directives: Vec<(String, bool)>) {
-        for (event, front) in &directives {
-            *queue = moved(std::mem::take(queue), event, *front);
+    fn stand(turn: &crate::kernel::Turn<'_>, event: &str) {
+        turn.step_kernel().note(|position| {
+            position.event = event.to_string();
+            position.worklist = Some(Arc::new(vec![WorklistEntry { event: event.to_string(), trait_name: "T".to_string(), orbital: "O".to_string() }]));
+        });
+    }
+
+    fn listed(value: &Value) -> usize {
+        match value {
+            Value::Array(list) => list.len(),
+            other => panic!("not a list: {other:?}"),
         }
+    }
+
+    fn seen(turn: &crate::kernel::Turn<'_>) -> (Value, Value) {
+        let view = turn.step_kernel();
+        (view.worklist(), view.frame())
+    }
+
+    #[test]
+    fn two_threads_on_one_kernel_each_see_the_position_their_own_run_stands_on() {
+        let kernel = kernel();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let run = |event: &'static str| {
+            let (kernel, barrier) = (Arc::clone(&kernel), Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                let turn = kernel.program_turn();
+                stand(&turn, event);
+                barrier.wait();
+                let seen = seen(&turn);
+                barrier.wait();
+                seen
+            })
+        };
+        let (first, second) = (run("A"), run("B"));
+        let (first, second) = (first.join().unwrap(), second.join().unwrap());
+        assert_ne!(first, second, "the runs read one position");
+        assert_eq!(listed(&first.0), 1);
+        assert_eq!(listed(&seen(&kernel.program_turn()).0), 0, "the threads' positions leaked into this thread's");
+    }
+
+    #[test]
+    fn control_one_thread_reads_the_position_it_stood_on() {
+        let kernel = kernel();
+        let turn = kernel.program_turn();
+        stand(&turn, "A");
+        let view = turn.step_kernel();
+        assert_eq!(listed(&view.worklist()), 1);
+        assert_eq!(view.frame(), record([("trait", Value::string("")), ("state", Value::string("")), ("event", Value::string("A")), ("entityId", Value::string(""))]));
     }
 }
