@@ -133,6 +133,19 @@ impl ListenerTable {
             .collect()
     }
 
+    /// The distinct `per` clauses of `trait_name`'s listeners that trigger `event`.
+    pub fn row_keys_for(&self, trait_name: &str, event: &str) -> Vec<Arc<SExpression>> {
+        let mut keys: Vec<Arc<SExpression>> = Vec::new();
+        if let Some(ls) = self.listeners.get(trait_name) {
+            for key in ls.iter().filter(|l| l.triggers == event).filter_map(|l| l.key.clone()) {
+                if !keys.iter().any(|k| **k == *key) {
+                    keys.push(key);
+                }
+            }
+        }
+        keys
+    }
+
     /// Whether some listener of `trait_name` carries a `per` clause: its rows are addressed by key.
     pub fn is_keyed(&self, trait_name: &str) -> bool {
         self.listeners.get(trait_name).is_some_and(|ls| ls.iter().any(|l| l.key.is_some()))
@@ -280,6 +293,11 @@ impl ListenerManager {
     /// Every listener that reacts to `event` emitted by `source_trait`, in declaration order ([`ListenerTable::matching`]).
     pub fn matching(&self, event: &str, source: &BusEventSource) -> Vec<ListenerInfo> {
         self.table.read().matching(event, source)
+    }
+
+    /// The distinct `per` clauses of `trait_name`'s listeners that trigger `event`.
+    pub fn row_keys_for(&self, trait_name: &str, event: &str) -> Vec<Arc<SExpression>> {
+        self.table.read().row_keys_for(trait_name, event)
     }
 
     /// Whether some listener of `trait_name` carries a `per` clause: its rows are addressed by key.

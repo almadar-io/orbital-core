@@ -1229,3 +1229,77 @@ mod guard_before_key {
         assert!(k.program_turn().dispatch("Caller", None, "GO", val(json!({ "key": "", "n": 2 }))).is_ok());
     }
 }
+
+// EXEC-STEP-1a: a request that names no row, addressed to a trait whose declared `per` listen triggers its event, steps
+// the row that listen names over the request's payload, as the listen delivery would.
+fn input_request(trait_name: &str, event: &str, payload: Json, entity_id: Option<&str>) -> orbital_core_runtime::effects::response::EventRequest {
+    orbital_core_runtime::effects::response::EventRequest {
+        event: event.to_string(),
+        payload: Some(val(payload)),
+        target_trait: Some(trait_name.to_string()),
+        entity_id: entity_id.map(str::to_string),
+        ..Default::default()
+    }
+}
+
+fn request(k: &RuntimeKernel, req: &orbital_core_runtime::effects::response::EventRequest) -> (Option<String>, Vec<(String, Json)>) {
+    let turn = k.program_turn();
+    let row = turn.seed_carried_request(req);
+    let target = req.target_trait.clone().unwrap_or_default();
+    let out = emits(&turn.dispatch(&target, row.as_deref(), &req.event, req.payload.clone().unwrap_or(Value::Null)).unwrap());
+    (row, out)
+}
+
+#[test]
+fn a_request_naming_no_row_steps_the_row_its_per_listen_names() {
+    let (k, cache) = kernel(per_payload_key(), true);
+    let (row, out) = request(&k, &input_request("PerKey", "SEND", json!({ "key": "A", "n": 4 }), None));
+    assert_eq!(row.as_deref(), Some("A"));
+    assert_eq!(named(&out, "INITED"), [json!({ "key": "A" })], "first use runs INIT on the row: {out:?}");
+    assert_eq!(named(&out, "SENT"), [json!({ "key": "A", "val": 4 })]);
+    assert_eq!(rows(&cache), ["A"]);
+    assert_eq!(state(&k, Some("A")).as_deref(), Some("busy"));
+    assert_eq!(state(&k, None), None, "the default row never steps");
+    let (_, replied) = request(&k, &input_request("PerKey", "REPLY", json!({ "key": "A" }), None));
+    assert_eq!(named(&replied, "REPLIED"), [json!({ "key": "A", "val": 4 })], "the same key reaches the same row");
+}
+
+#[test]
+fn control_a_request_naming_its_row_keeps_it() {
+    let (k, _) = kernel(per_payload_key(), false);
+    let (row, out) = request(&k, &input_request("PerKey", "SEND", json!({ "key": "A", "n": 1 }), Some("Z")));
+    assert_eq!(row.as_deref(), Some("Z"));
+    assert_eq!(named(&out, "SENT"), [json!({ "key": "Z", "val": 1 })]);
+}
+
+#[test]
+fn control_a_trait_without_a_per_listen_keeps_the_default_row() {
+    let (k, _) = kernel(None, false);
+    let (row, out) = request(&k, &input_request("PerKey", "SEND", json!({ "key": "A", "n": 1 }), None));
+    assert_eq!(row, None);
+    assert_eq!(named(&out, "SENT").len(), 1, "{out:?}");
+    assert_eq!(state(&k, None).as_deref(), Some("busy"));
+}
+
+#[test]
+fn control_an_event_no_per_listen_triggers_keeps_the_default_row() {
+    let (k, _) = kernel(per_payload_key(), false);
+    let (row, _) = request(&k, &input_request("Caller", "GO", json!({ "key": "A", "n": 1 }), None));
+    assert_eq!(row, None);
+}
+
+#[test]
+fn an_addressed_dispatch_to_a_keyed_input_steps_the_row_its_per_listen_names() {
+    let (k, _) = kernel(per_payload_key(), false);
+    let payload = val(json!({ "key": "A", "n": 3 }));
+    let row = k.program_turn().addressed_dispatch_row("PerKey", "SEND", &payload);
+    assert_eq!(row, "A");
+    let emitted = emits(&k.program_turn().dispatch("PerKey", Some(row.as_str()), "SEND", payload).unwrap());
+    assert_eq!(named(&emitted, "SENT"), [json!({ "key": "A", "val": 3 })], "{emitted:?}");
+}
+
+#[test]
+fn control_an_addressed_dispatch_to_an_input_with_no_per_listen_stays_on_the_singleton() {
+    let (k, _) = kernel(per_payload_key(), false);
+    assert_eq!(k.program_turn().addressed_dispatch_row("Caller", "GO", &val(json!({ "key": "A" }))), orbital_core_runtime::process_result::RUNTIME_SINGLETON);
+}

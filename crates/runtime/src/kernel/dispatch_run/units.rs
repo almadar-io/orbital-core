@@ -519,9 +519,12 @@ impl crate::kernel::Turn<'_> {
                 // its id is the key, and its ROW_INIT steps before the seed (EXEC-STEP-1a).
                 Stage::MakeRows => {
                     let mut inits = VecDeque::new();
-                    if tick.is_none() && event_name.as_str() != keyed_rows::ROW_INIT_EVENT {
+                    if tick.is_none()
+                        && event_name.as_str() != keyed_rows::ROW_INIT_EVENT
+                        && crate::effects::response::LifecycleEvent::parse(event_name).is_none()
+                    {
                         for scope in seed_scopes.iter() {
-                            if self.is_keyed_row(scope, eid) && self.keyed_instance_missing(scope, eid) {
+                            if self.is_keyed_row(scope, eid) && self.keyed_instance_missing(scope, eid) && self.keyed_row_absent(scope, eid)? {
                                 self.create_keyed_row(scope, eid)?;
                                 inits.push_back(RuntimeKernel::row_init(scope, eid.to_string()));
                             }

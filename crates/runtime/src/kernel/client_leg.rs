@@ -1498,11 +1498,17 @@ impl crate::kernel::Turn<'_> {
                 .filter(|id| !id.is_empty())
                 .map(str::to_string)
         });
-        let entity_id = request.entity_id.clone().or(carried_id);
         let mounting = request
             .mount
             .as_ref()
             .is_some_and(|seeds| !seeds.is_empty());
+        let entity_id = request.entity_id.clone().or(carried_id).or_else(|| {
+            let target = request.target_trait.as_deref()?;
+            if mounting || request.delivery.is_some() || request.run_tick.is_some() {
+                return None;
+            }
+            self.listen_row_of_request(target, &request.event, request.payload.as_ref().unwrap_or(&Value::Null))
+        });
         if let Some(seeds) = request.mount.as_ref().filter(|_| mounting && request.client_id.is_some()) {
             let page = request.route.as_deref().and_then(|route| self.page_circuit(None, Some(route)).ok()).filter(|circuit| circuit.page.is_some());
             let entering = match page {
