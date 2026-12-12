@@ -1325,7 +1325,11 @@ impl RuntimeKernel {
             if mounting || request.delivery.is_some() || request.run_tick.is_some() {
                 return None;
             }
-            self.listen_row_of_request(target, &request.event, request.payload.as_ref().unwrap_or(&Value::Null))
+            let payload = request.payload.as_ref().unwrap_or(&Value::Null);
+            if self.program_request_delivery(target, &request.event, payload).is_some() {
+                return None;
+            }
+            self.listen_row_of_request(target, &request.event, payload)
         });
         if let Some(seeds) = request.mount.as_ref().filter(|_| mounting && request.client_id.is_some()) {
             let page = request.route.as_deref().and_then(|route| self.page_circuit(None, Some(route)).ok()).filter(|circuit| circuit.page.is_some());

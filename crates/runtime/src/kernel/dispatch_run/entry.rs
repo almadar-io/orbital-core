@@ -605,6 +605,14 @@ impl RuntimeKernel {
             .then(|| trait_name.to_string())
             .into_iter()
             .collect();
+        tracing::debug!(target: "almadar:runtime:request-row", trait_name, event = %event_name, entity_id = ?entity_id, delivered = delivery.is_some(), "request:dispatch");
+        if entity_id.is_none_or(|row| row == crate::process_result::RUNTIME_SINGLETON) && delivery.is_none() {
+            if let Some(item) = self.program_request_delivery(trait_name, &event_name, &payload) {
+                let mut run = self.run_of(Vec::new());
+                run.program_deliveries = VecDeque::from([item]);
+                return run;
+            }
+        }
         let program_acting = self.program_acting(trait_name);
         let mut run = self.run_of(vec![SeedPlan {
             trait_name: trait_name.to_string(),
@@ -790,6 +798,15 @@ impl RuntimeKernel {
         delivery: Option<&DeliveryRecord>,
         log: Option<&DispatchLog>,
     ) -> DispatchRun {
+        tracing::debug!(target: "almadar:runtime:request-row", traits = ?traits, event = %event_name, entity_id = ?entity_id, delivered = delivery.is_some(), "request:dispatch-each");
+        let unnamed = entity_id.is_none_or(|row| row == crate::process_result::RUNTIME_SINGLETON);
+        if let ([trait_name], true, None) = (traits, unnamed, delivery) {
+            if let Some(item) = self.program_request_delivery(trait_name, event_name, &payload) {
+                let mut run = self.run_of(Vec::new());
+                run.program_deliveries = VecDeque::from([item]);
+                return run;
+            }
+        }
         let lifecycle_targets: Vec<String> =
             if orbital_core_base::events::is_bus_excluded_event(event_name) {
                 traits.to_vec()

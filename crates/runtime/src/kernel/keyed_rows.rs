@@ -79,6 +79,42 @@ impl RuntimeKernel {
         self.resolve_listen_key(&key, payload, user).ok()
     }
 
+    /// A viewer's request to a program-wide trait's input that one `per` listen keys, as that listen's delivery (EXEC-STEP-1a,
+    /// EXEC-DIST-9): it steps the row the listen names on the program-wide instance, working for the viewer.
+    pub(super) fn program_request_delivery(&self, trait_name: &str, event: &str, payload: &Value) -> Option<CascadeItem> {
+        let keys = self.listener_manager.row_keys_for(trait_name, event);
+        tracing::debug!(
+            target: "almadar:runtime:request-row",
+            trait_name, event, session = ?self.thread_session(), program_wide = self.program_wide(trait_name), per_keys = keys.len(),
+            "request:program-delivery?"
+        );
+        let asker = self.thread_session()?;
+        if self.effect_executor.environment().is_client()
+            || !self.program_wide(trait_name)
+            || orbital_core_base::events::is_bus_excluded_event(event)
+        {
+            return None;
+        }
+        let [expr] = keys.as_slice() else { return None };
+        let shared = Arc::new(payload.clone());
+        Some(CascadeItem {
+            trait_name: trait_name.to_string(),
+            event: event.to_string(),
+            payload: Arc::clone(&shared),
+            payload_digest: None,
+            delivery: Arc::new(crate::effects::response::delivery_record_value(event, payload, &self.emit_source(trait_name))),
+            source_payload: shared,
+            listen_guard: None,
+            fans_out: false,
+            repaint: None,
+            completion: false,
+            listen_key: Some(ListenKey { expr: expr.clone(), emitter: trait_name.to_string() }),
+            row: None,
+            asker: Some(asker),
+            own: false,
+        })
+    }
+
     /// The row an addressed dispatch (`program/dispatch` naming `Orbital.Trait.EVENT`) steps (EXEC-STEP-1a): the row its
     /// input's one `per` listen names over the payload, as a listen delivery would step it, else the singleton.
     pub fn addressed_dispatch_row(&self, trait_name: &str, event: &str, payload: &Value) -> String {
