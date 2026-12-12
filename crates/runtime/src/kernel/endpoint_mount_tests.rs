@@ -925,3 +925,44 @@ fn a_local_listen_whose_guard_holds_steps_and_the_other_listener_does_not() {
 }
 
 
+
+/// `Host` (server, the only trait the page lists) draws the `[client]` `Child` under a `when` and emits `PING`, which
+/// `Child` hears; `Child` draws on `SHOWN`, which its own arms emit. The browser runs `Child` (EXEC-ENDPOINT-3a).
+fn client_child_kernel() -> Arc<RuntimeKernel> {
+    let draw = serde_json::json!(["render-ui", "main", { "type": "stack", "children": [["when", true, "@trait.Child"]] }]);
+    let schema: OrbitalSchema = from_json_value(&serde_json::json!({
+        "name": "App", "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "Host", "linkedEntity": "Note", "emits": [{ "event": "PING" }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                      { "from": "idle", "to": "idle", "event": "INIT", "effects": [draw.clone()] },
+                      { "from": "idle", "to": "idle", "event": "SHOW", "effects": [draw, ["emit", "PING", {}]] }] } },
+                { "name": "Child", "linkedEntity": "Note", "dispatch": "client",
+                  "listens": [{ "event": "PING", "triggers": "PINGED", "source": { "kind": "trait", "trait": "Host" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                      { "from": "idle", "to": "idle", "event": "INIT", "effects": [["emit", "SHOWN", {}]] },
+                      { "from": "idle", "to": "idle", "event": "PINGED", "effects": [["emit", "SHOWN", {}]] },
+                      { "from": "idle", "to": "idle", "event": "SHOWN", "effects": [["render-ui", "main", { "type": "text", "content": "child" }]] }] } }
+            ],
+            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Host" }] }]
+        }]
+    }))
+    .unwrap();
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+    kernel.register_schema(schema).unwrap();
+    kernel
+}
+
+// G-CROSS-1142: a host never steps a browser-run child its server composer draws, so no server paint of the child can
+// overwrite the browser's own.
+#[test]
+fn a_host_never_steps_a_client_child_its_server_composer_draws() {
+    let k = client_child_kernel();
+    let mounted = k.program_turn().dispatch_route_mount(Some("/"), &k.program_turn().route_mounts("/"), None, Value::Null).unwrap();
+    assert!(ran(&mounted).iter().all(|r| !r.starts_with("Child:")), "the mount stepped Child on the host: {:?}", ran(&mounted));
+    let shown = k.program_turn().dispatch("Host", None, "SHOW", Value::Null).unwrap();
+    assert!(ran(&shown).iter().any(|r| r == "Host:SHOW"), "control: Host ran: {:?}", ran(&shown));
+    assert!(ran(&shown).iter().all(|r| !r.starts_with("Child:")), "the host stepped Child: {:?}", ran(&shown));
+}

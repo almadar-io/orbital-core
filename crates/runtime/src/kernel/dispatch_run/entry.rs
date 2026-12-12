@@ -1243,6 +1243,8 @@ impl crate::kernel::Turn<'_> {
     ) -> DispatchRun {
         let targets: Vec<String> = seeds.iter().map(|s| s.r#trait.clone()).collect();
         let (payload, awaiting) = take_awaiting_sidecar(payload);
+        // EXEC-ENDPOINT-3a: a host leaves a browser-run trait's mount to the browser, as it leaves its deliveries.
+        let browser_run = if self.effect_executor.environment().is_client() { HashSet::new() } else { self.browser_run_traits() };
         let mut first = true;
         let mut plans = Vec::new();
         for seed in seeds {
@@ -1250,6 +1252,7 @@ impl crate::kernel::Turn<'_> {
                 .program()
                 .trait_definitions
                 .contains_key(&seed.r#trait)
+                || browser_run.contains(&seed.r#trait)
             {
                 continue;
             }
