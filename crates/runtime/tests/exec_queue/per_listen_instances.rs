@@ -1258,3 +1258,19 @@ fn control_an_event_no_per_listen_triggers_keeps_the_default_row() {
     let (row, _) = request(&k, &input_request("Caller", "GO", json!({ "key": "A", "n": 1 }), None));
     assert_eq!(row, None);
 }
+
+#[test]
+fn an_addressed_dispatch_to_a_keyed_input_steps_the_row_its_per_listen_names() {
+    let (k, _) = kernel(per_payload_key(), false);
+    let payload = val(json!({ "key": "A", "n": 3 }));
+    let row = k.addressed_dispatch_row("PerKey", "SEND", &payload);
+    assert_eq!(row, "A");
+    let emitted = emits(&k.dispatch("PerKey", Some(row.as_str()), "SEND", payload).unwrap());
+    assert_eq!(named(&emitted, "SENT"), [json!({ "key": "A", "val": 3 })], "{emitted:?}");
+}
+
+#[test]
+fn control_an_addressed_dispatch_to_an_input_with_no_per_listen_stays_on_the_singleton() {
+    let (k, _) = kernel(per_payload_key(), false);
+    assert_eq!(k.addressed_dispatch_row("Caller", "GO", &val(json!({ "key": "A" }))), orbital_core_runtime::process_result::RUNTIME_SINGLETON);
+}

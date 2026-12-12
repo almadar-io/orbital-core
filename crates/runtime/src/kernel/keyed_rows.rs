@@ -79,6 +79,13 @@ impl RuntimeKernel {
         self.resolve_listen_key(&key, payload, user).ok()
     }
 
+    /// The row an addressed dispatch (`program/dispatch` naming `Orbital.Trait.EVENT`) steps (EXEC-STEP-1a): the row its
+    /// input's one `per` listen names over the payload, as a listen delivery would step it, else the singleton.
+    pub fn addressed_dispatch_row(&self, trait_name: &str, event: &str, payload: &Value) -> String {
+        self.listen_row_of_request(trait_name, event, payload)
+            .unwrap_or_else(|| crate::process_result::RUNTIME_SINGLETON.to_string())
+    }
+
     /// Whether `trait_name`'s entity holds no row `row` yet: a seed naming it makes it and runs `INIT` once.
     pub(super) fn keyed_row_absent(&self, trait_name: &str, row: &str) -> Result<bool, Fault> {
         let found = self.entity_source.find(&self.entity_type_of(trait_name), row);
