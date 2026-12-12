@@ -119,7 +119,7 @@ pub enum KernelError {
 
 pub mod agent_ports;
 mod guests;
-mod reply_wait;
+pub mod reply_wait;
 pub mod guest_hosting;
 pub use guests::{GuestSession, GuestTicks};
 pub(crate) use guests::run_session as run_guest_session;

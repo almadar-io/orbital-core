@@ -98,7 +98,12 @@ pub fn program_answer(op: &str, args: &[Value], answer: Value) -> Result<Value, 
     let response: EventResponse = orbital_core_base::value_deserialize::from_value(&answer).map_err(|e| {
         crate::effects::executor::SubstrateFailure { message: format!("program/dispatch: the host answered no event response: {e}"), errors: Vec::new() }
     })?;
-    Ok(dispatch_outcome(&response))
+    let mut outcome = dispatch_outcome(&response);
+    // A keyed call that waited (`options.reply`) carries the answer it got as `reply { event, payload }`.
+    if let (Value::Object(fields), Some(reply)) = (&mut outcome, answer.get("reply")) {
+        fields.insert("reply".into(), reply.clone());
+    }
+    Ok(outcome)
 }
 
 /// The success payload of a substrate or program op's completion, in place or deferred: `{ result }`. No text copy rides

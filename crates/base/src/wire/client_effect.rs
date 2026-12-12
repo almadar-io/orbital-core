@@ -18,7 +18,7 @@ use std::fmt;
 
 use crate::effect_types::{Effect, EffectOutcome, EffectResult};
 
-/// `{ crumb?: string, replace?: boolean }` — the optional fourth element of a `navigate` tuple. `replace: true` rewrites the address in place and keeps the mounted page.
+/// `{ crumb?: string, replace?: boolean, external?: boolean }` — the optional fourth element of a `navigate` tuple. `replace: true` rewrites the address in place and keeps the mounted page; `external: true` opens an http, https or mailto address outside the app (a new tab on the web, the system browser natively).
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS), ts(optional_fields))]
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct NavigateOptions {
@@ -26,6 +26,8 @@ pub struct NavigateOptions {
     pub crumb: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replace: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<bool>,
 }
 
 /// Client-side effect tuple shipped in `OrbitalEventResponse.clientEffects`. Mirrors
@@ -200,6 +202,7 @@ impl ClientEffect {
                 options: options.as_ref().map(|o| NavigateOptions {
                     crumb: o.crumb.as_ref().map(Value::to_string_value),
                     replace: o.replace.as_ref().and_then(Value::as_bool),
+                    external: o.external.as_ref().and_then(Value::as_bool),
                 }),
             }),
             Effect::NavigateBack => Some(ClientEffect::NavigateBack),
@@ -335,6 +338,7 @@ impl<'de> Visitor<'de> for ClientEffectVisitor {
                             .and_then(Value::as_str)
                             .map(str::to_string),
                         replace: v.get_path("replace").and_then(Value::as_bool),
+                        external: v.get_path("external").and_then(Value::as_bool),
                     }),
                     _ => None,
                 };
@@ -466,6 +470,7 @@ mod tests {
             options: Some(NavigateOptions {
                 crumb: Some("Note 42".to_string()),
                 replace: None,
+                external: None,
             }),
         };
         roundtrip(
@@ -479,9 +484,24 @@ mod tests {
         let effect = ClientEffect::Navigate {
             path: "/notes".to_string(),
             params: None,
-            options: Some(NavigateOptions { crumb: None, replace: None }),
+            options: Some(NavigateOptions { crumb: None, replace: None, external: None }),
         };
         roundtrip(&effect, r#"["navigate","/notes",null,{}]"#);
+    }
+
+    #[test]
+    fn an_external_navigate_carries_external_on_the_wire_and_reads_back() {
+        let effect = Effect::Navigate {
+            path: Value::string("https://docs.test"),
+            params: None,
+            options: Some(crate::effect_types::NavigateOperands {
+                crumb: None,
+                replace: None,
+                external: Some(Value::Bool(true)),
+            }),
+        };
+        let client = ClientEffect::from_effect(&effect).unwrap();
+        roundtrip(&client, r#"["navigate","https://docs.test",null,{"external":true}]"#);
     }
 
     #[test]
@@ -537,6 +557,7 @@ mod tests {
             options: Some(crate::effect_types::NavigateOperands {
                 crumb: Some(Value::string("My Note")),
                 replace: None,
+                external: None,
             }),
         };
         let client = ClientEffect::from_effect(&effect).unwrap();
@@ -548,6 +569,7 @@ mod tests {
                 options: Some(NavigateOptions {
                     crumb: Some("My Note".to_string()),
                     replace: None,
+                    external: None,
                 }),
             }
         );
@@ -561,6 +583,7 @@ mod tests {
             options: Some(crate::effect_types::NavigateOperands {
                 crumb: None,
                 replace: Some(Value::Bool(true)),
+                external: None,
             }),
         };
         let client = ClientEffect::from_effect(&effect).unwrap();
@@ -569,7 +592,7 @@ mod tests {
             ClientEffect::Navigate {
                 path: "?open=task:t1".to_string(),
                 params: None,
-                options: Some(NavigateOptions { crumb: None, replace: Some(true) }),
+                options: Some(NavigateOptions { crumb: None, replace: Some(true), external: None }),
             }
         );
         roundtrip(&client, r#"["navigate","?open=task:t1",null,{"replace":true}]"#);
@@ -583,6 +606,7 @@ mod tests {
             options: Some(crate::effect_types::NavigateOperands {
                 crumb: Some(Value::string("Notes")),
                 replace: None,
+                external: None,
             }),
         };
         let client = ClientEffect::from_effect(&effect).unwrap();

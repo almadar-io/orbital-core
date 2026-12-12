@@ -1,29 +1,31 @@
-//! `program/dispatch { reply }` into a guest (EXEC-CONC-7): a call waiting for an outcome the guest reaches later, in any of
-//! its dispatches, is answered by the first emit of one of its events whose payload carries the same match value.
+//! `program/dispatch { reply }` (EXEC-CONC-7, EXEC-AGENT-1): a keyed call waiting for an outcome the program it dispatched
+//! into reaches later, in any of its dispatches, is answered by the first emit whose payload carries the same match value:
+//! one of `events`, or with none named, any emit that is not itself a declared input (the call's answers, never a request
+//! the module forwards with the same key).
 
 use super::RuntimeKernel;
 use crate::effects::response::EventResponse;
 use crate::process_result::ProcessEventResult;
-use crate::resumable::GuestReply;
+pub use crate::resumable::GuestReply;
 use orbital_core_base::sync::{Condvar, Mutex};
 use orbital_core_base::value::Value;
 use std::sync::Arc;
 
-pub(crate) struct ReplyWaiter {
+pub struct ReplyWaiter {
     wanted: GuestReply,
     got: Mutex<Option<(String, Value)>>,
     ready: Condvar,
 }
 
 /// One registered wait; dropping it unregisters it, whether it was answered, timed out or its dispatch failed.
-pub(crate) struct ReplyWait {
+pub struct ReplyWait {
     waiter: Arc<ReplyWaiter>,
     waiters: Arc<Mutex<Vec<Arc<ReplyWaiter>>>>,
 }
 
 impl ReplyWait {
     /// The reply `(event, payload)`, or `None` when none came within `timeout`.
-    pub(crate) fn wait(&self, timeout: std::time::Duration) -> Option<(String, Value)> {
+    pub fn wait(&self, timeout: std::time::Duration) -> Option<(String, Value)> {
         let deadline = std::time::Instant::now() + timeout;
         let mut got = self.waiter.got.lock();
         while got.is_none() {
@@ -44,7 +46,7 @@ impl Drop for ReplyWait {
 }
 
 impl RuntimeKernel {
-    pub(crate) fn await_reply(&self, wanted: &GuestReply) -> ReplyWait {
+    pub fn await_reply(&self, wanted: &GuestReply) -> ReplyWait {
         let waiter = Arc::new(ReplyWaiter { wanted: wanted.clone(), got: Mutex::new(None), ready: Condvar::new() });
         self.reply_waiters.lock().push(Arc::clone(&waiter));
         ReplyWait { waiter, waiters: Arc::clone(&self.reply_waiters) }
@@ -56,12 +58,14 @@ impl RuntimeKernel {
             return;
         }
         let response = EventResponse::from_process_results(outcomes, "", "");
+        let inputs: std::collections::HashSet<String> = self.external_inputs().into_iter().map(|input| input.event).collect();
         for emitted in &response.emitted_events {
             let Some(payload) = emitted.payload.as_ref() else { continue };
             let waiters = self.reply_waiters.lock().clone();
             for waiter in waiters {
                 let wanted = &waiter.wanted;
-                if !wanted.events.iter().any(|e| *e == emitted.event) || payload.get(wanted.field.as_str()) != Some(&wanted.value) {
+                let named = if wanted.events.is_empty() { !inputs.contains(&emitted.event) } else { wanted.events.iter().any(|e| *e == emitted.event) };
+                if !named || payload.get(wanted.field.as_str()) != Some(&wanted.value) {
                     continue;
                 }
                 let mut got = waiter.got.lock();
@@ -76,4 +80,27 @@ impl RuntimeKernel {
             }
         }
     }
+}
+
+/// The wait `reply` asks for over the dispatched `payload`: `match` names the payload field whose value the answer carries
+/// back, `timeoutMs` how long to wait, `events` (optional) the events that answer.
+pub fn dispatch_reply(reply: &orbital_core_base::value::ValueMap, payload: &Value) -> Result<GuestReply, String> {
+    let field = match reply.get("match") {
+        Some(Value::String(field)) if !field.is_empty() => field.to_string(),
+        _ => return Err("program/dispatch: reply.match names the payload field the reply carries back".to_string()),
+    };
+    let timeout_ms = match reply.get("timeoutMs").and_then(Value::as_number) {
+        Some(ms) if ms > 0.0 => ms as u64,
+        _ => return Err("program/dispatch: reply.timeoutMs is how long to wait, in milliseconds".to_string()),
+    };
+    let events: Vec<String> = match reply.get("events") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(events)) if !events.is_empty() => events.iter().filter_map(|e| e.as_str().map(str::to_string)).collect(),
+        Some(_) => return Err("program/dispatch: reply.events, when given, names the events that answer the call".to_string()),
+    };
+    let value = match payload.get(field.as_str()) {
+        Some(value) if !matches!(value, Value::Null) => value.clone(),
+        _ => return Err(format!("program/dispatch: the payload carries no {field} for the reply to match")),
+    };
+    Ok(GuestReply { events, field, value, timeout_ms })
 }

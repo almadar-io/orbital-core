@@ -1274,3 +1274,53 @@ fn control_an_addressed_dispatch_to_an_input_with_no_per_listen_stays_on_the_sin
     let (k, _) = kernel(per_payload_key(), false);
     assert_eq!(k.addressed_dispatch_row("Caller", "GO", &val(json!({ "key": "A" }))), orbital_core_runtime::process_result::RUNTIME_SINGLETON);
 }
+
+fn host_keyed_program(init: bool) -> Json {
+    let mut arms = vec![
+        json!({ "from": "idle", "to": "asking", "event": "SEND", "effects": [["fetch", "Note", { "emit": { "success": "GOT", "failure": "MISSED" } }]] }),
+        json!({ "from": "asking", "to": "idle", "event": "GOT", "effects": [["emit", "DONE", { "key": "@entity.id" }]] }),
+        json!({ "from": "asking", "to": "idle", "event": "MISSED", "effects": [["emit", "DONE", { "key": "@entity.id" }]] }),
+    ];
+    if init {
+        arms.push(json!({ "from": "idle", "to": "idle", "event": "INIT", "effects": [] }));
+    }
+    json!({ "name": "App", "typeContractVersion": 1, "orbitals": [
+        { "name": "CallerOrbital", "entity": { "name": "Call", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [{ "name": "Caller", "linkedEntity": "Call", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+              { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "SEND", { "key": "@payload.key" }]] }] } }] },
+        { "name": "SlotOrbital", "entity": { "name": "Slot", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [{ "name": "PerKey", "linkedEntity": "Slot",
+              "listens": [listen("SEND", "SEND", "Caller", per_payload_key())],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "asking" }], "transitions": arms } }] },
+        { "name": "Notes", "entity": { "name": "Note", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [{ "name": "NoteKeeper", "linkedEntity": "Note", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }] }
+    ] })
+}
+
+fn run_against_a_pausing_host(init: bool) -> Result<Vec<(String, Json)>, String> {
+    use orbital_core_runtime::resumable::{drive_blocking, BlockingHost};
+    let k = RuntimeKernel::new(
+        orbital_core_base::effect_types::RuntimeEnvironment::Server,
+        Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+        Default::default(),
+    );
+    k.register_schema(serde_json::from_value(host_keyed_program(init)).unwrap()).unwrap();
+    let host_rows = InMemoryEntityCache::new();
+    let row = k.addressed_dispatch_row("PerKey", "SEND", &val(json!({ "key": "u1|call-1" })));
+    let progress = k.start_dispatch("PerKey", Some(row.as_str()), "SEND", val(json!({ "key": "u1|call-1" })), None, None).map_err(|e| e.to_string())?;
+    let outcomes = drive_blocking(&k, progress, &|request| BlockingHost { source: &host_rows, service: None, substrate: None }.answer(request))
+        .map_err(|e| format!("{e:?}"))?;
+    Ok(emits(&outcomes))
+}
+
+#[test]
+fn a_keyed_input_dispatched_by_address_against_a_pausing_host_replays_its_row_check_the_same_way() {
+    let emitted = run_against_a_pausing_host(true).unwrap();
+    assert_eq!(named(&emitted, "DONE"), [json!({ "key": "u1|call-1" })], "{emitted:?}");
+}
+
+#[test]
+fn control_a_keyed_input_with_no_init_arm_dispatched_by_address_against_a_pausing_host_answers_on_its_row() {
+    let emitted = run_against_a_pausing_host(false).unwrap();
+    assert_eq!(named(&emitted, "DONE"), [json!({ "key": "u1|call-1" })], "{emitted:?}");
+}

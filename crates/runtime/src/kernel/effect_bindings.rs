@@ -34,7 +34,8 @@ pub(super) fn resolve_effect_bindings(effect: Effect, ctx: &BindingContext) -> R
             path,
             params,
             options,
-        } => Effect::Navigate {
+        } => {
+            let resolved = Effect::Navigate {
             path: match ctx.resolve_data_checked(&path)?.into_owned() {
                 route @ Value::String(_) => route,
                 other => {
@@ -68,10 +69,23 @@ pub(super) fn resolve_effect_bindings(effect: Effect, ctx: &BindingContext) -> R
                                 ))),
                             })
                             .transpose()?,
+                        external: o
+                            .external
+                            .map(|r| match ctx.resolve_data_checked(&r)?.into_owned() {
+                                Value::Bool(flag) => Ok(Value::Bool(flag)),
+                                other => Err(EvalError::InvalidArgument(format!(
+                                    "navigate: external is {}, not a boolean",
+                                    other.to_string_value()
+                                ))),
+                            })
+                            .transpose()?,
                     })
                 })
                 .transpose()?,
-        },
+            };
+            check_navigate_address(&resolved)?;
+            resolved
+        }
         Effect::CallService {
             service,
             method,
@@ -336,4 +350,29 @@ pub(super) fn resolve_call_key(key: &Value, ctx: &BindingContext) -> Result<Valu
     let value = ctx.resolve_data_checked(key)?;
     orbital_core_base::effect_types::call_key_text(&value)
         .map(|text| Value::string(text.to_string()))
+}
+
+/// An outside address (http, https, mailto) leaves the app only when the navigate says `external: true`, and an
+/// external navigate names nothing else: leaving the app is always declared, and no other scheme is ever opened.
+fn check_navigate_address(effect: &Effect) -> Result<(), EvalError> {
+    let Effect::Navigate { path, options, .. } = effect else {
+        return Ok(());
+    };
+    let address = path.to_string_value();
+    let lower = address.trim_start().to_ascii_lowercase();
+    let outside = ["http://", "https://", "mailto:"].iter().any(|scheme| lower.starts_with(scheme));
+    let external = options
+        .as_ref()
+        .and_then(|o| o.external.as_ref())
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    match (external, outside) {
+        (true, false) => Err(EvalError::InvalidArgument(format!(
+            "navigate: external opens only an http, https or mailto address, not {address}"
+        ))),
+        (false, true) => Err(EvalError::InvalidArgument(format!(
+            "navigate: {address} is outside the app; say {{ external: true }} to open it"
+        ))),
+        _ => Ok(()),
+    }
 }

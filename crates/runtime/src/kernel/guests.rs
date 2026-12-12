@@ -492,8 +492,7 @@ fn guest_row(args: &[Value]) -> Result<Option<String>, AgentPortFailure> {
     }
 }
 
-/// `options.reply` of a `program/dispatch` into a guest: `{ events, match, timeoutMs }`, every part required, the match
-/// field read from the dispatched payload. Only a keyed call may wait: an unkeyed one would hold its caller's dispatch.
+/// `options.reply` of a `program/dispatch` into a guest: `{ match, timeoutMs, events? }` ([`super::reply_wait::dispatch_reply`]). Only a keyed call may wait: an unkeyed one would hold its caller's dispatch.
 fn guest_reply(
     args: &[Value],
     payload: &Value,
@@ -514,48 +513,7 @@ fn guest_reply(
     if !keyed {
         return Err(failure("program/dispatch: a reply is waited for only on a keyed call (give the call a key and routes)"));
     }
-    let events: Vec<String> = match reply.get("events") {
-        Some(Value::Array(events)) if !events.is_empty() => events
-            .iter()
-            .filter_map(|e| e.as_str().map(str::to_string))
-            .collect(),
-        _ => {
-            return Err(failure(
-                "program/dispatch: reply.events names the events that answer the call",
-            ))
-        }
-    };
-    let field = match reply.get("match") {
-        Some(Value::String(field)) if !field.is_empty() => field.to_string(),
-        _ => {
-            return Err(failure(
-                "program/dispatch: reply.match names the payload field the reply carries back",
-            ))
-        }
-    };
-    let timeout_ms = match reply.get("timeoutMs") {
-        Some(Value::Int(ms)) if *ms > 0 => *ms as u64,
-        Some(Value::Number(ms)) if *ms > 0.0 => *ms as u64,
-        _ => {
-            return Err(failure(
-                "program/dispatch: reply.timeoutMs is how long to wait, in milliseconds",
-            ))
-        }
-    };
-    let value = match payload.get(field.as_str()) {
-        Some(value) if !matches!(value, Value::Null) => value.clone(),
-        _ => {
-            return Err(failure(format!(
-                "program/dispatch: the payload carries no {field} for the reply to match"
-            )))
-        }
-    };
-    Ok(Some(crate::resumable::GuestReply {
-        events,
-        field,
-        value,
-        timeout_ms,
-    }))
+    crate::kernel::reply_wait::dispatch_reply(reply, payload).map(Some).map_err(failure)
 }
 
 /// `program/open`'s and `program/navigate`'s `rows`, `[{ entity, rows }]`: each row checked against its entity's declaration (EXEC-EVAL-10) and

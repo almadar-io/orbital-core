@@ -551,7 +551,11 @@ pub(super) fn parse_navigate(args: &[SExpression]) -> Option<Effect> {
     });
     let options = args.get(2).and_then(|e| {
         if let Value::Object(obj) = Value::from(e.clone()) {
-            Some(NavigateOperands { crumb: obj.get("crumb").cloned(), replace: obj.get("replace").cloned() })
+            Some(NavigateOperands {
+                crumb: obj.get("crumb").cloned(),
+                replace: obj.get("replace").cloned(),
+                external: obj.get("external").cloned(),
+            })
         } else {
             None
         }

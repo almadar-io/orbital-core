@@ -1592,3 +1592,33 @@ fn a_settled_mount_never_queues_the_emits_its_cascade_delivered() {
     core.settle(8);
     assert_eq!(count_of(&kernel, "Listener"), Some(1.0), "the listener ran once");
 }
+
+/// An external navigate leaves the app: the host opens the address, and the page stays where it was.
+#[test]
+fn an_external_navigate_is_handed_to_the_host_and_moves_no_page() {
+    let mut schema = routed_schema();
+    let list: &mut serde_json::Value =
+        &mut serde_json::to_value(&schema.orbitals[0].traits[0]).unwrap();
+    list["stateMachine"]["transitions"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!(
+            { "from": "idle", "to": "idle", "event": "OPEN_DOCS", "effects": [["navigate", "https://docs.test/a", null, { "external": true }]] }
+        ));
+    schema.orbitals[0].traits[0] = from_json_value(&list).unwrap();
+    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
+    let mut core = ClientCore::with_client_kernel(schema, kernel);
+    core.mount_page_blocking();
+    let before = core.current_page.clone();
+    core.drive_blocking("OPEN_DOCS", Some("ListTrait"), Value::Null);
+    assert_eq!(core.pending_external_opens, vec!["https://docs.test/a".to_string()]);
+    assert_eq!(core.current_page, before, "the app page is unchanged");
+}
+
+#[test]
+fn control_an_app_navigate_opens_nothing_outside() {
+    let mut core = ClientCore::with_client_kernel(routed_schema(), Arc::new(ClientKernel::new(routed_schema(), None).unwrap()));
+    core.mount_page_blocking();
+    core.navigate_to("/notes", None);
+    assert!(core.pending_external_opens.is_empty());
+}

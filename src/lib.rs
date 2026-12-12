@@ -61,6 +61,7 @@ pub use orbital_core_eval::lower;
 pub mod runtime {
     pub use orbital_core_base::dispatch_mode;
     pub use orbital_core_runtime::agent_ports;
+    pub use orbital_core_runtime::kernel::reply_wait;
     pub use orbital_core_runtime::callsite_capture;
     pub use orbital_core_runtime::canvas_theme;
     pub use orbital_core_runtime::config;

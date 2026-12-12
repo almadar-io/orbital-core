@@ -9,6 +9,9 @@ pub struct NavigateOperands {
     pub crumb: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replace: Option<Value>,
+    /// `external: true` leaves the app for an http, https or mailto address (the system browser, a new tab).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<Value>,
 }
 
 /// Typed effect variants

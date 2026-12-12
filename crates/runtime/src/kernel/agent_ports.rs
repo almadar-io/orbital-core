@@ -474,14 +474,43 @@ impl RuntimeKernel {
             DispatchPlan::Refused(answer) => {
                 return EffectResult::executed_with_value(effect.clone(), answer)
             }
-            DispatchPlan::Dispatch { input, payload } => vec![
+            DispatchPlan::Dispatch { input, payload, reply: None } => vec![
                 Value::string(format!(
                     "{}.{}.{}",
                     input.orbital, input.trait_name, input.event
                 )),
                 payload,
             ],
+            DispatchPlan::Dispatch { input, payload, reply: Some(reply) } => {
+                if !self.io.keyed_call() {
+                    return failure_result(
+                        effect,
+                        AgentPortFailure::plain("program/dispatch: a reply is waited for only on a keyed call (give the call a key and routes)"),
+                    );
+                }
+                if let Err(message) = super::reply_wait::dispatch_reply(&reply, &payload) {
+                    return failure_result(effect, AgentPortFailure::plain(message));
+                }
+                let mut options = ValueMap::default();
+                options.insert("reply".into(), Value::object(reply));
+                vec![
+                    Value::string(format!("{}.{}.{}", input.orbital, input.trait_name, input.event)),
+                    payload,
+                    Value::object(options),
+                ]
+            }
             DispatchPlan::Request { payload, options } => {
+                if let Some(Value::Object(reply)) = options.get("reply") {
+                    if !self.io.keyed_call() {
+                        return failure_result(
+                            effect,
+                            AgentPortFailure::plain("program/dispatch: a reply is waited for only on a keyed call (give the call a key and routes)"),
+                        );
+                    }
+                    if let Err(message) = super::reply_wait::dispatch_reply(reply, &payload) {
+                        return failure_result(effect, AgentPortFailure::plain(message));
+                    }
+                }
                 vec![
                     args.first().cloned().unwrap_or(Value::Null),
                     payload,

@@ -397,9 +397,12 @@ pub enum DispatchPlan {
     Dispatch {
         input: ExternalInput,
         payload: Value,
+        /// `options.reply` (EXEC-AGENT-1): the later answer a keyed call waits for, `{ match, timeoutMs, events? }`.
+        reply: Option<ValueMap>,
     },
     /// Dispatch `payload` as the event request `options` describe (`DISPATCH_REQUEST_OPTIONS`, checked here): the host
-    /// routes each option onto its dispatch seam, and `wire: true` answers the whole `EventResponse`.
+    /// routes each option onto its dispatch seam, and `wire: true` answers the whole `EventResponse`. A checked `reply`
+    /// rides in `options` for the host to wait on.
     Request {
         payload: Value,
         options: ValueMap,
@@ -550,19 +553,42 @@ fn request_option_error(key: &str, value: &Value) -> Option<String> {
     (!ok).then(|| format!("program/dispatch: option \"{key}\" has the wrong shape"))
 }
 
-type DispatchOptions = (Option<Vec<PayloadField>>, ValueMap);
+type DispatchOptions = (Option<Vec<PayloadField>>, Option<ValueMap>, ValueMap);
+
+/// `options.reply`: `{ match, timeoutMs }` with an optional non-empty `events` list; `None` with the shape's fault.
+fn reply_shape_error(reply: &ValueMap) -> Option<String> {
+    if !reply.get("match").and_then(Value::as_str).is_some_and(|field| !field.is_empty()) {
+        return Some("program/dispatch: reply.match names the payload field the reply carries back".to_string());
+    }
+    if !reply.get("timeoutMs").and_then(Value::as_number).is_some_and(|ms| ms > 0.0) {
+        return Some("program/dispatch: reply.timeoutMs is how long to wait, in milliseconds".to_string());
+    }
+    match reply.get("events") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(events)) if !events.is_empty() && events.iter().all(|e| e.as_str().is_some()) => None,
+        Some(_) => Some("program/dispatch: reply.events, when given, names the events that answer the call".to_string()),
+    }
+}
 
 fn schema_option(raw: Option<&Value>) -> Result<DispatchOptions, String> {
-    let Some(raw) = raw else { return Ok((None, ValueMap::default())) };
+    let Some(raw) = raw else { return Ok((None, None, ValueMap::default())) };
     let Value::Object(options) = raw else {
         return if raw.is_null() {
-            Ok((None, ValueMap::default()))
+            Ok((None, None, ValueMap::default()))
         } else {
             Err("program/dispatch: the options must be an object".to_string())
         };
     };
     let mut request = ValueMap::default();
-    for (key, value) in options.iter().filter(|(key, _)| key.as_str() != "schema") {
+    let reply = match options.get("reply") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(reply)) => match reply_shape_error(reply) {
+            Some(error) => return Err(error),
+            None => Some((**reply).clone()),
+        },
+        Some(_) => return Err("program/dispatch: options.reply is a record { match, timeoutMs, events? }".to_string()),
+    };
+    for (key, value) in options.iter().filter(|(key, _)| key.as_str() != "schema" && key.as_str() != "reply") {
         if let Some(error) = request_option_error(key, value) {
             return Err(error);
         }
@@ -575,12 +601,12 @@ fn schema_option(raw: Option<&Value>) -> Result<DispatchOptions, String> {
         return Err("program/dispatch: a framed body is the wire answer's (EXEC-DIST-16b): framed needs wire".to_string());
     }
     let Some(schema) = options.get("schema") else {
-        return Ok((None, request));
+        return Ok((None, reply, request));
     };
     serde_json::to_value(schema)
         .ok()
         .and_then(|json| from_json_value::<Vec<PayloadField>>(&json).ok())
-        .map(|contract| (Some(contract), request))
+        .map(|contract| (Some(contract), reply, request))
         .ok_or_else(|| "program/dispatch: schema must be a list of payload fields".to_string())
 }
 
@@ -606,7 +632,7 @@ pub fn plan_dispatch(
     let Value::String(address) = &args[0] else {
         return failed("program/dispatch: the address must be text".to_string());
     };
-    let (contract, request) = match schema_option(args.get(2)) {
+    let (contract, reply, request) = match schema_option(args.get(2)) {
         Ok(options) => options,
         Err(message) => return failed(message),
     };
@@ -642,6 +668,9 @@ pub fn plan_dispatch(
         if let Some(issues) = contract.map(|c| payload_issues(&c, &payload)).filter(|i| !i.is_empty()) {
             return DispatchPlan::Refused(refusal(MISMATCHED_ARGUMENTS, Some(issues_value(&issues, &payload))));
         }
+        if let Some(reply) = reply {
+            request.insert("reply".into(), Value::object(reply));
+        }
         return DispatchPlan::Request { payload, options: request };
     }
     let Some(input) = find_input_by_address(inputs, address, caller_orbital, caller_trait) else {
@@ -665,6 +694,7 @@ pub fn plan_dispatch(
     DispatchPlan::Dispatch {
         input: input.clone(),
         payload,
+        reply,
     }
 }
 
@@ -797,7 +827,7 @@ mod tests {
                 (Json::Null, DispatchPlan::Refused(answer)) => {
                     assert_eq!(as_json(&answer), norm(expect["result"].clone()), "{name}");
                 }
-                (dispatched, DispatchPlan::Dispatch { input, payload }) => {
+                (dispatched, DispatchPlan::Dispatch { input, payload, .. }) => {
                     let address = format!("{}.{}.{}", input.orbital, input.trait_name, input.event);
                     assert_eq!(dispatched["address"], address.as_str(), "{name}");
                     assert_eq!(
@@ -1064,6 +1094,33 @@ mod tests {
         let f = fixture();
         let inputs = external_inputs_of(&schema_of(&f));
         plan_dispatch(&[text("Desk.Chat.ADD_NOTE"), value(serde_json::json!({ "title": "x" })), value(options)], &inputs, None, "Chat")
+    }
+
+    fn plan_with(options: Json) -> DispatchPlan {
+        let f = fixture();
+        let inputs = external_inputs_of(&schema_of(&f));
+        plan_dispatch(&[text("Desk.Chat.ADD_NOTE"), value(serde_json::json!({ "title": "x", "key": "k1" })), value(options)], &inputs, None, "Chat")
+    }
+
+    #[test]
+    fn a_declared_input_dispatch_carries_the_reply_it_waits_for() {
+        let plan = plan_with(serde_json::json!({ "reply": { "match": "key", "timeoutMs": 5000 } }));
+        let DispatchPlan::Dispatch { reply: Some(reply), .. } = &plan else { panic!("{plan:?}") };
+        assert_eq!(reply.get("match").and_then(Value::as_str), Some("key"));
+    }
+
+    #[test]
+    fn an_event_request_carries_its_checked_reply_in_its_options() {
+        let plan = plan_request(request(serde_json::json!({ "reply": { "match": "key", "timeoutMs": 5000 } })));
+        let DispatchPlan::Request { options, .. } = &plan else { panic!("{plan:?}") };
+        assert!(matches!(options.get("reply"), Some(Value::Object(_))), "{options:?}");
+    }
+
+    #[test]
+    fn edge_a_reply_with_no_match_field_is_refused() {
+        let plan = plan_with(serde_json::json!({ "reply": { "timeoutMs": 5000 } }));
+        let DispatchPlan::Failed(failure) = &plan else { panic!("{plan:?}") };
+        assert!(failure.error.contains("reply.match"), "{}", failure.error);
     }
 
     #[test]

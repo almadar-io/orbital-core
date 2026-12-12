@@ -375,11 +375,11 @@ impl RuntimeKernel {
                 };
                 // EXEC-STEP-1a: a seed naming a keyed row that does not exist yet makes it and runs its INIT first, as a
                 // listen delivery to that row would.
+                // Decided from the store's recorded answer only: a replayed pass holds state the first pass had not.
                 if *idx == 0
                     && tick.is_none()
                     && crate::effects::response::LifecycleEvent::parse(event_name).is_none()
                     && self.is_keyed_row(scope, eid)
-                    && self.keyed_instance_missing(scope, eid)
                     && self.keyed_row_absent(scope, eid)?
                 {
                     self.create_keyed_row(scope, eid)?;
