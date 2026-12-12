@@ -8,6 +8,8 @@ use super::*;
 pub struct MountPlan {
     pub unseeded: Vec<crate::effects::MountSeed>,
     pub restored_rows: ValueMap,
+    /// The browser-run seeds the browser posted because their step owes this host (EXEC-DIST-2): they run here.
+    pub owed: HashSet<String>,
 }
 
 /// A client dispatch begun by [`RuntimeKernel::begin_client_dispatch`]: what its cascade and its leg start from.
@@ -677,6 +679,10 @@ impl crate::kernel::Turn<'_> {
                 } else {
                     seed_row.clone()
                 };
+                let seed_from = outcomes
+                    .iter()
+                    .find(|(t, r)| t == trait_name && r.executed)
+                    .map(|(_, r)| r.previous_state.clone());
                 server_legs.push(EventRequest {
                     event: event.to_string(),
                     tick: tick.map(str::to_string),
@@ -685,6 +691,9 @@ impl crate::kernel::Turn<'_> {
                     target_trait: Some(trait_name.to_string()),
                     client_id: client_id.map(str::to_string),
                     source_trait: Some(trait_name.to_string()),
+                    traits: seed_from.map(|from| {
+                        vec![TraitFrom { r#trait: trait_name.to_string(), from, event: Some(event.to_string()) }]
+                    }),
                     entity_by_trait: (!replayed_from.is_null()).then(|| ValueMap::from_iter([(trait_name.into(), replayed_from)])),
                     ..Default::default()
                 });
@@ -1468,6 +1477,7 @@ impl crate::kernel::Turn<'_> {
                 .cloned()
                 .collect(),
             restored_rows,
+            owed: browser_seeds.iter().map(|t| t.r#trait.clone()).collect(),
         }
     }
 

@@ -68,7 +68,7 @@ pub enum RequestPlan {
     /// The event to the trait the request names.
     Targeted { trait_name: String, delivery: Option<DeliveryRecord>, log: Option<DispatchLog> },
     /// A mount batch: the seeds asked for, those the session has not already seeded, and the rows it restored.
-    Mount { seeds: Vec<MountSeed>, unseeded: Vec<MountSeed>, restored_rows: ValueMap },
+    Mount { seeds: Vec<MountSeed>, unseeded: Vec<MountSeed>, restored_rows: ValueMap, owed: std::collections::HashSet<String> },
     /// The event to each trait of the orbital whose held state handles it.
     Discover { handlers: Vec<String>, held: HashMap<String, String> },
 }
@@ -197,9 +197,9 @@ impl crate::kernel::Turn<'_> {
                 return Ok(Opened::Answered(rejected));
             }
             let plan = self.prepare_mount(&restored, seeds, request.traits.as_deref(), request.entity_by_trait.as_ref(), Some(&entity_id));
-            RequestPlan::Mount { seeds: seeds.to_vec(), unseeded: plan.unseeded, restored_rows: plan.restored_rows }
+            RequestPlan::Mount { seeds: seeds.to_vec(), unseeded: plan.unseeded, restored_rows: plan.restored_rows, owed: plan.owed }
         } else if request.mount_batch().is_some() {
-            RequestPlan::Mount { seeds: Vec::new(), unseeded: Vec::new(), restored_rows: ValueMap::new() }
+            RequestPlan::Mount { seeds: Vec::new(), unseeded: Vec::new(), restored_rows: ValueMap::new(), owed: std::collections::HashSet::new() }
         } else if let Some(trait_name) = request.target_trait.clone() {
             if !self.program().trait_definitions.contains_key(&trait_name) {
                 let refusal = orbital_core_base::failure::Refusal::TRAIT_NOT_FOUND;

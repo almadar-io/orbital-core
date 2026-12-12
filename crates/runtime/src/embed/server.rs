@@ -260,9 +260,9 @@ impl Core {
                 Some((boxed_start(move |turn| turn.start_dispatch_route_mount_crumbed(route.as_deref(), crumb.as_deref(), &[], Some(entity_id.as_str()), payload)), None, routed))
             }
             RequestPlan::Mount { unseeded, .. } if unseeded.is_empty() => None,
-            RequestPlan::Mount { unseeded, .. } => {
-                let (unseeded, routed) = (unseeded.clone(), route.clone());
-                Some((boxed_start(move |turn| turn.start_dispatch_route_mount_crumbed(route.as_deref(), crumb.as_deref(), &unseeded, Some(entity_id.as_str()), payload)), None, routed))
+            RequestPlan::Mount { unseeded, owed, .. } => {
+                let (unseeded, owed, routed) = (unseeded.clone(), owed.clone(), route.clone());
+                Some((boxed_start(move |turn| turn.start_dispatch_route_mount_owed(route.as_deref(), crumb.as_deref(), &unseeded, &owed, Some(entity_id.as_str()), payload)), None, routed))
             }
             RequestPlan::Discover { handlers, .. } if handlers.is_empty() => None,
             RequestPlan::Discover { handlers, .. } => {

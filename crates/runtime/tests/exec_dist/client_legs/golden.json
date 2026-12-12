@@ -785,7 +785,14 @@
                 },
                 "residence": "browser",
                 "sourceTrait": "Page",
-                "targetTrait": "Page"
+                "targetTrait": "Page",
+                "traits": [
+                  {
+                    "event": "CHECK",
+                    "from": "resting",
+                    "trait": "Page"
+                  }
+                ]
               }
             },
             {
@@ -819,7 +826,14 @@
                 },
                 "residence": "browser",
                 "sourceTrait": "Page",
-                "targetTrait": "Page"
+                "targetTrait": "Page",
+                "traits": [
+                  {
+                    "event": "CHECK",
+                    "from": "resting",
+                    "trait": "Page"
+                  }
+                ]
               }
             },
             {
@@ -875,7 +889,14 @@
                 },
                 "residence": "browser",
                 "sourceTrait": "Page",
-                "targetTrait": "Page"
+                "targetTrait": "Page",
+                "traits": [
+                  {
+                    "event": "CHECK",
+                    "from": "resting",
+                    "trait": "Page"
+                  }
+                ]
               }
             },
             {
@@ -909,7 +930,14 @@
                 },
                 "residence": "browser",
                 "sourceTrait": "Page",
-                "targetTrait": "Page"
+                "targetTrait": "Page",
+                "traits": [
+                  {
+                    "event": "CHECK",
+                    "from": "resting",
+                    "trait": "Page"
+                  }
+                ]
               }
             },
             {

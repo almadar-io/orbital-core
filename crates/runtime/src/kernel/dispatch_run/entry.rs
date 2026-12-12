@@ -628,7 +628,7 @@ impl crate::kernel::Turn<'_> {
         outcomes.extend(self.run_here(move |kernel| {
             kernel.admit_entry()?;
             let _route = kernel.enter_route(facts);
-            kernel.drive_entry(RuntimeKernel::continuation_of(kernel.run_of_mount(&seeds, row.as_deref(), payload)))
+            kernel.drive_entry(RuntimeKernel::continuation_of(kernel.run_of_mount(&seeds, &HashSet::new(), row.as_deref(), payload)))
         })?);
         Ok(outcomes)
     }
@@ -733,6 +733,20 @@ impl crate::kernel::Turn<'_> {
         entity_id: Option<&str>,
         payload: Value,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.start_dispatch_route_mount_owed(route, crumb, seeds, &HashSet::new(), entity_id, payload)
+    }
+
+    /// [`Self::start_dispatch_route_mount_crumbed`] where `owed` names the browser-run seeds the browser posted to this
+    /// host because their step owes it (EXEC-DIST-2): those run here, every other browser-run seed is left to the browser.
+    pub fn start_dispatch_route_mount_owed(
+        &self,
+        route: Option<&str>,
+        crumb: Option<&str>,
+        seeds: &[MountSeed],
+        owed: &HashSet<String>,
+        entity_id: Option<&str>,
+        payload: Value,
+    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         let payload = self.mount_payload(route, seeds, payload);
         self.admit_entry()?;
         self.require_payload(
@@ -741,7 +755,7 @@ impl crate::kernel::Turn<'_> {
         )?;
         let run = {
             let _route = self.enter_route(route.map(|route| self.route_facts(route)));
-            self.run_of_route_mount(route, crumb, seeds, entity_id, payload)?
+            self.run_of_route_mount(route, crumb, seeds, owed, entity_id, payload)?
         };
         self.drive_entry(RuntimeKernel::continuation_of(run))
     }
@@ -757,7 +771,7 @@ impl crate::kernel::Turn<'_> {
         let payload = self.mount_payload(None, seeds, payload);
         self.admit_entry()?;
         self.require_payload(seeds.iter().map(|s| (s.r#trait.as_str(), s.event.as_str())), &payload)?;
-        let run = self.run_of_mount(seeds, entity_id, payload);
+        let run = self.run_of_mount(seeds, &HashSet::new(), entity_id, payload);
         self.drive_entry(RuntimeKernel::continuation_of(run))
     }
 
@@ -767,7 +781,7 @@ impl crate::kernel::Turn<'_> {
         entity_id: Option<&str>,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         self.admit_entry()?;
-        let mut run = self.run_of_mount(&[], entity_id, Value::Null);
+        let mut run = self.run_of_mount(&[], &HashSet::new(), entity_id, Value::Null);
         run.preamble = Some(Box::new(Preamble {
             row: entity_id.map(str::to_string),
             deliveries,
@@ -780,11 +794,12 @@ impl crate::kernel::Turn<'_> {
         route: Option<&str>,
         crumb: Option<&str>,
         seeds: &[MountSeed],
+        owed: &HashSet<String>,
         entity_id: Option<&str>,
         payload: Value,
     ) -> Result<DispatchRun, KernelError> {
         self.declare_boot_mount(route, seeds, &payload);
-        let mut run = self.run_of_mount(seeds, entity_id, payload);
+        let mut run = self.run_of_mount(seeds, owed, entity_id, payload);
         if let Some(route) = route {
             let deliveries = self.route_mount_deliveries(route, crumb)?;
             if !deliveries.is_empty() {
@@ -1238,12 +1253,14 @@ impl crate::kernel::Turn<'_> {
     pub(super) fn run_of_mount(
         &self,
         seeds: &[MountSeed],
+        owed: &HashSet<String>,
         entity_id: Option<&str>,
         payload: Value,
     ) -> DispatchRun {
         let targets: Vec<String> = seeds.iter().map(|s| s.r#trait.clone()).collect();
         let (payload, awaiting) = take_awaiting_sidecar(payload);
-        // EXEC-ENDPOINT-3a: a host leaves a browser-run trait's mount to the browser, as it leaves its deliveries.
+        // EXEC-ENDPOINT-3a: a host leaves a browser-run trait's mount to the browser, as it leaves its deliveries, except a
+        // seed the browser posted because its step owes this host (EXEC-DIST-2).
         let browser_run = if self.effect_executor.environment().is_client() { HashSet::new() } else { self.browser_run_traits() };
         let mut first = true;
         let mut plans = Vec::new();
@@ -1252,7 +1269,7 @@ impl crate::kernel::Turn<'_> {
                 .program()
                 .trait_definitions
                 .contains_key(&seed.r#trait)
-                || browser_run.contains(&seed.r#trait)
+                || (browser_run.contains(&seed.r#trait) && !owed.contains(&seed.r#trait))
             {
                 continue;
             }

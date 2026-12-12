@@ -3512,7 +3512,14 @@
               },
               "residence": "browser",
               "sourceTrait": "Page",
-              "targetTrait": "Page"
+              "targetTrait": "Page",
+              "traits": [
+                {
+                  "event": "CHECK",
+                  "from": "resting",
+                  "trait": "Page"
+                }
+              ]
             }
           },
           {
@@ -3535,7 +3542,14 @@
               },
               "residence": "browser",
               "sourceTrait": "Page",
-              "targetTrait": "Page"
+              "targetTrait": "Page",
+              "traits": [
+                {
+                  "event": "CHECK",
+                  "from": "resting",
+                  "trait": "Page"
+                }
+              ]
             }
           },
           {
@@ -3633,7 +3647,14 @@
                 },
                 "residence": "browser",
                 "sourceTrait": "Page",
-                "targetTrait": "Page"
+                "targetTrait": "Page",
+                "traits": [
+                  {
+                    "event": "CHECK",
+                    "from": "resting",
+                    "trait": "Page"
+                  }
+                ]
               },
               "orbital": "Setup"
             },
@@ -3814,7 +3835,14 @@
               },
               "residence": "browser",
               "sourceTrait": "Page",
-              "targetTrait": "Page"
+              "targetTrait": "Page",
+              "traits": [
+                {
+                  "event": "CHECK",
+                  "from": "resting",
+                  "trait": "Page"
+                }
+              ]
             }
           },
           {
@@ -3837,7 +3865,14 @@
               },
               "residence": "browser",
               "sourceTrait": "Page",
-              "targetTrait": "Page"
+              "targetTrait": "Page",
+              "traits": [
+                {
+                  "event": "CHECK",
+                  "from": "resting",
+                  "trait": "Page"
+                }
+              ]
             }
           },
           {
@@ -3935,7 +3970,14 @@
                 },
                 "residence": "browser",
                 "sourceTrait": "Page",
-                "targetTrait": "Page"
+                "targetTrait": "Page",
+                "traits": [
+                  {
+                    "event": "CHECK",
+                    "from": "resting",
+                    "trait": "Page"
+                  }
+                ]
               },
               "orbital": "Setup"
             },

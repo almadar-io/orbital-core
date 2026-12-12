@@ -15,6 +15,7 @@ mod client_stale_server_copy;
 mod owner_decided_residence;
 mod client_leg_parity;
 mod client_leg_first_step;
+mod client_seed_leg_carries_trait;
 mod leg_dispatch_memory;
 mod client_lazy_server_listen;
 mod client_wildcard_server_listen;
