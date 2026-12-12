@@ -1020,6 +1020,12 @@ fn a_parked_program_delivery_whose_store_driver_crashes_resumes_with_the_failure
 #[test]
 fn a_viewers_store_read_answered_at_once_and_then_an_owner_call_parks_on_the_call() {
     let served = served_for(owner_store_program());
+    // One picking thread runs every mailbox, so the owner call cannot be answered before its caller parks on it: whether
+    // the reply is there when the drive looks no longer depends on the load of the machine.
+    let schedule = Schedule::new();
+    schedule.pick_runnables();
+    served.kernel.follow_schedule(schedule.clone(), "program");
+    schedule.run_free();
     ended(&begin_call(&served.kernel, "warm-q", "HIT", json!({})), "the warm-up");
     let calls = table(&served.kernel, "parksOnOwnerCalls");
     let rounds: u32 = 40;
