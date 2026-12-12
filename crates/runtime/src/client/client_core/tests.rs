@@ -763,7 +763,7 @@ fn a_replace_navigate_effect_rewrites_the_open_address_and_control_without_repla
     let navigate = |replace: Option<bool>| orbital_core_base::client_effect::ClientEffect::Navigate {
         path: "?open=x".into(),
         params: None,
-        options: Some(orbital_core_base::client_effect::NavigateOptions { crumb: None, replace }),
+        options: Some(orbital_core_base::client_effect::NavigateOptions { crumb: None, replace, external: None }),
     };
     let mut core = opened(routed_schema());
     go(&mut core, "/notes/42", None);
@@ -1739,29 +1739,23 @@ fn report_presence_pauses_and_resumes_a_visible_tick() {
 /// An external navigate leaves the app: the host opens the address, and the page stays where it was.
 #[test]
 fn an_external_navigate_is_handed_to_the_host_and_moves_no_page() {
-    let mut schema = routed_schema();
-    let list: &mut serde_json::Value =
-        &mut serde_json::to_value(&schema.orbitals[0].traits[0]).unwrap();
-    list["stateMachine"]["transitions"]
-        .as_array_mut()
-        .unwrap()
-        .push(serde_json::json!(
-            { "from": "idle", "to": "idle", "event": "OPEN_DOCS", "effects": [["navigate", "https://docs.test/a", null, { "external": true }]] }
-        ));
-    schema.orbitals[0].traits[0] = from_json_value(&list).unwrap();
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, kernel);
-    core.mount_page_blocking();
+    let external = orbital_core_base::client_effect::ClientEffect::Navigate {
+        path: "https://docs.test/a".into(),
+        params: None,
+        options: Some(orbital_core_base::client_effect::NavigateOptions { crumb: None, replace: None, external: Some(true) }),
+    };
+    let mut core = opened(routed_schema());
+    go(&mut core, "/notes/42", None);
     let before = core.current_page.clone();
-    core.drive_blocking("OPEN_DOCS", Some("ListTrait"), Value::Null);
+    core.execute_client_effect(external, "T");
+    core.run_blocking();
     assert_eq!(core.pending_external_opens, vec!["https://docs.test/a".to_string()]);
     assert_eq!(core.current_page, before, "the app page is unchanged");
 }
 
 #[test]
 fn control_an_app_navigate_opens_nothing_outside() {
-    let mut core = ClientCore::with_client_kernel(routed_schema(), Arc::new(ClientKernel::new(routed_schema(), None).unwrap()));
-    core.mount_page_blocking();
-    core.navigate_to("/notes", None);
+    let mut core = opened(routed_schema());
+    go(&mut core, "/notes", None);
     assert!(core.pending_external_opens.is_empty());
 }

@@ -1335,8 +1335,8 @@ fn run_against_a_pausing_host(init: bool) -> Result<Vec<(String, Json)>, String>
     );
     k.register_schema(serde_json::from_value(host_keyed_program(init)).unwrap()).unwrap();
     let host_rows = InMemoryEntityCache::new();
-    let row = k.addressed_dispatch_row("PerKey", "SEND", &val(json!({ "key": "u1|call-1" })));
-    let progress = k.start_dispatch("PerKey", Some(row.as_str()), "SEND", val(json!({ "key": "u1|call-1" })), None, None).map_err(|e| e.to_string())?;
+    let row = k.program_turn().addressed_dispatch_row("PerKey", "SEND", &val(json!({ "key": "u1|call-1" })));
+    let progress = k.program_turn().start_dispatch("PerKey", Some(row.as_str()), "SEND", val(json!({ "key": "u1|call-1" })), None, None).map_err(|e| e.to_string())?;
     let outcomes = drive_blocking(&k, progress, &|request| BlockingHost { source: &host_rows, service: None, substrate: None }.answer(request))
         .map_err(|e| format!("{e:?}"))?;
     Ok(emits(&outcomes))
