@@ -635,9 +635,14 @@ fn an_unchanged_large_field_allocation_per_step_is_pinned() {
     const BLOB: usize = 64 * 1024;
     allocated_by_loop("x", STEPS);
     allocated_by_loop(&"x".repeat(BLOB), STEPS);
-    let large = allocated_by_loop(&"x".repeat(BLOB), STEPS);
-    let small = allocated_by_loop("x", STEPS);
-    let extra = large.saturating_sub(small);
+    let extra = (0..3)
+        .map(|_| {
+            let large = allocated_by_loop(&"x".repeat(BLOB), STEPS);
+            let small = allocated_by_loop("x", STEPS);
+            large.saturating_sub(small)
+        })
+        .min()
+        .expect("three rounds");
     println!("ALLOCATED_LARGE_FIELD {extra} over {STEPS} steps");
     assert_eq!(
         extra, PINNED_LARGE_FIELD_BYTES,

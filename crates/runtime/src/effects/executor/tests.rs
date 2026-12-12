@@ -753,7 +753,7 @@ fn test_fetch_filter_resolves_frame_ref_against_issuing_context() {
             _offset: Option<usize>,
             _include: Option<&Vec<String>>,
             ctx: &BindingContext,
-        ) -> Result<FetchPage, String> {
+        ) -> Result<FetchPage, FetchError> {
             let mut rows = vec![
                 Value::Object({
                     let mut m = ValueMap::default();
@@ -853,7 +853,7 @@ fn test_fetch_policy_predicate_stays_row_scoped() {
             _offset: Option<usize>,
             _include: Option<&Vec<String>>,
             ctx: &BindingContext,
-        ) -> Result<FetchPage, String> {
+        ) -> Result<FetchPage, FetchError> {
             let mut rows = vec![
                 Value::Object({
                     let mut m = ValueMap::default();

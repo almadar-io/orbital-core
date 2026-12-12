@@ -710,27 +710,15 @@ pub fn install_language_bundle(bundle: &str) -> Result<(), LanguageDataError> {
     Ok(())
 }
 
-/// The installed language as the bundle [`install_language_bundle`] takes: the Rust twin of `readLanguageBundle`, for a
-/// host with no `node_modules` (a generated Python app) that ships the language beside its program. std's `language`
-/// range is exactly the language core provides, since the data was just checked against it.
-pub fn language_bundle_json() -> Result<String, LanguageDataError> {
-    let language = language_data()?;
-    let operators = operator_data()?;
+/// Every installed language pack as `[{ package, version, language, vocabulary }]`, the `vocabularies` of the bundle
+/// ([`language_bundle_json`]); what `orb language-data packs` prints.
+pub fn vocabulary_packs_value() -> Result<Vec<Value>, LanguageDataError> {
     let packs = crate::i18n::packs::vocabulary_packs()?;
     let invalid = |reason: String| LanguageDataError::Invalid {
         path: PathBuf::from("<language bundle>"),
         reason,
     };
-    let part = |field: &str, text: &str| {
-        from_json_str::<Value>(text).map_err(|e| invalid(format!("`{field}` is not JSON: {e}")))
-    };
-    let themes = language
-        .themes
-        .iter()
-        .map(|theme| part("themes", theme))
-        .collect::<Result<Vec<_>, _>>()?;
-    let exact = format!("={}", language.language);
-    let vocabularies = packs
+    packs
         .iter()
         .map(|pack| {
             serde_json::to_value(&pack.definition)
@@ -744,7 +732,29 @@ pub fn language_bundle_json() -> Result<String, LanguageDataError> {
                 })
                 .map_err(|e| invalid(format!("{}: {e}", pack.package)))
         })
+        .collect::<Result<Vec<_>, _>>()
+}
+
+/// The installed language as the bundle [`install_language_bundle`] takes: the Rust twin of `readLanguageBundle`, for a
+/// host with no `node_modules` (a generated Python app) that ships the language beside its program. std's `language`
+/// range is exactly the language core provides, since the data was just checked against it.
+pub fn language_bundle_json() -> Result<String, LanguageDataError> {
+    let language = language_data()?;
+    let operators = operator_data()?;
+    let invalid = |reason: String| LanguageDataError::Invalid {
+        path: PathBuf::from("<language bundle>"),
+        reason,
+    };
+    let part = |field: &str, text: &str| {
+        from_json_str::<Value>(text).map_err(|e| invalid(format!("`{field}` is not JSON: {e}")))
+    };
+    let themes = language
+        .themes
+        .iter()
+        .map(|theme| part("themes", theme))
         .collect::<Result<Vec<_>, _>>()?;
+    let exact = format!("={}", language.language);
+    let vocabularies = vocabulary_packs_value()?;
     let bundle = serde_json::json!({
         "core": {
             "version": language.core_version,
@@ -1029,5 +1039,83 @@ mod grant_variant_tests {
         let text = operator_with(r#"[{"kind":"sys","access":"processes"},{"kind":"env","name":0}]"#);
         let operator: EmbeddedOperator = crate::json_value::from_json_str(&text).expect("read");
         assert_eq!(operator.grant.expect("a grant").len(), 2);
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod core_block_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn core_root(tag: &str, omit: Option<&str>, themes: &[&str]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "orb-langdata-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pkg = root.join("node_modules").join(CORE_PACKAGE);
+        fs::create_dir_all(pkg.join("themes")).unwrap();
+        let files = [
+            ("patterns", "patterns.json", "{}"),
+            ("componentMapping", "component-mapping.json", "{}"),
+            ("eventContracts", "event-contracts.json", "{}"),
+            ("services", "services.json", "{}"),
+            ("bindingRules", "binding-rules.json", "{}"),
+            ("programTypes", "program-types.json", "{}"),
+            (
+                "protocols",
+                "protocols.json",
+                r#"[{"name":"route","address":null,"viewer":false,"grant":null,"side":"client"}]"#,
+            ),
+        ];
+        let mut block = serde_json::Map::new();
+        block.insert("version".to_string(), json!("1.10.0"));
+        block.insert("themes".to_string(), json!("themes"));
+        for (key, file, body) in files {
+            fs::write(pkg.join(file), body).unwrap();
+            if Some(key) != omit {
+                block.insert(key.to_string(), json!(file));
+            }
+        }
+        for t in themes {
+            fs::write(pkg.join("themes").join(t), "{}").unwrap();
+        }
+        fs::write(
+            pkg.join("package.json"),
+            json!({"name": CORE_PACKAGE, "version": "11.9.0", "orbLanguage": block}).to_string(),
+        )
+        .unwrap();
+        root
+    }
+
+    fn load(root: &Path) -> Result<LanguageData, LanguageDataError> {
+        load_language_data(root, &root.join("store"))
+    }
+
+    #[test]
+    fn control_a_complete_core_block_is_read() {
+        let root = core_root("ok", None, &["a.json"]);
+        let data = load(&root).expect("read");
+        assert_eq!(data.themes.len(), 1);
+    }
+
+    #[test]
+    fn a_core_block_missing_a_required_key_is_refused_naming_the_key() {
+        for key in ["bindingRules", "programTypes", "protocols"] {
+            let root = core_root(key, Some(key), &["a.json"]);
+            let err = load(&root).expect_err(key);
+            assert_eq!(err.code(), CODE_INVALID);
+            assert!(err.to_string().contains(&format!("missing `orbLanguage.{key}`")), "{key}: {err}");
+        }
+    }
+
+    #[test]
+    fn edge_an_empty_theme_directory_is_refused() {
+        let root = core_root("themes", None, &[]);
+        let err = load(&root).expect_err("no themes");
+        assert!(err.to_string().contains("no `.json` files"), "{err}");
     }
 }

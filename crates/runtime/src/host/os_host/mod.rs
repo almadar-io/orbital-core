@@ -16,6 +16,7 @@ pub mod stream_pump;
 pub mod supervise;
 #[cfg(unix)]
 mod net_poll;
+mod read_gate;
 pub(crate) mod workers;
 
 pub use orbital_core_base::os_grants::*;

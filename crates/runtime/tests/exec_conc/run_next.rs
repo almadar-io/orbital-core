@@ -8,6 +8,7 @@ use orbital_core_base::json_value::{from_json_value, value_to_json};
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
+use orbital_core_runtime::kernel::schedule::Schedule;
 use orbital_core_runtime::kernel::viewer_dispatch::ViewerDispatch;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDone, KernelCompletionSink};
@@ -507,6 +508,10 @@ fn a_second_sessions_first_delivery_to_a_key_initialises_its_own_row_in_one_call
 fn an_init_that_fails_ends_the_dispatch_and_the_delivery_never_runs() {
     let _one_held = held_one_at_a_time();
     let served = served_with(failing_init_program());
+    let schedule = Schedule::new();
+    schedule.pick_runnables();
+    served.kernel.follow_schedule(schedule.clone(), "program");
+    schedule.run_free();
     served.rows.let_through(usize::MAX);
     ended(&begin(&served.kernel, "fail-warm", "READ", json!({})), "the warm-up read");
     let (rows_base, inits_base, since) = (served.rows_asked.load(Ordering::SeqCst), served.inits_asked.load(Ordering::SeqCst), last_park(&served));

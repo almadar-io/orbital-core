@@ -248,7 +248,7 @@ impl RuntimeKernel {
     }
 
     /// The dispatch mode a pending lazy trait declared, `None` for a trait no pending stub owns.
-    pub(super) fn lazy_trait_mode(&self, trait_name: &str) -> Option<DispatchMode> {
+    pub(crate) fn lazy_trait_mode(&self, trait_name: &str) -> Option<DispatchMode> {
         self.program().lazy_pending.iter().find_map(|s| {
             s.traits
                 .iter()

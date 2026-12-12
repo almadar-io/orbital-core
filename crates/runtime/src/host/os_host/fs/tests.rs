@@ -437,6 +437,68 @@ fn recursive_rmdir_needs_the_remove_grant_on_every_entry_and_never_follows_links
     assert!(outside.path().join("secret").exists());
 }
 
+fn pipe_read_site() -> crate::resumable::CallSite {
+    crate::resumable::CallSite {
+        orbital: None,
+        trait_name: "T".to_string(),
+        follow_on: false,
+        entity_id: "singleton".to_string(),
+        emit: crate::resumable::CallRoutes { success: Some("GOT".to_string()), ..crate::resumable::CallRoutes::default() },
+    }
+}
+
+struct PipeSink(std::sync::mpsc::Sender<Result<Value, OsError>>);
+
+impl crate::os_host::completion::OsCompletionSink for PipeSink {
+    fn complete(&self, _: &crate::resumable::CallSite, _: &str, outcome: Result<Value, OsError>) {
+        self.0.send(outcome).expect("receiver");
+    }
+}
+
+fn piped_fd(fx: &Fx, script: &str) -> (i64, std::process::Child) {
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", script])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    let out = child.stdout.take().expect("stdout");
+    let fd = fx.handles.fs.fds.insert(FdEntry::ChildStdout(Arc::new(ReadPipe::new(out))));
+    (fd, child)
+}
+
+#[test]
+fn a_cancelled_keyed_pipe_read_keeps_the_bytes_it_consumed_for_the_next_read() {
+    let fx = Fx::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    fx.handles.completions.set_sink(Arc::new(PipeSink(tx)));
+    let (fd, mut child) = piped_fd(&fx, "sleep 1; printf hello; sleep 1");
+    let host = OsHost { grants: &fx.grants, handles: &fx.handles, secrets: None };
+    read_later(&[n(fd), n(16)], "r1", &pipe_read_site(), &host).expect("read starts");
+    assert!(fx.handles.completions.cancel("r1"));
+    assert!(rx.recv_timeout(std::time::Duration::from_millis(2500)).is_err(), "a cancelled read delivers nothing");
+    let first = fx.ok(OsOp::Read, vec![n(fd), n(3)]);
+    assert_eq!(data_of(&first), b"hel", "the cancelled read's bytes come first");
+    let rest = fx.ok(OsOp::Read, vec![n(fd), n(16)]);
+    assert_eq!(data_of(&rest), b"lo", "and nothing was lost after them");
+    fx.ok(OsOp::Close, vec![n(fd)]);
+    assert!(fx.handles.fs.kept.lock().is_empty(), "closing clears what was kept");
+    child.wait().expect("wait");
+}
+
+#[test]
+fn control_an_uncancelled_keyed_pipe_read_keeps_nothing() {
+    let fx = Fx::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    fx.handles.completions.set_sink(Arc::new(PipeSink(tx)));
+    let (fd, mut child) = piped_fd(&fx, "printf hello");
+    let host = OsHost { grants: &fx.grants, handles: &fx.handles, secrets: None };
+    read_later(&[n(fd), n(16)], "r1", &pipe_read_site(), &host).expect("read starts");
+    let outcome = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("delivered");
+    assert_eq!(data_of(&outcome.expect("bytes")), b"hello");
+    assert!(fx.handles.fs.kept.lock().is_empty());
+    child.wait().expect("wait");
+}
+
 #[test]
 fn a_blocking_pipe_read_does_not_hold_the_descriptor_table() {
     let fx = Fx::new();
@@ -1430,3 +1492,18 @@ use orbital_core_base::secret::Secret;
     }
 }
 
+
+#[test]
+fn a_read_started_after_a_cancelled_pipe_read_waits_for_it_and_sees_the_bytes_in_order() {
+    let fx = Fx::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    fx.handles.completions.set_sink(Arc::new(PipeSink(tx)));
+    let (fd, mut child) = piped_fd(&fx, "sleep 1; printf abc; sleep 1");
+    let host = OsHost { grants: &fx.grants, handles: &fx.handles, secrets: None };
+    read_later(&[n(fd), n(16)], "r1", &pipe_read_site(), &host).expect("read starts");
+    assert!(fx.handles.completions.cancel("r1"));
+    read_later(&[n(fd), n(16)], "r2", &pipe_read_site(), &host).expect("the new read starts");
+    let outcome = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the new read delivers");
+    assert_eq!(data_of(&outcome.expect("bytes")), b"abc", "the new read sees the bytes the cancelled one consumed, in order");
+    child.wait().expect("wait");
+}

@@ -75,6 +75,28 @@ pub trait PersistenceHandler: Send + Sync {
     }
 }
 
+/// Why a fetch did not answer. `Denied` is a read the declared access refuses (EXEC-FETCH-3: the failure completion
+/// carries `code`); `Failed` is any other failure and carries no code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchError {
+    Denied(String),
+    Failed(String),
+}
+
+impl From<String> for FetchError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl std::fmt::Display for FetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Denied(message) | Self::Failed(message) => f.write_str(message),
+        }
+    }
+}
+
 /// Handler for fetch operations (server-only)
 ///
 /// This trait handles the `fetch` effect which queries entities from persistence.
@@ -107,7 +129,7 @@ pub trait FetchHandler: Send + Sync {
         offset: Option<usize>,
         include: Option<&Vec<String>>,
         ctx: &BindingContext,
-    ) -> Result<FetchPage, String>;
+    ) -> Result<FetchPage, FetchError>;
 
     /// `fetch` with an `orderBy`: the page is the window of the matches ordered by `order` (ties by `id`
     /// ascending; with no `order`, by `createdAt` then `id`, EXEC-FETCH-1). The default fetches every match and orders them here; a handler that can order where the
@@ -125,11 +147,11 @@ pub trait FetchHandler: Send + Sync {
         total: RowTotalMode,
         nearest: Option<&RowNearest>,
         ctx: &BindingContext,
-    ) -> Result<FetchPage, String> {
+    ) -> Result<FetchPage, FetchError> {
         let _ = total;
         if let Some(nearest) = nearest {
             let page = self.fetch(entity_type, id, filter, None, None, include, ctx)?;
-            let rows = nearest_rows(page.rows.into_iter().map(Arc::new).collect(), nearest)?;
+            let rows = nearest_rows(page.rows.into_iter().map(Arc::new).collect(), nearest).map_err(FetchError::Failed)?;
             let rows: Vec<Value> = rows.iter().map(|row| (**row).clone()).collect();
             return Ok(FetchPage { total: rows.len(), rows });
         }
@@ -164,10 +186,10 @@ pub trait FetchHandler: Send + Sync {
         _total: RowTotalMode,
         _nearest: Option<&RowNearest>,
         _ctx: &BindingContext,
-    ) -> Result<RowSetRef, String> {
-        Err(format!(
+    ) -> Result<RowSetRef, FetchError> {
+        Err(FetchError::Failed(format!(
             "{entity_type}: this fetch handler cannot deliver rows by reference"
-        ))
+        )))
     }
     /// Whether the step in flight is awaiting host I/O (a replay divergence is not): an `Err` it just returned is "no answer yet", not a failure.
     fn suspended(&self) -> bool {

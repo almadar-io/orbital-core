@@ -398,10 +398,10 @@ pub use theme::{
     DiagramLineCap, DiagramLineJoin, DiagramMarker, DiagramTokens, ElevationTokens, EnterAnimation,
     GeometryTokens, IconFamily, IconographyTokens, IllustrationStyle, IllustrationTokens,
     MotionDurationKey, MotionDurationPalette, MotionEasingKey, MotionEasingPalette,
-    MotionEntryTokens, MotionIntent, MotionIntentMap, MotionShapeTokens, MotionTokens, SceneTokens,
+    InteractionTokens, MotionEntryTokens, MotionIntent, MotionIntentMap, MotionShapeTokens, MotionTokens, SceneTokens,
     SpacingScale, SurfaceTokens, ThemeDefinition, ThemeMap, ThemeRef, ThemeTokens, ThemeVariant,
     TypeIntent, TypeIntentMap, TypeScale, TypeScaleEntry, TypeScaleTokens, TypeSizeKey, TypeSlot,
-    TypeWeight, BASE_BUSY_DELAY_MS,
+    TypeWeight, axis_owned_typography_key, AXIS_OWNED_TYPOGRAPHY_KEYS, BASE_BUSY_DELAY_MS,
 };
 pub use traits::{
     retired_trait_keys, ConfigField, DispatchMode, EntityFieldContract, RetiredTraitKey,

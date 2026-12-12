@@ -483,6 +483,20 @@ impl Completions {
         work: impl FnOnce(u64) -> T + Send + 'static,
         deliver: fn(&Completions, &str, &CallSite, T),
     ) -> Result<(), RunLaterError> {
+        Self::spawn_later_keeping(this, key, site, schedule, work, deliver, |_| {})
+    }
+
+    /// [`Self::spawn_later_on`] with `keep` receiving the outcome of work whose key was cancelled before it could be
+    /// claimed, so a read's consumed bytes stay with their stream instead of vanishing (EXEC-QUEUE-10).
+    pub(super) fn spawn_later_keeping<T: Send + 'static>(
+        this: &Arc<Self>,
+        key: &str,
+        site: &CallSite,
+        schedule: impl FnOnce(Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()>,
+        work: impl FnOnce(u64) -> T + Send + 'static,
+        deliver: fn(&Completions, &str, &CallSite, T),
+        keep: impl FnOnce(T) + Send + 'static,
+    ) -> Result<(), RunLaterError> {
         let Some(lease) = this.begin_lease(key) else {
             return Err(RunLaterError::KeyPending);
         };
@@ -502,6 +516,8 @@ impl Completions {
                                 tracing::error!(key = %key, %why, "a deferred ask's delivery crashed; its asker hears a crashed failure");
                                 completions.deliver_crashed(&key, &site, &why);
                             }
+                        } else {
+                            keep(outcome);
                         }
                     }
                     Err(panic) => {
@@ -1502,10 +1518,11 @@ fn holds_session(requester: &Requester, session: &str) -> bool {
     requester.session() == Some(session) || requester.asker() == Some(session)
 }
 
-/// A completion routed to a trait mounted only on a `boot` endpoint runs in the program session, its one instance's
-/// session, whatever session asked; the asking client still receives its result (EXEC-DIST-9).
+/// A completion of an ask a program-session step made, routed to a trait mounted only on a `boot` endpoint, runs in the
+/// program session, its one instance's session, whatever session it worked for; the asking client still receives its
+/// result. A viewer's own step's ask completes in that viewer's session (EXEC-DIST-9, G-ORBITAL-CORE-236).
 fn program_wide_requester(kernel: &RuntimeKernel, site: &CallSite, requester: Arc<Requester>) -> Arc<Requester> {
-    if requester.session().is_none() || !kernel.program_wide(&site.trait_name) {
+    if requester.session().is_none() || !requester.context.program_step() || !kernel.program_wide(&site.trait_name) {
         return requester;
     }
     let asker = requester.asker_held().or_else(|| requester.session_held());
@@ -2792,6 +2809,41 @@ mod tests {
         assert_eq!(event, "DONE");
         assert_eq!(session, None, "the step that asked ran in the program session");
         assert_eq!(client.as_deref(), Some("tab-1"), "the result is still delivered for the client");
+    }
+
+    // EXEC-DIST-9 (G-ORBITAL-CORE-236): a viewer's own step's ask on a boot trait completes in that viewer's session, so its
+    // continuation reads what the step set; only an ask a program-session step made completes in the program session.
+    #[test]
+    fn a_viewers_own_deferred_ask_on_a_boot_trait_completes_in_the_viewers_session() {
+        let (sink, kernel, ran) = session_sink();
+        kernel.register_schema(boot_only_program()).expect("registered");
+        let key = crate::resumable::host_call_key(Some("tab-1"), "Bg", "", "load-1");
+        {
+            let _turn = kernel.host_turn(Some("tab-1"));
+            let scope = sink.begin_dispatch_for(Some("tab-1"));
+            assert!(matches!(scope.answer(&deferred, &substrate_ask(key.clone(), "Bg")), IoAnswer::ServiceDeferred));
+        }
+        let session = ran_in(&sink, &kernel, &key, "Bg");
+        settle_on_a_thread(&sink, key, "Bg");
+        let (_, client) = ran.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
+        assert_eq!((client.as_deref(), session.as_deref()), (Some("tab-1"), Some("tab-1")));
+    }
+
+    #[test]
+    fn control_a_program_session_steps_ask_for_a_viewer_on_a_boot_trait_completes_in_the_program_session() {
+        let (sink, kernel, ran) = session_sink();
+        kernel.register_schema(boot_only_program()).expect("registered");
+        let key = crate::resumable::host_call_key(Some("tab-1"), "Bg", "", "load-1");
+        {
+            let turn = kernel.host_turn(Some("tab-1"));
+            let _program = turn.enter_program_step(true);
+            let scope = sink.begin_dispatch_for(Some("tab-1"));
+            assert!(matches!(scope.answer(&deferred, &substrate_ask(key.clone(), "Bg")), IoAnswer::ServiceDeferred));
+        }
+        let session = ran_in(&sink, &kernel, &key, "Bg");
+        settle_on_a_thread(&sink, key, "Bg");
+        let (_, client) = ran.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
+        assert_eq!((client.as_deref(), session), (Some("tab-1"), None));
     }
 
     #[test]

@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 const STDIN_CAP: usize = 64 * 1024;
 const STDIN_CHUNK: usize = 8 * 1024;
+const STDIN_LINE: i64 = 0;
 
 /// Children this program spawned, by pid, and the program's environment overlay (`None` = unset).
 #[derive(Default)]
@@ -25,6 +26,10 @@ pub struct ProcTable {
     pub(super) children: Arc<Mutex<HashMap<i64, std::process::Child>>>,
     pub(super) env: Mutex<HashMap<String, Option<String>>>,
     outliving: Mutex<BTreeSet<i64>>,
+    /// Bytes a cancelled keyed `os/stdin-read` had already consumed, handed to the next stdin read.
+    pub(super) stdin_kept: Arc<Mutex<Vec<u8>>>,
+    /// The stdin reads in the order they were asked: a read starts only once the earlier ones have kept their bytes.
+    pub(super) stdin_reads: super::read_gate::ReadGate,
 }
 
 impl Drop for ProcTable {
@@ -56,6 +61,7 @@ impl ProcTable {
         }
         children.clear();
         self.env.lock().clear();
+        self.stdin_kept.lock().clear();
     }
 }
 
@@ -774,22 +780,46 @@ fn stdin_count(args: &[Value], host: &OsHost<'_>) -> Result<usize, OsError> {
 /// `os/stdin-read` answered in place: one read of at most `count` bytes, `{ data, eof }`.
 fn stdin_read(args: &[Value], host: &OsHost<'_>) -> Result<Value, OsError> {
     let count = stdin_count(args, host)?;
-    read_once(&mut std::io::stdin().lock(), count)
+    let turn = host.handles.process.stdin_reads.ticket(STDIN_LINE);
+    turn.wait();
+    read_kept_or(&host.handles.process.stdin_kept, count, &mut std::io::stdin().lock()).0
 }
 
 fn read_once(reader: &mut impl Read, count: usize) -> Result<Value, OsError> {
+    read_bytes_once(reader, count).map(|buf| stdin_reply(&buf))
+}
+
+fn stdin_reply(buf: &[u8]) -> Value {
+    object(vec![("data", bytes_value(buf)), ("eof", Value::Bool(buf.is_empty()))])
+}
+
+fn read_bytes_once(reader: &mut impl Read, count: usize) -> Result<Vec<u8>, OsError> {
     let mut buf = vec![0u8; count.min(STDIN_CAP)];
     loop {
         match reader.read(&mut buf) {
             Ok(n) => {
-                return Ok(object(vec![
-                    ("data", bytes_value(&buf[..n])),
-                    ("eof", Value::Bool(n == 0)),
-                ]))
+                buf.truncate(n);
+                return Ok(buf);
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => return Err(io_error(OsOp::StdinRead, &e)),
         }
+    }
+}
+
+/// The bytes a cancelled read left with stdin come first; the reader is read only when none are kept.
+fn read_kept_or(kept: &Mutex<Vec<u8>>, count: usize, reader: &mut impl Read) -> (Result<Value, OsError>, Vec<u8>) {
+    {
+        let mut held = kept.lock();
+        if !held.is_empty() {
+            let take = count.min(STDIN_CAP).min(held.len());
+            let taken: Vec<u8> = held.drain(..take).collect();
+            return (Ok(stdin_reply(&taken)), taken);
+        }
+    }
+    match read_bytes_once(reader, count) {
+        Ok(bytes) => (Ok(stdin_reply(&bytes)), bytes),
+        Err(e) => (Err(e), Vec::new()),
     }
 }
 
@@ -801,7 +831,7 @@ pub(super) fn stdin_later(
     host: &OsHost<'_>,
 ) -> Result<(), OsError> {
     let count = stdin_count(args, host)?;
-    route_stdin(std::io::stdin(), count, key, site, &host.handles.completions)
+    route_stdin(std::io::stdin(), count, key, site, &host.handles.completions, &host.handles.process)
 }
 
 fn route_stdin<R: Read + Send + 'static>(
@@ -810,10 +840,25 @@ fn route_stdin<R: Read + Send + 'static>(
     key: &str,
     site: &CallSite,
     completions: &Arc<super::completion::Completions>,
+    process: &ProcTable,
 ) -> Result<(), OsError> {
     if site.emit.on_message.is_none() {
-        return super::completion::Completions::run_later(completions, key, site, move || read_once(&mut reader, count))
-            .map_err(|error| super::net::later_error(OsOp::StdinRead, error, key));
+        let (held, keep) = (process.stdin_kept.clone(), process.stdin_kept.clone());
+        let turn = process.stdin_reads.ticket(STDIN_LINE);
+        return super::completion::Completions::spawn_later_keeping(
+            completions,
+            key,
+            site,
+            |job| super::workers::Workers::shared().submit(job),
+            move |_| {
+                turn.wait();
+                let (outcome, bytes) = read_kept_or(&held, count, &mut reader);
+                (outcome, bytes, turn)
+            },
+            |completions, key, site, (outcome, _, _): (Result<Value, OsError>, Vec<u8>, super::read_gate::ReadTicket)| completions.deliver(key, site, outcome),
+            move |(_, bytes, _turn)| keep.lock().splice(0..0, bytes).for_each(drop),
+        )
+        .map_err(|error| super::net::later_error(OsOp::StdinRead, error, key));
     }
     stream_stdin(reader, count, key, site, completions)
 }

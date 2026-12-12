@@ -103,6 +103,70 @@ fn a_keyed_recv_under_a_route_defers_and_delivers_the_bytes_when_they_arrive() {
     drop(server.join());
 }
 
+#[test]
+fn a_cancelled_keyed_recv_keeps_the_bytes_it_consumed_for_the_next_read() {
+    use crate::resumable::CallRoutes;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let (send, go) = mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        go.recv().expect("go");
+        stream.write_all(b"hello").expect("write");
+        std::thread::sleep(Duration::from_millis(400));
+        stream
+    });
+    with_host(tcp_grant(port), |host| {
+        let rx = collecting_sink(&host.handles);
+        let sock = field(&ask(host, OsOp::TcpConnect, &[s("127.0.0.1"), n(i64::from(port))]).expect("connected"), "sock");
+        let site = CallSite {
+            orbital: None,
+            trait_name: "T".to_string(),
+            follow_on: false,
+            entity_id: "singleton".to_string(),
+            emit: CallRoutes { success: Some("GOT".to_string()), ..CallRoutes::default() },
+        };
+        assert!(recv_later(&[sock.clone(), n(16)], "r1", &site, host).is_ok());
+        assert!(host.handles.completions.cancel("r1"));
+        send.send(()).expect("go");
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "a cancelled read delivers nothing");
+        let got = ask(host, OsOp::Recv, &[sock.clone(), n(3)]).expect("recv");
+        assert_eq!(field(&got, "data"), bytes_value(b"hel"), "the cancelled read's bytes come first");
+        let rest = ask(host, OsOp::Recv, &[sock, n(16)]).expect("recv");
+        assert_eq!(field(&rest, "data"), bytes_value(b"lo"), "and nothing was lost after them");
+    });
+    drop(server.join());
+}
+
+#[test]
+fn control_an_uncancelled_keyed_recv_keeps_nothing() {
+    use crate::resumable::CallRoutes;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        stream.write_all(b"hi").expect("write");
+        std::thread::sleep(Duration::from_millis(300));
+        stream
+    });
+    with_host(tcp_grant(port), |host| {
+        let rx = collecting_sink(&host.handles);
+        let sock = field(&ask(host, OsOp::TcpConnect, &[s("127.0.0.1"), n(i64::from(port))]).expect("connected"), "sock");
+        let site = CallSite {
+            orbital: None,
+            trait_name: "T".to_string(),
+            follow_on: false,
+            entity_id: "singleton".to_string(),
+            emit: CallRoutes { success: Some("GOT".to_string()), ..CallRoutes::default() },
+        };
+        assert!(recv_later(&[sock.clone(), n(16)], "r1", &site, host).is_ok());
+        let (_, _, outcome) = rx.recv_timeout(Duration::from_secs(5)).expect("delivered");
+        assert_eq!(field(&outcome.expect("bytes"), "data"), bytes_value(b"hi"));
+        assert!(!host.handles.net.has_kept(match &sock { Value::Number(id) => *id as i64, _ => unreachable!() }));
+    });
+    drop(server.join());
+}
+
 type Fired = (CallSite, String, Result<Value, OsError>);
 
 fn collecting_sink(handles: &OsHandles) -> mpsc::Receiver<Fired> {
@@ -1023,4 +1087,106 @@ fn control_a_write_waited_on_while_another_thread_runs_the_queue_runs_after_its_
     runner.join().unwrap();
     waiter.join().unwrap();
     assert_eq!(*ran.lock().unwrap(), vec!["first", "second"]);
+}
+
+fn udp_pair() -> (UdpSocket, u16, OsGrants) {
+    let peer = UdpSocket::bind("127.0.0.1:0").expect("peer");
+    let peer_port = peer.local_addr().expect("addr").port();
+    let free = UdpSocket::bind("127.0.0.1:0").expect("free");
+    let port = free.local_addr().expect("addr").port();
+    drop(free);
+    let g = grants(&[
+        (format!("127.0.0.1:{port}"), &[NetKind::Udp]),
+        (format!("127.0.0.1:{peer_port}"), &[NetKind::Udp]),
+    ]);
+    (peer, port, g)
+}
+
+fn recvfrom_site() -> CallSite {
+    CallSite {
+        orbital: None,
+        trait_name: "T".to_string(),
+        follow_on: false,
+        entity_id: "singleton".to_string(),
+        emit: crate::resumable::CallRoutes { success: Some("GOT".to_string()), ..crate::resumable::CallRoutes::default() },
+    }
+}
+
+#[test]
+fn a_cancelled_keyed_recvfrom_keeps_the_datagram_and_its_sender_for_the_next_read() {
+    let (peer, port, g) = udp_pair();
+    let peer_addr = peer.local_addr().expect("addr");
+    with_host(g, |host| {
+        let rx = collecting_sink(&host.handles);
+        let sock = field(&ask(host, OsOp::UdpBind, &[s("127.0.0.1"), n(i64::from(port))]).expect("bind"), "sock");
+        assert!(recvfrom_later(&[sock.clone(), n(64)], "r1", &recvfrom_site(), host).is_ok());
+        assert!(host.handles.completions.cancel("r1"));
+        peer.send_to(b"hello", format!("127.0.0.1:{port}")).expect("send");
+        assert!(rx.recv_timeout(Duration::from_millis(400)).is_err(), "a cancelled read delivers nothing");
+        let got = ask(host, OsOp::Recvfrom, &[sock, n(64)]).expect("recvfrom");
+        assert_eq!(field(&got, "data"), bytes_value(b"hello"), "the cancelled read's datagram comes first");
+        assert_eq!(field(&got, "peer"), Value::string(peer_addr.to_string()), "with its sender");
+    });
+}
+
+#[test]
+fn control_an_uncancelled_keyed_recvfrom_keeps_nothing() {
+    let (peer, port, g) = udp_pair();
+    with_host(g, |host| {
+        let rx = collecting_sink(&host.handles);
+        let sock = field(&ask(host, OsOp::UdpBind, &[s("127.0.0.1"), n(i64::from(port))]).expect("bind"), "sock");
+        assert!(recvfrom_later(&[sock.clone(), n(64)], "r1", &recvfrom_site(), host).is_ok());
+        peer.send_to(b"hello", format!("127.0.0.1:{port}")).expect("send");
+        let (_, _, outcome) = rx.recv_timeout(Duration::from_secs(5)).expect("delivered");
+        assert_eq!(field(&outcome.expect("datagram"), "data"), bytes_value(b"hello"));
+        assert!(!host.handles.net.has_kept_datagram(match &sock { Value::Number(id) => *id as i64, _ => unreachable!() }));
+    });
+}
+
+#[test]
+fn a_read_started_after_a_cancelled_recv_waits_for_it_and_sees_the_bytes_in_order() {
+    use crate::resumable::CallRoutes;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let (send, go) = mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        go.recv().expect("go");
+        stream.write_all(b"abc").expect("write");
+        std::thread::sleep(Duration::from_millis(400));
+        stream
+    });
+    with_host(tcp_grant(port), |host| {
+        let rx = collecting_sink(&host.handles);
+        let sock = field(&ask(host, OsOp::TcpConnect, &[s("127.0.0.1"), n(i64::from(port))]).expect("connected"), "sock");
+        let site = CallSite {
+            orbital: None,
+            trait_name: "T".to_string(),
+            follow_on: false,
+            entity_id: "singleton".to_string(),
+            emit: CallRoutes { success: Some("GOT".to_string()), ..CallRoutes::default() },
+        };
+        assert!(recv_later(&[sock.clone(), n(16)], "r1", &site, host).is_ok());
+        assert!(host.handles.completions.cancel("r1"));
+        assert!(recv_later(&[sock, n(16)], "r2", &site, host).is_ok());
+        send.send(()).expect("go");
+        let (_, _, outcome) = rx.recv_timeout(Duration::from_secs(5)).expect("the new read delivers");
+        assert_eq!(field(&outcome.expect("bytes"), "data"), bytes_value(b"abc"), "the new read sees the bytes the cancelled one consumed, in order");
+    });
+    drop(server.join());
+}
+
+#[test]
+fn a_read_started_after_a_cancelled_recvfrom_sees_the_datagram() {
+    let (peer, port, g) = udp_pair();
+    with_host(g, |host| {
+        let rx = collecting_sink(&host.handles);
+        let sock = field(&ask(host, OsOp::UdpBind, &[s("127.0.0.1"), n(i64::from(port))]).expect("bind"), "sock");
+        assert!(recvfrom_later(&[sock.clone(), n(64)], "r1", &recvfrom_site(), host).is_ok());
+        assert!(host.handles.completions.cancel("r1"));
+        assert!(recvfrom_later(&[sock, n(64)], "r2", &recvfrom_site(), host).is_ok());
+        peer.send_to(b"abc", format!("127.0.0.1:{port}")).expect("send");
+        let (_, _, outcome) = rx.recv_timeout(Duration::from_secs(5)).expect("the new read delivers");
+        assert_eq!(field(&outcome.expect("datagram"), "data"), bytes_value(b"abc"));
+    });
 }

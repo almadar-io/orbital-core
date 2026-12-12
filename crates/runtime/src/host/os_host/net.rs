@@ -22,6 +22,7 @@ use std::prelude::v1::*;
 
 use super::completion::{Completions, RunLaterError};
 use super::args::{arg_bytes, arg_i64, arg_opt, arg_str, bytes_value, denied};
+use super::read_gate::ReadTicket;
 use super::{HandleSlab, IdCounter, OsHost};
 use crate::resumable::CallSite;
 use orbital_core_base::http_wire::is_public_address;
@@ -57,6 +58,12 @@ pub struct NetTable {
     pub(super) socks: Arc<HandleSlab<SockEntry>>,
     /// Each stream socket's writes, in the order their asks were made.
     writes: Arc<Mutex<HashMap<i64, Arc<WriteQueue>>>>,
+    /// Bytes a cancelled keyed read had already consumed, in stream order, handed to the socket's next read.
+    kept: Arc<Mutex<HashMap<i64, Vec<u8>>>>,
+    /// Datagrams a cancelled keyed `os/recvfrom` had already consumed, each with its sender, handed to the socket's next read.
+    kept_datagrams: Arc<Mutex<HashMap<i64, std::collections::VecDeque<(Vec<u8>, String)>>>>,
+    /// Each socket's reads in the order they were asked: a read starts only once the earlier ones have kept their bytes.
+    reads: super::read_gate::ReadGate,
     /// Each listener's watch on the socket poller, waiting for its next connection: closing the listener forgets it.
     #[cfg(unix)]
     watches: Arc<Mutex<HashMap<i64, mio::Token>>>,
@@ -67,14 +74,65 @@ impl NetTable {
         Self {
             socks: Arc::new(HandleSlab::new(ids)),
             writes: Arc::new(Mutex::new(HashMap::new())),
+            kept: Arc::new(Mutex::new(HashMap::new())),
+            kept_datagrams: Arc::new(Mutex::new(HashMap::new())),
+            reads: super::read_gate::ReadGate::default(),
             #[cfg(unix)]
             watches: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
+    fn keep(&self, id: i64, bytes: Vec<u8>) {
+        if bytes.is_empty() || self.socks.with(id, |_| ()).is_none() {
+            return;
+        }
+        let mut kept = self.kept.lock();
+        let held = kept.entry(id).or_default();
+        held.splice(0..0, bytes);
+    }
+
+    fn take_kept(&self, id: i64, want: usize) -> Option<Vec<u8>> {
+        let mut kept = self.kept.lock();
+        let held = kept.get_mut(&id)?;
+        let take = want.min(held.len());
+        let taken: Vec<u8> = held.drain(..take).collect();
+        if held.is_empty() {
+            kept.remove(&id);
+        }
+        Some(taken)
+    }
+
+    fn keep_datagram(&self, id: i64, datagram: (Vec<u8>, String)) {
+        if self.socks.with(id, |_| ()).is_none() {
+            return;
+        }
+        self.kept_datagrams.lock().entry(id).or_default().push_back(datagram);
+    }
+
+    fn take_kept_datagram(&self, id: i64) -> Option<(Vec<u8>, String)> {
+        let mut kept = self.kept_datagrams.lock();
+        let held = kept.get_mut(&id)?;
+        let datagram = held.pop_front();
+        if held.is_empty() {
+            kept.remove(&id);
+        }
+        datagram
+    }
+
+    #[cfg(test)]
+    fn has_kept_datagram(&self, id: i64) -> bool {
+        self.kept_datagrams.lock().contains_key(&id)
+    }
+
+    fn has_kept(&self, id: i64) -> bool {
+        self.kept.lock().contains_key(&id)
+    }
+
     pub(super) fn clear(&self) {
         self.socks.clear();
         self.writes.lock().clear();
+        self.kept.lock().clear();
+        self.kept_datagrams.lock().clear();
         #[cfg(unix)]
         self.forget_watches(None);
     }
@@ -389,20 +447,39 @@ pub(super) fn send_later(args: &[Value], key: &str, site: &CallSite, host: &OsHo
     .map_err(|e| later_error(op, e, key))
 }
 
-fn recv_on(mut stream: TcpStream, want: usize) -> Result<Value, OsError> {
+fn recv_on(mut stream: TcpStream, want: usize) -> (Result<Value, OsError>, Vec<u8>) {
     let mut buf = vec![0u8; want];
-    let read = stream.read(&mut buf).map_err(|e| io_error(OsOp::Recv, &e))?;
+    match stream.read(&mut buf) {
+        Ok(read) => {
+            buf.truncate(read);
+            (recv_reply(&buf, want), buf)
+        }
+        Err(e) => (Err(io_error(OsOp::Recv, &e)), Vec::new()),
+    }
+}
+
+fn recv_reply(data: &[u8], want: usize) -> Result<Value, OsError> {
     Ok(object([
-        ("data", bytes_value(&buf[..read])),
-        ("eof", Value::Bool(read == 0 && want > 0)),
+        ("data", bytes_value(data)),
+        ("eof", Value::Bool(data.is_empty() && want > 0)),
     ]))
+}
+
+/// The bytes a cancelled read left with the socket come first; the stream is read only when none are kept.
+fn recv_from(net: &NetTable, id: i64, stream: TcpStream, want: usize) -> (Result<Value, OsError>, Vec<u8>) {
+    match net.take_kept(id, want) {
+        Some(bytes) => (recv_reply(&bytes, want), bytes),
+        None => recv_on(stream, want),
+    }
 }
 
 fn recv(args: &[Value], host: &OsHost<'_>) -> Result<Value, OsError> {
     let op = OsOp::Recv;
     let id = arg_i64(args, 0, op)?;
     let want = count_arg(args, 1, op)?.min(MAX_RECV);
-    recv_on(stream_of(&host.handles.net.socks, id, op)?, want)
+    let turn = host.handles.net.reads.ticket(id);
+    turn.wait();
+    recv_from(&host.handles.net, id, stream_of(&host.handles.net.socks, id, op)?, want).0
 }
 
 pub(super) fn later_error(op: OsOp, error: RunLaterError, key: &str) -> OsError {
@@ -419,20 +496,46 @@ pub(super) fn recv_later(args: &[Value], key: &str, site: &CallSite, host: &OsHo
     let id = arg_i64(args, 0, op)?;
     let want = count_arg(args, 1, op)?.min(MAX_RECV);
     let stream = stream_of(&host.handles.net.socks, id, op)?;
+    let (net, kept_net) = (host.handles.net.clone(), host.handles.net.clone());
     #[cfg(unix)]
-    if let (Some(poll), Ok(watched)) = (super::net_poll::NetPoll::shared(), stream.try_clone()) {
-        return Completions::spawn_later_on(
-            &host.handles.completions,
-            key,
-            site,
-            |job| poll.when_readable(watched, job).map(|_| ()),
-            move |_| recv_on(stream, want),
-            |completions, key, site, outcome| completions.deliver(key, site, outcome),
-        )
-        .map_err(|e| later_error(op, e, key));
+    let behind_a_read = net.reads.busy(id);
+    let turn = net.reads.ticket(id);
+    let deliver = |completions: &Completions, key: &str, site: &CallSite, (outcome, _, _): (Result<Value, OsError>, Vec<u8>, ReadTicket)| {
+        completions.deliver(key, site, outcome)
+    };
+    #[cfg(unix)]
+    if !behind_a_read && !net.has_kept(id) {
+        if let (Some(poll), Ok(watched)) = (super::net_poll::NetPoll::shared(), stream.try_clone()) {
+            return Completions::spawn_later_keeping(
+                &host.handles.completions,
+                key,
+                site,
+                |job| poll.when_readable(watched, job).map(|_| ()),
+                move |_| {
+                    turn.wait();
+                    let (outcome, bytes) = recv_from(&net, id, stream, want);
+                    (outcome, bytes, turn)
+                },
+                deliver,
+                move |(_, bytes, _turn)| kept_net.keep(id, bytes),
+            )
+            .map_err(|e| later_error(op, e, key));
+        }
     }
-    Completions::run_later(&host.handles.completions, key, site, move || recv_on(stream, want))
-        .map_err(|e| later_error(op, e, key))
+    Completions::spawn_later_keeping(
+        &host.handles.completions,
+        key,
+        site,
+        |job| super::workers::Workers::shared().submit(job),
+        move |_| {
+            turn.wait();
+            let (outcome, bytes) = recv_from(&net, id, stream, want);
+            (outcome, bytes, turn)
+        },
+        deliver,
+        move |(_, bytes, _turn)| kept_net.keep(id, bytes),
+    )
+    .map_err(|e| later_error(op, e, key))
 }
 
 fn udp_bind(args: &[Value], host: &OsHost<'_>) -> Result<Value, OsError> {
@@ -472,20 +575,42 @@ fn sendto(args: &[Value], host: &OsHost<'_>) -> Result<Value, OsError> {
     ))
 }
 
-fn recvfrom_on(socket: UdpSocket, want: usize) -> Result<Value, OsError> {
+fn recvfrom_reply(data: &[u8], peer: String) -> Result<Value, OsError> {
+    Ok(object([("data", bytes_value(data)), ("peer", Value::string(peer))]))
+}
+
+type Datagram = (Vec<u8>, String);
+
+fn recvfrom_on(socket: UdpSocket, want: usize) -> (Result<Value, OsError>, Option<Datagram>) {
     let mut buf = vec![0u8; want];
-    let (read, peer) = socket.recv_from(&mut buf).map_err(|e| io_error(OsOp::Recvfrom, &e))?;
-    Ok(object([
-        ("data", bytes_value(&buf[..read])),
-        ("peer", Value::string(peer.to_string())),
-    ]))
+    match socket.recv_from(&mut buf) {
+        Ok((read, peer)) => {
+            buf.truncate(read);
+            let peer = peer.to_string();
+            (recvfrom_reply(&buf, peer.clone()), Some((buf, peer)))
+        }
+        Err(e) => (Err(io_error(OsOp::Recvfrom, &e)), None),
+    }
+}
+
+/// The datagram a cancelled read left with the socket comes first, cut to `want` as a read would cut it.
+fn recvfrom_from(net: &NetTable, id: i64, socket: UdpSocket, want: usize) -> (Result<Value, OsError>, Option<Datagram>) {
+    match net.take_kept_datagram(id) {
+        Some((mut data, peer)) => {
+            data.truncate(want);
+            (recvfrom_reply(&data, peer.clone()), Some((data, peer)))
+        }
+        None => recvfrom_on(socket, want),
+    }
 }
 
 fn recvfrom(args: &[Value], host: &OsHost<'_>) -> Result<Value, OsError> {
     let op = OsOp::Recvfrom;
     let id = arg_i64(args, 0, op)?;
     let want = count_arg(args, 1, op)?.min(MAX_RECV).min(MAX_DATAGRAM);
-    recvfrom_on(datagram_of(&host.handles.net.socks, id, op)?, want)
+    let turn = host.handles.net.reads.ticket(id);
+    turn.wait();
+    recvfrom_from(&host.handles.net, id, datagram_of(&host.handles.net.socks, id, op)?, want).0
 }
 
 /// `os/recvfrom` under a completion route, as [`recv_later`].
@@ -494,8 +619,26 @@ pub(super) fn recvfrom_later(args: &[Value], key: &str, site: &CallSite, host: &
     let id = arg_i64(args, 0, op)?;
     let want = count_arg(args, 1, op)?.min(MAX_RECV).min(MAX_DATAGRAM);
     let socket = datagram_of(&host.handles.net.socks, id, op)?;
-    Completions::run_later(&host.handles.completions, key, site, move || recvfrom_on(socket, want))
-        .map_err(|e| later_error(op, e, key))
+    let (net, kept_net) = (host.handles.net.clone(), host.handles.net.clone());
+    let turn = net.reads.ticket(id);
+    Completions::spawn_later_keeping(
+        &host.handles.completions,
+        key,
+        site,
+        |job| super::workers::Workers::shared().submit(job),
+        move |_| {
+            turn.wait();
+            let (outcome, datagram) = recvfrom_from(&net, id, socket, want);
+            (outcome, datagram, turn)
+        },
+        |completions, key, site, (outcome, _, _): (Result<Value, OsError>, Option<Datagram>, ReadTicket)| completions.deliver(key, site, outcome),
+        move |(_, datagram, _turn)| {
+            if let Some(datagram) = datagram {
+                kept_net.keep_datagram(id, datagram);
+            }
+        },
+    )
+    .map_err(|e| later_error(op, e, key))
 }
 
 /// What an accept loop does with each ready connection; `false` ends the stream.
@@ -807,6 +950,8 @@ pub(super) fn close(args: &[Value], table: &NetTable) -> Option<Result<Value, Os
         Err(e) => return Some(Err(e)),
     };
     table.writes.lock().remove(&id);
+    table.kept.lock().remove(&id);
+    table.kept_datagrams.lock().remove(&id);
     let removed = table.socks.remove(id);
     #[cfg(unix)]
     table.forget_watches(Some(id));

@@ -326,6 +326,9 @@ impl RuntimeKernel {
         &self,
         response: &EventResponse,
     ) -> Vec<orbital_core_base::bus_event::EmittedEvent> {
+        if response.emitted_events.is_empty() {
+            return Vec::new();
+        }
         let browser_run_traits = self.browser_run_traits();
         let browser_run = |name: &str| browser_run_traits.contains(name);
         response

@@ -711,6 +711,65 @@ pub struct IllustrationTokens {
 }
 
 /// Theme token entries in authored order, so the emitted CSS is deterministic.
+/// Interaction axis — the hover, press, focus and icon-color values a control paints with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InteractionTokens {
+    /// `--hover-scale`, e.g. `1.02`.
+    #[serde(rename = "hoverScale", skip_serializing_if = "Option::is_none")]
+    pub hover_scale: Option<String>,
+    /// `--hover-translate-x`, e.g. `0px`.
+    #[serde(rename = "hoverTranslateX", skip_serializing_if = "Option::is_none")]
+    pub hover_translate_x: Option<String>,
+    /// `--hover-translate-y`, e.g. `-2px`.
+    #[serde(rename = "hoverTranslateY", skip_serializing_if = "Option::is_none")]
+    pub hover_translate_y: Option<String>,
+    /// `--active-scale`, e.g. `0.98`.
+    #[serde(rename = "activeScale", skip_serializing_if = "Option::is_none")]
+    pub active_scale: Option<String>,
+    /// `--active-translate-y`, e.g. `1px`.
+    #[serde(rename = "activeTranslateY", skip_serializing_if = "Option::is_none")]
+    pub active_translate_y: Option<String>,
+    /// `--focus-ring-width`, e.g. `2px`.
+    #[serde(rename = "focusRingWidth", skip_serializing_if = "Option::is_none")]
+    pub focus_ring_width: Option<String>,
+    /// `--focus-ring-offset`, e.g. `2px`.
+    #[serde(rename = "focusRingOffset", skip_serializing_if = "Option::is_none")]
+    pub focus_ring_offset: Option<String>,
+    /// `--focus-ring-color`.
+    #[serde(rename = "focusRingColor", skip_serializing_if = "Option::is_none")]
+    pub focus_ring_color: Option<String>,
+    /// `--icon-color`.
+    #[serde(rename = "iconColor", skip_serializing_if = "Option::is_none")]
+    pub icon_color: Option<String>,
+}
+
+/// The `typography` keys that moved to the typed axes: `transition-*` to `motion`, the rest to `interaction`.
+pub const AXIS_OWNED_TYPOGRAPHY_KEYS: &[&str] = &[
+    "transition-fast",
+    "transition-normal",
+    "transition-slow",
+    "transition-timing",
+    "hover-scale",
+    "hover-translate-x",
+    "hover-translate-y",
+    "active-scale",
+    "active-translate-y",
+    "focus-ring-width",
+    "focus-ring-offset",
+    "focus-ring-color",
+    "icon-color",
+];
+
+/// The first `typography` key of `typography` that a typed axis owns.
+pub fn axis_owned_typography_key(typography: Option<&ThemeMap>) -> Option<&'static str> {
+    let typography = typography?;
+    AXIS_OWNED_TYPOGRAPHY_KEYS
+        .iter()
+        .copied()
+        .find(|key| typography.contains_key(*key))
+}
+
 pub type ThemeMap = crate::collections::IndexMap<String, String>;
 
 /// Theme tokens - design system values
@@ -756,6 +815,10 @@ pub struct ThemeTokens {
     /// Motion axis — duration palette, easing palette, intent mapping
     #[serde(skip_serializing_if = "Option::is_none")]
     pub motion: Option<MotionTokens>,
+
+    /// Interaction axis — hover, press, focus ring and icon color
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interaction: Option<InteractionTokens>,
 
     /// Iconography axis — icon family, stroke, default size
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -826,6 +889,10 @@ pub struct ThemeVariant {
     /// Motion axis overrides
     #[serde(skip_serializing_if = "Option::is_none")]
     pub motion: Option<MotionTokens>,
+
+    /// Interaction axis overrides
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interaction: Option<InteractionTokens>,
 
     /// Iconography axis overrides
     #[serde(skip_serializing_if = "Option::is_none")]

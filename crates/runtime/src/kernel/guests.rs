@@ -90,10 +90,15 @@ pub(crate) struct ClientGuest {
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const VIEWER_TICKS_FOR_MS: u64 = 250;
 
-/// Milliseconds on one monotonic clock, for comparing a viewer's last tick with now.
+/// Milliseconds on the kernel clock, for comparing a viewer's last tick with now; never zero, which marks no tick yet.
+#[cfg(not(target_arch = "wasm32"))]
 fn guest_ticks_now_ms() -> u64 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+    orbital_core_base::time_util::monotonic_ns() / 1_000_000 + 1
+}
+
+#[cfg(target_arch = "wasm32")]
+fn guest_ticks_now_ms() -> u64 {
+    u64::try_from(orbital_core_base::time_util::now_millis()).unwrap_or(0) + 1
 }
 
 /// What a guest kernel's due ticks moved, for the viewer's next pass to paint ([`RuntimeKernel::guest_tick_pass`]).

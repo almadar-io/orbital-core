@@ -833,11 +833,12 @@ fn play_step(
             .ok_or_else(|| format!("step {i}: `{key}` must be a string"))
     };
     let (trait_name, event) = (field("trait")?, field("event")?);
-    if !known.contains_key(trait_name) {
+    if !known.contains_key(trait_name) && kernel.lazy_trait_mode(trait_name).is_none() {
         return Err(format!(
             "step {i}: the program has no trait \"{trait_name}\""
         ));
     }
+    kernel.ensure_trait_loaded(trait_name).map_err(|e| format!("step {i}: {e}"))?;
     let seed = match &step["entity"] {
         serde_json::Value::Null => None,
         serde_json::Value::Object(fields) => Some(fields),
@@ -977,6 +978,16 @@ fn play_step(
             });
         }
     };
+    if !in_session && !kernel.program_wide(trait_name) {
+        let crossed = outcomes.iter().map(|(t, _)| t.as_str()).find(|t| {
+            kernel.program_wide(t) && trait_defs.get(*t).cloned().or_else(|| kernel.program().trait_definitions.get(*t).cloned()).is_none_or(|def| def.declared_step_owner().is_none())
+        });
+        if let Some(boot) = crossed {
+            return Err(format!(
+                "step {i}: its delivery crosses into the boot trait \"{boot}\", which the program session steps (EXEC-OWNER-1), and the step names no `session`; name a `session` on the step, or state `stepOwner` on the trait \"{boot}\""
+            ));
+        }
+    }
     if !unused.is_empty() {
         return Err(format!("step {i}: no ask took {}", unused.join(", ")));
     }
@@ -999,10 +1010,15 @@ fn play_step(
         let orbital = kernel
             .orbital_of_trait(t)
             .ok_or_else(|| format!("step {i}: the trait \"{t}\" belongs to no orbital"))?;
+        if let Some(failed) = r.effect_results.iter().find(|er| er.is_failed() && matches!(er.effect, Effect::RenderUi { .. })) {
+            return Err(format!("step {i}: render of trait {t} failed: {}", failed.error.as_deref().unwrap_or_default()));
+        }
         let event = r.event.as_deref().unwrap_or(event);
         let ensures = trait_defs
             .get(t.as_str())
-            .map(|td| played_ensures(td, event, r))
+            .cloned()
+            .or_else(|| kernel.program().trait_definitions.get(t.as_str()).cloned())
+            .map(|td| played_ensures(&td, event, r))
             .unwrap_or_default();
         partial.push(outcome_report(t, orbital, event, ensures, r));
     }
@@ -1162,6 +1178,72 @@ mod tests {
         .map(|report| serde_json::to_value(report).unwrap())
     }
 
+    struct LateFile;
+
+    impl crate::kernel::lazy::LazySource for LateFile {
+        fn read(&self, _file: &str) -> Result<crate::kernel::lazy::LazyProgram, String> {
+            let schema = from_json_str(
+                r#"{"name":"Late","typeContractVersion":1,"orbitals":[{"name":"Late","entity":{"name":"Memo","persistence":"runtime","fields":[{"name":"id","type":"string"}]},"pages":[],"traits":[{"name":"Hear","linkedEntity":"Memo","stateMachine":{"states":[{"name":"idle","isInitial":true},{"name":"heard"}],"transitions":[{"from":"idle","to":"heard","event":"HEARD"}]}}]}]}"#,
+            )
+            .unwrap();
+            Ok(crate::kernel::lazy::LazyProgram { schema })
+        }
+    }
+
+    fn play_with_lazy(steps: serde_json::Value) -> Result<serde_json::Value, String> {
+        let schema: OrbitalSchema = from_json_str(
+            r#"{"name":"App","typeContractVersion":1,"orbitals":[{"name":"Main","entity":{"name":"Note","persistence":"runtime","fields":[{"name":"id","type":"string"}]},"pages":[],"traits":[{"name":"Idle","linkedEntity":"Note","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[]}}]}],"lazyPages":[{"path":"/late","orbital":"Late","orbRef":"lazy/Late.orb","traits":[{"name":"Hear","dispatchMode":"persistedAwaited","listens":[]}]}]}"#,
+        )
+        .unwrap();
+        let clock = StepClock::new();
+        let kernel = RuntimeKernel::new(
+            RuntimeEnvironment::Server,
+            Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+            KernelConfig { clock: Some(clock.dispatch_clock()), ..Default::default() },
+        );
+        kernel.set_lazy_source(Arc::new(LateFile));
+        let defs = trait_definitions(&schema);
+        kernel.register_schema(schema).unwrap();
+        let steps = steps.as_array().unwrap().clone();
+        let credentials = StepCredentials::new();
+        let answers = StepAnswers::new();
+        play_steps(
+            &kernel,
+            &clock,
+            &credentials,
+            &answers,
+            &defs,
+            &steps,
+            false,
+            true,
+            true,
+            &mut |t, e, p, _, s| replay_dispatch(&kernel, &credentials, &answers, t, e, p, s),
+        )
+        .map(|report| serde_json::to_value(report).unwrap())
+        .map_err(|r| r.error)
+    }
+
+    #[test]
+    fn a_step_to_a_lazy_orbitals_trait_mounts_it_and_runs() {
+        let report = play_with_lazy(serde_json::json!([{ "trait": "Hear", "event": "HEARD" }])).unwrap();
+        assert_eq!(report["steps"][0]["outcomes"][0]["trait"], "Hear");
+        let refused = play_with_lazy(serde_json::json!([{ "trait": "Nowhere", "event": "HEARD" }])).unwrap_err();
+        assert!(refused.contains("the program has no trait \"Nowhere\""), "control: an unknown trait is still refused: {refused}");
+    }
+
+    const RENDERING: &str = r#"{"name":"RenderApp","typeContractVersion":1,"orbitals":[{"name":"Paint","entity":{"name":"Doc","persistence":"runtime","fields":[{"name":"id","type":"string"}]},"pages":[],"traits":[{"name":"Painter","linkedEntity":"Doc","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[
+        {"from":"idle","to":"idle","event":"BAD","effects":[["render-ui","main",{"type":"stack","title":["str/concat","a",null]}]]},
+        {"from":"idle","to":"idle","event":"GOOD","effects":[["render-ui","main",{"type":"stack","title":["str/concat","a","b"]}]]}
+    ]}}]}]}"#;
+
+    #[test]
+    fn a_step_whose_render_errors_is_refused_with_the_error_text() {
+        let refused = play_on(RENDERING, serde_json::json!([{ "trait": "Painter", "event": "BAD" }])).unwrap_err();
+        assert!(refused.starts_with("step 0: render of trait Painter failed: "), "{refused}");
+        assert!(refused.contains("null"), "the evaluation error text is carried: {refused}");
+        assert!(play_on(RENDERING, serde_json::json!([{ "trait": "Painter", "event": "GOOD" }])).is_ok(), "control: a render that succeeds passes");
+    }
+
     const LOGGING: &str = r#"{"name":"LogApp","typeContractVersion":1,"orbitals":[{"name":"Logs","entity":{"name":"Doc","persistence":"runtime","fields":[{"name":"id","type":"string"},{"name":"n","type":"number","default":2}]},"pages":[],"traits":[{"name":"Logger","linkedEntity":"Doc","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[
         {"from":"idle","to":"idle","event":"LITERAL","effects":[["log","plain line"]]},
         {"from":"idle","to":"idle","event":"COMPUTED","effects":[["log",["str/concat","n is ","@entity.n"]]]},
@@ -1248,14 +1330,23 @@ mod tests {
     }
 
     #[test]
-    fn control_a_step_naming_no_session_runs_its_boot_delivery_inline_as_before() {
-        let report = play_refusable(SERVED, serde_json::json!([
+    fn a_step_naming_no_session_whose_delivery_crosses_into_a_boot_trait_is_refused() {
+        let refusal = play_refusable(SERVED, serde_json::json!([
             { "trait": "Viewer", "event": "ASK", "identity": { "id": "u1", "role": "member" } }
         ]))
-        .unwrap();
-        let persist = claimer_persist(&report);
-        assert_eq!(persist["status"], "failed", "{report}");
-        assert!(persist.to_string().contains("created only by a program-session step"), "{persist}");
+        .unwrap_err();
+        assert!(refusal.error.contains("step 0") && refusal.error.contains("\"Claimer\"") && refusal.error.contains("`session`") && refusal.error.contains("`stepOwner`"), "{}", refusal.error);
+    }
+
+    #[test]
+    fn control_a_boot_trait_stating_step_owner_is_not_refused_without_a_session() {
+        let stated = SERVED.replace(r#"{"name":"Claimer","linkedEntity":"Invite","#, r#"{"name":"Claimer","linkedEntity":"Invite","config":{"stepOwner":{"type":"string","default":"program"}},"#);
+        assert!(play_refusable(&stated, serde_json::json!([{ "trait": "Viewer", "event": "ASK", "identity": { "id": "u1", "role": "member" } }])).is_ok());
+    }
+
+    #[test]
+    fn control_a_step_touching_no_boot_trait_is_not_refused() {
+        assert!(play_refusable(CLIENT_REACH, serde_json::json!([{ "trait": "Panel", "event": "GO" }])).is_ok());
     }
 
     /// A routed panel whose button sends GO, and a boot signer whose SIGN only the program's own cascade delivers.

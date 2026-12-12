@@ -891,6 +891,52 @@ mod tests {
         assert!(seen > 10, "the corpus carries the dispatch cases");
     }
 
+    fn dispatch_schema(dispatch: Option<&str>) -> OrbitalSchema {
+        let mut run = serde_json::json!({
+            "name": "Run", "linkedEntity": "Note",
+            "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "events": [{ "key": "PROPOSE", "name": "Propose", "input": true }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "PROPOSE" }]
+            }
+        });
+        if let Some(mode) = dispatch {
+            run["dispatch"] = Json::from(mode);
+        }
+        from_json_value(&serde_json::json!({
+            "name": "App", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Desk",
+                "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [run],
+                "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Run" }] }]
+            }]
+        }))
+        .expect("a program")
+    }
+
+    // EXEC-DIST-1, EXEC-AGENT-1 (G-ORBITAL-CORE-188): a server-side dispatch to a [client] trait's input is refused.
+    #[test]
+    fn a_dispatch_to_an_input_of_a_client_trait_is_refused_with_the_reason() {
+        let inputs = external_inputs_of(&dispatch_schema(Some("client")));
+        assert!(inputs[0].client_only, "{inputs:?}");
+        let args = [from_json_value::<Value>(&Json::from("Desk.Run.PROPOSE")).unwrap()];
+        let DispatchPlan::Refused(answer) = plan_dispatch(&args, &inputs, Some("Desk"), "Chat") else {
+            panic!("a [client] trait's input was dispatched on the server");
+        };
+        let answer = as_json(&answer);
+        assert_eq!(answer["ok"], false, "{answer}");
+        assert!(answer["error"].as_str().unwrap_or_default().contains("input of a [client] trait"), "{answer}");
+    }
+
+    #[test]
+    fn control_a_dispatch_to_an_input_of_a_server_trait_is_planned() {
+        let inputs = external_inputs_of(&dispatch_schema(None));
+        assert!(!inputs[0].client_only, "{inputs:?}");
+        let args = [from_json_value::<Value>(&Json::from("Desk.Run.PROPOSE")).unwrap()];
+        assert!(matches!(plan_dispatch(&args, &inputs, Some("Desk"), "Chat"), DispatchPlan::Dispatch { .. }));
+    }
+
     #[test]
     fn a_read_names_only_a_persisted_entity_of_the_program() {
         let fixture = fixture();

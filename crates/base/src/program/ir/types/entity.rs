@@ -28,6 +28,9 @@ pub struct OirEntity {
     /// Cross-references (populated during resolution)
     #[serde(default)]
     pub used_by_traits: Vec<String>,
+    /// The orbital whose entity list this copy came from (set by resolve; names the copy in duplicate-entity errors).
+    #[serde(default, skip_serializing)]
+    pub orbital_name: String,
     #[serde(default)]
     pub used_by_pages: Vec<String>,
 
@@ -80,6 +83,7 @@ impl OirEntity {
             defaults: None,
             instances: None,
             used_by_traits: vec![],
+            orbital_name: String::new(),
             used_by_pages: vec![],
             shared: false,
             identity: false,

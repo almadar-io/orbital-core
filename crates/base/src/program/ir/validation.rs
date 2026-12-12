@@ -228,9 +228,23 @@ impl<'a> OirValidator<'a> {
             if all_identical {
                 continue;
             }
+            let describe = |e: &crate::ir::types::OirEntity| {
+                let fields: std::collections::BTreeSet<&str> = e.fields.iter().map(|f| f.name.as_str()).collect();
+                let extra: Vec<&str> = fields.difference(&first_fields).copied().collect();
+                let missing: Vec<&str> = first_fields.difference(&fields).copied().collect();
+                format!(
+                    "orbital '{}', collection '{}', {:?}{}{}",
+                    e.orbital_name,
+                    e.collection,
+                    e.persistence,
+                    if extra.is_empty() { String::new() } else { format!(", adds [{}]", extra.join(", ")) },
+                    if missing.is_empty() { String::new() } else { format!(", lacks [{}]", missing.join(", ")) },
+                )
+            };
+            let copies: Vec<String> = group.iter().enumerate().map(|(i, e)| format!("copy {}: {}", i + 1, describe(e))).collect();
             result.add_error(ValidationError::error(
                 format!("entities.{}", name),
-                format!("Duplicate entity name: '{}'. Multiple orbitals declare an entity with this name but DIFFERENT definitions (collection / persistence / field set differ). Each entity name must be unique across all orbitals unless it's the same atom imported into multiple orbitals.", name),
+                format!("Duplicate entity name: '{}'. Multiple orbitals declare an entity with this name but DIFFERENT definitions (collection / persistence / field set differ). Each entity name must be unique across all orbitals unless it's the same atom imported into multiple orbitals. {} (fields compared with copy 1)", name, copies.join("; ")),
             ));
         }
         let mut seen: HashSet<&String> = HashSet::new();
@@ -642,6 +656,49 @@ mod tests {
             .errors
             .iter()
             .any(|e| e.message.contains("Duplicate entity")));
+    }
+
+    #[test]
+    fn test_duplicate_entity_error_describes_each_copy() {
+        let mut module = create_test_module();
+        let mut a = OirEntity::new("Note");
+        a.fields.push(OirField::new("title", OirType::String));
+        a.orbital_name = "OrbitalA".to_string();
+        let mut b = OirEntity::new("Note");
+        b.fields.push(OirField::new("title", OirType::String));
+        b.fields.push(OirField::new("body", OirType::String));
+        b.orbital_name = "OrbitalB".to_string();
+        module.entities.push(a);
+        module.entities.push(b);
+
+        let result = validate(&module);
+        let message = result
+            .errors
+            .iter()
+            .find(|e| e.message.contains("Duplicate entity name: 'Note'"))
+            .map(|e| e.message.clone())
+            .expect("duplicate entity error");
+        assert!(message.contains("copy 2:"), "{message}");
+        assert!(message.contains("orbital 'OrbitalA'"), "{message}");
+        assert!(message.contains("orbital 'OrbitalB'"), "{message}");
+        assert!(message.contains("adds [body]"), "{message}");
+    }
+
+    #[test]
+    fn test_identical_entity_copies_are_not_a_duplicate() {
+        let mut module = create_test_module();
+        for trait_name in ["A", "B"] {
+            let mut e = OirEntity::new("Note");
+            e.fields.push(OirField::new("title", OirType::String));
+            e.used_by_traits = vec![trait_name.to_string()];
+            module.entities.push(e);
+        }
+        let result = validate(&module);
+        assert!(
+            !result.errors.iter().any(|e| e.message.contains("Duplicate entity")),
+            "{:?}",
+            result.errors
+        );
     }
 
     #[test]

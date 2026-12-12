@@ -62,6 +62,42 @@ pub struct ResolvedTheme {
 pub enum ThemeError {
     #[error("failed to parse theme preset JSON: {0}")]
     Parse(#[from] serde_json::Error),
+    #[error("theme `{theme}` declares `{key}` in {place} typography; it belongs to the typed `{axis}` axis")]
+    TypographyKeyOnAxis {
+        theme: String,
+        key: &'static str,
+        place: String,
+        axis: &'static str,
+    },
+}
+
+fn owning_axis(key: &str) -> &'static str {
+    if key.starts_with("transition-") {
+        "motion"
+    } else {
+        "interaction"
+    }
+}
+
+fn check_typography(theme: &str, place: &str, typography: Option<&crate::schema::ThemeMap>) -> Result<(), ThemeError> {
+    match crate::schema::types::axis_owned_typography_key(typography) {
+        Some(key) => Err(ThemeError::TypographyKeyOnAxis {
+            theme: theme.to_string(),
+            key,
+            place: place.to_string(),
+            axis: owning_axis(key),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Refuses a preset whose base tokens or variants carry, in `typography`, a key a typed axis owns.
+fn check_axis_keys(def: &ThemeDefinition) -> Result<(), ThemeError> {
+    check_typography(&def.name, "base", def.tokens.typography.as_ref())?;
+    for (name, variant) in def.variants.iter().flatten() {
+        check_typography(&def.name, &format!("variant `{name}`"), variant.typography.as_ref())?;
+    }
+    Ok(())
 }
 
 /// A registry of theme presets keyed by base name (`"clay"`, not
@@ -84,6 +120,7 @@ impl ThemePresets {
     /// `include_str!`, see [`Self::baked`]).
     pub fn from_json(json: &str) -> Result<Self, ThemeError> {
         let def: ThemeDefinition = from_json_str(json)?;
+        check_axis_keys(&def)?;
         let mut definitions = HashMap::new();
         definitions.insert(def.name.clone(), def);
         Ok(Self { definitions })
@@ -444,6 +481,7 @@ fn merge_theme_tokens(base: &ThemeTokens, variant: Option<&ThemeVariant>) -> The
             .clone()
             .or_else(|| base.type_scale.clone()),
         motion: variant.motion.clone().or_else(|| base.motion.clone()),
+        interaction: variant.interaction.clone().or_else(|| base.interaction.clone()),
         iconography: variant
             .iconography
             .clone()
@@ -489,6 +527,7 @@ fn empty_tokens() -> ThemeTokens {
         density: None,
         type_scale: None,
         motion: None,
+        interaction: None,
         iconography: None,
         elevation: None,
         geometry: None,
@@ -500,7 +539,7 @@ fn empty_tokens() -> ThemeTokens {
 }
 
 pub mod stylesheet;
-pub use stylesheet::{client_themes, generate_theme_css, program_themes, program_themes_css, theme_font_files, theme_font_imports, ClientTheme};
+pub use stylesheet::{ThemeBlock, ThemeSheet, THEME_SHEET_CSS_FILE, THEME_SHEET_FILES_FILE, THEME_SHEET_OPTION, client_themes, generate_theme_css, program_themes, program_themes_css, theme_font_files, theme_font_imports, ClientTheme};
 
 mod css;
 pub use css::CssVars;

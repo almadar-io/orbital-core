@@ -299,6 +299,24 @@ pub const THEME_SHAPE: &[ShapeField] = &[field("theme", "string")];
 /// `locale/set` hands back the locale it bound.
 pub const LOCALE_SHAPE: &[ShapeField] = &[field("locale", "string")];
 
+/// What a `program/*` or `behavior/*` effect emits on success (EXEC-QUEUE-10): the host's answer under `value`, typed
+/// as the operator table's return kind, beside the call's `key` (absent unkeyed). Never a `result` member.
+pub const PROGRAM_UNION_SHAPE: &[ShapeField] = &[field("value", "union"), field("key", "string")];
+pub const PROGRAM_OBJECT_SHAPE: &[ShapeField] = &[field("value", "object"), field("key", "string")];
+pub const PROGRAM_ARRAY_SHAPE: &[ShapeField] = &[field("value", "array"), field("key", "string")];
+pub const PROGRAM_SEXPR_SHAPE: &[ShapeField] = &[field("value", "sexpr"), field("key", "string")];
+
+/// The success shape of a `program/*` or `behavior/*` effect the native program host answers, `None` for any other op.
+fn program_success(operator: &str) -> Option<&'static [ShapeField]> {
+    Some(match operator {
+        "program/read" | "program/print" | "program/eval" | "program/validate" | "behavior/source" | "behavior/resolve" => PROGRAM_UNION_SHAPE,
+        "behavior/describe" | "behavior/dependencies" | "program/prove" | "program/os-grants" => PROGRAM_OBJECT_SHAPE,
+        "behavior/catalog" | "behavior/packages" | "program/step" => PROGRAM_ARRAY_SHAPE,
+        "program/compose" => PROGRAM_SEXPR_SHAPE,
+        _ => return None,
+    })
+}
+
 /// A host effect's failure: the message.
 pub const HOST_FAILURE_SHAPE: &[ShapeField] = &[field("error", "string")];
 
@@ -537,6 +555,9 @@ pub fn success_payload(operator: &str, variant: CallVariant) -> ProducedPayload 
     }
     if let Some(payload) = credential_success(operator) {
         return payload;
+    }
+    if let Some(shape) = program_success(operator) {
+        return ProducedPayload::Shape(shape);
     }
     match operator {
         "persist" => match variant {
@@ -805,6 +826,24 @@ mod tests {
         assert_eq!(success_payload("locale/set", CallVariant::Plain), ProducedPayload::Shape(LOCALE_SHAPE));
         assert_eq!(failure_payload("locale/set", CallVariant::Plain, false), ProducedPayload::Shape(KIND_FAILURE_SHAPE));
         assert_eq!(success_payload("locale/clear", CallVariant::Plain), ProducedPayload::Opaque, "control: no other locale effect exists");
+    }
+
+    #[test]
+    fn program_and_behavior_effects_emit_their_answer_under_value_and_never_a_result() {
+        let kinds = |op: &str| match success_payload(op, CallVariant::Plain) {
+            ProducedPayload::Shape(shape) => shape.iter().map(|f| (f.name, f.field_type, f.required)).collect::<Vec<_>>(),
+            other => panic!("{op}: {other:?}"),
+        };
+        for op in ["program/read", "program/print", "program/eval", "behavior/source", "behavior/resolve"] {
+            assert_eq!(kinds(op), vec![("value", "union", false), ("key", "string", false)], "{op}");
+        }
+        assert_eq!(kinds("program/compose")[0], ("value", "sexpr", false));
+        assert_eq!(kinds("behavior/catalog")[0], ("value", "array", false));
+        assert_eq!(kinds("behavior/describe")[0], ("value", "object", false));
+        assert_eq!(undeclared_reads(&["behavior"], &success_payload("program/eval", CallVariant::Plain), &[]), vec!["behavior"]);
+        assert_eq!(undeclared_reads(&["result"], &success_payload("program/eval", CallVariant::Plain), &[]), vec!["result"]);
+        assert!(undeclared_reads(&["value", "key"], &success_payload("program/eval", CallVariant::Plain), &[]).is_empty());
+        assert_eq!(success_payload("program/dispatch", CallVariant::Plain), ProducedPayload::Opaque, "control: an agent port keeps its own answer");
     }
 
     #[test]

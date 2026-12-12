@@ -111,8 +111,11 @@ impl<'a> Cx<'a> {
     }
 
     pub(super) fn read(&self, args: &[Value]) -> Result<Value, OsError> {
+        let fd = self.fd_arg(args, 0)?;
         let (count, pipe, buf) = self.read_source(args)?;
-        finish_read(self.op, count, pipe, buf)
+        let turn = self.fs.reads.ticket(fd);
+        turn.wait();
+        finish_read(self.fs, fd, self.op, count, pipe, buf).0
     }
 
     /// The count, and what is left to read: a file is read now (it does not block), a pipe end is handed back

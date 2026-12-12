@@ -122,7 +122,7 @@ impl FetchHandler for InMemoryPersistence {
         offset: Option<usize>,
         _include: Option<&Vec<String>>,
         ctx: &BindingContext,
-    ) -> Result<FetchPage, String> {
+    ) -> Result<FetchPage, FetchError> {
         let mut entities: Vec<Value> = {
             let store = self.data.read();
             let collection = store.get(entity_type);
@@ -142,7 +142,7 @@ impl FetchHandler for InMemoryPersistence {
             None => crate::entity_access::ReadScope::Unscoped,
         };
         if let crate::entity_access::ReadScope::Refused(message) = &scope {
-            return Err(message.clone());
+            return Err(FetchError::Denied(message.clone()));
         }
         let total = scope_fetched_rows(
             &mut entities,

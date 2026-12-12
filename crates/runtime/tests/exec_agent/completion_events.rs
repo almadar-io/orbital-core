@@ -69,11 +69,24 @@ fn kernel_over(
     config: KernelConfig,
     source: Arc<dyn EntitySource>,
 ) -> Arc<RuntimeKernel> {
+    kernel_with_policies(effect, config, source, json!({}))
+}
+
+fn kernel_with_policies(
+    effect: serde_json::Value,
+    config: KernelConfig,
+    source: Arc<dyn EntitySource>,
+    policies: serde_json::Value,
+) -> Arc<RuntimeKernel> {
+    let mut entity = json!({ "name": "Run", "fields": [{ "name": "id", "type": "string" }] });
+    for (key, value) in policies.as_object().expect("policies are an object") {
+        entity[key] = value.clone();
+    }
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
-            "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
+            "entity": entity,
             "traits": [{
                 "name": "Runner",
                 "linkedEntity": "Run",
@@ -1208,6 +1221,40 @@ fn control_a_fetch_error_that_merely_reads_like_a_denial_carries_no_code() {
         Arc::new(DownStore(words)),
     );
     assert_eq!(got, json!({ "error": words }));
+}
+
+// G-ORB-334 / EXEC-FETCH-3: a fetch the entity's read policy refuses completes `denied`, not as a bare store error.
+fn fetch_as_viewer(policies: serde_json::Value) -> orbital_core_base::effect_types::EffectResult {
+    use orbital_core_base::effect_types::Effect;
+    let k = kernel_with_policies(
+        json!(["fetch", "Run", options()]),
+        KernelConfig::default(),
+        Arc::new(InMemoryEntityCache::new()),
+        policies,
+    );
+    k.host_turn(Some("viewer"))
+        .process_event("Runner", None, "GO", Value::Null)
+        .unwrap()
+        .effect_results
+        .into_iter()
+        .find(|r| matches!(r.effect, Effect::Fetch { .. }))
+        .expect("the fetch is reported")
+}
+
+#[test]
+fn a_fetch_the_read_policy_refuses_completes_denied() {
+    use orbital_core_base::bus_event::ServerEffectCode;
+    use orbital_core_base::effect_types::EffectOutcome;
+    let fetch = fetch_as_viewer(json!({ "create_policy": true }));
+    assert!(matches!(fetch.outcome, EffectOutcome::Failed), "{fetch:?}");
+    assert_eq!(fetch.code, Some(ServerEffectCode::Denied), "{fetch:?}");
+}
+
+#[test]
+fn control_a_fetch_the_read_policy_admits_is_executed() {
+    use orbital_core_base::effect_types::EffectOutcome;
+    let fetch = fetch_as_viewer(json!({ "read_policy": true }));
+    assert!(matches!(fetch.outcome, EffectOutcome::Executed), "{fetch:?}");
 }
 
 // G-CROSS-935: an inbound whose handler asks a keyed `program/dispatch` is answered by the dispatch the host runs for it.

@@ -26,7 +26,7 @@ use super::shared_entity::SharedEntity;
 use crate::config::KernelConfig;
 use crate::effects::executor::page_ordered_rows;
 use crate::effects::executor::ServiceCaller;
-use crate::effects::executor::{EffectExecutor, FetchHandler, FetchPage, PersistenceHandler};
+use crate::effects::executor::{EffectExecutor, FetchError, FetchHandler, FetchPage, PersistenceHandler};
 use crate::effects::response::{delivery_record_value, DeliveryRecord, DispatchLog};
 use crate::effects::response::{EventRequest, EventResponse, LegResidence, TraitFrom, TransitionRejectionCode};
 use orbital_core_base::bus_event::BusEventSource;

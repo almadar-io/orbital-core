@@ -187,9 +187,9 @@ impl EntitySourceHandler {
     }
 
     /// The `@read` policy a read of `entity_type` at `site` is scoped by, once the read gate lets it through.
-    fn read_policy(&self, entity_type: &str, site: crate::entity_access::ReadSite) -> Result<Option<Value>, String> {
+    fn read_policy(&self, entity_type: &str, site: crate::entity_access::ReadSite) -> Result<Option<Value>, FetchError> {
         match crate::entity_access::read_gate(self.snapshot().entity_policies.get(entity_type), entity_type, site) {
-            crate::entity_access::ReadScope::Refused(message) => Err(message),
+            crate::entity_access::ReadScope::Refused(message) => Err(FetchError::Denied(message)),
             scope => Ok(scope.policy().cloned()),
         }
     }
@@ -211,7 +211,7 @@ impl EntitySourceHandler {
     pub(super) fn resolve_rows(&self, reference: &RowSetRef, ctx: &BindingContext) -> Result<RowPage, String> {
         let entity_type = reference.entity_type.as_str();
         // A reference is rehydrated for the viewer asking, never as the program step that made it (EXEC-FIELD-3).
-        let policy = self.read_policy(entity_type, crate::entity_access::ReadSite::VIEWER)?;
+        let policy = self.read_policy(entity_type, crate::entity_access::ReadSite::VIEWER).map_err(|refused| refused.to_string())?;
         let bound = self.held(&policy.iter().collect::<Vec<_>>(), ctx);
         let ctx = &*bound;
         let required_fields = self.required_fields_of(entity_type);
@@ -321,12 +321,12 @@ impl EntitySourceHandler {
         total_mode: RowTotalMode,
         nearest: Option<&RowNearest>,
         ctx: &BindingContext,
-    ) -> Result<FetchPage, String> {
+    ) -> Result<FetchPage, FetchError> {
         if let Some(include) = include.filter(|i| !i.is_empty()) {
-            return Err(format!(
+            return Err(FetchError::Failed(format!(
                 "fetch {entity_type}: `include: [{}]` is retired (P-074): the kernel no longer hydrates relations; compose std-relation-include and read the related rows from it",
                 include.join(", ")
-            ));
+            )));
         }
         let policy = self.read_policy(entity_type, crate::entity_access::ReadSite::of(ctx))?;
         let bound = self.held(&policy.iter().collect::<Vec<_>>(), ctx);
@@ -385,7 +385,7 @@ impl EntitySourceHandler {
                             log_store_declined(entity_type, &reason);
                             tier = "interpreted";
                         }
-                        QueryAnswer::Failed(message) => return Err(message),
+                        QueryAnswer::Failed(message) => return Err(FetchError::Failed(message)),
                     }
                 }
                 Err(why) => {
@@ -418,7 +418,7 @@ impl EntitySourceHandler {
                         Ok(Some(v)) if !v.is_null() => vec![(*v).clone()],
                         Ok(_) => Vec::new(),
                         Err(_) if self.io.suspended() => Vec::new(),
-                        Err(failure) => return Err(failure),
+                        Err(failure) => return Err(FetchError::Failed(failure)),
                     },
                     None => self
                         .source
@@ -499,7 +499,7 @@ impl FetchHandler for EntitySourceHandler {
         offset: Option<usize>,
         include: Option<&Vec<String>>,
         ctx: &BindingContext,
-    ) -> Result<FetchPage, String> {
+    ) -> Result<FetchPage, FetchError> {
         self.fetch_rows(
             entity_type,
             id,
@@ -527,7 +527,7 @@ impl FetchHandler for EntitySourceHandler {
         total: RowTotalMode,
         nearest: Option<&RowNearest>,
         ctx: &BindingContext,
-    ) -> Result<FetchPage, String> {
+    ) -> Result<FetchPage, FetchError> {
         self.fetch_rows(
             entity_type,
             id,
@@ -552,7 +552,7 @@ impl FetchHandler for EntitySourceHandler {
         total: RowTotalMode,
         nearest: Option<&RowNearest>,
         ctx: &BindingContext,
-    ) -> Result<RowSetRef, String> {
+    ) -> Result<RowSetRef, FetchError> {
         let policy = self.read_policy(entity_type, crate::entity_access::ReadSite::of(ctx))?;
         let bound = self.held(&policy.iter().collect::<Vec<_>>(), ctx);
         let ctx = &*bound;
@@ -570,9 +570,9 @@ impl FetchHandler for EntitySourceHandler {
             &required,
         )
         .map_err(|why| {
-            format!(
+            FetchError::Failed(format!(
                 "{entity_type}: `deliver: ids` needs a fetch expressible as a row query ({why})"
-            )
+            ))
         })?;
         tracing::debug!(
             target: orbital_core_base::logging::ns::RUNTIME_FETCH,
@@ -587,11 +587,11 @@ impl FetchHandler for EntitySourceHandler {
             QueryAnswer::Rows(page) => page,
             QueryAnswer::Declined(reason) => {
                 log_store_declined(entity_type, &reason);
-                return Err(format!(
+                return Err(FetchError::Failed(format!(
                     "{entity_type}: the store cannot answer a fetch by reference ({reason})"
-                ));
+                )));
             }
-            QueryAnswer::Failed(message) => return Err(message),
+            QueryAnswer::Failed(message) => return Err(FetchError::Failed(message)),
         };
         Ok(RowSetRef {
             entity_type: entity_type.to_string(),

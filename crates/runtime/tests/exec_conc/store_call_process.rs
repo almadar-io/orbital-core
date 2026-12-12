@@ -371,6 +371,11 @@ fn control_a_store_asks_frame_is_open_and_holds_its_drivers_instance_while_the_d
 #[test]
 fn a_frame_exit_drops_its_record_and_its_deferred_asks_with_no_scan() {
     let served = served();
+    // One picking thread runs every mailbox, so the order of the turns below no longer depends on the load of the machine.
+    let schedule = Schedule::new();
+    schedule.pick_runnables();
+    served.kernel.follow_schedule(schedule.clone(), "program");
+    schedule.run_free();
     let asker = look_on_a_thread(&served, "tab-a");
     let asked = deferred_for(&served, &frame(0));
     until("control: the driver's keyed ask is open", || served.kernel.pending_asks().len() == 1);

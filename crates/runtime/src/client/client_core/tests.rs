@@ -1436,7 +1436,7 @@ mod host_feed {
     }
 
     fn window(frame: &'static str) -> (ClientCore, bool) {
-        window_of(render_ui_schema(), frame)
+        window_of(render_ui_schema(), frame, None)
     }
 
     /// `render_ui_schema` plus a `Writer` whose `SAVED` the render trait listens to as `SHOW`.
@@ -1474,9 +1474,12 @@ mod host_feed {
 
     /// The booted window and whether the boot already painted: a frame that arrives during boot is that paint, so
     /// [`heard`] counts it instead of waiting for a second one.
-    fn window_of(schema: OrbitalSchema, frame: &'static str) -> (ClientCore, bool) {
+    fn window_of(schema: OrbitalSchema, frame: &'static str, active: Option<&str>) -> (ClientCore, bool) {
         let bridge: Arc<dyn crate::client::bridge::ServerBridge> = Arc::new(SyncServerBridge::new(host(frame)));
         let mut core = ClientCore::new(schema, Some(bridge));
+        if let Some(active) = active {
+            core.set_active_trait(active);
+        }
         core.start(None);
         core.run_blocking();
         let painted = core.take_painted();
@@ -1523,8 +1526,7 @@ mod host_feed {
     /// `deliverToListeners` (G-ORBITAL-CORE-233).
     #[test]
     fn a_peer_persist_pushed_to_the_window_runs_its_listener() {
-        let (mut core, _) = window_of(listening_schema(), PEER_SAVED);
-        core.set_active_trait("RenderTrait");
+        let (mut core, _) = window_of(listening_schema(), PEER_SAVED, Some("RenderTrait"));
         assert!(heard_until(&mut core, |core| core.current_state == "shown"), "the bus frame reached the window");
         assert_eq!(core.current_state, "shown");
         let title = core.ui_slots.get("main").and_then(|slot| slot.first()).and_then(|content| content.props.as_object()?.get("title").cloned());

@@ -973,6 +973,11 @@ fn ended_in_order(served: &Served, events: &[&str]) -> Vec<String> {
 #[test]
 fn a_row_kernel_delivery_that_reads_a_store_parks_and_another_rows_call_on_that_kernel_is_answered() {
     let served = served_for(owner_store_program());
+    // One picking thread runs every mailbox, so the order of the turns below no longer depends on the load of the machine.
+    let schedule = Schedule::new();
+    schedule.pick_runnables();
+    served.kernel.follow_schedule(schedule.clone(), "program");
+    schedule.run_free();
     ended(&begin_call(&served.kernel, "warm-r", "HIT", json!({})), "the warm-up");
     let row_place = served.kernel.place_of_site("Line", "y");
     let (z, touched) = (row_on(&served.kernel, row_place, "z", &["y"]), row_on(&served.kernel, row_place, "t", &["y"]));
