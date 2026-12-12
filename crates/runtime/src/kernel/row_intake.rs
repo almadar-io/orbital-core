@@ -30,6 +30,28 @@ pub(super) fn entity_struct(entity: &EntityDefinition) -> Result<OirType, ShapeE
     })
 }
 
+/// An entity's row as a payload carries it: as `entity_struct`, and a field declared without `!` admits null, since in
+/// a payload null and absent are one thing (EXEC-EVAL-9a, G-CROSS-1154).
+pub(super) fn entity_payload_struct(entity: &EntityDefinition) -> Result<OirType, ShapeError> {
+    let mut fields = Vec::new();
+    for field in &entity.fields {
+        let Some(name) = field.name.as_ref() else { continue };
+        let shape = field_shape(field).map_err(|e| e.within(name.clone()))?;
+        let shape = if field.required == Some(true) || matches!(shape, OirType::Optional { .. }) {
+            shape
+        } else {
+            OirType::optional(shape)
+        };
+        let mut declared = OirField::new(name.clone(), shape);
+        declared.required = false;
+        fields.push(declared);
+    }
+    Ok(OirType::Struct {
+        fields: fields.into(),
+        additional: None,
+    })
+}
+
 fn no_shape_misfit(entity_type: &str, error: &ShapeError) -> String {
     format!("store row {entity_type} cannot be checked: {entity_type} has {error}")
 }

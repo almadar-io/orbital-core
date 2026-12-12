@@ -522,7 +522,7 @@ impl RuntimeKernel {
                 None => entities.get(name).map(|def| super::row_intake::entity_struct(def)).transpose(),
             }
         };
-        let entity_row = |name: &str| entities.get(name).map(|def| super::row_intake::entity_struct(def));
+        let entity_row = |name: &str| entities.get(name).map(|def| super::row_intake::entity_payload_struct(def));
         crate::payload_validation::validate_event_payload_with_context(event, payload, schema, &resolve, &entity_row)
     }
 
