@@ -195,7 +195,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// A trait's `@entity`: declared field defaults, then its row, then its frame.
-    pub(super) fn read_trait_entity(
+    pub(crate) fn read_trait_entity(
         &self,
         trait_name: &str,
         entity_type: &str,

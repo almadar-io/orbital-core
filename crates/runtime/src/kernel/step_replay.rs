@@ -991,7 +991,14 @@ fn play_step(
     if !unused.is_empty() {
         return Err(format!("step {i}: no ask took {}", unused.join(", ")));
     }
-    let entity_after = serde_json::to_value(turn.snapshot_trait(trait_name, None).entity)
+    let entity_type = kernel
+        .program()
+        .trait_definitions
+        .get(trait_name)
+        .and_then(|d| d.linked_entity.clone())
+        .unwrap_or_else(|| trait_name.to_string());
+    // What `@entity` reads after the step (EXEC-STEP-1): declared defaults, then the row, then the frame.
+    let entity_after = serde_json::to_value(turn.read_trait_entity(trait_name, &entity_type, crate::process_result::RUNTIME_SINGLETON).to_value())
         .unwrap_or(serde_json::Value::Null);
     let entities: serde_json::Map<String, serde_json::Value> = outcomes
         .iter()
@@ -1993,6 +2000,19 @@ mod tests {
             with_step_config(program, &[serde_json::json!({ "trait": "T" })]).unwrap(),
             None
         );
+    }
+
+    /// G-STD-581: a step reports the entity `@entity` reads, so a field no transition wrote shows its declared default.
+    #[test]
+    fn a_step_that_writes_no_field_reports_the_declared_defaults() {
+        use crate::program_machine::PlayRequest;
+        let after = |key: &str| {
+            let report: StepReport = from_json_value(&play(serde_json::json!([{ "trait": "Modes", "event": "KEY", "payload": { "key": key } }])).unwrap()).unwrap();
+            let asked: Vec<PlayRequest> = from_json_value(&serde_json::json!([{ "orbital": "Editor", "trait": "Modes", "from": "NORMAL", "event": "KEY", "payload": { "key": key } }])).unwrap();
+            played_steps(&asked, &report).unwrap()[0].result.entity_after["count"].clone()
+        };
+        assert_eq!(after("v"), serde_json::json!(0), "VISUAL writes nothing: count is its declared default");
+        assert_eq!(after("i"), serde_json::json!(1), "control: INSERT's write is reported over the default");
     }
 
     #[test]
