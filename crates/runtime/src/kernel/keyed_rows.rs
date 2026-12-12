@@ -67,6 +67,27 @@ impl RuntimeKernel {
         }
     }
 
+    /// The row a request that names none steps (EXEC-STEP-1a): the row its target's one `per` listen for its event names
+    /// over the request's payload, as that listen's delivery would step it. `None` with no such listen, with several that
+    /// differ, or with a key that is not a non-empty string.
+    pub(super) fn listen_row_of_request(&self, trait_name: &str, event: &str, payload: &Value) -> Option<String> {
+        let keys = self.listener_manager.row_keys_for(trait_name, event);
+        let [expr] = keys.as_slice() else { return None };
+        let reads_user = expr.any_string(|s| s == "@user" || s.starts_with("@user."));
+        let user = if reads_user { self.session_user().ok()? } else { Value::Null };
+        let key = ListenKey { expr: expr.clone(), emitter: String::new() };
+        self.resolve_listen_key(&key, payload, user).ok()
+    }
+
+    /// Whether `trait_name`'s entity holds no row `row` yet: a seed naming it makes it and runs `INIT` once.
+    pub(super) fn keyed_row_absent(&self, trait_name: &str, row: &str) -> Result<bool, Fault> {
+        let found = self.entity_source.find(&self.entity_type_of(trait_name), row);
+        if self.io.suspended() {
+            return Err(Fault::Suspended);
+        }
+        Ok(found.map_err(KernelError::Internal)?.is_none())
+    }
+
     /// Whether `trait_name` holds no instance for `row` in the current session yet.
     pub(super) fn keyed_instance_missing(&self, trait_name: &str, row: &str) -> bool {
         self.get_state(trait_name, Some(row)).is_none()

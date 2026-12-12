@@ -373,6 +373,35 @@ impl RuntimeKernel {
                     *stage = Stage::Main(Cascade::new(queue));
                     return Ok(Flow::More);
                 };
+                // EXEC-STEP-1a: a seed naming a keyed row that does not exist yet makes it and runs its INIT first, as a
+                // listen delivery to that row would.
+                if *idx == 0
+                    && tick.is_none()
+                    && crate::effects::response::LifecycleEvent::parse(event_name).is_none()
+                    && self.is_keyed_row(scope, eid)
+                    && self.keyed_instance_missing(scope, eid)
+                    && self.keyed_row_absent(scope, eid)?
+                {
+                    self.create_keyed_row(scope, eid)?;
+                    let init = CascadeItem {
+                        trait_name: scope.clone(),
+                        event: keyed_rows::ROW_INIT_EVENT.to_string(),
+                        payload: null_payload(),
+                        payload_digest: None,
+                        delivery: null_payload(),
+                        source_payload: null_payload(),
+                        listen_guard: None,
+                        fans_out: false,
+                        repaint: None,
+                        completion: false,
+                        listen_key: None,
+                        row: Some(eid.clone()),
+                        asker: None,
+                        own: false,
+                    };
+                    *stage = Stage::Released(Cascade::new(VecDeque::from([init])));
+                    return Ok(Flow::More);
+                }
                 let from = self.current_state_name(scope, Some(eid));
                 let frame = self.step_frame(scope, eid);
                 if self.io.suspended() {
