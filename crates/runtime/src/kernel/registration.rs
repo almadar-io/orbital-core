@@ -635,7 +635,6 @@ impl RuntimeKernel {
         Self::register_sealed_emit_fields(next, &trait_def);
         let scan = super::callsite_capture::scan(&trait_def);
         Arc::make_mut(&mut next.embedded_trait_refs).insert(trait_def.name.clone(), Arc::new(scan.refs.clone()));
-        Arc::make_mut(&mut next.gated_embeds).insert(trait_def.name.clone(), Arc::new(scan.gated.clone()));
         Arc::make_mut(&mut next.trait_definitions).insert(trait_def.name.clone(), trait_def);
         scan
     }

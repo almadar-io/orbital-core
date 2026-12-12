@@ -200,11 +200,6 @@ impl crate::kernel::Turn<'_> {
             config_references_callsite_payload, references_callsite_payload,
             repaint_lifecycle_event,
         };
-        if self.program().gated_embeds.values().any(|children| children.iter().any(|child| child == trait_name))
-            && !self.has_composed(trait_name)
-        {
-            return true;
-        }
         if !self
             .program()
             .capture_children

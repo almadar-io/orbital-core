@@ -1136,6 +1136,7 @@
     "signal/frames": "signal/frames",
     "set": "set",
     "spawn": "spawn",
+    "store/sample": "store/sample",
     "str/camelCase": "str/camelCase",
     "str/capitalize": "str/capitalize",
     "str/collate": "str/collate",

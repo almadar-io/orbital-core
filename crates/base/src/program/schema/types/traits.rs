@@ -730,6 +730,19 @@ impl TraitDefinition {
     /// logic touches, not which entity they belong to — a caller matches the
     /// result against a specific `EntityDefinition`.
     pub fn referenced_entity_field_names(&self) -> HashSet<String> {
+        let (referenced, set_fields) = self.entity_field_refs();
+        let mut out: HashSet<String> = referenced.into_keys().collect();
+        out.extend(set_fields);
+        out
+    }
+
+    /// The entity field NAMES this trait's own body writes with `set @entity.<field>`: the setter half of
+    /// [`Self::referenced_entity_field_names`]'s one walk.
+    pub fn set_entity_field_names(&self) -> HashSet<String> {
+        self.entity_field_refs().1
+    }
+
+    fn entity_field_refs(&self) -> (HashMap<String, String>, HashSet<String>) {
         let mut referenced: HashMap<String, String> = HashMap::new();
         let mut set_fields: HashSet<String> = HashSet::new();
         for transition in &self.state_machine.transitions {
@@ -763,9 +776,7 @@ impl TraitDefinition {
                 }
             }
         }
-        let mut out: HashSet<String> = referenced.into_keys().collect();
-        out.extend(set_fields);
-        out
+        (referenced, set_fields)
     }
 }
 
