@@ -202,6 +202,34 @@ impl RuntimeKernel {
     }
 }
 
+/// The reply a call waits for on `waiting`, or why there is none; a wait that runs out names what it waited for. The one
+/// wait of `program/dispatch { reply }`, for a guest and for the program's own dispatch alike.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub fn wait_reply(wanted: &GuestReply, waiting: &ReplyWait) -> Result<(String, Value), String> {
+    waiting.wait(std::time::Duration::from_millis(wanted.timeout_ms)).map_err(|down| match down {
+        Down::Timeout => {
+            let names = if wanted.events.is_empty() { "answer".to_string() } else { wanted.events.join(" or ") };
+            let value = match &wanted.value {
+                Value::String(text) => text.to_string(),
+                other => orbital_core_base::json_value::value_to_json(other).to_string(),
+            };
+            format!("program/dispatch: no {names} for {} {value} within {} ms", wanted.field, wanted.timeout_ms)
+        }
+        other => format!("program/dispatch: {other}"),
+    })
+}
+
+/// `answer` carrying the reply its call waited for, as `reply: { event, payload }`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub fn attach_reply(answer: &mut Value, (event, payload): (String, Value)) {
+    if let Value::Object(fields) = answer {
+        let mut reply = orbital_core_base::value::ValueMap::default();
+        reply.insert("event".into(), Value::string(event));
+        reply.insert("payload".into(), payload);
+        fields.insert("reply".into(), Value::object(reply));
+    }
+}
+
 /// The wait `reply` asks for over the dispatched `payload`: `match` names the payload field whose value the answer carries
 /// back, `timeoutMs` how long to wait, `events` (optional) the events that answer.
 pub fn dispatch_reply(reply: &orbital_core_base::value::ValueMap, payload: &Value) -> Result<GuestReply, String> {
@@ -215,7 +243,9 @@ pub fn dispatch_reply(reply: &orbital_core_base::value::ValueMap, payload: &Valu
     };
     let events: Vec<String> = match reply.get("events") {
         None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(events)) if !events.is_empty() => events.iter().filter_map(|e| e.as_str().map(str::to_string)).collect(),
+        Some(Value::Array(events)) if !events.is_empty() && events.iter().all(|e| matches!(e, Value::String(s) if !s.is_empty())) => {
+            events.iter().filter_map(|e| e.as_str().map(str::to_string)).collect()
+        }
         Some(_) => return Err("program/dispatch: reply.events, when given, names the events that answer the call".to_string()),
     };
     let value = match payload.get(field.as_str()) {

@@ -953,6 +953,35 @@ mod re_registration_tests {
         assert!(matches!(down, Down::ReRegistered(_)), "ended as {down:?}");
         assert!(down.contains("registered again"), "{down}");
     }
+
+    /// One wait for both forms of `program/dispatch { reply }`: run out, it names `answer` when no events were named.
+    #[test]
+    fn a_reply_wait_that_runs_out_names_what_it_waited_for() {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        kernel.register_schema(program()).unwrap();
+        let wanted = GuestReply { events: Vec::new(), field: "id".into(), value: Value::string("k1"), timeout_ms: 10 };
+        let wait = kernel.await_reply(&wanted);
+        let failed = crate::kernel::reply_wait::wait_reply(&wanted, &wait).expect_err("no reply came");
+        assert_eq!(failed, "program/dispatch: no answer for id k1 within 10 ms");
+        let named = GuestReply { events: vec!["DONE".into(), "FAILED".into()], ..wanted };
+        let wait = kernel.await_reply(&named);
+        let failed = crate::kernel::reply_wait::wait_reply(&named, &wait).expect_err("no reply came");
+        assert_eq!(failed, "program/dispatch: no DONE or FAILED for id k1 within 10 ms");
+    }
+
+    /// `reply.events` names events: a list holding anything but event names is refused, never read as "any answer".
+    #[test]
+    fn a_reply_events_list_of_non_names_is_refused() {
+        let payload: Value = from_json_value(&json!({ "id": "k1" })).unwrap();
+        for events in [json!([1]), json!(["DONE", null]), json!([""]), json!([]), json!("DONE")] {
+            let reply: Value = from_json_value(&json!({ "match": "id", "timeoutMs": 10, "events": events })).unwrap();
+            let Value::Object(reply) = reply else { panic!("a record") };
+            assert!(crate::kernel::reply_wait::dispatch_reply(&reply, &payload).is_err(), "{events}");
+        }
+        let reply: Value = from_json_value(&json!({ "match": "id", "timeoutMs": 10, "events": ["DONE"] })).unwrap();
+        let Value::Object(reply) = reply else { panic!("a record") };
+        assert_eq!(crate::kernel::reply_wait::dispatch_reply(&reply, &payload).unwrap().events, vec!["DONE".to_string()]);
+    }
 }
 
 /// Parse each `tree/fold` declaration the registering schema writes into the snapshot's table, once per text, orbital by

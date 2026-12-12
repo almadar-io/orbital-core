@@ -368,17 +368,14 @@ fn check_navigate_address(effect: &Effect) -> Result<(), EvalError> {
         return Ok(());
     };
     let address = path.to_string_value();
-    let lower = address.trim_start().to_ascii_lowercase();
-    let outside = ["http://", "https://", "mailto:"].iter().any(|scheme| lower.starts_with(scheme));
+    let outside = crate::host_contract::is_outside_address(&address);
     let external = options
         .as_ref()
         .and_then(|o| o.external.as_ref())
         .and_then(Value::as_bool)
         .unwrap_or(false);
     match (external, outside) {
-        (true, false) => Err(EvalError::InvalidArgument(format!(
-            "navigate: external opens only an http, https or mailto address, not {address}"
-        ))),
+        (true, false) => Err(EvalError::InvalidArgument(format!("navigate: {}", crate::host_contract::outside_address_refusal(&address)))),
         (false, true) => Err(EvalError::InvalidArgument(format!(
             "navigate: {address} is outside the app; say {{ external: true }} to open it"
         ))),

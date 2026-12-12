@@ -572,23 +572,7 @@ pub(crate) fn run_session(
         outcomes.extend(ran);
     }
     let replied = match (reply, &waiting) {
-        (Some(wanted), Some(waiting)) => Some(
-            waiting
-                .wait(std::time::Duration::from_millis(wanted.timeout_ms))
-                .map_err(|down| match down {
-                    super::call::Down::Timeout => {
-                        let value = orbital_core_base::json_value::value_to_json(&wanted.value);
-                        io(format!(
-                            "program/dispatch: no {} for {} {} within {} ms",
-                            wanted.events.join(" or "),
-                            wanted.field,
-                            value,
-                            wanted.timeout_ms
-                        ))
-                    }
-                    other => io(format!("program/dispatch: {other}")),
-                })?,
-        ),
+        (Some(wanted), Some(waiting)) => Some(crate::kernel::reply_wait::wait_reply(wanted, waiting).map_err(io)?),
         _ => None,
     };
     let seed_trait = targets.first().cloned().unwrap_or_default();
@@ -607,11 +591,8 @@ pub(crate) fn run_session(
         &[],
     )
     .map_err(|refused| crate::effects::executor::SubstrateFailure { message: refused.error, errors: refused.errors })?;
-    if let (Some((event, payload)), Value::Object(fields)) = (replied, &mut answer) {
-        let mut reply = ValueMap::default();
-        reply.insert("event".into(), Value::string(event));
-        reply.insert("payload".into(), payload);
-        fields.insert("reply".into(), Value::object(reply));
+    if let Some(replied) = replied {
+        crate::kernel::reply_wait::attach_reply(&mut answer, replied);
     }
     Ok(answer)
 }

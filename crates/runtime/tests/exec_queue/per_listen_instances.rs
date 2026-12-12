@@ -274,6 +274,24 @@ fn control_a_host_entry_to_a_made_row_keeps_its_id_and_runs_no_init() {
     assert!(rows(&cache).is_empty(), "idle with default fields: the row is dropped");
 }
 
+// EXEC-STEP-1a: the host door and the delivery door agree. A row is made with a new instance; an instance already
+// held whose row was deleted is not made again by either.
+#[test]
+fn a_held_instance_whose_row_was_deleted_is_not_remade_by_a_host_entry_or_a_delivery() {
+    let (k, cache) = kernel(per_payload_key(), true);
+    go(&k, json!("A"), 1);
+    cache.delete("Slot", "A").unwrap();
+    let entry = host_start(&k, "A", "AGAIN", json!({}));
+    assert!(named(&entry, "INITED").is_empty(), "{entry:?}");
+    assert_eq!(named(&entry, "AGAINED").len(), 1, "{entry:?}");
+    assert_eq!(rows(&cache), Vec::<String>::new(), "a host entry makes no row for a held instance");
+    let delivered = go(&k, json!("A"), 2);
+    assert!(named(&delivered, "INITED").is_empty(), "{delivered:?}");
+    assert_eq!(named(&delivered, "REFUSED").len(), 1, "{delivered:?}");
+    assert_eq!(rows(&cache), Vec::<String>::new(), "a delivery makes none either");
+    assert_eq!(state(&k, Some("A")).as_deref(), Some("busy"));
+}
+
 // EXEC-STEP-1b: a quiet keyed row is dropped, a later delivery recreates it from defaults.
 #[test]
 fn a_quiet_row_is_dropped_and_a_later_delivery_recreates_it_from_defaults() {

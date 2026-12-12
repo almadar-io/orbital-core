@@ -226,17 +226,18 @@ fn log_line(ops: &[BatchOp]) -> String {
     out
 }
 
-/// Replay the committed lines of a log over `table`; the last line, when it has no newline or does not parse, is a
-/// write that never finished and is ignored.
-fn replay_log(table: &mut KvTable, text: &str) {
-    for line in text.split_inclusive('\n') {
+/// Replay the committed lines of a log over `table`. A final line with no newline is a write that never finished and is
+/// ignored; a complete line that does not read as a list of ops is a corrupt log.
+fn replay_log(table: &mut KvTable, text: &str) -> Result<(), String> {
+    for (number, line) in text.split_inclusive('\n').enumerate() {
         if !line.ends_with('\n') {
-            return;
+            break;
         }
+        let corrupt = || format!("line {} is not a list of ops", number + 1);
         let parsed: Result<Value, _> = from_json_str(line.trim_end());
-        let Ok(Value::Array(ops)) = parsed else { return };
+        let Ok(Value::Array(ops)) = parsed else { return Err(corrupt()) };
         for item in ops.iter() {
-            let Value::Array(parts) = item else { continue };
+            let Value::Array(parts) = item else { return Err(corrupt()) };
             match (parts.first(), parts.get(1), parts.get(2)) {
                 (Some(Value::String(kind)), Some(Value::String(key)), Some(value)) if kind.as_str() == "p" => {
                     table.insert(key.as_str().to_string(), value.clone());
@@ -244,10 +245,11 @@ fn replay_log(table: &mut KvTable, text: &str) {
                 (Some(Value::String(kind)), Some(Value::String(key)), _) if kind.as_str() == "d" => {
                     table.remove(key.as_str());
                 }
-                _ => {}
+                _ => return Err(corrupt()),
             }
         }
     }
+    Ok(())
 }
 
 fn load_store(op: OsOp, file: &Path, log: &Path) -> Result<(KvCached, bool), OsError> {
@@ -258,7 +260,7 @@ fn load_store(op: OsOp, file: &Path, log: &Path) -> Result<(KvCached, bool), OsE
     match std::fs::read_to_string(log) {
         Ok(text) => {
             torn = !text.is_empty() && !text.ends_with('\n');
-            replay_log(&mut table, &text);
+            replay_log(&mut table, &text).map_err(|e| fail(op, OsErrorKind::Io, format!("kv log is corrupt: {e}")))?;
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(fail(op, OsErrorKind::Io, format!("kv log read failed: {e}"))),
@@ -464,5 +466,26 @@ pub fn answer(op: OsOp, args: &[Value], host: &OsHost<'_>) -> Result<Value, OsEr
                 Ok(obj([("applied", Value::Number(applied as f64))]))
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_torn_final_log_line_is_ignored() {
+        let mut table = KvTable::new();
+        replay_log(&mut table, "[[\"p\",\"a\",1]]\n[[\"p\",\"b\"").unwrap();
+        assert!(table.contains_key("a"));
+        assert!(!table.contains_key("b"));
+    }
+
+    #[test]
+    fn an_unreadable_complete_log_line_is_an_error() {
+        let mut table = KvTable::new();
+        let error = replay_log(&mut table, "[[\"p\",\"a\",1]]\n[[\"p\",\n[[\"p\",\"c\",3]]\n").unwrap_err();
+        assert_eq!(error, "line 2 is not a list of ops");
+        assert!(replay_log(&mut KvTable::new(), "[[\"x\",\"a\"]]\n").is_err());
     }
 }

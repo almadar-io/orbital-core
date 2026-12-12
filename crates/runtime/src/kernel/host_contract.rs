@@ -21,6 +21,17 @@ pub const ASK_EVENT: &str = "HOST_ASK";
 /// The spec event that declares a contract's reply payload.
 pub const REPLY_EVENT: &str = "HOST_REPLY";
 
+/// Whether `address` leaves the app: the schemes an outside address may open with.
+pub(crate) fn is_outside_address(address: &str) -> bool {
+    let lower = address.trim_start().to_ascii_lowercase();
+    ["http://", "https://", "mailto:"].iter().any(|scheme| lower.starts_with(scheme))
+}
+
+/// The refusal of any other address, at every door that opens one.
+pub(crate) fn outside_address_refusal(address: &str) -> String {
+    format!("external opens only an http, https or mailto address, not {address}")
+}
+
 /// One declared contract: its name and the two typed payloads.
 #[derive(Debug, Clone)]
 pub struct HostContract {
@@ -144,11 +155,16 @@ impl HostContracts {
             return Err(HostAskRefusal::Malformed { reason: format!("the payload of `{contract}` is a record") });
         };
         let failures = validate_event_payload_with_types(ASK_EVENT, payload, &declared.ask, &self.named);
-        if failures.is_empty() {
-            Ok(declared)
-        } else {
-            Err(HostAskRefusal::Payload { contract: contract.to_string(), failures })
+        if !failures.is_empty() {
+            return Err(HostAskRefusal::Payload { contract: contract.to_string(), failures });
         }
+        for field in declared.ask.iter().filter(|field| field.field_type == "url") {
+            let address = payload.as_object().and_then(|fields| fields.get(field.name.as_str())).and_then(Value::as_str);
+            if let Some(address) = address.filter(|address| !is_outside_address(address)) {
+                return Err(HostAskRefusal::Malformed { reason: format!("`{contract}`: {}", outside_address_refusal(address)) });
+            }
+        }
+        Ok(declared)
     }
 
     /// [`Self::check_ask`], answering the contract's `HOST_REPLY` fields as JSON text: the declared reply shape the
@@ -241,6 +257,22 @@ mod tests {
         assert_eq!(declared.name, "ClipboardWrite");
         let answer = RelayedAnswer::Ok { ok: record(json!({ "written": true })) };
         assert_eq!(contracts.settle("ClipboardWrite", answer.clone()), answer);
+    }
+
+    #[test]
+    fn a_url_field_takes_only_an_address_a_navigate_would_open() {
+        let expects: Vec<ExpectDeclaration> = from_json_value(&json!([
+            { "kind": "event", "traitName": "OpenExternalUrl", "event": "HOST_ASK", "payload": [{ "name": "url", "type": "url", "required": true }], "strict": true },
+            { "kind": "event", "traitName": "OpenExternalUrl", "event": "HOST_REPLY", "payload": [{ "name": "opened", "type": "boolean", "required": true }], "strict": true }
+        ]))
+        .unwrap();
+        let contracts = HostContracts::from_expects(&expects, BTreeMap::new()).unwrap();
+        let ask = |url: &str| contracts.check_ask(&[text("OpenExternalUrl"), record(json!({ "url": url }))]);
+        assert!(ask("https://docs.test/a").is_ok());
+        assert!(ask("mailto:a@docs.test").is_ok());
+        let refused = ask("javascript:alert(1)").unwrap_err();
+        assert_eq!(refused.kind(), "invalid");
+        assert_eq!(refused.message(), format!("host/ask: `OpenExternalUrl`: {}", outside_address_refusal("javascript:alert(1)")));
     }
 
     #[test]
