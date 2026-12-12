@@ -542,6 +542,8 @@ pub struct RuntimeKernel {
     repaint_seen: Arc<RwLock<HashMap<String, HashMap<String, repaint::Seen>>>>,
     /// The state a step committed as it suspended on I/O (G-CROSS-259), for the resumable run to carry.
     pub(crate) suspended_commit: Arc<RwLock<Option<ProvisionalCommit>>>,
+    /// The suspended step being replayed now, whose `@entity` is pinned to what it read first (G-CROSS-1146).
+    pub(crate) replay_pin: Arc<RwLock<Option<ProvisionalCommit>>>,
     /// A store-bound entity's declared `instances`, written through its driver by the next resumable dispatch
     /// before its first step (EXEC-STORE-4): one create batch per entity.
     pub(crate) store_seeds:
@@ -664,6 +666,8 @@ pub(crate) struct ProvisionalCommit {
     pub(crate) entity_id: String,
     pub(crate) from: TraitState,
     pub(crate) to: String,
+    /// The `@entity` the step read: its replay reads it again, whatever another dispatch wrote meanwhile.
+    pub(crate) entity_before: SharedEntity,
 }
 
 /// The leg of a server-backed dispatch that delegated nothing: the host holds the circuit state,
@@ -994,6 +998,7 @@ impl RuntimeKernel {
             frames,
             carried_rows,
             suspended_commit: Arc::new(RwLock::new(None)),
+            replay_pin: Arc::new(RwLock::new(None)),
             store_seeds: share(parent, |p| &p.store_seeds, Arc::default),
             shared_reads: parent.map(|p| p.shared_reads.clone()).unwrap_or_default(),
             presentation: Presentation {

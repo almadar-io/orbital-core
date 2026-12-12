@@ -116,6 +116,7 @@ impl RuntimeKernel {
         importer_file: &str,
     ) -> Result<Vec<String>, KernelError> {
         if self.lazy.source.read().is_none() {
+            self.hear_lazy_server_listens(schema);
             return Ok(Vec::new());
         }
         let mut boot = Vec::new();
@@ -125,6 +126,27 @@ impl RuntimeKernel {
         }
         self.lazy.pending.write().extend(stubs);
         Ok(boot)
+    }
+
+    /// A kernel that loads no lazy orbital itself (the browser) holds only each lazy page's record: the listens of its
+    /// host-run traits join `server_listens`, so a step whose emit one of them hears is posted to the host as when the
+    /// orbital is eager (EXEC-DIST-2).
+    fn hear_lazy_server_listens(&self, schema: &OrbitalSchema) {
+        let listens: Vec<orbital_core_base::schema::types::ServerListen> = schema
+            .lazy_pages
+            .iter()
+            .flatten()
+            .flat_map(|page| {
+                page.traits
+                    .iter()
+                    .filter(|t| t.dispatch_mode != DispatchMode::HybridClientOnly)
+                    .flat_map(|t| t.listens.iter())
+                    .map(|listen| orbital_core_base::schema::types::ServerListen { orbital: page.orbital.clone(), listen: listen.clone() })
+            })
+            .collect();
+        if !listens.is_empty() {
+            Arc::make_mut(&mut *self.registry.server_listens.write()).extend(listens);
+        }
     }
 
     fn add_stub_page(

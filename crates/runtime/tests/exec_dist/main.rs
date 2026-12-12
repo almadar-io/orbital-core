@@ -13,6 +13,7 @@ mod client_wired_config;
 mod client_stateful_leg;
 mod client_leg_first_step;
 mod leg_dispatch_memory;
+mod client_lazy_server_listen;
 mod client_wildcard_server_listen;
 mod embed_fold_follow_on;
 mod embed_host_posting;

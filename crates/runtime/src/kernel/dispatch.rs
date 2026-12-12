@@ -162,6 +162,18 @@ impl RuntimeKernel {
         if self.io.suspended() {
             return Err(Fault::Suspended);
         }
+        let pinned = {
+            let mut pin = self.replay_pin.write();
+            pin.as_ref()
+                .is_some_and(|p| p.trait_name == trait_name && p.entity_id == entity_id)
+                .then(|| pin.take().map(|p| p.entity_before))
+                .flatten()
+        };
+        let (entity_data, pinned) = match pinned {
+            Some(before) => (before.clone(), Some(before)),
+            None => (entity_data, None),
+        };
+        let entity_before = entity_data.clone();
         let entity_data = self.with_store_ask_id(entity_data, entity_id);
         if !entity_data.is_null() {
             ctx.set_entity_shared(entity_data.clone());
@@ -236,8 +248,12 @@ impl RuntimeKernel {
             // `current*` card fields, …) reverts to a literal token. The merged value is
             // also what render-ui resolves against below and what the client receives.
             let captured_entity_data = SharedEntity::from_value(captured_entity_data);
+            let (captured_entity_data, effective_base) = match &pinned {
+                Some(before) => self.unmoved_fields(trait_name, entity_type, entity_id, before, captured_entity_data),
+                None => (captured_entity_data, entity_data.clone()),
+            };
             let written = captured_entity_data.clone();
-            let effective_entity = entity_data.merged(&captured_entity_data);
+            let effective_entity = effective_base.merged(&captured_entity_data);
 
             // Resolve EVERY binding (@payload.X / @entity.X / @config.X / @state / @user)
             // in the client-facing effects against the full context, through the ONE
@@ -292,6 +308,7 @@ impl RuntimeKernel {
                     entity_id: entity_id.to_string(),
                     from: current_state,
                     to: new_state,
+                    entity_before,
                 });
                 return Err(Fault::Suspended);
             }
@@ -542,5 +559,29 @@ impl RuntimeKernel {
             .find(|e| e.key == event)?
             .payload_schema
             .clone()
+    }
+
+    /// `written` without the fields another dispatch changed while the replayed step was suspended, and the entity as it
+    /// stands now: those writes stand
+    /// (G-CROSS-1146), as a state another dispatch moved the trait to does (G-CROSS-259).
+    fn unmoved_fields(
+        &self,
+        trait_name: &str,
+        entity_type: &str,
+        entity_id: &str,
+        before: &SharedEntity,
+        written: SharedEntity,
+    ) -> (SharedEntity, SharedEntity) {
+        let now = self.with_store_ask_id(self.read_trait_entity(trait_name, entity_type, entity_id), entity_id);
+        let Some(fields) = written.fields() else {
+            return (written, now);
+        };
+        let mut kept = SharedEntity::empty_object();
+        for (name, value) in fields.iter() {
+            if now.get(name) == before.get(name) {
+                kept.set_field(name.clone(), (**value).clone());
+            }
+        }
+        (kept, now)
     }
 }

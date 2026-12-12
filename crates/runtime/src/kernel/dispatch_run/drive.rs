@@ -151,6 +151,7 @@ impl RuntimeKernel {
                 let moved = self.rewind_provisional(&p);
                 (p, moved)
             });
+            *self.replay_pin.write() = replay.as_ref().map(|(p, _)| (**p).clone());
             let journal = std::mem::take(&mut c.journal);
             #[cfg(feature = "wire-drivers")]
             self.tls_begin_pass();
@@ -166,6 +167,7 @@ impl RuntimeKernel {
             if pass_committed {
                 crate::kernel::mount_barrier::release_held();
             }
+            *self.replay_pin.write() = None;
             let committed = self.suspended_commit.write().take();
             let suspended = !end.pending.is_empty() || !end.store_asks.is_empty();
             match replay {
