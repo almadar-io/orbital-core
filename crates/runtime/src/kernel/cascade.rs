@@ -1,7 +1,6 @@
 //! The cascade: a step's follow-ups, listener targets, repaints, and the sources stamped on emits.
 
 use super::*;
-use crate::trait_owners::TraitOwners;
 
 impl RuntimeKernel {
 
