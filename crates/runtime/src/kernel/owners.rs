@@ -558,6 +558,21 @@ impl DueTicks {
 
     /// A chain of `firing`'s message ended: it goes on as the rest `rest` names, or it ended, and with its last chain the
     /// tick may be sent again.
+    /// Book `tick` open for a host that hands it to another kernel to run: false while its last firing is still open.
+    fn hand_out(&self, tick: (String, String)) -> bool {
+        let mut book = self.book.lock();
+        if book.open.contains_key(&tick) {
+            return false;
+        }
+        book.open.insert(tick, 1);
+        true
+    }
+
+    /// The firing [`Self::hand_out`] booked has ended.
+    fn handed_back(&self, tick: &(String, String)) {
+        self.book.lock().open.remove(tick);
+    }
+
     fn ended(&self, firing: Option<Firing>, rest: Option<u64>) -> bool {
         let Some(Firing { tick, resumed, part }) = firing else { return false };
         let mut book = self.book.lock();
@@ -2534,6 +2549,17 @@ impl RuntimeKernel {
     pub fn fire_due_tick(&self, trait_name: &str, tick: &str, lineage: Option<Arc<super::mount_barrier::MountLineage>>) -> (DueTickSent, Option<Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError>>) {
         let (sent, reply) = self.post_fired_tick(trait_name, tick, lineage);
         (sent, reply.map(super::viewer_dispatch::ViewerReply::wait))
+    }
+
+    /// Hand the due `tick` of `trait_name` to another kernel that runs it (a `.lolo` kernel): booked open as a firing is,
+    /// so it is handed once until [`Self::tick_handed_back`]; false while its last firing is still open.
+    pub fn hand_tick_out(&self, trait_name: &str, tick: &str) -> bool {
+        self.owners.due_ticks.hand_out((trait_name.to_string(), tick.to_string()))
+    }
+
+    /// The firing of a tick [`Self::hand_tick_out`] handed out has ended, whether it ran or failed.
+    pub fn tick_handed_back(&self, trait_name: &str, tick: &str) {
+        self.owners.due_ticks.handed_back(&(trait_name.to_string(), tick.to_string()));
     }
 
     /// [`Self::fire_due_tick`] posted, not waited for: a host fires every due tick, then waits on their replies.
@@ -4995,6 +5021,18 @@ mod held_tick_wake_tests {
         kernel.host_turn(None).dispatch("Timer", None, "ARM", Value::Null).unwrap();
         assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_000_500.0), "control: a due row names the wake");
         kernel
+    }
+
+    // G-ORBITAL-SHELL-RUST-088: a tick handed to another kernel to run is handed once until its firing ends, and names no
+    // wake meanwhile.
+    #[test]
+    fn a_tick_handed_out_is_handed_once_until_it_is_handed_back() {
+        let kernel = armed();
+        assert!(kernel.hand_tick_out("Timer", "fire"));
+        assert!(!kernel.hand_tick_out("Timer", "fire"), "a tick whose handed firing is open was handed again");
+        assert_eq!(kernel.next_deadline_ms(), None, "a handed tick's due row named a wake");
+        kernel.tick_handed_back("Timer", "fire");
+        assert!(kernel.hand_tick_out("Timer", "fire"), "control: once handed back the tick is handed again");
     }
 
     // G-ORBITAL-CORE-366: a tick given up after crashing past the limit never fires again, so its due row names no wake;
