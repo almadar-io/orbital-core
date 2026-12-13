@@ -467,7 +467,7 @@ fn records_that_differ_only_by_int_and_number_fields_are_one_list_type() {
     );
     let unlike = OirType::Tuple { items: vec![row(OirType::Number, OirType::Integer), row(OirType::String, OirType::Number)] };
     assert!(call(&map, &[ty(unlike)], Mode::Static).is_err(), "control: a string and a number field do not join");
-    // ui-space-shmup-board's drawables: the flame record has no `animation`, the hero record has one.
+    // shmup-flat's drawables: the flame record has no `animation`, the hero record has one.
     let flame = OirType::Struct { additional: None, fields: vec![OirField::new("x", OirType::Integer)].into() };
     let hero = OirType::Struct {
         additional: None,
@@ -486,7 +486,7 @@ fn records_that_differ_only_by_int_and_number_fields_are_one_list_type() {
 
 #[test]
 fn a_list_literal_after_an_argument_that_bound_its_element_is_checked_item_by_item() {
-    // std-tactics-board-2d: `(array/concat @baseStats @config.extraStats)`, `baseStats : [HudStat]`, `value : string | number`.
+    // stage-tactics-flat: `(array/concat @baseStats @config.extraStats)`, `baseStats : [HudStat]`, `value : string | number`.
     let concat = op(json!([p("a", list(var("T"))), p("b", list(var("T")))]), list(var("T")), Some(2));
     let stat = |value: OirType| OirType::Struct {
         additional: None,
