@@ -77,6 +77,8 @@ impl std::error::Error for ProgramRefError {}
 #[derive(Default)]
 pub struct HeldPrograms {
     by_digest: Mutex<HashMap<ProgramDigest, Arc<OrbitalSchema>>>,
+    /// The last program held without its hash: hashing one serializes all of it, so it waits for a lookup.
+    unhashed: Mutex<Option<Arc<OrbitalSchema>>>,
 }
 
 impl HeldPrograms {
@@ -87,11 +89,31 @@ impl HeldPrograms {
         Ok(digest)
     }
 
+    /// Holds `schema` without hashing it now: the first lookup after does. One that does not serialize is not held,
+    /// and its sender, told `program-not-held`, sends it whole.
+    pub fn hold_unhashed(&self, schema: Arc<OrbitalSchema>) {
+        let earlier = self.unhashed.lock().unwrap_or_else(|p| p.into_inner()).replace(schema);
+        self.hash_held(earlier);
+    }
+
+    fn hash_held(&self, schema: Option<Arc<OrbitalSchema>>) {
+        if let Some(schema) = schema {
+            let _ = self.hold(schema);
+        }
+    }
+
+    fn hash_unhashed(&self) {
+        let pending = self.unhashed.lock().unwrap_or_else(|p| p.into_inner()).take();
+        self.hash_held(pending);
+    }
+
     pub fn get(&self, digest: &ProgramDigest) -> Option<Arc<OrbitalSchema>> {
+        self.hash_unhashed();
         self.by_digest.lock().unwrap_or_else(|p| p.into_inner()).get(digest).cloned()
     }
 
     pub fn len(&self) -> usize {
+        self.hash_unhashed();
         self.by_digest.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
 
@@ -163,6 +185,18 @@ mod tests {
         assert!(Arc::ptr_eq(&second.resolve(&held).unwrap(), &resolved), "the hash resolves to the one held copy");
         assert_eq!(held.hold(program("one")).unwrap(), digest, "holding the same program again changes nothing");
         assert_eq!(held.len(), 1);
+    }
+
+    #[test]
+    fn a_program_held_without_its_hash_is_found_by_it_and_a_later_one_keeps_the_earlier() {
+        let held = HeldPrograms::default();
+        held.hold_unhashed(program("one"));
+        held.hold_unhashed(program("two"));
+        for name in ["one", "two"] {
+            assert!(held.get(&ProgramDigest::of(&program(name)).unwrap()).is_some(), "{name}");
+        }
+        assert!(held.get(&ProgramDigest::of(&program("three")).unwrap()).is_none(), "control: never held");
+        assert_eq!(held.len(), 2);
     }
 
     #[test]
