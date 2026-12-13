@@ -690,7 +690,8 @@ impl EmbeddedServer {
         let source = host.clone();
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, host, KernelConfig { load_check, clock, ..config });
         kernel.answer_calls_by_host();
-        #[cfg(feature = "std")]
+        // A wasm build has no process environment to read (std::env::vars panics there).
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         kernel.set_os_anchors(OsAnchors::of_process());
         if let Some(lazy) = lazy {
             kernel.set_lazy_source(lazy);
