@@ -606,7 +606,11 @@ impl RuntimeKernel {
             .into_iter()
             .collect();
         tracing::debug!(target: "almadar:runtime:request-row", trait_name, event = %event_name, entity_id = ?entity_id, delivered = delivery.is_some(), "request:dispatch");
-        if entity_id.is_none_or(|row| row == crate::process_result::RUNTIME_SINGLETON) && delivery.is_none() {
+        // A request naming the row its input's own `per` listen names is that listen's delivery too (EXEC-DIST-9).
+        let names_its_listen_row = |row: &str| {
+            self.program_wide(trait_name) && self.listen_row_of_request(trait_name, &event_name, &payload).as_deref() == Some(row)
+        };
+        if entity_id.is_none_or(|row| row == crate::process_result::RUNTIME_SINGLETON || names_its_listen_row(row)) && delivery.is_none() {
             if let Some(item) = self.program_request_delivery(trait_name, &event_name, &payload) {
                 let mut run = self.run_of(Vec::new());
                 run.program_deliveries = VecDeque::from([item]);

@@ -49,11 +49,19 @@ impl RuntimeKernel {
     pub fn await_reply(&self, wanted: &GuestReply) -> ReplyWait {
         let waiter = Arc::new(ReplyWaiter { wanted: wanted.clone(), got: Mutex::new(None), ready: Condvar::new() });
         self.reply_waiters.lock().push(Arc::clone(&waiter));
+        tracing::debug!(target: "almadar:runtime:reply-wait", kernel = ?(self as *const Self), waiters = ?Arc::as_ptr(&self.reply_waiters), field = %wanted.field, value = ?wanted.value, "reply:await");
         ReplyWait { waiter, waiters: Arc::clone(&self.reply_waiters) }
     }
 
     /// Offer what a finished dispatch emitted to the waiting calls; a sealed field reaches the caller as its stub.
     pub(super) fn offer_replies(&self, outcomes: &[(String, ProcessEventResult)]) {
+        if tracing::enabled!(target: "almadar:runtime:reply-wait", tracing::Level::DEBUG) {
+            let response = EventResponse::from_process_results(outcomes, "", "");
+            let keyed: Vec<_> = response.emitted_events.iter().filter_map(|e| e.payload.as_ref().and_then(|p| p.get("key")).map(|k| (e.event.clone(), k.clone()))).collect();
+            if !keyed.is_empty() {
+                tracing::debug!(target: "almadar:runtime:reply-wait", kernel = ?(self as *const Self), waiters = ?Arc::as_ptr(&self.reply_waiters), count = self.reply_waiters.lock().len(), emitted = ?keyed, "reply:offer");
+            }
+        }
         if self.reply_waiters.lock().is_empty() {
             return;
         }

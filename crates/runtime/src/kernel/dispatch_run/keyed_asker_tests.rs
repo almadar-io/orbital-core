@@ -204,3 +204,44 @@ fn control_an_ask_a_viewers_own_step_makes_names_its_session() {
     let _session = kernel.enter_session("tab-2");
     assert_eq!(key_session(&kernel).as_deref(), Some("tab-2"));
 }
+
+fn frame_emits(kernel: &RuntimeKernel, key: &str) -> Vec<String> {
+    let outcomes = kernel.dispatch("Svc", None, "FRAME", keyed(key)).expect("the frame was stepped");
+    crate::effects::response::EventResponse::from_process_results(&outcomes, "Svc", "FRAME")
+        .emitted_events
+        .into_iter()
+        .map(|e| e.event)
+        .collect()
+}
+
+#[test]
+fn exec_dist_9_a_viewers_dispatch_naming_its_per_row_opens_the_program_wide_row_a_later_reply_answers() {
+    let kernel = kernel_with("Calls");
+    {
+        let _session = kernel.enter_session("tab-1");
+        let row = kernel.addressed_dispatch_row("Calls", "OPEN", &keyed("k1"));
+        assert_eq!(row, "k1");
+        kernel.dispatch("Calls", Some(row.as_str()), "OPEN", keyed("k1")).expect("the viewer opened the row");
+    }
+    let emitted = frame_emits(&kernel, "k1");
+    assert!(emitted.iter().any(|e| e == "ANSWERED"), "the program-wide row k1 was open when its reply came: {emitted:?}");
+}
+
+#[test]
+fn control_a_program_session_dispatch_naming_the_row_opens_it_too() {
+    let kernel = kernel_with("Calls");
+    kernel.dispatch("Calls", Some("k1"), "OPEN", keyed("k1")).expect("the program opened the row");
+    let emitted = frame_emits(&kernel, "k1");
+    assert!(emitted.iter().any(|e| e == "ANSWERED"), "{emitted:?}");
+}
+
+#[test]
+fn control_a_reply_for_a_row_no_one_opened_answers_nothing() {
+    let kernel = kernel_with("Calls");
+    {
+        let _session = kernel.enter_session("tab-1");
+        kernel.dispatch("Calls", Some("k1"), "OPEN", keyed("k1")).expect("the viewer opened the row");
+    }
+    let emitted = frame_emits(&kernel, "k2");
+    assert!(!emitted.iter().any(|e| e == "ANSWERED"), "{emitted:?}");
+}
