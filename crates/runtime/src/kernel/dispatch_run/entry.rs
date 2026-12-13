@@ -1041,6 +1041,18 @@ impl crate::kernel::Turn<'_> {
             .then(|| trait_name.to_string())
             .into_iter()
             .collect();
+        tracing::debug!(target: "almadar:runtime:request-row", trait_name, event = %event_name, entity_id = ?entity_id, delivered = delivery.is_some(), "request:dispatch");
+        // A request naming the row its input's own `per` listen names is that listen's delivery too (EXEC-DIST-9).
+        let names_its_listen_row = |row: &str| {
+            self.program_wide(trait_name) && self.listen_row_of_request(trait_name, &event_name, &payload).as_deref() == Some(row)
+        };
+        if entity_id.is_none_or(|row| row == crate::process_result::RUNTIME_SINGLETON || names_its_listen_row(row)) && delivery.is_none() {
+            if let Some(item) = self.program_request_delivery(trait_name, &event_name, &payload) {
+                let mut run = self.run_of(Vec::new());
+                run.program_deliveries = VecDeque::from([item]);
+                return run;
+            }
+        }
         let (program_acting, continues_program_step) = self.program_session_step(trait_name);
         let mut run = self.run_of(vec![SeedPlan {
             trait_name: trait_name.to_string(),
@@ -1237,6 +1249,15 @@ impl crate::kernel::Turn<'_> {
         delivery: Option<&DeliveryRecord>,
         log: Option<&DispatchLog>,
     ) -> DispatchRun {
+        tracing::debug!(target: "almadar:runtime:request-row", traits = ?traits, event = %event_name, entity_id = ?entity_id, delivered = delivery.is_some(), "request:dispatch-each");
+        let unnamed = entity_id.is_none_or(|row| row == crate::process_result::RUNTIME_SINGLETON);
+        if let ([trait_name], true, None) = (traits, unnamed, delivery) {
+            if let Some(item) = self.program_request_delivery(trait_name, event_name, &payload) {
+                let mut run = self.run_of(Vec::new());
+                run.program_deliveries = VecDeque::from([item]);
+                return run;
+            }
+        }
         let lifecycle_targets: Vec<String> =
             if orbital_core_base::events::is_bus_excluded_event(event_name) {
                 traits.to_vec()

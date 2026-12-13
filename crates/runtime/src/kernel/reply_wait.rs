@@ -233,6 +233,7 @@ impl RuntimeKernel {
     /// the dispatch, so a reply the dispatch's own cascade emits is not missed.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn hold_reply(&self, offering: &RuntimeKernel, key: &str, wanted: GuestReply) -> Arc<CallGate> {
+        tracing::debug!(target: "almadar:runtime:reply-wait", key, field = %wanted.field, value = ?wanted.value, "reply:await");
         let gate = Arc::new(CallGate { key: key.to_string(), wanted, state: Mutex::new(GateState::default()) });
         let enrolled = if std::ptr::eq(self, offering) {
             vec![self.enroll(ReplyWaiter::Call(Arc::clone(&gate), GateSide::Own))]
@@ -352,6 +353,13 @@ impl RuntimeKernel {
     /// Offer what a finished dispatch emitted to the waiting calls; a sealed field reaches the caller as its stub. `chain`
     /// is the delivery lineage the dispatch was begun in.
     pub(super) fn offer_replies(&self, outcomes: &[(String, ProcessEventResult)], chain: Option<&Arc<super::mount_barrier::MountLineage>>) {
+        if tracing::enabled!(target: "almadar:runtime:reply-wait", tracing::Level::DEBUG) {
+            let response = EventResponse::from_process_results(outcomes, "", "");
+            let keyed: Vec<_> = response.emitted_events.iter().filter_map(|e| e.payload.as_ref().and_then(|p| p.get("key")).map(|k| (e.event.clone(), k.clone()))).collect();
+            if !keyed.is_empty() {
+                tracing::debug!(target: "almadar:runtime:reply-wait", waiters = self.reply_waiters.lock().len(), emitted = ?keyed, "reply:offer");
+            }
+        }
         let waiters = self.reply_waiters.lock().clone();
         if waiters.is_empty() {
             return;

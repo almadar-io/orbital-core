@@ -312,3 +312,71 @@ fn control_a_client_seed_whose_guard_rejected_locally_posts_no_leg() {
     assert!(view_leg(false, "client").is_none());
     assert!(view_leg(true, "client").is_none());
 }
+
+/// std-browse's shape: the host trait `Browse` emits SCENE `opening` in INIT and SCENE `loaded` from its fetch's success step;
+/// the client `View` waits on `opening` and shows on `loaded`.
+fn scene_schema() -> OrbitalSchema {
+    from_json_value(&json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Item", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "Browse", "linkedEntity": "Item",
+                  "emits": [{ "event": "SCENE", "scope": "external" }],
+                  "stateMachine": {
+                      "states": [{ "name": "loading", "isInitial": true }, { "name": "browsing" }],
+                      "transitions": [
+                          { "from": "loading", "to": "loading", "event": "INIT", "effects": [
+                              ["emit", "SCENE", { "phase": "opening" }],
+                              ["fetch", "Item", { "emit": { "success": "Loaded", "failure": "LoadFailed" } }]
+                          ] },
+                          { "from": "loading", "to": "browsing", "event": "Loaded", "effects": [["emit", "SCENE", { "phase": "loaded" }]] }
+                      ] } },
+                { "name": "View", "linkedEntity": "Item", "dispatch": "client",
+                  "listens": [{ "event": "SCENE", "triggers": "SCENE", "source": { "kind": "trait", "trait": "Browse" } }],
+                  "stateMachine": {
+                      "states": [{ "name": "waiting", "isInitial": true }, { "name": "shown" }],
+                      "transitions": [
+                          { "from": "waiting", "to": "waiting", "event": "SCENE", "guard": ["=", "@payload.phase", "opening"] },
+                          { "from": "waiting", "to": "shown", "event": "SCENE", "guard": ["=", "@payload.phase", "loaded"] }
+                      ] } }
+            ]
+        }]
+    }))
+    .unwrap()
+}
+
+fn scene_client_after_host_answer() -> std::sync::Arc<RuntimeKernel> {
+    scene_client_and_steps(&std::collections::HashSet::new()).0
+}
+
+fn scene_client_and_steps(delivered: &std::collections::HashSet<(String, String)>) -> (std::sync::Arc<RuntimeKernel>, Vec<(String, orbital_core_runtime::ProcessEventResult)>) {
+    let s = server(scene_schema());
+    let outcomes = s.program_turn().dispatch("Browse", None, "INIT", Value::Null).unwrap();
+    let answer = EventResponse::from_process_results(&outcomes, "Browse", "INIT");
+    let scenes = answer.emitted_events.iter().filter(|e| e.event == "SCENE").count();
+    assert_eq!(scenes, 2, "the host answers both scenes: {answer:?}");
+    let c = client(scene_schema());
+    c.program_turn().remount_traits(["Browse", "View"]);
+    let dispatch = c.program_turn().dispatch_with_server_leg("App", "Browse", None, "INIT", Value::Null, None).unwrap();
+    assert_eq!(held(&c, "View"), None, "the browser runs no step of a host trait");
+    let mut already = already_delivered_from(&dispatch);
+    already.extend(delivered.iter().cloned());
+    let steps = c.program_turn().apply_server_response(&answer, &already).unwrap();
+    (c, steps)
+}
+
+#[test]
+fn control_a_delivered_scene_skips_only_the_hosts_first_copy() {
+    let delivered = std::collections::HashSet::from([("Browse".to_string(), "SCENE".to_string())]);
+    let (_, steps) = scene_client_and_steps(&delivered);
+    let view_steps: Vec<_> = steps.iter().filter(|(t, _)| t == "View").collect();
+    assert_eq!(view_steps.len(), 1, "View runs only the loaded scene, not the opening echo: {steps:?}");
+}
+
+#[test]
+fn twin_the_hosts_loaded_scene_reaches_the_client_view_after_its_opening_scene() {
+    let c = scene_client_after_host_answer();
+    assert_eq!(state(&c, "View"), "shown", "the loaded scene, a step the browser never ran, is delivered");
+}

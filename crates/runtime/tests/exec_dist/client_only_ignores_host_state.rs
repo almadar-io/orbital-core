@@ -922,3 +922,61 @@ fn control_a_host_dispatch_of_a_trait_the_browser_holds_keeps_that_traits_mode()
     );
     assert!(browser.dispatch_mode("MediaStorageHttp").is_err(), "control: dispatch_mode still refuses an unknown trait");
 }
+
+/// `Model` (server) answers GO with SCENE twice, `opening` then `loaded`; `View` (`[client]`, on its own runtime entity)
+/// waits on `opening` and shows on `loaded` (std-browse's BrowseItemModel and BrowseItemRasm).
+fn twice_scene_schema() -> OrbitalSchema {
+    from_json_value(&json!({
+        "name": "scenes",
+        "typeContractVersion": 1, "orbitals": [{ "name": "Lists",
+            "entity": { "name": "Row", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "Model", "linkedEntity": "Row",
+                  "emits": [{ "event": "SCENE", "scope": "external" }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [
+                          ["emit", "SCENE", { "phase": "opening" }],
+                          ["emit", "SCENE", { "phase": "loaded" }]
+                      ] }] } },
+                { "name": "View", "linkedEntity": "Row", "dispatch": "client",
+                  "listens": [{ "event": "SCENE", "triggers": "SCENE", "source": { "kind": "trait", "trait": "Model" } }],
+                  "stateMachine": { "states": [{ "name": "waiting", "isInitial": true }, { "name": "shown" }],
+                      "transitions": [
+                          { "from": "waiting", "to": "waiting", "event": "SCENE", "guard": ["=", "@payload.phase", "opening"] },
+                          { "from": "waiting", "to": "shown", "event": "SCENE", "guard": ["=", "@payload.phase", "loaded"] }
+                      ] } }
+            ],
+            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }, { "ref": "Model" }] }] }]
+    }))
+    .unwrap()
+}
+
+fn twice_scene_answer() -> EventResponse {
+    let server = RuntimeKernel::new(
+        RuntimeEnvironment::Server,
+        Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+        KernelConfig { environment: RuntimeEnvironment::Server, ..KernelConfig::default() },
+    );
+    server.register_schema(twice_scene_schema()).unwrap();
+    let outcomes = server.program_turn().dispatch("Model", None, "GO", Value::Null).unwrap();
+    server.client_view(EventResponse::from_process_results(&outcomes, "Model", "GO"))
+}
+
+#[test]
+fn twin_both_scenes_one_server_answer_carries_reach_the_browsers_client_view_in_order() {
+    let answer = twice_scene_answer();
+    let scenes: Vec<_> = answer.emitted_events.iter().filter(|e| e.event == "SCENE").collect();
+    assert_eq!(scenes.len(), 2, "the server answers both scenes: {answer:?}");
+    let browser = orbital_core_runtime::embed::EmbeddedKernel::new(twice_scene_schema(), "c1").unwrap();
+    browser.apply_server_response(&answer, &std::collections::HashSet::new()).unwrap();
+    assert_eq!(browser.get_state("View", None), "shown", "the browser's View ran the loaded scene after the opening one");
+}
+
+#[test]
+fn control_one_loaded_scene_shows_the_browsers_client_view() {
+    let mut answer = twice_scene_answer();
+    answer.emitted_events.retain(|e| e.event != "SCENE" || e.payload.as_ref().and_then(|p| p.get_path("phase")).and_then(Value::as_str) == Some("loaded"));
+    let browser = orbital_core_runtime::embed::EmbeddedKernel::new(twice_scene_schema(), "c1").unwrap();
+    browser.apply_server_response(&answer, &std::collections::HashSet::new()).unwrap();
+    assert_eq!(browser.get_state("View", None), "shown", "one loaded scene shows the view");
+}

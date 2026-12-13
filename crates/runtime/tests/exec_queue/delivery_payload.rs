@@ -292,3 +292,68 @@ fn refusal_census_control_a_fitting_run_counts_no_refusal() {
         assert_eq!(refused(&kernel, table), 0.0, "{table}");
     }
 }
+// G-CROSS-1154, EXEC-EVAL-9a: in a payload, a member declared without `!` admits null, an entity row's member too.
+fn row_kernel(sent: Json) -> std::sync::Arc<RuntimeKernel> {
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Line", "persistence": "runtime", "fields": [
+                { "name": "id", "type": "string", "required": true },
+                { "name": "total", "type": "number" }
+            ] },
+            "traits": [
+                { "name": "Sender", "linkedEntity": "Line",
+                  "emits": [{ "event": "ROW", "payloadSchema": [{ "name": "data", "type": "object", "entity": "Line", "required": true }] }],
+                  "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "ROW", sent]] }]
+                } },
+                { "name": "Receiver", "linkedEntity": "Line",
+                  "listens": [{ "event": "ROW", "triggers": "RECEIVE", "source": { "kind": "trait", "trait": "Sender" } }],
+                  "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "heard" }],
+                    "transitions": [{ "from": "idle", "to": "heard", "event": "RECEIVE" }]
+                  } }
+            ]
+        }]
+    }))
+    .unwrap();
+    crate::support::TestKernel::server().register(schema)
+}
+
+fn row_heard(sent: Json) -> bool {
+    let outcomes = row_kernel(sent).program_turn().dispatch("Sender", None, "GO", Value::Null);
+    let outcomes = outcomes.unwrap_or_else(|e| panic!("the emit must be delivered, got {e:?}"));
+    outcomes.iter().any(|(name, r)| name == "Receiver" && r.new_state == "heard")
+}
+
+#[test]
+fn an_entity_row_member_without_bang_set_to_null_is_delivered() {
+    assert!(row_heard(json!({ "data": { "id": "a", "total": null } })));
+}
+
+#[test]
+fn control_an_entity_row_member_without_bang_left_out_or_set_is_delivered() {
+    assert!(row_heard(json!({ "data": { "id": "a" } })));
+    assert!(row_heard(json!({ "data": { "id": "a", "total": 3 } })));
+}
+
+#[test]
+fn an_entity_row_member_with_bang_set_to_null_is_still_refused() {
+    let refused = row_kernel(json!({ "data": { "id": null, "total": 3 } })).program_turn().dispatch("Sender", None, "GO", Value::Null);
+    assert!(
+        matches!(&refused, Err(KernelError::PayloadInvalid(m)) if m.contains("data.id")),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn an_entity_row_member_without_bang_of_the_wrong_kind_is_still_refused() {
+    let refused = row_kernel(json!({ "data": { "id": "a", "total": "three" } })).program_turn().dispatch("Sender", None, "GO", Value::Null);
+    assert!(
+        matches!(&refused, Err(KernelError::PayloadInvalid(m)) if m.contains("data.total")),
+        "{refused:?}"
+    );
+}
+

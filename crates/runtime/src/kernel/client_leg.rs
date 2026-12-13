@@ -1231,10 +1231,12 @@ impl crate::kernel::Turn<'_> {
         let mut visited = DispatchVisits::default();
         let mut fanned: Vec<CascadeItem> = Vec::new();
         let mut host_left: Vec<String> = Vec::new();
+        // A delivered pair is the host's first copy of it, its echo; a later copy came from a step the browser never ran.
+        let mut echoes: HashSet<(String, String)> = already_delivered.clone();
         for ev in &response.emitted_events {
             let source = ev.source.clone().unwrap_or_default();
             let source_trait = source.r#trait.clone().unwrap_or_default();
-            if already_delivered.contains(&(source_trait.clone(), ev.event.clone())) {
+            if echoes.remove(&(source_trait.clone(), ev.event.clone())) {
                 continue;
             }
             let payload = ev.payload.clone().unwrap_or(Value::Null);
@@ -1507,7 +1509,11 @@ impl crate::kernel::Turn<'_> {
             if mounting || request.delivery.is_some() || request.run_tick.is_some() {
                 return None;
             }
-            self.listen_row_of_request(target, &request.event, request.payload.as_ref().unwrap_or(&Value::Null))
+            let payload = request.payload.as_ref().unwrap_or(&Value::Null);
+            if self.program_request_delivery(target, &request.event, payload).is_some() {
+                return None;
+            }
+            self.listen_row_of_request(target, &request.event, payload)
         });
         if let Some(seeds) = request.mount.as_ref().filter(|_| mounting && request.client_id.is_some()) {
             let page = request.route.as_deref().and_then(|route| self.page_circuit(None, Some(route)).ok()).filter(|circuit| circuit.page.is_some());

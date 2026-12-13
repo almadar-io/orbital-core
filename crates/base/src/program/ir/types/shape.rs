@@ -604,6 +604,21 @@ pub fn entity_row_type(entity: &crate::schema::types::EntityDefinition) -> Resul
     Ok(OirType::Struct { fields: fields.into(), additional: None })
 }
 
+/// An entity's row as a payload carries it: as [`entity_row_type`], and a field declared without `!` admits null,
+/// since in a payload null and absent are one thing (EXEC-EVAL-9a, G-CROSS-1154).
+pub fn entity_payload_row_type(entity: &crate::schema::types::EntityDefinition) -> Result<OirType, ShapeError> {
+    let mut fields = Vec::new();
+    for field in &entity.fields {
+        let Some(name) = field.name.as_ref() else { continue };
+        let shape = field_shape(field).map_err(|e| e.within(name.clone()))?;
+        let shape = if field.required == Some(true) || matches!(shape, OirType::Optional { .. }) { shape } else { OirType::optional(shape) };
+        let mut declared = OirField::new(name.clone(), shape);
+        declared.required = false;
+        fields.push(declared);
+    }
+    Ok(OirType::Struct { fields: fields.into(), additional: None })
+}
+
 /// `ty` as a payload declaration admits values: every record member declared without `!` admits null, since in a
 /// payload a member that may be missing is null when it is (EXEC-EVAL-9a, G-ORBITAL-CORE-207). A member declared `!`
 /// keeps its type, and an entity row is not walked (a row is checked as every row is). One definition for the

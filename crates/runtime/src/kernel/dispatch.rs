@@ -215,7 +215,7 @@ impl RuntimeKernel {
                 None => entities.get(name).map(|def| orbital_core_base::ir::types::entity_row_type(def)).transpose(),
             }
         };
-        let entity_row = |name: &str| entities.get(name).map(|def| orbital_core_base::ir::types::entity_row_type(def));
+        let entity_row = |name: &str| entities.get(name).map(|def| orbital_core_base::ir::types::entity_payload_row_type(def));
         read(&resolve, &entity_row)
     }
 
