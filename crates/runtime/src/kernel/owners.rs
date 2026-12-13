@@ -213,6 +213,8 @@ pub(crate) struct SentUnit {
     pub(in crate::kernel) memory: crate::dispatch_memory::DispatchMemory,
     /// What the sender steps in: its viewer, host scope, step, seam, identity, stamp and locale.
     pub(in crate::kernel) context: Arc<super::viewer_dispatch::RunContext>,
+    /// The sender's delivery chain, open from the send until the receiver's run ends (EXEC-INBOUND-1).
+    pub(in crate::kernel) ticket: Option<super::mount_barrier::LineageTicket>,
 }
 
 impl SentUnit {
@@ -249,7 +251,7 @@ impl SentUnit {
             asker_row: None,
             own: false,
         };
-        SentUnit { item, at: Some(Box::new((trait_name.to_string(), row.to_string()))), visited: Default::default(), steps: 0, memory: Default::default(), context: Arc::default() }
+        SentUnit { item, at: Some(Box::new((trait_name.to_string(), row.to_string()))), visited: Default::default(), steps: 0, memory: Default::default(), context: Arc::default(), ticket: None }
     }
 }
 
@@ -2230,6 +2232,7 @@ impl OwnerPool {
                 _ => kernel.program_turn(),
             };
             let _detached = (!frame && !matches!(next, OwnerMessage::Completion(_))).then(|| entered.enter_detached());
+            let mut chain = None;
             let started = match next {
                 OwnerMessage::Continue(mut turn) => {
                     if let Some(resume) = turn.resume.take() {
@@ -2258,8 +2261,9 @@ impl OwnerPool {
                     kernel.run_called_unit(&entered, *unit, call, runner);
                     return;
                 }
-                OwnerMessage::Deliver(sent) => {
+                OwnerMessage::Deliver(mut sent) => {
                     let first = (sent.trait_name().to_string(), sent.row().to_string(), sent.event().to_string());
+                    chain = sent.ticket.take();
                     (first, entered.start_crossing(*sent))
                 }
                 OwnerMessage::Tick { trait_name, tick, rows, .. } => {
@@ -2278,7 +2282,7 @@ impl OwnerPool {
                 }
             };
             match started {
-                ((trait_name, row, event), Ok(progress)) => kernel.drive_owned(in_turn, runner, (&trait_name, &row, &event), progress),
+                ((trait_name, row, event), Ok(progress)) => kernel.drive_owned(in_turn, runner, (&trait_name, &row, &event), progress, chain),
                 ((trait_name, _, event), Err(error)) => tracing::error!(trait_name, event, error = %error, "an owner could not start a message it was sent"),
             }
         }

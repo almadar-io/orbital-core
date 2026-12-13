@@ -234,6 +234,11 @@ impl RunContext {
         RunContext { session, asker, identity, program_step, seam, ..RunContext::default() }
     }
 
+    /// This context as work of its run's delivery chain (EXEC-INBOUND-1).
+    pub(crate) fn of_chain(self, lineage: Option<Arc<super::mount_barrier::MountLineage>>) -> Self {
+        RunContext { lineage, ..self }
+    }
+
     /// This context serving the host scope `host` its run serves: a unit it calls another owner for is answered there.
     pub(crate) fn serving(self, host: Option<super::owners::HostHandle>) -> Self {
         RunContext { host, ..self }

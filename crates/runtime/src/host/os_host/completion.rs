@@ -887,8 +887,10 @@ impl DispatchScope {
             (None, Some(kernel), Some(receiver)) => Some(kernel.hold_keys(vec![(receiver.clone(), key.clone())])),
             _ => None,
         };
-        let context = Arc::new(requester.context.in_lineage(requester.lineage.clone()));
-        let requester = Arc::new(Requester { receiver, context, ..(*requester).clone() });
+        // A row's owner steps under no dispatch scope of the delivery: its ask's chain is the one its run carries.
+        let lineage = requester.lineage.clone().or_else(|| requester.context.lineage().cloned());
+        let context = Arc::new(requester.context.in_lineage(lineage.clone()));
+        let requester = Arc::new(Requester { receiver, context, lineage, ..(*requester).clone() });
         let ticket = if stream { None } else { requester.lineage.as_ref().map(|lineage| lineage.ticket()) };
         let request = held.as_ref().map_or(request, |(_, _, alone)| alone);
         let served = serving(request, &requester);
@@ -3903,6 +3905,73 @@ mod tests {
         let answer = deliver_hook(&sink, &kernel, &delivery, |_| {}, |_| {});
         assert_eq!(answer.status, 500);
         assert!(answer.body.contains("inbound-unanswered"), "{}", answer.body);
+    }
+
+    // G-CROSS-1186 (EXEC-INBOUND-1): a `per` delivery's row is work of the delivery: its own ask keeps the wait open, and
+    // what it emits once answered reaches the wait.
+    #[test]
+    fn an_answer_that_follows_a_keyed_rows_deferred_ask_reaches_the_inbound_wait() {
+        use crate::kernel::viewer_dispatch::{PostTo, ViewerDispatch};
+        let program = from_json_value(&serde_json::json!({
+            "name": "FleetApp", "inbound": ["deploy"], "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Work",
+                "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [
+                    { "name": "Desk", "linkedEntity": "Job",
+                      "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }, { "event": "ANSWERED" }],
+                      "listens": [{ "event": "BUILT", "triggers": "BUILT", "source": { "kind": "trait", "trait": "Line" } }],
+                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                          "events": [{ "key": "GO", "inbound": { "name": "deploy", "answers": "ANSWERED" } }, { "key": "BUILT" }],
+                          "transitions": [
+                              { "from": "idle", "to": "idle", "event": "GO", "effects": [["os/wait", 1, { "key": "host", "emit": { "success": "READ" } }]] },
+                              { "from": "idle", "to": "idle", "event": "READ", "effects": [["emit", "WORK", { "key": "docs" }]] },
+                              { "from": "idle", "to": "idle", "event": "BUILT", "effects": [["emit", "ANSWERED", { "status": 200, "body": "{}" }]] }] } },
+                    { "name": "Line", "linkedEntity": "Job",
+                      "emits": [{ "event": "BUILT", "scope": "external" }],
+                      "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
+                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                          { "from": "idle", "to": "idle", "event": "WORK", "effects": [["os/wait", 7, { "key": "build", "emit": { "success": "DONE" } }]] },
+                          { "from": "idle", "to": "idle", "event": "DONE", "effects": [["emit", "BUILT"]] }] } }],
+                "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Line" }] }] }]
+        }))
+        .expect("a program");
+        use crate::config::KernelConfig;
+        use orbital_core_base::effect_types::RuntimeEnvironment;
+        let config = KernelConfig { service_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::ServiceHandler>), ..KernelConfig::default() };
+        let store = Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn crate::entity_source::EntitySource>;
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
+        kernel.register_schema(program).expect("registered");
+        let (asked, keys) = std::sync::mpsc::channel::<String>();
+        let asked = Mutex::new(asked);
+        let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| match request {
+            IoRequest::Os { key: Some(key), .. } => {
+                asked.lock().send(key.clone()).expect("the test waits for the ask");
+                IoAnswer::ServiceDeferred
+            }
+            other => crate::resumable::BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(other),
+        });
+        let done: Arc<CompletionDone> = Arc::new(|_, _, _, _, _| {});
+        let sink = attach(KernelCompletionSink::new(kernel.clone(), answer, done));
+        let route = kernel.inbound_route("deploy").expect("served");
+        let wait = kernel.await_inbound(&route);
+        let started = route.clone();
+        let start: crate::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_inbound(&started, [], "", None));
+        let outcomes = kernel.program_turn().post_dispatch(ViewerDispatch::new(None, Some(wait.lineage()), start), PostTo::Viewer).wait().expect("delivered");
+        let complete = |trait_name: &str, row: &str, event: &str, key: String| {
+            let mut at = site(Some(event), None);
+            at.trait_name = trait_name.to_string();
+            at.entity_id = row.to_string();
+            let completing = sink.clone();
+            std::thread::spawn(move || completing.complete(&at, &key, Ok(exited(0.0)))).join().expect("completed");
+        };
+        let ask = || keys.recv_timeout(std::time::Duration::from_secs(5)).expect("the step deferred its ask");
+        complete("Desk", crate::process_result::RUNTIME_SINGLETON, "READ", ask());
+        let key = ask();
+        assert!(wait.lineage().open_tickets() > 0, "the row's ask holds no ticket of the delivery");
+        complete("Line", "docs", "DONE", key);
+        let answer = wait.answer(&outcomes, || false, Some(std::time::Duration::from_secs(10)));
+        assert_eq!(answer.status, 200, "{answer:?}");
     }
 
     // The answer is emitted inside the cascade of a dispatch a keyed `program/dispatch` runs (SelfSubstrate::run_as posts it in the asker's lineage), before the call completes.

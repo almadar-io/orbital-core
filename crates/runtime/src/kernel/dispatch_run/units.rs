@@ -315,7 +315,7 @@ impl crate::kernel::Turn<'_> {
         let viewerless_tick = in_flight.tick.is_some() && session.is_none();
         let asker = if in_flight.program { context.viewer() } else { context.asker().cloned() };
         let unit_asker = if program_scope || viewerless_tick { asker } else { context.asker().cloned() };
-        let scope = UnitScope { context: Arc::new(self.unit_context(session, unit_asker, context.identity().cloned(), in_flight.program || *program || viewerless_tick || context.program_step(), *program || viewerless_tick).in_step(io.step_handle().cloned()).serving(context.host().cloned()).asking_from_row(context.asker().and(context.asker_row().cloned()))) };
+        let scope = UnitScope { context: Arc::new(self.unit_context(session, unit_asker, context.identity().cloned(), in_flight.program || *program || viewerless_tick || context.program_step(), *program || viewerless_tick).in_step(io.step_handle().cloned()).serving(context.host().cloned()).asking_from_row(context.asker().and(context.asker_row().cloned())).of_chain(context.lineage().cloned())) };
         let _unit = self.enter_unit(Arc::clone(&scope.context));
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         self.schedule_point("unit-begin");
@@ -1031,6 +1031,7 @@ impl crate::kernel::Turn<'_> {
     ) {
         let (trait_name, event) = (item.trait_name.clone(), item.event.clone());
         let context = self.carrier_for_item(&scope.context, item.asker.as_ref(), item.asker_row.as_ref());
+        let ticket = context.lineage().map(|lineage| lineage.ticket());
         let sent = super::owners::SentUnit {
             item,
             at,
@@ -1038,6 +1039,7 @@ impl crate::kernel::Turn<'_> {
             steps: cascade.steps,
             memory: memory.clone(),
             context,
+            ticket,
         };
         if pool.mail(to, super::owners::OwnerMessage::Deliver(Box::new(sent))) {
             return;
@@ -1053,7 +1055,7 @@ impl crate::kernel::Turn<'_> {
     /// host, step and seam, its visits, path memory and loop counters, so the sent chain is the sender's dispatch (EXEC-SEED-1,
     /// EXEC-FIELD-3, EXEC-QUEUE-4). `run` takes the sender's context and locale.
     pub(super) fn begin_sent(&self, sent: super::owners::SentUnit, run: &mut DispatchRun) -> SeedRun {
-        let super::owners::SentUnit { item, at: _, visited, steps, memory, context } = sent;
+        let super::owners::SentUnit { item, at: _, visited, steps, memory, context, ticket: _ } = sent;
         let identity = context.identity().cloned().unwrap_or_else(|| self.starting_identity(context.asker().or(context.session_held())));
         run.context = Box::new(context.as_run(false, identity));
         run.locale = context.locale().cloned();

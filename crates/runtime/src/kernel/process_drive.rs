@@ -45,7 +45,7 @@ pub(crate) struct RouteReply {
 pub(crate) enum ReplyTo {
     /// A delivery's, a tick's or a due tick's cascade: the runner reports it, or, for a due tick a host's own pass
     /// waits on, its waiter hears it.
-    Owned { site: CallSite, event: String, waiter: Option<Box<super::owners::DueWaiter>>, due_tick: bool },
+    Owned { site: CallSite, event: String, waiter: Option<Box<super::owners::DueWaiter>>, due_tick: bool, _ticket: Option<super::mount_barrier::LineageTicket> },
     /// A store driver's pass: its call lands, parks or fails.
     StorePass(super::store_park::StoreCall),
     /// A viewer's dispatch sent to its session's owner (P5-3): its caller waits on the result.
@@ -136,7 +136,7 @@ impl Held {
     fn report(&self, kernel: Option<&RuntimeKernel>, reply: ReplyTo, result: Result<DispatchOutcomes, DispatchError>) {
         match reply {
             ReplyTo::Owned { waiter: Some(waiter), .. } => waiter.reply.send(result),
-            ReplyTo::Owned { site, event, waiter: None, due_tick } => {
+            ReplyTo::Owned { site, event, waiter: None, due_tick, .. } => {
                 let program = self.program.upgrade();
                 // A guest's due tick's cascade goes to its outbox, the one path its viewer's pass reads.
                 if let (true, Some(sink), Ok(outcomes)) = (due_tick, program.as_deref().or(kernel).and_then(RuntimeKernel::due_sink), &result) {
@@ -189,16 +189,16 @@ impl RuntimeKernel {
 
     /// A message's cascade (a delivery, a tick, a due tick), first at `(trait, row, event)`, driven as the program's own
     /// work: its keyed asks are booked as a completion's are, and the runner reports what it did.
-    pub(crate) fn drive_owned(&self, message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, first: (&str, &str, &str), progress: Progress<DispatchOutcomes>) {
-        self.drive_owned_waited(message, runner, first, progress, None, None, false);
+    pub(crate) fn drive_owned(&self, message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, first: (&str, &str, &str), progress: Progress<DispatchOutcomes>, chain: Option<super::mount_barrier::LineageTicket>) {
+        self.drive_owned_waited(message, runner, first, progress, None, None, false, chain);
     }
 
     /// A due tick's program-session firing driven on its turns; `waiter`, when a host's own pass waits on it, hears it.
     pub(crate) fn drive_due_tick(&self, message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, first: (&str, &str), progress: Progress<DispatchOutcomes>, waiter: Option<Box<super::owners::DueWaiter>>, asked_by_host: Option<u64>) {
-        self.drive_owned_waited(message, runner, (first.0, "", first.1), progress, waiter, asked_by_host, true);
+        self.drive_owned_waited(message, runner, (first.0, "", first.1), progress, waiter, asked_by_host, true, None);
     }
 
-    fn drive_owned_waited(&self, _message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, first: (&str, &str, &str), progress: Progress<DispatchOutcomes>, waiter: Option<Box<super::owners::DueWaiter>>, asked_by_host: Option<u64>, due_tick: bool) {
+    fn drive_owned_waited(&self, _message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, first: (&str, &str, &str), progress: Progress<DispatchOutcomes>, waiter: Option<Box<super::owners::DueWaiter>>, asked_by_host: Option<u64>, due_tick: bool, chain: Option<super::mount_barrier::LineageTicket>) {
         let (trait_name, row, event) = first;
         let site = CallSite {
             orbital: None,
@@ -207,7 +207,7 @@ impl RuntimeKernel {
             entity_id: if row.is_empty() { crate::process_result::RUNTIME_SINGLETON.to_string() } else { row.to_string() },
             emit: crate::resumable::CallRoutes::default(),
         };
-        let held = self.held(runner, ReplyTo::Owned { site, event: event.to_string(), waiter, due_tick }, runner.scope(AskScopeOf::Program), asked_by_host);
+        let held = self.held(runner, ReplyTo::Owned { site, event: event.to_string(), waiter, due_tick, _ticket: chain }, runner.scope(AskScopeOf::Program), asked_by_host);
         self.drive_held(runner, progress, held);
     }
 
