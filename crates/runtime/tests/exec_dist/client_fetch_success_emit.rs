@@ -304,3 +304,58 @@ fn a_leg_names_the_seeds_state_even_when_its_own_guard_rejected_locally() {
 fn control_a_guard_rejected_seed_with_no_server_work_posts_no_leg() {
     assert!(view_leg(false).is_none());
 }
+
+/// std-browse's shape: `Browse` announces SCENE `opening` in INIT (which the browser runs) and SCENE `loaded` from its
+/// fetch's success step (which only the host runs); the client `View` waits on `opening` and shows on `loaded`.
+fn scene_schema() -> OrbitalSchema {
+    from_json_value(&json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Item", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "Browse", "linkedEntity": "Item",
+                  "emits": [{ "event": "SCENE", "scope": "external" }],
+                  "stateMachine": {
+                      "states": [{ "name": "loading", "isInitial": true }, { "name": "browsing" }],
+                      "transitions": [
+                          { "from": "loading", "to": "loading", "event": "INIT", "effects": [
+                              ["emit", "SCENE", { "phase": "opening" }],
+                              ["fetch", "Item", { "emit": { "success": "Loaded", "failure": "LoadFailed" } }]
+                          ] },
+                          { "from": "loading", "to": "browsing", "event": "Loaded", "effects": [["emit", "SCENE", { "phase": "loaded" }]] }
+                      ] } },
+                { "name": "View", "linkedEntity": "Item", "dispatch": "client",
+                  "listens": [{ "event": "SCENE", "triggers": "SCENE", "source": { "kind": "trait", "trait": "Browse" } }],
+                  "stateMachine": {
+                      "states": [{ "name": "waiting", "isInitial": true }, { "name": "shown" }],
+                      "transitions": [
+                          { "from": "waiting", "to": "waiting", "event": "SCENE", "guard": ["=", "@payload.phase", "opening"] },
+                          { "from": "waiting", "to": "shown", "event": "SCENE", "guard": ["=", "@payload.phase", "loaded"] }
+                      ] } }
+            ]
+        }]
+    }))
+    .unwrap()
+}
+
+fn scene_client_after_host_answer() -> RuntimeKernel {
+    let s = server(scene_schema());
+    let outcomes = s.dispatch("Browse", None, "INIT", Value::Null).unwrap();
+    let answer = EventResponse::from_process_results(&outcomes, "Browse", "INIT");
+    let scenes = answer.emitted_events.iter().filter(|e| e.event == "SCENE").count();
+    assert_eq!(scenes, 2, "the host answers both scenes: {answer:?}");
+    let c = client(scene_schema());
+    c.remount_traits(["Browse", "View"]);
+    let dispatch = c.dispatch_with_server_leg("App", "Browse", None, "INIT", Value::Null, None).unwrap();
+    assert_eq!(state(&c, "View"), "waiting", "the browser's own INIT announced opening");
+    c.apply_server_response(&answer, &already_delivered_from(&dispatch)).unwrap();
+    c
+}
+
+#[test]
+fn twin_the_hosts_loaded_scene_reaches_the_client_view_after_the_browser_announced_opening() {
+    let c = scene_client_after_host_answer();
+    assert_eq!(state(&c, "Browse"), "browsing");
+    assert_eq!(state(&c, "View"), "shown", "the loaded scene, a step the browser never ran, is delivered");
+}
