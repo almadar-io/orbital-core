@@ -1049,10 +1049,12 @@ impl RuntimeKernel {
         let mut visited = DispatchVisits::default();
         let mut fanned: Vec<CascadeItem> = Vec::new();
         let mut host_left: Vec<String> = Vec::new();
+        // A delivered pair is the host's first copy of it, its echo; a later copy came from a step the browser never ran.
+        let mut echoes: HashSet<(String, String)> = already_delivered.clone();
         for ev in &response.emitted_events {
             let source = ev.source.clone().unwrap_or_default();
             let source_trait = source.r#trait.clone().unwrap_or_default();
-            if already_delivered.contains(&(source_trait.clone(), ev.event.clone())) {
+            if echoes.remove(&(source_trait.clone(), ev.event.clone())) {
                 continue;
             }
             let payload = ev.payload.clone().unwrap_or(Value::Null);

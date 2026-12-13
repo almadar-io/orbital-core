@@ -340,6 +340,10 @@ fn scene_schema() -> OrbitalSchema {
 }
 
 fn scene_client_after_host_answer() -> RuntimeKernel {
+    scene_client_and_steps().0
+}
+
+fn scene_client_and_steps() -> (RuntimeKernel, Vec<(String, orbital_core_runtime::ProcessEventResult)>) {
     let s = server(scene_schema());
     let outcomes = s.dispatch("Browse", None, "INIT", Value::Null).unwrap();
     let answer = EventResponse::from_process_results(&outcomes, "Browse", "INIT");
@@ -349,8 +353,15 @@ fn scene_client_after_host_answer() -> RuntimeKernel {
     c.remount_traits(["Browse", "View"]);
     let dispatch = c.dispatch_with_server_leg("App", "Browse", None, "INIT", Value::Null, None).unwrap();
     assert_eq!(state(&c, "View"), "waiting", "the browser's own INIT announced opening");
-    c.apply_server_response(&answer, &already_delivered_from(&dispatch)).unwrap();
-    c
+    let steps = c.apply_server_response(&answer, &already_delivered_from(&dispatch)).unwrap();
+    (c, steps)
+}
+
+#[test]
+fn control_the_hosts_echo_of_the_opening_scene_the_browser_announced_is_not_run_again() {
+    let (_, steps) = scene_client_and_steps();
+    let view_steps: Vec<_> = steps.iter().filter(|(t, _)| t == "View").collect();
+    assert_eq!(view_steps.len(), 1, "View runs only the loaded scene, not the opening echo: {steps:?}");
 }
 
 #[test]
