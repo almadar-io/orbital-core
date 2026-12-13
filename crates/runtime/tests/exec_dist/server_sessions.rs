@@ -974,3 +974,23 @@ fn g_cross_632_a_server_dropped_with_a_dispatch_parked_on_the_host_frees_its_ker
 fn g_cross_632_control_a_server_dropped_with_nothing_parked_frees_its_kernel() {
     assert!(!store_outlives_a_server_dropped(false));
 }
+
+/// K4 (G-ORBITAL-CORE-081): an ended mark is bounded by the host's expiry and the revive holds inside it. A mount inside the
+/// window revives with the carried copy; once the expiry prunes the mark, the same mount sets the session up fresh.
+#[test]
+fn k4_a_mount_inside_the_ended_expiry_revives_and_one_past_it_sets_the_session_up_fresh() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    for client in ["tab-a", "tab-b"] {
+        mount_session(&server, "Main", client);
+        let stream = server.open_session_stream(client);
+        done(server.start("Main", request("SET", client, Some("app"))).unwrap());
+        server.close_session_stream(stream);
+        assert!(server.kernel().session_ended(client), "{client} ended with its stream");
+    }
+    done(server.start("Main", mount("tab-a", Some("kept"))).unwrap());
+    assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-a", None)).unwrap())), json!("kept"), "the mount inside the window did not revive");
+    server.kernel().set_ended_session_expiry(Some(std::time::Duration::ZERO));
+    assert!(!server.kernel().session_ended("tab-b"), "the expiry did not prune the ended mark");
+    done(server.start("Main", mount("tab-b", Some("kept"))).unwrap());
+    assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-b", None)).unwrap())), json!("fresh"), "a mount past the expiry revived a pruned session");
+}
