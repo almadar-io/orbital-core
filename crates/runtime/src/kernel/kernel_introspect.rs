@@ -1263,7 +1263,10 @@ impl RuntimeKernel {
         counted.push(("blockedInPlaceWaits", super::scheduler::SCHEDULER_BLOCKS.load(std::sync::atomic::Ordering::Relaxed)));
         match self.entity_source.count() {
             Ok(rows) => counted.push(("rows", rows)),
-            Err(error) => tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, %error, "the store could not count its rows"),
+            Err(error) => {
+                tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, %error, "the store could not count its rows");
+                counted.push(("rowsUncounted", 1));
+            }
         }
         #[cfg(feature = "wire-drivers")]
         {

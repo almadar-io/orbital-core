@@ -556,8 +556,6 @@ impl DueTicks {
         *self.book.lock().open.entry(tick.clone()).or_default() += 1;
     }
 
-    /// A chain of `firing`'s message ended: it goes on as the rest `rest` names, or it ended, and with its last chain the
-    /// tick may be sent again.
     /// Book `tick` open for a host that hands it to another kernel to run: false while its last firing is still open.
     fn hand_out(&self, tick: (String, String)) -> bool {
         let mut book = self.book.lock();
@@ -573,6 +571,8 @@ impl DueTicks {
         self.book.lock().open.remove(tick);
     }
 
+    /// A chain of `firing`'s message ended: it goes on as the rest `rest` names, or it ended, and with its last chain the
+    /// tick may be sent again.
     fn ended(&self, firing: Option<Firing>, rest: Option<u64>) -> bool {
         let Some(Firing { tick, resumed, part }) = firing else { return false };
         let mut book = self.book.lock();
