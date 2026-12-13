@@ -522,11 +522,12 @@ pub(super) fn recv_later(args: &[Value], key: &str, site: &CallSite, host: &OsHo
             .map_err(|e| later_error(op, e, key));
         }
     }
+    let start = turn.start();
     Completions::spawn_later_keeping(
         &host.handles.completions,
         key,
         site,
-        |job| super::workers::Workers::shared().submit(job),
+        move |job| start.submit(job),
         move |_| {
             turn.wait();
             let (outcome, bytes) = recv_from(&net, id, stream, want);
@@ -621,11 +622,12 @@ pub(super) fn recvfrom_later(args: &[Value], key: &str, site: &CallSite, host: &
     let socket = datagram_of(&host.handles.net.socks, id, op)?;
     let (net, kept_net) = (host.handles.net.clone(), host.handles.net.clone());
     let turn = net.reads.ticket(id);
+    let start = turn.start();
     Completions::spawn_later_keeping(
         &host.handles.completions,
         key,
         site,
-        |job| super::workers::Workers::shared().submit(job),
+        move |job| start.submit(job),
         move |_| {
             turn.wait();
             let (outcome, datagram) = recvfrom_from(&net, id, socket, want);

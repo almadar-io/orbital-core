@@ -845,11 +845,12 @@ fn route_stdin<R: Read + Send + 'static>(
     if site.emit.on_message.is_none() {
         let (held, keep) = (process.stdin_kept.clone(), process.stdin_kept.clone());
         let turn = process.stdin_reads.ticket(STDIN_LINE);
+        let start = turn.start();
         return super::completion::Completions::spawn_later_keeping(
             completions,
             key,
             site,
-            |job| super::workers::Workers::shared().submit(job),
+            move |job| start.submit(job),
             move |_| {
                 turn.wait();
                 let (outcome, bytes) = read_kept_or(&held, count, &mut reader);
