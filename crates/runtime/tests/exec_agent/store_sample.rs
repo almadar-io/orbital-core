@@ -27,7 +27,7 @@ fn kernel() -> Arc<RuntimeKernel> {
         "orbitals": [
             { "name": "Notes",
               "entity": { "name": "Note", "persistence": "persistent", "read_policy": ["!=", "@user.id", ""],
-                  "fields": [{ "name": "id", "type": "string" }, { "name": "due", "type": "string" }] },
+                  "fields": [{ "name": "id", "type": "string" }, { "name": "due", "type": "string" }, { "name": "rank", "type": "number" }] },
               "traits": [{ "name": "NoteList", "linkedEntity": "Note",
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }] },
             { "name": "Probe",
@@ -46,7 +46,7 @@ fn kernel() -> Arc<RuntimeKernel> {
     let cache = Arc::new(InMemoryEntityCache::new());
     for row in [
         json!({ "id": "n1", "due": "2026-12-01" }),
-        json!({ "id": "n2", "due": 7 }),
+        json!({ "id": "n2", "due": 7, "rank": "first" }),
         json!({ "id": "n3", "due": "later" }),
     ] {
         cache.write("Note", row["id"].as_str().unwrap(), &as_value(&row)).unwrap();
@@ -75,9 +75,11 @@ fn a_program_step_reads_raw_bounded_cells_whatever_their_stored_shape() {
     assert!(cells.iter().all(|cell| cell["entity"] == "Note"), "{state}");
     assert!(cells.iter().any(|cell| cell["field"] == "due" && cell["value"] == 7.0), "a number in a string field is read, not refused: {state}");
     let misfits = state["got"]["misfits"].as_array().cloned().unwrap_or_default();
-    assert_eq!(misfits.len(), 1, "the kernel names the one row its declaration does not fit: {state}");
-    assert_eq!(misfits[0]["id"], "n2", "{state}");
-    assert!(misfits[0]["reason"].as_str().is_some_and(|reason| reason.contains("Note")), "{state}");
+    assert_eq!(misfits.len(), 2, "the kernel names every field of the one row its declaration does not fit: {state}");
+    assert!(misfits.iter().all(|misfit| misfit["id"] == "n2"), "{state}");
+    let fields: Vec<&str> = misfits.iter().filter_map(|misfit| misfit["field"].as_str()).collect();
+    assert_eq!(fields, ["due", "rank"], "{state}");
+    assert!(misfits[0]["reason"].as_str().is_some_and(|reason| reason.contains("Note.due")), "{state}");
     assert!(cells.iter().any(|cell| cell["field"] == "missing" && cell["value"].is_null()), "a field a row lacks reads null: {state}");
 }
 

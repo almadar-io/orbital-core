@@ -774,15 +774,16 @@ pub fn store_sample_target(args: &[Value], readable: &[String]) -> Result<StoreS
     Ok(StoreSample { entity: name, fields, limit })
 }
 
-/// A sampled row the program's declaration does not fit: its entity, its id and the kernel's reason.
+/// One field of a sampled row the program's declaration does not fit: the row's id, the field and the kernel's reason.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SampleMisfit {
     pub id: String,
+    pub field: String,
     pub reason: String,
 }
 
 /// `store/sample`'s result: one cell `{ entity, field, value }` per requested field of each sampled row (a field the row lacks a
-/// null value), and `misfits`, `{ entity, id, reason }` for each sampled row the declaration does not fit.
+/// null value), and `misfits`, `{ entity, id, field, reason }` for each field of a sampled row the declaration does not fit.
 pub fn store_sample_result(sample: &StoreSample, rows: &[Value], misfits: &[SampleMisfit]) -> Value {
     let mut cells = Vec::new();
     for row in rows {
@@ -796,7 +797,7 @@ pub fn store_sample_result(sample: &StoreSample, rows: &[Value], misfits: &[Samp
     }
     let misfits: Vec<Value> = misfits
         .iter()
-        .map(|misfit| object([("entity", text(&sample.entity)), ("id", text(&misfit.id)), ("reason", text(&misfit.reason))]))
+        .map(|misfit| object([("entity", text(&sample.entity)), ("id", text(&misfit.id)), ("field", text(&misfit.field)), ("reason", text(&misfit.reason))]))
         .collect();
     object([("cells", Value::array(cells)), ("misfits", Value::array(misfits))])
 }
@@ -1143,14 +1144,14 @@ mod tests {
         let sample = store_sample_target(&[request], &readable).unwrap();
         assert_eq!(sample, StoreSample { entity: "Task".into(), fields: vec!["due".into(), "gone".into()], limit: 2 });
         let rows = [value(serde_json::json!({ "id": "t1", "due": 7 }))];
-        let misfit = SampleMisfit { id: "t1".into(), reason: "Task.due is a number".into() };
+        let misfit = SampleMisfit { id: "t1".into(), field: "due".into(), reason: "Task.due is a number".into() };
         let answer = norm(crate::json_value::value_to_json(&store_sample_result(&sample, &rows, &[misfit])));
         assert_eq!(
             answer,
             serde_json::json!({ "cells": [
                 { "entity": "Task", "field": "due", "value": 7 },
                 { "entity": "Task", "field": "gone", "value": null }
-            ], "misfits": [{ "entity": "Task", "id": "t1", "reason": "Task.due is a number" }] })
+            ], "misfits": [{ "entity": "Task", "id": "t1", "field": "due", "reason": "Task.due is a number" }] })
         );
         let clean = norm(crate::json_value::value_to_json(&store_sample_result(&sample, &rows, &[])));
         assert_eq!(clean["misfits"], serde_json::json!([]), "control: a row that fits names no misfit");

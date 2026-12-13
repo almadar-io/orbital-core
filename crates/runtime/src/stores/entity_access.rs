@@ -199,17 +199,21 @@ pub fn declared_stamps_of(fields: &[orbital_core_base::schema::FieldDefinition])
 }
 
 /// `indexes` as a store is told them: an `orderBy` stays only on a field every row holds (`id`, a required or defaulted
-/// field, a declared stamp), so a store that leaves out rows lacking the order field is never handed one; the kernel
-/// orders such a read itself (G-STD-395, EXEC-STORE-1).
+/// field), so a store that leaves out rows lacking the order field is never handed one; the kernel orders such a read
+/// itself (G-STD-395, EXEC-STORE-1). A `createdAt` or `updatedAt` stamp counts only when required with no default:
+/// rows written before it was stamped lack it.
 pub fn store_index_paths(
     fields: &[orbital_core_base::schema::FieldDefinition],
     indexes: &[orbital_core_base::schema::types::EntityIndex],
 ) -> Vec<orbital_core_base::schema::types::EntityIndex> {
     let stamps = declared_stamps_of(fields);
     let held = |name: &str| {
-        name == "id"
-            || stamps.iter().any(|(stamp, _)| stamp == name)
-            || fields.iter().any(|f| f.name.as_deref() == Some(name) && (f.required == Some(true) || f.default.is_some()))
+        let stamp = stamps.iter().any(|(stamp, _)| stamp == name);
+        let holds = |f: &orbital_core_base::schema::FieldDefinition| match stamp {
+            true => f.required == Some(true) && f.default.is_none(),
+            false => f.required == Some(true) || f.default.is_some(),
+        };
+        name == "id" || fields.iter().any(|f| f.name.as_deref() == Some(name) && holds(f))
     };
     indexes
         .iter()
@@ -1407,12 +1411,23 @@ mod tests {
     }
 
     #[test]
+    fn a_stamp_older_rows_can_lack_is_never_handed_to_the_store_as_an_order() {
+        let fields = serde_json::json!([
+            { "name": "id", "type": "string" },
+            { "name": "createdAt", "type": "string" },
+            { "name": "updatedAt", "type": "string", "default": "@now" },
+            { "name": "g", "type": "string" }
+        ]);
+        assert_eq!(order_fields(fields, &["createdAt:desc", "updatedAt"]), vec![None, None]);
+    }
+
+    #[test]
     fn control_an_index_order_on_a_field_every_row_holds_stays() {
         let fields = serde_json::json!([
             { "name": "id", "type": "string" },
             { "name": "rank", "type": "number", "required": true },
             { "name": "status", "type": "string", "default": "open" },
-            { "name": "createdAt", "type": "string" },
+            { "name": "createdAt", "type": "string", "required": true },
             { "name": "g", "type": "string" }
         ]);
         let kept = order_fields(fields, &["rank", "status:desc", "createdAt", "id"]);

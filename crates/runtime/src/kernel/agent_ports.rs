@@ -147,10 +147,11 @@ impl RuntimeKernel {
             Ok(rows) => {
                 let misfits: Vec<SampleMisfit> = rows
                     .iter()
-                    .filter_map(|row| {
-                        let reason = self.rows_misfit(&sample.entity, std::iter::once(row))?;
+                    .flat_map(|row| {
                         let id = row.get_path("id").and_then(Value::as_str).unwrap_or_default().to_string();
-                        Some(SampleMisfit { id, reason })
+                        self.row_field_misfits(&sample.entity, row)
+                            .into_iter()
+                            .map(move |(field, reason)| SampleMisfit { id: id.clone(), field, reason })
                     })
                     .collect();
                 EffectResult::executed_with_value(effect.clone(), store_sample_result(&sample, &rows, &misfits))

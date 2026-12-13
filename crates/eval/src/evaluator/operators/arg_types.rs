@@ -467,6 +467,28 @@ pub fn misfit_of_shape(value: &Value, declared: &DeclaredShape) -> Option<(Strin
     misfit_detail_of_shape(value, declared).map(|found| (found.path, found.actual))
 }
 
+/// Every top-level field of `value` that does not fit the declared record, with what it holds: the first misfit of
+/// each field. A value that is not a record checked against a record reports its one misfit under the field `""`.
+pub fn field_misfits_of_shape(value: &Value, declared: &DeclaredShape) -> Vec<(String, Misfit)> {
+    let supported = declared.version.is_none_or(|version| version == 1);
+    if let (true, OirType::Struct { fields, additional: None }, Value::Object(map)) = (supported, &declared.ty, value) {
+        return fields
+            .iter()
+            .filter_map(|field| {
+                let misfit = match map.get(&field.name) {
+                    None => field.required.then(|| Misfit::new(format!(".{}", field.name), "absent", &field.field_type)),
+                    Some(item) => first_misfit(item, &field.field_type, &declared.named).map(|mut misfit| {
+                        misfit.path = format!(".{}{}", field.name, misfit.path);
+                        misfit
+                    }),
+                }?;
+                Some((field.name.clone(), misfit))
+            })
+            .collect();
+    }
+    misfit_detail_of_shape(value, declared).map(|misfit| (String::new(), misfit)).into_iter().collect()
+}
+
 /// [`misfit_of_shape`] with the declared type at the failing path.
 pub fn misfit_detail_of_shape(value: &Value, declared: &DeclaredShape) -> Option<Misfit> {
     if declared.version.is_some_and(|version| version != 1) {

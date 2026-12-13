@@ -8,7 +8,7 @@ use super::row_query::RowWriteOutcome;
 use super::RuntimeKernel;
 use orbital_core_base::ir::types::{declared_alias_shape, entity_row_type, DeclaredShape, OirType, ShapeError};
 use orbital_core_base::value::Value;
-use orbital_core_eval::evaluator::operators::arg_types::{misfit_of_declared, misfit_of_shape};
+use orbital_core_eval::evaluator::operators::arg_types::{field_misfits_of_shape, misfit_of_declared, misfit_of_shape};
 use orbital_core_eval::evaluator::{parse_iso, IsoShape};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -79,6 +79,18 @@ impl RowCheck<'_> {
         }
     }
 
+    /// `(field, reason)` for every declared field of `row` that does not fit, so a whole-table check can count each.
+    pub(super) fn field_misfits(&self, entity_type: &str, id: &str, row: &Value) -> Vec<(String, String)> {
+        match self.shape(entity_type) {
+            Ok(Some(shape)) if !row.is_null() => field_misfits_of_shape(row, &shape)
+                .into_iter()
+                .map(|(field, misfit)| (field, misfit_text(entity_type, id, &misfit.path, misfit.actual)))
+                .collect(),
+            Ok(_) => Vec::new(),
+            Err(error) => vec![(String::new(), no_shape_misfit(entity_type, &error))],
+        }
+    }
+
     /// [`Self::misfit`] for a row about to be written. A declaration with no checkable shape (a field `orb validate`
     /// refuses as a generic type, reaching the kernel only in an unvalidated JSON program) is written unchecked, counted
     /// in `unchecked`; its rows are still refused where they are read.
@@ -143,6 +155,11 @@ impl RowCheck<'_> {
 impl RuntimeKernel {
     fn row_misfit(&self, entity_type: &str, row: &Value) -> Option<String> {
         RowCheck { program: &self.program() }.misfit(entity_type, row_id(row), row)
+    }
+
+    /// [`RowCheck::field_misfits`] over the registered program.
+    pub(crate) fn row_field_misfits(&self, entity_type: &str, row: &Value) -> Vec<(String, String)> {
+        RowCheck { program: &self.program() }.field_misfits(entity_type, row_id(row), row)
     }
 
     /// Why one of `rows` does not fit `entity_type`'s declaration, when one does not.
@@ -412,9 +429,11 @@ fn row_misfit_against(entity_type: &str, id: &str, shape: &DeclaredShape, row: &
         return None;
     }
     let (path, actual) = misfit_of_shape(row, shape)?;
-    Some(format!(
-        "store row {entity_type} {id:?} does not fit its declaration: {entity_type}{path} is {actual}"
-    ))
+    Some(misfit_text(entity_type, id, &path, actual))
+}
+
+fn misfit_text(entity_type: &str, id: &str, path: &str, actual: &str) -> String {
+    format!("store row {entity_type} {id:?} does not fit its declaration: {entity_type}{path} is {actual}")
 }
 
 #[cfg(test)]
