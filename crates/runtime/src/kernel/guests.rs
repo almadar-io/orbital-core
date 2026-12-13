@@ -186,8 +186,7 @@ impl RuntimeKernel {
 /// The programs client-role guests were opened with, by content hash: an open naming `{ digest }` resolves here, and a
 /// hash not held is refused `program-not-held` so the opener sends the program whole (G-ORBITAL-CORE-083).
 fn held_client_programs() -> &'static orbital_core_base::program_ref::HeldPrograms {
-    static HELD: std::sync::OnceLock<orbital_core_base::program_ref::HeldPrograms> = std::sync::OnceLock::new();
-    HELD.get_or_init(Default::default)
+    orbital_core_base::program_ref::held_programs()
 }
 
 type OpenedProgram = (

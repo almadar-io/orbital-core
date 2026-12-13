@@ -73,6 +73,12 @@ impl fmt::Display for ProgramRefError {
 
 impl std::error::Error for ProgramRefError {}
 
+/// The process's one table of held programs: every guest and every kernel the C ABI opens in this process resolves here.
+pub fn held_programs() -> &'static HeldPrograms {
+    static HELD: std::sync::OnceLock<HeldPrograms> = std::sync::OnceLock::new();
+    HELD.get_or_init(HeldPrograms::default)
+}
+
 /// The programs a receiver holds, by content hash: each parsed once, shared by every holder.
 #[derive(Default)]
 pub struct HeldPrograms {

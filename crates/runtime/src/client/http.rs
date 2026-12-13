@@ -268,13 +268,22 @@ impl SyncServerBridge {
         let (base, client_id, halted, bearer) = (self.base_url.clone(), client_id.to_string(), stop.clone(), self.bearer.clone());
         let since = since.map(str::to_string);
         std::thread::spawn(move || {
-            let refused = match stream_once(&base, &client_id, &bearer, since.as_deref(), &halted, &tx) {
-                Ok(()) => false,
-                Err(e) => {
-                    warn!(error = %e, "live feed: the stream could not be opened");
-                    matches!(e, BridgeError::Refused { .. })
-                }
-            };
+            let mut refused = false;
+            let gave_up = crate::os_host::supervise::supervise(
+                "live-feed",
+                || {
+                    refused = match stream_once(&base, &client_id, &bearer, since.as_deref(), &halted, &tx) {
+                        Ok(()) => false,
+                        Err(e) => {
+                            warn!(error = %e, "live feed: the stream could not be opened");
+                            matches!(e, BridgeError::Refused { .. })
+                        }
+                    };
+                    crate::os_host::supervise::Exit::Done
+                },
+                crate::os_host::supervise::host_unhealthy,
+            );
+            let _ = gave_up;
             let _ = tx.send(FeedEvent::Closed { refused });
         });
         LiveFeed { frames, stop }

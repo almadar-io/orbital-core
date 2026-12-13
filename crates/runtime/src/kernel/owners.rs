@@ -2532,13 +2532,18 @@ impl RuntimeKernel {
     /// session's outcomes answered once that dispatch ends, and the whole firing ended before this returns on the
     /// calling-thread scheduler. `lineage` is the route mount the asking work holds open while the tick runs.
     pub fn fire_due_tick(&self, trait_name: &str, tick: &str, lineage: Option<Arc<super::mount_barrier::MountLineage>>) -> (DueTickSent, Option<Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError>>) {
+        let (sent, reply) = self.post_fired_tick(trait_name, tick, lineage);
+        (sent, reply.map(super::viewer_dispatch::ViewerReply::wait))
+    }
+
+    /// [`Self::fire_due_tick`] posted, not waited for: a host fires every due tick, then waits on their replies.
+    pub fn post_fired_tick(&self, trait_name: &str, tick: &str, lineage: Option<Arc<super::mount_barrier::MountLineage>>) -> (DueTickSent, Option<super::viewer_dispatch::ViewerReply>) {
         let pool = self.owner_pool();
         let (reply, waiting) = pool.viewer_dispatches_reply_to();
         let waiter = Box::new(DueWaiter { reply, _ticket: lineage.as_ref().map(|lineage| lineage.ticket()) });
-        let sent = self.send_due_tick_waited(trait_name, tick, Some(waiter));
-        match sent {
-            DueTickSent::Sent => (sent, Some(waiting.wait())),
-            _ => (sent, None),
+        match self.send_due_tick_waited(trait_name, tick, Some(waiter)) {
+            DueTickSent::Sent => (DueTickSent::Sent, Some(waiting)),
+            sent => (sent, None),
         }
     }
 
