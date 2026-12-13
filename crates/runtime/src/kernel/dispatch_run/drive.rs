@@ -135,9 +135,14 @@ impl RuntimeKernel {
     /// even while another run's leg for one awaits the host (seeds are creates; `duplicate-id` is their no-op).
     /// A failed ensure stays registered, so the next run asks it again (EXEC-STORE-6): its entity's row asks answer the recorded failure until an ensure lands.
     pub(crate) fn pending_store_seeds(&self) -> std::collections::VecDeque<(String, StoreAsk)> {
+        let mut retries = self.ensure_retries.lock();
         self.store_seeds
             .lock()
             .iter()
+            .filter(|ask| match &ask.ensure {
+                Some(ensure) if self.io.has_index_failure(&ensure.entity_type) => retries.insert(ask.key.clone()),
+                _ => true,
+            })
             .map(|ask| {
                 (
                     ask.key.clone(),
@@ -163,6 +168,7 @@ impl RuntimeKernel {
 
 
     pub(crate) fn seed_landed(&self, ask: &StoreAsk, answer: &IoAnswer, origin: &str) {
+        self.ensure_retries.lock().remove(origin);
         if let Some(ensure) = &ask.ensure {
             match answer {
                 IoAnswer::Wrote(Err(message)) => {
@@ -810,6 +816,7 @@ impl crate::kernel::Turn<'_> {
             }
             Err(message) => {
                 tracing::warn!(driver = %ask.driver, %message, "kernel: store seed not sent");
+                self.ensure_retries.lock().remove(&origin);
                 if let Some(ensure) = &ask.ensure {
                     self.io.set_index_failure(
                         &ensure.entity_type,
@@ -926,5 +933,42 @@ impl crate::kernel::Turn<'_> {
     /// The frame of store ask `key` ends: no step reads it as the ask's any more, and what it held goes (EXEC-STORE-4).
     pub(crate) fn end_store_call(&self, key: &str) {
         self.exit_store_call(key);
+    }
+}
+
+#[cfg(test)]
+mod ensure_retry_tests {
+    use crate::resumable::{EnsureIndexes, IoAnswer, IoRequest, StoreAsk};
+
+    fn kernel() -> std::sync::Arc<crate::kernel::RuntimeKernel> {
+        crate::kernel::RuntimeKernel::new(
+            orbital_core_base::effect_types::RuntimeEnvironment::Server,
+            std::sync::Arc::new(crate::entity_source::InMemoryEntityCache::new()),
+            crate::config::KernelConfig::default(),
+        )
+    }
+
+    fn ensure(key: &str) -> StoreAsk {
+        StoreAsk {
+            driver: "Rows".into(),
+            key: key.into(),
+            request: IoRequest::ListRows { entity_type: "Ticket".into(), collection: "Ticket".into(), limit: None },
+            ensure: Some(EnsureIndexes { entity_type: "Ticket".into(), indexes: Vec::new(), fields: Vec::new() }),
+        }
+    }
+
+    #[test]
+    fn a_failed_ensure_is_asked_again_only_once_its_retry_in_flight_lands() {
+        let kernel = kernel();
+        kernel.store_seeds.lock().push_back(ensure("seed-1"));
+        assert_eq!(kernel.pending_store_seeds().len(), 1, "control: an ensure that has not failed goes with every run");
+        assert_eq!(kernel.pending_store_seeds().len(), 1, "control: an ensure that has not failed goes with every run");
+        kernel.io.set_index_failure("Ticket", Some("cannot connect".into()));
+        let retry = kernel.pending_store_seeds();
+        assert_eq!(retry.len(), 1, "the next run asks a failed ensure again");
+        assert!(kernel.pending_store_seeds().is_empty(), "a second run while that retry is in flight does not ask it again");
+        let (origin, ask) = retry.into_iter().next().expect("retry");
+        kernel.seed_landed(&ask, &IoAnswer::Wrote(Err("cannot connect".into())), &origin);
+        assert_eq!(kernel.pending_store_seeds().len(), 1, "once the retry lands, the next run asks it again (EXEC-STORE-6)");
     }
 }

@@ -472,6 +472,10 @@ impl IoPort {
         };
     }
 
+    pub(crate) fn has_index_failure(&self, entity_type: &str) -> bool {
+        self.index_failures.read().contains_key(entity_type)
+    }
+
     pub(crate) fn next_store_key(&self) -> String {
         format!("store-{}", self.store_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
     }

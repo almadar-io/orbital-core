@@ -549,6 +549,9 @@ pub struct RuntimeKernel {
     /// first step (EXEC-STORE-6).
     pub(crate) store_seeds:
         Arc<orbital_core_base::sync::Mutex<std::collections::VecDeque<crate::resumable::StoreAsk>>>,
+    /// The registered ensures that already failed and have a retry in flight: a run does not ask one again until that
+    /// retry lands, so a store that does not answer holds one worker per entity, not one per request (G-ORBITAL-CORE-366).
+    pub(crate) ensure_retries: Arc<orbital_core_base::sync::Mutex<std::collections::HashSet<String>>>,
     /// The store asks in flight as calls by reference, and the reads an identical read shares (EXEC-STORE-4, -7).
     pub(crate) store_calls: crate::kernel::store_park::StoreCalls,
     /// The order the kernel recorded its deferred asks in.
@@ -919,6 +922,7 @@ impl RuntimeKernel {
             deliveries: Arc::default(),
             lazy: Arc::default(),
             store_seeds: Arc::default(),
+            ensure_retries: Arc::default(),
             store_calls,
             presentation: Presentation {
                 theme_mode: Arc::default(),
