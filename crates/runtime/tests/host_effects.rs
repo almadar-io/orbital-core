@@ -4680,3 +4680,81 @@ fn a_bare_host_answers_cancel_call_as_cancelled() {
     let call = orbital_core_runtime::resumable::answer_ports(None, &IoRequest::Clock);
     assert!(matches!(call, IoAnswer::Clock(Ok(_))), "control: a port ask keeps its own answer: {call:?}");
 }
+
+#[test]
+fn a_config_env_value_resolves_from_the_hosts_env_and_an_unset_name_refuses_the_open() {
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+    use orbital_core_base::os_grants::{EnvSnapshot, OsAnchors};
+    use std::sync::Arc;
+    use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
+    use orbital_core_runtime::kernel::KernelError;
+    use orbital_core_runtime::config::KernelConfig;
+    use orbital_core_runtime::kernel::RuntimeKernel;
+    let program = || {
+        from_json_value::<OrbitalSchema>(&json!({
+            "name": "App",
+            "osGrants": { "env": ["S3_DATA_DIR"] },
+            "typeContractVersion": 1, "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Host", "linkedEntity": "Job",
+                    "config": { "dir": { "type": "string", "default": { "$env": "S3_DATA_DIR" } } },
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }]
+            }]
+        }))
+        .unwrap()
+    };
+    let kernel_with = |env: &[(&str, &str)]| {
+        let kernel = RuntimeKernel::new(
+            RuntimeEnvironment::Server,
+            Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+            KernelConfig::default(),
+        );
+        kernel.set_os_anchors(OsAnchors { env: EnvSnapshot::from_pairs(env.iter().map(|(k, v)| (k.to_string(), v.to_string()))), ..OsAnchors::default() });
+        kernel
+    };
+    let opened = kernel_with(&[("S3_DATA_DIR", "/data")]);
+    opened.register_schema(program()).expect("a set variable opens");
+    let registered = opened.registered_schema("App").expect("registered");
+    let orbital_core_base::schema::types::TraitReference::Inline(host) = &registered.orbitals[0].traits[0] else { panic!("inline trait") };
+    assert_eq!(host.config.as_ref().unwrap()["dir"].default.as_ref().and_then(|v| v.as_str()), Some("/data"));
+    match kernel_with(&[]).register_schema(program()) {
+        Err(KernelError::ConfigEnv(finding)) => {
+            assert_eq!((finding.code, finding.knob.as_str(), finding.variable.as_str()), ("ORB_CONFIG_ENV_UNSET", "dir", "S3_DATA_DIR"));
+        }
+        other => panic!("expected the unset refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_config_env_value_read_in_a_trait_body_carries_the_resolved_string() {
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+    use orbital_core_base::os_grants::{EnvSnapshot, OsAnchors};
+    use orbital_core_runtime::config::KernelConfig;
+    use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
+    use orbital_core_runtime::kernel::RuntimeKernel;
+    use std::sync::Arc;
+    let program = from_json_value::<OrbitalSchema>(&json!({
+        "name": "App",
+        "osGrants": { "env": ["S3_DATA_DIR"] },
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Host", "linkedEntity": "Job",
+                "config": { "dir": { "type": "string", "default": { "$env": "S3_DATA_DIR" } } },
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                    "events": [{ "key": "GO", "name": "Go" }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "GO",
+                        "guard": ["eq", { "$env": "S3_DATA_DIR" }, "x"],
+                        "effects": [["log", { "$env": "S3_DATA_DIR" }]] }] } }]
+        }]
+    }))
+    .unwrap();
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+    kernel.set_os_anchors(OsAnchors { env: EnvSnapshot::from_pairs([("S3_DATA_DIR".to_string(), "/data".to_string())]), ..OsAnchors::default() });
+    kernel.register_schema(program).expect("a set variable opens");
+    let registered = kernel.registered_schema("App").expect("registered");
+    let orbital_core_base::schema::types::TraitReference::Inline(host) = &registered.orbitals[0].traits[0] else { panic!("inline trait") };
+    let text = serde_json::to_string(&**host).unwrap();
+    assert!(!text.contains("$env") && text.contains("\"/data\""), "{text}");
+}

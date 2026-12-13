@@ -31,6 +31,8 @@ pub const ROW: &str = "@__row";
 pub const INIT: &str = "@__init";
 /// Another trait's `@entity`, for a write that is not the proposition's own trait.
 pub const OTHER: &str = "@__other";
+/// Another trait's config knobs, for a write that is not the proposition's own trait.
+pub const OTHER_CONFIG: &str = "@__otherconfig";
 /// A value the program reads from a row it fetched.
 pub const FETCHED: &str = "@__fetched";
 /// The row a write to a run-time-chosen entity stores: every declared field free, of its declared sort.

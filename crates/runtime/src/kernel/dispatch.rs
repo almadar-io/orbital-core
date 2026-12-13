@@ -70,10 +70,62 @@ impl RuntimeKernel {
                 continue;
             };
             failures.extend(self.payload_failures(trait_name, event, schema, payload));
+            if failures.is_empty() {
+                if let Some(broken) = self.row_invariant_rejection(trait_name, event, schema, payload) {
+                    drop(definitions);
+                    return Some(broken);
+                }
+            }
         }
         drop(definitions);
         (!failures.is_empty())
             .then(|| crate::payload_validation::format_payload_failures(&failures))
+    }
+
+    /// `ORB_PAYLOAD_ROW_INVARIANT`: a payload field typed as an entity carries a row, and the row must satisfy that
+    /// entity's `@invariant`s at intake (G-ORB-377), judged by the evaluator the guards use.
+    fn row_invariant_rejection(
+        &self,
+        trait_name: &str,
+        event: &str,
+        schema: &[orbital_core_base::schema::types::PayloadField],
+        payload: &Value,
+    ) -> Option<String> {
+        use orbital_core_eval::evaluator::{context::BindingContextBuilder, Evaluator};
+        let program = self.program();
+        let fields = payload.as_object()?;
+        for field in schema {
+            let (entity, listed) = match field.field_type.strip_prefix('[').and_then(|inner| inner.strip_suffix(']')) {
+                Some(inner) => (inner, true),
+                None => (field.field_type.as_str(), false),
+            };
+            let Some(invariants) = program.entity_definitions.get(entity).and_then(|def| def.invariants.as_ref()) else {
+                continue;
+            };
+            let Some(value) = fields.get(&field.name) else { continue };
+            let rows: Vec<(String, &Value)> = match (listed, value.as_array()) {
+                (true, Some(items)) => items.iter().enumerate().map(|(i, item)| (format!("{}[{i}]", field.name), item)).collect(),
+                (true, None) => continue,
+                (false, _) => vec![(field.name.clone(), value)],
+            };
+            let evaluator = Evaluator::new();
+            for (at, row) in rows {
+            if row.as_object().is_none() { continue; }
+            let ctx = BindingContextBuilder::new().entity(row.clone()).build();
+            for invariant in invariants {
+                let shown = orbital_core_base::schema::format_sexpr(invariant);
+                let held = matches!(evaluator.evaluate(invariant, &ctx), Ok(Value::Bool(true)));
+                if !held {
+                    let message = format!(
+                        "ORB_PAYLOAD_ROW_INVARIANT: event '{event}' of {trait_name}: field '{at}' is a {entity} row that breaks its invariant `{shown}`"
+                    );
+                    tracing::warn!("{message}");
+                    return Some(message);
+                }
+            }
+            }
+        }
+        None
     }
 
     /// The refusal text when an emit `result` made contradicts the emitting trait's declaration of that emit: each emit

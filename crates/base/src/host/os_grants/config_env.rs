@@ -1,0 +1,143 @@
+//! `env NAME` as a config value (`{"$env": "NAME"}` in the IR): it is allowed on a string knob of a program that holds
+//! the `env:` grant for NAME, and the kernel replaces it with the variable's value when the program is opened.
+
+use super::EnvSnapshot;
+use crate::schema::{OrbitalSchema, SExpression, TraitReference};
+
+#[cfg(not(feature = "std"))]
+use std::prelude::v1::*;
+
+pub const CONFIG_ENV_KEY: &str = "$env";
+pub const CONFIG_ENV_UNGRANTED: &str = "ORB_CONFIG_ENV_UNGRANTED";
+pub const CONFIG_ENV_UNSET: &str = "ORB_CONFIG_ENV_UNSET";
+pub const CONFIG_ENV_UNRESOLVED: &str = "ORB_CONFIG_ENV_UNRESOLVED";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigEnvFinding {
+    pub code: &'static str,
+    pub orbital: String,
+    pub trait_name: String,
+    pub knob: String,
+    pub variable: String,
+}
+
+impl core::fmt::Display for ConfigEnvFinding {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let why = match self.code {
+            CONFIG_ENV_UNGRANTED => "the program holds no env: grant for the variable",
+            CONFIG_ENV_UNRESOLVED => "the trait could not be read back after resolving",
+            _ => "the variable is unset",
+        };
+        write!(
+            f,
+            "{}: knob {} of trait {} in orbital {} reads env {}: {why}",
+            self.code, self.knob, self.trait_name, self.orbital, self.variable
+        )
+    }
+}
+
+/// The variable a value names, when the value is exactly `{"$env": "NAME"}`.
+pub fn is_env_value(value: &SExpression) -> Option<&str> {
+    let object = value.as_object()?;
+    if object.len() != 1 {
+        return None;
+    }
+    object.get(CONFIG_ENV_KEY)?.as_str()
+}
+
+/// `ORB_CONFIG_ENV_UNGRANTED` findings of a finished program.
+pub fn config_env_findings(schema: &OrbitalSchema) -> Vec<ConfigEnvFinding> {
+    let mut out = Vec::new();
+    for orbital in &schema.orbitals {
+        let grants = schema.orbital_os_grants(orbital);
+        for trait_ref in &orbital.traits {
+            let TraitReference::Inline(trait_def) = trait_ref else {
+                continue;
+            };
+            for (knob, field) in trait_def.config.iter().flatten() {
+                let Some(variable) = field.default.as_ref().and_then(is_env_value) else {
+                    continue;
+                };
+                let finding = |code| ConfigEnvFinding {
+                    code,
+                    orbital: orbital.name.clone(),
+                    trait_name: trait_def.name.clone(),
+                    knob: knob.clone(),
+                    variable: variable.to_string(),
+                };
+                if !grants.env.iter().any(|granted| granted == variable) {
+                    out.push(finding(CONFIG_ENV_UNGRANTED));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Check `schema`, then replace every `{"$env": NAME}` config value with NAME's value in `env`; the first finding
+/// refuses, an unset NAME as `ORB_CONFIG_ENV_UNSET`. Nothing is defaulted.
+pub fn resolve_config_env(schema: &mut OrbitalSchema, env: &EnvSnapshot) -> Result<(), ConfigEnvFinding> {
+    if let Some(first) = config_env_findings(schema).into_iter().next() {
+        return Err(first);
+    }
+    for orbital in &mut schema.orbitals {
+        for trait_ref in &mut orbital.traits {
+            let TraitReference::Inline(trait_def) = trait_ref else {
+                continue;
+            };
+            let unresolved = |error: serde_json::Error| ConfigEnvFinding { code: CONFIG_ENV_UNRESOLVED, orbital: orbital.name.clone(), trait_name: trait_def.name.clone(), knob: String::new(), variable: error.to_string() };
+            let body: SExpression = serde_json::to_value(&**trait_def).and_then(serde_json::from_value).map_err(unresolved)?;
+            match resolve_body(&body, env) {
+                Ok(None) => {}
+                Ok(Some(resolved)) => {
+                    let rebuilt = serde_json::to_value(&resolved).and_then(serde_json::from_value).map_err(unresolved)?;
+                    *std::sync::Arc::make_mut(trait_def) = rebuilt;
+                }
+                Err(variable) => {
+                    let knob = trait_def
+                        .config
+                        .iter()
+                        .flatten()
+                        .find(|(_, field)| field.default.as_ref().and_then(is_env_value) == Some(variable.as_str()))
+                        .map(|(knob, _)| knob.clone())
+                        .unwrap_or_default();
+                    return Err(ConfigEnvFinding { code: CONFIG_ENV_UNSET, orbital: orbital.name.clone(), trait_name: trait_def.name.clone(), knob, variable });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `expr` with every `{"$env": NAME}` inside it replaced by NAME's value; `None` when it holds none, the unset
+/// name when one is missing.
+fn resolve_body(expr: &SExpression, env: &EnvSnapshot) -> Result<Option<SExpression>, String> {
+    if let Some(variable) = is_env_value(expr) {
+        return match env.get(variable) {
+            Some(value) => Ok(Some(SExpression::string(value.to_string()))),
+            None => Err(variable.to_string()),
+        };
+    }
+    match expr {
+        SExpression::Array(items) => {
+            let mut out: Option<Vec<SExpression>> = None;
+            for (index, item) in items.iter().enumerate() {
+                if let Some(changed) = resolve_body(item, env)? {
+                    out.get_or_insert_with(|| items.iter().cloned().collect())[index] = changed;
+                }
+            }
+            Ok(out.map(|items| SExpression::Array(items.into())))
+        }
+        SExpression::Object(fields) => {
+            let mut out = None;
+            for (key, value) in fields.iter() {
+                if let Some(changed) = resolve_body(value, env)? {
+                    let object: &mut crate::schema::sexpr::SObject = out.get_or_insert_with(|| (**fields).clone());
+                    object.insert(key.clone(), changed);
+                }
+            }
+            Ok(out.map(|fields| SExpression::Object(fields.into())))
+        }
+        _ => Ok(None),
+    }
+}

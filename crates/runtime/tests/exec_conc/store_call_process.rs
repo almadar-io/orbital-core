@@ -369,6 +369,17 @@ fn control_a_store_asks_frame_is_open_and_holds_its_drivers_instance_while_the_d
 }
 
 #[test]
+fn a_store_call_with_a_live_asker_following_it_is_not_ended_until_the_asker_settles() {
+    let served = served();
+    let asker = look_on_a_thread(&served, "tab-a");
+    let asked = deferred_for(&served, &frame(0));
+    assert_eq!(table(&served, "storeAskFrames"), 1, "the store call ended while its asker waited");
+    complete_on_a_thread(&served, asked).join().unwrap();
+    assert_eq!(asker.recv_timeout(BOUND).expect("the asker ended"), Ok(Some("seen".to_string())));
+    until("the store call ended once its asker settled", || table(&served, "storeAskFrames") == 0);
+}
+
+#[test]
 fn a_frame_exit_drops_its_record_and_its_deferred_asks_with_no_scan() {
     let served = served();
     // One picking thread runs every mailbox, so the order of the turns below no longer depends on the load of the machine.

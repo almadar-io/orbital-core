@@ -104,6 +104,15 @@ impl RuntimeKernel {
     }
 
     fn register_program(&self, schema: OrbitalSchema, file: &str, replace: bool) -> Result<(), KernelError> {
+        // A kernel a host runs resolves `env` config values from its anchors; one only read for facts keeps them.
+        #[cfg(feature = "std")]
+        let schema = {
+            let mut schema = schema;
+            if self.anchors_placed() {
+                orbital_core_base::os_grants::resolve_config_env(&mut schema, &self.os_anchors().env).map_err(KernelError::ConfigEnv)?;
+            }
+            schema
+        };
         let orbitals: Vec<String> = schema.orbitals.iter().map(|orbital| orbital.name.clone()).collect();
         let schema_name = schema.name.clone();
         self.build_program(|next, loaded| self.register_schema_body(next, schema, file, replace, loaded).map(|()| true))?;

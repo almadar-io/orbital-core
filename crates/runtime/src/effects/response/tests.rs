@@ -625,8 +625,8 @@ fn server_effect_kind_is_kebab_case() {
 #[test]
 fn server_effect_kind_is_spelled_like_the_effect_head() {
     assert_eq!(
-        serde_json::to_value(ServerEffectKind::FetchStream).unwrap(),
-        serde_json::json!("fetch-stream")
+        serde_json::to_value(ServerEffectKind::Persist).unwrap(),
+        serde_json::json!("persist")
     );
     assert!(from_json_value::<ServerEffectKind>(&(serde_json::json!("swap"))).is_err());
 }

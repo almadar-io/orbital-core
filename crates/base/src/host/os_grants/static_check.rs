@@ -27,6 +27,7 @@ pub enum OsGrantFindingCode {
     TargetNotStatic,
     ShaderInvalid,
     BindingMismatch,
+    ConfigEnvUngranted,
 }
 
 /// One finding. `entry` is what the call needs (`missing`), the granted entry (`unused`) or the problem
@@ -1476,10 +1477,33 @@ pub fn os_grant_findings(schema: &OrbitalSchema, pass: OsGrantPass) -> Result<Ve
         #[cfg(feature = "wgsl")]
         OsGrantPass::Final => {
             let mut found = finished(schema)?;
+            found.extend(config_env_os_findings(schema));
             found.extend(super::gpu_bindings::binding_mismatches(schema)?);
             Ok(found)
         }
         #[cfg(not(feature = "wgsl"))]
-        OsGrantPass::Final => finished(schema),
+        OsGrantPass::Final => {
+            let mut found = finished(schema)?;
+            found.extend(config_env_os_findings(schema));
+            Ok(found)
+        }
     }
+}
+
+fn config_env_os_findings(schema: &OrbitalSchema) -> Vec<OsGrantFinding> {
+    super::config_env_findings(schema)
+        .into_iter()
+        .map(|f| OsGrantFinding {
+            code: OsGrantFindingCode::ConfigEnvUngranted,
+            orbital: Some(f.orbital.clone()),
+            call: None,
+            entry: Some(format!("knob {} of trait {} reads env {}", f.knob, f.trait_name, f.variable)),
+            site: format!("{}.{}.config.{}", f.orbital, f.trait_name, f.knob),
+            grant: None,
+            app: None,
+            argument: None,
+            via: None,
+            bounded: None,
+        })
+        .collect()
 }

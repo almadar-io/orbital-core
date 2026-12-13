@@ -201,32 +201,6 @@ impl PrettyPrinter {
                 self.write_expr(variable);
                 self.write(")");
             }
-            OirEffect::FetchStream {
-                entity_type,
-                id,
-                filter,
-                ..
-            } => {
-                self.write(&format!("fetch-stream({}", entity_type));
-                if let Some(id_expr) = id {
-                    self.write(", id=");
-                    self.write_expr(id_expr);
-                }
-                if let Some(filter_expr) = filter {
-                    self.write(", filter=");
-                    self.write_expr(filter_expr);
-                }
-                self.write(")");
-            }
-            OirEffect::SendServer { event, payload } => {
-                self.write("send-server(event=");
-                self.write_expr(event);
-                if let Some(p) = payload {
-                    self.write(", payload=");
-                    self.write_expr(p);
-                }
-                self.write(")");
-            }
             OirEffect::BrowserOpenFilePicker { options, .. } => {
                 self.write("browser/open-file-picker(");
                 if let Some(o) = options {

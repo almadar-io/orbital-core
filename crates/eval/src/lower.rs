@@ -344,6 +344,9 @@ impl NodeLowerer {
                 Ok(OirExpr::array(items))
             }
             SExpression::Object(obj) => {
+                if let Some(variable) = orbital_core_base::os_grants::is_env_value(sexpr) {
+                    return Ok(OirExpr::string(variable));
+                }
                 let mut fields = orbital_core_base::ir::expr::OirFields::default();
                 for (key, value) in obj.iter() {
                     fields.insert(key.to_string(), self.resolve_sexpr(value)?);
@@ -461,8 +464,6 @@ impl NodeLowerer {
             "emit" => self.resolve_emit_effect(args),
             "persist" => self.resolve_persist_effect(args),
             "fetch" => self.resolve_fetch_effect(args),
-            "fetch-stream" => self.resolve_fetch_stream_effect(args),
-            "send-server" => self.resolve_send_server_effect(args),
             "set" => self.resolve_set_effect(args),
             "navigate" => self.resolve_navigate_effect(args),
             "navigate-back" => self.resolve_navigate_back_effect(args),

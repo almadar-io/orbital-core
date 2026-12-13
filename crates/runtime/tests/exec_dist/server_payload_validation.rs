@@ -536,3 +536,58 @@ mod declared_input_admission {
         }
     }
 }
+
+#[test]
+fn an_entity_typed_payload_row_that_breaks_its_invariant_is_refused_at_intake() {
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "App", "typeContractVersion": 1,
+        "orbitals": [{
+            "name": "Ledger",
+            "entity": { "name": "Budget", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "hours", "type": "number" }],
+                        "invariants": [[">=", "@entity.hours", 0]] },
+            "traits": [{
+                "name": "Spend", "linkedEntity": "Budget",
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "events": [{ "key": "SPEND", "name": "Spend", "payloadSchema": [{ "name": "row", "type": "Budget", "required": true }, { "name": "rows", "type": "[Budget]" }] }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "SPEND" }]
+                }
+            }]
+        }]
+    }))
+    .unwrap();
+    let run = |hours: i64| {
+        let server = EmbeddedServer::new(schema.clone()).unwrap();
+        let request = EventRequest {
+            event: "SPEND".to_string(),
+            target_trait: Some("Spend".to_string()),
+            payload: Some(from_json_value(&json!({ "row": { "id": "b", "hours": hours } })).unwrap()),
+            ..Default::default()
+        };
+        match server.start("Ledger", request).unwrap() {
+            ServerProgress::Done(response) => response,
+            _ => panic!("the fixture asks for no I/O"),
+        }
+    };
+    let refused = run(-1);
+    assert!(!refused.success);
+    assert!(format!("{:?}", refused.error).contains("ORB_PAYLOAD_ROW_INVARIANT"), "{:?}", refused.error);
+    assert!(run(3).success, "control: a row that keeps the invariant is admitted");
+    let listed = |second: i64| {
+        let server = EmbeddedServer::new(schema.clone()).unwrap();
+        let request = EventRequest {
+            event: "SPEND".to_string(),
+            target_trait: Some("Spend".to_string()),
+            payload: Some(from_json_value(&json!({ "row": { "id": "b", "hours": 1 }, "rows": [{ "id": "a", "hours": 1 }, { "id": "c", "hours": second }] })).unwrap()),
+            ..Default::default()
+        };
+        match server.start("Ledger", request).unwrap() {
+            ServerProgress::Done(response) => response,
+            _ => panic!("the fixture asks for no I/O"),
+        }
+    };
+    let refused = listed(-2);
+    assert!(!refused.success);
+    assert!(format!("{:?}", refused.error).contains("rows[1]"), "{:?}", refused.error);
+    assert!(listed(2).success);
+}

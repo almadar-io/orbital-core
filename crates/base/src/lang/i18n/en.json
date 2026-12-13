@@ -201,10 +201,7 @@
     "credential-remove": "credential-remove",
     "credential-test": "credential-test",
     "credential-mode": "credential-mode",
-    "credential-rotate": "credential-rotate",
-    "oauth-authorize": "oauth-authorize",
-    "oauth-connection-status": "oauth-connection-status",
-    "oauth-connection-forget": "oauth-connection-forget"
+    "credential-rotate": "credential-rotate"
   },
   "types": {
     "string": "string",
@@ -807,7 +804,6 @@
     "emit": "emit",
     "entity/relations": "entity/relations",
     "fetch": "fetch",
-    "fetch-stream": "fetch-stream",
     "ffi/call": "ffi/call",
     "fn": "fn",
     "format/bytes": "format/bytes",
@@ -941,9 +937,6 @@
     "noise/simplex": "noise/simplex",
     "not": "not",
     "notify": "notify",
-    "oauth-authorize": "oauth-authorize",
-    "oauth-connection-forget": "oauth-connection-forget",
-    "oauth-connection-status": "oauth-connection-status",
     "object/clone": "object/clone",
     "object/deepClone": "object/deepClone",
     "object/deepMerge": "object/deepMerge",
@@ -1121,7 +1114,6 @@
     "rsa-pss/verify": "rsa-pss/verify",
     "rsa/sign": "rsa/sign",
     "rsa/verify": "rsa/verify",
-    "send-server": "send-server",
     "session/append-history": "session/append-history",
     "session/read-analysis": "session/read-analysis",
     "session/read-errors": "session/read-errors",

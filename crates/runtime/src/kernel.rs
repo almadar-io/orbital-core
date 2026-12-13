@@ -105,6 +105,9 @@ pub enum KernelError {
     /// under the contract this kernel checks values by.
     #[error("program '{program}' carries no type-contract stamp; resolve it again from source")]
     UnresolvedProgram { program: String },
+    /// A config value reads an environment variable the program may not read or the host does not hold.
+    #[error("{0}")]
+    ConfigEnv(orbital_core_base::os_grants::ConfigEnvFinding),
     /// A program registers under its name once; a second program of that name would replace the first.
     #[error("a program named '{program}' is already registered")]
     DuplicateProgram { program: String },
@@ -167,6 +170,7 @@ impl KernelError {
             KernelError::NestedCrossing(_) => Refusal::NESTED_CROSSING,
             KernelError::LoadRefused(_) => Refusal::LOAD_REFUSED,
             KernelError::DuplicateProgram { .. } => Refusal::LOAD_REFUSED,
+            KernelError::ConfigEnv(_) => Refusal::LOAD_REFUSED,
             KernelError::InvalidResponse(_) => Refusal::INVALID_RESPONSE,
             KernelError::TickNotFound { .. } => Refusal::TICK_NOT_FOUND,
             KernelError::ProcessNotFound { .. } => Refusal::PROCESS_NOT_FOUND,
@@ -192,6 +196,7 @@ impl KernelError {
             | KernelError::NestedCrossing(_)
             | KernelError::LoadRefused(_)
             | KernelError::DuplicateProgram { .. }
+            | KernelError::ConfigEnv(_)
             | KernelError::SelfWait(_) => FailureKind::Failed,
         }
     }
@@ -467,6 +472,9 @@ struct Grants {
     /// Where the host places the anchored grants: every check of a resolved grant reads these.
     #[cfg(feature = "std")]
     os_anchors: Arc<RwLock<orbital_core_base::os_grants::OsAnchors>>,
+    /// Whether a host placed anchors to run with: only then does registration resolve `env` config values.
+    #[cfg(feature = "std")]
+    anchors_placed: Arc<core::sync::atomic::AtomicBool>,
     /// The credentials of the program a host names this kernel the console of ([`Self::set_managed_program`]).
     managed_credentials: Arc<RwLock<Vec<orbital_core_base::secrets::ProgramCredential>>>,
     /// The `denied` answers this kernel's programs were given, deferred ones excepted (those are the host's).
@@ -478,11 +486,17 @@ impl RuntimeKernel {
     /// Place the program's anchored grants under the host's anchors; owner kernels share them, a guest kernel holds its own.
     pub fn set_os_anchors(&self, anchors: orbital_core_base::os_grants::OsAnchors) {
         *self.grants.os_anchors.write() = anchors;
+        self.grants.anchors_placed.store(true, core::sync::atomic::Ordering::Release);
     }
 
     /// The anchors the host placed, empty until it does.
     pub fn os_anchors(&self) -> orbital_core_base::os_grants::OsAnchors {
         self.grants.os_anchors.read().clone()
+    }
+
+    /// Whether a host placed the anchors this kernel runs with ([`Self::set_os_anchors`]).
+    pub fn anchors_placed(&self) -> bool {
+        self.grants.anchors_placed.load(core::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -897,6 +911,8 @@ impl RuntimeKernel {
             grants: Grants {
                 #[cfg(feature = "std")]
                 os_anchors: Arc::default(),
+                #[cfg(feature = "std")]
+                anchors_placed: Arc::default(),
                 managed_credentials: Arc::default(),
                 denials: Arc::default(),
             },

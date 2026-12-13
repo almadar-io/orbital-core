@@ -9,7 +9,6 @@ impl EffectExecutor {
             environment,
             persistence: None,
             fetch_handler: None,
-            stream_fetch_handler: None,
             service_handler: None,
             call_canceller: None,
             substrate_handler: None,
@@ -93,12 +92,6 @@ impl EffectExecutor {
     /// Set the fetch handler
     pub fn with_fetch_handler(mut self, handler: Arc<dyn FetchHandler>) -> Self {
         self.fetch_handler = Some(handler);
-        self
-    }
-
-    /// Set the streaming fetch handler
-    pub fn with_stream_fetch_handler(mut self, handler: Arc<dyn StreamFetchHandler>) -> Self {
-        self.stream_fetch_handler = Some(handler);
         self
     }
 

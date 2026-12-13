@@ -308,21 +308,6 @@ pub trait SubstrateHandler: Send + Sync {
     }
 }
 
-/// Handler for streaming fetch operations (server-only).
-///
-/// Receives chunks via the callback; fires `on_message` per chunk and
-/// `success` on completion. The kernel calls this synchronously in the
-/// Rust path (orbital-verify); the real async stream runs in the JS runtime.
-pub trait StreamFetchHandler: Send + Sync {
-    fn fetch_stream(
-        &self,
-        entity_type: &str,
-        id: Option<&str>,
-        filter: Option<&Value>,
-        on_chunk: &dyn Fn(Value),
-    ) -> Result<Value, String>;
-}
-
 /// Delegate for effects that need to be sent to another environment
 pub trait EffectDelegate: Send + Sync {
     fn delegate(&self, effect: &Effect, target: RuntimeEnvironment) -> Result<(), String>;
@@ -359,7 +344,6 @@ pub struct EffectExecutor {
     substrate_handler: Option<Arc<dyn SubstrateHandler>>,
 
     /// Streaming fetch handler (server-only)
-    stream_fetch_handler: Option<Arc<dyn StreamFetchHandler>>,
 
     /// Delegate for cross-environment effects
     delegate: Option<Arc<dyn EffectDelegate>>,

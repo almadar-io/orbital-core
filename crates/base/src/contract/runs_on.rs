@@ -67,7 +67,6 @@ pub const EFFECT_SITES: &[(&str, RunsOn)] = &[
     ("credential-status", RunsOn::Server),
     ("credential-test", RunsOn::Server),
     ("fetch", RunsOn::Server),
-    ("fetch-stream", RunsOn::Server),
     ("identity/sign-in", RunsOn::Server),
     ("identity/sign-out", RunsOn::Server),
     ("navigate", RunsOn::Client),
@@ -81,7 +80,6 @@ pub const EFFECT_SITES: &[(&str, RunsOn)] = &[
     ("persist", RunsOn::Server),
     ("random-bytes", RunsOn::Server),
     ("render-ui", RunsOn::Client),
-    ("send-server", RunsOn::Client),
 ];
 
 /// The `client` effects a server kernel that runs them ships to the client to carry out (EXEC-DIST): exactly the
@@ -1371,8 +1369,6 @@ mod tests {
         }
         let emit = Effect::Emit { event: "X".into(), payload: crate::value::Value::Null };
         assert!(ClientEffect::from_effect(&emit).is_none() && !forwarded_to_client(emit.operator()), "control: emit is not forwarded");
-        assert!(!forwarded_to_client("send-server"), "control: a client effect with no tuple is not forwarded");
-        assert_eq!(runs_on("send-server"), RunsOn::Client);
     }
 
     #[test]

@@ -1647,8 +1647,9 @@ impl OwnerPool {
                 self.sends_refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             (Unrun::Refused, _, OwnerMessage::Completion(completion)) => self.refuse_call_of(&completion.key),
-            (Unrun::SessionEnded, ProcessId::Session(session), OwnerMessage::Dispatch(message)) => {
-                message.reply.send(Err(crate::resumable::DispatchError::Kernel(super::KernelError::SessionEnded { session: session.clone() })))
+            (Unrun::SessionEnded, _, OwnerMessage::Dispatch(message)) => {
+                let session = message.viewer.clone();
+                message.reply.send(Err(crate::resumable::DispatchError::Kernel(super::KernelError::SessionEnded { session })))
             }
             (Unrun::SessionEnded, _, OwnerMessage::Continue(turn)) => match kernel {
                 Some(kernel) => kernel.program_turn().end_abandoned(*turn),
@@ -2628,15 +2629,15 @@ impl RuntimeKernel {
 
     /// The process a turn of this kernel's mailbox that parks on a call holds until its rest runs (P-058 L1): its session
     /// on a session kernel (none without one), else the program or the row whose message it runs.
+    fn running_in_pool(&self) -> Option<ProcessId> {
+        current_turn().filter(|turn| turn.pool == Arc::as_ptr(&self.owners) as usize).and_then(|turn| turn.process)
+    }
+
     pub(crate) fn hold_parked_owner(&self, session: Option<&str>) -> Option<SessionCallTurn> {
         let pool = &self.owners;
-        // A store call's message holds its frame, not the kernel it steps on nor its asker's session (P-058 L5).
-        if on_store_call_turn() && current_turn().is_some_and(|turn| turn.to == self.owner_index()) {
-            return None;
-        }
         // At a session place the hold is the viewer's process, and a turn with no viewer holds nothing.
         let process = match self.owner_index() {
-            Some(index) if index < pool.sessions => ProcessId::Session(session?.to_string()),
+            Some(index) if index < pool.sessions && matches!(self.running_in_pool(), None | Some(ProcessId::Session(_))) => ProcessId::Session(session?.to_string()),
             _ => self.running_process(session)?,
         };
         Some(pool.hold(process))
@@ -4418,6 +4419,35 @@ mod store_call_tests {
         until("the held session's message is postponed", || idle_holding(&pool, &viewer, 1));
         drop(held);
         until("the message ran once its session was released", || idle_holding(&pool, &viewer, 0));
+    }
+
+    // G-ORBITAL-CORE-339: a dispatch of an ended session is ended by the message's viewer, whichever process it was mailed to.
+    #[test]
+    fn a_program_bound_dispatch_to_an_ended_session_is_ended_like_a_session_bound_one() {
+        let kernel = keyed_rows();
+        let pool = Arc::clone(kernel.owner_pool());
+        for id in [ProcessId::Program, ProcessId::Session("gone".to_string())] {
+            let (reply, waiting) = pool.viewer_dispatches_reply_to();
+            let dispatch = super::super::viewer_dispatch::ViewerDispatch::new(None, None, Box::new(|_| unreachable!("an ended session's dispatch never starts")));
+            let thread = super::super::viewer_dispatch::ViewerThread { context: Arc::default() };
+            let message = super::super::viewer_dispatch::ViewerMessage { dispatch, thread, viewer: "gone".to_string(), reply };
+            pool.end_unrun(None, &id, OwnerMessage::Dispatch(Box::new(message)), Unrun::SessionEnded);
+            assert!(matches!(waiting.wait(), Err(crate::resumable::DispatchError::Kernel(super::super::KernelError::SessionEnded { session })) if session == "gone"), "{id:?}");
+        }
+    }
+
+    // G-ORBITAL-CORE-339: a store call's parked turn holds its own process, as every kind does, until it is given back.
+    #[test]
+    fn a_store_calls_parked_turn_holds_its_own_process_until_it_is_given_back() {
+        let kernel = keyed_rows();
+        let pool = Arc::clone(kernel.owner_pool());
+        let call = ProcessId::StoreCall("frame-x".to_string());
+        let _on = kernel.in_mailbox_of(call.clone());
+        let held = kernel.hold_parked_owner(None).expect("a store call's parked turn holds");
+        assert!(pool.procs.lock().map.get(&call).is_some_and(|proc| proc.held == 1));
+        assert!(!pool.procs.lock().map.keys().any(|id| matches!(id, ProcessId::Session(_))), "the store call borrowed no session's process");
+        drop(held);
+        assert!(!pool.procs.lock().map.contains_key(&call), "the store call is retired once nothing follows it");
     }
 
     fn row_elsewhere(kernel: &Arc<RuntimeKernel>, place: Option<usize>) -> String {

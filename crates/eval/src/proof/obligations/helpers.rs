@@ -16,6 +16,9 @@ pub(super) fn config_read(td: &TraitDefinition, expr: &SExpression) -> SExpressi
     };
     subst_fields(expr, "@config", &|knob| {
         let field = config.get(knob)?;
+        if free_knob(field).is_some() || !record_vars(field).is_empty() {
+            return None;
+        }
         Some(match &field.default {
             None | Some(SExpression::Null) => SExpression::Null,
             Some(v @ (SExpression::Number(_) | SExpression::Bool(_))) => v.clone(),
@@ -84,6 +87,10 @@ fn config_decided(td: &TraitDefinition, goal: &SExpression) -> Option<SExpressio
     let empty = crate::evaluator::context::BindingContextBuilder::new().build();
     let mut folded = orbital_core_base::value::ValueMap::default();
     for knob in &knobs {
+        let field = config.get(knob)?;
+        if free_knob(field).is_some() || !record_vars(field).is_empty() {
+            return None;
+        }
         let default = match &config.get(knob)?.default {
             None => SExpression::Null,
             Some(d) if closed(d) => d.clone(),
@@ -246,4 +253,86 @@ pub(super) fn add_entity_vars(vars: &mut Vars, root: &str, def: &EntityDefinitio
             nullable: false,
         });
     }
+}
+
+/// The sort a config knob ranges over when the prover treats it as a free variable: a scalar of its declared type
+/// (an enum ranges over its values). Structured, record and union knobs keep the resolved config.
+pub(super) fn free_knob(field: &orbital_core_base::schema::types::ConfigField) -> Option<Sort> {
+    if field.record.is_some() || field.union == Some(true) || field.additional_properties.is_some() {
+        return None;
+    }
+    match field.field_type.as_str() {
+        "number" | "int" | "money" => Some(Sort::Num),
+        "boolean" => Some(Sort::Bool),
+        "string" | "enum" => Some(Sort::Str(field.values.clone())),
+        _ => None,
+    }
+}
+
+/// The scalar fields of a record knob (an object with declared `properties`), each a free `<knob>.<field>`; its
+/// non-scalar fields, a union knob (arm shapes the prover has no sort for) and a map knob stay unresolved.
+pub(super) fn record_vars(field: &orbital_core_base::schema::types::ConfigField) -> Vec<(String, Sort, bool)> {
+    if field.union == Some(true) || field.additional_properties.is_some() {
+        return Vec::new();
+    }
+    let Some(props) = field.properties.as_deref() else { return Vec::new() };
+    props
+        .iter()
+        .filter_map(|(name, f)| {
+            let sort = field_sort(f)?;
+            Some((name.clone(), sort, f.nullable == Some(true) || f.required != Some(true)))
+        })
+        .collect()
+}
+
+/// `<root>.<knob>` for every free knob of `td`; a knob whose default is null or absent can be null.
+pub(super) fn add_config_vars(vars: &mut Vars, root: &str, td: &TraitDefinition) {
+    for (knob, field) in td.config.iter().flatten() {
+        for (name, sort, nullable) in record_vars(field) {
+            vars.insert(format!("{root}.{knob}.{name}"), VarInfo { sort, nullable });
+        }
+        let Some(sort) = free_knob(field) else { continue };
+        let nullable = field.nullable == Some(true)
+            || matches!(&field.default, None | Some(SExpression::Null));
+        vars.insert(format!("{root}.{knob}"), VarInfo { sort, nullable });
+    }
+}
+
+/// `expr` with the free knobs of `other` read as `OTHER_CONFIG`, so they stay apart from the proposition trait's own.
+pub(super) fn other_config(other: &TraitDefinition, expr: &SExpression) -> SExpression {
+    let Some(config) = other.config.as_ref() else {
+        return expr.clone();
+    };
+    subst_fields(expr, "@config", &|knob| {
+        let field = config.get(knob)?;
+        (free_knob(field).is_some() || !record_vars(field).is_empty()).then(|| bind(OTHER_CONFIG, knob))
+    })
+}
+
+/// The row invariants of each entity-typed payload record of `event`, read over the record the kernel checked at
+/// intake.
+pub(super) fn payload_row_invariants(
+    program: &Program<'_>,
+    td: &TraitDefinition,
+    event: Option<&str>,
+) -> Vec<SExpression> {
+    let mut out = Vec::new();
+    for f in program.payload_fields(td, event) {
+        if payload_sort(f).is_some() {
+            continue;
+        }
+        let Some(def) = f
+            .entity
+            .as_deref()
+            .or(Some(f.field_type.as_str()))
+            .and_then(|e| program.entity(e))
+        else {
+            continue;
+        };
+        let name = format!("@payload.{}", f.name);
+        for inv in def.invariants.iter().flatten() {
+            out.push(subst_fields(inv, "@entity", &|field| Some(bind(&name, field))));
+        }
+    }
+    out
 }

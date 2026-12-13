@@ -309,27 +309,6 @@ pub enum OirEffect {
         emit: Option<OirEmitConfig>,
     },
 
-    /// Stream an LLM/HTTP response: fires on_message per chunk, success on completion,
-    /// failure on error. Server-only (mirrors Fetch's field shape, adds on_message emit).
-    FetchStream {
-        entity_type: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        id: Option<OirExpr>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        filter: Option<OirExpr>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        emit: Option<OirEmitConfig>,
-    },
-
-    /// Send an orbital event to the server over WebSocket. Client-only.
-    /// Produces the wire message { type: 'ORBITAL_EVENT', payload: { orbital, event, payload, entityId? } }
-    /// which `setupEventBroadcast` decodes → server bus → `processOrbitalEvent`.
-    SendServer {
-        event: OirExpr,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        payload: Option<OirExpr>,
-    },
-
     // Browser device effects (client host path)
     //
     // User-initiated, async device APIs. Client-only; resolve via `emit` with
@@ -523,8 +502,6 @@ impl OirEffect {
             Self::OsWatchCron { .. } => "os/watch-cron",
             Self::OsWatchSignal { .. } => "os/watch-signal",
             Self::OsWatchEnv { .. } => "os/watch-env",
-            Self::FetchStream { .. } => "fetch-stream",
-            Self::SendServer { .. } => "send-server",
             Self::BrowserOpenFilePicker { .. } => "browser/open-file-picker",
             Self::BrowserClipboardRead { .. } => "browser/clipboard-read",
             Self::BrowserClipboardWrite { .. } => "browser/clipboard-write",

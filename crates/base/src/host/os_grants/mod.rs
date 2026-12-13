@@ -562,6 +562,7 @@ pub struct ConfigGatedUse {
 
 mod matching;
 mod anchors;
+mod config_env;
 mod entries;
 mod ffi;
 mod gpu;
@@ -577,6 +578,7 @@ pub use static_check::{config_gated_uses, config_guard_knobs, config_guarded_tra
 use matching::*;
 pub use matching::{covers, narrow, narrow_egress, narrow_program_egress, narrow_program_grants, union};
 use anchors::*;
+pub use config_env::{config_env_findings, is_env_value, resolve_config_env, ConfigEnvFinding, CONFIG_ENV_KEY, CONFIG_ENV_UNGRANTED, CONFIG_ENV_UNRESOLVED, CONFIG_ENV_UNSET};
 pub use anchors::{AnchoredPath, EntryProblem, EnvSnapshot, GrantAtom, OsAnchors};
 #[cfg(feature = "std")]
 pub use anchors::ToolPaths;

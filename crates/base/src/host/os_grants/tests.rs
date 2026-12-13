@@ -4666,3 +4666,29 @@ fn a_computed_gpu_command_list_may_use_every_command_kind() {
         "a list a call builds is not a literal"
     );
 }
+
+fn env_knob_program(grants: serde_json::Value, knob_type: &str) -> crate::schema::OrbitalSchema {
+    from_json_value(&json!({
+        "name": "p", "version": "1.0.0",
+        "orbitals": [{
+            "name": "A", "osGrants": grants,
+            "entity": { "name": "ARow", "persistence": "runtime", "fields": [{ "name": "id", "type": "string", "required": true }] },
+            "traits": [{
+                "name": "Runner", "linkedEntity": "ARow",
+                "config": { "dir": { "type": knob_type, "default": { "$env": "S3_DATA_DIR" } } },
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [{ "key": "INIT" }], "transitions": [] }
+            }],
+            "pages": []
+        }]
+    }))
+    .expect("schema")
+}
+
+#[test]
+fn a_config_env_value_needs_an_env_grant() {
+    let granted = json!({ "env": ["S3_DATA_DIR"] });
+    assert!(config_env_findings(&env_knob_program(granted, "string")).is_empty());
+    let ungranted = config_env_findings(&env_knob_program(json!({ "env": ["OTHER"] }), "string"));
+    assert_eq!(ungranted.iter().map(|f| f.code).collect::<Vec<_>>(), vec![CONFIG_ENV_UNGRANTED]);
+    assert_eq!((ungranted[0].knob.as_str(), ungranted[0].variable.as_str()), ("dir", "S3_DATA_DIR"));
+}

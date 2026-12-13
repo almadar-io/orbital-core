@@ -136,6 +136,7 @@ impl<'a> Program<'a> {
                 }
             }
         }
+        add_config_vars(&mut vars, "@config", td);
         if let Some(user) = identity_entity_def(self.schema) {
             add_entity_vars(&mut vars, "@user", user, false);
         }
@@ -220,6 +221,7 @@ impl<'a> Program<'a> {
                             .chain(path.conds.iter().cloned())
                             .map(|e| to_row(&e))
                             .collect();
+                        base.extend(payload_row_invariants(self, td, step.event));
                         if let Data::Whole(b) | Data::Merge(b, _) = &w.data {
                             self.add_record_vars(&mut vars, b, def);
                         }
@@ -377,13 +379,14 @@ impl<'a> Program<'a> {
                     }
                     let mut vars = self.base_vars(td, step.event);
                     add_entity_vars(&mut vars, FETCHED, def, true);
-                    let assumptions: Vec<SExpression> = step
+                    let mut assumptions: Vec<SExpression> = step
                         .guard
                         .into_iter()
                         .cloned()
                         .chain(path.conds.iter().cloned())
                         .chain(invariants.iter().cloned())
                         .collect();
+                    assumptions.extend(payload_row_invariants(self, td, step.event));
                     out.push(configured(
                         td,
                         Obligation {
@@ -480,6 +483,7 @@ impl<'a> Program<'a> {
                             .chain(path.conds.iter().cloned())
                             .collect();
                         assumptions.extend(held.iter().cloned());
+                        assumptions.extend(payload_row_invariants(self, td, step.event));
                         let label = if starts.len() > 1 {
                             if inside {
                                 " (from the state)"
@@ -566,6 +570,7 @@ impl<'a> Program<'a> {
                         .chain(path.conds.iter().cloned())
                         .collect();
                     assumptions.extend(source_holds.iter().cloned());
+                    assumptions.extend(payload_row_invariants(self, td, step.event));
                     out.push(configured(
                         td,
                         Obligation {
@@ -663,9 +668,12 @@ impl<'a> Program<'a> {
                 };
                 for (pi, path) in paths.iter().enumerate() {
                     let rename = |e: &SExpression| {
-                        config_read(
+                        other_config(
                             other,
-                            &subst_fields(e, "@entity", &|f| Some(bind(OTHER, f))),
+                            &config_read(
+                                other,
+                                &subst_fields(e, "@entity", &|f| Some(bind(OTHER, f))),
+                            ),
                         )
                     };
                     let mut changed: BTreeMap<String, SExpression> = BTreeMap::new();
@@ -712,7 +720,9 @@ impl<'a> Program<'a> {
                     }
                     let mut vars = self.base_vars(other, step.event);
                     // The two traits' `@entity` are different frames: `td`'s keeps its name, `other`'s is renamed.
-                    vars.retain(|k, _| !k.starts_with("@entity."));
+                    vars.retain(|k, _| !k.starts_with("@entity.") && !k.starts_with("@config."));
+                    add_config_vars(&mut vars, "@config", td);
+                    add_config_vars(&mut vars, OTHER_CONFIG, other);
                     add_entity_vars(&mut vars, "@entity", def, true);
                     if let Some(o) = other.linked_entity.as_deref().and_then(|e| self.entity(e)) {
                         add_entity_vars(&mut vars, OTHER, o, true);
@@ -724,6 +734,7 @@ impl<'a> Program<'a> {
                         .map(rename)
                         .collect();
                     assumptions.push(holds.clone());
+                    assumptions.extend(payload_row_invariants(self, other, step.event));
                     out.push(Obligation {
                         proposition: prop.clone(),
                         site: format!("{}{} (while {} is in the state)", step.site, path_label(&paths, pi), td.name),

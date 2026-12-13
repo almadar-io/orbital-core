@@ -111,7 +111,6 @@ pub enum ServerEffectKind {
     Persist,
     CallService,
     Fetch,
-    FetchStream,
     Emit,
     Substrate,
 }
