@@ -1162,7 +1162,7 @@ impl EmbeddedKernel {
                 Err(e) => errors.push(format!("tick {trait_name}.{tick}: {e}")),
             }
         }
-        let mut response = EventResponse::from_process_results(&outcomes, "", "");
+        let mut response = EventResponse::from_frame_results(&outcomes);
         if sealed < outcomes.len() {
             let mut rest = EventResponse::default();
             turn.seal_outcomes(&mut rest, &outcomes[sealed..], None, false);
@@ -1200,9 +1200,6 @@ impl EmbeddedKernel {
             response_of(&mut dispatch.1).drop_renders_of(&superseded);
         }
         response.fold_rerenders(&rerenders);
-        // A frame names only the traits a tick moved; the host holds every other state (P-015).
-        let moved: HashSet<&str> = outcomes.iter().filter(|(_, r)| r.previous_state != r.new_state).map(|(t, _)| t.as_str()).collect();
-        response.states.retain(|name, _| moved.contains(name.as_str()));
         if !self.frame_effect_results.load(std::sync::atomic::Ordering::Relaxed) {
             response.effect_results = None;
         }

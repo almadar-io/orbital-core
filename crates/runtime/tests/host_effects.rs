@@ -1449,6 +1449,15 @@ mod os_deferred {
         assert_eq!(host_key_of(&seen), orbital_core_runtime::resumable::host_call_key(None, "Host", "", "k"));
     }
 
+    /// G-ORBITAL-CORE-327: the same step run twice (recorded, then replayed) keys its ask identically, with a site.
+    #[test]
+    fn a_step_run_again_keys_its_keyed_os_ask_as_the_first_run_did() {
+        let (_, first) = run(keyed_wait(), go(None), |_| IoAnswer::ServiceDeferred);
+        let (_, again) = run(keyed_wait(), go(None), |_| IoAnswer::ServiceDeferred);
+        assert_eq!(host_key_of(&first), host_key_of(&again));
+        assert_ne!(host_key_of(&first), orbital_core_runtime::resumable::host_call_key(None, "", "", "k"), "the ask carries the step site");
+    }
+
     #[test]
     fn a_completion_under_the_host_key_fires_with_the_program_key() {
         let (_, seen) = run(keyed_wait(), go(None), |_| IoAnswer::ServiceDeferred);

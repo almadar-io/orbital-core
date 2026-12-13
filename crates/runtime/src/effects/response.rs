@@ -963,13 +963,21 @@ impl EventResponse {
             outcomes.iter().map(|(t, r)| (t.as_str(), r)),
             seed_trait,
             event_name,
+            false,
         )
+    }
+
+    /// [`Self::from_process_results`] for a host frame: `states` names only the traits a tick moved (P-015), so an
+    /// unmoved tick builds no state entry.
+    pub fn from_frame_results(outcomes: &[(String, crate::process_result::ProcessEventResult)]) -> Self {
+        Self::fold_outcomes(outcomes.iter().map(|(t, r)| (t.as_str(), r)), "", "", true)
     }
 
     fn fold_outcomes<'a>(
         outcomes: impl Iterator<Item = (&'a str, &'a crate::process_result::ProcessEventResult)>,
         seed_trait: &str,
         event_name: &str,
+        moved_states_only: bool,
     ) -> Self {
         let mut merged = EventResponse {
             success: true,
@@ -1017,9 +1025,9 @@ impl EventResponse {
                     cascade_truncated.push(dropped.clone());
                 }
             }
-            merged
-                .states
-                .insert(trait_name.to_string(), result.new_state.clone());
+            if !moved_states_only || result.previous_state != result.new_state {
+                merged.states.insert(trait_name.to_string(), result.new_state.clone());
+            }
             merged.transitioned =
                 merged.transitioned || (result.executed && result.failure.is_none());
 
@@ -1187,7 +1195,7 @@ impl EventResponse {
     ) -> Self {
         // No seed/event context on the single-result path — pass a seed that can never
         // match so `guard_failed` stays unset (ticks don't dispatch a named event).
-        Self::fold_outcomes(std::iter::once((trait_name, result)), "", "")
+        Self::fold_outcomes(std::iter::once((trait_name, result)), "", "", false)
     }
 }
 

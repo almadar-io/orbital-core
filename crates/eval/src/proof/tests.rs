@@ -1923,3 +1923,97 @@ fn a_transition_behind_a_record_knob_field_is_checked_for_every_value() {
     );
     assert_eq!(only(&configured(json!([arm(json!([["set", "@entity.paid", 3]]))]), opts)), Verdict::Proved);
 }
+
+fn knob_ensures_violated(knobs: J, read: &str) {
+    let t = json!([pay(
+        json!([["set", "@entity.paid", 1]]),
+        json!([["=", "@entity.paid", read]]),
+        None
+    )]);
+    assert!(matches!(only(&configured(t, knobs)), Verdict::Violated { .. }), "{read}");
+}
+
+// G-ORB-376: record, nested record, union, map and array knobs are free too.
+#[test]
+fn a_nested_record_knobs_scalar_is_free_whatever_its_default() {
+    let knobs = json!({ "cfg": { "type": "object", "default": { "inner": { "n": 1 } }, "properties": {
+        "inner": { "type": "object", "properties": { "n": { "type": "number", "required": true } } } } } });
+    knob_ensures_violated(knobs, "@config.cfg.inner.n");
+}
+
+#[test]
+fn a_union_knobs_variant_field_is_free_whatever_its_default() {
+    let knobs = json!({ "u": { "type": "object", "union": true, "values": ["A", "B"], "default": { "kind": "a", "n": 1 },
+        "properties": {
+            "A": { "type": "object", "properties": { "kind": { "type": "enum", "values": ["a"] }, "n": { "type": "number" } } },
+            "B": { "type": "object", "properties": { "kind": { "type": "enum", "values": ["b"] }, "m": { "type": "number" } } } } } });
+    knob_ensures_violated(knobs.clone(), "@config.u.n");
+    knob_ensures_violated(knobs, "@config.u.m");
+}
+
+#[test]
+fn a_map_knobs_entry_is_free_whatever_its_default() {
+    let knobs = json!({ "m": { "type": "object", "default": { "x": 1 }, "additionalProperties": { "type": "number" } } });
+    knob_ensures_violated(knobs, "@config.m.x");
+}
+
+#[test]
+fn an_array_knobs_read_is_free_whatever_its_default() {
+    let knobs = json!({ "a": { "type": "array", "default": [1], "items": { "type": "number" } } });
+    knob_ensures_violated(knobs, "@config.a.first");
+}
+
+#[test]
+fn a_guard_that_relies_on_a_union_knobs_tag_field_correlation_is_proved() {
+    let knobs = json!({ "u": { "type": "object", "union": true, "values": ["A", "B"],
+        "properties": {
+            "A": { "type": "object", "properties": { "kind": { "type": "enum", "values": ["a"] }, "n": { "type": "number", "required": true } } },
+            "B": { "type": "object", "properties": { "kind": { "type": "enum", "values": ["b"] }, "m": { "type": "number", "required": true } } } } } });
+    let t = json!([pay(
+        json!([["set", "@entity.paid", 1]]),
+        json!([["=", "@config.u.m", null]]),
+        Some(json!(["=", "@config.u.kind", "a"]))
+    )]);
+    assert_eq!(only(&configured(t, knobs)), Verdict::Proved);
+}
+
+// G-ORB-376: a batch op chosen by `(if c A B)` owes both branches, each resolved to its own target, never "any entity".
+#[test]
+fn a_batch_ops_if_branches_resolve_their_config_bound_target() {
+    use orbital_core_base::schema::types::{ConfigField, TraitReference};
+    let inv = row_invariant(json!([">=", "@entity.total", 0]));
+    let batch = |total: i64| {
+        let effects = json!([["persist", "batch", [["if", ["=", "@config.mode", "update"],
+            ["update", "@config.target", "o1", { "total": total }],
+            ["create", "@config.target", { "id": "o1", "total": total }]]]]]);
+        let mut schema = program(json!([{ "from": "open", "to": "open", "event": "ADD", "effects": effects }]), J::Null, inv.clone());
+        if let TraitReference::Inline(td) = &mut schema.orbitals[0].traits[0] {
+            let td = std::sync::Arc::make_mut(td);
+            let knobs: orbital_core_base::collections::IndexMap<String, ConfigField> = from_json_value(&json!({
+                "target": { "type": "entity", "default": "Order" },
+                "mode": { "type": "enum", "values": ["create", "update"], "default": "create" } })).unwrap();
+            td.config = Some(knobs);
+        }
+        schema
+    };
+    let found = prove(&batch(1));
+    assert!(found.iter().all(|f| !f.site.contains("chosen at run time")), "{found:#?}");
+    assert!(found.iter().all(|f| matches!(f.verdict, Verdict::Proved)), "{found:#?}");
+    assert!(prove(&batch(-1)).iter().any(|f| matches!(f.verdict, Verdict::Violated { .. })));
+}
+
+// G-ORB-376: a claim that reads only config is judged at the configured value, and so are the guards that reach it.
+#[test]
+fn a_config_only_holds_behind_a_config_guard_is_judged_in_one_configured_world() {
+    use orbital_core_base::schema::types::ConfigField;
+    let t = json!([{ "from": "open", "to": "paid", "event": "PAY", "guard": "@config.enabled" }]);
+    let mut schema = program(t, J::Null, state_holds("paid", json!("@config.enabled")));
+    let TraitReference::Inline(td) = &mut schema.orbitals[0].traits[0] else {
+        panic!()
+    };
+    let td = std::sync::Arc::make_mut(td);
+    let knobs: orbital_core_base::collections::IndexMap<String, ConfigField> =
+        from_json_value(&json!({ "enabled": { "type": "boolean", "default": false } })).unwrap();
+    td.config = Some(knobs);
+    assert_eq!(only(&schema), Verdict::Proved);
+}

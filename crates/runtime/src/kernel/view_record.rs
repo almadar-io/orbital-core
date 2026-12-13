@@ -708,6 +708,55 @@ impl crate::kernel::Turn<'_> {
                 }
             }
         }
+        for (writer, outcome) in outcomes {
+            if !outcome.executed || self.program_wide(writer) {
+                continue;
+            }
+            for result in &outcome.effect_results {
+                let orbital_core_base::effect_types::Effect::Persist { operation: orbital_core_base::effect_types::PersistOperation::Update, entity_type, .. } = &result.effect else { continue };
+                if result.is_failed() {
+                    continue;
+                }
+                let Some(row) = result.return_value.as_ref().and_then(Value::as_object) else { continue };
+                let Some(id): Option<Value> = row.get("id").filter(|id| !id.is_null()).cloned() else { continue };
+                let defs = self.program().trait_definitions.clone();
+                for (sibling, def) in defs.iter() {
+                    if def.linked_entity.as_deref() != Some(entity_type.as_str()) || self.program_wide(sibling) {
+                        continue;
+                    }
+                    let in_session = self.session_key().is_some_and(|session| self.records.holds_state(KeyRef::of(&session), sibling, &outcome.entity_id));
+                    if !in_session {
+                        continue;
+                    }
+                    let shared = self.entity_is_shared(entity_type);
+                    let holds = SEAL_SLOT.with(|slot| {
+                        let mut slot = slot.borrow_mut();
+                        super::frames::frame_slot_into(&mut *slot, sibling, entity_type, &outcome.entity_id, shared);
+                        let (key, eid) = (&slot.0, &slot.1);
+                        self.with_frames_mut(|frames| {
+                            let mut next = match frames.get_at(key, eid) {
+                                Some(held) if held.get("id").is_some_and(|held_id| *held_id != id) => return false,
+                                Some(held) => held.clone(),
+                                None => SharedEntity::empty_object(),
+                            };
+                            for (k, v) in row.iter() {
+                                next.set_field(k.clone(), v.clone());
+                            }
+                            frames.insert_at(key, eid, next);
+                            true
+                        })
+                    });
+                    if !holds {
+                        continue;
+                    }
+                    let key = self.row_frame_key(sibling, &outcome.entity_id);
+                    let fields = written.entry(key).or_default();
+                    for (k, v) in row.iter() {
+                        fields.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
         let mut writes: Vec<(String, FrameWrite)> = written
             .into_iter()
             .map(|(key, fields)| (key, FrameWrite::Fields(fields)))

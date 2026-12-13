@@ -548,3 +548,28 @@ fn def_blob_size_of_a_resolved_program() {
 
 
 
+
+/// A frame's response names only the traits a tick moved: the frame fold equals the whole fold with the unmoved states dropped.
+#[test]
+fn a_frame_fold_equals_the_whole_fold_with_unmoved_states_dropped() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let k = kernel(6);
+    let turn = k.kernel().program_turn();
+    let mut outcomes = Vec::new();
+    for i in 0..6 {
+        let name = format!("FrameTicker{i}");
+        let d = turn.dispatch_tick_own(&name, None, "frameTick", Some("c")).unwrap();
+        outcomes.push((name, d.outcome));
+    }
+    // Make half of them look moved so both kinds are folded.
+    for (i, (_, outcome)) in outcomes.iter_mut().enumerate() {
+        if i % 2 == 0 {
+            outcome.new_state = "stopped".to_string();
+        }
+    }
+    let mut whole = orbital_core_runtime::effects::EventResponse::from_process_results(&outcomes, "", "");
+    whole.states.retain(|name, _| outcomes.iter().any(|(t, r)| t == name && r.previous_state != r.new_state));
+    let frame = orbital_core_runtime::effects::EventResponse::from_frame_results(&outcomes);
+    assert_eq!(frame.states.len(), 3);
+    assert_eq!(frame, whole);
+}

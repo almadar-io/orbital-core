@@ -3717,6 +3717,13 @@ fn row_fits(stored: serde_json::Value, declared: serde_json::Value) -> serde_jso
 }
 
 #[test]
+fn row_fits_answers_null_for_text_that_is_not_a_program() {
+    let program = store_entity(serde_json::json!([{ "name": "id", "type": "string", "required": true }]));
+    assert_eq!(row_fits(serde_json::json!("not a program"), program.clone()), serde_json::Value::Null);
+    assert_eq!(row_fits(program, serde_json::json!("{")), serde_json::Value::Null);
+}
+
+#[test]
 fn row_fits_accepts_a_declaration_the_stored_rows_still_fit() {
     let stored = store_entity(serde_json::json!([
         { "name": "id", "type": "string", "required": true },

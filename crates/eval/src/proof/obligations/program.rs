@@ -734,6 +734,8 @@ impl<'a> Program<'a> {
                         .map(rename)
                         .collect();
                     assumptions.push(holds.clone());
+    assumptions.extend(td.config.iter().flatten().flat_map(|(k, f)| union_correlations("@config", k, f)));
+    assumptions.extend(other.config.iter().flatten().flat_map(|(k, f)| union_correlations(OTHER_CONFIG, k, f)));
                     assumptions.extend(payload_row_invariants(self, other, step.event));
                     out.push(Obligation {
                         proposition: prop.clone(),

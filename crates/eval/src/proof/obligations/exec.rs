@@ -421,7 +421,25 @@ fn declared_targets<'a>(args: &'a [SExpression], td: &'a TraitDefinition) -> Opt
 /// The op tuples of a batch, or `None` when its ops are an expression (or a literal element is not an op tuple).
 pub(super) fn batch_tuples(ops: &SExpression) -> Option<Vec<&[SExpression]>> {
     match classify_ops(ops) {
-        BatchOps::Literal(elements) => elements.iter().map(op_tuple).collect(),
+        BatchOps::Literal(elements) => {
+            // An `(if c A B)` element writes A or B: both are owed, each read as the op it is.
+            fn tuples<'a>(e: &'a SExpression, out: &mut Vec<&'a [SExpression]>) -> Option<()> {
+                if let Some(t) = op_tuple(e) {
+                    out.push(t);
+                    return Some(());
+                }
+                match e {
+                    SExpression::Array(items) if items.len() == 4 && items[0].as_str() == Some("if") => {
+                        tuples(&items[2], out)?;
+                        tuples(&items[3], out)
+                    }
+                    _ => None,
+                }
+            }
+            let mut out = Vec::new();
+            elements.iter().try_for_each(|e| tuples(e, &mut out))?;
+            Some(out)
+        }
         BatchOps::Mapped(tuple) => Some(vec![tuple]),
         BatchOps::Expression => None,
     }

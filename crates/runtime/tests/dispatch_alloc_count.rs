@@ -1644,3 +1644,109 @@ fn a_file_round_trip_copies_the_payload_a_bounded_number_of_times() {
     println!("FILE_ROUND_TRIP_BYTES payload={payload} allocated={total}");
     assert!(total <= payload * 8, "a round trip allocated {total} bytes for a {payload} byte payload");
 }
+
+fn ticking_kernel(n: usize) -> orbital_core_runtime::embed::EmbeddedKernel {
+    let traits: Vec<_> = (0..n)
+        .map(|i| {
+            json!({
+                "id": format!("trt_prof_{i}"), "name": format!("FrameTicker{i}"),
+                "linkedEntity": "Counter", "dispatch": "client",
+                "stateMachine": {
+                    "states": [{ "name": "running", "isInitial": true }],
+                    "transitions": [{ "from": "running", "to": "running", "event": "INIT", "effects": [
+                        ["render-ui", "main", { "type": "stat-display", "label": "Beats", "value": "@entity.frames" }]] }]
+                },
+                "ticks": [{ "name": "frameTick", "interval": "frame",
+                    "effects": [["set", "@entity.frames", ["+", "@entity.frames", 1.0]]] }]
+            })
+        })
+        .collect();
+    let pages: Vec<_> = (0..n)
+        .map(|i| json!({ "ref": format!("FrameTicker{i}"), "refId": format!("trt_prof_{i}") }))
+        .collect();
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "frame-profile", "typeContractVersion": 1, "orbitals": [{
+            "name": "TickCounterOrbital",
+            "entity": { "name": "Counter", "persistence": "runtime", "fields": [
+                { "name": "id", "type": "string", "required": true },
+                { "name": "frames", "type": "number", "default": 0.0 }] },
+            "traits": traits,
+            "pages": [{ "id": "pag_prof", "name": "ProfPage", "path": "/prof", "traits": pages }]
+        }]
+    }))
+    .unwrap();
+    let k = orbital_core_runtime::embed::EmbeddedKernel::new(schema, "prof").unwrap();
+    for i in 0..n {
+        k.dispatch(&format!("FrameTicker{i}"), None, "INIT", Value::Null).unwrap();
+    }
+    k
+}
+
+fn pct(sorted: &[f64], p: f64) -> f64 {
+    sorted[((sorted.len() - 1) as f64 * p).round() as usize]
+}
+
+#[test]
+#[ignore = "profiling run for G-ORBITAL-CORE-002: prints timings, asserts nothing"]
+fn profile_frame_100_ticking_traits() {
+    use std::time::Instant;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const N: usize = 100;
+    const FRAMES: usize = 200;
+    let k = ticking_kernel(N);
+    let step = 1000.0 / 60.0;
+    let mut now = 0.0f64;
+    for _ in 0..5 {
+        k.frame(now as u64).unwrap().expect("frame fires");
+        now += step;
+    }
+    let (mut times, mut allocs) = (Vec::new(), Vec::new());
+    for _ in 0..FRAMES {
+        let before = alloc_meter::totals().allocs;
+        let t = Instant::now();
+        let f = k.frame(now as u64).unwrap();
+        times.push(t.elapsed().as_secs_f64() * 1000.0);
+        allocs.push((alloc_meter::totals().allocs - before) as f64);
+        assert!(f.is_some());
+        now += step;
+    }
+    times.sort_by(|a, b| a.total_cmp(b));
+    allocs.sort_by(|a, b| a.total_cmp(b));
+    eprintln!("FRAME_TOTAL traits={N} frames={FRAMES} p50_ms={:.3} p95_ms={:.3} allocs_p50={} allocs_per_trait_p50={:.1}",
+        pct(&times, 0.5), pct(&times, 0.95), pct(&allocs, 0.5), pct(&allocs, 0.5) / N as f64);
+
+    // The stages `frame_with` (embed.rs) calls, replayed by hand on the same kernel.
+    let kernel = k.kernel();
+    let mut stage: [(Vec<f64>, Vec<f64>); 4] = Default::default();
+    let names = ["tick_dispatch", "response_build", "seal_outcomes(view record)", "rerender_stale"];
+    for _ in 0..FRAMES {
+        let turn = kernel.program_turn();
+        let mut outcomes = Vec::new();
+        let mut mark = (alloc_meter::totals().allocs, Instant::now());
+        let mut lap = |slot: usize, mark: &mut (usize, Instant), stage: &mut [(Vec<f64>, Vec<f64>); 4]| {
+            stage[slot].0.push(mark.1.elapsed().as_secs_f64() * 1000.0);
+            stage[slot].1.push((alloc_meter::totals().allocs - mark.0) as f64);
+            *mark = (alloc_meter::totals().allocs, Instant::now());
+        };
+        for i in 0..N {
+            let name = format!("FrameTicker{i}");
+            let d = turn.dispatch_tick_own(&name, None, "frameTick", Some("prof")).unwrap();
+            outcomes.push((name, d.outcome));
+        }
+        lap(0, &mut mark, &mut stage);
+        let _response = orbital_core_runtime::effects::EventResponse::from_process_results(&outcomes, "", "");
+        lap(1, &mut mark, &mut stage);
+        let mut sealed = Default::default();
+        turn.seal_outcomes(&mut sealed, &outcomes, None, false);
+        lap(2, &mut mark, &mut stage);
+        let _tail = turn.rerender_stale();
+        lap(3, &mut mark, &mut stage);
+    }
+    for (i, name) in names.iter().enumerate() {
+        let (t, a) = &mut stage[i];
+        t.sort_by(|a, b| a.total_cmp(b));
+        a.sort_by(|a, b| a.total_cmp(b));
+        eprintln!("FRAME_STAGE {name} p50_ms={:.3} p95_ms={:.3} allocs_p50={} allocs_per_trait_p50={:.1}",
+            pct(t, 0.5), pct(t, 0.95), pct(a, 0.5), pct(a, 0.5) / N as f64);
+    }
+}

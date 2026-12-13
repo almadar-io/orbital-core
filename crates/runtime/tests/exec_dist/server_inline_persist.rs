@@ -140,3 +140,12 @@ fn control_a_write_on_another_entity_touches_neither_sibling() {
     assert_eq!(tab_state(&server, "Detail"), "loaded");
     assert_eq!(tab_state(&server, "Comments"), "loaded");
 }
+
+#[test]
+fn a_persist_update_reaches_the_siblings_through_the_frame_delta() {
+    let server = mounted();
+    let response = save(&server, "TaskPage", "Writer");
+    let delta = serde_json::to_string(&response.frames).unwrap();
+    assert!(delta.contains("\"edited\""), "the frame delta carries the written title: {delta}");
+    assert_eq!(tab_state(&server, "Detail"), "loaded");
+}

@@ -43,7 +43,7 @@ impl StrictOperator for RowMatchesOp {
 /// stored value may not fit it (`retyped`; a widening such as int to number is not one), or a required field with no
 /// default the stored rows cannot hold (`added`). An entity absent on either side, or not persistent on both, is not
 /// compared. `changed: [{ entity, field, from, to }]` lists every field of a persistent entity on both sides whose declared type or
-/// values changed, misfit or not (`from` and `to` the two declarations as JSON text). An absent operand is an absent result; text that is not a program is an error.
+/// values changed, misfit or not (`from` and `to` the two declarations as JSON text). An absent operand is an absent result; text that is not a program answers null.
 pub struct RowFitsOp;
 impl StrictOperator for RowFitsOp {
     fn apply(&self, args: &[&Value], _ctx: &BindingContext) -> EvalResult {
@@ -51,8 +51,8 @@ impl StrictOperator for RowFitsOp {
         if args[0].is_null() || args[1].is_null() {
             return Ok(Value::Null);
         }
-        let stored = program_entities(args[0], "stored")?;
-        let declared = program_entities(args[1], "declared")?;
+        let Some(stored) = program_entities(args[0], "stored")? else { return Ok(Value::Null) };
+        let Some(declared) = program_entities(args[1], "declared")? else { return Ok(Value::Null) };
         let misfits = store_misfits(&stored, &declared);
         let changed = changed_fields(&stored, &declared);
         let answer = serde_json::json!({ "fits": misfits.is_empty(), "misfits": misfits, "changed": changed });
@@ -60,23 +60,28 @@ impl StrictOperator for RowFitsOp {
     }
 }
 
-fn program_entities(value: &Value, which: &str) -> Result<Vec<EntityDefinition>, OrbitalError> {
+fn program_entities(value: &Value, which: &str) -> Result<Option<Vec<EntityDefinition>>, OrbitalError> {
     let Value::String(text) = value else {
         return Err(OrbitalError::Eval(EvalError::TypeMismatch {
             expected: "string".into(),
             actual: value.type_name().into(),
         }));
     };
-    let program = orbital_core_base::json_value::from_json_str::<OrbitalSchema>(text.as_str())
-        .map_err(|e| EvalError::InvalidArgument(format!("row/fits: the {which} text is not a program: {e}")))?;
-    Ok(program
+    let program = match orbital_core_base::json_value::from_json_str::<OrbitalSchema>(text.as_str()) {
+        Ok(program) => program,
+        Err(e) => {
+            tracing::warn!("row/fits: the {which} text is not a program: {e}");
+            return Ok(None);
+        }
+    };
+    Ok(Some(program
         .orbitals
         .into_iter()
         .filter_map(|orbital| match orbital.entity {
             EntityRef::Inline(entity) => Some(entity),
             _ => None,
         })
-        .collect())
+        .collect()))
 }
 
 fn field_named<'a>(entity: &'a EntityDefinition, name: &str) -> Option<&'a FieldDefinition> {

@@ -16,7 +16,7 @@ pub(super) fn config_read(td: &TraitDefinition, expr: &SExpression) -> SExpressi
     };
     subst_fields(expr, "@config", &|knob| {
         let field = config.get(knob)?;
-        if free_knob(field).is_some() || !record_vars(field).is_empty() {
+        if kept_free(field) {
             return None;
         }
         Some(match &field.default {
@@ -27,6 +27,18 @@ pub(super) fn config_read(td: &TraitDefinition, expr: &SExpression) -> SExpressi
             Some(other) => unresolved(&format!("@config.{knob} = {}", canonical(other))),
         })
     })
+}
+
+/// The claim as written, before effects rewrite it.
+fn authored(p: &Proposition) -> &SExpression {
+    match p {
+        Proposition::Row { expr, .. } | Proposition::State { expr, .. } | Proposition::Transition { expr, .. } => expr,
+    }
+}
+
+/// Whether `expr` reads only `@config`: a claim about the configured values, decided over them.
+fn reads_only_config(expr: &SExpression) -> bool {
+    config_reads(expr, &mut Vec::new(), &mut BTreeSet::new()).is_some()
 }
 
 /// Whether `expr` reads no binding: every string leaf is a literal.
@@ -40,8 +52,11 @@ fn closed(expr: &SExpression) -> bool {
 }
 
 pub(super) fn configured(td: &TraitDefinition, mut o: Obligation) -> Obligation {
-    o.assumptions = o.assumptions.iter().map(|a| config_decided(td, a).unwrap_or_else(|| config_read(td, a))).collect();
-    o.goal = config_decided(td, &o.goal).unwrap_or_else(|| config_read(td, &o.goal));
+    let correlations: Vec<SExpression> = td.config.iter().flatten().flat_map(|(k, f)| union_correlations("@config", k, f)).collect();
+    let at_configured = reads_only_config(authored(&o.proposition));
+    o.assumptions = o.assumptions.iter().map(|a| config_decided(td, a, at_configured).unwrap_or_else(|| config_read(td, a))).collect();
+    o.goal = config_decided(td, &o.goal, at_configured).unwrap_or_else(|| config_read(td, &o.goal));
+    o.assumptions.extend(correlations);
     o
 }
 
@@ -74,9 +89,9 @@ fn config_reads(expr: &SExpression, bound: &mut Vec<String>, out: &mut BTreeSet<
 }
 
 /// A goal whose only free reads are `@config` is closed once the config is folded: the kernel's own evaluator decides
-/// it over the resolved defaults, and the verdict is a constant goal. `None` leaves the goal to the usual path (it
+/// it over the resolved defaults, and the verdict is a constant goal. A config-only goal is a claim about the configured values, so its knobs fold even where they are free elsewhere; an assumption never does. `None` leaves the goal to the usual path (it
 /// reads something else, a knob is undeclared or bound at run time, or the evaluator raises).
-fn config_decided(td: &TraitDefinition, goal: &SExpression) -> Option<SExpression> {
+fn config_decided(td: &TraitDefinition, goal: &SExpression, goal_only: bool) -> Option<SExpression> {
     let config = td.config.as_ref()?;
     let mut knobs = BTreeSet::new();
     config_reads(goal, &mut Vec::new(), &mut knobs)?;
@@ -88,7 +103,7 @@ fn config_decided(td: &TraitDefinition, goal: &SExpression) -> Option<SExpressio
     let mut folded = orbital_core_base::value::ValueMap::default();
     for knob in &knobs {
         let field = config.get(knob)?;
-        if free_knob(field).is_some() || !record_vars(field).is_empty() {
+        if !goal_only && kept_free(field) {
             return None;
         }
         let default = match &config.get(knob)?.default {
@@ -256,7 +271,8 @@ pub(super) fn add_entity_vars(vars: &mut Vars, root: &str, def: &EntityDefinitio
 }
 
 /// The sort a config knob ranges over when the prover treats it as a free variable: a scalar of its declared type
-/// (an enum ranges over its values). Structured, record and union knobs keep the resolved config.
+/// (an enum ranges over its values). Structured, record, union and map knobs are read through [`record_vars`] or
+/// stay opaque.
 pub(super) fn free_knob(field: &orbital_core_base::schema::types::ConfigField) -> Option<Sort> {
     if field.record.is_some() || field.union == Some(true) || field.additional_properties.is_some() {
         return None;
@@ -264,25 +280,96 @@ pub(super) fn free_knob(field: &orbital_core_base::schema::types::ConfigField) -
     match field.field_type.as_str() {
         "number" | "int" | "money" => Some(Sort::Num),
         "boolean" => Some(Sort::Bool),
-        "string" | "enum" => Some(Sort::Str(field.values.clone())),
+        "datetime" | "timestamp" | "instant" => Some(Sort::Instant),
+        "string" | "enum" | "date" | "email" | "url" | "phone" | "uuid" | "image" => Some(Sort::Str(field.values.clone())),
         _ => None,
     }
 }
 
-/// The scalar fields of a record knob (an object with declared `properties`), each a free `<knob>.<field>`; its
-/// non-scalar fields, a union knob (arm shapes the prover has no sort for) and a map knob stay unresolved.
-pub(super) fn record_vars(field: &orbital_core_base::schema::types::ConfigField) -> Vec<(String, Sort, bool)> {
-    if field.union == Some(true) || field.additional_properties.is_some() {
-        return Vec::new();
+/// A knob whose value is a structure (record, union, map, array) the prover has no sort for as a whole: a read of it
+/// is one unknown value, never its default.
+fn opaque_knob(field: &orbital_core_base::schema::types::ConfigField) -> bool {
+    field.record.is_some()
+        || field.union == Some(true)
+        || field.additional_properties.is_some()
+        || field.properties.is_some()
+        || field.items.is_some()
+        || matches!(field.field_type.as_str(), "array" | "object" | "map" | "tuple" | "union")
+        || field.field_type.starts_with('[')
+}
+
+/// Whether a read of the knob stays free (a scalar, a record's fields, or one unknown structure) instead of folding
+/// to its default.
+pub(super) fn kept_free(field: &orbital_core_base::schema::types::ConfigField) -> bool {
+    free_knob(field).is_some() || !record_vars(field).is_empty() || opaque_knob(field)
+}
+
+type Props = orbital_core_base::collections::IndexMap<String, FieldDefinition>;
+
+fn merge_var(out: &mut Vec<(String, Sort, bool)>, name: String, sort: Sort, nullable: bool) {
+    let Some(at) = out.iter().position(|(n, ..)| *n == name) else {
+        out.push((name, sort, nullable));
+        return;
+    };
+    let (_, have, was) = &mut out[at];
+    if let (Sort::Str(a), Sort::Str(b)) = (&mut *have, &sort) {
+        *a = match (a.take(), b) {
+            (Some(mut x), Some(y)) => {
+                for v in y {
+                    if !x.contains(v) {
+                        x.push(v.clone());
+                    }
+                }
+                Some(x)
+            }
+            _ => None,
+        };
     }
-    let Some(props) = field.properties.as_deref() else { return Vec::new() };
-    props
-        .iter()
-        .filter_map(|(name, f)| {
-            let sort = field_sort(f)?;
-            Some((name.clone(), sort, f.nullable == Some(true) || f.required != Some(true)))
-        })
-        .collect()
+    *was |= nullable;
+}
+
+fn union_vars(variants: &Props, prefix: &str, out: &mut Vec<(String, Sort, bool)>) {
+    for variant in variants.values() {
+        if let Some(props) = variant.properties.as_deref() {
+            collect_vars(props, prefix, true, out);
+        }
+    }
+}
+
+fn collect_vars(props: &Props, prefix: &str, nullable: bool, out: &mut Vec<(String, Sort, bool)>) {
+    for (name, f) in props.iter() {
+        let path = format!("{prefix}{name}");
+        let optional = nullable || f.nullable == Some(true) || f.required != Some(true);
+        if f.additional_properties.is_some() {
+            continue;
+        }
+        if f.field_type == FieldType::Union {
+            if let Some(variants) = f.properties.as_deref() {
+                union_vars(variants, &format!("{path}."), out);
+            }
+        } else if let Some(sort) = field_sort(f) {
+            merge_var(out, path, sort, optional);
+        } else if let Some(inner) = f.properties.as_deref() {
+            collect_vars(inner, &format!("{path}."), optional, out);
+        }
+    }
+}
+
+/// The free `<knob>.<path>` scalars of a structured knob: a record's fields (nested records by dotted path), and for
+/// a union knob every variant's fields, nullable because a value carries one variant. A tag field's sort ranges over
+/// every variant's tag. An array or map field has no sort and stays an unknown read.
+pub(super) fn record_vars(field: &orbital_core_base::schema::types::ConfigField) -> Vec<(String, Sort, bool)> {
+    let mut out = Vec::new();
+    if field.additional_properties.is_some() {
+        return out;
+    }
+    let Some(props) = field.properties.as_deref() else { return out };
+    if field.union == Some(true) {
+        union_vars(props, "", &mut out);
+    } else {
+        collect_vars(props, "", false, &mut out);
+    }
+    out
 }
 
 /// `<root>.<knob>` for every free knob of `td`; a knob whose default is null or absent can be null.
@@ -305,7 +392,7 @@ pub(super) fn other_config(other: &TraitDefinition, expr: &SExpression) -> SExpr
     };
     subst_fields(expr, "@config", &|knob| {
         let field = config.get(knob)?;
-        (free_knob(field).is_some() || !record_vars(field).is_empty()).then(|| bind(OTHER_CONFIG, knob))
+        kept_free(field).then(|| bind(OTHER_CONFIG, knob))
     })
 }
 
@@ -332,6 +419,59 @@ pub(super) fn payload_row_invariants(
         let name = format!("@payload.{}", f.name);
         for inv in def.invariants.iter().flatten() {
             out.push(subst_fields(inv, "@entity", &|field| Some(bind(&name, field))));
+        }
+    }
+    out
+}
+
+/// The correlation a union knob's value carries: the variant its tag names has its own required fields present and
+/// every field only other variants declare null.
+pub(super) fn union_correlations(root: &str, knob: &str, field: &orbital_core_base::schema::types::ConfigField) -> Vec<SExpression> {
+    let mut out = Vec::new();
+    let (true, Some(variants)) = (field.union == Some(true), field.properties.as_deref()) else { return out };
+    let own = |v: &FieldDefinition| -> Vec<(String, bool)> {
+        let mut vars = Vec::new();
+        if let Some(props) = v.properties.as_deref() {
+            collect_vars(props, "", true, &mut vars);
+        }
+        let required: Vec<String> = v
+            .properties
+            .as_deref()
+            .into_iter()
+            .flat_map(|p| p.iter())
+            .filter(|(_, f)| f.required == Some(true) && f.nullable != Some(true))
+            .map(|(n, _)| n.clone())
+            .collect();
+        vars.into_iter().map(|(n, ..)| (n.clone(), required.contains(&n))).collect()
+    };
+    let all: Vec<Vec<(String, bool)>> = variants.values().map(&own).collect();
+    let read = |n: &str| SExpression::string(format!("{root}.{knob}.{n}"));
+    let is_null = |n: &str| SExpression::Array(vec![SExpression::string("="), read(n), SExpression::Null].into());
+    for (variant, mine) in variants.values().zip(&all) {
+        let Some(props) = variant.properties.as_deref() else { continue };
+        let Some((tag, value)) = props.iter().find_map(|(n, f)| match f.values.as_deref() {
+            Some([only]) if f.by_name_reference().is_none() => Some((n.as_str(), only.clone())),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let off = SExpression::Array(vec![
+            SExpression::string("not"),
+            SExpression::Array(vec![SExpression::string("="), read(tag), SExpression::string(value)].into()),
+        ].into());
+        let mut facts = Vec::new();
+        for (name, required) in mine {
+            if *required {
+                facts.push(SExpression::Array(vec![SExpression::string("not"), is_null(name)].into()));
+            }
+        }
+        for other in all.iter().flatten().map(|(n, _)| n) {
+            if !mine.iter().any(|(n, _)| n == other) && !facts.iter().any(|f| *f == is_null(other)) {
+                facts.push(is_null(other));
+            }
+        }
+        for fact in facts {
+            out.push(SExpression::Array(vec![SExpression::string("or"), off.clone(), fact].into()));
         }
     }
     out
