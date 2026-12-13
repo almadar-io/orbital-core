@@ -306,12 +306,13 @@ impl RuntimeKernel {
 
     /// The earliest instant an armed row of a tick this kernel runs is due, epoch milliseconds: how long a host's clock
     /// may sleep. A row of a tick it does not run (a mount-scoped tick no client holds) names no wake, or a host would
-    /// wake at once forever.
+    /// wake at once forever. A tick whose firing is still open names none either: that firing takes its due rows, and
+    /// the clock looks again when it ends (G-ORBITAL-CORE-366).
     pub fn next_deadline_ms(&self) -> Option<f64> {
         self.records
             .next_deadlines()
             .into_iter()
-            .filter(|((trait_name, tick), _)| self.tick_runs(trait_name, tick))
+            .filter(|((trait_name, tick), _)| self.tick_runs(trait_name, tick) && !self.due_tick_open(trait_name, tick))
             .map(|(_, at)| at)
             .reduce(f64::min)
     }

@@ -22,6 +22,7 @@ pub(crate) struct Workers {
     state: Mutex<State>,
     idle_for: Duration,
     bound: usize,
+    name: &'static str,
 }
 
 const IDLE_FOR: Duration = Duration::from_secs(30);
@@ -36,13 +37,20 @@ impl Workers {
     }
 
     pub(crate) fn bounded(idle_for: Duration, bound: usize) -> Arc<Self> {
-        Arc::new(Self { state: Mutex::new(State::default()), idle_for, bound: bound.max(1) })
+        Arc::new(Self { state: Mutex::new(State::default()), idle_for, bound: bound.max(1), name: "os-worker" })
     }
 
     /// The process's workers, shared by every kernel and guest host in it.
     pub(crate) fn shared() -> &'static Arc<Workers> {
         static SHARED: OnceLock<Arc<Workers>> = OnceLock::new();
         SHARED.get_or_init(|| Workers::new(IDLE_FOR))
+    }
+
+    /// The lane for deferred asks that wait on a dispatch (a guest's, a service handler's): kept off the I/O lane, whose
+    /// jobs never wait, so the asks a waiting dispatch makes always find an I/O worker (G-ORBITAL-CORE-366).
+    pub(crate) fn waiting() -> &'static Arc<Workers> {
+        static WAITING: OnceLock<Arc<Workers>> = OnceLock::new();
+        WAITING.get_or_init(|| Arc::new(Self { state: Mutex::new(State::default()), idle_for: IDLE_FOR, bound: MAX_WORKERS, name: "dispatch-worker" }))
     }
 
     /// Run `job` on a waiting worker, or on a new one when none is waiting.
@@ -54,13 +62,13 @@ impl Workers {
             return Ok(());
         }
         if state.threads >= self.bound {
-            tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, workers = state.threads, queued = state.queue.len(), "os-worker:saturated");
+            tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, lane = self.name, workers = state.threads, queued = state.queue.len(), "os-worker:saturated");
             return Ok(());
         }
         state.threads += 1;
         drop(state);
         let workers = Arc::clone(self);
-        let started = super::supervise::spawn("os-worker".to_string(), move || {
+        let started = super::supervise::spawn(self.name.to_string(), move || {
             Arc::clone(&workers).work();
             super::supervise::Exit::Done
         }, super::supervise::host_unhealthy);
@@ -251,5 +259,25 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         workers.submit(move || tx.send(1).unwrap()).unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+    }
+
+    // G-ORBITAL-CORE-366: more jobs waiting on I/O than the pool holds all finish, since each waits on the waiting lane
+    // and the I/O it needs runs on the I/O lane.
+    #[test]
+    fn jobs_waiting_on_io_past_the_bound_never_starve_the_io_they_wait_on() {
+        let jobs = MAX_WORKERS + 8;
+        let (done_tx, done_rx) = mpsc::channel();
+        for i in 0..jobs {
+            let done_tx = done_tx.clone();
+            Workers::waiting()
+                .submit(move || {
+                    let (io_tx, io_rx) = mpsc::channel();
+                    Workers::shared().submit(move || io_tx.send(i).unwrap()).unwrap();
+                    done_tx.send(io_rx.recv_timeout(Duration::from_secs(20)).is_ok()).unwrap();
+                })
+                .unwrap();
+        }
+        let finished = (0..jobs).filter(|_| done_rx.recv_timeout(Duration::from_secs(30)).unwrap_or(false)).count();
+        assert_eq!(finished, jobs);
     }
 }

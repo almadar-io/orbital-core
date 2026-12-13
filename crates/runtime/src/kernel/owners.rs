@@ -472,13 +472,15 @@ struct DueTickBook {
 }
 
 impl DueTickBook {
-    fn chain_ended(&mut self, tick: &(String, String)) {
-        if let Some(chains) = self.open.get_mut(tick) {
-            *chains = chains.saturating_sub(1);
-            if *chains == 0 {
-                self.open.remove(tick);
-            }
+    /// One chain of `tick`'s firing ended: answers whether that was its last, so the tick may fire again.
+    fn chain_ended(&mut self, tick: &(String, String)) -> bool {
+        let Some(chains) = self.open.get_mut(tick) else { return false };
+        *chains = chains.saturating_sub(1);
+        if *chains > 0 {
+            return false;
         }
+        self.open.remove(tick);
+        true
     }
 }
 
@@ -552,8 +554,8 @@ impl DueTicks {
 
     /// A chain of `firing`'s message ended: it goes on as the rest `rest` names, or it ended, and with its last chain the
     /// tick may be sent again.
-    fn ended(&self, firing: Option<Firing>, rest: Option<u64>) {
-        let Some(Firing { tick, resumed, part }) = firing else { return };
+    fn ended(&self, firing: Option<Firing>, rest: Option<u64>) -> bool {
+        let Some(Firing { tick, resumed, part }) = firing else { return false };
         let mut book = self.book.lock();
         if let Some(id) = resumed {
             book.rests.remove(&id);
@@ -561,9 +563,14 @@ impl DueTicks {
         match rest {
             Some(id) => {
                 book.rests.insert(id, (tick, part));
+                false
             }
             None => book.chain_ended(&tick),
         }
+    }
+
+    fn is_open(&self, tick: &(String, String)) -> bool {
+        self.book.lock().open.contains_key(tick)
     }
 
     fn tables(&self) -> Vec<(&'static str, usize)> {
@@ -1462,7 +1469,7 @@ impl OwnerPool {
         }
         if !self.mail(id, message) {
             if let Some(tick) = part {
-                self.due_ticks.book.lock().chain_ended(&tick);
+                let _ = self.due_ticks.book.lock().chain_ended(&tick);
             }
         }
     }
@@ -2104,7 +2111,10 @@ impl OwnerPool {
         }
         #[cfg(not(feature = "std"))]
         let _ = (entry, parked);
-        self.due_ticks.ended(due, rest);
+        // A deadline tick's rows stay due while its firing is open; the clock looks again once the firing ends.
+        if self.due_ticks.ended(due, rest) {
+            kernel.wake_moved();
+        }
         // An owner's turn kept for a park its runner never made (a crash between them) is given back with the message.
         if let Some(unclaimed) = take_parked_session_turn() {
             tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, owner = %owner_label(to), message = %point, process = ?unclaimed.process, "owner: a turn parked on a call was not kept; its owner's turn is given back");
@@ -2553,6 +2563,11 @@ impl RuntimeKernel {
     /// Whether a due tick sent to the program's mailbox has not ended yet.
     pub fn due_ticks_open(&self) -> bool {
         !self.owners.due_ticks.book.lock().open.is_empty()
+    }
+
+    /// Whether a firing of `(trait_name, tick)` is still open: a firing of it now is coalesced into that one.
+    pub(crate) fn due_tick_open(&self, trait_name: &str, tick: &str) -> bool {
+        self.owners.due_ticks.is_open(&(trait_name.to_string(), tick.to_string()))
     }
 
     /// The due ticks sent and not yet ended, the firings coalesced or refused (P-058 L4), and the deliveries and ticks a full
@@ -4886,3 +4901,39 @@ impl RuntimeKernel {
     }
 }
 
+
+#[cfg(test)]
+mod due_tick_wake_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // G-ORBITAL-CORE-366: a deadline row due while its tick's firing is open names no wake, or the kernel's clock re-arms
+    // at 0 ms and spins until that firing ends; it names the wake again once the firing ends.
+    #[test]
+    fn a_due_row_of_a_tick_whose_firing_is_open_names_no_wake_until_that_firing_ends() {
+        let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
+        let now = Arc::clone(&clock);
+        let kernel = RuntimeKernel::new(
+            orbital_core_base::effect_types::RuntimeEnvironment::Server,
+            Arc::new(crate::entity_source::InMemoryEntityCache::new()),
+            crate::config::KernelConfig { clock: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)), ..crate::config::KernelConfig::default() },
+        );
+        let program = serde_json::json!({ "name": "App", "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Item", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "dueAt", "type": "string" }] },
+            "traits": [{ "name": "Timer", "linkedEntity": "Item",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "armed" }], "transitions": [
+                    { "from": "idle", "to": "armed", "event": "ARM", "effects": [["set", "@entity.dueAt", ["time/add", "@now", 500, "ms"]]] }
+                ] },
+                "ticks": [{ "name": "fire", "at": "@entity.dueAt", "runsInBackground": true, "appliesTo": ["armed"], "effects": [["set", "@entity.dueAt", null]] }] }] }] });
+        kernel.register_schema(orbital_core_base::json_value::from_json_value(&program).unwrap()).unwrap();
+        kernel.host_turn(None).dispatch("Timer", None, "ARM", Value::Null).unwrap();
+        clock.store(1_800_000_000_900, Ordering::SeqCst);
+        assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_000_500.0), "control: a due row names the wake");
+        let tick = ("Timer".to_string(), "fire".to_string());
+        kernel.owners.due_ticks.book.lock().open.insert(tick.clone(), 1);
+        assert_eq!(kernel.next_deadline_ms(), None, "its firing is open: the row names no wake");
+        assert!(kernel.owners.due_ticks.ended(Some(Firing { tick, resumed: None, part: false }), None), "the firing's last chain ended");
+        assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_000_500.0), "once the firing ends the row names the wake again");
+    }
+}

@@ -417,10 +417,11 @@ impl Completions {
         site: &CallSite,
         work: impl FnOnce() -> Result<Value, String> + Send + 'static,
     ) -> IoAnswer {
-        let started = Self::spawn_later(
+        let started = Self::spawn_later_on(
             this,
             key,
             site,
+            |job| super::workers::Workers::waiting().submit(job),
             move |_| work().map_err(|message| Value::object(orbital_core_base::value::ValueMap::from_iter([("error".into(), Value::string(message))]))),
             |completions, key, site, outcome| {
                 completions.deliver_with(key, |sink| sink.settle(site, key, outcome))
@@ -441,10 +442,11 @@ impl Completions {
         site: &CallSite,
         work: impl FnOnce() -> Result<Value, SubstrateFailure> + Send + 'static,
     ) -> IoAnswer {
-        let started = Self::spawn_later(
+        let started = Self::spawn_later_on(
             this,
             key,
             site,
+            |job| super::workers::Workers::waiting().submit(job),
             move |_| {
                 work()
                     .map_err(|failure| crate::agent_ports::failure_payload(&failure))
