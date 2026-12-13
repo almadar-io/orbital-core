@@ -2278,6 +2278,32 @@ fn server_create_schema() -> OrbitalSchema {
     .unwrap()
 }
 
+// EXEC-FIELD-1: a batch update is pushed to the store as a predicate of the rule, which reads the program fact too.
+#[test]
+fn a_boot_steps_batch_update_passes_an_update_rule_that_admits_the_program() {
+    let run = |dispatcher: &str| {
+        let mut schema = serde_json::to_value(server_create_schema()).unwrap();
+        for orbital in 0..2 {
+            let entity = &mut schema["orbitals"][orbital]["entity"];
+            entity["update_policy"] = serde_json::json!(["=", "@user.program", true]);
+            entity["access_waivers"].as_object_mut().unwrap().remove("update");
+        }
+        schema["orbitals"][1]["traits"][0]["stateMachine"]["transitions"] = serde_json::json!([{ "from": "idle", "to": "idle", "event": "CLAIMED",
+            "effects": [["persist", "batch", ["array/map", ["array/range", 0, 1], ["fn", "i", ["array/concat", ["update", "Invite", "i-old"], [{ "name": "Grace" }]]]]]] }]);
+        let cache = Arc::new(InMemoryEntityCache::new());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+        kernel.register_schema(from_json_value(&schema).unwrap()).unwrap();
+        cache.create("Invite", &from_json_value(&serde_json::json!({ "id": "i-old", "name": "Ada" })).unwrap()).unwrap();
+        match dispatcher {
+            "program" => kernel.program_turn().dispatch("Claimer", None, "CLAIMED", Value::Null).map(drop).unwrap(),
+            _ => kernel.host_turn(Some("s1")).dispatch("Claimer", None, "CLAIMED", Value::Null).map(drop).unwrap(),
+        }
+        cache.find("Invite", "i-old").unwrap().unwrap().get_path("name").and_then(Value::as_str).map(str::to_string)
+    };
+    assert_eq!(run("program").as_deref(), Some("Grace"));
+    assert_eq!(run("viewer").as_deref(), Some("Ada"), "control: a viewer's step carries no program fact");
+}
+
 #[test]
 fn a_viewer_session_cannot_create_a_server_created_row_but_the_program_session_step_it_asked_for_can() {
     let cache = Arc::new(InMemoryEntityCache::new());

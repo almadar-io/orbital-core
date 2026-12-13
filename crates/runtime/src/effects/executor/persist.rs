@@ -313,10 +313,13 @@ impl EffectExecutor {
     /// `Err` = the directive is not expressible or does not specialise: the caller takes the read path, which
     /// words the denial.
     pub(super) fn write_guard(
+        operation: PersistOperation,
         policy: Option<&Value>,
         ctx: &BindingContext,
         declared_required: &[String],
     ) -> Result<Option<RowPredicate>, ()> {
+        // The pushed predicate reads what the read-then-write path reads (EXEC-FIELD-1).
+        let ctx = &*crate::entity_access::update_context(operation, ctx);
         match policy {
             None => Ok(None),
             Some(policy) => compile_predicate(policy, ctx, PredicateRole::Filter, &|f| {
@@ -342,7 +345,7 @@ impl EffectExecutor {
         ctx: &BindingContext,
         code: &mut Option<ServerEffectCode>,
     ) -> Option<Result<Value, String>> {
-        let policy_guard = Self::write_guard(policy, ctx, declared_required).ok()?;
+        let policy_guard = Self::write_guard(operation, policy, ctx, declared_required).ok()?;
         let has_policy_guard = policy_guard.is_some();
         let guard = match (policy_guard, row_where) {
             (None, None) => None,

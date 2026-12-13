@@ -37,7 +37,6 @@ fn validate_row_write_op(op: &serde_json::Value) -> Result<(), String> {
     if object.get("guard").is_some_and(serde_json::Value::is_null) {
         return Err("RowWriteOp.guard must be omitted or a predicate, not null".to_string());
     }
-    if let Some(data) = object.get("data") { validate_entity_row(data)?; }
     Ok(())
 }
 

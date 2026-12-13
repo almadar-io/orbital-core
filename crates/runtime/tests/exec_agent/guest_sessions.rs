@@ -3450,8 +3450,8 @@ mod hosted_step {
         fn drive_by_lolo(&self) -> Result<(), String> {
             Ok(())
         }
-        fn step(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, _leg: Option<&str>, _held: Option<&str>) -> Result<DispatchOutcomes, String> {
-            let mut progress = self.kernel.program_turn().start_isolated_step(trait_name, row, event, payload, tick).map_err(|e| format!("{e:?}"))?;
+        fn step(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, _leg: Option<&str>, _held: Option<&str>, frame: Option<orbital_core_runtime::kernel::guest_hosting::IsolatedFrame>) -> Result<DispatchOutcomes, String> {
+            let mut progress = self.kernel.program_turn().start_isolated_step(trait_name, row, event, payload, tick, frame).map_err(|e| format!("{e:?}"))?;
             loop {
                 match progress {
                     Progress::Done(outcomes) => return Ok(outcomes),

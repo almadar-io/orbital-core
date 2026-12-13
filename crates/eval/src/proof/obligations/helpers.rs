@@ -206,11 +206,9 @@ pub fn field_sort(f: &FieldDefinition) -> Option<Sort> {
         FieldType::Number | FieldType::Int | FieldType::Sized(_) | FieldType::Money => Some(Sort::Num),
         FieldType::Boolean => Some(Sort::Bool),
         FieldType::Enum => Some(Sort::Str(f.values.clone())),
+        FieldType::Datetime | FieldType::Timestamp | FieldType::Instant => Some(Sort::Instant),
         FieldType::String
         | FieldType::Date
-        | FieldType::Datetime
-        | FieldType::Timestamp
-        | FieldType::Instant
         | FieldType::Email
         | FieldType::Url
         | FieldType::Phone
@@ -224,8 +222,10 @@ pub(super) fn payload_sort(f: &PayloadField) -> Option<Sort> {
     match f.field_type.as_str() {
         "number" | "money" => Some(Sort::Num),
         "boolean" => Some(Sort::Bool),
-        "string" | "enum" | "date" | "datetime" | "timestamp" | "instant" | "email" | "url" | "phone"
-        | "uuid" | "image" => Some(Sort::Str(f.values.clone())),
+        "datetime" | "timestamp" | "instant" => Some(Sort::Instant),
+        "string" | "enum" | "date" | "email" | "url" | "phone" | "uuid" | "image" => {
+            Some(Sort::Str(f.values.clone()))
+        }
         _ => None,
     }
 }

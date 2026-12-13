@@ -8,6 +8,7 @@ use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
+use orbital_core_runtime::kernel::guest_hosting::{GuestHost, GuestHosting, GuestIntegrations, IsolatedFrame};
 use orbital_core_runtime::kernel::schedule::Schedule;
 use orbital_core_runtime::kernel::viewer_dispatch::{DispatchStart, ViewerDispatch};
 use orbital_core_runtime::kernel::RuntimeKernel;
@@ -135,6 +136,11 @@ fn control_a_guest_that_calls_back_runs_in_its_openers_turn_and_is_sent_from_a_h
 
 /// An opener whose `OPEN` opens `@payload.program` and whose `STEP` keeps `kernel/step` of `@payload.request` in `got`.
 fn stepping_opener() -> (Arc<RuntimeKernel>, Arc<RuntimeKernel>) {
+    stepping_opener_of(guest_program(), None)
+}
+
+/// [`stepping_opener`] over `program`, hosted by `hosting` when given.
+fn stepping_opener_of(program: OrbitalSchema, hosting: Option<Arc<dyn GuestHosting>>) -> (Arc<RuntimeKernel>, Arc<RuntimeKernel>) {
     let opener: OrbitalSchema = from_json_value(&json!({
         "name": "Opener", "typeContractVersion": 1,
         "osGrants": { "kernel": [{ "target": "guest", "kinds": ["step"] }] },
@@ -150,8 +156,11 @@ fn stepping_opener() -> (Arc<RuntimeKernel>, Arc<RuntimeKernel>) {
     .unwrap();
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
     kernel.register_schema(opener).unwrap();
+    if let Some(hosting) = hosting {
+        kernel.set_guest_hosting(hosting);
+    }
     let opener = kernel;
-    let guest = serde_json::to_value(guest_program()).unwrap();
+    let guest = serde_json::to_value(program).unwrap();
     opener.program_turn().dispatch("Opener", None, "OPEN", from_json_value(&json!({ "program": guest })).unwrap()).unwrap();
     let entity = serde_json::to_value(&opener.program_turn().snapshot_trait("Opener", None).entity).unwrap();
     let handle = entity["guest"].as_str().unwrap_or_else(|| panic!("the guest opened: {entity}")).to_string();
@@ -272,4 +281,129 @@ fn two_isolated_steps_on_one_kernel_never_overlap() {
     }
     assert!(!overlapped, "an isolated step ran while an earlier message of its process was held");
     assert_eq!(fired(&opener), json!(true));
+}
+
+/// A guest whose `Walker` moves one state per `WALK`, beside a `Holder` whose message a test holds mid-turn.
+fn walking_program() -> OrbitalSchema {
+    from_json_value(&json!({ "name": "walking", "typeContractVersion": 1, "orbitals": [
+        { "name": "Back",
+          "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [
+              { "name": "Walker", "linkedEntity": "Job",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "touched" }, { "name": "again" }], "transitions": [
+                    { "from": "idle", "to": "touched", "event": "WALK" },
+                    { "from": "touched", "to": "again", "event": "WALK" }] } },
+              { "name": "Holder", "linkedEntity": "Job",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "HOLD" }] } }],
+          "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Walker" }, { "ref": "Holder" }] }] }
+    ] }))
+    .unwrap()
+}
+
+/// A guest host on an owner-served kernel whose isolated steps are messages of the guest's mailbox, as the shell's are; it
+/// records the states each step went between.
+struct SteppingHost {
+    kernel: Arc<RuntimeKernel>,
+    ran: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+impl GuestHost for SteppingHost {
+    fn kernel(&self) -> Arc<RuntimeKernel> {
+        Arc::clone(&self.kernel)
+    }
+    fn environment_of(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn credential_of(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn deferred_denials(&self) -> Vec<(String, u64)> {
+        Vec::new()
+    }
+    fn register(&self, schema: OrbitalSchema) -> Result<(), String> {
+        self.kernel.reregister_schema(schema).map_err(|e| e.to_string())
+    }
+    fn mount(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value) -> Result<DispatchOutcomes, String> {
+        Ok(Default::default())
+    }
+    fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value, _: Option<&orbital_core_runtime::kernel::HostViewer>) -> Result<DispatchOutcomes, String> {
+        Ok(Default::default())
+    }
+    fn request(&self, _: &Value, _: &orbital_core_base::value::ValueMap) -> Result<Value, orbital_core_runtime::effects::executor::SubstrateFailure> {
+        Ok(Value::Null)
+    }
+    fn tick_pass(&self) -> Result<DispatchOutcomes, String> {
+        Ok(Default::default())
+    }
+    fn step(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, _leg: Option<&str>, _held: Option<&str>, frame: Option<IsolatedFrame>) -> Result<DispatchOutcomes, String> {
+        let (trait_name, row, event, tick) = (trait_name.to_string(), row.map(str::to_string), event.to_string(), tick.map(str::to_string));
+        let start: DispatchStart = Box::new(move |turn| turn.start_isolated_step(&trait_name, row.as_deref(), &event, payload, tick.as_deref(), frame));
+        let reply = self.kernel.program_turn().send_guest_dispatch(ViewerDispatch::new(None, None, start), false).map_err(|_| "the step was not sent".to_string())?;
+        let outcomes = reply.wait().map_err(|e| e.to_string())?;
+        self.ran.lock().unwrap().extend(outcomes.iter().map(|(_, r)| (r.previous_state.to_string(), r.new_state.to_string())));
+        Ok(outcomes)
+    }
+}
+
+struct SteppingHosting(Arc<SteppingHost>);
+
+impl GuestHosting for SteppingHosting {
+    fn open(&self, _: GuestIntegrations, _: Option<&str>, _: &[(String, Option<String>)], _: bool) -> Arc<dyn GuestHost> {
+        Arc::clone(&self.0) as Arc<dyn GuestHost>
+    }
+}
+
+// G-ORBITAL-CORE-296: a hosted guest's dry step carries its `from` and entity into the guest's own message. While another
+// message of the guest is in hand, the asking thread has set nothing up in the guest; each step then answers from its own
+// `from` and the trait holds afterwards what it held before.
+#[test]
+fn a_hosted_guests_dry_steps_frame_and_restore_inside_their_own_messages() {
+    let (kernel, _sink, _handles) = served(walking_program());
+    let host = Arc::new(SteppingHost { kernel, ran: Default::default() });
+    let (opener, guest) = stepping_opener_of(walking_program(), Some(Arc::new(SteppingHosting(Arc::clone(&host)))));
+    let held_state = |guest: &RuntimeKernel| guest.program_turn().snapshot_trait("Walker", None).state;
+    let before = held_state(&guest);
+    let schedule = Schedule::new();
+    guest.follow_schedule(schedule.clone(), "guest");
+    let held = {
+        let program = Arc::clone(&guest);
+        std::thread::spawn(move || program.program_turn().dispatch("Holder", None, "HOLD", Value::Null).map(|_| ()).map_err(|e| e.to_string()))
+    };
+    loop {
+        let parked = schedule.await_parked(1);
+        if parked.iter().any(|point| point.ends_with("unit-begin")) {
+            break;
+        }
+        let next = parked[0].clone();
+        let passed = schedule.passed().iter().filter(|p| **p == next).count();
+        schedule.allow(&next);
+        while schedule.passed().iter().filter(|p| **p == next).count() <= passed {
+            std::thread::yield_now();
+        }
+    }
+    let queued_before = guest.queued_program_messages();
+    let step_from = |from: &str| {
+        let opener = Arc::clone(&opener);
+        let request = from_json_value(&json!({ "request": { "trait": "Walker", "from": from, "event": "WALK", "entity": {} } })).unwrap();
+        std::thread::spawn(move || opener.program_turn().dispatch("Opener", None, "STEP", request).map(|_| ()).map_err(|e| e.to_string()))
+    };
+    let first = step_from("touched");
+    let deadline = std::time::Instant::now() + BOUND;
+    while guest.queued_program_messages() < queued_before + 1 {
+        assert!(std::time::Instant::now() < deadline, "no step reached the guest's mailbox");
+        std::thread::yield_now();
+    }
+    let second = step_from("idle");
+    let framed_early = held_state(&guest);
+    schedule.run_free();
+    held.join().unwrap().expect("the message in hand ended");
+    first.join().unwrap().expect("the first step ended");
+    second.join().unwrap().expect("the second step ended");
+    assert_eq!(framed_early, before, "the asking thread set the step up in the guest before the step's message ran");
+    let mut ran = host.ran.lock().unwrap().clone();
+    ran.sort();
+    let pair = |from: &str, to: &str| (from.to_string(), to.to_string());
+    assert_eq!(ran, vec![pair("idle", "touched"), pair("touched", "again")]);
+    assert_eq!(held_state(&guest), before, "a dry step left the trait moved");
 }

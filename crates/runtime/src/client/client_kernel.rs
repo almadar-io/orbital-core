@@ -100,6 +100,11 @@ impl Order {
         self.state.lock().slots.iter().find(|(_, slot)| !matches!(slot, Slot::Done(_))).is_some_and(|(front, _)| *front == number)
     }
 
+    /// Whether a begun dispatch's answer is still to fold.
+    fn pending(&self) -> bool {
+        self.state.lock().slots.values().any(|slot| !matches!(slot, Slot::Done(_)))
+    }
+
     /// A job is done: the next one may run.
     fn finish(&self, number: u64) {
         self.state.lock().slots.remove(&number);

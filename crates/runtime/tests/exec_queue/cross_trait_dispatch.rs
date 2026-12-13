@@ -1038,7 +1038,8 @@ fn a_keyed_stream_delivers_each_item_to_its_message_route_in_order_until_cancell
     assert_eq!((first.0.as_str(), first.1["value"]["n"].clone(), first.1["key"].clone()), ("ITEM", serde_json::json!(1.0), serde_json::json!("live")));
     assert_eq!((second.0.as_str(), second.1["value"]["n"].clone()), ("ITEM", serde_json::json!(2.0)), "in the order the source yielded them");
     send_live(&live, "STOP");
-    live.feed.send(live_item(3.0)).unwrap();
+    // A cancelled stream may already have dropped its source; either way nothing more is delivered.
+    let _ = live.feed.send(live_item(3.0));
     orbital_core_runtime::os_host::stream_pump::wake_streams();
     assert!(live.delivered.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "cancel-call stopped the stream");
     assert_eq!(watch(&live.kernel)["count"].as_f64(), Some(2.0));

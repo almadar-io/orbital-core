@@ -8,6 +8,7 @@ use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
+use orbital_core_runtime::kernel::viewer_dispatch::{DispatchStart, PostTo, ViewerDispatch};
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, KernelCompletionSink};
 use orbital_core_runtime::resumable::{drive_blocking, CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
@@ -323,4 +324,42 @@ fn a_host_run_posted_to_a_process_a_host_run_holds_runs_after_the_holder_release
     release_tx.send(()).unwrap();
     assert_eq!(holder.join().unwrap(), Ok(()), "the holding dispatch ended whole");
     ran_rx.recv().expect("the posted run ran once the holder released");
+}
+
+// G-ORBITAL-CORE-323 (b): a dispatch posted into a process a host run holds is a message in that process's mailbox, never
+// refused: it waits there and runs once the holder has released.
+#[test]
+fn a_dispatch_posted_to_a_process_a_host_run_holds_runs_after_the_holder_releases() {
+    let (kernel, answer, sink, _handles) = served();
+    let _ = kernel.start_owners();
+    let (holding_tx, holding_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let (kernel, sink, answer) = (Arc::clone(&kernel), Arc::clone(&sink), Arc::clone(&answer));
+        std::thread::spawn(move || {
+            let scope = sink.begin_dispatch();
+            let other = |request: &IoRequest| scope.answer(&*answer, request);
+            let answered = |request: &IoRequest| match request {
+                IoRequest::CallService { key: None, .. } => {
+                    holding_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    IoAnswer::Service(Ok(Value::Null))
+                }
+                request => other(request),
+            };
+            let run = kernel.program_turn().start_dispatch("Outer", None, "ASK", Value::Null, None, None).and_then(|progress| drive_blocking(&kernel, progress, &answered));
+            drop(scope);
+            run.map(|_| ()).map_err(|e| e.to_string())
+        })
+    };
+    holding_rx.recv().unwrap();
+    let payload = from_json_value(&json!({ "key": "k1" })).unwrap();
+    let start: DispatchStart = Box::new(move |turn| turn.start_dispatch("Desk", None, "GO", payload, None, None));
+    let reply = kernel.program_turn().post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Program);
+    assert_eq!(kernel.queued_program_messages(), 1, "the posted dispatch waits in the program's mailbox");
+    assert_eq!(line_state(&kernel), None, "the posted dispatch ran beside the holder");
+    release_tx.send(()).unwrap();
+    assert_eq!(holder.join().unwrap(), Ok(()), "the holding dispatch ended whole");
+    reply.wait().map_err(|e| e.to_string()).expect("the posted dispatch ran once the holder released");
+    assert_eq!(line_state(&kernel).as_deref(), Some("worked"));
 }

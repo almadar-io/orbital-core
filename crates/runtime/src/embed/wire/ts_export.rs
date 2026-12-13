@@ -97,11 +97,12 @@ fn rust_name_of<T: ?Sized>() -> String {
 
 impl TypeVisitor for Collect<'_> {
     fn visit<T: TS + 'static + ?Sized>(&mut self) {
+        // Every type once, containers too: one recursive through `Option<Vec<Self>>` would otherwise never end.
+        if self.seen.contains(&TypeId::of::<T>()) {
+            return;
+        }
+        self.seen.push(TypeId::of::<T>());
         if T::output_path().is_some() {
-            if self.seen.contains(&TypeId::of::<T>()) {
-                return;
-            }
-            self.seen.push(TypeId::of::<T>());
             self.decls.insert(T::ident(self.cfg), T::decl(self.cfg));
             self.rust.insert(T::ident(self.cfg), rust_name_of::<T>());
         }
@@ -1267,7 +1268,6 @@ fn every_wire_type_is_declared() {
         "DispatchLog",
         "MountSeed",
         "PageCircuit",
-        "TraitSnapshot",
         "AwaitingTrait",
         "DispatchMode",
         "NavigateOptions",
@@ -1430,6 +1430,6 @@ fn the_types_decoded_by_their_printed_shape_alone_are_the_ones_serde_cannot_desc
     }
     let fallbacks = strict.fallbacks.borrow();
     let names: Vec<&str> = fallbacks.keys().map(String::as_str).collect();
-    assert_eq!(names, ["Accepted", "CanvasTheme", "ClientEffect", "DispatchMode", "FrameDispatch", "FrameOp", "GrantAnchor", "NetPart", "OsOp", "PlayedStep", "ResolvedMotion", "Settled"], "{fallbacks:#?}");
+    assert_eq!(names, ["Accepted", "CanvasTheme", "ClientEffect", "DispatchMode", "FrameDispatch", "FrameOp", "GrantAnchor", "NetPart", "OsOp", "PlayedStep", "ResolvedMotion", "RowCommit", "RowCommitWrite", "RowWriteOp", "Settled"], "{fallbacks:#?}");
     assert!(!fallbacks.contains_key("IoRequestWire"), "control: IoRequestWire is decoded from its serde derive");
 }

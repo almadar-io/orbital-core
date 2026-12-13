@@ -1159,7 +1159,8 @@ struct EffectPeak(Option<(orbital_core_base::alloc_meter::PeakWindow, String, St
 
 impl EffectPeak {
     fn open(effect: &orbital_core_base::schema::sexpr::SExpression, trait_name: impl FnOnce() -> String) -> Self {
-        Self(orbital_core_base::alloc_meter::installed().then(|| {
+        let read = orbital_core_base::alloc_meter::installed() && tracing::enabled!(target: "almadar:runtime:mem", tracing::Level::DEBUG);
+        Self(read.then(|| {
             (orbital_core_base::alloc_meter::PeakWindow::open(), effect.operator().unwrap_or_default().to_string(), trait_name())
         }))
     }

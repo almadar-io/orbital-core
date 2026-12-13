@@ -102,10 +102,10 @@ fn control_drop_renders_of_an_empty_set_changes_nothing() {
 fn bus_event_source_fields_are_exactly_the_wire_keys() {
     let full = BusEventSource {
         orbital: Some(String::new()),
-        orbital_id: Some(String::new()),
+        orbital_id: Some(orbital_core_base::identity::OrbitalId::try_from("orb_a").unwrap()),
         r#trait: Some(String::new()),
-        trait_id: Some(String::new()),
-        event_id: Some(String::new()),
+        trait_id: Some(orbital_core_base::identity::TraitId::try_from("trt_a").unwrap()),
+        event_id: Some(orbital_core_base::identity::EventId::try_from("evt_a").unwrap()),
         transition: Some(String::new()),
         tick: Some(String::new()),
         from_bridge: Some(true),
@@ -770,7 +770,7 @@ fn edge_a_delivery_record_reads_as_its_serde_form_did() {
 #[test]
 fn every_client_sendable_request_field_is_a_dispatch_key_or_declared_host_only() {
     let every_field = serde_json::json!({
-        "event": "E", "eventId": "id", "payload": {}, "entityId": "e", "targetTrait": "T", "clientId": "c", "locale": "en", "tick": "t",
+        "event": "E", "eventId": "evt_id", "payload": {}, "entityId": "e", "targetTrait": "T", "clientId": "c", "locale": "en", "tick": "t",
         "sourceTrait": "S", "runTick": { "trait": "T", "tick": "t" }, "traits": [{ "trait": "T", "from": "idle" }], "entityByTrait": {},
         "behavior": "b", "delivery": { "event": "E" }, "dispatchLog": { "prevEvents": [], "prevStates": [] }, "mount": [], "unmount": ["T"],
         "route": "/r", "crumb": "c", "residence": "server", "framesSince": 1, "framesProtocol": 2, "heldPayload": 1, "askedUnder": 7,

@@ -8,7 +8,8 @@ use std::prelude::v1::*;
 use super::wire::{AskerWire, CallSiteWire, FiredTick, Settled, Wake, IoReplyWire, NextWire, PendingRequestWire, ResolveProgressWire, ServerProgressWire};
 use crate::effects::response::RunTick;
 use crate::effects::executor::{ServiceHandler, SubstrateHandler};
-use crate::resumable::{completion_event, CallSite, DispatchError, DispatchOutcomes, HostAnswered, IoReply, PendingRequest, Progress, ResolveContinuation, ResolveProgress};
+use crate::resumable::{completion_event, CallSite, DispatchError, DispatchOutcomes, HostAnswered, IoAnswer, IoReply, IoRequest, PendingRequest, Progress, RequestId, ResolveContinuation, ResolveProgress};
+use crate::kernel::reply_wait::{reply_ask, CallGate};
 use crate::row_query::RowPage;
 use orbital_core_base::js_readable::to_js_readable_json;
 use orbital_core_base::row_set::RowSetRef;
@@ -94,6 +95,8 @@ struct Flight {
     reply: ViewerReply,
     /// Whether its asks hold its process (an unkeyed ask), read when it parked.
     holds: bool,
+    /// The `program/dispatch { reply }` asks among its requests, and the ones the kernel answers itself.
+    waits: ReplyAsks,
     /// The token the dispatch itself was posted under; `park` names the turn that asked (its own or a callee's).
     dispatch: u64,
     /// The opened request the dispatch runs: its session is held active until the dispatch ends (EXEC-DIST-9).
@@ -118,6 +121,8 @@ impl Flight {
 struct ParkGuard {
     kernel: Arc<RuntimeKernel>,
     token: Option<u64>,
+    /// The reply waits opened for its asks: they end with a turn ended unanswered.
+    waiting: Vec<String>,
 }
 
 impl ParkGuard {
@@ -131,8 +136,46 @@ impl Drop for ParkGuard {
     fn drop(&mut self) {
         if let Some(token) = self.token.take() {
             self.kernel.drop_posted(token);
+            for key in &self.waiting {
+                self.kernel.drop_reply_gate(key);
+            }
         }
     }
+}
+
+#[derive(Default)]
+struct ReplyAsks {
+    held: Vec<(RequestId, String)>,
+    refused: Vec<IoReply>,
+}
+
+/// A completion whose reply has come, or whose wait ran out: the host takes it at its next wake.
+struct Released {
+    key: String,
+    orbital: String,
+    request: EventRequest,
+}
+
+/// The request `event` with `payload` starts at the trait and frame that made the call at `site`.
+fn site_request(orbital: String, site: CallSiteWire, event: String, payload: Value) -> (String, EventRequest) {
+    let asker = site.asker.unwrap_or_default();
+    let request = EventRequest {
+        event,
+        payload: Some(payload),
+        entity_id: site.entity_id,
+        target_trait: Some(site.trait_name),
+        client_id: asker.client_id,
+        locale: asker.locale,
+        ..Default::default()
+    };
+    (orbital, request)
+}
+
+/// The request a waited `program/dispatch` answer starts, shaped as any settled substrate op's.
+fn replied_request(orbital: String, site: CallSiteWire, key: &str, op: &str, args: &[Value], outcome: Result<Value, Value>) -> Option<(String, EventRequest)> {
+    let outcome = outcome.and_then(|value| crate::agent_ports::program_answer(op, args, value).map_err(|failure| crate::agent_ports::failure_payload(&failure)));
+    let (event, payload) = crate::resumable::substrate_completion_event(&CallSite::from(site.clone()), key, outcome)?;
+    Some(site_request(orbital, site, event, payload))
 }
 
 /// A start posted to a process that was busy: its answer is ready once its dispatch runs or parks on host asks.
@@ -180,6 +223,8 @@ pub struct Core {
     ready: Arc<Mutex<std::collections::VecDeque<(u64, Result<ServerProgress, ServerRefusal>, Vec<crate::effects::live_push::StreamItem>)>>>,
     /// Told each time an answer is ready (a host installs it): the host never polls for one.
     on_ready: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    /// The completions released by a reply or a timeout, until a wake hands them to the host.
+    released: Arc<Mutex<Vec<Released>>>,
 }
 
 impl std::ops::Deref for EmbeddedServer {
@@ -202,6 +247,7 @@ impl Core {
             held: Arc::default(),
             ready: Arc::default(),
             on_ready: Arc::default(),
+            released: Arc::default(),
         }
     }
 
@@ -312,12 +358,14 @@ impl Core {
     fn conclude(&self, wait: HostWait, token: u64, reply: ViewerReply, run: Box<RequestRun>, tick: Option<String>) -> Result<ServerProgress, ServerRefusal> {
         match wait {
             HostWait::Asking(asked) => {
-                let requests = self.kernel.posted_requests(asked);
+                let mut requests = self.kernel.posted_requests(asked);
+                let waits = self.hold_reply_waits(&mut requests);
                 let flight = self.next_id();
                 // A callee's park: the dispatch's own turn waits on that call, holding its process (EXEC-CONC-1).
                 let holds = self.kernel.posted_holds(asked) || asked != token;
-                let park = ParkGuard { kernel: Arc::clone(&self.kernel), token: Some(asked) };
-                self.flights.lock().insert(flight, Flight { park, reply, holds, dispatch: token, run, tick });
+                let waiting = waits.held.iter().map(|(_, key)| key.clone()).collect();
+                let park = ParkGuard { kernel: Arc::clone(&self.kernel), token: Some(asked), waiting };
+                self.flights.lock().insert(flight, Flight { park, reply, holds, waits, dispatch: token, run, tick });
                 Ok(ServerProgress::Await { flight, requests })
             }
             _ => {
@@ -325,6 +373,30 @@ impl Core {
                 self.settle(outcomes, run, tick)
             }
         }
+    }
+
+    /// Open the wait of each `program/dispatch { reply }` among `requests` before the host runs it, leaving it the
+    /// dispatch alone (EXEC-AGENT-1). A key already waiting is refused here and never reaches the host.
+    fn hold_reply_waits(&self, requests: &mut Vec<PendingRequest>) -> ReplyAsks {
+        let mut asks = ReplyAsks::default();
+        requests.retain_mut(|pending| {
+            if let IoRequest::CancelCall { key } = &pending.request {
+                self.kernel.drop_reply_gate(key);
+                return true;
+            }
+            let Some((wanted, offering, alone)) = reply_ask(&pending.request) else { return true };
+            let Some(key) = alone.completes_later().map(|(key, _, _)| key.clone()) else { return true };
+            if self.kernel.reply_gate(&key).is_some() {
+                let failure = crate::effects::executor::SubstrateFailure { message: format!("key {key} already has a completion pending"), errors: Vec::new() };
+                asks.refused.push(IoReply { id: pending.id, answer: IoAnswer::Substrate(Err(failure)) });
+                return false;
+            }
+            self.kernel.hold_reply(offering.as_deref().unwrap_or(&self.kernel), &key, wanted);
+            asks.held.push((pending.id, key));
+            pending.request = alone;
+            true
+        });
+        asks
     }
 
     /// Answer the starts that waited for their process once their dispatch has run or parked on host asks, each held for the
@@ -399,12 +471,25 @@ impl Core {
     }
 
     fn resume_now(&self, flight: u64, replies: Vec<IoReply>) -> Result<ServerProgress, ServerRefusal> {
-        let Flight { park, reply, run, tick, dispatch, .. } = self
+        let Flight { park, reply, run, tick, dispatch, waits, .. } = self
             .flights
             .lock()
             .remove(&flight)
             .ok_or_else(|| self.missing_flight(flight))?;
         let asked = park.release();
+        let mut replies = replies;
+        for answered in &mut replies {
+            let Some((_, key)) = waits.held.iter().find(|(id, _)| *id == answered.id) else { continue };
+            if matches!(answered.answer, IoAnswer::ServiceDeferred) {
+                continue;
+            }
+            self.kernel.drop_reply_gate(key);
+            if matches!(answered.answer, IoAnswer::Substrate(Ok(_))) {
+                let failure = crate::effects::executor::SubstrateFailure { message: "program/dispatch: a reply is waited for only by a host that completes keyed calls later".to_string(), errors: Vec::new() };
+                answered.answer = IoAnswer::Substrate(Err(failure));
+            }
+        }
+        replies.extend(waits.refused);
         if !self.kernel.answer_posted(asked, replies) {
             return Err(self.missing_flight(flight));
         }
@@ -730,15 +815,33 @@ impl EmbeddedServer {
     /// next [`Self::wake`] can hand it anything, the declared ticks, the armed deadlines and the relay window alike;
     /// `None` while nothing is due ever. A host sleeps until then, and asks again after each request it posts.
     pub fn next_wake_in_ms(&self, now_ms: u64) -> Option<u64> {
-        self.kernel.next_wake_in_ms(now_ms).into_iter().chain(self.tick_relay.lock().due_in_ms(now_ms)).min()
+        let released = (!self.released.lock().is_empty()).then_some(0);
+        self.kernel
+            .next_wake_in_ms(now_ms)
+            .into_iter()
+            .chain(self.tick_relay.lock().due_in_ms(now_ms))
+            .chain(self.kernel.next_host_reply_due_in_ms())
+            .chain(released)
+            .min()
     }
 
     /// One wake of the program's clock at monotonic `now_ms`: the ticks due ([`Self::tick_pass`]), the relayed items
-    /// whose window has closed, and the next wake.
+    /// whose window has closed, the completions a reply or a timeout released, and the next wake.
     pub fn wake(&self, now_ms: u64) -> Wake {
         let ticks = self.tick_pass(now_ms);
         let relayed = self.tick_relay.lock().flush_due(now_ms);
-        Wake { ticks, relayed, next_wake_in_ms: self.next_wake_in_ms(now_ms) }
+        let completions = self.take_released().into_iter().map(|released| CompletionRequestWire { orbital: released.orbital, request: released.request }).collect();
+        Wake { ticks, relayed, completions, next_wake_in_ms: self.next_wake_in_ms(now_ms) }
+    }
+
+    fn take_released(&self) -> Vec<Released> {
+        self.kernel.expire_host_reply_waits();
+        std::mem::take(&mut *self.released.lock())
+    }
+
+    /// The released completions as `(key, orbital, request)`, for a port that starts them itself.
+    pub(super) fn released_completions(&self) -> Vec<(String, String, EventRequest)> {
+        self.take_released().into_iter().map(|released| (released.key, released.orbital, released.request)).collect()
     }
 
     /// Whether the program declares any tick: a host runs its timer only then.
@@ -1063,22 +1166,41 @@ impl EmbeddedServer {
     /// frame that made the call, for the tab and locale the asking dispatch served (the asker the kernel stamped on the
     /// ask). `None` when the site declares no route for the outcome or its trait has no orbital.
     pub fn completion_request(&self, completion: CompletionWire) -> Result<Option<(String, EventRequest)>, String> {
+        if let CompletionWire::Substrate { site, key, op, args, outcome } = &completion {
+            if let Some(gate) = self.kernel.reply_gate(key) {
+                return Ok(self.waited_completion(&gate, site, key, op, args, outcome.clone().into()));
+            }
+        }
         Ok(completion.fired()?.and_then(|(site, (event, payload))| self.fired_request(site, event, payload)))
+    }
+
+    /// The completion of a call that waits for a reply: its request now when the reply is already in, else kept until a
+    /// wake releases it.
+    fn waited_completion(
+        &self,
+        gate: &Arc<CallGate>,
+        site: &CallSiteWire,
+        key: &str,
+        op: &str,
+        args: &[Value],
+        outcome: Result<Value, super::wire::SubstrateFailureWire>,
+    ) -> Option<(String, EventRequest)> {
+        let outcome = outcome.map_err(|failure| crate::agent_ports::failure_payload(&crate::effects::executor::SubstrateFailure { message: failure.message, errors: failure.errors }));
+        let orbital = site.orbital.clone().or_else(|| self.kernel.orbital_of_trait(&site.trait_name))?;
+        let released = Arc::clone(&self.released);
+        let (at, to, call, asked, given) = (site.clone(), orbital.clone(), key.to_string(), op.to_string(), args.to_vec());
+        let resume = Box::new(move |outcome: Result<Value, Value>| {
+            if let Some((orbital, request)) = replied_request(to, at, &call, &asked, &given, outcome) {
+                released.lock().push(Released { key: call, orbital, request });
+            }
+        });
+        let outcome = gate.answered_for_host(outcome, self.kernel.clock_now(), resume)?;
+        replied_request(orbital, site.clone(), key, op, args, outcome)
     }
 
     fn fired_request(&self, site: CallSiteWire, event: String, payload: Value) -> Option<(String, EventRequest)> {
         let orbital = site.orbital.clone().or_else(|| self.kernel.orbital_of_trait(&site.trait_name))?;
-        let asker = site.asker.unwrap_or_default();
-        let request = EventRequest {
-            event,
-            payload: Some(payload),
-            entity_id: site.entity_id,
-            target_trait: Some(site.trait_name),
-            client_id: asker.client_id,
-            locale: asker.locale,
-            ..Default::default()
-        };
-        Some((orbital, request))
+        Some(site_request(orbital, site, event, payload))
     }
 
     /// [`Self::completion_request`] over JSON: a `CompletionWire` in, `{ orbital, request }` or `null` out.

@@ -331,21 +331,123 @@ fn max_min_and_nested_ifs_are_proved_only_when_exact() {
 }
 
 #[test]
-fn the_clock_is_a_positive_number() {
+fn an_instant_is_never_proved_against_a_number() {
     let inv = row_invariant(json!([">", "@entity.paid", 0]));
     let stamp = |value: J| json!([{ "from": "open", "to": "open", "event": "ADD", "effects": [["persist", "create", "Order", { "total": 1, "paid": value }]] }]);
-    assert_eq!(
-        only(&program(stamp(json!(["time/now"])), J::Null, inv.clone())),
-        Verdict::Proved
-    );
-    assert_eq!(
-        only(&program(stamp(json!("@now")), J::Null, inv.clone())),
-        Verdict::Proved
-    );
-    assert!(!matches!(
-        only(&program(stamp(json!(["-", ["time/now"], 5])), J::Null, inv)),
-        Verdict::Proved
-    ));
+    for value in [json!(["time/now"]), json!("@now"), json!(["-", ["time/now"], 5])] {
+        assert!(!matches!(
+            only(&program(stamp(value), J::Null, inv.clone())),
+            Verdict::Proved
+        ));
+    }
+}
+
+/// `program` with `Order.note` retyped as an instant, its ADD arm writing it.
+fn instant_program(value: J, goal: J) -> OrbitalSchema {
+    let t = json!([{ "from": "open", "to": "open", "event": "ADD", "effects": [["set", "@entity.note", value]], "ensures": [goal] }]);
+    let mut wire = serde_json::to_value(program(t, J::Null, J::Null)).unwrap();
+    wire["orbitals"][0]["entity"]["fields"][3]["type"] = json!("instant");
+    from_json_value(&wire).unwrap()
+}
+
+fn later() -> J {
+    json!(["time/add", "@now", 1000, "ms"])
+}
+
+#[test]
+fn a_shifted_instant_is_present_and_after_now() {
+    for goal in [
+        json!(["!=", "@entity.note", null]),
+        json!([">", "@entity.note", "@now"]),
+        json!(["<", ["time/now"], "@entity.note"]),
+    ] {
+        assert_eq!(only(&instant_program(later(), goal.clone())), Verdict::Proved, "{goal}");
+    }
+}
+
+#[test]
+fn control_a_shifted_instant_before_now_is_refuted() {
+    let verdict = only(&instant_program(later(), json!(["<", "@entity.note", "@now"])));
+    assert!(matches!(verdict, Verdict::Violated { .. }), "{verdict:?}");
+}
+
+#[test]
+fn an_instant_compared_with_a_number_is_not_proved() {
+    for goal in [
+        json!([">", "@entity.note", 0]),
+        json!(["!=", "@entity.note", 5]),
+        json!([">", ["time/now"], "@entity.paid"]),
+    ] {
+        assert!(
+            !matches!(only(&instant_program(later(), goal.clone())), Verdict::Proved),
+            "{goal}"
+        );
+    }
+}
+
+#[test]
+fn an_appended_array_is_exactly_one_longer() {
+    let grown = |by: i64| {
+        let ensures = json!([["=", ["array/len", "@entity.note"], ["+", ["array/len", "@fromEntity.note"], by]]]);
+        program(
+            json!([pay(json!([["set", "@entity.note", ["array/append", "@entity.note", "@payload.amount"]]]), ensures, None)]),
+            J::Null,
+            J::Null,
+        )
+    };
+    assert_eq!(only(&grown(1)), Verdict::Proved);
+    assert!(!matches!(only(&grown(2)), Verdict::Proved));
+}
+
+#[test]
+fn a_payload_rows_invariant_is_stated_by_a_guard_and_never_assumed() {
+    let arm = |guard: Option<J>| {
+        let t = json!([pay(
+            json!([["persist", "create", "Order", { "total": "@payload.row.total" }]]),
+            json!([]),
+            guard
+        )]);
+        let mut wire = serde_json::to_value(program(t, J::Null, row_invariant(json!([">=", "@entity.total", 0])))).unwrap();
+        wire["orbitals"][0]["traits"][0]["stateMachine"]["events"][1]["payloadSchema"]
+            .as_array_mut()
+            .expect("PAY payload")
+            .push(json!({ "name": "row", "type": "Order", "required": true }));
+        from_json_value::<OrbitalSchema>(&wire).unwrap()
+    };
+    assert_eq!(only(&arm(Some(json!([">=", "@payload.row.total", 0])))), Verdict::Proved);
+    assert!(!matches!(only(&arm(None)), Verdict::Proved));
+}
+
+#[test]
+fn a_mapped_array_is_exactly_as_long_as_the_one_it_maps() {
+    let kept = json!(["array/filter", "@entity.note", ["fn", "x", ["!=", "@x", null]]]);
+    let copied = |wanted: J| {
+        program(
+            json!([pay(
+                json!([["set", "@entity.note", ["array/map", "@entity.note", ["fn", "x", "@x"]]]]),
+                json!([["=", ["array/len", "@entity.note"], wanted]]),
+                None
+            )]),
+            J::Null,
+            J::Null,
+        )
+    };
+    assert_eq!(only(&copied(json!(["array/len", "@fromEntity.note"]))), Verdict::Proved);
+    assert!(!matches!(only(&copied(json!(["array/len", kept]))), Verdict::Proved));
+}
+
+#[test]
+fn a_pattern_guard_is_an_unknown_precondition_of_its_arm() {
+    let guard = json!(["validate/pattern", "@payload.status", "^[a-z]+$"]);
+    let arm = |goal: J| {
+        program(
+            json!([pay(json!([["set", "@entity.paid", 1]]), json!([goal]), Some(guard.clone()))]),
+            J::Null,
+            J::Null,
+        )
+    };
+    assert_eq!(only(&arm(json!(["=", "@entity.paid", 1]))), Verdict::Proved);
+    assert!(!matches!(only(&arm(json!(["=", "@entity.paid", 2]))), Verdict::Proved));
 }
 
 #[test]
@@ -1023,6 +1125,7 @@ fn every_proved_implication_holds_in_the_evaluator() {
                         _ if info.nullable => ModelValue::Null,
                         _ => ModelValue::Str("open".to_string()),
                     },
+                    Sort::Instant => ModelValue::Instant(Rat::ZERO),
                     Sort::Bool => match bools[next(bools.len())] {
                         Some(b) => ModelValue::Bool(b),
                         None => ModelValue::Null,
@@ -1170,7 +1273,7 @@ fn restating_a_term_that_draws_randomness_is_not_proved() {
 
 #[test]
 fn restating_a_term_the_transition_did_not_set_keeps_its_verdict() {
-    let term = json!(["time/add", "@now", 60000, "ms"]);
+    let term = json!(["math/floor", "@entity.paid"]);
     let t = json!([pay(
         json!([["set", "@entity.total", 1]]),
         json!([["=", term.clone(), term]]),

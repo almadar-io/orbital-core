@@ -519,6 +519,7 @@ impl crate::kernel::Turn<'_> {
                 // its id is the key, and its ROW_INIT steps before the seed (EXEC-STEP-1a).
                 Stage::MakeRows => {
                     let mut inits = VecDeque::new();
+                    let mut asked = false;
                     if tick.is_none()
                         && event_name.as_str() != keyed_rows::ROW_INIT_EVENT
                         && crate::effects::response::LifecycleEvent::parse(event_name).is_none()
@@ -526,7 +527,11 @@ impl crate::kernel::Turn<'_> {
                         for scope in seed_scopes.iter() {
                             // The store is asked first, so a replayed pass asks what the first pass asked. A held instance
                             // is not made again, as a delivery does not make it (EXEC-STEP-1a).
-                            if self.is_keyed_row(scope, eid) && self.keyed_row_absent(scope, eid)? && self.keyed_instance_missing(scope, eid) {
+                            if !self.is_keyed_row(scope, eid) {
+                                continue;
+                            }
+                            asked = true;
+                            if self.keyed_row_absent(scope, eid)? && self.keyed_instance_missing(scope, eid) {
                                 self.create_keyed_row(scope, eid)?;
                                 inits.push_back(RuntimeKernel::row_init(scope, eid.to_string()));
                             }
@@ -534,6 +539,10 @@ impl crate::kernel::Turn<'_> {
                     }
                     if inits.is_empty() {
                         *stage = Stage::scopes(None);
+                        // The reads above are this unit's journal, which a replay starting at the next stage never asks.
+                        if asked {
+                            return Ok(Flow::More);
+                        }
                         continue;
                     }
                     *stage = Stage::Made(Box::new(super::MadeStage { cascade: Cascade::new(inits), owed: VecDeque::new() }));
@@ -591,7 +600,7 @@ impl crate::kernel::Turn<'_> {
                             false,
                         ),
                     };
-                    let result = match ran {
+                    let mut result = match ran {
                         Ok(r) => Some(r),
                         Err(Fault::Kernel(KernelError::TraitNotFound(_))) => None,
                         Err(fault) => return Err(fault),
@@ -600,6 +609,7 @@ impl crate::kernel::Turn<'_> {
                         self.refusals.note(crate::kernel::refusals::RefusalKind::EmitPayload);
                         return Err(Fault::Kernel(KernelError::PayloadInvalid(refusal)));
                     }
+                    self.canonical_emits(scope, result.as_mut());
                     visited.record(visit);
                     if result.is_some() && !*isolated {
                         fanned.extend(self.release_mount_after(scope, eid, event_name));
@@ -1195,7 +1205,7 @@ impl crate::kernel::Turn<'_> {
         self.note_step(&item.trait_name, delivered, pending.iter());
         // A source trait may not exist as a processable trait (e.g. a render-only
         // layout that only emits) — skip its own processing but still fan out.
-        let result = match self.process_event_in_dispatch(
+        let mut result = match self.process_event_in_dispatch(
             &item.trait_name,
             Some(eid),
             &item.event,
@@ -1221,6 +1231,7 @@ impl crate::kernel::Turn<'_> {
             self.refusals.note(crate::kernel::refusals::RefusalKind::EmitPayload);
             return Err(UnitFailed { fault: Fault::Kernel(KernelError::PayloadInvalid(refusal)), requeue: None });
         }
+        self.canonical_emits(&item.trait_name, result.as_mut());
         let mut postponed = None;
         if let Some(r) = result.as_ref().filter(|r| !r.executed) {
             if self.is_postponed_delivery(&item, r) {

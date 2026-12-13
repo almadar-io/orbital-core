@@ -35,6 +35,26 @@ impl EntitySourceHandler {
         Some(Arc::new(Self { source: io.clone(), io, ..self.clone() }))
     }
 
+    /// `data` as it is written: declared instants in the rendered form.
+    fn canonical<'d>(&self, entity_type: &str, data: &'d Value) -> std::borrow::Cow<'d, Value> {
+        super::row_intake::RowCheck { program: &self.snapshot() }
+            .canonical_row(entity_type, data)
+            .map_or(std::borrow::Cow::Borrowed(data), std::borrow::Cow::Owned)
+    }
+
+    /// `op` with its row's declared instants in the rendered form, when that changes it.
+    fn canonical_op(&self, op: &RowWriteOp) -> Option<RowWriteOp> {
+        let (RowWriteOp::Create { entity_type, data } | RowWriteOp::Upsert { entity_type, data } | RowWriteOp::Update { entity_type, data, .. }) = op else {
+            return None;
+        };
+        let canonical = super::row_intake::RowCheck { program: &self.snapshot() }.canonical_row(entity_type, data)?;
+        let mut op = op.clone();
+        if let RowWriteOp::Create { data, .. } | RowWriteOp::Upsert { data, .. } | RowWriteOp::Update { data, .. } = &mut op {
+            *data = canonical;
+        }
+        Some(op)
+    }
+
     /// Why the row a write would leave does not fit its entity's declaration: the check a store's answer is read
     /// through, made before the store is asked. An update's `data` is checked as the fields it sets.
     fn outgoing_misfit(&self, entity_type: &str, id: &str, data: &Value) -> Option<String> {
@@ -84,6 +104,7 @@ impl PersistenceHandler for EntitySourceHandler {
         self.held(directives, ctx)
     }
     fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
+        let data = &*self.canonical(entity_type, data);
         if let Some(misfit) = self.outgoing_misfit(entity_type, super::row_intake::row_id(data), data) {
             return Err(misfit);
         }
@@ -100,6 +121,7 @@ impl PersistenceHandler for EntitySourceHandler {
             .map(|row| row.map(|r| (*r).clone()))
     }
     fn update(&self, entity_type: &str, id: &str, data: &Value) -> Result<Value, String> {
+        let data = &*self.canonical(entity_type, data);
         if let Some(misfit) = self.outgoing_misfit(entity_type, id, data) {
             return Err(misfit);
         }
@@ -123,6 +145,8 @@ impl PersistenceHandler for EntitySourceHandler {
             .map(|rows| rows.iter().map(|row| (**row).clone()).collect())
     }
     fn write_where(&self, op: &RowWriteOp) -> Option<Result<RowWriteOutcome, String>> {
+        let canonical = self.canonical_op(op);
+        let op = canonical.as_ref().unwrap_or(op);
         if let Some(misfit) = self.op_misfit(op) {
             return Some(Err(misfit));
         }
@@ -135,6 +159,13 @@ impl PersistenceHandler for EntitySourceHandler {
         written
     }
     fn write_batch(&self, batch: &RowWriteBatch) -> Option<Result<Vec<RowWriteOutcome>, String>> {
+        let mut rewritten: Option<RowWriteBatch> = None;
+        for (at, op) in batch.ops.iter().enumerate() {
+            if let Some(canonical) = self.canonical_op(op) {
+                rewritten.get_or_insert_with(|| batch.clone()).ops[at] = canonical;
+            }
+        }
+        let batch = rewritten.as_ref().unwrap_or(batch);
         if let Some(misfit) = batch.ops.iter().find_map(|op| self.op_misfit(op)) {
             return Some(Err(misfit));
         }

@@ -1,6 +1,7 @@
 //! The cascade: a step's follow-ups, listener targets, repaints, and the sources stamped on emits.
 
 use super::*;
+use orbital_core_base::identity::{EventId, OrbitalId, TraitId};
 
 impl RuntimeKernel {
 
@@ -200,13 +201,14 @@ impl RuntimeKernel {
     }
 
     /// The id of `trait_name`'s emit contract for `event`, when the schema carries one.
-    pub(super) fn emit_event_id(&self, trait_name: &str, event: &str) -> Option<String> {
+    pub(super) fn emit_event_id(&self, trait_name: &str, event: &str) -> Option<EventId> {
         self.program()
             .trait_definitions
             .get(trait_name)
             .and_then(|def| def.emits.as_ref())
             .and_then(|emits| emits.iter().find(|e| e.event == event))
-            .and_then(|contract| contract.event_id.clone())
+            .and_then(|contract| contract.event_id.as_deref())
+            .map(|id| EventId::try_from(id).expect("schema ids are checked at load"))
     }
 
     /// The envelope this trait stamps on its emits: `{ orbital, trait }` plus the ids the schema carries.
@@ -220,13 +222,13 @@ impl RuntimeKernel {
         };
         if let Some(orbital) = schemas.get(schema).and_then(|s| s.orbitals.get(*index)) {
             source.orbital = Some(orbital.name.clone());
-            source.orbital_id = orbital.id.clone();
+            source.orbital_id = orbital.id.as_deref().map(|id| OrbitalId::try_from(id).expect("schema ids are checked at load"));
             let found = orbital
                 .traits
                 .iter()
                 .find(|r| r.trait_name() == Some(trait_name));
             if let Some(TraitReference::Inline(def)) = found {
-                source.trait_id = def.id.clone();
+                source.trait_id = def.id.as_deref().map(|id| TraitId::try_from(id).expect("schema ids are checked at load"));
             }
         }
         source

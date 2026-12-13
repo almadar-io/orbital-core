@@ -98,8 +98,7 @@ impl RuntimeKernel {
         })
     }
 
-    /// The fields of `payload` that break `schema`, `trait_name`'s declaration of `event`, read with the types of
-    /// the trait's program: an orbital's own type shadows the program's, which shadows an entity of the same name.
+    /// The fields of `payload` that break `schema`, `trait_name`'s declaration of `event`.
     fn payload_failures(
         &self,
         trait_name: &str,
@@ -107,6 +106,43 @@ impl RuntimeKernel {
         schema: &[orbital_core_base::schema::types::PayloadField],
         payload: &Value,
     ) -> Vec<crate::payload_validation::PayloadFailure> {
+        self.with_payload_types(trait_name, |resolve, entity_row| {
+            crate::payload_validation::validate_event_payload_with_context(event, payload, schema, resolve, entity_row)
+        })
+    }
+
+    /// The declared instants of each emit `result` made, in the rendered form, by its emitter's declaration.
+    pub(crate) fn canonical_emits(&self, trait_name: &str, result: Option<&mut ProcessEventResult>) {
+        let Some(result) = result else { return };
+        let program = self.program();
+        let Some(declared) = program.trait_definitions.get(trait_name).and_then(|definition| definition.emits.as_deref()) else { return };
+        for er in &mut result.effect_results {
+            let Effect::Emit { event, payload } = &mut er.effect else { continue };
+            if !super::row_intake::holds_uncanonical_instant(payload) {
+                continue;
+            }
+            let Some(schema) = declared.iter().find(|emit| &emit.event == event).and_then(|emit| emit.payload_schema.as_deref()) else {
+                continue;
+            };
+            let canonical = self.with_payload_types(trait_name, |resolve, entity_row| {
+                crate::payload_validation::canonical_event_payload(payload, schema, resolve, entity_row)
+            });
+            if let Some(canonical) = canonical {
+                *payload = canonical;
+            }
+        }
+    }
+
+    /// Run `read` with the types of the trait's program: an orbital's own type shadows the program's, which shadows an
+    /// entity of the same name.
+    fn with_payload_types<R>(
+        &self,
+        trait_name: &str,
+        read: impl FnOnce(
+            &dyn Fn(&str) -> Result<Option<orbital_core_base::ir::types::OirType>, orbital_core_base::ir::types::ShapeError>,
+            &dyn Fn(&str) -> Option<Result<orbital_core_base::ir::types::OirType, orbital_core_base::ir::types::ShapeError>>,
+        ) -> R,
+    ) -> R {
         use orbital_core_base::ir::types::declared_alias_shape;
         let registered = self.program();
         let entities = &registered.entity_definitions;
@@ -128,26 +164,48 @@ impl RuntimeKernel {
             }
         };
         let entity_row = |name: &str| entities.get(name).map(|def| orbital_core_base::ir::types::entity_row_type(def));
-        crate::payload_validation::validate_event_payload_with_context(event, payload, schema, &resolve, &entity_row)
+        read(&resolve, &entity_row)
     }
 
     /// The entry check of an external event, a client's UI event included: a payload that does not satisfy its
-    /// declared event is refused before any transition runs (G-CROSS-335).
+    /// declared event is refused before any transition runs (G-CROSS-335). One that does has its declared instants
+    /// put in the rendered form.
     pub(crate) fn require_payload<'a>(
         &self,
         targets: impl IntoIterator<Item = (&'a str, &'a str)>,
-        payload: &Value,
+        payload: &mut Value,
     ) -> Result<(), KernelError> {
         let targets: Vec<(&'a str, &'a str)> = targets.into_iter().collect();
         for (trait_name, _) in &targets {
             self.ensure_trait_loaded(trait_name)?;
         }
-        match self.payload_rejection(targets, payload) {
+        match self.payload_rejection(targets.iter().copied(), payload) {
             Some(message) => {
                 self.refusals.note(super::refusals::RefusalKind::EntryPayload);
                 Err(KernelError::PayloadInvalid(message))
             }
-            None => Ok(()),
+            None if !super::row_intake::holds_uncanonical_instant(payload) => Ok(()),
+            None => {
+                let program = self.program();
+                for (trait_name, event) in targets {
+                    let Some(schema) = program
+                        .trait_definitions
+                        .get(trait_name)
+                        .and_then(|definition| definition.state_machine.events.as_ref())
+                        .and_then(|events| events.iter().find(|declared| declared.key == event))
+                        .and_then(|declared| declared.payload_schema.as_deref())
+                    else {
+                        continue;
+                    };
+                    let canonical = self.with_payload_types(trait_name, |resolve, entity_row| {
+                        crate::payload_validation::canonical_event_payload(payload, schema, resolve, entity_row)
+                    });
+                    if let Some(canonical) = canonical {
+                        *payload = canonical;
+                    }
+                }
+                Ok(())
+            }
         }
     }
 

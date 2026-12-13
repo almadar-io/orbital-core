@@ -198,3 +198,63 @@ fn a_host_seed_whose_row_contradicts_its_entity_is_refused_and_writes_nothing() 
         "control: a fitting seed is written"
     );
 }
+
+fn stamped_kernel() -> (Arc<InMemoryEntityCache>, Arc<RuntimeKernel>) {
+    let cache = Arc::new(InMemoryEntityCache::new());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    let waiver = "test fixture: access is not under test";
+    kernel
+        .register_schema(
+            from_json_value(&json!({
+                "name": "Stamps",
+                "typeContractVersion": 1, "orbitals": [{
+                    "name": "Main",
+                    "entity": { "name": "Mark", "persistence": "persistent", "collection": "marks",
+                        "access_waivers": { "read": waiver, "create": waiver, "update": waiver, "delete": waiver },
+                        "fields": [{ "name": "id", "type": "string" }, { "name": "at", "type": "datetime" },
+                            { "name": "seen", "type": "instant" }, { "name": "label", "type": "string" }, { "name": "echo", "type": "string" }] },
+                    "traits": [{ "name": "Writer", "linkedEntity": "Mark",
+                        "stateMachine": {
+                            "states": [{ "name": "on", "isInitial": true }],
+                            "events": [
+                                { "key": "SAVE", "name": "SAVE", "payloadSchema": [
+                                    { "name": "id", "type": "string" }, { "name": "seen", "type": "instant" }, { "name": "text", "type": "string" }] }
+                            ],
+                            "transitions": [
+                                { "from": "on", "to": "on", "event": "SAVE", "effects": [
+                                    ["persist", "create", "Mark", { "id": "@payload.id", "at": "@payload.text", "seen": "@payload.seen", "label": "@payload.text", "echo": "@payload.seen" }]] }
+                            ]
+                        } }]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    (cache, kernel)
+}
+
+#[test]
+fn instants_are_written_and_delivered_in_the_rendered_form() {
+    let (cache, kernel) = stamped_kernel();
+    let payload = |v: serde_json::Value| -> Value { from_json_value(&v).unwrap() };
+    for (id, text) in [("utc", "2026-01-01T00:00:00Z"), ("offset", "2026-01-01T01:00:00+01:00")] {
+        kernel.program_turn().dispatch("Writer", None, "SAVE", payload(json!({ "id": id, "seen": text, "text": text }))).unwrap();
+        let row = cache.read("Mark", id).expect("written");
+        let rendered = Value::from("2026-01-01T00:00:00.000Z");
+        assert_eq!(row.get_path("at"), Some(&rendered), "{id}: a datetime field");
+        assert_eq!(row.get_path("seen"), Some(&rendered), "{id}: an instant payload field");
+        assert_eq!(row.get_path("echo"), Some(&rendered), "{id}: the instant payload field is delivered rendered");
+        assert_eq!(row.get_path("label"), Some(&Value::from(text)), "control: a string is untouched");
+    }
+}
+
+#[test]
+fn a_text_that_is_no_instant_is_refused_in_a_row_and_in_a_payload() {
+    let (cache, kernel) = stamped_kernel();
+    let payload = |v: serde_json::Value| -> Value { from_json_value(&v).unwrap() };
+    let _ = kernel.program_turn().dispatch("Writer", None, "SAVE", payload(json!({ "id": "row", "seen": "2026-01-01T00:00:00Z", "text": "soon" })));
+    assert!(cache.read("Mark", "row").is_err(), "the row is not written");
+    let refused = kernel.program_turn().dispatch("Writer", None, "SAVE", payload(json!({ "id": "event", "seen": "2026-01-01", "text": "x" })));
+    assert!(refused.is_err(), "a date is no instant");
+    assert!(cache.read("Mark", "event").is_err());
+}

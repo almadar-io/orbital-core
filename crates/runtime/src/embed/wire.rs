@@ -188,6 +188,8 @@ pub struct FiredTick {
 pub struct Wake {
     pub ticks: BTreeMap<String, Vec<FiredTick>>,
     pub relayed: Vec<crate::effects::LiveBroadcastItem>,
+    /// The deferred calls a reply or a timeout released, each the request the host starts.
+    pub completions: Vec<super::server::CompletionRequestWire>,
     pub next_wake_in_ms: Option<u64>,
 }
 

@@ -12,6 +12,16 @@ use serde_json::{json, Value as Json};
 use std::sync::Arc;
 
 fn tick_of(effects: Json) -> TickDispatch {
+    tick_once(&kernel_of(effects))
+}
+
+fn tick_once(kernel: &RuntimeKernel) -> TickDispatch {
+    kernel
+        .program_turn().dispatch_tick("Main", "Editor", None, "autosave", Some("tab-1"))
+        .unwrap()
+}
+
+fn kernel_of(effects: Json) -> Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -43,8 +53,6 @@ fn tick_of(effects: Json) -> TickDispatch {
     );
     kernel.register_schema(schema).unwrap();
     kernel
-        .program_turn().dispatch_tick("Main", "Editor", None, "autosave", Some("tab-1"))
-        .unwrap()
 }
 
 #[test]
@@ -91,6 +99,19 @@ fn the_leg_carries_the_pre_tick_row_so_the_store_replays_the_tick_once() {
         Some(&json!(1)),
         "the leg must not carry the tick's own write: {row}"
     );
+}
+
+#[test]
+fn the_next_legs_row_holds_what_the_earlier_tick_wrote_to_the_frame() {
+    let kernel = kernel_of(json!([
+        ["set", "@entity.saved", 1],
+        ["persist", "create", "Notes", { "text": "x" }]
+    ]));
+    tick_once(&kernel);
+    let leg = tick_once(&kernel).browser_leg.expect("a runTick leg");
+    let row: Json = serde_json::to_value(leg.entity_by_trait.as_ref().and_then(|rows| rows.get("Editor")))
+        .expect("the row serializes");
+    assert_eq!(row.get("saved"), Some(&json!(1)), "the pre-tick row is the held frame: {row}");
 }
 
 #[test]

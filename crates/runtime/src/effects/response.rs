@@ -17,26 +17,27 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use orbital_core_base::client_effect::ClientEffect;
+use orbital_core_base::identity::EventId;
 use orbital_core_base::effect_types::{Effect, EffectOutcome, EffectResult};
 
 /// The evaluator value of a delivery record `{ event, payload, source }` (`@event`); twin of
 /// `@almadar/core` `deliveryRecordValue`. `source` carries only the fields that are set.
 pub fn delivery_record_value(event: &str, payload: &Value, source: &BusEventSource) -> Value {
     let mut src: ValueMap = ValueMap::default();
-    let mut put_str = |key: &str, v: &Option<String>| {
+    let mut put_str = |key: &str, v: Option<&str>| {
         if let Some(v) = v {
-            src.insert(key.to_string().into(), Value::string(v.clone()));
+            src.insert(key.to_string().into(), Value::string(v.to_string()));
         }
     };
-    put_str("orbital", &source.orbital);
-    put_str("orbitalId", &source.orbital_id);
-    put_str("trait", &source.r#trait);
-    put_str("traitId", &source.trait_id);
-    put_str("eventId", &source.event_id);
-    put_str("transition", &source.transition);
-    put_str("tick", &source.tick);
-    put_str("originClientId", &source.origin_client_id);
-    put_str("instanceKey", &source.instance_key);
+    put_str("orbital", source.orbital.as_deref());
+    put_str("orbitalId", source.orbital_id.as_deref());
+    put_str("trait", source.r#trait.as_deref());
+    put_str("traitId", source.trait_id.as_deref());
+    put_str("eventId", source.event_id.as_deref());
+    put_str("transition", source.transition.as_deref());
+    put_str("tick", source.tick.as_deref());
+    put_str("originClientId", source.origin_client_id.as_deref());
+    put_str("instanceKey", source.instance_key.as_deref());
     if let Some(v) = source.from_bridge {
         src.insert(orbital_core_base::static_key!("fromBridge"), Value::Bool(v));
     }
@@ -184,7 +185,7 @@ pub struct EventRequest {
     pub event: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(all(test, feature = "ts-export"), ts(type = "EventId"))]
-    pub event_id: Option<String>,
+    pub event_id: Option<EventId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(all(test, feature = "ts-export"), ts(type = "EventPayload"))]
     pub payload: Option<Value>,

@@ -1,13 +1,14 @@
 //! `program/dispatch { reply }` (EXEC-CONC-7, EXEC-AGENT-1): a keyed call waiting for an outcome the program it dispatched
 //! into reaches later, in any of its dispatches, is answered by the first emit whose payload carries the same match value:
-//! one of `events`, or with none named, any emit that is not itself a declared input (the call's answers, never a request
-//! the module forwards with the same key).
+//! one of `events`, or with none named, any emit that is not itself a declared input (a later answer, never a request). Nothing blocks: the host runs the dispatch alone, and the kernel holds its
+//! answer until the reply is offered or the wait runs out.
 
 use super::call::{CallSlot, Callee};
 pub use super::call::Down;
 use super::RuntimeKernel;
 use crate::effects::response::EventResponse;
 use crate::process_result::ProcessEventResult;
+use crate::resumable::IoRequest;
 pub use crate::resumable::GuestReply;
 use orbital_core_base::inbound::{InboundAnswer, InboundRoute};
 use orbital_core_base::sync::Mutex;
@@ -17,12 +18,160 @@ use std::sync::Arc;
 /// The event and payload a waiting call was answered with.
 type Replied = (String, Value);
 
-/// A `program/dispatch { reply }` call's wait: what it matches, its slot, and the guest's end of it.
-pub(crate) struct GuestWaiter {
+/// Takes the call's settled answer, `Ok` for its success route and `Err` for its failure route.
+type Resume = Box<dyn FnOnce(Result<Value, Value>) + Send>;
+
+/// A `program/dispatch { reply }` call's wait, keyed by the call's host key. Its route is taken once the host's answer
+/// and the reply are both here.
+pub(crate) struct CallGate {
+    key: String,
     wanted: GuestReply,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    slot: Arc<CallSlot<Replied>>,
-    callee: Mutex<Option<Callee<Replied>>>,
+    state: Mutex<GateState>,
+}
+
+#[derive(Default)]
+struct GateState {
+    replied: Option<Result<Replied, String>>,
+    parked: Option<(Value, Resume)>,
+    finished: bool,
+    enrolled: Vec<Enrolled>,
+    /// Set for a wait a host's wake ends (the embedded kernel), in epoch milliseconds of the kernel's clock.
+    due_ms: Option<f64>,
+}
+
+/// What a table holds a call's wait for: the kernel that opened the call holds its key, the kernel it dispatched into is
+/// offered the replies, and for a self dispatch they are one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GateSide {
+    Own,
+    Offers,
+    Holds,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+impl CallGate {
+    fn finished(&self) -> bool {
+        self.state.lock().finished
+    }
+
+    fn close(&self) {
+        let (parked, enrolled) = {
+            let mut state = self.state.lock();
+            state.finished = true;
+            (state.parked.take(), std::mem::take(&mut state.enrolled))
+        };
+        drop((parked, enrolled));
+    }
+
+    /// The host's answer to the dispatch: handed back when the route can be taken now, else kept with `resume` until the
+    /// reply comes. A failed dispatch waits for nothing.
+    pub(crate) fn answered(self: &Arc<Self>, outcome: Result<Value, Value>, resume: Resume) -> Option<Result<Value, Value>> {
+        self.answer_until(outcome, None, resume)
+    }
+
+    /// [`Self::answered`] for a host that runs no kernel thread: the wait runs out at a wake, and `resume` runs on the
+    /// thread that ends it.
+    pub(crate) fn answered_for_host(self: &Arc<Self>, outcome: Result<Value, Value>, now_ms: f64, resume: Resume) -> Option<Result<Value, Value>> {
+        self.answer_until(outcome, Some(now_ms + self.wanted.timeout_ms as f64), resume)
+    }
+
+    fn answer_until(self: &Arc<Self>, outcome: Result<Value, Value>, due_ms: Option<f64>, resume: Resume) -> Option<Result<Value, Value>> {
+        let answer = match outcome {
+            Ok(answer) => answer,
+            Err(failed) => {
+                self.close();
+                return Some(Err(failed));
+            }
+        };
+        let replied = {
+            let mut state = self.state.lock();
+            if state.finished {
+                return Some(Ok(answer));
+            }
+            match state.replied.clone() {
+                Some(replied) => replied,
+                None => {
+                    state.parked = Some((answer, resume));
+                    state.due_ms = due_ms;
+                    drop(state);
+                    if due_ms.is_none() {
+                        self.arm();
+                    }
+                    return None;
+                }
+            }
+        };
+        self.close();
+        Some(settled(answer, replied))
+    }
+
+    /// The reply, or why none will come; the first one stands.
+    pub(crate) fn replied(self: &Arc<Self>, replied: Result<Replied, String>) {
+        let (answer, resume, enrolled, here) = {
+            let mut state = self.state.lock();
+            if state.finished || state.replied.is_some() {
+                return;
+            }
+            state.replied = Some(replied.clone());
+            let Some((answer, resume)) = state.parked.take() else { return };
+            state.finished = true;
+            (answer, resume, std::mem::take(&mut state.enrolled), state.due_ms.is_some())
+        };
+        // The wait stays in its tables until the route is taken, so the program never reads as idle in between.
+        let job = move || {
+            resume(settled(answer, replied));
+            drop(enrolled);
+        };
+        if here {
+            job();
+            return;
+        }
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        if let Err(error) = crate::os_host::workers::Workers::shared().submit(job) {
+            tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, error = %error, "a reply's route could not be started");
+        }
+        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+        job();
+    }
+
+    /// The wait runs on the kernel's clock, from the moment the dispatch has answered.
+    fn arm(self: &Arc<Self>) {
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        {
+            let gate = Arc::downgrade(self);
+            super::scheduler::clock::Clock::shared().after(std::time::Duration::from_millis(self.wanted.timeout_ms), move || {
+                if let Some(gate) = gate.upgrade() {
+                    let ran_out = timed_out(&gate.wanted);
+                    gate.replied(Err(ran_out));
+                }
+            });
+        }
+    }
+}
+
+fn timed_out(wanted: &GuestReply) -> String {
+    let names = if wanted.events.is_empty() { "answer".to_string() } else { wanted.events.join(" or ") };
+    let value = match &wanted.value {
+        Value::String(text) => text.to_string(),
+        other => orbital_core_base::json_value::value_to_json(other).to_string(),
+    };
+    format!("program/dispatch: no {names} for {} {value} within {} ms", wanted.field, wanted.timeout_ms)
+}
+
+/// The answer carrying its reply as `reply: { event, payload }`, or the failure of a wait that got none.
+fn settled(mut answer: Value, replied: Result<Replied, String>) -> Result<Value, Value> {
+    match replied {
+        Ok((event, payload)) => {
+            if let Value::Object(fields) = &mut answer {
+                let mut reply = orbital_core_base::value::ValueMap::default();
+                reply.insert("event".into(), Value::string(event));
+                reply.insert("payload".into(), payload);
+                fields.insert("reply".into(), Value::object(reply));
+            }
+            Ok(answer)
+        }
+        Err(message) => Err(crate::agent_ports::failure_payload(&crate::effects::executor::SubstrateFailure { message, errors: Vec::new() })),
+    }
 }
 
 /// An inbound delivery's wait (EXEC-INBOUND-1): the answer is the handler trait's emit of its answer event in a dispatch
@@ -57,7 +206,7 @@ impl InboundWaiter {
 /// kernel dropped) ends its calls.
 pub(crate) enum ReplyWaiter {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    Guest(Arc<GuestWaiter>),
+    Call(Arc<CallGate>, GateSide),
     Inbound(Arc<InboundWaiter>),
 }
 
@@ -73,21 +222,6 @@ impl Drop for Enrolled {
     }
 }
 
-/// One registered guest wait.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub struct ReplyWait {
-    waiter: Arc<GuestWaiter>,
-    _enrolled: Enrolled,
-}
-
-impl ReplyWait {
-    /// The reply `(event, payload)`, or why there is none: the wait ran out ([`Down::Timeout`]) or the guest ended.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub fn wait(&self, timeout: std::time::Duration) -> Result<Replied, Down> {
-        self.waiter.slot.wait_for(timeout)
-    }
-}
-
 impl RuntimeKernel {
     fn enroll(&self, entry: ReplyWaiter) -> Enrolled {
         let entry = Arc::new(entry);
@@ -95,14 +229,81 @@ impl RuntimeKernel {
         Enrolled { entry, waiters: Arc::clone(&self.reply_waiters) }
     }
 
+    /// Hold the keyed call `key`, made on this kernel, until `offering` emits its reply. Registered before the host runs
+    /// the dispatch, so a reply the dispatch's own cascade emits is not missed.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub fn await_reply(&self, wanted: &GuestReply) -> ReplyWait {
-        let landing = self.call_landing(|| wanted.events.join("|"));
-        let slot = Arc::new(CallSlot::new(String::new(), landing));
-        let callee = Callee::new(Arc::clone(&slot), "the guest ended before it replied", "the guest's step panicked before it replied");
-        let waiter = Arc::new(GuestWaiter { wanted: wanted.clone(), slot, callee: Mutex::new(Some(callee)) });
-        let enrolled = self.enroll(ReplyWaiter::Guest(Arc::clone(&waiter)));
-        ReplyWait { waiter, _enrolled: enrolled }
+    pub(crate) fn hold_reply(&self, offering: &RuntimeKernel, key: &str, wanted: GuestReply) -> Arc<CallGate> {
+        let gate = Arc::new(CallGate { key: key.to_string(), wanted, state: Mutex::new(GateState::default()) });
+        let enrolled = if std::ptr::eq(self, offering) {
+            vec![self.enroll(ReplyWaiter::Call(Arc::clone(&gate), GateSide::Own))]
+        } else {
+            vec![
+                offering.enroll(ReplyWaiter::Call(Arc::clone(&gate), GateSide::Offers)),
+                self.enroll(ReplyWaiter::Call(Arc::clone(&gate), GateSide::Holds)),
+            ]
+        };
+        gate.state.lock().enrolled = enrolled;
+        gate
+    }
+
+    fn call_gates(&self, sides: &[GateSide]) -> Vec<Arc<CallGate>> {
+        self.reply_waiters
+            .lock()
+            .iter()
+            .filter_map(|waiter| match &**waiter {
+                ReplyWaiter::Call(gate, side) if sides.contains(side) => Some(Arc::clone(gate)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The wait still open for this kernel's call `key`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn reply_gate(&self, key: &str) -> Option<Arc<CallGate>> {
+        self.call_gates(&[GateSide::Own, GateSide::Holds]).into_iter().find(|gate| gate.key == key && !gate.finished())
+    }
+
+    /// End each host-woken wait whose time has come, by the kernel's clock.
+    pub(crate) fn expire_host_reply_waits(&self) {
+        let now = self.clock_now();
+        for gate in self.call_gates(&[GateSide::Own, GateSide::Holds]) {
+            let ran_out = {
+                let state = gate.state.lock();
+                !state.finished && state.due_ms.is_some_and(|due| due <= now)
+            };
+            if ran_out {
+                gate.replied(Err(timed_out(&gate.wanted)));
+            }
+        }
+    }
+
+    /// How long until the next host-woken wait runs out.
+    pub(crate) fn next_host_reply_due_in_ms(&self) -> Option<u64> {
+        let now = self.clock_now();
+        self.call_gates(&[GateSide::Own, GateSide::Holds])
+            .iter()
+            .filter_map(|gate| {
+                let state = gate.state.lock();
+                if state.finished { None } else { state.due_ms }
+            })
+            .map(|due| (due - now).max(0.0).ceil() as u64)
+            .min()
+    }
+
+    /// The call `key` was cancelled or never deferred: its wait goes, routing nothing.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn drop_reply_gate(&self, key: &str) -> bool {
+        let gate = self.reply_gate(key);
+        if let Some(gate) = &gate {
+            gate.close();
+        }
+        gate.is_some()
+    }
+
+    /// The keys of this kernel's calls still waiting, a route being taken included.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn reply_gate_keys(&self) -> Vec<String> {
+        self.call_gates(&[GateSide::Own, GateSide::Holds]).iter().map(|gate| gate.key.clone()).collect()
     }
 
     /// Register the wait for `route`'s answer before its delivery starts, so an answer emitted by the delivery's own
@@ -127,17 +328,8 @@ impl RuntimeKernel {
 
     /// The guest `name` was closed: every call waiting for its reply ends naming it.
     pub(crate) fn end_reply_waits(&self, name: &str) {
-        let ended: Vec<Arc<GuestWaiter>> = {
-            let mut table = self.reply_waiters.lock();
-            let (guests, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *table).into_iter().partition(|w| matches!(**w, ReplyWaiter::Guest(_)));
-            *table = rest;
-            guests.into_iter().filter_map(|w| match &*w { ReplyWaiter::Guest(guest) => Some(Arc::clone(guest)), ReplyWaiter::Inbound(_) => None }).collect()
-        };
-        for waiter in ended {
-            let callee = waiter.callee.lock().take();
-            if let Some(callee) = callee {
-                callee.answer(Err(Down::Ended(format!("the guest {name} was closed before it replied"))));
-            }
+        for gate in self.call_gates(&[GateSide::Own, GateSide::Offers]) {
+            gate.replied(Err(format!("program/dispatch: the guest {name} was closed before it replied")));
         }
     }
 
@@ -146,12 +338,7 @@ impl RuntimeKernel {
         let waiters = self.reply_waiters.lock().clone();
         for waiter in waiters {
             match &*waiter {
-                ReplyWaiter::Guest(guest) => {
-                    let callee = guest.callee.lock().take();
-                    if let Some(callee) = callee {
-                        callee.answer(Err(down.clone()));
-                    }
-                }
+                ReplyWaiter::Call(gate, _) => gate.replied(Err(format!("program/dispatch: {down}"))),
                 ReplyWaiter::Inbound(inbound) => {
                     let callee = inbound.callee.lock().take();
                     if let Some(callee) = callee {
@@ -169,64 +356,63 @@ impl RuntimeKernel {
         if waiters.is_empty() {
             return;
         }
-        let mut guests = Vec::new();
+        let mut calls = Vec::new();
         for waiter in &waiters {
             match &**waiter {
                 ReplyWaiter::Inbound(inbound) => inbound.offer(outcomes, chain),
-                ReplyWaiter::Guest(guest) => guests.push(guest),
+                ReplyWaiter::Call(gate, GateSide::Own | GateSide::Offers) => calls.push(gate),
+                ReplyWaiter::Call(_, GateSide::Holds) => {}
             }
         }
-        if guests.is_empty() {
+        if calls.is_empty() {
             return;
         }
         let response = EventResponse::from_process_results(outcomes, "", "");
         let inputs: std::collections::HashSet<String> = self.external_inputs().into_iter().map(|input| input.event).collect();
         for emitted in &response.emitted_events {
             let Some(payload) = emitted.payload.as_ref() else { continue };
-            for waiter in &guests {
-                let wanted = &waiter.wanted;
+            for gate in &calls {
+                let wanted = &gate.wanted;
                 let named = if wanted.events.is_empty() { !inputs.contains(&emitted.event) } else { wanted.events.iter().any(|e| *e == emitted.event) };
                 if !named || payload.get(wanted.field.as_str()) != Some(&wanted.value) {
                     continue;
                 }
-                let callee = waiter.callee.lock().take();
-                if let Some(callee) = callee {
-                    let mut seen = Some(payload.clone());
-                    if let Some(trait_name) = emitted.source.as_ref().and_then(|source| source.r#trait.as_deref()) {
-                        self.redact_sealed_payload(trait_name, &emitted.event, &mut seen);
-                    }
-                    callee.answer(Ok((emitted.event.clone(), seen.unwrap_or(Value::Null))));
+                let mut seen = Some(payload.clone());
+                if let Some(trait_name) = emitted.source.as_ref().and_then(|source| source.r#trait.as_deref()) {
+                    self.redact_sealed_payload(trait_name, &emitted.event, &mut seen);
                 }
+                gate.replied(Ok((emitted.event.clone(), seen.unwrap_or(Value::Null))));
             }
         }
     }
 }
 
-/// The reply a call waits for on `waiting`, or why there is none; a wait that runs out names what it waited for. The one
-/// wait of `program/dispatch { reply }`, for a guest and for the program's own dispatch alike.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub fn wait_reply(wanted: &GuestReply, waiting: &ReplyWait) -> Result<(String, Value), String> {
-    waiting.wait(std::time::Duration::from_millis(wanted.timeout_ms)).map_err(|down| match down {
-        Down::Timeout => {
-            let names = if wanted.events.is_empty() { "answer".to_string() } else { wanted.events.join(" or ") };
-            let value = match &wanted.value {
-                Value::String(text) => text.to_string(),
-                other => orbital_core_base::json_value::value_to_json(other).to_string(),
-            };
-            format!("program/dispatch: no {names} for {} {value} within {} ms", wanted.field, wanted.timeout_ms)
+/// A `program/dispatch { reply }` ask: what it waits for, the guest kernel that emits the reply (`None`: the asking one),
+/// and the ask its host is given, the dispatch alone.
+pub(crate) fn reply_ask(request: &IoRequest) -> Option<(GuestReply, Option<Arc<RuntimeKernel>>, IoRequest)> {
+    match request {
+        IoRequest::Substrate { op, args, .. } if *op == "program/dispatch" => {
+            let [_, payload, Value::Object(options)] = args.as_slice() else { return None };
+            let Some(Value::Object(reply)) = options.get("reply") else { return None };
+            let wanted = dispatch_reply(reply, payload).ok()?;
+            let rest: orbital_core_base::value::ValueMap = options.iter().filter(|(key, _)| key.as_str() != "reply").map(|(k, v)| (k.clone(), v.clone())).collect();
+            let mut alone = request.clone();
+            if let IoRequest::Substrate { args, .. } = &mut alone {
+                args.pop();
+                if !rest.is_empty() {
+                    args.push(Value::object(rest));
+                }
+            }
+            Some((wanted, None, alone))
         }
-        other => format!("program/dispatch: {other}"),
-    })
-}
-
-/// `answer` carrying the reply its call waited for, as `reply: { event, payload }`.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub fn attach_reply(answer: &mut Value, (event, payload): (String, Value)) {
-    if let Value::Object(fields) = answer {
-        let mut reply = orbital_core_base::value::ValueMap::default();
-        reply.insert("event".into(), Value::string(event));
-        reply.insert("payload".into(), payload);
-        fields.insert("reply".into(), Value::object(reply));
+        IoRequest::Guest { reply: Some(wanted), kernel, .. } => {
+            let mut alone = request.clone();
+            if let IoRequest::Guest { reply, .. } = &mut alone {
+                *reply = None;
+            }
+            Some((wanted.clone(), kernel.0.as_ref().map(|session| Arc::clone(&session.kernel)), alone))
+        }
+        _ => None,
     }
 }
 

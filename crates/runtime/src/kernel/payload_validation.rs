@@ -89,11 +89,7 @@ pub(crate) fn validate_event_payload_with_context(
             }
             Some(Value::Null) if field.required != Some(true) => {}
             Some(value) => {
-                let declared = payload_field_shape_with_entity(field, &|name| entity_row(name).is_some())
-                    .map(payload_view)
-                    .and_then(|shape| rows_inlined(shape, entity_row))
-                    .and_then(|shape| DeclaredShape::with_resolver(None, shape, &|name: &str| Ok(resolve(name)?.map(payload_view))));
-                let declared = match declared {
+                let declared = match declared_field(field, resolve, entity_row) {
                     Ok(declared) => declared,
                     Err(error) => {
                         let mut failure = fail(PayloadFailureReason::NoShape);
@@ -118,6 +114,40 @@ pub(crate) fn validate_event_payload_with_context(
         }
     }
     failures
+}
+
+fn declared_field(
+    field: &PayloadField,
+    resolve: &dyn Fn(&str) -> Result<Option<OirType>, ShapeError>,
+    entity_row: &dyn Fn(&str) -> Option<Result<OirType, ShapeError>>,
+) -> Result<DeclaredShape, ShapeError> {
+    payload_field_shape_with_entity(field, &|name| entity_row(name).is_some())
+        .map(payload_view)
+        .and_then(|shape| rows_inlined(shape, entity_row))
+        .and_then(|shape| DeclaredShape::with_resolver(None, shape, &|name: &str| Ok(resolve(name)?.map(payload_view))))
+}
+
+/// `payload` with the instants its `schema` declares in the rendered form, or `None` when nothing changes. A field with
+/// no shape was already refused by the check.
+pub(crate) fn canonical_event_payload(
+    payload: &Value,
+    schema: &[PayloadField],
+    resolve: &dyn Fn(&str) -> Result<Option<OirType>, ShapeError>,
+    entity_row: &dyn Fn(&str) -> Option<Result<OirType, ShapeError>>,
+) -> Option<Value> {
+    if !crate::kernel::row_intake::holds_uncanonical_instant(payload) {
+        return None;
+    }
+    let fields = payload.as_object()?;
+    let mut changed = None;
+    for field in schema {
+        let Some(value) = fields.get(&field.name) else { continue };
+        let Ok(declared) = declared_field(field, resolve, entity_row) else { continue };
+        if let Some(canonical) = crate::kernel::row_intake::canonical_instants(value, &declared.ty, &declared.named) {
+            changed.get_or_insert_with(|| fields.clone()).insert(field.name.as_str().into(), canonical);
+        }
+    }
+    changed.map(|fields| Value::object(fields))
 }
 
 /// The API response's error text for `failures` (empty for none).

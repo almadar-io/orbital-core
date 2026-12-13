@@ -925,7 +925,6 @@ impl RuntimeKernel {
 #[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
 mod re_registration_tests {
     use crate::entity_source::{EntitySource, InMemoryEntityCache};
-    use crate::kernel::call::Down;
     use crate::kernel::RuntimeKernel;
     use crate::resumable::GuestReply;
     use orbital_core_base::effect_types::RuntimeEnvironment;
@@ -942,31 +941,62 @@ mod re_registration_tests {
         .unwrap()
     }
 
+    fn wanted(events: &[&str], timeout_ms: u64) -> GuestReply {
+        GuestReply { events: events.iter().map(|e| e.to_string()).collect(), field: "id".into(), value: Value::string("k1"), timeout_ms }
+    }
+
+    /// Holds a call `key` and hands its dispatch's answer in; the settled route outcome arrives on the channel.
+    fn waiting(kernel: &Arc<RuntimeKernel>, key: &str, wanted: GuestReply) -> std::sync::mpsc::Receiver<Result<Value, Value>> {
+        let gate = kernel.hold_reply(kernel, key, wanted);
+        let (sent, settled) = std::sync::mpsc::channel();
+        let answer: Value = from_json_value(&json!({ "ok": true })).unwrap();
+        assert!(gate.answered(Ok(answer), Box::new(move |outcome| sent.send(outcome).unwrap())).is_none(), "no reply yet");
+        settled
+    }
+
+    fn failure_of(settled: &std::sync::mpsc::Receiver<Result<Value, Value>>) -> String {
+        let failed = settled.recv_timeout(std::time::Duration::from_secs(5)).expect("the wait ended").expect_err("no reply came");
+        failed.get("error").and_then(Value::as_str).unwrap_or_default().to_string()
+    }
+
+    fn registered() -> Arc<RuntimeKernel> {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        kernel.register_schema(program()).unwrap();
+        kernel
+    }
+
     /// EXEC-CONC-9a: a call open when the program is registered again ends at once, named as re-registered.
     #[test]
     fn a_call_open_when_the_program_is_registered_again_ends_named_re_registered() {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
-        kernel.register_schema(program()).unwrap();
-        let wait = kernel.await_reply(&GuestReply { events: vec!["DONE".into()], field: "id".into(), value: Value::string("1"), timeout_ms: 60_000 });
+        let kernel = registered();
+        let settled = waiting(&kernel, "call", wanted(&["DONE"], 60_000));
         kernel.reregister_schema(program()).unwrap();
-        let down = wait.wait(std::time::Duration::from_secs(5)).expect_err("the wait ended");
-        assert!(matches!(down, Down::ReRegistered(_)), "ended as {down:?}");
-        assert!(down.contains("registered again"), "{down}");
+        let error = failure_of(&settled);
+        assert!(error.contains("registered again"), "{error}");
     }
 
-    /// One wait for both forms of `program/dispatch { reply }`: run out, it names `answer` when no events were named.
+    /// A wait run out on the kernel's clock names what it waited for.
     #[test]
     fn a_reply_wait_that_runs_out_names_what_it_waited_for() {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
-        kernel.register_schema(program()).unwrap();
-        let wanted = GuestReply { events: Vec::new(), field: "id".into(), value: Value::string("k1"), timeout_ms: 10 };
-        let wait = kernel.await_reply(&wanted);
-        let failed = crate::kernel::reply_wait::wait_reply(&wanted, &wait).expect_err("no reply came");
-        assert_eq!(failed, "program/dispatch: no answer for id k1 within 10 ms");
-        let named = GuestReply { events: vec!["DONE".into(), "FAILED".into()], ..wanted };
-        let wait = kernel.await_reply(&named);
-        let failed = crate::kernel::reply_wait::wait_reply(&named, &wait).expect_err("no reply came");
-        assert_eq!(failed, "program/dispatch: no DONE or FAILED for id k1 within 10 ms");
+        let kernel = registered();
+        let settled = waiting(&kernel, "call", wanted(&["DONE"], 10));
+        assert_eq!(failure_of(&settled), "program/dispatch: no DONE for id k1 within 10 ms");
+        let settled = waiting(&kernel, "named", wanted(&["DONE", "FAILED"], 10));
+        assert_eq!(failure_of(&settled), "program/dispatch: no DONE or FAILED for id k1 within 10 ms");
+    }
+
+    #[test]
+    fn edge_a_reply_before_the_dispatch_answers_is_kept_for_it_and_a_dropped_wait_leaves_no_entry() {
+        let kernel = registered();
+        let gate = kernel.hold_reply(&kernel, "call", wanted(&["DONE"], 60_000));
+        gate.replied(Ok(("DONE".to_string(), Value::Null)));
+        let answer: Value = from_json_value(&json!({ "ok": true })).unwrap();
+        let settled = gate.answered(Ok(answer), Box::new(|_| panic!("settled in place"))).expect("both are here").expect("answered");
+        assert_eq!(settled.get("reply").and_then(|reply| reply.get("event")).and_then(Value::as_str), Some("DONE"));
+        assert!(kernel.reply_gate_keys().is_empty());
+        kernel.hold_reply(&kernel, "call", wanted(&["DONE"], 60_000));
+        assert!(kernel.drop_reply_gate("call"));
+        assert!(kernel.reply_gate_keys().is_empty());
     }
 
     /// `reply.events` names events: a list holding anything but event names is refused, never read as "any answer".
@@ -978,6 +1008,9 @@ mod re_registration_tests {
             let Value::Object(reply) = reply else { panic!("a record") };
             assert!(crate::kernel::reply_wait::dispatch_reply(&reply, &payload).is_err(), "{events}");
         }
+        let unnamed: Value = from_json_value(&json!({ "match": "id", "timeoutMs": 10 })).unwrap();
+        let Value::Object(unnamed) = unnamed else { panic!("a record") };
+        assert!(crate::kernel::reply_wait::dispatch_reply(&unnamed, &payload).unwrap().events.is_empty());
         let reply: Value = from_json_value(&json!({ "match": "id", "timeoutMs": 10, "events": ["DONE"] })).unwrap();
         let Value::Object(reply) = reply else { panic!("a record") };
         assert_eq!(crate::kernel::reply_wait::dispatch_reply(&reply, &payload).unwrap().events, vec!["DONE".to_string()]);

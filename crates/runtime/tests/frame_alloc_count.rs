@@ -138,6 +138,8 @@ fn measure(ticking: usize, frames: u64) -> (usize, f64) {
 // instead of allocating its own (P-060), -8 per ticking trait; 13882 / 138119.
 // 2026-12-10 (erlang, after the second main merge): +19 per ticking trait, re-pinned on the owner ruling, not attributed
 // (G-ORBITAL-CORE-225); 15778 / 157115.
+// expected after G-ORBITAL-CORE-002 cut: about 9 fewer per ticking trait (pre-tick row held shared, row id borrowed, no
+// emit source without an emit), about 14878 / 148115; coordinator to re-pin from the run.
 const PINNED_100: usize = 15778;
 const PINNED_1000: usize = 157115;
 

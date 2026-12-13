@@ -160,8 +160,8 @@ impl RuntimeKernel {
     ) -> crate::kernel::viewer_dispatch::ViewerReply {
         use crate::kernel::viewer_dispatch::{DispatchStart, ViewerDispatch, ViewerReply};
         let crate::kernel::viewer_dispatch::RouteMount { route, crumb, seeds, entity_id, payload, locale } = mount;
-        let payload = by.mount_payload(route.as_deref(), &seeds, payload);
-        if let Err(error) = self.require_payload(seeds.iter().map(|s| (s.r#trait.as_str(), s.event.as_str())), &payload) {
+        let mut payload = by.mount_payload(route.as_deref(), &seeds, payload);
+        if let Err(error) = self.require_payload(seeds.iter().map(|s| (s.r#trait.as_str(), s.event.as_str())), &mut payload) {
             return ViewerReply::answered(Err(error.into()));
         }
         let announced = match route.as_deref().map(|route| by.route_mount_deliveries(route, crumb.as_deref())).transpose() {
@@ -477,11 +477,11 @@ impl crate::kernel::Turn<'_> {
         &self,
         trait_name: &str,
         event_name: &str,
-        payload: Value,
+        mut payload: Value,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         self.admit_entry()?;
         let hold = self.hold_host_run(trait_name, None)?;
-        self.require_payload([(trait_name, event_name)], &payload)?;
+        self.require_payload([(trait_name, event_name)], &mut payload)?;
         let mut run = self.run_of_dispatch(trait_name, None, event_name, payload, None, None);
         run.program = true;
         let mut continuation = RuntimeKernel::continuation_of(run);
@@ -547,12 +547,12 @@ impl crate::kernel::Turn<'_> {
         traits: &[String],
         entity_id: Option<&str>,
         event_name: &str,
-        payload: Value,
+        mut payload: Value,
         delivery: Option<&DeliveryRecord>,
         log: Option<&DispatchLog>,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         self.admit_entry()?;
-        self.require_payload(traits.iter().map(|t| (t.as_str(), event_name)), &payload)?;
+        self.require_payload(traits.iter().map(|t| (t.as_str(), event_name)), &mut payload)?;
         let run = self.run_of_each(traits, entity_id, event_name, payload, delivery, log);
         self.drive_entry(RuntimeKernel::continuation_of(run))
     }
@@ -603,10 +603,10 @@ impl crate::kernel::Turn<'_> {
         entity_id: Option<&str>,
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        let payload = self.mount_payload(route, seeds, payload);
+        let mut payload = self.mount_payload(route, seeds, payload);
         self.require_payload(
             seeds.iter().map(|s| (s.r#trait.as_str(), s.event.as_str())),
-            &payload,
+            &mut payload,
         )?;
         let announced = match route {
             Some(route) => self.route_mount_deliveries(route, crumb)?,
@@ -684,14 +684,14 @@ impl crate::kernel::Turn<'_> {
         trait_name: &str,
         entity_id: Option<&str>,
         event_name: &str,
-        payload: Value,
+        mut payload: Value,
         delivery: Option<&DeliveryRecord>,
         log: Option<&DispatchLog>,
         program_step: bool,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         self.admit_entry()?;
         let hold = self.hold_host_run(trait_name, entity_id)?;
-        self.require_payload([(trait_name, event_name)], &payload)?;
+        self.require_payload([(trait_name, event_name)], &mut payload)?;
         // EXEC-DIST-9: a viewer's delivery from another trait into a program-wide trait is the program session's step;
         // only the trait's own input dispatched by a viewer is a viewer step.
         let delivered_in = delivery.is_some_and(|d| d.source.r#trait.as_deref().is_some_and(|from| from != trait_name))
@@ -747,11 +747,11 @@ impl crate::kernel::Turn<'_> {
         entity_id: Option<&str>,
         payload: Value,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        let payload = self.mount_payload(route, seeds, payload);
+        let mut payload = self.mount_payload(route, seeds, payload);
         self.admit_entry()?;
         self.require_payload(
             seeds.iter().map(|s| (s.r#trait.as_str(), s.event.as_str())),
-            &payload,
+            &mut payload,
         )?;
         let run = {
             let _route = self.enter_route(route.map(|route| self.route_facts(route)));
@@ -768,9 +768,9 @@ impl crate::kernel::Turn<'_> {
         entity_id: Option<&str>,
         payload: Value,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        let payload = self.mount_payload(None, seeds, payload);
+        let mut payload = self.mount_payload(None, seeds, payload);
         self.admit_entry()?;
-        self.require_payload(seeds.iter().map(|s| (s.r#trait.as_str(), s.event.as_str())), &payload)?;
+        self.require_payload(seeds.iter().map(|s| (s.r#trait.as_str(), s.event.as_str())), &mut payload)?;
         let run = self.run_of_mount(seeds, &HashSet::new(), entity_id, payload);
         self.drive_entry(RuntimeKernel::continuation_of(run))
     }
@@ -818,7 +818,21 @@ impl crate::kernel::Turn<'_> {
         continuation: DispatchContinuation,
         replies: Vec<IoReply>,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.contain_dispatch(move || self.resume_uncontained(continuation, replies))
+        let framed = continuation.run.isolated.then(|| continuation.dispatch_id());
+        let driven = self.contain_dispatch(move || self.resume_uncontained(continuation, replies));
+        self.end_framed_run(framed, &driven);
+        driven
+    }
+
+    /// A dry isolated run that ended, however it ended, puts back what its trait held, in the message that ended it.
+    fn end_framed_run(&self, framed: Option<u64>, driven: &Result<Progress<DispatchOutcomes>, DispatchError>) {
+        if matches!(driven, Ok(Progress::Await { .. })) {
+            return;
+        }
+        let restore = framed.and_then(|dispatch| self.introspect.step_restores.lock().remove(&dispatch));
+        if let Some(restore) = restore {
+            self.restore_isolated_step(restore);
+        }
     }
 
     fn resume_uncontained(
@@ -844,7 +858,10 @@ impl crate::kernel::Turn<'_> {
         &self,
         continuation: DispatchContinuation,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.contain_dispatch(move || self.drive_entry_uncontained(continuation))
+        let framed = continuation.run.isolated.then(|| continuation.dispatch_id());
+        let driven = self.contain_dispatch(move || self.drive_entry_uncontained(continuation));
+        self.end_framed_run(framed, &driven);
+        driven
     }
 
     fn drive_entry_uncontained(
@@ -1159,7 +1176,7 @@ impl crate::kernel::Turn<'_> {
 
     /// One step of `trait_name` on `row`, and no cascade: `event` with `payload`, or the tick `tick`. Its own effects run,
     /// each ask parking and resuming as any dispatch's; nothing it emits, releases or drops is delivered. What a guest's
-    /// host runs for `kernel/step` (EXEC-METAL-7).
+    /// host runs for `kernel/step` (EXEC-METAL-7). With `frame`, this turn first sets the trait up as it says.
     pub fn start_isolated_step(
         &self,
         trait_name: &str,
@@ -1167,15 +1184,24 @@ impl crate::kernel::Turn<'_> {
         event_name: &str,
         payload: Value,
         tick: Option<&str>,
+        frame: Option<super::guest_hosting::IsolatedFrame>,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         self.admit_entry()?;
         self.ensure_trait_loaded(trait_name)?;
+        let restore = match frame {
+            Some(frame) => self.frame_isolated_step(trait_name, row, frame, false).map_err(|fault| DispatchError::Kernel(fault.into_kernel()))?,
+            None => None,
+        };
         let mut run = match tick {
             Some(tick) => self.run_of(vec![self.step_tick_plan(trait_name, row, tick)]),
             None => self.run_of_dispatch(trait_name, row, event_name, payload, None, None),
         };
         run.isolated = true;
-        self.drive_entry(RuntimeKernel::continuation_of(run))
+        let continuation = RuntimeKernel::continuation_of(run);
+        if let Some(restore) = restore {
+            self.introspect.step_restores.lock().insert(continuation.dispatch_id(), restore);
+        }
+        self.drive_entry(continuation)
     }
 
     /// A step of this kernel's own `trait_name` that its `.lolo` kernel takes (`kernel/step "self"`) inside the client
@@ -1187,13 +1213,14 @@ impl crate::kernel::Turn<'_> {
         event_name: &str,
         payload: Value,
         tick: Option<&str>,
+        frame: Option<super::guest_hosting::IsolatedFrame>,
     ) -> Result<DispatchOutcomes, String> {
         if self.introspect.client_run.lock().is_none() {
             return Err("kernel/step \"self\" runs only inside a client dispatch the program's .lolo kernel runs".to_string());
         }
         let (trait_name, row, event_name, tick) = (trait_name.to_string(), row.map(str::to_string), event_name.to_string(), tick.map(str::to_string));
         let outcomes = self
-            .run_own(move |kernel| kernel.start_isolated_step(&trait_name, row.as_deref(), &event_name, payload, tick.as_deref()))
+            .run_own(move |kernel| kernel.start_isolated_step(&trait_name, row.as_deref(), &event_name, payload, tick.as_deref(), frame))
             .map_err(|e| e.to_string())?;
         if let Some(ran) = self.introspect.client_run.lock().as_mut() {
             ran.extend(outcomes.iter().cloned());
@@ -1431,8 +1458,8 @@ impl crate::kernel::Turn<'_> {
                 let observed_state = self.with_held_state(name, &result.state_entity_id, |state| state.current_state.clone());
                 let mut trace = crate::dispatch_trace::transition_of(name, result, observed_state);
                 let source = self.emit_source(name);
-                trace.trait_id = source.trait_id;
-                trace.orbital_id = source.orbital_id;
+                trace.trait_id = source.trait_id.map(String::from);
+                trace.orbital_id = source.orbital_id.map(String::from);
                 if let Some(def) = defs.get(name) {
                     trace.definition_fingerprint = Some(
                         orbital_core_base::schema::trait_execution_fingerprint(def)

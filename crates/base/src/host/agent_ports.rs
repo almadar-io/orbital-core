@@ -657,7 +657,8 @@ pub fn plan_dispatch(
             request.insert("targetTrait".into(), Value::string(caller_trait.to_string()));
             request.insert("event".into(), Value::String(address.clone()));
             address = format!("{orbital}.{caller_trait}.{address}").into();
-        } else if !(request.contains_key("orbital") && request.contains_key("event")) {
+        } else if !(request.contains_key("orbital") && (request.contains_key("event") || request.contains_key("route"))) {
+            // A route alone is a mount of the route's seeds (EXEC-SEED-7), as `EventRequest::from_dispatch` reads it.
             return failed("program/dispatch: an event request names its orbital and event".to_string());
         }
         let text = |key: &str| request.get(key).and_then(Value::as_str).unwrap_or_default();
@@ -1340,6 +1341,23 @@ mod tests {
         }
         let control = plan_dispatch(&[text("Desk.Chat.ADD_NOTE"), value(serde_json::json!({ "title": "x" }))], &external_inputs_of(&schema_of(&fixture())), None, "Chat");
         assert!(matches!(control, DispatchPlan::Dispatch { .. }), "control: no request option is the declared-input dispatch: {control:?}");
+    }
+
+    // EXEC-SEED-7: the route-only page-open leg names its orbital and route, no trait and no event.
+    #[test]
+    fn a_request_naming_a_route_and_no_event_is_planned() {
+        let inputs = external_inputs_of(&schema_of(&fixture()));
+        let leg = serde_json::json!({ "wire": true, "orbital": "Desk", "route": "/notes", "mount": [] });
+        let plan = plan_dispatch(&[text("Desk.."), value(serde_json::json!({})), value(leg)], &inputs, None, "Chat");
+        let DispatchPlan::Request { options, .. } = &plan else { panic!("{plan:?}") };
+        assert_eq!(options.get("route").and_then(Value::as_str), Some("/notes"));
+        assert!(!options.contains_key("event"), "no event is made up");
+        let neither = serde_json::json!({ "wire": true, "orbital": "Desk" });
+        let refused = plan_dispatch(&[text("Desk.."), value(serde_json::json!({})), value(neither)], &inputs, None, "Chat");
+        assert!(matches!(&refused, DispatchPlan::Failed(f) if f.error.contains("names its orbital and event")), "control: neither route nor event is refused: {refused:?}");
+        let routed_alone = serde_json::json!({ "wire": true, "targetTrait": "Chat", "route": "/notes" });
+        let unowned = plan_dispatch(&[text(".Chat."), value(serde_json::json!({})), value(routed_alone)], &inputs, None, "Chat");
+        assert!(matches!(&unowned, DispatchPlan::Failed(f) if f.error.contains("names its orbital and event")), "control: a route names no orbital: {unowned:?}");
     }
 
     #[test]

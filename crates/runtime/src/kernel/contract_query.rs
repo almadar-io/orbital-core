@@ -511,8 +511,8 @@ impl RuntimeKernel {
         Ok(TraitSurface {
             name: trait_name.to_string(),
             orbital: orbital_name.to_string(),
-            orbital_id: identity.orbital_id,
-            trait_id: identity.trait_id,
+            orbital_id: identity.orbital_id.map(String::from),
+            trait_id: identity.trait_id.map(String::from),
             entity,
             shared,
             browser,
@@ -696,7 +696,7 @@ mod tests {
             "typeContractVersion": 1,
             "orbitals": [{
                 "name": "Door",
-                "id": "orb-door",
+                "id": "orb_door",
                 "entity": { "name": "Lock", "collection": "locks", "shared": true, "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] },
                 "traits": [{
                     "name": "Gate",
@@ -730,7 +730,7 @@ mod tests {
             json!({
                 "name": "Gate",
                 "orbital": "Door",
-                "orbitalId": "orb-door",
+                "orbitalId": "orb_door",
                 "entity": "Lock",
                 "shared": true,
                 "browser": false,
@@ -812,8 +812,8 @@ mod tests {
                 "entity": { "name": "Ring", "fields": [{ "name": "id", "type": "string" }] },
                 "traits": [{
                     "name": "Ringer",
-                    "id": "trait-ringer",
-                    "emits": [{ "event": "RUNG", "eventId": "ev-rung" }, { "event": "MUTED" }],
+                    "id": "trt_ringer",
+                    "emits": [{ "event": "RUNG", "eventId": "evt_rung" }, { "event": "MUTED" }],
                     "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }],
                         "events": [{ "key": "GO" }],
@@ -825,10 +825,10 @@ mod tests {
         .unwrap();
         kernel.register_schema(schema).unwrap();
         let surface = ask(&kernel, json!({ "kind": "traitSurface", "trait": "Ringer" }));
-        assert_eq!(surface["traitId"], "trait-ringer");
+        assert_eq!(surface["traitId"], "trt_ringer");
         assert_eq!(
             surface["emits"],
-            json!([{ "event": "RUNG", "eventId": "ev-rung" }, { "event": "MUTED" }])
+            json!([{ "event": "RUNG", "eventId": "evt_rung" }, { "event": "MUTED" }])
         );
     }
 

@@ -798,6 +798,13 @@ impl InboundViews {
         held
     }
 
+    /// Whether `delta` starts past the version held of its record.
+    fn ahead(&self, delta: &FrameDelta) -> bool {
+        let Some(session) = delta.session.as_deref() else { return false };
+        let (version, epoch) = self.views.lock().get(session).map_or((0, None), |view| (view.version, view.epoch));
+        delta.from > version && (epoch.is_none() || delta.epoch.as_deref().copied() == epoch)
+    }
+
     /// `resync` handed out once: `None` when one was already handed out for its session at that version.
     fn claim(&self, resync: FramesResync) -> Option<FramesResync> {
         let mut views = self.views.lock();
@@ -985,6 +992,11 @@ impl RuntimeKernel {
     /// The resync a held delta still waits on, if one does and none was handed out for it yet.
     pub fn frames_gap(&self) -> Option<FramesResync> {
         self.inbound_views.gap()
+    }
+
+    /// Whether the host sealed versions before `delta` that this client has not folded (EXEC-DIST-9).
+    pub(crate) fn frames_ahead(&self, delta: &FrameDelta) -> bool {
+        self.inbound_views.ahead(delta)
     }
 
     /// The frames version this client holds of `session`'s record (EXEC-DIST-7); `None` when it holds no record of it.

@@ -356,6 +356,15 @@ impl crate::kernel::Turn<'_> {
 
         self.record_renders(trait_name, entity_id, sources, &mut effect_results, &ctx);
 
+        // Only an emit's envelope reads the source, so a tick that emits nothing builds none.
+        let emit_source = if effect_results.iter().any(|r| matches!(r.effect, Effect::Emit { .. })) {
+            let mut source = self.emit_source(trait_name);
+            source.tick = Some(tick_name.to_string());
+            source
+        } else {
+            BusEventSource::default()
+        };
+
         Ok(ProcessEventResult {
             cost: None,
             event: None,
@@ -377,11 +386,7 @@ impl crate::kernel::Turn<'_> {
             cascade_dropped: Vec::new(),
             cascade_cut: None,
             consumed_emits: Vec::new(),
-            emit_source: {
-                let mut source = self.emit_source(trait_name);
-                source.tick = Some(tick_name.to_string());
-                source
-            },
+            emit_source,
             failure,
             written,
             callsite_payload: None,
@@ -469,15 +474,16 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<TickDispatch, KernelError> {
         self.admit_entry()?;
         let _restore = self.restore_on_crash();
-        let eid = entity_id.unwrap_or(RUNTIME_SINGLETON).to_string();
+        let eid = entity_id.unwrap_or(RUNTIME_SINGLETON);
         self.ensure_trait_loaded(trait_name)?;
         if !self.program().trait_definitions.contains_key(trait_name) {
             return Err(KernelError::TraitNotFound(trait_name.to_string()));
         }
         // The leg replays the tick from the pre-tick row, so the store applies its writes once.
-        let pre_tick_row = self.snapshot_trait(trait_name, Some(&eid)).entity;
+        // Held shared: only a tick that makes a leg copies it.
+        let pre_tick_row = self.held_frame_entity(trait_name, eid);
 
-        let outcome = self.process_tick_admitted(trait_name, Some(&eid), tick_name)?;
+        let outcome = self.process_tick_admitted(trait_name, Some(eid), tick_name)?;
         let (tick_own, _) = self.drain_server_leg_collector();
         // The tick's own delegated effects, by where their data lives: browser-stored data
         // leaves as one `runTick` leg; server-owned work in a browser-run tick is an
@@ -507,7 +513,7 @@ impl crate::kernel::Turn<'_> {
                 tick: tick_name.to_string(),
             }),
             tick: Some(tick_name.to_string()),
-            entity_id: Some(eid.clone()),
+            entity_id: Some(eid.to_string()),
             target_trait: Some(trait_name.to_string()),
             client_id: client_id.map(str::to_string),
             source_trait: Some(trait_name.to_string()),
@@ -517,7 +523,7 @@ impl crate::kernel::Turn<'_> {
                 event: None,
             }]),
             entity_by_trait: (!pre_tick_row.is_null())
-                .then(|| ValueMap::from_iter([(trait_name.into(), pre_tick_row.clone())])),
+                .then(|| ValueMap::from_iter([(trait_name.into(), pre_tick_row.to_value())])),
             ..Default::default()
         });
         if !outcome.executed {

@@ -9,6 +9,7 @@
 use std::prelude::v1::*;
 
 use super::rat::Rat;
+use crate::evaluator::TimeUnit;
 use orbital_core_base::schema::sexpr::{SExpression, SequentialBindings};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +21,8 @@ pub enum Sort {
     /// A string; `Some` lists the closed set of values a literal-union type allows.
     Str(Option<Vec<String>>),
     Bool,
+    /// A point in time, ordered among instants only; never a number.
+    Instant,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -300,6 +303,20 @@ fn deterministic(expr: &SExpression) -> bool {
     }
 }
 
+/// A call to an operator that answers a point in time or raises, never null.
+fn answers_a_moment(expr: &SExpression) -> bool {
+    matches!(expr, SExpression::Array(items) if matches!(items.first(), Some(SExpression::String(op))
+        if matches!(op.as_str(), "time/now" | "time/add" | "time/subtract" | "time/today" | "time/toDate" | "time/toInstant")))
+}
+
+/// Epoch ms of an ISO literal written as the kernel renders an instant: only there does the evaluator's text order
+/// match the order in time.
+fn instant_literal(text: &str) -> Option<i64> {
+    let (ms, _) = crate::evaluator::parse_iso(text)?;
+    let rendered = crate::evaluator::operators::system::instant_value(ms as f64).ok()?;
+    (rendered.as_str() == Some(text)).then_some(ms)
+}
+
 fn is_binding(expr: &SExpression) -> Option<&str> {
     match expr {
         SExpression::String(s) if s.starts_with('@') => Some(s),
@@ -557,6 +574,61 @@ impl<'a> Translator<'a> {
         }
     }
 
+    /// Whether `expr` is a point in time by more than being a literal: it makes a comparison one over instants.
+    fn anchors_instant(&self, expr: &SExpression) -> bool {
+        match expr {
+            SExpression::String(name) if name.starts_with('@') => {
+                matches!(self.info(name), Some(VarInfo { sort: Sort::Instant, .. }))
+            }
+            SExpression::Array(items) => match items.split_first() {
+                Some((SExpression::String(op), args)) => match op.as_str() {
+                    "time/now" | "time/today" | "time/toInstant" => true,
+                    "time/add" | "time/subtract" => args
+                        .first()
+                        .is_some_and(|base| self.anchors_instant(base) || self.instant_term(base).is_some()),
+                    _ => false,
+                },
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// An instant operand in epoch milliseconds. Its variables are instant ones: it never meets a number's.
+    fn instant_term(&self, expr: &SExpression) -> Option<NumTerm> {
+        match expr {
+            SExpression::Null => Some(NumTerm {
+                null_literal: true,
+                ..NumTerm::constant(Rat::ZERO)
+            }),
+            SExpression::String(name) if name.starts_with('@') => match self.info(name) {
+                Some(VarInfo {
+                    sort: Sort::Instant,
+                    ..
+                }) => Some(NumTerm::variable(name)),
+                _ => None,
+            },
+            SExpression::String(text) => Some(NumTerm::constant(Rat::int(i128::from(instant_literal(text)?)))),
+            SExpression::Array(items) => {
+                let (SExpression::String(op), args) = items.split_first()? else {
+                    return None;
+                };
+                match op.as_str() {
+                    "time/now" if args.is_empty() && self.info("@now").is_some() => {
+                        Some(NumTerm::variable("@now"))
+                    }
+                    "time/today" | "time/toInstant" => self.opaque_term(expr),
+                    "time/add" | "time/subtract" if args.len() == 3 => {
+                        let base = self.instant_term(&args[0])?;
+                        shifted(op.as_str(), base, &args[1], &args[2]).or_else(|| self.opaque_term(expr))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn num_term(&self, expr: &SExpression) -> Option<NumTerm> {
         self.num_term_in(expr, true)
     }
@@ -587,12 +659,6 @@ impl<'a> Translator<'a> {
                         return Some(NumTerm::variable(&name));
                     }
                     return None;
-                }
-                if matches!(op.as_str(), "time/now")
-                    && args.is_empty()
-                    && self.info("@now").is_some()
-                {
-                    return Some(NumTerm::variable("@now"));
                 }
                 if !matches!(op.as_str(), "+" | "-" | "*" | "/") {
                     return if opaque { self.opaque_term(expr) } else { None };
@@ -697,6 +763,7 @@ impl<'a> Translator<'a> {
                 SExpression::Bool(_) | SExpression::Number(_) | SExpression::String(_) => {
                     (always, Formula::Const(false))
                 }
+                _ if answers_a_moment(other) => (always, Formula::Const(false)),
                 _ => match self.num_term_in(other, false) {
                     Some(t) => (self.present(&t, false)?, Formula::Const(false)),
                     None => (always, self.opaque(whole)),
@@ -715,7 +782,15 @@ impl<'a> Translator<'a> {
                 Formula::and(vec![nx.negate()?, ny.negate()?, value]),
             ]))
         };
-        if let (Some(x), Some(y)) = (self.num_term_in(a, false), self.num_term_in(b, false)) {
+        let terms = if self.anchors_instant(a) || self.anchors_instant(b) {
+            match (self.instant_term(a), self.instant_term(b)) {
+                (Some(x), Some(y)) => Some((x, y)),
+                _ => return Some((always, self.opaque(whole))),
+            }
+        } else {
+            self.num_term_in(a, false).zip(self.num_term_in(b, false))
+        };
+        if let Some((x, y)) = terms {
             let (nx, ny) = null_pair(self, x.bare.as_deref(), y.bare.as_deref())?;
             let defined = Formula::and(vec![self.present(&x, true)?, self.present(&y, true)?]);
             let value = Formula::atom(Atom::Lin(x.lin.sub(&y.lin)?, Rel::Eq));
@@ -791,7 +866,12 @@ impl<'a> Translator<'a> {
         b: &SExpression,
         whole: &SExpression,
     ) -> Option<Outcomes> {
-        let (Some(x), Some(y)) = (self.num_term(a), self.num_term(b)) else {
+        let terms = if self.anchors_instant(a) || self.anchors_instant(b) {
+            self.instant_term(a).zip(self.instant_term(b))
+        } else {
+            self.num_term(a).zip(self.num_term(b))
+        };
+        let Some((x, y)) = terms else {
             return self.opaque_outcomes(whole);
         };
         let (lin, rel) = match op {
@@ -807,6 +887,24 @@ impl<'a> Translator<'a> {
             Formula::and(vec![defined, holds.negate()?]),
         ))
     }
+}
+
+/// `base` moved by a literal amount of a fixed-length unit; `None` when the result is not linear in `base`.
+fn shifted(op: &str, base: NumTerm, amount: &SExpression, unit: &SExpression) -> Option<NumTerm> {
+    let (SExpression::Number(amount), SExpression::String(unit)) = (amount, unit) else {
+        return None;
+    };
+    let millis = *amount * TimeUnit::parse(unit).ok()?.fixed_millis()?;
+    if millis.fract() != 0.0 {
+        return None;
+    }
+    let millis = if op == "time/subtract" { -millis } else { millis };
+    Some(NumTerm {
+        lin: base.lin.add(&Lin::constant(Rat::from_f64(millis)?))?,
+        bare: None,
+        reads: base.reads,
+        null_literal: base.null_literal,
+    })
 }
 
 /// `(if c a [b])` as `(c, a, b)`, the absent else being null.
@@ -908,6 +1006,55 @@ pub fn binding_texts(expr: &SExpression, out: &mut BTreeSet<String>) {
         SExpression::Object(map) => map.values().for_each(|v| binding_texts(v, out)),
         _ => {}
     }
+}
+
+/// `array/len` over an array the expression builds, as arithmetic on the lengths of its parts.
+pub fn expand_lengths(expr: &SExpression) -> SExpression {
+    match expr {
+        SExpression::Array(items) => match &items[..] {
+            [SExpression::String(op), of] if op == "array/len" => length_of(&expand_lengths(of)),
+            _ => SExpression::Array(items.iter().map(expand_lengths).collect()),
+        },
+        SExpression::Object(map) => SExpression::object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), expand_lengths(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn length_of(array: &SExpression) -> SExpression {
+    let call = |parts: Vec<SExpression>| SExpression::Array(parts.into());
+    let plus = |a: SExpression, b: SExpression| call(vec![SExpression::string("+"), a, b]);
+    if let SExpression::Array(items) = array {
+        if items.is_empty() {
+            return SExpression::Number(0.0);
+        }
+        if let Some((SExpression::String(op), args)) = items.split_first() {
+            match (op.as_str(), args) {
+                ("array/append" | "array/prepend", [xs, _]) => {
+                    return plus(length_of(xs), SExpression::Number(1.0));
+                }
+                ("array/map", [xs, _]) => return length_of(xs),
+                ("array/concat", [first, rest @ ..]) => {
+                    return rest
+                        .iter()
+                        .fold(length_of(first), |sum, xs| plus(sum, length_of(xs)));
+                }
+                ("if", [cond, then, otherwise]) => {
+                    return call(vec![
+                        SExpression::string("if"),
+                        cond.clone(),
+                        length_of(then),
+                        length_of(otherwise),
+                    ]);
+                }
+                _ => {}
+            }
+        }
+    }
+    call(vec![SExpression::string("array/len"), array.clone()])
 }
 
 /// The variable standing for the value of a call whose operator declares `sign: nonNegative` (a length or a count) that

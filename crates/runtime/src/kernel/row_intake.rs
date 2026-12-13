@@ -6,9 +6,11 @@ use std::prelude::v1::*;
 use super::resumable::{IoAnswer, IoRequest};
 use super::row_query::RowWriteOutcome;
 use super::RuntimeKernel;
-use orbital_core_base::ir::types::{declared_alias_shape, entity_row_type, DeclaredShape, ShapeError};
+use orbital_core_base::ir::types::{declared_alias_shape, entity_row_type, DeclaredShape, OirType, ShapeError};
 use orbital_core_base::value::Value;
-use orbital_core_eval::evaluator::operators::arg_types::misfit_of_shape;
+use orbital_core_eval::evaluator::operators::arg_types::{misfit_of_declared, misfit_of_shape};
+use orbital_core_eval::evaluator::{parse_iso, IsoShape};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 fn no_shape_misfit(entity_type: &str, error: &ShapeError) -> String {
@@ -57,6 +59,15 @@ impl RowCheck<'_> {
         let shape = self.build(entity_type)?.map(Arc::new);
         self.program.row_shapes.write().insert(entity_type.to_string(), shape.clone());
         Ok(shape)
+    }
+
+    /// `row` with its declared instants in the rendered form ([`canonical_instants`]), when that changes it.
+    pub(super) fn canonical_row(&self, entity_type: &str, row: &Value) -> Option<Value> {
+        if !holds_uncanonical_instant(row) {
+            return None;
+        }
+        let shape = self.shape(entity_type).ok().flatten()?;
+        canonical_instants(row, &shape.ty, &shape.named)
     }
 
     /// Why `row` (the row `id` names) does not fit `entity_type`'s declaration, when it does not.
@@ -190,6 +201,7 @@ impl RowCheck<'_> {
                     Some(Ok(Some(whole))) => whole,
                     _ => row,
                 };
+                let row = entity_type.and_then(|entity_type| self.canonical_row(entity_type, &row)).unwrap_or(row);
                 let misfit = entity_type.and_then(|entity_type| self.misfit(entity_type, row_id(&row), &row));
                 IoAnswer::Row(misfit.map_or(Ok(row), Err))
             }
@@ -200,6 +212,13 @@ impl RowCheck<'_> {
                             Err(misfit) => return IoAnswer::Rows(Err(misfit)),
                             Ok(Some(whole)) => *row = Arc::new(whole),
                             Ok(None) => {}
+                        }
+                    }
+                }
+                if let Some(entity_type) = entity_type {
+                    for row in &mut rows {
+                        if let Some(canonical) = self.canonical_row(entity_type, row) {
+                            *row = Arc::new(canonical);
                         }
                     }
                 }
@@ -214,6 +233,13 @@ impl RowCheck<'_> {
                             Err(misfit) => return IoAnswer::Page(Err(misfit)),
                             Ok(Some(whole)) => *row = whole,
                             Ok(None) => {}
+                        }
+                    }
+                }
+                if let Some(entity_type) = entity_type {
+                    for row in &mut page.rows {
+                        if let Some(canonical) = self.canonical_row(entity_type, row) {
+                            *row = canonical;
                         }
                     }
                 }
@@ -287,6 +313,93 @@ impl RowCheck<'_> {
         let required = definition.required_create_field_names();
         (!defaults.is_empty() || !required.is_empty()).then_some(WholeRow { defaults, required })
     }
+}
+
+/// `value` with every `datetime`/`instant` position of `ty` in the kernel's rendered UTC form, or `None` when nothing
+/// changes: text compares as instants only when both sides are spelled alike. Text that is no instant is left for the
+/// type check to refuse.
+pub(crate) fn canonical_instants(value: &Value, ty: &OirType, named: &BTreeMap<String, OirType>) -> Option<Value> {
+    if !holds_uncanonical_instant(value) {
+        return None;
+    }
+    canonical_instants_at(value, ty, named)
+}
+
+/// Whether some text in `value` reads as an instant not already in the rendered form: only such text changes.
+pub(crate) fn holds_uncanonical_instant(value: &Value) -> bool {
+    match value {
+        Value::String(text) => parse_iso(text).is_some_and(|(ms, shape)| shape == IsoShape::DateTime && !crate::mock_random::renders_as_iso(ms as f64, text)),
+        Value::Array(items) => items.iter().any(holds_uncanonical_instant),
+        Value::Object(fields) => fields.values().any(holds_uncanonical_instant),
+        _ => false,
+    }
+}
+
+fn canonical_instants_at(value: &Value, ty: &OirType, named: &BTreeMap<String, OirType>) -> Option<Value> {
+    let mut ty = ty;
+    for _ in 0..=named.len() {
+        match ty {
+            OirType::TypeRef { name } | OirType::Reference { entity: name } => match named.get(name) {
+                Some(next) => ty = next,
+                None => return None,
+            },
+            _ => break,
+        }
+    }
+    let at = |item: &Value, ty: &OirType| canonical_instants_at(item, ty, named);
+    match (ty, value) {
+        (OirType::DateTime | OirType::Instant, Value::String(text)) => {
+            let (ms, shape) = parse_iso(text)?;
+            let changes = shape == IsoShape::DateTime && !crate::mock_random::renders_as_iso(ms as f64, text);
+            changes.then(|| Value::string(crate::mock_random::iso_from_ms(ms as f64)))
+        }
+        (OirType::Optional { inner }, _) => at(value, inner),
+        (OirType::Array { inner }, Value::Array(items)) => canonical_items(items, items.iter().map(|item| at(item, inner))),
+        (OirType::Tuple { items: slots }, Value::Array(items)) => {
+            canonical_items(items, items.iter().zip(slots).map(|(item, slot)| at(item, slot)))
+        }
+        (OirType::Map { value: inner, .. }, Value::Object(fields)) => {
+            let mut changed = None;
+            for (key, item) in fields.iter() {
+                if let Some(item) = at(item, inner) {
+                    changed.get_or_insert_with(|| fields.clone()).insert(key.clone(), item);
+                }
+            }
+            changed.map(Value::Object)
+        }
+        (OirType::Struct { fields: declared, additional }, Value::Object(fields)) => {
+            let mut changed = None;
+            for (key, item) in fields.iter() {
+                let ty = declared
+                    .iter()
+                    .find(|field| field.name.as_str() == key.as_str())
+                    .map(|field| &field.field_type)
+                    .or(additional.as_deref());
+                if let Some(item) = ty.and_then(|ty| at(item, ty)) {
+                    changed.get_or_insert_with(|| fields.clone()).insert(key.clone(), item);
+                }
+            }
+            changed.map(Value::Object)
+        }
+        (OirType::Union { variants }, _) => {
+            let mut fitting = variants.iter().filter(|v| misfit_of_declared(value, &v.field_type, named).is_none());
+            match (fitting.next(), fitting.next()) {
+                (Some(only), None) => at(value, &only.field_type),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn canonical_items(items: &[Value], canonical: impl Iterator<Item = Option<Value>>) -> Option<Value> {
+    let mut changed: Option<Vec<Value>> = None;
+    for (index, item) in canonical.enumerate() {
+        if let Some(item) = item {
+            changed.get_or_insert_with(|| items.to_vec())[index] = item;
+        }
+    }
+    changed.map(Value::array)
 }
 
 /// The `id` a row names, `""` when it names none.

@@ -43,6 +43,16 @@ pub(super) struct KernelState {
     /// The scratch of every unit a turn of this kernel steps now, one entry per unit entered; the introspection counts
     /// sum each scratch once.
     live: orbital_core_base::sync::Mutex<Vec<Arc<super::run_scratch::RunScratch>>>,
+    /// What each dry isolated run puts back when it ends, by dispatch.
+    pub(super) step_restores: orbital_core_base::sync::Mutex<HashMap<u64, StepRestore>>,
+}
+
+/// What a dry step's trait held before the step was framed.
+pub(super) struct StepRestore {
+    trait_name: String,
+    row: Option<String>,
+    held: TraitSnapshot,
+    unmounted: bool,
 }
 
 impl std::fmt::Debug for KernelState {
@@ -77,7 +87,7 @@ impl KernelState {
         program: super::program_snapshot::ProgramSlot,
         guests: std::sync::Weak<RwLock<HashMap<String, super::guests::GuestSession>>>,
     ) -> Self {
-        Self { io, program, guests, owner: std::sync::OnceLock::new(), client_run: orbital_core_base::sync::Mutex::new(None), live: orbital_core_base::sync::Mutex::new(Vec::new()) }
+        Self { io, program, guests, owner: std::sync::OnceLock::new(), client_run: orbital_core_base::sync::Mutex::new(None), live: orbital_core_base::sync::Mutex::new(Vec::new()), step_restores: Default::default() }
     }
 
     pub(super) fn set_owner(&self, owner: std::sync::Weak<RuntimeKernel>) {
@@ -459,8 +469,8 @@ impl super::guest_hosting::GuestHost for SelfHost {
     fn tick_pass(&self) -> Result<crate::resumable::DispatchOutcomes, String> {
         Ok(Vec::new())
     }
-    fn step(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, _leg: Option<&str>, _held: Option<&str>) -> Result<crate::resumable::DispatchOutcomes, String> {
-        self.owner()?.program_turn().step_self_run(trait_name, row, event, payload, tick)
+    fn step(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, _leg: Option<&str>, _held: Option<&str>, frame: Option<super::guest_hosting::IsolatedFrame>) -> Result<crate::resumable::DispatchOutcomes, String> {
+        self.owner()?.program_turn().step_self_run(trait_name, row, event, payload, tick, frame)
     }
 }
 
@@ -547,6 +557,61 @@ impl RuntimeKernel {
 }
 
 impl crate::kernel::Turn<'_> {
+    /// Set `trait_name` up as `frame` says: what a dry step restores when it ends. A guest with no host
+    /// (`contained`) keeps a committed step in this kernel, so its keyed row is made on first use.
+    pub(super) fn frame_isolated_step(
+        &self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        frame: super::guest_hosting::IsolatedFrame,
+        contained: bool,
+    ) -> Result<Option<StepRestore>, Fault> {
+        if frame.enter {
+            self.start_from_initial(&[trait_name.to_string()]);
+        }
+        let held = self.snapshot_trait(trait_name, entity_id);
+        let unmounted = held.state.is_empty();
+        let held = if unmounted {
+            TraitSnapshot { state: self.get_initial_state(trait_name).unwrap_or_default(), entity: held.entity }
+        } else {
+            held
+        };
+        let row = entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON);
+        let before = match frame.entity {
+            Some(entity) => entity,
+            None if frame.keep => {
+                // As a native delivery makes it.
+                if contained && self.is_keyed_row(trait_name, row) && self.keyed_instance_missing(trait_name, row) {
+                    self.create_keyed_row(trait_name, row)?;
+                }
+                self.step_frame(trait_name, row).to_value()
+            }
+            None => {
+                if row != crate::process_result::RUNTIME_SINGLETON {
+                    self.create_keyed_row(trait_name, row)?;
+                }
+                let entity_type = self.program().trait_definitions.get(trait_name).and_then(|d| d.linked_entity.clone());
+                self.unframed_trait_entity(trait_name, entity_type.as_deref().unwrap_or(trait_name), row).to_value()
+            }
+        };
+        *frame.before.lock() = Some(before.clone());
+        if frame.keep {
+            return Ok(None);
+        }
+        self.restore_trait(trait_name, entity_id, TraitSnapshot { state: frame.from, entity: before });
+        self.with_render_viewer(|viewer| self.renders.write().forget_traits(viewer, [trait_name]));
+        Ok(Some(StepRestore { trait_name: trait_name.to_string(), row: entity_id.map(str::to_string), held, unmounted }))
+    }
+
+    pub(super) fn restore_isolated_step(&self, restore: StepRestore) {
+        let StepRestore { trait_name, row, held, unmounted } = restore;
+        self.restore_trait(&trait_name, row.as_deref(), held);
+        if unmounted {
+            self.remove_instance(&trait_name, row.as_deref().unwrap_or(crate::process_result::RUNTIME_SINGLETON));
+        }
+        self.with_render_viewer(|viewer| self.renders.write().forget_traits(viewer, [trait_name.as_str()]));
+    }
+
     /// `kernel/step` on this (guest) kernel: the trait set to `from` and `entity`, one `event` processed with no cascade,
     /// then the trait restored and its renders dropped, so the guest holds nothing a step left. A transition whose
     /// `from --event-->` arms hold an ask is refused before anything runs.
@@ -709,45 +774,25 @@ impl crate::kernel::Turn<'_> {
             return Err("a guest step nested inside a run of this kernel is refused: a crossing is a message to its process, never a step in place".to_string());
         }
         let commit = input.commit;
-        // EXEC-SEED-8: a mount's lifecycle seed enters its trait from the top, as `mount_traits` starts it natively.
-        if commit
-            && input.entry
-            && !input.own
-            && entity_id.is_none()
-            && crate::effects::response::LifecycleEvent::parse(event).is_some()
-        {
-            self.start_from_initial(&[input.trait_name.to_string()]);
-        }
-        let held = self.snapshot_trait(input.trait_name, entity_id);
-        let unmounted = held.state.is_empty();
-        let held = if held.state.is_empty() {
-            TraitSnapshot { state: self.get_initial_state(input.trait_name).unwrap_or_default(), entity: held.entity }
+        let frame = super::guest_hosting::IsolatedFrame {
+            from: input.from.to_string(),
+            entity: input.entity.take(),
+            keep: commit,
+            // EXEC-SEED-8: a mount's lifecycle seed enters its trait from the top, as `mount_traits` starts it natively.
+            enter: commit
+                && input.entry
+                && !input.own
+                && entity_id.is_none()
+                && crate::effects::response::LifecycleEvent::parse(event).is_some(),
+            before: Default::default(),
+        };
+        let before_slot = Arc::clone(&frame.before);
+        // A hosted guest's frame goes with the step into the guest's own message; with no host this turn is that message.
+        let (hosted_frame, restore) = if input.host.is_some() {
+            (Some(frame), None)
         } else {
-            held
+            (None, self.frame_isolated_step(input.trait_name, entity_id, frame, true).map_err(|fault| fault.into_kernel().to_string())?)
         };
-        let before = match input.entity {
-            Some(entity) => entity,
-            None if commit => {
-                let row = entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON);
-                // A guest with no host keeps the step in this kernel: its keyed row is made on first use, as a native delivery makes it.
-                if input.host.is_none() && self.is_keyed_row(input.trait_name, row) && self.keyed_instance_missing(input.trait_name, row) {
-                    self.create_keyed_row(input.trait_name, row).map_err(|fault| fault.into_kernel().to_string())?;
-                }
-                self.step_frame(input.trait_name, row).to_value()
-            }
-            None => {
-                let row = entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON);
-                if row != crate::process_result::RUNTIME_SINGLETON {
-                    self.create_keyed_row(input.trait_name, row).map_err(|fault| fault.into_kernel().to_string())?;
-                }
-                let entity_type = trait_def.linked_entity.as_deref().unwrap_or(input.trait_name);
-                self.unframed_trait_entity(input.trait_name, entity_type, row).to_value()
-            }
-        };
-        if !commit {
-            self.restore_trait(input.trait_name, entity_id, TraitSnapshot { state: input.from.to_string(), entity: before.clone() });
-            self.with_render_viewer(|viewer| self.renders.write().forget_traits(viewer, [input.trait_name]));
-        }
         *self.scratch().dispatch_now.write() = Some(input.now);
         self.scratch().queue_directives.write().clear();
         self.scratch().isolated_directives.write().clear();
@@ -771,7 +816,7 @@ impl crate::kernel::Turn<'_> {
             (Some(host), tick) => {
                 let _host_answers = self.answer_now_in(self.scratch(), Arc::new(|_: &crate::resumable::IoRequest| None));
                 host
-                .step(input.trait_name, if tick.is_some() { Some(row) } else { entity_id }, event, input.payload, tick, input.leg, input.held)
+                .step(input.trait_name, if tick.is_some() { Some(row) } else { entity_id }, event, input.payload, tick, input.leg, input.held, hosted_frame)
                 .and_then(|outcomes| {
                     outcomes
                         .into_iter()
@@ -791,14 +836,12 @@ impl crate::kernel::Turn<'_> {
         *self.scratch().dispatch_now.write() = None;
         let mut directed = self.take_queue_directives();
         directed.extend(std::mem::take(&mut *self.scratch().isolated_directives.write()));
-        if !commit {
-            self.restore_trait(input.trait_name, entity_id, held);
-            if unmounted {
-                self.remove_instance(input.trait_name, row);
-            }
-            self.with_render_viewer(|viewer| self.renders.write().forget_traits(viewer, [input.trait_name]));
+        if let Some(restore) = restore {
+            self.restore_isolated_step(restore);
         }
-        let result = ran.map_err(|fault| fault.into_kernel().to_string())?;
+        let mut result = ran.map_err(|fault| fault.into_kernel().to_string())?;
+        self.canonical_emits(input.trait_name, Some(&mut result));
+        let before = before_slot.lock().take().ok_or_else(|| "the host ran the step without framing it".to_string())?;
         let residence = input
             .facts
             .then(|| orbital_core_base::runs_on::Residence::of_entities(self.program().entity_definitions.values()));

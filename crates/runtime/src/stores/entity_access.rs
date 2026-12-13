@@ -988,6 +988,15 @@ pub fn check_update_write(
 
 /// EXEC-FIELD-1: the step owner travels in the step's context, so an `@update` predicate reads whether the program
 /// acts as `@user.program`; a viewer's step carries no such fact.
+/// `ctx` as an `@update` rule of `operation` reads it: with the program fact when the step is the program's.
+pub(crate) fn update_context(operation: PersistOperation, ctx: &BindingContext) -> std::borrow::Cow<'_, BindingContext> {
+    if operation == PersistOperation::Update && ctx.step_role().program_step {
+        std::borrow::Cow::Owned(with_program_fact(ctx))
+    } else {
+        std::borrow::Cow::Borrowed(ctx)
+    }
+}
+
 fn with_program_fact(ctx: &BindingContext) -> BindingContext {
     let mut stamped = ctx.clone();
     let user = match &*ctx.user {
@@ -996,7 +1005,12 @@ fn with_program_fact(ctx: &BindingContext) -> BindingContext {
             map.insert("program".into(), Value::Bool(true));
             Value::object(map)
         }
-        other => other.clone(),
+        // A boot or tick step binds no user; it is the program's all the same.
+        _ => {
+            let mut map = orbital_core_base::value::ValueMap::default();
+            map.insert("program".into(), Value::Bool(true));
+            Value::object(map)
+        }
     };
     stamped.set_user(user);
     stamped
@@ -1695,6 +1709,17 @@ mod tests {
         assert!(step.is_ok(), "the program step is admitted by its own arm: {step:?}");
         let refused = check_update_write(&policies, &existing, &patch, false, WriteMode::Apply, &ctx, "Note");
         assert!(refused.is_err(), "control: a viewer's step carries no program fact");
+    }
+
+    #[test]
+    fn a_program_step_with_no_bound_user_carries_the_program_fact() {
+        let policies = EntityAccessPolicies { persistent: true, update: Some(program_arm_policy()), ..EntityAccessPolicies::default() };
+        let unbound = BindingContextBuilder::new().build();
+        let (existing, patch) = (row("n1", "member-2"), row("n1", "member-3"));
+        let step = check_update_write(&policies, &existing, &patch, true, WriteMode::Apply, &unbound, "Note");
+        assert!(step.is_ok(), "a boot or tick step is the program: {step:?}");
+        let refused = check_update_write(&policies, &existing, &patch, false, WriteMode::Apply, &unbound, "Note");
+        assert!(refused.is_err(), "control: an anonymous viewer's step carries no program fact");
     }
 
     #[test]

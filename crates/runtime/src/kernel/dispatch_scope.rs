@@ -1454,6 +1454,43 @@ mod session_end_tests {
         .unwrap()
     }
 
+    /// EXEC-CONC-10, G-CROSS-1178: a later step of a keyed row the trait already holds reads the row, then waits on its
+    /// host; its replay reads the row again before it asks anything else.
+    #[test]
+    fn a_keyed_rows_step_that_waits_on_its_host_replays_from_its_row_read() {
+        use crate::resumable::{BlockingHost, HostAnswered, IoAnswer, IoReply, IoRequest, Progress};
+        let mut schema = serde_json::to_value(keyed_rows_schema(false)).unwrap();
+        let orbital = &mut schema["orbitals"][0];
+        orbital["traits"][1]["stateMachine"]["transitions"].as_array_mut().unwrap().push(serde_json::json!({ "from": "open", "to": "open", "event": "OPEN", "effects": [["audio/play-sound", "chime"]] }));
+        let cache = Arc::new(InMemoryEntityCache::new());
+        let config = crate::config::KernelConfig { substrate_handler: Some(Arc::new(HostAnswered)), runtime_rows_in_kernel: true, ..Default::default() };
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, config);
+        kernel.register_schema(orbital_core_base::json_value::from_json_value(&schema).unwrap()).unwrap();
+        let turn = kernel.host_turn(Some("s1"));
+        let mut asked_host = 0;
+        for _ in 0..2 {
+        let mut progress = turn.start_dispatch("SessionRow", Some("k1"), "OPEN", Value::Null, None, None).unwrap();
+        while let Progress::Await { continuation, requests } = progress {
+            let replies = requests
+                .iter()
+                .map(|pending| IoReply {
+                    id: pending.id,
+                    answer: match &pending.request {
+                        IoRequest::Substrate { .. } => {
+                            asked_host += 1;
+                            IoAnswer::Substrate(Ok(Value::Null))
+                        }
+                        other => BlockingHost { source: cache.as_ref(), service: None, substrate: None }.answer(other),
+                    },
+                })
+                .collect();
+            progress = kernel.resume(continuation, replies).unwrap();
+        }
+        }
+        assert_eq!(asked_host, 1, "the second step asked its host once and went on");
+        assert!(holds_open(&kernel, Some("s1"), "SessionRow", "k1"));
+    }
+
     fn open_row(kernel: &RuntimeKernel, session: &str, key: &str) {
         use orbital_core_base::json_value::from_json_value;
         let turn = kernel.host_turn(Some(session));

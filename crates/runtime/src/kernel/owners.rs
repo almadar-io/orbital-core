@@ -941,12 +941,13 @@ enum MessageKind {
     Other,
 }
 
-/// This thread runs a mailbox message until the guard drops.
-struct InMailboxTurn(Option<MailboxTurn>);
+/// This thread runs a mailbox message until the guard drops. The message is its own: it is no host run, though one may be
+/// draining the calling-thread queue that runs it.
+struct InMailboxTurn(Option<MailboxTurn>, usize);
 
 impl InMailboxTurn {
     fn enter(turn: MailboxTurn) -> Self {
-        InMailboxTurn(MAILBOX_TURN.with(|held| held.replace(Some(turn))))
+        InMailboxTurn(MAILBOX_TURN.with(|held| held.replace(Some(turn))), HOST_RUN.with(|depth| depth.replace(0)))
     }
 }
 
@@ -954,6 +955,7 @@ impl Drop for InMailboxTurn {
     fn drop(&mut self) {
         let outer = self.0.take();
         MAILBOX_TURN.with(|held| *held.borrow_mut() = outer);
+        HOST_RUN.with(|depth| depth.set(self.1));
     }
 }
 
@@ -1064,6 +1066,16 @@ impl Proc {
         } else {
             self.queue.push_back(message);
         }
+    }
+
+    /// Whether a turn of this process is parked or asking: the one hold fact, for every kind of process.
+    fn occupied(&self) -> bool {
+        self.held > 0 || self.asking > 0
+    }
+
+    /// Whether a host start arriving now must wait behind what holds the process or what it already has waiting.
+    fn host_start_waits(&self) -> bool {
+        self.occupied() || self.starting > 0 || self.queue.iter().any(|message| matches!(message, OwnerMessage::HostRun { .. }))
     }
 
     /// Take the message at `at` out of the mailbox.
@@ -1178,6 +1190,8 @@ pub(crate) struct OwnerPool {
 struct ParkedTurns {
     next: u64,
     turns: Vec<ParkedTurn>,
+    /// Turns taken off `turns` and not yet back in their mailbox: still work in flight.
+    waking: usize,
 }
 
 struct ParkedTurn {
@@ -1529,9 +1543,15 @@ impl OwnerPool {
     fn park_store_call(self: &Arc<Self>, frame: &str, turn: YieldedTurn, when_ready: impl FnOnce(super::store_park::Wake)) {
         tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, frame, what = %turn.what, "owner:frame-parked");
         let who = ProcessId::StoreCall(frame.to_string());
-        self.procs.lock().proc_mut(&who).held += 1;
-        let hold = SessionCallTurn { pool: Arc::clone(self), process: who.clone(), instance: None, holder: None };
+        let hold = self.hold(who.clone());
         self.park_until(who, turn, Some(hold), when_ready);
+    }
+
+    /// Hold `process` while a turn of its is parked: the same for a program, a session, a row and a store call. A called
+    /// unit, and a completion's route on its row, hold their instance besides ([`RuntimeKernel::hold_parked_turn`]).
+    fn hold(self: &Arc<Self>, process: ProcessId) -> SessionCallTurn {
+        self.procs.lock().proc_mut(&process).held += 1;
+        SessionCallTurn { pool: Arc::clone(self), process, instance: None, holder: None }
     }
 
     /// Keep `what` as the latest park, numbered; the oldest of more than [`PARK_LOG`] goes.
@@ -1565,7 +1585,9 @@ impl OwnerPool {
     fn unpark(self: &Arc<Self>, id: u64) {
         let woken = {
             let mut parked = self.parked.lock();
-            parked.turns.iter().position(|held| held.id == id).map(|at| parked.turns.swap_remove(at))
+            let woken = parked.turns.iter().position(|held| held.id == id).map(|at| parked.turns.swap_remove(at));
+            parked.waking += usize::from(woken.is_some());
+            woken
         };
         if let Some(ParkedTurn { who, mut turn, hold, .. }) = woken {
             if !turn.abandoned {
@@ -1576,6 +1598,7 @@ impl OwnerPool {
                 turn.resume = Some(Resume { landed_ns });
             }
             self.send_front(who, Box::new(turn));
+            self.parked.lock().waking -= 1;
             drop(hold);
         }
     }
@@ -1828,7 +1851,7 @@ impl OwnerPool {
     /// (EXEC-DIST-9).
     fn session_waits(&self, session: &str) -> bool {
         let who = ProcessId::Session(session.to_string());
-        let held = self.procs.lock().map.get(&who).is_some_and(|proc| proc.held > 0 || proc.asking > 0 || proc.queue.iter().any(|message| matches!(message, OwnerMessage::Continue(_))));
+        let held = self.procs.lock().map.get(&who).is_some_and(|proc| proc.occupied() || proc.queue.iter().any(|message| matches!(message, OwnerMessage::Continue(_))));
         held || self.parked.lock().turns.iter().any(|parked| parked.who == who && !parked.turn.abandoned)
     }
 
@@ -1875,9 +1898,12 @@ impl OwnerPool {
     /// Whether any owner has messages waiting or one running, or a scheduler is running a dispatch it was handed
     /// directly (a completion of its row's ask): the program has work no open call shows.
     fn busy(&self) -> bool {
-        self.procs.lock().map.values().any(|proc| proc.queued || !proc.queue.is_empty() || proc.asking > 0)
-            || self.viewer_dispatches.open() > 0
-            || !self.parked.lock().turns.is_empty()
+        let procs = self.procs.lock();
+        if procs.map.values().any(|proc| proc.queued || !proc.queue.is_empty() || proc.asking > 0) || self.viewer_dispatches.open() > 0 {
+            return true;
+        }
+        let parked = self.parked.lock();
+        !parked.turns.is_empty() || parked.waking > 0
     }
 
     /// The first message of `id`'s mailbox, in arrival order, that can run now: a completion whose asking
@@ -2582,10 +2608,7 @@ impl RuntimeKernel {
     /// `session`'s turn, kept while its dispatch parks on a call (P5-4): its turn ends, so the mailbox goes on.
     pub(crate) fn hold_session_turn(&self, session: Option<&str>) -> Option<SessionCallTurn> {
         let (Some(session), Some(_)) = (session, self.owner_index()) else { return None };
-        let pool = &self.owners;
-        let process = ProcessId::Session(session.to_string());
-        pool.procs.lock().proc_mut(&process).held += 1;
-        Some(SessionCallTurn { pool: Arc::clone(pool), process, instance: None, holder: None })
+        Some(self.owners.hold(ProcessId::Session(session.to_string())))
     }
 
     /// The process whose message this thread runs on this kernel, or the one this kernel's own state names.
@@ -2607,12 +2630,12 @@ impl RuntimeKernel {
         if on_store_call_turn() && current_turn().is_some_and(|turn| turn.to == self.owner_index()) {
             return None;
         }
-        if self.owner_index().is_some_and(|index| index < pool.sessions) {
-            return self.hold_session_turn(session);
-        }
-        let process = self.running_process(session)?;
-        pool.procs.lock().proc_mut(&process).held += 1;
-        Some(SessionCallTurn { pool: Arc::clone(pool), process, instance: None, holder: None })
+        // At a session place the hold is the viewer's process, and a turn with no viewer holds nothing.
+        let process = match self.owner_index() {
+            Some(index) if index < pool.sessions => ProcessId::Session(session?.to_string()),
+            _ => self.running_process(session)?,
+        };
+        Some(pool.hold(process))
     }
 
     /// [`Self::hold_parked_owner`] for a turn that parks, and, for a called unit's (`instance`), that unit's own instance
@@ -3071,7 +3094,11 @@ impl crate::kernel::Turn<'_> {
             let mut procs = pool.procs.lock();
             let proc = procs.proc_mut(&process);
             if proc.held > 0 {
-                tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, process = ?process, trait_name, thread = ?std::thread::current().id(), answering = ?proc.answering, queued = proc.queue.len(), "owner:host-run-refused-busy");
+                #[cfg(feature = "std")]
+                let origin = std::backtrace::Backtrace::force_capture().to_string();
+                #[cfg(not(feature = "std"))]
+                let origin = "";
+                tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, process = ?process, trait_name, thread = ?std::thread::current().id(), answering = ?proc.answering, queued = proc.queue.len(), host_run = HostRunMessage::running(), origin = %origin, "owner:host-run-refused-busy");
                 return Err(KernelError::ProcessBusy { process: format!("{process:?}") });
             }
             proc.held += 1;
@@ -4346,6 +4373,31 @@ mod store_call_tests {
         until("the message ran once its process was released", || idle_holding(&pool, &line(""), 0));
     }
 
+    // G-ORBITAL-CORE-339: a session and the program follow the same hold rule. Held, each keeps a message no arm names in
+    // its mailbox; released, each runs it.
+    #[test]
+    fn a_session_and_the_program_follow_the_same_hold_rule() {
+        let kernel = keyed_rows();
+        let pool = Arc::clone(kernel.owner_pool());
+        for process in [ProcessId::Program, ProcessId::Session("same-rule".to_string())] {
+            let held = pool.hold(process.clone());
+            assert!(pool.mail(process.clone(), tick_message()));
+            until("the held process's message is postponed", || idle_holding(&pool, &process, 1));
+            drop(held);
+            until("the message ran once its process was released", || idle_holding(&pool, &process, 0));
+        }
+    }
+
+    // G-ORBITAL-CORE-323: a message run by a thread inside a host run is no host start, so it takes no host hold of its own.
+    #[test]
+    fn a_message_run_inside_a_host_run_is_no_host_start() {
+        let _host = HostRunMessage::enter();
+        let turn = InMailboxTurn::enter(MailboxTurn { pool: 0, to: None, kind: MessageKind::Other, process: Some(ProcessId::Program) });
+        assert!(!HostRunMessage::running());
+        drop(turn);
+        assert!(HostRunMessage::running(), "control: the host run is marked again once the message ended");
+    }
+
     // G-ORBITAL-CORE-339: one hold rule for every kind of process. A session whose own message is parked postpones a
     // message no arm names, as a row does; the control is the same message to a session nothing holds.
     #[test]
@@ -4747,7 +4799,7 @@ impl RuntimeKernel {
     /// or earlier host work waits in its mailbox (EXEC-CONC-2).
     pub fn host_run_waits(&self, session: Option<&str>) -> bool {
         let process = session.map_or(ProcessId::Program, |session| ProcessId::Session(session.to_string()));
-        self.owner_pool().procs.lock().map.get(&process).is_some_and(|proc| proc.held > 0 || proc.asking > 0 || proc.starting > 0 || proc.queue.iter().any(|message| matches!(message, OwnerMessage::HostRun { .. })))
+        self.owner_pool().procs.lock().map.get(&process).is_some_and(Proc::host_start_waits)
     }
 
     /// Post `work`, a host's raw run for `session`'s process, to its mailbox: it runs once no host run holds the process,
@@ -4771,7 +4823,7 @@ impl RuntimeKernel {
         let process = session.map_or(ProcessId::Program, |session| ProcessId::Session(session.to_string()));
         {
             let mut procs = pool.procs.lock();
-            let busy = procs.map.get(&process).is_some_and(|proc| proc.held > 0 || proc.asking > 0 || proc.starting > 0 || proc.queue.iter().any(|message| matches!(message, OwnerMessage::HostRun { .. })));
+            let busy = procs.map.get(&process).is_some_and(Proc::host_start_waits);
             if !busy {
                 procs.proc_mut(&process).starting += 1;
                 return Ok(HostSlot::Free(StartClaim { pool: Arc::clone(&pool), process }));

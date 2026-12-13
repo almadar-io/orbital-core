@@ -238,7 +238,7 @@ fn exec_data_1_a_host_seed_stamps_the_row_and_applies_its_literal_defaults() {
     let stamp = stored("a").get_path("createdAt").and_then(Value::as_str).map(str::to_string).expect("a declared createdAt is stamped");
     assert!(stamp.starts_with("20") && stamp.ends_with('Z') && stamp.contains('T'), "the kernel clock's instant as ISO text: {stamp}");
     assert_eq!(stored("a").get_path("status"), Some(&Value::from("open")), "the literal default");
-    assert_eq!(stored("b").get_path("createdAt"), Some(&Value::from("2020-01-01T00:00:00Z")), "control: an authored stamp is kept");
+    assert_eq!(stored("b").get_path("createdAt"), Some(&Value::from("2020-01-01T00:00:00.000Z")), "control: an authored stamp is kept, in the rendered form");
     assert_eq!(stored("b").get_path("status"), Some(&Value::from("closed")), "control: an authored value is kept");
 }
 

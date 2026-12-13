@@ -124,11 +124,11 @@ fn peer_main_schema() -> OrbitalSchema {
             "name": "Main",
             "entity": { "name": "Note", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [
-                { "name": "First", "dispatch": "client", "traitEmbedIds": { "Child": "child-id" },
+                { "name": "First", "dispatch": "client", "traitEmbedIds": { "Child": "trt_child" },
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "shown" }], "transitions": shows("first") } },
                 { "name": "Second", "dispatch": "client",
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "shown" }], "transitions": shows("second") } },
-                { "name": "Child", "id": "child-id", "dispatch": "client",
+                { "name": "Child", "id": "trt_child", "dispatch": "client",
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "shown" }], "transitions": shows("child") } }
             ]
         }]

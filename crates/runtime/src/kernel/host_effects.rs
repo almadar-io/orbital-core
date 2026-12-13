@@ -8,9 +8,14 @@ impl RuntimeKernel {
     /// left out, declared stamps, `@now` defaults and literal defaults set on the kernel's clock where the row leaves
     /// them blank. An entity the kernel does not know seeds its rows as they are.
     pub(crate) fn new_rows(&self, entity_type: &str, rows: &[Value]) -> Vec<Value> {
-        let table = self.program().entity_policies.clone();
+        let (rows, table) = {
+            let program = self.program();
+            let check = super::row_intake::RowCheck { program: &program };
+            let rows: Vec<Value> = rows.iter().map(|row| check.canonical_row(entity_type, row).unwrap_or_else(|| row.clone())).collect();
+            (rows, program.entity_policies.clone())
+        };
         let Some(policies) = table.get(entity_type) else {
-            return rows.to_vec();
+            return rows;
         };
         let now = self.clock_now();
         rows.iter()

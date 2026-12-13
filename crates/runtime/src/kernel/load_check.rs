@@ -8,6 +8,7 @@ use std::prelude::v1::*;
 
 use super::*;
 use crate::config::LoadCheck;
+use orbital_core_base::identity::schema_id_faults;
 use orbital_core_base::ir::types::{declared_alias_shape, field_shape, DeclaredShape};
 use orbital_core_base::language::registry::{OperatorTypeRef, OperatorTypeRefKind};
 use orbital_core_base::schema::types::{ListenDefinition, PayloadField};
@@ -32,6 +33,8 @@ pub const SHAPE_TEXT: &str = "ORB_LOAD_SHAPE_TEXT";
 pub const DEFAULT_MISFIT: &str = "ORB_LOAD_DEFAULT_MISFIT";
 /// A literal record handed to a closed record parameter with a field missing, undeclared or outside a closed set.
 pub const OPTION_SHAPE: &str = "ORB_LOAD_OPTION_SHAPE";
+/// An orbital, trait or emit id without its kind's prefix. Refuses the program whatever `LoadCheck` says.
+pub const ID_MALFORMED: &str = "ORB_LOAD_ID_MALFORMED";
 
 /// The findings' own namespace, off by default: a sweep turns it on with
 /// `ALMADAR_LOG_LEVELS=almadar:runtime:load-check=debug`.
@@ -55,6 +58,33 @@ impl std::fmt::Display for LoadRefusal {
     }
 }
 
+fn id_findings(schema: &OrbitalSchema) -> Vec<ValidationJsonError> {
+    schema_id_faults(schema)
+        .into_iter()
+        .map(|(path, fault)| finding(ID_MALFORMED, path, fault.to_string(), None, None))
+        .collect()
+}
+
+fn finding(code: &str, path: String, message: String, entity: Option<String>, field: Option<String>) -> ValidationJsonError {
+    ValidationJsonError {
+        code: code.to_string(),
+        path,
+        message,
+        suggestion: None,
+        fix_guidance: None,
+        expected_shape: None,
+        valid_values: None,
+        line: None,
+        column: None,
+        end_line: None,
+        end_column: None,
+        approximate: false,
+        needs_install: None,
+        entity,
+        field,
+    }
+}
+
 /// What this kernel's registrations found: the findings of every check so far, and the last check's wall time.
 #[derive(Default)]
 pub(super) struct LoadTally {
@@ -66,6 +96,10 @@ impl RuntimeKernel {
     /// The check at load of `schema`, as `KernelConfig::load_check` says: off, reported (counted, logged at debug in
     /// [`LOG_NS`], the program registers) or enforced (a program with a finding is refused and nothing of it is loaded).
     pub(super) fn check_at_load(&self, schema: &OrbitalSchema) -> Result<(), KernelError> {
+        let ids = id_findings(schema);
+        if !ids.is_empty() {
+            return Err(KernelError::LoadRefused(Box::new(LoadRefusal { program: schema.name.clone(), findings: ids })));
+        }
         let mode = self.config.load_check;
         if mode == LoadCheck::Off {
             return Ok(());
@@ -144,6 +178,7 @@ pub fn check(schema: &OrbitalSchema) -> Vec<ValidationJsonError> {
             }
         });
     }
+    walk.findings.extend(id_findings(schema));
     walk.findings
 }
 
@@ -192,23 +227,7 @@ impl<'a> Walk<'a> {
 
     fn find_on(&mut self, code: &str, entity: Option<String>, field: Option<String>, message: String) {
         let path = self.path();
-        self.findings.push(ValidationJsonError {
-            code: code.to_string(),
-            path,
-            message,
-            suggestion: None,
-            fix_guidance: None,
-            expected_shape: None,
-            valid_values: None,
-            line: None,
-            column: None,
-            end_line: None,
-            end_column: None,
-            approximate: false,
-            needs_install: None,
-            entity,
-            field,
-        });
+        self.findings.push(finding(code, path, message, entity, field));
     }
 
     fn aliases(&mut self, types: &'a std::collections::BTreeMap<String, Vec<PayloadField>>) {
@@ -593,6 +612,7 @@ fn default_misfit(field: &orbital_core_base::schema::types::FieldDefinition) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::entity_source::InMemoryEntityCache;
     use orbital_core_base::json_value::from_json_value;
     use serde_json::json;
 
@@ -621,6 +641,35 @@ mod tests {
 
     fn codes(schema: &OrbitalSchema) -> Vec<String> {
         check(schema).into_iter().map(|finding| finding.code).collect()
+    }
+
+    #[test]
+    fn a_malformed_schema_id_is_refused_at_load_and_a_well_formed_one_registers() {
+        let named = |orbital: &str, traits: &str, event: &str| -> OrbitalSchema {
+            from_json_value(&json!({
+                "name": "Ids", "typeContractVersion": 1,
+                "orbitals": [{
+                    "name": "Main", "id": orbital,
+                    "entity": { "name": "Note", "persistence": "runtime", "fields": id_only() },
+                    "traits": [{ "name": "Flow", "id": traits, "linkedEntity": "Note", "emits": [{ "event": "DONE", "eventId": event }],
+                        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }]
+                }]
+            }))
+            .unwrap()
+        };
+        let kernel = RuntimeKernel::new(
+            RuntimeEnvironment::Server,
+            std::sync::Arc::new(InMemoryEntityCache::new()) as std::sync::Arc<dyn EntitySource>,
+            Default::default(),
+        );
+        for bad in [named("orb-main", "trt_A", "evt_A"), named("orb_A", "flow-1", "evt_A"), named("orb_A", "trt_A", "DONE")] {
+            let refused = kernel.register_schema(bad).expect_err("a malformed id is refused");
+            assert!(
+                matches!(&refused, KernelError::LoadRefused(refusal) if refusal.findings.len() == 1 && refusal.findings[0].code == ID_MALFORMED),
+                "{refused}"
+            );
+        }
+        kernel.register_schema(named("orb_A", "trt_A", "evt_A")).expect("well-formed ids register");
     }
 
     #[test]

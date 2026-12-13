@@ -4,17 +4,39 @@ use std::prelude::v1::*;
 
 /// `Date.prototype.toISOString` for epoch milliseconds.
 pub fn iso_from_ms(ms: f64) -> String {
+    let mut text = String::new();
+    let _ = write_iso(ms, &mut text);
+    text
+}
+
+/// [`iso_from_ms`] written to `out`.
+pub fn write_iso(ms: f64, out: &mut impl core::fmt::Write) -> core::fmt::Result {
     let ms = ms as i64;
     let days = ms.div_euclid(86_400_000);
     let rem = ms.rem_euclid(86_400_000);
     let (y, m, d) = civil_from_days(days);
-    format!(
+    write!(
+        out,
         "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
         rem / 3_600_000,
         (rem / 60_000) % 60,
         (rem / 1000) % 60,
         rem % 1000
     )
+}
+
+/// Whether `text` is already [`iso_from_ms`]`(ms)`, compared without building the text.
+pub fn renders_as_iso(ms: f64, text: &str) -> bool {
+    struct Against<'t>(&'t [u8]);
+    impl core::fmt::Write for Against<'_> {
+        fn write_str(&mut self, part: &str) -> core::fmt::Result {
+            let rest = self.0.strip_prefix(part.as_bytes()).ok_or(core::fmt::Error)?;
+            self.0 = rest;
+            Ok(())
+        }
+    }
+    let mut against = Against(text.as_bytes());
+    write_iso(ms, &mut against).is_ok() && against.0.is_empty()
 }
 
 /// `YYYY-MM-DD` for epoch milliseconds.

@@ -524,6 +524,8 @@ enum Stream {
 
 /// The client's one live stream, as the port drives it.
 struct FeedState {
+    /// Live items waiting for the answer of an earlier dispatch, in stream order.
+    held: VecDeque<(u64, FeedItem)>,
     wanted: bool,
     stream: Stream,
     seen: Seen,
@@ -539,7 +541,7 @@ struct FeedState {
 
 impl Default for FeedState {
     fn default() -> Self {
-        Self { wanted: false, stream: Stream::Closed, seen: Seen::default(), reopen_at: None, refused_delay: FEED_REOPEN_MS, away_since: None, paused: false }
+        Self { held: VecDeque::new(), wanted: false, stream: Stream::Closed, seen: Seen::default(), reopen_at: None, refused_delay: FEED_REOPEN_MS, away_since: None, paused: false }
     }
 }
 
@@ -660,8 +662,14 @@ impl ClientPort {
                 return;
             }
             self.ask_register();
-            while let Some((input, message)) = self.next_input() {
-                self.handle(input, message, now_ms);
+            loop {
+                if let Some((input, item)) = self.release_held() {
+                    self.fold_feed(input, item);
+                } else if let Some((input, message)) = self.next_input() {
+                    self.handle(input, message, now_ms);
+                } else {
+                    break;
+                }
             }
             self.feed_due(now_ms);
             self.keep();
@@ -1402,60 +1410,11 @@ impl ClientPort {
                     self.out(ClientOut::done(input, Vec::new(), Vec::new()));
                     return;
                 }
-                let peer = |emitted: &orbital_core_base::bus_event::EmittedEvent, target, trait_name| FeedFolded::Peer { event: emitted.event.clone(), target, trait_name };
-                let job = match feed::item_of_frame(&data) {
-                    Ok(Some(FeedItem::Dispatch(pushed))) => {
-                        let item = FeedFolded::Dispatch {
-                            orbital: pushed.orbital_name.clone(),
-                            trait_name: pushed.request.target_trait.clone(),
-                            event: pushed.request.event.clone(),
-                            payload: pushed.request.payload.clone(),
-                        };
-                        self.state.lock().folding.insert(input, item);
-                        self.kernel.host_dispatch_job(&pushed)
-                    }
-                    Ok(Some(FeedItem::Peer(emitted))) => {
-                        self.state.lock().folding.insert(input, peer(&emitted, crate::effects::LiveTarget::Peers, None));
-                        self.kernel.peer_emit_job(&emitted)
-                    }
-                    Ok(Some(FeedItem::Origin(emitted))) => {
-                        let caller = self.kernel.origin_caller(&emitted);
-                        self.state.lock().folding.insert(input, peer(&emitted, crate::effects::LiveTarget::Origin, caller.clone()));
-                        match caller {
-                            Some(caller) => self.kernel.origin_emit_job(&caller, &emitted),
-                            None => self.kernel.peer_emit_job(&emitted),
-                        }
-                    }
-                    Ok(Some(FeedItem::Resync)) => {
-                        // Holding no versioned record is holding no gap: the fold's own resync asks nothing then either.
-                        let held = self.kernel.embedded.held_frames();
-                        if held.is_empty() {
-                            self.out(ClientOut::done(input, Vec::new(), Vec::new()));
-                            return;
-                        }
-                        let mounted = self.kernel.embedded.reseed_record().mounted;
-                        let mut units: Vec<super::jobs::Unit> = held
-                            .iter()
-                            .flat_map(|resync| {
-                                mounted.iter().map(|mounted| super::jobs::Unit::Resync {
-                                    orbital: mounted.orbital.clone(),
-                                    client_id: Some(resync.session.clone()),
-                                    since: resync.since,
-                                })
-                            })
-                            .collect();
-                        units.push(super::jobs::Unit::Rerender);
-                        Ok(Job::new(Some(EventResponse { success: true, ..Default::default() }), units))
-                    }
-                    Ok(None) => {
-                        self.out(ClientOut::done(input, Vec::new(), Vec::new()));
-                        return;
-                    }
-                    Err(e) => Err(BridgeError::Parse(format!("a live frame was not understood: {e}"))),
-                };
-                match job {
-                    Ok(job) => self.enqueue(input, None, job),
-                    Err(e) => self.out(ClientOut::failed_by(input, None, &e)),
+                match feed::item_of_frame(&data) {
+                    Ok(Some(item)) if self.holds(&item) => self.state.lock().feed.held.push_back((input, item)),
+                    Ok(Some(item)) => self.fold_feed(input, item),
+                    Ok(None) => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
+                    Err(e) => self.out(ClientOut::failed_by(input, None, &BridgeError::Parse(format!("a live frame was not understood: {e}")))),
                 }
             }
             ClientIn::Answer { ask, answer } => {
@@ -1466,6 +1425,92 @@ impl ClientPort {
                 };
                 self.answered(input, ask, answer);
             }
+        }
+    }
+
+    /// Whether `item` is a dispatch the host ran after one whose answer is still to fold (EXEC-DIST-9): the client
+    /// folds answers and pushes in the order the host sealed them.
+    fn awaits_earlier(&self, item: &FeedItem) -> bool {
+        match item {
+            FeedItem::Dispatch(pushed) => {
+                self.kernel.flights.pending()
+                    && pushed.response.frames.as_ref().is_some_and(|delta| self.kernel.embedded.kernel().frames_ahead(delta))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `item` waits: for an earlier answer, or behind an item that does. A live message of this client's own
+    /// running call is part of that call and never waits.
+    fn holds(&self, item: &FeedItem) -> bool {
+        if let FeedItem::Origin(emitted) = item {
+            if self.kernel.origin_caller(emitted).is_some() {
+                return false;
+            }
+        }
+        let behind = !self.state.lock().feed.held.is_empty();
+        behind || self.awaits_earlier(item)
+    }
+
+    /// The oldest held item, once nothing it waits on is open: a gap still left is the fold's to resync.
+    fn release_held(&self) -> Option<(u64, FeedItem)> {
+        let front = self.state.lock().feed.held.front().map(|(_, item)| item.clone())?;
+        if self.awaits_earlier(&front) {
+            return None;
+        }
+        self.state.lock().feed.held.pop_front()
+    }
+
+    fn fold_feed(&self, input: u64, item: FeedItem) {
+        let peer = |emitted: &orbital_core_base::bus_event::EmittedEvent, target, trait_name| FeedFolded::Peer { event: emitted.event.clone(), target, trait_name };
+        let job = match item {
+            FeedItem::Dispatch(pushed) => {
+                let folded = FeedFolded::Dispatch {
+                    orbital: pushed.orbital_name.clone(),
+                    trait_name: pushed.request.target_trait.clone(),
+                    event: pushed.request.event.clone(),
+                    payload: pushed.request.payload.clone(),
+                };
+                self.state.lock().folding.insert(input, folded);
+                self.kernel.host_dispatch_job(&pushed)
+            }
+            FeedItem::Peer(emitted) => {
+                self.state.lock().folding.insert(input, peer(&emitted, crate::effects::LiveTarget::Peers, None));
+                self.kernel.peer_emit_job(&emitted)
+            }
+            FeedItem::Origin(emitted) => {
+                let caller = self.kernel.origin_caller(&emitted);
+                self.state.lock().folding.insert(input, peer(&emitted, crate::effects::LiveTarget::Origin, caller.clone()));
+                match caller {
+                    Some(caller) => self.kernel.origin_emit_job(&caller, &emitted),
+                    None => self.kernel.peer_emit_job(&emitted),
+                }
+            }
+            FeedItem::Resync => {
+                // Holding no versioned record is holding no gap: the fold's own resync asks nothing then either.
+                let held = self.kernel.embedded.held_frames();
+                if held.is_empty() {
+                    self.out(ClientOut::done(input, Vec::new(), Vec::new()));
+                    return;
+                }
+                let mounted = self.kernel.embedded.reseed_record().mounted;
+                let mut units: Vec<super::jobs::Unit> = held
+                    .iter()
+                    .flat_map(|resync| {
+                        mounted.iter().map(|mounted| super::jobs::Unit::Resync {
+                            orbital: mounted.orbital.clone(),
+                            client_id: Some(resync.session.clone()),
+                            since: resync.since,
+                        })
+                    })
+                    .collect();
+                units.push(super::jobs::Unit::Rerender);
+                Ok(Job::new(Some(EventResponse { success: true, ..Default::default() }), units))
+            }
+        };
+        match job {
+            Ok(job) => self.enqueue(input, None, job),
+            Err(e) => self.out(ClientOut::failed_by(input, None, &e)),
         }
     }
 

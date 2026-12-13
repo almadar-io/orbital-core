@@ -4253,3 +4253,58 @@ fn a_live_frames_own_fold_is_handed_out_before_the_folds_of_the_legs_it_owed() {
     });
     assert_eq!(painted_in_order(&outs, input), ["Opener", "Stage"], "{outs:#?}");
 }
+
+fn leg_a_open(port: &ClientPort) -> (u64, u64) {
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    let input = port.post(ClientIn::Dispatch { trait_name: "Session".into(), entity_id: None, event: "GO".into(), payload: None });
+    port.run(0);
+    let ask = taken(port).iter().find_map(|out| if let ClientOut::Post { ask, .. } = out { Some(*ask) } else { None });
+    (input, ask.expect("leg A is posted"))
+}
+
+fn pushed_at_version(from: u64) -> ClientIn {
+    let frame = serde_json::json!({
+        "type": "dispatch",
+        "orbitalName": "Main",
+        "request": { "event": "PUSHED", "targetTrait": "Host" },
+        "response": { "success": true, "transitioned": true, "states": { "Host": "idle" },
+            "frames": { "session": "port-test", "epoch": { "boot": 1, "life": 1 }, "from": from, "to": from + 1, "ops": [] },
+            "emittedEvents": [{ "event": "KICK", "source": { "trait": "Host", "orbital": "Main" } }] }
+    });
+    ClientIn::FeedFrame { id: None, data: frame.to_string() }
+}
+
+/// EXEC-DIST-9: a push of a later dispatch that overtakes the answer of an earlier leg folds after it, as delivered
+/// in order.
+#[test]
+fn a_push_that_overtakes_an_earlier_answer_folds_after_it() {
+    let port = ClientPort::new(pushed_cascade_schema(), "port-test").unwrap();
+    let (leg_a, ask) = leg_a_open(&port);
+    let push = port.post(pushed_at_version(1));
+    port.run(0);
+    let early = taken(&port);
+    assert!(!early.iter().any(|out| matches!(out, ClientOut::Post { .. })), "the push waits for leg A: {early:#?}");
+    assert!(painted_in_order(&early, push).is_empty(), "{early:#?}");
+    let answer: EventResponse = from_json_value(&serde_json::json!({
+        "success": true,
+        "frames": { "session": "port-test", "epoch": { "boot": 1, "life": 1 }, "from": 0, "to": 1, "ops": [] },
+        "emittedEvents": [{ "event": "PAINTS", "source": { "trait": "Session", "orbital": "Main" } }]
+    }))
+    .unwrap();
+    port.post(ClientIn::Answer { ask, answer: as_http(Ok(answer)) });
+    let outs = answered_by(&port, || as_http(Ok(EventResponse { success: true, ..Default::default() })));
+    assert_eq!(painted_in_order(&outs, leg_a), ["Stage"], "{outs:#?}");
+    assert_eq!(painted_in_order(&outs, push), ["Opener"], "{outs:#?}");
+    let done_at = |input: u64| outs.iter().position(|out| matches!(out, ClientOut::Done { input: i, .. } if *i == input));
+    assert!(done_at(leg_a) < done_at(push), "{outs:#?}");
+}
+
+#[test]
+fn control_a_push_at_the_version_held_folds_while_a_leg_is_open() {
+    let port = ClientPort::new(pushed_cascade_schema(), "port-test").unwrap();
+    leg_a_open(&port);
+    port.post(pushed_at_version(0));
+    port.run(0);
+    let outs = taken(&port);
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Post { .. })), "the push ran and posted what it owes: {outs:#?}");
+}

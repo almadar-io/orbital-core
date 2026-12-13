@@ -89,7 +89,7 @@ impl EffectExecutor {
                 if operation == PersistOperation::Update && Self::names_ruled_field(policies, &data) {
                     return legacy("ruled-field");
                 }
-                let Ok(guard) = Self::write_guard(guard_policy, ctx, declared_required) else {
+                let Ok(guard) = Self::write_guard(operation, guard_policy, ctx, declared_required) else {
                     return legacy("guard-not-expressible");
                 };
                 let op = if operation == PersistOperation::Update {

@@ -3,7 +3,7 @@ use orbital_core_base::value::Value;
 use orbital_core_runtime::embed::memory::MemoryStoreApi;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::row_query::{
-    apply_write, apply_write_batch, CreateIds, RowTable, RowWriteBatch, RowWriteFailureMode,
+    apply_write, apply_write_batch, CreateIds, RowCommit, RowTable, RowWriteBatch, RowWriteFailureMode,
     RowWriteOp, RowWriteOutcome, WriteCapabilities,
 };
 use serde_json::{json, Value as Json};
@@ -230,4 +230,31 @@ fn only_native_memory_advertises_rekey_capability() {
     let native: Json =
         from_json_str(&MemoryStoreApi::new().write_capabilities().unwrap()).unwrap();
     assert_eq!(native["rekey"], true);
+}
+
+#[test]
+fn a_wire_row_that_is_not_an_entity_row_is_refused() {
+    for row in [json!("row"), json!([1]), json!(null), json!({ "id": 7 })] {
+        for kind in ["create", "upsert"] {
+            assert!(from_json_value::<RowWriteOp>(&json!({ "kind": kind, "entityType": "Item", "data": row.clone() })).is_err(), "{kind} {row}");
+        }
+        assert!(from_json_value::<RowWriteOp>(&json!({ "kind": "update", "entityType": "Item", "id": "a", "data": row.clone() })).is_err(), "update {row}");
+        let put = json!({ "entityType": "Item", "id": "a", "expected": null, "write": { "kind": "put", "row": row.clone() } });
+        assert!(from_json_value::<RowCommit>(&put).is_err(), "put {row}");
+        if !row.is_null() {
+            let expected = json!({ "entityType": "Item", "id": "a", "expected": row.clone(), "write": { "kind": "keep" } });
+            assert!(from_json_value::<RowCommit>(&expected).is_err(), "expected {row}");
+        }
+    }
+}
+
+#[test]
+fn a_well_formed_wire_row_round_trips_and_a_patch_needs_no_id() {
+    let commit = json!({ "entityType": "Item", "id": "a", "expected": { "id": "a" }, "write": { "kind": "put", "row": { "id": "a", "n": "1" } } });
+    let parsed: RowCommit = from_json_value(&commit).unwrap();
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), commit);
+    let absent: RowCommit = from_json_value(&json!({ "entityType": "Item", "id": "a", "write": { "kind": "delete" } })).unwrap();
+    assert!(absent.expected.is_none());
+    let patch = json!({ "kind": "update", "entityType": "Item", "id": "a", "data": { "n": "2" } });
+    assert_eq!(serde_json::to_value(op(patch.clone())).unwrap(), patch);
 }

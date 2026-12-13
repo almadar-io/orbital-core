@@ -17,7 +17,7 @@ fn notes_like_schema() -> OrbitalSchema {
             "traits": [
                 {
                     "name": "InlineButtonRender3",
-                    "id": "child-btn",
+                    "id": "trt_childbtn",
                     "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }],
                         "transitions": []
@@ -25,8 +25,8 @@ fn notes_like_schema() -> OrbitalSchema {
                 },
                 {
                     "name": "NoteCatalog",
-                    "id": "host-catalog",
-                    "traitEmbedIds": { "createButton": "child-btn" },
+                    "id": "trt_hostcatalog",
+                    "traitEmbedIds": { "createButton": "trt_childbtn" },
                     "emits": [{ "event": "CREATE_DRAFT" }],
                     "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }],
@@ -72,7 +72,7 @@ fn internal_emit_schema() -> OrbitalSchema {
             "traits": [
                 {
                     "name": "Child",
-                    "id": "child-1",
+                    "id": "trt_child1",
                     "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }],
                         "transitions": [
@@ -83,8 +83,8 @@ fn internal_emit_schema() -> OrbitalSchema {
                 },
                 {
                     "name": "Host",
-                    "id": "host-1",
-                    "traitEmbedIds": { "slot": "child-1" },
+                    "id": "trt_host1",
+                    "traitEmbedIds": { "slot": "trt_child1" },
                     "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }],
                         "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }]
@@ -294,18 +294,18 @@ fn embed_bubble_realizes_every_declared_host_transition_listener() {
 /// (the seed run moves `idle -> open`, which changes the cascade's visit key). `route` is the
 /// host's `listens` array; `Other` is an unembedded sibling that can emit too.
 fn double_delivery_schema(route: serde_json::Value, via_mid: bool) -> OrbitalSchema {
-    let host_embed = if via_mid { "mid-1" } else { "child-1" };
+    let host_embed = if via_mid { "trt_mid1" } else { "trt_child1" };
     let mut traits = vec![
         serde_json::json!({
-            "name": "Child", "id": "child-1",
+            "name": "Child", "id": "trt_child1",
             "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] }
         }),
         serde_json::json!({
-            "name": "Other", "id": "other-1",
+            "name": "Other", "id": "trt_other1",
             "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] }
         }),
         serde_json::json!({
-            "name": "Host", "id": "host-1",
+            "name": "Host", "id": "trt_host1",
             "traitEmbedIds": { "slot": host_embed },
             "listens": route,
             "stateMachine": {
@@ -320,8 +320,8 @@ fn double_delivery_schema(route: serde_json::Value, via_mid: bool) -> OrbitalSch
     ];
     if via_mid {
         traits.push(serde_json::json!({
-            "name": "Mid", "id": "mid-1",
-            "traitEmbedIds": { "slot": "child-1" },
+            "name": "Mid", "id": "trt_mid1",
+            "traitEmbedIds": { "slot": "trt_child1" },
             "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] }
         }));
     }

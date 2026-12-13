@@ -1245,7 +1245,7 @@ fn fetch_as_viewer(policies: serde_json::Value) -> orbital_core_base::effect_typ
 fn a_fetch_the_read_policy_refuses_completes_denied() {
     use orbital_core_base::bus_event::ServerEffectCode;
     use orbital_core_base::effect_types::EffectOutcome;
-    let fetch = fetch_as_viewer(json!({ "create_policy": true }));
+    let fetch = fetch_as_viewer(json!({ "persistence": "persistent", "create_policy": true }));
     assert!(matches!(fetch.outcome, EffectOutcome::Failed), "{fetch:?}");
     assert_eq!(fetch.code, Some(ServerEffectCode::Denied), "{fetch:?}");
 }
@@ -1253,7 +1253,7 @@ fn a_fetch_the_read_policy_refuses_completes_denied() {
 #[test]
 fn control_a_fetch_the_read_policy_admits_is_executed() {
     use orbital_core_base::effect_types::EffectOutcome;
-    let fetch = fetch_as_viewer(json!({ "read_policy": true }));
+    let fetch = fetch_as_viewer(json!({ "persistence": "persistent", "read_policy": true }));
     assert!(matches!(fetch.outcome, EffectOutcome::Executed), "{fetch:?}");
 }
 

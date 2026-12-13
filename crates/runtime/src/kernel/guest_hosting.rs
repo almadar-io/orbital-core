@@ -10,6 +10,7 @@ use super::resumable::DispatchOutcomes;
 use super::RuntimeKernel;
 use crate::effects::response::MountSeed;
 use orbital_core_base::schema::types::OrbitalSchema;
+use orbital_core_base::sync::Mutex;
 use orbital_core_base::value::Value;
 use std::sync::Arc;
 
@@ -48,6 +49,18 @@ pub trait GuestHosting: Send + Sync {
             format!("program/open: this host resolves no installed behavior, so the lazy pages of `{behavior}` cannot load"),
         ))
     }
+}
+
+/// Where one `kernel/step` or `kernel/commit` of a hosted guest begins. It travels with the step into the guest's own
+/// message, which sets it up and, on a dry step, puts back what the guest held when the step's run ends.
+pub struct IsolatedFrame {
+    pub(crate) from: String,
+    pub(crate) entity: Option<Value>,
+    pub(crate) keep: bool,
+    /// A mount's lifecycle seed: the trait enters from its initial state first (EXEC-SEED-8).
+    pub(crate) enter: bool,
+    /// The row the step began from, for the asker to read back.
+    pub(crate) before: Arc<Mutex<Option<Value>>>,
 }
 
 /// One guest's host over its own kernel.
@@ -91,8 +104,11 @@ pub trait GuestHost: Send + Sync {
     /// With `leg` (a leg `begin_leg` opened), the step runs in that leg's session and commits: its outcome joins the
     /// leg's, for `finish_leg` to answer. With `held` too, it runs as that held completion of the leg (its tab), which
     /// [`Self::settle_leg`] handed out; without, as the leg's own request or completion (P-058 step 11 W9).
-    fn step(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, leg: Option<&str>, held: Option<&str>) -> Result<DispatchOutcomes, String> {
-        let _ = (trait_name, row, event, payload, tick, leg, held);
+    ///
+    /// A host passes `frame` to [`super::Turn::start_isolated_step`] inside the guest message that runs the step.
+    #[allow(clippy::too_many_arguments)]
+    fn step(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, leg: Option<&str>, held: Option<&str>, frame: Option<IsolatedFrame>) -> Result<DispatchOutcomes, String> {
+        let _ = (trait_name, row, event, payload, tick, leg, held, frame);
         Err("this guest's host runs no single step".to_string())
     }
     /// A split guest's server leg up to its dispatch, for a `.lolo` kernel to run the dispatch (`program/dispatch

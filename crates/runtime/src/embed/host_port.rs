@@ -124,6 +124,11 @@ impl HostPort {
             PortIn::Wake => {
                 let pass = self.tickets.lock().mint();
                 self.tick_pass(now_ms);
+                for (key, orbital, request) in self.server.released_completions() {
+                    let ticket = self.tickets.lock().mint();
+                    let progress = self.server.start(&orbital, request);
+                    self.settle(ticket, Origin::Completion { key }, progress);
+                }
                 pass
             }
             PortIn::StreamOpened { client } => self.server.open_session_stream(&client),

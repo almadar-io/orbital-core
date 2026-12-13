@@ -22,6 +22,7 @@ mod client_wildcard_server_listen;
 mod client_async_answer_chain;
 mod embed_fold_follow_on;
 mod embed_host_posting;
+mod embed_reply_wait;
 mod fold_host_ran_listeners;
 mod frame_versions;
 mod frame_sync;

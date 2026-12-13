@@ -355,6 +355,12 @@ impl crate::kernel::Turn<'_> {
     pub fn snapshot_trait(&self, trait_name: &str, entity_id: Option<&str>) -> TraitSnapshot {
         let eid = entity_id.unwrap_or(RUNTIME_SINGLETON);
         let state = self.with_held_state(trait_name, eid, |state| state.current_state.clone()).unwrap_or_default();
+        let entity = self.held_frame_entity(trait_name, eid).to_value();
+        TraitSnapshot { state, entity }
+    }
+
+    /// The entity `trait_name`'s frames hold for `eid`, shared and uncopied; null when no frame holds it.
+    pub(super) fn held_frame_entity(&self, trait_name: &str, eid: &str) -> SharedEntity {
         let entity_type = self
             .program().trait_definitions
             .get(trait_name)
@@ -362,17 +368,16 @@ impl crate::kernel::Turn<'_> {
             .unwrap_or_else(|| trait_name.to_string());
         let key = self.frame_key_for(trait_name, &entity_type);
         let intrinsic = self.shared_intrinsic_fields(&entity_type).is_some();
-        let entity = self.with_frames(|frames| {
+        self.with_frames(|frames| {
             let shared = frames.get_at(&key, eid);
             let own = intrinsic.then(|| frames.get_at(trait_name, eid)).flatten();
             match (shared, own) {
-                (None, None) => Value::Null,
-                (Some(shared), None) => shared.to_value(),
-                (None, Some(own)) => own.to_value(),
-                (Some(shared), Some(own)) => shared.merged(own).to_value(),
+                (None, None) => SharedEntity::null(),
+                (Some(shared), None) => shared.clone(),
+                (None, Some(own)) => own.clone(),
+                (Some(shared), Some(own)) => shared.merged(own),
             }
-        });
-        TraitSnapshot { state, entity }
+        })
     }
 
     /// Restore a trait instance to a prior [`TraitSnapshot`]. Write-through in the SAME lock order

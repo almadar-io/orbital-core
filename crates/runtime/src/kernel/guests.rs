@@ -551,8 +551,10 @@ pub(crate) fn run_session(
         });
     }
     let io = |message: String| crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Io, message);
-    // Registered before the dispatch runs, so a reply its own cascade emits is not missed.
-    let waiting = reply.map(|wanted| session.kernel.await_reply(wanted));
+    // The kernel's completion sink holds a reply wait and asks for the dispatch alone.
+    if reply.is_some() {
+        return Err(io("program/dispatch: a reply is waited for only on a call the kernel's completion sink holds".to_string()));
+    }
     let mut outcomes: Vec<(String, ProcessEventResult)> = Vec::new();
     for trait_name in targets {
         if let Some(host) = &session.host {
@@ -571,14 +573,10 @@ pub(crate) fn run_session(
             .map_err(|e| io(format!("program/dispatch: {e}")))?;
         outcomes.extend(ran);
     }
-    let replied = match (reply, &waiting) {
-        (Some(wanted), Some(waiting)) => Some(crate::kernel::reply_wait::wait_reply(wanted, waiting).map_err(io)?),
-        _ => None,
-    };
     let seed_trait = targets.first().cloned().unwrap_or_default();
     let embedded = session.route.read().embedded.clone();
     let orbitals = painter_orbitals(&session.kernel, &outcomes);
-    let mut answer = guest_answer(
+    guest_answer(
         &session.kernel,
         &orbitals,
         None,
@@ -590,11 +588,7 @@ pub(crate) fn run_session(
         None,
         &[],
     )
-    .map_err(|refused| crate::effects::executor::SubstrateFailure { message: refused.error, errors: refused.errors })?;
-    if let Some(replied) = replied {
-        crate::kernel::reply_wait::attach_reply(&mut answer, replied);
-    }
-    Ok(answer)
+    .map_err(|refused| crate::effects::executor::SubstrateFailure { message: refused.error, errors: refused.errors })
 }
 
 /// The client session a `program/dispatch`, `program/tick` or `program/inputs` names in its options (EXEC-DIST-9):
@@ -1036,7 +1030,7 @@ fn guest_reply(
         Some(Value::Object(reply)) => reply,
         Some(_) => {
             return Err(failure(
-                "program/dispatch: options.reply is a record { events, match, timeoutMs }",
+                "program/dispatch: options.reply is a record { match, timeoutMs, events? }",
             ))
         }
     };
@@ -2366,6 +2360,10 @@ impl crate::kernel::Turn<'_> {
                 &[],
             )?;
             if let (Some(client), Value::Object(fields)) = (client, &mut answer) {
+                let document = orbital_core_base::json_value::from_json_value::<OrbitalSchema>(&orbital_core_base::json_value::value_to_json(&client))
+                    .map_err(|e| failure(format!("program/open: the client program: {e}")))?;
+                let digest = orbital_core_base::program_ref::ProgramDigest::of(&document).map_err(|e| failure(format!("program/open: {e}")))?;
+                fields.insert("clientDigest".into(), Value::string(digest.to_hex()));
                 fields.insert("client".into(), client);
             }
             if let (true, Value::Object(fields)) = (split, &mut answer) {

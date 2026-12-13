@@ -1302,6 +1302,8 @@ fn g_cross_937_a_route_only_leg_read_through_the_http_dispatch_options_is_announ
     };
     assert!(response.success, "{:?}", response.error);
     assert_eq!(response.states.get("Seeder").map(String::as_str), Some("seen"), "the server trait heard $MOUNT");
+    let heard = response.transitions.iter().flatten().filter(|hop| hop.trait_name == "Seeder").count();
+    assert_eq!(heard, 1, "the route's $MOUNT is delivered once (EXEC-SEED-7): {:?}", response.transitions);
 }
 
 #[test]

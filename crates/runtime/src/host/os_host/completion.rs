@@ -609,7 +609,11 @@ impl crate::kernel::SessionPending for OsSessionPending {
     }
 
     fn pending(&self, session: &str) -> bool {
-        self.sink.session_pending(session, &self.completions.live_keys())
+        let mut live = self.completions.live_keys();
+        if let Some(kernel) = self.sink.kernel.upgrade() {
+            live.extend(kernel.reply_gate_keys());
+        }
+        self.sink.session_pending(session, &live)
     }
 
     /// An ended session's open calls are cancelled and its booked requesters dropped (EXEC-DIST-9); one still in hand is
@@ -645,7 +649,9 @@ impl crate::kernel::SessionPending for OsSessionPending {
     }
 
     fn work_in_flight(&self) -> bool {
-        self.completions.delivering_any() || self.sink.finite_pending(&self.completions.live_keys())
+        self.completions.delivering_any()
+            || self.sink.finite_pending(&self.completions.live_keys())
+            || self.sink.kernel.upgrade().is_some_and(|kernel| !kernel.reply_gate_keys().is_empty())
     }
 }
 
@@ -848,6 +854,11 @@ impl DispatchScope {
     /// dispatch before it is answered (the watcher may deliver before the answer returns) and released again if the
     /// host neither deferred it nor opened the stream.
     pub fn answer(&self, inner: &dyn Fn(&IoRequest) -> IoAnswer, request: &IoRequest) -> IoAnswer {
+        if let IoRequest::CancelCall { key } = request {
+            if self.kernel.upgrade().is_some_and(|kernel| kernel.drop_reply_gate(key)) {
+                self.requesters.lock().remove(key);
+            }
+        }
         // An Os ask is booked by its key alone: the booking ages and reports it even before a site routes its answer.
         let booked = match request {
             IoRequest::Os { op, key: Some(key), .. } if op.defers_completion() || op.is_stream() => Some((key, op.is_stream())),
@@ -858,12 +869,16 @@ impl DispatchScope {
         let Some((key, stream)) = booked else {
             return answered_in_place(inner, serving(request, &self.requester).as_ref().unwrap_or(request));
         };
+        let held = crate::kernel::reply_wait::reply_ask(request);
+        let kernel = self.kernel.upgrade();
+        if held.is_some() && kernel.as_ref().is_some_and(|kernel| kernel.reply_gate(key).is_some()) {
+            return IoAnswer::Substrate(Err(SubstrateFailure { message: format!("key {key} already has a completion pending"), errors: Vec::new() }));
+        }
         // A store driver's work is awaited by the call of the dispatch that asked it, never by this dispatch's end: its
         // completions run in the frame's mailbox, behind the pass that asked (EXEC-STORE-4).
         let frame = self.store_call(request);
         // Booked before the host answers, so work the host starts for the ask is begun in the asker's lineage.
         let requester = self.requester_of_ask(key, frame.clone());
-        let kernel = self.kernel.upgrade();
         let receiver = kernel.as_ref().map(|kernel| {
             let viewer = requester.session_held().or_else(|| requester.asker_held());
             kernel.completion_receiver(site_of(request), frame.as_deref(), viewer.as_deref())
@@ -875,9 +890,13 @@ impl DispatchScope {
         let context = Arc::new(requester.context.in_lineage(requester.lineage.clone()));
         let requester = Arc::new(Requester { receiver, context, ..(*requester).clone() });
         let ticket = if stream { None } else { requester.lineage.as_ref().map(|lineage| lineage.ticket()) };
+        let request = held.as_ref().map_or(request, |(_, _, alone)| alone);
         let served = serving(request, &requester);
         let previous = self.requesters.lock().insert(key.clone(), (requester, stream, ticket));
         let rebooked = previous.is_some();
+        if let (Some((wanted, offering, _)), Some(kernel)) = (&held, &kernel) {
+            kernel.hold_reply(offering.as_deref().unwrap_or(kernel), key, wanted.clone());
+        }
         let answered = answered_in_place(inner, served.as_ref().unwrap_or(request));
         let open = match &answered {
             IoAnswer::ServiceDeferred => true,
@@ -885,6 +904,9 @@ impl DispatchScope {
             _ => false,
         };
         if !open {
+            if let (Some(_), Some(kernel)) = (&held, &kernel) {
+                kernel.drop_reply_gate(key);
+            }
             let mut requesters = self.requesters.lock();
             match previous {
                 Some(previous) => requesters.insert(key.clone(), previous),
@@ -1338,6 +1360,10 @@ impl OsCompletionSink for KernelCompletionSink {
     }
 
     fn complete(&self, site: &CallSite, key: &str, outcome: Result<Value, OsError>) {
+        // A dispatch whose host work crashed waits for no reply.
+        if let (true, Some(kernel)) = (outcome.is_err(), self.kernel.upgrade()) {
+            kernel.drop_reply_gate(key);
+        }
         self.to_owner(site, key, crate::kernel::owners::CompletionKind::Complete(outcome), None);
     }
 
@@ -1347,6 +1373,21 @@ impl OsCompletionSink for KernelCompletionSink {
     }
 
     fn settle(&self, site: &CallSite, key: &str, outcome: Result<Value, Value>) {
+        let outcome = match self.kernel.upgrade().and_then(|kernel| kernel.reply_gate(key)) {
+            Some(gate) => {
+                let (me, at, call) = (self.me.get().cloned(), site.clone(), key.to_string());
+                let resume = Box::new(move |outcome: Result<Value, Value>| {
+                    if let Some(sink) = me.and_then(|me| me.upgrade()) {
+                        sink.to_owner(&at, &call, crate::kernel::owners::CompletionKind::Settle(outcome), None);
+                    }
+                });
+                match gate.answered(outcome, resume) {
+                    Some(outcome) => outcome,
+                    None => return,
+                }
+            }
+            None => outcome,
+        };
         self.to_owner(site, key, crate::kernel::owners::CompletionKind::Settle(outcome), None);
     }
 
@@ -1365,6 +1406,9 @@ impl OsCompletionSink for KernelCompletionSink {
     }
 
     fn cancelled(&self, key: &str) {
+        if let Some(kernel) = self.kernel.upgrade() {
+            kernel.drop_reply_gate(key);
+        }
         let Some(booked) = self.requesters.lock().get(key).map(|(requester, _, _)| Arc::clone(requester)) else { return };
         if let Some(mailed) = self.in_flight.lock().get_mut(key) {
             mailed.withdrawn = Some(booked);
@@ -2836,7 +2880,9 @@ mod tests {
         let key = crate::resumable::host_call_key(Some("tab-1"), "Bg", "", "load-1");
         {
             let turn = kernel.host_turn(Some("tab-1"));
-            let _program = turn.enter_program_step(true);
+            // The kernel holds a parked step's ask context; the completion resumes in it.
+            let parked = [crate::resumable::PendingRequest { id: crate::resumable::RequestId::from_raw(1), request: substrate_ask(key.clone(), "Bg") }];
+            let _held = turn.hold_ask_context(&turn.thread_context(), true, false, &parked);
             let scope = sink.begin_dispatch_for(Some("tab-1"));
             assert!(matches!(scope.answer(&deferred, &substrate_ask(key.clone(), "Bg")), IoAnswer::ServiceDeferred));
         }
