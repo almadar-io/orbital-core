@@ -620,6 +620,7 @@ pub fn client_program(mut program: Value) -> Value {
     if let Some(origin) = server_origin {
         metadata.insert("serverOrigin".into(), Value::String(origin.into()));
     }
+    metadata.insert("projection".into(), Value::String("client".into()));
     if !metadata.is_empty() {
         root.insert("_metadata".into(), Value::object(metadata));
     }
@@ -987,6 +988,7 @@ mod tests {
         let client = client_program(v(program));
         let orbitals = client.get("orbitals").and_then(Value::as_array).expect("orbitals");
         assert_eq!(orbitals.len(), 2);
+        assert_eq!(client.get("_metadata").and_then(|m| m.get("projection")).and_then(Value::as_str), Some("client"));
         assert_eq!(orbitals[1].get("entity").and_then(|e| e.get("name")).and_then(Value::as_str), Some("LeaveBusyDay"));
         assert!(orbitals[1].get("pages").is_none());
         assert_eq!(orbitals[1].get("traits").and_then(Value::as_array).map(Vec::len), Some(0), "the schema requires traits, so the kept orbital carries none rather than no key");

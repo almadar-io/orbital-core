@@ -316,6 +316,11 @@ pub struct SchemaMetadata {
     /// still resolves in the client program, as it did in the program it was projected from.
     #[serde(rename = "serverInputs", default, skip_serializing_if = "Option::is_none")]
     pub server_inputs: Option<Vec<ServerInput>>,
+
+    /// `"client"` on a compiled client program (EXEC-ENDPOINT-5): a projection of a program already validated whole,
+    /// which `orb compile` does not validate again as a source program.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection: Option<String>,
 }
 
 /// One declared external input of an orbital the client program leaves out.

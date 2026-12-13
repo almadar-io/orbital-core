@@ -631,6 +631,7 @@
     "protocols": "protocols",
     "serverListens": "serverListens",
     "serverInputs": "serverInputs",
+    "projection": "projection",
     "listen": "listen",
     "record": "record",
     "typeContractVersion": "typeContractVersion",
