@@ -1235,7 +1235,7 @@ mod lowering {
     fn lower(form: Json) -> Result<Box<OirEffect>, String> {
         let form: SExpression = orbital_core_base::json_value::from_json_value(&form).unwrap();
         match orbital_core_eval::lower::lower_sexpr(&form) {
-            Ok(OirExpr::Effect { effect }) => Ok(effect),
+            Ok(OirExpr::Effect { effect }) => Ok(Box::new(orbital_core_base::value::Shared::into_inner(effect))),
             Ok(other) => Err(format!("not an effect: {other:?}")),
             Err(e) => Err(e.to_string()),
         }

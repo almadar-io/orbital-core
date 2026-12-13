@@ -917,26 +917,50 @@ pub fn program_credentials(program: &Value) -> Vec<ProgramCredential> {
     for orbital in orbitals {
         let group = orbital.get("name").and_then(Value::as_str).unwrap_or_default();
         for trait_def in orbital.get("traits").and_then(Value::as_array).into_iter().flatten() {
-            let Some(config) = trait_def.get("config").and_then(Value::as_object) else { continue };
-            let is_secret = |field: &Value| field.get("type").and_then(Value::as_str) == Some("secret");
-            for (_, slot) in credential_slots_in(trait_def) {
-                let Some(credential) = slot_credential(slot) else { continue };
-                let Some(field) = config_knob(credential).and_then(|knob| config.get(knob)).filter(|f| is_secret(f)) else {
-                    continue;
-                };
-                let Some(env_var) = field.get("default").and_then(Value::as_str).filter(|d| !d.is_empty()) else { continue };
-                if out.iter().any(|c| c.group == group && c.env_var == env_var) {
-                    continue;
-                }
-                out.push(ProgramCredential {
-                    group: group.to_string(),
-                    env_var: env_var.to_string(),
-                    description: field.get("description").and_then(Value::as_str).unwrap_or_default().to_string(),
-                });
+            trait_credentials(group, trait_def, &mut out);
+        }
+    }
+    out
+}
+
+/// [`program_credentials`] of a typed program: only a trait that declares a `secret` knob can name one, so only those are
+/// read as JSON, one trait at a time.
+pub fn schema_credentials(program: &crate::schema::types::OrbitalSchema) -> Vec<ProgramCredential> {
+    use crate::schema::types::TraitReference;
+    let mut out: Vec<ProgramCredential> = Vec::new();
+    for orbital in &program.orbitals {
+        for reference in &orbital.traits {
+            let TraitReference::Inline(trait_def) = reference else { continue };
+            let declares_secret = trait_def.config.iter().flat_map(|config| config.values()).any(|field| field.field_type == "secret");
+            if !declares_secret {
+                continue;
+            }
+            if let Ok(trait_def) = serde_json::to_value(trait_def.as_ref()) {
+                trait_credentials(&orbital.name, &trait_def, &mut out);
             }
         }
     }
     out
+}
+
+fn trait_credentials(group: &str, trait_def: &Value, out: &mut Vec<ProgramCredential>) {
+    let Some(config) = trait_def.get("config").and_then(Value::as_object) else { return };
+    let is_secret = |field: &Value| field.get("type").and_then(Value::as_str) == Some("secret");
+    for (_, slot) in credential_slots_in(trait_def) {
+        let Some(credential) = slot_credential(slot) else { continue };
+        let Some(field) = config_knob(credential).and_then(|knob| config.get(knob)).filter(|f| is_secret(f)) else {
+            continue;
+        };
+        let Some(env_var) = field.get("default").and_then(Value::as_str).filter(|d| !d.is_empty()) else { continue };
+        if out.iter().any(|c| c.group == group && c.env_var == env_var) {
+            continue;
+        }
+        out.push(ProgramCredential {
+            group: group.to_string(),
+            env_var: env_var.to_string(),
+            description: field.get("description").and_then(Value::as_str).unwrap_or_default().to_string(),
+        });
+    }
 }
 
 #[cfg(test)]
@@ -1452,5 +1476,73 @@ mod tests {
             ] }] }
         }] }] });
         assert!(program_credentials(&inlined).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod schema_credential_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn schema(traits: Value) -> crate::schema::types::OrbitalSchema {
+        from_json_value(&json!({
+            "name": "app",
+            "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Billing",
+                "entity": { "name": "Bill", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": traits
+            }]
+        }))
+        .expect("schema")
+    }
+
+    fn row(name: &str, config: Value, credential: &str) -> Value {
+        json!({
+            "name": name,
+            "config": config,
+            "stateMachine": {
+                "states": [{ "name": "s", "isInitial": true }],
+                "transitions": [{ "from": "s", "to": "s", "event": "GO", "effects": [["credential-status", { "credential": credential, "scope": "app" }]] }]
+            }
+        })
+    }
+
+    #[test]
+    fn a_secret_knob_read_by_a_slot_is_a_program_credential() {
+        let program = schema(json!([
+            row("Pay", json!({ "key": { "type": "secret", "default": "STRIPE_KEY", "description": "Stripe" } }), "@config.key"),
+            row("Mail", json!({ "key": { "type": "secret", "default": "MAIL_KEY" } }), "@config.key")
+        ]));
+        let found: Vec<(String, String, String)> =
+            schema_credentials(&program).into_iter().map(|c| (c.group, c.env_var, c.description)).collect();
+        assert_eq!(
+            found,
+            vec![
+                ("Billing".to_string(), "STRIPE_KEY".to_string(), "Stripe".to_string()),
+                ("Billing".to_string(), "MAIL_KEY".to_string(), String::new())
+            ]
+        );
+    }
+
+    #[test]
+    fn control_a_trait_with_no_secret_knob_declares_none() {
+        let program = schema(json!([row("Plain", json!({ "key": { "type": "string", "default": "NOT_SECRET" } }), "@config.key")]));
+        assert!(schema_credentials(&program).is_empty());
+    }
+
+    #[test]
+    fn the_typed_walk_answers_what_the_json_walk_answers() {
+        let program = schema(json!([
+            row("Pay", json!({ "key": { "type": "secret", "default": "STRIPE_KEY" } }), "@config.key"),
+            row("Plain", json!({ "key": { "type": "string", "default": "NOT" } }), "@config.key"),
+            row("Again", json!({ "key": { "type": "secret", "default": "STRIPE_KEY" } }), "@config.key")
+        ]));
+        let json = program_credentials(&serde_json::to_value(&program).expect("json"));
+        let typed = schema_credentials(&program);
+        assert_eq!(
+            typed.iter().map(|c| (&c.group, &c.env_var)).collect::<Vec<_>>(),
+            json.iter().map(|c| (&c.group, &c.env_var)).collect::<Vec<_>>()
+        );
     }
 }

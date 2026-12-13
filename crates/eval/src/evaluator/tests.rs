@@ -4487,3 +4487,23 @@ fn edge_time_format_locale_refuses_an_unknown_locale_and_a_clock_on_a_date() {
     assert!(err("sl", r#"["time/format-locale", "2026-11-20", "datetime"]"#).contains("time"));
     assert!(err("en", r#"["time/format-locale", "2026-11-20", "week"]"#).contains("style"));
 }
+
+#[test]
+fn empty_list_and_record_literals_share_one_allocation() {
+    let value = eval(r#"[["list", [], []], ["list", {}, {}]]"#);
+    let Value::Array(rows) = &value else { panic!("a list, not {value:?}") };
+    let pair = |row: &Value| match row {
+        Value::Array(items) => (items[0].clone(), items[1].clone()),
+        other => panic!("a list, not {other:?}"),
+    };
+    let (Value::Array(a), Value::Array(b)) = pair(&rows[0]) else { panic!("lists") };
+    assert!(orbital_core_base::value::Shared::ptr_eq(&a, &b), "two [] literals are one allocation");
+    let (Value::Object(c), Value::Object(d)) = pair(&rows[1]) else { panic!("records") };
+    assert!(orbital_core_base::value::Shared::ptr_eq(&c, &d), "two {{}} literals are one allocation");
+}
+
+#[test]
+fn control_a_write_to_a_shared_empty_list_copies_it() {
+    let value = eval(r#"["let", [["a", []]], ["list", ["array/append", "@a", 1], "@a"]]"#);
+    assert_eq!(value, from_json_str::<Value>("[[1], []]").unwrap());
+}

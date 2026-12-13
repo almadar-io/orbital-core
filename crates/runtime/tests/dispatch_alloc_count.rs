@@ -1339,3 +1339,103 @@ fn a_fork_shares_its_program_so_its_memory_does_not_grow_with_the_program() {
     println!("FORK_HOLDS small {small} large {large}");
     assert!(large - small < 8 * 1024, "a fork copies its program: {large} bytes with 120 traits against {small} with 2");
 }
+
+/// Bytes 1000 records of `fields` number fields, built by the evaluator from one literal, hold per record.
+fn record_bytes(fields: usize) -> isize {
+    use orbital_core_base::schema::SExpression;
+    use orbital_core_eval::evaluator::{BindingContext, Evaluator};
+    let body: serde_json::Map<String, serde_json::Value> =
+        (0..fields).map(|i| (format!("f{i}"), json!(["+", "@i", i]))).collect();
+    let expr: SExpression = from_json_value(&json!(["array/map", ["array/range", 0, 1000], ["fn", "i", body]])).unwrap();
+    let evaluator = Evaluator::new();
+    let ctx = BindingContext::new();
+    let before = alloc_meter::totals().live;
+    let out = evaluator.evaluate(&expr, &ctx).unwrap();
+    let held = alloc_meter::totals().live - before;
+    drop(out);
+    held / 1000
+}
+
+/// A small record keeps its fields in a list, never a hash table: about one field's width (24 bytes) per field.
+#[test]
+fn a_small_record_holds_its_fields_without_a_hash_table() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    record_bytes(1);
+    let three = record_bytes(3);
+    let fifteen = record_bytes(15);
+    println!("RECORD_BYTES three {three} fifteen {fifteen}");
+    assert!(three <= 140, "a 3-field record holds {three} bytes");
+    assert!(fifteen <= 460, "a 15-field record holds {fifteen} bytes");
+}
+
+fn expression_object_bytes(fields: usize) -> isize {
+    use orbital_core_base::schema::SExpression;
+    let objects: Vec<serde_json::Value> = (0..1000)
+        .map(|n| serde_json::Value::Object((0..fields).map(|i| (format!("f{i}"), json!(n * 100 + i))).collect()))
+        .collect();
+    let text = serde_json::to_string(&objects).unwrap();
+    let before = alloc_meter::totals().live;
+    let read: SExpression = orbital_core_base::json_value::from_json_str(&text).unwrap();
+    let held = alloc_meter::totals().live - before;
+    drop(read);
+    held / 1000
+}
+
+/// A program's small expression object keeps its fields in a list, never a hash table, as a small record does.
+#[test]
+fn a_small_expression_object_holds_its_fields_without_a_hash_table() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    expression_object_bytes(1);
+    let three = expression_object_bytes(3);
+    let fifteen = expression_object_bytes(15);
+    println!("EXPR_OBJECT_BYTES three {three} fifteen {fifteen}");
+    assert!(three <= 140, "a 3-field expression object holds {three} bytes");
+    assert!(fifteen <= 460, "a 15-field expression object holds {fifteen} bytes");
+}
+
+fn typed_orbital_schema(effects: serde_json::Value) -> orbital_core_base::schema::OrbitalSchema {
+    from_json_value(&json!({
+        "name": "app",
+        "orbitals": [{
+            "name": "O",
+            "entity": { "name": "E", "persistence": "runtime", "fields": [] },
+            "traits": [{
+                "name": "T",
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "events": [{ "key": "GO" }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": effects }]
+                }
+            }],
+            "types": { "Feed": [{ "name": "entry", "type": "[object]", "properties": [{ "name": "id", "type": "string" }] }] }
+        }]
+    }))
+    .unwrap()
+}
+
+/// Baking list shapes into an orbital that calls no `xml/parse` holds no copy of the orbital while it looks.
+#[test]
+fn baking_list_shapes_without_an_xml_parse_holds_no_copy_of_the_orbital() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let effects: Vec<serde_json::Value> = (0..2000)
+        .map(|n| json!(["render-ui", "main", { "type": "stack", "children": [{ "type": "typography", "text": format!("row {n}") }] }]))
+        .collect();
+    let mut schema = typed_orbital_schema(json!(effects));
+    let window = alloc_meter::PeakWindow::open();
+    orbital_core_eval::evaluator::bake_list_shapes(&mut schema).unwrap();
+    let peak = window.close();
+    println!("BAKE_PEAK {peak}");
+    assert!(peak < 64 * 1024, "baking held {peak} bytes");
+}
+
+/// The control: an orbital that does call `xml/parse` on a declared shape with lists is still baked.
+#[test]
+fn control_an_xml_parse_on_a_declared_shape_is_still_baked() {
+    let mut schema = typed_orbital_schema(json!([["set", "@entity.x", ["xml/parse", "@payload.body", "Feed"]]]));
+    orbital_core_eval::evaluator::bake_list_shapes(&mut schema).unwrap();
+    let tree = serde_json::to_value(&schema).unwrap();
+    assert_eq!(
+        tree["orbitals"][0]["traits"][0]["stateMachine"]["transitions"][0]["effects"][0][2],
+        json!(["xml/parse", "@payload.body", "Feed", ["list", ["list", "entry"]]])
+    );
+}

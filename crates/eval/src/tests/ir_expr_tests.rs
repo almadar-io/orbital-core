@@ -15,12 +15,12 @@ fn to_sexpression_guard_roundtrips_through_evaluator() {
     // `(>= (/ @payload.current @entity.max) 0.85)` — a ratio guard.
     let guard = OirExpr::BinaryOp {
         op: OirBinaryOp::Ge,
-        left: Box::new(OirExpr::BinaryOp {
+        left: orbital_core_base::value::Shared::new(OirExpr::BinaryOp {
             op: OirBinaryOp::Div,
-            left: Box::new(OirExpr::payload_binding(vec!["current".into()])),
-            right: Box::new(OirExpr::entity_binding(vec!["max".into()])),
+            left: orbital_core_base::value::Shared::new(OirExpr::payload_binding(vec!["current".into()])),
+            right: orbital_core_base::value::Shared::new(OirExpr::entity_binding(vec!["max".into()])),
         }),
-        right: Box::new(OirExpr::Number { value: 0.85 }),
+        right: orbital_core_base::value::Shared::new(OirExpr::Number { value: 0.85 }),
     };
     // Structurally bridges to the canonical operator spellings.
     let sx = guard.to_sexpression().unwrap();

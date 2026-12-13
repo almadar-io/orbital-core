@@ -504,7 +504,7 @@ impl Lowerer<'_> {
                 for child in effect.child_exprs() {
                     operands.push(Arg::of(self.expr(child)?));
                 }
-                Ok(self.boxed(Op::Effect { effect: effect.clone(), operands }, source))
+                Ok(self.boxed(Op::Effect { effect: Box::new(crate::ir::OirEffect::clone(effect)), operands }, source))
             }
         }
     }
@@ -547,7 +547,7 @@ mod tests {
     }
 
     fn call(function: &str, args: Vec<OirExpr>) -> OirExpr {
-        OirExpr::Call { function: function.to_string(), args }
+        OirExpr::Call { function: function.to_string(), args: args.into() }
     }
 
     fn text(expr: &OirExpr) -> String {

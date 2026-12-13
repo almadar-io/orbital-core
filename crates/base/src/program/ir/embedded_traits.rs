@@ -18,7 +18,7 @@ pub fn render_ui_patterns(effects: &[OirExpr]) -> Vec<&OirPattern> {
     fn walk<'a>(expr: &'a OirExpr, out: &mut Vec<&'a OirPattern>) {
         match expr {
             OirExpr::Effect { effect } => {
-                if let OirEffect::RenderUi { pattern, .. } = effect.as_ref() {
+                if let OirEffect::RenderUi { pattern, .. } = &**effect {
                     out.push(pattern);
                 }
             }
@@ -141,9 +141,9 @@ mod tests {
         let mut tr = OirTransition::new("idle", "idle", "INIT");
         if conditional {
             tr.effects.push(OirExpr::Conditional {
-                condition: Box::new(OirExpr::bool(true)),
-                then_branch: Box::new(render),
-                else_branch: Box::new(OirExpr::null()),
+                condition: crate::value::Shared::new(OirExpr::bool(true)),
+                then_branch: crate::value::Shared::new(render),
+                else_branch: crate::value::Shared::new(OirExpr::null()),
             });
         } else {
             tr.effects.push(render);

@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 /// Expression-object fields in authored order (deterministic codegen and IR wire).
 pub type OirFields = crate::collections::IndexMap<String, OirExpr>;
 
+use crate::value::Shared;
+
 /// Universal expression type (parsed S-expression)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -25,10 +27,10 @@ pub enum OirExpr {
         value: String,
     },
     Array {
-        items: Vec<OirExpr>,
+        items: Shared<Vec<OirExpr>>,
     },
     Object {
-        fields: OirFields,
+        fields: Shared<OirFields>,
     },
 
     // Bindings
@@ -39,40 +41,40 @@ pub enum OirExpr {
     // Operations
     BinaryOp {
         op: OirBinaryOp,
-        left: Box<OirExpr>,
-        right: Box<OirExpr>,
+        left: Shared<OirExpr>,
+        right: Shared<OirExpr>,
     },
     UnaryOp {
         op: OirUnaryOp,
-        operand: Box<OirExpr>,
+        operand: Shared<OirExpr>,
     },
     Conditional {
-        condition: Box<OirExpr>,
-        then_branch: Box<OirExpr>,
-        else_branch: Box<OirExpr>,
+        condition: Shared<OirExpr>,
+        then_branch: Shared<OirExpr>,
+        else_branch: Shared<OirExpr>,
     },
     Call {
         function: String,
-        args: Vec<OirExpr>,
+        args: Shared<Vec<OirExpr>>,
     },
 
     // Collection operations
     Map {
-        source: Box<OirExpr>,
+        source: Shared<OirExpr>,
         variable: String,
-        body: Box<OirExpr>,
+        body: Shared<OirExpr>,
     },
     Filter {
-        source: Box<OirExpr>,
+        source: Shared<OirExpr>,
         variable: String,
-        predicate: Box<OirExpr>,
+        predicate: Shared<OirExpr>,
     },
     Reduce {
-        source: Box<OirExpr>,
+        source: Shared<OirExpr>,
         variable: String,
         accumulator: String,
-        initial: Box<OirExpr>,
-        body: Box<OirExpr>,
+        initial: Shared<OirExpr>,
+        body: Shared<OirExpr>,
     },
 
     /// A lambda `(fn params body)` — the single shared representation every
@@ -83,12 +85,12 @@ pub enum OirExpr {
     /// to do, so a validator-accepted lambda is always codegen-emittable.
     Lambda {
         params: Vec<String>,
-        body: Box<OirExpr>,
+        body: Shared<OirExpr>,
     },
 
     // Effects (in effect position only)
     Effect {
-        effect: Box<crate::ir::effects::OirEffect>,
+        effect: Shared<crate::ir::effects::OirEffect>,
     },
 }
 
@@ -114,11 +116,11 @@ impl OirExpr {
     }
 
     pub fn array(items: Vec<OirExpr>) -> Self {
-        Self::Array { items }
+        Self::Array { items: Shared::new(items) }
     }
 
     pub fn object(fields: OirFields) -> Self {
-        Self::Object { fields }
+        Self::Object { fields: Shared::new(fields) }
     }
 
     /// Convert this OIR expression back to its canonical [`SExpression`] form —
@@ -308,64 +310,64 @@ impl OirExpr {
     pub fn eq(left: OirExpr, right: OirExpr) -> Self {
         Self::BinaryOp {
             op: OirBinaryOp::Eq,
-            left: Box::new(left),
-            right: Box::new(right),
+            left: Shared::new(left),
+            right: Shared::new(right),
         }
     }
 
     pub fn ne(left: OirExpr, right: OirExpr) -> Self {
         Self::BinaryOp {
             op: OirBinaryOp::Ne,
-            left: Box::new(left),
-            right: Box::new(right),
+            left: Shared::new(left),
+            right: Shared::new(right),
         }
     }
 
     pub fn and(left: OirExpr, right: OirExpr) -> Self {
         Self::BinaryOp {
             op: OirBinaryOp::And,
-            left: Box::new(left),
-            right: Box::new(right),
+            left: Shared::new(left),
+            right: Shared::new(right),
         }
     }
 
     pub fn or(left: OirExpr, right: OirExpr) -> Self {
         Self::BinaryOp {
             op: OirBinaryOp::Or,
-            left: Box::new(left),
-            right: Box::new(right),
+            left: Shared::new(left),
+            right: Shared::new(right),
         }
     }
 
     pub fn lt(left: OirExpr, right: OirExpr) -> Self {
         Self::BinaryOp {
             op: OirBinaryOp::Lt,
-            left: Box::new(left),
-            right: Box::new(right),
+            left: Shared::new(left),
+            right: Shared::new(right),
         }
     }
 
     pub fn gt(left: OirExpr, right: OirExpr) -> Self {
         Self::BinaryOp {
             op: OirBinaryOp::Gt,
-            left: Box::new(left),
-            right: Box::new(right),
+            left: Shared::new(left),
+            right: Shared::new(right),
         }
     }
 
     pub fn add(left: OirExpr, right: OirExpr) -> Self {
         Self::BinaryOp {
             op: OirBinaryOp::Add,
-            left: Box::new(left),
-            right: Box::new(right),
+            left: Shared::new(left),
+            right: Shared::new(right),
         }
     }
 
     pub fn sub(left: OirExpr, right: OirExpr) -> Self {
         Self::BinaryOp {
             op: OirBinaryOp::Sub,
-            left: Box::new(left),
-            right: Box::new(right),
+            left: Shared::new(left),
+            right: Shared::new(right),
         }
     }
 
@@ -373,23 +375,23 @@ impl OirExpr {
     pub fn not(operand: OirExpr) -> Self {
         Self::UnaryOp {
             op: OirUnaryOp::Not,
-            operand: Box::new(operand),
+            operand: Shared::new(operand),
         }
     }
 
     pub fn neg(operand: OirExpr) -> Self {
         Self::UnaryOp {
             op: OirUnaryOp::Neg,
-            operand: Box::new(operand),
+            operand: Shared::new(operand),
         }
     }
 
     // Conditional
     pub fn if_then_else(condition: OirExpr, then_branch: OirExpr, else_branch: OirExpr) -> Self {
         Self::Conditional {
-            condition: Box::new(condition),
-            then_branch: Box::new(then_branch),
-            else_branch: Box::new(else_branch),
+            condition: Shared::new(condition),
+            then_branch: Shared::new(then_branch),
+            else_branch: Shared::new(else_branch),
         }
     }
 
@@ -397,38 +399,38 @@ impl OirExpr {
     pub fn call(function: impl Into<String>, args: Vec<OirExpr>) -> Self {
         Self::Call {
             function: function.into(),
-            args,
+            args: Shared::new(args),
         }
     }
 
     pub fn lambda(params: Vec<String>, body: OirExpr) -> Self {
         Self::Lambda {
             params,
-            body: Box::new(body),
+            body: Shared::new(body),
         }
     }
 
     // Collection operations
     pub fn map(source: OirExpr, variable: impl Into<String>, body: OirExpr) -> Self {
         Self::Map {
-            source: Box::new(source),
+            source: Shared::new(source),
             variable: variable.into(),
-            body: Box::new(body),
+            body: Shared::new(body),
         }
     }
 
     pub fn filter(source: OirExpr, variable: impl Into<String>, predicate: OirExpr) -> Self {
         Self::Filter {
-            source: Box::new(source),
+            source: Shared::new(source),
             variable: variable.into(),
-            predicate: Box::new(predicate),
+            predicate: Shared::new(predicate),
         }
     }
 
     // Effect wrapper
     pub fn effect(effect: crate::ir::effects::OirEffect) -> Self {
         Self::Effect {
-            effect: Box::new(effect),
+            effect: Shared::new(effect),
         }
     }
 
@@ -1096,8 +1098,8 @@ mod tests {
             OirExpr::not(OirExpr::Bool { value: true }),
             OirExpr::BinaryOp {
                 op: OirBinaryOp::Concat,
-                left: Box::new(OirExpr::String { value: "a".into() }),
-                right: Box::new(OirExpr::String { value: "b".into() }),
+                left: Shared::new(OirExpr::String { value: "a".into() }),
+                right: Shared::new(OirExpr::String { value: "b".into() }),
             },
         ];
         for case in cases {
