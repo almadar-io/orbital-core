@@ -587,7 +587,7 @@ pub fn client_program(mut program: Value) -> Value {
             if serves_only_protocol_pages(orbital) {
                 if let Some(fields) = orbital.as_object_mut() {
                     fields.shift_remove("pages");
-                    fields.shift_remove("traits");
+                    fields.insert("traits".into(), Value::array(Vec::new()));
                 }
                 continue;
             }
@@ -981,13 +981,15 @@ mod tests {
         use serde_json::json;
         let program = json!({ "name": "App", "orbitals": [
             { "name": "Ui", "pages": [{ "name": "Home", "path": "/" }], "traits": [{ "name": "Page", "stateMachine": { "transitions": [{ "effects": [["fetch", "LeaveBusyDay"]] }] } }] },
-            { "name": "Leave", "entity": { "name": "LeaveBusyDay" }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "Loader" }] }
+            { "name": "Leave", "entity": { "name": "LeaveBusyDay", "fields": [] }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "Loader" }] }
         ] });
         let client = client_program(v(program));
         let orbitals = client.get("orbitals").and_then(Value::as_array).expect("orbitals");
         assert_eq!(orbitals.len(), 2);
         assert_eq!(orbitals[1].get("entity").and_then(|e| e.get("name")).and_then(Value::as_str), Some("LeaveBusyDay"));
-        assert!(orbitals[1].get("pages").is_none() && orbitals[1].get("traits").is_none());
+        assert!(orbitals[1].get("pages").is_none());
+        assert_eq!(orbitals[1].get("traits").and_then(Value::as_array).map(Vec::len), Some(0), "the schema requires traits, so the kept orbital carries none rather than no key");
+        let _: crate::schema::Orbital = from_json_value(&serde_json::to_value(&orbitals[1]).expect("json")).expect("the kept orbital reads back as a schema orbital");
     }
 
     #[test]
