@@ -503,6 +503,8 @@ pub struct RuntimeKernel {
     settings: Arc<program_settings::ProgramSettings>,
     /// The replay steps recorded for each in-flight dispatch, by dispatch id, while the observer asks for steps.
     trace_steps: orbital_core_base::sync::Mutex<std::collections::BTreeMap<u64, Vec<crate::dispatch_trace::TraceStep>>>,
+    /// Each leaf effect parsed once, by the address of its call list; the entry holds the list so the address stays its own.
+    parsed_effects: orbital_core_base::sync::Mutex<std::collections::HashMap<usize, (orbital_core_base::value::Shared<Vec<SExpression>>, Option<Effect>)>>,
     /// The `program/dispatch { reply }` calls into this kernel waiting for a reply emit.
     reply_waiters: Arc<orbital_core_base::sync::Mutex<Vec<Arc<reply_wait::ReplyWaiter>>>>,
     entity_source: Arc<dyn EntitySource>,
@@ -858,6 +860,7 @@ impl RuntimeKernel {
             settings,
             reply_waiters: Arc::default(),
             trace_steps: orbital_core_base::sync::Mutex::default(),
+            parsed_effects: orbital_core_base::sync::Mutex::default(),
             entity_source,
             io,
             rows: entity_handler,

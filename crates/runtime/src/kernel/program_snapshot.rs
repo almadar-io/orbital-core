@@ -306,5 +306,6 @@ impl RuntimeKernel {
     /// Make `next` the registered program, whole.
     pub(super) fn publish_program(&self, next: ProgramSnapshot) {
         *self.registry.program.write() = Arc::new(next);
+        self.parsed_effects.lock().clear();
     }
 }

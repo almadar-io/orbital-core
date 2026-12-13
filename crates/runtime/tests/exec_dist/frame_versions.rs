@@ -90,7 +90,8 @@ fn an_empty_diff_is_no_delta_and_no_version_bump() {
     crate::support::mount_session(&server, "Main", "tab");
     send(&server, request("SET_V", "tab", "v", "one"));
     let repeat = send(&server, request("SET_V", "tab", "v", "one"));
-    assert!(repeat.frames.is_none(), "{:?}", repeat.frames);
+    let repeat = delta(&repeat);
+    assert!(repeat.ops.is_empty() && repeat.from == repeat.to, "{repeat:?}");
     let next = send(&server, request("SET_V", "tab", "v", "two"));
     assert_eq!(
         (delta(&next).from, delta(&next).to),
@@ -690,4 +691,16 @@ fn control_a_frame_no_page_of_the_program_declares_is_still_refused() {
     let k = EmbeddedKernel::with_lazy_source(program_with_lazy_page(), "tab", Some(std::sync::Arc::new(orbital_core_runtime::HostReadLazy))).unwrap();
     let refused = k.apply_server_response(&answer(versioned(0, 1, vec![set_on("Nowhere", "v", "x")])), &HashSet::new());
     assert!(refused.is_err(), "{refused:?}");
+}
+
+#[test]
+fn a_dispatch_that_changed_nothing_answers_an_empty_delta_at_the_held_version() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    crate::support::mount_session(&server, "Main", "tab");
+    let first = send(&server, request("SET_V", "tab", "v", "one"));
+    let to = delta(&first).to;
+    let repeat = send(&server, request("SET_V", "tab", "v", "one"));
+    let repeat = delta(&repeat);
+    assert_eq!((repeat.from, repeat.to), (to, to));
+    assert!(repeat.ops.is_empty());
 }

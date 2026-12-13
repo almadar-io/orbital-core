@@ -136,6 +136,24 @@ impl ProgramRef {
         Ok(if receiver_holds(&digest) { ProgramRef::Held(digest) } else { ProgramRef::Whole(Arc::clone(schema)) })
     }
 
+    /// The JSON a wire carries: `{"hash": hex}` for a held program, `{"program": ...}` for one sent whole.
+    pub fn to_wire(&self) -> Result<serde_json::Value, ProgramRefError> {
+        match self {
+            ProgramRef::Held(digest) => Ok(serde_json::json!({ "hash": digest.to_hex() })),
+            ProgramRef::Whole(schema) => serde_json::to_value(schema.as_ref()).map(|p| serde_json::json!({ "program": p })).map_err(|e| ProgramRefError::Unhashable(e.to_string())),
+        }
+    }
+
+    /// Reads what `to_wire` wrote; a malformed one is refused.
+    pub fn from_wire(wire: &serde_json::Value) -> Result<Self, ProgramRefError> {
+        let bad = |why: &str| ProgramRefError::Unhashable(why.to_string());
+        match (wire.get("hash"), wire.get("program")) {
+            (Some(hash), None) => hash.as_str().and_then(ProgramDigest::from_hex).map(ProgramRef::Held).ok_or_else(|| bad("program reference hash is not a 64-digit lowercase hex text")),
+            (None, Some(program)) => crate::json_value::from_json_value::<OrbitalSchema>(program).map(|s| ProgramRef::Whole(Arc::new(s))).map_err(|e| bad(&e.to_string())),
+            _ => Err(bad("program reference carries exactly one of hash and program")),
+        }
+    }
+
     /// The program this reference names, held by `held` from now on when it arrived whole.
     pub fn resolve(self, held: &HeldPrograms) -> Result<Arc<OrbitalSchema>, ProgramRefError> {
         match self {
@@ -197,6 +215,19 @@ mod tests {
         }
         assert!(held.get(&ProgramDigest::of(&program("three")).unwrap()).is_none(), "control: never held");
         assert_eq!(held.len(), 2);
+    }
+
+    #[test]
+    fn a_program_reference_round_trips_the_wire_and_a_malformed_one_is_refused() {
+        let schema = program("one");
+        let held = ProgramRef::Held(ProgramDigest::of(&schema).unwrap());
+        let ProgramRef::Held(back) = ProgramRef::from_wire(&held.to_wire().unwrap()).unwrap() else { panic!("hash stays a hash") };
+        assert_eq!(back, ProgramDigest::of(&schema).unwrap());
+        let whole = ProgramRef::Whole(Arc::clone(&schema)).to_wire().unwrap();
+        let ProgramRef::Whole(read) = ProgramRef::from_wire(&whole).unwrap() else { panic!("program stays whole") };
+        assert_eq!(ProgramDigest::of(&read).unwrap(), ProgramDigest::of(&schema).unwrap());
+        assert!(ProgramRef::from_wire(&serde_json::json!({})).is_err());
+        assert!(ProgramRef::from_wire(&serde_json::json!({ "hash": "zz" })).is_err());
     }
 
     #[test]

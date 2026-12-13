@@ -392,6 +392,20 @@ impl crate::kernel::Turn<'_> {
         Ok(effect)
     }
 
+    /// The effect a leaf expression parses to, parsed once per call list the program holds.
+    fn parsed_leaf_effect(&self, expr: &SExpression) -> Result<Option<Effect>, orbital_core_base::language_data::LanguageDataError> {
+        let SExpression::Array(list) = expr else {
+            return orbital_core_base::effect_types::parse_effect(expr);
+        };
+        let key = orbital_core_base::value::Shared::as_ptr(list) as usize;
+        if let Some((_, parsed)) = self.parsed_effects.lock().get(&key) {
+            return Ok(parsed.clone());
+        }
+        let parsed = orbital_core_base::effect_types::parse_effect(expr)?;
+        self.parsed_effects.lock().insert(key, (list.clone(), parsed.clone()));
+        Ok(parsed)
+    }
+
     /// Execute a single leaf effect (`set`/`render-ui`/`emit`/`fetch`/…) via the
     /// canonical effect handler, capturing Set-effect data.
     pub(super) fn exec_leaf_effect(
@@ -404,7 +418,7 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<(), orbital_core_base::language_data::LanguageDataError> {
         let mirrored = entity_data.apply(ctx);
         let ctx: &BindingContext = &mirrored;
-        let Some(effect) = orbital_core_base::effect_types::parse_effect(effect_expr)? else {
+        let Some(effect) = self.parsed_leaf_effect(effect_expr)? else {
             if matches!(effect_expr, SExpression::Null) {
                 return Ok(());
             }

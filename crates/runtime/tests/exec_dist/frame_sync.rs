@@ -535,7 +535,8 @@ fn control_a_host_write_of_an_unchanged_field_is_not_sent_again() {
     crate::support::mount_session(&host, "Main", "tab");
     write(&host, "v", "a");
     let same = write(&host, "v", "a");
-    assert!(same.frames.is_none(), "an unchanged field made a diff entry: {:?}", same.frames);
+    let same = same.frames.as_ref().expect("an answer carries its version");
+    assert!(same.ops.is_empty() && same.from == same.to, "an unchanged field made a diff entry: {same:?}");
 }
 
 // ---------------------------------------------------------------------------------------------

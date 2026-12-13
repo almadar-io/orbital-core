@@ -84,7 +84,7 @@ fn a_private_frame_stays_with_its_trait_and_its_entitys_other_traits_do_not_see_
 fn control_with_no_frame_written_there_are_no_rows_to_echo() {
     let server = EmbeddedServer::new(schema()).unwrap();
     let response = run(&server, "NOTHING_HANDLES_THIS", "Writer");
-    assert!(response.frames.is_none(), "{:?}", response.frames);
+    assert!(response.frames.as_ref().is_none_or(|delta| delta.ops.is_empty() && delta.from == delta.to), "{:?}", response.frames);
 }
 
 // A dispatch row is the trait's id plus only what its steps wrote in that dispatch; only a mount carries whole rows.

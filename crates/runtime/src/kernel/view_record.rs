@@ -487,7 +487,19 @@ impl crate::kernel::Turn<'_> {
                 let sent_locale = record.locale.clone().unwrap_or_default();
                 let locale_changed = locale.filter(|current| sent_locale != *current);
                 if ops.is_empty() && changed.is_none() && theme_changed.is_none() && locale_changed.is_none() {
-                    return None;
+                    if record.version == 0 {
+                        return None;
+                    }
+                    return Some(FrameDelta {
+                        session: Some(session.wire().to_string()),
+                        epoch: record.wire_epoch(),
+                        from: record.version,
+                        to: record.version,
+                        ops,
+                        identity: None,
+                        theme: None,
+                        locale: None,
+                    });
                 }
                 if locale_changed.is_some() {
                     record.locale = locale_changed.clone();
