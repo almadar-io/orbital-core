@@ -1588,7 +1588,7 @@ mod session_end_tests {
         fn clear(&self) {
             self.inner.clear();
         }
-        fn count(&self) -> usize {
+        fn count(&self) -> Result<usize, String> {
             self.inner.count()
         }
         fn list(&self, entity_type: &str) -> Result<Vec<Arc<Value>>, String> {

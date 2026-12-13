@@ -394,7 +394,7 @@ fn a_reply_landed_in_a_turn_runs_its_callers_rest_next_on_that_thread() {
     assert!(steps(&outcomes).iter().any(|(t, event, ..)| t == "View" && event == "SAW"), "the row's report back is missing: {:?}", steps(&outcomes));
     // S9: the probes are host asks, answered on the I/O pool; where the rest ran is read from the run-next rows below.
     for probe in ["row", "view"] {
-        assert_eq!(thread_of(&served, probe), "os-worker", "probe/{probe} was answered off the I/O pool");
+        assert_eq!(thread_of(&served, probe), "dispatch-worker", "probe/{probe} was answered off the dispatch lane");
     }
     assert!(table(&served.kernel, "runNextUsed") > used, "no turn was taken from a run-next slot");
     let grown = grew(&rows, &park_rows(&served.kernel));

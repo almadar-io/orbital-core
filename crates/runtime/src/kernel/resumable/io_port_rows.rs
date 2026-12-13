@@ -122,8 +122,8 @@ impl EntitySource for IoPort {
         self.memory.clear();
     }
 
-    fn count(&self) -> usize {
-        self.source.count() + self.memory.count()
+    fn count(&self) -> Result<usize, String> {
+        Ok(self.source.count()? + self.memory.count()?)
     }
 
     fn held(&self, held: &mut orbital_core_base::held::HeldBytes) {

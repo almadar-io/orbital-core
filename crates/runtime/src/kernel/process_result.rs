@@ -230,8 +230,8 @@ pub struct RuntimeStats {
     /// Number of active trait instances.
     pub active_instances: usize,
 
-    /// Number of cached/stored entities.
-    pub cached_entities: usize,
+    /// Number of cached/stored entities, or why the store could not count them.
+    pub cached_entities: Result<usize, String>,
 }
 
 /// The delivery a dispatch did not run because it reached its step cap: the cap and the trait and event it stopped at.

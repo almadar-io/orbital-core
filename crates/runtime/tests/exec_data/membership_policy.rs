@@ -97,8 +97,8 @@ impl EntitySource for Failing {
         Err("store down".into())
     }
     fn clear(&self) {}
-    fn count(&self) -> usize {
-        0
+    fn count(&self) -> Result<usize, String> {
+        Ok(0)
     }
     fn list(&self, _: &str) -> Result<Vec<Arc<Value>>, String> {
         Err("store down".into())

@@ -109,8 +109,8 @@ pub trait EntitySource: Send + Sync {
     /// Clear all stored entities.
     fn clear(&self);
 
-    /// Count stored entities across all types.
-    fn count(&self) -> usize;
+    /// Count stored entities across all types; a store that cannot count says why.
+    fn count(&self) -> Result<usize, String>;
 
     /// Count the rows this store holds in this process into `held` (EXEC-COST-2); a store whose rows live
     /// elsewhere holds none here.
@@ -659,12 +659,8 @@ impl EntitySource for InMemoryEntityCache {
         self.indexes.write().insert(key, store);
     }
 
-    fn count(&self) -> usize {
-        self.data
-            .read()
-            .values()
-            .map(|type_cache| type_cache.len())
-            .sum()
+    fn count(&self) -> Result<usize, String> {
+        Ok(self.data.read().values().map(|type_cache| type_cache.len()).sum())
     }
 
     fn held(&self, held: &mut orbital_core_base::held::HeldBytes) {

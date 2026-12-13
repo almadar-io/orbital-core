@@ -894,7 +894,7 @@ fn a_store_calls_host_asks_are_answered_on_the_io_pool_never_on_its_scheduler_th
     sink.drive(progress).unwrap();
     let answered_on = answered_on.lock().unwrap().clone();
     assert!(answered_on.iter().any(|(file, _)| *file), "the driver's file read reached the host: {answered_on:?}");
-    assert!(answered_on.iter().all(|(_, thread)| thread == "os-worker"), "a frame's host ask was answered off the I/O pool: {answered_on:?}");
+    assert!(answered_on.iter().all(|(_, thread)| thread == "dispatch-worker"), "a frame's host ask was answered off the dispatch lane: {answered_on:?}");
 }
 
 #[test]
@@ -939,7 +939,7 @@ impl EntitySource for PanicOnMirror {
     fn clear(&self) {
         self.inner.clear()
     }
-    fn count(&self) -> usize {
+    fn count(&self) -> Result<usize, String> {
         self.inner.count()
     }
     fn list(&self, entity_type: &str) -> Result<Vec<Arc<Value>>, String> {

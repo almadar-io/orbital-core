@@ -480,10 +480,13 @@ impl crate::kernel::Turn<'_> {
                 ("registeredSchemas", stats.registered_schemas),
                 ("registeredTraits", stats.registered_traits),
                 ("activeInstances", stats.active_instances),
-                ("cachedEntities", stats.cached_entities),
             ] {
                 counters.insert(name.to_string().into(), Value::Number(count as f64));
             }
+            match &stats.cached_entities {
+                Ok(count) => counters.insert("cachedEntities".to_string().into(), Value::Number(*count as f64)),
+                Err(error) => counters.insert("cachedEntitiesError".to_string().into(), Value::String(error.as_str().into())),
+            };
             let held = self.held_bytes();
             let mut tables = ValueMap::default();
             for (name, bytes) in [("rows", held.rows), ("frames", held.frames), ("program", held.program), ("guests", held.guests), ("arenas", held.arenas), ("resolvedCacheBytes", held.host)] {

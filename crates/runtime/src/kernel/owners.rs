@@ -1848,6 +1848,7 @@ impl OwnerPool {
                 _ => Err(KernelError::SelfWait(format!("{what} can never be answered: nothing is runnable on the calling-thread scheduler, so its caller would wait on itself (EXEC-CONC-2)"))),
             },
             _ => {
+                super::scheduler::never_blocks_a_scheduler(what);
                 block();
                 Ok(())
             }
@@ -1868,6 +1869,7 @@ impl OwnerPool {
             _ => {}
         }
         if !ready() {
+            super::scheduler::never_blocks_a_scheduler("a host's reply");
             block();
         }
     }
@@ -2746,8 +2748,9 @@ impl RuntimeKernel {
             turn.asked = Some(Asked { replies, _hold: Some(hold) });
             pool.send_front(who, Box::new(turn));
         };
-        if let Err(error) = crate::os_host::workers::Workers::shared().submit(answered) {
-            tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, %error, "the I/O pool refused a parked turn's host asks; the turn ends");
+        // Its asks may wait on a dispatch whose store reads need the I/O pool (G-ORBITAL-CORE-368).
+        if let Err(error) = crate::os_host::workers::Workers::waiting().submit(answered) {
+            tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, %error, "the dispatch lane refused a parked turn's host asks; the turn ends");
         }
         Ok(())
     }

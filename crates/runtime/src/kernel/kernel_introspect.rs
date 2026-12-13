@@ -1218,7 +1218,6 @@ impl RuntimeKernel {
         let mem_entries = self.mem.read().entry_count();
         let gpu_entries = self.gpu.entry_count();
         let lazy_pending = self.lazy_pending().len();
-        let rows = self.entity_source.count();
         let mut counted: Vec<(&'static str, usize)> = vec![
             ("sessionLives", session_lives),
             ("leftWaiting", left_waiting),
@@ -1259,8 +1258,13 @@ impl RuntimeKernel {
             ("memEntries", mem_entries),
             ("gpuEntries", gpu_entries),
             ("lazyPending", lazy_pending),
-            ("rows", rows),
         ];
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        counted.push(("blockedInPlaceWaits", super::scheduler::SCHEDULER_BLOCKS.load(std::sync::atomic::Ordering::Relaxed)));
+        match self.entity_source.count() {
+            Ok(rows) => counted.push(("rows", rows)),
+            Err(error) => tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, %error, "the store could not count its rows"),
+        }
         #[cfg(feature = "wire-drivers")]
         {
             let tls_sockets = self.tls.open_count();

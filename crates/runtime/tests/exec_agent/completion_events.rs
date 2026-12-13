@@ -1179,8 +1179,8 @@ impl EntitySource for DownStore {
         Err(self.0.to_string())
     }
     fn clear(&self) {}
-    fn count(&self) -> usize {
-        0
+    fn count(&self) -> Result<usize, String> {
+        Ok(0)
     }
     fn list(&self, _: &str) -> Result<Vec<std::sync::Arc<Value>>, String> {
         Err(self.0.to_string())

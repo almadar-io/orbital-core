@@ -72,7 +72,7 @@ fn control_an_unbound_entity_keeps_its_own_store() {
     assert_eq!(cache.list("Note").expect("list").len(), 1);
     assert_eq!(cache.list("Deal").expect("list").len(), 1);
     assert!(cache.list("Other").expect("list").is_empty());
-    assert_eq!(cache.count(), 2);
+    assert_eq!(cache.count(), Ok(2));
 }
 
 /// Partial writes must preserve untouched fields. The replace-write bug dropped

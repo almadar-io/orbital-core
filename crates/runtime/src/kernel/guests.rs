@@ -157,9 +157,29 @@ fn keep_guest_clock(
         }));
     }
     #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
-    {
-        drop((guest, guests, handle, host, viewer_ticked_ms, outbox));
-        tracing::error!("the guest clock could not start: this target runs no host threads");
+    drop((guest, guests, handle, host, viewer_ticked_ms, outbox));
+}
+
+#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+impl RuntimeKernel {
+    /// The earliest wake of any hosted guest's clock: the program's one host wake folds it into its own (no target
+    /// threads, so no kept clock).
+    pub fn guests_next_wake_in_ms(&self, now_ms: u64) -> Option<u64> {
+        self.guests.read().values().filter(|g| g.host.is_some()).filter_map(|g| g.kernel.next_wake_in_ms(now_ms)).min()
+    }
+
+    /// The guests' due ticks at one program wake: each hosted guest's tick pass runs, and what it moved waits in the
+    /// guest's outbox for its viewer's next pass.
+    pub fn guests_wake(&self) {
+        let sessions: Vec<GuestSession> = self.guests.read().values().filter(|g| g.host.is_some()).cloned().collect();
+        for session in sessions {
+            let Some(host) = &session.host else { continue };
+            match host.tick_pass() {
+                Ok(moved) if viewer_watching(&session.viewer_ticked_ms) => session.outbox.lock().extend(moved),
+                Ok(_) => {}
+                Err(error) => tracing::error!("guest tick pass failed: {error}"),
+            }
+        }
     }
 }
 

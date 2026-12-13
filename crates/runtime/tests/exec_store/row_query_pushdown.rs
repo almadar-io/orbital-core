@@ -1554,7 +1554,7 @@ impl EntitySource for Plain {
     fn clear(&self) {
         self.0.clear()
     }
-    fn count(&self) -> usize {
+    fn count(&self) -> Result<usize, String> {
         self.0.count()
     }
     fn list(&self, t: &str) -> Result<Vec<std::sync::Arc<Value>>, String> {

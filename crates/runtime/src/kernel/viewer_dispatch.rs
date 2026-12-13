@@ -271,6 +271,9 @@ impl ViewerReply {
         if let Some(pool) = self.here.as_ref().and_then(std::sync::Weak::upgrade) {
             pool.drain_here_until(|| self.slot.ready());
         }
+        if !self.slot.ready() {
+            super::scheduler::never_blocks_a_scheduler("a dispatch's reply");
+        }
         let landed = self.slot.wait();
         self.landed(landed)
     }

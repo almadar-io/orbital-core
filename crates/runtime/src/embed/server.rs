@@ -823,6 +823,7 @@ impl EmbeddedServer {
             .into_iter()
             .chain(self.tick_relay.lock().due_in_ms(now_ms))
             .chain(self.kernel.next_host_reply_due_in_ms())
+            .chain(self.guests_next_wake_in_ms(now_ms))
             .chain(released)
             .min()
     }
@@ -831,9 +832,22 @@ impl EmbeddedServer {
     /// whose window has closed, the completions a reply or a timeout released, and the next wake.
     pub fn wake(&self, now_ms: u64) -> Wake {
         let ticks = self.tick_pass(now_ms);
+        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+        self.kernel.guests_wake();
         let relayed = self.tick_relay.lock().flush_due(now_ms);
         let completions = self.take_released().into_iter().map(|released| CompletionRequestWire { orbital: released.orbital, request: released.request }).collect();
         Wake { ticks, relayed, completions, next_wake_in_ms: self.next_wake_in_ms(now_ms) }
+    }
+
+    #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+    fn guests_next_wake_in_ms(&self, now_ms: u64) -> Option<u64> {
+        self.kernel.guests_next_wake_in_ms(now_ms)
+    }
+
+    /// A native build keeps each hosted guest's clock itself ([`RuntimeKernel::keep_guest_clock`]).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    fn guests_next_wake_in_ms(&self, _now_ms: u64) -> Option<u64> {
+        None
     }
 
     fn take_released(&self) -> Vec<Released> {

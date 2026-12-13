@@ -173,13 +173,16 @@ pub(crate) fn note_message() {
 }
 
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-pub(crate) use threads::{answering_parked_for, holds_a_turn, on_scheduler_thread, run_next_tables, scheduler_tables, AnsweringParked, Schedulers};
+pub(crate) use threads::{answering_parked_for, holds_a_turn, never_blocks_a_scheduler, SCHEDULER_BLOCKS, on_scheduler_thread, run_next_tables, scheduler_tables, AnsweringParked, Schedulers};
 
 /// Whether the calling thread is one of the process's scheduler threads.
 #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
 pub(crate) fn on_scheduler_thread() -> bool {
     false
 }
+
+#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+pub(crate) fn never_blocks_a_scheduler(_what: &str) {}
 
 #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
 pub(crate) fn holds_a_turn() -> bool {

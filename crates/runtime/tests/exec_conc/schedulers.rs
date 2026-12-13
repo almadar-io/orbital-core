@@ -139,7 +139,7 @@ fn an_owners_message_runs_on_a_scheduler_thread_and_its_ask_on_the_io_pool() {
     detached(&kernel, "SEND_PROBE", "y");
     until("the row's message asked its probe", || !probed.lock().unwrap().is_empty());
     let thread = probed.lock().unwrap()[0].clone();
-    assert_eq!(thread, "os-worker", "the row's probe ask was answered on `{thread}`");
+    assert_eq!(thread, "dispatch-worker", "the row's probe ask was answered on `{thread}`");
     assert!(table(&kernel, "parksOnHostAsks") > parked, "no scheduler thread parked the row's message on its ask");
 }
 
@@ -268,7 +268,7 @@ fn control_a_picking_schedules_messages_run_on_its_own_scheduler_and_their_asks_
     detached(&kernel, "SEND_PROBE", "y");
     until("the row's message asked its probe", || !probed.lock().unwrap().is_empty());
     let thread = probed.lock().unwrap()[0].clone();
-    assert_eq!(thread, "os-worker", "the row's probe ask was answered on `{thread}`");
+    assert_eq!(thread, "dispatch-worker", "the row's probe ask was answered on `{thread}`");
     assert!(schedule.passed().iter().any(|point| point.contains(":message:deliver:Line:PROBE")), "the picker never passed the row's delivery: {:?}", schedule.passed());
     assert!(table(&kernel, "parksOnHostAsks") > parked, "no scheduler thread parked the row's message on its ask");
 }

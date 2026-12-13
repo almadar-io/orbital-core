@@ -27,8 +27,8 @@ impl EntitySource for HostAnswered {
         Err(HOST_ANSWERED.to_string())
     }
     fn clear(&self) {}
-    fn count(&self) -> usize {
-        0
+    fn count(&self) -> Result<usize, String> {
+        Ok(0)
     }
     fn list(&self, _: &str) -> Result<Vec<Arc<Value>>, String> {
         Err(HOST_ANSWERED.to_string())

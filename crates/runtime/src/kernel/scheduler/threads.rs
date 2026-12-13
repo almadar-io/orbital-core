@@ -129,6 +129,18 @@ pub(crate) fn on_scheduler_thread() -> bool {
     ON.with(|on| on.borrow().is_some())
 }
 
+/// Scheduler threads that blocked in place: each should have parked (G-ORBITAL-CORE-369).
+pub(crate) static SCHEDULER_BLOCKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A scheduler thread never blocks in place: it parks (G-ORBITAL-CORE-369). One that does is counted and named.
+#[track_caller]
+pub(crate) fn never_blocks_a_scheduler(what: &str) {
+    if on_scheduler_thread() {
+        SCHEDULER_BLOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, caller = %std::panic::Location::caller(), "a scheduler thread blocked in place on {what}");
+    }
+}
+
 impl Schedulers {
     /// The process's scheduler threads, started the first time a mailbox has mail. Every owner pool of every kernel
     /// in the process shares them, as they share the `os-worker` pool, so a kernel made and dropped starts no thread.

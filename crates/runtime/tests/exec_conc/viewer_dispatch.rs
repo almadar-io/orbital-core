@@ -248,7 +248,7 @@ fn a_viewers_dispatch_on_a_served_kernel_runs_on_a_scheduler_thread_and_its_ask_
     assert!(!outcomes.is_empty(), "the probe stepped nothing");
     let probed = served.probed.lock().unwrap().clone();
     assert_eq!(probed.len(), 1, "{probed:?}");
-    assert_eq!(probed[0], "os-worker", "the viewer's probe ask was answered on `{}`", probed[0]);
+    assert_eq!(probed[0], "dispatch-worker", "the viewer's probe ask was answered on `{}`", probed[0]);
     assert!(table(&served.kernel, "parksOnHostAsks") > parked, "no scheduler thread parked the dispatch on its ask");
     assert_eq!(*served.nested.lock().unwrap(), ["ran"], "a dispatch begun while its thread answered its own process's ask did not run as a message");
     until("the viewer tables are empty", || viewer_tables_are_empty(&served.kernel));
