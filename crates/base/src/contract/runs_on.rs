@@ -516,12 +516,13 @@ fn orbital_entity_name(orbital: &Value) -> Option<&str> {
     }
 }
 
-/// Whether `name` is spelled as a string anywhere under `value`: how a trait names an entity it fetches, persists or is linked to.
+/// Whether `name` is spelled as a string anywhere under `value` outside a trait's `listens`: how a trait names an entity it
+/// fetches, persists or is linked to. A listen names the orbital it hears, which may share the entity's name.
 fn mentions_name(value: &Value, name: &str) -> bool {
     match value {
         Value::String(text) => text.as_str() == name,
         Value::Array(items) => items.iter().any(|item| mentions_name(item, name)),
-        Value::Object(map) => map.values().any(|item| mentions_name(item, name)),
+        Value::Object(map) => map.iter().any(|(key, item)| key.as_str() != "listens" && mentions_name(item, name)),
         _ => false,
     }
 }
@@ -990,6 +991,17 @@ mod tests {
         assert!(orbitals[1].get("pages").is_none());
         assert_eq!(orbitals[1].get("traits").and_then(Value::as_array).map(Vec::len), Some(0), "the schema requires traits, so the kept orbital carries none rather than no key");
         let _: crate::schema::Orbital = from_json_value(&serde_json::to_value(&orbitals[1]).expect("json")).expect("the kept orbital reads back as a schema orbital");
+    }
+
+    #[test]
+    fn control_a_boot_only_orbital_a_kept_trait_only_listens_to_is_still_left_out() {
+        use serde_json::json;
+        let program = json!({ "name": "App", "orbitals": [
+            { "name": "Ui", "pages": [{ "name": "Home", "path": "/" }], "traits": [{ "name": "Page", "listens": [{ "event": "TICK", "source": { "orbital": "Window", "trait": "Window", "event": "TICK" } }] }] },
+            { "name": "Window", "entity": { "name": "Window", "fields": [] }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "Window" }] }
+        ] });
+        let client = client_program(v(program));
+        assert_eq!(client.get("orbitals").and_then(Value::as_array).map(Vec::len), Some(1), "a listen names the orbital it hears, not an entity the trait reads");
     }
 
     #[test]
