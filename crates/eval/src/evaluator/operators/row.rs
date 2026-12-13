@@ -67,7 +67,7 @@ fn program_entities(value: &Value, which: &str) -> Result<Option<Vec<EntityDefin
             actual: value.type_name().into(),
         }));
     };
-    let program = match orbital_core_base::json_value::from_json_str::<OrbitalSchema>(text.as_str()) {
+    let program = match orbital_core_base::json_value::program_from_json::<OrbitalSchema>(text.as_bytes()) {
         Ok(program) => program,
         Err(e) => {
             tracing::warn!("row/fits: the {which} text is not a program: {e}");

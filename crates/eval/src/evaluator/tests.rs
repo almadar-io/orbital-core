@@ -3724,6 +3724,18 @@ fn row_fits_answers_null_for_text_that_is_not_a_program() {
 }
 
 #[test]
+fn row_fits_reads_a_stored_program_written_with_def_records() {
+    let field = r#"{"name":"id","type":"string","required":true}"#;
+    let stored = format!(
+        r#"{{"name":"app","orbitals":[{{"name":"A","entity":{{"name":"Leave","persistence":"persistent","fields":[{{"$def":0,"value":{field}}}]}},"traits":[]}},{{"name":"B","entity":{{"name":"Note","persistence":"persistent","fields":[{{"$def":0}}]}},"traits":[]}}]}}"#
+    );
+    let declared = serde_json::Value::String(format!(
+        r#"{{"name":"app","orbitals":[{{"name":"A","entity":{{"name":"Leave","persistence":"persistent","fields":[{field}]}},"traits":[]}},{{"name":"B","entity":{{"name":"Note","persistence":"persistent","fields":[{field}]}},"traits":[]}}]}}"#
+    ));
+    assert_eq!(row_fits(serde_json::Value::String(stored), declared), serde_json::json!({ "fits": true, "misfits": [], "changed": [] }));
+}
+
+#[test]
 fn row_fits_accepts_a_declaration_the_stored_rows_still_fit() {
     let stored = store_entity(serde_json::json!([
         { "name": "id", "type": "string", "required": true },
