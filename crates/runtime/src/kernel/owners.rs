@@ -450,6 +450,8 @@ pub enum DueTickSent {
 #[derive(Default)]
 struct DueTicks {
     book: orbital_core_base::sync::Mutex<DueTickBook>,
+    /// Whether `book.held_back` holds any tick: read on every message's end without the book's lock.
+    any_held_back: std::sync::atomic::AtomicBool,
     coalesced: std::sync::atomic::AtomicU64,
     refused: std::sync::atomic::AtomicU64,
     ticks_given_up: std::sync::atomic::AtomicU64,
@@ -466,6 +468,8 @@ struct DueTickBook {
     crashes: std::collections::HashMap<Restarted, VecDeque<std::time::Instant>>,
     /// What crashed past the limit: never sent again.
     given_up: std::collections::HashSet<Restarted>,
+    /// The ticks a full mailbox refused: their due rows name no wake until the mailbox takes a message off.
+    held_back: std::collections::HashSet<(String, String)>,
     /// The delivery chain whose dispatch last moved each `(trait, tick)`'s trait into a state the tick waits on: its
     /// firings are that chain's work (EXEC-INBOUND-1).
     armed: std::collections::HashMap<(String, String), std::sync::Weak<super::mount_barrier::MountLineage>>,
@@ -569,8 +573,19 @@ impl DueTicks {
         }
     }
 
-    fn is_open(&self, tick: &(String, String)) -> bool {
-        self.book.lock().open.contains_key(tick)
+    /// Whether `tick` fires now: not while a firing of it is open, after it was given up, or while a full mailbox holds it back.
+    fn is_held(&self, tick: &(String, String)) -> bool {
+        let book = self.book.lock();
+        book.open.contains_key(tick) || book.given_up.contains(&Restarted::Tick(tick.0.clone(), tick.1.clone())) || book.held_back.contains(tick)
+    }
+
+    /// The mailbox took a message off: a tick it held back may fire again. Answers whether one was held back.
+    fn release_held_back(&self) -> bool {
+        if !self.any_held_back.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return false;
+        }
+        self.book.lock().held_back.clear();
+        true
     }
 
     fn tables(&self) -> Vec<(&'static str, usize)> {
@@ -2111,8 +2126,12 @@ impl OwnerPool {
         }
         #[cfg(not(feature = "std"))]
         let _ = (entry, parked);
-        // A deadline tick's rows stay due while its firing is open; the clock looks again once the firing ends.
-        if self.due_ticks.ended(due, rest) {
+        // A deadline tick's rows stay due while its firing is open or a full mailbox holds it back, and a session past its
+        // expiry stays while its own work runs: the clock looks again once that ends (G-ORBITAL-CORE-366).
+        let firing_ended = self.due_ticks.ended(due, rest);
+        let room = self.due_ticks.release_held_back();
+        let session_quiet = matches!(id, ProcessId::Session(session) if kernel.session_lives.expired_unfreed(session));
+        if firing_ended || room || session_quiet {
             kernel.wake_moved();
         }
         // An owner's turn kept for a park its runner never made (a crash between them) is given back with the message.
@@ -2554,7 +2573,12 @@ impl RuntimeKernel {
             pool.drain_here_until(|| !pool.due_ticks.book.lock().open.contains_key(&key));
             return DueTickSent::Sent;
         }
-        pool.due_ticks.book.lock().open.remove(&key);
+        {
+            let mut book = pool.due_ticks.book.lock();
+            book.open.remove(&key);
+            book.held_back.insert(key.clone());
+        }
+        pool.due_ticks.any_held_back.store(true, std::sync::atomic::Ordering::Release);
         pool.due_ticks.refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name, tick, bound = MAILBOX_BOUND, "the program's mailbox is full: a due tick is dropped");
         DueTickSent::Refused
@@ -2565,9 +2589,10 @@ impl RuntimeKernel {
         !self.owners.due_ticks.book.lock().open.is_empty()
     }
 
-    /// Whether a firing of `(trait_name, tick)` is still open: a firing of it now is coalesced into that one.
-    pub(crate) fn due_tick_open(&self, trait_name: &str, tick: &str) -> bool {
-        self.owners.due_ticks.is_open(&(trait_name.to_string(), tick.to_string()))
+    /// Whether `(trait_name, tick)` fires now: not while a firing of it is open, after it was given up, or while the
+    /// program's full mailbox holds it back.
+    pub(crate) fn due_tick_held(&self, trait_name: &str, tick: &str) -> bool {
+        self.owners.due_ticks.is_held(&(trait_name.to_string(), tick.to_string()))
     }
 
     /// The due ticks sent and not yet ended, the firings coalesced or refused (P-058 L4), and the deliveries and ticks a full
@@ -4935,5 +4960,52 @@ mod due_tick_wake_tests {
         assert_eq!(kernel.next_deadline_ms(), None, "its firing is open: the row names no wake");
         assert!(kernel.owners.due_ticks.ended(Some(Firing { tick, resumed: None, part: false }), None), "the firing's last chain ended");
         assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_000_500.0), "once the firing ends the row names the wake again");
+    }
+}
+
+#[cfg(test)]
+mod held_tick_wake_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn armed() -> Arc<RuntimeKernel> {
+        let clock = Arc::new(AtomicU64::new(1_800_000_000_900));
+        let kernel = RuntimeKernel::new(
+            orbital_core_base::effect_types::RuntimeEnvironment::Server,
+            Arc::new(crate::entity_source::InMemoryEntityCache::new()),
+            crate::config::KernelConfig { clock: Some(Arc::new(move || clock.load(Ordering::SeqCst) as f64)), ..crate::config::KernelConfig::default() },
+        );
+        let program = serde_json::json!({ "name": "App", "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Item", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "dueAt", "type": "string" }] },
+            "traits": [{ "name": "Timer", "linkedEntity": "Item",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "armed" }], "transitions": [
+                    { "from": "idle", "to": "armed", "event": "ARM", "effects": [["set", "@entity.dueAt", ["time/add", "@now", -400, "ms"]]] }
+                ] },
+                "ticks": [{ "name": "fire", "at": "@entity.dueAt", "runsInBackground": true, "appliesTo": ["armed"], "effects": [["set", "@entity.dueAt", null]] }] }] }] });
+        kernel.register_schema(orbital_core_base::json_value::from_json_value(&program).unwrap()).unwrap();
+        kernel.host_turn(None).dispatch("Timer", None, "ARM", Value::Null).unwrap();
+        assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_000_500.0), "control: a due row names the wake");
+        kernel
+    }
+
+    // G-ORBITAL-CORE-366: a tick given up after crashing past the limit never fires again, so its due row names no wake;
+    // otherwise the kernel's clock re-arms at 0 ms forever.
+    #[test]
+    fn a_due_row_of_a_given_up_tick_names_no_wake() {
+        let kernel = armed();
+        kernel.owners.due_ticks.book.lock().given_up.insert(Restarted::Tick("Timer".into(), "fire".into()));
+        assert_eq!(kernel.next_deadline_ms(), None);
+    }
+
+    // G-ORBITAL-CORE-366: a tick a full mailbox refused names no wake until the mailbox takes a message off.
+    #[test]
+    fn a_due_row_of_a_tick_a_full_mailbox_refused_names_no_wake_until_the_mailbox_has_room() {
+        let kernel = armed();
+        kernel.owners.due_ticks.book.lock().held_back.insert(("Timer".to_string(), "fire".to_string()));
+        kernel.owners.due_ticks.any_held_back.store(true, Ordering::Release);
+        assert_eq!(kernel.next_deadline_ms(), None, "held back: no wake");
+        assert!(kernel.owners.due_ticks.release_held_back(), "a message off the mailbox releases it");
+        assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_000_500.0), "released: the row names the wake again");
     }
 }

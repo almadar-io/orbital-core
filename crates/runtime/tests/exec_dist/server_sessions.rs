@@ -203,6 +203,27 @@ fn edge_a_parked_request_keeps_its_unconnected_session_past_the_expiry() {
     assert!(server.kernel().frame_sessions().contains(&"tab-a".to_string()), "its quiet time starts when the request ends");
 }
 
+// G-ORBITAL-CORE-366: a session past the expiry kept by a parked request names no wake while that request runs, or the
+// kernel's clock re-arms at 0 ms until it ends.
+#[test]
+fn a_session_past_the_expiry_kept_by_a_parked_request_names_no_wake() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-a");
+    server.kernel().set_unconnected_session_expiry(Some(SHORT_EXPIRY));
+    done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
+    let ServerProgress::Await { flight, requests } = server.start("Main", request("ASK", "tab-a", None)).unwrap() else {
+        panic!("the unkeyed call parks its dispatch");
+    };
+    past_the_expiry(&server);
+    assert!(server.kernel().frame_sessions().contains(&"tab-a".to_string()), "control: the running request keeps its session");
+    assert_ne!(server.kernel().next_wake_in_ms(server.kernel().monotonic_ms()), Some(0), "the kept session names no wake now");
+    let replies = requests
+        .into_iter()
+        .map(|p| IoReply { id: p.id, answer: IoAnswer::Service(Ok(orbital_core_base::value::Value::Null)) })
+        .collect();
+    done(server.resume(flight, replies).unwrap());
+}
+
 #[test]
 fn edge_an_expired_session_is_revived_by_a_mount_carrying_its_copy() {
     let server = EmbeddedServer::new(schema()).unwrap();

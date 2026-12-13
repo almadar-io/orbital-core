@@ -62,6 +62,20 @@ fn run_guest(request: &IoRequest) -> Result<Value, SubstrateFailure> {
     }
 }
 
+/// A keyed guest events request: its dispatch posted, `done` answered once it lands (G-ORBITAL-CORE-366).
+fn serve_guest_leg_later(request: &IoRequest, done: crate::kernel::guest_hosting::GuestLegDone) {
+    let IoRequest::Guest { kernel, payload, leg: Some(leg), .. } = request else {
+        return done(Err(guest_failure(OsErrorKind::Unsupported, "program/dispatch: not a guest events request")));
+    };
+    let Some(session) = kernel.0.as_ref() else {
+        return done(Err(guest_failure(OsErrorKind::Unsupported, "program/dispatch: the guest session is not live on this host")));
+    };
+    if session.source.is_some() {
+        session.kernel.set_os_anchors(OsHandles::default().anchors.clone());
+    }
+    crate::kernel::serve_guest_leg_later(session, payload, leg, done);
+}
+
 #[derive(Clone)]
 pub struct NativeHost {
     source: Arc<dyn EntitySource>,
@@ -184,6 +198,9 @@ impl NativeHost {
         };
         self.handles.completions.sink()?;
         let request = request.clone();
+        if let IoRequest::Guest { leg: Some(_), reply: None, .. } = &request {
+            return Some(crate::os_host::completion::Completions::defer_guest_later(&self.handles.completions, key, site, move |done| serve_guest_leg_later(&request, done)));
+        }
         Some(crate::os_host::completion::Completions::defer_guest(&self.handles.completions, key, site, move || run_guest(&request)))
     }
 

@@ -1148,6 +1148,31 @@ fn serve_leg(
     payload: &Value,
     leg: &Value,
 ) -> Result<Value, AgentPortFailure> {
+    serve_leg_then(session, payload, leg, |host, options| host.request(payload, options).map_err(|refused| AgentPortFailure { error: refused.message, errors: refused.errors }))
+}
+
+/// A split guest's events request served as [`serve_leg`] does, its dispatch posted and `done` called once it lands, so
+/// no thread waits on it (EXEC-CONC-3); a leg answered without a dispatch (begin, finish, inbound) answers `done` at once.
+pub(crate) fn serve_leg_later(session: &GuestSession, payload: &Value, leg: &Value, done: super::guest_hosting::GuestLegDone) {
+    let waiting = std::cell::Cell::new(Some(done));
+    let answered = serve_leg_then(session, payload, leg, |host, options| {
+        if let Some(done) = waiting.take() {
+            host.request_later(payload, options, done);
+        }
+        Ok(Value::Null)
+    });
+    if let Some(done) = waiting.take() {
+        done(answered.map_err(|refused| crate::effects::executor::SubstrateFailure { message: refused.error, errors: refused.errors }));
+    }
+}
+
+/// [`serve_leg`] with the events request itself answered by `request`.
+fn serve_leg_then(
+    session: &GuestSession,
+    payload: &Value,
+    leg: &Value,
+    request: impl FnOnce(&dyn super::guest_hosting::GuestHost, &ValueMap) -> Result<Value, AgentPortFailure>,
+) -> Result<Value, AgentPortFailure> {
     if let (Value::Object(ask), Some(host)) = (leg, &session.host) {
         if ask.contains_key("inbound") {
             return host.inbound(ask).map_err(|refused| AgentPortFailure {
@@ -1185,11 +1210,7 @@ fn serve_leg(
         Some(other) => return Err(failure(format!("program/dispatch: lolo is \"begin\", \"finish\", \"settle\" or \"abandon\", not \"{other}\""))),
         None => {}
     }
-    host.request(payload, options)
-        .map_err(|refused| AgentPortFailure {
-            error: refused.message,
-            errors: refused.errors,
-        })
+    request(host.as_ref(), options)
 }
 
 /// `{ lolo: "abandon", leg, error }`: close a leg its `.lolo` kernel failed; answers `{ abandoned: true }`.

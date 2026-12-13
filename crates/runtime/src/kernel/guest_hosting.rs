@@ -63,6 +63,9 @@ pub struct IsolatedFrame {
     pub(crate) before: Arc<Mutex<Option<Value>>>,
 }
 
+/// How a split guest's server leg answers once its dispatch lands ([`GuestHost::request_later`]).
+pub type GuestLegDone = Box<dyn FnOnce(Result<Value, crate::effects::executor::SubstrateFailure>) + Send + 'static>;
+
 /// One guest's host over its own kernel.
 pub trait GuestHost: Send + Sync {
     fn kernel(&self) -> Arc<RuntimeKernel>;
@@ -88,6 +91,11 @@ pub trait GuestHost: Send + Sync {
     /// A split guest's server leg: `payload` with the request `options` a viewer kernel posts, answered as this host
     /// answers a served program's events request (the `EventResponse` wire for `wire: true`).
     fn request(&self, payload: &Value, options: &orbital_core_base::value::ValueMap) -> Result<Value, crate::effects::executor::SubstrateFailure>;
+    /// [`Self::request`] answered through `done` once its dispatch lands, holding no thread while it runs (EXEC-CONC-3);
+    /// a host that cannot post without waiting answers in place.
+    fn request_later(&self, payload: &Value, options: &orbital_core_base::value::ValueMap, done: GuestLegDone) {
+        done(self.request(payload, options));
+    }
     /// One inbound delivery `{ inbound, body, headers }` to this guest, answered as this host answers its own
     /// `/api/hooks/<name>`: the handler's `{ status, body }` (EXEC-INBOUND-1).
     fn inbound(&self, ask: &orbital_core_base::value::ValueMap) -> Result<Value, crate::effects::executor::SubstrateFailure> {

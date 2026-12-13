@@ -309,11 +309,12 @@ pub(super) fn read_later(
     let (count, pipe, buf) = cx.read_source(args)?;
     let (fs, kept_fs) = (host.handles.fs.clone(), host.handles.fs.clone());
     let turn = fs.reads.ticket(fd);
+    let start = turn.start();
     Completions::spawn_later_keeping(
         &host.handles.completions,
         key,
         site,
-        |job| super::super::workers::Workers::shared().submit(job),
+        move |job| start.submit(job),
         move |_| {
             turn.wait();
             let (outcome, bytes) = finish_read(&fs, fd, OsOp::Read, count, pipe, buf);

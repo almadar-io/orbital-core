@@ -233,6 +233,34 @@ impl ViewerReply {
         }
     }
 
+    /// Run `then` with the result on an I/O worker once it lands, holding no thread meanwhile (EXEC-CONC-3): `then` must
+    /// not wait on another dispatch. On the calling-thread scheduler the dispatch runs only while its poster drains, so
+    /// there it is waited for here and `then` runs in place.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub fn then_off_turn(self, then: impl FnOnce(Reply) + Send + 'static) {
+        if self.here.is_some() {
+            then(self.wait());
+            return;
+        }
+        self.when_ready(move |reply| {
+            let (job, ran) = {
+                let slot = Arc::new(std::sync::Mutex::new(Some((then, reply))));
+                (Arc::clone(&slot), slot)
+            };
+            let run = move || {
+                if let Some((then, reply)) = job.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+                    then(reply);
+                }
+            };
+            if let Err(error) = crate::os_host::workers::Workers::shared().submit(run) {
+                tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, %error, "the I/O pool refused a landed dispatch's answer; it runs where it landed");
+                if let Some((then, reply)) = ran.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+                    then(reply);
+                }
+            }
+        });
+    }
+
     /// Whether the dispatch's result has landed.
     pub(crate) fn ready(&self) -> bool {
         self.slot.ready()

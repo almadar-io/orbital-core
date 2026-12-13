@@ -465,6 +465,53 @@ impl Completions {
         }
     }
 
+    /// A keyed guest events request (EXEC-QUEUE-13) answered without holding a thread while its dispatch runs: `start`
+    /// begins it on an I/O worker, posts its dispatch and returns; the `done` it is handed settles the completion when the
+    /// dispatch lands (EXEC-CONC-3, G-ORBITAL-CORE-366).
+    pub fn defer_guest_later(
+        this: &Arc<Self>,
+        key: &str,
+        site: &CallSite,
+        start: impl FnOnce(crate::kernel::guest_hosting::GuestLegDone) + Send + 'static,
+    ) -> IoAnswer {
+        let Some(lease) = this.begin_lease(key) else {
+            return IoAnswer::Substrate(Err(crate::agent_ports::guest_failure(OsErrorKind::Invalid, format!("key {key} already has a completion pending"))));
+        };
+        let (completions, key, site) = (this.clone(), key.to_string(), site.clone());
+        let job = {
+            let (completions, key, site) = (completions.clone(), key.clone(), site.clone());
+            move || {
+                let done: crate::kernel::guest_hosting::GuestLegDone = {
+                    let (completions, key, site) = (completions.clone(), key.clone(), site.clone());
+                    Box::new(move |outcome| {
+                        let outcome = outcome.map_err(|failure| crate::agent_ports::failure_payload(&failure));
+                        if completions.claim_current(&key, lease) {
+                            if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| completions.deliver_with(&key, |sink| sink.settle(&site, &key, outcome)))) {
+                                let why = panic_text(panic.as_ref());
+                                tracing::error!(key = %key, %why, "a deferred guest request's delivery crashed; its asker hears a crashed failure");
+                                completions.deliver_crashed(&key, &site, &why);
+                            }
+                        }
+                    })
+                };
+                if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| start(done))) {
+                    let why = panic_text(panic.as_ref());
+                    tracing::error!(key = %key, %why, "a deferred guest request crashed; its asker hears a crashed failure");
+                    if completions.claim_current(&key, lease) {
+                        completions.deliver_crashed(&key, &site, &why);
+                    }
+                }
+            }
+        };
+        match super::workers::Workers::shared().submit(job) {
+            Ok(()) => IoAnswer::ServiceDeferred,
+            Err(error) => {
+                completions.cancel_current(&key, lease);
+                IoAnswer::Substrate(Err(crate::agent_ports::guest_failure(OsErrorKind::Io, error.to_string())))
+            }
+        }
+    }
+
     pub(super) fn spawn_later<T: Send + 'static>(
         this: &Arc<Self>,
         key: &str,

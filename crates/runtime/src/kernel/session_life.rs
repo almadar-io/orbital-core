@@ -67,6 +67,8 @@ pub(super) struct RowEntities {
 /// Every client session's lifetime, and what freeing one drops.
 pub(super) struct SessionLives {
     lives: Mutex<HashMap<String, Life>>,
+    /// Whether the last wake computed skipped a session past its expiry whose own work still ran.
+    busy_expired: std::sync::atomic::AtomicBool,
     unconnected_expiry_ms: RwLock<Option<i64>>,
     pending: RwLock<Option<Arc<dyn SessionPending>>>,
     guests: Arc<RwLock<HashMap<String, guests::GuestSession>>>,
@@ -134,7 +136,7 @@ impl SessionLives {
         ended: Arc<RwLock<HashMap<String, EndedSession>>>,
         program: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>>,
     ) -> Self {
-        Self { lives: Mutex::new(HashMap::new()), unconnected_expiry_ms: RwLock::new(None), pending: RwLock::new(None), guests, mounts, views, tables, rows: std::sync::OnceLock::new(), ended, ended_at: Mutex::new(HashMap::new()), ended_expiry_ms: RwLock::new(Some(DEFAULT_ENDED_SESSION_EXPIRY_MS)), request_locales: Mutex::new(HashMap::new()), left_waiting: Mutex::new(HashMap::new()), program, ending: Mutex::new(HashSet::new()), ask_identities: Arc::default(), ask_calls: Arc::default() }
+        Self { lives: Mutex::new(HashMap::new()), busy_expired: std::sync::atomic::AtomicBool::new(false), unconnected_expiry_ms: RwLock::new(None), pending: RwLock::new(None), guests, mounts, views, tables, rows: std::sync::OnceLock::new(), ended, ended_at: Mutex::new(HashMap::new()), ended_expiry_ms: RwLock::new(Some(DEFAULT_ENDED_SESSION_EXPIRY_MS)), request_locales: Mutex::new(HashMap::new()), left_waiting: Mutex::new(HashMap::new()), program, ending: Mutex::new(HashSet::new()), ask_identities: Arc::default(), ask_calls: Arc::default() }
     }
 
     /// Link guest `handle` to the process that opened it; a program-wide guest (`None`) is linked to the program.
@@ -346,15 +348,38 @@ impl SessionLives {
 
     /// How many milliseconds until the first stream-less session's declared expiry passes; `None` with no expiry declared
     /// or no such session. The kernel's clock wakes then to free it (EXEC-DIST-9).
+    /// A session past its expiry whose own work still runs names no wake: it is freed when that work ends
+    /// ([`Self::expired_unfreed`]), or the clock would re-arm at 0 ms until then (G-ORBITAL-CORE-366).
     pub(super) fn next_expiry_in_ms(&self) -> Option<u64> {
         let expiry = (*self.unconnected_expiry_ms.read())?;
         let now = orbital_core_base::time_util::now_millis();
-        self.lives
+        let quiet = self.quiet_now();
+        let mut busy = false;
+        let next = self
+            .lives
             .lock()
-            .values()
-            .filter(|life| !life.opened && !life.dropped && life.active == 0)
-            .map(|life| u64::try_from(life.idle_since_ms.saturating_add(expiry).saturating_sub(now)).unwrap_or(0))
-            .min()
+            .iter()
+            .filter(|(_, life)| !life.opened && !life.dropped && life.active == 0)
+            .filter_map(|(session, life)| {
+                let left = u64::try_from(life.idle_since_ms.saturating_add(expiry).saturating_sub(now)).unwrap_or(0);
+                let names = left > 0 || quiet(session.as_str(), life);
+                busy |= !names;
+                names.then_some(left)
+            })
+            .min();
+        self.busy_expired.store(busy, std::sync::atomic::Ordering::Release);
+        next
+    }
+
+    /// Whether `session` is past its expiry with no stream and no request yet not freed, its own work still running: when
+    /// a message of it ends the clock looks again.
+    pub(super) fn expired_unfreed(&self, session: &str) -> bool {
+        if !self.busy_expired.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        let Some(expiry) = *self.unconnected_expiry_ms.read() else { return false };
+        let now = orbital_core_base::time_util::now_millis();
+        self.lives.lock().get(session).is_some_and(|life| !life.opened && !life.dropped && life.active == 0 && now.saturating_sub(life.idle_since_ms) >= expiry)
     }
 
     /// Drop the ended mark of every session ended longer ago than the expiry the host declared: no client can still present
