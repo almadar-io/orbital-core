@@ -1405,6 +1405,9 @@ fn finished_with_needs(
             let config = trait_def.config.clone().unwrap_or_default();
             for knob in config.values() {
                 knob.default.iter().for_each(|default| program_uses(default, &config, &mut needs));
+                if let Some(name) = knob.default.as_ref().and_then(super::is_env_value) {
+                    needs.push(OsRequirement::Env { name: name.to_string() });
+                }
             }
             trait_needs(&orbital.name, &grants, trait_def, reachable_effect_sites(orbital, trait_def, &path), &mut needs, &mut declared_guest, &mut out)?;
         }

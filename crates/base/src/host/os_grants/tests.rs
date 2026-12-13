@@ -4685,6 +4685,14 @@ fn env_knob_program(grants: serde_json::Value, knob_type: &str) -> crate::schema
 }
 
 #[test]
+fn an_env_grant_a_config_env_value_reads_is_not_unused() {
+    let found = findings(&env_knob_program(json!({ "env": ["S3_DATA_DIR"] }), "string"), OsGrantPass::Final);
+    assert!(!found.iter().any(|f| f.code == OsGrantFindingCode::Unused), "a config value read from env uses its grant: {found:?}");
+    let other = findings(&env_knob_program(json!({ "env": ["S3_DATA_DIR", "OTHER"] }), "string"), OsGrantPass::Final);
+    assert_eq!(other.iter().filter(|f| f.code == OsGrantFindingCode::Unused).count(), 1, "control: a grant nothing reads is still unused: {other:?}");
+}
+
+#[test]
 fn a_config_env_value_needs_an_env_grant() {
     let granted = json!({ "env": ["S3_DATA_DIR"] });
     assert!(config_env_findings(&env_knob_program(granted, "string")).is_empty());
