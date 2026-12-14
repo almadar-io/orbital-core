@@ -256,10 +256,14 @@ fn a_completion_for_a_key_the_yielded_cascade_asked_waits_for_the_whole_cascade(
 
 /// `Desk` sends `PING` (back to the initial state) or `HOP` (away from it) to the row `key` of `Cell`, a keyed row.
 fn resting_program() -> OrbitalSchema {
+    from_json_value(&resting_json()).unwrap()
+}
+
+fn resting_json() -> serde_json::Value {
     let keyed = json!([{ "name": "key", "type": "string" }]);
     let listen = |event: &str| json!({ "event": event, "triggers": event, "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } });
     let send = |event: &str, emitted: &str| json!({ "from": "idle", "to": "idle", "event": event, "effects": [["emit", emitted, { "key": "@payload.key" }]] });
-    from_json_value(&json!({ "name": "resting", "typeContractVersion": 1, "orbitals": [{
+    json!({ "name": "resting", "typeContractVersion": 1, "orbitals": [{
         "name": "Work",
         "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
         "traits": [
@@ -272,8 +276,7 @@ fn resting_program() -> OrbitalSchema {
                   "transitions": [
                       { "from": "idle", "to": "idle", "event": "PING" },
                       { "from": "idle", "to": "hopped", "event": "HOP" }] } }],
-        "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Cell" }] }] }] }))
-    .unwrap()
+        "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Cell" }] }] }] })
 }
 
 fn cell_state(kernel: &RuntimeKernel, row: &str) -> String {
@@ -299,6 +302,22 @@ fn a_keyed_instance_back_in_its_initial_state_is_freed_and_one_left_elsewhere_st
     send_key(kernel, "SEND_HOP", "b");
     until("the hopped row was stepped", || cell_state(kernel, "b") == "hopped");
     assert_eq!(table(kernel, "states"), base + 1, "the instance left in another state was freed");
+}
+
+// A record field's `bytes` member declared with a base64 text default holds bytes: a row that writes those bytes back is
+// at its defaults and freed like any quiet row (the erlang box's row-store flights, 7,195 never freed).
+#[test]
+fn a_keyed_instance_whose_record_field_holds_its_default_bytes_again_is_freed() {
+    let mut program = resting_json();
+    program["orbitals"][0]["entity"]["fields"].as_array_mut().unwrap().push(json!({
+        "name": "seen", "type": "object", "default": { "pos": 0, "tail": "" },
+        "properties": { "pos": { "name": "pos", "type": "number" }, "tail": { "name": "tail", "type": "bytes" } } }));
+    program["orbitals"][0]["traits"][1]["stateMachine"]["transitions"][0]["effects"] =
+        json!([["set", "@entity.seen", { "pos": 0, "tail": ["bytes/from-string", ""] }]]);
+    let served = served_program(from_json_value(&program).unwrap());
+    let kernel = &served.kernel;
+    send_key(kernel, "SEND_PING", "a");
+    until("the row back at its default bytes was freed", || !kernel.owner_work_in_flight() && cell_state(kernel, "a").is_empty());
 }
 
 #[test]

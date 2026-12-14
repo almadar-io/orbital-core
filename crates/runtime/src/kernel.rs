@@ -1273,16 +1273,33 @@ pub(crate) fn field_default(field: &orbital_core_base::schema::types::FieldDefin
     if crate::entity_access::defaults_to_now(field) {
         return None;
     }
-    let declared = sexpr_to_value(field.default.as_ref()?);
-    Some(match (&field.field_type, declared) {
+    Some(typed_default(field, sexpr_to_value(field.default.as_ref()?)))
+}
+
+/// A declared default read by its field's type at every depth: a `bytes` field's text is its base64, in a record or a list too.
+fn typed_default(field: &orbital_core_base::schema::types::FieldDefinition, declared: Value) -> Value {
+    match (&field.field_type, declared) {
         (orbital_core_base::schema::types::FieldType::Bytes, Value::String(text)) => {
             match orbital_core_base::codec::base64_decode(&text) {
                 Ok(bytes) => Value::bytes(bytes),
                 Err(_) => Value::String(text),
             }
         }
+        (_, Value::Object(map)) if field.properties.is_some() => {
+            let mut out: orbital_core_base::value::ValueMap = (*map).clone();
+            for (name, def) in field.properties.as_deref().into_iter().flatten() {
+                if let Some(slot) = out.get_mut(name.as_str()) {
+                    *slot = typed_default(def, std::mem::take(slot));
+                }
+            }
+            Value::object(out)
+        }
+        (_, Value::Array(items)) if field.items.is_some() => match field.items.as_deref() {
+            Some(item) => Value::array(items.iter().cloned().map(|value| typed_default(item, value)).collect::<Vec<_>>()),
+            None => Value::Array(items),
+        },
         (_, value) => value,
-    })
+    }
 }
 
 fn declared_defaults(def: &EntityDefinition) -> Value {
