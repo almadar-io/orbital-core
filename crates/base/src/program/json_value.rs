@@ -42,6 +42,34 @@ pub fn js_json_string<T: serde::Serialize + ?Sized>(value: &T) -> String {
     out
 }
 
+/// [`js_json_string`] with each list or record the value holds more than once written once (`def_refs::write_with_repeats`),
+/// as `{ "$def": n, "value": … }` and then `{ "$def": n }`: a browser-bound answer whose rows hold a program is written
+/// at the program's size, not once per place that holds it, and with no intermediate tree (G-ORBITAL-CORE-375).
+pub fn js_json_bytes_with_repeats<T: serde::Serialize + ?Sized>(value: &T) -> Vec<u8> {
+    #[cfg(feature = "std")]
+    {
+        struct JsNumbers;
+        impl serde_json::ser::Formatter for JsNumbers {
+            fn write_f64<W: ?Sized + std::io::Write>(&mut self, writer: &mut W, value: f64) -> std::io::Result<()> {
+                writer.write_all(js_number_string(value).as_bytes())
+            }
+            fn write_f32<W: ?Sized + std::io::Write>(&mut self, writer: &mut W, value: f32) -> std::io::Result<()> {
+                writer.write_all(js_number_string(f64::from(value)).as_bytes())
+            }
+        }
+        crate::def_refs::write_with_repeats(value, |value| {
+            let mut out = Vec::new();
+            value.serialize(&mut serde_json::Serializer::with_formatter(&mut out, JsNumbers))?;
+            Ok(out)
+        })
+        .expect("JSON text of an in-memory value always writes")
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        js_json_string(value).into_bytes()
+    }
+}
+
 /// [`js_json_string`] with two-space indentation, as `JSON.stringify(v, null, 2)` writes it.
 pub fn js_json_string_pretty<T: serde::Serialize + ?Sized>(value: &T) -> String {
     let mut out = String::new();

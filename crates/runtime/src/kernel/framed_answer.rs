@@ -3,12 +3,13 @@
 use super::RuntimeKernel;
 use crate::effects::response::EventResponse;
 use orbital_core_base::blobs::{frame, BLOB_MARKER};
-use orbital_core_base::json_value::{js_json_string, value_json_string_with_defs};
+use orbital_core_base::json_value::{js_json_bytes_with_repeats, value_json_string_with_defs};
 use orbital_core_base::value::{Value, ValueMap};
 
 impl RuntimeKernel {
     /// `response` as a framed body, and its head: the head names each top-level emit payload field its emitter declares
-    /// `SExpr` as `{ "$blob": n }`, and the value's JSON text is blob `n`. Decoded, the body is the plain answer exactly.
+    /// `SExpr` as `{ "$blob": n }`, and the value's JSON text is blob `n`; a list or record the head holds more than once is
+    /// written once (`$def`). Decoded, the body is the plain answer exactly.
     pub fn framed_answer(
         &self,
         response: &EventResponse,
@@ -46,7 +47,7 @@ impl RuntimeKernel {
             }
         }
         drop(definitions);
-        let body = frame(js_json_string(&head).as_bytes(), &blobs)?;
+        let body = frame(&js_json_bytes_with_repeats(&head), &blobs)?;
         Ok((head, body))
     }
 }

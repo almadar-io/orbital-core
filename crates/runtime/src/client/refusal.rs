@@ -59,7 +59,7 @@ pub fn answer_of_leg(status: u16, body: &str) -> Result<crate::effects::response
     if status != 200 {
         return Err(BridgeError::Server(body.to_string()));
     }
-    serde_json::from_str(body).map_err(|e| BridgeError::Parse(e.to_string()))
+    orbital_core_base::json_value::program_from_json(body.as_bytes()).map_err(|e| BridgeError::Parse(e.to_string()))
 }
 
 /// A host's answer to `POST /api/orbitals/register` by its HTTP `status` and `body`: what it declared, or why it

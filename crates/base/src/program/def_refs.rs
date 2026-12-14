@@ -12,6 +12,8 @@ pub const DEF_MARKER: &str = "$def";
 struct WriteScope {
     ids: HashMap<usize, u64>,
     next: u64,
+    /// When set, only these nodes are written as definitions: the ones a counting pass met more than once.
+    only: Option<std::collections::HashSet<usize>>,
 }
 
 thread_local! {
@@ -28,9 +30,92 @@ impl Drop for Close {
 
 /// `value` as JSON with every shared expression subtree after its first occurrence written as a `$def` reference.
 pub fn to_vec_with_defs<T: serde::Serialize + ?Sized>(value: &T) -> serde_json::Result<Vec<u8>> {
-    WRITING.with(|w| *w.borrow_mut() = Some(WriteScope { ids: HashMap::new(), next: 0 }));
+    WRITING.with(|w| *w.borrow_mut() = Some(WriteScope { ids: HashMap::new(), next: 0, only: None }));
     let _close = Close;
     serde_json::to_vec(value)
+}
+
+thread_local! {
+    static TALLY: RefCell<Option<HashMap<usize, u32>>> = const { RefCell::new(None) };
+}
+
+struct EndTally;
+
+impl Drop for EndTally {
+    fn drop(&mut self) {
+        TALLY.with(|t| t.borrow_mut().take());
+    }
+}
+
+/// Inside a counting pass: whether the shared node at `at` was met before, so its children are not walked again.
+pub(crate) fn tallied_before(at: usize, shared: bool) -> bool {
+    shared
+        && TALLY.with(|t| {
+            t.borrow_mut().as_mut().is_some_and(|tally| {
+                let times = tally.entry(at).or_insert(0);
+                *times += 1;
+                *times > 1
+            })
+        })
+}
+
+/// `value` written by `write` with each list or record that appears in it more than once (the same allocation, a
+/// `Value` or an expression) written in full the first time as `{ "$def": n, "value": … }` and as `{ "$def": n }` after:
+/// a held value nothing repeats is written plainly, and a repeated part is walked and written once (G-ORBITAL-CORE-375).
+pub fn write_with_repeats<T: serde::Serialize + ?Sized, R>(value: &T, write: impl FnOnce(&T) -> serde_json::Result<R>) -> serde_json::Result<R> {
+    TALLY.with(|t| *t.borrow_mut() = Some(HashMap::new()));
+    let tallied = {
+        let _end = EndTally;
+        len_plain(value)?;
+        TALLY.with(|t| t.borrow_mut().take()).unwrap_or_default()
+    };
+    let only: std::collections::HashSet<usize> = tallied.into_iter().filter(|(_, times)| *times > 1).map(|(at, _)| at).collect();
+    WRITING.with(|w| *w.borrow_mut() = Some(WriteScope { ids: HashMap::new(), next: 0, only: Some(only) }));
+    let _close = Close;
+    write(value)
+}
+
+fn len_plain<T: serde::Serialize + ?Sized>(value: &T) -> serde_json::Result<()> {
+    #[cfg(feature = "std")]
+    {
+        serde_json::to_writer(std::io::sink(), value)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        serde_json::to_vec(value).map(|_| ())
+    }
+}
+
+/// Whether a [`write_with_repeats`] scope is open: only there is a shared value list or record written as a definition;
+/// a program document ([`to_vec_with_defs`]) defines expressions only.
+fn writing_repeats() -> bool {
+    WRITING.with(|w| w.borrow().as_ref().is_some_and(|scope| scope.only.is_some()))
+}
+
+/// How a shared value list or record is written in whatever scope is open: once in a counting pass, as a definition or
+/// a reference in a [`write_with_repeats`] scope, plainly otherwise. `body` is the node's own contents.
+pub(crate) fn write_node<S: serde::Serializer, B: serde::Serialize + ?Sized>(at: usize, shared: bool, serializer: S, body: &B) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap;
+    if counted_before(at, shared) || tallied_before(at, shared) {
+        return serializer.serialize_unit();
+    }
+    if !writing_repeats() {
+        return body.serialize(serializer);
+    }
+    match decide(at, shared) {
+        DefWrite::Plain => body.serialize(serializer),
+        DefWrite::Reference(id) => {
+            let mut map = serializer.serialize_map(Some(1))?;
+            map.serialize_entry(DEF_MARKER, &id)?;
+            map.end()
+        }
+        DefWrite::First(id) => {
+            let mut map = serializer.serialize_map(Some(2))?;
+            map.serialize_entry(DEF_MARKER, &id)?;
+            map.serialize_entry("value", body)?;
+            map.end()
+        }
+    }
 }
 
 thread_local! {
@@ -69,6 +154,7 @@ pub(crate) fn decide(at: usize, shared: bool) -> DefWrite {
     }
     WRITING.with(|w| match w.borrow_mut().as_mut() {
         None => DefWrite::Plain,
+        Some(scope) if scope.only.as_ref().is_some_and(|only| !only.contains(&at)) => DefWrite::Plain,
         Some(scope) => match scope.ids.get(&at) {
             Some(id) => DefWrite::Reference(*id),
             None => {
@@ -79,6 +165,132 @@ pub(crate) fn decide(at: usize, shared: bool) -> DefWrite {
             }
         },
     })
+}
+
+/// Inside [`digest_scope`], every S-expression list or record is written as the SHA-256 of its own written form, its
+/// children already written so: a node's hash is the same whether one holder or many share it, and a shared node is hashed
+/// once however many places hold it (G-ORBITAL-CORE-375).
+struct DigestScope {
+    shared: HashMap<usize, [u8; 32]>,
+}
+
+thread_local! {
+    static DIGESTING: RefCell<Option<DigestScope>> = const { RefCell::new(None) };
+}
+
+struct EndDigest(bool);
+
+impl Drop for EndDigest {
+    fn drop(&mut self) {
+        if self.0 {
+            DIGESTING.with(|d| d.borrow_mut().take());
+        }
+    }
+}
+
+/// Runs `run` with expression nodes written as their hashes; a nested call joins the outermost scope.
+pub fn digest_scope<R>(run: impl FnOnce() -> R) -> R {
+    let opened = DIGESTING.with(|d| {
+        let mut d = d.borrow_mut();
+        let opened = d.is_none();
+        if opened {
+            *d = Some(DigestScope { shared: HashMap::new() });
+        }
+        opened
+    });
+    let _end = EndDigest(opened);
+    run()
+}
+
+pub(crate) fn digesting() -> bool {
+    DIGESTING.with(|d| d.borrow().is_some())
+}
+
+/// The hash of the node at `at`: the one already taken for a shared node, else `hash()`, kept when the node is shared.
+pub(crate) fn node_digest<E>(at: usize, shared: bool, hash: impl FnOnce() -> Result<[u8; 32], E>) -> Result<[u8; 32], E> {
+    if shared {
+        if let Some(held) = DIGESTING.with(|d| d.borrow().as_ref().and_then(|scope| scope.shared.get(&at).copied())) {
+            return Ok(held);
+        }
+    }
+    let digest = hash()?;
+    if shared {
+        DIGESTING.with(|d| {
+            if let Some(scope) = d.borrow_mut().as_mut() {
+                scope.shared.insert(at, digest);
+            }
+        });
+    }
+    Ok(digest)
+}
+
+/// The SHA-256 of `value` written as JSON, streamed into the hash with no copy of the text.
+pub fn sha256_of<T: serde::Serialize + ?Sized>(value: &T) -> serde_json::Result<[u8; 32]> {
+    use sha2::Digest;
+    #[cfg(feature = "std")]
+    {
+        struct Hashing(sha2::Sha256);
+        impl std::io::Write for Hashing {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.update(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut hashing = Hashing(sha2::Sha256::new());
+        serde_json::to_writer(&mut hashing, value)?;
+        Ok(hashing.0.finalize().into())
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        Ok(sha2::Sha256::digest(serde_json::to_vec(value)?).into())
+    }
+}
+
+thread_local! {
+    static COUNTING: RefCell<Option<std::collections::HashSet<usize>>> = const { RefCell::new(None) };
+}
+
+struct EndCount;
+
+impl Drop for EndCount {
+    fn drop(&mut self) {
+        COUNTING.with(|c| c.borrow_mut().take());
+    }
+}
+
+/// Inside [`len_once`]: whether the shared node at `at` was already written in this document, so it is not counted again.
+pub(crate) fn counted_before(at: usize, shared: bool) -> bool {
+    shared && COUNTING.with(|c| c.borrow_mut().as_mut().is_some_and(|seen| !seen.insert(at)))
+}
+
+/// How many bytes `value` takes written as JSON with each expression list or record it holds in several places counted
+/// once: what it holds, whatever else holds its parts for the moment. Counted with no copy of the text.
+pub fn len_once<T: serde::Serialize + ?Sized>(value: &T) -> serde_json::Result<u64> {
+    COUNTING.with(|c| *c.borrow_mut() = Some(std::collections::HashSet::new()));
+    let _end = EndCount;
+    #[cfg(feature = "std")]
+    {
+        struct Counting(u64);
+        impl std::io::Write for Counting {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 += bytes.len() as u64;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut counting = Counting(0);
+        serde_json::to_writer(&mut counting, value)?;
+        Ok(counting.0)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        Ok(serde_json::to_vec(value)?.len() as u64)
+    }
 }
 
 #[cfg(test)]
@@ -117,6 +329,19 @@ mod tests {
         let tree: SExpression = from_json_value(&(serde_json::json!(["do", ["set", "@entity.a", 1], ["set", "@entity.b", 2]]))).unwrap();
         let written = String::from_utf8(to_vec_with_defs(&tree).unwrap()).unwrap();
         assert!(!written.contains(DEF_MARKER), "{written}");
+    }
+
+    #[test]
+    fn a_program_document_defines_expressions_only_and_a_shared_value_stays_plain() {
+        use crate::value::{Value, ValueMap};
+        let mut config = ValueMap::default();
+        config.insert("label".to_owned().into(), Value::String("Ledger".into()));
+        let config = Value::object(config);
+        let held = vec![config.clone(), config];
+        let written = String::from_utf8(to_vec_with_defs(&held).unwrap()).unwrap();
+        assert!(!written.contains(DEF_MARKER), "{written}");
+        let repeated = String::from_utf8(write_with_repeats(&held, |v| serde_json::to_vec(v)).unwrap()).unwrap();
+        assert_eq!(repeated.matches("Ledger").count(), 1, "control: an answer writes it once: {repeated}");
     }
 
     #[test]

@@ -48,7 +48,7 @@ fn go(server: &EmbeddedServer) -> EventResponse {
 /// The framed body's head with every blob put back in place of its marker.
 fn decoded(body: &[u8]) -> (Json, usize) {
     let (head, blobs) = unframe(body).unwrap();
-    let mut head: Json = serde_json::from_slice(head).unwrap();
+    let mut head: Json = orbital_core_base::json_value::program_from_json(head).unwrap();
     fn put_back(value: &mut Json, blobs: &[&[u8]]) {
         match value {
             Json::Object(fields) if fields.len() == 1 && fields.contains_key(BLOB_MARKER) => {
@@ -70,7 +70,7 @@ fn an_sexpr_typed_emit_payload_value_rides_as_a_blob() {
     let response = go(&server);
     let body = server.kernel().framed_answer(&response).unwrap().1;
     let (head, blobs) = unframe(&body).unwrap();
-    let head: Json = serde_json::from_slice(head).unwrap();
+    let head: Json = orbital_core_base::json_value::program_from_json(head).unwrap();
     let client = head["emittedEvents"]
         .as_array()
         .unwrap()
@@ -134,4 +134,39 @@ fn control_an_answer_with_no_sexpr_typed_value_is_framed_with_no_blobs() {
     let (decoded, blobs) = decoded(&server.kernel().framed_answer(&response).unwrap().1);
     assert_eq!(blobs, 0);
     assert_eq!(decoded, plain);
+}
+
+/// G-ORBITAL-CORE-375: a record the answer holds in many places (a guest program a session row and its emits both
+/// carry) is written once in the head, so the body stays the size of what the answer holds, and decodes to the plain
+/// answer.
+#[test]
+fn a_record_the_head_holds_many_times_is_written_once_and_decodes_to_the_plain_answer() {
+    use orbital_core_base::value::{Value, ValueMap};
+    let server = server();
+    let mut response = go(&server);
+    let mut program = ValueMap::default();
+    program.insert("orbitals".to_owned().into(), Value::array((0..2000).map(|n| Value::String(format!("orbital {n}").into())).collect::<Vec<_>>()));
+    let program = Value::object(program);
+    let header = response
+        .emitted_events
+        .iter_mut()
+        .find(|e| e.event == "CLIENT")
+        .and_then(|e| e.payload.as_mut())
+        .and_then(Value::as_object_mut)
+        .unwrap();
+    header.insert("header".to_owned().into(), Value::array(vec![program.clone(); 400]));
+    let plain_text = js_json_string(&response);
+    let plain: Json = serde_json::from_str(&plain_text).unwrap();
+    let body = server.kernel().framed_answer(&response).unwrap().1;
+    assert!(body.len() * 50 < plain_text.len(), "the head writes the record once: {} bytes against {} plain", body.len(), plain_text.len());
+    assert_eq!(decoded(&body).0, plain);
+}
+
+#[test]
+fn control_a_head_that_repeats_nothing_has_no_definition() {
+    let server = server();
+    let response = go(&server);
+    let body = server.kernel().framed_answer(&response).unwrap().1;
+    let (head, _) = unframe(&body).unwrap();
+    assert!(!String::from_utf8_lossy(head).contains("$def"), "{}", String::from_utf8_lossy(head));
 }

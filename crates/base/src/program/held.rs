@@ -96,9 +96,10 @@ impl HeldBytes {
         }
     }
 
-    /// A typed structure (a program) that no value walk reaches, counted by its canonical serialized size.
+    /// A typed structure (a program) that no value walk reaches, counted by its written size with each expression it
+    /// holds in several places counted once, as it is held.
     pub fn serialized<T: serde::Serialize + ?Sized>(&mut self, typed: &T) {
-        self.bytes += serde_json::to_vec(typed).map_or(0, |text| text.len() as u64);
+        self.bytes += crate::def_refs::len_once(typed).unwrap_or(0);
     }
 
     /// A program held through its own `Arc`, counted once however many tables reach it.

@@ -1,9 +1,9 @@
 //! A program crosses a boundary (host to kernel, server to client) by its content hash when the receiver already holds
-//! it, and whole only when it does not (G-ORBITAL-CORE-083). The hash is SHA-256 over the program's canonical JSON, keys
-//! sorted at every level, so two holders of the same program compute the same one.
+//! it, and whole only when it does not (G-ORBITAL-CORE-083). The hash is SHA-256 over the program's JSON in its written
+//! order, each expression list or record hashed on its own (`def_refs::digest_scope`), so two holders of the same program
+//! compute the same one however they share its parts, and no expanded copy is made (G-ORBITAL-CORE-375).
 
 use crate::schema::OrbitalSchema;
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -14,8 +14,7 @@ pub struct ProgramDigest([u8; 32]);
 
 impl ProgramDigest {
     pub fn of(schema: &OrbitalSchema) -> Result<Self, serde_json::Error> {
-        let canonical = canonical(serde_json::to_value(schema)?);
-        Ok(ProgramDigest(Sha256::digest(serde_json::to_vec(&canonical)?).into()))
+        crate::def_refs::digest_scope(|| crate::def_refs::sha256_of(schema)).map(ProgramDigest)
     }
 
     /// The lowercase hex text a wire carries.
@@ -38,18 +37,6 @@ impl ProgramDigest {
 impl fmt::Display for ProgramDigest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.to_hex())
-    }
-}
-
-fn canonical(value: serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::Array(items) => serde_json::Value::Array(items.into_iter().map(canonical).collect()),
-        serde_json::Value::Object(map) => {
-            let mut entries: Vec<(String, serde_json::Value)> = map.into_iter().map(|(k, v)| (k, canonical(v))).collect();
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-            serde_json::Value::Object(entries.into_iter().collect())
-        }
-        other => other,
     }
 }
 

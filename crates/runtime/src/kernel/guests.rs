@@ -2402,7 +2402,7 @@ impl crate::kernel::Turn<'_> {
                 &[],
             )?;
             if let (Some(client), Value::Object(fields)) = (client, &mut answer) {
-                let document = orbital_core_base::json_value::from_json_value::<OrbitalSchema>(&orbital_core_base::json_value::value_to_json(&client))
+                let document = orbital_core_base::intern::scope(|| orbital_core_base::value_deserialize::from_value::<OrbitalSchema>(&client))
                     .map_err(|e| failure(format!("program/open: the client program: {e}")))?;
                 let digest = orbital_core_base::program_ref::ProgramDigest::of(&document).map_err(|e| failure(format!("program/open: {e}")))?;
                 fields.insert("clientDigest".into(), Value::string(digest.to_hex()));

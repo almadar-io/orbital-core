@@ -686,11 +686,15 @@ impl Serialize for Value {
             Value::String(s) => serializer.serialize_str(s),
             Value::Array(arr) => match crate::held_values::write(self, serializer) {
                 crate::held_values::Held::Done(out) => out,
-                crate::held_values::Held::Inline(serializer) => arr.serialize(serializer),
+                crate::held_values::Held::Inline(serializer) => {
+                    crate::def_refs::write_node(Shared::as_ptr(arr) as usize, Shared::is_shared(arr) && !arr.is_empty(), serializer, &**arr)
+                }
             },
             Value::Object(obj) => match crate::held_values::write(self, serializer) {
                 crate::held_values::Held::Done(out) => out,
-                crate::held_values::Held::Inline(serializer) => obj.serialize(serializer),
+                crate::held_values::Held::Inline(serializer) => {
+                    crate::def_refs::write_node(Shared::as_ptr(obj) as usize, Shared::is_shared(obj) && !obj.is_empty(), serializer, &**obj)
+                }
             },
             Value::Sealed(sealed) => sealed.fields.serialize(serializer),
             Value::Blob(blob) => {

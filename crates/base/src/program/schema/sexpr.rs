@@ -89,6 +89,15 @@ impl Serialize for SExpression {
                 }
             }
         }
+        if crate::def_refs::counted_before(at, shared) || crate::def_refs::tallied_before(at, shared) {
+            return serializer.serialize_unit();
+        }
+        if crate::def_refs::digesting() {
+            let digest = crate::def_refs::node_digest(at, shared, || crate::def_refs::sha256_of(&Body(self))).map_err(serde::ser::Error::custom)?;
+            let mut map = serializer.serialize_map(Some(1))?;
+            map.serialize_entry("$sha256", &digest.iter().map(|b| format!("{b:02x}")).collect::<String>())?;
+            return map.end();
+        }
         match decide(at, shared) {
             DefWrite::Plain => Body(self).serialize(serializer),
             DefWrite::Reference(id) => {

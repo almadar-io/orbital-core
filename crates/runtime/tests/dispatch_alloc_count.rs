@@ -1854,3 +1854,43 @@ fn control_an_xml_parse_on_a_declared_shape_is_still_baked() {
         json!(["xml/parse", "@payload.body", "Feed", ["list", ["list", "entry"]]])
     );
 }
+
+/// A program whose effects hold one large expression 400 times, read in one interning scope so every copy is the same
+/// shared node, as a resolved program holds an atom its importers share.
+fn program_sharing_one_expression() -> OrbitalSchema {
+    let leaf = |n: usize| json!(["render-ui", "main", { "type": "stack", "children": (0..40).map(|k| json!({ "type": "typography", "text": format!("cell {n} {k}") })).collect::<Vec<_>>() }]);
+    let effect = json!(["do", (0..25).map(leaf).collect::<Vec<_>>()]);
+    orbital_core_base::intern::scope(|| typed_orbital_schema(json!(vec![effect; 400])))
+}
+
+/// G-ORBITAL-CORE-375: hashing a program holds no expanded copy of it: a shared expression is hashed once, however
+/// many places hold it, so opening a guest whose resolved program shares its atoms stays within its own size.
+#[test]
+fn hashing_a_program_holds_no_expanded_copy_of_its_shared_expressions() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let schema = program_sharing_one_expression();
+    let expanded = serde_json::to_vec(&schema).unwrap().len();
+    let window = alloc_meter::PeakWindow::open();
+    let digest = orbital_core_base::program_ref::ProgramDigest::of(&schema).unwrap();
+    let peak = window.close();
+    println!("DIGEST_PEAK {peak} EXPANDED {expanded}");
+    assert!(expanded > 16 * 1024 * 1024, "the fixture expands to {expanded} bytes");
+    assert!(peak < 1024 * 1024, "hashing held {peak} bytes of a program that expands to {expanded}");
+    let read_back: OrbitalSchema = from_json_str(&String::from_utf8(serde_json::to_vec(&schema).unwrap()).unwrap()).unwrap();
+    assert_eq!(orbital_core_base::program_ref::ProgramDigest::of(&read_back).unwrap(), digest, "a holder that reads the program back computes the same hash");
+}
+
+/// G-ORBITAL-CORE-375: counting the bytes a program holds writes no text and counts a shared expression once.
+#[test]
+fn counting_a_programs_held_bytes_writes_no_text_and_counts_a_shared_expression_once() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let schema = program_sharing_one_expression();
+    let expanded = serde_json::to_vec(&schema).unwrap().len() as u64;
+    let window = alloc_meter::PeakWindow::open();
+    let mut held = orbital_core_base::held::HeldBytes::default();
+    held.serialized(&schema);
+    let peak = window.close();
+    println!("HELD_PEAK {peak} HELD {} EXPANDED {expanded}", held.bytes());
+    assert!(peak < 64 * 1024, "counting held {peak} bytes");
+    assert!(held.bytes() * 100 < expanded, "{} bytes counted for a program that expands to {expanded}", held.bytes());
+}

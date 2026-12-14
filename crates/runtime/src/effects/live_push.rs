@@ -243,21 +243,63 @@ impl LiveBroadcastItem {
     /// The item as a `program/live` stream event: `{ event, payload?, source }`, the `/api/events` frame without its
     /// transport fields, or `{ type: dispatch, orbitalName, request, response }` for a dispatch the host ran on its own.
     pub fn frame_value(&self) -> Value {
+        if tracing::enabled!(target: "almadar:runtime:mem", tracing::Level::DEBUG) {
+            self.log_written_bytes();
+        }
         let mut fields = orbital_core_base::value::ValueMap::new();
-        let to_value = |value: serde_json::Result<serde_json::Value>| value.ok().and_then(|json| serde_json::from_value::<Value>(json).ok());
         if let Some(dispatch) = &self.dispatch {
             fields.insert("type".to_string().into(), Value::string("dispatch"));
             fields.insert("orbitalName".to_string().into(), Value::string(dispatch.orbital_name.clone()));
-            fields.insert("request".to_string().into(), to_value(serde_json::to_value(&dispatch.request)).unwrap_or(Value::Null));
-            fields.insert("response".to_string().into(), to_value(serde_json::to_value(&dispatch.response)).unwrap_or(Value::Null));
+            fields.insert("request".to_string().into(), orbital_core_base::value_serialize::to_value(&dispatch.request).unwrap_or(Value::Null));
+            fields.insert("response".to_string().into(), orbital_core_base::value_serialize::to_value(&dispatch.response).unwrap_or(Value::Null));
             return Value::object(fields);
         }
         fields.insert("event".to_string().into(), Value::string(self.event.clone()));
         if let Some(payload) = &self.payload {
             fields.insert("payload".to_string().into(), payload.clone());
         }
-        fields.insert("source".to_string().into(), to_value(serde_json::to_value(&self.source)).unwrap_or(Value::Null));
+        fields.insert("source".to_string().into(), orbital_core_base::value_serialize::to_value(&self.source).unwrap_or(Value::Null));
         Value::object(fields)
+    }
+
+    /// The bytes this item's parts write out in full: what the feed's text of it costs.
+    fn log_written_bytes(&self) {
+        struct Count(u64);
+        impl std::io::Write for Count {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0 += buf.len() as u64;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        fn written<T: serde::Serialize + ?Sized>(value: &T) -> u64 {
+            let mut count = Count(0);
+            serde_json::to_writer(&mut count, value).map(|()| count.0).unwrap_or(0)
+        }
+        match &self.dispatch {
+            Some(d) => {
+                let r = &d.response;
+                let emits: Vec<String> = r.emitted_events.iter().map(|e| format!("{}={}", e.event, written(e))).collect();
+                let mut fields: Vec<(u64, String)> = Vec::new();
+                for op in r.frames.iter().flat_map(|delta| delta.ops.iter()) {
+                    let mut add = |frame: &str, map: &orbital_core_base::value::ValueMap| {
+                        fields.extend(map.iter().map(|(name, value)| (written(value), format!("{frame}.{name}"))));
+                    };
+                    match op {
+                        crate::effects::frame_delta::FrameOp::Put { frame, fields } => add(frame, fields),
+                        crate::effects::frame_delta::FrameOp::Set { frames } => frames.iter().for_each(|(frame, fields)| add(frame, fields)),
+                        _ => {}
+                    }
+                }
+                fields.sort_by(|a, b| b.0.cmp(&a.0));
+                let largest: Vec<String> = fields.iter().take(4).map(|(bytes, name)| format!("{name}={bytes}")).collect();
+                let session = r.frames.as_ref().is_some_and(|delta| delta.session.is_some());
+                tracing::debug!(target: "almadar:runtime:mem", event = %self.event, request = written(&d.request), frames = written(&r.frames), session, largest = %largest.join(","), data = written(&r.data), effects = written(&r.client_effects_by_trait), emits = %emits.join(","), "live item bytes (dispatch)");
+            }
+            None => tracing::debug!(target: "almadar:runtime:mem", event = %self.event, payload = written(&self.payload), "live item bytes"),
+        }
     }
 
     /// The item as a guest-host wire item (`take_host_dispatches`): `{ kind: dispatch, clientId, target: origin,
