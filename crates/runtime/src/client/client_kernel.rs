@@ -1032,6 +1032,8 @@ impl ClientKernel {
         payload: Value,
     ) -> Result<BegunMount, MountBeginFailed> {
         let unseeded = |error| MountBeginFailed { seed: None, error };
+        // An empty route names no page (a guest whose viewer may open none): it opens no route (G-CROSS-1206).
+        let route = route.filter(|route| !route.is_empty());
         let _ordered = self.begin_order.lock();
         let announced = match route {
             Some(route) => self.begin_announce(route, crumb).map_err(unseeded)?,

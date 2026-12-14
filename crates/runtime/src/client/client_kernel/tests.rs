@@ -1630,6 +1630,21 @@ fn g_cross_706_the_empty_mount_names_the_route_the_client_last_opened() {
     assert_eq!(posts[posts.len() - 3..], ["SAVE", "$MOUNT mount [] /", "SAVE"]);
 }
 
+/// G-CROSS-1206: an empty route names no page (a guest whose viewer may open none), so opening it posts no route-only
+/// leg: the host would read a leg with no event and no route as no request.
+#[test]
+fn an_empty_route_opens_no_route_and_posts_no_route_only_leg() {
+    let (kernel, server) = admitting_kernel(false);
+    let opened = kernel.begin_route_mount(Some(""), &[], Value::Null).unwrap();
+    kernel.settle_mount(&opened).unwrap();
+    let posts = admitted_posts(&server);
+    assert!(posts.iter().all(|p| !p.ends_with(" mount [] ")), "no leg names an empty route: {posts:?}");
+    let begun = kernel.begin("Saver", None, "SAVE", Value::Null).unwrap();
+    kernel.settle(&begun).expect("the leg lands once the session is set up");
+    let posts = admitted_posts(&server);
+    assert_eq!(posts[posts.len() - 3..], ["SAVE", "$MOUNT mount [] -", "SAVE"], "the session's empty mount names no route");
+}
+
 /// A second refusal is the caller's: the leg is posted twice, never in a loop.
 #[test]
 fn g_cross_706_a_second_refusal_surfaces_after_one_retry() {
