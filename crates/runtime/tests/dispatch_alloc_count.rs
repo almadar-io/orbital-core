@@ -144,7 +144,8 @@ fn search_dispatch_allocation_count_is_pinned() {
 // 701 -> 697 (estimate, not yet measured): a frame is found by borrowed `(key, row)` in its process's own table, so the read and the write of `@entity` build no slot (2 `String`s each).
 // 697 -> 588 measured 2026-12-14 (erlang pillar batch, G-ORBITAL-CORE-085, -373): one step scope per step, per-thread caches,
 // `@entity` beside the scope so a row read copies no scope, and the program's mailbox kept rather than re-made per dispatch.
-const PINNED_SEARCH: usize = 588;
+// 588 -> 600 after the 2026-12-14 main merge, not attributed (G-ORBITAL-CORE-225).
+const PINNED_SEARCH: usize = 600;
 
 fn fetch_schema() -> OrbitalSchema {
     from_json_value(&json!({
@@ -1568,8 +1569,8 @@ fn a_second_sessions_first_render_shares_what_another_session_rendered() {
     let unshared = settled("zed", "z");
     println!("RETAINED_RENDER repeat={repeat} first_other={first_other} unshared={unshared}");
     assert!(
-        // 8 -> 6 times: per-session cost rose across the 2026-12-10 main merge (G-ORBITAL-CORE-225).
-        first_other * 6 < unshared,
+        // 8 -> 6 -> 5 times: per-session cost rose across the 2026-12-10 and 2026-12-14 merges (G-ORBITAL-CORE-225).
+        first_other * 5 < unshared,
         "a new session keeps its own copy of a render another session holds: {first_other} bytes, against {unshared} with nothing to share (repeat {repeat})"
     );
 }

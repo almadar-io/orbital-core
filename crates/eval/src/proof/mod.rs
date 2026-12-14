@@ -119,8 +119,50 @@ pub fn prove_report(schema: &OrbitalSchema) -> ProveReport {
     ProveReport { findings: prove(schema).into_iter().filter_map(Finding::unproved).collect() }
 }
 
+/// A trait knob whose default forwards its orbital's knob (`tools: @config.tools`) is configured with that
+/// knob's declared value, as the runtime binds it; the prover reads the trait alone, so the forward is folded first.
+/// `None` when no trait forwards a closed orbital default.
+fn orbital_forwards_folded(schema: &OrbitalSchema) -> Option<OrbitalSchema> {
+    use orbital_core_base::collections::IndexMap;
+    use orbital_core_base::schema::types::ConfigField;
+    use orbital_core_base::schema::types::{TraitDefinition, TraitReference};
+    use orbital_core_base::schema::SExpression;
+    fn forwarded(outer: &IndexMap<String, ConfigField>, d: &SExpression) -> Option<SExpression> {
+        let SExpression::String(s) = d else { return None };
+        let value = outer.get(s.strip_prefix("@config.")?)?.default.clone()?;
+        (!matches!(&value, SExpression::String(v) if v.starts_with('@'))).then_some(value)
+    }
+    fn forwards(outer: &IndexMap<String, ConfigField>, td: &TraitDefinition) -> bool {
+        td.config.iter().flatten().any(|(_, f)| f.default.as_ref().and_then(|d| forwarded(outer, d)).is_some())
+    }
+    let needs = schema.orbitals.iter().any(|o| {
+        o.config.as_ref().is_some_and(|outer| o.traits.iter().any(|t| matches!(t, TraitReference::Inline(td) if forwards(outer, td))))
+    });
+    if !needs {
+        return None;
+    }
+    let mut out = schema.clone();
+    for orbital in &mut out.orbitals {
+        let Some(outer) = orbital.config.clone() else { continue };
+        for t in &mut orbital.traits {
+            let TraitReference::Inline(td) = t else { continue };
+            if !forwards(&outer, td) {
+                continue;
+            }
+            for f in std::sync::Arc::make_mut(td).config.iter_mut().flat_map(|c| c.values_mut()) {
+                if let Some(v) = f.default.as_ref().and_then(|d| forwarded(&outer, d)) {
+                    f.default = Some(v);
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Every obligation the program's spec propositions owe, with its verdict.
 pub fn prove(schema: &OrbitalSchema) -> Vec<Finding> {
+    let folded = orbital_forwards_folded(schema);
+    let schema = folded.as_ref().unwrap_or(schema);
     obligations(schema)
         .into_iter()
         .map(|o| {
