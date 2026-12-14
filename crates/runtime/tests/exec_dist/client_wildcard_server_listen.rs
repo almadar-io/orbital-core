@@ -661,3 +661,97 @@ fn control_a_seed_the_host_replays_whose_listener_asks_nothing_the_host_hears_le
     let legs = confirmed_writing_legs(json!({ "kind": "trait", "trait": "Elsewhere" }));
     assert!(legs.iter().all(|(_, target)| target.as_deref() != Some("Grid")), "{legs:?}");
 }
+
+/// EXEC-DIST-2: a `[client]` composer linked to a persistent entity clears its draft and emits a send that a host
+/// trait persists (Project Friday chat, 2026-12-14: every message stored twice). The listener is the one leg; the
+/// composer's own step is browser work and is never posted as a second leg the host replays into the same listener.
+fn composer_send_legs(intrinsic_draft: bool, emit: bool) -> Vec<(String, Option<String>)> {
+    let draft = if intrinsic_draft {
+        json!({ "name": "draft", "type": "string", "intrinsic": true })
+    } else {
+        json!({ "name": "draft", "type": "string" })
+    };
+    let mut effects = vec![json!(["set", "@entity.draft", ""])];
+    if emit {
+        effects.insert(0, json!(["emit", "SEND_MESSAGE", { "content": "@entity.draft" }]));
+    }
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "App", "typeContractVersion": 1,
+        "orbitals": [{ "name": "Chat",
+            "entity": { "name": "Message", "persistence": "persistent", "collection": "messages",
+                "fields": [{ "name": "id", "type": "string" }, { "name": "content", "type": "string" }, draft] },
+            "traits": [{ "name": "Composer", "linkedEntity": "Message", "dispatch": "client",
+                "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
+                    "transitions": [{ "from": "ready", "to": "ready", "event": "SEND", "effects": effects }] },
+                "emits": [{ "event": "SEND_MESSAGE", "scope": "internal" }] },
+              { "name": "Persistor", "linkedEntity": "Message",
+                "listens": [{ "event": "SEND_MESSAGE", "triggers": "DO_CREATE", "source": { "kind": "trait", "trait": "Composer" } }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "DO_CREATE",
+                        "effects": [["persist", "create", "Message", { "content": "@payload.content" }]] }] } }],
+            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Composer" }, { "ref": "Persistor" }] }] }]
+    }))
+    .unwrap();
+    let k = orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1").unwrap();
+    let wire = k.dispatch("Composer", None, "SEND", Value::Null).unwrap();
+    wire.server_legs.iter().map(|r| (r.leg.event.clone(), r.leg.target_trait.clone())).collect()
+}
+
+#[test]
+fn a_client_composer_send_leaves_only_its_persisting_listener_as_a_leg() {
+    for intrinsic in [true, false] {
+        let legs = composer_send_legs(intrinsic, true);
+        assert_eq!(legs, vec![("DO_CREATE".to_string(), Some("Persistor".to_string()))], "intrinsic draft {intrinsic}");
+    }
+}
+
+#[test]
+fn control_a_client_composer_that_only_clears_its_draft_posts_nothing() {
+    for intrinsic in [true, false] {
+        assert!(composer_send_legs(intrinsic, false).is_empty(), "intrinsic draft {intrinsic}");
+    }
+}
+
+/// EXEC-DIST-2: a browser that holds only a lazy page's record hears its host traits' listens as left out of the client;
+/// once that page's program is registered, those listeners are the client's own, so a `[client]` composer's send to the
+/// page's persistor leaves once, as the persistor's leg, never also as a replay of the composer that the host cascades
+/// into the same persistor (Project Friday chat, 2026-12-14: every message stored twice). Control: `client_lazy_server_listen::g_cross_732_…_unloaded_lazy_page_hears_is_left_as_a_leg`.
+fn lazy_chat_send_legs() -> Vec<(String, Option<String>)> {
+    let base: OrbitalSchema = from_json_value(&json!({
+        "name": "App", "typeContractVersion": 1,
+        "orbitals": [{ "name": "Shell", "entity": { "name": "Nav", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [], "pages": [] }],
+        "lazyPages": [{ "orbital": "Chat", "path": "/chat", "orbRef": "lazy/Chat.orb", "traits": [
+            { "name": "Composer", "dispatchMode": "hybridClientOnly", "listens": [] },
+            { "name": "Persistor", "dispatchMode": "persistedAwaited", "listens": [{ "event": "SEND_MESSAGE", "triggers": "DO_CREATE", "source": { "kind": "trait", "trait": "Composer" } }] }
+        ] }]
+    }))
+    .unwrap();
+    let chat: OrbitalSchema = from_json_value(&json!({
+        "name": "App", "typeContractVersion": 1,
+        "orbitals": [{ "name": "Chat",
+            "entity": { "name": "Message", "persistence": "persistent", "collection": "messages",
+                "fields": [{ "name": "id", "type": "string" }, { "name": "content", "type": "string" }] },
+            "traits": [{ "name": "Composer", "linkedEntity": "Message", "dispatch": "client",
+                "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
+                    "transitions": [{ "from": "ready", "to": "ready", "event": "SEND", "effects": [["emit", "SEND_MESSAGE", { "content": "hi" }]] }] },
+                "emits": [{ "event": "SEND_MESSAGE", "scope": "external" }] },
+              { "name": "Persistor", "linkedEntity": "Message",
+                "listens": [{ "event": "SEND_MESSAGE", "triggers": "DO_CREATE", "source": { "kind": "trait", "trait": "Composer" } }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "DO_CREATE",
+                        "effects": [["persist", "create", "Message", { "content": "@payload.content" }]] }] } }],
+            "pages": [{ "name": "Chat", "path": "/chat", "traits": [{ "ref": "Composer" }, { "ref": "Persistor" }] }] }]
+    }))
+    .unwrap();
+    let k = orbital_core_runtime::embed::EmbeddedKernel::new(base, "c1").unwrap();
+    k.register_lazy(chat).unwrap();
+    let wire = k.dispatch("Composer", None, "SEND", Value::Null).unwrap();
+    wire.server_legs.iter().map(|r| (r.leg.event.clone(), r.leg.target_trait.clone())).collect()
+}
+
+#[test]
+fn a_registered_lazy_pages_client_send_leaves_once_as_its_persistors_leg() {
+    assert_eq!(lazy_chat_send_legs(), vec![("DO_CREATE".to_string(), Some("Persistor".to_string()))]);
+}
+

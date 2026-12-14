@@ -1082,3 +1082,54 @@ fn control_a_driver_declaring_no_schema_is_sent_nothing_for_an_entity_declaring_
     let (_, asked) = run_events(schema_store_program(Some(false), false), &["LOOK"]);
     assert!(ensured(&asked).is_empty(), "{asked:?}");
 }
+
+// EXEC-STORE-6, a program registered after the one that declares the driver (a lazy page's program): its entity is
+// bound to that driver by name, so the driver's declared capabilities hold for it too and its paths are ensured.
+fn later_program(indexed: bool) -> OrbitalSchema {
+    let mut note = serde_json::json!({ "name": "Note", "persistence": "persistent", "store": "Rows",
+        "fields": [{ "name": "id", "type": "string" }, { "name": "status", "type": "string" }] });
+    if indexed {
+        note["indexes"] = serde_json::json!([{ "fields": ["status"] }]);
+    }
+    from_json_value(&serde_json::json!({ "name": "later-notes", "typeContractVersion": 1, "orbitals": [
+        { "name": "Notes", "pages": [], "entity": note, "traits": [{ "name": "NoteDesk", "linkedEntity": "Note",
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                "events": [{ "key": "LOOK_NOTE", "name": "LOOK_NOTE" }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "LOOK_NOTE", "effects": [["fetch", "Note",
+                    { "id": "@payload.id", "emit": { "success": "SEEN", "failure": "UNSEEN" } }]] }] } }] }
+    ] }))
+    .unwrap()
+}
+
+fn ensured_after_a_later_program(indexed: bool) -> Vec<serde_json::Value> {
+    let kernel = RuntimeKernel::new(
+        RuntimeEnvironment::Server,
+        Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+        Default::default(),
+    );
+    kernel.register_schema(indexed_store_program(Some("runtime"), false)).unwrap();
+    kernel.register_schema(later_program(indexed)).unwrap();
+    let host_rows = InMemoryEntityCache::new();
+    let asked = std::sync::Mutex::new(Vec::new());
+    let payload: Value = from_json_value(&(serde_json::json!({ "id": "n1" }))).unwrap();
+    let progress = kernel.start_dispatch("NoteDesk", None, "LOOK_NOTE", payload, None, None).unwrap();
+    orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| {
+        asked.lock().unwrap().push(request.clone());
+        BlockingHost { source: &host_rows, service: None, substrate: None }.answer(request)
+    })
+    .unwrap();
+    let asked = asked.into_inner().unwrap();
+    ensured(&asked).into_iter().filter(|b| b["entityType"] == "Note").collect()
+}
+
+#[test]
+fn a_later_programs_entity_bound_to_an_earlier_programs_driver_is_sent_its_declared_paths() {
+    let sent = ensured_after_a_later_program(true);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["indexes"], serde_json::json!([{ "fields": ["status"] }]));
+}
+
+#[test]
+fn control_a_later_programs_entity_with_no_paths_is_sent_none() {
+    assert!(ensured_after_a_later_program(false).is_empty());
+}

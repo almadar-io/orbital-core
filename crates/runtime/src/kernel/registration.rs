@@ -207,6 +207,14 @@ impl RuntimeKernel {
         if let Some(listens) = schema.metadata.as_ref().and_then(|m| m.server_listens.as_ref()) {
             Arc::make_mut(&mut next.server_listens).extend(listens.iter().cloned());
         }
+        // An orbital this program carries is no longer left out of the client: a lazy page's record of its listens is
+        // replaced by its own listeners, or the host would run a delivery its leg already carries (EXEC-DIST-2).
+        {
+            let mut held = self.registry.server_listens.write();
+            if held.iter().any(|server| schema.orbitals.iter().any(|o| o.name == server.orbital)) {
+                Arc::make_mut(&mut *held).retain(|server| !schema.orbitals.iter().any(|o| o.name == server.orbital));
+            }
+        }
         match schema.metadata.as_ref().and_then(|m| m.protocols.clone()) {
             Some(rows) => orbital_core_base::protocols::install_program_protocols(rows).map_err(KernelError::Internal)?,
             None => {
@@ -440,6 +448,16 @@ impl RuntimeKernel {
     /// The driver orbital's declared `queryCapabilities`/`writeCapabilities` config (EXEC-STORE-4) are what its
     /// bound entity's push-down honours, the same declaration a host store makes.
     pub(super) fn declare_store_capabilities(&self, schema: &OrbitalSchema, entity_type: &str, driver: &str) {
+        // A program registered after the one declaring the driver (a lazy page's program) binds its entities to that
+        // driver by name; the driver's declarations are read from the program that holds it.
+        let holder = if schema.orbitals.iter().any(|o| o.name == driver) {
+            None
+        } else {
+            self.registered_programs()
+                .into_iter()
+                .find(|program| program.orbitals.iter().any(|o| o.name == driver))
+        };
+        let schema = holder.as_deref().unwrap_or(schema);
         let Some(orbital) = schema.orbitals.iter().find(|o| o.name == driver) else {
             return;
         };
