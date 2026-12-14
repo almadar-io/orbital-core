@@ -96,6 +96,19 @@ impl HeldBytes {
         }
     }
 
+    /// A typed structure (a program) that no value walk reaches, counted by its canonical serialized size.
+    pub fn serialized<T: serde::Serialize + ?Sized>(&mut self, typed: &T) {
+        self.bytes += serde_json::to_vec(typed).map_or(0, |text| text.len() as u64);
+    }
+
+    /// A program held through its own `Arc`, counted once however many tables reach it.
+    pub fn program<T: serde::Serialize>(&mut self, program: &Arc<T>) {
+        if self.first(Arc::as_ptr(program)) {
+            self.bytes += ARC_HEADER;
+            self.serialized(&**program);
+        }
+    }
+
     /// Bytes a table holds outside any value (an arena's capacity, a row key).
     pub fn raw(&mut self, bytes: u64) {
         self.bytes += bytes;

@@ -301,15 +301,41 @@ fn the_server_relays_tick_stamped_dispatches_coalesced() {
         source_trait: Some("Scoped".to_string()),
         ..Default::default()
     };
-    assert_eq!(server.relay_tick("Board", &stamped(1.0)), Some(50));
-    assert_eq!(server.relay_tick("Board", &stamped(2.0)), None);
-    server.set_tick_relay_interval(20);
-    let items = server.flush_tick_relay();
+    assert!(server.relay_tick("Board", &stamped(1.0), 1_000));
+    assert!(server.relay_tick("Board", &stamped(2.0), 1_010));
+    assert!(server.wake(1_049).relayed.is_empty(), "the window is still open");
+    let items = server.wake(1_050).relayed;
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].payload, Some(Value::Number(2.0)));
-    assert_eq!(server.relay_tick("Board", &stamped(3.0)), Some(20));
+    server.set_tick_relay_interval(20);
+    assert!(server.relay_tick("Board", &stamped(3.0), 2_000));
+    assert_eq!(server.wake(2_020).relayed.len(), 1);
     let unstamped = EventRequest { tick: None, ..stamped(4.0) };
-    assert_eq!(server.relay_tick("Board", &unstamped), None, "control: no tick, no relay");
+    assert!(!server.relay_tick("Board", &unstamped, 3_000), "control: no tick, no relay");
+}
+
+// P-058 step 11 W10: the relay window's close is an instant on the kernel's clock, so the next wake names it and a
+// host keeps no relay timer.
+#[test]
+fn the_next_wake_names_the_relay_windows_close() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    server.tick_pause();
+    assert_eq!(server.next_wake_in_ms(1_000), None, "a paused clock with no window open names no wake");
+    let stamped = EventRequest { event: "MOVED".to_string(), tick: Some("beat".to_string()), ..Default::default() };
+    assert!(server.relay_tick("Board", &stamped, 1_000));
+    assert_eq!(server.next_wake_in_ms(1_030), Some(20));
+    let woke = server.wake(1_050);
+    assert_eq!(woke.relayed.len(), 1);
+    assert_eq!(woke.next_wake_in_ms, None, "the window closed with the wake");
+}
+
+// Control: a request with no tick opens no window and names no wake.
+#[test]
+fn control_an_unstamped_request_names_no_wake() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    server.tick_pause();
+    assert!(!server.relay_tick("Board", &EventRequest { event: "MOVED".to_string(), ..Default::default() }, 0));
+    assert_eq!(server.next_wake_in_ms(0), None);
 }
 
 #[test]
@@ -474,5 +500,102 @@ mod unfired_step_render {
         send(&server, "GO");
         send(&server, "INIT");
         assert_eq!(painted(&send(&server, "NOPE")), ["first"]);
+    }
+}
+
+// Launchpad shape (std-system-stats): a `[runtime]` singleton row, a `[background]` tick guarded on a row field, and the
+// field set by an event a client's request delivers; the tick pass must then fire the tick (EXEC-TICK-5, EXEC-OWNER-1).
+mod guarded_on_a_client_set_field {
+    use super::*;
+
+    fn meter() -> OrbitalSchema {
+        from_json_value(&json!({
+            "name": "App",
+            "typeContractVersion": 1, "orbitals": [{
+                "name": "Board",
+                "entity": { "name": "Run", "persistence": "runtime", "fields": [
+                    { "name": "id", "type": "string" },
+                    { "name": "active", "type": "boolean", "default": false }
+                ] },
+                "traits": [{
+                    "name": "Meter", "linkedEntity": "Run",
+                    "stateMachine": {
+                        "states": [{ "name": "ready", "isInitial": true }],
+                        "events": [{ "key": "STATS_START", "name": "STATS_START" }],
+                        "transitions": [{ "from": "ready", "to": "ready", "event": "STATS_START", "effects": [["set", "@entity.active", true]] }]
+                    },
+                    "ticks": [{ "name": "sampleDue", "interval": 10, "runsInBackground": true, "guard": "@entity.active", "effects": [["emit", "STATS_SAMPLE", {}]] }],
+                    "emits": [{ "event": "STATS_SAMPLE" }]
+                }],
+                "pages": [{ "name": "Machine", "path": "", "protocol": "boot", "traits": [{ "ref": "Meter" }] }]
+            }]
+        }))
+        .unwrap()
+    }
+
+    fn drive_rows(server: &EmbeddedServer, request: EventRequest) -> EventResponse {
+        let mut progress = server.start("Board", request).unwrap();
+        loop {
+            match progress {
+                ServerProgress::Done(response) => return response,
+                ServerProgress::Await { flight, requests } => {
+                    let replies = requests
+                        .into_iter()
+                        .map(|pending| IoReply {
+                            id: pending.id,
+                            answer: match pending.request {
+                                IoRequest::ListRows { .. } => IoAnswer::Rows(Ok(Vec::new())),
+                                other => panic!("the fixture asks for {other:?}"),
+                            },
+                        })
+                        .collect();
+                    progress = server.resume(flight, replies).unwrap();
+                }
+                ServerProgress::Queued { ticket } => panic!("queued {ticket}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_boot_traits_background_tick_sees_the_field_a_viewers_delivery_from_another_trait_set() {
+        let server = EmbeddedServer::new(meter()).unwrap();
+        drive_rows(&server, super::mount_request("tab-1", "Meter"));
+        let started = EventRequest {
+            event: "STATS_START".to_string(),
+            target_trait: Some("Meter".to_string()),
+            client_id: Some("tab-1".to_string()),
+            delivery: Some(from_json_value(&json!({ "event": "STATS_START", "source": { "trait": "Home" } })).unwrap()),
+            ..Default::default()
+        };
+        drive_rows(&server, started);
+        assert!(server.tick_pass(0).is_empty(), "the first pass only captures the phase");
+        let fired = server.tick_pass(10);
+        assert!(fired.values().flatten().any(|f| f.trait_name == "Meter"), "{fired:?}");
+        assert_eq!(emitted(&drive_rows(&server, EventRequest {
+            event: tick_event_key("sampleDue"),
+            run_tick: Some(RunTick { trait_name: "Meter".to_string(), tick: "sampleDue".to_string() }),
+            target_trait: Some("Meter".to_string()),
+            ..Default::default()
+        })), ["STATS_SAMPLE"], "the tick sees the field the client's event set");
+    }
+
+    #[test]
+    fn control_a_program_owned_background_tick_sees_the_field_a_program_dispatch_set() {
+        let server = EmbeddedServer::new(meter()).unwrap();
+        let started = EventRequest {
+            event: "STATS_START".to_string(),
+            target_trait: Some("Meter".to_string()),
+            ..Default::default()
+        };
+        drive_rows(&server, started);
+        assert!(server.tick_pass(0).is_empty(), "the first pass only captures the phase");
+        let fired = server.tick_pass(10);
+        assert!(fired.values().flatten().any(|f| f.trait_name == "Meter"), "{fired:?}");
+        assert_eq!(emitted(&drive_rows(&server, EventRequest {
+            event: tick_event_key("sampleDue"),
+            run_tick: Some(RunTick { trait_name: "Meter".to_string(), tick: "sampleDue".to_string() }),
+            target_trait: Some("Meter".to_string()),
+            ..Default::default()
+        })), ["STATS_SAMPLE"], "the tick sees the field the client's event set");
     }
 }

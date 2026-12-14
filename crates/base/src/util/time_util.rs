@@ -22,6 +22,7 @@ static INSTALLED_CLOCK: std::sync::OnceLock<fn() -> i64> = std::sync::OnceLock::
 /// Nanoseconds on the process's monotonic clock, from its first reading: `os/clock-monotonic` and the cost meter
 /// read the same clock.
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+#[allow(clippy::disallowed_methods)]
 pub fn monotonic_ns() -> u64 {
     static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let origin = *ORIGIN.get_or_init(std::time::Instant::now);
@@ -34,6 +35,7 @@ pub fn install_clock(clock: fn() -> i64) {
 }
 
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+#[allow(clippy::disallowed_methods)]
 pub fn now_millis() -> i64 {
     match INSTALLED_CLOCK.get() {
         Some(clock) => clock(),

@@ -281,11 +281,11 @@ const RETIRED_TRAIT_KEYS: &[(&str, &str)] = &[
     ),
     (
         "category",
-        "retired with P-009; declare `dispatch` (`\"client\"` or `\"optimistic\"`) where the trait runs client-side, otherwise delete the key (a trait without `dispatch` is server-awaited)",
+        "retired with P-009; declare `dispatch` (`\"client\"`) where the trait runs client-side, otherwise delete the key (a trait without `dispatch` is server-awaited)",
     ),
     (
         "scope",
-        "retired when `TraitScope` became `TraitDispatch`; declare `dispatch` (`\"client\"` or `\"optimistic\"`) where the trait runs client-side, otherwise delete the key",
+        "retired when `TraitScope` became `TraitDispatch`; declare `dispatch` (`\"client\"`) where the trait runs client-side, otherwise delete the key",
     ),
 ];
 
@@ -539,7 +539,7 @@ pub struct TraitDefinition {
     #[serde(rename = "dataEntities", skip_serializing_if = "Option::is_none")]
     pub data_entities: Option<Vec<EntityDefinition>>,
 
-    /// Declared dispatch mode (`[client]` / `[optimistic]` in the `.lolo` trait
+    /// Declared dispatch mode (`[client]` in the `.lolo` trait
     /// header). Absent = server: transitions await the server round trip.
     /// Nothing about dispatch is inferred from effects or entity residence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -605,7 +605,51 @@ impl TraitDefinition {
     }
 }
 
+/// Who a trait's steps run as, stated by the trait's `stepOwner` config knob (EXEC-OWNER-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepOwner {
+    /// Each session steps its own instance as that viewer.
+    Viewer,
+    /// One program-wide instance stepped by the program session.
+    Program,
+    /// Each row is its own owner.
+    Row,
+}
+
+impl StepOwner {
+    /// The config key that states the owner.
+    pub const KNOB: &'static str = "stepOwner";
+
+    /// The knob's spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StepOwner::Viewer => "viewer",
+            StepOwner::Program => "program",
+            StepOwner::Row => "row",
+        }
+    }
+
+    /// The owner a knob value names; `None` for any other text (validate rejects it by the knob's declared type).
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "viewer" => Some(StepOwner::Viewer),
+            "program" => Some(StepOwner::Program),
+            "row" => Some(StepOwner::Row),
+            _ => None,
+        }
+    }
+}
+
 impl TraitDefinition {
+    /// The owner this trait's `stepOwner` knob states (its default, which a call site's `config` has replaced);
+    /// `None` when the trait declares no such knob, so the mount rule decides (EXEC-OWNER-1).
+    pub fn declared_step_owner(&self) -> Option<StepOwner> {
+        match self.config.as_ref()?.get(StepOwner::KNOB)?.default.as_ref()? {
+            SExpression::String(text) => StepOwner::parse(text.as_str()),
+            _ => None,
+        }
+    }
+
     /// Whether a browser's clock fires `tick` (EXEC-TICK-3): every tick but a `[background]` one of a trait the server
     /// runs. A `[client]` trait's rows live only in the browser, so its `[background]` ticks have no other host.
     pub fn browser_fires(&self, tick: &TickDefinition) -> bool {
@@ -686,6 +730,19 @@ impl TraitDefinition {
     /// logic touches, not which entity they belong to — a caller matches the
     /// result against a specific `EntityDefinition`.
     pub fn referenced_entity_field_names(&self) -> HashSet<String> {
+        let (referenced, set_fields) = self.entity_field_refs();
+        let mut out: HashSet<String> = referenced.into_keys().collect();
+        out.extend(set_fields);
+        out
+    }
+
+    /// The entity field NAMES this trait's own body writes with `set @entity.<field>`: the setter half of
+    /// [`Self::referenced_entity_field_names`]'s one walk.
+    pub fn set_entity_field_names(&self) -> HashSet<String> {
+        self.entity_field_refs().1
+    }
+
+    fn entity_field_refs(&self) -> (HashMap<String, String>, HashSet<String>) {
         let mut referenced: HashMap<String, String> = HashMap::new();
         let mut set_fields: HashSet<String> = HashSet::new();
         for transition in &self.state_machine.transitions {
@@ -719,9 +776,7 @@ impl TraitDefinition {
                 }
             }
         }
-        let mut out: HashSet<String> = referenced.into_keys().collect();
-        out.extend(set_fields);
-        out
+        (referenced, set_fields)
     }
 }
 
@@ -752,15 +807,31 @@ pub struct SourceDeclarationMetadata {
 
 /// Declared dispatch mode of a trait. Absent on the trait = server; `Server`
 /// is the explicit spelling, so a call site can override an atom's mode.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum DispatchMode {
     /// Transitions run client-side with no server round trip.
     Client,
-    /// Transitions commit locally, then post to the server and fold its reply.
-    Optimistic,
-    /// Transitions await the server round trip (`[server]`).
+    /// Transitions run on the server; the browser only paints frames (`[server]`).
     Server,
+}
+
+impl<'de> Deserialize<'de> for DispatchMode {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error;
+        let word = String::deserialize(deserializer)?;
+        match word.as_str() {
+            "client" => Ok(DispatchMode::Client),
+            "server" => Ok(DispatchMode::Server),
+            "optimistic" => Err(D::Error::custom(
+                "`[optimistic]` retired (P-071): write `[client]` for browser-only state, or nothing for a server trait painted by frames",
+            )),
+            other => Err(D::Error::unknown_variant(other, &["client", "server"])),
+        }
+    }
 }
 
 /// Configuration field definition

@@ -396,6 +396,10 @@ pub(super) fn net_need(
         let (Some(name), Some(port)) = (name, literal_port(args, port, deferred)?) else {
             return Ok(Vec::new());
         };
+        // An empty host names no address (a client's off value); no grant can cover it.
+        if name.is_empty() {
+            return Ok(Vec::new());
+        }
         return Ok(vec![OsRequirement::Net { host: name.to_string(), port, kinds: kinds.to_vec() }]);
     }
     let host_part = match host_anchor {
@@ -742,7 +746,9 @@ pub(super) fn kv_need(args: &[SExpression], store: usize, mode: KvMode, deferred
 
 /// The grants a call may use without requiring them: `sys self-signal` and `sys process-signal` for a call whose
 /// operator-table `self-signal` need has a pid that is not a literal number (a pid held in data may be the program's
-/// own, or a process it did not spawn, which a literal cannot be told to be); and every GPU command kind for a
+/// own, or a process it did not spawn, which a literal cannot be told to be); `create` on the target of a write the
+/// host routes through `write_target` (`os/write-file`, `os/append-file`, the destination of `os/copy`), which asks for
+/// `create` only when the target is missing; `create` on each ancestor of a recursive `os/mkdir` target; and every GPU command kind for a
 /// `gpu/submit` whose command list is not written out as command objects (it is built from data). Read by the unused-grant analysis only; a requirement is never derived from it.
 pub fn os_possible_uses(op: OsOp, args: &[SExpression]) -> Vec<OsRequirement> {
     let Ok(needs) = super::try_os_grant_needs(op) else {
@@ -760,9 +766,44 @@ pub fn os_possible_uses(op: OsOp, args: &[SExpression]) -> Vec<OsRequirement> {
                 OsRequirement::Gpu { kind: GpuKind::Render },
                 OsRequirement::Gpu { kind: GpuKind::Readback },
             ],
+            OsGrantNeed::Mem { access: MemKind::Create, capacity: Some(at), .. } if !matches!(args.get(*at), Some(SExpression::Number(_))) => {
+                vec![OsRequirement::Mem { kind: MemKind::Create, capacity: None }]
+            }
+            OsGrantNeed::Fs { access: FsMode::Write, path }
+                if matches!(op, OsOp::WriteFile | OsOp::AppendFile | OsOp::Copy) && (op != OsOp::Copy || *path == 1) =>
+            {
+                fs_need(args, *path, FsMode::Create, &|_| false).unwrap_or_default()
+            }
+            OsGrantNeed::Fs { access: FsMode::Create, path }
+                if op == OsOp::Mkdir && !matches!(args.get(1), None | Some(SExpression::Bool(false))) =>
+            {
+                mkdir_ancestor_uses(args, *path)
+            }
             _ => Vec::new(),
         })
         .collect()
+}
+
+/// A recursive `os/mkdir` checks `create` on every missing ancestor of its target when it runs, so each ancestor of a
+/// target known before the call is a possible use. A computed target is a tree the tree analysis already reaches.
+fn mkdir_ancestor_uses(args: &[SExpression], path: usize) -> Vec<OsRequirement> {
+    let Ok(Some(target)) = fs_target(args, path, &|_| false) else {
+        return Vec::new();
+    };
+    let ancestors = |p: &str| -> Vec<String> {
+        let parts: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
+        let lead = if p.starts_with('/') { "/" } else { "" };
+        (1..parts.len()).map(|n| format!("{lead}{}", parts[..n].join("/"))).collect()
+    };
+    match target {
+        FsTarget::Exact(p) => ancestors(&p).into_iter().map(|path| OsRequirement::Fs { path, mode: FsMode::Create }).collect(),
+        FsTarget::AnchoredExact(anchor, p) => std::iter::once(String::new())
+            .filter(|_| !p.is_empty())
+            .chain(ancestors(&p))
+            .map(|path| OsRequirement::FsAnchored { anchor: anchor.clone(), path, mode: FsMode::Create })
+            .collect(),
+        FsTarget::Tree(_) | FsTarget::AnchoredTree(..) => Vec::new(),
+    }
 }
 
 /// A command list written out as command objects; a call (`array/concat`, `array/map`, a binding) builds one from data.

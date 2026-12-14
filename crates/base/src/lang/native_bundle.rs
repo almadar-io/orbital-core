@@ -61,12 +61,13 @@ pub struct BundledFile {
 }
 
 impl BundledFiles {
-    /// The font files of the themes `program` paints ([`crate::theme::painted_themes`]), at `fonts/<n>`.
-    pub fn theme_fonts(program: &crate::schema::OrbitalSchema) -> Self {
-        let files = crate::theme::theme_font_files(&crate::theme::painted_themes(program))
-            .into_iter()
+    /// The font files a compiled themes sheet names (`ThemeSheet::files`), at `fonts/<n>`; an empty entry names no file.
+    pub fn from_theme_files(files: &[String]) -> Self {
+        let files = files
+            .iter()
+            .filter(|url| !url.is_empty())
             .enumerate()
-            .map(|(index, url)| BundledFile { url, path: format!("fonts/{index}") })
+            .map(|(index, url)| BundledFile { url: url.clone(), path: format!("fonts/{index}") })
             .collect();
         Self { files }
     }
@@ -154,23 +155,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_programs_theme_fonts_are_listed_once_each_at_their_own_path() {
-        let program = |theme: serde_json::Value| -> crate::schema::OrbitalSchema {
-            crate::json_value::from_json_value(&serde_json::json!({
-                "name": "App", "typeContractVersion": 1, "theme": theme,
-                "orbitals": [{"name": "Home", "entity": {"name": "Row", "fields": [{"name": "id", "type": "string"}]}, "traits": [], "pages": []}]
-            }))
-            .unwrap()
-        };
-        let inline = program(serde_json::json!({
-            "name": "bundle-test",
-            "tokens": { "typeScale": {
-                "displayFile": "https://fonts.test/Display.ttf",
-                "bodyFile": "https://fonts.test/Body.ttf",
-                "monoFile": "https://fonts.test/Body.ttf"
-            } }
-        }));
-        let bundled = BundledFiles::theme_fonts(&inline);
+    fn a_sheets_font_files_are_listed_once_each_at_their_own_path() {
+        let bundled = BundledFiles::from_theme_files(&[
+            "https://fonts.test/Body.ttf".to_string(),
+            String::new(),
+            "https://fonts.test/Display.ttf".to_string(),
+        ]);
         assert_eq!(
             bundled.files,
             [
@@ -180,8 +170,7 @@ mod tests {
         );
         let text = serde_json::to_string(&bundled).unwrap();
         assert_eq!(crate::json_value::from_json_str::<BundledFiles>(&text).unwrap(), bundled);
-        let plain = program(serde_json::json!({ "name": "bundle-plain", "tokens": {} }));
-        assert!(BundledFiles::theme_fonts(&plain).files.is_empty(), "control: a theme naming no file bundles none");
+        assert!(BundledFiles::from_theme_files(&[]).files.is_empty(), "control: a sheet naming no file bundles none");
     }
 
     fn bundle(root: &Path, feature_set: &str, body: &[u8]) -> PathBuf {

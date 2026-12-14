@@ -6,7 +6,7 @@ use orbital_core_runtime::kernel::RuntimeKernel;
 use serde_json::json;
 use {orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::value::Value};
 
-fn kernel(loader_mode: &str) -> RuntimeKernel {
+fn kernel(loader_mode: &str) -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1,
@@ -35,13 +35,13 @@ fn kernel(loader_mode: &str) -> RuntimeKernel {
 
 #[test]
 fn g_cross_732_a_client_step_a_server_trait_of_an_unloaded_lazy_page_hears_is_left_as_a_leg() {
-    let d = kernel("persistedAwaited").dispatch_with_server_leg("Clients", "Files", None, "LOAD", Value::Null, Some("c1")).unwrap();
+    let d = kernel("persistedAwaited").program_turn().dispatch_with_server_leg("Clients", "Files", None, "LOAD", Value::Null, Some("c1")).unwrap();
     assert_eq!(d.server_legs.len(), 1, "{:?}", d.server_legs);
     assert_eq!(d.server_legs[0].target_trait.as_deref(), Some("Files"));
 }
 
 #[test]
 fn control_a_client_step_only_a_client_trait_of_a_lazy_page_hears_posts_nothing() {
-    let d = kernel("hybridClientOnly").dispatch_with_server_leg("Clients", "Files", None, "LOAD", Value::Null, Some("c1")).unwrap();
+    let d = kernel("hybridClientOnly").program_turn().dispatch_with_server_leg("Clients", "Files", None, "LOAD", Value::Null, Some("c1")).unwrap();
     assert!(d.server_legs.is_empty(), "{:?}", d.server_legs);
 }

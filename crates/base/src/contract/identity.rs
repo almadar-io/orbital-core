@@ -10,6 +10,7 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
+use crate::schema::types::{OrbitalSchema, TraitReference};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -65,6 +66,99 @@ pub fn id_kind_of(value: &str) -> Option<IdKind> {
 /// Whether `value` is a well-formed id of `kind`.
 pub fn is_id_of_kind(value: &str, kind: IdKind) -> bool {
     id_kind_of(value) == Some(kind)
+}
+
+/// An id string without the prefix its kind requires.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MalformedId {
+    pub kind: IdKind,
+    pub value: String,
+}
+
+impl core::fmt::Display for MalformedId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "malformed id `{}`: expected `{}` followed by a body", self.value, self.kind.prefix())
+    }
+}
+
+macro_rules! checked_id {
+    ($(#[$doc:meta])* $name:ident, $kind:expr) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(try_from = "String", into = "String")]
+        #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+        pub struct $name(String);
+
+        impl TryFrom<String> for $name {
+            type Error = MalformedId;
+            fn try_from(value: String) -> Result<Self, MalformedId> {
+                if is_id_of_kind(&value, $kind) {
+                    Ok(Self(value))
+                } else {
+                    Err(MalformedId { kind: $kind, value })
+                }
+            }
+        }
+
+        impl TryFrom<&str> for $name {
+            type Error = MalformedId;
+            fn try_from(value: &str) -> Result<Self, MalformedId> {
+                Self::try_from(value.to_string())
+            }
+        }
+
+        impl core::ops::Deref for $name {
+            type Target = str;
+            fn deref(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl From<$name> for String {
+            fn from(id: $name) -> String {
+                id.0
+            }
+        }
+    };
+}
+
+checked_id!(
+    /// An `orb_` id.
+    OrbitalId, IdKind::Orbital
+);
+checked_id!(
+    /// A `trt_` id.
+    TraitId, IdKind::Trait
+);
+checked_id!(
+    /// An `evt_` id.
+    EventId, IdKind::Event
+);
+
+/// Every orbital, inline trait and emit-contract id of `schema` that lacks its kind's prefix, with where it sits:
+/// the ids the kernel stamps onto the events it emits.
+pub fn schema_id_faults(schema: &OrbitalSchema) -> Vec<(String, MalformedId)> {
+    let mut faults = Vec::new();
+    let mut check = |id: Option<&String>, kind: IdKind, path: String| {
+        if let Some(value) = id {
+            if !is_id_of_kind(value, kind) {
+                faults.push((path, MalformedId { kind, value: value.clone() }));
+            }
+        }
+    };
+    for orbital in &schema.orbitals {
+        check(orbital.id.as_ref(), IdKind::Orbital, orbital.name.clone());
+        for reference in &orbital.traits {
+            let TraitReference::Inline(def) = reference else {
+                continue;
+            };
+            check(def.id.as_ref(), IdKind::Trait, format!("{}.{}", orbital.name, def.name));
+            for emit in def.emits.iter().flatten() {
+                check(emit.event_id.as_ref(), IdKind::Event, format!("{}.{}.emits.{}", orbital.name, def.name, emit.event));
+            }
+        }
+    }
+    faults
 }
 
 /// Ledger row owner: which package (or the workspace) minted the node.
@@ -238,9 +332,16 @@ pub fn process_seed() -> u64 {
 /// (the clock via `crate::time_util`, never `getrandom`).
 pub fn std_entropy() -> impl FnMut(usize) -> Vec<u8> {
     use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    static THREADS: AtomicU64 = AtomicU64::new(0);
+    crate::kernel_local! {
+        static LOCAL: (u64, std::cell::Cell<u64>) = (THREADS.fetch_add(1, Ordering::Relaxed), std::cell::Cell::new(0));
+    }
     move |n| {
-        let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let counter = LOCAL.with(|(thread, next)| {
+            let c = next.get();
+            next.set(c.wrapping_add(1));
+            (thread << 40) | (c & ((1 << 40) - 1))
+        });
         seeded_entropy(
             process_seed(),
             crate::time_util::now_millis() as u64,
@@ -315,6 +416,23 @@ fn hashed_id(kind: IdKind, data: &[u8]) -> String {
 mod tests {
     use super::*;
     use crate::json_value::from_json_str;
+
+    #[test]
+    fn a_checked_id_refuses_a_malformed_prefix_and_round_trips() {
+        assert!(from_json_str::<EventId>("\"evt_PING\"").is_ok());
+        for bad in ["\"ev-rung\"", "\"trt_A\"", "\"evt_\"", "\"\""] {
+            assert!(from_json_str::<EventId>(bad).is_err(), "{bad}");
+        }
+        assert!(from_json_str::<OrbitalId>("\"orb-door\"").is_err());
+        assert!(from_json_str::<TraitId>("\"child-1\"").is_err());
+        let id = from_json_str::<TraitId>("\"trt_A\"").unwrap();
+        assert_eq!(serde_json::to_string(&id).unwrap(), "\"trt_A\"");
+        let source: Result<crate::bus_event::BusEventSource, _> = from_json_str("{\"orbitalId\":\"nope\"}");
+        assert!(source.is_err(), "a bus source with a malformed id is refused");
+        let source: crate::bus_event::BusEventSource =
+            from_json_str("{\"orbitalId\":\"orb_A\",\"traitId\":\"trt_A\",\"eventId\":\"evt_A\"}").unwrap();
+        assert_eq!(source.event_id.as_deref(), Some("evt_A"));
+    }
 
     fn seq_entropy() -> impl FnMut(usize) -> Vec<u8> {
         let mut ctr: u64 = 0;

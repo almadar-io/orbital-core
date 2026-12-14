@@ -63,13 +63,117 @@ pub type TriggerCallback = Arc<dyn Fn(&str, &str, Value) + Send + Sync>;
 
 use std::sync::Arc;
 
-/// Manager for cross-orbital event listeners.
+impl ListenerInfo {
+    /// The listener `listen` declares on `trait_name` of `orbital`.
+    fn declared(trait_name: &str, orbital: &str, listen: &ListenDefinition, subscription_id: SubscriptionId) -> Self {
+        let (event_pattern, source) = match &listen.source {
+            Some(source) => (listen.event.clone(), Some(source.clone())),
+            None => orbital_core_base::schema::types::split_event_address(&listen.event),
+        };
+        let triggers = listen.triggers.clone().unwrap_or_else(|| event_pattern.clone());
+        Self {
+            event_pattern,
+            trait_name: trait_name.to_string(),
+            orbital: orbital.to_string(),
+            triggers,
+            source,
+            payload_mapping: listen.payload_mapping.clone().map(Arc::new),
+            guard: listen.guard.clone().map(Arc::new),
+            key: listen.key.clone().map(Arc::new),
+            subscription_id,
+        }
+    }
+}
+
+/// A program's cross-orbital listeners by trait, and the trait names in first-registration order: fan-out follows
+/// declaration order on every path. Program data: the registered program holds it (P-058 W15).
+#[derive(Debug, Clone, Default)]
+pub struct ListenerTable {
+    listeners: HashMap<String, Vec<ListenerInfo>>,
+    order: Vec<String>,
+}
+
+impl ListenerTable {
+    fn add(&mut self, info: ListenerInfo) {
+        if !self.order.contains(&info.trait_name) {
+            self.order.push(info.trait_name.clone());
+        }
+        self.listeners.entry(info.trait_name.clone()).or_default().push(info);
+    }
+
+    /// Add the listener `listen` declares on `trait_name` of `orbital`.
+    pub fn register(&mut self, trait_name: &str, orbital: &str, listen: &ListenDefinition) {
+        self.add(ListenerInfo::declared(trait_name, orbital, listen, SubscriptionId(0)));
+    }
+
+    fn remove(&mut self, trait_name: &str) -> Option<Vec<ListenerInfo>> {
+        self.order.retain(|name| name != trait_name);
+        self.listeners.remove(trait_name)
+    }
+
+    /// The listeners of `trait_name`.
+    pub fn of(&self, trait_name: &str) -> Vec<ListenerInfo> {
+        self.listeners.get(trait_name).cloned().unwrap_or_default()
+    }
+
+    /// Every listener by trait.
+    pub fn all(&self) -> &HashMap<String, Vec<ListenerInfo>> {
+        &self.listeners
+    }
+
+    /// Every listener that reacts to `event` emitted by `source`, in declaration order: its `event_pattern` matches
+    /// `event` and its source scope matches `source`.
+    pub fn matching(&self, event: &str, source: &BusEventSource) -> Vec<ListenerInfo> {
+        self.order
+            .iter()
+            .filter_map(|name| self.listeners.get(name))
+            .flatten()
+            .filter(|l| l.event_pattern == event && l.matches_source(source))
+            .cloned()
+            .collect()
+    }
+
+    /// The distinct `per` clauses of `trait_name`'s listeners that trigger `event`.
+    pub fn row_keys_for(&self, trait_name: &str, event: &str) -> Vec<Arc<SExpression>> {
+        let mut keys: Vec<Arc<SExpression>> = Vec::new();
+        if let Some(ls) = self.listeners.get(trait_name) {
+            for key in ls.iter().filter(|l| l.triggers == event).filter_map(|l| l.key.clone()) {
+                if !keys.iter().any(|k| **k == *key) {
+                    keys.push(key);
+                }
+            }
+        }
+        keys
+    }
+
+    /// Whether some listener of `trait_name` carries a `per` clause: its rows are addressed by key.
+    pub fn is_keyed(&self, trait_name: &str) -> bool {
+        self.listeners.get(trait_name).is_some_and(|ls| ls.iter().any(|l| l.key.is_some()))
+    }
+
+    /// The trait names in first-registration order.
+    pub fn order(&self) -> &[String] {
+        &self.order
+    }
+
+    /// Put the registered traits in `order`'s order, those it does not name after them in their own order.
+    pub fn follow_order(&mut self, order: &[String]) {
+        let mut next: Vec<String> = order.iter().filter(|n| self.order.contains(n)).cloned().collect();
+        let rest: Vec<String> = self.order.iter().filter(|n| !next.contains(n)).cloned().collect();
+        next.extend(rest);
+        self.order = next;
+    }
+
+    /// The total count of registered listeners.
+    pub fn count(&self) -> usize {
+        self.listeners.values().map(Vec::len).sum()
+    }
+}
+
+/// A [`ListenerTable`] of its own, each listener also subscribed on an event bus when a trigger callback is set.
 pub struct ListenerManager {
     event_bus: SharedEventBus,
-    /// Program data, shared copy-on-write with every fork ([`Self::share_from`]): a registration on one copies it first.
-    listeners: RwLock<Arc<HashMap<String, Vec<ListenerInfo>>>>,
-    /// Trait names in first-registration order: fan-out follows declaration order on every path.
-    order: RwLock<Arc<Vec<String>>>,
+    table: RwLock<Arc<ListenerTable>>,
     trigger_callback: Option<TriggerCallback>,
 }
 
@@ -77,7 +181,7 @@ impl std::fmt::Debug for ListenerManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ListenerManager")
             .field("event_bus", &self.event_bus)
-            .field("listeners", &self.listeners)
+            .field("table", &self.table)
             .field("listener_count", &self.listener_count())
             .finish()
     }
@@ -88,8 +192,7 @@ impl ListenerManager {
     pub fn new(event_bus: SharedEventBus) -> Self {
         Self {
             event_bus,
-            listeners: RwLock::new(Arc::default()),
-            order: RwLock::new(Arc::default()),
+            table: RwLock::new(Arc::default()),
             trigger_callback: None,
         }
     }
@@ -107,84 +210,41 @@ impl ListenerManager {
         orbital: &str,
         listen: &ListenDefinition,
     ) -> Result<SubscriptionId, String> {
-        let (event_pattern, source) = match &listen.source {
-            Some(source) => (listen.event.clone(), Some(source.clone())),
-            None => orbital_core_base::schema::types::split_event_address(&listen.event),
-        };
-        let triggers = listen
-            .triggers
-            .clone()
-            .unwrap_or_else(|| event_pattern.clone());
-        let payload_mapping = listen.payload_mapping.clone().map(Arc::new);
-        let guard = listen.guard.clone().map(Arc::new);
-        let info_mapping = payload_mapping.clone();
-        let info_guard = guard.clone();
-        let trait_name_owned = trait_name.to_string();
-
-        let trigger_callback = self.trigger_callback.clone();
-        let triggers_clone = triggers.clone();
-        let trait_name_clone = trait_name_owned.clone();
-
-        let subscription_id = match trigger_callback {
-            None => SubscriptionId(0),
-            Some(trigger_callback) => self.event_bus.on(&event_pattern, move |event| {
-            let evaluator = Evaluator::new();
-            let ctx = BindingContextBuilder::new()
-                .payload(event.payload.clone())
-                .build();
-
-            if let Some(ref guard_expr) = guard {
-                match evaluator.evaluate_guard(guard_expr.as_ref(), &ctx) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        debug!(
-                            event = %event.name,
-                            trait_name = %trait_name_clone,
-                            "Listener guard blocked event"
-                        );
-                        return;
-                    }
-                    Err(_) => return,
-                }
-            }
-
-            let mapped_payload = if let Some(ref mapping) = payload_mapping {
-                let mut mapped = ValueMap::default();
-                for (key, expr) in mapping.as_ref() {
-                    if let Ok(value) = evaluator.evaluate(expr, &ctx) {
-                        mapped.insert(key.to_string().into(), value);
+        let mut info = ListenerInfo::declared(trait_name, orbital, listen, SubscriptionId(0));
+        if let Some(trigger_callback) = self.trigger_callback.clone() {
+            let guard = info.guard.clone();
+            let payload_mapping = info.payload_mapping.clone();
+            let triggers = info.triggers.clone();
+            let trait_name = info.trait_name.clone();
+            info.subscription_id = self.event_bus.on(&info.event_pattern, move |event| {
+                let evaluator = Evaluator::new();
+                let ctx = BindingContextBuilder::new().payload(event.payload.clone()).build();
+                if let Some(ref guard_expr) = guard {
+                    match evaluator.evaluate_guard(guard_expr.as_ref(), &ctx) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            debug!(event = %event.name, trait_name = %trait_name, "Listener guard blocked event");
+                            return;
+                        }
+                        Err(_) => return,
                     }
                 }
-                Value::object(mapped)
-            } else {
-                event.payload.clone()
-            };
-
-            trigger_callback(&trait_name_clone, &triggers_clone, mapped_payload);
-        }),
-        };
-
-        let info = ListenerInfo {
-            event_pattern: event_pattern.clone(),
-            trait_name: trait_name_owned.clone(),
-            orbital: orbital.to_string(),
-            triggers,
-            source,
-            payload_mapping: info_mapping,
-            guard: info_guard,
-            key: listen.key.clone().map(Arc::new),
-            subscription_id,
-        };
-
-        let mut order = self.order.write();
-        if !order.contains(&trait_name_owned) {
-            Arc::make_mut(&mut *order).push(trait_name_owned.clone());
+                let mapped_payload = if let Some(ref mapping) = payload_mapping {
+                    let mut mapped = ValueMap::default();
+                    for (key, expr) in mapping.as_ref() {
+                        if let Ok(value) = evaluator.evaluate(expr, &ctx) {
+                            mapped.insert(key.to_string().into(), value);
+                        }
+                    }
+                    Value::object(mapped)
+                } else {
+                    event.payload.clone()
+                };
+                trigger_callback(&trait_name, &triggers, mapped_payload);
+            });
         }
-        Arc::make_mut(&mut *self.listeners.write())
-            .entry(trait_name_owned)
-            .or_default()
-            .push(info);
-
+        let subscription_id = info.subscription_id;
+        Arc::make_mut(&mut *self.table.write()).add(info);
         Ok(subscription_id)
     }
 
@@ -203,39 +263,26 @@ impl ListenerManager {
 
     /// Unregister all listeners for a trait.
     pub fn unregister_trait(&self, trait_name: &str) -> usize {
-        Arc::make_mut(&mut *self.order.write()).retain(|name| name != trait_name);
-        let mut held = self.listeners.write();
-        if let Some(infos) = Arc::make_mut(&mut *held).remove(trait_name) {
-            let count = infos.len();
-            for info in infos {
-                self.event_bus.off(info.subscription_id);
+        match Arc::make_mut(&mut *self.table.write()).remove(trait_name) {
+            Some(infos) => {
+                let count = infos.len();
+                for info in infos {
+                    self.event_bus.off(info.subscription_id);
+                }
+                count
             }
-            count
-        } else {
-            0
+            None => 0,
         }
     }
 
     /// Get listener info for a trait.
     pub fn get_listeners(&self, trait_name: &str) -> Vec<ListenerInfo> {
-        self.listeners
-            .read()
-            .get(trait_name)
-            .cloned()
-            .unwrap_or_default()
+        self.table.read().of(trait_name)
     }
 
     /// Get all registered listener info.
     pub fn all_listeners(&self) -> HashMap<String, Vec<ListenerInfo>> {
-        HashMap::clone(&self.listeners.read())
-    }
-
-    /// Hold `other`'s listeners as this manager's own, sharing them until either registers more: a fork serves its
-    /// parent's program without building the table again. Only a manager with no trigger callback (no bus subscriptions
-    /// to make) shares.
-    pub fn share_from(&self, other: &ListenerManager) {
-        *self.listeners.write() = Arc::clone(&other.listeners.read());
-        *self.order.write() = Arc::clone(&other.order.read());
+        self.table.read().all().clone()
     }
 
     /// Whether this manager subscribes its listeners to the event bus.
@@ -243,59 +290,29 @@ impl ListenerManager {
         self.trigger_callback.is_some()
     }
 
-    /// Every listener that reacts to `event` emitted by `source_trait` — i.e. the
-    /// listener's `event_pattern` matches `event` AND its source-scope matches
-    /// `source_trait`. This is the synchronous fan-out query the kernel's cascade
-    /// dispatch uses (the bus-subscription path needs a `trigger_callback`, which
-    /// the wrapping client/server don't set).
+    /// Every listener that reacts to `event` emitted by `source_trait`, in declaration order ([`ListenerTable::matching`]).
     pub fn matching(&self, event: &str, source: &BusEventSource) -> Vec<ListenerInfo> {
-        let listeners = self.listeners.read();
-        self.order
-            .read()
-            .iter()
-            .filter_map(|name| listeners.get(name))
-            .flatten()
-            .filter(|l| l.event_pattern == event && l.matches_source(source))
-            .cloned()
-            .collect()
+        self.table.read().matching(event, source)
     }
 
     /// The distinct `per` clauses of `trait_name`'s listeners that trigger `event`.
     pub fn row_keys_for(&self, trait_name: &str, event: &str) -> Vec<Arc<SExpression>> {
-        let mut keys: Vec<Arc<SExpression>> = Vec::new();
-        if let Some(ls) = self.listeners.read().get(trait_name) {
-            for key in ls.iter().filter(|l| l.triggers == event).filter_map(|l| l.key.clone()) {
-                if !keys.iter().any(|k| **k == *key) {
-                    keys.push(key);
-                }
-            }
-        }
-        keys
+        self.table.read().row_keys_for(trait_name, event)
     }
 
     /// Whether some listener of `trait_name` carries a `per` clause: its rows are addressed by key.
     pub fn is_keyed(&self, trait_name: &str) -> bool {
-        self.listeners.read().get(trait_name).is_some_and(|ls| ls.iter().any(|l| l.key.is_some()))
+        self.table.read().is_keyed(trait_name)
     }
 
     /// The trait names in first-registration order.
     pub fn order(&self) -> Vec<String> {
-        Vec::clone(&self.order.read())
-    }
-
-    /// Put the registered traits in `order`'s order, those it does not name after them in their own order: a fork's fan-out
-    /// follows its parent's however its registrations were made.
-    pub fn follow_order(&self, order: &[String]) {
-        let mut mine = self.order.write();
-        let mut next: Vec<String> = order.iter().filter(|n| mine.contains(n)).cloned().collect();
-        let rest: Vec<String> = mine.iter().filter(|n| !next.contains(n)).cloned().collect();
-        next.extend(rest);
-        *mine = Arc::new(next);
+        self.table.read().order().to_vec()
     }
 
     /// Get the total count of registered listeners.
     pub fn listener_count(&self) -> usize {
-        self.listeners.read().values().map(|v| v.len()).sum()
+        self.table.read().count()
     }
 }
 
@@ -336,6 +353,52 @@ mod tests {
         assert_eq!(listeners.len(), 1);
         assert_eq!(listeners[0].event_pattern, "USER_REGISTERED");
         assert_eq!(listeners[0].triggers, "CREATE_PROFILE");
+    }
+
+    fn plain_listen() -> ListenDefinition {
+        ListenDefinition {
+            event: "X".to_string(),
+            triggers: Some("GOT".to_string()),
+            scope: None,
+            description: None,
+            synonyms: None,
+            tier: None,
+            payload_mapping: None,
+            source: None,
+            guard: None,
+            key: None,
+            event_id: None,
+            triggers_id: None,
+        }
+    }
+
+    // G-ORBITAL-CORE-248: registering and fanning out on one table take one lock, so neither can wait on the other.
+    #[test]
+    fn registering_listeners_while_another_thread_fans_out_neither_deadlocks_nor_loses_a_listener() {
+        let manager = ListenerManager::new(shared_bus());
+        let listen = plain_listen();
+        std::thread::scope(|scope| {
+            let registrar = scope.spawn(|| {
+                for n in 0..200 {
+                    manager.register(&format!("T{n}"), "Orb", &listen).unwrap();
+                }
+            });
+            let reader = scope.spawn(|| {
+                for _ in 0..200 {
+                    manager.matching("X", &BusEventSource::from_trait("Src"));
+                }
+            });
+            registrar.join().unwrap();
+            reader.join().unwrap();
+        });
+        assert_eq!(manager.matching("X", &BusEventSource::from_trait("Src")).len(), 200);
+    }
+
+    #[test]
+    fn control_a_lone_register_then_fan_out_sees_the_listener() {
+        let manager = ListenerManager::new(shared_bus());
+        manager.register("T0", "Orb", &plain_listen()).unwrap();
+        assert_eq!(manager.matching("X", &BusEventSource::from_trait("Src")).len(), 1);
     }
 
     /// Fan-out order is declaration order (Runtime Spec Clause 5.5: the log is canonical across runtimes).

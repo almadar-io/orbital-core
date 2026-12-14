@@ -71,15 +71,6 @@ fn the_entity_argument_table_matches_the_registry_positions() {
 }
 
 #[test]
-fn a_stream_runs_on_the_server_even_for_a_browser_stored_entity() {
-    let r = residence();
-    let table = orbital_core_base::language::registry::get_operator("fetch-stream").expect("fetch-stream");
-    assert_eq!((table.runs_on.as_deref(), table.entity_arg_position), (Some("server"), None), "its entity parameter names the streamed rows, not its site");
-    assert_eq!(effect_site("fetch-stream", &[sexpr(json!("LocalInvoice"))], &r), RunsOn::Server);
-    assert_eq!(effect_site("fetch", &[sexpr(json!("LocalInvoice"))], &r), RunsOn::Client, "control: fetch follows the entity");
-}
-
-#[test]
 fn a_data_effect_runs_where_its_entity_lives() {
     let r = residence();
     assert_eq!(effect_site("fetch", &[sexpr(json!("LocalInvoice"))], &r), RunsOn::Client);
@@ -134,22 +125,6 @@ fn control_a_trait_on_a_server_entity_fetching_it_awaits_the_server() {
     let e = entity(json!({ "name": "Invoice", "persistence": "persistent", "collection": "invoices", "fields": [] }));
     let t = trait_on("Invoice", None, json!([["fetch", "Invoice", {}]]));
     assert_eq!(t.dispatch_mode(Some(&e), &r), DispatchMode::PersistedAwaited);
-}
-
-#[test]
-fn an_optimistic_trait_on_a_runtime_entity_is_optimistic_and_an_undeclared_one_is_server() {
-    let r = residence();
-    let e = entity(json!({ "name": "Scene", "persistence": "runtime", "fields": [] }));
-    let declared = trait_on("Scene", Some("optimistic"), json!([["fetch", "Invoice", {}]]));
-    let undeclared = trait_on("Scene", None, json!([["fetch", "Invoice", {}]]));
-    assert_eq!(declared.dispatch_mode(Some(&e), &r), DispatchMode::RuntimeOptimistic);
-    assert_eq!(undeclared.dispatch_mode(Some(&e), &r), DispatchMode::PersistedAwaited);
-}
-
-#[test]
-fn an_optimistic_trait_on_a_browser_entity_calling_a_service_is_optimistic() {
-    let t = trait_on("LocalInvoice", Some("optimistic"), json!([["call-service", "test-svc", "run", {}]]));
-    assert_eq!(t.dispatch_mode(Some(&browser_invoice()), &residence()), DispatchMode::RuntimeOptimistic);
 }
 
 fn ir_trait() -> orbital_core_base::ir::OirTrait {

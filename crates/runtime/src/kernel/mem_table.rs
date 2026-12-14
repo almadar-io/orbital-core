@@ -1,7 +1,9 @@
 //! The kernel's `mem/*` memory (EXEC-METAL-1..4): arenas, the blocks allocated in them and the borrows lent over those
 //! blocks, held in one table the kernel answers from. It is safe Rust: every access is a bounds-checked slice and every
-//! size a checked sum. A step works on a staged copy of the table that takes hold when the step commits, so a step that
-//! parks and replays allocates once and handle ids stay deterministic. Handles are sealed values only this module mints.
+//! size a checked sum. A step works on a staged copy of the table and, when it commits, writes back only the entries it
+//! touched, so owner kernels whose steps overlap keep each other's changes. Handle ids come from one counter every kernel
+//! sharing the table mints from; a step that parks hands its ids to its replay, so they stay deterministic. Handles are
+//! sealed values only this module mints.
 
 use super::audio_decode::{self, Pcm};
 use super::*;
@@ -9,14 +11,14 @@ use orbital_core_base::os::OsOp;
 use orbital_core_base::os_grants::{MemKind, OsRequirement};
 use orbital_core_base::sync::Mutex;
 use orbital_core_eval::evaluator::context::KernelMem;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 const ARENA: &str = "Arena";
 const BLOCK: &str = "Block";
 const BORROW: &str = "Borrow";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ArenaKind {
+pub(super) enum ArenaKind {
     Bump,
     Stack,
     Shared,
@@ -161,9 +163,14 @@ fn span(length: usize, offset: u64, count: usize, what: &str) -> Result<std::ops
 struct ArenaEntry {
     kind: ArenaKind,
     capacity: u64,
+    /// The committed bytes handed out.
     used: u64,
+    /// The committed bytes plus those running steps hold, shared by every copy: an allocation is checked against it.
+    reserved: Arc<AtomicU64>,
     /// The dispatch a `stack` arena lives for.
     dispatch: Option<u64>,
+    /// The viewer session whose step minted it, freed with that session; `None` for a program-owned arena.
+    session: Option<Arc<str>>,
     /// The storage of a `shared` arena.
     shared: Option<Arc<SharedArena>>,
     /// Held from another kernel: its committed blocks are reachable here by atomic cell ops and, once frozen, by reads;
@@ -223,13 +230,172 @@ struct BorrowEntry {
     exclusive: bool,
 }
 
-/// Every live arena, block and borrow, with the one monotonic id sequence they are minted from.
+/// A map by handle id a copy shares with its source: the copy holds the source's entries by `Arc` and keeps only its own
+/// changes (an entry it wrote, or a tombstone for one it removed), so copying a table costs the changes, never the entries.
+#[derive(Debug)]
+struct CowMap<V> {
+    base: Arc<BTreeMap<i64, V>>,
+    changes: BTreeMap<i64, Option<V>>,
+    /// A copy: its writes go to `changes` and leave `base` as the source holds it.
+    layered: bool,
+}
+
+impl<V> Default for CowMap<V> {
+    fn default() -> Self {
+        Self { base: Arc::default(), changes: BTreeMap::new(), layered: false }
+    }
+}
+
+impl<V: Clone> Clone for CowMap<V> {
+    fn clone(&self) -> Self {
+        Self { base: Arc::clone(&self.base), changes: self.changes.clone(), layered: true }
+    }
+}
+
+impl<V: Clone> CowMap<V> {
+    fn get(&self, id: &i64) -> Option<&V> {
+        match self.changes.get(id) {
+            Some(change) => change.as_ref(),
+            None => self.base.get(id),
+        }
+    }
+
+    fn contains_key(&self, id: &i64) -> bool {
+        self.get(id).is_some()
+    }
+
+    fn get_mut(&mut self, id: &i64) -> Option<&mut V> {
+        if !self.layered {
+            return Arc::make_mut(&mut self.base).get_mut(id);
+        }
+        if !self.changes.contains_key(id) {
+            let held = self.base.get(id)?.clone();
+            self.changes.insert(*id, Some(held));
+        }
+        self.changes.get_mut(id).and_then(Option::as_mut)
+    }
+
+    fn insert(&mut self, id: i64, value: V) -> Option<V> {
+        if !self.layered {
+            return Arc::make_mut(&mut self.base).insert(id, value);
+        }
+        let before = self.get(&id).cloned();
+        self.changes.insert(id, Some(value));
+        before
+    }
+
+    fn remove(&mut self, id: &i64) -> Option<V> {
+        if !self.layered {
+            return Arc::make_mut(&mut self.base).remove(id);
+        }
+        let before = self.get(id).cloned();
+        if before.is_some() {
+            if self.base.contains_key(id) {
+                self.changes.insert(*id, None);
+            } else {
+                self.changes.remove(id);
+            }
+        }
+        before
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&i64, &V)> {
+        let mut base = self.base.iter().peekable();
+        let mut changes = self.changes.iter().peekable();
+        std::iter::from_fn(move || loop {
+            match (base.peek().map(|(id, _)| **id), changes.peek().map(|(id, _)| **id)) {
+                (None, None) => return None,
+                (Some(_), None) => return base.next(),
+                (Some(b), Some(c)) if b < c => return base.next(),
+                (None, Some(_)) => {
+                    let (id, change) = changes.next()?;
+                    if let Some(value) = change {
+                        return Some((id, value));
+                    }
+                }
+                (Some(b), Some(c)) => {
+                    if b == c {
+                        base.next();
+                    }
+                    let (id, change) = changes.next()?;
+                    if let Some(value) = change {
+                        return Some((id, value));
+                    }
+                }
+            }
+        })
+    }
+
+    /// What this copy changed, without the entries it shared: `Some(value)` written, `None` removed. A copy that is not
+    /// layered changed everything it holds.
+    fn into_changes(self) -> BTreeMap<i64, Option<V>> {
+        if self.layered {
+            return self.changes;
+        }
+        let CowMap { base, .. } = self;
+        Arc::try_unwrap(base).unwrap_or_else(|shared| (*shared).clone()).into_iter().map(|(id, value)| (id, Some(value))).collect()
+    }
+
+    fn values(&self) -> impl Iterator<Item = &V> {
+        self.iter().map(|(_, value)| value)
+    }
+
+    #[cfg(test)]
+    fn keys(&self) -> impl Iterator<Item = &i64> {
+        self.iter().map(|(id, _)| id)
+    }
+
+    fn len(&self) -> usize {
+        let added = self.changes.iter().filter(|(id, change)| change.is_some() && !self.base.contains_key(id)).count();
+        let removed = self.changes.iter().filter(|(id, change)| change.is_none() && self.base.contains_key(id)).count();
+        self.base.len() + added - removed
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&i64, &V) -> bool) {
+        if !self.layered {
+            Arc::make_mut(&mut self.base).retain(|id, value| keep(id, value));
+            return;
+        }
+        let dropped: Vec<i64> = self.iter().filter(|(id, value)| !keep(id, value)).map(|(id, _)| *id).collect();
+        for id in dropped {
+            self.remove(&id);
+        }
+    }
+}
+
+/// Every live arena, block and borrow, with the one monotonic id sequence they are minted from, shared by every copy.
 #[derive(Debug, Clone, Default)]
 pub(super) struct MemTable {
-    arenas: BTreeMap<i64, ArenaEntry>,
-    blocks: BTreeMap<i64, BlockEntry>,
-    borrows: BTreeMap<i64, BorrowEntry>,
-    next_id: i64,
+    arenas: CowMap<ArenaEntry>,
+    blocks: CowMap<BlockEntry>,
+    borrows: CowMap<BorrowEntry>,
+    next_id: Arc<AtomicI64>,
+    /// Set on a step's staged copy only.
+    staging: Option<Staging>,
+}
+
+/// What a step's staged copy did: the ids it minted, in order, and every id it created, changed or removed.
+#[derive(Debug, Clone, Default)]
+struct Staging {
+    touched: BTreeSet<i64>,
+    minted: Vec<i64>,
+    /// Ids an earlier attempt of the step minted and did not commit, minted again first.
+    spare: VecDeque<i64>,
+    /// The bytes the step reserved in each arena, added to the committed count on commit and given back otherwise.
+    reserved: BTreeMap<i64, (Arc<AtomicU64>, u64)>,
+}
+
+impl Staging {
+    fn give_back(&self) {
+        for (counter, bytes) in self.reserved.values() {
+            let _ = counter.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |held| Some(held.saturating_sub(*bytes)));
+        }
+    }
+}
+
+/// Where a bump allocation of `length` at `align` ends when `held` bytes are taken.
+fn bump_end(held: u64, length: u64, align: u64) -> Option<u64> {
+    held.checked_add(align - 1)?.checked_div(align)?.checked_mul(align)?.checked_add(length)
 }
 
 pub(super) fn refuse(kind: OsErrorKind, message: impl Into<String>) -> OsError {
@@ -275,10 +441,77 @@ impl MemTable {
         self.arenas.values().filter(|a| !a.adopted).map(|a| a.used).sum()
     }
 
+    pub(super) fn entry_count(&self) -> usize {
+        self.arenas.len() + self.blocks.len() + self.borrows.len()
+    }
+
     fn mint(&mut self) -> Result<i64, OsError> {
-        let id = self.next_id.checked_add(1).ok_or_else(|| refuse(OsErrorKind::Invalid, "the handle ids are exhausted"))?;
-        self.next_id = id;
+        let id = match self.staging.as_mut().and_then(|staging| staging.spare.pop_front()) {
+            Some(id) => id,
+            None => {
+                let exhausted = || refuse(OsErrorKind::Invalid, "the handle ids are exhausted");
+                let last = self.next_id.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |id| id.checked_add(1)).map_err(|_| exhausted())?;
+                last.checked_add(1).ok_or_else(exhausted)?
+            }
+        };
+        if let Some(staging) = &mut self.staging {
+            staging.minted.push(id);
+            staging.touched.insert(id);
+        }
         Ok(id)
+    }
+
+    fn touch(&mut self, id: i64) {
+        if let Some(staging) = &mut self.staging {
+            staging.touched.insert(id);
+        }
+    }
+
+    /// Take a committed step's staged copy: every entry it touched takes its value or, gone from it, is removed; an
+    /// arena it did not make gains the bytes the step allocated in it instead. An entry it changed that another kernel
+    /// removed meanwhile stays removed, and nothing is kept whose arena or block is gone.
+    fn apply(&mut self, staged: MemTable, staging: &Staging) {
+        let created: BTreeSet<i64> = staging.minted.iter().copied().collect();
+        let MemTable { arenas, blocks, borrows, .. } = staged;
+        let (mut arenas, mut blocks, mut borrows) = (arenas.into_changes(), blocks.into_changes(), borrows.into_changes());
+        for id in &staging.touched {
+            match arenas.remove(id) {
+                Some(Some(arena)) if created.contains(id) => {
+                    self.arenas.insert(*id, arena);
+                }
+                Some(Some(_)) | None => {
+                    if let (Some(held), Some((_, bytes))) = (self.arenas.get_mut(id), staging.reserved.get(id)) {
+                        held.used = held.used.saturating_add(*bytes);
+                    }
+                }
+                Some(None) if self.arenas.contains_key(id) => self.discard_arena(*id),
+                Some(None) => {}
+            }
+        }
+        for id in &staging.touched {
+            match blocks.remove(id) {
+                Some(Some(block)) if (created.contains(id) || self.blocks.contains_key(id)) && self.arenas.contains_key(&block.arena) => {
+                    self.blocks.insert(*id, block);
+                }
+                Some(Some(_)) | None => {}
+                Some(None) => {
+                    if self.blocks.remove(id).is_some() {
+                        self.borrows.retain(|_, borrow| borrow.block != *id);
+                    }
+                }
+            }
+        }
+        for id in &staging.touched {
+            match borrows.remove(id) {
+                Some(Some(borrow)) if (created.contains(id) || self.borrows.contains_key(id)) && self.blocks.contains_key(&borrow.block) => {
+                    self.borrows.insert(*id, borrow);
+                }
+                Some(Some(_)) | None => {}
+                Some(None) => {
+                    self.borrows.remove(id);
+                }
+            }
+        }
     }
 
     fn borrows_of(&self, block: i64) -> impl Iterator<Item = &BorrowEntry> {
@@ -293,11 +526,11 @@ impl MemTable {
         self.blocks.iter().any(|(id, block)| block.arena == arena && self.block_borrowed(*id))
     }
 
-    fn arena_new(&mut self, kind: ArenaKind, capacity: u64, dispatch: Option<u64>) -> Result<Value, OsError> {
+    pub(super) fn arena_new(&mut self, kind: ArenaKind, capacity: u64, dispatch: Option<u64>, session: Option<Arc<str>>) -> Result<Value, OsError> {
         let capacity_int = as_int64(capacity)?;
         let id = self.mint()?;
         let shared = (kind == ArenaKind::Shared).then(|| Arc::new(SharedArena::new(capacity)));
-        self.arenas.insert(id, ArenaEntry { kind, capacity, used: 0, dispatch, shared, adopted: false });
+        self.arenas.insert(id, ArenaEntry { kind, capacity, used: 0, reserved: Arc::new(AtomicU64::new(0)), dispatch, session, shared, adopted: false });
         Ok(record([(
             "arena",
             sealed(
@@ -319,6 +552,7 @@ impl MemTable {
     }
 
     fn discard_arena(&mut self, id: i64) {
+        self.touch(id);
         self.arenas.remove(&id);
         let dead: Vec<i64> = self.blocks.iter().filter(|(_, block)| block.arena == id).map(|(block, _)| *block).collect();
         for block in dead {
@@ -336,17 +570,28 @@ impl MemTable {
             return Err(refuse(OsErrorKind::Invalid, format!("the arena {arena} is held from another kernel and takes no allocation")));
         }
         let shared = entry.shared.clone();
+        let counter = Arc::clone(&entry.reserved);
+        let capacity = entry.capacity;
         let room = || refuse(OsErrorKind::Invalid, format!("the arena {arena} has no room for {length} bytes at align {align}"));
-        let start = entry.used.checked_add(align - 1).ok_or_else(room)? / align * align;
-        let end = start.checked_add(length).ok_or_else(room)?;
-        if end > entry.capacity {
-            return Err(room());
-        }
         let size = usize::try_from(length).map_err(|_| room())?;
         let length_int = as_int64(length)?;
-        let id = self.mint()?;
+        let held = counter
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |held| bump_end(held, length, align).filter(|end| *end <= capacity))
+            .map_err(|_| room())?;
+        let taken = bump_end(held, length, align).ok_or_else(room)? - held;
+        let id = match self.mint() {
+            Ok(id) => id,
+            Err(error) => {
+                counter.fetch_sub(taken, Ordering::SeqCst);
+                return Err(error);
+            }
+        };
+        self.touch(arena);
+        if let Some(staging) = &mut self.staging {
+            staging.reserved.entry(arena).or_insert_with(|| (Arc::clone(&counter), 0)).1 += taken;
+        }
         if let Some(entry) = self.arenas.get_mut(&arena) {
-            entry.used = end;
+            entry.used = entry.used.saturating_add(taken);
         }
         let fresh = shared.is_some();
         let data = match shared {
@@ -392,6 +637,7 @@ impl MemTable {
             return Err(refuse(OsErrorKind::Borrowed, format!("the block {id} has a live borrow")));
         }
         self.blocks.remove(&id);
+        self.touch(id);
         Ok(record([]))
     }
 
@@ -441,6 +687,7 @@ impl MemTable {
 
     fn release(&mut self, id: i64) -> Result<Value, OsError> {
         self.borrows.remove(&id).ok_or_else(|| closed("borrow", id))?;
+        self.touch(id);
         Ok(record([]))
     }
 
@@ -449,7 +696,8 @@ impl MemTable {
         if !entry.exclusive {
             return Err(refuse(OsErrorKind::Borrowed, format!("the borrow {borrow} is shared and cannot write")));
         }
-        let block = self.blocks.get_mut(&entry.block).ok_or_else(|| closed("block", entry.block))?;
+        let target = entry.block;
+        let block = self.blocks.get_mut(&target).ok_or_else(|| closed("block", target))?;
         if block.is_frozen() {
             return Err(refuse(OsErrorKind::Borrowed, format!("the block {} is frozen", entry.block)));
         }
@@ -471,6 +719,7 @@ impl MemTable {
                 block.pending.writes.push((range.start, data.to_vec()));
             }
         }
+        self.touch(target);
         Ok(record([]))
     }
 
@@ -485,14 +734,20 @@ impl MemTable {
                 bytes.get(range).map(<[u8]>::to_vec).ok_or_else(outside)
             }
             BlockData::Shared(shared) => {
-                let mut whole = shared.bytes.lock().clone();
+                let (range, mut out) = {
+                    let bytes = shared.bytes.lock();
+                    let range = span(bytes.len(), offset, count, "read")?;
+                    let out = bytes.get(range.clone()).map(<[u8]>::to_vec).ok_or_else(outside)?;
+                    (range, out)
+                };
                 for (start, data) in &block.pending.writes {
-                    if let Some(target) = whole.get_mut(*start..*start + data.len()) {
-                        target.copy_from_slice(data);
+                    let from = (*start).max(range.start);
+                    let to = (*start + data.len()).min(range.end);
+                    if from < to {
+                        out[from - range.start..to - range.start].copy_from_slice(&data[from - *start..to - *start]);
                     }
                 }
-                let range = span(whole.len(), offset, count, "read")?;
-                whole.get(range).map(<[u8]>::to_vec).ok_or_else(outside)
+                Ok(out)
             }
         }
     }
@@ -523,13 +778,15 @@ impl MemTable {
             BlockData::Shared(shared) if block.fresh => shared.frozen.store(true, Ordering::SeqCst),
             BlockData::Shared(_) => block.pending.frozen = true,
         }
+        self.touch(id);
         Ok(record([]))
     }
 
     /// A step committed: its new shared blocks become visible in their arenas and its writes and freezes take hold in
     /// the shared storage.
-    fn publish(&mut self) {
-        for (id, block) in &mut self.blocks {
+    fn publish(&mut self, touched: &BTreeSet<i64>) {
+        for id in touched {
+            let Some(block) = self.blocks.get_mut(id) else { continue };
             let BlockData::Shared(shared) = &block.data else { continue };
             if block.fresh {
                 if let Some(arena) = self.arenas.get(&block.arena).and_then(|arena| arena.shared.as_ref()) {
@@ -585,7 +842,16 @@ impl MemTable {
         }
         self.arenas.insert(
             id,
-            ArenaEntry { kind: ArenaKind::Shared, capacity, used: capacity, dispatch: None, shared: Some(arena), adopted: true },
+            ArenaEntry {
+                kind: ArenaKind::Shared,
+                capacity,
+                used: capacity,
+                reserved: Arc::new(AtomicU64::new(capacity)),
+                dispatch: None,
+                session: None,
+                shared: Some(arena),
+                adopted: true,
+            },
         );
         Ok(sealed(
             ARENA,
@@ -609,21 +875,29 @@ impl MemTable {
             self.discard_arena(id);
         }
     }
+
+    fn end_session(&mut self, session: &str) {
+        let dead: Vec<i64> = self.arenas.iter().filter(|(_, arena)| arena.session.as_deref() == Some(session)).map(|(id, _)| *id).collect();
+        for id in dead {
+            self.discard_arena(id);
+        }
+    }
 }
 
 /// What a pure `mem/*` read sees: the running step's staged table when it has one, else the committed one.
 pub(super) struct StepMem {
     committed: Arc<RwLock<MemTable>>,
-    staged: Arc<RwLock<Option<MemTable>>>,
+    scratch: Arc<super::run_scratch::RunScratch>,
 }
 
 impl StepMem {
-    pub(super) fn new(committed: Arc<RwLock<MemTable>>, staged: Arc<RwLock<Option<MemTable>>>) -> Self {
-        Self { committed, staged }
+    pub(super) fn new(committed: Arc<RwLock<MemTable>>, scratch: Arc<super::run_scratch::RunScratch>) -> Self {
+        Self { committed, scratch }
     }
 
     fn seen<R>(&self, f: impl FnOnce(&MemTable) -> R) -> R {
-        match &*self.staged.read() {
+        let staged = self.scratch.mem_change.read();
+        match &*staged {
             Some(table) => f(table),
             None => f(&self.committed.read()),
         }
@@ -656,12 +930,43 @@ impl KernelMem for StepMem {
     }
 }
 
-impl RuntimeKernel {
-    /// The memory a step's pure `mem/*` reads see.
+impl crate::kernel::Turn<'_> {
+    /// The memory this turn's pure `mem/*` reads see: its own scratch's staged table over the committed one.
     pub(super) fn kernel_mem(&self) -> Arc<dyn KernelMem> {
-        self.mem_view.clone()
+        Arc::new(StepMem::new(Arc::clone(&self.mem), self.scratch()))
+    }
+}
+
+impl RuntimeKernel {
+    /// Hold a shared arena another kernel made: the Arena handle of this kernel's table for it, carrying the handles of
+    /// its frozen blocks in a `blocks` field.
+    pub fn adopt_shared_arena(&self, arena: Arc<SharedArena>) -> Result<Value, OsError> {
+        self.mem.write().adopt(arena)
     }
 
+    /// A dispatch ended: every `stack` arena it created, with its blocks and borrows, is freed.
+    pub(super) fn end_dispatch_mem(&self, dispatch: u64) {
+        if self.mem.read().arenas.values().any(|arena| arena.dispatch == Some(dispatch)) {
+            self.mem.write().end_dispatch(dispatch);
+        }
+    }
+
+    /// A session ended: every arena its steps minted, with its blocks and borrows, is freed; a program-owned arena stays.
+    pub(super) fn end_session_mem(&self, session: &str) {
+        if self.mem.read().arenas.values().any(|arena| arena.session.as_deref() == Some(session)) {
+            self.mem.write().end_session(session);
+        }
+    }
+
+    fn mem_granted(&self, orbital: Option<&str>, need: &OsRequirement) -> Result<(), OsError> {
+        if self.program().os_grants.allows(orbital, need) {
+            return Ok(());
+        }
+        Err(refuse(OsErrorKind::Denied, "no mem grant covers it"))
+    }
+}
+
+impl crate::kernel::Turn<'_> {
     /// The bytes of the block a live Borrow lends, as the running step sees them, for an `ffi/call` pointer argument or a `gpu/submit` write's data;
     /// `exclusive` demands an exclusive borrow (a `mutptr`).
     pub(super) fn borrow_bytes(&self, borrow: &Value, exclusive: bool) -> Result<Vec<u8>, OsError> {
@@ -676,6 +981,39 @@ impl RuntimeKernel {
         })
     }
 
+    fn mem_seen<R>(&self, f: impl FnOnce(&MemTable) -> R) -> R {
+        StepMem::new(Arc::clone(&self.mem), self.scratch()).seen(f)
+    }
+
+    /// The storage of the `shared` arena a live Arena handle names, as the running step sees it: the one `Arc` a kernel
+    /// handed to a guest holds.
+    pub fn shared_arena_for(&self, arena: &Value) -> Option<Arc<SharedArena>> {
+        let id = handle(Some(arena), ARENA).ok()?;
+        self.mem_seen(|table| table.arenas.get(&id).and_then(|arena| arena.shared.clone()))
+    }
+
+    /// Atomics act at once on committed shared blocks only; a block the step made or touched is refused (`invalid`).
+    /// An atomic cell op acts on shared memory at once, so it is a journaled kernel answer: a replayed step returns the
+    /// recorded answer and never runs the op again.
+    fn answer_atomic(&self, op: OsOp, args: &[Value], orbital: Option<&str>) -> Result<Value, OsError> {
+        let block = handle(args.first(), BLOCK)?;
+        let offset = non_negative(args.get(1), "the offset")?;
+        let action = match op {
+            OsOp::AtomicLoad => Atomic::Load,
+            OsOp::AtomicStore => Atomic::Store(int(args.get(2), "the value")?),
+            OsOp::AtomicAdd => Atomic::Add(int(args.get(2), "the delta")?),
+            OsOp::AtomicCas => Atomic::Cas { expected: int(args.get(2), "expected")?, new: int(args.get(3), "new")? },
+            _ => return Err(refuse(OsErrorKind::Unsupported, "not an atomic op")),
+        };
+        self.mem_granted(orbital, &OsRequirement::Mem { kind: MemKind::Atomic, capacity: None })?;
+        let shared = self.mem_seen(|table| table.shared_block(block))?;
+        let recorded = self
+            .step_io()
+            .sealed(op.name(), args, &mut |_| encode_atomic(shared.atomic(offset, action)))
+            .map_err(|message| OsError::new(OsErrorKind::Io, message))?;
+        decode_atomic(&recorded)
+    }
+
     /// Write the whole block a `mutptr` borrow lends, staged with the step exactly as `mem/write` stages it.
     pub(super) fn ffi_write_back(&self, borrow: &Value, bytes: &[u8]) -> Result<(), OsError> {
         let id = handle(Some(borrow), BORROW)?;
@@ -688,42 +1026,43 @@ impl RuntimeKernel {
         })
     }
 
-    fn with_staged_mem<R>(&self, f: impl FnOnce(&mut MemTable) -> R) -> R {
-        let mut staged = self.step.mem_change.write();
-        f(staged.get_or_insert_with(|| self.mem.read().clone()))
+    pub(super) fn with_staged_mem<R>(&self, f: impl FnOnce(&mut MemTable) -> R) -> R {
+        let scratch = self.scratch();
+        let mut staged = scratch.mem_change.write();
+        f(staged.get_or_insert_with(|| {
+            let mut table = self.mem.read().clone();
+            table.staging = Some(Staging { spare: self.take_mem_spare(), ..Staging::default() });
+            table
+        }))
     }
 
-    /// End the step: its `mem/*` changes take hold when `committed`, and are dropped otherwise.
+    /// The ids an uncommitted step of this thread's process minted, which its replay mints again.
+    fn take_mem_spare(&self) -> VecDeque<i64> {
+        let Some(session) = self.session_key() else { return VecDeque::new() };
+        self.records.write_existing(KeyRef::of(&session), |record| std::mem::take(&mut record.mem_spare)).unwrap_or_default()
+    }
+
+    fn keep_mem_spare(&self, spare: VecDeque<i64>) {
+        let Some(session) = self.session_key() else { return };
+        if spare.is_empty() {
+            self.records.write_existing(KeyRef::of(&session), |record| record.mem_spare.clear());
+        } else {
+            self.records.write(&session, |record| record.mem_spare = spare);
+        }
+    }
+
+    /// End the step: the `mem/*` entries it touched take hold when `committed`, and are dropped otherwise.
     pub(super) fn settle_mem(&self, committed: bool) {
-        let staged = self.step.mem_change.write().take();
-        if let (true, Some(mut table)) = (committed, staged) {
-            table.publish();
-            *self.mem.write() = table;
+        let Some(mut table) = self.scratch().mem_change.write().take() else { return };
+        let mut staging = table.staging.take().unwrap_or_default();
+        if !committed {
+            staging.give_back();
+            self.keep_mem_spare(staging.minted.iter().copied().chain(staging.spare).collect());
+            return;
         }
-    }
-
-    fn mem_seen<R>(&self, f: impl FnOnce(&MemTable) -> R) -> R {
-        self.mem_view.seen(f)
-    }
-
-    /// The storage of the `shared` arena a live Arena handle names, as the running step sees it: the one `Arc` a kernel
-    /// handed to a guest holds.
-    pub fn shared_arena_for(&self, arena: &Value) -> Option<Arc<SharedArena>> {
-        let id = handle(Some(arena), ARENA).ok()?;
-        self.mem_seen(|table| table.arenas.get(&id).and_then(|arena| arena.shared.clone()))
-    }
-
-    /// Hold a shared arena another kernel made: the Arena handle of this kernel's table for it, carrying the handles of
-    /// its frozen blocks in a `blocks` field.
-    pub fn adopt_shared_arena(&self, arena: Arc<SharedArena>) -> Result<Value, OsError> {
-        self.mem.write().adopt(arena)
-    }
-
-    /// A dispatch ended: every `stack` arena it created, with its blocks and borrows, is freed.
-    pub(super) fn end_dispatch_mem(&self, dispatch: u64) {
-        if self.mem.read().arenas.values().any(|arena| arena.dispatch == Some(dispatch)) {
-            self.mem.write().end_dispatch(dispatch);
-        }
+        self.keep_mem_spare(std::mem::take(&mut staging.spare));
+        table.publish(&staging.touched);
+        self.mem.write().apply(table, &staging);
     }
 
     /// Answer a `mem/*` op (EXEC-METAL-1): the kernel's own table answers it in every build, never a host. `None` for an
@@ -751,35 +1090,6 @@ impl RuntimeKernel {
         Some(answer.map_err(|error| OsError::new(error.kind, format!("{}: {}", op.name(), error.message))))
     }
 
-    fn mem_granted(&self, orbital: Option<&str>, need: &OsRequirement) -> Result<(), OsError> {
-        if self.grants.os_grants.read().allows(orbital, need) {
-            return Ok(());
-        }
-        Err(refuse(OsErrorKind::Denied, "no mem grant covers it"))
-    }
-
-    /// Atomics act at once on committed shared blocks only; a block the step made or touched is refused (`invalid`).
-    /// An atomic cell op acts on shared memory at once, so it is a journaled kernel answer: a replayed step returns the
-    /// recorded answer and never runs the op again.
-    fn answer_atomic(&self, op: OsOp, args: &[Value], orbital: Option<&str>) -> Result<Value, OsError> {
-        let block = handle(args.first(), BLOCK)?;
-        let offset = non_negative(args.get(1), "the offset")?;
-        let action = match op {
-            OsOp::AtomicLoad => Atomic::Load,
-            OsOp::AtomicStore => Atomic::Store(int(args.get(2), "the value")?),
-            OsOp::AtomicAdd => Atomic::Add(int(args.get(2), "the delta")?),
-            OsOp::AtomicCas => Atomic::Cas { expected: int(args.get(2), "expected")?, new: int(args.get(3), "new")? },
-            _ => return Err(refuse(OsErrorKind::Unsupported, "not an atomic op")),
-        };
-        self.mem_granted(orbital, &OsRequirement::Mem { kind: MemKind::Atomic, capacity: None })?;
-        let shared = self.mem_seen(|table| table.shared_block(block))?;
-        let recorded = self
-            .io
-            .sealed(op.name(), args, &mut |_| encode_atomic(shared.atomic(offset, action)))
-            .map_err(|message| OsError::new(OsErrorKind::Io, message))?;
-        decode_atomic(&recorded)
-    }
-
     fn answer_mem(&self, op: OsOp, args: &[Value], orbital: Option<&str>) -> Result<Value, OsError> {
         match op {
             OsOp::ArenaNew => {
@@ -801,7 +1111,8 @@ impl RuntimeKernel {
                     ),
                     ArenaKind::Bump | ArenaKind::Shared => None,
                 };
-                self.with_staged_mem(|table| table.arena_new(kind, capacity, dispatch))
+                let session = self.thread_session();
+                self.with_staged_mem(|table| table.arena_new(kind, capacity, dispatch, session))
             }
             OsOp::ArenaDrop => {
                 let arena = handle(args.first(), ARENA)?;
@@ -877,7 +1188,7 @@ mod tests {
     /// staged table replaces the committed one only on commit, as `settle_mem` does.
     fn step(committed: &mut MemTable, commits: bool) -> i64 {
         let mut staged = committed.clone();
-        let arena = staged.arena_new(ArenaKind::Shared, 64, None).unwrap();
+        let arena = staged.arena_new(ArenaKind::Shared, 64, None, None).unwrap();
         let arena_id = handle(arena.get("arena"), ARENA).unwrap();
         let block = staged.alloc(arena_id, 16, 8).unwrap();
         let block_id = handle(block.get("block"), BLOCK).unwrap();
@@ -886,7 +1197,8 @@ mod tests {
         staged.write(borrow_id, 0, &5i64.to_le_bytes()).unwrap();
         staged.release(borrow_id).unwrap();
         if commits {
-            staged.publish();
+            let touched: BTreeSet<i64> = staged.blocks.keys().copied().collect();
+            staged.publish(&touched);
             *committed = staged;
         }
         block_id
@@ -906,6 +1218,23 @@ mod tests {
         MemTable::default().adopt(arena).unwrap();
         let borrow = committed.borrow(block, false).unwrap_err();
         assert_eq!(borrow.kind, OsErrorKind::Invalid, "once a guest holds the arena a live block is reached only through atomics");
+    }
+
+    #[test]
+    fn a_partial_read_of_a_shared_block_overlays_only_the_pending_writes_that_touch_it() {
+        let mut table = MemTable::default();
+        let arena = table.arena_new(ArenaKind::Shared, 64, None, None).unwrap();
+        let arena_id = handle(arena.get("arena"), ARENA).unwrap();
+        let block = table.alloc(arena_id, 16, 8).unwrap();
+        let block_id = handle(block.get("block"), BLOCK).unwrap();
+        table.blocks.get_mut(&block_id).unwrap().fresh = false;
+        let borrow = table.borrow(block_id, true).unwrap();
+        let borrow_id = handle(borrow.get("borrow"), BORROW).unwrap();
+        table.write(borrow_id, 0, &[1, 2, 3, 4]).unwrap();
+        table.write(borrow_id, 6, &[9, 9, 9, 9]).unwrap();
+        assert_eq!(table.read(borrow_id, 2, 6).unwrap(), vec![3, 4, 0, 0, 9, 9]);
+        assert_eq!(table.read(borrow_id, 8, 2).unwrap(), vec![9, 9]);
+        assert_eq!(table.read(borrow_id, 12, 4).unwrap(), vec![0, 0, 0, 0]);
     }
 
     fn wav(rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {
@@ -942,7 +1271,7 @@ mod tests {
     }
 
     fn bump(table: &mut MemTable, capacity: u64) -> i64 {
-        let arena = table.arena_new(ArenaKind::Bump, capacity, None).unwrap();
+        let arena = table.arena_new(ArenaKind::Bump, capacity, None, None).unwrap();
         handle(arena.get("arena"), ARENA).unwrap()
     }
 
@@ -1008,5 +1337,289 @@ mod tests {
         let arena = bump(&mut table, 1024);
         table.arena_drop(arena).unwrap();
         assert_eq!(decoded(&mut table, arena, &wav(8000, 1, &[1, 2]), false).unwrap_err().kind, OsErrorKind::Closed);
+    }
+
+    fn program() -> Arc<RuntimeKernel> {
+        let store = Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn crate::entity_source::EntitySource>;
+        RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store, Default::default())
+    }
+
+    /// An owner apart from the others on one kernel: each of its turns steps in its one session and scratch.
+    struct Owner(Arc<crate::kernel::run_scratch::RunScratch>, Arc<str>);
+
+    impl Owner {
+        fn new(label: &'static str) -> Self {
+            Self(Arc::default(), Arc::from(label))
+        }
+
+        fn turn<'k>(&self, kernel: &'k RuntimeKernel) -> crate::kernel::Turn<'k> {
+            let context = Arc::new(crate::kernel::viewer_scope::RunContext::with_scratch(Arc::clone(&self.0)));
+            kernel.turn(context.stepping_as(Some(Arc::clone(&self.1)), None, false))
+        }
+
+        fn settle_mem(&self, kernel: &RuntimeKernel, committed: bool) {
+            self.turn(kernel).settle_mem(committed);
+        }
+
+        fn staged_mem<R>(&self, kernel: &RuntimeKernel, f: impl FnOnce(&mut MemTable) -> R) -> R {
+            self.turn(kernel).with_staged_mem(f)
+        }
+    }
+
+    fn arena_made_in_a_step(kernel: &RuntimeKernel, owner: &Owner) -> i64 {
+        arena_made_in_a_step_of(&owner.turn(kernel))
+    }
+
+    fn arena_made_in_a_step_of(turn: &crate::kernel::Turn<'_>) -> i64 {
+        turn.with_staged_mem(|table| handle(table.arena_new(ArenaKind::Bump, 64, None, None).unwrap().get("arena"), ARENA).unwrap())
+    }
+
+    #[test]
+    fn two_owners_whose_steps_overlap_each_keep_the_arena_they_made() {
+        let program = program();
+        let (a, b) = (Owner::new("a"), Owner::new("b"));
+        let (made_a, made_b) = (arena_made_in_a_step(&program, &a), arena_made_in_a_step(&program, &b));
+        a.settle_mem(&program, true);
+        b.settle_mem(&program, true);
+        assert_ne!(made_a, made_b, "two owners minted the same arena handle");
+        let held = program.mem.read();
+        assert!(held.arenas.contains_key(&made_a) && held.arenas.contains_key(&made_b), "one owner's committed step erased the other's arena");
+    }
+
+    #[test]
+    fn control_two_owners_whose_steps_follow_each_other_keep_both_arenas() {
+        let program = program();
+        let (a, b) = (Owner::new("a"), Owner::new("b"));
+        let made_a = arena_made_in_a_step(&program, &a);
+        a.settle_mem(&program, true);
+        let made_b = arena_made_in_a_step(&program, &b);
+        b.settle_mem(&program, true);
+        assert_ne!(made_a, made_b);
+        let held = program.mem.read();
+        assert!(held.arenas.contains_key(&made_a) && held.arenas.contains_key(&made_b));
+    }
+
+    /// Owner `a` makes an arena while owner `b` drops one made before both began, their steps overlapping or not.
+    fn made_and_dropped(overlap: bool) -> (bool, bool) {
+        let program = program();
+        let (a, b) = (Owner::new("a"), Owner::new("b"));
+        let before = arena_made_in_a_step(&program, &a);
+        a.settle_mem(&program, true);
+        let made = arena_made_in_a_step(&program, &a);
+        if !overlap {
+            a.settle_mem(&program, true);
+        }
+        b.staged_mem(&program, |table| table.arena_drop(before).unwrap());
+        a.settle_mem(&program, true);
+        b.settle_mem(&program, true);
+        let held = program.mem.read();
+        (held.arenas.contains_key(&made), held.arenas.contains_key(&before))
+    }
+
+    #[test]
+    fn an_arena_one_owner_makes_while_another_drops_an_older_one_survives_and_the_dropped_one_is_gone() {
+        assert_eq!(made_and_dropped(true), (true, false), "(made kept, dropped kept)");
+    }
+
+    #[test]
+    fn control_an_arena_made_and_another_dropped_one_after_the_other() {
+        assert_eq!(made_and_dropped(false), (true, false), "(made kept, dropped kept)");
+    }
+
+    fn adopted_survives(staged: bool) -> bool {
+        let program = program();
+        let a = Owner::new("a");
+        if staged {
+            arena_made_in_a_step(&program, &a);
+        }
+        let adopted = program.adopt_shared_arena(Arc::new(SharedArena::new(64))).unwrap();
+        let adopted = handle(Some(&adopted), ARENA).unwrap();
+        a.settle_mem(&program, true);
+        let held = program.mem.read();
+        held.arenas.contains_key(&adopted)
+    }
+
+    #[test]
+    fn an_arena_adopted_while_another_owner_has_a_step_staged_survives_that_step_committing() {
+        assert!(adopted_survives(true), "the committing step erased the adopted arena");
+    }
+
+    #[test]
+    fn control_an_arena_adopted_with_no_step_staged_is_held() {
+        assert!(adopted_survives(false));
+    }
+
+    #[test]
+    fn a_staged_copy_shares_the_committed_entries_and_keeps_only_its_own_changes() {
+        let mut committed = MemTable::default();
+        let mut handles = Vec::new();
+        for _ in 0..50 {
+            let arena = committed.arena_new(ArenaKind::Bump, 64, None, None).unwrap();
+            handles.push(handle(arena.get("arena"), ARENA).unwrap());
+        }
+        let mut staged = committed.clone();
+        assert!(Arc::ptr_eq(&staged.arenas.base, &committed.arenas.base), "the copy holds the committed entries, not a duplicate");
+        staged.arena_drop(handles[3]).unwrap();
+        let added = staged.arena_new(ArenaKind::Bump, 64, None, None).unwrap();
+        let added = handle(added.get("arena"), ARENA).unwrap();
+        assert_eq!(staged.arenas.changes.len(), 2, "only the removed and the added arena are held by the copy");
+        assert!(Arc::ptr_eq(&staged.arenas.base, &committed.arenas.base));
+        assert!(!staged.arenas.contains_key(&handles[3]) && staged.arenas.contains_key(&added));
+        assert!(committed.arenas.contains_key(&handles[3]) && !committed.arenas.contains_key(&added), "control: the committed table is untouched");
+        assert_eq!(staged.arenas.len(), 50);
+        assert_eq!(staged.arenas.keys().copied().collect::<Vec<_>>().windows(2).filter(|pair| pair[0] >= pair[1]).count(), 0, "the merged view stays in id order");
+    }
+
+    fn ids(table: &MemTable) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
+        (table.arenas.keys().copied().collect(), table.blocks.keys().copied().collect(), table.borrows.keys().copied().collect())
+    }
+
+    #[test]
+    fn a_step_that_fails_leaves_the_table_as_an_overlapping_committed_step_left_it() {
+        let program = program();
+        let (a, b) = (Owner::new("a"), Owner::new("b"));
+        let before = arena_made_in_a_step(&program, &a);
+        a.settle_mem(&program, true);
+        let made = arena_made_in_a_step(&program, &a);
+        b.staged_mem(&program, |table| {
+            let arena = handle(table.arena_new(ArenaKind::Bump, 64, None, None).unwrap().get("arena"), ARENA).unwrap();
+            table.alloc(arena, 8, 8).unwrap();
+            table.arena_drop(before).unwrap();
+        });
+        a.settle_mem(&program, true);
+        let left = ids(&program.mem.read());
+        assert_eq!(left, (vec![before, made], vec![], vec![]), "the committed step's arena is held beside the older one");
+        b.settle_mem(&program, false);
+        assert_eq!(ids(&program.mem.read()), left, "the failed step changed the committed table");
+    }
+
+    #[test]
+    fn a_failed_step_replayed_after_another_owner_minted_mints_the_ids_it_minted_before() {
+        let program = program();
+        let (a, b) = (Owner::new("a"), Owner::new("b"));
+        let first = arena_made_in_a_step(&program, &a);
+        let other = arena_made_in_a_step(&program, &b);
+        b.settle_mem(&program, true);
+        a.settle_mem(&program, false);
+        let replayed = arena_made_in_a_step(&program, &a);
+        a.settle_mem(&program, true);
+        assert_eq!(replayed, first, "the replay minted a different handle");
+        assert_ne!(other, first, "control: the other owner minted its own id");
+        let held = program.mem.read();
+        assert!(held.arenas.contains_key(&first) && held.arenas.contains_key(&other));
+    }
+
+    fn made_failed_in(kernel: &RuntimeKernel, session: &str) -> i64 {
+        let turn = kernel.host_turn(Some(session));
+        let made = arena_made_in_a_step_of(&turn);
+        turn.settle_mem(false);
+        made
+    }
+
+    fn replayed_in(kernel: &RuntimeKernel, session: &str) -> i64 {
+        let turn = kernel.host_turn(Some(session));
+        let made = arena_made_in_a_step_of(&turn);
+        turn.settle_mem(true);
+        made
+    }
+
+    #[test]
+    fn two_processes_on_one_kernel_each_replay_the_ids_their_own_step_minted() {
+        let kernel = program();
+        let ana = made_failed_in(&kernel, "ana");
+        let ben = made_failed_in(&kernel, "ben");
+        assert_ne!(ana, ben, "ben's step took the ids ana's failed step left");
+        assert_eq!(replayed_in(&kernel, "ana"), ana, "ana's replay minted a different handle");
+        assert_eq!(replayed_in(&kernel, "ben"), ben, "ben's replay minted a different handle");
+    }
+
+    #[test]
+    fn control_one_process_replays_the_ids_its_failed_step_minted() {
+        let kernel = program();
+        let ana = made_failed_in(&kernel, "ana");
+        assert_eq!(replayed_in(&kernel, "ana"), ana);
+    }
+
+    fn allocated(kernel: &RuntimeKernel, owner: &Owner, arena: i64, length: u64) -> Result<i64, OsError> {
+        owner.staged_mem(kernel, |table| table.alloc(arena, length, 8).and_then(|block| handle(block.get("block"), BLOCK)))
+    }
+
+    /// A committed 64-byte bump arena two owners share.
+    fn shared_by_two() -> (std::sync::Arc<RuntimeKernel>, Owner, Owner, i64) {
+        let program = program();
+        let (a, b) = (Owner::new("a"), Owner::new("b"));
+        let arena = arena_made_in_a_step(&program, &a);
+        a.settle_mem(&program, true);
+        (program, a, b, arena)
+    }
+
+    fn used(program: &RuntimeKernel, arena: i64) -> u64 {
+        program.mem.read().arenas.get(&arena).map(|entry| entry.used).unwrap()
+    }
+
+    fn two_allocations(overlap: bool) -> (u64, u64, bool) {
+        let (program, a, b, arena) = shared_by_two();
+        let first = allocated(&program, &a, arena, 16).unwrap();
+        if !overlap {
+            a.settle_mem(&program, true);
+        }
+        let second = allocated(&program, &b, arena, 8).unwrap();
+        a.settle_mem(&program, true);
+        b.settle_mem(&program, true);
+        let used = used(&program, arena);
+        let held = program.mem.read();
+        (used, held.held_bytes(), held.blocks.contains_key(&first) && held.blocks.contains_key(&second))
+    }
+
+    #[test]
+    fn two_owners_allocating_in_one_arena_in_overlapping_steps_count_both() {
+        assert_eq!(two_allocations(true), (24, 24, true), "(used, held bytes, both blocks kept)");
+    }
+
+    #[test]
+    fn control_two_owners_allocating_in_one_arena_one_after_the_other_count_both() {
+        assert_eq!(two_allocations(false), (24, 24, true), "(used, held bytes, both blocks kept)");
+    }
+
+    #[test]
+    fn an_allocation_past_what_an_overlapping_step_holds_is_refused_when_it_is_made() {
+        let (program, a, b, arena) = shared_by_two();
+        allocated(&program, &a, arena, 40).unwrap();
+        let refused = allocated(&program, &b, arena, 40).unwrap_err();
+        assert_eq!(refused.kind, OsErrorKind::Invalid);
+        assert!(refused.message.contains("no room"), "{}", refused.message);
+        allocated(&program, &b, arena, 24).expect("control: what is left of the capacity is still allocated");
+        a.settle_mem(&program, true);
+        b.settle_mem(&program, true);
+        assert_eq!(used(&program, arena), 64);
+    }
+
+    #[test]
+    fn an_owner_allocating_while_another_frees_in_one_arena_keeps_both_changes() {
+        let (program, a, b, arena) = shared_by_two();
+        let old = allocated(&program, &a, arena, 8).unwrap();
+        a.settle_mem(&program, true);
+        let new = allocated(&program, &a, arena, 16).unwrap();
+        b.staged_mem(&program, |table| table.free(old).unwrap());
+        a.settle_mem(&program, true);
+        b.settle_mem(&program, true);
+        assert_eq!(used(&program, arena), 24, "a bump arena's bytes come back only when it is dropped");
+        let held = program.mem.read();
+        assert!(!held.blocks.contains_key(&old) && held.blocks.contains_key(&new), "(freed gone, allocated kept)");
+    }
+
+    #[test]
+    fn a_failed_overlapping_allocation_leaves_used_as_the_committed_one_left_it_and_gives_its_room_back() {
+        let (program, a, b, arena) = shared_by_two();
+        allocated(&program, &a, arena, 16).unwrap();
+        let lost = allocated(&program, &b, arena, 40).unwrap();
+        a.settle_mem(&program, true);
+        b.settle_mem(&program, false);
+        assert_eq!(used(&program, arena), 16, "the failed step changed the committed count");
+        assert!(!program.mem.read().blocks.contains_key(&lost));
+        let replayed = allocated(&program, &b, arena, 48).expect("the failed step's reservation was not given back");
+        b.settle_mem(&program, true);
+        assert_eq!(replayed, lost, "the replay mints the id it minted before");
+        assert_eq!(used(&program, arena), 64);
     }
 }

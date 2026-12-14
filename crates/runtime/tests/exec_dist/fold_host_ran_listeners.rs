@@ -64,100 +64,72 @@ fn state(k: &EmbeddedKernel, t: &str) -> String {
 #[test]
 fn an_emit_the_host_ran_runs_only_on_the_client_only_listeners() {
     let k = kernel();
-    k.kernel().set_host_fans_out(true);
     k.apply_server_response(&loaded(Some(true)), &HashSet::new())
         .unwrap();
     assert_eq!(state(&k, "ClientOnly"), "shown");
     assert_eq!(
         state(&k, "HostBacked"),
-        "",
+        "idle",
         "the host's own run is what the client folds"
     );
 }
 
 #[test]
-fn control_an_emit_the_host_did_not_run_reaches_every_listener() {
+fn control_an_emit_the_host_did_not_run_reaches_the_client_only_listeners_and_never_a_server_listener() {
     let k = kernel();
     k.apply_server_response(&loaded(None), &HashSet::new())
         .unwrap();
     assert_eq!(state(&k, "ClientOnly"), "shown");
-    assert_eq!(state(&k, "HostBacked"), "shown");
+    assert_eq!(state(&k, "HostBacked"), "idle", "the browser steps no server trait: its state is the host's");
 }
 
 #[test]
-fn control_an_explicit_not_dispatched_flag_is_not_a_host_run() {
+fn control_an_explicit_not_dispatched_flag_is_not_a_host_run_for_a_client_listener() {
     let k = kernel();
     k.apply_server_response(&loaded(Some(false)), &HashSet::new())
         .unwrap();
-    assert_eq!(state(&k, "HostBacked"), "shown");
-}
-
-#[test]
-fn control_a_host_that_does_not_fan_out_has_every_listener_run_by_the_fold() {
-    let k = kernel();
-    k.apply_server_response(&loaded(Some(true)), &HashSet::new())
-        .unwrap();
-    assert_eq!(
-        state(&k, "HostBacked"),
-        "shown",
-        "a generated server delivers no listener"
-    );
-}
-
-#[test]
-fn an_emit_delivered_to_its_listeners_reaches_every_listener_whatever_the_host_ran() {
-    let k = kernel();
-    k.kernel().set_host_fans_out(true);
-    let source = loaded(Some(true)).emitted_events.remove(0);
-    let flight = k.open_flight();
-    let progress = k.deliver_emit_to_listeners(flight, source).unwrap();
-    assert!(matches!(progress, orbital_core_runtime::embed::FoldProgress::Applied(_)));
     assert_eq!(state(&k, "ClientOnly"), "shown");
-    assert_eq!(state(&k, "HostBacked"), "shown", "the delivery is independent of the dispatched stamp and host_fans_out");
+    assert_eq!(state(&k, "HostBacked"), "idle");
+}
+
+#[test]
+fn an_emit_delivered_to_its_listeners_reaches_every_client_listener_whatever_the_host_ran() {
+    let k = kernel();
+    let source = loaded(Some(true)).emitted_events.remove(0);
+    k.apply_peer_emit(source).unwrap();
+    assert_eq!(state(&k, "ClientOnly"), "shown");
+    assert_eq!(state(&k, "HostBacked"), "idle", "a server listener is stepped by the host, whatever the dispatched stamp");
+    let unstamped = kernel();
+    unstamped.apply_peer_emit(loaded(None).emitted_events.remove(0)).unwrap();
+    assert_eq!(state(&unstamped, "ClientOnly"), "shown", "the delivery is independent of the dispatched stamp");
 }
 
 /// Native twin of the test above (G-ORBITAL-CORE-233): the native client folds a peer's persist through
 /// `apply_peer_emit`, the same fold the web's flight path runs, so every listener hears it the same way.
 #[test]
-fn a_peer_emit_the_native_client_folds_reaches_every_listener_as_the_flight_path_does() {
+fn a_peer_emit_the_native_client_folds_reaches_every_client_listener_as_the_flight_path_does() {
     let k = kernel();
-    k.kernel().set_host_fans_out(true);
     let source = loaded(Some(true)).emitted_events.remove(0);
     let applied = k.apply_peer_emit(source).unwrap();
-    assert!(applied.applied.iter().any(|(t, s)| t == "HostBacked" && s == "shown"));
+    assert!(applied.applied.iter().any(|(t, s)| t == "ClientOnly" && s == "shown"));
+    assert!(applied.applied.iter().all(|(t, _)| t != "HostBacked"));
     assert_eq!(state(&k, "ClientOnly"), "shown");
-    assert_eq!(state(&k, "HostBacked"), "shown");
+    assert_eq!(state(&k, "HostBacked"), "idle");
 }
 
 #[test]
 fn control_a_peer_emit_the_native_client_folds_does_not_run_the_emitters_own_arm() {
     let k = kernel();
     k.apply_peer_emit(loaded(None).emitted_events.remove(0)).unwrap();
-    assert_eq!(state(&k, "Loader"), "");
+    assert_eq!(state(&k, "Loader"), "idle");
 }
 
 #[test]
 fn control_a_delivered_emit_does_not_run_the_emitters_own_arm() {
     let k = kernel();
     let source = loaded(None).emitted_events.remove(0);
-    let flight = k.open_flight();
-    k.deliver_emit_to_listeners(flight, source).unwrap();
-    assert_eq!(state(&k, "Loader"), "", "an emit with no declared arm for it leaves the emitter's state alone");
-}
-
-#[test]
-fn a_delivered_emit_queues_behind_an_older_open_flight_and_folds_in_order() {
-    let k = kernel();
-    let older = k.open_flight();
-    let newer = k.open_flight();
-    let source = loaded(None).emitted_events.remove(0);
-    let progress = k.deliver_emit_to_listeners(newer, source).unwrap();
-    assert!(matches!(progress, orbital_core_runtime::embed::FoldProgress::Queued { .. }));
-    assert_eq!(state(&k, "HostBacked"), "");
-    k.end_flight(older);
-    let next = k.next_fold().expect("the queued delivery folds once the older flight ends");
-    assert!(next.outcome.is_ok());
-    assert_eq!(state(&k, "HostBacked"), "shown");
+    k.apply_peer_emit(source).unwrap();
+    assert_eq!(state(&k, "Loader"), "idle", "an emit with no declared arm for it leaves the emitter's state alone");
 }
 
 fn self_handling_kernel() -> EmbeddedKernel {
@@ -191,10 +163,9 @@ fn progress() -> EmittedEvent {
 #[test]
 fn a_delivered_emit_leaves_the_emitters_own_arm_unrun_while_its_listener_runs() {
     let k = self_handling_kernel();
-    let flight = k.open_flight();
-    k.deliver_emit_to_listeners(flight, progress()).unwrap();
+    k.apply_peer_emit(progress()).unwrap();
     assert_eq!(state(&k, "Watcher"), "seen");
-    assert_eq!(state(&k, "Maker"), "", "the emitter handles PROGRESS, and a push from another client does not run it here");
+    assert_eq!(state(&k, "Maker"), "idle", "the emitter handles PROGRESS, and a push from another client does not run it here");
 }
 
 #[test]
@@ -241,8 +212,7 @@ fn an_origin_emit_does_not_run_a_self_listening_emitter_a_second_time() {
     let k = self_listening_kernel();
     k.dispatch("Caller", None, "PROGRESS", orbital_core_base::value::Value::Null).unwrap();
     assert_eq!(state(&k, "Caller"), "once", "the call's own progress dispatch ran the arm");
-    let flight = k.open_flight();
-    k.deliver_origin_emit(flight, caller_progress()).unwrap();
+    k.apply_origin_emit(caller_progress()).unwrap();
     assert_eq!(state(&k, "Caller"), "once", "the listener route back to the emitter is that arm again");
     assert_eq!(state(&k, "Watcher"), "seen", "every other listener still hears it");
 }
@@ -250,8 +220,7 @@ fn an_origin_emit_does_not_run_a_self_listening_emitter_a_second_time() {
 #[test]
 fn control_a_peer_push_runs_a_self_listening_trait_once() {
     let k = self_listening_kernel();
-    let flight = k.open_flight();
-    k.deliver_emit_to_listeners(flight, caller_progress()).unwrap();
+    k.apply_peer_emit(caller_progress()).unwrap();
     assert_eq!(state(&k, "Caller"), "once", "a push from another client did not run the emitter's arm here");
     assert_eq!(state(&k, "Watcher"), "seen");
 }
@@ -260,7 +229,6 @@ fn control_a_peer_push_runs_a_self_listening_trait_once() {
 fn control_a_peer_delivery_after_the_emitters_own_arm_ran_it_runs_the_self_route_again() {
     let k = self_listening_kernel();
     k.dispatch("Caller", None, "PROGRESS", orbital_core_base::value::Value::Null).unwrap();
-    let flight = k.open_flight();
-    k.deliver_emit_to_listeners(flight, caller_progress()).unwrap();
+    k.apply_peer_emit(caller_progress()).unwrap();
     assert_eq!(state(&k, "Caller"), "twice", "the double run the origin delivery removes");
 }

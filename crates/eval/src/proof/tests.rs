@@ -331,21 +331,123 @@ fn max_min_and_nested_ifs_are_proved_only_when_exact() {
 }
 
 #[test]
-fn the_clock_is_a_positive_number() {
+fn an_instant_is_never_proved_against_a_number() {
     let inv = row_invariant(json!([">", "@entity.paid", 0]));
     let stamp = |value: J| json!([{ "from": "open", "to": "open", "event": "ADD", "effects": [["persist", "create", "Order", { "total": 1, "paid": value }]] }]);
-    assert_eq!(
-        only(&program(stamp(json!(["time/now"])), J::Null, inv.clone())),
-        Verdict::Proved
-    );
-    assert_eq!(
-        only(&program(stamp(json!("@now")), J::Null, inv.clone())),
-        Verdict::Proved
-    );
-    assert!(!matches!(
-        only(&program(stamp(json!(["-", ["time/now"], 5])), J::Null, inv)),
-        Verdict::Proved
-    ));
+    for value in [json!(["time/now"]), json!("@now"), json!(["-", ["time/now"], 5])] {
+        assert!(!matches!(
+            only(&program(stamp(value), J::Null, inv.clone())),
+            Verdict::Proved
+        ));
+    }
+}
+
+/// `program` with `Order.note` retyped as an instant, its ADD arm writing it.
+fn instant_program(value: J, goal: J) -> OrbitalSchema {
+    let t = json!([{ "from": "open", "to": "open", "event": "ADD", "effects": [["set", "@entity.note", value]], "ensures": [goal] }]);
+    let mut wire = serde_json::to_value(program(t, J::Null, J::Null)).unwrap();
+    wire["orbitals"][0]["entity"]["fields"][3]["type"] = json!("instant");
+    from_json_value(&wire).unwrap()
+}
+
+fn later() -> J {
+    json!(["time/add", "@now", 1000, "ms"])
+}
+
+#[test]
+fn a_shifted_instant_is_present_and_after_now() {
+    for goal in [
+        json!(["!=", "@entity.note", null]),
+        json!([">", "@entity.note", "@now"]),
+        json!(["<", ["time/now"], "@entity.note"]),
+    ] {
+        assert_eq!(only(&instant_program(later(), goal.clone())), Verdict::Proved, "{goal}");
+    }
+}
+
+#[test]
+fn control_a_shifted_instant_before_now_is_refuted() {
+    let verdict = only(&instant_program(later(), json!(["<", "@entity.note", "@now"])));
+    assert!(matches!(verdict, Verdict::Violated { .. }), "{verdict:?}");
+}
+
+#[test]
+fn an_instant_compared_with_a_number_is_not_proved() {
+    for goal in [
+        json!([">", "@entity.note", 0]),
+        json!(["!=", "@entity.note", 5]),
+        json!([">", ["time/now"], "@entity.paid"]),
+    ] {
+        assert!(
+            !matches!(only(&instant_program(later(), goal.clone())), Verdict::Proved),
+            "{goal}"
+        );
+    }
+}
+
+#[test]
+fn an_appended_array_is_exactly_one_longer() {
+    let grown = |by: i64| {
+        let ensures = json!([["=", ["array/len", "@entity.note"], ["+", ["array/len", "@fromEntity.note"], by]]]);
+        program(
+            json!([pay(json!([["set", "@entity.note", ["array/append", "@entity.note", "@payload.amount"]]]), ensures, None)]),
+            J::Null,
+            J::Null,
+        )
+    };
+    assert_eq!(only(&grown(1)), Verdict::Proved);
+    assert!(!matches!(only(&grown(2)), Verdict::Proved));
+}
+
+#[test]
+fn a_payload_rows_invariant_is_stated_by_a_guard_and_never_assumed() {
+    let arm = |guard: Option<J>| {
+        let t = json!([pay(
+            json!([["persist", "create", "Order", { "total": "@payload.row.total" }]]),
+            json!([]),
+            guard
+        )]);
+        let mut wire = serde_json::to_value(program(t, J::Null, row_invariant(json!([">=", "@entity.total", 0])))).unwrap();
+        wire["orbitals"][0]["traits"][0]["stateMachine"]["events"][1]["payloadSchema"]
+            .as_array_mut()
+            .expect("PAY payload")
+            .push(json!({ "name": "row", "type": "Order", "required": true }));
+        from_json_value::<OrbitalSchema>(&wire).unwrap()
+    };
+    assert_eq!(only(&arm(Some(json!([">=", "@payload.row.total", 0])))), Verdict::Proved);
+    assert!(!matches!(only(&arm(None)), Verdict::Proved));
+}
+
+#[test]
+fn a_mapped_array_is_exactly_as_long_as_the_one_it_maps() {
+    let kept = json!(["array/filter", "@entity.note", ["fn", "x", ["!=", "@x", null]]]);
+    let copied = |wanted: J| {
+        program(
+            json!([pay(
+                json!([["set", "@entity.note", ["array/map", "@entity.note", ["fn", "x", "@x"]]]]),
+                json!([["=", ["array/len", "@entity.note"], wanted]]),
+                None
+            )]),
+            J::Null,
+            J::Null,
+        )
+    };
+    assert_eq!(only(&copied(json!(["array/len", "@fromEntity.note"]))), Verdict::Proved);
+    assert!(!matches!(only(&copied(json!(["array/len", kept]))), Verdict::Proved));
+}
+
+#[test]
+fn a_pattern_guard_is_an_unknown_precondition_of_its_arm() {
+    let guard = json!(["validate/pattern", "@payload.status", "^[a-z]+$"]);
+    let arm = |goal: J| {
+        program(
+            json!([pay(json!([["set", "@entity.paid", 1]]), json!([goal]), Some(guard.clone()))]),
+            J::Null,
+            J::Null,
+        )
+    };
+    assert_eq!(only(&arm(json!(["=", "@entity.paid", 1]))), Verdict::Proved);
+    assert!(!matches!(only(&arm(json!(["=", "@entity.paid", 2]))), Verdict::Proved));
 }
 
 #[test]
@@ -651,7 +753,7 @@ fn a_config_knob_is_the_runs_constant() {
 }
 
 #[test]
-fn a_count_gated_by_a_config_flag_is_proved_per_flag() {
+fn a_count_gated_by_a_config_flag_is_proved_for_both_flags() {
     let count = json!([[
         "when",
         "@config.on",
@@ -675,10 +777,11 @@ fn a_count_gated_by_a_config_flag_is_proved_per_flag() {
             "on = {on}"
         );
     }
-    assert!(proved(&configured(
-        json!([pay(count.clone(), grows.clone(), None)]),
-        flag(true)
-    )));
+    let v = verdicts(&configured(json!([pay(count.clone(), grows.clone(), None)]), flag(true)));
+    assert!(
+        v.iter().any(|(_, x)| matches!(x, Verdict::Violated { .. })),
+        "the knob ranges over every value, so a flag that may be off does not always count {v:#?}"
+    );
     let v = verdicts(&configured(json!([pay(count, grows, None)]), flag(false)));
     assert!(
         v.iter().any(|(_, x)| matches!(x, Verdict::Violated { .. })),
@@ -687,7 +790,7 @@ fn a_count_gated_by_a_config_flag_is_proved_per_flag() {
 }
 
 #[test]
-fn a_config_knob_bound_at_run_time_is_unproved_and_an_unset_one_is_null() {
+fn a_config_knob_ranges_over_every_value_of_its_type() {
     let ensures = json!([["=", "@entity.paid", "@config.cap"]]);
     let t = json!([pay(
         json!([["set", "@entity.paid", 3]]),
@@ -698,9 +801,9 @@ fn a_config_knob_bound_at_run_time_is_unproved_and_an_unset_one_is_null() {
     assert!(
         matches!(
             only(&configured(t.clone(), bound)),
-            Verdict::Unproved { .. }
+            Verdict::Violated { .. }
         ),
-        "a viewer-bound knob is never refuted"
+        "a viewer-bound knob is free"
     );
     let unset = json!({ "cap": { "type": "number" } });
     assert!(
@@ -715,7 +818,10 @@ fn a_config_knob_bound_at_run_time_is_unproved_and_an_unset_one_is_null() {
         json!([["=", "@entity.paid", null]]),
         None
     )]);
-    assert_eq!(only(&configured(t, unset)), Verdict::Proved);
+    assert!(
+        !matches!(only(&configured(t, unset)), Verdict::Proved),
+        "an unset knob may still be given any value of its type"
+    );
 }
 
 #[test]
@@ -1023,6 +1129,7 @@ fn every_proved_implication_holds_in_the_evaluator() {
                         _ if info.nullable => ModelValue::Null,
                         _ => ModelValue::Str("open".to_string()),
                     },
+                    Sort::Instant => ModelValue::Instant(Rat::ZERO),
                     Sort::Bool => match bools[next(bools.len())] {
                         Some(b) => ModelValue::Bool(b),
                         None => ModelValue::Null,
@@ -1170,7 +1277,7 @@ fn restating_a_term_that_draws_randomness_is_not_proved() {
 
 #[test]
 fn restating_a_term_the_transition_did_not_set_keeps_its_verdict() {
-    let term = json!(["time/add", "@now", 60000, "ms"]);
+    let term = json!(["math/floor", "@entity.paid"]);
     let t = json!([pay(
         json!([["set", "@entity.total", 1]]),
         json!([["=", term.clone(), term]]),
@@ -1183,13 +1290,13 @@ fn restating_a_term_the_transition_did_not_set_keeps_its_verdict() {
 }
 
 #[test]
-fn only_entropy_operators_are_marked_as_drawing_it() {
-    use crate::evaluator::operators::get_operator;
+fn only_entropy_operators_are_marked_as_drawing_it_in_the_operator_table() {
+    use orbital_core_base::language::registry::try_get_operator;
     for name in ["prob/flip", "prob/seed", "prob/posterior", "math/random", "math/randomInt", "array/shuffle"] {
-        assert!(get_operator(name).expect(name).draws_entropy(), "{name}");
+        assert!(try_get_operator(name).expect(name).draws_entropy, "{name}");
     }
     for name in ["time/add", "time/now", "+", "if", "math/abs", "array/sort"] {
-        assert!(!get_operator(name).expect(name).draws_entropy(), "{name}");
+        assert!(!try_get_operator(name).expect(name).draws_entropy, "{name}");
     }
 }
 
@@ -1378,27 +1485,27 @@ fn control_an_expected_transition_still_binds_every_arm_with_its_event() {
     assert!(v.iter().any(|(_, x)| matches!(x, Verdict::Violated { .. })), "{v:#?}");
 }
 
-// G-ORB-535: a call site's `enabled: (> @config.keepDays 0)` reaches the trait folded to `(> 30 0)`.
+// G-ORB-376: a knob is proved over every value, so a closed default does not fix it.
 #[test]
-fn a_closed_call_site_default_is_folded_not_unresolved() {
+fn an_ensures_that_needs_a_knob_on_is_violated_when_the_knob_is_off_whatever_its_default() {
     let enabled = json!({ "enabled": { "type": "boolean", "default": [">", 30, 0] } });
     let t = json!([pay(
         json!([["set", "@entity.paid", 3]]),
         json!([["and", "@config.enabled", ["=", "@entity.paid", 3]]]),
         None
     )]);
-    assert_eq!(only(&configured(t, enabled)), Verdict::Proved);
+    assert!(matches!(only(&configured(t, enabled)), Verdict::Violated { .. }));
 }
 
 #[test]
-fn control_a_default_bound_at_run_time_stays_unresolved() {
+fn control_a_default_bound_at_run_time_is_also_a_free_knob() {
     let enabled = json!({ "enabled": { "type": "boolean", "default": [">", "@user.level", 0] } });
     let t = json!([pay(
         json!([["set", "@entity.paid", 3]]),
         json!([["and", "@config.enabled", ["=", "@entity.paid", 3]]]),
         None
     )]);
-    assert!(matches!(only(&configured(t, enabled)), Verdict::Unproved { .. }));
+    assert!(matches!(only(&configured(t, enabled)), Verdict::Violated { .. }));
 }
 
 #[test]
@@ -1479,7 +1586,7 @@ fn the_prove_report_prints_a_violated_row_proposition_with_its_counterexample_an
     assert_eq!(finding["verdict"], "violated", "{report}");
     assert_eq!(finding["proposition"]["kind"], "row", "{report}");
     assert_eq!(finding["proposition"]["entity"], "Order", "{report}");
-    assert_eq!(finding["proposition"]["expr"], json!([">=", "@entity.total", 0.0]), "{report}");
+    assert_eq!(finding["proposition"]["expr"], json!([">=", "@entity.total", 0]), "{report}");
     assert!(finding["counterexample"]["payload"]["total"].as_f64().unwrap() < 0.0, "{report}");
     assert_eq!(from_json_value::<ProveReport>(&report).unwrap(), prove_report(&program(
         json!([{ "from": "open", "to": "open", "event": "ADD",
@@ -1745,4 +1852,168 @@ fn control_a_run_time_batch_without_targets_owes_every_entity() {
         inv,
     );
     assert!(matches!(only(&schema), Verdict::Violated { .. }));
+}
+
+#[test]
+fn a_run_time_batch_reads_its_targets_through_a_config_knob() {
+    use orbital_core_base::schema::types::ConfigField;
+    let batch = json!([{ "from": "open", "to": "open", "event": "ADD", "effects": [
+        ["persist", "batch", ["array/concat", "@payload.ops", []], { "targets": "@config.seedTargets" }]
+    ] }]);
+    let with_knob = |entities: J| {
+        let mut schema = program(batch.clone(), J::Null, row_invariant(json!([">=", "@entity.total", 0])));
+        let TraitReference::Inline(td) = &mut schema.orbitals[0].traits[0] else { panic!() };
+        let knobs: orbital_core_base::collections::IndexMap<String, ConfigField> =
+            from_json_value(&json!({ "seedTargets": { "type": "array", "default": entities } })).unwrap();
+        std::sync::Arc::make_mut(td).config = Some(knobs);
+        schema
+    };
+    let elsewhere = with_knob(json!(["Invoice"]));
+    assert!(verdicts(&elsewhere).is_empty(), "{:#?}", verdicts(&elsewhere));
+    let listed = with_knob(json!(["Invoice", "Order"]));
+    assert!(!verdicts(&listed).is_empty(), "control: a knob that lists the entity still owes it");
+}
+
+#[test]
+fn a_transition_behind_a_default_off_knob_is_proved_over_every_knob_value() {
+    let knobs = json!({ "on": { "type": "boolean", "default": false } });
+    let arm = |ensures: i64| {
+        configured(
+            json!([pay(
+                json!([["set", "@entity.paid", 1]]),
+                json!([["=", "@entity.paid", ensures]]),
+                Some(json!("@config.on"))
+            )]),
+            knobs.clone(),
+        )
+    };
+    assert_eq!(only(&arm(1)), Verdict::Proved);
+    assert!(
+        matches!(only(&arm(2)), Verdict::Violated { .. }),
+        "control: the arm is live when the knob is on, so a false ensures is refused"
+    );
+}
+
+#[test]
+fn an_entity_typed_payload_record_is_assumed_to_satisfy_the_entitys_invariants() {
+    let create = json!([{ "from": "open", "to": "open", "event": "ADD",
+        "effects": [["persist", "create", "Order", "@payload.row"]] }]);
+    let build = |invariants: bool| {
+        let mut wire = serde_json::to_value(program(create.clone(), J::Null, J::Null)).unwrap();
+        wire["typeContractVersion"] = json!(1);
+        wire["orbitals"][0]["entity"]["invariants"] = json!([[">=", "@entity.total", 0]]);
+        wire["orbitals"][0]["traits"][0]["stateMachine"]["events"][2]["payloadSchema"] =
+            json!([{ "name": "row", "type": if invariants { "Order" } else { "object" }, "required": true }]);
+        from_json_value::<OrbitalSchema>(&wire).unwrap()
+    };
+    assert_eq!(only(&build(true)), Verdict::Proved);
+    assert!(
+        verdicts(&build(false)).iter().all(|(_, v)| *v != Verdict::Proved),
+        "control: a record that is not typed as the entity is not assumed to satisfy it"
+    );
+}
+
+#[test]
+fn a_transition_behind_a_record_knob_field_is_checked_for_every_value() {
+    let opts = json!({ "opts": { "type": "object", "properties": { "on": { "type": "boolean" } }, "default": { "on": false } } });
+    let arm = |effect: J| pay(effect, json!([["=", "@entity.paid", 3]]), Some(json!("@config.opts.on")));
+    assert!(
+        matches!(only(&configured(json!([arm(json!([["set", "@entity.paid", 0]]))]), opts.clone())), Verdict::Violated { .. }),
+        "the arm is live for on = true, whatever the default"
+    );
+    assert_eq!(only(&configured(json!([arm(json!([["set", "@entity.paid", 3]]))]), opts)), Verdict::Proved);
+}
+
+fn knob_ensures_violated(knobs: J, read: &str) {
+    let t = json!([pay(
+        json!([["set", "@entity.paid", 1]]),
+        json!([["=", "@entity.paid", read]]),
+        None
+    )]);
+    assert!(matches!(only(&configured(t, knobs)), Verdict::Violated { .. }), "{read}");
+}
+
+// G-ORB-376: record, nested record, union, map and array knobs are free too.
+#[test]
+fn a_nested_record_knobs_scalar_is_free_whatever_its_default() {
+    let knobs = json!({ "cfg": { "type": "object", "default": { "inner": { "n": 1 } }, "properties": {
+        "inner": { "type": "object", "properties": { "n": { "type": "number", "required": true } } } } } });
+    knob_ensures_violated(knobs, "@config.cfg.inner.n");
+}
+
+#[test]
+fn a_union_knobs_variant_field_is_free_whatever_its_default() {
+    let knobs = json!({ "u": { "type": "object", "union": true, "values": ["A", "B"], "default": { "kind": "a", "n": 1 },
+        "properties": {
+            "A": { "type": "object", "properties": { "kind": { "type": "enum", "values": ["a"] }, "n": { "type": "number" } } },
+            "B": { "type": "object", "properties": { "kind": { "type": "enum", "values": ["b"] }, "m": { "type": "number" } } } } } });
+    knob_ensures_violated(knobs.clone(), "@config.u.n");
+    knob_ensures_violated(knobs, "@config.u.m");
+}
+
+#[test]
+fn a_map_knobs_entry_is_free_whatever_its_default() {
+    let knobs = json!({ "m": { "type": "object", "default": { "x": 1 }, "additionalProperties": { "type": "number" } } });
+    knob_ensures_violated(knobs, "@config.m.x");
+}
+
+#[test]
+fn an_array_knobs_read_is_free_whatever_its_default() {
+    let knobs = json!({ "a": { "type": "array", "default": [1], "items": { "type": "number" } } });
+    knob_ensures_violated(knobs, "@config.a.first");
+}
+
+#[test]
+fn a_guard_that_relies_on_a_union_knobs_tag_field_correlation_is_proved() {
+    let knobs = json!({ "u": { "type": "object", "union": true, "values": ["A", "B"],
+        "properties": {
+            "A": { "type": "object", "properties": { "kind": { "type": "enum", "values": ["a"] }, "n": { "type": "number", "required": true } } },
+            "B": { "type": "object", "properties": { "kind": { "type": "enum", "values": ["b"] }, "m": { "type": "number", "required": true } } } } } });
+    let t = json!([pay(
+        json!([["set", "@entity.paid", 1]]),
+        json!([["=", "@config.u.m", null]]),
+        Some(json!(["=", "@config.u.kind", "a"]))
+    )]);
+    assert_eq!(only(&configured(t, knobs)), Verdict::Proved);
+}
+
+// G-ORB-376: a batch op chosen by `(if c A B)` owes both branches, each resolved to its own target, never "any entity".
+#[test]
+fn a_batch_ops_if_branches_resolve_their_config_bound_target() {
+    use orbital_core_base::schema::types::{ConfigField, TraitReference};
+    let inv = row_invariant(json!([">=", "@entity.total", 0]));
+    let batch = |total: i64| {
+        let effects = json!([["persist", "batch", [["if", ["=", "@config.mode", "update"],
+            ["update", "@config.target", "o1", { "total": total }],
+            ["create", "@config.target", { "id": "o1", "total": total }]]]]]);
+        let mut schema = program(json!([{ "from": "open", "to": "open", "event": "ADD", "effects": effects }]), J::Null, inv.clone());
+        if let TraitReference::Inline(td) = &mut schema.orbitals[0].traits[0] {
+            let td = std::sync::Arc::make_mut(td);
+            let knobs: orbital_core_base::collections::IndexMap<String, ConfigField> = from_json_value(&json!({
+                "target": { "type": "entity", "default": "Order" },
+                "mode": { "type": "enum", "values": ["create", "update"], "default": "create" } })).unwrap();
+            td.config = Some(knobs);
+        }
+        schema
+    };
+    let found = prove(&batch(1));
+    assert!(found.iter().all(|f| !f.site.contains("chosen at run time")), "{found:#?}");
+    assert!(found.iter().all(|f| matches!(f.verdict, Verdict::Proved)), "{found:#?}");
+    assert!(prove(&batch(-1)).iter().any(|f| matches!(f.verdict, Verdict::Violated { .. })));
+}
+
+// G-ORB-376: a claim that reads only config is judged at the configured value, and so are the guards that reach it.
+#[test]
+fn a_config_only_holds_behind_a_config_guard_is_judged_in_one_configured_world() {
+    use orbital_core_base::schema::types::ConfigField;
+    let t = json!([{ "from": "open", "to": "paid", "event": "PAY", "guard": "@config.enabled" }]);
+    let mut schema = program(t, J::Null, state_holds("paid", json!("@config.enabled")));
+    let TraitReference::Inline(td) = &mut schema.orbitals[0].traits[0] else {
+        panic!()
+    };
+    let td = std::sync::Arc::make_mut(td);
+    let knobs: orbital_core_base::collections::IndexMap<String, ConfigField> =
+        from_json_value(&json!({ "enabled": { "type": "boolean", "default": false } })).unwrap();
+    td.config = Some(knobs);
+    assert_eq!(only(&schema), Verdict::Proved);
 }

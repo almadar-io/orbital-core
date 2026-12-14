@@ -5,7 +5,7 @@ use orbital_core_runtime::kernel::RuntimeKernel;
 use {orbital_core_runtime::effects::response::EventResponse, orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::value::Value};
 use serde_json::json;
 
-fn kernel() -> RuntimeKernel {
+fn kernel() -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "provenance",
         "typeContractVersion": 1, "orbitals": [{
@@ -34,7 +34,7 @@ fn kernel() -> RuntimeKernel {
 
 fn response(event: &str) -> EventResponse {
     let k = kernel();
-    let outcomes = k.dispatch("Form", None, event, Value::Null).unwrap();
+    let outcomes = k.program_turn().dispatch("Form", None, event, Value::Null).unwrap();
     EventResponse::from_process_results(&outcomes, "Form", event)
 }
 

@@ -34,6 +34,7 @@ impl RunsOn {
 /// Every effect operator whose site is not `any`, by registry name.
 pub const EFFECT_SITES: &[(&str, RunsOn)] = &[
     ("access-check", RunsOn::Server),
+    ("browser/camera-capture", RunsOn::Client),
     ("browser/clipboard-read", RunsOn::Client),
     ("browser/clipboard-write", RunsOn::Client),
     ("browser/embed", RunsOn::Client),
@@ -42,6 +43,7 @@ pub const EFFECT_SITES: &[(&str, RunsOn)] = &[
     ("browser/page-facts", RunsOn::Client),
     ("browser/prompt", RunsOn::Client),
     ("browser/push-subscribe", RunsOn::Client),
+    ("browser/scan-code", RunsOn::Client),
     ("browser/tab-act", RunsOn::Client),
     ("browser/tab-apply", RunsOn::Client),
     ("browser/tab-apply-many", RunsOn::Client),
@@ -65,7 +67,6 @@ pub const EFFECT_SITES: &[(&str, RunsOn)] = &[
     ("credential-status", RunsOn::Server),
     ("credential-test", RunsOn::Server),
     ("fetch", RunsOn::Server),
-    ("fetch-stream", RunsOn::Server),
     ("identity/sign-in", RunsOn::Server),
     ("identity/sign-out", RunsOn::Server),
     ("navigate", RunsOn::Client),
@@ -79,7 +80,6 @@ pub const EFFECT_SITES: &[(&str, RunsOn)] = &[
     ("persist", RunsOn::Server),
     ("random-bytes", RunsOn::Server),
     ("render-ui", RunsOn::Client),
-    ("send-server", RunsOn::Client),
 ];
 
 /// The `client` effects a server kernel that runs them ships to the client to carry out (EXEC-DIST): exactly the
@@ -404,8 +404,15 @@ pub fn runs_on(operator: &str) -> RunsOn {
 
 /// The operator sites a compiled program carries (`_metadata.operatorSites`), for a kernel with no installed
 /// operator table (a browser).
-static PROGRAM_SITES: crate::sync::LazyLock<crate::sync::RwLock<std::collections::BTreeMap<String, RunsOn>>> =
-    crate::sync::LazyLock::new(|| crate::sync::RwLock::new(std::collections::BTreeMap::new()));
+static PROGRAM_SITES: crate::sync::LazyLock<crate::sync::RwLock<std::sync::Arc<std::collections::BTreeMap<String, RunsOn>>>> =
+    crate::sync::LazyLock::new(|| crate::sync::RwLock::new(std::sync::Arc::new(std::collections::BTreeMap::new())));
+
+static PROGRAM_SITES_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+crate::kernel_local! {
+    static SITES_CACHE: std::cell::RefCell<(u64, std::sync::Arc<std::collections::BTreeMap<String, RunsOn>>)> =
+        std::cell::RefCell::new((u64::MAX, std::sync::Arc::new(std::collections::BTreeMap::new())));
+}
 
 impl RunsOn {
     /// The site a registry or program table spells `text`.
@@ -426,7 +433,12 @@ pub fn install_operator_sites(sites: &std::collections::BTreeMap<String, String>
         let site = RunsOn::parse(site).ok_or_else(|| format!("operatorSites: {operator}: `{site}` is not client, server or any"))?;
         parsed.insert(operator.clone(), site);
     }
-    PROGRAM_SITES.write().extend(parsed);
+    let mut guard = PROGRAM_SITES.write();
+    let mut next = (**guard).clone();
+    next.extend(parsed);
+    *guard = std::sync::Arc::new(next);
+    PROGRAM_SITES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    drop(guard);
     Ok(())
 }
 
@@ -443,7 +455,16 @@ pub fn runs_on_known(operator: &str) -> Option<RunsOn> {
     let registry = crate::language_data::operator_data()
         .ok()
         .map(|_| crate::language::registry::get_operator(operator).and_then(|op| op.runs_on.as_deref()));
-    known_site(operator, &PROGRAM_SITES.read(), registry)
+    let generation = PROGRAM_SITES_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let sites = SITES_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.0 != generation {
+            cache.1 = PROGRAM_SITES.read().clone();
+            cache.0 = generation;
+        }
+        cache.1.clone()
+    });
+    known_site(operator, &sites, registry)
 }
 
 /// `registry`: `None` when no operator table is installed, else the operator's declared site if it has one.
@@ -477,19 +498,24 @@ pub fn operator_sites<'a>(operators: impl IntoIterator<Item = &'a str>) -> std::
         .collect()
 }
 
-/// Whether `orbital` is the server's (EXEC-ENDPOINT-5): every page it has is a protocol endpoint, so a client program
-/// leaves it out and a client session's view record never holds its traits' frames.
+/// Whether `orbital` is the server's (EXEC-ENDPOINT-5): every page it has is a protocol endpoint and none of its traits
+/// is declared `[client]`, so a client program leaves it out and a client session's view record never holds its
+/// traits' frames.
 pub fn serves_only_protocol_pages(orbital: &Value) -> bool {
     orbital
         .get("pages")
         .and_then(Value::as_array)
         .is_some_and(|pages| !pages.is_empty() && pages.iter().all(|page| page.get("protocol").is_some()))
+        && !orbital
+            .get("traits")
+            .and_then(Value::as_array)
+            .is_some_and(|traits| traits.iter().any(|t| t.get("dispatch").and_then(Value::as_str) == Some("client")))
 }
 
 /// [`serves_only_protocol_pages`] read from the typed orbital, for a kernel that holds the schema and builds no value
 /// of it.
 pub fn orbital_serves_only_protocol_pages(orbital: &crate::schema::Orbital) -> bool {
-    use crate::schema::PageRef;
+    use crate::schema::{DispatchMode, PageRef, TraitReference};
     orbital.pages.as_ref().is_some_and(|pages| {
         !pages.is_empty()
             && pages.iter().all(|page| match page {
@@ -497,7 +523,29 @@ pub fn orbital_serves_only_protocol_pages(orbital: &crate::schema::Orbital) -> b
                 PageRef::Object(page) => page.protocol.is_some(),
                 PageRef::Reference(_) => false,
             })
+    }) && !orbital.traits.iter().any(|t| match t {
+        TraitReference::Inline(def) => def.dispatch == Some(DispatchMode::Client),
+        TraitReference::Reference { dispatch, .. } => *dispatch == Some(DispatchMode::Client),
     })
+}
+
+/// The name of the entity an orbital declares, whether it is written as a name or as a record.
+fn orbital_entity_name(orbital: &Value) -> Option<&str> {
+    match orbital.get("entity")? {
+        Value::String(name) => Some(name.as_str()),
+        entity => entity.get("name").and_then(Value::as_str),
+    }
+}
+
+/// Whether `name` is spelled as a string anywhere under `value` outside a trait's `listens`: how a trait names an entity it
+/// fetches, persists or is linked to. A listen names the orbital it hears, which may share the entity's name.
+fn mentions_name(value: &Value, name: &str) -> bool {
+    match value {
+        Value::String(text) => text.as_str() == name,
+        Value::Array(items) => items.iter().any(|item| mentions_name(item, name)),
+        Value::Object(map) => map.iter().any(|(key, item)| key.as_str() != "listens" && mentions_name(item, name)),
+        _ => false,
+    }
 }
 
 /// Program keys no client reads.
@@ -543,8 +591,28 @@ pub fn client_program(mut program: Value) -> Value {
                 }
             }
         }
-        orbitals.retain(|orbital| !serves_only_protocol_pages(orbital));
+        let keeps_entity: Vec<bool> = orbitals
+            .iter()
+            .map(|orbital| {
+                serves_only_protocol_pages(orbital)
+                    && orbital_entity_name(orbital).is_some_and(|entity| {
+                        orbitals.iter().filter(|other| !serves_only_protocol_pages(other)).any(|other| other.get("traits").is_some_and(|traits| mentions_name(traits, entity)))
+                    })
+            })
+            .collect();
+        let mut at = 0;
+        orbitals.retain(|orbital| {
+            at += 1;
+            !serves_only_protocol_pages(orbital) || keeps_entity[at - 1]
+        });
         for orbital in orbitals {
+            if serves_only_protocol_pages(orbital) {
+                if let Some(fields) = orbital.as_object_mut() {
+                    fields.shift_remove("pages");
+                    fields.insert("traits".into(), Value::array(Vec::new()));
+                }
+                continue;
+            }
             if orbital.get("pages").and_then(Value::as_array).is_some_and(|pages| pages.iter().any(|page| page.get("protocol").is_some())) {
                 if let Some(pages) = orbital.get_mut("pages").and_then(Value::as_array_mut) {
                     pages.retain(|page| page.get("protocol").is_none());
@@ -573,6 +641,7 @@ pub fn client_program(mut program: Value) -> Value {
     if let Some(origin) = server_origin {
         metadata.insert("serverOrigin".into(), Value::String(origin.into()));
     }
+    metadata.insert("projection".into(), Value::String("client".into()));
     if !metadata.is_empty() {
         root.insert("_metadata".into(), Value::object(metadata));
     }
@@ -628,7 +697,7 @@ pub fn client_program_metadata(orbitals: &Value) -> ValueMap {
 }
 
 /// Every string at the head of an array under `value`: the operator of each call the program spells.
-fn collect_call_heads<'a>(value: &'a Value, heads: &mut std::collections::BTreeSet<&'a str>) {
+pub(crate) fn collect_call_heads<'a>(value: &'a Value, heads: &mut std::collections::BTreeSet<&'a str>) {
     match value {
         Value::Array(items) => {
             if let Some(Value::String(head)) = items.first() {
@@ -813,6 +882,16 @@ mod tests {
     use crate::json_value::from_json_value;
 
     #[test]
+    fn camera_host_asks_run_on_the_client_and_are_never_forwarded() {
+        for op in ["browser/camera-capture", "browser/scan-code"] {
+            assert!(EFFECT_SITES.contains(&(op, RunsOn::Client)), "{op}");
+            assert!(!forwarded_to_client(op), "{op}: the client runs its own camera asks");
+        }
+        assert!(!EFFECT_SITES.contains(&("browser/camera-capture", RunsOn::Server)), "control");
+        assert!(!forwarded_to_client("browser/geolocation-current"), "control: another client ask is not forwarded either");
+    }
+
+    #[test]
     fn an_empty_or_one_element_array_expression_touches_nothing() {
         use crate::schema::sexpr::SExpression;
         let none = std::collections::BTreeSet::from([LegTouch::NONE]);
@@ -860,6 +939,14 @@ mod tests {
             }
             o
         };
+        let with_trait = |mut o: serde_json::Value, dispatch: Option<&str>| {
+            let mut t = json!({ "name": "Store", "linkedEntity": "E", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [], "transitions": [] } });
+            if let Some(dispatch) = dispatch {
+                t["dispatch"] = json!(dispatch);
+            }
+            o["traits"] = json!([t]);
+            o
+        };
         let cases = [
             (orbital(Some(json!([{ "name": "Api", "protocol": "http", "path": "/api" }, { "name": "Boot", "protocol": "boot", "path": "boot" }]))), true),
             (orbital(Some(json!([{ "name": "Api", "protocol": "http", "path": "/api" }, { "name": "Home", "path": "/" }]))), false),
@@ -868,6 +955,8 @@ mod tests {
             (orbital(Some(json!(["Up.pages.Api"]))), false),
             (orbital(Some(json!([]))), false),
             (orbital(None), false),
+            (with_trait(orbital(Some(json!([{ "name": "Boot", "protocol": "boot", "path": "boot" }]))), Some("client")), false),
+            (with_trait(orbital(Some(json!([{ "name": "Boot", "protocol": "boot", "path": "boot" }]))), None), true),
         ];
         for (json, expected) in cases {
             let typed: crate::schema::Orbital = from_json_value(&json).expect("an orbital");
@@ -908,6 +997,59 @@ mod tests {
         let client = client_program(v(program));
         assert_eq!(client.get("orbitals").and_then(Value::as_array).map(Vec::len), Some(1));
         assert_eq!(client.get("_metadata").and_then(|m| m.get("serverListens")), Some(&v(json!([{ "orbital": "Jobs", "listen": listen }]))));
+    }
+
+    #[test]
+    fn a_client_program_keeps_the_entity_of_a_boot_only_orbital_that_a_kept_trait_reads() {
+        use serde_json::json;
+        let program = json!({ "name": "App", "orbitals": [
+            { "name": "Ui", "pages": [{ "name": "Home", "path": "/" }], "traits": [{ "name": "Page", "stateMachine": { "transitions": [{ "effects": [["fetch", "LeaveBusyDay"]] }] } }] },
+            { "name": "Leave", "entity": { "name": "LeaveBusyDay", "fields": [] }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "Loader" }] }
+        ] });
+        let client = client_program(v(program));
+        let orbitals = client.get("orbitals").and_then(Value::as_array).expect("orbitals");
+        assert_eq!(orbitals.len(), 2);
+        assert_eq!(client.get("_metadata").and_then(|m| m.get("projection")).and_then(Value::as_str), Some("client"));
+        assert_eq!(orbitals[1].get("entity").and_then(|e| e.get("name")).and_then(Value::as_str), Some("LeaveBusyDay"));
+        assert!(orbitals[1].get("pages").is_none());
+        assert_eq!(orbitals[1].get("traits").and_then(Value::as_array).map(Vec::len), Some(0), "the schema requires traits, so the kept orbital carries none rather than no key");
+        let _: crate::schema::Orbital = from_json_value(&serde_json::to_value(&orbitals[1]).expect("json")).expect("the kept orbital reads back as a schema orbital");
+    }
+
+    #[test]
+    fn control_a_boot_only_orbital_a_kept_trait_only_listens_to_is_still_left_out() {
+        use serde_json::json;
+        let program = json!({ "name": "App", "orbitals": [
+            { "name": "Ui", "pages": [{ "name": "Home", "path": "/" }], "traits": [{ "name": "Page", "listens": [{ "event": "TICK", "source": { "orbital": "Window", "trait": "Window", "event": "TICK" } }] }] },
+            { "name": "Window", "entity": { "name": "Window", "fields": [] }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "Window" }] }
+        ] });
+        let client = client_program(v(program));
+        assert_eq!(client.get("orbitals").and_then(Value::as_array).map(Vec::len), Some(1), "a listen names the orbital it hears, not an entity the trait reads");
+    }
+
+    #[test]
+    fn control_a_boot_only_orbital_no_kept_trait_reads_is_still_left_out() {
+        use serde_json::json;
+        let program = json!({ "name": "App", "orbitals": [
+            { "name": "Ui", "pages": [{ "name": "Home", "path": "/" }], "traits": [{ "name": "Page" }] },
+            { "name": "Leave", "entity": { "name": "LeaveBusyDay" }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "Loader" }] }
+        ] });
+        let client = client_program(v(program));
+        assert_eq!(client.get("orbitals").and_then(Value::as_array).map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn a_client_program_carries_a_boot_only_orbital_that_hosts_a_client_trait_without_its_boot_page() {
+        use serde_json::json;
+        let program = json!({ "name": "App", "orbitals": [
+            { "name": "Ui", "pages": [{ "name": "Home", "path": "/" }], "traits": [{ "name": "Page" }] },
+            { "name": "Graph", "entity": { "name": "GraphNode" }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "Store", "dispatch": "client" }] }
+        ] });
+        let client = client_program(v(program));
+        let orbitals = client.get("orbitals").and_then(Value::as_array).expect("orbitals");
+        assert_eq!(orbitals.len(), 2);
+        assert_eq!(orbitals[1].get("traits").and_then(Value::as_array).map(Vec::len), Some(1), "the client trait runs in the client");
+        assert_eq!(orbitals[1].get("pages").and_then(Value::as_array).map(Vec::len), Some(0), "the boot page stays the server's");
     }
 
     #[test]
@@ -1264,8 +1406,6 @@ mod tests {
         }
         let emit = Effect::Emit { event: "X".into(), payload: crate::value::Value::Null };
         assert!(ClientEffect::from_effect(&emit).is_none() && !forwarded_to_client(emit.operator()), "control: emit is not forwarded");
-        assert!(!forwarded_to_client("send-server"), "control: a client effect with no tuple is not forwarded");
-        assert_eq!(runs_on("send-server"), RunsOn::Client);
     }
 
     #[test]

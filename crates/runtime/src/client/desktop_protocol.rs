@@ -53,6 +53,10 @@ pub enum DesktopRequest {
         /// program's default window when absent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         viewport: Option<CaptureViewport>,
+        /// The program's compiled themes sheet (`themes.css`, written by `orb compile` from std-theme-boot's THEME_SHEET); the
+        /// renderer paints it and never builds themes itself, so the dioxus renderer refuses a capture without one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        themes_css: Option<String>,
     },
 }
 
@@ -249,6 +253,17 @@ mod tests {
         let without: DesktopRequest = from_json_str(&format!("{base}}}")).unwrap();
         let DesktopRequest::Screenshot { viewport, .. } = without else { panic!("screenshot") };
         assert_eq!(viewport, None, "control: an envelope without a viewport keeps the default window");
+    }
+
+    #[test]
+    fn a_screenshot_carries_the_compiled_themes_sheet_when_it_is_given() {
+        let base = r#"{"command":"screenshot","renderer":"dioxus","item":"i","schema":{"name":"A","typeContractVersion":1,"orbitals":[]},"outDir":"/tmp/o""#;
+        let with: DesktopRequest = from_json_str(&format!(r#"{base},"themesCss":"/* t */"}}"#)).unwrap();
+        let DesktopRequest::Screenshot { themes_css, .. } = with else { panic!("screenshot") };
+        assert_eq!(themes_css.as_deref(), Some("/* t */"));
+        let without: DesktopRequest = from_json_str(&format!("{base}}}")).unwrap();
+        let DesktopRequest::Screenshot { themes_css, .. } = without else { panic!("screenshot") };
+        assert_eq!(themes_css, None);
     }
 
     #[test]

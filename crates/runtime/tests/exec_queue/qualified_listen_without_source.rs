@@ -30,7 +30,7 @@ fn steered(heard: &str) -> bool {
         Default::default(),
     );
     k.register_schema(schema).unwrap();
-    let outcomes = k.dispatch("Play", None, "UP", Value::Null).unwrap();
+    let outcomes = k.program_turn().dispatch("Play", None, "UP", Value::Null).unwrap();
     outcomes.iter().any(|(t, r)| t == "Mechanic" && r.executed)
 }
 
@@ -85,7 +85,7 @@ fn guarded(sent_key: &str, guard: serde_json::Value) -> bool {
         Default::default(),
     );
     k.register_schema(schema).unwrap();
-    let outcomes = k.dispatch("Play", None, "UP", Value::Null).unwrap();
+    let outcomes = k.program_turn().dispatch("Play", None, "UP", Value::Null).unwrap();
     outcomes.iter().any(|(t, r)| t == "Mechanic" && r.executed)
 }
 

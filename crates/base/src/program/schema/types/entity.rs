@@ -95,8 +95,9 @@ pub struct EntityDefinition {
 
     /// `@<op> none "<reason>"` — the omission of a directive, DECLARED.
     ///
-    /// Runtime behaviour is identical to simply leaving the directive out
-    /// (an absent policy is allow-all). The point is to record that the author
+    /// At runtime a waived operation is open to every viewer step; leaving the
+    /// directive out on a persistent entity refuses every viewer step (deny by
+    /// default, G-ORBITAL-CORE-314). The point is to record that the author
     /// weighed it and concluded no per-row predicate can express the rule —
     /// typically because visibility depends on a DIFFERENT entity, which a
     /// per-row predicate cannot join across. Without this, a lint has no way to
@@ -251,15 +252,32 @@ pub struct AccessWaivers {
     /// client-run trait's fetch of them is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_server: Option<String>,
+    /// `@read public "<reason>"`, beside an `@read` predicate: the predicate's arms that read no `@user` fact admit
+    /// the anonymous viewer on purpose, for this reason. The kernel evaluates the predicate as written; only the
+    /// anonymous-admitted check reads this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_public: Option<Box<str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub create: Option<String>,
     /// `@create server "<reason>"`: no viewer creates these rows; only a step of the program session does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub create_server: Option<String>,
+    pub create_server: Option<Box<str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub update: Option<String>,
+    pub update: Option<Box<str>>,
+    /// Held as `Box<str>` (16 bytes, not 24): the room the three `anyone` flags below take, so an inline
+    /// `EntityDefinition` (and `EntityRef`) keeps its measured size. The `.orb` text is the same string.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delete: Option<String>,
+    pub delete: Option<Box<str>>,
+    /// `@create anyone`: every viewer, the anonymous one included, may create these rows (EXEC-FIELD-4). A rule, not
+    /// a waiver: it stands alone for its operation and states no reason.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub create_anyone: bool,
+    /// `@update anyone` (EXEC-FIELD-4).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub update_anyone: bool,
+    /// `@delete anyone` (EXEC-FIELD-4).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delete_anyone: bool,
 }
 
 /// Persistence type for entities

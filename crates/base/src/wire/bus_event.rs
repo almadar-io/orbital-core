@@ -1,5 +1,6 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
+use crate::identity::{EventId, OrbitalId, TraitId};
 use crate::value::Value;
 use serde::Deserialize;
 use serde::Serialize;
@@ -32,15 +33,15 @@ pub struct BusEventSource {
     pub orbital: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(type = "OrbitalId"))]
-    pub orbital_id: Option<String>,
+    pub orbital_id: Option<OrbitalId>,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "trait")]
     pub r#trait: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(type = "TraitId"))]
-    pub trait_id: Option<String>,
+    pub trait_id: Option<TraitId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(type = "EventId"))]
-    pub event_id: Option<String>,
+    pub event_id: Option<EventId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -102,6 +103,8 @@ pub enum ServerEffectCode {
     /// A `@derived` field's expression could not be computed on the row being written, so nothing was written
     /// (EXEC-STEP-8).
     DerivedFailed,
+    /// A write named an entity the program does not declare; nothing was written.
+    UndeclaredEntity,
 }
 
 impl ServerEffectCode {
@@ -113,6 +116,7 @@ impl ServerEffectCode {
             Self::DuplicateId => "duplicate-id",
             Self::Denied => "denied",
             Self::DerivedFailed => "derived-failed",
+            Self::UndeclaredEntity => "undeclared-entity",
         }
     }
 }

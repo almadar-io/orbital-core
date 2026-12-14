@@ -201,32 +201,6 @@ impl PrettyPrinter {
                 self.write_expr(variable);
                 self.write(")");
             }
-            OirEffect::FetchStream {
-                entity_type,
-                id,
-                filter,
-                ..
-            } => {
-                self.write(&format!("fetch-stream({}", entity_type));
-                if let Some(id_expr) = id {
-                    self.write(", id=");
-                    self.write_expr(id_expr);
-                }
-                if let Some(filter_expr) = filter {
-                    self.write(", filter=");
-                    self.write_expr(filter_expr);
-                }
-                self.write(")");
-            }
-            OirEffect::SendServer { event, payload } => {
-                self.write("send-server(event=");
-                self.write_expr(event);
-                if let Some(p) = payload {
-                    self.write(", payload=");
-                    self.write_expr(p);
-                }
-                self.write(")");
-            }
             OirEffect::BrowserOpenFilePicker { options, .. } => {
                 self.write("browser/open-file-picker(");
                 if let Some(o) = options {
@@ -251,6 +225,20 @@ impl PrettyPrinter {
             }
             OirEffect::BrowserPushSubscribe { .. } => {
                 self.write("browser/push-subscribe()");
+            }
+            OirEffect::BrowserCameraCapture { facing, .. } => {
+                self.write("browser/camera-capture(");
+                self.write_expr(facing);
+                self.write(")");
+            }
+            OirEffect::BrowserScanCode {
+                facing, formats, ..
+            } => {
+                self.write("browser/scan-code(");
+                self.write_expr(facing);
+                self.write(", ");
+                self.write_expr(formats);
+                self.write(")");
             }
             OirEffect::BrowserPageFacts { fields, .. } => {
                 let words: Vec<&str> = fields.iter().map(|f| f.as_str()).collect();

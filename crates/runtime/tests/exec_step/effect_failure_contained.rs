@@ -182,7 +182,7 @@ fn an_emit_whose_payload_fails_to_evaluate_is_an_effect_failed_rejection_and_emi
 fn control_an_emit_whose_payload_evaluates_is_emitted_resolved() {
     let response = run(schema(vec![json!(["emit", "RESPOND", { "status": ["if", true, 403, 200] }])]));
     assert!(response.rejections.iter().flatten().all(|r| r.code != TransitionRejectionCode::EffectFailed));
-    assert_eq!(emitted(&response, "RESPOND"), vec![json!({ "status": 403.0 })]);
+    assert_eq!(emitted(&response, "RESPOND"), vec![json!({ "status": 403 })]);
 }
 
 fn effect_failed(response: &EventResponse) -> Option<String> {
@@ -374,4 +374,37 @@ fn a_listener_never_hears_an_emit_whose_payload_failed_to_evaluate() {
 fn control_a_listener_hears_an_emit_whose_payload_evaluates() {
     let response = go(heard_schema(json!({ "key": "k1" })));
     assert_eq!(response.states.get("Header").map(String::as_str), Some("heard"), "{:?}", response.states);
+}
+
+// G-ORBITAL-CORE-169: an effect the kernel cannot parse is an effect-failed rejection naming the operator, never a silent skip.
+#[test]
+fn an_effect_that_does_not_parse_is_refused_at_load_naming_the_operator() {
+    let refused = match EmbeddedServer::new(schema(vec![json!(["despawn"]), render("after")])) {
+        Ok(_) => panic!("an unreadable effect loads"),
+        Err(error) => format!("{error:?}"),
+    };
+    assert!(refused.contains("ORB_LOAD_EFFECT_UNPARSEABLE") && refused.contains("despawn"), "{refused}");
+}
+
+// G-CROSS-1009/818: a navigate inside a `let` resolves under the let's own bindings, so its route reaches the client.
+#[test]
+fn a_navigate_inside_a_let_resolves_the_let_bound_name_and_reaches_the_client() {
+    let response = run(schema(vec![json!(["let", [["k", "x"]], ["navigate", ["str/concat", "/a/", "@k"]]])]));
+    assert_eq!(effect_failed(&response), None);
+    assert_eq!(painted(&response, "Broken"), vec![r#"["navigate","/a/x"]"#.to_string()]);
+}
+
+// G-CROSS-408: an emit nested in `when` or `let` is delivered to a routed sibling like a top-level one.
+#[test]
+fn an_emit_nested_in_when_and_let_reaches_the_routed_listener() {
+    for effect in [
+        json!(["when", true, ["emit", "SAID", { "key": "k1" }]]),
+        json!(["let", [["k", "k1"]], ["emit", "SAID", { "key": "@k" }]]),
+        json!(["when", true, ["let", [["k", "k1"]], ["emit", "SAID", { "key": "@k" }]]]),
+    ] {
+        let mut schema = serde_json::to_value(heard_schema(json!({ "key": "k1" }))).unwrap();
+        schema["orbitals"][0]["traits"][0]["stateMachine"]["transitions"][0]["effects"] = json!([effect]);
+        let response = go(from_json_value(&schema).unwrap());
+        assert_eq!(response.states.get("Header").map(String::as_str), Some("heard"), "{effect}: {:?}", response.states);
+    }
 }

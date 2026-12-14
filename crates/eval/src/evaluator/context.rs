@@ -17,8 +17,8 @@ use std::prelude::v1::*;
 
 use orbital_core_base::error::{EvalError, OrbitalError};
 use orbital_core_base::shared_entity::SharedEntity;
-use orbital_core_base::value::ValueMap;
 use orbital_core_base::value::{Shared, Value};
+use orbital_core_base::value::ValueMap;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -53,20 +53,11 @@ impl std::fmt::Debug for EntropySource {
 /// operands and a closure that runs it on 32 bytes of fresh entropy. The kernel runs the closure with entropy it draws
 /// itself and records only the answer; a replay answers from the record without running the closure.
 #[derive(Clone)]
-pub struct SealedOutputs(
-    Arc<
-        dyn Fn(&str, &[Value], &mut dyn FnMut([u8; 32]) -> Value) -> Result<Value, String>
-            + Send
-            + Sync,
-    >,
-);
+pub struct SealedOutputs(Arc<dyn Fn(&str, &[Value], &mut dyn FnMut([u8; 32]) -> Value) -> Result<Value, String> + Send + Sync>);
 
 impl SealedOutputs {
     pub fn new(
-        source: impl Fn(&str, &[Value], &mut dyn FnMut([u8; 32]) -> Value) -> Result<Value, String>
-            + Send
-            + Sync
-            + 'static,
+        source: impl Fn(&str, &[Value], &mut dyn FnMut([u8; 32]) -> Value) -> Result<Value, String> + Send + Sync + 'static,
     ) -> Self {
         Self(Arc::new(source))
     }
@@ -169,10 +160,28 @@ impl ProbState {
     }
 }
 
-/// The roots and dispatch-wide parts of a [`BindingContext`]: one shared allocation every child scope holds, copied
-/// only when a scope writes one of them.
+/// Binding context for S-expression evaluation
+///
+/// Provides access to runtime values during expression evaluation.
 #[derive(Debug, Clone)]
-pub struct BindingRoots {
+pub struct BindingContext {
+    /// The bindings every scope of one evaluation shares, held behind one `Arc` made for the evaluation's root: a child
+    /// scope clones that one counter, which only its own thread touches, instead of one shared counter per binding.
+    scope: Arc<StepScope>,
+    /// Entity data (`@entity`), held field by field as the kernel keeps it: kept beside the scope, not in it, because a row
+    /// read (a policy or filter over many rows) binds it per row, and a write into the shared scope would copy the scope.
+    pub entity: SharedEntity,
+    /// Local bindings (`let`, callback params, `@item`/`@index`): a chain of shared frames, so a child scope
+    /// pushes one frame instead of copying every enclosing binding.
+    locals: Arc<LocalFrame>,
+    /// A local the scope reads at most once (a reduce accumulator its body reads once): the read moves it out,
+    /// so a write to it (`array/append @acc …`) is in place instead of a copy of the whole accumulator.
+    linear: Option<Arc<LinearLocal>>,
+}
+
+/// The step-wide bindings of a [`BindingContext`] (read and written through it).
+#[derive(Debug, Clone)]
+pub struct StepScope {
     /// Event payload (`@payload`)
     pub payload: Arc<Value>,
     /// Current state (`@state`)
@@ -196,6 +205,10 @@ pub struct BindingRoots {
     messages: Arc<HashMap<String, String>>,
     /// Every declared locale's catalog, for `i18n/t` and `i18n/direction` given a `locale`.
     catalogs: Arc<HashMap<String, Arc<HashMap<String, String>>>>,
+    /// Every entity the program declares, by name, for `entity/relations`.
+    entity_definitions: Arc<HashMap<String, Arc<orbital_core_base::schema::types::EntityDefinition>>>,
+    /// Each `tree/fold` declaration text the program writes, parsed once when the program registered.
+    fold_definitions: Arc<HashMap<String, Arc<orbital_core_base::schema::types::FieldDefinition>>>,
     /// `@event`: the delivery being processed (`delivery_record_value`, Runtime Spec Clause 5.5).
     pub event: Arc<Value>,
     /// `@prevEvents`: deliveries this trait already received this dispatch.
@@ -221,83 +234,116 @@ pub struct BindingRoots {
     kernel_mem: Option<Arc<dyn KernelMem>>,
     /// The kernel state `kernel/*` reads see; `None` outside a kernel step.
     kernel_introspect: Option<Arc<dyn KernelIntrospect>>,
-}
-
-/// Binding context for S-expression evaluation
-///
-/// Provides access to runtime values during expression evaluation.
-#[derive(Debug, Clone, Default)]
-pub struct BindingContext {
-    roots: Arc<BindingRoots>,
-    /// Entity data (`@entity`), held field by field as the kernel keeps it; beside the shared roots because a row or
-    /// effect scope rewrites it, and a write here copies no other root.
-    pub entity: SharedEntity,
-    /// Local bindings (`let`, callback params, `@item`/`@index`): a chain of shared frames, so a child scope
-    /// pushes one frame instead of copying every enclosing binding.
-    locals: Arc<LocalFrame>,
-    /// A local the scope reads at most once (a reduce accumulator its body reads once): the read moves it out,
-    /// so a write to it (`array/append @acc …`) is in place instead of a copy of the whole accumulator.
-    linear: Option<Arc<LinearLocal>>,
+    /// What kind of step this evaluation belongs to, for the effects that gate a read or a write on it.
+    step_role: StepRole,
     /// What the render slot being resolved kept from its last render's maps (EXEC-RENDER-9); `None` elsewhere.
     map_memo: Option<super::map_memo::SharedMapMemo>,
 }
 
-/// The immutable empty roots every fresh context shares instead of allocating its own nulls; a write replaces the
-/// field. The `prob/*` stream is mutable, so each context still gets its own.
-struct EmptyRoots {
-    null: Arc<Value>,
-    messages: Arc<HashMap<String, String>>,
-    catalogs: Arc<HashMap<String, Arc<HashMap<String, String>>>>,
-    secrets: Arc<SecretValues>,
-}
-
-static EMPTY_ROOTS: std::sync::LazyLock<EmptyRoots> = std::sync::LazyLock::new(|| EmptyRoots {
-    null: Arc::default(),
-    messages: Arc::default(),
-    catalogs: Arc::default(),
-    secrets: Arc::default(),
-});
-
-impl Default for BindingRoots {
-    fn default() -> Self {
-        let empty = &*EMPTY_ROOTS;
-        Self {
-            payload: Arc::clone(&empty.null),
-            state: Arc::clone(&empty.null),
-            config: Arc::clone(&empty.null),
-            user: Arc::clone(&empty.null),
-            current_theme: Arc::clone(&empty.null),
-            pages: Arc::clone(&empty.null),
-            now: None,
-            locale: Arc::clone(&empty.null),
-            messages: Arc::clone(&empty.messages),
-            catalogs: Arc::clone(&empty.catalogs),
-            event: Arc::clone(&empty.null),
-            prev_events: Default::default(),
-            prev_states: Default::default(),
-            callsite_payload: Arc::clone(&empty.null),
-            from_state: None,
-            to_state: None,
-            secrets: Arc::clone(&empty.secrets),
-            prob: Arc::default(),
-            prob_entropy: None,
-            sealed: None,
-            kernel_mem: None,
-            kernel_introspect: None,
-        }
-    }
-}
-
 impl std::ops::Deref for BindingContext {
-    type Target = BindingRoots;
-    fn deref(&self) -> &BindingRoots {
-        &self.roots
+    type Target = StepScope;
+    fn deref(&self) -> &StepScope {
+        &self.scope
     }
 }
 
 impl std::ops::DerefMut for BindingContext {
-    fn deref_mut(&mut self) -> &mut BindingRoots {
-        Arc::make_mut(&mut self.roots)
+    fn deref_mut(&mut self) -> &mut StepScope {
+        Arc::make_mut(&mut self.scope)
+    }
+}
+
+/// Every `@` binding unset: the value bindings share one `Null` instead of allocating one each, so a step's context costs
+/// only what it sets.
+impl Default for BindingContext {
+    fn default() -> Self {
+        let null = Value::shared_null;
+        Self {
+            entity: SharedEntity::default(),
+            scope: Arc::new(StepScope {
+                payload: null(),
+                state: null(),
+                config: null(),
+                user: null(),
+                current_theme: null(),
+                pages: null(),
+                now: None,
+                locale: null(),
+                messages: {
+                    orbital_core_base::kernel_local! {
+                        static EMPTY: Arc<HashMap<String, String>> = Arc::default();
+                    }
+                    EMPTY.with(Arc::clone)
+                },
+                catalogs: {
+                    orbital_core_base::kernel_local! {
+                        static EMPTY: Arc<HashMap<String, Arc<HashMap<String, String>>>> = Arc::default();
+                    }
+                    EMPTY.with(Arc::clone)
+                },
+                entity_definitions: {
+                    orbital_core_base::kernel_local! {
+                        static EMPTY: Arc<HashMap<String, Arc<orbital_core_base::schema::types::EntityDefinition>>> = Arc::default();
+                    }
+                    EMPTY.with(Arc::clone)
+                },
+                fold_definitions: {
+                    orbital_core_base::kernel_local! {
+                        static EMPTY: Arc<HashMap<String, Arc<orbital_core_base::schema::types::FieldDefinition>>> = Arc::default();
+                    }
+                    EMPTY.with(Arc::clone)
+                },
+                event: null(),
+                prev_events: Default::default(),
+                prev_states: Default::default(),
+                callsite_payload: null(),
+                from_state: None,
+                to_state: None,
+                secrets: Arc::default(),
+                prob: Arc::default(),
+                prob_entropy: None,
+                sealed: None,
+                kernel_mem: None,
+                kernel_introspect: None,
+                step_role: StepRole::default(),
+                map_memo: None,
+            }),
+            locals: Arc::default(),
+            linear: None,
+        }
+    }
+}
+
+/// The run a step belongs to, as the write rule of a persist reads it (EXEC-FIELD-4).
+pub trait StepRun: Send + Sync + std::fmt::Debug {
+    /// Whether no identity is bound for the session the run steps for, so its `@user` is the anonymous viewer.
+    fn unbound(&self) -> bool;
+}
+
+/// The ledger of the step a context belongs to: the journal its asks to the host are recorded in. The kernel that minted it
+/// is the only one that reads it back.
+pub trait StepLedgerRef: Send + Sync + std::fmt::Debug {
+    fn as_any(&self) -> &dyn std::any::Any;
+}
+
+/// What a step is, carried with the step's own context so that a nested step never reads its parent's: the program
+/// acting on no viewer's behalf (EXEC-IDENTITY-1, EXEC-FIELD-1), a guest's declared seed writer, a step that runs in
+/// the client, the run it steps in, and the ledger its asks are journaled in.
+#[derive(Debug, Clone, Default)]
+pub struct StepRole {
+    pub program_step: bool,
+    /// The owner the running trait's `stepOwner` knob states (EXEC-OWNER-1); `None` when it states none.
+    pub owner: Option<orbital_core_base::schema::types::StepOwner>,
+    pub seed_writer: bool,
+    pub client_step: bool,
+    pub run: Option<Arc<dyn StepRun>>,
+    pub ledger: Option<Arc<dyn StepLedgerRef>>,
+}
+
+impl StepRole {
+    /// Whether the run this step belongs to has no identity bound; `false` when it belongs to no run.
+    pub fn run_unbound(&self) -> bool {
+        self.run.as_ref().is_some_and(|run| run.unbound())
     }
 }
 
@@ -419,11 +465,7 @@ impl LocalFrame {
     }
 
     fn put(&mut self, name: LocalName, value: Option<Arc<Value>>) {
-        match self
-            .vars
-            .iter_mut()
-            .find(|(key, _)| key.as_str() == name.as_str())
-        {
+        match self.vars.iter_mut().find(|(key, _)| key.as_str() == name.as_str()) {
             Some(slot) => slot.1 = value,
             None => self.vars.push((name, value)),
         }
@@ -440,11 +482,7 @@ pub struct SecretValues(HashMap<String, orbital_core_base::secret::Secret<String
 
 impl BindingContext {
     /// This context with the credential `name` holding `value` for the operators that take a credential slot.
-    pub fn with_secret(
-        mut self,
-        name: &str,
-        value: impl Into<orbital_core_base::secret::Secret<String>>,
-    ) -> Self {
+    pub fn with_secret(mut self, name: &str, value: impl Into<orbital_core_base::secret::Secret<String>>) -> Self {
         let mut held = (*self.secrets).clone();
         held.0.insert(name.to_string(), value.into());
         self.secrets = Arc::new(held);
@@ -453,28 +491,17 @@ impl BindingContext {
 
     /// The value of the credential `name` the kernel resolved for this evaluation.
     pub fn secret(&self, name: &str) -> Option<&str> {
-        self.secrets
-            .0
-            .get(name)
-            .map(|value| value.expose().as_str())
+        self.secrets.0.get(name).map(|value| value.expose().as_str())
     }
 
     /// Run `op` over `args` through the kernel's sealed boundary: `compute` is given 32 bytes of fresh entropy that
     /// never reach the journal, and the answer it returns is what the journal records and a replay returns. Without a
     /// boundary the operation fails with a message.
-    pub fn sealed(
-        &self,
-        op: &str,
-        args: &[Value],
-        mut compute: impl FnMut([u8; 32]) -> Value,
-    ) -> Result<Value, OrbitalError> {
+    pub fn sealed(&self, op: &str, args: &[Value], mut compute: impl FnMut([u8; 32]) -> Value) -> Result<Value, OrbitalError> {
         let source = self.sealed.as_ref().ok_or_else(|| {
-            OrbitalError::Eval(EvalError::InvalidArgument(format!(
-                "{op}: this evaluation has no sealed-output boundary"
-            )))
+            OrbitalError::Eval(EvalError::InvalidArgument(format!("{op}: this evaluation has no sealed-output boundary")))
         })?;
-        (source.0)(op, args, &mut compute)
-            .map_err(|message| OrbitalError::Eval(EvalError::InvalidArgument(message)))
+        (source.0)(op, args, &mut compute).map_err(|message| OrbitalError::Eval(EvalError::InvalidArgument(message)))
     }
 
     /// Give this evaluation the kernel's sealed boundary.
@@ -498,18 +525,14 @@ impl BindingContext {
     /// The kernel state, or the error a `kernel/*` read raises outside a kernel step.
     pub fn kernel_introspect(&self, op: &str) -> Result<&dyn KernelIntrospect, OrbitalError> {
         self.kernel_introspect.as_deref().ok_or_else(|| {
-            OrbitalError::Eval(EvalError::InvalidArgument(format!(
-                "{op}: this evaluation runs outside a kernel step"
-            )))
+            OrbitalError::Eval(EvalError::InvalidArgument(format!("{op}: this evaluation runs outside a kernel step")))
         })
     }
 
     /// The kernel memory, or the error a `mem/*` read raises outside a kernel step.
     pub fn kernel_mem(&self, op: &str) -> Result<&dyn KernelMem, OrbitalError> {
         self.kernel_mem.as_deref().ok_or_else(|| {
-            OrbitalError::Eval(EvalError::InvalidArgument(format!(
-                "{op}: this evaluation runs outside a kernel step and holds no memory"
-            )))
+            OrbitalError::Eval(EvalError::InvalidArgument(format!("{op}: this evaluation runs outside a kernel step and holds no memory")))
         })
     }
 
@@ -606,7 +629,19 @@ impl BindingContext {
         self
     }
 
-    /// Set `@locale` and the catalogs `i18n/t` reads (a repaint under the viewer's current locale).
+    /// Set the render-resolved `@currentTheme` key.
+    pub fn set_current_theme(&mut self, current_theme: Value) -> &mut Self {
+        self.current_theme = Arc::new(current_theme);
+        self
+    }
+
+    /// Set the render-resolved `@pages` nav entries.
+    pub fn set_pages(&mut self, pages: Value) -> &mut Self {
+        self.pages = Arc::new(pages);
+        self
+    }
+
+    /// Set `@locale` and the catalogs `i18n/t` reads: a repaint re-reads the viewer's language (G-CROSS-941).
     pub fn set_i18n(
         &mut self,
         locale: Value,
@@ -619,16 +654,32 @@ impl BindingContext {
         self
     }
 
-    /// Set the render-resolved `@currentTheme` key.
-    pub fn set_current_theme(&mut self, current_theme: Value) -> &mut Self {
-        self.current_theme = Arc::new(current_theme);
+    /// Set the entities `entity/relations` reads: the program's declared entities, shared as the kernel holds them.
+    pub fn set_entity_definitions(
+        &mut self,
+        entities: Arc<HashMap<String, Arc<orbital_core_base::schema::types::EntityDefinition>>>,
+    ) -> &mut Self {
+        self.entity_definitions = entities;
         self
     }
 
-    /// Set the render-resolved `@pages` nav entries.
-    pub fn set_pages(&mut self, pages: Value) -> &mut Self {
-        self.pages = Arc::new(pages);
+    /// Set the `tree/fold` declarations the program wrote, shared as the kernel's program snapshot holds them.
+    pub fn set_fold_definitions(
+        &mut self,
+        definitions: Arc<HashMap<String, Arc<orbital_core_base::schema::types::FieldDefinition>>>,
+    ) -> &mut Self {
+        self.fold_definitions = definitions;
         self
+    }
+
+    /// The parsed declaration of a `tree/fold` whose written declaration is `text`, when the program registered it.
+    pub fn fold_definition(&self, text: &str) -> Option<Arc<orbital_core_base::schema::types::FieldDefinition>> {
+        self.fold_definitions.get(text).cloned()
+    }
+
+    /// The declared entity named `name`, if the program declares one.
+    pub fn entity_definition(&self, name: &str) -> Option<&orbital_core_base::schema::types::EntityDefinition> {
+        self.entity_definitions.get(name).map(|d| d.as_ref())
     }
 
     /// Set a local binding
@@ -662,10 +713,7 @@ impl BindingContext {
     fn own_frame(&mut self) -> &mut LocalFrame {
         if Arc::get_mut(&mut self.locals).is_none() {
             let parent = Arc::clone(&self.locals);
-            self.locals = Arc::new(LocalFrame {
-                vars: Vec::new(),
-                parent: Some(parent),
-            });
+            self.locals = Arc::new(LocalFrame { vars: Vec::new(), parent: Some(parent) });
         }
         Arc::make_mut(&mut self.locals)
     }
@@ -694,12 +742,21 @@ impl BindingContext {
     /// Useful for `let` expressions and lambda scopes.
     pub fn child(&self) -> Self {
         Self {
-            roots: Arc::clone(&self.roots),
+            scope: Arc::clone(&self.scope),
             entity: self.entity.clone(),
             locals: Arc::clone(&self.locals),
             linear: self.linear.clone(),
-            map_memo: self.map_memo.clone(),
         }
+    }
+
+    /// Give this evaluation the role of the step it belongs to.
+    pub fn set_step_role(&mut self, role: StepRole) -> &mut Self {
+        self.step_role = role;
+        self
+    }
+
+    pub fn step_role(&self) -> &StepRole {
+        &self.step_role
     }
 
     /// Resolve under `memo`: an `array/map` keeps what it makes per element there and answers from it.
@@ -730,22 +787,13 @@ impl BindingContext {
         if self.locals.get(name).is_some() {
             self.own_frame().put(name.into(), None);
         }
-        self.linear = Some(Arc::new(LinearLocal {
-            name: name.to_string(),
-            slot: std::sync::Mutex::new(Some(value)),
-            moves: None,
-        }));
+        self.linear = Some(Arc::new(LinearLocal { name: name.to_string(), slot: std::sync::Mutex::new(Some(value)), moves: None }));
         self
     }
 
     /// Bind `name` to a record the scope reads field by field: the last read of each field in `moves` (with its count of
     /// reads) moves it out. The caller has checked that no read of `name` follows those, whole or nested.
-    pub fn set_moving_local(
-        &mut self,
-        name: &str,
-        value: Value,
-        moves: Vec<(String, usize)>,
-    ) -> &mut Self {
+    pub fn set_moving_local(&mut self, name: &str, value: Value, moves: Vec<(String, usize)>) -> &mut Self {
         if self.locals.get(name).is_some() {
             self.own_frame().put(name.into(), None);
         }
@@ -763,17 +811,48 @@ impl BindingContext {
         }
     }
 
+    /// [`Self::set_linear_local`] / [`Self::set_moving_local`] for the next step of a loop that keeps this context: the
+    /// slot this context already holds is refilled and its read counts reset, so a step builds no new one. A slot some
+    /// other context still holds, or another kind of slot, is replaced as the setters do.
+    pub(crate) fn rebind_linear(&mut self, name: &str, value: Value, moves: Option<&[(String, usize)]>) {
+        if let Some(linear) = self.linear.as_mut().and_then(Arc::get_mut) {
+            let counts_fit = match (&mut linear.moves, moves) {
+                (None, None) => true,
+                (Some(held), Some(fresh)) => {
+                    let held = held.get_mut().unwrap_or_else(|e| e.into_inner());
+                    let fits = held.len() == fresh.len() && held.iter().zip(fresh).all(|(h, f)| h.0 == f.0);
+                    if fits {
+                        for (h, f) in held.iter_mut().zip(fresh) {
+                            h.1 = f.1;
+                        }
+                    }
+                    fits
+                }
+                _ => false,
+            };
+            if counts_fit && linear.name == name {
+                *linear.slot.get_mut().unwrap_or_else(|e| e.into_inner()) = Some(value);
+                return;
+            }
+        }
+        match moves {
+            Some(moves) => self.set_moving_local(name, value, moves.to_vec()),
+            None => self.set_linear_local(name, value),
+        };
+    }
+
     /// A read of the linear local `name` at `rest` ([`LinearLocal::read`]).
     pub(super) fn read_linear(&self, name: &str, rest: Option<&str>) -> Option<Value> {
         self.linear.as_ref().filter(|l| l.name == name)?.read(rest)
     }
+
 }
 
 use super::operators;
 
 mod builder;
 mod resolve;
-pub use builder::BindingContextBuilder;
+pub use builder::{BindingContextBuilder, StepFacts};
 
 #[cfg(test)]
 mod tests;

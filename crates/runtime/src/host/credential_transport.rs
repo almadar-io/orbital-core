@@ -5,7 +5,6 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use orbital_core_base::credential_grant::{is_metadata_endpoint, METADATA_ORIGIN};
 use orbital_core_base::http_wire::{check_header, is_public_address, origin_allowed, split_url};
@@ -21,13 +20,17 @@ use crate::tls::{TlsEvent, TlsStream};
 /// The `egress` origins the programs declare, read at each POST (a program may register after the transport is made).
 pub type EgressSource = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
+/// The kernel's one clock in epoch milliseconds (`Kernel::clock_now`): the time a handshake validates certificates at.
+pub type ClockSource = Arc<dyn Fn() -> i64 + Send + Sync>;
+
 pub struct TlsFormTransport {
     egress: EgressSource,
+    clock: ClockSource,
 }
 
 impl TlsFormTransport {
-    pub fn new(egress: EgressSource) -> Self {
-        Self { egress }
+    pub fn new(egress: EgressSource, clock: ClockSource) -> Self {
+        Self { egress, clock }
     }
 }
 
@@ -227,7 +230,7 @@ fn io_failure(op: OsOp, error: &std::io::Error) -> OsError {
     OsError::new(kind, format!("os/{}: {error}", op.name()))
 }
 
-fn answer(stream: &mut TcpStream, ask: DriverAsk) -> DriverAnswer {
+fn answer(stream: &mut TcpStream, clock: &ClockSource, ask: DriverAsk) -> DriverAnswer {
     match ask {
         DriverAsk::Random { bytes } => {
             let mut buf = vec![0u8; bytes as usize];
@@ -237,14 +240,7 @@ fn answer(stream: &mut TcpStream, ask: DriverAsk) -> DriverAnswer {
                     .map_err(|e| format!("random: {e}")),
             )
         }
-        DriverAsk::Clock => DriverAnswer::Clock(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|e| format!("clock: {e}"))
-                .and_then(|elapsed| {
-                    i64::try_from(elapsed.as_millis()).map_err(|e| format!("clock: {e}"))
-                }),
-        ),
+        DriverAsk::Clock => DriverAnswer::Clock(Ok(clock())),
         DriverAsk::Os {
             op: OsOp::Send,
             args,
@@ -305,11 +301,12 @@ fn answer(stream: &mut TcpStream, ask: DriverAsk) -> DriverAnswer {
 fn settle(
     tls: &mut TlsStream,
     stream: &mut TcpStream,
+    clock: &ClockSource,
     mut event: TlsEvent,
 ) -> Result<TlsEvent, TransportError> {
     loop {
         match event {
-            TlsEvent::Ask(ask) => event = tls.resume(answer(stream, ask)),
+            TlsEvent::Ask(ask) => event = tls.resume(answer(stream, clock, ask)),
             TlsEvent::Failed(message) => return Err(refuse(format!("tls: {message}"))),
             other => return Ok(other),
         }
@@ -320,6 +317,7 @@ fn exchange(
     target: &Target,
     addrs: Vec<SocketAddr>,
     request: &[u8],
+    clock: &ClockSource,
 ) -> Result<(u16, String), TransportError> {
     let mut stream = None;
     let mut last = None;
@@ -344,17 +342,37 @@ fn exchange(
     timeouts.map_err(|e| refuse(format!("socket: {e}")))?;
     let server_name = target.host.trim_start_matches('[').trim_end_matches(']');
     let (mut tls, first) = TlsStream::upgrade(server_name, Value::Number(0.0));
-    if !matches!(settle(&mut tls, &mut stream, first)?, TlsEvent::Connected) {
-        return Err(refuse("tls: the handshake did not complete"));
+    converse(&mut tls, &mut stream, clock, first, request)
+}
+
+fn handshake(
+    tls: &mut TlsStream,
+    stream: &mut TcpStream,
+    clock: &ClockSource,
+    first: TlsEvent,
+) -> Result<(), TransportError> {
+    match settle(tls, stream, clock, first)? {
+        TlsEvent::Connected => Ok(()),
+        _ => Err(refuse("tls: the handshake did not complete")),
     }
+}
+
+fn converse(
+    tls: &mut TlsStream,
+    stream: &mut TcpStream,
+    clock: &ClockSource,
+    first: TlsEvent,
+    request: &[u8],
+) -> Result<(u16, String), TransportError> {
+    handshake(tls, stream, clock, first)?;
     let sent = tls.send(request);
-    if !matches!(settle(&mut tls, &mut stream, sent)?, TlsEvent::Sent) {
+    if !matches!(settle(tls, stream, clock, sent)?, TlsEvent::Sent) {
         return Err(refuse("tls: the request was not sent"));
     }
     let mut raw = Vec::new();
     loop {
         let next = tls.recv();
-        match settle(&mut tls, &mut stream, next)? {
+        match settle(tls, stream, clock, next)? {
             TlsEvent::Data(bytes) => {
                 raw.extend_from_slice(&bytes);
                 if let Some(done) = parse_response(&raw)? {
@@ -388,7 +406,7 @@ impl CredentialTransport for TlsFormTransport {
         let target = target_of(endpoint, &(self.egress)())?;
         let request = request_bytes(&target, headers, Some(body))?;
         let addrs = public_addresses(&target)?;
-        exchange(&target, addrs, &request)
+        exchange(&target, addrs, &request, &self.clock)
     }
 
     fn metadata_get(&self, endpoint: &str, headers: &[(String, String)]) -> Result<(u16, String), TransportError> {
@@ -459,8 +477,52 @@ mod tests {
         Arc::new(move || owned.clone())
     }
 
+    const NOW_MS: i64 = (crate::tls::stream::tests::NOW * 1000) as i64;
+
+    fn pinned(ms: i64) -> ClockSource {
+        Arc::new(move || ms)
+    }
+
+    fn handshake_at(ms: i64) -> Result<(), TransportError> {
+        use crate::tls::stream::tests::{roots, FakeServer};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().expect("accept");
+            let mut fake = FakeServer::new(9);
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = peer.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                fake.receive(&buf[..n]);
+                let out = fake.take(usize::MAX);
+                if peer.write_all(&out).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut stream = TcpStream::connect(addr).expect("connect");
+        let (mut tls, first) = TlsStream::upgrade_with("localhost", Value::Number(0.0), roots(), Vec::new());
+        let outcome = handshake(&mut tls, &mut stream, &pinned(ms), first);
+        drop(stream);
+        server.join().expect("server thread");
+        outcome
+    }
+
+    #[test]
+    fn a_handshake_validates_certificates_at_the_pinned_clock_so_a_time_before_not_before_fails() {
+        let message = refused(handshake_at(NOW_MS - 86_400_000).map(|()| (0, String::new())));
+        assert!(message.to_lowercase().contains("not valid yet"), "{message}");
+    }
+
+    #[test]
+    fn control_a_handshake_pinned_after_not_before_connects() {
+        handshake_at(NOW_MS).expect("the certificate is valid at the pinned clock");
+    }
+
     fn post(origins: &[&str], endpoint: &str) -> Result<(u16, String), TransportError> {
-        TlsFormTransport::new(egress(origins)).post_form(endpoint, &[], "grant_type=refresh_token")
+        TlsFormTransport::new(egress(origins), pinned(NOW_MS)).post_form(endpoint, &[], "grant_type=refresh_token")
     }
 
     fn refused(result: Result<(u16, String), TransportError>) -> String {
@@ -469,7 +531,7 @@ mod tests {
 
     #[test]
     fn a_metadata_get_refuses_every_address_but_the_kernel_one_before_any_connection() {
-        let transport = TlsFormTransport::new(egress(&["http://metadata.google.internal", "https://auth.example.com"]));
+        let transport = TlsFormTransport::new(egress(&["http://metadata.google.internal", "https://auth.example.com"]), pinned(NOW_MS));
         for other in [
             "https://auth.example.com/token",
             "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token",

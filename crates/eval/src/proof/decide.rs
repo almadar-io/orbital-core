@@ -18,6 +18,8 @@ pub enum ModelValue {
     Num(Rat),
     Str(String),
     Bool(bool),
+    /// Epoch milliseconds.
+    Instant(Rat),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -138,6 +140,7 @@ pub fn fill_free(model: &mut Model, names: impl IntoIterator<Item = String>, var
                     .unwrap_or_else(|| "s".to_string()),
             ),
             Some(Sort::Bool) => ModelValue::Bool(false),
+            Some(Sort::Instant) => ModelValue::Instant(Rat::ZERO),
             None => continue,
         };
         model.values.insert(v, value);
@@ -225,6 +228,9 @@ fn theory(branch: &Branch, vars: &Vars) -> Result<Option<Model>, String> {
         } else {
             match vars.get(&v).map(|i| &i.sort) {
                 Some(Sort::Num) => ModelValue::Num(numbers.get(&v).copied().unwrap_or(Rat::ZERO)),
+                Some(Sort::Instant) => {
+                    ModelValue::Instant(numbers.get(&v).copied().unwrap_or(Rat::ZERO))
+                }
                 Some(Sort::Str(domain)) => match strings.get(&v) {
                     Some(s) => ModelValue::Str(s.clone()),
                     None => ModelValue::Str(
@@ -966,5 +972,34 @@ mod tests {
             parse(r#"["and", [">", ["str/len", "@s"], 3], ["not", [">", ["str/len", "@s"], 3]]]"#);
         let f = Translator::new(&v).truthy(&both).unwrap();
         assert_eq!(decide(&f, &v), Outcome::Unsat);
+    }
+
+    #[test]
+    fn a_subterm_outside_the_fragment_is_one_named_unknown_number() {
+        let v = num(&["@a", "@b"]);
+        assert_eq!(
+            valid(
+                r#"true"#,
+                r#"["<=", ["+", ["-", ["math/floor", "@a"], 16], 16], ["math/floor", "@a"]]"#,
+                &v
+            ),
+            Outcome::Unsat
+        );
+        assert_eq!(
+            valid(r#"true"#, r#"["<=", ["math/min", ["math/floor", "@a"], "@b"], "@b"]"#, &v),
+            Outcome::Unsat
+        );
+    }
+
+    #[test]
+    fn control_an_unknown_number_is_not_assumed_to_be_anything_else() {
+        let v = num(&["@a", "@b"]);
+        assert!(matches!(
+            valid(r#"true"#, r#"["<=", ["math/floor", "@a"], "@b"]"#, &v),
+            Outcome::Sat(_)
+        ));
+        let mut t = Translator::new(&v);
+        t.truthy(&parse(r#"["<=", ["math/floor", "@a"], "@b"]"#)).unwrap();
+        assert_eq!(t.terms.borrow().len(), 1);
     }
 }

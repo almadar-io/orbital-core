@@ -1,4 +1,4 @@
-// EXEC-QUEUE-4: a cascade delivery is `(trait, event, from, payload, frame)`; only an exact repeat is a cycle.
+// EXEC-QUEUE-4: every delivery runs, an exact repeat included; the cascade caps alone bound a cycle, and say so.
 
 use orbital_core_base::json_value::from_json_value;
 use {orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache}, orbital_core_runtime::kernel::{RuntimeKernel, CROSS_TRAIT_CASCADE_CAP, CROSS_TRAIT_DISPATCH_CAP}};
@@ -7,7 +7,7 @@ use serde_json::{json, Value as Json};
 use std::sync::Arc;
 
 /// `Fanner` re-triggers its own `STEP` from every `STEP_NEXT` it emits.
-fn fanner(transitions: Json, states: Json) -> RuntimeKernel {
+fn fanner(transitions: Json, states: Json) -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -31,7 +31,7 @@ fn one_state() -> Json {
 fn executed_steps(kernel: &RuntimeKernel, payload: Json) -> usize {
     let payload: Value = from_json_value(&payload).unwrap();
     kernel
-        .dispatch("Fanner", None, "STEP", payload)
+        .program_turn().dispatch("Fanner", None, "STEP", payload)
         .unwrap()
         .iter()
         .filter(|(t, r)| t == "Fanner" && r.executed)
@@ -47,16 +47,6 @@ fn a_decrementing_fan_out_delivers_every_step() {
         one_state(),
     );
     assert_eq!(executed_steps(&kernel, json!({ "remaining": 3 })), 3);
-}
-
-#[test]
-fn an_exact_repeat_is_a_cycle_and_stops() {
-    let kernel = fanner(
-        json!([{ "from": "searching", "to": "searching", "event": "STEP",
-                 "effects": [["emit", "STEP_NEXT", { "k": 1 }]] }]),
-        one_state(),
-    );
-    assert_eq!(executed_steps(&kernel, json!({ "k": 1 })), 1);
 }
 
 #[test]
@@ -87,8 +77,75 @@ fn a_chain_that_never_repeats_stops_at_the_cap() {
 
 fn fanner_response(kernel: &RuntimeKernel, payload: Json) -> EventResponse {
     let payload: Value = from_json_value(&payload).unwrap();
-    let outcomes = kernel.dispatch("Fanner", None, "STEP", payload).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Fanner", None, "STEP", payload).unwrap();
     EventResponse::from_process_results(&outcomes, "Fanner", "STEP")
+}
+
+/// G-NEW-3 (a first sign-in's bearer check): `Binding` verifies twice in one dispatch; each time `Bearer` asks the
+/// shared `Keys` with the same payload from the same state, and must hear its answer before it verifies.
+fn verify_twice() -> std::sync::Arc<RuntimeKernel> {
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Item", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "Binding",
+                  "listens": [{ "event": "VERIFIED", "triggers": "VERIFIED", "source": { "kind": "trait", "trait": "Bearer" } }],
+                  "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "first" }, { "name": "second" }, { "name": "done" }],
+                    "transitions": [
+                        { "from": "idle", "to": "first", "event": "GO", "effects": [["emit", "VERIFY", { "attempt": 1 }]] },
+                        { "from": "first", "to": "second", "event": "VERIFIED", "effects": [["emit", "VERIFY", { "attempt": 2 }]] },
+                        { "from": "second", "to": "done", "event": "VERIFIED" }
+                    ] } },
+                { "name": "Bearer",
+                  "listens": [
+                      { "event": "VERIFY", "triggers": "VERIFY", "source": { "kind": "trait", "trait": "Binding" } },
+                      { "event": "KEYS_GIVEN", "triggers": "KEYS_GIVEN", "source": { "kind": "trait", "trait": "Keys" } }
+                  ],
+                  "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "asking" }],
+                    "transitions": [
+                        { "from": "idle", "to": "asking", "event": "VERIFY", "effects": [["emit", "KEYS_ASK", { "key": "bv-1", "kid": "" }]] },
+                        { "from": "asking", "to": "idle", "event": "KEYS_GIVEN", "effects": [["emit", "VERIFIED", {}]] }
+                    ] } },
+                { "name": "Keys",
+                  "listens": [{ "event": "KEYS_ASK", "triggers": "KEYS_ASK", "source": { "kind": "trait", "trait": "Bearer" } }],
+                  "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "KEYS_ASK", "effects": [["emit", "KEYS_GIVEN", { "key": "@payload.key" }]] }] } }
+            ]
+        }]
+    }))
+    .unwrap();
+    crate::support::TestKernel::server().register(schema)
+}
+
+#[test]
+fn a_repeated_identical_ask_to_a_shared_trait_in_one_dispatch_is_answered_each_time() {
+    let kernel = verify_twice();
+    let outcomes = kernel.program_turn().dispatch("Binding", None, "GO", Value::Null).unwrap();
+    let answered = outcomes.iter().filter(|(t, r)| t == "Keys" && r.executed).count();
+    let state = |t: &str| kernel.program_turn().get_state(t, None).map(|s| s.current_state).unwrap_or_default();
+    assert_eq!(answered, 2, "the second identical ask was dropped");
+    assert_eq!(state("Bearer"), "idle", "the bearer still waits for its keys");
+    assert_eq!(state("Binding"), "done");
+}
+
+/// Control: an exact-repeat cycle no guard ends runs to the cascade cap and is refused there, by name.
+#[test]
+fn control_an_exact_repeat_cycle_ends_at_the_cap_rejected_cascade_capped() {
+    let kernel = fanner(
+        json!([{ "from": "searching", "to": "searching", "event": "STEP",
+                 "effects": [["emit", "STEP_NEXT", { "k": 1 }]] }]),
+        one_state(),
+    );
+    let response = fanner_response(&kernel, json!({ "k": 1 }));
+    let rejections = response.rejections.as_ref().expect("a runaway repeat is a rejection");
+    assert_eq!(rejections[0].code, orbital_core_runtime::effects::response::TransitionRejectionCode::CascadeCapped);
+    assert_eq!(rejections[0].trait_name.as_deref(), Some("Fanner"));
+    assert_eq!(response.cascade_truncated, Some(vec!["Fanner".to_string()]));
 }
 
 /// JS twin: `cascade-visit-key.test.ts` "a chain that never repeats stops at the cap and says so".
@@ -138,20 +195,8 @@ fn control_a_chain_that_ends_under_the_cap_is_not_rejected() {
     assert_eq!(response.cascade_truncated, None);
 }
 
-#[test]
-fn control_an_exact_repeat_cycle_is_not_truncation() {
-    let kernel = fanner(
-        json!([{ "from": "searching", "to": "searching", "event": "STEP",
-                 "effects": [["emit", "STEP_NEXT", { "k": 1 }]] }]),
-        one_state(),
-    );
-    let response = fanner_response(&kernel, json!({ "k": 1 }));
-    assert_eq!(response.cascade_truncated, None);
-    assert!(serde_json::to_value(&response).unwrap().get("cascadeTruncated").is_none());
-}
-
 /// `Fanner` with an entity counter `n` the guard bounds; `set` is the effect that moves the frame.
-fn counting_fanner(set_value: Json) -> RuntimeKernel {
+fn counting_fanner(set_value: Json) -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -181,14 +226,8 @@ fn an_identical_payload_with_a_moved_frame_is_progress_not_a_cycle() {
     assert_eq!(executed_steps(&kernel, json!({ "k": 1 })), 3);
 }
 
-#[test]
-fn an_identical_payload_with_an_unchanged_frame_is_still_a_cycle() {
-    let kernel = counting_fanner(json!(1));
-    assert_eq!(executed_steps(&kernel, json!({ "k": 1 })), 2);
-}
-
 /// Progress lives in the trait's persisted row (a `persist update`), never in a `set` frame.
-fn persisting_fanner(n_value: Json) -> RuntimeKernel {
+fn persisting_fanner(n_value: Json) -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -196,7 +235,8 @@ fn persisting_fanner(n_value: Json) -> RuntimeKernel {
             "entity": { "name": "Item", "persistence": "persistent", "collection": "items", "fields": [
                 { "name": "id", "type": "string" },
                 { "name": "n", "type": "number", "default": 0 }
-            ] },
+            ],
+                "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" } },
             "traits": [{
                 "name": "Fanner", "linkedEntity": "Item",
                 "listens": [{ "event": "STEP_NEXT", "triggers": "STEP", "source": { "kind": "trait", "trait": "Fanner" } }],
@@ -235,14 +275,8 @@ fn an_identical_payload_with_a_moved_row_is_progress_not_a_cycle() {
     assert_eq!(executed_steps(&kernel, json!({ "k": 1 })), 3);
 }
 
-#[test]
-fn an_identical_payload_with_an_unchanged_row_is_still_a_cycle() {
-    let kernel = persisting_fanner(json!(0));
-    assert_eq!(executed_steps(&kernel, json!({ "k": 1 })), 1);
-}
-
 /// Server reports `X` from `Source`; the client fans it through `Relay` to `Chime` (EXEC-DIST-10).
-fn relay_chain() -> RuntimeKernel {
+fn relay_chain() -> std::sync::Arc<RuntimeKernel> {
     let idle = json!([{ "name": "idle", "isInitial": true }]);
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "App",
@@ -277,7 +311,7 @@ fn x_from_source() -> orbital_core_runtime::effects::response::EventResponse {
 
 fn chime_pinged(already: &std::collections::HashSet<(String, String)>) -> bool {
     relay_chain()
-        .apply_server_response(&x_from_source(), already)
+        .program_turn().apply_server_response(&x_from_source(), already)
         .unwrap()
         .iter()
         .any(|(t, r)| t == "Chime" && r.executed && r.new_state == "pinged")
@@ -303,7 +337,7 @@ fn control_an_echo_of_an_emit_the_client_already_ran_is_not_folded_again() {
 #[test]
 fn the_folded_delivery_sees_the_server_emit_as_event() {
     let outcomes = relay_chain()
-        .apply_server_response(&x_from_source(), &Default::default())
+        .program_turn().apply_server_response(&x_from_source(), &Default::default())
         .unwrap();
     let ring = outcomes
         .iter()
@@ -321,7 +355,7 @@ fn the_folded_delivery_sees_the_server_emit_as_event() {
 
 /// Twin of `almadar-runtime/test/cascade-visit-key.test.ts` (one budget per dispatch): a trait's own
 /// follow-up steps draw from `CROSS_TRAIT_CASCADE_CAP` like every other step; no per-trait cap below it.
-fn self_looper(guarded: bool) -> RuntimeKernel {
+fn self_looper(guarded: bool) -> std::sync::Arc<RuntimeKernel> {
     let mut arm = json!({
         "from": "running", "to": "running", "event": "TICK",
         "effects": [["set", "@entity.n", ["+", "@entity.n", 1]], ["emit", "TICK"]]
@@ -349,7 +383,7 @@ fn self_looper(guarded: bool) -> RuntimeKernel {
 
 fn looper_steps(kernel: &RuntimeKernel) -> usize {
     kernel
-        .dispatch(
+        .program_turn().dispatch(
             "Looper",
             None,
             "TICK",
@@ -380,13 +414,13 @@ fn a_traits_own_endless_loop_stops_at_the_dispatch_budget() {
 fn a_traits_own_endless_loop_names_itself_as_truncated() {
     let kernel = self_looper(false);
     let outcomes = kernel
-        .dispatch("Looper", None, "TICK", from_json_value(&json!({})).unwrap())
+        .program_turn().dispatch("Looper", None, "TICK", from_json_value(&json!({})).unwrap())
         .unwrap();
     let response = EventResponse::from_process_results(&outcomes, "Looper", "TICK");
     assert_eq!(response.cascade_truncated, Some(vec!["Looper".to_string()]));
     let bounded = self_looper(true);
     let outcomes = bounded
-        .dispatch("Looper", None, "TICK", from_json_value(&json!({})).unwrap())
+        .program_turn().dispatch("Looper", None, "TICK", from_json_value(&json!({})).unwrap())
         .unwrap();
     assert_eq!(EventResponse::from_process_results(&outcomes, "Looper", "TICK").cascade_truncated, None);
 }
@@ -402,7 +436,7 @@ fn a_two_hop_cascade_response_serializes_byte_identically() {
             "entity": { "name": "Note", "persistence": "runtime", "fields": [
                 { "name": "id", "type": "string" },
                 { "name": "title", "type": "string", "default": "t" },
-                { "name": "tags", "type": "array", "default": ["a"] },
+                { "name": "tags", "type": "array", "items": { "type": "string" }, "default": ["a"] },
                 { "name": "hits", "type": "number", "default": 0 }
             ] },
             "traits": [{
@@ -430,20 +464,20 @@ fn a_two_hop_cascade_response_serializes_byte_identically() {
     );
     kernel.register_schema(schema).unwrap();
     let payload: Value = from_json_value(&json!({ "left": 2 })).unwrap();
-    let outcomes = kernel.dispatch("Hop", None, "HOP", payload).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Hop", None, "HOP", payload).unwrap();
     let mut response = EventResponse::from_process_results(&outcomes, "Hop", "HOP");
-    kernel.seal_outcomes(&mut response, &outcomes, None, false);
+    kernel.program_turn().seal_outcomes(&mut response, &outcomes, None, false);
     let bytes = serde_json::to_string(&response).unwrap();
     println!("TWO_HOP_RESPONSE {bytes}");
     assert_eq!(bytes, TWO_HOP_RESPONSE);
 }
 
 // EXEC-IDENTITY-4: the first frame sent to a session carries its identity (anonymous is `{}`), and its theme (G-CROSS-395).
-const TWO_HOP_RESPONSE: &str = r#"{"success":true,"transitioned":true,"states":{"Hop":"idle"},"emittedEvents":[{"event":"HOP_NEXT","payload":{"left":1.0},"source":{"orbital":"Main","trait":"Hop","dispatched":true}},{"event":"HOP_NEXT","payload":{"left":0.0},"source":{"orbital":"Main","trait":"Hop","dispatched":true}}],"frames":{"session":"$program","from":0,"to":1,"ops":[["clear"],["put","Hop",{"hits":2.0,"tags":["a","b","b"]}]],"identity":{}},"clientEffectsByTrait":[{"traitName":"Hop","effect":["render-ui","main",{"type":"typography","content":"t"}],"event":"HOP","fromState":"idle"},{"traitName":"Hop","effect":["render-ui","main",{"type":"typography","content":"t"}],"event":"HOP","fromState":"idle"},{"traitName":"Hop","effect":["render-ui","main",{"type":"typography","content":"t"}]}],"effectResults":[{"effect":"set","action":"@entity.hits","success":true},{"effect":"set","action":"@entity.tags","success":true},{"effect":"emit","success":true,"target":"HOP_NEXT"},{"effect":"set","action":"@entity.hits","success":true},{"effect":"set","action":"@entity.tags","success":true},{"effect":"emit","success":true,"target":"HOP_NEXT"}]}"#;
+const TWO_HOP_RESPONSE: &str = r#"{"success":true,"transitioned":true,"states":{"Hop":"idle"},"emittedEvents":[{"event":"HOP_NEXT","payload":{"left":1},"source":{"orbital":"Main","trait":"Hop","dispatched":true}},{"event":"HOP_NEXT","payload":{"left":0},"source":{"orbital":"Main","trait":"Hop","dispatched":true}}],"frames":{"session":"$program","from":0,"to":1,"ops":[["clear"],["put","Hop",{"hits":2,"tags":["a","b","b"]}]],"identity":{}},"clientEffectsByTrait":[{"traitName":"Hop","effect":["render-ui","main",{"type":"typography","content":"t"}],"event":"HOP","fromState":"idle"},{"traitName":"Hop","effect":["render-ui","main",{"type":"typography","content":"t"}],"event":"HOP","fromState":"idle"},{"traitName":"Hop","effect":["render-ui","main",{"type":"typography","content":"t"}]}],"effectResults":[{"effect":"set","action":"@entity.hits","success":true},{"effect":"set","action":"@entity.tags","success":true},{"effect":"emit","success":true,"target":"HOP_NEXT"},{"effect":"set","action":"@entity.hits","success":true},{"effect":"set","action":"@entity.tags","success":true},{"effect":"emit","success":true,"target":"HOP_NEXT"}]}"#;
 
 /// EXEC-QUEUE-4: the step cap counts one settle pass. `Passer` runs two interleaved chains per pass (the worklist holds
 /// two deliveries) and the second chain ends by starting the next pass alone; `bounded` ends each chain at `length`.
-fn passer(bounded: bool) -> RuntimeKernel {
+fn passer(bounded: bool) -> std::sync::Arc<RuntimeKernel> {
     let ends = |chain: &str| -> Json {
         if bounded {
             json!([{ "from": "run", "to": "run", "event": chain, "guard": ["<", "@payload.i", 400],
@@ -481,7 +515,7 @@ fn passer(bounded: bool) -> RuntimeKernel {
 
 fn passer_run(kernel: &RuntimeKernel, passes: u64) -> (usize, bool) {
     let payload: Value = from_json_value(&json!({ "pass": passes })).unwrap();
-    let outcomes = kernel.dispatch("Passer", None, "ROUND", payload).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Passer", None, "ROUND", payload).unwrap();
     let steps = outcomes.iter().filter(|(t, r)| t == "Passer" && r.executed).count();
     (steps, outcomes.iter().any(|(_, r)| r.cascade_cut.is_some()))
 }
@@ -509,7 +543,7 @@ fn control_one_pass_under_the_cap_is_not_cut() {
 fn a_fan_out_runaway_that_drains_every_pass_is_cut_at_the_dispatch_total() {
     let kernel = passer(true);
     let payload: Value = from_json_value(&json!({ "pass": 100_000 })).unwrap();
-    let outcomes = kernel.dispatch("Passer", None, "ROUND", payload).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Passer", None, "ROUND", payload).unwrap();
     let steps = outcomes.iter().filter(|(t, r)| t == "Passer" && r.executed).count();
     let cut = outcomes.iter().find_map(|(_, r)| r.cascade_cut.as_ref()).expect("the dispatch is cut");
     assert_eq!(cut.cap, CROSS_TRAIT_DISPATCH_CAP);
@@ -548,13 +582,13 @@ fn ask_twice(second_doc: &str) -> usize {
     }))
     .unwrap();
     let kernel = crate::support::TestKernel::server().register(schema);
-    let outcomes = kernel.dispatch("Caller", None, "GO", Value::Null).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Caller", None, "GO", Value::Null).unwrap();
     outcomes.iter().filter(|(t, r)| t == "Store" && r.executed).count()
 }
 
 #[test]
-fn a_second_identical_ask_from_a_continuation_is_collapsed_by_exec_queue_4() {
-    assert_eq!(ask_twice("d"), 1, "same trait, event, from-state, payload and an unmoved frame is one delivery");
+fn a_second_identical_ask_from_a_continuation_is_answered() {
+    assert_eq!(ask_twice("d"), 2, "the second ask is a message of its own, though its payload repeats the first");
 }
 
 #[test]
@@ -562,43 +596,8 @@ fn control_a_second_ask_with_another_payload_is_delivered() {
     assert_eq!(ask_twice("e"), 2);
 }
 
-fn collapsed_visits(kernel: &RuntimeKernel, payload: Json) -> Vec<(String, String, Json)> {
-    let payload: Value = from_json_value(&payload).unwrap();
-    kernel
-        .dispatch("Fanner", None, "STEP", payload)
-        .unwrap()
-        .iter()
-        .flat_map(|(_, r)| r.collapsed.iter())
-        .map(|c| (c.trait_name.clone(), c.event.clone(), serde_json::to_value(&*c.payload).unwrap()))
-        .collect()
-}
-
-#[test]
-fn a_skipped_repeat_is_reported_on_the_dispatch_outcomes() {
-    let kernel = fanner(
-        json!([{ "from": "searching", "to": "searching", "event": "STEP",
-                 "effects": [["emit", "STEP_NEXT", { "k": 1 }]] }]),
-        one_state(),
-    );
-    assert_eq!(
-        collapsed_visits(&kernel, json!({ "k": 1 })),
-        vec![("Fanner".to_string(), "STEP".to_string(), json!({ "k": 1.0 }))]
-    );
-}
-
-#[test]
-fn control_a_distinct_second_ask_is_not_reported_as_collapsed() {
-    let kernel = fanner(
-        json!([{ "from": "searching", "to": "searching", "event": "STEP",
-                 "guard": [">", "@payload.remaining", 0],
-                 "effects": [["emit", "STEP_NEXT", { "remaining": ["-", "@payload.remaining", 1] }]] }]),
-        one_state(),
-    );
-    assert!(collapsed_visits(&kernel, json!({ "remaining": 3 })).is_empty());
-}
-
 /// `Caller` emits one `PING` on `GO`; `leaves` traits hear it and run a step that enqueues nothing.
-fn wide_fan(leaves: usize, leaf_effects: Json) -> RuntimeKernel {
+fn wide_fan(leaves: usize, leaf_effects: Json) -> std::sync::Arc<RuntimeKernel> {
     let mut traits = vec![json!({
         "name": "Caller",
         "stateMachine": {
@@ -629,7 +628,7 @@ fn wide_fan(leaves: usize, leaf_effects: Json) -> RuntimeKernel {
 }
 
 fn wide_fan_run(kernel: &RuntimeKernel) -> (usize, EventResponse) {
-    let outcomes = kernel.dispatch("Caller", None, "GO", Value::Null).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Caller", None, "GO", Value::Null).unwrap();
     let leaves = outcomes.iter().filter(|(t, r)| t.starts_with("Leaf") && r.executed).count();
     (leaves, EventResponse::from_process_results(&outcomes, "Caller", "GO"))
 }

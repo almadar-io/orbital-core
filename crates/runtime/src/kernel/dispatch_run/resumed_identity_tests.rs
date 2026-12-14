@@ -122,7 +122,7 @@ fn run_keyed(deferred_store: bool, framed: bool, viewer: &str, signed_in: bool, 
         ..Default::default()
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel.register_schema(program(deferred_store, framed)).expect("registered");
     let handles = Arc::new(crate::os_host::OsHandles::default());
     let native = Arc::new(
@@ -131,9 +131,8 @@ fn run_keyed(deferred_store: bool, framed: bool, viewer: &str, signed_in: bool, 
             Arc::new(crate::credentials::Credentials::from_env(Default::default())),
             crate::os_host::OsGrants::default(),
             handles.clone(),
-            Arc::new(|_: Option<&CallSite>, _: Value| {}),
         )
-        .with_substrate_later(Some(Arc::new(|_: &str, _: &[Value], _: &str| {
+        .with_substrate_later(Some(Arc::new(|_: &str, _: &[Value], _: &crate::resumable::Asker| {
             Box::new(|| {
                 std::thread::sleep(Duration::from_millis(20));
                 Ok(from_json_value(&json!({ "ok": true })).unwrap())
@@ -152,17 +151,17 @@ fn run_keyed(deferred_store: bool, framed: bool, viewer: &str, signed_in: bool, 
     ));
     handles.completions.set_sink(sink.clone());
     {
-        let _viewer = kernel.enter_session(viewer);
+        let at = kernel.host_turn(Some(viewer));
         if signed_in {
-            kernel.bind_test_identity(from_json_value(&json!({ "id": "u1" })).unwrap());
+            at.bind_test_identity(from_json_value(&json!({ "id": "u1" })).unwrap());
         }
         let go = from_json_value(&json!({ "key": ask_key })).unwrap();
-        let progress = kernel.start_dispatch("Desk", None, "GO", go, None, None).expect("GO started");
+        let progress = at.start_dispatch("Desk", None, "GO", go, None, None).expect("GO started");
         sink.drive(progress).expect("GO ran");
     }
     if framed {
         let key = from_json_value(&json!({ "key": ask_key })).unwrap();
-        let progress = kernel.start_dispatch("Svc", None, "FRAME", key, None, None).expect("the frame started");
+        let progress = kernel.host_turn(None).start_dispatch("Svc", None, "FRAME", key, None, None).expect("the frame started");
         let _ = told_frame.send(sink.drive(progress).map(|_| ()).map_err(|e| e.to_string()));
     }
     let mut completions = Vec::new();
@@ -179,8 +178,8 @@ fn run_keyed(deferred_store: bool, framed: bool, viewer: &str, signed_in: bool, 
         .map(|row| value_to_json(&row)["batch"]["ops"][0]["data"]["ownerId"].as_str().map(str::to_string))
         .unwrap_or_default();
     let desk = {
-        let _viewer = kernel.enter_session(viewer);
-        kernel.snapshot_trait("Desk", None).state
+        let at = kernel.host_turn(Some(viewer));
+        at.snapshot_trait("Desk", None).state
     };
     std::mem::forget(handles);
     Seen { owner, completions, desk }
@@ -278,7 +277,7 @@ struct Fired {
     /// The earliest armed deadline once the ask's answer ran.
     armed: Option<f64>,
     /// The deadline ticks due once their instant passed.
-    due: Vec<(String, String)>,
+    due: Vec<(orbital_core_base::value::Shared<String>, orbital_core_base::value::Shared<String>)>,
     /// The boot trait's state after the host's tick pass ran the due ticks: `fired` when the deadline fired.
     answerer: String,
 }
@@ -289,7 +288,7 @@ fn run_deadline(in_completion: bool, ask_key: &str) -> Fired {
         ..Default::default()
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel.register_schema(deadline_program(in_completion)).expect("registered");
     let handles = Arc::new(crate::os_host::OsHandles::default());
     let native = Arc::new(
@@ -298,9 +297,8 @@ fn run_deadline(in_completion: bool, ask_key: &str) -> Fired {
             Arc::new(crate::credentials::Credentials::from_env(Default::default())),
             crate::os_host::OsGrants::default(),
             handles.clone(),
-            Arc::new(|_: Option<&CallSite>, _: Value| {}),
         )
-        .with_substrate_later(Some(Arc::new(|_: &str, _: &[Value], _: &str| {
+        .with_substrate_later(Some(Arc::new(|_: &str, _: &[Value], _: &crate::resumable::Asker| {
             Box::new(|| {
                 std::thread::sleep(Duration::from_millis(20));
                 Ok(from_json_value(&json!({ "ok": true })).unwrap())
@@ -318,10 +316,10 @@ fn run_deadline(in_completion: bool, ask_key: &str) -> Fired {
     ));
     handles.completions.set_sink(sink.clone());
     {
-        let _viewer = kernel.enter_session("tab-a");
-        kernel.bind_test_identity(from_json_value(&json!({ "id": "u1" })).unwrap());
+        let at = kernel.host_turn(Some("tab-a"));
+        at.bind_test_identity(from_json_value(&json!({ "id": "u1" })).unwrap());
         let go = from_json_value(&json!({ "key": ask_key })).unwrap();
-        let progress = kernel.start_dispatch("Desk", None, "GO", go, None, None).expect("GO started");
+        let progress = at.start_dispatch("Desk", None, "GO", go, None, None).expect("GO started");
         sink.drive(progress).expect("GO ran");
     }
     heard.recv_timeout(SETTLE).expect("the answer ran").expect("the answer's dispatch");
@@ -329,10 +327,10 @@ fn run_deadline(in_completion: bool, ask_key: &str) -> Fired {
     std::thread::sleep(Duration::from_millis(60));
     let due = kernel.due_deadline_ticks();
     for (trait_name, tick) in &due {
-        let progress = kernel.start_dispatch_tick(trait_name, None, tick).expect("the tick started");
+        let progress = kernel.host_turn(None).start_dispatch_tick(trait_name, None, tick).expect("the tick started");
         sink.drive(progress).expect("the tick ran");
     }
-    let answerer = kernel.snapshot_trait("Answerer", None).state;
+    let answerer = kernel.host_turn(None).snapshot_trait("Answerer", None).state;
     std::mem::forget(handles);
     Fired { armed, due, answerer }
 }
@@ -398,7 +396,7 @@ fn run_reply(held: bool, viewer: &str) -> String {
         ..Default::default()
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel.register_schema(reply_program(held)).expect("registered");
     let handles = Arc::new(crate::os_host::OsHandles::default());
     let native = Arc::new(
@@ -407,9 +405,8 @@ fn run_reply(held: bool, viewer: &str) -> String {
             Arc::new(crate::credentials::Credentials::from_env(Default::default())),
             crate::os_host::OsGrants::default(),
             handles.clone(),
-            Arc::new(|_: Option<&CallSite>, _: Value| {}),
         )
-        .with_substrate_later(Some(Arc::new(|_: &str, _: &[Value], _: &str| {
+        .with_substrate_later(Some(Arc::new(|_: &str, _: &[Value], _: &crate::resumable::Asker| {
             Box::new(|| {
                 std::thread::sleep(Duration::from_millis(20));
                 Ok(from_json_value(&json!({ "ok": true })).unwrap())
@@ -427,18 +424,18 @@ fn run_reply(held: bool, viewer: &str) -> String {
     ));
     handles.completions.set_sink(sink.clone());
     {
-        let _viewer = kernel.enter_session(viewer);
-        kernel.bind_test_identity(from_json_value(&json!({ "id": "u1" })).unwrap());
+        let at = kernel.host_turn(Some(viewer));
+        at.bind_test_identity(from_json_value(&json!({ "id": "u1" })).unwrap());
         let go = from_json_value(&json!({ "key": "k1" })).unwrap();
-        let progress = kernel.start_dispatch("Desk", None, "GO", go, None, None).expect("GO started");
+        let progress = at.start_dispatch("Desk", None, "GO", go, None, None).expect("GO started");
         sink.drive(progress).expect("GO ran");
     }
     if held {
         heard.recv_timeout(SETTLE).expect("the answer ran").expect("the answer's dispatch");
     }
     let desk = {
-        let _viewer = kernel.enter_session(viewer);
-        kernel.snapshot_trait("Desk", None).state
+        let at = kernel.host_turn(Some(viewer));
+        at.snapshot_trait("Desk", None).state
     };
     std::mem::forget(handles);
     desk
@@ -482,7 +479,7 @@ fn run_busy(first: &str, second: &str) -> String {
         ..Default::default()
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel.register_schema(busy_program()).expect("registered");
     let handles = Arc::new(crate::os_host::OsHandles::default());
     let native = Arc::new(
@@ -491,9 +488,8 @@ fn run_busy(first: &str, second: &str) -> String {
             Arc::new(crate::credentials::Credentials::from_env(Default::default())),
             crate::os_host::OsGrants::default(),
             handles.clone(),
-            Arc::new(|_: Option<&CallSite>, _: Value| {}),
         )
-        .with_substrate_later(Some(Arc::new(|_: &str, _: &[Value], _: &str| {
+        .with_substrate_later(Some(Arc::new(|_: &str, _: &[Value], _: &crate::resumable::Asker| {
             Box::new(|| {
                 std::thread::sleep(Duration::from_millis(500));
                 Ok(from_json_value(&json!({ "ok": true })).unwrap())
@@ -507,15 +503,15 @@ fn run_busy(first: &str, second: &str) -> String {
     ));
     handles.completions.set_sink(sink.clone());
     for viewer in [first, second] {
-        let _viewer = kernel.enter_session(viewer);
-        kernel.bind_test_identity(from_json_value(&json!({ "id": viewer })).unwrap());
+        let at = kernel.host_turn(Some(viewer));
+        at.bind_test_identity(from_json_value(&json!({ "id": viewer })).unwrap());
         let go = from_json_value(&json!({ "key": viewer })).unwrap();
-        let progress = kernel.start_dispatch("Desk", None, "GO", go, None, None).expect("GO started");
+        let progress = at.start_dispatch("Desk", None, "GO", go, None, None).expect("GO started");
         sink.drive(progress).expect("GO ran");
     }
     let desk = {
-        let _viewer = kernel.enter_session(second);
-        kernel.snapshot_trait("Desk", None).state
+        let at = kernel.host_turn(Some(second));
+        at.snapshot_trait("Desk", None).state
     };
     std::mem::forget(handles);
     desk
@@ -578,7 +574,7 @@ fn run_chained(away: Away, viewer: &str) -> Chained {
         ..Default::default()
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel.register_schema(chained_program(away == Away::Freed)).expect("registered");
     let handles = Arc::new(crate::os_host::OsHandles::default());
     let native = Arc::new(
@@ -587,9 +583,8 @@ fn run_chained(away: Away, viewer: &str) -> Chained {
             Arc::new(crate::credentials::Credentials::from_env(Default::default())),
             crate::os_host::OsGrants::default(),
             handles.clone(),
-            Arc::new(|_: Option<&CallSite>, _: Value| {}),
         )
-        .with_substrate_later(Some(Arc::new(|_: &str, _: &[Value], _: &str| {
+        .with_substrate_later(Some(Arc::new(|_: &str, _: &[Value], _: &crate::resumable::Asker| {
             Box::new(|| {
                 std::thread::sleep(Duration::from_millis(20));
                 Ok(from_json_value(&json!({ "ok": true })).unwrap())
@@ -619,10 +614,10 @@ fn run_chained(away: Away, viewer: &str) -> Chained {
     kernel.set_session_pending(Arc::new(crate::os_host::completion::OsSessionPending::new(handles.completions.clone(), sink.clone())));
     let stream = kernel.open_session_stream(viewer);
     {
-        let _viewer = kernel.enter_session(viewer);
-        kernel.bind_test_identity(from_json_value(&json!({ "id": "u1" })).unwrap());
+        let at = kernel.host_turn(Some(viewer));
+        at.bind_test_identity(from_json_value(&json!({ "id": "u1" })).unwrap());
         let go = from_json_value(&json!({ "key": "k1" })).unwrap();
-        let progress = kernel.start_dispatch("Desk", None, "GO", go, None, None).expect("GO started");
+        let progress = at.start_dispatch("Desk", None, "GO", go, None, None).expect("GO started");
         sink.drive(progress).expect("GO ran");
     }
     match away {
@@ -634,12 +629,17 @@ fn run_chained(away: Away, viewer: &str) -> Chained {
         }
     }
     for _ in 0..2 {
-        heard.recv_timeout(SETTLE).expect("the answer ran").expect("the answer's dispatch");
+        match heard.recv_timeout(SETTLE) {
+            Ok(result) => result.expect("the answer's dispatch"),
+            // EXEC-DIST-9: an answer arriving for an ended session is dropped and runs nothing, so it may never be told.
+            Err(_) if away == Away::Freed => break,
+            Err(waited) => panic!("the answer ran: {waited}"),
+        }
     }
     let ended = kernel.session_ended(viewer);
     let desk = {
-        let _viewer = kernel.enter_session(viewer);
-        kernel.snapshot_trait("Desk", None).state
+        let at = kernel.host_turn(Some(viewer));
+        at.snapshot_trait("Desk", None).state
     };
     std::mem::forget(handles);
     Chained { desk, ended }

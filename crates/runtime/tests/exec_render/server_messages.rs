@@ -2,13 +2,17 @@
 // viewer's locale (`EventRequest.locale`). JS twin: `almadar-runtime/test/i18n-viewer-locale.test.ts`.
 
 use orbital_core_base::json_value::from_json_value;
-use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
+use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress, ServerRefusal};
 use orbital_core_runtime::resumable::{IoAnswer, IoReply, IoRequest};
 use {orbital_core_runtime::effects::response::{EventRequest, EventResponse}, orbital_core_base::schema::types::OrbitalSchema};
 use serde_json::json;
 
 fn schema() -> OrbitalSchema {
-    from_json_value(&json!({
+    schema_of(None)
+}
+
+fn schema_of(dispatch: Option<&str>) -> OrbitalSchema {
+    let mut program = json!({
         "name": "site",
         "locales": ["en", "ar"],
         "typeContractVersion": 1, "orbitals": [{
@@ -27,12 +31,19 @@ fn schema() -> OrbitalSchema {
                 }
             }]
         }]
-    }))
-    .unwrap()
+    });
+    if let Some(dispatch) = dispatch {
+        program["orbitals"][0]["traits"][0]["dispatch"] = json!(dispatch);
+    }
+    from_json_value(&program).unwrap()
 }
 
 fn with_messages() -> OrbitalSchema {
-    let mut program = schema();
+    with_messages_of(None)
+}
+
+fn with_messages_of(dispatch: Option<&str>) -> OrbitalSchema {
+    let mut program = schema_of(dispatch);
     program.messages = Some(from_json_value(&json!({
         "en": { "site:hero.title": "Hello", "site:posts.count": "{{n}} posts" },
         "ar": { "site:hero.title": "مرحبا", "site:posts.count": "{{n}} منشورات" }
@@ -45,7 +56,7 @@ fn server() -> EmbeddedServer {
     EmbeddedServer::new(with_messages()).unwrap()
 }
 
-fn init(server: &EmbeddedServer, locale: Option<&str>) -> Result<EventResponse, String> {
+fn init(server: &EmbeddedServer, locale: Option<&str>) -> Result<EventResponse, ServerRefusal> {
     let request = EventRequest {
         event: "INIT".to_string(),
         target_trait: Some("HomePage".to_string()),
@@ -93,15 +104,12 @@ fn control_a_request_without_a_locale_renders_the_first_declared() {
     assert!(page.contains("\"content\":\"en\""), "{page}");
 }
 
-// EXEC-DIST-12: a locale the program does not declare is refused at admission.
+// EXEC-DIST-12: a locale the program does not declare is a typed refusal at admission (LOCALE_NOT_DECLARED, 400).
 #[test]
 fn edge_a_locale_the_program_does_not_declare_is_refused() {
-    let refused = init(&server(), Some("fr")).unwrap();
-    assert!(!refused.success);
-    assert!(refused.error.as_deref().is_some_and(|e| e.contains("\"fr\"")), "{:?}", refused.error);
-    let rejections = refused.rejections.as_ref().expect("a typed rejection");
-    assert_eq!(rejections[0].code, orbital_core_runtime::effects::response::TransitionRejectionCode::LocaleNotDeclared);
-    assert!(refused.client_effects().is_empty(), "nothing ran");
+    let refused = init(&server(), Some("fr")).unwrap_err();
+    assert_eq!((refused.code, refused.status), ("LOCALE_NOT_DECLARED", 400));
+    assert!(refused.message.contains("\"fr\""), "{}", refused.message);
 }
 
 #[test]
@@ -139,7 +147,7 @@ fn client_init(kernel: &orbital_core_runtime::embed::EmbeddedKernel) -> EventRes
 
 #[test]
 fn the_client_role_paints_the_programs_messages_in_the_page_locale() {
-    let kernel = orbital_core_runtime::embed::EmbeddedKernel::new(with_messages(), "c1").unwrap();
+    let kernel = orbital_core_runtime::embed::EmbeddedKernel::new(with_messages_of(Some("client")), "c1").unwrap();
     kernel.set_viewer_locale(Some("ar".into())).unwrap();
     let page = serde_json::to_string(&client_init(&kernel).client_effects()).unwrap();
     assert!(page.contains("مرحبا"), "{page}");
@@ -148,10 +156,20 @@ fn the_client_role_paints_the_programs_messages_in_the_page_locale() {
 
 #[test]
 fn control_a_client_role_on_a_program_without_messages_paints_null_not_the_key() {
-    let kernel = orbital_core_runtime::embed::EmbeddedKernel::new(schema(), "c1").unwrap();
+    let kernel = orbital_core_runtime::embed::EmbeddedKernel::new(schema_of(Some("client")), "c1").unwrap();
     let response = client_init(&kernel);
     let children = painted_children(&response);
     assert_eq!(children[0]["content"], serde_json::Value::Null, "{children:?}");
     assert_eq!(children[1]["content"], serde_json::Value::Null, "{children:?}");
     assert!(response.rejections.as_ref().is_none_or(|r| r.is_empty()), "{:?}", response.rejections);
+}
+
+#[test]
+fn a_later_request_renders_in_its_own_locale() {
+    let server = server();
+    let first = rendered(&init(&server, Some("en")).unwrap());
+    assert!(first.contains("\"Hello\""), "{first}");
+    let second = rendered(&init(&server, Some("ar")).unwrap());
+    assert!(second.contains("مرحبا"), "{second}");
+    assert!(second.contains("\"content\":\"ar\""), "{second}");
 }

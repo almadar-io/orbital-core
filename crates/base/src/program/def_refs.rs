@@ -219,4 +219,18 @@ mod tests {
         let body: crate::value::Value = from_json_str(r#"{"$def":3}"#).unwrap();
         assert_eq!(crate::json_value::value_to_json(&body), serde_json::json!({ "$def": 3 }));
     }
+
+    #[test]
+    fn a_program_document_leaves_a_small_repeat_plain_and_defines_a_large_one() {
+        let small: crate::value::Value = from_json_str(r#"{"a":["x"],"b":["x"]}"#).unwrap();
+        assert!(crate::json_value::value_json_string_with_defs(&small).contains(DEF_MARKER));
+        assert!(!crate::json_value::program_json_string_with_defs(&small).contains(DEF_MARKER));
+        let record = r##"{"label":"a long enough shared record","fill":"#0d0f1e","stroke":"#ffffff","width":12}"##;
+        let large: crate::value::Value = from_json_str(&format!(r#"{{"a":{record},"b":{record},"c":{record}}}"#)).unwrap();
+        let written = crate::json_value::program_json_string_with_defs(&large);
+        assert!(written.contains(DEF_MARKER), "{written}");
+        assert!(written.len() < crate::json_value::value_json_string(&large, false).len());
+        let back: crate::value::Value = crate::json_value::program_from_json(written.as_bytes()).unwrap();
+        assert_eq!(crate::json_value::value_to_json(&back), crate::json_value::value_to_json(&large));
+    }
 }

@@ -21,7 +21,8 @@ pub type SharedMapMemo = Arc<Mutex<MapMemo>>;
 #[derive(Debug, Default)]
 pub struct MapMemo {
     render: u64,
-    calls: HashMap<usize, Call>,
+    /// Read from the source alone, so every instance rendering that source shares one table ([`Self::share_calls`]).
+    calls: Arc<Mutex<HashMap<usize, Call>>>,
     sites: HashMap<SiteKey, Site>,
     /// Callbacks applied from a lambda value: their body is not the one read at the site.
     opaque: u64,
@@ -37,7 +38,6 @@ struct Call {
     /// Held so the allocation the call is keyed by stays this one.
     _source: Shared<Vec<Value>>,
     expression: Arc<SExpression>,
-    render: u64,
 }
 
 #[derive(Debug)]
@@ -73,7 +73,7 @@ impl MapMemo {
     pub fn begin(&mut self) {
         self.render += 1;
         let render = self.render;
-        self.calls.retain(|_, call| call.render + 1 >= render);
+        self.calls.lock().retain(|_, call| Shared::is_shared(&call._source));
         self.sites.retain(|_, site| site.render + 1 >= render);
     }
 
@@ -84,15 +84,19 @@ impl MapMemo {
 
     /// The expression the operator call `source` was read into, when this slot has read it before.
     pub(crate) fn expression(&mut self, source: &Shared<Vec<Value>>) -> Option<Arc<SExpression>> {
-        let render = self.render;
-        let call = self.calls.get_mut(&(Shared::as_ptr(source) as usize))?;
-        call.render = render;
-        Some(Arc::clone(&call.expression))
+        let calls = self.calls.lock();
+        Some(Arc::clone(&calls.get(&(Shared::as_ptr(source) as usize))?.expression))
     }
 
     pub(crate) fn keep_expression(&mut self, source: &Shared<Vec<Value>>, expression: Arc<SExpression>) {
-        let call = Call { _source: source.clone(), expression, render: self.render };
-        self.calls.insert(Shared::as_ptr(source) as usize, call);
+        let call = Call { _source: source.clone(), expression };
+        self.calls.lock().insert(Shared::as_ptr(source) as usize, call);
+    }
+
+    /// Read operator calls from, and into, the table `other` keeps: two instances rendering one source hold what
+    /// its calls were read into once.
+    pub fn share_calls(&mut self, other: &MapMemo) {
+        self.calls = Arc::clone(&other.calls);
     }
 
     pub(crate) fn applied_a_lambda_value(&mut self) {

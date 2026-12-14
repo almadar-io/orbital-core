@@ -143,7 +143,7 @@ fn the_message_shape_is_the_twin_of_the_js_error() {
         .unwrap_err();
     assert_eq!(
         err.to_string(),
-        "Evaluation error: Type mismatch: expected string, got number"
+        "Evaluation error: Type mismatch: expected string, got int"
     );
 }
 

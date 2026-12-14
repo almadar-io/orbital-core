@@ -255,7 +255,7 @@ fn placed() -> EmbeddedKernel {
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
             "entity": { "name": "E", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] },
-            "traits": [tick("Awaited", None, false), tick("Server", Some("server"), false), tick("Background", Some("client"), true), tick("Browser", Some("client"), false), tick("Optimistic", Some("optimistic"), false), tick("ServerBackground", Some("server"), true), tick("AwaitedBackground", None, true)]
+            "traits": [tick("Awaited", None, false), tick("Server", Some("server"), false), tick("Background", Some("client"), true), tick("Browser", Some("client"), false), tick("ServerBackground", Some("server"), true), tick("AwaitedBackground", None, true)]
         }]
     }))
     .unwrap();
@@ -276,7 +276,7 @@ fn a_client_traits_background_tick_fires_in_the_browser_its_only_host() {
 
 #[test]
 fn control_the_browser_clock_fires_every_other_mounted_tick_whatever_the_dispatch_mode() {
-    assert_eq!(fired(&placed(), 0), ["Awaited", "Server", "Background", "Browser", "Optimistic"]);
+    assert_eq!(fired(&placed(), 0), ["Awaited", "Server", "Background", "Browser"]);
 }
 
 // A deadline tick (EXEC-TICK-9) of a `[client]` trait is armed and stepped in the browser, so its `[background]` tick

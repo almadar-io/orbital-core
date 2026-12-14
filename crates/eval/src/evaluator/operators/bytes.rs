@@ -52,27 +52,35 @@ fn index(op: &str, len: usize, at: &Value) -> Result<usize, OrbitalError> {
     })
 }
 
-/// bytes/from-string - UTF-8 bytes of the text
+/// bytes/from-string - UTF-8 bytes of the text; the text's allocation becomes the bytes when nothing else holds it
 pub struct BytesFromStringOp;
-impl StrictOperator for BytesFromStringOp {
-    fn apply(&self, args: &[&Value], _ctx: &BindingContext) -> EvalResult {
+owning_operator!(BytesFromStringOp);
+impl OwningOperator for BytesFromStringOp {
+    fn apply_owned(&self, args: &mut [Value], _ctx: &BindingContext) -> EvalResult {
         require_arity!(args, "bytes/from-string", == 1);
-        match args[0] {
-            Value::String(s) => Ok(Value::bytes(s.as_bytes().to_vec())),
+        match std::mem::take(&mut args[0]) {
+            Value::String(s) => Ok(Value::bytes(s.into_inner().into_bytes())),
             other => Err(other.kind_error("string").into()),
         }
     }
 }
 
-/// bytes/to-string - decode as UTF-8; bytes that are not UTF-8 answer null
+/// bytes/to-string - decode as UTF-8; bytes that are not UTF-8 answer null. Bytes nothing else holds become the text
+/// without a copy.
 pub struct BytesToStringOp;
-impl StrictOperator for BytesToStringOp {
-    fn apply(&self, args: &[&Value], _ctx: &BindingContext) -> EvalResult {
+owning_operator!(BytesToStringOp);
+impl OwningOperator for BytesToStringOp {
+    fn apply_owned(&self, args: &mut [Value], _ctx: &BindingContext) -> EvalResult {
         require_arity!(args, "bytes/to-string", == 1);
-        let Some(data) = bytes_arg_or_none(args[0])? else {
-            return Ok(Value::Null);
-        };
-        Ok(std::str::from_utf8(&data).map_or(Value::Null, |text| Value::string(text.to_string())))
+        match std::mem::take(&mut args[0]) {
+            Value::Bytes(b) => Ok(String::from_utf8(b.into_inner()).map_or(Value::Null, Value::string)),
+            other => {
+                let Some(data) = bytes_arg_or_none(&other)? else {
+                    return Ok(Value::Null);
+                };
+                Ok(std::str::from_utf8(&data).map_or(Value::Null, |text| Value::string(text.to_string())))
+            }
+        }
     }
 }
 

@@ -1,0 +1,116 @@
+//! What a host's refused answer means to a client: the one reader every client calls (EXEC-DIST-9, EXEC-DIST-19).
+#[cfg(not(feature = "std"))]
+use std::prelude::v1::*;
+
+use crate::client::http::BridgeError;
+use orbital_core_base::failure::SessionRefusal;
+use serde::Serialize;
+
+/// A host's refusal, as a client acts on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostRefusal {
+    /// The host no longer holds this client's session: the client runs the kernel's reseed plan.
+    SessionEnded { reason: String },
+    /// Any other answer: the client's own failure handling applies.
+    Other,
+}
+
+/// [`HostRefusal`] as JSON for a host that reads the kernel's answers as text (wasm, the C ABI).
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS), ts(optional_fields))]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefusalWire {
+    /// The host's text for the session end; absent when the answer ends no session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended: Option<String>,
+}
+
+impl From<HostRefusal> for RefusalWire {
+    fn from(refusal: HostRefusal) -> Self {
+        match refusal {
+            HostRefusal::SessionEnded { reason } => Self { ended: Some(reason) },
+            HostRefusal::Other => Self { ended: None },
+        }
+    }
+}
+
+/// Reads a host's answer by its HTTP `status` and `body`: a session end is the `(code, status)` of
+/// [`SessionRefusal::Ended`] and nothing else (the reserved-id refusal names no client, so it is no session end).
+pub fn refusal_of_answer(status: u16, body: &str) -> HostRefusal {
+    let ended = SessionRefusal::Ended.refusal();
+    let Ok(answer) = serde_json::from_str::<serde_json::Value>(body) else { return HostRefusal::Other };
+    if status != ended.status || answer.get("code").and_then(serde_json::Value::as_str) != Some(ended.code) {
+        return HostRefusal::Other;
+    }
+    let reason = answer.get("error").and_then(serde_json::Value::as_str).unwrap_or("the session ended");
+    HostRefusal::SessionEnded { reason: reason.to_string() }
+}
+
+/// A posted leg's answer by its HTTP `status` and `body`, the one reading every client transport makes: a session end
+/// ([`refusal_of_answer`]) is [`BridgeError::SessionEnded`], any other refusal keeps its body, and a `200` is the
+/// host's response.
+pub fn answer_of_leg(status: u16, body: &str) -> Result<crate::effects::response::EventResponse, BridgeError> {
+    if status >= 400 {
+        if let HostRefusal::SessionEnded { reason } = refusal_of_answer(status, body) {
+            return Err(BridgeError::SessionEnded(reason));
+        }
+        return Err(BridgeError::Refused { status, body: body.to_string() });
+    }
+    if status != 200 {
+        return Err(BridgeError::Server(body.to_string()));
+    }
+    serde_json::from_str(body).map_err(|e| BridgeError::Parse(e.to_string()))
+}
+
+/// A host's answer to `POST /api/orbitals/register` by its HTTP `status` and `body`: what it declared, or why it
+/// refused. A host with no register route (`404`, `405`) declares nothing, and its circuit state is carried on every
+/// leg.
+pub fn topology_of_register(status: u16, body: &str) -> Result<crate::client::bridge::HostTopology, BridgeError> {
+    if matches!(status, 404 | 405) {
+        return Ok(crate::client::bridge::HostTopology::CarriesCircuitState);
+    }
+    if status >= 400 {
+        return Err(BridgeError::Refused { status, body: body.to_string() });
+    }
+    let answer: serde_json::Value = serde_json::from_str(body).map_err(|e| BridgeError::Parse(e.to_string()))?;
+    if answer.get("success").and_then(serde_json::Value::as_bool) == Some(false) {
+        return Err(BridgeError::Server(format!("register refused: {answer}")));
+    }
+    crate::client::bridge::HostTopology::from_register_answer(&answer).map_err(BridgeError::Parse)
+}
+
+/// [`refusal_of_answer`] as the JSON a text host reads.
+pub fn refusal_of_answer_json(status: u16, body: &str) -> Result<String, String> {
+    serde_json::to_string(&RefusalWire::from(refusal_of_answer(status, body))).map_err(|e| format!("refusal: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_409_session_ended_is_a_session_end_with_the_hosts_text() {
+        let answer = r#"{"code":"SESSION_ENDED","error":"session s1 ended"}"#;
+        assert_eq!(refusal_of_answer(409, answer), HostRefusal::SessionEnded { reason: "session s1 ended".to_string() });
+        assert_eq!(refusal_of_answer(409, r#"{"code":"SESSION_ENDED"}"#), HostRefusal::SessionEnded { reason: "the session ended".to_string() });
+    }
+
+    #[test]
+    fn the_reserved_id_refusal_is_not_a_session_end() {
+        assert_eq!(refusal_of_answer(400, r#"{"code":"INVALID_REQUEST","error":"reserved"}"#), HostRefusal::Other);
+    }
+
+    #[test]
+    fn another_409_or_a_wrong_status_or_a_non_json_body_is_other() {
+        assert_eq!(refusal_of_answer(409, r#"{"code":"DISPATCH_PARKED"}"#), HostRefusal::Other);
+        assert_eq!(refusal_of_answer(500, r#"{"code":"SESSION_ENDED"}"#), HostRefusal::Other);
+        assert_eq!(refusal_of_answer(409, "not json"), HostRefusal::Other);
+    }
+
+    #[test]
+    fn the_json_names_the_end_only_when_the_answer_ends_the_session() {
+        let json = refusal_of_answer_json(409, r#"{"code":"SESSION_ENDED","error":"gone"}"#).unwrap();
+        assert_eq!(json, r#"{"ended":"gone"}"#);
+        assert_eq!(refusal_of_answer_json(200, "{}").unwrap(), "{}");
+    }
+}

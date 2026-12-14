@@ -14,9 +14,15 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct PageCircuit {
     pub route: Option<String>,
     pub page: Option<String>,
+    /// The resolved page's declared path, whose `:params` the route fills; absent when no page resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
     /// The resolved page's declared nav `@label`; absent when it declares none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// The orbital that declares the resolved page; absent when no page resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbital: Option<String>,
     pub not_found: bool,
     pub mounts: Vec<MountSeed>,
     pub embedded: Vec<String>,
@@ -48,8 +54,22 @@ pub enum PageAccessVerdict {
         sign_in: Option<String>,
         return_to: String,
     },
-    /// A browser kernel that holds no signed-in identity yet: only the server can answer (EXEC-IDENTITY-4).
+    /// A client kernel that holds no signed-in identity yet while its host has not said whether it holds a credential
+    /// (EXEC-IDENTITY-4): nothing mounts until it does.
     Pending,
+}
+
+/// Whether a client's host holds a credential the server can bind a viewer from: data the host passes through, never
+/// a viewer (EXEC-IDENTITY-4).
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS), ts(rename_all = "camelCase"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HostCredential {
+    /// The host is still restoring a stored sign-in.
+    Restoring,
+    Held,
+    /// The host holds none: the viewer is anonymous.
+    Absent,
 }
 
 /// One ancestor of a route: the concrete prefix and the page declared for it.
@@ -65,6 +85,7 @@ pub struct PageAncestor {
 }
 
 struct RoutePage {
+    orbital: String,
     name: String,
     path: String,
     traits: Vec<String>,
@@ -75,11 +96,17 @@ struct RoutePage {
 }
 
 impl RuntimeKernel {
+    /// The path of every route page the registered programs declare.
+    pub(super) fn route_patterns(&self) -> Vec<String> {
+        self.route_pages().into_iter().map(|p| p.path).collect()
+    }
+
     fn route_pages(&self) -> Vec<RoutePage> {
         let mut pages = Vec::new();
-        self.each_inline_page(|page| {
+        self.each_inline_page_of(|orbital, page| {
             if page.is_route() {
                 pages.push(RoutePage {
+                    orbital: orbital.to_string(),
                     name: page.name.clone(),
                     path: page.path.clone(),
                     traits: page
@@ -102,38 +129,75 @@ impl RuntimeKernel {
     /// Every trait reachable from `roots` through `@trait.X` (EXEC-EVAL-9), transitively, in first-met order;
     /// a root appears only when some trait in the walk references it.
     pub(super) fn trait_refs_from(&self, roots: &[String]) -> Vec<String> {
-        let refs = self.registry.embedded_trait_refs.read();
-        let mut walked: Vec<String> = roots.to_vec();
-        let mut seen: std::collections::HashSet<String> = walked.iter().cloned().collect();
-        let mut referenced: Vec<String> = Vec::new();
-        let mut named: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut at = 0;
-        while at < walked.len() {
-            if let Some(children) = refs.get(walked[at].as_str()).map(Arc::clone) {
-                for child in children.iter() {
-                    if named.insert(child.clone()) {
-                        referenced.push(child.clone());
-                    }
-                    if seen.insert(child.clone()) {
-                        walked.push(child.clone());
-                    }
-                }
-            }
-            at += 1;
-        }
-        referenced
+        self.program().trait_refs_from(roots)
+    }
+
+    /// The route pattern `route` resolves to: the most specific one among the registered route pages (EXEC-ENDPOINT-3). Every
+    /// route lookup (the page circuit, what mounts, the route's params, which lazy orbital loads) reads it.
+    pub(super) fn resolved_route_pattern(&self, route: &str) -> Option<String> {
+        orbital_core_base::route::best_path_match(route, self.route_patterns().iter().map(String::as_str)).map(str::to_string)
     }
 
     /// The INIT payload a page mount of `route` carries: the route params of the page it resolves to (EXEC-ENDPOINT-3),
     /// as a client's `page_mount_payload`; `null` when the page has none or no page matches. A mount that names no
     /// route opens the page on its own path: the path gives no values, its parameter names are never values.
     pub fn route_mount_payload(&self, route: &str) -> Value {
-        let pages = self.route_pages();
-        orbital_core_base::route::best_path_match(route, pages.iter().map(|p| p.path.as_str()))
-            .filter(|pattern| *pattern != route)
-            .and_then(|pattern| orbital_core_base::route::route_params(pattern, route))
+        self.resolved_route_pattern(route)
+            .filter(|pattern| pattern != route)
+            .and_then(|pattern| orbital_core_base::route::route_params(&pattern, route))
             .filter(|params| !params.is_empty())
             .map_or(Value::Null, Value::object)
+    }
+
+    fn route_ancestors(&self, route: Option<&str>, pages: &[RoutePage]) -> Vec<PageAncestor> {
+        let Some(route) = route else { return Vec::new() };
+        let patterns: Vec<&str> = pages.iter().map(|p| p.path.as_str()).collect();
+        orbital_core_base::route::ancestor_matches(route, &patterns)
+            .into_iter()
+            .filter_map(|(path, pattern)| {
+                pages.iter().find(|p| p.path == pattern).map(|p| PageAncestor { path, page: p.name.clone(), label: p.label.clone() })
+            })
+            .collect()
+    }
+
+    /// The declared entities `trait_name`'s transitions fetch by name, compound effects included.
+    fn fetched_entities_of(&self, trait_name: &str, defs: &crate::kernel::relations::EntityDefinitions) -> Vec<String> {
+        let traits = self.program().trait_definitions.clone();
+        let Some(definition) = traits.get(trait_name) else { return Vec::new() };
+        let mut uses = Vec::new();
+        for effect in definition.state_machine.transitions.iter().flat_map(|t| t.effects.iter().flatten()) {
+            effect.collect_effect_uses(EffectSite::Transition, &mut uses);
+        }
+        uses.into_iter()
+            .filter(|used| used.kind == "fetch" && used.resolved)
+            .filter_map(|used| used.resource)
+            .filter(|entity| defs.contains_key(entity))
+            .collect()
+    }
+
+    /// The entities `traits` need: each one's linked entity, each entity they fetch by name, and every entity reached
+    /// through the declared relation fields of those, transitively (a cycle ends where it closes), sorted.
+    pub(super) fn entities_of(&self, traits: &[String]) -> Vec<String> {
+        let defs = self.program().entity_definitions.clone();
+        let mut pending: Vec<String> = traits.iter().filter_map(|t| self.linked_entity_of(t)).collect();
+        pending.extend(traits.iter().flat_map(|t| self.fetched_entities_of(t, &defs)));
+        let mut reached: BTreeSet<String> = BTreeSet::new();
+        while let Some(entity) = pending.pop() {
+            if !reached.insert(entity.clone()) {
+                continue;
+            }
+            pending.extend(crate::relations::relation_target_entities(&defs, &entity));
+        }
+        reached.into_iter().collect()
+    }
+}
+
+impl crate::kernel::Turn<'_> {
+    /// The path of `orbital`'s first page, by the rule that picks the program's: its `[initial]` route page, else its
+    /// first route page; `None` when it has none.
+    pub fn first_page_of_orbital(&self, orbital: &str) -> Option<String> {
+        let pages: Vec<RoutePage> = self.route_pages().into_iter().filter(|p| p.orbital == orbital).collect();
+        orbital_core_base::ir::types::initial_of(&pages, |p| p.is_initial).map(|p| p.path.clone())
     }
 
     /// Which page a client shows and what mounts for it: the named page, else the most specific page a route matches,
@@ -158,16 +222,15 @@ impl RuntimeKernel {
                     not_found = true;
                     pages.iter().find(|p| p.is_not_found)
                 }),
-            (None, None) => pages
-                .iter()
-                .find(|p| p.is_initial)
-                .or_else(|| pages.first()),
+            (None, None) => orbital_core_base::ir::types::initial_of(&pages, |p| p.is_initial),
         };
         let Some(resolved) = resolved else {
             return Ok(PageCircuit {
                 route: route.map(str::to_string),
                 page: None,
+                pattern: None,
                 label: None,
+                orbital: None,
                 not_found,
                 mounts: Vec::new(),
                 embedded: Vec::new(),
@@ -180,7 +243,7 @@ impl RuntimeKernel {
                 access: PageAccessVerdict::Admitted { viewer: None },
             });
         };
-        let owners = TraitOwners::from_kernel(self);
+        let owners = TraitOwners::from_kernel(self.kernel());
         let embedded_by = self.trait_refs_from(&resolved.traits);
         let embedded: Vec<String> = embedded_by
             .iter()
@@ -203,11 +266,13 @@ impl RuntimeKernel {
         let traits: Vec<String> = bound.iter().map(|t| (*t).clone()).collect();
         let entities = self.entities_of(&traits);
         let access = self.page_access(resolved, route);
-        let mounts = if matches!(access, PageAccessVerdict::Denied { .. }) { Vec::new() } else { self.route_mounts(&resolved.path) };
+        let mounts = if matches!(access, PageAccessVerdict::Denied { .. }) { Vec::new() } else { self.mounts_of_pattern(&resolved.path) };
         Ok(PageCircuit {
             route: Some(route.map_or_else(|| resolved.path.clone(), str::to_string)),
             page: Some(resolved.name.clone()),
+            pattern: Some(resolved.path.clone()),
             label: resolved.label.clone(),
+            orbital: Some(resolved.orbital.clone()),
             not_found,
             mounts,
             embedded,
@@ -221,57 +286,39 @@ impl RuntimeKernel {
         })
     }
 
-    fn page_access(&self, page: &RoutePage, route: Option<&str>) -> PageAccessVerdict {
-        let viewer = self.session_identity().map(|subject| subject.to_string());
-        if page.access != Some(PageAccess::Authenticated) || viewer.is_some() {
-            return PageAccessVerdict::Admitted { viewer };
-        }
-        if self.effect_executor.environment().is_client() {
-            return PageAccessVerdict::Pending;
-        }
-        let sign_in = self.registry.schemas.read().values().find_map(|schema| schema.site.as_ref()?.sign_in.clone());
-        PageAccessVerdict::Denied { sign_in, return_to: route.map_or_else(|| page.path.clone(), str::to_string) }
-    }
-
-    fn route_ancestors(&self, route: Option<&str>, pages: &[RoutePage]) -> Vec<PageAncestor> {
-        let Some(route) = route else { return Vec::new() };
-        let patterns: Vec<&str> = pages.iter().map(|p| p.path.as_str()).collect();
-        orbital_core_base::route::ancestor_matches(route, &patterns)
-            .into_iter()
-            .filter_map(|(path, pattern)| {
-                pages.iter().find(|p| p.path == pattern).map(|p| PageAncestor { path, page: p.name.clone(), label: p.label.clone() })
-            })
-            .collect()
-    }
-
-    /// The declared entities `trait_name`'s transitions fetch by name, compound effects included.
-    fn fetched_entities_of(&self, trait_name: &str, defs: &crate::kernel::relations::EntityDefinitions) -> Vec<String> {
-        let traits = self.registry.trait_definitions.read();
-        let Some(definition) = traits.get(trait_name) else { return Vec::new() };
-        let mut uses = Vec::new();
-        for effect in definition.state_machine.transitions.iter().flat_map(|t| t.effects.iter().flatten()) {
-            effect.collect_effect_uses(EffectSite::Transition, &mut uses);
-        }
-        uses.into_iter()
-            .filter(|used| used.kind == "fetch" && used.resolved)
-            .filter_map(|used| used.resource)
-            .filter(|entity| defs.contains_key(entity))
-            .collect()
-    }
-
-    /// The entities `traits` need: each one's linked entity, each entity they fetch by name, and every entity reached
-    /// through the declared relation fields of those, transitively (a cycle ends where it closes), sorted.
-    pub(super) fn entities_of(&self, traits: &[String]) -> Vec<String> {
-        let defs = self.registry.entity_definitions.read();
-        let mut pending: Vec<String> = traits.iter().filter_map(|t| self.linked_entity_of(t)).collect();
-        pending.extend(traits.iter().flat_map(|t| self.fetched_entities_of(t, &defs)));
-        let mut reached: BTreeSet<String> = BTreeSet::new();
-        while let Some(entity) = pending.pop() {
-            if !reached.insert(entity.clone()) {
+    /// Every trait a route page this session's viewer may open binds, its own and the ones it embeds (EXEC-ENDPOINT-3):
+    /// what a client may start (G-ORBITAL-CORE-351).
+    pub(crate) fn viewer_mountable_traits(&self) -> BTreeSet<String> {
+        let mut mountable = BTreeSet::new();
+        for page in self.route_pages() {
+            if matches!(self.page_access(&page, None), PageAccessVerdict::Denied { .. }) {
                 continue;
             }
-            pending.extend(crate::relations::relation_target_entities(&defs, &entity));
+            mountable.extend(self.trait_refs_from(&page.traits));
+            mountable.extend(page.traits);
         }
-        reached.into_iter().collect()
+        mountable
+    }
+
+    fn page_access(&self, page: &RoutePage, route: Option<&str>) -> PageAccessVerdict {
+        let viewer = self.session_identity().map(|subject| subject.to_string());
+        if page.access == Some(PageAccess::Public) || viewer.is_some() {
+            return PageAccessVerdict::Admitted { viewer };
+        }
+        let gated = page.access == Some(PageAccess::Authenticated);
+        if self.effect_executor.environment().is_client() {
+            // A stored sign-in still restoring holds every page that is not public, so none mounts as anonymous first.
+            match *self.settings.host_credential.read() {
+                Some(HostCredential::Restoring) => return PageAccessVerdict::Pending,
+                Some(HostCredential::Held) => return PageAccessVerdict::Admitted { viewer: None },
+                None if gated => return PageAccessVerdict::Pending,
+                Some(HostCredential::Absent) | None => {}
+            }
+        }
+        if !gated {
+            return PageAccessVerdict::Admitted { viewer };
+        }
+        let sign_in = self.program().schemas.values().find_map(|schema| schema.site.as_ref()?.sign_in.clone());
+        PageAccessVerdict::Denied { sign_in, return_to: route.map_or_else(|| page.path.clone(), str::to_string) }
     }
 }

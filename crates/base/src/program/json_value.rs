@@ -62,9 +62,29 @@ pub fn value_json_string(value: &Value, pretty: bool) -> String {
 /// full the first time as `{ "$def": n, "value": … }` and afterwards as `{ "$def": n }` (G-CROSS-637, EXEC-DIST-16b).
 /// [`crate::blobs::blob_json`] reads it back as the plain text; a value holding no node twice is written as the plain text.
 pub fn value_json_string_with_defs(value: &Value) -> String {
+    with_defs_where(value, |_, _| true)
+}
+
+/// [`value_json_string_with_defs`] for a program document: a node becomes a `$def` only when that makes the text smaller.
+/// Written twice in full a node costs `2 * size`; as a definition and a reference it costs `size + 22 + 14`, so a small
+/// node that repeats (`["a"]`) stays plain.
+pub fn program_json_string_with_defs(value: &Value) -> String {
+    with_defs_where(value, |times, size| {
+        let plain = times as usize * size;
+        let defined = size + DEF_WRAP_BYTES + (times as usize - 1) * DEF_REF_BYTES;
+        defined < plain
+    })
+}
+
+/// `{"$def":n,"value":` and `}` around the first copy, with a two-digit id.
+const DEF_WRAP_BYTES: usize = 22;
+/// `{"$def":n}` for a two-digit id.
+const DEF_REF_BYTES: usize = 14;
+
+fn with_defs_where(value: &Value, pays: impl Fn(u32, usize) -> bool) -> String {
     let mut seen = std::collections::HashMap::new();
     count_nodes(value, &mut seen);
-    let repeated: std::collections::HashSet<usize> = seen.into_iter().filter(|(_, n)| *n > 1).map(|(at, _)| at).collect();
+    let repeated: std::collections::HashSet<usize> = seen.into_iter().filter(|(_, (n, size))| *n > 1 && pays(*n, *size)).map(|(at, _)| at).collect();
     let mut defs = (!repeated.is_empty()).then(|| Defs { repeated, ids: std::collections::HashMap::new() });
     let mut out = String::new();
     write_value_json(value, None, 0, &mut defs, &mut out);
@@ -85,19 +105,27 @@ fn node_at(value: &Value) -> Option<usize> {
     }
 }
 
-fn count_nodes(value: &Value, seen: &mut std::collections::HashMap<usize, u32>) {
-    if let Some(at) = node_at(value) {
-        let times = seen.entry(at).or_insert(0);
-        *times += 1;
-        if *times > 1 {
-            return;
+/// Counts each list or record by identity (how many times it is reached, its children counted once) and returns the
+/// bytes `value` takes written plain, which a node keeps from its first visit.
+fn count_nodes(value: &Value, seen: &mut std::collections::HashMap<usize, (u32, usize)>) -> usize {
+    let at = node_at(value);
+    if let Some(at) = at {
+        if let Some((times, size)) = seen.get_mut(&at) {
+            *times += 1;
+            return *size;
         }
     }
-    match value {
-        Value::Array(items) => items.iter().for_each(|item| count_nodes(item, seen)),
-        Value::Object(map) => map.values().for_each(|item| count_nodes(item, seen)),
-        _ => {}
+    let size = match value {
+        Value::Array(items) => 2 + items.len().saturating_sub(1) + items.iter().map(|item| count_nodes(item, seen)).sum::<usize>(),
+        Value::Object(map) => 2 + map.len().saturating_sub(1) + map.iter().map(|(key, item)| key.len() + 3 + count_nodes(item, seen)).sum::<usize>(),
+        Value::String(text) => text.len() + 2,
+        Value::Bool(_) | Value::Null | Value::Lambda(_) => 5,
+        _ => 8,
+    };
+    if let Some(at) = at {
+        seen.insert(at, (1, size));
     }
+    size
 }
 
 fn write_value_json(value: &Value, indent: Option<&str>, depth: usize, defs: &mut Option<Defs>, out: &mut String) {
@@ -651,8 +679,7 @@ mod json_entry_depth_tests {
     #[test]
     fn a_recursive_kernel_type_reads_at_the_full_bound_on_a_test_thread() {
         let expr = from_json_str::<crate::schema::SExpression>(&nested_call(MAX_JSON_DEPTH)).expect("reads at the bound");
-        // Dropping a tree this deep overflows a test thread's stack (G-ORBITAL-CORE-199).
-        core::mem::forget(expr);
+        expr.drop_deep();
         assert!(from_json_str::<crate::schema::SExpression>(&nested_call(MAX_JSON_DEPTH + 1)).is_err());
     }
 

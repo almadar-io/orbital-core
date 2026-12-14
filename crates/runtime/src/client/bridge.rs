@@ -12,11 +12,337 @@ use crate::client::http::BridgeError;
 use crate::row_query::RowPage;
 use orbital_core_base::row_set::RowSetRef;
 use crate::effects::response::{EventRequest, EventResponse};
+use crate::effects::response::MountSeed;
+use crate::embed::wire::{DispatchWire, RoutedLeg, StatefulLegWire};
+use serde::{Deserialize, Serialize};
+use crate::kernel::AwaitingTrait;
+use orbital_core_base::dispatch_mode::DispatchMode;
 use orbital_core_base::value::Value;
+
+/// Whether a host keeps the circuit state between requests: the one declared fact of a connection that picks which of
+/// the kernel's planned legs a client posts (EXEC-DIST-2, -5, -11). The host declares it in its `/register` answer
+/// (`topology`, absent meaning stateless); no client chooses it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HostTopology {
+    /// Each leg carries the circuit state the host runs it against.
+    #[default]
+    CarriesCircuitState,
+    /// The host holds the circuit state (`orb serve`).
+    HoldsCircuitState,
+}
+
+impl HostTopology {
+    /// The topology a host's `/register` answer declares: `"stateful"` holds the circuit state, `"stateless"` or no
+    /// `topology` carries it; anything else is refused.
+    pub fn from_register_answer(answer: &serde_json::Value) -> Result<Self, String> {
+        match answer.get("topology") {
+            None | Some(serde_json::Value::Null) => Ok(Self::CarriesCircuitState),
+            Some(serde_json::Value::String(declared)) if declared == "stateless" => Ok(Self::CarriesCircuitState),
+            Some(serde_json::Value::String(declared)) if declared == "stateful" => Ok(Self::HoldsCircuitState),
+            Some(other) => Err(format!("register: `topology` is \"stateless\" or \"stateful\", not {other}")),
+        }
+    }
+}
+
+/// One request a client posts and what folding its answer needs (the web's `PlannedLeg`).
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlannedLeg {
+    pub orbital: String,
+    pub leg: EventRequest,
+    /// Posted as planned; otherwise shaped for a host that holds the circuit state (`EmbeddedKernel::stateful_leg`).
+    pub keeps_state: bool,
+    pub already_delivered: Vec<(String, String)>,
+}
+
+impl PlannedLeg {
+    /// A leg a fold owes the host, posted as the kernel planned it.
+    pub fn follow_on(routed: RoutedLeg) -> Self {
+        Self { orbital: routed.orbital, leg: routed.leg, keeps_state: true, already_delivered: Vec::new() }
+    }
+}
+
+/// What a dispatch posts to a host of one topology, and the traits awaiting it.
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS), ts(optional_fields))]
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlannedDispatch {
+    pub legs: Vec<PlannedLeg>,
+    pub awaiting: Vec<AwaitingTrait>,
+    /// The kernel flight the dispatch's predictions are layered under until its answer folds (EXEC-DIST-7a).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layer: Option<u64>,
+}
+
+/// What a dispatch wire says about its legs: the part of a [`DispatchWire`] a plan reads, so a host that holds the wire
+/// as JSON asks the kernel for its plan without the kernel owning a second reading of it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DispatchLegs {
+    pub server_legs: Vec<RoutedLeg>,
+    pub mode: DispatchMode,
+    pub already_delivered: Vec<(String, String)>,
+    pub awaiting: Vec<AwaitingTrait>,
+    #[serde(default)]
+    pub flight: Option<u64>,
+    pub stateful_leg: Option<StatefulLegWire>,
+}
+
+impl From<&DispatchWire> for DispatchLegs {
+    fn from(wire: &DispatchWire) -> Self {
+        Self {
+            server_legs: wire.server_legs.clone(),
+            mode: wire.mode,
+            already_delivered: wire.already_delivered.clone(),
+            awaiting: wire.awaiting.clone(),
+            flight: wire.flight,
+            stateful_leg: wire.stateful_leg.clone(),
+        }
+    }
+}
+
+impl HostTopology {
+    /// The legs `wire` posts: its server legs when it has any (a client-only seed's keep the state they carry, since no
+    /// host holds it), else its stateful leg on a host that holds the circuit state, so that host advances its copy.
+    pub fn dispatch_legs(self, wire: &DispatchWire) -> PlannedDispatch {
+        self.plan_dispatch(&DispatchLegs::from(wire))
+    }
+
+    /// [`Self::dispatch_legs`] over the legs a dispatch wire carries, however the host holds it.
+    pub fn plan_dispatch(self, wire: &DispatchLegs) -> PlannedDispatch {
+        if !wire.server_legs.is_empty() {
+            let keeps_state = self == Self::CarriesCircuitState || matches!(wire.mode, DispatchMode::HybridClientOnly);
+            return PlannedDispatch {
+                legs: wire
+                    .server_legs
+                    .iter()
+                    .map(|routed| PlannedLeg {
+                        orbital: routed.orbital.clone(),
+                        leg: routed.leg.clone(),
+                        keeps_state,
+                        already_delivered: wire.already_delivered.clone(),
+                    })
+                    .collect(),
+                awaiting: wire.awaiting.clone(),
+                layer: wire.flight,
+            };
+        }
+        match (self, &wire.stateful_leg) {
+            (Self::HoldsCircuitState, Some(stateful)) => PlannedDispatch {
+                legs: vec![PlannedLeg {
+                    orbital: stateful.orbital.clone(),
+                    leg: stateful.leg.clone(),
+                    keeps_state: true,
+                    already_delivered: wire.already_delivered.clone(),
+                }],
+                awaiting: stateful.awaiting.clone(),
+                layer: wire.flight,
+            },
+            _ => PlannedDispatch::default(),
+        }
+    }
+
+    /// The mount legs a host of this topology is posted, of the two the kernel plans.
+    pub fn mount_legs<T>(self, legs: Vec<T>, stateful_legs: Vec<T>) -> Vec<T> {
+        ByTopology { carries: legs, holds: stateful_legs }.select(self)
+    }
+}
+
+/// What a client posts to a host of each topology, held until the host has declared its own: the local half of a
+/// dispatch runs before the register answer, and only its posts wait for it.
+#[derive(Debug, Clone, Default)]
+pub struct ByTopology<T> {
+    pub carries: T,
+    pub holds: T,
+}
+
+impl<T> ByTopology<T> {
+    pub fn select(self, topology: HostTopology) -> T {
+        match topology {
+            HostTopology::CarriesCircuitState => self.carries,
+            HostTopology::HoldsCircuitState => self.holds,
+        }
+    }
+
+    pub fn get(&self, topology: HostTopology) -> &T {
+        match topology {
+            HostTopology::CarriesCircuitState => &self.carries,
+            HostTopology::HoldsCircuitState => &self.holds,
+        }
+    }
+
+    pub fn map<U>(self, mut f: impl FnMut(T) -> U) -> ByTopology<U> {
+        ByTopology { carries: f(self.carries), holds: f(self.holds) }
+    }
+
+    pub fn as_ref(&self) -> ByTopology<&T> {
+        ByTopology { carries: &self.carries, holds: &self.holds }
+    }
+}
+
+impl ByTopology<PlannedDispatch> {
+    /// What `wire` posts to a host of each topology.
+    pub fn of_dispatch(wire: &DispatchWire) -> Self {
+        let legs = DispatchLegs::from(wire);
+        ByTopology { carries: HostTopology::CarriesCircuitState.plan_dispatch(&legs), holds: HostTopology::HoldsCircuitState.plan_dispatch(&legs) }
+    }
+}
+
+/// What a client mounted on one orbital, for the mount that revives its ended session.
+#[derive(Debug, Clone)]
+pub struct MountedOrbital {
+    pub orbital: String,
+    pub seeds: Vec<MountSeed>,
+    pub payload: Option<Value>,
+    pub route: Option<String>,
+    pub crumb: Option<String>,
+}
+
+/// The route a client last opened and the crumb of the navigate that opened it.
+#[derive(Debug, Clone)]
+pub struct OpenedRoute {
+    pub route: String,
+    pub crumb: Option<String>,
+}
+
+/// What a client kernel mounted, kept by the kernel from its own mounts and page entries: what a mount that revives
+/// an ended session sets up again (EXEC-DIST-19).
+#[derive(Debug, Clone, Default)]
+pub struct ReseedRecord {
+    pub mounted: Vec<MountedOrbital>,
+    pub opened: Option<OpenedRoute>,
+}
+
+/// What only the host knows when it refuses a leg with `SESSION_ENDED`: where the leg went and what it carried.
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS), ts(optional_fields))]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionHeld {
+    /// The orbital the refused leg was posted to.
+    pub orbital: String,
+    #[serde(default)]
+    pub entity_id: Option<String>,
+    #[serde(default)]
+    pub locale: Option<String>,
+}
+
+/// One request that sets a client's session up again.
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReseedLeg {
+    pub orbital: String,
+    pub leg: EventRequest,
+    /// Its answer is folded only when it succeeded (an empty mount of the opened route); otherwise always.
+    pub fold_only_on_success: bool,
+}
+
+/// What a client posts when its host refuses a leg with `SESSION_ENDED` (EXEC-DIST-19, G-CROSS-706): `legs` in order, each
+/// answer folded as a push, then the refused leg `retries` times; a refusal of that retry is the client's failure.
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReseedPlan {
+    pub legs: Vec<ReseedLeg>,
+    pub retries: u32,
+}
+
+/// The mounts that revive a session the host ended: what the client mounted on the refused orbital with the frames it
+/// holds, else what it mounted on every orbital, else an empty `$MOUNT` of the route it last opened.
+pub fn plan_reseed(embedded: &crate::embed::EmbeddedKernel, held: &SessionHeld, topology: HostTopology) -> ReseedPlan {
+    let stateful = topology == HostTopology::HoldsCircuitState;
+    let record = embedded.reseed_record();
+    let revive = |mounted: &MountedOrbital| {
+        let mut leg = embedded.reseed_leg_for(&mounted.seeds, held.entity_id.as_deref(), stateful);
+        leg.payload = mounted.payload.clone().filter(|payload| !payload.is_null());
+        leg.route = mounted.route.clone();
+        leg.crumb = mounted.crumb.clone();
+        leg.locale = held.locale.clone();
+        ReseedLeg { orbital: mounted.orbital.clone(), leg, fold_only_on_success: false }
+    };
+    let mounts: Vec<&MountedOrbital> = record.mounted.iter().filter(|mounted| !mounted.seeds.is_empty()).collect();
+    let here: Vec<&MountedOrbital> = mounts.iter().copied().filter(|mounted| mounted.orbital == held.orbital).collect();
+    let legs = if !here.is_empty() {
+        here.into_iter().map(revive).collect()
+    } else if !mounts.is_empty() {
+        mounts.into_iter().map(revive).collect()
+    } else {
+        let mut leg = embedded.reseed_leg(&[], None);
+        leg.event = crate::effects::response::LifecycleEvent::Mount.as_str().to_string();
+        if let Some(opened) = &record.opened {
+            leg.route = Some(opened.route.clone());
+            leg.crumb = opened.crumb.clone();
+        }
+        leg.locale = held.locale.clone();
+        vec![ReseedLeg { orbital: held.orbital.clone(), leg, fold_only_on_success: true }]
+    };
+    ReseedPlan { legs, retries: 1 }
+}
+
+/// The `$FRAMES` request that answers `resync`: this client's frames of the session the host numbered past, from the
+/// version it holds.
+pub fn resync_leg(embedded: &crate::embed::EmbeddedKernel, resync: &crate::kernel::FramesResync) -> EventRequest {
+    let mut leg = embedded.frames_since_leg(resync.since);
+    leg.client_id = Some(resync.session.clone());
+    leg
+}
+
+/// The kernel's client plans for a host that holds a dispatch wire, a mount wire or its mount ledger as text (wasm, the
+/// C ABI): the wires are read as JSON and the typed plan is handed back for the host to write as it writes every wire.
+pub mod plans {
+    use super::{plan_reseed, resync_leg, DispatchLegs, HostTopology, PlannedDispatch, ReseedPlan, SessionHeld};
+    use crate::effects::response::EventRequest;
+
+    fn read<T: serde::de::DeserializeOwned>(json: &str, what: &str) -> Result<T, String> {
+        serde_json::from_str(json).map_err(|e| format!("{what}: {e}"))
+    }
+
+    /// The topology a host's `/register` answer (JSON) declares.
+    pub fn declare_topology(register_answer_json: &str) -> Result<HostTopology, String> {
+        HostTopology::from_register_answer(&read(register_answer_json, "register answer")?)
+    }
+
+    /// The legs a dispatch wire (`DispatchWire` JSON) posts to a host of `topology`.
+    pub fn plan_dispatch(topology: HostTopology, dispatch_wire_json: &str) -> Result<PlannedDispatch, String> {
+        let wire: DispatchLegs = read(dispatch_wire_json, "dispatch wire")?;
+        Ok(topology.plan_dispatch(&wire))
+    }
+
+    /// The mount legs a host of `topology` is posted: a `MountWire`'s `legs` or `statefulLegs`, each a JSON array.
+    pub fn mount_legs(topology: HostTopology, legs_json: &str, stateful_legs_json: &str) -> Result<Vec<serde_json::Value>, String> {
+        let legs: Vec<serde_json::Value> = read(legs_json, "mount legs")?;
+        let stateful: Vec<serde_json::Value> = read(stateful_legs_json, "stateful mount legs")?;
+        Ok(topology.mount_legs(legs, stateful))
+    }
+
+    /// What to post when the host refuses a leg with `SESSION_ENDED` (`SessionHeld` JSON).
+    pub fn reseed(embedded: &crate::embed::EmbeddedKernel, held_json: &str, topology: HostTopology) -> Result<ReseedPlan, String> {
+        let held: SessionHeld = read(held_json, "session held")?;
+        Ok(plan_reseed(embedded, &held, topology))
+    }
+
+    /// The `$FRAMES` request for a host that numbered `session`'s frames past version `since`.
+    pub fn resync(embedded: &crate::embed::EmbeddedKernel, session: &str, since: u64) -> EventRequest {
+        resync_leg(embedded, &crate::kernel::FramesResync { session: session.to_string(), since })
+    }
+}
 
 /// Abstract event transport. `Send + Sync` so the desktop/game clients can move an
 /// `Arc<dyn ServerBridge>` into their background request thread.
 pub trait ServerBridge: Send + Sync {
+    /// Bind `user` as the identity this bridge's requests run as, for a replayed step's render (EXEC-STEP-7). A bridge
+    /// whose server holds the identity elsewhere refuses rather than rendering as the anonymous viewer.
+    fn hold_replay_identity(&self, _user: Value) -> Result<(), String> {
+        Err("this bridge cannot run requests as a replay identity".to_string())
+    }
+
+    /// Tell the host the program this client runs and learn from its answer whether it holds the circuit state. A bridge
+    /// whose requests run in this process carries the state on every leg.
+    fn register(&self, _schema: &orbital_core_base::schema::types::OrbitalSchema) -> Result<HostTopology, BridgeError> {
+        Ok(HostTopology::CarriesCircuitState)
+    }
+
     fn send_event_with_options(
         &self,
         orbital: &str,
@@ -69,9 +395,17 @@ pub trait ServerBridge: Send + Sync {
         ))
     }
 
+    /// Hold `rows` of the server-held entity `entity_type` in the server's store, so a later fetch reads them. A bridge
+    /// whose rows live elsewhere refuses.
+    fn seed_rows(&self, _entity_type: &str, _rows: Vec<Value>) -> Result<(), BridgeError> {
+        Err(BridgeError::InvalidRequest(
+            "this bridge cannot seed rows".to_string(),
+        ))
+    }
+
     /// `client_id`'s live stream of the dispatches the host runs on its own (an `os/*` completion, a process stream, an
     /// `http` call a client action started). A bridge with no such stream has none.
-    fn open_feed(&self, _client_id: &str) -> Option<Box<dyn crate::client::http::HostFeed>> {
+    fn open_feed(&self, _client_id: &str, _since: Option<&str>) -> Option<Box<dyn crate::client::http::HostFeed>> {
         None
     }
 
@@ -97,6 +431,10 @@ pub trait ServerBridge: Send + Sync {
 
 #[cfg(feature = "client-http")]
 impl ServerBridge for crate::client::http::SyncServerBridge {
+    fn register(&self, schema: &orbital_core_base::schema::types::OrbitalSchema) -> Result<HostTopology, BridgeError> {
+        crate::client::http::SyncServerBridge::register(self, schema)
+    }
+
     fn send_event_with_options(
         &self,
         orbital: &str,
@@ -125,8 +463,8 @@ impl ServerBridge for crate::client::http::SyncServerBridge {
         crate::client::http::SyncServerBridge::resolve_rows(self, reference)
     }
 
-    fn open_feed(&self, client_id: &str) -> Option<Box<dyn crate::client::http::HostFeed>> {
-        Some(Box::new(crate::client::http::SyncServerBridge::open_feed(self, client_id)))
+    fn open_feed(&self, client_id: &str, since: Option<&str>) -> Option<Box<dyn crate::client::http::HostFeed>> {
+        Some(Box::new(crate::client::http::SyncServerBridge::open_feed(self, client_id, since)))
     }
 
     fn set_bearer(&self, bearer: Option<String>) {
@@ -144,19 +482,53 @@ pub(crate) fn seed_into(
     rows: &[Value],
 ) -> Result<(), String> {
     use crate::entity_source::EntitySource;
-    if let Some(misfit) = kernel.created_rows_misfit(entity_type, rows) {
+    let rows = kernel.new_rows(entity_type, rows);
+    if let Some(misfit) = kernel.created_rows_misfit(entity_type, &rows) {
         return Err(format!("seed: {misfit}"));
     }
-    for row in rows {
+    for row in &rows {
         entities.create(entity_type, row)?;
     }
     Ok(())
 }
 
+/// Hold `trait_name` in `from` with `entity` written over its row on `kernel`, as a `program/step` request seeds its
+/// trait before the event runs. Shared by `KernelBridge::seed_trait` and `ClientKernel::seed_trait`.
+pub(crate) fn seed_trait_into(
+    kernel: &crate::kernel::RuntimeKernel,
+    trait_name: &str,
+    from: &str,
+    entity: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Result<(), String> {
+    let turn = kernel.program_turn();
+    let snapshot = crate::step_replay::seeded_snapshot(turn.snapshot_trait(trait_name, None), Some(from), entity)?;
+    turn.restore_trait(trait_name, None, snapshot);
+    turn.seeded_past_lifecycle(trait_name);
+    Ok(())
+}
+
+/// A dispatch the bridge posts: what starts it, owning everything it reads, and what its message records.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+struct PostedStart {
+    start: crate::kernel::viewer_dispatch::DispatchStart,
+    named: Option<(String, String)>,
+    route: Option<String>,
+}
+
+impl PostedStart {
+    fn of(
+        named: Option<(String, String)>,
+        route: Option<String>,
+        start: impl for<'k> FnOnce(&crate::kernel::Turn<'k>) -> Result<crate::resumable::Progress<crate::resumable::DispatchOutcomes>, crate::resumable::DispatchError> + Send + 'static,
+    ) -> Self {
+        PostedStart { start: Box::new(start), named, route }
+    }
+}
+
 /// In-process bridge: registers a schema in `crate::RuntimeKernel` and answers
 /// events directly (no HTTP). Used by the headless verifier (Layer 2) and embedded runs.
 pub struct KernelBridge {
-    kernel: crate::kernel::RuntimeKernel,
+    kernel: std::sync::Arc<crate::kernel::RuntimeKernel>,
     schema: orbital_core_base::schema::types::OrbitalSchema,
     /// Typed handle to the same cache the kernel reads through `Arc<dyn EntitySource>`.
     /// Kept so callers can [`seed`](Self::seed) rows before driving INIT.
@@ -165,6 +537,8 @@ pub struct KernelBridge {
     /// egress, as `orbital-server` does; without one an ask fails as having no host.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     host: Option<std::sync::Arc<crate::native_host::NativeHost>>,
+    /// The identity a replayed step runs its requests as, held until the bridge is dropped.
+    replay_identity: std::sync::Mutex<Option<crate::kernel::ReplayIdentity>>,
 }
 
 impl KernelBridge {
@@ -190,6 +564,7 @@ impl KernelBridge {
             entities,
             #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
             host: None,
+            replay_identity: std::sync::Mutex::new(None),
         })
     }
 
@@ -202,34 +577,78 @@ impl KernelBridge {
         mut self,
         secrets: std::sync::Arc<dyn crate::secret_source::SecretSource>,
         handles: std::sync::Arc<crate::os_host::OsHandles>,
-        on_event: std::sync::Arc<crate::native_host::StreamEvents>,
     ) -> Self {
+        self.kernel.set_os_anchors(handles.anchors.clone());
+        self.kernel.answer_calls_by_host();
         let host = crate::native_host::NativeHost::new(
             std::sync::Arc::clone(&self.entities) as std::sync::Arc<dyn crate::entity_source::EntitySource>,
             secrets,
             self.kernel.os_grant_table(),
             handles,
-            on_event,
         );
         self.host = Some(std::sync::Arc::new(host));
         self
     }
 
-    /// Run a dispatch: through the native host when there is one, else straight through with no host.
+    /// Run a dispatch: posted to the program's process with its host asks answered by the native host when there is one,
+    /// else straight through with no host.
     fn run(
         &self,
-        hosted: impl FnOnce() -> Result<crate::resumable::Progress<crate::resumable::DispatchOutcomes>, crate::resumable::DispatchError>,
-        bare: impl FnOnce() -> Result<crate::resumable::DispatchOutcomes, crate::kernel::KernelError>,
+        locale: Option<&str>,
+        hosted: impl FnOnce() -> PostedStart,
+        bare: impl FnOnce(&crate::kernel::Turn<'_>) -> Result<crate::resumable::DispatchOutcomes, crate::kernel::KernelError>,
     ) -> Result<crate::resumable::DispatchOutcomes, BridgeError> {
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         if let Some(host) = &self.host {
-            return hosted()
-                .and_then(|progress| crate::resumable::drive_concurrent(&self.kernel, progress, &|request| host.answer(request)))
-                .map_err(|e| BridgeError::Server(e.to_string()));
+            return self.post_hosted(host, hosted(), locale).map_err(|e| BridgeError::Server(e.to_string()));
         }
         #[cfg(target_arch = "wasm32")]
         let _ = hosted;
-        bare().map_err(|e| BridgeError::Server(e.to_string()))
+        let turn = self.kernel.program_turn();
+        let _locale = locale.map(|locale| turn.enter_locale(Some(locale))).transpose().map_err(|e| BridgeError::Server(e.to_string()))?;
+        bare(&turn).map_err(|e| BridgeError::Server(e.to_string()))
+    }
+
+    /// One dispatch posted to the program's mailbox as its process's message; each ask its turn parks on is answered by
+    /// `host`, as the embedded server's host answers its flights.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    fn post_hosted(
+        &self,
+        host: &crate::native_host::NativeHost,
+        posted: PostedStart,
+        locale: Option<&str>,
+    ) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
+        use crate::kernel::viewer_dispatch::{HostWait, PostTo, ViewerDispatch};
+        let kernel = &self.kernel;
+        let token = kernel
+            .host_token()
+            .ok_or_else(|| crate::kernel::KernelError::Internal("the bridge's kernel has no host runner to park a dispatch's host asks under".to_string()))?;
+        let PostedStart { start, named, route } = posted;
+        let mut dispatch = ViewerDispatch::new(None, None, start).asked_by_host(token).in_locale(locale);
+        if let Some((trait_name, event)) = named.as_ref() {
+            dispatch = dispatch.naming(trait_name, event);
+        }
+        if let Some(route) = route.as_deref() {
+            dispatch = dispatch.routing(route);
+        }
+        let reply = kernel.program_turn().post_dispatch(dispatch, PostTo::Program);
+        loop {
+            match kernel.wait_posted(token, &reply, &[]) {
+                HostWait::Replied => return reply.wait(),
+                HostWait::Asking(asked) => {
+                    let requests = kernel.posted_requests(asked);
+                    let _off = crate::kernel::scheduler::TurnBudget::off();
+                    let replies = crate::resumable::answer_batch(&requests, &|request| host.answer(request));
+                    if !kernel.answer_posted(asked, replies) {
+                        return Err(crate::kernel::KernelError::Internal("the host's answers reached no dispatch parked on its asks".to_string()).into());
+                    }
+                }
+                HostWait::Idle if reply.ready() => return reply.wait(),
+                HostWait::Idle => {
+                    return Err(crate::kernel::KernelError::SelfWait("the bridge's dispatch can never be answered: nothing is runnable on its calling-thread scheduler, so its caller would wait on itself (EXEC-CONC-2)".to_string()).into());
+                }
+            }
+        }
     }
 
     /// Seed entity rows so a subsequent INIT `fetch`/`list` on `entity_type` returns them; a row that contradicts
@@ -257,83 +676,33 @@ impl KernelBridge {
             .unwrap_or_default()
     }
 
-    /// A request that names no trait: every trait of `orbital` whose held state handles the event
-    /// runs it (the server route's discovery); none handling it is a `no-dispatchable-traits`
-    /// rejection.
-    fn send_discovered_event(
-        &self,
-        orbital: &str,
-        event: &str,
-        entity_id: Option<&str>,
-        payload: Value,
-    ) -> Result<EventResponse, BridgeError> {
-        let candidates = self.orbital_traits(orbital);
-        let handlers = self.kernel.discover_handlers(&candidates, entity_id, event);
-        let held = self.kernel.held_states(&candidates, entity_id);
-        let outcomes = if handlers.is_empty() {
-            Vec::new()
-        } else {
-            self.run(
-                || self.kernel.start_dispatch_each(&handlers, entity_id, event, payload.clone(), None, None),
-                || self.kernel.dispatch_each(&handlers, entity_id, event, payload.clone()),
-            )?
-        };
-        Ok(EventResponse::from_discovery(&outcomes, &handlers, event, held))
-    }
-}
-
-impl ServerBridge for KernelBridge {
-    fn resolve_rows(&self, reference: &RowSetRef) -> Result<RowPage, BridgeError> {
-        self.kernel.resolve_rows(reference).map_err(BridgeError::Server)
-    }
-
-    /// A `mount` request runs every seed's lifecycle event in one dispatch, as
-    /// `orbital-server`'s event route does; anything else is a single event.
-    fn send_request(
-        &self,
-        orbital: &str,
-        request: &EventRequest,
-    ) -> Result<EventResponse, BridgeError> {
-        let Some(seeds) = request.mount.as_ref().filter(|seeds| !seeds.is_empty() || request.route.is_some()) else {
-            return self.send_event_with_options(
-                orbital,
-                &request.event,
-                request.entity_id.as_deref(),
-                request.target_trait.as_deref(),
-                request.payload.clone().unwrap_or(Value::Null),
-            );
-        };
-        let entity_id = request.entity_id.as_deref();
-        let payload = request.payload.clone().unwrap_or(Value::Null);
-        let outcomes = self.run(
-            || self.kernel.start_dispatch_route_mount_crumbed(request.route.as_deref(), request.crumb.as_deref(), seeds, entity_id, payload.clone()),
-            || self.kernel.dispatch_route_mount_crumbed(request.route.as_deref(), request.crumb.as_deref(), seeds, entity_id, payload.clone()),
-        )?;
-        let (seed_trait, seed_event) = seeds.first().map(|seed| (seed.r#trait.as_str(), seed.event.as_str())).unwrap_or(("", request.event.as_str()));
-        let mut response = EventResponse::from_process_results(&outcomes, seed_trait, seed_event);
-        self.kernel.seal_outcomes(&mut response, &outcomes, entity_id, true);
-        Ok(response)
-    }
-
-    fn send_event_with_options(
+    /// One event as a request carrying `locale` runs it (EXEC-SEED-1): the viewer's locale reads in every step; a request
+    /// that names none runs in the first declared.
+    fn send_event_in(
         &self,
         orbital: &str,
         event: &str,
         entity_id: Option<&str>,
         trait_name: Option<&str>,
         payload: Value,
+        locale: Option<&str>,
     ) -> Result<EventResponse, BridgeError> {
+        let turn = self.kernel.program_turn();
         let Some(trait_name) = trait_name.map(str::to_string) else {
-            return self.send_discovered_event(orbital, event, entity_id, payload);
+            return self.send_discovered_event(orbital, event, entity_id, payload, locale);
         };
         // Full cross-trait dispatch: the target trait plus every trait that listens for
         // this event (and any it emits) — so a button's CREATE reaches the modal trait
         // that listens for it. `dispatch` is the canonical fan-out in orbital-core.
         let outcomes = self.run(
-            || self.kernel.start_dispatch(&trait_name, entity_id, event, payload.clone(), None, None),
-            || self.kernel.dispatch(&trait_name, entity_id, event, payload.clone()),
+            locale,
+            || {
+                let (named, entity_id, event, payload) = (trait_name.clone(), entity_id.map(str::to_string), event.to_string(), payload.clone());
+                PostedStart::of(Some((trait_name.clone(), event.clone())), None, move |turn| turn.start_dispatch(&named, entity_id.as_deref(), &event, payload, None, None))
+            },
+            |turn| turn.dispatch(&trait_name, entity_id, event, payload.clone()),
         )?;
-        let response = self.kernel.response_for(&outcomes, &trait_name, event);
+        let response = turn.response_for(&outcomes, &trait_name, event);
         tracing::debug!(
             target: orbital_core_base::logging::ns::BRIDGE,
             orbital = %orbital,
@@ -348,21 +717,105 @@ impl ServerBridge for KernelBridge {
         Ok(response)
     }
 
+    /// A request that names no trait: every trait of `orbital` whose held state handles the event
+    /// runs it (the server route's discovery); none handling it is a `no-dispatchable-traits`
+    /// rejection.
+    fn send_discovered_event(
+        &self,
+        orbital: &str,
+        event: &str,
+        entity_id: Option<&str>,
+        payload: Value,
+        locale: Option<&str>,
+    ) -> Result<EventResponse, BridgeError> {
+        let turn = self.kernel.program_turn();
+        let candidates = self.orbital_traits(orbital);
+        let handlers = turn.discover_handlers(&candidates, entity_id, event);
+        let held = turn.held_states(&candidates, entity_id);
+        let outcomes = if handlers.is_empty() {
+            Vec::new()
+        } else {
+            self.run(
+                locale,
+                || {
+                let (handlers, entity_id, event, payload) = (handlers.clone(), entity_id.map(str::to_string), event.to_string(), payload.clone());
+                PostedStart::of(None, None, move |turn| turn.start_dispatch_each(&handlers, entity_id.as_deref(), &event, payload, None, None))
+            },
+                |turn| turn.dispatch_each(&handlers, entity_id, event, payload.clone()),
+            )?
+        };
+        Ok(EventResponse::from_discovery(&outcomes, &handlers, event, held))
+    }
+}
+
+impl ServerBridge for KernelBridge {
+    fn hold_replay_identity(&self, user: Value) -> Result<(), String> {
+        let held = self.kernel.program_turn().hold_replay_identity(user)?;
+        *self.replay_identity.lock().map_err(|_| "the replay identity lock is poisoned".to_string())? = Some(held);
+        Ok(())
+    }
+
+    fn resolve_rows(&self, reference: &RowSetRef) -> Result<RowPage, BridgeError> {
+        let turn = self.kernel.program_turn();
+        turn.resolve_rows(reference).map_err(BridgeError::Server)
+    }
+
+    /// A `mount` request runs every seed's lifecycle event in one dispatch, as
+    /// `orbital-server`'s event route does; anything else is a single event.
+    fn send_request(
+        &self,
+        orbital: &str,
+        request: &EventRequest,
+    ) -> Result<EventResponse, BridgeError> {
+        let turn = self.kernel.program_turn();
+        let Some(seeds) = request.mount.as_ref().filter(|seeds| !seeds.is_empty() || request.route.is_some()) else {
+            return self.send_event_in(
+                orbital,
+                &request.event,
+                request.entity_id.as_deref(),
+                request.target_trait.as_deref(),
+                request.payload.clone().unwrap_or(Value::Null),
+                request.locale.as_deref(),
+            );
+        };
+        let entity_id = request.entity_id.as_deref();
+        let payload = request.payload.clone().unwrap_or(Value::Null);
+        let outcomes = self.run(
+            request.locale.as_deref(),
+            || {
+                let (route, crumb, seeds, entity_id, payload) = (request.route.clone(), request.crumb.clone(), seeds.clone(), entity_id.map(str::to_string), payload.clone());
+                PostedStart::of(None, request.route.clone(), move |turn| turn.start_dispatch_route_mount_crumbed(route.as_deref(), crumb.as_deref(), &seeds, entity_id.as_deref(), payload))
+            },
+            |turn| turn.dispatch_route_mount_crumbed(request.route.as_deref(), request.crumb.as_deref(), seeds, entity_id, payload.clone()),
+        )?;
+        let (seed_trait, seed_event) = seeds.first().map(|seed| (seed.r#trait.as_str(), seed.event.as_str())).unwrap_or(("", request.event.as_str()));
+        let mut response = EventResponse::from_process_results(&outcomes, seed_trait, seed_event);
+        turn.seal_outcomes(&mut response, &outcomes, entity_id, true);
+        Ok(response)
+    }
+
+    fn send_event_with_options(
+        &self,
+        orbital: &str,
+        event: &str,
+        entity_id: Option<&str>,
+        trait_name: Option<&str>,
+        payload: Value,
+    ) -> Result<EventResponse, BridgeError> {
+        self.send_event_in(orbital, event, entity_id, trait_name, payload, None)
+    }
+
     fn seed_trait(
         &self,
         trait_name: &str,
         from: &str,
         entity: Option<&serde_json::Map<String, serde_json::Value>>,
     ) -> Result<(), BridgeError> {
-        let snapshot = crate::step_replay::seeded_snapshot(
-            self.kernel.snapshot_trait(trait_name, None),
-            Some(from),
-            entity,
-        )
-        .map_err(BridgeError::Server)?;
-        self.kernel.restore_trait(trait_name, None, snapshot);
-        self.kernel.seeded_past_lifecycle(trait_name);
-        Ok(())
+        seed_trait_into(&self.kernel, trait_name, from, entity).map_err(BridgeError::Server)
+    }
+
+    fn seed_rows(&self, entity_type: &str, rows: Vec<Value>) -> Result<(), BridgeError> {
+        self.seed(entity_type, rows).map_err(BridgeError::Server)
     }
 
     fn tick(
@@ -372,12 +825,12 @@ impl ServerBridge for KernelBridge {
         tick_name: &str,
         entity_id: Option<&str>,
     ) -> Result<EventResponse, BridgeError> {
-        let result = self
-            .kernel
+        let turn = self.kernel.program_turn();
+        let result = turn
             .process_tick(trait_name, entity_id, tick_name)
             .map_err(|e| BridgeError::Server(e.to_string()))?;
         let outcomes = [(trait_name.to_string(), result)];
-        Ok(self.kernel.response_for(&outcomes, "", ""))
+        Ok(turn.response_for(&outcomes, "", ""))
     }
 }
 
@@ -424,13 +877,12 @@ mod tests {
         b.host_natively(
             Arc::new(crate::credentials::Credentials::from_env(Default::default())),
             Arc::new(crate::os_host::OsHandles::default()),
-            Arc::new(|_: Option<&crate::resumable::CallSite>, _: Value| {}),
         )
     }
 
     fn read(b: &KernelBridge) -> (String, String) {
         let response = b.send_event_with_options("Main", "READ", None, Some("Read"), Value::Null).unwrap();
-        (b.kernel.held_states(&["Read".to_string()], None)["Read"].clone(), format!("{response:?}"))
+        (b.kernel.program_turn().held_states(&["Read".to_string()], None)["Read"].clone(), format!("{response:?}"))
     }
 
     #[test]

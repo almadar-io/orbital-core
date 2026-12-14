@@ -170,6 +170,7 @@ operator_kind! {
     BehaviorRefOp => BehaviorRefOp,
     FormatBytesOp => FormatBytesOp,
     FormatCurrencyOp => FormatCurrencyOp,
+    EntityRelationsOp => EntityRelationsOp,
     I18nTOp => I18nTOp,
     I18nDirectionOp => I18nDirectionOp,
     FormatListOp => FormatListOp,
@@ -257,6 +258,7 @@ operator_kind! {
     ReduceOp => ReduceOp,
     TreeFoldOp => TreeFoldOp,
     RowMatchesOp => RowMatchesOp,
+    RowFitsOp => RowFitsOp,
     RoundOp => RoundOp,
     SplitOp => SplitOp,
     StrCamelCaseOp => StrCamelCaseOp,
@@ -512,37 +514,6 @@ impl OperatorKind {
             Self::ReduceOp | Self::ArrayPreduceOp => Some(&["acc", "item"]),
             _ => None,
         }
-    }
-
-    /// Whether two evaluations of this operator inside one dispatch can differ by drawing entropy: the `prob/*`
-    /// stream and the sealed-entropy `math/random`, `math/randomInt` and `array/shuffle`. `@now` and `time/*` read the
-    /// dispatch's one stamp (EXEC-SEED-1) and do not.
-    pub fn draws_entropy(&self) -> bool {
-        matches!(
-            self,
-            Self::MathRandomOp
-                | Self::RsaSignOp
-                | Self::RsaPssSignOp
-                | Self::EcdhP256EphemeralOp
-                | Self::MathRandomIntOp
-                | Self::ArrayShuffleOp
-                | Self::ProbBetaOp
-                | Self::ProbCategoricalOp
-                | Self::ProbConditionOp
-                | Self::ProbCredibleIntervalOp
-                | Self::ProbExpectedValueOp
-                | Self::ProbFlipOp
-                | Self::ProbGaussianOp
-                | Self::ProbHistogramOp
-                | Self::ProbInferOp
-                | Self::ProbPercentileOp
-                | Self::ProbPoissonOp
-                | Self::ProbPosteriorOp
-                | Self::ProbSampleOp
-                | Self::ProbSeedOp
-                | Self::ProbUniformOp
-                | Self::ProbVarianceOp
-        )
     }
 
     /// The position of the callback parameter that is the element's `number` index, when the operator hands its

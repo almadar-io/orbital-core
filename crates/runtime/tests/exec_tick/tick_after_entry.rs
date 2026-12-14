@@ -8,7 +8,7 @@ use std::sync::Arc;
 use {orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::value::Value};
 use serde_json::json;
 
-fn kernel(clock: Arc<AtomicU64>) -> RuntimeKernel {
+fn kernel(clock: Arc<AtomicU64>) -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -42,11 +42,11 @@ fn kernel(clock: Arc<AtomicU64>) -> RuntimeKernel {
 }
 
 fn ask(kernel: &RuntimeKernel) {
-    kernel.dispatch("Ask", None, "ASK", Value::Null).unwrap();
+    kernel.program_turn().dispatch("Ask", None, "ASK", Value::Null).unwrap();
 }
 
 fn runs(kernel: &RuntimeKernel) -> bool {
-    kernel.process_tick("Ask", None, "askingStateTimeout").unwrap().executed
+    kernel.program_turn().process_tick("Ask", None, "askingStateTimeout").unwrap().executed
 }
 
 #[test]
@@ -79,4 +79,28 @@ fn control_outside_its_state_the_bounded_tick_never_runs() {
     let kernel = kernel(Arc::clone(&clock));
     clock.store(99_000, Ordering::SeqCst);
     assert!(!runs(&kernel), "the row is idle, not asking");
+}
+
+#[test]
+fn a_restored_row_is_stamped_by_the_kernel_clock_not_the_wall() {
+    let clock = Arc::new(AtomicU64::new(10_000));
+    let kernel = kernel(Arc::clone(&clock));
+    ask(&kernel);
+    let snapshot = kernel.program_turn().snapshot_trait("Ask", None);
+    kernel.program_turn().reset_state("Ask", None);
+    kernel.program_turn().restore_trait("Ask", None, snapshot);
+    clock.store(11_000, Ordering::SeqCst);
+    assert!(runs(&kernel), "the restore entered `asking` at 10_000, so 1000 ms have passed");
+}
+
+#[test]
+fn control_a_restored_row_still_waits_its_bound() {
+    let clock = Arc::new(AtomicU64::new(10_000));
+    let kernel = kernel(Arc::clone(&clock));
+    ask(&kernel);
+    let snapshot = kernel.program_turn().snapshot_trait("Ask", None);
+    kernel.program_turn().reset_state("Ask", None);
+    kernel.program_turn().restore_trait("Ask", None, snapshot);
+    clock.store(10_999, Ordering::SeqCst);
+    assert!(!runs(&kernel), "999 ms after the restore: too soon");
 }

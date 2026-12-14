@@ -29,55 +29,7 @@ fn buffer_bytes(value: &Value) -> Option<Vec<u8>> {
     }
 }
 
-impl RuntimeKernel {
-    /// Answer an `ffi/call`: validate it against the granted signature, ask the host with plain values and bytes, and
-    /// write each `mutptr` buffer back. `None` for an op outside the family. The ask is the journaled host ask, so a
-    /// replayed step takes the recorded answer and never calls C again. A keyed call the host defers answers later as
-    /// a completion carrying its `buffers`; nothing is written back for it.
-    pub(super) fn ffi_os(&self, op: OsOp, args: &[Value], host_key: Option<&str>, principal: Option<&str>, orbital: Option<&str>) -> Option<Result<Value, OsError>> {
-        if op != OsOp::FfiCall {
-            return None;
-        }
-        let run = || -> Result<Value, OsError> {
-            let (Some(Value::String(library)), Some(Value::String(symbol))) = (args.first(), args.get(1)) else {
-                return Err(invalid("the library and the symbol must be text"));
-            };
-            let signature = self
-                .grants
-                .os_grants
-                .read()
-                .for_orbital(orbital)
-                .ffi_signature(library, symbol)
-                .ok_or_else(|| OsError::new(OsErrorKind::Denied, format!("no ffi grant covers {library} {symbol}")))?;
-            let Some(Value::Array(values)) = args.get(2) else {
-                return Err(invalid("the arguments must be a list"));
-            };
-            let (marshalled, mutptrs) = self.ffi_marshal(&signature, values)?;
-            let ask = [
-                Value::string(library.to_string()),
-                Value::string(symbol.to_string()),
-                Value::string(signature_text(&signature)),
-                Value::array(marshalled),
-            ];
-            let answer = self.io.os(op, &ask, host_key, principal, orbital)?;
-            if mutptrs.is_empty() {
-                return Ok(answer);
-            }
-            let Some(Value::Array(buffers)) = answer.get("buffers") else {
-                return Ok(answer);
-            };
-            if buffers.len() != mutptrs.len() {
-                return Err(OsError::new(OsErrorKind::Io, "the host returned the wrong number of buffers"));
-            }
-            for (borrow, buffer) in mutptrs.iter().zip(buffers.iter()) {
-                let bytes = buffer_bytes(buffer).ok_or_else(|| OsError::new(OsErrorKind::Io, "a returned buffer is not bytes"))?;
-                self.ffi_write_back(borrow, &bytes)?;
-            }
-            Ok(answer)
-        };
-        Some(run().map_err(|error| OsError::new(error.kind, format!("{}: {}", op.name(), error.message))))
-    }
-
+impl crate::kernel::Turn<'_> {
     /// The arguments as the host receives them, and the borrows of the `mutptr` parameters in order.
     fn ffi_marshal(&self, signature: &FfiSignature, values: &[Value]) -> Result<(Vec<Value>, Vec<Value>), OsError> {
         if values.len() != signature.params.len() {
@@ -108,5 +60,52 @@ impl RuntimeKernel {
             }
         }
         Ok((marshalled, mutptrs))
+    }
+
+    /// Answer an `ffi/call`: validate it against the granted signature, ask the host with plain values and bytes, and
+    /// write each `mutptr` buffer back. `None` for an op outside the family. The ask is the journaled host ask, so a
+    /// replayed step takes the recorded answer and never calls C again. A keyed call the host defers answers later as
+    /// a completion carrying its `buffers`; nothing is written back for it.
+    pub(super) fn ffi_os(&self, op: OsOp, args: &[Value], host_key: Option<&str>, principal: Option<&str>, orbital: Option<&str>) -> Option<Result<Value, OsError>> {
+        if op != OsOp::FfiCall {
+            return None;
+        }
+        let run = || -> Result<Value, OsError> {
+            let (Some(Value::String(library)), Some(Value::String(symbol))) = (args.first(), args.get(1)) else {
+                return Err(invalid("the library and the symbol must be text"));
+            };
+            let signature = self
+                .program()
+                .os_grants
+                .for_orbital(orbital)
+                .ffi_signature(library, symbol)
+                .ok_or_else(|| OsError::new(OsErrorKind::Denied, format!("no ffi grant covers {library} {symbol}")))?;
+            let Some(Value::Array(values)) = args.get(2) else {
+                return Err(invalid("the arguments must be a list"));
+            };
+            let (marshalled, mutptrs) = self.ffi_marshal(&signature, values)?;
+            let ask = [
+                Value::string(library.to_string()),
+                Value::string(symbol.to_string()),
+                Value::string(signature_text(&signature)),
+                Value::array(marshalled),
+            ];
+            let answer = self.step_io().os(op, &ask, host_key, principal, orbital)?;
+            if mutptrs.is_empty() {
+                return Ok(answer);
+            }
+            let Some(Value::Array(buffers)) = answer.get("buffers") else {
+                return Ok(answer);
+            };
+            if buffers.len() != mutptrs.len() {
+                return Err(OsError::new(OsErrorKind::Io, "the host returned the wrong number of buffers"));
+            }
+            for (borrow, buffer) in mutptrs.iter().zip(buffers.iter()) {
+                let bytes = buffer_bytes(buffer).ok_or_else(|| OsError::new(OsErrorKind::Io, "a returned buffer is not bytes"))?;
+                self.ffi_write_back(borrow, &bytes)?;
+            }
+            Ok(answer)
+        };
+        Some(run().map_err(|error| OsError::new(error.kind, format!("{}: {}", op.name(), error.message))))
     }
 }

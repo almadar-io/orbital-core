@@ -7,7 +7,7 @@ use orbital_core_runtime::kernel::RuntimeKernel;
 use {orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::value::Value};
 use serde_json::json;
 
-fn kernel() -> RuntimeKernel {
+fn kernel() -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -39,7 +39,7 @@ fn payload(value: serde_json::Value) -> Value {
 
 fn entity_after(kernel: &RuntimeKernel, event: &str, body: serde_json::Value) -> serde_json::Value {
     let outcomes = kernel
-        .dispatch("Picker", None, event, payload(body))
+        .program_turn().dispatch("Picker", None, event, payload(body))
         .unwrap();
     let (_, result) = outcomes
         .iter()
@@ -76,7 +76,7 @@ fn an_earlier_events_payload_does_not_carry_over() {
 fn a_tick_has_no_payload() {
     let kernel = kernel();
     entity_after(&kernel, "PICK", json!({ "row": "r1" }));
-    let tick = kernel.process_tick("Picker", None, "beat").unwrap();
+    let tick = kernel.program_turn().process_tick("Picker", None, "beat").unwrap();
     let row = serde_json::to_value(&tick.entity_data).unwrap();
     assert_ne!(
         row["ticked"],

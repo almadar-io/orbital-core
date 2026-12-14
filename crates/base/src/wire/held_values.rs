@@ -190,8 +190,14 @@ pub(crate) fn write<S: Serializer>(value: &Value, serializer: S) -> Held<S> {
             (None, false) => Decision::Inline,
             (None, true) => {
                 let weak = match value {
-                    Value::Array(a) => HeldWeak::Array(Shared::downgrade(a)),
-                    Value::Object(o) => HeldWeak::Object(Shared::downgrade(o)),
+                    Value::Array(a) => match Shared::downgrade(a) {
+                        Some(weak) => HeldWeak::Array(weak),
+                        None => return Decision::Inline,
+                    },
+                    Value::Object(o) => match Shared::downgrade(o) {
+                        Some(weak) => HeldWeak::Object(weak),
+                        None => return Decision::Inline,
+                    },
                     _ => return Decision::Inline,
                 };
                 let id = scope.held.next;

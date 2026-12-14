@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "traps on wasm32: read time_util::now_millis" },
+    { path = "std::time::Instant::now", reason = "traps on wasm32: read time_util::monotonic_ns or web_time::Instant" },
+]

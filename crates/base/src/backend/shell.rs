@@ -227,29 +227,22 @@ impl Shell for BaseShell {
 /// back when the scaffold was baked from the published package instead of
 /// checked out as a submodule. `.git` here is critical: a submodule's `.git` is
 /// a file, so it must be excluded as an entry, not only as a directory.
+const SCAFFOLD_SKIP: &[&str] = &[
+    "node_modules", "generated", ".git", ".gitmodules", ".github", ".githooks", ".turbo", "dist", "coverage", ".vscode", ".idea", ".npmignore", "pnpm-lock.yaml",
+];
+
 fn is_excluded_scaffold_entry(name: &std::ffi::OsStr) -> bool {
-    matches!(
-        name.to_str(),
-        Some(
-            "node_modules"
-                | "generated"
-                | ".git"
-                | ".gitmodules"
-                | ".github"
-                | ".githooks"
-                | ".turbo"
-                | "dist"
-                | "coverage"
-                | ".vscode"
-                | ".idea"
-                | ".npmignore"
-                | "pnpm-lock.yaml"
-        )
-    )
+    name.to_str().is_some_and(|name| SCAFFOLD_SKIP.contains(&name))
 }
 
-/// Copy directory recursively
+/// Copy directory recursively, leaving out the scaffold's cruft ([`SCAFFOLD_SKIP`])
 fn copy_dir_recursive(src: &Path, dst: &Path) -> ShellResult<()> {
+    copy_dir_skipping(src, dst, SCAFFOLD_SKIP)
+}
+
+/// Copy `src` into `dst` recursively, leaving out every entry, file or directory, whose name is in `skip`. The one copy
+/// every shell's template writer uses, each with the names its template must not carry.
+pub fn copy_dir_skipping(src: &Path, dst: &Path, skip: &[&str]) -> ShellResult<()> {
     if !dst.exists() {
         std::fs::create_dir_all(dst)?;
     }
@@ -259,16 +252,44 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> ShellResult<()> {
         let path = entry.path();
         let dest_path = dst.join(entry.file_name());
 
-        if is_excluded_scaffold_entry(&entry.file_name()) {
+        if entry.file_name().to_str().is_some_and(|name| skip.contains(&name)) {
             continue;
         }
         if path.is_dir() {
-            copy_dir_recursive(&path, &dest_path)?;
+            copy_dir_skipping(&path, &dest_path, skip)?;
         } else {
             std::fs::copy(&path, &dest_path)?;
         }
     }
 
+    Ok(())
+}
+
+/// Replace each placeholder of `replacements` in every file under `dir` whose extension is in `text_extensions`, in place.
+pub fn replace_placeholders_in_dir(
+    dir: &Path,
+    replacements: &std::collections::HashMap<&str, String>,
+    text_extensions: &[&str],
+) -> ShellResult<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            replace_placeholders_in_dir(&path, replacements, text_extensions)?;
+            continue;
+        }
+
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if !text_extensions.contains(&ext) {
+            continue;
+        }
+
+        let mut updated = std::fs::read_to_string(&path)?;
+        for (placeholder, value) in replacements {
+            updated = updated.replace(placeholder, value);
+        }
+        std::fs::write(&path, updated)?;
+    }
     Ok(())
 }
 
@@ -412,5 +433,44 @@ mod scaffold_tests {
         assert!(out.path().join("package.json").exists());
         assert!(out.path().join("pnpm-workspace.yaml").exists());
         assert!(out.path().join("packages/client/package.json").exists());
+    }
+
+    #[test]
+    fn a_copy_leaves_out_every_entry_its_skip_list_names_file_or_directory() {
+        let src = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(src.path().join("build/out")).unwrap();
+        std::fs::create_dir_all(src.path().join("kept")).unwrap();
+        std::fs::write(src.path().join("build/out/a.txt"), "a").unwrap();
+        std::fs::write(src.path().join("local.properties"), "sdk").unwrap();
+        std::fs::write(src.path().join("kept/b.txt"), "b").unwrap();
+        let out = tempfile::tempdir().unwrap();
+        super::copy_dir_skipping(src.path(), out.path(), &["build", "local.properties"]).unwrap();
+        assert!(!out.path().join("build").exists());
+        assert!(!out.path().join("local.properties").exists());
+        assert!(out.path().join("kept/b.txt").exists());
+    }
+
+    #[test]
+    fn control_a_copy_with_an_empty_skip_list_carries_everything() {
+        let src = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(src.path().join("build")).unwrap();
+        std::fs::write(src.path().join("build/a.txt"), "a").unwrap();
+        let out = tempfile::tempdir().unwrap();
+        super::copy_dir_skipping(src.path(), out.path(), &[]).unwrap();
+        assert!(out.path().join("build/a.txt").exists());
+    }
+
+    #[test]
+    fn placeholders_are_replaced_only_in_files_of_the_listed_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.kt"), "package {{APP_NAME}}").unwrap();
+        std::fs::write(dir.path().join("b.png"), "{{APP_NAME}}").unwrap();
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/c.kt"), "{{APP_NAME}}").unwrap();
+        let replacements = std::collections::HashMap::from([("{{APP_NAME}}", "demo".to_string())]);
+        super::replace_placeholders_in_dir(dir.path(), &replacements, &["kt"]).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.kt")).unwrap(), "package demo");
+        assert_eq!(std::fs::read_to_string(dir.path().join("sub/c.kt")).unwrap(), "demo");
+        assert_eq!(std::fs::read_to_string(dir.path().join("b.png")).unwrap(), "{{APP_NAME}}");
     }
 }

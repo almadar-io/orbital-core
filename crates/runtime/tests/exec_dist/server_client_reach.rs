@@ -8,6 +8,7 @@ use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_runtime::effects::response::{EventRequest, EventResponse, MountSeed};
 use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
+use orbital_core_runtime::kernel::request::RequestCaller;
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -107,18 +108,35 @@ fn schema() -> OrbitalSchema {
                       "transitions": [
                           { "from": "idle", "to": "idle", "event": "SAMPLE", "effects": [["set", "@entity.went", "sampled"]] },
                           { "from": "idle", "to": "idle", "event": "LATE", "effects": [["set", "@entity.went", "late"]] }] } },
+                { "name": "Draft", "linkedEntity": "Obj",
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "transitions": [
+                          { "from": "idle", "to": "idle", "event": "INIT", "effects": [
+                              ["render-ui", "main", { "type": "button", "label": "Compose", "action": "COMPOSE" }]] },
+                          { "from": "idle", "to": "idle", "event": "COMPOSE", "effects": [["emit", "HTTP_ASK", {}]] }] } },
+                { "name": "Transport", "linkedEntity": "Obj",
+                  "listens": [{ "event": "HTTP_ASK", "triggers": "HTTP_SEND", "source": { "kind": "trait", "trait": "Draft" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "transitions": [{ "from": "idle", "to": "idle", "event": "HTTP_SEND", "effects": [["set", "@entity.signed", "http"]] }] } },
                 { "name": "Sender", "linkedEntity": "Obj",
                   "listens": [{ "event": "SHIP", "triggers": "SEND", "source": { "kind": "trait", "trait": "Shipper" } }],
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                       "transitions": [{ "from": "idle", "to": "idle", "event": "SEND", "effects": [["set", "@entity.signed", "sent"]] }] } }
             ],
             "pages": [
-                { "name": "Home", "path": "/", "traits": [{ "ref": "Form" }, { "ref": "Uploader" }, { "ref": "Meter" }] },
+                { "name": "Home", "path": "/", "traits": [{ "ref": "Form" }, { "ref": "Uploader" }, { "ref": "Meter" }, { "ref": "Draft" }, { "ref": "Transport" }] },
                 { "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Shipper" }, { "ref": "Sender" }] }
             ]
         }]
     }))
     .expect("the fixture parses")
+}
+
+/// The server with the client tab-a mounted, as a browser is before its first event (G-CROSS-706).
+fn served() -> EmbeddedServer {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    crate::support::mount_session(&server, "Bucket", "tab-a");
+    server
 }
 
 fn request(target: Option<&str>, event: &str) -> EventRequest {
@@ -151,7 +169,7 @@ fn field(response: &EventResponse, trait_name: &str, name: &str) -> serde_json::
 
 #[test]
 fn attack_an_internal_server_step_is_refused_before_admission() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = served();
     let refused = finish(&server, request(Some("Signer"), "SIGN"));
     assert_eq!(refused.success, false, "{refused:?}");
     assert_eq!(code(&refused).as_deref(), Some("not-client-sendable"), "{refused:?}");
@@ -159,8 +177,26 @@ fn attack_an_internal_server_step_is_refused_before_admission() {
 }
 
 #[test]
+fn a_client_request_to_an_orbital_the_program_lacks_is_its_route_404_before_any_event_check() {
+    let server = served();
+    let refused = server.start_client("Nowhere", request(Some("Signer"), "SIGN")).err().expect("an unknown orbital is refused");
+    assert_eq!((refused.code, refused.status), ("ORBITAL_NOT_FOUND", 404), "{refused}");
+}
+
+#[test]
+fn control_an_input_request_to_an_orbital_the_program_lacks_is_refused_as_an_undeclared_input() {
+    let server = served();
+    let input = RequestCaller { input: true, ..RequestCaller::default() };
+    let refused = match server.start_as("Nowhere", request(Some("Signer"), "SIGN"), input).expect("an input caller learns no route") {
+        ServerProgress::Done(response) => response,
+        _ => panic!("nothing here asks the host"),
+    };
+    assert_eq!(code(&refused).as_deref(), Some("not-an-external-input"), "{refused:?}");
+}
+
+#[test]
 fn control_the_programs_own_dispatch_of_an_internal_step_still_runs() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = served();
     let ran = match server.start("Bucket", request(Some("Signer"), "SIGN")).expect("the request starts") {
         ServerProgress::Done(response) => response,
         _ => panic!("nothing here asks the host"),
@@ -171,21 +207,21 @@ fn control_the_programs_own_dispatch_of_an_internal_step_still_runs() {
 
 #[test]
 fn attack_a_discovery_request_for_an_internal_step_is_refused() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = served();
     let refused = finish(&server, request(None, "SIGN"));
     assert_eq!(code(&refused).as_deref(), Some("not-client-sendable"), "{refused:?}");
 }
 
 #[test]
 fn attack_an_inbound_only_event_is_refused_on_the_events_channel() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = served();
     let refused = finish(&server, request(Some("Hook"), "PUSH"));
     assert_eq!(code(&refused).as_deref(), Some("inbound-only-event"), "EXEC-INBOUND-1 on every host: {refused:?}");
 }
 
 #[test]
 fn attack_a_client_trait_on_a_boot_page_starts_nothing_a_client_can_send() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = served();
     for (target, event) in [("Shipper", "TICKED"), ("Sender", "SEND")] {
         let refused = finish(&server, request(Some(target), event));
         assert_eq!(code(&refused).as_deref(), Some("not-client-sendable"), "{target}.{event}: the host runs a [client] trait no route places (EXEC-ENDPOINT-3a): {refused:?}");
@@ -194,7 +230,7 @@ fn attack_a_client_trait_on_a_boot_page_starts_nothing_a_client_can_send() {
 
 #[test]
 fn control_an_event_a_rendered_control_names_is_admitted() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = served();
     let admitted = finish(&server, request(Some("Uploader"), "REFRESH"));
     assert_eq!(code(&admitted), None, "{admitted:?}");
     assert_eq!(field(&admitted, "Uploader", "refreshed"), json!("yes"));
@@ -202,7 +238,7 @@ fn control_an_event_a_rendered_control_names_is_admitted() {
 
 #[test]
 fn control_an_event_a_control_names_through_a_binding_is_admitted() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = served();
     let admitted = finish(&server, request(Some("Uploader"), "OPEN"));
     assert_eq!(code(&admitted), None, "{admitted:?}");
     assert_eq!(field(&admitted, "Uploader", "went"), json!("opened"));
@@ -210,7 +246,7 @@ fn control_an_event_a_control_names_through_a_binding_is_admitted() {
 
 #[test]
 fn control_an_event_of_a_trait_that_renders_a_bound_tree_is_admitted() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = served();
     let admitted = finish(&server, request(Some("Board"), "VIEW_TASK"));
     assert_eq!(code(&admitted), None, "{admitted:?}");
     assert_eq!(field(&admitted, "Board", "went"), json!("viewed"));
@@ -218,7 +254,7 @@ fn control_an_event_of_a_trait_that_renders_a_bound_tree_is_admitted() {
 
 #[test]
 fn control_a_control_event_its_trait_publishes_to_listeners_is_admitted() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = served();
     let admitted = finish(&server, request(Some("Cards"), "VIEW_CARD"));
     assert_eq!(code(&admitted), None, "{admitted:?}");
     assert_eq!(field(&admitted, "Drawer", "went"), json!("drawer"));
@@ -226,14 +262,14 @@ fn control_a_control_event_its_trait_publishes_to_listeners_is_admitted() {
 
 #[test]
 fn attack_an_event_no_control_of_the_trait_names_is_refused_though_a_listener_hears_it() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = served();
     let refused = finish(&server, request(Some("Cards"), "WIPE_ALL"));
     assert_eq!(code(&refused).as_deref(), Some("not-client-sendable"), "{refused:?}");
 }
 
 #[test]
 fn control_a_control_event_of_an_embedded_trait_is_admitted_on_the_embedding_trait() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = served();
     let admitted = finish(&server, request(Some("Catalog"), "NEW_ITEM"));
     assert_eq!(code(&admitted), None, "{admitted:?}");
     assert_eq!(field(&admitted, "Creator", "went"), json!("created"));
@@ -241,14 +277,14 @@ fn control_a_control_event_of_an_embedded_trait_is_admitted_on_the_embedding_tra
 
 #[test]
 fn attack_an_event_no_embedded_control_names_is_refused_on_the_embedding_trait() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = served();
     let refused = finish(&server, request(Some("Catalog"), "DROP_ALL"));
     assert_eq!(code(&refused).as_deref(), Some("not-client-sendable"), "{refused:?}");
 }
 
 #[test]
 fn control_an_embedded_action_list_built_by_an_expression_admits_the_embedders_step() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = served();
     let admitted = finish(&server, request(Some("Ledger"), "SHOW_TEMPLATES"));
     assert_eq!(code(&admitted), None, "{admitted:?}");
     assert_eq!(field(&admitted, "Ledger", "went"), json!("templates"));
@@ -256,7 +292,7 @@ fn control_an_embedded_action_list_built_by_an_expression_admits_the_embedders_s
 
 #[test]
 fn control_an_event_a_callback_prop_names_is_admitted() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = served();
     let admitted = finish(&server, request(Some("Calendar"), "PICK_DAY"));
     assert_eq!(code(&admitted), None, "{admitted:?}");
     assert_eq!(field(&admitted, "Calendar", "went"), json!("picked"));
@@ -264,14 +300,14 @@ fn control_an_event_a_callback_prop_names_is_admitted() {
 
 #[test]
 fn attack_a_step_beside_a_callback_prop_that_no_prop_names_is_refused() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = served();
     let refused = finish(&server, request(Some("Calendar"), "PURGE"));
     assert_eq!(code(&refused).as_deref(), Some("not-client-sendable"), "{refused:?}");
 }
 
 #[test]
 fn control_an_event_a_client_trait_delivers_through_a_listen_is_admitted() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = served();
     let admitted = finish(&server, request(Some("Uploader"), "UPLOAD"));
     assert_eq!(code(&admitted), None, "{admitted:?}");
     assert_eq!(field(&admitted, "Signer", "signed"), json!("yes"), "the internal step still runs in the host's own cascade");
@@ -279,7 +315,7 @@ fn control_an_event_a_client_trait_delivers_through_a_listen_is_admitted() {
 
 #[test]
 fn control_a_declared_external_input_is_admitted() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = served();
     let admitted = finish(&server, request(Some("Agent"), "GO"));
     assert_eq!(code(&admitted), None, "{admitted:?}");
     assert_eq!(field(&admitted, "Agent", "went"), json!("yes"));
@@ -287,7 +323,7 @@ fn control_a_declared_external_input_is_admitted() {
 
 #[test]
 fn control_a_mount_is_admitted() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = served();
     let mut mount = request(None, "INIT");
     mount.mount = Some(vec![from_json_value::<MountSeed>(&json!({ "trait": "Uploader", "event": "INIT" })).unwrap()]);
     let admitted = finish(&server, mount);
@@ -329,7 +365,7 @@ fn control_an_empty_mount_naming_no_route_is_not_a_route_only_leg() {
 // tick runs on the host only, so its emit is not.
 #[test]
 fn control_a_server_awaited_traits_own_tick_emit_is_admitted() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = served();
     let admitted = finish(&server, request(Some("Meter"), "SAMPLE"));
     assert_eq!(code(&admitted), None, "{admitted:?}");
     assert_eq!(field(&admitted, "Meter", "went"), json!("sampled"));
@@ -337,7 +373,67 @@ fn control_a_server_awaited_traits_own_tick_emit_is_admitted() {
 
 #[test]
 fn attack_a_background_ticks_emit_is_refused() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = served();
     let refused = finish(&server, request(Some("Meter"), "LATE"));
     assert_eq!(code(&refused).as_deref(), Some("not-client-sendable"), "{refused:?}");
+}
+
+// EXEC-DIST-2: the host runs a server emitter's own step and cascades from it, so its server listener is
+// never a leg a client sends; only a `[client]` emitter's listener is (`Form` to `Uploader` above).
+#[test]
+fn attack_a_server_listener_of_a_server_emitter_is_refused() {
+    let server = served();
+    let refused = finish(&server, request(Some("Transport"), "HTTP_SEND"));
+    assert_eq!(code(&refused).as_deref(), Some("not-client-sendable"), "{refused:?}");
+    assert_ne!(field(&refused, "Transport", "signed"), json!("http"), "nothing ran");
+}
+
+#[test]
+fn control_a_server_emitters_own_step_is_admitted_and_the_host_runs_its_listener() {
+    let server = served();
+    let admitted = finish(&server, request(Some("Draft"), "COMPOSE"));
+    assert_eq!(code(&admitted), None, "{admitted:?}");
+    assert_eq!(field(&admitted, "Transport", "signed"), json!("http"));
+}
+
+#[test]
+fn control_a_server_listener_of_a_client_only_emitter_is_still_a_leg() {
+    let server = served();
+    let admitted = finish(&server, request(Some("Uploader"), "UPLOAD"));
+    assert_eq!(code(&admitted), None, "{admitted:?}");
+}
+
+// The client twin: the browser posts the server emitter's own step, which the server admits above.
+#[test]
+fn a_browser_posts_the_server_emitters_step_never_its_server_listener() {
+    let program: OrbitalSchema = from_json_value(&json!({
+        "name": "Reach", "typeContractVersion": 1,
+        "orbitals": [{
+            "name": "Bucket",
+            "entity": { "name": "Obj", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "auxiliaryEntities": [{ "name": "Note", "persistence": "persistent", "collection": "notes", "fields": [{ "name": "id", "type": "string" }] }],
+            "traits": [
+                { "name": "Draft", "linkedEntity": "Obj",
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "transitions": [{ "from": "idle", "to": "idle", "event": "COMPOSE", "effects": [["emit", "HTTP_ASK", {}]] }] } },
+                { "name": "Transport", "linkedEntity": "Obj",
+                  "listens": [{ "event": "HTTP_ASK", "triggers": "HTTP_SEND", "source": { "kind": "trait", "trait": "Draft" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "transitions": [{ "from": "idle", "to": "idle", "event": "HTTP_SEND", "effects": [["persist", "create", "Note", { "id": "n1" }]] }] } }
+            ],
+            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Draft" }, { "ref": "Transport" }] }]
+        }]
+    }))
+    .unwrap();
+    let kernel = crate::support::TestKernel::client().register(program);
+    kernel.program_turn().mount_traits(["Draft", "Transport"]);
+    let legs: Vec<(String, Option<String>)> = kernel
+        .program_turn()
+        .dispatch_with_server_leg("Bucket", "Draft", None, "COMPOSE", orbital_core_base::value::Value::Null, Some("tab-a"))
+        .unwrap()
+        .server_legs
+        .iter()
+        .map(|l| (l.event.clone(), l.target_trait.clone()))
+        .collect();
+    assert_eq!(legs, vec![("COMPOSE".to_string(), Some("Draft".to_string()))]);
 }

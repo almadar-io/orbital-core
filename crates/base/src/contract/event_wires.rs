@@ -2,6 +2,7 @@
 //! the kernel delivers by (`listen_match`), so a drawn wire is a delivery the running program makes.
 
 use crate::bus_event::BusEventSource;
+use crate::identity::{schema_id_faults, MalformedId, OrbitalId, TraitId};
 use crate::listen_match::matches_listen_source;
 use crate::schema::types::{split_event_address, OrbitalSchema, TraitDefinition, TraitReference};
 use serde::Serialize;
@@ -29,7 +30,10 @@ struct Instance<'a> {
 
 /// Every emitter-to-listener delivery between two different traits, in schema order. A trait reference resolves to the
 /// inline trait of that name in the schema, as the kernel registers it; one that names none declares nothing.
-pub fn event_wires(schema: &OrbitalSchema) -> Vec<EventWire> {
+pub fn event_wires(schema: &OrbitalSchema) -> Result<Vec<EventWire>, MalformedId> {
+    if let Some((_, fault)) = schema_id_faults(schema).into_iter().next() {
+        return Err(fault);
+    }
     let mut instances: Vec<Instance<'_>> = Vec::new();
     for orbital in &schema.orbitals {
         for reference in &orbital.traits {
@@ -81,9 +85,9 @@ pub fn event_wires(schema: &OrbitalSchema) -> Vec<EventWire> {
     for (emitter_index, emitter) in instances.iter().enumerate() {
         let source = BusEventSource {
             orbital: Some(emitter.orbital.to_string()),
-            orbital_id: emitter.orbital_id.map(str::to_string),
+            orbital_id: emitter.orbital_id.map(OrbitalId::try_from).transpose()?,
             r#trait: Some(emitter.def.name.clone()),
-            trait_id: emitter.def.id.clone(),
+            trait_id: emitter.def.id.clone().map(TraitId::try_from).transpose()?,
             ..Default::default()
         };
         for emit in emitter.def.emits.iter().flat_map(|e| e.iter()) {
@@ -108,7 +112,7 @@ pub fn event_wires(schema: &OrbitalSchema) -> Vec<EventWire> {
             }
         }
     }
-    wires
+    Ok(wires)
 }
 
 #[cfg(test)]
@@ -152,7 +156,8 @@ mod tests {
     fn a_listen_with_a_matching_source_is_a_wire_and_an_any_source_hears_every_emitter() {
         let wires = event_wires(&schema(
             json!([{ "event": "ADDED", "triggers": "BUMP", "source": { "kind": "trait", "trait": "Basket" } }]),
-        ));
+        ))
+        .unwrap();
         assert_eq!(
             pairs(&wires),
             [("Basket", "Badge", "ADDED"), ("Basket", "Banner", "ADDED")]
@@ -163,7 +168,8 @@ mod tests {
     fn control_a_listen_naming_another_source_is_no_wire() {
         let wires = event_wires(&schema(
             json!([{ "event": "ADDED", "triggers": "BUMP", "source": { "kind": "trait", "trait": "Other" } }]),
-        ));
+        ))
+        .unwrap();
         assert_eq!(pairs(&wires), [("Basket", "Banner", "ADDED")]);
     }
 
@@ -171,7 +177,8 @@ mod tests {
     fn a_listen_with_no_source_field_reads_its_address_form() {
         let wires = event_wires(&schema(
             json!([{ "event": "Cart.Basket.ADDED", "triggers": "BUMP" }]),
-        ));
+        ))
+        .unwrap();
         assert_eq!(
             pairs(&wires),
             [("Basket", "Badge", "ADDED"), ("Basket", "Banner", "ADDED")]
@@ -187,6 +194,6 @@ mod tests {
                     "stateMachine": { "states": [{ "name": "s", "isInitial": true }], "transitions": [] } }] }]
         }))
         .unwrap();
-        assert!(event_wires(&schema).is_empty());
+        assert!(event_wires(&schema).unwrap().is_empty());
     }
 }

@@ -52,13 +52,14 @@ fn schema() -> OrbitalSchema {
     .unwrap()
 }
 
-fn client() -> RuntimeKernel {
+fn client() -> std::sync::Arc<RuntimeKernel> {
     crate::support::TestKernel::client().register(schema())
 }
 
 fn hop(t: &str, from: &str, to: &str, event: &str) -> TransitionHop {
     TransitionHop {
-        trait_name: t.to_string(), from: from.to_string(), to: to.to_string(), event: event.to_string(),
+        trait_name: t.to_string(), from: from.to_string(), to: to.to_string(), event: Some(event.to_string()),
+        owner: "session".into(), crossing: false,
         fired_arm: None, guard_result: None, effects: Vec::new(), observed: None,
     }
 }
@@ -79,30 +80,30 @@ fn host_answer() -> EventResponse {
 }
 
 fn n(k: &RuntimeKernel) -> Value {
-    let row = k.snapshot_trait("Body", None).entity;
+    let row = k.program_turn().snapshot_trait("Body", None).entity;
     row.as_object().and_then(|o| o.get("n").cloned()).unwrap_or(Value::Null)
 }
 
 fn state(k: &RuntimeKernel) -> String {
-    k.get_state("Body", None).map(|s| s.current_state).unwrap_or_default()
+    k.program_turn().get_state("Body", None).map(|s| s.current_state).unwrap_or_default()
 }
 
 #[test]
 fn the_hosts_answer_folded_after_a_kept_answer_painted_reaches_the_client_page() {
     let k = client();
-    let d = k.dispatch_with_server_leg("PathPage", "Body", None, "INIT", Value::Null, Some("c1")).unwrap();
+    let d = k.program_turn().dispatch_with_server_leg("PathPage", "Body", None, "INIT", Value::Null, Some("c1")).unwrap();
     assert_eq!(d.server_legs.len(), 1, "{:?}", d.server_legs);
-    k.dispatch_with_server_leg("Store", "Bridge", None, "KEPT_READ", Value::Null, Some("c1")).unwrap();
+    k.program_turn().dispatch_with_server_leg("Store", "Bridge", None, "KEPT_READ", Value::Null, Some("c1")).unwrap();
     assert_eq!((state(&k), n(&k)), ("ready".to_string(), Value::from(1.0)), "the kept answer paints first");
-    k.apply_server_response(&host_answer(), &already_delivered_from(&d)).unwrap();
+    k.program_turn().apply_server_response(&host_answer(), &already_delivered_from(&d)).unwrap();
     assert_eq!((state(&k), n(&k)), ("ready".to_string(), Value::from(11.0)));
 }
 
 #[test]
 fn control_the_hosts_answer_alone_reaches_the_client_page() {
     let k = client();
-    let d = k.dispatch_with_server_leg("PathPage", "Body", None, "INIT", Value::Null, Some("c1")).unwrap();
-    k.apply_server_response(&host_answer(), &already_delivered_from(&d)).unwrap();
+    let d = k.program_turn().dispatch_with_server_leg("PathPage", "Body", None, "INIT", Value::Null, Some("c1")).unwrap();
+    k.program_turn().apply_server_response(&host_answer(), &already_delivered_from(&d)).unwrap();
     assert_eq!((state(&k), n(&k)), ("ready".to_string(), Value::from(11.0)));
 }
 
@@ -186,7 +187,7 @@ fn browser_schema() -> OrbitalSchema {
 }
 
 fn embedded_n(k: &orbital_core_runtime::embed::EmbeddedKernel) -> Value {
-    let row = k.kernel().snapshot_trait("Body", None).entity;
+    let row = k.kernel().program_turn().snapshot_trait("Body", None).entity;
     row.as_object().and_then(|o| o.get("n").cloned()).unwrap_or(Value::Null)
 }
 
@@ -212,51 +213,46 @@ fn host(server: &orbital_core_runtime::embed::EmbeddedServer, orbital: &str, leg
                     .collect();
                 progress = server.resume(flight, replies).unwrap();
             }
-            ServerProgress::Queued { .. } => panic!("the host lane is free"),
+            ServerProgress::Queued { .. } => panic!("the host's process is free"),
         }
     }
 }
 
-// As the browser host does: the kept read's own leg (the page's step that paints it owes the host a context) answers
-// first and queues behind the mount's flight; the mount's answer folds, its flight ends, then the queued answer folds.
+// The kept read's own leg (the page's step that paints it owes the host a context) is answered after the mount's: the
+// mount's answer folds and its flight ends, then the kept read's answer folds (the order the client port keeps).
 fn enter_and_answer(kept_first: bool) -> orbital_core_runtime::embed::EmbeddedKernel {
-    use orbital_core_runtime::embed::{EmbeddedKernel, EmbeddedServer, FoldProgress};
+    use orbital_core_runtime::embed::{EmbeddedKernel, EmbeddedServer};
     let browser = EmbeddedKernel::new(browser_schema(), "c1").unwrap();
     let server = EmbeddedServer::new(browser_schema()).unwrap();
     let seeds = browser.route_mounts("/path");
     let mount = browser.dispatch_route_mount(Some("/path"), &seeds, None, Value::Null).unwrap();
-    let groups = if mount.legs.is_empty() { &mount.stateful_legs } else { &mount.legs };
-    assert!(!groups.is_empty(), "the mount posts a leg");
-    let mount_flight = mount.seeds.iter().filter_map(|w| w.flight).min().expect("the mount opened a flight");
-    let mut kept_flight = None;
+    // P-071: both seeds are `[client]`; Body's ASK to the server `Viewer` leaves as a hop, after a mount of no seeds that
+    // opens the session the hop runs in (G-CROSS-706).
+    assert_eq!(mount.hops.iter().map(|h| h.leg.target_trait.clone()).collect::<Vec<_>>(), vec![Some("Viewer".to_string())]);
+    assert!(mount.legs.iter().all(|group| group.seeds.is_empty()) && !mount.legs.is_empty(), "{:?}", mount.legs);
+    for group in &mount.legs {
+        host(&server, &group.orbital, group.leg.clone());
+    }
+    let mount_answers: Vec<EventResponse> = mount.hops.iter().map(|hop| host(&server, &hop.orbital, hop.leg.clone())).collect();
+    let mut kept_answer = None;
     if kept_first {
         let kept = browser.dispatch("Bridge", None, "READ", from_json_value(&json!({ "found": true, "value": { "n": 1 }, "key": "k1" })).unwrap()).unwrap();
         assert_eq!((browser.get_state("Body", None), embedded_n(&browser)), ("ready".to_string(), Value::from(1.0)), "the kept answer paints first");
         assert_eq!(kept.server_legs.len(), 1, "the painted page's context leaves as a leg");
         let flight = kept.flight.expect("the kept read's leg opened a flight");
         let response = host(&server, &kept.server_legs[0].orbital, kept.server_legs[0].leg.clone());
-        let delivered = kept.already_delivered.iter().cloned().collect();
-        let base = browser.fold_base(kept.server_legs[0].leg.entity_by_trait.as_ref(), &kept.fold_seeded, None);
-        assert!(matches!(browser.fold_in_order(flight, response, delivered, base).unwrap(), FoldProgress::Queued { .. }), "it waits for the mount");
-        kept_flight = Some(flight);
+        let delivered: std::collections::HashSet<(String, String)> = kept.already_delivered.iter().cloned().collect();
+        kept_answer = Some((flight, response, delivered));
     }
-    for group in groups {
-        let response = host(&server, &group.orbital, group.leg.clone());
-        let base = browser.fold_base(group.leg.entity_by_trait.as_ref(), &group.fold_seeded, None);
-        let delivered = group.already_delivered.iter().cloned().collect();
-        assert!(matches!(browser.fold_in_order(mount_flight, response, delivered, base).unwrap(), FoldProgress::Applied(_)));
+    for response in mount_answers {
+        browser.apply_server_response_since(&response, &std::collections::HashSet::new()).unwrap();
     }
     for w in &mount.seeds {
         if let Some(f) = w.flight { browser.end_flight(f); }
     }
-    while let Some(next) = browser.next_fold() {
-        next.outcome.unwrap();
-    }
-    if let Some(f) = kept_flight {
-        browser.end_flight(f);
-        while let Some(next) = browser.next_fold() {
-            next.outcome.unwrap();
-        }
+    if let Some((flight, response, delivered)) = kept_answer {
+        browser.apply_server_response_since(&response, &delivered).unwrap();
+        browser.end_flight(flight);
     }
     browser
 }

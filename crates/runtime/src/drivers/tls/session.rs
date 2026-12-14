@@ -195,6 +195,8 @@ pub struct TlsClient {
     /// rustls reports the peer's close_notify once; kept so a live session and one rebuilt from its transcript
     /// answer every later poll alike.
     peer_closed: bool,
+    /// rustls returned an error: the session is over, and only the output it already queued (its alert) is taken.
+    failed: bool,
     record: Option<Vec<Recorded>>,
 }
 
@@ -247,6 +249,7 @@ impl TlsClient {
             close_sent: false,
             eof: false,
             peer_closed: false,
+            failed: false,
             record: None,
         })
     }
@@ -313,14 +316,19 @@ impl TlsClient {
             close_sent,
             eof,
             peer_closed,
+            failed,
             ..
         } = self;
+        if *failed {
+            return Err(TlsError::Tls("the session already failed".to_string()));
+        }
         let _scope = random::Scope::enter(rng);
         let UnbufferedStatus { mut discard, state } = conn.process_tls_records(inbound);
         let state = match state {
             Ok(state) => state,
             Err(error) => {
                 inbound.drain(..discard);
+                *failed = true;
                 return Err(error.into());
             }
         };
@@ -419,15 +427,45 @@ impl TlsClient {
     /// After a fatal error rustls holds the alert it owes the peer: the bytes to send before the socket closes.
     pub fn take_alert(&mut self) -> Vec<u8> {
         let mut alert = Vec::new();
-        while let Ok(step) = self.advance() {
-            match step {
-                Step::Return(Poll::Transmit(bytes)) => alert.extend(bytes),
-                Step::Continue => {}
-                Step::Return(_) => break,
+        if self.failed {
+            self.take_queued(&mut alert);
+        } else {
+            while let Ok(step) = self.advance() {
+                match step {
+                    Step::Return(Poll::Transmit(bytes)) => alert.extend(bytes),
+                    Step::Continue => {}
+                    Step::Return(_) => break,
+                }
             }
         }
         alert.extend(std::mem::take(&mut self.encoded));
         alert
+    }
+
+    /// The output a failed session already queued, taken with one call that rustls answers from its send queue before
+    /// it reads any input (`process_tls_records` pops `sendable_tls` first), so the record that failed is never read
+    /// again. The error that failed the session queued at most its one alert.
+    fn take_queued(&mut self, out: &mut Vec<u8>) {
+        let Self { conn, rng, inbound, .. } = self;
+        let _scope = random::Scope::enter(rng);
+        let discard = {
+            let UnbufferedStatus { discard, state } = conn.process_tls_records(inbound);
+            if let Ok(ConnectionState::EncodeTlsData(mut state)) = state {
+                let mut buffer = vec![0u8; 1024];
+                loop {
+                    match state.encode(&mut buffer) {
+                        Ok(n) => {
+                            out.extend_from_slice(&buffer[..n]);
+                            break;
+                        }
+                        Err(EncodeError::InsufficientSize(needed)) => buffer.resize(needed.required_size, 0),
+                        Err(_) => break,
+                    }
+                }
+            }
+            discard
+        };
+        inbound.drain(..discard);
     }
 
     /// Rebuild a session from its recorded transcript: the same seed, time and events give the same bytes.

@@ -37,8 +37,7 @@ impl Fx {
     }
 
     fn call(&self, op: OsOp, args: Vec<Value>) -> Result<Value, OsError> {
-        let on_event = |_: Option<&CallSite>, _: Value| {};
-        let host = OsHost { grants: &self.grants, handles: &self.handles, on_event: &on_event, secrets: None };
+        let host = OsHost { grants: &self.grants, handles: &self.handles, secrets: None };
         answer(op, &args, None, None, &host).unwrap_or_else(|| Err(OsError::new(OsErrorKind::Closed, "not an open handle")))
     }
 

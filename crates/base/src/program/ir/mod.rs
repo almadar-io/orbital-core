@@ -19,7 +19,6 @@
 pub mod cycle;
 pub mod effects;
 pub mod embedded_traits;
-pub mod gated_traits;
 pub mod expr;
 pub mod layout;
 pub mod literal;
@@ -31,7 +30,6 @@ pub mod validation;
 
 pub use effects::*;
 pub use embedded_traits::*;
-pub use gated_traits::*;
 pub use expr::*;
 pub use literal::*;
 pub use pretty::*;

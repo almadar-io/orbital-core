@@ -1,6 +1,7 @@
 //! Lazy orbitals (EXEC-LOAD-2): a stub per `uses lazy` orbital, loaded by the first request or event that reaches it.
 
 use super::*;
+use super::program_snapshot::ProgramSnapshot;
 use orbital_core_base::schema::types::LazyPage;
 
 /// A lazy orbital's program as its host read it: the resolved schema, which carries its own messages.
@@ -13,6 +14,26 @@ pub struct LazyProgram {
 pub trait LazySource: Send + Sync {
     /// The program at `file`, a path relative to the folder of the resolved `.orb` the program was booted from.
     fn read(&self, file: &str) -> Result<LazyProgram, String>;
+
+    /// Whether the kernel reads through this source where it stands; `false` for a host that reads files only
+    /// asynchronously and is asked for each one ([`HostReadLazy`]).
+    fn reads_in_place(&self) -> bool {
+        true
+    }
+}
+
+/// The lazy source of a client port's kernel: the program's lazy orbitals stay stubs, and the port asks its host to
+/// read each file a navigation needs (`ClientOut::ReadLazy`), then loads it with [`RuntimeKernel::load_orbital_from`].
+pub struct HostReadLazy;
+
+impl LazySource for HostReadLazy {
+    fn read(&self, file: &str) -> Result<LazyProgram, String> {
+        Err(format!("{file} is read by the host when a page needs it; nothing opened that page yet"))
+    }
+
+    fn reads_in_place(&self) -> bool {
+        false
+    }
 }
 
 /// A resolved program's lazy orbitals read from the files `orb resolve` (or a shell) wrote beside it (EXEC-LOAD-1).
@@ -36,7 +57,7 @@ impl LazySource for FileLazySource {
 }
 
 #[derive(Clone)]
-struct Stub {
+pub(super) struct Stub {
     schema: String,
     after: Option<String>,
     listeners_registered: bool,
@@ -47,17 +68,30 @@ struct Stub {
     traits: Vec<orbital_core_base::schema::types::LazyTrait>,
 }
 
+impl Stub {
+    /// The route patterns this orbital's pages declare, protocol endpoints left out.
+    fn route_patterns(&self) -> impl Iterator<Item = &str> {
+        self.pages.iter().filter(|(_, protocol)| protocol.is_none()).map(|(path, _)| path.as_str())
+    }
+}
+
+/// A lazy program a registration loaded: handed to the host once the program holding it is published.
+pub(super) struct LazyLoaded {
+    schema: String,
+    orbitals: Vec<String>,
+    orbital: String,
+    file: String,
+    traits: Vec<String>,
+}
+
 /// What a host does with a lazy program the kernel has just registered (its per-schema declarations).
 pub type LazyObserver = dyn Fn(&RuntimeKernel, &OrbitalSchema) + Send + Sync;
 
-/// The lazy orbitals not yet loaded, in declaration order, and the source that loads them.
+/// The source that loads the lazy orbitals the registered program holds stubs of, and who hears of each load.
 #[derive(Default)]
 pub(super) struct LazyOrbitals {
     source: RwLock<Option<Arc<dyn LazySource>>>,
     observer: RwLock<Option<Arc<LazyObserver>>>,
-    pending: RwLock<Vec<Stub>>,
-    loading: orbital_core_base::sync::Mutex<()>,
-    loader: RwLock<Option<orbital_core_base::sync::ThreadKey>>,
 }
 
 fn joined(importer_file: &str, orb_ref: &str) -> String {
@@ -67,22 +101,47 @@ fn joined(importer_file: &str, orb_ref: &str) -> String {
     }
 }
 
-impl LazyOrbitals {
-    pub(super) fn copy_of(&self) -> Self {
-        Self {
-            source: RwLock::new(self.source.read().clone()),
-            observer: RwLock::new(self.observer.read().clone()),
-            pending: RwLock::new(self.pending.read().clone()),
-            loading: Default::default(),
-            loader: Default::default(),
-        }
-    }
+/// Whether a pending stub of `program` holds `trait_name`'s listeners.
+pub(super) fn holds_listeners_of(program: &ProgramSnapshot, trait_name: &str) -> bool {
+    program.lazy_pending.iter().any(|s| s.traits.iter().any(|t| t.name == trait_name))
+}
 
-    pub(super) fn holds_listeners_of(&self, trait_name: &str) -> bool {
-        self.pending
-            .read()
-            .iter()
-            .any(|s| s.traits.iter().any(|t| t.name == trait_name))
+/// Refuse a program whose lazy orbital follows an orbital the program does not hold.
+pub(super) fn require_stub_listeners_placed(program: &ProgramSnapshot, schema: &str) -> Result<(), KernelError> {
+    match program.lazy_pending.iter().find(|s| !s.listeners_registered && s.schema == schema) {
+        Some(stub) => Err(KernelError::LazyLoad {
+            orbital: stub.orbital.clone(),
+            reason: format!("program '{schema}': it follows `{}`, which the program does not hold", stub.after.as_deref().unwrap_or("")),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// A kernel that loads no lazy orbital itself (the browser) holds only each lazy page's record: the listens of its
+/// host-run traits join the snapshot's `server_listens`, so a step whose emit one of them hears is posted to the host as
+/// when the orbital is eager (EXEC-DIST-2).
+fn hear_lazy_server_listens(next: &mut ProgramSnapshot, schema: &OrbitalSchema) {
+    let listens: Vec<orbital_core_base::schema::types::ServerListen> = schema
+        .lazy_pages
+        .iter()
+        .flatten()
+        .flat_map(|page| {
+            page.traits
+                .iter()
+                .filter(|t| t.dispatch_mode != DispatchMode::HybridClientOnly)
+                .flat_map(|t| t.listens.iter())
+                .map(|listen| orbital_core_base::schema::types::ServerListen { orbital: page.orbital.clone(), listen: listen.clone() })
+        })
+        .collect();
+    if !listens.is_empty() {
+        Arc::make_mut(&mut next.server_listens).extend(listens);
+    }
+}
+
+/// Drop the stubs `schema` resolves: its orbitals are registered now.
+pub(super) fn resolve_lazy_stubs(next: &mut ProgramSnapshot, schema: &OrbitalSchema) {
+    if next.lazy_pending.iter().any(|s| schema.orbitals.iter().any(|o| o.name == s.orbital)) {
+        Arc::make_mut(&mut next.lazy_pending).retain(|s| !schema.orbitals.iter().any(|o| o.name == s.orbital));
     }
 }
 
@@ -100,57 +159,33 @@ impl RuntimeKernel {
 
     /// The lazy orbitals not loaded yet, in declaration order.
     pub fn lazy_pending(&self) -> Vec<String> {
-        self.lazy
-            .pending
-            .read()
-            .iter()
-            .map(|s| s.orbital.clone())
-            .collect()
+        self.program().lazy_pending.iter().map(|s| s.orbital.clone()).collect()
     }
 
     /// Record a stub for each lazy orbital `schema` lists; its listeners register in the registration loop, where the orbital's
     /// traits would have registered them ([`Self::register_stub_listeners`]). Returns the orbitals that must be loaded now: a lazy orbital that ticks or serves an endpoint.
     pub(super) fn register_lazy_stubs(
         &self,
+        next: &mut ProgramSnapshot,
         schema: &OrbitalSchema,
         importer_file: &str,
     ) -> Result<Vec<String>, KernelError> {
         if self.lazy.source.read().is_none() {
-            self.hear_lazy_server_listens(schema);
+            hear_lazy_server_listens(next, schema);
             return Ok(Vec::new());
         }
         let mut boot = Vec::new();
         let mut stubs: Vec<Stub> = Vec::new();
         for page in schema.lazy_pages.iter().flatten() {
-            self.add_stub_page(&mut stubs, &mut boot, page, &schema.name, importer_file)?;
+            self.add_stub_page(next, &mut stubs, &mut boot, page, &schema.name, importer_file)?;
         }
-        self.lazy.pending.write().extend(stubs);
+        Arc::make_mut(&mut next.lazy_pending).extend(stubs);
         Ok(boot)
-    }
-
-    /// A kernel that loads no lazy orbital itself (the browser) holds only each lazy page's record: the listens of its
-    /// host-run traits join `server_listens`, so a step whose emit one of them hears is posted to the host as when the
-    /// orbital is eager (EXEC-DIST-2).
-    fn hear_lazy_server_listens(&self, schema: &OrbitalSchema) {
-        let listens: Vec<orbital_core_base::schema::types::ServerListen> = schema
-            .lazy_pages
-            .iter()
-            .flatten()
-            .flat_map(|page| {
-                page.traits
-                    .iter()
-                    .filter(|t| t.dispatch_mode != DispatchMode::HybridClientOnly)
-                    .flat_map(|t| t.listens.iter())
-                    .map(|listen| orbital_core_base::schema::types::ServerListen { orbital: page.orbital.clone(), listen: listen.clone() })
-            })
-            .collect();
-        if !listens.is_empty() {
-            Arc::make_mut(&mut *self.registry.server_listens.write()).extend(listens);
-        }
     }
 
     fn add_stub_page(
         &self,
+        next: &ProgramSnapshot,
         stubs: &mut Vec<Stub>,
         boot: &mut Vec<String>,
         page: &LazyPage,
@@ -164,13 +199,7 @@ impl RuntimeKernel {
             }
             return Ok(());
         }
-        if self
-            .lazy
-            .pending
-            .read()
-            .iter()
-            .any(|s| s.orbital == page.orbital)
-            || self.registry.schemas.read().contains_key(&page.orbital)
+        if next.lazy_pending.iter().any(|s| s.orbital == page.orbital) || next.schemas.contains_key(&page.orbital)
         {
             return Ok(());
         }
@@ -178,7 +207,9 @@ impl RuntimeKernel {
             orbital_core_base::protocols::protocol_after_preflight(protocol)
                 .is_some_and(|spec| spec.side != orbital_core_base::protocols::ProtocolSide::Client)
         });
-        if serves_endpoint || page.traits.iter().any(|t| t.background_ticks) {
+        // A host that reads each lazy file when its page opens (a client port) has none to boot: the server runs it.
+        let host_reads = self.lazy.source.read().as_ref().is_some_and(|source| !source.reads_in_place());
+        if !host_reads && (serves_endpoint || page.traits.iter().any(|t| t.background_ticks)) {
             boot.push(page.orbital.clone());
         }
         let places = if page.protocol.is_none() { page.places.clone() } else { Vec::new() };
@@ -197,48 +228,28 @@ impl RuntimeKernel {
 
     /// Register the listeners of the pending stubs of `schema` that follow orbital `after` (`None`: those that were first),
     /// so a lazy orbital's listeners hold the position its eager twin's would.
-    pub(super) fn register_stub_listeners(
-        &self,
-        schema: &str,
-        after: Option<&str>,
-    ) -> Result<(), KernelError> {
-        let mut pending = self.lazy.pending.write();
-        for stub in pending.iter_mut().filter(|s| {
+    pub(super) fn register_stub_listeners(next: &mut ProgramSnapshot, schema: &str, after: Option<&str>) {
+        if !next.lazy_pending.iter().any(|s| !s.listeners_registered && s.schema == schema && s.after.as_deref() == after) {
+            return;
+        }
+        let mut pending = Arc::clone(&next.lazy_pending);
+        let listeners = Arc::make_mut(&mut next.listeners);
+        for stub in Arc::make_mut(&mut pending).iter_mut().filter(|s| {
             !s.listeners_registered && s.schema == schema && s.after.as_deref() == after
         }) {
             for lazy_trait in &stub.traits {
                 for listen in &lazy_trait.listens {
-                    self.listener_manager
-                        .register(&lazy_trait.name, &stub.orbital, listen)
-                        .map_err(KernelError::Internal)?;
+                    listeners.register(&lazy_trait.name, &stub.orbital, listen);
                 }
             }
             stub.listeners_registered = true;
         }
-        Ok(())
-    }
-
-    /// Refuse a program whose lazy orbital follows an orbital the program does not hold.
-    pub(super) fn require_stub_listeners_placed(&self, schema: &str) -> Result<(), KernelError> {
-        match self
-            .lazy
-            .pending
-            .read()
-            .iter()
-            .find(|s| !s.listeners_registered && s.schema == schema)
-        {
-            Some(stub) => Err(KernelError::Internal(format!(
-                "program '{schema}': lazy orbital `{}` follows `{}`, which the program does not hold",
-                stub.orbital,
-                stub.after.as_deref().unwrap_or("")
-            ))),
-            None => Ok(()),
-        }
+        next.lazy_pending = pending;
     }
 
     /// The dispatch mode a pending lazy trait declared, `None` for a trait no pending stub owns.
-    pub(super) fn lazy_trait_mode(&self, trait_name: &str) -> Option<DispatchMode> {
-        self.lazy.pending.read().iter().find_map(|s| {
+    pub(crate) fn lazy_trait_mode(&self, trait_name: &str) -> Option<DispatchMode> {
+        self.program().lazy_pending.iter().find_map(|s| {
             s.traits
                 .iter()
                 .find(|t| t.name == trait_name)
@@ -248,80 +259,80 @@ impl RuntimeKernel {
 
     /// The traits pending lazy orbitals place on a route page.
     pub(super) fn lazy_routed_traits(&self) -> Vec<String> {
-        self.lazy
-            .pending
-            .read()
-            .iter()
-            .flat_map(|s| s.places.iter().cloned())
-            .collect()
+        self.program().lazy_pending.iter().flat_map(|s| s.places.iter().cloned()).collect()
     }
 
-    /// The pending stubs and source of `parent` (a fork's); the fork's listener order follows the parent's. A fork that
-    /// shares its parent's listeners already holds the stubs' (the parent registered them) and its order.
-    pub(super) fn inherit_lazy_stubs(&self, parent: &RuntimeKernel, shares_listeners: bool) -> Result<(), KernelError> {
-        let copy = parent.lazy.copy_of();
-        for stub in copy.pending.read().iter().filter(|_| !shares_listeners) {
-            for lazy_trait in &stub.traits {
-                for listen in &lazy_trait.listens {
-                    self.listener_manager
-                        .register(&lazy_trait.name, &stub.orbital, listen)
-                        .map_err(KernelError::Internal)?;
-                }
-            }
-        }
-        *self.lazy.source.write() = copy.source.read().clone();
-        *self.lazy.observer.write() = copy.observer.read().clone();
-        *self.lazy.pending.write() = copy.pending.read().clone();
-        if !shares_listeners {
-            self.listener_manager.follow_order(&parent.listener_manager.order());
-        }
-        Ok(())
+    /// The lazy source and observer of `parent` (a fork's); the stubs come with its program.
+    pub(super) fn inherit_lazy_source(&self, parent: &RuntimeKernel) {
+        *self.lazy.source.write() = parent.lazy.source.read().clone();
+        *self.lazy.observer.write() = parent.lazy.observer.read().clone();
     }
 
-    /// Load the lazy orbital `orbital` if it is still pending: read its file and register it as any program.
+    /// Load the lazy orbital `orbital` if it is still pending: read its file and register it as any program. A
+    /// registration of the program, so one at a time: a process that needed it meanwhile finds it loaded.
     pub fn ensure_orbital_loaded(&self, orbital: &str) -> Result<(), KernelError> {
-        let me = orbital_core_base::sync::current_thread();
-        if *self.lazy.loader.read() == Some(me) {
-            return self.load_pending_orbital(orbital);
+        if !self.program().lazy_pending.iter().any(|s| s.orbital == orbital) {
+            return Ok(());
         }
-        let _loading = self.lazy.loading.lock();
-        *self.lazy.loader.write() = Some(me);
-        let loaded = self.load_pending_orbital(orbital);
-        *self.lazy.loader.write() = None;
-        loaded
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        self.schedule_point("lazy-load");
+        self.build_program(|next, landed| self.load_lazy_into(next, orbital, landed))
     }
 
-    fn load_pending_orbital(&self, orbital: &str) -> Result<(), KernelError> {
-        if !self
-            .lazy
-            .pending
-            .read()
-            .iter()
-            .any(|s| s.orbital == orbital)
-        {
+    /// Load the still pending lazy orbital `orbital` from `program`, which the host read from the stub's file: the path for a
+    /// host that reads files only asynchronously, so it installs no [`LazySource`] (the client port's `readLazy` ask).
+    pub fn load_orbital_from(&self, orbital: &str, program: LazyProgram) -> Result<(), KernelError> {
+        if !self.program().lazy_pending.iter().any(|s| s.orbital == orbital) {
             return Ok(());
         }
-        let Some(stub) = self
-            .lazy
-            .pending
-            .read()
-            .iter()
-            .find(|s| s.orbital == orbital)
-            .cloned()
-        else {
-            return Ok(());
+        self.build_program(|next, landed| self.load_lazy_given(next, orbital, landed, Some(program)))
+    }
+
+    /// Read lazy `file` through the installed source, where it stands ([`Self::reads_lazy_files`]).
+    pub fn read_lazy_in_place(&self, file: &str) -> Result<LazyProgram, String> {
+        match self.lazy.source.read().as_ref() {
+            Some(source) => source.read(file),
+            None => Err(format!("no lazy source reads {file}")),
+        }
+    }
+
+    /// Whether a host installed a [`LazySource`], so the kernel reads lazy files itself.
+    pub fn reads_lazy_files(&self) -> bool {
+        self.lazy.source.read().as_ref().is_some_and(|source| source.reads_in_place())
+    }
+
+    /// A lazy source is installed and its host reads a page's file only when that page opens (the browser).
+    pub fn host_reads_lazy_files(&self) -> bool {
+        self.lazy.source.read().as_ref().is_some_and(|source| !source.reads_in_place())
+    }
+
+    /// Read the still pending lazy orbital `orbital`'s file and register its program into `next`; `false` when it is
+    /// no longer pending.
+    pub(super) fn load_lazy_into(&self, next: &mut ProgramSnapshot, orbital: &str, landed: &mut super::registration::Landed) -> Result<bool, KernelError> {
+        self.load_lazy_given(next, orbital, landed, None)
+    }
+
+    /// [`Self::load_lazy_into`] from `given` when the host read the file, else from the kernel's lazy source.
+    fn load_lazy_given(&self, next: &mut ProgramSnapshot, orbital: &str, landed: &mut super::registration::Landed, given: Option<LazyProgram>) -> Result<bool, KernelError> {
+        let Some(stub) = next.lazy_pending.iter().find(|s| s.orbital == orbital).cloned() else {
+            return Ok(false);
         };
         let failed = |reason: String| KernelError::LazyLoad {
             orbital: stub.orbital.clone(),
             reason,
         };
-        let source = self
-            .lazy
-            .source
-            .read()
-            .clone()
-            .ok_or_else(|| failed("the kernel has no lazy source".into()))?;
-        let program = source.read(&stub.file).map_err(&failed)?;
+        let program = match given {
+            Some(program) => program,
+            None => {
+                let source = self
+                    .lazy
+                    .source
+                    .read()
+                    .clone()
+                    .ok_or_else(|| failed("the kernel has no lazy source".into()))?;
+                source.read(&stub.file).map_err(&failed)?
+            }
+        };
         if !program
             .schema
             .orbitals
@@ -341,22 +352,66 @@ impl RuntimeKernel {
                     .join(", ")
             )));
         }
-        let schema_name = program.schema.name.clone();
-        self.register_schema_from(program.schema, &stub.file)?;
+        let schema = program.schema.name.clone();
+        let orbitals = program.schema.orbitals.iter().map(|o| o.name.clone()).collect();
+        self.register_schema_body(next, program.schema, &stub.file, false, landed)?;
+        let traits = stub.traits.iter().map(|t| t.name.clone()).collect();
+        landed.lazy.push(LazyLoaded { schema, orbitals, orbital: stub.orbital, file: stub.file, traits });
+        Ok(true)
+    }
+
+    /// The lazy programs a published registration loaded: a store driver among them answers none of its earlier
+    /// definition's open calls (EXEC-STORE-4), and the host hears of each.
+    pub(super) fn lazy_landed(&self, loaded: Vec<LazyLoaded>) {
         let observer = self.lazy.observer.read().clone();
-        if let (Some(observer), Some(schema)) = (observer, self.registered_schema(&schema_name)) {
-            observer(self, &schema);
+        for lazy in loaded {
+            self.refuse_held_frames_that_misfit(&lazy.traits);
+            self.store_calls.end_driven_by(&lazy.orbitals);
+            if let (Some(observer), Some(schema)) = (&observer, self.registered_schema(&lazy.schema)) {
+                observer(self, &schema);
+            }
+            info!(orbital = %lazy.orbital, file = %lazy.file, "loaded lazy orbital");
         }
-        info!(orbital = %stub.orbital, file = %stub.file, "loaded lazy orbital");
-        Ok(())
+    }
+
+    /// Every session's frames held for `traits` while their orbital was pending (EXEC-LOAD-2) meet the entity they now
+    /// have: a frame whose row does not fit it is refused, as `check_server_delta` refuses a declared frame's, and its removal is owed to the session's painter as a frame removal on the session's next seal (`removed_rows`).
+    fn refuse_held_frames_that_misfit(&self, traits: &[String]) {
+        let mut held: Vec<(ProcessKey, String, String, Value)> = Vec::new();
+        self.records.each(|key, record| {
+            if !matches!(key, ProcessKey::Session(_) | ProcessKey::Program) {
+                return;
+            }
+            for (slot, frame) in record.frames.iter().filter(|(slot, _)| traits.contains(&slot.0)) {
+                held.push((key.clone(), slot.0.clone(), slot.1.clone(), frame.to_value()));
+            }
+        });
+        for (key, trait_name, row, value) in held {
+            let Some((_, entity_type)) = self.frame_home_of(&trait_name) else { continue };
+            let keyed = match &value {
+                Value::Object(map) if !map.contains_key("id") => {
+                    let mut map = map.clone();
+                    map.insert(orbital_core_base::static_key!("id"), Value::string(RUNTIME_SINGLETON.to_string()));
+                    Value::Object(map)
+                }
+                _ => value.clone(),
+            };
+            if let Some(misfit) = self.rows_misfit(&entity_type, [&keyed]) {
+                tracing::warn!(trait_name = %trait_name, %misfit, "refused a frame held for a lazy page: it does not fit the page's entity");
+                let frame = if row == RUNTIME_SINGLETON { trait_name.clone() } else { format!("{trait_name}{}{row}", super::keyed_rows::ROW_FRAME_SEPARATOR) };
+                self.records.write_key(&key, |record| {
+                    record.frames.remove_at(&trait_name, &row);
+                    record.removed_rows.push(frame);
+                });
+            }
+        }
     }
 
     /// Load the lazy orbital that owns `trait_name`, when there is one still pending.
     pub fn ensure_trait_loaded(&self, trait_name: &str) -> Result<(), KernelError> {
         let owner = self
-            .lazy
-            .pending
-            .read()
+            .program()
+            .lazy_pending
             .iter()
             .find(|s| s.traits.iter().any(|t| t.name == trait_name))
             .map(|s| s.orbital.clone());
@@ -366,33 +421,31 @@ impl RuntimeKernel {
         }
     }
 
-    /// Load every pending lazy orbital with a route page matching `route_path`.
-    /// Open `route_path`: load the pending lazy orbitals with a route page matching it, so [`Self::route_mounts`] lists their traits.
+    /// Open `route_path`: load the pending lazy orbitals that declare the route page it resolves to, the most specific
+    /// pattern among the loaded and the pending route pages (EXEC-ENDPOINT-3), so [`Self::route_mounts`] lists their traits.
     pub fn ensure_route_loaded(&self, route_path: &str) -> Result<(), KernelError> {
-        let owners: Vec<String> = self
-            .lazy
-            .pending
-            .read()
-            .iter()
-            .filter(|s| {
-                s.pages.iter().any(|(path, protocol)| {
-                    protocol.is_none()
-                        && orbital_core_base::route::path_matches_pattern(route_path, path)
-                })
-            })
-            .map(|s| s.orbital.clone())
-            .collect();
-        owners
-            .iter()
-            .try_for_each(|orbital| self.ensure_orbital_loaded(orbital))
+        self.route_lazy_files(route_path).iter().try_for_each(|(orbital, _)| self.ensure_orbital_loaded(orbital))
     }
 
-    /// Drop the stubs `schema` resolves: its orbitals are registered now.
-    pub(super) fn resolve_lazy_stubs(&self, schema: &OrbitalSchema) {
-        let mut pending = self.lazy.pending.write();
-        if !pending.is_empty() {
-            pending.retain(|s| !schema.orbitals.iter().any(|o| o.name == s.orbital));
-        }
+    /// Whether lazy orbital `orbital` is declared and its program not loaded yet.
+    pub fn lazy_orbital_pending(&self, orbital: &str) -> bool {
+        self.program().lazy_pending.iter().any(|stub| stub.orbital == orbital)
+    }
+
+    /// The pending lazy orbitals the route page `route_path` resolves to, with the file each is read from: the most
+    /// specific pattern among the loaded and the pending route pages (EXEC-ENDPOINT-3). Empty when it resolves to a
+    /// loaded page or to none.
+    pub fn route_lazy_files(&self, route_path: &str) -> Vec<(String, String)> {
+        let loaded = self.route_patterns();
+        let registered = self.program();
+        let pending = &registered.lazy_pending;
+        let patterns = loaded.iter().map(String::as_str).chain(pending.iter().flat_map(Stub::route_patterns));
+        let Some(best) = orbital_core_base::route::best_path_match(route_path, patterns) else { return Vec::new() };
+        pending
+            .iter()
+            .filter(|s| s.route_patterns().any(|path| path == best))
+            .map(|s| (s.orbital.clone(), s.file.clone()))
+            .collect()
     }
 }
 
@@ -485,16 +538,16 @@ mod tests {
         }
     }
 
-    fn kernel_with(source: Option<Arc<Files>>, ticks: bool) -> RuntimeKernel {
+    fn bare_kernel() -> Arc<RuntimeKernel> {
+        RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default())
+    }
+
+    fn kernel_with(source: Option<Arc<Files>>, ticks: bool) -> Arc<RuntimeKernel> {
         kernel_on(source.map(|s| s as Arc<dyn LazySource>), ticks)
     }
 
-    fn kernel_on(source: Option<Arc<dyn LazySource>>, ticks: bool) -> RuntimeKernel {
-        let kernel = RuntimeKernel::new(
-            RuntimeEnvironment::Server,
-            Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            KernelConfig::default(),
-        );
+    fn kernel_on(source: Option<Arc<dyn LazySource>>, ticks: bool) -> Arc<RuntimeKernel> {
+        let kernel = bare_kernel();
         if let Some(source) = source {
             kernel.set_lazy_source(source);
         }
@@ -531,7 +584,7 @@ mod tests {
     #[test]
     fn concurrent_requests_for_a_lazy_orbital_load_it_once_and_each_finds_it() {
         let source = Arc::new(SlowFiles(AtomicUsize::new(0)));
-        let kernel = Arc::new(kernel_on(Some(source.clone() as Arc<dyn LazySource>), false));
+        let kernel = kernel_on(Some(source.clone() as Arc<dyn LazySource>), false);
         let gate = Arc::new(std::sync::Barrier::new(6));
         let found: Vec<bool> = (0..6)
             .map(|_| {
@@ -588,7 +641,7 @@ mod tests {
             "control: a route no lazy page declares loads nothing"
         );
         assert!(
-            kernel.route_mounts("/late").is_empty(),
+            kernel.program_turn().route_mounts("/late").is_empty(),
             "before the load the route lists nothing"
         );
         kernel.ensure_route_loaded("/late").unwrap();
@@ -596,20 +649,47 @@ mod tests {
         assert_eq!(source.reads.load(Ordering::SeqCst), 1, "loaded once");
         assert!(kernel.lazy_pending().is_empty());
         assert_eq!(
-            kernel.route_mounts("/late").len(),
+            kernel.program_turn().route_mounts("/late").len(),
             0,
             "Hear handles no lifecycle event, so it is not seeded"
         );
-        assert!(kernel.trait_snapshot(None).contains_key("Hear"));
+        assert!(kernel.program_turn().trait_snapshot(None).contains_key("Hear"));
+    }
+
+    #[test]
+    fn a_route_loads_only_the_lazy_orbital_whose_page_is_its_most_specific_match() {
+        let source = files(false, false);
+        let kernel = RuntimeKernel::new(
+            RuntimeEnvironment::Server,
+            Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+            KernelConfig::default(),
+        );
+        kernel.set_lazy_source(source.clone());
+        let main = orbital(
+            "Main",
+            "Note",
+            emitter(),
+            serde_json::json!([{ "name": "Fresh", "path": "/items/new", "traits": [{ "ref": "Emitter" }] }]),
+        );
+        let lazy_pages = serde_json::json!([{
+            "path": "/items/:id", "orbital": "Late", "orbRef": "lazy/Late.orb",
+            "traits": [{ "name": "Hear", "dispatchMode": "persistedAwaited", "listens": [{ "event": "PING", "triggers": "HEARD" }], "backgroundTicks": false }]
+        }]);
+        kernel.register_schema(program(vec![main], lazy_pages)).unwrap();
+        kernel.ensure_route_loaded("/items/new").unwrap();
+        assert_eq!(source.reads.load(Ordering::SeqCst), 0, "the loaded /items/new page is the more specific match: the lazy /items/:id stays unloaded");
+        assert_eq!(kernel.lazy_pending(), ["Late"]);
+        kernel.ensure_route_loaded("/items/7").unwrap();
+        assert_eq!(source.reads.load(Ordering::SeqCst), 1, "control: a route only the lazy page matches loads it");
     }
 
     #[test]
     fn an_event_a_lazy_orbital_listens_to_loads_it_and_is_delivered_like_an_eager_one() {
         let source = files(false, false);
         let lazy = kernel_with(Some(source.clone()), false);
-        let delivered = lazy.dispatch("Emitter", None, "GO", Value::Null).unwrap();
+        let delivered = lazy.program_turn().dispatch("Emitter", None, "GO", Value::Null).unwrap();
         assert_eq!(source.reads.load(Ordering::SeqCst), 1);
-        assert_eq!(lazy.get_state("Hear", None).unwrap().current_state, "heard");
+        assert_eq!(lazy.program_turn().get_state("Hear", None).unwrap().current_state, "heard");
 
         let eager = RuntimeKernel::new(
             RuntimeEnvironment::Server,
@@ -626,9 +706,9 @@ mod tests {
         eager
             .register_schema(program(vec![main, late], serde_json::json!([])))
             .unwrap();
-        let expected = eager.dispatch("Emitter", None, "GO", Value::Null).unwrap();
+        let expected = eager.program_turn().dispatch("Emitter", None, "GO", Value::Null).unwrap();
         assert_eq!(
-            eager.get_state("Hear", None).unwrap().current_state,
+            eager.program_turn().get_state("Hear", None).unwrap().current_state,
             "heard"
         );
         let names = |outcomes: &[(String, ProcessEventResult)]| {
@@ -641,16 +721,54 @@ mod tests {
         );
     }
 
+    /// Two owners that need the lazy trait at the same moment, each held after it saw the orbital still pending;
+    /// answers how many times the file was read.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    fn reads_when_two_owners_load_at_once() -> usize {
+        let source = files(false, false);
+        let kernel = kernel_with(Some(source.clone()), false);
+        let kernel = Arc::new(kernel);
+        let schedule = crate::kernel::schedule::Schedule::new();
+        kernel.follow_schedule(schedule.clone(), "program");
+        let load = || {
+            let kernel = kernel.clone();
+            std::thread::spawn(move || kernel.ensure_trait_loaded("Hear").unwrap())
+        };
+        let (loading_a, loading_b) = (load(), load());
+        assert_eq!(schedule.await_parked(2), ["program:lazy-load", "program:lazy-load"], "both owners are held where they saw the orbital pending");
+        schedule.run_free();
+        loading_a.join().unwrap();
+        loading_b.join().unwrap();
+        source.reads.load(Ordering::SeqCst)
+    }
+
+    // G-ORBITAL-CORE-248: a lazy orbital is loaded by one kernel; another that needs it meanwhile waits and finds it loaded.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    #[test]
+    fn a_lazy_orbital_two_owners_need_at_once_is_loaded_once() {
+        assert_eq!(reads_when_two_owners_load_at_once(), 1, "two owners each loaded and registered the lazy orbital");
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    #[test]
+    fn control_a_lazy_orbital_two_owners_need_one_after_the_other_is_loaded_once() {
+        let source = files(false, false);
+        let kernel = kernel_with(Some(source.clone()), false);
+        kernel.ensure_trait_loaded("Hear").unwrap();
+        kernel.ensure_trait_loaded("Hear").unwrap();
+        assert_eq!(source.reads.load(Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn a_direct_dispatch_to_a_lazy_trait_loads_it() {
         let source = files(false, false);
         let kernel = kernel_with(Some(source.clone()), false);
-        kernel.dispatch("Hear", None, "HEARD", Value::Null).unwrap();
+        kernel.program_turn().dispatch("Hear", None, "HEARD", Value::Null).unwrap();
         assert_eq!(
-            kernel.get_state("Hear", None).unwrap().current_state,
+            kernel.program_turn().get_state("Hear", None).unwrap().current_state,
             "heard"
         );
-        let nobody = kernel.dispatch("Nobody", None, "HEARD", Value::Null);
+        let nobody = kernel.program_turn().dispatch("Nobody", None, "HEARD", Value::Null);
         assert!(
             !matches!(nobody, Err(KernelError::LazyLoad { .. })),
             "control: a trait no stub owns loads nothing"
@@ -677,6 +795,7 @@ mod tests {
     fn a_lazy_file_that_cannot_be_read_fails_naming_the_orbital() {
         let kernel = kernel_with(Some(files(false, true)), false);
         let error = kernel
+            .program_turn()
             .dispatch("Hear", None, "HEARD", Value::Null)
             .unwrap_err();
         match error {
@@ -692,7 +811,7 @@ mod tests {
             "a failed load leaves the stub in place"
         );
         assert!(
-            kernel.dispatch("Emitter", None, "GO", Value::Null).is_err(),
+            kernel.program_turn().dispatch("Emitter", None, "GO", Value::Null).is_err(),
             "the delivery to the lazy listener fails, it is not dropped"
         );
     }
@@ -708,8 +827,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(fork.lazy_pending(), ["Late"]);
-        fork.dispatch("Emitter", None, "GO", Value::Null).unwrap();
-        assert_eq!(fork.get_state("Hear", None).unwrap().current_state, "heard");
+        fork.program_turn().dispatch("Emitter", None, "GO", Value::Null).unwrap();
+        assert_eq!(fork.program_turn().get_state("Hear", None).unwrap().current_state, "heard");
         assert_eq!(
             kernel.lazy_pending(),
             ["Late"],
@@ -724,7 +843,7 @@ mod tests {
     }
 
     fn fan_out(kernel: &RuntimeKernel) -> Vec<String> {
-        let outcomes = kernel.dispatch("Emitter", None, "GO", Value::Null).unwrap();
+        let outcomes = kernel.program_turn().dispatch("Emitter", None, "GO", Value::Null).unwrap();
         outcomes.into_iter().map(|(trait_name, _)| trait_name).collect()
     }
 
@@ -789,7 +908,7 @@ mod tests {
         );
         fresh.set_lazy_source(source.clone());
         fresh.register_schema(program(vec![main], client)).unwrap();
-        fresh.dispatch("Emitter", None, "GO", Value::Null).unwrap();
+        fresh.program_turn().dispatch("Emitter", None, "GO", Value::Null).unwrap();
         assert_eq!(source.reads.load(Ordering::SeqCst), 0, "a [client] trait on a route is the browser's, not the server's");
         assert_eq!(fresh.lazy_pending(), ["Late"]);
 
@@ -803,11 +922,101 @@ mod tests {
         );
         boot.set_lazy_source(source.clone());
         boot.register_schema(program(vec![main], unrouted)).unwrap();
-        boot.dispatch("Emitter", None, "GO", Value::Null).unwrap();
+        boot.program_turn().dispatch("Emitter", None, "GO", Value::Null).unwrap();
         assert_eq!(source.reads.load(Ordering::SeqCst), 1, "control: a [client] trait no route places is the host's, so it loads");
 
-        kernel.dispatch("Emitter", None, "GO", Value::Null).unwrap();
+        kernel.program_turn().dispatch("Emitter", None, "GO", Value::Null).unwrap();
         assert_eq!(source.reads.load(Ordering::SeqCst), 2, "control: a server trait loads");
+    }
+
+    /// What a kernel holds of the registered program: its schemas, traits and entity definitions, by name.
+    fn registered(kernel: &RuntimeKernel) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let registered = kernel.program();
+        let mut schemas: Vec<String> = registered.schemas.keys().cloned().collect();
+        let mut traits: Vec<String> = registered.trait_definitions.keys().cloned().collect();
+        let mut entities: Vec<String> = registered.entity_definitions.keys().cloned().collect();
+        schemas.sort();
+        traits.sort();
+        entities.sort();
+        (schemas, traits, entities)
+    }
+
+    // P-058 W15: the registered program is one value replaced whole; a registration refused part way publishes nothing.
+    #[test]
+    fn w15_a_registration_refused_part_way_leaves_the_registered_program_as_it_was() {
+        let kernel = bare_kernel();
+        kernel.set_lazy_source(files(true, true));
+        let before = registered(&kernel);
+        let main = orbital("Main", "Note", emitter(), serde_json::json!([{ "name": "Home", "path": "/", "traits": [{ "ref": "Emitter" }] }]));
+        let refused = kernel.register_schema(program(vec![main], late_page(true)));
+        assert!(matches!(refused, Err(KernelError::LazyLoad { .. })), "the boot-loaded lazy file is missing: {refused:?}");
+        assert_eq!(registered(&kernel), before, "a refused registration published part of its program");
+    }
+
+    /// What a kernel holds of the registered program beside its tables: egress, lazy stubs, os grants, the dispatch
+    /// kernel, locales, nav pages and listeners.
+    fn program_state(kernel: &RuntimeKernel) -> String {
+        format!(
+            "{:?} {:?} {:?} {:?} {:?} {:?} {}",
+            kernel.egress(),
+            kernel.lazy_pending(),
+            kernel.os_grants(),
+            kernel.dispatch_kernel_mounts(),
+            kernel.locale_refusal(Some("xx")),
+            kernel.program().nav_pages.0,
+            kernel.program().listeners.count(),
+        )
+    }
+
+    fn declaring(mut schema: OrbitalSchema) -> OrbitalSchema {
+        let declared: OrbitalSchema = from_json_value(&serde_json::json!({
+            "name": "App", "typeContractVersion": 1, "orbitals": [],
+            "egress": ["https://a.example"], "locales": ["en", "ar"], "messages": { "en": { "hi": "Hi" } },
+            "osGrants": { "exec": ["git"] }, "dispatchKernel": { "trait": "Emitter", "mount": ["Emitter"] },
+            "deployment": { "unit-a": ["Main"] }
+        }))
+        .unwrap();
+        schema.egress = declared.egress;
+        schema.locales = declared.locales;
+        schema.messages = declared.messages;
+        schema.os_grants = declared.os_grants;
+        schema.dispatch_kernel = declared.dispatch_kernel;
+        schema.deployment = declared.deployment;
+        schema
+    }
+
+    #[test]
+    fn w15_a_refused_registration_leaves_no_program_state_outside_the_snapshot() {
+        let kernel = bare_kernel();
+        kernel.set_lazy_source(files(true, true));
+        let before = program_state(&kernel);
+        let main = orbital("Main", "Note", emitter(), serde_json::json!([{ "name": "Home", "path": "/", "label": "Home", "traits": [{ "ref": "Emitter" }] }]));
+        let refused = kernel.register_schema(declaring(program(vec![main], late_page(true))));
+        assert!(matches!(refused, Err(KernelError::LazyLoad { .. })), "the boot-loaded lazy file is missing: {refused:?}");
+        assert_eq!(program_state(&kernel), before, "a refused registration left program state written");
+    }
+
+    #[test]
+    fn w15_control_a_registration_that_succeeds_writes_its_program_state() {
+        let kernel = bare_kernel();
+        kernel.set_lazy_source(files(true, false));
+        let before = program_state(&kernel);
+        let main = orbital("Main", "Note", emitter(), serde_json::json!([{ "name": "Home", "path": "/", "label": "Home", "traits": [{ "ref": "Emitter" }] }]));
+        kernel.register_schema(declaring(program(vec![main], late_page(true)))).unwrap();
+        let after = program_state(&kernel);
+        assert_ne!(after, before);
+        assert!(after.contains("https://a.example") && after.contains("Emitter") && after.contains("Home"), "{after}");
+    }
+
+    #[test]
+    fn w15_control_a_registration_that_succeeds_is_seen_whole() {
+        let kernel = bare_kernel();
+        kernel.set_lazy_source(files(true, false));
+        let main = orbital("Main", "Note", emitter(), serde_json::json!([{ "name": "Home", "path": "/", "traits": [{ "ref": "Emitter" }] }]));
+        kernel.register_schema(program(vec![main], late_page(true))).unwrap();
+        let (schemas, traits, _) = registered(&kernel);
+        assert!(schemas.contains(&"App".to_string()), "{schemas:?}");
+        assert!(traits.contains(&"Emitter".to_string()) && traits.contains(&"Hear".to_string()), "{traits:?}");
     }
 
     #[test]
@@ -826,6 +1035,67 @@ mod tests {
             .fork_session(Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default())
             .unwrap();
         assert_eq!(fan_out(&fork), fan_out(&parent));
+    }
+
+    #[test]
+    fn a_client_port_registers_a_program_whose_lazy_page_ticks_in_the_background_and_keeps_it_pending() {
+        let kernel = bare_kernel();
+        kernel.set_lazy_source(Arc::new(HostReadLazy));
+        let main = orbital("Main", "Note", emitter(), serde_json::json!([{ "name": "Home", "path": "/", "traits": [{ "ref": "Emitter" }] }]));
+        kernel.register_schema(program(vec![main], late_page(true))).expect("the host reads the page's file when it opens");
+        assert_eq!(kernel.lazy_pending(), ["Late"]);
+    }
+
+    #[test]
+    fn a_listener_of_a_lazy_page_the_host_has_not_opened_gets_nothing_and_one_opened_gets_the_event() {
+        let kernel = bare_kernel();
+        kernel.set_lazy_source(Arc::new(HostReadLazy));
+        let main = orbital("Main", "Note", emitter(), serde_json::json!([{ "name": "Home", "path": "/", "traits": [{ "ref": "Emitter" }] }]));
+        kernel.register_schema(program(vec![main], late_page(false))).unwrap();
+        assert_eq!(fan_out(&kernel), ["Emitter"], "no page opened: the host-read stub is skipped, not delivered to");
+        assert_eq!(kernel.lazy_pending(), ["Late"]);
+        kernel.load_orbital_from("Late", LazyProgram { schema: late_program(false) }).unwrap();
+        assert_eq!(fan_out(&kernel), ["Emitter", "Hear"], "once the host opened the page the listener is delivered to");
+        assert_eq!(kernel.program_turn().get_state("Hear", None).unwrap().current_state, "heard");
+    }
+
+    struct Named(&'static str);
+
+    impl LazySource for Named {
+        fn read(&self, _file: &str) -> Result<LazyProgram, String> {
+            let mut schema = late_program(false);
+            schema.name = self.0.into();
+            Ok(LazyProgram { schema })
+        }
+    }
+
+    #[test]
+    fn a_lazy_file_named_like_the_host_program_is_refused_and_the_hosts_pages_stay() {
+        let kernel = bare_kernel();
+        kernel.set_lazy_source(Arc::new(Named("App")));
+        let main = orbital("Main", "Note", emitter(), serde_json::json!([{ "name": "Home", "path": "/", "traits": [{ "ref": "Emitter" }] }]));
+        kernel.register_schema(program(vec![main], late_page(false))).unwrap();
+        let refused = kernel.ensure_orbital_loaded("Late").unwrap_err();
+        assert!(matches!(refused, KernelError::LazyLoad { .. }), "{refused}");
+        let text = refused.to_string();
+        assert!(text.contains("App") && text.contains("Late"), "{text}");
+        let host = kernel.registered_schema("App").unwrap();
+        assert_eq!(host.orbitals.len(), 1);
+        assert_eq!(host.orbitals[0].name, "Main");
+    }
+
+    #[test]
+    fn a_lazy_file_with_its_own_name_loads_and_the_host_registering_again_is_refused() {
+        let kernel = bare_kernel();
+        kernel.set_lazy_source(Arc::new(Named("Late")));
+        let main = || orbital("Main", "Note", emitter(), serde_json::json!([]));
+        kernel.register_schema(program(vec![main()], late_page(false))).unwrap();
+        kernel.ensure_orbital_loaded("Late").unwrap();
+        assert!(kernel.registered_schema("Late").is_some(), "control: its own name loads");
+        assert!(kernel.registered_schema("App").is_some());
+        let again = kernel.register_schema(program(vec![main(), listener_orbital("Extra", "Pre")], serde_json::json!([]))).unwrap_err();
+        assert!(matches!(&again, KernelError::DuplicateProgram { program } if program == "App"), "{again}");
+        assert_eq!(kernel.registered_schema("App").unwrap().orbitals.len(), 1, "the first program stays");
     }
 
     #[test]

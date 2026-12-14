@@ -208,30 +208,6 @@ impl OirEffect {
                     .into_iter()
                     .for_each(|b| bindings.push(b));
             }
-            Self::FetchStream { id, filter, .. } => {
-                if let Some(id_expr) = id {
-                    id_expr
-                        .collect_bindings()
-                        .into_iter()
-                        .for_each(|b| bindings.push(b));
-                }
-                if let Some(f) = filter {
-                    f.collect_bindings()
-                        .into_iter()
-                        .for_each(|b| bindings.push(b));
-                }
-            }
-            Self::SendServer { event, payload } => {
-                event
-                    .collect_bindings()
-                    .into_iter()
-                    .for_each(|b| bindings.push(b));
-                if let Some(p) = payload {
-                    p.collect_bindings()
-                        .into_iter()
-                        .for_each(|b| bindings.push(b));
-                }
-            }
             Self::BrowserOpenFilePicker { options, .. } => {
                 if let Some(o) = options {
                     o.collect_bindings()
@@ -241,6 +217,21 @@ impl OirEffect {
             }
             Self::BrowserClipboardRead { .. } => {}
             Self::BrowserPushSubscribe { .. } => {}
+            Self::BrowserCameraCapture { facing, .. } => {
+                facing
+                    .collect_bindings()
+                    .into_iter()
+                    .for_each(|b| bindings.push(b));
+            }
+            Self::BrowserScanCode {
+                facing, formats, ..
+            } => {
+                for e in [facing, formats] {
+                    e.collect_bindings()
+                        .into_iter()
+                        .for_each(|b| bindings.push(b));
+                }
+            }
             Self::BrowserPageFacts { key, .. } => {
                 if let Some(k) = key {
                     k.collect_bindings()
@@ -382,19 +373,18 @@ impl OirEffect {
             Self::OsWatchCron { expression, .. } => out.push(expression),
             Self::OsWatchSignal { signal, .. } => out.push(signal),
             Self::OsWatchEnv { variable, .. } => out.push(variable),
-            Self::FetchStream { id, filter, .. } => {
-                push_opt(&mut out, id);
-                push_opt(&mut out, filter);
-            }
-            Self::SendServer { event, payload } => {
-                out.push(event);
-                push_opt(&mut out, payload);
-            }
             Self::BrowserOpenFilePicker { options, .. } => push_opt(&mut out, options),
             Self::BrowserClipboardRead { .. } => {}
             Self::BrowserClipboardWrite { text, .. } => out.push(text),
             Self::BrowserGeolocationCurrent { options, .. } => push_opt(&mut out, options),
             Self::BrowserPushSubscribe { .. } => {}
+            Self::BrowserCameraCapture { facing, .. } => out.push(facing),
+            Self::BrowserScanCode {
+                facing, formats, ..
+            } => {
+                out.push(facing);
+                out.push(formats);
+            }
             Self::BrowserPageFacts { key, .. } => push_opt(&mut out, key),
             Self::BrowserPrompt {
                 text, schema, key, ..

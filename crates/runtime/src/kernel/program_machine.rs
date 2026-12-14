@@ -7,7 +7,7 @@ use std::prelude::v1::*;
 use crate::embed::eval_wire::EvalStepWire;
 use crate::process_result::{EffectRun, EffectRunStatus, ProcessEventResult};
 use crate::propositions::{judge_propositions, PropositionObservation, PropositionVerdict};
-use crate::step_replay::{PendingAsk, StepCollapsed};
+use crate::step_replay::PendingAsk;
 use orbital_core_base::schema::types::TraitDefinition;
 use orbital_core_base::schema::SExpression;
 use orbital_core_base::value::Value;
@@ -193,13 +193,14 @@ pub struct PlayedResult {
     pub pending_asks: Vec<PendingAsk>,
     /// Every trait the request's event moved, the requested one among them.
     pub outcomes: Vec<PlayedOutcome>,
-    /// Deliveries the request's dispatch skipped as exact repeats (EXEC-QUEUE-4), from every trait its event moved.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub collapsed: Option<Vec<StepCollapsed>>,
     /// Its cost when the ask named `cost: true` (EXEC-COST-1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
     pub cost: Option<orbital_core_base::cost::StepCost>,
+    /// What the kernel refused while it played the request, by refusal table (I8); absent when it refused nothing.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[cfg_attr(all(test, feature = "ts-export"), ts(optional, type = "{ [key in string]: number }"))]
+    pub refused: std::collections::BTreeMap<String, u32>,
 }
 
 /// One trait the played request's cascade moved.
@@ -340,10 +341,15 @@ pub struct StepSeeds {
         skip_serializing_if = "Option::is_none"
     )]
     #[cfg_attr(all(test, feature = "ts-export"), ts(type = "{ [key in string]: JsonValue } | null"))]
-    pub viewer: Option<Option<serde_json::Map<String, serde_json::Value>>>,
+    pub identity: Option<Option<serde_json::Map<String, serde_json::Value>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(all(test, feature = "ts-export"), ts(type = "{ [key in string]: string }"))]
     pub credentials: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Rows of the entities the program only expects (entity name to rows), written to the replay's store before the
+    /// event runs, so the kernel's own `@held` derivation for the step's identity reads them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(all(test, feature = "ts-export"), ts(type = "{ [key in string]: JsonValue }"))]
+    pub held: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 fn present_or_null<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
@@ -644,5 +650,21 @@ mod tests {
             serde_json::to_value(run(&bare, EffectRunStatus::Skipped)).unwrap()["routed"],
             json!(false)
         );
+    }
+
+    #[test]
+    fn a_request_echoes_its_identity_seed_and_carries_no_viewer() {
+        let wire = json!({
+            "orbital": "O", "trait": "T", "from": "a", "event": "E",
+            "identity": { "id": "u1", "role": "admin" }
+        });
+        let req: PlayRequest = orbital_core_base::json_value::from_json_value(&wire).unwrap();
+        let back = serde_json::to_value(&req).unwrap();
+        assert_eq!(back["identity"], json!({ "id": "u1", "role": "admin" }));
+        let stale: PlayRequest = orbital_core_base::json_value::from_json_value(&json!({
+            "orbital": "O", "trait": "T", "from": "a", "event": "E",
+            "viewer": { "subject": "u1", "claims": {} }
+        })).unwrap();
+        assert!(serde_json::to_value(&stale).unwrap().get("viewer").is_none());
     }
 }

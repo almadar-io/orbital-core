@@ -31,27 +31,35 @@ use orbital_core_base::schema::types::{
     FieldDefinition, FieldType, TagReading, UnionVariantChoice,
 };
 use orbital_core_base::value::Shared;
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::rc::Rc;
-
-orbital_core_base::kernel_local! {
-    static DEFINITIONS: RefCell<HashMap<String, Rc<FieldDefinition>>> = RefCell::new(HashMap::new());
-}
+use std::sync::Arc;
 
 fn bad(message: impl std::fmt::Display) -> OrbitalError {
     OrbitalError::Eval(EvalError::InvalidArgument(format!("tree/fold: {message}")))
 }
 
-fn definition_of(text: &str) -> Result<Rc<FieldDefinition>, OrbitalError> {
-    if let Some(known) = DEFINITIONS.with(|d| d.borrow().get(text).cloned()) {
-        return Ok(known);
+/// The declaration a fold's call wrote: the one the program parsed when it registered (`ctx.fold_definition`), else
+/// the text read here, for a context no program built.
+pub fn definition_of(text: &str, ctx: &BindingContext) -> Result<Arc<FieldDefinition>, OrbitalError> {
+    if let Some(parsed) = ctx.fold_definition(text) {
+        return Ok(parsed);
     }
-    let parsed: FieldDefinition = orbital_core_base::json_value::from_json_str(text)
-        .map_err(|e| bad(format!("the definition is not a field definition: {e}")))?;
-    let parsed = Rc::new(parsed);
-    DEFINITIONS.with(|d| d.borrow_mut().insert(text.to_string(), parsed.clone()));
-    Ok(parsed)
+    parse_definition(text)
+}
+
+static DEFINITION_PARSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many declaration texts `parse_definition` has read in this process; tests read the difference across a run to
+/// see whether a fold was answered from the program's table.
+pub fn definition_parses() -> usize {
+    DEFINITION_PARSES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A fold's declaration text read as a field definition; the program registration and `definition_of` share it.
+pub fn parse_definition(text: &str) -> Result<Arc<FieldDefinition>, OrbitalError> {
+    DEFINITION_PARSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    orbital_core_base::json_value::from_json_str(text)
+        .map(Arc::new)
+        .map_err(|e| bad(format!("the definition is not a field definition: {e}")))
 }
 
 /// Where a declared field holds children of the recursive type `shape`.
@@ -346,7 +354,7 @@ pub struct TreeFoldOp;
 impl Operator for TreeFoldOp {
     fn evaluate(&self, args: &[SExpression], ctx: &BindingContext) -> EvalResult {
         require_arity!(args, "tree/fold", >= 3);
-        let (shape, def) = declared(args[2].as_str(), args.get(3).and_then(SExpression::as_str))?;
+        let (shape, def) = declared(args[2].as_str(), args.get(3).and_then(SExpression::as_str), ctx)?;
         let value = eval_expr(&args[0], ctx)?;
         let Value::Lambda(lambda) = eval_expr(&args[1], ctx)? else {
             return Err(bad("the step is a (fn (node childResults) …)"));
@@ -368,14 +376,14 @@ impl Operator for TreeFoldOp {
         OperatorEvaluation::Site
     }
 
-    fn apply_values(&self, args: &mut [Value], site: &dyn CallSite, _ctx: &BindingContext) -> Option<EvalResult> {
+    fn apply_values(&self, args: &mut [Value], site: &dyn CallSite, ctx: &BindingContext) -> Option<EvalResult> {
         require_arity_some!(args, "tree/fold", 3);
         let written = |index: usize| match args.get(index) {
             Some(Value::String(text)) if site.literal(index) => Some(text.as_str()),
             _ => None,
         };
         let step = |node: Value, child_results: Value| site.invoke(1, vec![node, child_results]);
-        Some(declared(written(2), written(3)).and_then(|(shape, def)| {
+        Some(declared(written(2), written(3), ctx).and_then(|(shape, def)| {
             Fold { shape, root: def.name.as_deref().unwrap_or(shape), def: &def, step: &step }.run(&args[0])
         }))
     }
@@ -383,14 +391,14 @@ impl Operator for TreeFoldOp {
 
 /// The type name and declaration a fold's call wrote as its third and fourth operands (each `None` when not written
 /// as a string).
-fn declared<'a>(shape: Option<&'a str>, text: Option<&str>) -> Result<(&'a str, Rc<FieldDefinition>), OrbitalError> {
+fn declared<'a>(shape: Option<&'a str>, text: Option<&str>, ctx: &BindingContext) -> Result<(&'a str, Arc<FieldDefinition>), OrbitalError> {
     let Some(shape) = shape else {
         return Err(bad("the third argument names the value's type"));
     };
     let Some(text) = text else {
         return Err(bad(format!("the declaration of {shape} was not written into the call")));
     };
-    Ok((shape, definition_of(text)?))
+    Ok((shape, definition_of(text, ctx)?))
 }
 
 #[cfg(test)]

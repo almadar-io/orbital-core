@@ -143,6 +143,15 @@ mod tests {
     }
 
     #[test]
+    fn route_precedence_best_match_ignores_a_query_or_fragment() {
+        let declared = ["/items/:id", "/items/new"];
+        assert_eq!(best_path_match("/items/new?x=1", declared), Some("/items/new"));
+        assert_eq!(best_path_match("/items/7#top", declared), Some("/items/:id"));
+        assert!(path_matches_pattern("/items/7?x=1", "/items/:id"));
+        assert!(!path_matches_pattern("/items?x=1/7", "/items/:id"));
+    }
+
+    #[test]
     fn ancestors_are_the_declared_pages_matching_each_strict_prefix_shallowest_first() {
         let declared = ["/", "/docs", "/docs/:id", "/docs/:id/edit"];
         assert_eq!(
@@ -164,6 +173,7 @@ mod tests {
         assert!(ancestor_matches("/docs", &["/", "/docs"]).is_empty());
     }
 
+    // EXEC-ENDPOINT-7: a declared query name reaches the page; an undeclared key never does.
     #[test]
     fn a_pattern_declaring_query_names_matches_the_path_and_delivers_their_values() {
         let pattern = "/connect/callback?code&state";

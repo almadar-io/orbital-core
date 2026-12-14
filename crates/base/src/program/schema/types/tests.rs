@@ -223,8 +223,8 @@ fn propositions_on_real_declarations_and_on_the_transition_expectation_round_tri
         "@entity.balance",
         ["-", "@fromEntity.balance", "@payload.amount"]
     ]]);
-    let entity = json!({ "name": "Account", "fields": [{ "name": "balance", "type": "number" }], "invariants": [[">=", "@entity.balance", 0.0]] });
-    let state = json!({ "name": "active", "holds": [">=", "@entity.balance", 0.0] });
+    let entity = json!({ "name": "Account", "fields": [{ "name": "balance", "type": "number" }], "invariants": [[">=", "@entity.balance", 0]] });
+    let state = json!({ "name": "active", "holds": [">=", "@entity.balance", 0] });
     let transition =
         json!({ "from": "active", "to": "active", "event": "SPEND", "ensures": ensures });
     let expectation = json!({ "kind": "transition", "traitName": "Wallet", "from": "active", "event": "SPEND", "to": "active", "ensures": ensures, "strict": true });
@@ -1048,6 +1048,7 @@ fn color_and_illustration_tokens_round_trip() {
         density: None,
         type_scale: None,
         motion: None,
+        interaction: None,
         iconography: None,
         elevation: None,
         geometry: None,
@@ -1099,6 +1100,7 @@ fn theme_variant_color_and_illustration_are_optional_and_omitted_when_absent() {
         density: None,
         type_scale: None,
         motion: None,
+        interaction: None,
         iconography: None,
         elevation: None,
         geometry: None,
@@ -1509,3 +1511,25 @@ fn a_background_tick_counts_at_rest_only_when_it_can_run_in_the_initial_state() 
     assert!(!with_tick(tick(serde_json::json!({}))).ticks_in_background_at_rest(), "control: a plain tick");
 }
 
+
+#[test]
+fn a_trait_states_its_step_owner_by_the_step_owner_config_knob() {
+    use super::StepOwner;
+    let trait_with = |config: serde_json::Value| -> TraitDefinition {
+        let mut def = serde_json::json!({
+            "name": "T",
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [], "transitions": [] }
+        });
+        if !config.is_null() {
+            def["config"] = config;
+        }
+        from_json_value(&def).unwrap()
+    };
+    let knob = |value: &str| serde_json::json!({ "stepOwner": { "type": "string", "default": value } });
+    assert_eq!(trait_with(serde_json::Value::Null).declared_step_owner(), None);
+    assert_eq!(trait_with(knob("viewer")).declared_step_owner(), Some(StepOwner::Viewer));
+    assert_eq!(trait_with(knob("program")).declared_step_owner(), Some(StepOwner::Program));
+    assert_eq!(trait_with(knob("row")).declared_step_owner(), Some(StepOwner::Row));
+    assert_eq!(trait_with(knob("other")).declared_step_owner(), None);
+    assert_eq!(trait_with(serde_json::json!({ "stepOwner": { "type": "string" } })).declared_step_owner(), None);
+}

@@ -31,7 +31,7 @@ impl NodeLowerer {
         args: &[SExpression],
     ) -> Result<OirExpr, LowerError> {
         use orbital_core_base::persist_batch::{
-            batch_entities, classify_ops, is_op_tuple, BatchOps,
+            batch_entities, op_tuple_paths,
         };
         let ops = args.get(1).ok_or_else(|| {
             LowerError::InvalidSExpr("persist batch requires an operations argument".to_string())
@@ -48,25 +48,20 @@ impl NodeLowerer {
             }
             SExpression::Array(items.into())
         }
+        fn at_path<'a>(root: &'a mut SExpression, path: &[usize]) -> Option<&'a mut SExpression> {
+            let mut node = root;
+            for &i in path {
+                let SExpression::Array(items) = node else {
+                    return None;
+                };
+                node = items.get_mut(i)?;
+            }
+            Some(node)
+        }
         let mut ops_expr = ops.clone();
-        if let SExpression::Array(items) = &mut ops_expr {
-            match classify_ops(ops) {
-                BatchOps::Literal(_) => {
-                    let start = usize::from(items.first().and_then(|h| h.as_str()) == Some("list"));
-                    for element in items.iter_mut().skip(start) {
-                        if is_op_tuple(element) {
-                            *element = as_list(element);
-                        }
-                    }
-                }
-                BatchOps::Mapped(_) => {
-                    if let Some(SExpression::Array(lambda)) = items.get_mut(2) {
-                        if let Some(body) = lambda.last_mut() {
-                            *body = as_list(body);
-                        }
-                    }
-                }
-                BatchOps::Expression => {}
+        for path in op_tuple_paths(ops) {
+            if let Some(node) = at_path(&mut ops_expr, &path) {
+                *node = as_list(node);
             }
         }
         let ops_oir = self.resolve_owned(ops_expr)?;
@@ -327,72 +322,6 @@ impl NodeLowerer {
         Ok(OirExpr::effect(OirEffect::fetch_with_options(
             entity, filter, order_by, limit,
         )))
-    }
-
-    pub(super) fn resolve_fetch_stream_effect(
-        &self,
-        args: &[SExpression],
-    ) -> Result<OirExpr, LowerError> {
-        if args.is_empty() {
-            return Err(LowerError::InvalidSExpr(
-                "fetch-stream requires entity name".to_string(),
-            ));
-        }
-        let entity =
-            self.sexpr_as_str(&args[0], "(fetch-stream …) argument 1 — the entity name")?;
-
-        if args.len() > 1 {
-            if let SExpression::Object(obj) = &args[1] {
-                let id = if let Some(id_expr) = obj.get("id") {
-                    match id_expr {
-                        SExpression::Null => None,
-                        _ => Some(self.resolve_sexpr(id_expr)?),
-                    }
-                } else {
-                    None
-                };
-                let filter = if let Some(filter_expr) = obj.get("filter") {
-                    match filter_expr {
-                        SExpression::Null => None,
-                        _ => Some(self.resolve_sexpr(filter_expr)?),
-                    }
-                } else {
-                    None
-                };
-                let emit_cfg = self.extract_emit_config(obj)?;
-                return Ok(OirExpr::effect(OirEffect::FetchStream {
-                    entity_type: entity,
-                    id,
-                    filter,
-                    emit: emit_cfg,
-                }));
-            }
-        }
-
-        Ok(OirExpr::effect(OirEffect::FetchStream {
-            entity_type: entity,
-            id: None,
-            filter: None,
-            emit: None,
-        }))
-    }
-
-    pub(super) fn resolve_send_server_effect(
-        &self,
-        args: &[SExpression],
-    ) -> Result<OirExpr, LowerError> {
-        if args.is_empty() {
-            return Err(LowerError::InvalidSExpr(
-                "send-server requires event name".to_string(),
-            ));
-        }
-        let event = self.resolve_sexpr(&args[0])?;
-        let payload = if args.len() > 1 {
-            Some(self.resolve_sexpr(&args[1])?)
-        } else {
-            None
-        };
-        Ok(OirExpr::effect(OirEffect::SendServer { event, payload }))
     }
 
     pub(super) fn resolve_set_effect(&self, args: &[SExpression]) -> Result<OirExpr, LowerError> {

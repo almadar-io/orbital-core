@@ -15,7 +15,7 @@ fn sum_by_field_adds_that_field_of_each_row() {
     let rows = serde_json::json!([{ "amount": 10 }, { "amount": 20 }, { "amount": 30 }]);
     assert_eq!(
         eval(serde_json::json!(["array/sum", rows, "amount"])),
-        serde_json::json!(60.0)
+        serde_json::json!(60)
     );
 }
 
@@ -24,7 +24,7 @@ fn sum_by_field_counts_a_missing_or_null_field_as_nothing() {
     let rows = serde_json::json!([{ "amount": 10 }, { "other": 5 }, { "amount": null }]);
     assert_eq!(
         eval(serde_json::json!(["array/sum", rows, "amount"])),
-        serde_json::json!(10.0)
+        serde_json::json!(10)
     );
 }
 
@@ -40,7 +40,7 @@ fn sum_by_field_refuses_a_non_numeric_field() {
 fn control_sum_without_a_field_adds_the_numbers() {
     assert_eq!(
         eval(serde_json::json!(["array/sum", [1, 2, 3]])),
-        serde_json::json!(6.0)
+        serde_json::json!(6)
     );
 }
 

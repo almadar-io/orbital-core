@@ -48,6 +48,8 @@
           "from": "running",
           "to": "running",
           "event": "INIT",
+          "owner": "session",
+          "crossing": false,
           "firedArm": 0,
           "effects": []
         }
@@ -55,13 +57,9 @@
     },
     "serverLegs": [],
     "mode": "hybridClientOnly",
-    "snapshot": null,
     "alreadyDelivered": [],
     "awaiting": [],
-    "statefulLeg": null,
-    "foldSeeded": [
-      "Mover"
-    ]
+    "statefulLeg": null
   },
   {
     "orbital": "EntityRerenderOrbital",
@@ -85,7 +83,7 @@
             {
               "label": "Score",
               "type": "stat-display",
-              "value": 0.0
+              "value": 0
             }
           ],
           "event": "INIT",
@@ -98,6 +96,8 @@
           "from": "showing",
           "to": "showing",
           "event": "INIT",
+          "owner": "session",
+          "crossing": false,
           "firedArm": 0,
           "effects": []
         }
@@ -105,13 +105,9 @@
     },
     "serverLegs": [],
     "mode": "hybridClientOnly",
-    "snapshot": null,
     "alreadyDelivered": [],
     "awaiting": [],
-    "statefulLeg": null,
-    "foldSeeded": [
-      "ScoreBoard"
-    ]
+    "statefulLeg": null
   },
   {
     "orbital": "EntityRerenderOrbital",
@@ -147,6 +143,8 @@
           "from": "showing",
           "to": "showing",
           "event": "INIT",
+          "owner": "session",
+          "crossing": false,
           "firedArm": 0,
           "effects": []
         }
@@ -154,13 +152,9 @@
     },
     "serverLegs": [],
     "mode": "hybridClientOnly",
-    "snapshot": null,
     "alreadyDelivered": [],
     "awaiting": [],
-    "statefulLeg": null,
-    "foldSeeded": [
-      "Caption"
-    ]
+    "statefulLeg": null
   },
   {
     "success": true,
@@ -178,7 +172,7 @@
           "set",
           {
             "$shared::Arena": {
-              "score": 1.0
+              "score": 1
             }
           }
         ]
@@ -193,7 +187,7 @@
           {
             "label": "Score",
             "type": "stat-display",
-            "value": 1.0
+            "value": 1
           }
         ]
       }
@@ -230,7 +224,7 @@
             "set",
             {
               "$shared::Arena": {
-                "score": 2.0
+                "score": 2
               }
             }
           ]
@@ -245,7 +239,7 @@
             {
               "label": "Score",
               "type": "stat-display",
-              "value": 2.0
+              "value": 2
             }
           ]
         }

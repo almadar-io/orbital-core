@@ -32,6 +32,7 @@
 pub mod context;
 pub mod map_memo;
 pub mod operators;
+pub mod steps;
 pub mod trace;
 
 #[cfg(test)]
@@ -40,7 +41,7 @@ mod ruling_tests;
 pub use crate::evaluator::operators::arg_types::operator_signature;
 pub use crate::evaluator::operators::system::{parse_iso, IsoShape, TimeUnit, TIME_UNIT_VOCABULARY};
 pub use crate::evaluator::operators::xml::bake_list_shapes;
-pub use context::{BindingContext, BindingContextBuilder, BindingRoots, LocalName};
+pub use context::{BindingContext, BindingContextBuilder, LocalName};
 pub use operators::{
     callback_index_position, eval_expr, get_operator, raw_callback_params, EvalResult, Operator,
 };

@@ -9,6 +9,8 @@ description = "Core types and runtime for Orbital schema execution"
 [features]
 default = ["wire-drivers"]
 wire-drivers = ["orbital-core-runtime/wire-drivers"]
+# Constructors a host crate's tests need for kernel types it cannot build itself; `native` carries it so one compiled kernel serves every test.
+test-support = ["orbital-core-runtime/test-support"]
 async = ["orbital-core-base/async"]
 client-http = ["orbital-core-runtime/client-http"]
 # The kernel the native orb embeds. Every workspace crate's tests request it too, so one compiled kernel serves them all.

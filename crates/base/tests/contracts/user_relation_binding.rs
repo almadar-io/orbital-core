@@ -37,3 +37,17 @@ fn with_no_identity_entity_a_user_field_holds_the_viewer_id_as_text() {
     bind_user_relations(&mut schema);
     assert_eq!(field(&schema, "owner"), (FieldType::String, None));
 }
+
+#[test]
+fn an_atom_that_only_expects_a_named_identity_binds_to_that_name() {
+    let schema_json = json!({ "name": "Owned", "orbitals": [{ "name": "Notes",
+        "entity": { "name": "Note", "fields": [
+            { "name": "id", "type": "string" },
+            { "name": "owner", "type": "relation", "relation": { "entity": "@user" } }
+        ] },
+        "expects": [{ "kind": "identity", "name": "User" }],
+        "traits": [] }] });
+    let mut schema = parse_schema(&schema_json.to_string()).unwrap();
+    bind_user_relations(&mut schema);
+    assert_eq!(field(&schema, "owner"), (FieldType::Relation, Some(("User".to_string(), None))));
+}

@@ -3,10 +3,12 @@
 
 use super::*;
 use crate::resumable::{
-    completion_event, drive_blocking, program_call_key, CallSite, DispatchError, DispatchOutcomes,
-    IoAnswer, IoRequest,
+    completion_event, program_call_key, CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoReply,
+    IoRequest, Progress,
 };
-use orbital_core_base::os::{OsError, OsErrorKind};
+use super::viewer_dispatch::{HostWait, PostTo, ViewerDispatch};
+use orbital_core_base::failure::FailureKind;
+use orbital_core_base::os::OsError;
 
 /// A route event a completion dispatched: the event and payload that ran (the failure route when the success payload was
 /// refused), whether that is the failure route, and the outcomes of its dispatch.
@@ -27,14 +29,63 @@ impl RuntimeKernel {
         outcome: Result<Value, OsError>,
     ) -> Option<(String, Value, bool)> {
         let outcome = self.gpu_complete(key, outcome);
+        #[cfg(feature = "wire-drivers")]
+        self.tls.note_stream_message(key, &outcome);
         let failed = outcome.is_err();
         completion_event(site, key, outcome).map(|(event, payload)| (event, payload, failed))
     }
 
-    /// Dispatch a completion's route event on its row, `answer` answering the asks it makes. A success payload that breaks
-    /// its route's declared contract is refused at entry (G-CROSS-335) and the ask still ends: the failure route fires as
-    /// `{ error, kind: invalid, key }`, never nothing. A refusal raised by an emit further down the cascade is that
-    /// cascade's error, not the completion's: the route event stands.
+    /// The refusal of a late answer to an ask a dropped parked dispatch ended: it steps nothing.
+    pub(crate) fn refused_route(&self, site: &CallSite, key: &str, event: &str) -> Option<DispatchError> {
+        let terminal = site.emit.on_message.as_deref() != Some(event);
+        if !self.refuses_closed_ask(key, terminal) {
+            return None;
+        }
+        tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %site.trait_name, key, "completion:dispatch-dropped");
+        let refusal = format!("the dispatch that asked `{}` was dropped while parked: its answer is refused", program_call_key(key));
+        Some(DispatchError::Kernel(KernelError::Internal(refusal)))
+    }
+
+    /// Whether host key `key` names a deferred ask whose call a dropped parked dispatch closed: its late answer is refused
+    /// at the slot and steps nothing, as an ended session's is. A terminal answer lets the call go; a stream's message
+    /// keeps it.
+    pub(crate) fn refuses_closed_ask(&self, key: &str, terminal: bool) -> bool {
+        let calls = &self.session_lives.ask_calls;
+        if calls.closed_count() == 0 {
+            return false;
+        }
+        if terminal { calls.release(key) } else { calls.is_closed(key) }
+    }
+
+    /// The host settled `key`: no answer to its closed ask can arrive, so its refusal goes.
+    pub fn release_closed_ask(&self, key: &str) {
+        self.session_lives.ask_calls.release(key);
+    }
+
+    /// The host keys of the asks whose dispatch was dropped since the last call, whose host work the host cancels.
+    pub fn take_dropped_ask_keys(&self) -> Vec<String> {
+        self.session_lives.ask_calls.take_to_cancel()
+    }
+
+    /// The asks a dropped parked dispatch ended whose late answers are refused.
+    pub(crate) fn dropped_ask_count(&self) -> usize {
+        self.session_lives.ask_calls.closed_count()
+    }
+
+    fn to_failure_route(route: &mut RouteRun, key: &str, failure: String, error: String, kind: FailureKind) {
+        let mut fields = ValueMap::default();
+        fields.insert("error".into(), Value::string(error));
+        fields.insert("kind".into(), Value::string(kind.as_str().to_string()));
+        fields.insert("key".into(), Value::string(program_call_key(key).to_string()));
+        (route.event, route.payload, route.failed) = (failure, Value::object(fields), true);
+    }
+}
+
+impl crate::kernel::Turn<'_> {
+    /// Dispatch a completion's route event on its row, `answer` answering the asks it makes, each run driven whole. A
+    /// success payload that breaks its route's declared contract is refused at entry (G-CROSS-335) and the ask still
+    /// ends: the failure route fires as `{ error, kind: invalid, key }`, never nothing. A refusal raised by an emit further
+    /// down the cascade is that cascade's error, not the completion's: the route event stands.
     pub fn dispatch_route(
         &self,
         site: &CallSite,
@@ -44,51 +95,159 @@ impl RuntimeKernel {
         failed: bool,
         answer: &dyn Fn(&IoRequest) -> IoAnswer,
     ) -> DeliveredCompletion {
-        let run = |event: &str, payload: &Value| {
-            self.start_completion_dispatch(&site.trait_name, Some(site.entity_id.as_str()), event, payload.clone())
-            .and_then(|progress| drive_blocking(self, progress, answer))
+        if let Some(refused) = self.refused_route(site, key, &event) {
+            return DeliveredCompletion { event, payload, failed, result: Err(refused) };
+        }
+        let mut route = self.begin_route(site, event, payload, failed);
+        loop {
+            let result = self.post_route(site, &route, answer);
+            if let RouteEnd::Done(result) = self.finish_route(site, key, &mut route, result) {
+                let RouteRun { event, payload, failed, .. } = route;
+                return DeliveredCompletion { event, payload, failed, result };
+            }
+        }
+    }
+
+    /// A host's run of `route`'s event, posted as its row's process's message (EXEC-CONC-1): its asks parked on the host and
+    /// answered by `answer`, the poster draining until the run ends.
+    fn post_route(&self, site: &CallSite, route: &RouteRun, answer: &dyn Fn(&IoRequest) -> IoAnswer) -> Result<DispatchOutcomes, DispatchError> {
+        let kernel = self.kernel();
+        // G-CROSS-1073: a browser-run trait's completion, landing in the program session for a viewer, steps in that viewer's session.
+        let viewer = self.thread_asker().filter(|asker| self.thread_session().is_none() && kernel.browser_runs(&site.trait_name) && !kernel.session_ended(asker));
+        let program_step = viewer.is_none() && self.route_program_step(site);
+        let (start_site, event, payload) = (site.clone(), route.event.clone(), route.payload.clone());
+        let start: crate::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_route_as(&start_site, &event, payload, program_step));
+        let dispatch = ViewerDispatch::new(viewer.as_deref().map(str::to_string), None, start).naming(&site.trait_name, &route.event).addressed_to(&site.trait_name, &site.entity_id);
+        match viewer {
+            Some(viewer) => kernel.host_turn(Some(&viewer)).post_answered(dispatch, answer),
+            None => self.post_answered(dispatch, answer),
+        }
+    }
+
+    /// Post `dispatch` as [`PostTo::Viewer`] posts it, the host's asks answered by `answer` as each parks, until its reply
+    /// lands (the embedded server's drive, for a poster that answers in place). Nothing runnable while the reply is out is a
+    /// wait on itself, refused.
+    pub(crate) fn post_answered(&self, dispatch: ViewerDispatch, answer: &dyn Fn(&IoRequest) -> IoAnswer) -> Result<DispatchOutcomes, DispatchError> {
+        let kernel = self.kernel();
+        kernel.answer_calls_by_host();
+        let Some(token) = kernel.host_token() else {
+            return Err(KernelError::Internal("a dispatch was posted to a kernel with no host runner to park its host asks under".to_string()).into());
         };
-        let (mut event, mut payload, mut failed) = (event, payload, failed);
-        let failure_route = site.emit.failure.clone().filter(|failure| {
-            site.emit.success.as_deref() == Some(event.as_str()) && *failure != event
-        });
-        let before = failure_route.as_ref().map(|_| {
+        let reply = self.post_dispatch(dispatch.asked_by_host(token), PostTo::Viewer);
+        loop {
+            match kernel.wait_posted(token, &reply, &[]) {
+                HostWait::Replied => return reply.wait(),
+                HostWait::Idle => return Err(KernelError::SelfWait("the dispatch can never be answered: nothing is runnable on the calling-thread scheduler and it did not ask the host, so its caller would wait on itself (EXEC-CONC-2)".to_string()).into()),
+                HostWait::Asking(asked) => {
+                    let _off = crate::kernel::scheduler::TurnBudget::off();
+                    let replies = kernel.posted_requests(asked).iter().map(|pending| IoReply { id: pending.id, answer: answer(&pending.request) }).collect();
+                    kernel.answer_posted(asked, replies);
+                }
+            }
+        }
+    }
+
+    /// A completion's route about to run `event` (P-058 L3): the site instance is kept first when a failure route may undo
+    /// the run.
+    pub(crate) fn begin_route(&self, site: &CallSite, event: String, payload: Value, failed: bool) -> RouteRun {
+        let undoable = site.emit.failure.as_ref().is_some_and(|failure| site.emit.success.as_deref() == Some(event.as_str()) && *failure != event);
+        let before = undoable.then(|| {
             let mut snapshot = self.snapshot_trait(&site.trait_name, Some(site.entity_id.as_str()));
             if snapshot.state.is_empty() {
                 snapshot.state = self.get_initial_state(&site.trait_name).unwrap_or_default();
             }
             snapshot
         });
-        let mut result = run(&event, &payload);
-        if let Err(DispatchError::Kernel(KernelError::PayloadInvalid(refusal))) = &result {
+        RouteRun { event, payload, failed, phase: RoutePhase::First { before, left: None, superseded: false } }
+    }
+
+    /// Start the run of `route`'s event on its site's row.
+    pub(crate) fn start_route(&self, site: &CallSite, route: &RouteRun) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.start_route_as(site, &route.event, route.payload.clone(), self.route_program_step(site))
+    }
+
+    // EXEC-FIELD-3: routed to a program-wide (`boot`) trait it is the program's own step whoever asked; `@user` stays the asker.
+    // EXEC-DIST-9 (G-ORBITAL-CORE-236): the completion of a viewer's own step on that trait stays that viewer's step, on the
+    // instance the step wrote, so only a completion in the program session is the program's.
+    fn route_program_step(&self, site: &CallSite) -> bool {
+        self.program_step() || (self.thread_session().is_none() && !self.effect_executor.environment().is_client() && self.program_wide(&site.trait_name))
+    }
+
+    fn start_route_as(&self, site: &CallSite, event: &str, payload: Value, program_step: bool) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.start_dispatch_as(&site.trait_name, Some(site.entity_id.as_str()), event, payload, None, None, program_step)
+    }
+
+    /// The route's run parked or yielded: the site instance as the run left it is kept, when it may be undone.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn route_parked(&self, site: &CallSite, route: &mut RouteRun) {
+        if let RoutePhase::First { before: Some(_), left, .. } = &mut route.phase {
+            *left = Some(self.snapshot_trait(&site.trait_name, Some(site.entity_id.as_str())));
+        }
+    }
+
+    /// The route's run goes on: a site instance another step moved since its park is no longer the run's to undo.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn route_resumed(&self, site: &CallSite, route: &mut RouteRun) {
+        let RoutePhase::First { left, superseded, .. } = &mut route.phase else { return };
+        let Some(left) = left.take() else { return };
+        let now = self.snapshot_trait(&site.trait_name, Some(site.entity_id.as_str()));
+        if now.state != left.state || now.entity != left.entity {
+            *superseded = true;
+            tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %site.trait_name, row = %site.entity_id, event = %route.event, "completion: the site instance was stepped while its route was parked");
+        }
+    }
+
+    /// A run of `route` ended with `result`: a refused success payload, or a success step whose own effect threw, goes on to
+    /// the failure route; anything else is the route's end.
+    pub(crate) fn finish_route(&self, site: &CallSite, key: &str, route: &mut RouteRun, result: Result<DispatchOutcomes, DispatchError>) -> RouteEnd {
+        let RoutePhase::First { before, superseded, .. } = std::mem::replace(&mut route.phase, RoutePhase::Failure) else {
+            return RouteEnd::Done(result);
+        };
+        let failure = site.emit.failure.clone().filter(|failure| site.emit.success.as_deref() == Some(route.event.as_str()) && *failure != route.event);
+        let refused = match &result {
+            Err(DispatchError::Kernel(KernelError::PayloadInvalid(refusal))) => Some(refusal.to_string()),
+            _ => None,
+        };
+        if let Some(refusal) = refused {
             // A refused success completion reaches the asker's failure route, whether its own payload or a payload its
             // cascade emits broke a declared contract: the asker always hears an answer (owner 2026-11-12, G-CROSS-581).
-            let failure = site.emit.failure.clone().filter(|failure| {
-                site.emit.success.as_deref() == Some(event.as_str()) && *failure != event
-            });
+            let error = format!("{} was refused: {refusal}", route.event);
+            let Some(failure) = failure else {
+                // No failure route is declared: the ask ends in the named failure (`kind: invalid`, what a route's
+                // `kind` would say) handed to whoever drives the completion, never a warning and a quiet end.
+                tracing::error!(
+                    target: orbital_core_base::logging::ns::RUNTIME_KERNEL,
+                    trait_name = %site.trait_name, event = %route.event, key = program_call_key(key), kind = FailureKind::Invalid.as_str(),
+                    "{error}; the asker declares no failure route",
+                );
+                return RouteEnd::Done(Err(DispatchError::Kernel(KernelError::PayloadInvalid(error))));
+            };
             tracing::warn!(
                 target: orbital_core_base::logging::ns::RUNTIME_KERNEL,
-                trait_name = %site.trait_name, event = %event, refusal = %refusal, routed_to_failure = failure.is_some(),
+                trait_name = %site.trait_name, event = %route.event, refusal = %refusal, routed_to_failure = true,
                 "a completion payload broke its route's declared contract",
             );
-            if let Some(failure) = failure {
-                let mut fields = ValueMap::default();
-                fields.insert(
-                    "error".into(),
-                    Value::string(format!("{event} was refused: {refusal}")),
-                );
-                fields.insert(
-                    "kind".into(),
-                    Value::string(OsErrorKind::Invalid.as_str().to_string()),
-                );
-                fields.insert(
-                    "key".into(),
-                    Value::string(program_call_key(key).to_string()),
-                );
-                (event, payload, failed) = (failure, Value::object(fields), true);
-                result = run(&event, &payload);
+            RuntimeKernel::to_failure_route(route, key, failure, error, FailureKind::Invalid);
+            return RouteEnd::Again;
+        }
+        if let Err(error) = &result {
+            // Any other end of a success route's run reaches the asker too, as the named end it is (EXEC-CALL-1): a crash
+            // is `crashed`, never a warn line the waiting asker cannot hear.
+            let kind = error.failure_kind();
+            tracing::warn!(
+                target: orbital_core_base::logging::ns::RUNTIME_KERNEL,
+                trait_name = %site.trait_name, event = %route.event, error = %error, kind = kind.as_str(), routed_to_failure = failure.is_some(),
+                "a completion's success route ended in an error",
+            );
+            let Some(failure) = failure else { return RouteEnd::Done(result) };
+            let text = format!("{} failed: {error}", route.event);
+            if let (Some(before), false) = (before, superseded) {
+                self.restore_trait(&site.trait_name, Some(site.entity_id.as_str()), before);
             }
-        } else if let (Ok(outcomes), Some(failure), Some(before)) = (&result, failure_route, before) {
+            RuntimeKernel::to_failure_route(route, key, failure, text, kind);
+            return RouteEnd::Again;
+        }
+        if let (Ok(outcomes), Some(failure), Some(before)) = (&result, failure, before) {
             // A success step whose own effect threw (EXEC-STEP-7) is undone and the asker hears its failure route from
             // the state it waited in (owner 2026-11-12, G-STD-360); writes already handed to a store stand.
             let thrown = outcomes
@@ -98,25 +257,124 @@ impl RuntimeKernel {
                 .find(|er| super::completion::is_thrown_failure(er))
                 .map(|er| er.error.clone().unwrap_or_default());
             if let Some(error) = thrown {
-                tracing::warn!(
-                    target: orbital_core_base::logging::ns::RUNTIME_KERNEL,
-                    trait_name = %site.trait_name, event = %event, error = %error,
-                    "a completion's success step failed; undone and routed to its failure route",
-                );
-                self.restore_trait(&site.trait_name, Some(site.entity_id.as_str()), before);
-                let mut fields = ValueMap::default();
-                fields.insert("error".into(), Value::string(format!("{event} failed: {error}")));
-                fields.insert("kind".into(), Value::string(OsErrorKind::Invalid.as_str().to_string()));
-                fields.insert("key".into(), Value::string(program_call_key(key).to_string()));
-                (event, payload, failed) = (failure, Value::object(fields), true);
-                result = run(&event, &payload);
+                if superseded {
+                    // Another step moved the instance while the route was parked: undoing would erase that step.
+                    tracing::warn!(
+                        target: orbital_core_base::logging::ns::RUNTIME_KERNEL,
+                        trait_name = %site.trait_name, event = %route.event, error = %error,
+                        "a completion's success step failed after its instance was stepped by another while it was parked; not undone, routed to its failure route",
+                    );
+                } else {
+                    tracing::warn!(
+                        target: orbital_core_base::logging::ns::RUNTIME_KERNEL,
+                        trait_name = %site.trait_name, event = %route.event, error = %error,
+                        "a completion's success step failed; undone and routed to its failure route",
+                    );
+                    self.restore_trait(&site.trait_name, Some(site.entity_id.as_str()), before);
+                }
+                let error = format!("{} failed: {error}", route.event);
+                RuntimeKernel::to_failure_route(route, key, failure, error, FailureKind::Invalid);
+                return RouteEnd::Again;
             }
         }
-        DeliveredCompletion {
-            event,
-            payload,
-            failed,
-            result,
+        RouteEnd::Done(result)
+    }
+}
+
+/// Which run of a completion's route is in flight (P-058 L3).
+enum RoutePhase {
+    /// The success route's run, which a failure route may undo: the site instance before it, the instance as the run left
+    /// it at its latest park or yield, and whether another step moved the instance while the run was parked.
+    First { before: Option<TraitSnapshot>, #[cfg_attr(target_arch = "wasm32", allow(dead_code))] left: Option<TraitSnapshot>, superseded: bool },
+    Failure,
+}
+
+/// A completion's route across its runs and their turns: the event and payload of the run in flight and whether it is
+/// the failure route.
+pub(crate) struct RouteRun {
+    pub(crate) event: String,
+    pub(crate) payload: Value,
+    pub(crate) failed: bool,
+    phase: RoutePhase,
+}
+
+/// What a run of a route came to.
+pub(crate) enum RouteEnd {
+    Done(Result<DispatchOutcomes, DispatchError>),
+    /// The route goes on to its failure route, to be started.
+    Again,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity_source::InMemoryEntityCache;
+    use crate::resumable::CallRoutes;
+    use orbital_core_base::json_value::from_json_value;
+    use orbital_core_base::schema::types::OrbitalSchema;
+
+    fn asker_kernel() -> Arc<RuntimeKernel> {
+        let schema: OrbitalSchema = from_json_value(&serde_json::json!({
+            "name": "App",
+            "typeContractVersion": 1, "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Asker", "linkedEntity": "Note", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "done" }, { "name": "failed" }],
+                    "events": [
+                        { "key": "DONE", "name": "Done", "payloadSchema": [{ "name": "n", "type": "number" }] },
+                        { "key": "FAILED", "name": "Failed", "payloadSchema": [{ "name": "error", "type": "string" }, { "name": "kind", "type": "string" }, { "name": "key", "type": "string" }] }
+                    ],
+                    "transitions": [
+                        { "from": "idle", "to": "done", "event": "DONE" },
+                        { "from": "idle", "to": "failed", "event": "FAILED" }
+                    ]
+                } }]
+            }]
+        }))
+        .unwrap();
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        kernel.register_schema(schema).unwrap();
+        kernel
+    }
+
+    fn site(failure: Option<&str>) -> CallSite {
+        CallSite {
+            orbital: None,
+            trait_name: "Asker".to_string(),
+            follow_on: false,
+            entity_id: crate::process_result::RUNTIME_SINGLETON.to_string(),
+            emit: CallRoutes { success: Some("DONE".to_string()), failure: failure.map(str::to_string), ..CallRoutes::default() },
         }
+    }
+
+    fn row_asks(request: &IoRequest) -> IoAnswer {
+        match request {
+            IoRequest::ReadRow { .. } => IoAnswer::Row(Ok(Value::Null)),
+            other => panic!("the completion asks only for its row, got {other:?}"),
+        }
+    }
+
+    fn refused_payload() -> Value {
+        from_json_value(&serde_json::json!({ "n": "one" })).unwrap()
+    }
+
+    #[test]
+    fn a_refused_success_payload_with_no_failure_route_ends_the_ask_in_a_named_invalid_failure() {
+        let kernel = asker_kernel();
+        let delivered = kernel.program_turn().dispatch_route(&site(None), "k1", "DONE".to_string(), refused_payload(), false, &row_asks);
+        let Err(error) = delivered.result else { panic!("the refusal ends the ask in an error") };
+        assert!(error.to_string().starts_with("DONE was refused:"), "{error}");
+        assert_eq!(error.failure_kind(), FailureKind::Invalid);
+        assert!(!delivered.failed, "no failure route ran");
+    }
+
+    #[test]
+    fn control_a_refused_success_payload_with_a_declared_failure_route_fires_that_route() {
+        let kernel = asker_kernel();
+        let delivered = kernel.program_turn().dispatch_route(&site(Some("FAILED")), "k1", "DONE".to_string(), refused_payload(), false, &row_asks);
+        assert_eq!((delivered.event.as_str(), delivered.failed), ("FAILED", true));
+        assert!(delivered.result.is_ok(), "{:?}", delivered.result.as_ref().err());
+        assert_eq!(delivered.payload.get_path("kind").and_then(Value::as_str), Some("invalid"));
     }
 }

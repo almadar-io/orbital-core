@@ -119,6 +119,7 @@ impl StrictOperator for PathAstarOp {
         g_score.insert(key(start), 0);
 
         while !open.is_empty() {
+            crate::evaluator::steps::charge(open.len() as u64)?;
             // Pick lowest f, then lowest h, then earliest insertion.
             let mut best = 0usize;
             for i in 1..open.len() {
@@ -203,6 +204,7 @@ impl StrictOperator for PathReachableOp {
 
         let mut idx = 0;
         while idx < frontier.len() {
+            crate::evaluator::steps::step()?;
             let (cell, dist) = frontier[idx];
             idx += 1;
             if dist >= steps {

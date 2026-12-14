@@ -82,6 +82,7 @@ fn tickets_schema() -> OrbitalSchema {
             "name": "Main",
             "entity": {
                 "name": "Ticket", "persistence": "persistent",
+                "access_waivers": { "read": "a layout fixture: no viewer scopes its rows" },
                 "fields": [
                     { "name": "id", "type": "string" },
                     { "name": "status", "type": "string" },
@@ -317,7 +318,7 @@ fn progress_awaits_with_an_unboxed_continuation_and_resumes_by_value() {
     let store = InMemoryEntityCache::new();
     let mut progress: Progress<DispatchOutcomes> = server
         .kernel()
-        .start_dispatch("Notes", None, "SAVE", Value::Null, None, None)
+        .program_turn().start_dispatch("Notes", None, "SAVE", Value::Null, None, None)
         .unwrap();
     let mut awaits = 0;
     let outcomes = loop {
@@ -371,7 +372,7 @@ fn resolve_progress_awaits_with_an_unboxed_continuation_and_resumes_by_value() {
     let store = tickets_store();
     let mut progress: ResolveProgress = server
         .kernel()
-        .start_resolve_rows(&tickets_ref(), None)
+        .program_turn().start_resolve_rows(&tickets_ref(), None)
         .unwrap();
     let mut awaits = 0;
     let page: RowPage = loop {
@@ -383,9 +384,14 @@ fn resolve_progress_awaits_with_an_unboxed_continuation_and_resumes_by_value() {
             } => {
                 awaits += 1;
                 assert!(awaits < 8, "the resolve does not settle");
+                if requests.is_empty() {
+                    let (landed, wait) = std::sync::mpsc::channel();
+                    continuation.when_reply_ready(Box::new(move || { let _ = landed.send(()); }));
+                    wait.recv().unwrap();
+                }
                 progress = server
                     .kernel()
-                    .resume_resolve_rows(continuation, replies(&store, &requests))
+                    .program_turn().resume_resolve_rows(continuation, replies(&store, &requests))
                     .unwrap();
             }
         }
@@ -545,9 +551,10 @@ fn public_layouts_do_not_grow_past_their_measured_native_size() {
     // 424: plus `FrameDelta.identity` (`Option<FrameIdentity>`, 16 bytes, the client identity mirror, EXEC-IDENTITY-4).
     // 448: a route mount names its route (`EventRequest.route`, EXEC-SEED-7).
     // 496: a request names the orbitals it releases and its crumb (`EventRequest.unmount`, `EventRequest.crumb`).
-    // 520: +24, the seed names the viewer whose session it steps in (`SeedRun.for_asker`, an `Arc<str>` where a flag was; EXEC-DIST-9, G-CROSS-996).
-    assert_eq!(size_of::<ServerProgress>(), 520, "ServerProgress");
-    assert_eq!(size_of::<ServerProgressWire>(), 520, "ServerProgressWire");
+    // 504: a frame delta names its record's epoch (`FrameDelta.epoch`, one box, sent only to frame protocol 2; K5).
+    // 528: plus `FrameDelta.locale` (`Option<FrameLocale>`, 24 bytes, the session's bound locale, G-CROSS-941).
+    assert_eq!(size_of::<ServerProgress>(), 528, "ServerProgress");
+    assert_eq!(size_of::<ServerProgressWire>(), 528, "ServerProgressWire");
     // 704: a dispatch continuation keeps the rows the host has answered for it (`ReadCache`, one `Arc`: a row is asked
     // once) (its viewer, one `Arc`, is gone: `@user` is the session's bound identity, EXEC-IDENTITY-1). 712: plus the
     // transition its suspended step committed (one `Box`, G-CROSS-259). 720: plus the store ask it is parked on and its
@@ -563,12 +570,22 @@ fn public_layouts_do_not_grow_past_their_measured_native_size() {
     // 960: +40, re-pinned 2026-11-21 on the owner ruling (all-tests checkpoint), not attributed (G-ORBITAL-CORE-225).
     // 968: +8, the run's boxed asker deliveries, re-pinned 2026-11-25 on the owner ruling (G-ORBITAL-CORE-240).
     // 976: +8, the continuation's owner kernel (EXEC-CONC-10, P-057 Phase 4, owner-approved 2026-11-28).
-    // 1008: +32, the seed's viewer (`SeedRun.for_asker`) and the viewer a delivery works for (`CascadeItem.asker`), EXEC-DIST-9,
-    // G-CROSS-996 (owner ruling 2026-12-04); the split between the two fields was not bisected.
-    assert_eq!(size_of::<Progress<DispatchOutcomes>>(), 1008, "Progress");
+    // 984: +8, the run's boxed context (the session and asker it was started for, EXEC-DIST-9, P-058 Phase 1; re-pinned in
+    // the orb-erlang worktree 2026-11-30, for the owner to confirm).
+    // 976: -8, a store leg holds its call by reference and no longer the flag that a child waited (P-058 Phase 3).
+    // 984: +8, the continuation's boxed socket leg (a TLS operation is a call to its connection, P-058 Phase 4).
+    // 968: -16, the continuation holds no kernel lane (an `Option<LaneHold>`; the lane is gone, S9, owner 2026-12-02) and
+    // marks a yield with one bool beside `asks_open`; not yet re-measured.
+    // 984: measured 2026-12-05 (G-ORBITAL-CORE-332). The -16 above was never measured; W19b had grown it to 1408 by
+    // holding the run context inline (re-boxed) and two 112-byte process holds inline (now boxed: most parks hold none).
+    // 984 held 2026-12-06: the seed's asker (`for_asker: Option<Arc<str>>`) and the scopes' owed drops grew it to 1000;
+    // a tick seed's two names are `Box<str>` now (set once, never grown), measured back to 984.
+    // 992 (2026-12-10, main merge): the emit scope carries `own` (the emitter steps its own instance), 8 bytes with padding.
+    assert_eq!(size_of::<Progress<DispatchOutcomes>>(), 992, "Progress");
     // 496: a `RowQuery` carries its `nearest` selection (EXEC-FETCH-2) behind a box, 8 bytes; inline it was 56 (544).
     // 384: `Value` is 16 bytes (the lambda behind one `Arc`, P-017 K1), so the rows it holds shrink.
-    assert_eq!(size_of::<ResolveProgress>(), 384, "ResolveProgress");
+    // 392 (2026-12-05): the service read the kernel runs for a host (`ServiceRead`, boxed) rides the continuation.
+    assert_eq!(size_of::<ResolveProgress>(), 392, "ResolveProgress");
     // 568: plus the entity's `@invariant` propositions (`Option<Vec<SExpression>>`, 24 bytes, G-ORB-384).
     // 592: plus the entity's `store` driver binding (`Option<String>`, 24 bytes, EXEC-STORE-4). 768: `SExpression` is
     // 72 bytes because its object variant holds an `IndexMap` inline (entries 24 + index table 32 + hasher 16); every

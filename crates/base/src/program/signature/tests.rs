@@ -1403,7 +1403,8 @@ fn a_dotted_key_reads_through_a_declared_name_between_its_segments() {
     };
     assert_eq!(
         read(&[("D", density.clone())], "density.h"),
-        Ok(Some(OirType::String))
+        Ok(Some(OirType::optional(OirType::String))),
+        "read through the optional `density`, the field is maybe missing"
     );
     assert!(
         matches!(read(&[("D", density)], "density.zzz"), Err(Mismatch::NoField { .. }) | Ok(None)),
@@ -3777,4 +3778,62 @@ fn a_file_value_reads_its_declared_fields_and_refuses_others() {
     assert_eq!(at("file.sizeBytes"), Some(OirType::Number));
     assert!(matches!(walk_path(&record, "file.nope"), Path::Missing), "control: a field the file shape does not declare");
     assert!(matches!(walk_path(&record, "file.url.x"), Path::Impossible), "control: past a scalar");
+}
+
+fn bounded(min: u32, max: u32, effect: bool) -> EmbeddedOperator {
+    from_json_value(&json!({
+        "category": "std-os",
+        "minArity": min,
+        "maxArity": max,
+        "params": [],
+        "returnType": "boolean",
+        "hasSideEffects": effect,
+    }))
+    .unwrap()
+}
+
+fn operands(items: serde_json::Value) -> Vec<SExpression> {
+    from_json_value::<SExpression>(&items).unwrap().as_array().unwrap().to_vec()
+}
+
+#[test]
+fn an_effects_trailing_options_record_is_never_an_operand() {
+    let effect = bounded(1, 2, true);
+    let effect = Signature::of(&effect);
+    assert_eq!(effect.arity_breach(&operands(json!(["a", "b", { "emit": {} }]))), None, "the record is no third operand");
+    assert_eq!(effect.arity_breach(&operands(json!(["a", "b", "c"]))), Some(2), "control: a third value operand breaks the most");
+    assert_eq!(effect.arity_breach(&operands(json!(["a", "b", "c", { "emit": {} }]))), Some(2), "control: the record does not hide a value operand");
+    assert_eq!(effect.arity_breach(&operands(json!([{ "emit": {} }]))), None, "the record still counts toward the least");
+    assert_eq!(effect.arity_breach(&operands(json!([]))), Some(1));
+    let pure = bounded(1, 2, false);
+    assert_eq!(Signature::of(&pure).arity_breach(&operands(json!(["a", "b", { "k": 1 }]))), Some(2), "control: a pure operator counts every operand");
+}
+
+#[test]
+fn a_declared_literal_union_fits_an_operator_union_when_each_literal_fits_a_member() {
+    let anchor = json!({ "kind": "union", "of": [{ "kind": "literal", "value": "cwd" }, { "kind": "literal", "value": "exe-dir" }, { "kind": "object", "fields": { "env": "string" } }] });
+    let sig_op = op(json!([p("anchor", anchor)]), json!("void"), None);
+    let sig = Signature::of(&sig_op);
+    let declared = |text: &str| ty(OirType::Enum { name: text.into() });
+    assert!(sig.bind(&mut CallBindings::new(), 0, &declared("\"cwd\" | \"exe-dir\""), Mode::Proof).is_ok());
+    assert!(sig.bind(&mut CallBindings::new(), 0, &declared("\"cwd\" | \"home\""), Mode::Proof).is_err(), "control: a literal no member takes is refused");
+}
+
+#[test]
+fn an_operator_path_through_an_optional_owner_is_absent_at_every_depth() {
+    let inner = struct_of(&[("name", OirType::String)]);
+    let owner = struct_of(&[("owner", OirType::optional(inner.clone()))]);
+    let Path::Found(found) = walk_path_in(&owner, "owner.name", true, &|_| None) else {
+        panic!("the path resolves");
+    };
+    assert_eq!(found, OirType::optional(OirType::String), "a required field below an optional owner is absent when the owner is");
+    let Path::Found(found) = walk_path(&owner, "owner.name") else {
+        panic!("the path resolves");
+    };
+    assert_eq!(found, OirType::String, "control: a binding path keeps the value type; presence checks own its absence");
+    let present = struct_of(&[("owner", inner)]);
+    let Path::Found(found) = walk_path_in(&present, "owner.name", true, &|_| None) else {
+        panic!("the path resolves");
+    };
+    assert_eq!(found, OirType::String, "control: a present owner keeps the field required");
 }

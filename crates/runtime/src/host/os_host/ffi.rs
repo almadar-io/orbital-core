@@ -62,7 +62,7 @@ pub(super) fn answer(op: OsOp, args: &[Value], _key: Option<&str>, _site: Option
 }
 
 /// `ffi/call` under a completion route: the grant is checked now and the foreign call runs on a thread of its own, so
-/// a call that blocks holds the thread and not the lane.
+/// a call that blocks holds the thread and not its process.
 pub(super) fn later(op: OsOp, args: &[Value], key: &str, site: &CallSite, host: &OsHost<'_>) -> Result<(), OsError> {
     #[cfg(feature = "ffi")]
     {
@@ -145,7 +145,7 @@ mod imp {
     }
 
     impl Cell {
-        fn arg(&self) -> Arg {
+        fn arg(&self) -> Arg<'_> {
             match self {
                 Cell::I8(v) => Arg::new(v),
                 Cell::I16(v) => Arg::new(v),
@@ -311,10 +311,9 @@ mod tests {
 
     fn call(grants: &OsGrants, library: &str, symbol: &str, signature: &str, args: Vec<Value>) -> Result<Value, OsError> {
         let handles = OsHandles::default();
-        let on_event = |_: Option<&CallSite>, _: Value| {};
         let ask = vec![Value::string(library.to_string()), Value::string(symbol.to_string()), Value::string(signature.to_string()), Value::array(args)];
         let request = IoRequest::Os { op: OsOp::FfiCall, args: ask, key: None, site: None, principal: None, orbital: None };
-        match answer_os(Some(&OsHost { grants, handles: &handles, on_event: &on_event, secrets: None }), &request) {
+        match answer_os(Some(&OsHost { grants, handles: &handles, secrets: None }), &request) {
             IoAnswer::Os(answer) => answer.map(Secret::into_inner),
             other => panic!("{other:?}"),
         }

@@ -68,7 +68,7 @@ declared_by_hand!(
 declared_by_hand!(
     DispatchMode,
     "DispatchMode",
-    "\"persistedAwaited\" | \"hybridClientOnly\" | \"runtimeOptimistic\""
+    "\"persistedAwaited\" | \"hybridClientOnly\""
 );
 declared_by_hand!(
     ResolvedTheme,

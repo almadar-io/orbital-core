@@ -545,10 +545,24 @@ pub struct OsGrants {
     #[serde(skip_serializing_if = "AnchoredGrants::is_empty")]
     #[cfg_attr(feature = "ts-export", ts(as = "Option<AnchoredGrants>"))]
     pub anchored: AnchoredGrants,
+    /// What `os/` calls need that sit behind a transition guard reading `@config`, stamped by the inline phase before
+    /// it folds the knobs to their defaults: under some knob value those calls run, so the entries that cover them
+    /// are used even when the folded guard looks statically false. It never makes an entry required.
+    #[serde(default, rename = "configGated", skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "ts-export", ts(skip))]
+    pub config_gated: Vec<ConfigGatedUse>,
+}
+
+/// One need reached only behind a guard that reads `@config` knobs, with the knobs it names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigGatedUse {
+    pub need: OsRequirement,
+    pub knobs: Vec<String>,
 }
 
 mod matching;
 mod anchors;
+mod config_env;
 mod entries;
 mod ffi;
 mod gpu;
@@ -560,10 +574,11 @@ mod table;
 pub use table::OsGrantTable;
 pub use gpu::{gpu_target, GpuGrant, GpuKind, GpuTarget};
 pub use ffi::{parse_ffi_signature, FfiGrant, FfiRet, FfiSignature, FfiType, FFI_MAX_PARAMS};
-pub use static_check::{os_grant_findings, prune_composed_unused_grants, OsGrantFinding, OsGrantFindingCode, OsGrantPass, OsGrantVia, OsGrantsReport};
+pub use static_check::{config_gated_uses, config_guard_knobs, config_guarded_transitions, os_grant_findings, prune_composed_unused_grants, OsGrantFinding, OsGrantFindingCode, OsGrantPass, OsGrantVia, OsGrantsReport};
 use matching::*;
-pub use matching::{covers, narrow, narrow_program_grants, union};
+pub use matching::{covers, narrow, narrow_egress, narrow_program_egress, narrow_program_grants, union};
 use anchors::*;
+pub use config_env::{config_env_findings, is_env_value, resolve_config_env, ConfigEnvFinding, CONFIG_ENV_KEY, CONFIG_ENV_UNGRANTED, CONFIG_ENV_UNRESOLVED, CONFIG_ENV_UNSET};
 pub use anchors::{AnchoredPath, EntryProblem, EnvSnapshot, GrantAtom, OsAnchors};
 #[cfg(feature = "std")]
 pub use anchors::ToolPaths;

@@ -126,8 +126,7 @@ pub fn credential_slots(scheme: &str) -> &'static [&'static str] {
     }
 }
 
-/// The credential keys of an OAuth client object: the `client` / `clients.<name>` of an `oauth-client` auth and the
-/// client operand of `oauth-authorize`.
+/// The credential keys of an OAuth client object: the `client` / `clients.<name>` of an `oauth-client` auth.
 pub const OAUTH_CLIENT_SLOTS: &[&str] = &["clientId", "clientSecret"];
 
 /// The fields of a `credential-connect` request that name a credential: every one the request carries must be a secret
@@ -245,18 +244,6 @@ fn http_request(items: &[Value]) -> Option<&Map<String, Value>> {
 
 fn check_expr(expr: &Value, secrets: &[&str], path: &str, out: &mut Vec<SecretFlowViolation>) {
     each_http_call(expr, &mut |items| check_credential_slots(items, secrets, path, out));
-    each_call(expr, "oauth-authorize", &mut |items| {
-        let mut slots = Vec::new();
-        if let Some(client) = authorize_client(items) {
-            push_client_slots("oauth-authorize", client, &mut slots);
-        }
-        for (slot, value) in slots {
-            let is_secret_knob = slot_credential(value).and_then(config_knob).is_some_and(|knob| secrets.contains(&knob));
-            if !is_secret_knob {
-                out.push(SecretFlowViolation::CredentialNotSecret { path: path.to_string(), slot });
-            }
-        }
-    });
     each_call(expr, "credential-connect", &mut |items| {
         let Some(Value::Object(request)) = items.get(1) else {
             out.push(SecretFlowViolation::CredentialNotSecret {
@@ -388,11 +375,6 @@ fn each_call<'a>(expr: &'a Value, head: &str, visit: &mut dyn FnMut(&'a [Value])
     }
 }
 
-/// The client object of an `oauth-authorize` call form.
-fn authorize_client(items: &[Value]) -> Option<&Map<String, Value>> {
-    items.get(1).and_then(Value::as_object)
-}
-
 fn push_client_slots<'a>(prefix: &str, client: &'a Map<String, Value>, out: &mut Vec<(String, &'a Value)>) {
     for slot in OAUTH_CLIENT_SLOTS {
         if let Some(value) = client.get(*slot) {
@@ -472,7 +454,7 @@ fn credential_slot_values(items: &[Value]) -> Vec<(String, &Value)> {
 }
 
 /// The credential slot of every `credential-status` and `credential-forget`, the credential operand of every operator in
-/// [`CREDENTIAL_OPERATORS`], every `os/send` credential segment, `credential-connect` and `oauth-authorize` in `expr`,
+/// [`CREDENTIAL_OPERATORS`], every `os/send` credential segment, `credential-connect` in `expr`,
 /// as written, named by slot. Nothing here reads an `http` call.
 fn effect_credential_slots(expr: &Value) -> Vec<(String, &Value)> {
     let mut out = Vec::new();
@@ -488,17 +470,11 @@ fn effect_credential_slots(expr: &Value) -> Vec<(String, &Value)> {
             );
         }
     });
-    each_call(expr, "oauth-authorize", &mut |items| {
-        if let Some(client) = authorize_client(items) {
-            push_client_slots("oauth-authorize", client, &mut out);
-        }
-    });
     out
 }
 
 /// Every credential slot `expr` names, as written and named by slot: the `os/send` credential segments, the credential
-/// operands of [`CREDENTIAL_OPERATORS`], `credential-status`, `credential-forget`, `credential-connect` and
-/// `oauth-authorize`. The sandbox manifest and the credential declarations derive from this one walk; an `http` call
+/// operands of [`CREDENTIAL_OPERATORS`], `credential-status`, `credential-forget` and `credential-connect`. The sandbox manifest and the credential declarations derive from this one walk; an `http` call
 /// is not a credential source.
 pub fn credential_slots_in(expr: &Value) -> Vec<(String, &Value)> {
     effect_credential_slots(expr)
@@ -784,11 +760,9 @@ fn scan_reads(expr: &Value, secrets: &[&str], path: &str, out: &mut Vec<SecretFl
             let credential = credential_effect(items).is_some();
             let slot_index = credential_operand_index(items);
             let segments = os_send_segments(items).is_some();
-            let authorize = items.first().and_then(Value::as_str) == Some("oauth-authorize");
             let connect = items.first().and_then(Value::as_str) == Some("credential-connect");
             for (index, item) in items.iter().enumerate() {
                 match (http, item) {
-                    (_, Value::Object(client)) if authorize && index == 1 => scan_client_reads(client, secrets, path, out),
                     (_, Value::Object(request)) if connect && index == 1 => scan_connect_reads(request, secrets, path, out),
                     _ if segments && index == OS_SEND_DATA => scan_segment_reads(item, secrets, path, out),
                     _ if slot_index == Some(index) && item.as_str().and_then(config_knob).is_some_and(|knob| secrets.contains(&knob)) => {}
@@ -1133,13 +1107,11 @@ mod tests {
     }
 
     #[test]
-    fn an_oauth_client_secret_is_accepted_in_client_clients_and_oauth_authorize() {
+    fn an_oauth_client_secret_is_accepted_in_client_and_clients() {
         let one = call(json!({ "auth": { "scheme": "oauth-client", "op": "refresh", "client": oauth_client("@config.apiKey"), "refreshToken": "@payload.t" } }));
         assert!(codes(&program(config(), one)).is_empty());
         let many = call(json!({ "auth": { "scheme": "oauth-client", "op": "code", "clients": { "google": oauth_client("@config.apiKey"), "github": oauth_client("@config.apiKey") }, "code": "@payload.c" } }));
         assert!(codes(&program(config(), many)).is_empty());
-        let authorize = json!([["oauth-authorize", oauth_client("@config.apiKey"), { "redirectUri": "https://a/cb" }, { "emit": { "success": "OK" } }]]);
-        assert!(codes(&program(config(), authorize)).is_empty());
     }
 
     #[test]
@@ -1149,9 +1121,6 @@ mod tests {
         let many = call(json!({ "auth": { "scheme": "oauth-client", "op": "code", "clients": { "g": oauth_client("LITERAL") } } }));
         let violations = secret_flow_violations(&program(config(), many));
         assert!(matches!(&violations[..], [SecretFlowViolation::CredentialNotSecret { slot, .. }] if slot == "clients.g.clientSecret"));
-        let authorize = json!([["oauth-authorize", oauth_client("@config.plain"), { "redirectUri": "https://a/cb" }]]);
-        let violations = secret_flow_violations(&program(config(), authorize));
-        assert!(matches!(&violations[..], [SecretFlowViolation::CredentialNotSecret { slot, .. }] if slot == "oauth-authorize.clientSecret"));
     }
 
     #[test]
@@ -1160,24 +1129,10 @@ mod tests {
         client["issuer"] = json!("@config.apiKey");
         let one = call(json!({ "auth": { "scheme": "oauth-client", "op": "refresh", "client": client.clone() } }));
         assert_eq!(codes(&program(config(), one)), vec![SECRET_OUTSIDE_AUTH_CODE]);
-        let authorize = json!([["oauth-authorize", client, { "redirectUri": "https://a/cb" }]]);
-        assert_eq!(codes(&program(config(), authorize)), vec![SECRET_OUTSIDE_AUTH_CODE]);
         let logged = json!([["emit", "LOG", { "secret": "@config.apiKey" }]]);
         assert_eq!(codes(&program(config(), logged)), vec![SECRET_OUTSIDE_AUTH_CODE]);
         let other_field = call(json!({ "auth": { "scheme": "oauth-client", "op": "refresh", "client": oauth_client("@config.apiKey"), "refreshToken": "@config.apiKey" } }));
         assert_eq!(codes(&program(config(), other_field)), vec![SECRET_OUTSIDE_AUTH_CODE]);
-    }
-
-    #[test]
-    fn oauth_client_slots_are_declared_as_program_credentials() {
-        let program = json!({ "orbitals": [{ "name": "o", "traits": [{
-            "config": { "id": { "type": "secret", "default": "CID" }, "sec": { "type": "secret", "default": "CSEC" } },
-            "stateMachine": { "transitions": [{ "effects": [
-                ["oauth-authorize", { "tag": "google", "clientId": "@config.id", "clientSecret": "@config.sec" }, { "redirectUri": "https://a/cb" }]
-            ] }] }
-        }] }] });
-        let envs: Vec<_> = program_credentials(&program).into_iter().map(|c| c.env_var).collect();
-        assert_eq!(envs, vec!["CID".to_string(), "CSEC".to_string()]);
     }
 
     #[test]

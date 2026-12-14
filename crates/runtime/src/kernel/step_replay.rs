@@ -8,13 +8,13 @@ use std::prelude::v1::*;
 
 use crate::config::DispatchClock;
 use crate::kernel::{RuntimeKernel, TraitSnapshot};
-use crate::process_result::{EffectRunStatus, ProcessEventResult};
+use crate::process_result::{EffectRun, EffectRunStatus, ProcessEventResult};
 use crate::program_machine::{
     played_effect, played_ensures, GuardVerdict, PlayRequest, PlayedEffect, PlayedEmit,
     PlayedEnsures, PlayedGuard, PlayedOutcome, PlayedResult, PlayedState, PlayedStep,
 };
 use crate::resumable::{
-    drive_blocking, BlockingHost, CallSite, DispatchOutcomes, IoAnswer, IoRequest, PortHost,
+    BlockingHost, CallSite, DispatchOutcomes, IoAnswer, IoRequest, PortHost,
 };
 use orbital_core_base::client_effect::ClientEffect;
 use orbital_core_base::host_ask::{route, RelayedAnswer, RelayedAsk};
@@ -80,7 +80,14 @@ impl SecretSource for StepCredentials {
 pub struct StepAnswers {
     scripted: Mutex<Vec<(usize, OsOp, Option<Result<Value, OsError>>)>>,
     host: Mutex<Vec<(usize, String, Option<RelayedAnswer>)>>,
-    deferred: Mutex<Vec<(CallSite, String, Result<Value, OsError>)>>,
+    deferred: Mutex<Vec<(CallSite, String, Deferred)>>,
+}
+
+/// A deferred ask's outcome waiting for the dispatch that asked to end: a scripted os/* answer the kernel completes, or a
+/// guest work's outcome settled as a live host's completion sink settles it.
+enum Deferred {
+    Complete(Result<Value, OsError>),
+    Settle(Result<Value, Value>),
 }
 
 #[derive(Default)]
@@ -121,7 +128,7 @@ impl StepAnswers {
         left.into_iter().map(|(n, op)| format!("answers[{n}] ({op})")).collect()
     }
 
-    fn take_deferred(&self) -> Vec<(CallSite, String, Result<Value, OsError>)> {
+    fn take_deferred(&self) -> Vec<(CallSite, String, Deferred)> {
         std::mem::take(&mut *self.deferred.lock())
     }
 }
@@ -252,25 +259,10 @@ pub struct StepOutcome {
     pub orbital: String,
     pub event: String,
     pub ensures: Vec<PlayedEnsures>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
-    pub collapsed: Option<Vec<StepCollapsed>>,
     /// The step's cost when the ask named `cost: true` (EXEC-COST-1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
     pub cost: Option<orbital_core_base::cost::StepCost>,
-}
-
-/// A delivery EXEC-QUEUE-4 skipped as an exact repeat within the step's dispatch: the trait and event it was for and its payload.
-#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StepCollapsed {
-    #[serde(rename = "trait")]
-    pub trait_name: String,
-    pub event: String,
-    #[cfg_attr(all(test, feature = "ts-export"), ts(type = "EventPayload | null"))]
-    pub payload: serde_json::Value,
 }
 
 /// A keyed ask the host deferred and no event has ended: the operator and arguments as the kernel dispatched them,
@@ -300,6 +292,10 @@ pub struct StepResult {
     pub entity_after: serde_json::Value,
     /// The keyed asks this step recorded that are still open after it; an earlier step's open ask is that step's.
     pub pending_asks: Vec<PendingAsk>,
+    /// What the kernel refused while it played the step, by refusal table (I8).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[cfg_attr(all(test, feature = "ts-export"), ts(optional, type = "{ [key in string]: number }"))]
+    pub refused: BTreeMap<String, u32>,
 }
 
 /// What `orb execute --steps` prints for a replay that ran, and `program/step { report: "raw" }` answers.
@@ -381,16 +377,6 @@ pub fn outcome_report(
         orbital,
         event: event.to_string(),
         ensures,
-        collapsed: (!r.collapsed.is_empty()).then(|| {
-            r.collapsed
-                .iter()
-                .map(|c| StepCollapsed {
-                    trait_name: c.trait_name.clone(),
-                    event: c.event.clone(),
-                    payload: serde_json::to_value(&*c.payload).unwrap_or(serde_json::Value::Null),
-                })
-                .collect()
-        }),
         cost: r.cost,
     }
 }
@@ -499,8 +485,7 @@ pub fn played_steps(
                     entity_after: step.map_or(serde_json::Value::Null, |s| s.entity_after.clone()),
                     pending_asks: step.map_or_else(Vec::new, |s| s.pending_asks.clone()),
                     outcomes,
-                    collapsed: Some(moved.iter().flat_map(|o| o.collapsed.iter().flatten().cloned()).collect::<Vec<_>>())
-                        .filter(|c| !c.is_empty()),
+                    refused: step.map_or_else(BTreeMap::new, |s| s.refused.clone()),
                     cost: outcome.cost,
                 },
             })
@@ -568,29 +553,33 @@ pub fn with_step_config(
 /// answer waits for the dispatch to end and arrives as its completion); any other keyed os/* ask is left pending (its
 /// answer event is a later step's to play, G-ORB-459); a `cancel-call` succeeds, since a replay leaves every keyed call
 /// pending and withdrawing one leaves nothing to stop, as a live host answers a key with no call in flight; a credential
-/// ask is answered from the step's `credentials`; every
-/// other ask is answered as a kernel with no host answers it.
+/// ask is answered from the step's `credentials`; a keyed guest work runs here and its outcome arrives as its completion
+/// once the dispatch that asked has ended, as a live host settles it; every other ask is answered as a kernel with no host answers it.
 pub fn step_answer(
     kernel: &RuntimeKernel,
     credentials: &StepCredentials,
     answers: &StepAnswers,
     request: &IoRequest,
 ) -> IoAnswer {
-    if let IoRequest::Os { op, key, site, .. } = request {
+    if let IoRequest::Os { op, .. } = request {
         if let Some(outcome) = answers.take(*op) {
-            return match (key, site) {
-                (Some(key), Some(site)) if op.defers_completion() => {
-                    answers.deferred.lock().push((site.clone(), key.clone(), outcome));
+            return match request.completes_later() {
+                Some((key, site, false)) => {
+                    answers.deferred.lock().push((site.clone(), key.clone(), Deferred::Complete(outcome)));
                     IoAnswer::ServiceDeferred
                 }
                 _ => IoAnswer::Os(outcome.map(Into::into)),
             };
         }
     }
+    if let IoRequest::GuestWork { work, key: Some(key), site: Some(site), .. } = request {
+        let outcome = work.run().map_err(|failure| crate::agent_ports::failure_payload(&failure));
+        answers.deferred.lock().push((site.clone(), key.clone(), Deferred::Settle(outcome)));
+        return IoAnswer::ServiceDeferred;
+    }
     match request {
         IoRequest::Os { key: Some(_), .. }
         | IoRequest::Guest { .. }
-        | IoRequest::GuestOpen { .. }
         | IoRequest::Substrate {
             key: Some(_),
             site: Some(_),
@@ -605,7 +594,6 @@ pub fn step_answer(
         .answer_with_ports(
             &PortHost {
                 secrets: credentials,
-                on_event: &|_, _| {},
                 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
                 os: None,
             },
@@ -620,6 +608,22 @@ pub fn step_answer(
     }
 }
 
+/// A replayed dispatch posted as its process's message (EXEC-CONC-1), the scripted asks answered as each parks.
+fn post_start(
+    turn: &crate::kernel::Turn<'_>,
+    session: Option<&str>,
+    trait_name: &str,
+    entity_id: Option<&str>,
+    event: &str,
+    payload: Value,
+    answer: &dyn Fn(&IoRequest) -> IoAnswer,
+) -> Result<DispatchOutcomes, crate::resumable::DispatchError> {
+    let (start_trait, row, start_event) = (trait_name.to_string(), entity_id.map(str::to_string), event.to_string());
+    let start: crate::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch(&start_trait, row.as_deref(), &start_event, payload, None, None));
+    let dispatch = crate::kernel::viewer_dispatch::ViewerDispatch::new(session.map(str::to_string), None, start).naming(trait_name, event);
+    turn.post_answered(dispatch, answer)
+}
+
 /// The dispatch of a replay with no live host: asks answered by [`step_answer`], then each scripted deferring answer and
 /// each scripted client host answer delivered as its completion, in the order the asks were made, until none is left.
 pub fn replay_dispatch(
@@ -629,12 +633,14 @@ pub fn replay_dispatch(
     trait_name: &str,
     event: &str,
     payload: Value,
+    session: Option<&str>,
 ) -> Result<DispatchOutcomes, String> {
+    let turn = match session {
+        Some(session) => kernel.host_turn(Some(session)),
+        None => kernel.program_turn(),
+    };
     let answer = |request: &IoRequest| step_answer(kernel, credentials, answers, request);
-    let dispatched = kernel
-        .start_dispatch(trait_name, None, event, payload, None, None)
-        .and_then(|progress| drive_blocking(kernel, progress, &answer))
-        .map_err(|e| e.to_string())?;
+    let dispatched = post_start(&turn, session, trait_name, None, event, payload, &answer).map_err(|e| e.to_string())?;
     let mut completions = Vec::new();
     let mut asks = host_asks(&dispatched);
     loop {
@@ -647,8 +653,15 @@ pub fn replay_dispatch(
             break;
         }
         for (site, key, outcome) in deferred {
-            let Some((event, payload, failed)) = kernel.completion_route(&site, &key, outcome) else { continue };
-            let delivered = kernel.dispatch_route(&site, &key, event, payload, failed, &answer);
+            let routed = match outcome {
+                Deferred::Complete(outcome) => kernel.completion_route(&site, &key, outcome),
+                Deferred::Settle(outcome) => {
+                    let failed = outcome.is_err();
+                    crate::resumable::substrate_completion_event(&site, &key, outcome).map(|(event, payload)| (event, payload, failed))
+                }
+            };
+            let Some((event, payload, failed)) = routed else { continue };
+            let delivered = turn.dispatch_route(&site, &key, event, payload, failed, &answer);
             if let Ok(hops) = &delivered.result {
                 asks.extend(host_asks(hops));
             }
@@ -661,16 +674,14 @@ pub fn replay_dispatch(
         }
         for (ask, outcome) in answered {
             let (Some((event, payload)), Some(completion)) = (route(&ask, &outcome), ask.completion.as_ref()) else { continue };
-            let hops = kernel
-                .start_dispatch(&completion.trait_name, completion.entity_id.as_deref(), &event, payload.clone(), None, None)
-                .and_then(|progress| drive_blocking(kernel, progress, &answer));
+            let hops = post_start(&turn, session, &completion.trait_name, completion.entity_id.as_deref(), &event, payload.clone(), &answer);
             if let Ok(hops) = &hops {
                 asks.extend(host_asks(hops));
             }
             completions.push(StepCompletion {
                 event,
                 payload,
-                failed: matches!(outcome, RelayedAnswer::Refused { .. }),
+                failed: matches!(outcome, RelayedAnswer::Refused { .. } | RelayedAnswer::Unprovided { .. }),
                 outcomes: hops.map_err(|e| e.to_string()),
             });
         }
@@ -703,19 +714,28 @@ pub fn with_completions(
             let payload = serde_json::to_value(&completion.payload).unwrap_or(serde_json::Value::Null);
             let key = payload.get("key").cloned();
             let error = payload.get("error").and_then(|e| e.as_str().map(str::to_string));
-            for run in dispatched
-                .iter_mut()
-                .flat_map(|(_, r)| r.effect_runs.iter_mut())
-                .filter(|run| run.status == EffectRunStatus::Executed && asks_with_key(&run.effect, key.as_ref()))
-            {
-                run.status = EffectRunStatus::Failed;
-                run.error = error.clone();
-                run.routed = true;
+            for run in dispatched.iter_mut().flat_map(|(_, r)| r.effect_runs.iter_mut()) {
+                let _ = mark_failed_ask(run, key.as_ref(), error.as_deref());
             }
         }
         dispatched.extend(hops);
     }
     Ok(dispatched)
+}
+
+/// `run`'s executed ask keyed `key`, or the one nested in it however deep a compound puts it, read failed and routed;
+/// a compound holding it reads failed and routed too ("failed when any effect it expanded to failed").
+fn mark_failed_ask(run: &mut EffectRun, key: Option<&serde_json::Value>, error: Option<&str>) -> bool {
+    let marked = match run.nested.as_mut() {
+        Some(nested) => nested.iter_mut().fold(false, |any, inner| mark_failed_ask(inner, key, error) || any),
+        None => run.status == EffectRunStatus::Executed && asks_with_key(&run.effect, key),
+    };
+    if marked {
+        run.status = EffectRunStatus::Failed;
+        run.error = error.map(str::to_string);
+        run.routed = true;
+    }
+    marked
 }
 
 fn asks_with_key(effect: &orbital_core_base::schema::sexpr::SExpression, key: Option<&serde_json::Value>) -> bool {
@@ -752,7 +772,47 @@ pub fn seeded_snapshot(
     })
 }
 
+/// Writes a step's `held` (entity name to rows) into the replay's store: the rows of an entity the program only
+/// expects, which the kernel's own `@held.<Entity>.<field>` derivation reads for the step's identity. Nothing here
+/// evaluates a policy.
+fn seed_held_rows(kernel: &RuntimeKernel, i: usize, held: &serde_json::Value) -> Result<(), String> {
+    let entities = match held {
+        serde_json::Value::Null => return Ok(()),
+        serde_json::Value::Object(entities) => entities,
+        _ => return Err(format!("step {i}: `held` must be an object of entity name to rows")),
+    };
+    for (entity, rows) in entities {
+        let serde_json::Value::Array(rows) = rows else {
+            return Err(format!("step {i}: `held.{entity}` must be a list of rows"));
+        };
+        for row in rows {
+            let id = row["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| format!("step {i}: each `held.{entity}` row needs a string id"))?;
+            kernel
+                .entity_source()
+                .write(entity, id, &to_value(row)?)
+                .map_err(|e| format!("step {i}: `held.{entity}` row {id}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
+/// A step played as a client (`client: true`) and refused as the client channel refuses it: `<code>: <message>`.
+fn client_refusal_text(refused: crate::effects::response::EventResponse) -> String {
+    let code = refused
+        .rejections
+        .iter()
+        .flatten()
+        .next()
+        .and_then(|r| serde_json::to_value(r.code).ok())
+        .and_then(|c| c.as_str().map(str::to_string))
+        .unwrap_or_default();
+    format!("{code}: {}", refused.error.unwrap_or_default())
+}
+
 fn play_step(
     kernel: &RuntimeKernel,
     clock: &StepClock,
@@ -764,7 +824,7 @@ fn play_step(
     step: &serde_json::Value,
     live: bool,
     keep_states: bool,
-    dispatch: &mut dyn FnMut(&str, &str, Value, Option<f64>) -> Result<DispatchOutcomes, String>,
+    dispatch: &mut dyn FnMut(&str, &str, Value, Option<f64>, Option<&str>) -> Result<DispatchOutcomes, String>,
     partial: &mut Vec<StepOutcome>,
 ) -> Result<StepResult, String> {
     let field = |key: &str| {
@@ -773,11 +833,12 @@ fn play_step(
             .ok_or_else(|| format!("step {i}: `{key}` must be a string"))
     };
     let (trait_name, event) = (field("trait")?, field("event")?);
-    if !known.contains_key(trait_name) {
+    if !known.contains_key(trait_name) && kernel.lazy_trait_mode(trait_name).is_none() {
         return Err(format!(
             "step {i}: the program has no trait \"{trait_name}\""
         ));
     }
+    kernel.ensure_trait_loaded(trait_name).map_err(|e| format!("step {i}: {e}"))?;
     let seed = match &step["entity"] {
         serde_json::Value::Null => None,
         serde_json::Value::Object(fields) => Some(fields),
@@ -786,12 +847,18 @@ fn play_step(
     if !step["viewer"].is_null() {
         return Err(format!("step {i}: `viewer` is retired; a step names `identity`, the session's bound identity"));
     }
-    let session = match &step["session"] {
-        serde_json::Value::Null => None,
-        serde_json::Value::String(session) if !session.is_empty() => Some(kernel.enter_session(session)),
+    let in_session = match &step["session"] {
+        serde_json::Value::Null => false,
+        serde_json::Value::String(session) => match orbital_core_base::session_key::SessionKey::viewer(session) {
+            Ok(_) => true,
+            Err(_) => return Err(format!("step {i}: `session` must be the non-empty id of the viewer session the step runs in, and not `{}`", orbital_core_base::session_key::PROGRAM_WIRE)),
+        },
         _ => return Err(format!("step {i}: `session` must be the non-empty id of the viewer session the step runs in")),
     };
-    let in_session = session.is_some();
+    let turn = match step["session"].as_str() {
+        Some(session) => kernel.host_turn(Some(session)),
+        None => kernel.program_turn(),
+    };
     let identity = match &step["identity"] {
         serde_json::Value::Null => None,
         user @ serde_json::Value::Object(_) => Some(to_value(user)?),
@@ -831,7 +898,13 @@ fn play_step(
             ))
         }
     };
+    let as_client = match &step["client"] {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(b) => *b,
+        _ => return Err(format!("step {i}: `client` must be true or false")),
+    };
     let scripted = scripted_answers(i, &step["answers"], live)?;
+    seed_held_rows(kernel, i, &step["held"])?;
     let now = match &step["now"] {
         serde_json::Value::Null => None,
         serde_json::Value::Number(n) => n.as_f64(),
@@ -842,10 +915,10 @@ fn play_step(
         }
     };
     if step["from"].is_string() || seed.is_some() {
-        let snapshot = seeded_snapshot(kernel.snapshot_trait(trait_name, None), step["from"].as_str(), seed)?;
-        kernel.restore_trait(trait_name, None, snapshot);
+        let snapshot = seeded_snapshot(turn.snapshot_trait(trait_name, None), step["from"].as_str(), seed)?;
+        turn.restore_trait(trait_name, None, snapshot);
         if step["from"].is_string() {
-            kernel.seeded_past_lifecycle(trait_name);
+            turn.seeded_past_lifecycle(trait_name);
         }
     }
     clock.pin(now);
@@ -854,14 +927,19 @@ fn play_step(
         p => to_value(p)?,
     };
     let viewing = identity
-        .map(|user| kernel.hold_replay_identity(user))
+        .map(|user| turn.hold_replay_identity(user))
         .transpose()
         .map_err(|e| format!("step {i}: {e}"))?;
     credentials.hold(held);
     kernel.effect_executor().set_asks_viewer(!scripted.host.is_empty());
     answers.hold(scripted);
     let asks_mark = kernel.deferred_asks_mark();
-    let outcomes = dispatch(trait_name, event, payload, settle_ms);
+    let refusals_mark = kernel.refusals_mark();
+    let refused = as_client.then(|| kernel.client_refusal(trait_name, event)).flatten().map(client_refusal_text);
+    let outcomes = match refused {
+        Some(refusal) => Err(refusal),
+        None => dispatch(trait_name, event, payload, settle_ms, step["session"].as_str()),
+    };
     let unused = answers.unused();
     answers.hold(ScriptedAnswers::default());
     kernel.effect_executor().set_asks_viewer(false);
@@ -871,7 +949,7 @@ fn play_step(
     let outcomes = match outcomes {
         Ok(outcomes) => outcomes,
         Err(refusal) => {
-            let snapshot = kernel.snapshot_trait(trait_name, None);
+            let snapshot = turn.snapshot_trait(trait_name, None);
             let orbital = kernel
                 .orbital_of_trait(trait_name)
                 .ok_or_else(|| format!("step {i}: the trait \"{trait_name}\" belongs to no orbital"))?;
@@ -888,30 +966,47 @@ fn play_step(
                 orbital,
                 event: event.to_string(),
                 ensures: Vec::new(),
-                collapsed: None,
                 cost: None,
             });
             return Ok(StepResult {
                 outcomes: std::mem::take(partial),
-                states: if keep_states { every_state(kernel) } else { BTreeMap::new() },
+                states: if keep_states { every_state(&turn) } else { BTreeMap::new() },
                 entities: serde_json::Map::new(),
                 entity_after: serde_json::to_value(snapshot.entity).unwrap_or(serde_json::Value::Null),
                 pending_asks: kernel.pending_asks_since(asks_mark),
+                refused: kernel.refused_since(refusals_mark),
             });
         }
     };
+    if !in_session && !kernel.program_wide(trait_name) {
+        let crossed = outcomes.iter().map(|(t, _)| t.as_str()).find(|t| {
+            kernel.program_wide(t) && trait_defs.get(*t).cloned().or_else(|| kernel.program().trait_definitions.get(*t).cloned()).is_none_or(|def| def.declared_step_owner().is_none())
+        });
+        if let Some(boot) = crossed {
+            return Err(format!(
+                "step {i}: its delivery crosses into the boot trait \"{boot}\", which the program session steps (EXEC-OWNER-1), and the step names no `session`; name a `session` on the step, or state `stepOwner` on the trait \"{boot}\""
+            ));
+        }
+    }
     if !unused.is_empty() {
         return Err(format!("step {i}: no ask took {}", unused.join(", ")));
     }
-    let entity_after = serde_json::to_value(kernel.snapshot_trait(trait_name, None).entity)
+    let entity_type = kernel
+        .program()
+        .trait_definitions
+        .get(trait_name)
+        .and_then(|d| d.linked_entity.clone())
+        .unwrap_or_else(|| trait_name.to_string());
+    // What `@entity` reads after the step (EXEC-STEP-1): declared defaults, then the row, then the frame.
+    let entity_after = serde_json::to_value(turn.read_trait_entity(trait_name, &entity_type, crate::process_result::RUNTIME_SINGLETON).to_value())
         .unwrap_or(serde_json::Value::Null);
     let entities: serde_json::Map<String, serde_json::Value> = outcomes
         .iter()
         .filter(|(_, r)| keep_states && r.executed)
         .map(|(t, _)| {
             // A program-wide trait's frame is the program session's, whichever session the step ran in.
-            let _program = (in_session && kernel.program_wide(t)).then(|| kernel.enter_program_session());
-            let row = kernel.snapshot_trait(t, None).entity;
+            let _program = (in_session && kernel.program_wide(t)).then(|| turn.enter_program_session());
+            let row = turn.snapshot_trait(t, None).entity;
             (
                 t.to_string(),
                 serde_json::to_value(&row).unwrap_or(serde_json::Value::Null),
@@ -922,10 +1017,15 @@ fn play_step(
         let orbital = kernel
             .orbital_of_trait(t)
             .ok_or_else(|| format!("step {i}: the trait \"{t}\" belongs to no orbital"))?;
+        if let Some(failed) = r.effect_results.iter().find(|er| er.is_failed() && matches!(er.effect, Effect::RenderUi { .. })) {
+            return Err(format!("step {i}: render of trait {t} failed: {}", failed.error.as_deref().unwrap_or_default()));
+        }
         let event = r.event.as_deref().unwrap_or(event);
         let ensures = trait_defs
             .get(t.as_str())
-            .map(|td| played_ensures(td, event, r))
+            .cloned()
+            .or_else(|| kernel.program().trait_definitions.get(t.as_str()).cloned())
+            .map(|td| played_ensures(&td, event, r))
             .unwrap_or_default();
         partial.push(outcome_report(t, orbital, event, ensures, r));
     }
@@ -933,7 +1033,7 @@ fn play_step(
         return Err(format!("step {i}: {}", cut.message()));
     }
     let outcomes = std::mem::take(partial);
-    let states = if keep_states { every_state(kernel) } else { BTreeMap::new() };
+    let states = if keep_states { every_state(&turn) } else { BTreeMap::new() };
     let pending_asks = kernel.pending_asks_since(asks_mark);
     Ok(StepResult {
         outcomes,
@@ -941,17 +1041,18 @@ fn play_step(
         entities,
         entity_after,
         pending_asks,
+        refused: kernel.refused_since(refusals_mark),
     })
 }
 
 /// The state of every trait, as a step's `states` reports it.
-fn every_state(kernel: &RuntimeKernel) -> BTreeMap<String, String> {
+fn every_state(kernel: &crate::kernel::Turn<'_>) -> BTreeMap<String, String> {
     kernel.trait_snapshot(None).into_iter().map(|(name, (state, _))| (name, state)).collect()
 }
 
 /// Plays `steps` on `kernel`. With `keep_states` false a step's `states` and `entities` stay empty: a caller that reads
 /// only the outcomes, `entity_after` and `pending_asks` does not hold every trait's state for every step. A step's `credentials` are held in `credentials` and its `answers` in `answers` while it runs. `live` is true when `dispatch` runs them on a live host (only then does a step take
-/// `settleMs`, which `dispatch` receives); `dispatch` returns the outcomes of the cascade one event started.
+/// `settleMs`, which `dispatch` receives); `record_entity_after` is true when a verifier or an `@ensures` judgement reads each transition's entity after its effects (EXEC-STEP-10), which a live run leaves off; `dispatch` returns the outcomes of the cascade one event started.
 /// The report is a [`StepReport`].
 pub fn play_steps(
     kernel: &RuntimeKernel,
@@ -962,10 +1063,11 @@ pub fn play_steps(
     steps: &[serde_json::Value],
     live: bool,
     keep_states: bool,
-    dispatch: &mut dyn FnMut(&str, &str, Value, Option<f64>) -> Result<DispatchOutcomes, String>,
+    record_entity_after: bool,
+    dispatch: &mut dyn FnMut(&str, &str, Value, Option<f64>, Option<&str>) -> Result<DispatchOutcomes, String>,
 ) -> Result<StepReport, StepRefusal> {
-    kernel.set_record_entity_after(true);
-    let known = kernel.trait_snapshot(None);
+    kernel.set_record_entity_after(record_entity_after);
+    let known = kernel.program_turn().trait_snapshot(None);
     let mut reports = Vec::with_capacity(steps.len());
     for (i, step) in steps.iter().enumerate() {
         let mut partial: Vec<StepOutcome> = Vec::new();
@@ -1001,6 +1103,7 @@ pub fn play_steps(
         }
     }
     let dispatch_modes = kernel
+        .program_turn()
         .trait_snapshot(None)
         .into_iter()
         .map(|(name, (_, mode))| (name, mode))
@@ -1042,6 +1145,15 @@ mod tests {
         program: &str,
         steps: serde_json::Value,
     ) -> Result<serde_json::Value, StepRefusal> {
+        play_checked(program, steps, KernelConfig::default().load_check)
+    }
+
+    /// [`play_refusable`] on a kernel whose check at load runs in `load_check` mode.
+    fn play_checked(
+        program: &str,
+        steps: serde_json::Value,
+        load_check: crate::config::LoadCheck,
+    ) -> Result<serde_json::Value, StepRefusal> {
         let schema: OrbitalSchema = from_json_str(program).unwrap();
         let clock = StepClock::new();
         let kernel = RuntimeKernel::new(
@@ -1049,6 +1161,7 @@ mod tests {
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
             KernelConfig {
                 clock: Some(clock.dispatch_clock()),
+                load_check,
                 ..Default::default()
             },
         );
@@ -1066,16 +1179,86 @@ mod tests {
             &steps,
             false,
             true,
-            &mut |t, e, p, _| replay_dispatch(&kernel, &credentials, &answers, t, e, p),
+            true,
+            &mut |t, e, p, _, s| replay_dispatch(&kernel, &credentials, &answers, t, e, p, s),
         )
         .map(|report| serde_json::to_value(report).unwrap())
+    }
+
+    struct LateFile;
+
+    impl crate::kernel::lazy::LazySource for LateFile {
+        fn read(&self, _file: &str) -> Result<crate::kernel::lazy::LazyProgram, String> {
+            let schema = from_json_str(
+                r#"{"name":"Late","typeContractVersion":1,"orbitals":[{"name":"Late","entity":{"name":"Memo","persistence":"runtime","fields":[{"name":"id","type":"string"}]},"pages":[],"traits":[{"name":"Hear","linkedEntity":"Memo","stateMachine":{"states":[{"name":"idle","isInitial":true},{"name":"heard"}],"transitions":[{"from":"idle","to":"heard","event":"HEARD"}]}}]}]}"#,
+            )
+            .unwrap();
+            Ok(crate::kernel::lazy::LazyProgram { schema })
+        }
+    }
+
+    fn play_with_lazy(steps: serde_json::Value) -> Result<serde_json::Value, String> {
+        let schema: OrbitalSchema = from_json_str(
+            r#"{"name":"App","typeContractVersion":1,"orbitals":[{"name":"Main","entity":{"name":"Note","persistence":"runtime","fields":[{"name":"id","type":"string"}]},"pages":[],"traits":[{"name":"Idle","linkedEntity":"Note","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[]}}]}],"lazyPages":[{"path":"/late","orbital":"Late","orbRef":"lazy/Late.orb","traits":[{"name":"Hear","dispatchMode":"persistedAwaited","listens":[]}]}]}"#,
+        )
+        .unwrap();
+        let clock = StepClock::new();
+        let kernel = RuntimeKernel::new(
+            RuntimeEnvironment::Server,
+            Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+            KernelConfig { clock: Some(clock.dispatch_clock()), ..Default::default() },
+        );
+        kernel.set_lazy_source(Arc::new(LateFile));
+        let defs = trait_definitions(&schema);
+        kernel.register_schema(schema).unwrap();
+        let steps = steps.as_array().unwrap().clone();
+        let credentials = StepCredentials::new();
+        let answers = StepAnswers::new();
+        play_steps(
+            &kernel,
+            &clock,
+            &credentials,
+            &answers,
+            &defs,
+            &steps,
+            false,
+            true,
+            true,
+            &mut |t, e, p, _, s| replay_dispatch(&kernel, &credentials, &answers, t, e, p, s),
+        )
+        .map(|report| serde_json::to_value(report).unwrap())
+        .map_err(|r| r.error)
+    }
+
+    #[test]
+    fn a_step_to_a_lazy_orbitals_trait_mounts_it_and_runs() {
+        let report = play_with_lazy(serde_json::json!([{ "trait": "Hear", "event": "HEARD" }])).unwrap();
+        assert_eq!(report["steps"][0]["outcomes"][0]["trait"], "Hear");
+        let refused = play_with_lazy(serde_json::json!([{ "trait": "Nowhere", "event": "HEARD" }])).unwrap_err();
+        assert!(refused.contains("the program has no trait \"Nowhere\""), "control: an unknown trait is still refused: {refused}");
+    }
+
+    const RENDERING: &str = r#"{"name":"RenderApp","typeContractVersion":1,"orbitals":[{"name":"Paint","entity":{"name":"Doc","persistence":"runtime","fields":[{"name":"id","type":"string"}]},"pages":[],"traits":[{"name":"Painter","linkedEntity":"Doc","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[
+        {"from":"idle","to":"idle","event":"BAD","effects":[["render-ui","main",{"type":"stack","title":["str/concat","a",null]}]]},
+        {"from":"idle","to":"idle","event":"GOOD","effects":[["render-ui","main",{"type":"stack","title":["str/concat","a","b"]}]]}
+    ]}}]}]}"#;
+
+    #[test]
+    fn a_step_whose_render_errors_is_refused_with_the_error_text() {
+        let refused = play_on(RENDERING, serde_json::json!([{ "trait": "Painter", "event": "BAD" }])).unwrap_err();
+        assert!(refused.starts_with("step 0: render of trait Painter failed: "), "{refused}");
+        assert!(refused.contains("null"), "the evaluation error text is carried: {refused}");
+        assert!(play_on(RENDERING, serde_json::json!([{ "trait": "Painter", "event": "GOOD" }])).is_ok(), "control: a render that succeeds passes");
     }
 
     const LOGGING: &str = r#"{"name":"LogApp","typeContractVersion":1,"orbitals":[{"name":"Logs","entity":{"name":"Doc","persistence":"runtime","fields":[{"name":"id","type":"string"},{"name":"n","type":"number","default":2}]},"pages":[],"traits":[{"name":"Logger","linkedEntity":"Doc","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[
         {"from":"idle","to":"idle","event":"LITERAL","effects":[["log","plain line"]]},
         {"from":"idle","to":"idle","event":"COMPUTED","effects":[["log",["str/concat","n is ","@entity.n"]]]},
         {"from":"idle","to":"idle","event":"LEVELLED","effects":[["log",["str/concat","n is ","@entity.n"],"debug"]]},
-        {"from":"idle","to":"idle","event":"BROKEN","effects":[["log",["str/concat","n is ",["+","a",1]]]]},
+        {"from":"idle","to":"idle","event":"BROKEN","effects":[["log",["str/concat","n is ",["+","a",1]]]]}
+    ]}}]}]}"#;
+
+    const LOUD_LOGGING: &str = r#"{"name":"LogApp","typeContractVersion":1,"orbitals":[{"name":"Logs","entity":{"name":"Doc","persistence":"runtime","fields":[{"name":"id","type":"string"}]},"pages":[],"traits":[{"name":"Logger","linkedEntity":"Doc","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[
         {"from":"idle","to":"idle","event":"LOUD","effects":[["log","text","loud"]]}
     ]}}]}]}"#;
 
@@ -1108,9 +1291,13 @@ mod tests {
     }
 
     fn logged(event: &str) -> (serde_json::Value, Vec<(String, tracing::Level, String)>) {
+        logged_in(LOGGING, event, KernelConfig::default().load_check)
+    }
+
+    fn logged_in(program: &str, event: &str, load_check: crate::config::LoadCheck) -> (serde_json::Value, Vec<(String, tracing::Level, String)>) {
         let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let report = tracing::subscriber::with_default(Lines(lines.clone()), || {
-            play_on(LOGGING, serde_json::json!([{ "trait": "Logger", "event": event }])).unwrap()
+            play_checked(program, serde_json::json!([{ "trait": "Logger", "event": event }]), load_check).map_err(|refusal| refusal.error).unwrap()
         });
         let program: Vec<_> = lines.lock().unwrap().iter().filter(|(target, ..)| target == "almadar:program").cloned().collect();
         (report["steps"][0]["outcomes"][0]["effects"][0].clone(), program)
@@ -1125,10 +1312,10 @@ mod tests {
     ]}}]}]}"#;
 
     const SERVED: &str = r#"{"name":"App","typeContractVersion":1,"orbitals":[
-        {"name":"Ui","entity":{"name":"Invite","persistence":"persistent","collection":"invites","access_waivers":{"create_server":"created after the server checks it"},"fields":[{"name":"id","type":"string"},{"name":"name","type":"string"}]},
+        {"name":"Ui","entity":{"name":"Invite","persistence":"persistent","collection":"invites","access_waivers":{"create_server":"created after the server checks it","read":"test fixture: access is not under test","update":"test fixture: access is not under test","delete":"test fixture: access is not under test"},"fields":[{"name":"id","type":"string"},{"name":"name","type":"string"}]},
          "traits":[{"name":"Viewer","linkedEntity":"Invite","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[{"from":"idle","to":"idle","event":"ASK","effects":[["emit","CLAIM",{}]]}]},"emits":[{"event":"CLAIM","scope":"external"}]}],
          "pages":[{"name":"Home","path":"/","traits":[{"ref":"Viewer"}]}]},
-        {"name":"Jobs","entity":{"name":"Invite","persistence":"persistent","collection":"invites","access_waivers":{"create_server":"created after the server checks it"},"fields":[{"name":"id","type":"string"},{"name":"name","type":"string"}]},
+        {"name":"Jobs","entity":{"name":"Invite","persistence":"persistent","collection":"invites","access_waivers":{"create_server":"created after the server checks it","read":"test fixture: access is not under test","update":"test fixture: access is not under test","delete":"test fixture: access is not under test"},"fields":[{"name":"id","type":"string"},{"name":"name","type":"string"}]},
          "traits":[{"name":"Claimer","linkedEntity":"Invite","listens":[{"event":"CLAIM","triggers":"CLAIMED","source":{"kind":"orbital","orbital":"Ui","trait":"Viewer"}}],
            "stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[{"from":"idle","to":"idle","event":"CLAIMED","effects":[["persist","create","Invite",{"id":["str/concat","by-","@user.id"],"name":"x"}]]}]}}],
          "pages":[{"name":"Bg","path":"","protocol":"boot","traits":[{"ref":"Claimer"}]}]}]}"#;
@@ -1150,14 +1337,130 @@ mod tests {
     }
 
     #[test]
-    fn control_a_step_naming_no_session_runs_its_boot_delivery_inline_as_before() {
-        let report = play_refusable(SERVED, serde_json::json!([
+    fn a_step_naming_no_session_whose_delivery_crosses_into_a_boot_trait_is_refused() {
+        let refusal = play_refusable(SERVED, serde_json::json!([
             { "trait": "Viewer", "event": "ASK", "identity": { "id": "u1", "role": "member" } }
         ]))
-        .unwrap();
-        let persist = claimer_persist(&report);
-        assert_eq!(persist["status"], "failed", "{report}");
-        assert!(persist.to_string().contains("created only by a program-session step"), "{persist}");
+        .unwrap_err();
+        assert!(refusal.error.contains("step 0") && refusal.error.contains("\"Claimer\"") && refusal.error.contains("`session`") && refusal.error.contains("`stepOwner`"), "{}", refusal.error);
+    }
+
+    #[test]
+    fn control_a_boot_trait_stating_step_owner_is_not_refused_without_a_session() {
+        let stated = SERVED.replace(r#"{"name":"Claimer","linkedEntity":"Invite","#, r#"{"name":"Claimer","linkedEntity":"Invite","config":{"stepOwner":{"type":"string","default":"program"}},"#);
+        assert!(play_refusable(&stated, serde_json::json!([{ "trait": "Viewer", "event": "ASK", "identity": { "id": "u1", "role": "member" } }])).is_ok());
+    }
+
+    #[test]
+    fn control_a_step_touching_no_boot_trait_is_not_refused() {
+        assert!(play_refusable(CLIENT_REACH, serde_json::json!([{ "trait": "Panel", "event": "GO" }])).is_ok());
+    }
+
+    /// A routed panel whose button sends GO, and a boot signer whose SIGN only the program's own cascade delivers.
+    const CLIENT_REACH: &str = r#"{"name":"Reach","typeContractVersion":1,"orbitals":[
+        {"name":"Ui","entity":{"name":"Obj","persistence":"runtime","fields":[{"name":"id","type":"string"},{"name":"went","type":"string"}]},
+         "traits":[
+           {"name":"Panel","linkedEntity":"Obj","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[
+             {"from":"idle","to":"idle","event":"INIT","effects":[["render-ui","main",{"type":"button","label":"Go","action":"GO"}]]},
+             {"from":"idle","to":"idle","event":"GO","effects":[["set","@entity.went","go"]]}]}},
+           {"name":"Signer","linkedEntity":"Obj","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[
+             {"from":"idle","to":"idle","event":"SIGN","effects":[["set","@entity.went","signed"]]}]}}],
+         "pages":[{"name":"Home","path":"/","traits":[{"ref":"Panel"}]},{"name":"Bg","path":"","protocol":"boot","traits":[{"ref":"Signer"}]}]}]}"#;
+
+    const EXPECTED_MEMBERS: &str = r#"{"name":"Posts","typeContractVersion":1,"orbitals":[{"name":"Posting",
+        "expects":[
+          {"kind":"identity","name":"Person","shape":[{"name":"id","type":"string"}]},
+          {"kind":"entity","name":"Member","shape":[{"name":"id","type":"string"},{"name":"team","type":"string"},{"name":"user","type":"relation","relation":{"entity":"Person","cardinality":"one"}}]}],
+        "entity":{"name":"Post","persistence":"persistent","collection":"posts","create_policy":["array/includes","@held.Member.team",["object/get","@entity","team"]],
+          "access_waivers":{"read":"test fixture: access is not under test","update":"test fixture: access is not under test","delete":"test fixture: access is not under test"},
+          "fields":[{"name":"id","type":"string"},{"name":"team","type":"string"}]},
+        "pages":[],"traits":[{"name":"Poster","linkedEntity":"Post","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[
+          {"from":"idle","to":"idle","event":"POST","effects":[["persist","create","Post",{"id":"p1","team":"red"}]]}]}}]}]}"#;
+
+    fn post_as(held: serde_json::Value) -> serde_json::Value {
+        let mut step = serde_json::json!({ "trait": "Poster", "event": "POST", "identity": { "id": "ann" } });
+        if !held.is_null() {
+            step["held"] = held;
+        }
+        play_on(EXPECTED_MEMBERS, serde_json::json!([step])).expect("the step plays")["steps"][0]["outcomes"][0]["effects"][0].clone()
+    }
+
+    #[test]
+    fn a_step_seeding_held_rows_of_an_expected_entity_binds_held_for_its_identity() {
+        let seeded = post_as(serde_json::json!({ "Member": [{ "id": "m1", "team": "red", "user": "ann" }] }));
+        assert_ne!(seeded["status"], "failed", "{seeded}");
+    }
+
+    #[test]
+    fn control_without_held_rows_the_held_policy_still_denies() {
+        let unseeded = post_as(serde_json::Value::Null);
+        assert_eq!(unseeded["status"], "failed", "{unseeded}");
+    }
+
+    #[test]
+    fn control_held_rows_of_another_viewer_or_team_do_not_admit() {
+        let other_viewer = post_as(serde_json::json!({ "Member": [{ "id": "m1", "team": "red", "user": "bob" }] }));
+        assert_eq!(other_viewer["status"], "failed", "{other_viewer}");
+        let other_team = post_as(serde_json::json!({ "Member": [{ "id": "m1", "team": "blue", "user": "ann" }] }));
+        assert_eq!(other_team["status"], "failed", "{other_team}");
+    }
+
+    #[test]
+    fn a_held_row_without_an_id_refuses_the_step() {
+        let refused = play_on(EXPECTED_MEMBERS, serde_json::json!([
+            { "trait": "Poster", "event": "POST", "identity": { "id": "ann" }, "held": { "Member": [{ "team": "red" }] } }
+        ]));
+        assert!(refused.unwrap_err().contains("needs a string id"));
+    }
+
+    fn first_outcome(report: &serde_json::Value) -> serde_json::Value {
+        report["steps"][0]["outcomes"][0].clone()
+    }
+
+    const EMITS: &str = r#"{"name":"EmitApp","typeContractVersion":1,"orbitals":[{"name":"Emits","entity":{"name":"Row","persistence":"runtime","fields":[{"name":"id","type":"string"}]},"pages":[],"traits":[{"name":"Sender","linkedEntity":"Row","emits":[{"event":"DONE","payloadSchema":[{"name":"n","type":"number"}]}],"stateMachine":{"states":[{"name":"idle","isInitial":true}],"events":[{"key":"MISFIT","name":"Misfit"},{"key":"FIT","name":"Fit"}],"transitions":[
+        {"from":"idle","to":"idle","event":"MISFIT","effects":[["emit","DONE",{"n":"one"}]]},
+        {"from":"idle","to":"idle","event":"FIT","effects":[["emit","DONE",{"n":1}]]}
+    ]}}]}]}"#;
+
+    // I8: a replayed step reports what the kernel refused while it played it, so the goldens runner can census it.
+    #[test]
+    fn refusal_census_a_replayed_step_reports_the_emit_payload_it_refused() {
+        let report = play_on(EMITS, serde_json::json!([{ "trait": "Sender", "event": "MISFIT" }])).unwrap();
+        assert_eq!(report["steps"][0]["refused"], serde_json::json!({ "refusedEmitPayloads": 1 }), "{report}");
+    }
+
+    #[test]
+    fn refusal_census_control_a_replayed_step_that_refused_nothing_reports_no_refusal() {
+        let report = play_on(EMITS, serde_json::json!([{ "trait": "Sender", "event": "FIT" }, { "trait": "Sender", "event": "MISFIT" }])).unwrap();
+        assert!(report["steps"][0].get("refused").is_none(), "{report}");
+        assert_eq!(report["steps"][1]["refused"], serde_json::json!({ "refusedEmitPayloads": 1 }), "only the step that refused: {report}");
+    }
+
+    #[test]
+    fn a_step_played_as_a_client_is_refused_an_event_no_client_can_send() {
+        let report = play_on(CLIENT_REACH, serde_json::json!([{ "trait": "Signer", "event": "SIGN", "client": true }])).unwrap();
+        let outcome = first_outcome(&report);
+        assert_eq!(outcome["executed"], false, "{report}");
+        assert!(outcome["failure"].as_str().is_some_and(|f| f.starts_with("not-client-sendable: ")), "{report}");
+    }
+
+    #[test]
+    fn control_a_step_played_as_a_client_plays_a_control_event() {
+        let report = play_on(CLIENT_REACH, serde_json::json!([{ "trait": "Panel", "event": "GO", "client": true }])).unwrap();
+        let outcome = first_outcome(&report);
+        assert_eq!((outcome["executed"].clone(), outcome["failure"].clone()), (serde_json::json!(true), serde_json::Value::Null), "{report}");
+    }
+
+    #[test]
+    fn control_the_internal_step_played_by_the_program_runs() {
+        let report = play_on(CLIENT_REACH, serde_json::json!([{ "trait": "Signer", "event": "SIGN" }])).unwrap();
+        assert_eq!(first_outcome(&report)["executed"], true, "{report}");
+    }
+
+    #[test]
+    fn a_client_flag_that_is_not_a_boolean_refuses_the_step() {
+        let refusal = play_refusable(CLIENT_REACH, serde_json::json!([{ "trait": "Panel", "event": "GO", "client": "yes" }])).unwrap_err();
+        assert!(refusal.error.contains("`client` must be true or false"), "{}", refusal.error);
     }
 
     #[test]
@@ -1207,14 +1510,17 @@ mod tests {
 
     #[test]
     fn a_log_with_an_unknown_level_is_not_an_effect() {
-        let (effect, lines) = logged("LOUD");
-        assert_eq!(effect["status"], "skipped", "{effect}");
+        let codes: Vec<String> = crate::kernel::load_check::check(&from_json_str(LOUD_LOGGING).unwrap()).into_iter().map(|finding| finding.code).collect();
+        assert_eq!(codes, [crate::kernel::load_check::EFFECT_UNPARSEABLE], "the default refuses it at load");
+        // Report: a program that reached the kernel unchecked fails the log it cannot read, never skips it.
+        let (effect, lines) = logged_in(LOUD_LOGGING, "LOUD", crate::config::LoadCheck::Report);
+        assert_eq!(effect["status"], "failed", "{effect}");
         assert!(lines.is_empty());
     }
 
     const GPU: &str = r#"{"name":"GpuApp","typeContractVersion":1,"osGrants":{"gpu":[{"target":"device:1024","kinds":["open"]}]},"orbitals":[{"name":"Gpu","entity":{"name":"Job","persistence":"runtime","fields":[{"name":"id","type":"string"}]},"pages":[],"traits":[{"name":"Host","linkedEntity":"Job","stateMachine":{"states":[{"name":"idle","isInitial":true},{"name":"opening"},{"name":"opened"},{"name":"made"},{"name":"failed"}],"transitions":[
         {"from":"idle","to":"opening","event":"OPEN","effects":[["gpu/device-open",{},{"key":"dev","emit":{"success":"OPENED","failure":"FAILED"}}]]},
-        {"from":"opening","to":"opened","event":"OPENED","effects":[["gpu/buffer-create","@payload.device",{"size":16,"usage":["storage"]},{"key":"buf","emit":{"success":"MADE","failure":"FAILED"}}]]},
+        {"from":"opening","to":"opened","event":"OPENED","effects":[["gpu/buffer-create","@payload.value.device",{"size":16,"usage":["storage"]},{"key":"buf","emit":{"success":"MADE","failure":"FAILED"}}]]},
         {"from":"opened","to":"made","event":"MADE"},
         {"from":"opening","to":"failed","event":"FAILED"},
         {"from":"opened","to":"failed","event":"FAILED"}
@@ -1248,7 +1554,7 @@ mod tests {
     #[test]
     fn control_a_device_fed_as_a_payload_is_a_forged_number_and_the_kernel_refuses_it() {
         let report = play_on(GPU, serde_json::json!([
-            { "trait": "Host", "from": "opening", "event": "OPENED", "payload": { "device": 1, "key": "dev" }, "answers": [] }
+            { "trait": "Host", "from": "opening", "event": "OPENED", "payload": { "value": { "device": 1 }, "key": "dev" }, "answers": [] }
         ]))
         .unwrap();
         assert_eq!(last_state(&report), "failed", "{report}");
@@ -1281,8 +1587,8 @@ mod tests {
     }
 
     const CONSENT: &str = r#"{"name":"ConsentApp","typeContractVersion":1,"orbitals":[{"name":"Consents","entity":{"name":"Grant","persistence":"runtime","fields":[{"name":"id","type":"string"},{"name":"seen","type":"string","default":""}]},"pages":[],"traits":[{"name":"Caller","linkedEntity":"Grant","stateMachine":{"states":[{"name":"idle","isInitial":true},{"name":"granted"},{"name":"failed"}],"transitions":[
-        {"from":"idle","to":"idle","event":"GO","effects":[["audio/clock",{"authorizeUrl":"https://idp.example/authorize"},{"key":"c1","emit":{"success":"GRANTED","failure":"FAILED"}}]]},
-        {"from":"idle","to":"idle","event":"GO_SUCCESS_ONLY","effects":[["audio/clock",{"authorizeUrl":"https://idp.example/authorize"},{"key":"c2","emit":{"success":"GRANTED"}}]]},
+        {"from":"idle","to":"idle","event":"GO","effects":[["audio/clock",{"key":"c1","emit":{"success":"GRANTED","failure":"FAILED"}}]]},
+        {"from":"idle","to":"idle","event":"GO_SUCCESS_ONLY","effects":[["audio/clock",{"key":"c2","emit":{"success":"GRANTED"}}]]},
         {"from":"idle","to":"granted","event":"GRANTED","effects":[["set","@entity.seen",["str/concat","@payload.code","-","@payload.key"]]]},
         {"from":"idle","to":"failed","event":"FAILED","effects":[["set","@entity.seen",["str/concat","@payload.kind","-","@payload.error","-","@payload.key"]]]}
     ]}}]}]}"#;
@@ -1380,7 +1686,7 @@ mod tests {
             let report = go(unheld).unwrap();
             assert_eq!(
                 report["steps"][0]["entityAfter"]["len"],
-                serde_json::json!(-1.0),
+                serde_json::json!(-1),
                 "control: not held is -1: {report}"
             );
         }
@@ -1399,7 +1705,7 @@ mod tests {
         );
         assert_eq!(
             two["steps"][1]["entityAfter"]["len"],
-            serde_json::json!(-1.0),
+            serde_json::json!(-1),
             "a step's credentials end with the step: {two}"
         );
         assert!(
@@ -1427,7 +1733,7 @@ mod tests {
         assert_eq!(second["firedArm"], 1);
         assert_eq!(
             report["steps"][0]["entities"]["Modes"]["count"],
-            serde_json::json!(1.0),
+            serde_json::json!(1),
             "{report}"
         );
     }
@@ -1457,7 +1763,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             report["steps"][0]["entityAfter"]["count"],
-            serde_json::json!(42.0),
+            serde_json::json!(42),
             "{report}"
         );
     }
@@ -1531,8 +1837,8 @@ mod tests {
         let defs = trait_definitions(&schema);
         kernel.register_schema(schema).unwrap();
         let (credentials, answers) = (StepCredentials::new(), StepAnswers::new());
-        play_steps(&kernel, &clock, &credentials, &answers, &defs, steps.as_array().unwrap(), false, keep_states,
-            &mut |t, e, p, _| replay_dispatch(&kernel, &credentials, &answers, t, e, p))
+        play_steps(&kernel, &clock, &credentials, &answers, &defs, steps.as_array().unwrap(), false, keep_states, true,
+            &mut |t, e, p, _, s| replay_dispatch(&kernel, &credentials, &answers, t, e, p, s))
         .expect("the steps play")
     }
 
@@ -1557,6 +1863,32 @@ mod tests {
         assert_eq!(kept.dispatch_modes, lean.dispatch_modes);
         assert_eq!(kept.steps[0].states["Modes"], "INSERT", "control: a kept play still records every trait's state");
         assert!(!kept.steps[0].entities.is_empty(), "control: and the executed traits' entities");
+    }
+
+    #[test]
+    fn a_play_records_entity_after_only_when_asked() {
+        let steps = serde_json::json!([{ "trait": "Modes", "from": "NORMAL", "event": "KEY", "payload": { "key": "i" } }]);
+        let recorded = |ask: bool| {
+            let schema: OrbitalSchema = from_json_str(MODES).unwrap();
+            let clock = StepClock::new();
+            let kernel = RuntimeKernel::new(
+                RuntimeEnvironment::Server,
+                Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+                KernelConfig { clock: Some(clock.dispatch_clock()), ..Default::default() },
+            );
+            let defs = trait_definitions(&schema);
+            kernel.register_schema(schema).unwrap();
+            let (credentials, answers) = (StepCredentials::new(), StepAnswers::new());
+            let mut seen = false;
+            play_steps(&kernel, &clock, &credentials, &answers, &defs, steps.as_array().unwrap(), false, false, ask, &mut |t, e, p, _, s| {
+                seen |= kernel.records_entity_after();
+                replay_dispatch(&kernel, &credentials, &answers, t, e, p, s)
+            })
+            .expect("the steps play");
+            seen
+        };
+        assert!(!recorded(false), "a live run records no entity_after snapshot");
+        assert!(recorded(true), "control: a verifier's run records it");
     }
 
     #[test]
@@ -1587,11 +1919,12 @@ mod tests {
             steps.as_array().unwrap(),
             false,
             true,
-            &mut |t, e, p, _| {
+            true,
+            &mut |t, e, p, _, s| {
                 if serde_json::to_value(&p).unwrap()["key"] == "i" {
                     Err("Payload validation failed for event 'KEY': key (wrong-type)".to_string())
                 } else {
-                    replay_dispatch(&kernel, &credentials, &answers, t, e, p)
+                    replay_dispatch(&kernel, &credentials, &answers, t, e, p, s)
                 }
             },
         )
@@ -1610,7 +1943,9 @@ mod tests {
     #[test]
     fn a_replayed_cancel_call_withdraws_the_pending_call_and_succeeds() {
         const CANCELLING: &str = r#"{"name":"CancelApp","typeContractVersion":1,"orbitals":[{"name":"Timer","entity":{"name":"Clock","persistence":"runtime","fields":[{"name":"id","type":"string"},{"name":"key","type":"string","default":"k"}]},"pages":[],"traits":[{"name":"Timeout","linkedEntity":"Clock","stateMachine":{"states":[{"name":"idle","isInitial":true},{"name":"running"}],"transitions":[
-            {"from":"running","to":"idle","event":"CANCEL","effects":[["cancel-call","@entity.key"]]},
+            {"from":"running","to":"idle","event":"CANCEL","effects":[["cancel-call","@entity.key"]]}
+        ]}}]}]}"#;
+        const CANCELLING_BAD: &str = r#"{"name":"CancelApp","typeContractVersion":1,"orbitals":[{"name":"Timer","entity":{"name":"Clock","persistence":"runtime","fields":[{"name":"id","type":"string"}]},"pages":[],"traits":[{"name":"Timeout","linkedEntity":"Clock","stateMachine":{"states":[{"name":"idle","isInitial":true},{"name":"running"}],"transitions":[
             {"from":"running","to":"idle","event":"BAD","effects":[["cancel-call",1]]}
         ]}}]}]}"#;
         let report = play_on(CANCELLING, serde_json::json!([{ "trait": "Timeout", "from": "running", "event": "CANCEL" }])).unwrap();
@@ -1618,7 +1953,12 @@ mod tests {
         assert_eq!(outcome["newState"], "idle");
         assert_eq!(outcome["effects"][0]["status"], "executed", "{outcome}");
         assert_eq!(outcome["failure"], serde_json::Value::Null);
-        let control = play_on(CANCELLING, serde_json::json!([{ "trait": "Timeout", "from": "running", "event": "BAD" }])).unwrap();
+        let codes: Vec<String> = crate::kernel::load_check::check(&from_json_str(CANCELLING_BAD).unwrap()).into_iter().map(|finding| finding.code).collect();
+        assert_eq!(codes, [crate::kernel::load_check::EFFECT_UNPARSEABLE], "control: the default refuses a key that is not text at load");
+        // Report: the control's subject is the step's handling of that key in a program that reached it unchecked.
+        let control = play_checked(CANCELLING_BAD, serde_json::json!([{ "trait": "Timeout", "from": "running", "event": "BAD" }]), crate::config::LoadCheck::Report)
+            .map_err(|refusal| refusal.error)
+            .unwrap();
         assert_ne!(control["steps"][0]["outcomes"][0]["effects"][0]["status"], "executed", "control: a key that is not text is not cancelled");
     }
 
@@ -1662,6 +2002,19 @@ mod tests {
         );
     }
 
+    /// G-STD-581: a step reports the entity `@entity` reads, so a field no transition wrote shows its declared default.
+    #[test]
+    fn a_step_that_writes_no_field_reports_the_declared_defaults() {
+        use crate::program_machine::PlayRequest;
+        let after = |key: &str| {
+            let report: StepReport = from_json_value(&play(serde_json::json!([{ "trait": "Modes", "event": "KEY", "payload": { "key": key } }])).unwrap()).unwrap();
+            let asked: Vec<PlayRequest> = from_json_value(&serde_json::json!([{ "orbital": "Editor", "trait": "Modes", "from": "NORMAL", "event": "KEY", "payload": { "key": key } }])).unwrap();
+            played_steps(&asked, &report).unwrap()[0].result.entity_after["count"].clone()
+        };
+        assert_eq!(after("v"), serde_json::json!(0), "VISUAL writes nothing: count is its declared default");
+        assert_eq!(after("i"), serde_json::json!(1), "control: INSERT's write is reported over the default");
+    }
+
     #[test]
     fn played_steps_answers_each_request_with_the_circuit_it_ran() {
         use crate::program_machine::{GuardVerdict, PlayRequest};
@@ -1671,7 +2024,7 @@ mod tests {
         ]))
         .unwrap();
         let report: StepReport = from_json_value(&report).unwrap();
-        let asked = |trait_name: &str, key: &str| serde_json::json!({ "orbital": "Editor", "trait": trait_name, "from": "NORMAL", "event": "KEY", "payload": { "key": key }, "now": 5 });
+        let asked = |trait_name: &str, key: &str| serde_json::json!({ "orbital": "Editor", "trait": trait_name, "from": "NORMAL", "event": "KEY", "payload": { "key": key }, "now": 5, "identity": { "id": "u1" } });
         let requests: Vec<PlayRequest> = from_json_value(&(serde_json::json!([
             asked("Modes", "i"),
             asked("Modes", "z")
@@ -1685,10 +2038,10 @@ mod tests {
         assert!(fired.transition_fired);
         assert_eq!(fired.state.after.as_deref(), Some("INSERT"));
         assert_eq!(fired.outcomes.len(), 1);
-        assert!(fired.collapsed.is_none(), "control: no repeat, nothing collapsed");
-        assert_eq!(fired.entity_after["count"], serde_json::json!(1.0));
+        assert_eq!(fired.entity_after["count"], serde_json::json!(1));
         assert_eq!(played[0].orbital, "Editor");
         assert_eq!(played[0].seeds.now, Some(5.0));
+        assert_eq!(played[0].seeds.identity.as_ref().and_then(Option::as_ref).and_then(|i| i.get("id")), Some(&serde_json::json!("u1")));
         let refused = &played[1].result;
         assert_eq!(
             refused.guard,
@@ -1759,6 +2112,19 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn a_failed_keyed_ask_nested_in_a_do_is_marked_failed_and_routed_in_the_played_trace() {
+        let ask = |key: &str| serde_json::from_value(serde_json::json!(["os/read-file", "/a", { "key": key }])).unwrap();
+        let run = |effect, nested| EffectRun { effect, status: EffectRunStatus::Executed, error: None, code: None, routed: false, nested, cost: None };
+        let mut compound = run(serde_json::from_value(serde_json::json!(["do"])).unwrap(), Some(vec![run(ask("first"), None), run(ask("second"), None)]));
+        assert!(mark_failed_ask(&mut compound, Some(&serde_json::json!("first")), Some("denied")));
+        let inner = compound.nested.as_ref().unwrap();
+        assert_eq!(inner[0].status, EffectRunStatus::Failed, "the nested ask the key names");
+        assert!(inner[0].routed && inner[0].error.as_deref() == Some("denied"));
+        assert_eq!(inner[1].status, EffectRunStatus::Executed, "control: another key's ask is untouched");
+        assert_eq!(compound.status, EffectRunStatus::Failed, "a compound holding the failed ask reads failed too");
     }
 
     #[test]
@@ -1860,7 +2226,7 @@ mod tests {
     }
 
     fn batching(persistence: &str, ops: serde_json::Value) -> String {
-        serde_json::json!({"name":"BatchApp","typeContractVersion":1,"orbitals":[{"name":"Batches","entity":{"name":"Row","persistence":persistence,"fields":[{"name":"id","type":"string"}]},"pages":[],"traits":[{"name":"Stager","linkedEntity":"Row","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[
+        serde_json::json!({"name":"BatchApp","typeContractVersion":1,"orbitals":[{"name":"Batches","entity":{"name":"Row","persistence":persistence,"access_waivers":{"read":"test fixture: access is not under test","create":"test fixture: access is not under test","update":"test fixture: access is not under test","delete":"test fixture: access is not under test"},"fields":[{"name":"id","type":"string"}]},"pages":[],"traits":[{"name":"Stager","linkedEntity":"Row","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[
             {"from":"idle","to":"idle","event":"GO","effects":[["persist","batch",ops,{"emit":{"success":"STAGED","failure":"STAGE_FAILED"}}]]},
             {"from":"idle","to":"idle","event":"STAGED","effects":[["set","@entity.id","ok"]]},
             {"from":"idle","to":"idle","event":"STAGE_FAILED","effects":[["set","@entity.id","failed"]]}

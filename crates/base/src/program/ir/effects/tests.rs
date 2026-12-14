@@ -261,3 +261,27 @@ fn cancel_call_is_a_server_effect_with_a_key_child() {
     let round: OirEffect = from_json_value(&serde_json::to_value(&eff).unwrap()).unwrap();
     assert_eq!(round, eff);
 }
+
+#[test]
+fn camera_effects_carry_their_expressions_and_serialize_under_their_kind() {
+    let capture = OirEffect::BrowserCameraCapture {
+        facing: OirExpr::string("environment"),
+        emit: None,
+    };
+    let scan = OirEffect::BrowserScanCode {
+        facing: OirExpr::string("user"),
+        formats: OirExpr::array(vec![OirExpr::string("qr_code")]),
+        emit: None,
+    };
+    assert_eq!(capture.kind(), "browser/camera-capture");
+    assert_eq!(scan.kind(), "browser/scan-code");
+    assert_eq!(capture.child_exprs().len(), 1);
+    assert_eq!(scan.child_exprs().len(), 2);
+    for effect in [capture, scan] {
+        let json = serde_json::to_value(&effect).expect("serializes");
+        let back: OirEffect = from_json_value(&json).expect("round trips");
+        assert_eq!(back, effect);
+    }
+    let control = OirEffect::BrowserPushSubscribe { emit: None };
+    assert!(control.child_exprs().is_empty(), "control: a host ask with no expression has no children");
+}

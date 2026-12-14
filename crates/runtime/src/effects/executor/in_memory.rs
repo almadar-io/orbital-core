@@ -2,11 +2,14 @@
 
 use super::*;
 
+type Table = Arc<orbital_core_base::sync::RwLock<orbital_core_base::collections::IndexMap<String, Value>>>;
+
 /// In-memory persistence handler for testing
 #[derive(Debug, Default)]
 pub struct InMemoryPersistence {
     /// Rows per entity in insertion order, as the JS store's `Map`.
-    pub(super) data: orbital_core_base::sync::RwLock<HashMap<String, orbital_core_base::collections::IndexMap<String, Value>>>,
+    /// Each table has its own lock; the outer lock is held only to find or add a table.
+    pub(super) data: orbital_core_base::sync::RwLock<HashMap<String, Table>>,
     pub(super) next_id: std::sync::atomic::AtomicU64,
     pub(super) entity_policies: Option<Arc<RwLock<Arc<EntityAccessTable>>>>,
 }
@@ -21,6 +24,17 @@ impl InMemoryPersistence {
         self
     }
 
+    fn table(&self, entity_type: &str) -> Option<Table> {
+        self.data.read().get(entity_type).cloned()
+    }
+
+    fn table_or_create(&self, entity_type: &str) -> Table {
+        if let Some(table) = self.table(entity_type) {
+            return table;
+        }
+        self.data.write().entry(entity_type.to_string()).or_default().clone()
+    }
+
     pub(super) fn generate_id(&self) -> String {
         let id = self
             .next_id
@@ -31,8 +45,8 @@ impl InMemoryPersistence {
 
 impl PersistenceHandler for InMemoryPersistence {
     fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
-        let mut store = self.data.write();
-        let collection = store.entry(entity_type.to_string()).or_default();
+        let table = self.table_or_create(entity_type);
+        let mut collection = table.write();
 
         let id = if let Some(obj) = data.as_object() {
             obj.get("id")
@@ -53,28 +67,20 @@ impl PersistenceHandler for InMemoryPersistence {
     }
 
     fn read(&self, entity_type: &str, id: &str) -> Result<Value, String> {
-        let store = self.data.read();
-        store
-            .get(entity_type)
-            .and_then(|c| c.get(id))
-            .cloned()
+        self.table(entity_type)
+            .and_then(|c| c.read().get(id).cloned())
             .ok_or_else(|| format!("Entity not found: {}:{}", entity_type, id))
     }
 
     fn find(&self, entity_type: &str, id: &str) -> Result<Option<Value>, String> {
-        Ok(self
-            .data
-            .read()
-            .get(entity_type)
-            .and_then(|c| c.get(id))
-            .cloned())
+        Ok(self.table(entity_type).and_then(|c| c.read().get(id).cloned()))
     }
 
     fn update(&self, entity_type: &str, id: &str, data: &Value) -> Result<Value, String> {
-        let mut store = self.data.write();
-        let collection = store
-            .get_mut(entity_type)
+        let table = self
+            .table(entity_type)
             .ok_or_else(|| format!("Collection not found: {}", entity_type))?;
+        let mut collection = table.write();
 
         let existing = collection
             .get_mut(id)
@@ -91,12 +97,12 @@ impl PersistenceHandler for InMemoryPersistence {
     }
 
     fn delete(&self, entity_type: &str, id: &str) -> Result<(), String> {
-        let mut store = self.data.write();
-        let collection = store
-            .get_mut(entity_type)
+        let table = self
+            .table(entity_type)
             .ok_or_else(|| format!("Collection not found: {}", entity_type))?;
 
-        collection
+        table
+            .write()
             .shift_remove(id)
             .ok_or_else(|| format!("Entity not found: {}:{}", entity_type, id))?;
 
@@ -104,10 +110,9 @@ impl PersistenceHandler for InMemoryPersistence {
     }
 
     fn list(&self, entity_type: &str) -> Result<Vec<Value>, String> {
-        let store = self.data.read();
-        Ok(store
-            .get(entity_type)
-            .map(|c| c.values().cloned().collect())
+        Ok(self
+            .table(entity_type)
+            .map(|c| c.read().values().cloned().collect())
             .unwrap_or_default())
     }
 }
@@ -122,31 +127,29 @@ impl FetchHandler for InMemoryPersistence {
         offset: Option<usize>,
         _include: Option<&Vec<String>>,
         ctx: &BindingContext,
-    ) -> Result<FetchPage, String> {
+    ) -> Result<FetchPage, FetchError> {
         let mut entities: Vec<Value> = {
-            let store = self.data.read();
-            let collection = store.get(entity_type);
+            let collection = self.table(entity_type);
             match id {
                 Some(id) => collection
-                    .and_then(|c| c.get(id))
-                    .cloned()
+                    .and_then(|c| c.read().get(id).cloned())
                     .into_iter()
                     .collect(),
                 None => collection
-                    .map(|c| c.values().cloned().collect())
+                    .map(|c| c.read().values().cloned().collect())
                     .unwrap_or_default(),
             }
         };
-        let policy = if super::ProgramStepScope::active() {
-            None
-        } else {
-            self.entity_policies
-                .as_ref()
-                .and_then(|table| table.read().get(entity_type).and_then(|p| p.read.clone()))
+        let scope = match &self.entity_policies {
+            Some(table) => crate::entity_access::read_gate(table.read().get(entity_type), entity_type, crate::entity_access::ReadSite::of(ctx)),
+            None => crate::entity_access::ReadScope::Unscoped,
         };
+        if let crate::entity_access::ReadScope::Refused(message) = &scope {
+            return Err(FetchError::Denied(message.clone()));
+        }
         let total = scope_fetched_rows(
             &mut entities,
-            policy.as_ref(),
+            scope.policy(),
             filter,
             limit,
             offset,

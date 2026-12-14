@@ -145,14 +145,16 @@ fn judge(o: &obligations::Obligation) -> Verdict {
         reason: "arithmetic overflow while building the formula".to_string(),
         counterexample: None,
     };
-    // Time is a positive epoch number the whole obligation shares (`@now` and `(time/now)`).
+    // One instant the whole obligation shares (`@now` and `(time/now)`).
     let mut vars = o.vars.clone();
     vars.entry("@now".to_string()).or_insert(formula::VarInfo {
-        sort: formula::Sort::Num,
+        sort: formula::Sort::Instant,
         nullable: false,
     });
+    let assumptions: Vec<_> = o.assumptions.iter().map(formula::expand_lengths).collect();
+    let goal_expr = formula::expand_lengths(&o.goal);
     let mut lens = Vec::new();
-    for e in o.assumptions.iter().chain(std::iter::once(&o.goal)) {
+    for e in assumptions.iter().chain(std::iter::once(&goal_expr)) {
         formula::non_negative_calls(e, &mut lens);
     }
     for len in &lens {
@@ -177,21 +179,13 @@ fn judge(o: &obligations::Obligation) -> Verdict {
             None => return overflow(),
         }
     }
-    match t.truthy(&orbital_core_base::schema::sexpr::SExpression::Array(vec![
-        orbital_core_base::schema::sexpr::SExpression::string(">"),
-        orbital_core_base::schema::sexpr::SExpression::string("@now"),
-        orbital_core_base::schema::sexpr::SExpression::Number(0.0),
-    ].into())) {
-        Some(f) => parts.push(f),
-        None => return overflow(),
-    }
-    for a in &o.assumptions {
+    for a in &assumptions {
         match t.truthy(a) {
             Some(f) => parts.push(f),
             None => return overflow(),
         }
     }
-    let Some(goal) = t.falsy(&o.goal) else {
+    let Some(goal) = t.falsy(&goal_expr) else {
         return overflow();
     };
     parts.push(goal);
@@ -213,9 +207,11 @@ fn judge(o: &obligations::Obligation) -> Verdict {
                 for e in o.assumptions.iter().chain(std::iter::once(&o.goal)) {
                     formula::non_negative_calls(e, &mut sign_only);
                 }
+                let terms = t.terms.borrow();
                 let undecided: Vec<String> = t
                     .opaque
                     .values()
+                    .chain(terms.values())
                     .chain(sign_only.iter())
                     .map(orbital_core_base::schema::format_sexpr)
                     .collect();

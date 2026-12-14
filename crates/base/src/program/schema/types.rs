@@ -149,6 +149,10 @@ pub struct OrbitalSchema {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inbound: Option<Vec<String>>,
 
+    /// `hosts: [...]` — the client hosts the program targets; every host when absent (G-CROSS-805).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosts: Option<Vec<crate::client_hosts::ClientHost>>,
+
     /// The `os/` grants (`fs`, `exec`, `net`, `env`, `stdio`, `sys`, `desktop`): what the program's `os/` effects may touch.
     #[serde(rename = "osGrants", default, skip_serializing_if = "Option::is_none")]
     pub os_grants: Option<crate::os_grants::OsGrants>,
@@ -312,6 +316,11 @@ pub struct SchemaMetadata {
     /// still resolves in the client program, as it did in the program it was projected from.
     #[serde(rename = "serverInputs", default, skip_serializing_if = "Option::is_none")]
     pub server_inputs: Option<Vec<ServerInput>>,
+
+    /// `"client"` on a compiled client program (EXEC-ENDPOINT-5): a projection of a program already validated whole,
+    /// which `orb compile` does not validate again as a source program.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection: Option<String>,
 }
 
 /// One declared external input of an orbital the client program leaves out.
@@ -394,14 +403,14 @@ pub use theme::{
     DiagramLineCap, DiagramLineJoin, DiagramMarker, DiagramTokens, ElevationTokens, EnterAnimation,
     GeometryTokens, IconFamily, IconographyTokens, IllustrationStyle, IllustrationTokens,
     MotionDurationKey, MotionDurationPalette, MotionEasingKey, MotionEasingPalette,
-    MotionEntryTokens, MotionIntent, MotionIntentMap, MotionShapeTokens, MotionTokens, SceneTokens,
+    InteractionTokens, MotionEntryTokens, MotionIntent, MotionIntentMap, MotionShapeTokens, MotionTokens, SceneTokens,
     SpacingScale, SurfaceTokens, ThemeDefinition, ThemeMap, ThemeRef, ThemeTokens, ThemeVariant,
     TypeIntent, TypeIntentMap, TypeScale, TypeScaleEntry, TypeScaleTokens, TypeSizeKey, TypeSlot,
-    TypeWeight, BASE_BUSY_DELAY_MS,
+    TypeWeight, axis_owned_typography_key, AXIS_OWNED_TYPOGRAPHY_KEYS, BASE_BUSY_DELAY_MS,
 };
 pub use traits::{
     retired_trait_keys, ConfigField, DispatchMode, EntityFieldContract, RetiredTraitKey,
-    SourceBehaviorMetadata, SourceDeclarationMetadata, TraitDefinition, TraitReference,
+    SourceBehaviorMetadata, SourceDeclarationMetadata, StepOwner, TraitDefinition, TraitReference,
     TraitTypeParamDef, RETIRED_TRAIT_KEY_CODE,
 };
 

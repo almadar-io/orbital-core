@@ -221,7 +221,7 @@
       "expect": {
         "error": {
           "kind": "TypeMismatch",
-          "expected": "number",
+          "expected": "int",
           "actual": "boolean"
         }
       }
@@ -237,7 +237,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "boolean",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -262,7 +262,7 @@
       "expect": {
         "error": {
           "kind": "TypeMismatch",
-          "expected": "number",
+          "expected": "int",
           "actual": "boolean"
         }
       }
@@ -278,7 +278,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "boolean",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -325,7 +325,7 @@
       "expect": {
         "error": {
           "kind": "TypeMismatch",
-          "expected": "number",
+          "expected": "int",
           "actual": "boolean"
         }
       }
@@ -341,7 +341,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "boolean",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -366,7 +366,7 @@
       "expect": {
         "error": {
           "kind": "TypeMismatch",
-          "expected": "number",
+          "expected": "int",
           "actual": "boolean"
         }
       }
@@ -382,7 +382,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "boolean",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -467,7 +467,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -500,7 +500,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -522,7 +522,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -562,7 +562,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -580,7 +580,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -615,7 +615,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -633,7 +633,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -682,7 +682,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -719,7 +719,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -778,7 +778,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -848,7 +848,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -901,7 +901,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -952,7 +952,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -1001,7 +1001,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -1029,7 +1029,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -1067,7 +1067,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -1111,7 +1111,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -1141,7 +1141,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -1171,7 +1171,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -1206,7 +1206,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -1253,7 +1253,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -1281,7 +1281,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -1333,7 +1333,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -1366,7 +1366,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -1388,7 +1388,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -1421,7 +1421,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -1443,7 +1443,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -1494,7 +1494,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -1512,7 +1512,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -1542,7 +1542,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -1665,7 +1665,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -1698,7 +1698,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -1783,7 +1783,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -1836,7 +1836,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -1869,7 +1869,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -1923,7 +1923,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -1955,7 +1955,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -1991,7 +1991,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -2082,7 +2082,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -2115,7 +2115,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -2137,7 +2137,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -2177,7 +2177,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -2236,7 +2236,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -2291,7 +2291,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -2335,7 +2335,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -2353,7 +2353,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -2379,7 +2379,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -2540,7 +2540,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -2588,7 +2588,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -2618,7 +2618,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -2666,7 +2666,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -2710,7 +2710,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -2726,7 +2726,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -3254,7 +3254,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -3549,7 +3549,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "boolean",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -3590,7 +3590,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "boolean",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -4193,7 +4193,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "object",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -4225,7 +4225,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "object",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -4268,7 +4268,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "object",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -4287,7 +4287,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "object",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -4301,7 +4301,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "object",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -4333,7 +4333,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "object",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -4350,7 +4350,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "object",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -4403,7 +4403,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "object",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -4439,7 +4439,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -4471,7 +4471,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "object",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -4491,7 +4491,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -4521,7 +4521,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "object",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -4540,7 +4540,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -4554,7 +4554,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "object",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -4600,7 +4600,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "object",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -4648,7 +4648,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "object",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -4683,7 +4683,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "object",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -4700,7 +4700,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "object",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -4735,7 +4735,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "object",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -4753,7 +4753,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -4792,7 +4792,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "object",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -4811,7 +4811,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -4850,7 +4850,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -4866,7 +4866,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -4882,7 +4882,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -4939,7 +4939,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5070,7 +5070,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5136,7 +5136,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "boolean",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5160,7 +5160,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5184,7 +5184,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5222,7 +5222,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5237,7 +5237,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5263,7 +5263,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5278,7 +5278,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5308,7 +5308,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5327,7 +5327,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5351,7 +5351,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5375,7 +5375,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5399,7 +5399,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5427,7 +5427,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5459,7 +5459,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5487,7 +5487,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5519,7 +5519,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5545,7 +5545,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5588,7 +5588,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5604,7 +5604,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5620,7 +5620,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5648,7 +5648,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5664,7 +5664,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5680,7 +5680,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5704,7 +5704,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5732,7 +5732,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5788,7 +5788,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5818,7 +5818,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5833,7 +5833,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5859,7 +5859,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5874,7 +5874,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5898,7 +5898,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5922,7 +5922,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5946,7 +5946,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5970,7 +5970,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -5994,7 +5994,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -6078,7 +6078,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -6143,7 +6143,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -6184,7 +6184,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -6386,7 +6386,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -6458,7 +6458,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -6523,7 +6523,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -6618,7 +6618,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -6652,7 +6652,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -6689,7 +6689,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string or array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -6771,7 +6771,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string or array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -6853,7 +6853,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string or array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -6898,7 +6898,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -6950,7 +6950,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -6974,7 +6974,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -7078,7 +7078,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -7102,7 +7102,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -7505,7 +7505,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -8075,7 +8075,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "object",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -8093,7 +8093,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -8107,7 +8107,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "object",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -8137,7 +8137,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -8152,7 +8152,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "object",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -8180,7 +8180,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -8212,7 +8212,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -8238,7 +8238,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -8253,7 +8253,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -8312,7 +8312,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -8329,7 +8329,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual":"int"
+          "actual": "int"
         }
       }
     },
@@ -8432,7 +8432,7 @@
       "expect": {
         "error": {
           "kind": "TypeMismatch",
-          "expected": "number",
+          "expected": "int",
           "actual": "boolean"
         }
       }
@@ -8447,7 +8447,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -8473,7 +8473,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string or array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -8621,7 +8621,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -8749,7 +8749,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "boolean",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -8774,7 +8774,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -8820,7 +8820,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "object",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -9148,7 +9148,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "array",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },
@@ -9380,7 +9380,7 @@
         "error": {
           "kind": "TypeMismatch",
           "expected": "string",
-          "actual": "number"
+          "actual": "int"
         }
       }
     },

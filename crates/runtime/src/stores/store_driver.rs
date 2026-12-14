@@ -65,6 +65,8 @@ struct ListVerb<'a> {
     entity_type: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     collection: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -111,39 +113,16 @@ pub struct StoredColumn {
     pub field_type: FieldType,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub many: bool,
-    /// A to-one relation whose target the same store keeps: the row it names, which the driver enforces.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub references: Option<StoredReference>,
 }
 
-/// The target of a to-one relation kept by the same store (EXEC-STORE-6): its entity, its declared collection, and
-/// what deleting a target row does to the rows naming it (undeclared is `restrict`).
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct StoredReference {
-    #[serde(rename = "entityType")]
-    pub entity_type: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub collection: Option<String>,
-    #[serde(rename = "onDelete")]
-    pub on_delete: orbital_core_base::schema::types::OnDelete,
-}
-
-/// The fields a row of `def` stores: every declared field but the `@intrinsic` and `@derived` ones. `same_store`
-/// answers, for a relation's target entity the same store keeps, its declared collection (`Some(None)` for none).
-pub fn stored_columns(def: &EntityDefinition, same_store: &dyn Fn(&str) -> Option<Option<String>>) -> Vec<StoredColumn> {
+/// The fields a row of `def` stores: every declared field but the `@intrinsic` ones (a `@derived` field's value is kept).
+pub fn stored_columns(def: &EntityDefinition) -> Vec<StoredColumn> {
     def.fields
         .iter()
         .filter(|f| f.intrinsic != Some(true))
         .filter_map(|f| {
             let many = f.relation.as_ref().is_some_and(|r| r.is_to_many());
-            let references = f.relation.as_ref().filter(|_| !many).and_then(|r| {
-                same_store(&r.entity).map(|collection| StoredReference {
-                    entity_type: r.entity.clone(),
-                    collection,
-                    on_delete: r.on_delete.unwrap_or(orbital_core_base::schema::types::OnDelete::Restrict),
-                })
-            });
-            Some(StoredColumn { name: f.name.clone()?, field_type: f.field_type.clone(), many, references })
+            Some(StoredColumn { name: f.name.clone()?, field_type: f.field_type.clone(), many })
         })
         .collect()
 }
@@ -194,7 +173,7 @@ pub fn verb_for(
     indexes_of: &dyn Fn(&str) -> Vec<EntityIndex>,
 ) -> Option<DriverVerb> {
     let (event, payload) = match request {
-        IoRequest::ReadRow { entity_type, id } => (
+        IoRequest::ReadRow { entity_type, id, .. } => (
             ROW_READ,
             to_value(&ReadVerb {
                 key,
@@ -203,18 +182,20 @@ pub fn verb_for(
                 id,
             }),
         ),
-        IoRequest::ListRows { entity_type } => (
+        IoRequest::ListRows { entity_type, limit, .. } => (
             ROW_LIST,
             to_value(&ListVerb {
                 key,
                 entity_type,
                 collection: collection_of(entity_type),
+                limit: *limit,
             }),
         ),
         IoRequest::QueryRows {
             entity_type,
             query,
             project,
+            ..
         } => (
             ROWS_QUERY,
             to_value(&QueryVerb {
@@ -226,7 +207,7 @@ pub fn verb_for(
                 indexes: indexes_of(entity_type),
             }),
         ),
-        IoRequest::WriteRows { batch } => {
+        IoRequest::WriteRows { batch, .. } => {
             let collections = batch
                 .ops
                 .iter()
@@ -365,6 +346,7 @@ mod tests {
         IoRequest::ReadRow {
             entity_type: "Ticket".into(),
             id: "t1".into(),
+            collection: "Ticket".into(),
         }
     }
 
@@ -373,16 +355,14 @@ mod tests {
             from_json_value(&(serde_json::json!({"kind": "compare", "field": "used", "op": "==", "value": false})))
             .unwrap()
         });
-        IoRequest::WriteRows {
-            batch: RowWriteBatch {
+        IoRequest::write_rows_in(RowWriteBatch {
                 ops: vec![RowWriteOp::Delete {
                     entity_type: "Ticket".into(),
                     id: "t1".into(),
                     guard,
                 }],
                 on_failure: RowWriteFailureMode::Stop,
-            },
-        }
+            }, str::to_string)
     }
 
     fn budget_def() -> EntityDefinition {
@@ -399,14 +379,14 @@ mod tests {
 
     #[test]
     fn a_derived_field_is_a_stored_column_because_the_store_keeps_its_value() {
-        let names: Vec<String> = stored_columns(&budget_def(), &|_| None).into_iter().map(|c| c.name).collect();
+        let names: Vec<String> = stored_columns(&budget_def()).into_iter().map(|c| c.name).collect();
         assert!(names.contains(&"usedPercent".to_string()), "{names:?}");
         assert!(names.contains(&"hours".to_string()), "{names:?}");
     }
 
     #[test]
     fn control_an_intrinsic_field_is_never_a_stored_column() {
-        let names: Vec<String> = stored_columns(&budget_def(), &|_| None).into_iter().map(|c| c.name).collect();
+        let names: Vec<String> = stored_columns(&budget_def()).into_iter().map(|c| c.name).collect();
         assert!(!names.contains(&"browsePage".to_string()), "{names:?}");
     }
 
@@ -435,7 +415,7 @@ mod tests {
             value_to_json(&read.payload),
             serde_json::json!({"key": "k", "entityType": "Ticket", "collection": "tickets_tbl", "id": "t1"})
         );
-        let list = verb_for(&IoRequest::ListRows { entity_type: "Ticket".into() }, "k", &declared, &no_paths).unwrap();
+        let list = verb_for(&IoRequest::ListRows { entity_type: "Ticket".into(), collection: "Ticket".into(), limit: None }, "k", &declared, &no_paths).unwrap();
         assert_eq!(
             value_to_json(&list.payload),
             serde_json::json!({"key": "k", "entityType": "Ticket", "collection": "tickets_tbl"})
@@ -444,6 +424,7 @@ mod tests {
             entity_type: "Ticket".into(),
             query: RowQuery::default(),
             project: RowProjection::Ids,
+            collection: "Ticket".into(),
         };
         let query = verb_for(&query, "k", &declared, &no_paths).unwrap();
         assert_eq!(value_to_json(&query.payload)["collection"], "tickets_tbl");
@@ -469,7 +450,7 @@ mod tests {
 
     #[test]
     fn the_query_and_write_verbs_carry_the_declared_index_paths_of_their_entities() {
-        let query = IoRequest::QueryRows { entity_type: "Ticket".into(), query: RowQuery::default(), project: RowProjection::Rows };
+        let query = IoRequest::QueryRows { entity_type: "Ticket".into(), query: RowQuery::default(), project: RowProjection::Rows, collection: "Ticket".into() };
         let expected = serde_json::json!([{ "fields": ["kind"], "nearest": { "field": "embedding", "dimension": 3 } }]);
         let query = verb_for(&query, "k", &declared, &paths).unwrap();
         assert_eq!(value_to_json(&query.payload)["indexes"], expected);
@@ -479,7 +460,7 @@ mod tests {
 
     #[test]
     fn control_an_entity_declaring_no_index_paths_carries_no_indexes_field() {
-        let query = IoRequest::QueryRows { entity_type: "Ticket".into(), query: RowQuery::default(), project: RowProjection::Rows };
+        let query = IoRequest::QueryRows { entity_type: "Ticket".into(), query: RowQuery::default(), project: RowProjection::Rows, collection: "Ticket".into() };
         for verb in [verb_for(&query, "k", &declared, &no_paths).unwrap(), verb_for(&take(false), "k", &declared, &no_paths).unwrap()] {
             let payload = value_to_json(&verb.payload);
             assert!(!payload.as_object().unwrap().contains_key("indexes"), "{payload}");
@@ -491,7 +472,7 @@ mod tests {
         let other = |_: &str| None;
         for verb in [
             verb_for(&read(), "k", &other, &no_paths).unwrap(),
-            verb_for(&IoRequest::ListRows { entity_type: "Ticket".into() }, "k", &other, &no_paths).unwrap(),
+            verb_for(&IoRequest::ListRows { entity_type: "Ticket".into(), collection: "Ticket".into(), limit: None }, "k", &other, &no_paths).unwrap(),
             verb_for(&take(false), "k", &other, &no_paths).unwrap(),
         ] {
             let payload = value_to_json(&verb.payload);
@@ -514,8 +495,8 @@ mod tests {
     #[test]
     fn a_schema_ensure_verb_carries_the_stored_fields_and_marks_a_to_many_relation() {
         let fields = [
-            StoredColumn { name: "seenAt".to_string(), field_type: FieldType::Instant, many: false, references: None },
-            StoredColumn { name: "watchers".to_string(), field_type: FieldType::Relation, many: true, references: None },
+            StoredColumn { name: "seenAt".to_string(), field_type: FieldType::Instant, many: false },
+            StoredColumn { name: "watchers".to_string(), field_type: FieldType::Relation, many: true },
         ];
         let verb = ensure_verb("Ticket", &[], &fields, "k", None);
         assert_eq!(
@@ -554,7 +535,8 @@ mod tests {
         assert!(verb_for(
             &IoRequest::DeleteRow {
                 entity_type: "T".into(),
-                id: "1".into()
+                id: "1".into(),
+                collection: "T".into(),
             },
             "k",
             &|_| None,
@@ -590,6 +572,7 @@ mod tests {
             entity_type: "T".into(),
             query: RowQuery::default(),
             project: RowProjection::Ids,
+            collection: "T".into(),
         };
         let ids = answer_for(
             &ids_query,
@@ -612,6 +595,7 @@ mod tests {
             entity_type: "T".into(),
             query: RowQuery::default(),
             project: RowProjection::Rows,
+            collection: "T".into(),
         };
         let r = json(serde_json::json!({"key": "k", "reason": "no push-down"}));
         assert_eq!(

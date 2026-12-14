@@ -91,3 +91,12 @@ fn control_a_tick_whose_guard_fails_emits_nothing() {
     let response = run(&server, tick());
     assert!(emitted(&response).is_empty());
 }
+
+#[test]
+fn a_tick_runs_its_parsed_effects_the_same_every_time() {
+    let server = EmbeddedServer::new(schema(json!(["==", 1, 1]))).unwrap();
+    for _ in 0..4 {
+        let response = run(&server, tick());
+        assert_eq!(emitted(&response), ["DUE", "STARTED"]);
+    }
+}

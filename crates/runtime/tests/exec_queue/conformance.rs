@@ -22,7 +22,7 @@ fn heard_by(traits: Vec<Json>, who: &str) -> bool {
             "traits": traits
         }]
     }));
-    let outcomes = kernel.dispatch("Play", None, "UP", Value::Null).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Play", None, "UP", Value::Null).unwrap();
     outcomes.iter().any(|(t, r)| t == who && r.executed)
 }
 
@@ -91,12 +91,26 @@ fn exec_queue_6_control_the_same_emit_stamped_with_the_listeners_orbital_matches
 }
 
 fn diamond(first: Json, second: Json) -> Json {
+    diamond_with_sink(first, second, None)
+}
+
+fn diamond_with_sink(first: Json, second: Json, sink_dispatch: Option<&str>) -> Json {
     let relay = |name: &str, payload: Json| {
         json!({ "name": name, "linkedEntity": "S",
             "listens": [{ "event": "TURN", "triggers": "RELAY", "source": { "kind": "trait", "trait": "Play" } }],
             "stateMachine": { "states": [{ "name": "on", "isInitial": true }],
                 "transitions": [{ "from": "on", "to": "on", "event": "RELAY", "effects": [["emit", "DONE", payload]] }] } })
     };
+    let mut sink = json!({ "name": "Sink", "linkedEntity": "S",
+        "listens": [
+            { "event": "DONE", "triggers": "FIN", "source": { "kind": "trait", "trait": "Left" } },
+            { "event": "DONE", "triggers": "FIN", "source": { "kind": "trait", "trait": "Right" } }
+        ],
+        "stateMachine": { "states": [{ "name": "on", "isInitial": true }],
+            "transitions": [{ "from": "on", "to": "on", "event": "FIN" }] } });
+    if let Some(dispatch) = sink_dispatch {
+        sink["dispatch"] = json!(dispatch);
+    }
     json!({
         "name": "Queue",
         "typeContractVersion": 1, "orbitals": [{
@@ -106,13 +120,7 @@ fn diamond(first: Json, second: Json) -> Json {
                 emitter(),
                 relay("Left", first),
                 relay("Right", second),
-                { "name": "Sink", "linkedEntity": "S",
-                    "listens": [
-                        { "event": "DONE", "triggers": "FIN", "source": { "kind": "trait", "trait": "Left" } },
-                        { "event": "DONE", "triggers": "FIN", "source": { "kind": "trait", "trait": "Right" } }
-                    ],
-                    "stateMachine": { "states": [{ "name": "on", "isInitial": true }],
-                        "transitions": [{ "from": "on", "to": "on", "event": "FIN" }] } }
+                sink
             ]
         }]
     })
@@ -120,7 +128,7 @@ fn diamond(first: Json, second: Json) -> Json {
 
 fn sink_runs_in_dispatch(first: Json, second: Json) -> usize {
     let kernel = TestKernel::server().build(diamond(first, second));
-    let outcomes = kernel.dispatch("Play", None, "UP", Value::Null).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Play", None, "UP", Value::Null).unwrap();
     outcomes.iter().filter(|(t, r)| t == "Sink" && r.executed).count()
 }
 
@@ -128,7 +136,7 @@ fn sink_runs_in_fold(first: Json, second: Json) -> usize {
     use orbital_core_base::bus_event::{BusEventSource, EmittedEvent};
     use orbital_core_runtime::effects::response::EventResponse;
     use std::collections::HashSet;
-    let kernel = TestKernel::client().build(diamond(json!({}), json!({})));
+    let kernel = TestKernel::client().build(diamond_with_sink(json!({}), json!({}), Some("client")));
     let done = |who: &str, payload: Json| EmittedEvent {
         event: "DONE".to_string(),
         payload: Some(from_json_value::<Value>(&payload).unwrap()),
@@ -143,21 +151,22 @@ fn sink_runs_in_fold(first: Json, second: Json) -> usize {
         emitted_events: vec![done("Left", first), done("Right", second)],
         ..Default::default()
     };
-    let outcomes = kernel.apply_server_response(&response, &HashSet::new()).unwrap();
+    let outcomes = kernel.program_turn().apply_server_response(&response, &HashSet::new()).unwrap();
     outcomes.iter().filter(|(t, r)| t == "Sink" && r.executed).count()
 }
 
-/// EXEC-QUEUE-1: one worklist per dispatch, shared by direct dispatches and by folding a server response.
+/// EXEC-QUEUE-1: one worklist per dispatch, shared by direct dispatches and by folding a server response; two paths
+/// that reach one listener are two deliveries, their payloads identical or not (EXEC-QUEUE-4).
 #[test]
-fn exec_queue_1_one_worklist_collapses_an_identical_delivery_reached_by_two_paths_in_a_dispatch_and_in_a_fold() {
+fn exec_queue_1_one_worklist_delivers_an_identical_delivery_once_per_path_in_a_dispatch_and_in_a_fold() {
     let same = || json!({ "who": "x" });
-    assert_eq!(sink_runs_in_dispatch(same(), same()), 1, "dispatch: the second identical delivery is one worklist's repeat");
-    assert_eq!(sink_runs_in_fold(same(), same()), 1, "fold: the response is folded through the same worklist");
+    assert_eq!(sink_runs_in_dispatch(same(), same()), 2, "dispatch: each path's delivery runs");
+    assert_eq!(sink_runs_in_fold(same(), same()), 2, "fold: the response is folded through the same worklist");
     assert_eq!(sink_runs_in_dispatch(json!({ "who": "a" }), json!({ "who": "b" })), 2, "control (dispatch): distinct payloads are distinct deliveries");
     assert_eq!(sink_runs_in_fold(json!({ "who": "a" }), json!({ "who": "b" })), 2, "control (fold): distinct payloads are distinct deliveries");
 }
 
-fn job_kernel() -> orbital_core_runtime::kernel::RuntimeKernel {
+fn job_kernel() -> std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel> {
     use orbital_core_base::schema::types::OrbitalSchema;
     use orbital_core_runtime::config::KernelConfig;
     use orbital_core_runtime::resumable::HostAnswered;
@@ -185,7 +194,7 @@ fn job_kernel() -> orbital_core_runtime::kernel::RuntimeKernel {
 }
 
 fn state_of(kernel: &orbital_core_runtime::kernel::RuntimeKernel) -> String {
-    kernel.get_state("Job", None).expect("Job has a held state").current_state
+    kernel.program_turn().get_state("Job", None).expect("Job has a held state").current_state
 }
 
 type Parked = (
@@ -193,11 +202,11 @@ type Parked = (
     Vec<orbital_core_runtime::resumable::PendingRequest>,
 );
 
-/// Start GO and answer every ask until the keyed call is outstanding; the lane is free while it is parked (EXEC-CONC-0).
+/// Start GO and answer every ask until the keyed call is outstanding; its process is free while it is parked (EXEC-CONC-0).
 fn parked_on_the_keyed_call(kernel: &orbital_core_runtime::kernel::RuntimeKernel) -> Parked {
     use orbital_core_runtime::resumable::{BlockingHost, IoReply, IoRequest, Progress};
     let store = orbital_core_runtime::entity_source::InMemoryEntityCache::new();
-    let mut progress = kernel.start_dispatch("Job", None, "GO", Value::Null, None, None).unwrap();
+    let mut progress = kernel.program_turn().start_dispatch("Job", None, "GO", Value::Null, None, None).unwrap();
     loop {
         match progress {
             Progress::Done(_) => panic!("GO finished before its keyed ask"),
@@ -246,7 +255,7 @@ fn exec_queue_11_a_parked_step_holds_its_entered_state_and_a_state_moved_meanwhi
     let kernel = job_kernel();
     let parked = parked_on_the_keyed_call(&kernel);
     assert_eq!(state_of(&kernel), "working", "the transition committed before the keyed call answered");
-    let overlapping = kernel.dispatch("Job", None, "ABORT", Value::Null).unwrap();
+    let overlapping = kernel.program_turn().dispatch("Job", None, "ABORT", Value::Null).unwrap();
     assert!(
         overlapping.iter().any(|(t, r)| t == "Job" && r.executed),
         "an overlapping dispatch saw the entered state, so ABORT (from working) fired"
@@ -281,7 +290,7 @@ fn exec_event_payload_1_a_kernel_refuses_a_payload_that_breaks_the_declared_even
         }]
     });
     let send = |kernel: &orbital_core_runtime::kernel::RuntimeKernel, payload: Json| {
-        kernel.dispatch("Composer", None, "SEND", from_json_value::<Value>(&payload).unwrap())
+        kernel.program_turn().dispatch("Composer", None, "SEND", from_json_value::<Value>(&payload).unwrap())
     };
     let server = TestKernel::server().build(program.clone());
     let refused = |r: &Result<_, KernelError>, needle: &str| {
@@ -293,7 +302,7 @@ fn exec_event_payload_1_a_kernel_refuses_a_payload_that_breaks_the_declared_even
         refused(&send(&server, json!({ "value": "hi", "particles": { "id": "p" } })), "particles (wrong-type, expected [object])"),
         "server: a value that is not the declared container is refused"
     );
-    assert!(server.get_state("Composer", None).is_none_or(|s| s.current_state == "idle"), "no transition ran for a refused payload");
+    assert!(server.program_turn().get_state("Composer", None).is_none_or(|s| s.current_state == "idle"), "no transition ran for a refused payload");
     assert!(send(&server, json!({ "value": "hi", "particles": [{ "id": "p" }] })).is_ok(), "control: a conforming payload dispatches");
     let client = TestKernel::client().build(program);
     assert!(refused(&send(&client, json!({})), "value (missing, expected string)"), "a client kernel's UI event is an entry too (G-CROSS-335)");

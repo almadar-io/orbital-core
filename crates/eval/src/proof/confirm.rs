@@ -6,6 +6,7 @@ use std::prelude::v1::*;
 
 use super::decide::{Model, ModelValue};
 use crate::evaluator::context::BindingContextBuilder;
+use crate::evaluator::operators::system::instant_value;
 use crate::evaluator::Evaluator;
 use orbital_core_base::schema::sexpr::SExpression;
 use orbital_core_base::value::{Value, ValueMap};
@@ -17,6 +18,8 @@ fn to_value(v: &ModelValue) -> Value {
         ModelValue::Num(r) => Value::Number(r.to_f64()),
         ModelValue::Str(s) => Value::string(s.clone()),
         ModelValue::Bool(b) => Value::Bool(*b),
+        // `confirms` refuses a model holding an unrenderable instant.
+        ModelValue::Instant(r) => instant_value(r.to_f64()).unwrap_or(Value::Null),
     }
 }
 
@@ -67,6 +70,9 @@ pub fn roots(model: &Model) -> BTreeMap<String, ValueMap> {
             }
             continue;
         }
+        if name.starts_with("@term:") {
+            continue;
+        }
         let Some(path) = name.strip_prefix('@') else {
             continue;
         };
@@ -98,7 +104,14 @@ pub fn confirms(model: &Model, assumptions: &[SExpression], goal: &SExpression) 
     if reads_unresolved(goal) || assumptions.iter().any(reads_unresolved) {
         return false;
     }
+    let unrenderable = |v: &ModelValue| matches!(v, ModelValue::Instant(r) if instant_value(r.to_f64()).is_err());
+    if model.values.values().any(unrenderable) {
+        return false;
+    }
     let mut builder = BindingContextBuilder::new();
+    if let Some(ModelValue::Instant(now)) = model.values.get("@now") {
+        builder = builder.now(now.to_f64());
+    }
     for (root, map) in roots(model) {
         let value = Value::object(map);
         builder = match root.as_str() {

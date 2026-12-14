@@ -9,7 +9,7 @@ fn schema(name: &str, grants: serde_json::Value) -> OrbitalSchema {
     from_json_value(&json!({ "name": name, "osGrants": grants, "typeContractVersion": 1, "orbitals": [] })).unwrap()
 }
 
-fn kernel() -> RuntimeKernel {
+fn kernel() -> Arc<RuntimeKernel> {
     RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,

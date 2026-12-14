@@ -106,13 +106,13 @@
     { "name": "an unkeyed tcp-listen is invalid", "op": "os/tcp-listen", "args": ["127.0.0.1", 0], "expect": { "error": { "kind": "invalid", "message": "os/tcp-listen: a stream needs a key and a call site" } } },
 
     { "name": "spawn echo for the deferred asks", "op": "os/spawn", "args": ["echo", ["hi"], { "stdout": "pipe" }], "bind": { "pidD": "pid", "outD": "stdout" }, "expect": { "ok": { "pid": { "$number": true }, "stdout": { "$number": true } } } },
-    { "name": "a keyed wait is deferred and its completion carries the exit and the key", "op": "os/wait", "key": "w1", "args": [{ "$var": "pidD" }], "deferred": { "event": "DONE", "payload": { "code": 0, "key": "w1" } } },
-    { "name": "a keyed pipe read is deferred", "op": "os/read", "key": "r1", "args": [{ "$var": "outD" }, 64], "deferred": { "event": "DONE", "payload": { "data": "aGkK", "eof": false, "key": "r1" } } },
-    { "name": "a keyed pipe read at the end is deferred with eof", "op": "os/read", "key": "r2", "args": [{ "$var": "outD" }, 64], "deferred": { "event": "DONE", "payload": { "data": "", "eof": true, "key": "r2" } } },
+    { "name": "a keyed wait is deferred and its completion carries the exit and the key", "op": "os/wait", "key": "w1", "args": [{ "$var": "pidD" }], "deferred": { "event": "DONE", "payload": { "value": {"code": 0}, "key": "w1" } } },
+    { "name": "a keyed pipe read is deferred", "op": "os/read", "key": "r1", "args": [{ "$var": "outD" }, 64], "deferred": { "event": "DONE", "payload": { "value": {"data": "aGkK", "eof": false}, "key": "r1" } } },
+    { "name": "a keyed pipe read at the end is deferred with eof", "op": "os/read", "key": "r2", "args": [{ "$var": "outD" }, 64], "deferred": { "event": "DONE", "payload": { "value": {"data": "", "eof": true}, "key": "r2" } } },
     { "name": "close the deferred pipe", "op": "os/close", "args": [{ "$var": "outD" }], "expect": { "ok": {} } },
     { "name": "write a file for the deferred read", "op": "os/write-file", "args": ["${tmp}/deferred.txt", "aGVsbG8="], "expect": { "ok": { "bytes": 5 } } },
     { "name": "open it", "op": "os/open", "args": ["${tmp}/deferred.txt", "r"], "bind": { "fdD": "fd" }, "expect": { "ok": { "fd": { "$number": true } } } },
-    { "name": "a keyed file read is deferred too", "op": "os/read", "key": "r3", "args": [{ "$var": "fdD" }, 5], "deferred": { "event": "DONE", "payload": { "data": "aGVsbG8=", "eof": false, "key": "r3" } } },
+    { "name": "a keyed file read is deferred too", "op": "os/read", "key": "r3", "args": [{ "$var": "fdD" }, 5], "deferred": { "event": "DONE", "payload": { "value": {"data": "aGVsbG8=", "eof": false}, "key": "r3" } } },
     { "name": "close the deferred file", "op": "os/close", "args": [{ "$var": "fdD" }], "expect": { "ok": {} } },
     { "name": "a keyed read of a closed fd fails in place", "op": "os/read", "key": "r4", "args": [{ "$var": "fdD" }, 1], "expect": { "error": { "kind": "closed", "message": "os/read: fd ${fdD} is not open" } } },
     { "name": "spawn sleep for the cancelled wait", "op": "os/spawn", "args": ["sleep", ["30"]], "bind": { "pidC": "pid" }, "expect": { "ok": { "pid": { "$number": true } } } },
@@ -126,7 +126,7 @@
     { "name": "a keyed op that never defers is answered in place", "op": "os/pid", "key": "p1", "args": [], "expect": { "ok": { "pid": { "$number": true } } } },
     { "name": "connect for the deferred recv", "op": "os/tcp-connect", "args": ["127.0.0.1", { "$var": "port" }], "bind": { "sockD": "sock" }, "expect": { "ok": { "sock": { "$number": true } } } },
     { "name": "send", "op": "os/send", "args": [{ "$var": "sockD" }, "cGluZw=="], "expect": { "ok": { "bytes": 4 } } },
-    { "name": "a keyed recv is deferred", "op": "os/recv", "key": "n1", "args": [{ "$var": "sockD" }, 64], "deferred": { "event": "DONE", "payload": { "data": "cGluZw==", "eof": false, "key": "n1" } } },
+    { "name": "a keyed recv is deferred", "op": "os/recv", "key": "n1", "args": [{ "$var": "sockD" }, 64], "deferred": { "event": "DONE", "payload": { "value": {"data": "cGluZw==", "eof": false}, "key": "n1" } } },
     { "name": "close the deferred socket", "op": "os/close", "args": [{ "$var": "sockD" }], "expect": { "ok": {} } }
   ]
 }

@@ -8,6 +8,7 @@ use std::prelude::v1::*;
 use serde::{Deserialize, Serialize};
 
 use crate::embed::wire::Settled;
+#[cfg(test)]
 use crate::resumable::IoPort;
 use orbital_core_base::codec;
 use orbital_core_base::http_wire::SecretScope;
@@ -336,6 +337,7 @@ pub enum DriveEnd {
 }
 
 /// Run `driver` from `step` to its end, answering each ask through `io`.
+#[cfg(test)]
 pub(crate) fn drive<D: Driver>(
     io: &IoPort,
     driver: &mut D,
@@ -455,8 +457,8 @@ mod tests {
     fn run(journal: Vec<Exchange>) -> (DriveEnd, Vec<IoRequest>) {
         let port = IoPort::new(Arc::new(HostAnswered), None, None);
         let (mut driver, step) = Toy::start();
-        let (end, step_end) = port.run_step(journal, || {
-            drive(&port, &mut driver, step, DriveContext::default())
+        let (end, step_end) = port.run_step(journal, |stepping| {
+            drive(stepping, &mut driver, step, DriveContext::default())
         });
         assert!(step_end.diverged.is_none());
         (end, step_end.pending.into_iter().collect())

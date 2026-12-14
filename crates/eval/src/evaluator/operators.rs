@@ -172,6 +172,7 @@ pub mod digest;
 pub mod jws;
 pub mod color;
 pub mod ease;
+pub mod entity;
 pub mod format;
 pub mod geo;
 pub mod grid;
@@ -206,6 +207,7 @@ pub use digest::*;
 pub use jws::*;
 pub use color::*;
 pub use ease::*;
+pub use entity::*;
 pub use format::*;
 pub use geo::*;
 pub use grid::*;
@@ -329,6 +331,7 @@ operator_dispatch! {
         // Structural fold over a recursive type; the kernel's one row predicate evaluator
         "tree/fold" => K::TreeFoldOp,
         "row/matches" => K::RowMatchesOp,
+        "row/fits" => K::RowFitsOp,
 
         // CSV
         "csv/parse" => K::CsvParseOp,
@@ -598,6 +601,7 @@ operator_dispatch! {
         "format/number" => K::FormatNumberOp,
         "format/percent" => K::FormatPercentOp,
         "format/currency" => K::FormatCurrencyOp,
+        "entity/relations" => K::EntityRelationsOp,
         "i18n/t" => K::I18nTOp,
         "i18n/direction" => K::I18nDirectionOp,
         "format/bytes" => K::FormatBytesOp,
@@ -742,6 +746,7 @@ operator_dispatch! {
 /// Core expression evaluator - used by operators. The kernel trusts validated types: an operator raises where it
 /// reads an argument of the wrong kind, and no per-argument signature check runs here.
 pub fn eval_expr(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
+    super::steps::step()?;
     if super::trace::is_active() {
         return super::trace::step(expr, ctx, eval_node);
     }
@@ -773,7 +778,7 @@ fn eval_node(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
         // Primitives
         SExpression::Null => Ok(Value::Null),
         SExpression::Bool(b) => Ok(Value::Bool(*b)),
-        SExpression::Number(n) => Ok(Value::Number(*n)),
+        SExpression::Number(n) => Ok(orbital_core_base::value::literal_number(*n)),
 
         // String - may be a binding reference
         SExpression::String(s) => {
@@ -819,7 +824,7 @@ fn eval_node(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
                     .into());
                 }
                 if let Some(operator) = get_operator(op) {
-                    if let Some(expected) = arg_types::declared_signature(&operator).and_then(|signature| signature.arity_breach(arr.len() - 1)) {
+                    if let Some(expected) = arg_types::declared_signature(&operator).and_then(|signature| signature.arity_breach(&arr[1..])) {
                         return Err(EvalError::ArityMismatch { operator: op.clone().into_inner(), expected, actual: arr.len() - 1 }.into());
                     }
                     return operator.evaluate(&arr[1..], ctx).inspect_err(|error| {
@@ -828,10 +833,9 @@ fn eval_node(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
                 }
                 // A namespaced head is an operator by the language's naming rule: one the installed table does not
                 // know is refused, never read as data (owner ruling 2026-10-24; data lists like it are quoted).
-                if op.contains('/')
+                if crate::lower::is_namespaced_head(op)
                     && orbital_core_base::language_data::operator_data().is_ok()
-                    && orbital_core_base::language::registry::get_operator(op).is_none()
-                    && !orbital_core_base::effect_types::is_known_effect_name(op)
+                    && !orbital_core_base::effect_types::is_known_head(op)
                 {
                     return Err(EvalError::UnknownOperator(op.clone().into_inner()).into());
                 }

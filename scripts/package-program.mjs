@@ -151,30 +151,6 @@ function platform(a) {
   }
   if (a['android-native-gpu']) {
     if (name !== 'orb-shell-android') throw new Error('--android-native-gpu is only valid for orb-shell-android');
-    const contract = nativeGpuContract(repo);
-    const mode = a['android-native-gpu-mode'] ?? 'production';
-    if (mode !== 'production' && mode !== 'research') {
-      throw new Error('--android-native-gpu-mode must be production or research');
-    }
-    const featureSet = mode === 'research' ? contract.researchFeatureSet : contract.productionFeatureSet;
-    if (need(a, 'android-native-gpu-features') !== featureSet) {
-      throw new Error(`--android-native-gpu-features must exactly match the ${mode} contract feature set: ${featureSet}`);
-    }
-    const library = fs.readFileSync(a['android-native-gpu']);
-    if (library.length < 20 || contract.abi !== 'arm64-v8a' || library.toString('hex', 0, 6) !== '7f454c460201' || library.readUInt16LE(18) !== 183) {
-      throw new Error('--android-native-gpu must be an Android arm64 ELF library');
-    }
-    const libraryDir = path.join(dir, 'native-gpu/android', contract.abi);
-    fs.mkdirSync(libraryDir, { recursive: true });
-    fs.writeFileSync(path.join(libraryDir, contract.library), library);
-    write(path.join(dir, 'native-gpu/android/manifest.json'), {
-      contractVersion: contract.contractVersion,
-      abi: contract.abi,
-      shellVersion: need(a, 'version'),
-      featureSet,
-      sha256: createHash('sha256').update(library).digest('hex'),
-    });
-    fs.copyFileSync(path.join(repo, 'renderers/native/contract.json'), path.join(dir, 'native-gpu/android/contract.json'));
     copyDir(path.join(repo, 'renderers/native/template'), path.join(dir, 'templates/android-native-gpu'), tree);
   }
   if (a['android-native-gpu-mode'] && !a['android-native-gpu']) {
@@ -204,6 +180,34 @@ function languageRange(repo) {
   return found[1];
 }
 
+/** The Android native GPU library ships once, in the meta package; every host's platform package finds it beside itself (G-CROSS-912). */
+function nativeGpuBundle(a, metaDir) {
+  const repo = need(a, 'repo');
+  const contract = nativeGpuContract(repo);
+  const mode = a['android-native-gpu-mode'] ?? 'production';
+  if (mode !== 'production' && mode !== 'research') {
+    throw new Error('--android-native-gpu-mode must be production or research');
+  }
+  const featureSet = mode === 'research' ? contract.researchFeatureSet : contract.productionFeatureSet;
+  if (need(a, 'android-native-gpu-features') !== featureSet) {
+    throw new Error(`--android-native-gpu-features must exactly match the ${mode} contract feature set: ${featureSet}`);
+  }
+  const library = fs.readFileSync(a['android-native-gpu']);
+  if (library.length < 20 || contract.abi !== 'arm64-v8a' || library.toString('hex', 0, 6) !== '7f454c460201' || library.readUInt16LE(18) !== 183) {
+    throw new Error('--android-native-gpu must be an Android arm64 ELF library');
+  }
+  const libraryDir = path.join(metaDir, 'native-gpu/android', contract.abi);
+  fs.mkdirSync(libraryDir, { recursive: true });
+  fs.writeFileSync(path.join(libraryDir, contract.library), library);
+  write(path.join(metaDir, 'native-gpu/android/manifest.json'), {
+    contractVersion: contract.contractVersion,
+    shellVersion: crateVersion(repo),
+    featureSet,
+    libraries: { [contract.abi]: createHash('sha256').update(library).digest('hex') },
+  });
+  fs.copyFileSync(path.join(repo, 'renderers/native/contract.json'), path.join(metaDir, 'native-gpu/android/contract.json'));
+}
+
 function meta(a) {
   const name = need(a, 'name');
   const version = need(a, 'version');
@@ -223,6 +227,7 @@ function meta(a) {
     optionalDependencies: Object.fromEntries(platforms.map((p) => [`@almadar/${name}-${p}`, version])),
     publishConfig: { access: 'public' },
   });
+  if (a['android-native-gpu']) nativeGpuBundle(a, dir);
   console.log(`packaged ${dir}`);
 }
 

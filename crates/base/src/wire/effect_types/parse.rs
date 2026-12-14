@@ -62,7 +62,7 @@ fn parse_non_os(op: &str, args: &[SExpression]) -> Option<Effect> {
         // carries this kind, so a stale tuple falls through to `Custom`
         // below rather than a dedicated variant — never crashes the parser.
         _ => {
-            let mut values: Vec<Value> = args.iter().map(|e| Value::from(e.clone())).collect();
+            let mut values: Vec<Value> = args.iter().map(value_of).collect();
             let emit = values.last().and_then(parse_emit_config);
             let options = if emit.is_some() { values.pop() } else { None };
             let key = options
@@ -106,6 +106,23 @@ pub fn is_known_effect_name(op: &str) -> bool {
         || crate::ir::effects::is_substrate_operator(op)
 }
 
+/// Whether the installed operator table answers `op` at all: the one head predicate, as an operator or as an effect.
+pub fn is_known_head(op: &str) -> bool {
+    crate::language::registry::try_get_operator(op).is_some() || is_known_effect_name(op)
+}
+
+/// The value an expression denotes, built from the borrowed tree with no intermediate copy of it.
+fn value_of(expr: &SExpression) -> Value {
+    match expr {
+        SExpression::Null => Value::Null,
+        SExpression::Bool(b) => Value::Bool(*b),
+        SExpression::Number(n) => crate::value::literal_number(*n),
+        SExpression::String(s) => Value::string(s.clone()),
+        SExpression::Array(arr) => Value::Array(arr.iter().map(value_of).collect()),
+        SExpression::Object(obj) => Value::Object(obj.iter().map(|(k, v)| (k.clone(), value_of(v))).collect()),
+    }
+}
+
 pub(super) fn parse_emit(args: &[SExpression]) -> Option<Effect> {
     if args.is_empty() {
         return None;
@@ -113,7 +130,7 @@ pub(super) fn parse_emit(args: &[SExpression]) -> Option<Effect> {
     let event = args[0].as_str()?.to_string();
     let payload = args
         .get(1)
-        .map(|e| Value::from(e.clone()))
+        .map(value_of)
         .unwrap_or(Value::Null);
     Some(Effect::Emit { event, payload })
 }
@@ -123,7 +140,7 @@ pub(super) fn parse_set(args: &[SExpression]) -> Option<Effect> {
         return None;
     }
     let path = args[0].as_shared_str()?.clone();
-    let value = Value::from(args[1].clone());
+    let value = value_of(&args[1]);
     Some(Effect::Set { path, value })
 }
 
@@ -177,7 +194,7 @@ pub(super) fn parse_persist(args: &[SExpression]) -> Option<Effect> {
         let ops = Value::from(args.get(1)?.clone());
         let emit = args
             .get(2)
-            .and_then(|a| parse_emit_config(&Value::from(a.clone())));
+            .and_then(|a| parse_emit_config(&value_of(a)));
         let targets = crate::persist_batch::batch_declared_targets(args)
             .map(|set| set.into_iter().map(str::to_string).collect());
         return Some(Effect::PersistBatch { ops, emit, targets });
@@ -191,15 +208,15 @@ pub(super) fn parse_persist(args: &[SExpression]) -> Option<Effect> {
 
     let emit = args
         .last()
-        .and_then(|a| parse_emit_config(&Value::from(a.clone())));
+        .and_then(|a| parse_emit_config(&value_of(a)));
 
-    // `delete` carries only an id (`[delete, Type, id]`); `update` with 4
+    // `delete` and `read` carry only an id (`[delete, Type, id]`); `update` with 4
     // (non-options) args is id + data, with 3 the data carries its own id;
     // `create` takes data. A trailing options object never counts toward
     // this arity — see `strip_trailing_emit_options`.
     let positional = strip_trailing_emit_options(args);
     let (id, data) = match operation {
-        PersistOperation::Delete => (
+        PersistOperation::Delete | PersistOperation::Read => (
             positional
                 .get(2)
                 .and_then(|a| a.as_str())
@@ -208,7 +225,7 @@ pub(super) fn parse_persist(args: &[SExpression]) -> Option<Effect> {
         ),
         PersistOperation::Update if positional.len() >= 4 => (
             positional[2].as_str().map(|s| s.to_string()),
-            Value::from(positional[3].clone()),
+            value_of(&positional[3]),
         ),
         _ => (None, Value::from(positional.get(2)?.clone())),
     };
@@ -217,7 +234,7 @@ pub(super) fn parse_persist(args: &[SExpression]) -> Option<Effect> {
         .last()
         .and_then(|a| a.as_object())
         .and_then(|o| o.get("where"))
-        .map(|w| Value::from(w.clone()));
+        .map(|w| value_of(w));
     let before = crate::emit_contract::persist_declares_before(args);
     Some(Effect::Persist {
         operation,
@@ -245,9 +262,9 @@ pub(super) fn parse_fetch(args: &[SExpression]) -> Option<Effect> {
     let entity_type = args[0].as_str()?.to_string();
 
     // Parse optional config object
-    let (id, filter, limit, offset, order_by, include, deliver, total, nearest, key, emit) =
+    let (id, filter, limit, offset, order_by, include, deliver, total, nearest, key, emit, entity_name) =
         if let Some(config) = args.get(1) {
-            let config_value = Value::from(config.clone());
+            let config_value = value_of(config);
             if let Some(obj) = config_value.as_object() {
                 let option = |key: &str| obj.get(key).filter(|v| !v.is_null()).cloned();
                 let id = option("id");
@@ -273,8 +290,9 @@ pub(super) fn parse_fetch(args: &[SExpression]) -> Option<Effect> {
                 let nearest = option("nearest");
                 let key = option("key");
                 let emit = parse_emit_config(&config_value);
+                let entity_name = option("entityName");
                 (
-                    id, filter, limit, offset, order_by, include, deliver, total, nearest, key, emit,
+                    id, filter, limit, offset, order_by, include, deliver, total, nearest, key, emit, entity_name,
                 )
             } else {
                 (
@@ -285,6 +303,7 @@ pub(super) fn parse_fetch(args: &[SExpression]) -> Option<Effect> {
                     None,
                     None,
                     FetchDeliver::Rows,
+                    None,
                     None,
                     None,
                     None,
@@ -304,11 +323,13 @@ pub(super) fn parse_fetch(args: &[SExpression]) -> Option<Effect> {
                 None,
                 None,
                 None,
+                None,
             )
         };
 
     Some(Effect::Fetch {
         entity_type,
+        entity_name,
         id,
         filter,
         limit,
@@ -331,17 +352,17 @@ pub(super) fn parse_call_service(args: &[SExpression]) -> Option<Effect> {
     let method = args[1].as_str()?.to_string();
     let call_args = args
         .get(2)
-        .map(|e| Value::from(e.clone()))
+        .map(value_of)
         .unwrap_or(Value::Null);
     let key = match args.get(3) {
         Some(SExpression::Object(options)) => {
-            options.get("key").map(|key| Value::from(key.clone()))
+            options.get("key").map(|key| value_of(key))
         }
         _ => None,
     };
     let emit = args
         .get(3)
-        .and_then(|options| parse_emit_config(&Value::from(options.clone())));
+        .and_then(|options| parse_emit_config(&value_of(options)));
     Some(Effect::CallService {
         service,
         method,
@@ -356,7 +377,7 @@ pub(super) fn parse_page_facts(args: &[SExpression]) -> Option<Effect> {
     if !(1..=2).contains(&args.len()) {
         return None;
     }
-    let options = args.get(1).map(|e| Value::from(e.clone()));
+    let options = args.get(1).map(value_of);
     let key = options
         .as_ref()
         .and_then(|o| o.as_object())
@@ -364,7 +385,7 @@ pub(super) fn parse_page_facts(args: &[SExpression]) -> Option<Effect> {
         .cloned();
     let emit = options.as_ref().and_then(parse_emit_config);
     Some(Effect::BrowserPageFacts {
-        fields: Value::from(args[0].clone()),
+        fields: value_of(&args[0]),
         key,
         emit,
     })
@@ -372,7 +393,7 @@ pub(super) fn parse_page_facts(args: &[SExpression]) -> Option<Effect> {
 
 /// The `key` and `emit` of a trailing options object.
 pub(super) fn keyed_options(options: Option<&SExpression>) -> (Option<Value>, Option<FetchEmit>) {
-    let options = options.map(|e| Value::from(e.clone()));
+    let options = options.map(value_of);
     let key = options
         .as_ref()
         .and_then(|o| o.as_object())
@@ -389,8 +410,8 @@ pub(super) fn parse_prompt(args: &[SExpression]) -> Option<Effect> {
     }
     let (key, emit) = keyed_options(args.get(2));
     Some(Effect::BrowserPrompt {
-        text: Value::from(args[0].clone()),
-        schema: Value::from(args[1].clone()),
+        text: value_of(&args[0]),
+        schema: value_of(&args[1]),
         key,
         emit,
     })
@@ -403,7 +424,7 @@ pub(super) fn parse_embed(args: &[SExpression]) -> Option<Effect> {
     }
     let (key, emit) = keyed_options(args.get(1));
     Some(Effect::BrowserEmbed {
-        texts: Value::from(args[0].clone()),
+        texts: value_of(&args[0]),
         key,
         emit,
     })
@@ -417,7 +438,7 @@ pub(super) fn parse_tab(op: crate::tab::TabOp, args: &[SExpression]) -> Option<E
     let (key, emit) = keyed_options(args.get(1));
     Some(Effect::BrowserTab {
         op,
-        request: Value::from(args[0].clone()),
+        request: value_of(&args[0]),
         key,
         emit,
     })
@@ -439,7 +460,7 @@ pub(super) fn parse_os(op: OsOp, args: &[SExpression]) -> Result<Option<Effect>,
     let emit = options.as_ref().and_then(parse_emit_config);
     Ok(Some(Effect::Os {
         op,
-        args: positional.iter().map(|e| Value::from(e.clone())).collect(),
+        args: positional.iter().map(value_of).collect(),
         key,
         emit,
     }))
@@ -450,7 +471,7 @@ pub(super) fn parse_random_bytes(args: &[SExpression]) -> Option<Effect> {
     if !(1..=2).contains(&args.len()) {
         return None;
     }
-    let trailing = args.get(1).map(|options| Value::from(options.clone()));
+    let trailing = args.get(1).map(|options| value_of(options));
     let key = trailing
         .as_ref()
         .and_then(|o| o.as_object())
@@ -458,7 +479,7 @@ pub(super) fn parse_random_bytes(args: &[SExpression]) -> Option<Effect> {
         .cloned();
     let emit = trailing.as_ref().and_then(parse_emit_config);
     Some(Effect::RandomBytes {
-        bytes: Value::from(args[0].clone()),
+        bytes: value_of(&args[0]),
         key,
         emit,
     })
@@ -469,10 +490,10 @@ pub(super) fn parse_credential(args: &[SExpression], status: bool) -> Option<Eff
     if !(1..=2).contains(&args.len()) {
         return None;
     }
-    let credential = Value::from(args[0].clone());
+    let credential = value_of(&args[0]);
     let emit = args
         .get(1)
-        .and_then(|options| parse_emit_config(&Value::from(options.clone())));
+        .and_then(|options| parse_emit_config(&value_of(options)));
     Some(if status {
         Effect::CredentialStatus { credential, emit }
     } else {
@@ -489,9 +510,9 @@ pub(super) fn parse_credential_admin(head: &str, args: &[SExpression]) -> Option
     }
     let emit = args
         .get(first)
-        .and_then(|options| parse_emit_config(&Value::from(options.clone())));
+        .and_then(|options| parse_emit_config(&value_of(options)));
     let request = if op.takes_request() {
-        Value::from(args[0].clone())
+        value_of(&args[0])
     } else {
         Value::Null
     };
@@ -505,9 +526,9 @@ pub(super) fn parse_credential_connect(args: &[SExpression]) -> Option<Effect> {
     }
     let emit = args
         .get(1)
-        .and_then(|options| parse_emit_config(&Value::from(options.clone())));
+        .and_then(|options| parse_emit_config(&value_of(options)));
     Some(Effect::CredentialConnect {
-        request: Value::from(args[0].clone()),
+        request: value_of(&args[0]),
         emit,
     })
 }
@@ -519,9 +540,9 @@ pub(super) fn parse_access_check(args: &[SExpression]) -> Option<Effect> {
     }
     let emit = args
         .get(1)
-        .and_then(|options| parse_emit_config(&Value::from(options.clone())));
+        .and_then(|options| parse_emit_config(&value_of(options)));
     Some(Effect::AccessCheck {
-        request: Value::from(args[0].clone()),
+        request: value_of(&args[0]),
         emit,
     })
 }
@@ -536,21 +557,21 @@ pub(super) fn parse_render_ui(args: &[SExpression]) -> Option<Effect> {
         return None;
     }
     let slot = args[0].as_str()?.to_string();
-    let content = Value::from(args[1].clone());
+    let content = value_of(&args[1]);
     Some(Effect::RenderUi { slot, content })
 }
 
 pub(super) fn parse_navigate(args: &[SExpression]) -> Option<Effect> {
     let path = Value::from(args.first()?.clone());
     let params = args.get(1).and_then(|e| {
-        if let Value::Object(obj) = Value::from(e.clone()) {
+        if let Value::Object(obj) = value_of(e) {
             Some(obj.into_inner())
         } else {
             None
         }
     });
     let options = args.get(2).and_then(|e| {
-        if let Value::Object(obj) = Value::from(e.clone()) {
+        if let Value::Object(obj) = value_of(e) {
             Some(NavigateOperands {
                 crumb: obj.get("crumb").cloned(),
                 replace: obj.get("replace").cloned(),
@@ -574,7 +595,7 @@ pub(super) fn parse_spawn(args: &[SExpression]) -> Option<Effect> {
     let entity_type = args[0].as_str()?.to_string();
     let props = args
         .get(1)
-        .map(|e| Value::from(e.clone()))
+        .map(value_of)
         .unwrap_or(Value::Null);
     Some(Effect::Spawn { entity_type, props })
 }
@@ -583,8 +604,7 @@ pub(super) fn parse_despawn(args: &[SExpression]) -> Option<Effect> {
     if args.is_empty() {
         return None;
     }
-    let entity_id = args[0].as_str()?.to_string();
-    Some(Effect::Despawn { entity_id })
+    Some(Effect::Despawn { entity_id: value_of(&args[0]) })
 }
 
 pub(super) fn parse_log(args: &[SExpression]) -> Option<Effect> {

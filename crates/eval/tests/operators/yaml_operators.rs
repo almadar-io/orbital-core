@@ -156,7 +156,7 @@ fn a_non_string_input_or_a_non_literal_shape_is_an_error() {
     );
     assert!(run(json!(["yaml/parse", 42, "Row"]))
         .unwrap_err()
-        .contains("expected string, got number"));
+        .contains("expected string, got int"));
     assert!(run(json!(["yaml/parse", "a: 1", null]))
         .unwrap_err()
         .contains("Type mismatch"));

@@ -34,15 +34,15 @@ pub struct TraitState {
 }
 
 impl TraitState {
-    /// Create a new trait state at the initial state
-    pub fn new(trait_name: &str, initial_state: &str) -> Self {
+    /// Create a new trait state at the initial state, entered at `now_ms`
+    pub fn new(trait_name: &str, initial_state: &str, now_ms: i64) -> Self {
         Self {
             trait_name: trait_name.to_string(),
             current_state: initial_state.to_string(),
             entity_id: None,
             entity_data: None,
             data: ValueMap::default(),
-            entered_at: orbital_core_base::time_util::now_millis(),
+            entered_at: now_ms,
         }
     }
 
@@ -52,6 +52,7 @@ impl TraitState {
         initial_state: &str,
         entity_id: &str,
         entity_data: Value,
+        now_ms: i64,
     ) -> Self {
         Self {
             trait_name: trait_name.to_string(),
@@ -59,19 +60,13 @@ impl TraitState {
             entity_id: Some(entity_id.to_string()),
             entity_data: Some(entity_data),
             data: ValueMap::default(),
-            entered_at: orbital_core_base::time_util::now_millis(),
+            entered_at: now_ms,
         }
     }
 
-    /// Transition to a new state
-    pub fn transition_to(&mut self, new_state: &str) {
-        self.current_state = new_state.to_string();
-        self.entered_at = orbital_core_base::time_util::now_millis();
-    }
-
-    /// [`Self::transition_to`] stamped with the dispatch's own `now`, so a state's age reads the same clock as the
-    /// ticks that test it (EXEC-TICK-8).
-    pub fn transition_to_at(&mut self, new_state: &str, now_ms: i64) {
+    /// Move to a new state, entered at `now_ms`: the dispatch's own stamp or the kernel clock, so a state's age reads
+    /// the same clock as the ticks that test it (EXEC-TICK-8).
+    pub fn transition_to(&mut self, new_state: &str, now_ms: i64) {
         self.current_state = new_state.to_string();
         self.entered_at = now_ms;
     }

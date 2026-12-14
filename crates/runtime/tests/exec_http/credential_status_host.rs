@@ -1,7 +1,6 @@
 use orbital_core_runtime::credential_admin::CredentialStanding;
 use orbital_core_runtime::secret_source::SecretSource;
-use orbital_core_runtime::resumable::{answer_ports, BlockingHost, CallSite, HostAnswered, PortHost, IoAnswer, IoRequest};
-use orbital_core_base::value::Value;
+use orbital_core_runtime::resumable::{answer_ports, BlockingHost, HostAnswered, PortHost, IoAnswer, IoRequest};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
@@ -62,11 +61,8 @@ impl SecretSource for Secrets {
 }
 
 fn with_host(secrets: &Secrets, check: impl FnOnce(&PortHost<'_>)) {
-    let on_event =
-        |_: Option<&CallSite>, _: Value| panic!("credential host requests emit no stream");
     let host = PortHost {
         secrets,
-        on_event: &on_event,
         os: None,
     };
     check(&host);

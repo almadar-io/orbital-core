@@ -53,7 +53,7 @@ fn frame_schema() -> OrbitalSchema {
     .unwrap()
 }
 
-fn kernel_with(schema: OrbitalSchema, cache: Arc<InMemoryEntityCache>) -> RuntimeKernel {
+fn kernel_with(schema: OrbitalSchema, cache: Arc<InMemoryEntityCache>) -> std::sync::Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         cache as Arc<dyn EntitySource>,
@@ -70,7 +70,7 @@ fn idless_event_emits_the_value_set_earlier_in_the_same_transition() {
 
     // No entity id at all — this is the per-trait "singleton" frame path.
     let result = kernel
-        .process_event(
+        .program_turn().process_event(
             "WidgetShow",
             None,
             "INIT",

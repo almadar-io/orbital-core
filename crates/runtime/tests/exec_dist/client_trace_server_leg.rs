@@ -23,7 +23,7 @@ fn program(tracer_dispatch: &str) -> serde_json::Value {
         t
     };
     let sites = |site: &str| {
-        serde_json::json!(["array/map", ["array/filter", "@payload.result.traits", ["fn", "t", ["and", ["==", "@t.stepsIn", site], ["not", "@t.observer"]]]], ["fn", "t", "@t.trait"]])
+        serde_json::json!(["array/map", ["array/filter", "@payload.value.traits", ["fn", "t", ["and", ["==", "@t.stepsIn", site], ["not", "@t.observer"]]]], ["fn", "t", "@t.trait"]])
     };
     let live = |field: &str, key: &str| {
         serde_json::json!(["if", [">", ["array/len", field], 0],
@@ -63,7 +63,7 @@ fn program(tracer_dispatch: &str) -> serde_json::Value {
             "traits": [
                 machine("Board", Some("client"), &["idle"], serde_json::json!([{ "from": "idle", "to": "idle", "event": "INIT" }])),
                 machine("Fetcher", None, &["idle"], serde_json::json!([{ "from": "idle", "to": "idle", "event": "INIT" }])),
-                machine("Draft", Some("optimistic"), &["idle"], serde_json::json!([{ "from": "idle", "to": "idle", "event": "INIT" }])),
+                machine("Draft", Some("client"), &["idle"], serde_json::json!([{ "from": "idle", "to": "idle", "event": "INIT" }])),
                 recorder,
                 tracer
             ],
@@ -75,9 +75,10 @@ fn program(tracer_dispatch: &str) -> serde_json::Value {
 fn record(tracer_dispatch: &str) -> ClientDispatch {
     let kernel = crate::support::TestKernel::client().build(program(tracer_dispatch));
     kernel
+        .program_turn()
         .dispatch_route_mount(Some("/"), &[MountSeed { r#trait: "Board".to_string(), event: LifecycleEvent::Init }], None, Value::Null)
         .unwrap();
-    kernel.dispatch_with_server_leg("Main", "Recorder", None, "GO", Value::Null, None).unwrap()
+    kernel.program_turn().dispatch_with_server_leg("Main", "Recorder", None, "GO", Value::Null, None).unwrap()
 }
 
 fn errors(dispatch: &ClientDispatch) -> Vec<String> {
@@ -113,20 +114,16 @@ fn a_client_tracer_splits_its_page_and_the_host_opens_only_the_server_half() {
     let dispatch = record("client");
     assert!(errors(&dispatch).is_empty(), "{:?}", errors(&dispatch));
     let mounted = dispatch.server_legs.iter().find(|leg| leg.event == "MOUNTED").expect("the step that opens the server half is a leg");
-    let tracer = mounted.traits.iter().flatten().find(|c| c.r#trait == "Tracer").expect("the tracer is carried");
     assert_eq!(
-        (mounted.target_trait.as_deref(), tracer.from.as_str(), tracer.event.as_deref()),
-        (Some("Tracer"), "reading", Some("MOUNTED")),
-        "the host replays that step from the state it began in"
+        (mounted.target_trait.as_deref(), mounted.traits.is_none()),
+        (Some("Tracer"), true),
+        "the leg replays the client tracer's own step and carries no states"
     );
     let answers = serve(&dispatch.server_legs, "client");
-    eprintln!("host: {answers:?}");
     assert!(answers.iter().all(|a| !a.contains("program/live trace:") || a.contains("runs in the browser, which answered this")), "the host refused a trace: {answers:?}");
-    assert!(answers.iter().all(|a| !a.contains("guardFailed")), "the host could not replay a step: {answers:?}");
     assert!(answers.iter().all(|a| !a.contains("\"MOUNTED\"")), "the host answered the page reflection itself: {answers:?}");
-    let opened: Vec<&String> = answers.iter().filter(|a| a.contains("program/live")).collect();
-    assert_eq!(opened.len(), 1, "one server trace: {answers:?}");
-    assert!(opened[0].contains("Array([String(\"Fetcher\")])"), "the server half names only the server trait: {opened:?}");
+    let asks: Vec<&String> = answers.iter().filter(|a| a.contains("PendingRequest")).collect();
+    assert!(asks.iter().all(|a| !a.contains("Draft") && !a.contains("Board")), "the host opened a browser trait's trace: {answers:?}");
 }
 
 #[test]
@@ -138,9 +135,10 @@ fn control_a_client_tracer_on_a_page_of_browser_traits_only_opens_no_server_trac
         p
     });
     kernel
+        .program_turn()
         .dispatch_route_mount(Some("/"), &[MountSeed { r#trait: "Board".to_string(), event: LifecycleEvent::Init }], None, Value::Null)
         .unwrap();
-    let dispatch = kernel.dispatch_with_server_leg("Main", "Recorder", None, "GO", Value::Null, None).unwrap();
+    let dispatch = kernel.program_turn().dispatch_with_server_leg("Main", "Recorder", None, "GO", Value::Null, None).unwrap();
     let errors = errors(&dispatch);
     assert!(errors.is_empty(), "{errors:?}");
     assert!(dispatch.server_legs.iter().all(|leg| leg.event != "MOUNTED"), "no server half to open: {:?}", dispatch.server_legs);

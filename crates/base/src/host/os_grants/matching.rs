@@ -145,7 +145,12 @@ pub(super) fn relative_glob_reaches_under(glob: &str, root: &[String]) -> bool {
     if !valid_relative(glob) {
         return false;
     }
-    let mut pattern: &[&str] = &glob.split('/').filter(|s| !s.is_empty() && *s != ".").collect::<Vec<_>>();
+    let pattern: Vec<&str> = glob.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+    pattern_reaches_under(&pattern, root)
+}
+
+/// Whether the glob segments `pattern` can match some path strictly under the directory segments `root`.
+fn pattern_reaches_under(mut pattern: &[&str], root: &[String]) -> bool {
     for segment in root {
         match pattern.split_first() {
             Some((&"**", _)) => return true,
@@ -204,7 +209,7 @@ pub(super) fn extend_missing<T: Clone + PartialEq>(into: &mut Vec<T>, from: &[T]
 
 impl OsGrants {
     pub fn is_empty(&self) -> bool {
-        self == &OsGrants::default()
+        OsGrants { config_gated: Vec::new(), ..self.clone() } == OsGrants::default()
     }
 
     /// Adds every entry of `other` this set does not already hold; a glob or target already present gains
@@ -241,6 +246,7 @@ impl OsGrants {
             }
         }
         extend_missing(&mut self.ffi, &other.ffi);
+        extend_missing(&mut self.config_gated, &other.config_gated);
         for grant in &other.gpu {
             match self.gpu.iter_mut().find(|g| g.target == grant.target) {
                 Some(held) => extend_missing(&mut held.kinds, &grant.kinds),
@@ -318,6 +324,28 @@ impl OsGrants {
         })
     }
 
+    #[cfg(feature = "std")]
+    /// Whether some grant of `mode` can match a path under the directory `root`: what a call whose path is computed
+    /// beneath `root` may use, so no such grant is unused. A grant anchored at the home or start directory, or
+    /// at `cwd`, is placed by the host, so it is taken as reaching. Read by the unused-grant analysis only.
+    pub fn fs_tree_reachable(&self, root: &Path, mode: FsMode) -> bool {
+        let Some((anchor, segments)) = anchored_segments(root) else {
+            return false;
+        };
+        self.anchored.fs.iter().any(|g| g.modes.contains(&mode))
+            || self.fs.iter().any(|g| {
+                g.modes.contains(&mode)
+                    && match anchor_of(&g.glob) {
+                        Some((Anchor::Root, rest)) if anchor == Anchor::Root => {
+                            let pattern: Vec<&str> = rest.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+                            !pattern.contains(&"..") && pattern_reaches_under(&pattern, &segments)
+                        }
+                        Some((glob_anchor, _)) => glob_anchor != Anchor::Root,
+                        None => false,
+                    }
+            })
+    }
+
     /// The one-grant set that matches exactly what `glob` matches, for reading.
     pub fn read_matcher(glob: &str) -> OsGrants {
         OsGrants {
@@ -360,7 +388,18 @@ impl OsGrants {
         self.net.iter().any(|g| {
             kinds.iter().any(|k| g.kinds.contains(k))
                 && split_target(&g.target).is_some_and(|(h, p)| p == port && host_pattern_suffix(h).is_some())
+        }) || self.anchored.net.iter().any(|g| {
+            kinds.iter().any(|k| g.kinds.contains(k))
+                && matches!(&g.host, NetPart::Anchor(GrantAnchor::Env(_)))
+                && matches!(&g.port, NetPart::Literal(text) if text.parse::<u16>().ok() == Some(port))
         })
+    }
+
+    /// Whether any net entry of one of `kinds` sits at `port`, literal host or pattern: a call whose host is chosen per
+    /// call may connect to any of them, so none is unused. Read by the unused-grant analysis only.
+    pub fn net_port_reachable(&self, port: u16, kinds: &[NetKind]) -> bool {
+        self.net.iter().any(|g| kinds.iter().any(|k| g.kinds.contains(k)) && split_target(&g.target).is_some_and(|(_, p)| p == port))
+            || self.net_pattern_allows(port, kinds)
     }
 
     /// Whether a grant of `kind` at `port` is the very host pattern `pattern`: what covers a call whose literal host is
@@ -426,6 +465,13 @@ impl OsGrants {
                     _ => false,
                 }
         })
+    }
+
+    /// Whether some `arena:` grant lists `create`: what a call that asks for a capacity it does not state may use.
+    pub fn mem_may_create(&self) -> bool {
+        self.mem
+            .iter()
+            .any(|g| g.kinds.contains(&MemKind::Create) && matches!(mem_target(&g.target), Some(MemTarget::Arena { .. })))
     }
 
     /// Whether a shared arena of `capacity` bytes may be made: a granted `shared:` target at least that large
@@ -742,6 +788,17 @@ pub fn union(a: &OsGrants, b: &OsGrants) -> OsGrants {
     out.anchored.exec.extend(b.anchored.exec.iter().filter(|e| !a.anchored.exec.contains(e)).cloned());
     out.anchored.net.extend(b.anchored.net.iter().cloned());
     out
+}
+
+/// The `declared` egress origins an opener holding `held` also holds, by the exact scheme, host and port match an `os/fetch`
+/// is held to: a guest program never reaches an origin its opener cannot (EXEC-CONC-7).
+pub fn narrow_egress(held: &[String], declared: &[String]) -> Vec<String> {
+    declared.iter().filter(|origin| crate::http_wire::origin_allowed(origin, held)).cloned().collect()
+}
+
+/// `schema`'s own `egress` narrowed to what the opener holds; a program that declares none still declares none.
+pub fn narrow_program_egress(schema: &mut crate::schema::types::OrbitalSchema, held: &[String]) {
+    schema.egress = schema.egress.take().map(|declared| narrow_egress(held, &declared));
 }
 
 /// What a guest opened with `declared` holds (EXEC-CONC-7): each orbital's declared grants and the app level's narrowed

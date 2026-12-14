@@ -28,6 +28,7 @@ pub(super) fn walk_path_in(ty: &OirType, path: &str, maps_may_miss: bool, resolv
         if segment.is_empty() && !whole_empty_key {
             return Path::Impossible;
         }
+        may_be_absent |= maps_may_miss && current.is_optional();
         let mut here = language_value(unwrap_optional(&current)).clone();
         let mut hops = 0;
         while let OirType::TypeRef { name } | OirType::Reference { entity: name } = &here {

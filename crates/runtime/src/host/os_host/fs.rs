@@ -86,6 +86,10 @@ pub struct FsTable {
     pub(super) fds: Arc<HandleSlab<FdEntry>>,
     #[allow(dead_code)]
     cwd: Arc<Mutex<Option<PathBuf>>>,
+    /// Bytes a cancelled keyed pipe read had already consumed, in stream order, handed to the descriptor's next read.
+    pub(super) kept: Arc<Mutex<std::collections::HashMap<i64, Vec<u8>>>>,
+    /// Each descriptor's reads in the order they were asked: a read starts only once the earlier ones have kept their bytes.
+    pub(super) reads: super::read_gate::ReadGate,
 }
 
 impl FsTable {
@@ -93,6 +97,8 @@ impl FsTable {
         Self {
             fds: Arc::new(HandleSlab::new(ids)),
             cwd: Arc::new(Mutex::new(None)),
+            kept: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            reads: super::read_gate::ReadGate::default(),
         }
     }
 
@@ -101,6 +107,25 @@ impl FsTable {
             entry.cancel_reads();
         }
         *self.cwd.lock() = None;
+        self.kept.lock().clear();
+    }
+
+    pub(super) fn keep(&self, fd: i64, bytes: Vec<u8>) {
+        if bytes.is_empty() || !self.fds.contains(fd) {
+            return;
+        }
+        self.kept.lock().entry(fd).or_default().splice(0..0, bytes);
+    }
+
+    pub(super) fn take_kept(&self, fd: i64, want: u64) -> Option<Vec<u8>> {
+        let mut kept = self.kept.lock();
+        let held = kept.get_mut(&fd)?;
+        let take = usize::try_from(want).map_or(held.len(), |want| want.min(held.len()));
+        let taken: Vec<u8> = held.drain(..take).collect();
+        if held.is_empty() {
+            kept.remove(&fd);
+        }
+        Some(taken)
     }
 }
 

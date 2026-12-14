@@ -5,7 +5,7 @@ use orbital_core_runtime::kernel::RuntimeKernel;
 use {orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::value::Value};
 use serde_json::json;
 
-fn kernel() -> RuntimeKernel {
+fn kernel() -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "shop",
         "typeContractVersion": 1, "orbitals": [{
@@ -36,7 +36,7 @@ fn kernel() -> RuntimeKernel {
 
 fn go(t: &str, event: &str) -> orbital_core_runtime::kernel::ClientDispatch {
     kernel()
-        .dispatch_with_server_leg(
+        .program_turn().dispatch_with_server_leg(
             "Shop",
             t,
             None,
@@ -48,27 +48,27 @@ fn go(t: &str, event: &str) -> orbital_core_runtime::kernel::ClientDispatch {
 }
 
 #[test]
-fn a_server_backed_dispatch_with_no_delegated_effect_has_a_stateful_leg() {
+fn a_server_trait_dispatch_with_no_delegated_effect_posts_its_event_as_a_leg() {
     let d = go("Lister", "OPEN");
-    assert!(d.server_legs.is_empty());
-    let stateful = d.stateful_leg.expect("a plain leg");
-    assert_eq!(stateful.leg.event, "OPEN");
-    assert_eq!(stateful.leg.target_trait.as_deref(), Some("Lister"));
-    assert_eq!(stateful.leg.source_trait.as_deref(), Some("Lister"));
-    assert_eq!(stateful.leg.client_id.as_deref(), Some("c1"));
-    let payload = serde_json::to_value(stateful.leg.payload).unwrap();
+    assert!(d.stateful_leg.is_none(), "the seed's own leg is the host's replay");
+    assert_eq!(d.server_legs.len(), 1);
+    let leg = d.server_legs[0].clone();
+    assert_eq!(leg.event, "OPEN");
+    assert_eq!(leg.target_trait.as_deref(), Some("Lister"));
+    assert_eq!(leg.source_trait.as_deref(), Some("Lister"));
+    assert_eq!(leg.client_id.as_deref(), Some("c1"));
+    let payload = serde_json::to_value(leg.payload).unwrap();
     assert_eq!(payload["q"].as_f64(), Some(1.0));
-    assert_eq!(stateful.awaiting.len(), 1);
-    assert_eq!(stateful.awaiting[0].trait_name, "Lister");
+    assert!(d.outcomes.is_empty(), "the browser steps nothing for a server trait");
 }
 
 #[test]
-fn control_a_dispatch_that_collected_a_leg_has_no_stateful_leg() {
+fn control_a_server_dispatch_has_a_leg_and_no_stateful_leg() {
     let k = kernel();
-    k.dispatch_with_server_leg("Shop", "Lister", None, "OPEN", Value::Null, Some("c1"))
+    k.program_turn().dispatch_with_server_leg("Shop", "Lister", None, "OPEN", Value::Null, Some("c1"))
         .unwrap();
     let d = k
-        .dispatch_with_server_leg("Shop", "Lister", None, "LOAD", Value::Null, Some("c1"))
+        .program_turn().dispatch_with_server_leg("Shop", "Lister", None, "LOAD", Value::Null, Some("c1"))
         .unwrap();
     assert_eq!(d.server_legs.len(), 1);
     assert!(d.stateful_leg.is_none());
@@ -82,10 +82,10 @@ fn control_a_client_only_dispatch_has_no_stateful_leg() {
 }
 
 #[test]
-fn the_stateful_leg_addresses_the_entity_the_caller_named_and_none_otherwise() {
+fn the_seed_leg_addresses_the_entity_the_caller_named_and_none_otherwise() {
     let k = kernel();
     let named = k
-        .dispatch_with_server_leg(
+        .program_turn().dispatch_with_server_leg(
             "Shop",
             "Lister",
             Some("row-7"),
@@ -94,21 +94,18 @@ fn the_stateful_leg_addresses_the_entity_the_caller_named_and_none_otherwise() {
             Some("c1"),
         )
         .unwrap();
-    assert_eq!(
-        named.stateful_leg.unwrap().leg.entity_id.as_deref(),
-        Some("row-7")
-    );
+    assert_eq!(named.server_legs[0].entity_id.as_deref(), Some("row-7"));
     let anonymous = go("Lister", "OPEN");
-    assert_eq!(anonymous.stateful_leg.unwrap().leg.entity_id, None);
+    assert_eq!(anonymous.server_legs[0].entity_id, None);
 }
 
 #[test]
 fn a_collected_leg_addresses_the_entity_the_caller_named_and_none_otherwise() {
     let open = |entity: Option<&str>| {
         let k = kernel();
-        k.dispatch_with_server_leg("Shop", "Lister", entity, "OPEN", Value::Null, Some("c1"))
+        k.program_turn().dispatch_with_server_leg("Shop", "Lister", entity, "OPEN", Value::Null, Some("c1"))
             .unwrap();
-        k.dispatch_with_server_leg("Shop", "Lister", entity, "LOAD", Value::Null, Some("c1"))
+        k.program_turn().dispatch_with_server_leg("Shop", "Lister", entity, "LOAD", Value::Null, Some("c1"))
             .unwrap()
     };
     assert_eq!(
@@ -118,7 +115,7 @@ fn a_collected_leg_addresses_the_entity_the_caller_named_and_none_otherwise() {
     assert_eq!(open(None).server_legs[0].entity_id, None);
 }
 
-fn launchpad_like() -> RuntimeKernel {
+fn launchpad_like() -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "pad",
         "typeContractVersion": 1, "orbitals": [{
@@ -143,10 +140,10 @@ fn launchpad_like() -> RuntimeKernel {
                   "listens": [{ "event": "RECENT_ADD", "triggers": "RECENT_ADD", "source": { "kind": "trait", "trait": "Home" } }],
                   "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
                     "transitions": [{ "from": "ready", "to": "ready", "event": "RECENT_ADD", "effects": [["fetch", "Item", {}]] }] } },
-                { "name": "Catalog", "linkedEntity": "View", "dispatch": "optimistic",
+                { "name": "Catalog", "linkedEntity": "View",
                   "listens": [{ "event": "PLAYGROUND_OPENED", "triggers": "CATALOG_LOAD", "source": { "kind": "trait", "trait": "Stage" } }],
                   "stateMachine": { "states": [{ "name": "loading", "isInitial": true }],
-                    "transitions": [{ "from": "loading", "to": "loading", "event": "CATALOG_LOAD", "effects": [["behavior/catalog", { "paths": ["std/ui"] }, { "emit": { "success": "LISTED", "failure": "LIST_FAILED" } }]] }] } }
+                    "transitions": [{ "from": "loading", "to": "loading", "event": "CATALOG_LOAD", "effects": [["behavior/catalog", { "paths": ["list", "std/ui"] }, { "emit": { "success": "LISTED", "failure": "LIST_FAILED" } }]] }] } }
             ]
         }, {
             "name": "Store",
@@ -161,7 +158,7 @@ fn launchpad_like() -> RuntimeKernel {
 #[test]
 fn a_client_only_cascade_that_reaches_two_server_traits_posts_a_leg_for_each() {
     let d = launchpad_like()
-        .dispatch_with_server_leg("Pad", "Rail", None, "CLICK", Value::Null, Some("c1"))
+        .program_turn().dispatch_with_server_leg("Pad", "Rail", None, "CLICK", Value::Null, Some("c1"))
         .unwrap();
     let mut targets: Vec<_> = d.server_legs.iter().filter_map(|l| l.target_trait.clone()).collect();
     targets.sort();

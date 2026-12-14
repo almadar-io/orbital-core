@@ -47,10 +47,10 @@ fn exec_eval_1_an_operand_count_outside_the_declared_arity_is_an_error() {
 #[test]
 fn exec_eval_1_an_operator_reading_a_wrong_kind_argument_raises_a_type_mismatch() {
     let mismatch = |expected: &str, actual: &str| Err(format!("Evaluation error: Type mismatch: expected {expected}, got {actual}"));
-    assert_eq!(eval(json!(["str/upper", 5])), mismatch("string", "number"));
+    assert_eq!(eval(json!(["str/upper", 5])), mismatch("string", "int"));
     assert_eq!(eval(json!(["math/abs", "5"])), mismatch("number", "string"));
-    assert_eq!(eval(json!(["<", true, 5])), mismatch("number", "boolean"), "ordering across kinds is an error");
-    assert_eq!(eval(json!(["array/flatten", [[1], 5]])), mismatch("array", "number"), "an element the operator reads as a list");
+    assert_eq!(eval(json!(["<", true, 5])), mismatch("int", "boolean"), "ordering across kinds is an error");
+    assert_eq!(eval(json!(["array/flatten", [[1], 5]])), mismatch("array", "int"), "an element the operator reads as a list");
     assert_eq!(eval(json!(["str/upper", "a"])), Ok(Value::from("A")), "control: the kind the operator reads");
     assert_eq!(eval(json!(["math/abs", -5])), Ok(Value::Number(5.0)), "control: the kind the operator reads");
     assert_eq!(eval(json!(["=", 1, "1"])), Ok(Value::Bool(false)), "control: no operator reads a kind here, so nothing is refused (structural equality)");
@@ -132,7 +132,7 @@ fn exec_eval_7_string_operators_refuse_null_and_unset_roots_read_null() {
     assert!(serde_json::to_value(Value::Number(1.5)).unwrap().is_number(), "control: a finite number stays a number");
 }
 
-fn set_kernel(call: Json) -> RuntimeKernel {
+fn set_kernel(call: Json) -> std::sync::Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
@@ -145,7 +145,7 @@ fn set_kernel(call: Json) -> RuntimeKernel {
                 "typeContractVersion": 1, "orbitals": [{
                     "name": "AppOrbital",
                     "entity": { "name": "Item", "persistence": "runtime",
-                        "fields": [{ "name": "id", "type": "string" }, { "name": "list", "type": "array" }] },
+                        "fields": [{ "name": "id", "type": "string" }, { "name": "list", "type": "array", "items": { "type": "string" } }] },
                     "traits": [{ "name": "Maker", "linkedEntity": "Item",
                         "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "made" }],
                             "transitions": [{ "from": "idle", "to": "made", "event": "MAKE", "effects": [["set", "@entity.list", call]] }] } }]
@@ -161,18 +161,18 @@ fn set_kernel(call: Json) -> RuntimeKernel {
 #[test]
 fn exec_eval_8_a_failing_call_in_an_effect_argument_fails_the_effect_and_the_raw_expression_never_lands() {
     let kernel = set_kernel(mistyped());
-    let outcomes = kernel.dispatch("Maker", None, "MAKE", Value::Null).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Maker", None, "MAKE", Value::Null).unwrap();
     let (_, result) = outcomes.iter().find(|(t, _)| t == "Maker").expect("the trait ran");
     assert!(result.failure.as_deref().is_some_and(|e| e.contains("Type mismatch")), "the effect failed: {:?}", result.failure);
-    let frame = kernel.snapshot_trait("Maker", None).entity;
+    let frame = kernel.program_turn().snapshot_trait("Maker", None).entity;
     assert_ne!(frame.get_path("list"), Some(&value(mistyped())), "the raw expression is not stored");
-    assert_eq!(kernel.snapshot_trait("Maker", None).state, "made", "the new state stands (EXEC-STEP-7)");
+    assert_eq!(kernel.program_turn().snapshot_trait("Maker", None).state, "made", "the new state stands (EXEC-STEP-7)");
 
     let control = set_kernel(json!(["array/filter", ["a", "b"], ["fn", "x", true]]));
-    let outcomes = control.dispatch("Maker", None, "MAKE", Value::Null).unwrap();
+    let outcomes = control.program_turn().dispatch("Maker", None, "MAKE", Value::Null).unwrap();
     let (_, result) = outcomes.iter().find(|(t, _)| t == "Maker").expect("the trait ran");
     assert_eq!(result.failure, None, "control: a well-typed call does not fail the effect");
-    assert_eq!(control.snapshot_trait("Maker", None).entity.get_path("list"), Some(&value(json!(["a", "b"]))), "control: the call's result lands");
+    assert_eq!(control.program_turn().snapshot_trait("Maker", None).entity.get_path("list"), Some(&value(json!(["a", "b"]))), "control: the call's result lands");
 }
 
 /// EXEC-LANG-2: a type variable is bound by the validator, not per call at run time, so `array/append : [T], T`

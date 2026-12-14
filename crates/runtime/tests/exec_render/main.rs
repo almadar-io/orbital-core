@@ -3,6 +3,7 @@
 
 mod conformance;
 mod callsite_capture;
+mod embed_knob_override;
 mod entity_bound_rerender;
 mod let_scope_render;
 mod render_provenance;

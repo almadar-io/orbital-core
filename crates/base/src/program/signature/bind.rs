@@ -89,6 +89,18 @@ pub(super) fn bind_type(
                         return Ok(());
                     }
                 }
+                // A declared literal union fits when each of its literals fits a member.
+                if let Known::Type(OirType::Enum { name }) = known {
+                    if let Some(literals) = crate::type_compat::literal_union_members(name).filter(|l| !l.is_empty()) {
+                        let mut trial = b.clone();
+                        for literal in literals {
+                            let one = Actual { known: Some(Known::Type(OirType::String)), text: Some(literal), texts: None, lambda: None };
+                            bind_type(formal, &one, &mut trial, mode)?;
+                        }
+                        *b = trial;
+                        return Ok(());
+                    }
+                }
                 let mut undetermined = None;
                 let mut key_refused = None;
                 for member in of {
@@ -506,7 +518,7 @@ pub(super) fn bind_unknown(
         return Err(undetermined(NO_TYPE));
     }
     match kind {
-        K::Fn { params, returns } => {
+        K::Fn { params, returns, .. } => {
             let Some(lambda) = actual.lambda else {
                 return Ok(());
             };
@@ -568,8 +580,16 @@ pub(super) fn bind_unknown(
                     return Ok(());
                 }
             }
+            let only_literals = !of.is_empty() && of.iter().all(|m| matches!(m, OperatorTypeRef::Tagged(K::Literal { value }) if value.is_string()));
+            if only_literals && actual.text.is_some() {
+                return Err(type_mismatch(formal, actual));
+            }
             Ok(())
         }
+        K::Literal { value: serde_json::Value::String(want) } => match &actual.text {
+            Some(text) if text != want => Err(type_mismatch(formal, actual)),
+            _ => Ok(()),
+        },
         K::KeyOf { of, .. } => bind_key(of, actual, formal, b, mode),
         K::Array { of } => {
             if let Some(texts) = &actual.texts {

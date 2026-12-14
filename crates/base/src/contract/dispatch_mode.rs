@@ -1,9 +1,8 @@
 //! Client dispatch strategy: read from the trait's declared `dispatch`.
 //!
-//! `DispatchMode` decides whether a trait's transitions await a server round
-//! trip, run purely client-side, or commit locally then reconcile in the
-//! background. The only input is the trait's declared mode (`[client]`,
-//! `[optimistic]`, or nothing = server); nothing is inferred from the linked
+//! `DispatchMode` decides whether a trait's transitions run purely client-side
+//! or on the server, the browser only painting its frames. The only input is
+//! the trait's declared mode (`[client]`, or nothing / `[server]` = server); nothing is inferred from the linked
 //! entity or the trait's effects. Both entry points (`ir::types::OirTrait` for
 //! the compiled path, `schema::types::TraitDefinition` for the runtime kernel)
 //! route through [`compute`] — see `dispatch_mode_ir_and_schema_agree`.
@@ -20,28 +19,21 @@ pub enum DispatchMode {
     PersistedAwaited,
     /// Client-only dispatch, no server round trip: a `[client]` trait.
     HybridClientOnly,
-    /// An `[optimistic]` trait: commits locally, then posts and folds the
-    /// server's reply (rolled back on rejection).
-    RuntimeOptimistic,
 }
 
-/// The one rule: `client` is client-only, `optimistic` is optimistic, anything
-/// undeclared awaits the server.
+/// The one rule: `client` is client-only, anything else is the server's.
 pub fn compute(declared: Option<Declared>) -> DispatchMode {
     match declared {
         Some(Declared::Client) => DispatchMode::HybridClientOnly,
-        Some(Declared::Optimistic) => DispatchMode::RuntimeOptimistic,
         Some(Declared::Server) | None => DispatchMode::PersistedAwaited,
     }
 }
 
 impl DispatchMode {
-    /// Whether a trait of this mode runs its steps in the browser on a kernel of that role: a `[client]` trait
-    /// everywhere, an `[optimistic]` one on the client kernel (EXEC-DIST-14).
-    pub fn steps_in_browser(self, client_kernel: bool) -> bool {
+    /// Whether a trait of this mode runs its steps in the browser: a `[client]` trait does, a server trait never.
+    pub fn steps_in_browser(self) -> bool {
         match self {
             DispatchMode::HybridClientOnly => true,
-            DispatchMode::RuntimeOptimistic => client_kernel,
             DispatchMode::PersistedAwaited => false,
         }
     }
@@ -56,17 +48,14 @@ mod tests {
     use crate::schema::types::{EntityDefinition, TraitDefinition};
 
     #[test]
-    fn an_optimistic_trait_steps_in_the_browser_only_on_the_client_kernel() {
-        assert!(DispatchMode::HybridClientOnly.steps_in_browser(false));
-        assert!(DispatchMode::RuntimeOptimistic.steps_in_browser(true));
-        assert!(!DispatchMode::RuntimeOptimistic.steps_in_browser(false));
-        assert!(!DispatchMode::PersistedAwaited.steps_in_browser(true));
+    fn a_client_trait_steps_in_the_browser_and_a_server_trait_never() {
+        assert!(DispatchMode::HybridClientOnly.steps_in_browser());
+        assert!(!DispatchMode::PersistedAwaited.steps_in_browser());
     }
 
     #[test]
     fn dispatch_mode_rule_table() {
         assert_eq!(compute(Some(Declared::Client)), DispatchMode::HybridClientOnly);
-        assert_eq!(compute(Some(Declared::Optimistic)), DispatchMode::RuntimeOptimistic);
         assert_eq!(compute(Some(Declared::Server)), DispatchMode::PersistedAwaited);
         assert_eq!(compute(None), DispatchMode::PersistedAwaited);
     }
@@ -115,7 +104,7 @@ mod tests {
     }
 
     #[test]
-    fn a_server_effect_on_a_runtime_entity_does_not_make_an_undeclared_trait_optimistic() {
+    fn a_server_effect_on_a_runtime_entity_does_not_make_an_undeclared_trait_client() {
         let t = schema_trait(None, serde_json::json!([["fetch", "Row", {}]]));
         assert_eq!(mode_of(&t, true), DispatchMode::PersistedAwaited);
     }
@@ -130,12 +119,18 @@ mod tests {
     }
 
     #[test]
-    fn optimistic_is_optimistic_whatever_the_entity_or_effects() {
-        for effects in [serde_json::json!([["set", "@entity.x", 1]]), serde_json::json!([["fetch", "Row", {}]])] {
-            let t = schema_trait(Some("optimistic"), effects);
-            assert_eq!(mode_of(&t, true), DispatchMode::RuntimeOptimistic);
-            assert_eq!(mode_of(&t, false), DispatchMode::RuntimeOptimistic);
-        }
+    fn optimistic_dispatch_is_refused_with_the_retirement_message() {
+        let bad = serde_json::json!({
+            "name": "T", "dispatch": "optimistic",
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] },
+        });
+        let err = from_json_value::<TraitDefinition>(&bad).unwrap_err().to_string();
+        assert!(err.contains("`[optimistic]` retired (P-071)") && err.contains("`[client]`"), "{err}");
+        let control = serde_json::json!({
+            "name": "T", "dispatch": "client",
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] },
+        });
+        assert_eq!(from_json_value::<TraitDefinition>(&control).unwrap().dispatch, Some(Declared::Client));
     }
 
     #[test]
@@ -162,7 +157,7 @@ mod tests {
 
     #[test]
     fn dispatch_mode_ir_and_schema_agree() {
-        for dispatch in [None, Some(Declared::Client), Some(Declared::Optimistic), Some(Declared::Server)] {
+        for dispatch in [None, Some(Declared::Client), Some(Declared::Server)] {
             for entity_is_runtime in [true, false] {
                 let mut oir_trait = OirTrait::new("T");
                 oir_trait.dispatch = dispatch;

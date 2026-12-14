@@ -81,13 +81,18 @@ fn server() -> EmbeddedServer {
 fn resolve(server: &EmbeddedServer, store: &InMemoryEntityCache, reference: &RowSetRef, viewer: &str) -> (RowPage, Vec<IoRequest>) {
     let mut log = Vec::new();
     identity::enable(server.kernel(), &[]);
-    identity::sign_in_as(server.kernel(), viewer, viewer, json!({}));
+    identity::sign_in_server(server, viewer, viewer, json!({}));
     let mut progress = server.resolve_rows(reference, Some(viewer)).unwrap();
     loop {
         match progress {
             ServerResolve::Done(page) => return (page, log),
             ServerResolve::Await { flight, requests } => {
                 assert!(log.len() < 8, "the flight does not settle: {log:?}");
+                if requests.is_empty() {
+                    let (landed, wait) = std::sync::mpsc::channel();
+                    assert!(server.when_resolve_ready(flight, Box::new(move || { let _ = landed.send(()); })));
+                    wait.recv().unwrap();
+                }
                 let replies = requests
                     .iter()
                     .map(|p| {
@@ -191,7 +196,7 @@ fn the_json_api_round_trips_a_flight() {
     let host = BlockingHost { source: &store as &dyn EntitySource, service: None, substrate: None };
     for server in [&server, &twin] {
         identity::enable(server.kernel(), &[]);
-        identity::sign_in_as(server.kernel(), "u1", "u1", json!({}));
+        identity::sign_in_server(server, "u1", "u1", json!({}));
     }
     let mut typed = twin.resolve_rows(&reference, Some("u1")).unwrap();
     let mut out: Json = from_json_str(
@@ -222,4 +227,43 @@ fn the_json_api_round_trips_a_flight() {
     assert_eq!(out["status"], "done");
     assert_eq!(out["total"], json!(4));
     assert_eq!(out["rows"].as_array().unwrap().len(), 2);
+}
+
+/// Every row of `Ticket` as `viewer` reads it, answering every request from `store`; the requests it made come back too.
+fn read_service(server: &EmbeddedServer, store: &InMemoryEntityCache, viewer: Option<&Json>) -> (RowPage, Vec<IoRequest>) {
+    let mut log = Vec::new();
+    let mut progress = server.read_entity_rows("Ticket", viewer).unwrap();
+    loop {
+        match progress {
+            ServerResolve::Done(page) => return (page, log),
+            ServerResolve::Await { flight, requests } => {
+                assert!(log.len() < 8, "the flight does not settle: {log:?}");
+                let replies = requests
+                    .iter()
+                    .map(|p| {
+                        log.push(p.request.clone());
+                        IoReply { id: p.id, answer: BlockingHost { source: store as &dyn EntitySource, service: None, substrate: None }.answer(&p.request) }
+                    })
+                    .collect();
+                progress = server.resume_resolve(flight, replies).unwrap();
+            }
+        }
+    }
+}
+
+// A service read lists the entity's store and narrows it by the entity's `@read` for the viewer the caller names.
+#[test]
+fn a_service_read_returns_the_rows_the_viewer_may_read_and_none_for_a_viewer_the_policy_denies() {
+    let (server, store) = (server(), store());
+    let (page, log) = read_service(&server, &store, Some(&json!({ "id": "u1" })));
+    let mut seen = ids(&page);
+    seen.sort();
+    assert_eq!(seen, vec!["t1", "t2", "t3", "t4", "t5"]);
+    assert_eq!(page.total, 5);
+    assert!(log.iter().any(|r| matches!(r, IoRequest::ListRows { entity_type, .. } if entity_type == "Ticket")), "{log:?}");
+    let (other, _) = read_service(&server, &store, Some(&json!({ "id": "u2" })));
+    assert_eq!(ids(&other), vec!["t6"]);
+    let (denied, _) = read_service(&server, &store, Some(&json!({ "id": "nobody" })));
+    assert!(denied.rows.is_empty(), "control: a viewer owning no row reads none: {:?}", ids(&denied));
+    assert_eq!(server.in_flight(), 0);
 }

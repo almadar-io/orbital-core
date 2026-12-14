@@ -361,6 +361,7 @@ pub(super) fn binding_mismatches(schema: &OrbitalSchema) -> Result<Vec<OsGrantFi
                         app: None,
                         argument: Some(3),
                         via: None,
+                        bounded: None,
                     };
                     if !out.contains(&finding) {
                         out.push(finding);

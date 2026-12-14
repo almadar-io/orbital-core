@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use orbital_core_base::bus_event::{BusEventSource, EmittedEvent};
 use orbital_core_base::client_effect::ClientEffect;
-use crate::effects::response::EventResponse;
+use crate::effects::response::{EventRequest, EventResponse};
 use orbital_core_base::value::Value;
 
 /// `{ message: string }` — the `data` payload of a `type: "error"` stream item.
@@ -100,6 +100,7 @@ impl StreamItem {
 
 /// Who a live item goes to (`target` of the JS `LiveBroadcastItem`): `Peers`, every other connection whose viewer may read
 /// the item's row; `Origin`, only the connection of the request that made it (a running call's live message).
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LiveTarget {
@@ -117,11 +118,13 @@ impl LiveTarget {
 /// One persist-envelope success emit, handed to the live-broadcast sink. Mirror of
 /// `LiveBroadcastItem` (`OrbitalServerRuntime.ts:344-356`) — fanned out to every OTHER
 /// connected client on `GET /api/events`, excluding `originClientId`'s own connection.
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS), ts(optional_fields))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveBroadcastItem {
     pub event: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(all(test, feature = "ts-export"), ts(type = "EventPayload"))]
     pub payload: Option<Value>,
     pub source: BusEventSource,
     /// `clientId` of the request that produced this emit; excluded from delivery by the
@@ -129,6 +132,7 @@ pub struct LiveBroadcastItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_client_id: Option<String>,
     #[serde(default, skip_serializing_if = "LiveTarget::is_peers")]
+    #[cfg_attr(all(test, feature = "ts-export"), ts(as = "Option<LiveTarget>"))]
     pub target: LiveTarget,
     /// Set when the item is a dispatch the host ran on its own (the JS `HostDispatchItem`): the client folds its
     /// response and never runs it again.
@@ -137,11 +141,12 @@ pub struct LiveBroadcastItem {
 }
 
 /// A dispatch the host ran on its own, as the `{ type: dispatch }` `/api/events` frame carries it.
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostDispatch {
     pub orbital_name: String,
-    pub request: Value,
+    pub request: EventRequest,
     pub response: Box<EventResponse>,
 }
 
@@ -206,20 +211,20 @@ impl LiveBroadcastItem {
         response: EventResponse,
         client_id: &str,
     ) -> Self {
-        let mut request = orbital_core_base::value::ValueMap::new();
-        request.insert("event".into(), Value::string(event.to_string()));
-        if !matches!(payload, Value::Null) {
-            request.insert("payload".into(), payload.clone());
-        }
-        request.insert("targetTrait".into(), Value::string(trait_name.to_string()));
-        request.insert("entityId".into(), Value::string(entity_id.to_string()));
+        let request = EventRequest {
+            event: event.to_string(),
+            payload: (!matches!(payload, Value::Null)).then(|| payload.clone()),
+            target_trait: Some(trait_name.to_string()),
+            entity_id: Some(entity_id.to_string()),
+            ..EventRequest::default()
+        };
         Self {
             event: event.to_string(),
             payload: None,
             source: BusEventSource::from_trait(trait_name.to_string()),
             origin_client_id: Some(client_id.to_string()),
             target: LiveTarget::Origin,
-            dispatch: Some(HostDispatch { orbital_name, request: Value::object(request), response: Box::new(response) }),
+            dispatch: Some(HostDispatch { orbital_name, request, response: Box::new(response) }),
         }
     }
 
@@ -233,6 +238,52 @@ impl LiveBroadcastItem {
             target: LiveTarget::Origin,
             dispatch: None,
         }
+    }
+
+    /// The item as a `program/live` stream event: `{ event, payload?, source }`, the `/api/events` frame without its
+    /// transport fields, or `{ type: dispatch, orbitalName, request, response }` for a dispatch the host ran on its own.
+    pub fn frame_value(&self) -> Value {
+        let mut fields = orbital_core_base::value::ValueMap::new();
+        let to_value = |value: serde_json::Result<serde_json::Value>| value.ok().and_then(|json| serde_json::from_value::<Value>(json).ok());
+        if let Some(dispatch) = &self.dispatch {
+            fields.insert("type".to_string().into(), Value::string("dispatch"));
+            fields.insert("orbitalName".to_string().into(), Value::string(dispatch.orbital_name.clone()));
+            fields.insert("request".to_string().into(), to_value(serde_json::to_value(&dispatch.request)).unwrap_or(Value::Null));
+            fields.insert("response".to_string().into(), to_value(serde_json::to_value(&dispatch.response)).unwrap_or(Value::Null));
+            return Value::object(fields);
+        }
+        fields.insert("event".to_string().into(), Value::string(self.event.clone()));
+        if let Some(payload) = &self.payload {
+            fields.insert("payload".to_string().into(), payload.clone());
+        }
+        fields.insert("source".to_string().into(), to_value(serde_json::to_value(&self.source)).unwrap_or(Value::Null));
+        Value::object(fields)
+    }
+
+    /// The item as a guest-host wire item (`take_host_dispatches`): `{ kind: dispatch, clientId, target: origin,
+    /// orbitalName, request, response }` for a dispatch the host ran on its own, else `{ kind: push, clientId, target,
+    /// emitted }` with `emitted` the [`Self::frame_value`]. A dispatch with no client to fold it is `None`.
+    pub fn host_item_value(&self) -> Option<Value> {
+        let frame = self.frame_value();
+        let mut fields = orbital_core_base::value::ValueMap::new();
+        if self.dispatch.is_some() {
+            let client = self.origin_client_id.clone()?;
+            fields.insert("kind".to_string().into(), Value::string("dispatch"));
+            fields.insert("clientId".to_string().into(), Value::string(client));
+            fields.insert("target".to_string().into(), Value::string("origin"));
+            if let Value::Object(frame) = &frame {
+                for (name, value) in frame.iter().filter(|(name, _)| name.as_str() != "type") {
+                    fields.insert(name.clone(), value.clone());
+                }
+            }
+            return Some(Value::object(fields));
+        }
+        let target = if self.target == LiveTarget::Origin { "origin" } else { "peers" };
+        fields.insert("kind".to_string().into(), Value::string("push"));
+        fields.insert("clientId".to_string().into(), Value::string(self.origin_client_id.clone().unwrap_or_default()));
+        fields.insert("target".to_string().into(), Value::string(target));
+        fields.insert("emitted".to_string().into(), frame);
+        Some(Value::object(fields))
     }
 
     /// Whether the connection `client_id` receives this item: an `Origin` item only the connection that made the
@@ -364,6 +415,31 @@ mod tests {
             json.get("data").and_then(|d| d.get("message")),
             Some(&serde_json::json!("boom"))
         );
+    }
+
+    #[test]
+    fn a_guest_host_push_item_carries_the_frame_value_of_the_same_item() {
+        let live = LiveBroadcastItem { payload: Some(Value::string("p")), ..item(LiveTarget::Peers, Some("a")) };
+        let host = live.host_item_value().expect("a push is always an item");
+        let Value::Object(host) = host else { panic!("not an object") };
+        assert_eq!(host.get("kind"), Some(&Value::string("push")));
+        assert_eq!(host.get("clientId"), Some(&Value::string("a")));
+        assert_eq!(host.get("target"), Some(&Value::string("peers")));
+        assert_eq!(host.get("emitted"), Some(&live.frame_value()));
+    }
+
+    #[test]
+    fn a_guest_host_dispatch_item_carries_the_frame_value_fields_and_needs_a_client() {
+        let dispatch = HostDispatch { orbital_name: "Desk".to_string(), request: EventRequest::default(), response: Box::new(EventResponse::default()) };
+        let live = LiveBroadcastItem { dispatch: Some(dispatch), target: LiveTarget::Origin, ..item(LiveTarget::Origin, Some("a")) };
+        let Some(Value::Object(host)) = live.host_item_value() else { panic!("a dispatch with a client is an item") };
+        let Value::Object(frame) = live.frame_value() else { panic!("not an object") };
+        assert_eq!(host.get("kind"), Some(&Value::string("dispatch")));
+        for field in ["orbitalName", "request", "response"] {
+            assert_eq!(host.get(field), frame.get(field), "{field}");
+        }
+        let orphan = LiveBroadcastItem { origin_client_id: None, ..live };
+        assert!(orphan.host_item_value().is_none(), "control: a dispatch no client can fold is dropped");
     }
 
     #[test]

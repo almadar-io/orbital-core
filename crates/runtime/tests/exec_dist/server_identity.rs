@@ -27,11 +27,17 @@ fn schema(persistence: &str) -> OrbitalSchema {
         }
         effects
     };
+    let reason = "test fixture: access is not under test";
+    let waivers = if persistence == "persistent" {
+        json!({ "read": reason, "create": reason, "update": reason, "delete": reason })
+    } else {
+        serde_json::Value::Null
+    };
     from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
-            "entity": { "name": "Person", "identity": true, "persistence": persistence,
+            "entity": { "name": "Person", "identity": true, "persistence": persistence, "access_waivers": waivers,
                 "fields": [{ "name": "id", "type": "string" }, { "name": "email", "type": "string" },
                     { "name": "role", "type": "string", "default": "member" }] },
             "traits": [
@@ -139,16 +145,27 @@ fn frames(response: &EventResponse) -> serde_json::Value {
 struct Rig {
     server: EmbeddedServer,
     store: Vec<serde_json::Value>,
+    mounted: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl Rig {
     fn new(persistence: &str, rows: Vec<serde_json::Value>) -> Rig {
         let server = EmbeddedServer::new(schema(persistence)).unwrap();
-        Rig { server, store: rows }
+        Rig { server, store: rows, mounted: Default::default() }
+    }
+
+    /// Run `request` to its end; a client's first request is preceded by the mount that sets its session up.
+    fn finish(&self, request: EventRequest) -> EventResponse {
+        if let Some(client) = request.client_id.as_deref() {
+            if self.mounted.lock().unwrap().insert(client.to_string()) {
+                crate::support::mount_session(&self.server, "Main", client);
+            }
+        }
+        finish(&self.server, request, &self.store)
     }
 
     fn send(&self, request: EventRequest) -> serde_json::Value {
-        frames(&finish(&self.server, request, &self.store))
+        frames(&self.finish(request))
     }
 
     fn run(&self, event: &str, client: &str, payload: serde_json::Value) -> serde_json::Value {
@@ -276,7 +293,7 @@ fn exec_identity_4_a_client_kernel_never_binds_an_identity_it_hands_the_sign_in_
     let client = crate::support::TestKernel::client().register(schema("persistent"));
     let payload: Value = from_json_value(&credential("rs256_valid")).unwrap();
     let dispatch = client
-        .dispatch_with_server_leg("Main", "Gate", None, "SIGN_IN", payload, Some("c1"))
+        .program_turn().dispatch_with_server_leg("Main", "Gate", None, "SIGN_IN", payload, Some("c1"))
         .unwrap();
     assert_eq!(
         dispatch.server_legs.len(),
@@ -285,14 +302,16 @@ fn exec_identity_4_a_client_kernel_never_binds_an_identity_it_hands_the_sign_in_
         dispatch.server_legs
     );
     assert_eq!(dispatch.server_legs[0].event, "SIGN_IN");
-    assert_eq!(client.session_identity(), None, "the client kernel holds no identity of its own");
+    assert_eq!(client.program_turn().session_identity(), None, "the client kernel holds no identity of its own");
     let read = client
-        .dispatch_with_server_leg("Main", "Gate", None, "READ", Value::Null, Some("c1"))
+        .program_turn().dispatch_with_server_leg("Main", "Gate", None, "READ", Value::Null, Some("c1"))
         .unwrap();
-    assert!(
-        read.server_legs.is_empty(),
-        "control: a step with no identity effect stays on the client"
+    assert_eq!(
+        read.server_legs.iter().map(|leg| leg.event.as_str()).collect::<Vec<_>>(),
+        ["READ"],
+        "control: the browser steps no server trait, so a step with no identity effect is the host's too, which alone knows the viewer"
     );
+    assert_eq!(client.program_turn().session_identity(), None, "control: reading the viewer binds nothing on the client");
 }
 
 #[test]
@@ -303,7 +322,7 @@ fn exec_identity_1_a_freed_session_forgets_its_identity() {
     assert_eq!(rig.viewer("tab-a").0, json!("user-1"));
     assert!(rig.server.close_session_stream(stream));
     assert!(rig.server.kernel().session_ended("tab-a"), "the quiet session was freed");
-    rig.server.kernel().revive_session("tab-a");
+    crate::support::mount_session(&rig.server, "Main", "tab-a");
     assert_eq!(rig.viewer("tab-a").0, json!("anonymous"), "the revived session starts unbound");
 }
 
@@ -322,12 +341,12 @@ fn emitted(response: &EventResponse, event: &str) -> serde_json::Value {
 #[test]
 fn exec_identity_2_a_verified_payload_field_reaches_a_host_as_a_sealed_stub_and_the_other_fields_stay() {
     let rig = Rig::new("persistent", vec![person("user-1", "admin")]);
-    let response = finish(&rig.server, request("RELAY", "tab-a", credential("rs256_valid")), &rig.store);
+    let response = rig.finish(request("RELAY", "tab-a", credential("rs256_valid")));
     let payload = emitted(&response, "VERIFIED");
     assert_eq!(payload["verified"], json!({ "sealed": "Verified" }), "no subject, no claims: {payload}");
     assert_eq!(payload["note"], json!("kept"), "control: another field of the same payload is intact");
     assert_eq!(rig.viewer("tab-a"), (json!("user-1"), json!("admin")), "control: the listener inside the kernel still signed in with the real value");
-    let plain = finish(&rig.server, request("PLAIN", "tab-b", json!({})), &rig.store);
+    let plain = rig.finish(request("PLAIN", "tab-b", json!({})));
     assert_eq!(emitted(&plain, "PLAIN_DONE"), json!({ "note": "plain" }), "control: an emit declaring no sealed field is untouched");
 }
 
@@ -359,6 +378,7 @@ fn self_cascade_schema() -> OrbitalSchema {
 #[test]
 fn exec_queue_2_a_trait_own_emit_carrying_a_verified_reaches_its_own_arm_with_the_sealed_value() {
     let server = EmbeddedServer::new(self_cascade_schema()).unwrap();
+    crate::support::mount_session(&server, "Main", "tab-a");
     let response = finish(&server, request("CHECK", "tab-a", credential("rs256_valid")), &[]);
     assert_eq!(emitted(&response, "CHECKED"), json!({ "subject": "user-1" }), "the arm read the real subject, not a redacted stub");
     assert_eq!(emitted(&response, "TOKEN_VERIFIED")["verified"], json!({ "sealed": "Verified" }), "control: a host still sees only the stub");
@@ -367,7 +387,7 @@ fn exec_queue_2_a_trait_own_emit_carrying_a_verified_reaches_its_own_arm_with_th
 #[test]
 fn exec_identity_2_the_dispatch_stream_redacts_a_verified_field_too() {
     let rig = Rig::new("persistent", vec![person("user-1", "admin")]);
-    finish(&rig.server, request("RELAY", "tab-a", credential("rs256_valid")), &rig.store);
+    rig.finish(request("RELAY", "tab-a", credential("rs256_valid")));
     let stream = rig.server.dispatch_stream_json().unwrap();
     assert!(stream.contains("\"sealed\":\"Verified\""), "{stream}");
     assert!(!stream.contains("issuer.test") && !stream.contains("expiresAt"), "no claim of the credential is in the stream: {stream}");
@@ -383,7 +403,7 @@ fn exec_identity_1_a_runtime_identity_row_belongs_to_its_session_and_is_freed_wi
     assert_eq!(rig.viewer("tab-a").0, json!("user-1"));
     assert!(rig.server.close_session_stream(stream_a));
     assert!(rig.server.kernel().session_ended("tab-a"));
-    rig.server.kernel().revive_session("tab-a");
+    crate::support::mount_session(&rig.server, "Main", "tab-a");
     assert_eq!(rig.viewer("tab-a").0, json!("anonymous"), "the freed session's identity row is gone");
     assert_eq!(rig.viewer("tab-b").0, json!("user-1"), "control: another session of the same subject keeps its own row");
 }
@@ -414,6 +434,7 @@ fn store_bound_identity_schema(driver_page: Option<&str>) -> OrbitalSchema {
 
 fn signed_in_read(driver_page: Option<&str>) -> serde_json::Value {
     let server = EmbeddedServer::new(store_bound_identity_schema(driver_page)).unwrap();
+    crate::support::mount_session(&server, "Main", "tab-a");
     let outcome = frames(&finish(&server, request("SIGN_IN", "tab-a", credential("rs256_valid")), &[]))["Sink"]["outcome"].clone();
     assert_eq!(outcome, json!("user-1"), "the driver answered the sign-in's identity read");
     frames(&finish(&server, request("READ", "tab-a", json!({})), &[]))
@@ -464,7 +485,7 @@ fn held_identity_schema() -> OrbitalSchema {
 }
 
 struct Counted {
-    kernel: orbital_core_runtime::kernel::RuntimeKernel,
+    kernel: std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel>,
     rows: orbital_core_runtime::entity_source::InMemoryEntityCache,
     reads: std::sync::atomic::AtomicUsize,
 }
@@ -483,9 +504,9 @@ impl Counted {
         Counted { kernel, rows, reads: Default::default() }
     }
 
-    fn run(&self, event: &str, payload: serde_json::Value) {
+    fn run(&self, session: Option<&str>, event: &str, payload: serde_json::Value) {
         let target = if event.starts_with("LOOK") { "Probe" } else { "Gate" };
-        let progress = self.kernel.start_dispatch(target, None, event, from_json_value(&payload).unwrap(), None, None).unwrap();
+        let progress = self.kernel.host_turn(session).start_dispatch(target, None, event, from_json_value(&payload).unwrap(), None, None).unwrap();
         orbital_core_runtime::resumable::drive_blocking(&self.kernel, progress, &|request| {
             if matches!(request, IoRequest::ReadRow { entity_type, .. } if entity_type == "Person") {
                 self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -495,8 +516,8 @@ impl Counted {
         .unwrap();
     }
 
-    fn tick(&self) {
-        let progress = self.kernel.start_dispatch_tick("Probe", None, "beat").unwrap();
+    fn tick(&self, session: Option<&str>) {
+        let progress = self.kernel.host_turn(session).start_dispatch_tick("Probe", None, "beat").unwrap();
         orbital_core_runtime::resumable::drive_blocking(&self.kernel, progress, &|request| {
             orbital_core_runtime::resumable::BlockingHost { source: &self.rows, service: None, substrate: None }.answer(request)
         })
@@ -507,33 +528,31 @@ impl Counted {
         self.reads.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    fn gate(&self) -> serde_json::Value {
-        serde_json::to_value(&self.kernel.snapshot_trait("Probe", None).entity).unwrap()
+    fn gate(&self, session: Option<&str>) -> serde_json::Value {
+        serde_json::to_value(&self.kernel.host_turn(session).snapshot_trait("Probe", None).entity).unwrap()
     }
 }
 
 #[test]
 fn a_persistent_identity_row_is_held_after_sign_in_and_not_read_again_per_step() {
     let held = Counted::new();
-    let _tab = held.kernel.enter_session("tab-a");
-    held.run("SIGN_IN", credential("rs256_valid"));
+    held.run(Some("tab-a"), "SIGN_IN", credential("rs256_valid"));
     let after_sign_in = held.reads();
     for _ in 0..3 {
-        held.run("LOOK", json!({}));
+        held.run(Some("tab-a"), "LOOK", json!({}));
     }
     assert_eq!(held.reads(), after_sign_in, "three steps read the held row, not the store");
-    assert_eq!(held.gate()["role"], json!("admin"));
+    assert_eq!(held.gate(Some("tab-a"))["role"], json!("admin"));
 }
 
 #[test]
 fn control_a_write_to_the_identity_entity_reads_the_row_again() {
     let held = Counted::new();
-    let _tab = held.kernel.enter_session("tab-a");
-    held.run("SIGN_IN", credential("rs256_valid"));
-    held.run("PROMOTE", json!({}));
+    held.run(Some("tab-a"), "SIGN_IN", credential("rs256_valid"));
+    held.run(Some("tab-a"), "PROMOTE", json!({}));
     let after_write = held.reads();
-    held.run("LOOK", json!({}));
-    assert_eq!(held.gate()["role"], json!("owner"), "the step reads the written row");
+    held.run(Some("tab-a"), "LOOK", json!({}));
+    assert_eq!(held.gate(Some("tab-a"))["role"], json!("owner"), "the step reads the written row");
     assert!(held.reads() > after_write, "the held row was dropped by the write and read once more");
 }
 
@@ -544,11 +563,10 @@ fn a_step_that_reads_a_dropped_identity_row_and_waits_on_the_host_again_replays_
     use orbital_core_runtime::entity_source::EntitySource;
     let held = Counted::new();
     held.rows.create("Person", &from_json_value(&person("user-2", "member")).unwrap()).unwrap();
-    let _tab = held.kernel.enter_session("tab-a");
-    held.run("SIGN_IN", credential("rs256_valid"));
-    held.run("PROMOTE", json!({}));
-    held.run("LOOK_THEN_FETCH", json!({}));
-    assert_eq!(held.gate()["who"], json!("user-1"));
+    held.run(Some("tab-a"), "SIGN_IN", credential("rs256_valid"));
+    held.run(Some("tab-a"), "PROMOTE", json!({}));
+    held.run(Some("tab-a"), "LOOK_THEN_FETCH", json!({}));
+    assert_eq!(held.gate(Some("tab-a"))["who"], json!("user-1"));
 }
 
 #[test]
@@ -556,31 +574,30 @@ fn control_the_row_a_committed_step_read_is_held_for_the_next_steps() {
     use orbital_core_runtime::entity_source::EntitySource;
     let held = Counted::new();
     held.rows.create("Person", &from_json_value(&person("user-2", "member")).unwrap()).unwrap();
-    let _tab = held.kernel.enter_session("tab-a");
-    held.run("SIGN_IN", credential("rs256_valid"));
-    held.run("PROMOTE", json!({}));
-    held.run("LOOK_THEN_FETCH", json!({}));
+    held.run(Some("tab-a"), "SIGN_IN", credential("rs256_valid"));
+    held.run(Some("tab-a"), "PROMOTE", json!({}));
+    held.run(Some("tab-a"), "LOOK_THEN_FETCH", json!({}));
     let after = held.reads();
-    held.run("LOOK", json!({}));
-    held.run("LOOK", json!({}));
+    held.run(Some("tab-a"), "LOOK", json!({}));
+    held.run(Some("tab-a"), "LOOK", json!({}));
     assert_eq!(held.reads(), after, "the committed step's read is held");
-    assert_eq!(held.gate()["role"], json!("owner"));
+    assert_eq!(held.gate(Some("tab-a"))["role"], json!("owner"));
 }
 
 #[test]
 fn a_program_session_tick_reads_the_anonymous_viewer_though_the_program_session_signed_in() {
     let held = Counted::new();
-    held.run("SIGN_IN", credential("rs256_valid"));
-    held.tick();
-    assert_eq!(held.gate()["who"], json!("anonymous"), "a program-session tick belongs to no viewer");
+    held.run(None, "SIGN_IN", credential("rs256_valid"));
+    held.tick(None);
+    assert_eq!(held.gate(None)["who"], json!("anonymous"), "a program-session tick belongs to no viewer");
 }
 
 #[test]
 fn control_a_program_session_event_reads_the_signed_in_identity() {
     let held = Counted::new();
-    held.run("SIGN_IN", credential("rs256_valid"));
-    held.run("LOOK", json!({}));
-    assert_eq!(held.gate()["who"], json!("user-1"));
+    held.run(None, "SIGN_IN", credential("rs256_valid"));
+    held.run(None, "LOOK", json!({}));
+    assert_eq!(held.gate(None)["who"], json!("user-1"));
 }
 
 // EXEC-IDENTITY-3: `identity/sign-in verified session` and `identity/sign-out session` name the client session they bind; only a
@@ -626,7 +643,7 @@ fn boot_signer_schema() -> OrbitalSchema {
     .unwrap()
 }
 
-fn boot_signer() -> orbital_core_runtime::kernel::RuntimeKernel {
+fn boot_signer() -> std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel> {
     let kernel = orbital_core_runtime::kernel::RuntimeKernel::new(
         orbital_core_base::effect_types::RuntimeEnvironment::Server,
         std::sync::Arc::new(orbital_core_runtime::entity_source::InMemoryEntityCache::new()),
@@ -637,20 +654,20 @@ fn boot_signer() -> orbital_core_runtime::kernel::RuntimeKernel {
 }
 
 fn ask_in(kernel: &orbital_core_runtime::kernel::RuntimeKernel, from: &str, event: &str, session: &str) {
-    let _session = kernel.enter_session(from);
+    let turn = kernel.host_turn(Some(from));
     let payload: Value = from_json_value(&json!({ "token": crate::support::identity::token("ada", json!({})), "session": session })).unwrap();
-    kernel.dispatch("Viewer", None, event, payload).unwrap();
+    turn.dispatch("Viewer", None, event, payload).unwrap();
 }
 
 fn who(kernel: &orbital_core_runtime::kernel::RuntimeKernel, session: Option<&str>) -> serde_json::Value {
-    let _session = session.map(|s| kernel.enter_session(s));
-    kernel.dispatch("Viewer", None, "WHO", Value::Null).unwrap();
-    serde_json::to_value(&kernel.snapshot_trait("Viewer", None).entity).unwrap()["who"].clone()
+    let turn = kernel.host_turn(session);
+    turn.dispatch("Viewer", None, "WHO", Value::Null).unwrap();
+    serde_json::to_value(&turn.snapshot_trait("Viewer", None).entity).unwrap()["who"].clone()
 }
 
 fn refusal(kernel: &orbital_core_runtime::kernel::RuntimeKernel, trait_name: &str, session: Option<&str>) -> serde_json::Value {
-    let _session = session.map(|s| kernel.enter_session(s));
-    serde_json::to_value(&kernel.snapshot_trait(trait_name, None).entity).unwrap()["kind"].clone()
+    let turn = kernel.host_turn(session);
+    serde_json::to_value(&turn.snapshot_trait(trait_name, None).entity).unwrap()["kind"].clone()
 }
 
 #[test]
@@ -753,7 +770,7 @@ fn exec_identity_4_folding_the_first_identity_frame_repaints_what_read_the_anony
     let reply = EventResponse {
         success: true,
         frames: Some(orbital_core_runtime::effects::frame_delta::FrameDelta {
-            session: Some("tab".into()), from: 0, to: 1, ops: vec![], identity: Some(identity), theme: None, locale: None,
+            session: Some("tab".into()), epoch: None, from: 0, to: 1, ops: vec![], identity: Some(identity), theme: None, locale: None,
         }),
         ..Default::default()
     };
@@ -770,7 +787,7 @@ fn reply_with_identity(identity: orbital_core_runtime::effects::frame_delta::Fra
     EventResponse {
         success: true,
         frames: Some(orbital_core_runtime::effects::frame_delta::FrameDelta {
-            session: Some("tab".into()), from: to - 1, to, ops: vec![], identity: Some(identity), theme: None, locale: None,
+            session: Some("tab".into()), epoch: None, from: to - 1, to, ops: vec![], identity: Some(identity), theme: None, locale: None,
         }),
         ..Default::default()
     }
@@ -801,7 +818,7 @@ fn control_a_cached_identity_never_replaces_one_a_server_frame_already_set() {
 }
 
 fn asked_row(rig: &Rig, client: &str) -> serde_json::Value {
-    let response = finish(&rig.server, request("ASK_IT", client, json!({})), &rig.store);
+    let response = rig.finish(request("ASK_IT", client, json!({})));
     let asked = response.emitted_events.iter().find(|e| e.event == "ASKED").expect("the worker answered");
     serde_json::to_value(&asked.payload).unwrap()["row"].clone()
 }
@@ -821,4 +838,71 @@ fn control_one_viewer_asking_twice_with_one_call_key_steps_one_row() {
     let rig = Rig::new("runtime", vec![]);
     assert_eq!(rig.outcome("SIGN_IN", "tab-a", credential("rs256_valid")), json!("user-1"));
     assert_eq!(asked_row(&rig, "tab-a"), asked_row(&rig, "tab-a"));
+}
+
+/// P-058 W12: the client port tells its host to keep the session's identity when it changes, and to drop the kept one
+/// when the session is anonymous; an unchanged identity asks nothing (the web's `identityKeeper`, now the kernel's).
+#[test]
+fn a_ported_client_asks_its_host_to_keep_the_identity_only_when_it_changes() {
+    use orbital_core_runtime::client::{ClientIn, ClientOut, ClientPort, LegAnswer};
+    let port = ClientPort::new(header_schema(), "tab").unwrap();
+    let kept = |port: &ClientPort| -> Vec<Option<serde_json::Value>> {
+        port.run(0);
+        std::iter::from_fn(|| port.take())
+            .filter_map(|out| match out {
+                ClientOut::KeepIdentity { identity } => Some(identity.and_then(|i| i.user).map(|u| serde_json::to_value(u).unwrap())),
+                _ => None,
+            })
+            .collect()
+    };
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    assert!(kept(&port).is_empty(), "a pending identity is not kept");
+    port.post(ClientIn::Kept { identity: Some(identity_frame(json!({ "id": "u1", "name": "Ada" }))), locale: None, trails: None, unread: None });
+    let ada = kept(&port);
+    assert_eq!(ada.len(), 1);
+    assert_eq!(ada[0].as_ref().map(|u| u["name"].clone()), Some(json!("Ada")));
+    assert!(kept(&port).is_empty(), "control: an unchanged identity asks nothing");
+    let anonymous: orbital_core_runtime::effects::frame_delta::FrameIdentity = from_json_value(&json!({})).unwrap();
+    let frame = json!({ "type": "dispatch", "orbitalName": "Ui", "request": { "event": "INIT", "targetTrait": "Header" },
+        "response": reply_with_identity(anonymous, 1) });
+    port.post(ClientIn::FeedFrame { id: None, data: frame.to_string() });
+    assert_eq!(kept(&port), vec![None], "the anonymous session drops the kept identity");
+}
+
+fn kept_identities(port: &orbital_core_runtime::client::ClientPort) -> Vec<Option<serde_json::Value>> {
+    use orbital_core_runtime::client::ClientOut;
+    port.run(0);
+    std::iter::from_fn(|| port.take())
+        .filter_map(|out| match out {
+            ClientOut::KeepIdentity { identity } => Some(identity.and_then(|i| i.user).map(|u| serde_json::to_value(u).unwrap())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn port_keeping_ada() -> orbital_core_runtime::client::ClientPort {
+    use orbital_core_runtime::client::{ClientIn, ClientPort, LegAnswer};
+    let port = ClientPort::new(header_schema(), "tab").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(ClientIn::Kept { identity: Some(identity_frame(json!({ "id": "u1", "name": "Ada" }))), locale: None, trails: None, unread: None });
+    assert_eq!(kept_identities(&port).len(), 1, "the identity is kept before the sign-out");
+    port
+}
+
+#[test]
+fn a_ported_client_drops_the_kept_identity_when_the_hosts_sign_out_ask_completes() {
+    use orbital_core_runtime::client::ClientIn;
+    let port = port_keeping_ada();
+    port.post(ClientIn::HostAsked { op: "auth/sign-out".to_string(), succeeded: true });
+    assert_eq!(kept_identities(&port), vec![None], "the completed sign-out drops the kept identity");
+    assert!(kept_identities(&port).is_empty(), "the held identity is not kept again before a frame changes it");
+}
+
+#[test]
+fn control_a_failed_sign_out_ask_or_another_hosts_ask_keeps_the_identity() {
+    use orbital_core_runtime::client::ClientIn;
+    let port = port_keeping_ada();
+    port.post(ClientIn::HostAsked { op: "auth/sign-out".to_string(), succeeded: false });
+    port.post(ClientIn::HostAsked { op: "audio/play-sound".to_string(), succeeded: true });
+    assert!(kept_identities(&port).is_empty(), "nothing drops the kept identity");
 }

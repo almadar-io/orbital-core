@@ -13,7 +13,7 @@ fn schema() -> OrbitalSchema {
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
-            "entity": { "name": "Item", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }] },
+            "entity": { "name": "Item", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [{ "name": "id", "type": "string" }] },
             "traits": [
                 { "name": "Bridge", "linkedEntity": "Item",
                   "stateMachine": {
@@ -101,7 +101,7 @@ fn hops(response: &EventResponse) -> Vec<String> {
         .transitions
         .iter()
         .flatten()
-        .map(|t| format!("{}.{}", t.trait_name, t.event))
+        .map(|t| format!("{}.{}", t.trait_name, t.event.as_deref().unwrap_or_default()))
         .collect()
 }
 
@@ -137,7 +137,7 @@ fn a_hop_carries_its_states_guard_and_effects() {
 fn a_default_server_answer_carries_each_hops_identity_without_its_effects() {
     let response = run_with("ENABLED", "Bridge", IoAnswer::Row(Ok(orbital_core_base::value::Value::Null)), false);
     let seed = &response.transitions.as_ref().unwrap()[0];
-    assert_eq!((seed.trait_name.as_str(), seed.from.as_str(), seed.to.as_str(), seed.event.as_str()), ("Bridge", "idle", "on", "ENABLED"));
+    assert_eq!((seed.trait_name.as_str(), seed.from.as_str(), seed.to.as_str(), seed.event.as_deref()), ("Bridge", "idle", "on", Some("ENABLED")));
     assert_eq!(seed.guard_result, Some(true));
     assert!(response.transitions.as_ref().unwrap().iter().all(|hop| hop.effects.is_empty()), "{:?}", response.transitions);
 }

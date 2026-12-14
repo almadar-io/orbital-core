@@ -12,7 +12,7 @@ use orbital_core_runtime::resumable::{drive_blocking, IoAnswer, IoRequest};
 use serde_json::json;
 use std::sync::Arc;
 
-fn kernel() -> RuntimeKernel {
+fn kernel() -> std::sync::Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
@@ -57,7 +57,7 @@ fn answered(rows: serde_json::Value) -> Vec<String> {
     let kernel = kernel();
     let rows: Vec<Value> = from_json_value(&rows).unwrap();
     let progress = kernel
-        .start_dispatch("Browse", None, "LOAD", Value::Null, None, None)
+        .program_turn().start_dispatch("Browse", None, "LOAD", Value::Null, None, None)
         .unwrap();
     let outcomes = drive_blocking(&kernel, progress, &|request| match request {
         IoRequest::ListRows { .. } => {
@@ -76,7 +76,7 @@ fn answered(rows: serde_json::Value) -> Vec<String> {
 
 #[test]
 fn a_row_whose_field_contradicts_its_declaration_fails_the_fetch() {
-    let events = answered(json!([{ "id": "n1", "count": 5 }, { "id": "n2", "count": "5" }]));
+    let events = answered(json!([{ "id": "n1", "ownerId": "u1", "count": 5 }, { "id": "n2", "ownerId": "u1", "count": "5" }]));
     assert!(events.iter().any(|e| e == "LOAD_FAILED"), "{events:?}");
     assert!(!events.iter().any(|e| e == "LOADED"), "{events:?}");
 }
@@ -93,7 +93,7 @@ fn answered_by_page(effect: serde_json::Value, rows: serde_json::Value) -> Vec<S
     );
     kernel.register_schema(from_json_value(&schema).unwrap()).unwrap();
     let rows: Vec<Value> = from_json_value(&rows).unwrap();
-    let progress = kernel.start_dispatch("Browse", None, "LOAD", Value::Null, None, None).unwrap();
+    let progress = kernel.program_turn().start_dispatch("Browse", None, "LOAD", Value::Null, None, None).unwrap();
     let outcomes = drive_blocking(&kernel, progress, &|request| match request {
         IoRequest::QueryRows { .. } => IoAnswer::Page(Ok(orbital_core_runtime::row_query::RowPage { rows: rows.clone(), total: rows.len() })),
         IoRequest::ListRows { .. } => IoAnswer::Rows(Ok(rows.iter().cloned().map(Arc::new).collect())),
@@ -107,7 +107,7 @@ fn answered_by_page(effect: serde_json::Value, rows: serde_json::Value) -> Vec<S
 #[test]
 fn a_misfit_row_in_a_queried_page_or_a_row_read_answers_the_failure_event() {
     let routes = json!({ "success": "LOADED", "failure": "LOAD_FAILED" });
-    let stale = json!([{ "id": "n1", "createdAt": 1762732800000i64 }]);
+    let stale = json!([{ "id": "n1", "ownerId": "u1", "createdAt": 1762732800000i64 }]);
     for effect in [
         json!(["fetch", "Note", { "limit": 10, "emit": routes }]),
         json!(["fetch", "Note", { "filter": ["=", "@entity.count", 1], "limit": 10, "emit": routes }]),
@@ -116,23 +116,23 @@ fn a_misfit_row_in_a_queried_page_or_a_row_read_answers_the_failure_event() {
         let events = answered_by_page(effect.clone(), stale.clone());
         assert!(events.iter().any(|e| e == "LOAD_FAILED"), "{effect}: {events:?}");
         assert!(!events.iter().any(|e| e == "LOADED"), "{effect}: {events:?}");
-        let fits = answered_by_page(effect.clone(), json!([{ "id": "n1", "count": 1, "createdAt": "2026-11-10T00:00:00.000Z" }]));
+        let fits = answered_by_page(effect.clone(), json!([{ "id": "n1", "ownerId": "u1", "count": 1, "createdAt": "2026-11-10T00:00:00.000Z" }]));
         assert!(fits.iter().any(|e| e == "LOADED") && !fits.iter().any(|e| e == "LOAD_FAILED"), "control {effect}: {fits:?}");
     }
 }
 
 #[test]
 fn a_list_field_is_checked_element_by_element() {
-    let events = answered(json!([{ "id": "n1", "count": 1, "tags": ["a", 2] }]));
+    let events = answered(json!([{ "id": "n1", "ownerId": "u1", "count": 1, "tags": ["a", 2] }]));
     assert!(events.iter().any(|e| e == "LOAD_FAILED"), "{events:?}");
 }
 
 #[test]
 fn control_rows_that_fit_absent_or_nullable_fields_and_undeclared_extras_load() {
     let events = answered(json!([
-        { "id": "n1", "count": 5, "tags": ["a"] },
-        { "id": "n2" },
-        { "id": "n3", "note": null, "createdAt": "2026-10-27" }
+        { "id": "n1", "ownerId": "u1", "count": 5, "tags": ["a"] },
+        { "id": "n2", "ownerId": "u1" },
+        { "id": "n3", "ownerId": "u1", "note": null, "createdAt": "2026-10-27" }
     ]));
     assert!(events.iter().any(|e| e == "LOADED"), "{events:?}");
     assert!(!events.iter().any(|e| e == "LOAD_FAILED"), "{events:?}");
@@ -140,17 +140,16 @@ fn control_rows_that_fit_absent_or_nullable_fields_and_undeclared_extras_load() 
 
 #[test]
 fn a_null_in_a_field_not_declared_nullable_fails_the_fetch() {
-    let events = answered(json!([{ "id": "n1", "count": null }]));
+    let events = answered(json!([{ "id": "n1", "ownerId": "u1", "count": null }]));
     assert!(events.iter().any(|e| e == "LOAD_FAILED"), "{events:?}");
     assert!(!events.iter().any(|e| e == "LOADED"), "{events:?}");
 }
 
 #[test]
-fn a_row_without_a_required_field_loads_and_a_present_wrong_kind_still_fails() {
-    // EXEC-EVAL-10: at row and frame intake an absent or null field passes (a trait's unsaved working row has no
-    // `ownerId` yet); presence is the program's own `required` check, kinds are the intake's.
+fn a_store_row_without_a_required_field_is_a_misfit_and_a_present_wrong_kind_still_fails() {
+    // EXEC-EVAL-10 (G-CROSS-724): a row a store answers is whole; a required field with no default it lacks is a misfit.
     let absent = answered(json!([{ "id": "n1", "count": 1 }]));
-    assert!(absent.iter().any(|e| e == "LOADED"), "an absent required field loads: {absent:?}");
+    assert!(absent.iter().any(|e| e == "LOAD_FAILED"), "an absent required field is a misfit: {absent:?}");
     let wrong = answered(json!([{ "id": "n1", "ownerId": 7 }]));
     assert!(wrong.iter().any(|e| e == "LOAD_FAILED"), "control: a present value of the wrong kind fails: {wrong:?}");
 }
@@ -158,16 +157,16 @@ fn a_row_without_a_required_field_loads_and_a_present_wrong_kind_still_fails() {
 #[test]
 fn a_relation_holds_ids_or_rows_that_fit_the_related_entity() {
     let events = answered(
-        json!([{ "id": "n1", "count": 1, "replies": ["n2", { "id": "n3", "count": 2 }] }]),
+        json!([{ "id": "n1", "ownerId": "u1", "count": 1, "replies": ["n2", { "id": "n3", "count": 2 }] }]),
     );
     assert!(events.iter().any(|e| e == "LOADED"), "{events:?}");
     let events =
-        answered(json!([{ "id": "n1", "count": 1, "replies": [{ "id": "n3", "count": "2" }] }]));
+        answered(json!([{ "id": "n1", "ownerId": "u1", "count": 1, "replies": [{ "id": "n3", "count": "2" }] }]));
     assert!(
         events.iter().any(|e| e == "LOAD_FAILED"),
         "a hydrated row is checked as its entity: {events:?}"
     );
-    let events = answered(json!([{ "id": "n1", "replies": [7] }]));
+    let events = answered(json!([{ "id": "n1", "ownerId": "u1", "replies": [7] }]));
     assert!(
         events.iter().any(|e| e == "LOAD_FAILED"),
         "an id is a string: {events:?}"
@@ -198,4 +197,64 @@ fn a_host_seed_whose_row_contradicts_its_entity_is_refused_and_writes_nothing() 
         server.kernel().entity_source().read("Note", "n1").is_ok(),
         "control: a fitting seed is written"
     );
+}
+
+fn stamped_kernel() -> (Arc<InMemoryEntityCache>, Arc<RuntimeKernel>) {
+    let cache = Arc::new(InMemoryEntityCache::new());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    let waiver = "test fixture: access is not under test";
+    kernel
+        .register_schema(
+            from_json_value(&json!({
+                "name": "Stamps",
+                "typeContractVersion": 1, "orbitals": [{
+                    "name": "Main",
+                    "entity": { "name": "Mark", "persistence": "persistent", "collection": "marks",
+                        "access_waivers": { "read": waiver, "create": waiver, "update": waiver, "delete": waiver },
+                        "fields": [{ "name": "id", "type": "string" }, { "name": "at", "type": "datetime" },
+                            { "name": "seen", "type": "instant" }, { "name": "label", "type": "string" }, { "name": "echo", "type": "string" }] },
+                    "traits": [{ "name": "Writer", "linkedEntity": "Mark",
+                        "stateMachine": {
+                            "states": [{ "name": "on", "isInitial": true }],
+                            "events": [
+                                { "key": "SAVE", "name": "SAVE", "payloadSchema": [
+                                    { "name": "id", "type": "string" }, { "name": "seen", "type": "instant" }, { "name": "text", "type": "string" }] }
+                            ],
+                            "transitions": [
+                                { "from": "on", "to": "on", "event": "SAVE", "effects": [
+                                    ["persist", "create", "Mark", { "id": "@payload.id", "at": "@payload.text", "seen": "@payload.seen", "label": "@payload.text", "echo": "@payload.seen" }]] }
+                            ]
+                        } }]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    (cache, kernel)
+}
+
+#[test]
+fn instants_are_written_and_delivered_in_the_rendered_form() {
+    let (cache, kernel) = stamped_kernel();
+    let payload = |v: serde_json::Value| -> Value { from_json_value(&v).unwrap() };
+    for (id, text) in [("utc", "2026-01-01T00:00:00Z"), ("offset", "2026-01-01T01:00:00+01:00")] {
+        kernel.program_turn().dispatch("Writer", None, "SAVE", payload(json!({ "id": id, "seen": text, "text": text }))).unwrap();
+        let row = cache.read("Mark", id).expect("written");
+        let rendered = Value::from("2026-01-01T00:00:00.000Z");
+        assert_eq!(row.get_path("at"), Some(&rendered), "{id}: a datetime field");
+        assert_eq!(row.get_path("seen"), Some(&rendered), "{id}: an instant payload field");
+        assert_eq!(row.get_path("echo"), Some(&rendered), "{id}: the instant payload field is delivered rendered");
+        assert_eq!(row.get_path("label"), Some(&Value::from(text)), "control: a string is untouched");
+    }
+}
+
+#[test]
+fn a_text_that_is_no_instant_is_refused_in_a_row_and_in_a_payload() {
+    let (cache, kernel) = stamped_kernel();
+    let payload = |v: serde_json::Value| -> Value { from_json_value(&v).unwrap() };
+    let _ = kernel.program_turn().dispatch("Writer", None, "SAVE", payload(json!({ "id": "row", "seen": "2026-01-01T00:00:00Z", "text": "soon" })));
+    assert!(cache.read("Mark", "row").is_err(), "the row is not written");
+    let refused = kernel.program_turn().dispatch("Writer", None, "SAVE", payload(json!({ "id": "event", "seen": "2026-01-01", "text": "x" })));
+    assert!(refused.is_err(), "a date is no instant");
+    assert!(cache.read("Mark", "event").is_err());
 }

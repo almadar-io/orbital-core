@@ -176,8 +176,8 @@
       "a",
       "[\\D]"
     ],
-    "expect": false,
-    "source": "a negated shorthand inside a class is outside the shared dialect"
+    "expect": true,
+    "source": "a negated shorthand inside a class is in the shared dialect"
   },
   {
     "op": "validate/pattern",
@@ -641,5 +641,23 @@
     ],
     "null": true,
     "source": "a backreference is an error"
+  },
+  {
+    "op": "validate/pattern",
+    "args": ["a\nb", "^a[\\s\\S]b$"],
+    "expect": true,
+    "source": "[\\s\\S] matches across a newline"
+  },
+  {
+    "op": "validate/pattern",
+    "args": ["a1b", "^a[\\D]b$"],
+    "expect": false,
+    "source": "control: \\D inside a class refuses a digit"
+  },
+  {
+    "op": "validate/pattern",
+    "args": ["a-b", "^a[\\W]b$"],
+    "expect": true,
+    "source": "\\W inside a class admits a non-word character"
   }
 ]

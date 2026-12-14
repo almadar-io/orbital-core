@@ -4,7 +4,7 @@ use orbital_core_base::json_value::from_json_value;
 use super::*;
 use crate::entity_source::InMemoryEntityCache;
 
-fn kernel_with(entity_persistence: &str, linked: Option<&str>) -> RuntimeKernel {
+fn kernel_with(entity_persistence: &str, linked: Option<&str>) -> Arc<RuntimeKernel> {
     let mut t = serde_json::json!({
         "name": "Pure",
         "stateMachine": {
@@ -38,7 +38,7 @@ fn kernel_with(entity_persistence: &str, linked: Option<&str>) -> RuntimeKernel 
 }
 
 fn mode(kernel: &RuntimeKernel) -> DispatchMode {
-    kernel.trait_snapshot(None)["Pure"].1
+    kernel.program_turn().trait_snapshot(None)["Pure"].1
 }
 
 #[test]
@@ -52,7 +52,7 @@ fn an_undeclared_trait_on_a_runtime_orbital_awaits_the_server() {
 #[test]
 fn a_client_trait_on_a_persisted_orbital_is_client_only() {
     let kernel = kernel_with("persistent", None);
-    let mut def = orbital_core_base::schema::TraitDefinition::clone(&kernel.registry.trait_definitions.read()["Pure"]);
+    let mut def = orbital_core_base::schema::TraitDefinition::clone(&kernel.program().trait_definitions["Pure"]);
     def.dispatch = Some(orbital_core_base::schema::types::DispatchMode::Client);
     assert_eq!(kernel.dispatch_mode_of(&def), DispatchMode::HybridClientOnly);
 }

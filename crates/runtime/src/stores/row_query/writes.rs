@@ -5,6 +5,30 @@ use orbital_core_base::intern::KeyVocabulary;
 
 // ----- writes ---------------------------------------------------------------------------------
 
+/// A row as it crosses the wire is `@almadar/core`'s `EntityRow`: an object whose `id`, when present, is a string.
+/// An `update` patch and a `create` the store mints an id for carry none.
+fn check_row(row: &Value) -> Result<(), &'static str> {
+    match row.as_object().map(|object| object.get("id")) {
+        None => Err("EntityRow must be an object"),
+        Some(Some(id)) if id.as_str().is_none() => Err("EntityRow.id must be a string when present"),
+        Some(_) => Ok(()),
+    }
+}
+
+fn entity_row<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Value, D::Error> {
+    let row = Value::deserialize(deserializer)?;
+    check_row(&row).map_err(serde::de::Error::custom)?;
+    Ok(row)
+}
+
+fn expected_row<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    let row = Option::<Value>::deserialize(deserializer)?;
+    if let Some(row) = &row {
+        check_row(row).map_err(serde::de::Error::custom)?;
+    }
+    Ok(row)
+}
+
 /// One write. `create` fails (`duplicate-id`) when its id is taken. `upsert` creates the row or replaces it whole
 /// by id, keeping the existing `createdAt`. `update` changes an existing row only (never an upsert); `guard` is
 /// tested against the pre-image.
@@ -19,17 +43,20 @@ pub enum RowWriteOp {
     Create {
         entity_type: String,
         #[cfg_attr(all(test, feature = "ts-export"), ts(type = "EntityRow"))]
+        #[serde(deserialize_with = "entity_row")]
         data: Value,
     },
     Upsert {
         entity_type: String,
         #[cfg_attr(all(test, feature = "ts-export"), ts(type = "EntityRow"))]
+        #[serde(deserialize_with = "entity_row")]
         data: Value,
     },
     Update {
         entity_type: String,
         id: String,
         #[cfg_attr(all(test, feature = "ts-export"), ts(type = "EntityRow"))]
+        #[serde(deserialize_with = "entity_row")]
         data: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         guard: Option<RowPredicate>,
@@ -50,6 +77,18 @@ pub enum RowWriteOp {
 }
 
 impl RowWriteOp {
+    /// The op keyed by `store`, the store its row lives in, for a source that keys its storage by store.
+    pub fn in_store(mut self, store: String) -> Self {
+        match &mut self {
+            Self::Create { entity_type, .. }
+            | Self::Upsert { entity_type, .. }
+            | Self::Update { entity_type, .. }
+            | Self::Delete { entity_type, .. }
+            | Self::Rekey { entity_type, .. } => *entity_type = store,
+        }
+        self
+    }
+
     pub fn entity_type(&self) -> &str {
         match self {
             Self::Create { entity_type, .. }
@@ -307,6 +346,7 @@ pub enum RowCommitWrite {
     Keep,
     Put {
         #[cfg_attr(all(test, feature = "ts-export"), ts(type = "EntityRow"))]
+        #[serde(deserialize_with = "entity_row")]
         row: Value,
     },
     Delete,
@@ -320,6 +360,7 @@ pub struct RowCommit {
     pub entity_type: String,
     pub id: String,
     #[cfg_attr(all(test, feature = "ts-export"), ts(type = "EntityRow | null"))]
+    #[serde(default, deserialize_with = "expected_row")]
     pub expected: Option<Value>,
     pub write: RowCommitWrite,
 }

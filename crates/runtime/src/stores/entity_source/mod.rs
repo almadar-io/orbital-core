@@ -81,6 +81,12 @@ impl<T> From<Result<T, String>> for QueryAnswer<T> {
 
 /// Abstract source for entity data. Rows travel as `Arc<Value>`, so a read hands out a pointer, not a copy.
 pub trait EntitySource: Send + Sync {
+    /// Whether this source holds the rows it is asked for; `false` for a source standing for a host that answers every
+    /// row ask itself ([`crate::resumable::HostAnswered`]).
+    fn holds_rows(&self) -> bool {
+        true
+    }
+
     /// Read an entity by type and ID.
     fn read(&self, entity_type: &str, id: &str) -> Result<Arc<Value>, String>;
 
@@ -103,8 +109,8 @@ pub trait EntitySource: Send + Sync {
     /// Clear all stored entities.
     fn clear(&self);
 
-    /// Count stored entities across all types.
-    fn count(&self) -> usize;
+    /// Count stored entities across all types; a store that cannot count says why.
+    fn count(&self) -> Result<usize, String>;
 
     /// Count the rows this store holds in this process into `held` (EXEC-COST-2); a store whose rows live
     /// elsewhere holds none here.
@@ -112,6 +118,21 @@ pub trait EntitySource: Send + Sync {
 
     /// List all entities of a given type (empty vec if none).
     fn list(&self, entity_type: &str) -> Result<Vec<Arc<Value>>, String>;
+
+    /// At most `limit` rows of `entity_type`, in the store's own order. The default stops a [`Self::scan`] at `limit`; a source that
+    /// answers through a host asks it for no more than `limit` rows.
+    fn list_limited(&self, entity_type: &str, limit: usize) -> Result<Vec<Arc<Value>>, String> {
+        let mut rows = Vec::new();
+        self.scan(entity_type, &mut |row| {
+            rows.push(Arc::clone(row));
+            if rows.len() >= limit {
+                ScanControl::Stop
+            } else {
+                ScanControl::Continue
+            }
+        })?;
+        Ok(rows)
+    }
 
     /// Offer each row of `entity_type` to `visit` until it says stop. The default lists the table and
     /// wraps each row; a store that holds `Arc` rows overrides it and hands out pointers.
@@ -177,8 +198,9 @@ pub trait EntitySource: Send + Sync {
 /// In-memory entity cache used by the client runtime.
 #[derive(Debug, Default)]
 pub struct InMemoryEntityCache {
-    /// Rows per entity in insertion order, as the JS store's `Map`.
-    data: RwLock<HashMap<String, RowTable>>,
+    /// Rows per entity in insertion order, as the JS store's `Map`. Each table has its own lock; the outer
+    /// lock is held only to find, add or remove a table.
+    data: RwLock<HashMap<String, Table>>,
     /// Mints ids for id-less creates, one counter across entity types (JS `InMemoryPersistence`).
     id_counter: std::sync::atomic::AtomicUsize,
     /// Entity name -> its bound collection: the store key it reads and writes.
@@ -192,6 +214,8 @@ pub struct InMemoryEntityCache {
     /// The field names its rows share.
     vocabulary: Mutex<KeyVocabulary>,
 }
+
+type Table = Arc<RwLock<RowTable>>;
 
 /// One index key component: a scalar the equality comparison can match (`same_value`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -352,6 +376,21 @@ impl InMemoryEntityCache {
             .unwrap_or_else(|| entity_type.to_string())
     }
 
+    fn table(&self, key: &str) -> Option<Table> {
+        self.data.read().get(key).cloned()
+    }
+
+    fn table_or_create(&self, key: &str) -> Table {
+        if let Some(table) = self.table(key) {
+            return table;
+        }
+        self.data.write().entry(key.to_string()).or_default().clone()
+    }
+
+    fn tables(&self) -> Vec<Table> {
+        self.data.read().values().cloned().collect()
+    }
+
     pub(crate) fn next_id(&self, entity_type: &str) -> String {
         let n = self
             .id_counter
@@ -363,10 +402,10 @@ impl InMemoryEntityCache {
     /// A minted id no row of the entity's store holds: a mock seed names its rows in the same `<Entity>-<n>` form.
     fn free_id(&self, entity_type: &str) -> String {
         let key = self.store_key(entity_type);
-        let cache = self.data.read();
+        let table = self.table(&key);
         loop {
             let id = self.next_id(entity_type);
-            if !cache.get(&key).is_some_and(|table| table.contains_key(&id)) {
+            if !table.as_ref().is_some_and(|table| table.read().contains_key(&id)) {
                 return id;
             }
         }
@@ -401,11 +440,12 @@ impl InMemoryEntityCache {
         let narrowed: Option<Vec<Arc<Value>>> = {
             let collections = self.collections.read();
             let key: &str = collections.get(entity_type).map_or(entity_type, String::as_str);
-            let data = self.data.read();
+            let table = self.table(key);
+            let table = table.as_ref().map(|t| t.read());
             let indexes = self.indexes.read();
             indexes.get(key).and_then(|store| store.candidates(query)).map(|ids| {
                 ids.iter()
-                    .filter_map(|id| data.get(key).and_then(|table| table.get(id)).cloned())
+                    .filter_map(|id| table.as_ref().and_then(|table| table.get(id)).cloned())
                     .collect()
             })
         };
@@ -432,67 +472,118 @@ impl InMemoryEntityCache {
         self.indexes.read().contains_key(key)
     }
 
-    /// Apply `ops` under one write lock; `atomic` restores every table on a failure. The index entries of every
-    /// row the batch touched are brought to the rows' final state.
+    /// Apply `ops` under the write locks of the tables they touch, taken in name order; `atomic` restores those
+    /// tables on a failure. The index entries of every row the batch touched are brought to the rows' final state.
     fn apply_batch(&self, batch: &RowWriteBatch) -> Vec<RowWriteOutcome> {
-        let mut cache = self.data.write();
-        if self.indexes.read().is_empty() {
-            return self.apply_batch_on(&mut cache, batch);
-        }
-        let mut before: Vec<(String, String, Option<Arc<Value>>)> = Vec::new();
-        for op in &batch.ops {
-            let key = self.store_key(op.entity_type());
-            if !self.indexed(&key) {
-                continue;
-            }
-            for id in touched_ids(op) {
-                if !before.iter().any(|(k, i, _)| *k == key && *i == id) {
-                    let row = cache.get(&key).and_then(|t| t.get(&id)).cloned();
-                    before.push((key.clone(), id, row));
+        let op_keys: Vec<String> = batch.ops.iter().map(|op| self.store_key(op.entity_type())).collect();
+        let mut keys = op_keys.clone();
+        keys.sort();
+        keys.dedup();
+        let mut created: Vec<String> = Vec::new();
+        let tables: Vec<Table> = keys
+            .iter()
+            .map(|key| match self.table(key) {
+                Some(table) => table,
+                None => {
+                    created.push(key.clone());
+                    self.table_or_create(key)
+                }
+            })
+            .collect();
+        let (outcomes, remove) = {
+            let mut guards: Vec<_> = tables.iter().map(|table| table.write()).collect();
+            let mut refs: Vec<&mut RowTable> = guards.iter_mut().map(|guard| &mut **guard).collect();
+            self.apply_batch_locked(&mut refs, &keys, &op_keys, &created, batch)
+        };
+        drop(tables);
+        if !remove.is_empty() {
+            let mut data = self.data.write();
+            for key in remove {
+                if data.get(&key).is_some_and(|table| Arc::strong_count(table) == 1) {
+                    data.remove(&key);
                 }
             }
         }
-        let outcomes = self.apply_batch_on(&mut cache, batch);
-        if !batch.ops.iter().any(|op| self.indexed(&self.store_key(op.entity_type()))) {
-            return outcomes;
+        outcomes
+    }
+
+    fn apply_batch_locked(
+        &self,
+        refs: &mut [&mut RowTable],
+        keys: &[String],
+        op_keys: &[String],
+        created: &[String],
+        batch: &RowWriteBatch,
+    ) -> (Vec<RowWriteOutcome>, Vec<String>) {
+        let slot = |key: &str| keys.binary_search_by(|k| k.as_str().cmp(key)).unwrap_or(0);
+        let indexing = !self.indexes.read().is_empty();
+        let mut before: Vec<(String, String, Option<Arc<Value>>)> = Vec::new();
+        if indexing {
+            for (op, key) in batch.ops.iter().zip(op_keys) {
+                if !self.indexed(key) {
+                    continue;
+                }
+                for id in touched_ids(op) {
+                    if !before.iter().any(|(k, i, _)| k == key && *i == id) {
+                        let row = refs[slot(key)].get(&id).cloned();
+                        before.push((key.clone(), id, row));
+                    }
+                }
+            }
         }
-        for (op, outcome) in batch.ops.iter().zip(&outcomes) {
-            let key = self.store_key(op.entity_type());
+        let (outcomes, remove) = self.apply_ops(refs, keys, op_keys, created, batch);
+        if !indexing || !op_keys.iter().any(|key| self.indexed(key)) {
+            return (outcomes, remove);
+        }
+        for (key, outcome) in op_keys.iter().zip(&outcomes) {
             if let RowWriteOutcome::Created { row } = outcome {
                 if let Some(id) = row.get_path("id").and_then(|v| v.as_str()) {
-                    if !before.iter().any(|(k, i, _)| *k == key && i.as_str() == id) {
-                        before.push((key, id.to_string(), None));
+                    if !before.iter().any(|(k, i, _)| k == key && i.as_str() == id) {
+                        before.push((key.clone(), id.to_string(), None));
                     }
                 }
             }
         }
         for (key, id, was) in &before {
-            let now = cache.get(key).and_then(|t| t.get(id)).cloned();
+            let now = refs[slot(key)].get(id).cloned();
             self.reindex(key, id, was.as_ref(), now.as_ref());
         }
-        outcomes
+        (outcomes, remove)
     }
 
-    fn apply_batch_on(&self, cache: &mut HashMap<String, RowTable>, batch: &RowWriteBatch) -> Vec<RowWriteOutcome> {
-        let snapshot = (batch.on_failure == RowWriteFailureMode::Atomic && batch.ops.len() > 1)
-            .then(|| cache.clone());
+    fn apply_ops(
+        &self,
+        refs: &mut [&mut RowTable],
+        keys: &[String],
+        op_keys: &[String],
+        created: &[String],
+        batch: &RowWriteBatch,
+    ) -> (Vec<RowWriteOutcome>, Vec<String>) {
+        let slot = |key: &str| keys.binary_search_by(|k| k.as_str().cmp(key)).unwrap_or(0);
+        let snapshot: Option<Vec<RowTable>> = (batch.on_failure == RowWriteFailureMode::Atomic && batch.ops.len() > 1)
+            .then(|| refs.iter().map(|table| (**table).clone()).collect());
+        let mut seen = vec![false; keys.len()];
         let mut outcomes: Vec<RowWriteOutcome> = Vec::with_capacity(batch.ops.len());
-        for op in &batch.ops {
+        let mut remove: Vec<String> = Vec::new();
+        for (op, key) in batch.ops.iter().zip(op_keys) {
             let entity = op.entity_type().to_string();
-            let key = self.store_key(&entity);
-            let existed = cache.contains_key(&key);
-            let table = cache.entry(key.clone()).or_default();
+            let at = slot(key);
+            let first = !seen[at];
+            seen[at] = true;
             let mut mint = || self.next_id(&entity);
-            let outcome = apply_write(table, op, &mut CreateIds::Mint(&mut mint), &mut self.vocabulary.lock());
+            let outcome = apply_write(&mut *refs[at], op, &mut CreateIds::Mint(&mut mint), &mut self.vocabulary.lock());
             let applied = outcome.applied();
-            if !applied && !existed {
-                cache.remove(&key);
+            if !applied && first && created.contains(key) {
+                remove.push(key.clone());
             }
             outcomes.push(outcome);
             if !applied {
                 if batch.on_failure == RowWriteFailureMode::Atomic {
                     if let Some(snapshot) = snapshot {
-                        *cache = snapshot;
+                        for (table, saved) in refs.iter_mut().zip(snapshot) {
+                            **table = saved;
+                        }
+                        remove = created.to_vec();
                     }
                     let failing = outcomes.pop().unwrap_or(RowWriteOutcome::RolledBack);
                     let mut undone: Vec<RowWriteOutcome> = outcomes
@@ -500,39 +591,38 @@ impl InMemoryEntityCache {
                         .map(|_| RowWriteOutcome::RolledBack)
                         .collect();
                     undone.push(failing);
-                    return undone;
+                    return (undone, remove);
                 }
                 break;
             }
         }
-        outcomes
+        (outcomes, remove)
     }
 }
 
 impl EntitySource for InMemoryEntityCache {
     fn read(&self, entity_type: &str, id: &str) -> Result<Arc<Value>, String> {
-        let cache = self.data.read();
-        cache
-            .get(&self.store_key(entity_type))
-            .and_then(|type_cache| type_cache.get(id))
-            .cloned()
+        self.table(&self.store_key(entity_type))
+            .and_then(|type_cache| type_cache.read().get(id).cloned())
             .ok_or_else(|| format!("Entity not found in cache: {}:{}", entity_type, id))
     }
 
     fn find(&self, entity_type: &str, id: &str) -> Result<Option<Arc<Value>>, String> {
         Ok(self
-            .data
-            .read()
-            .get(&self.store_key(entity_type))
-            .and_then(|type_cache| type_cache.get(id))
-            .cloned())
+            .table(&self.store_key(entity_type))
+            .and_then(|type_cache| type_cache.read().get(id).cloned()))
     }
 
     fn write(&self, entity_type: &str, id: &str, data: &Value) -> Result<Value, String> {
         let key = self.store_key(entity_type);
         let index_key = (!self.indexes.read().is_empty()).then(|| key.clone());
-        let mut cache = self.data.write();
-        let type_cache = cache.entry(key).or_default();
+        let mut incoming = data.clone();
+        if let Some(obj) = incoming.as_object_mut() {
+            obj.insert("id".into(), Value::string(id.to_string()));
+        }
+        let incoming = self.vocabulary.lock().row(incoming);
+        let table = self.table_or_create(&key);
+        let mut type_cache = table.write();
 
         // Read-modify-write: merge `data` into the EXISTING record so a partial write
         // (a `set` of one field, a `persist` of a slice, a re-fetch of a projection)
@@ -541,7 +631,7 @@ impl EntitySource for InMemoryEntityCache {
         // (e.g. board `current*` / tabs `activeTab`). Incoming wins on conflict; the
         // canonical `id` is stamped last. With no existing record — or a non-object on
         // either side — this degrades to a plain insert (first write / scalar entity).
-        let merged = match (type_cache.get(id).map(|row| &**row), data) {
+        let record = match (type_cache.get(id).map(|row| &**row), &incoming) {
             (Some(Value::Object(existing)), Value::Object(incoming)) => {
                 let mut obj = existing.clone();
                 for (k, v) in incoming {
@@ -549,13 +639,8 @@ impl EntitySource for InMemoryEntityCache {
                 }
                 Value::Object(obj)
             }
-            _ => data.clone(),
+            _ => incoming.clone(),
         };
-        let mut record = merged;
-        if let Some(obj) = record.as_object_mut() {
-            obj.insert("id".into(), Value::string(id.to_string()));
-        }
-        let record = self.vocabulary.lock().row(record);
         let row = Arc::new(record.clone());
         let was = type_cache.insert(id.to_string(), row.clone());
         if let Some(key) = index_key {
@@ -588,16 +673,16 @@ impl EntitySource for InMemoryEntityCache {
         }
         let key = self.store_key(entity_type);
         let index_key = (!self.indexes.read().is_empty()).then(|| key.clone());
-        let mut cache = self.data.write();
-        let table = cache.entry(key).or_default();
-        if table.contains_key(&id) {
-            return Err(format!("Entity {entity_type} with id {id} already exists"));
-        }
         let mut record = data.clone();
         if let Some(obj) = record.as_object_mut() {
             obj.insert("id".into(), Value::string(id.clone()));
         }
         let record = self.vocabulary.lock().row(record);
+        let table = self.table_or_create(&key);
+        let mut table = table.write();
+        if table.contains_key(&id) {
+            return Err(format!("Entity {entity_type} with id {id} already exists"));
+        }
         let row = Arc::new(record.clone());
         match index_key {
             Some(key) => {
@@ -613,8 +698,8 @@ impl EntitySource for InMemoryEntityCache {
 
     fn delete(&self, entity_type: &str, id: &str) -> Result<(), String> {
         let key = self.store_key(entity_type);
-        let mut cache = self.data.write();
-        if let Some(removed) = cache.get_mut(&key).and_then(|type_cache| type_cache.shift_remove(id)) {
+        let table = self.table(&key);
+        if let Some(removed) = table.and_then(|type_cache| type_cache.write().shift_remove(id)) {
             self.reindex(&key, id, Some(&removed), None);
         }
         Ok(())
@@ -630,26 +715,24 @@ impl EntitySource for InMemoryEntityCache {
 
     fn declare_indexes(&self, entity_type: &str, indexes: &[EntityIndex]) {
         let key = self.store_key(entity_type);
-        let data = self.data.read();
+        let table = self.table(&key);
+        let rows = table.as_ref().map(|t| t.read());
         let mut store = StoreIndexes::new(indexes);
-        for (id, row) in data.get(&key).into_iter().flatten() {
+        for (id, row) in rows.iter().flat_map(|rows| rows.iter()) {
             store.add(id, row);
         }
         self.indexes.write().insert(key, store);
     }
 
-    fn count(&self) -> usize {
-        self.data
-            .read()
-            .values()
-            .map(|type_cache| type_cache.len())
-            .sum()
+    fn count(&self) -> Result<usize, String> {
+        Ok(self.tables().iter().map(|type_cache| type_cache.read().len()).sum())
     }
 
     fn held(&self, held: &mut orbital_core_base::held::HeldBytes) {
-        for table in self.data.read().values() {
+        for table in self.tables() {
+            let table = table.read();
             held.raw((table.capacity() * core::mem::size_of::<(String, Arc<Value>)>()) as u64);
-            for (id, row) in table {
+            for (id, row) in table.iter() {
                 held.raw(id.capacity() as u64);
                 held.shared_value(row);
             }
@@ -658,16 +741,15 @@ impl EntitySource for InMemoryEntityCache {
 
     fn list(&self, entity_type: &str) -> Result<Vec<Arc<Value>>, String> {
         let key = self.store_key(entity_type);
-        let cache = self.data.read();
-        let rows: Vec<Arc<Value>> = cache
-            .get(&key)
-            .map(|type_cache| type_cache.values().cloned().collect())
+        let rows: Vec<Arc<Value>> = self
+            .table(&key)
+            .map(|type_cache| type_cache.read().values().cloned().collect())
             .unwrap_or_default();
-        tracing::debug!(
+        tracing::trace!(
             target: orbital_core_base::logging::ns::SERVER_DATA,
             entity = %entity_type,
             count = rows.len(),
-            known_types = ?cache.keys().collect::<Vec<_>>(),
+            known_types = ?self.data.read().keys().collect::<Vec<_>>(),
             "data:list",
         );
         Ok(rows)
@@ -680,10 +762,8 @@ impl EntitySource for InMemoryEntityCache {
         visit: &mut dyn FnMut(&Arc<Value>) -> ScanControl,
     ) -> Result<(), String> {
         let rows: Vec<Arc<Value>> = self
-            .data
-            .read()
-            .get(&self.store_key(entity_type))
-            .map(|type_cache| type_cache.values().cloned().collect())
+            .table(&self.store_key(entity_type))
+            .map(|type_cache| type_cache.read().values().cloned().collect())
             .unwrap_or_default();
         let mut offered = 0;
         for row in &rows {

@@ -755,3 +755,93 @@ fn sub_node_renders_any_scalar() {
     assert_eq!(sub(&SExpr, &Node), None);
     assert_eq!(sub(&Node, &String), None);
 }
+
+fn declared_field(json: serde_json::Value) -> crate::schema::types::FieldDefinition {
+    serde_json::from_value(json).expect("a field declaration")
+}
+
+#[test]
+fn two_enum_fields_with_different_value_domains_disagree_and_both_are_named() {
+    let employment = declared_field(serde_json::json!({ "name": "status", "type": "enum", "values": ["active", "inactive"] }));
+    let presence = declared_field(serde_json::json!({ "name": "status", "type": "enum", "values": ["online", "away", "offline"] }));
+    let (first, second) = super::field_declarations_disagree(&employment, &presence).expect("the domains differ");
+    assert_eq!(first, "enum (active | inactive)");
+    assert_eq!(second, "enum (away | offline | online)");
+}
+
+#[test]
+fn a_value_domain_over_a_plain_string_and_money_over_a_number_agree() {
+    let text = declared_field(serde_json::json!({ "name": "status", "type": "string" }));
+    let domain = declared_field(serde_json::json!({ "name": "status", "type": "enum", "values": ["a", "b"] }));
+    assert_eq!(super::field_declarations_disagree(&text, &domain), None);
+    assert_eq!(super::field_declarations_disagree(&domain, &text), None);
+    let money = declared_field(serde_json::json!({ "name": "fee", "type": "money" }));
+    let number = declared_field(serde_json::json!({ "name": "fee", "type": "number" }));
+    assert_eq!(super::field_declarations_disagree(&money, &number), None);
+    assert!(super::field_declarations_disagree(&money, &text).is_some(), "control: money is not a string");
+    assert!(super::field_declarations_disagree(&domain, &number).is_some(), "control: a domain is not a number");
+}
+
+#[test]
+fn control_the_same_enum_domain_in_another_order_and_another_requiredness_agrees() {
+    let first = declared_field(serde_json::json!({ "name": "status", "type": "enum", "values": ["active", "inactive"], "required": true }));
+    let second = declared_field(serde_json::json!({ "name": "status", "type": "enum", "values": ["inactive", "active"], "nullable": true }));
+    assert_eq!(super::field_declarations_disagree(&first, &second), None);
+    let number = declared_field(serde_json::json!({ "name": "n", "type": "number" }));
+    assert_eq!(super::field_declarations_disagree(&number, &number), None);
+}
+
+#[test]
+fn array_fields_with_different_item_types_disagree() {
+    let numbers = declared_field(serde_json::json!({ "name": "xs", "type": "array", "items": { "type": "number" } }));
+    let texts = declared_field(serde_json::json!({ "name": "xs", "type": "array", "items": { "type": "string" } }));
+    assert!(super::field_declarations_disagree(&numbers, &texts).is_some());
+    assert_eq!(super::field_declarations_disagree(&numbers, &numbers), None, "control: same items");
+}
+
+#[test]
+fn a_relation_field_and_a_string_field_under_one_name_agree() {
+    let relation = declared_field(serde_json::json!({ "name": "authorId", "type": "relation" }));
+    let text = declared_field(serde_json::json!({ "name": "authorId", "type": "string" }));
+    assert_eq!(super::field_declarations_disagree(&relation, &text), None);
+    let number = declared_field(serde_json::json!({ "name": "authorId", "type": "number" }));
+    assert!(super::field_declarations_disagree(&relation, &number).is_some(), "control: a relation is not a number");
+}
+
+#[test]
+fn a_string_reaches_a_literal_union_only_through_a_cast() {
+    use super::{assignable, castable};
+    let union = Enum {
+        name: "\"refused\" | \"io\"".into(),
+    };
+    assert!(!assignable(&String, &union));
+    assert!(castable(&String, &union));
+}
+
+#[test]
+fn control_a_literal_union_and_a_named_enum_still_take_their_sources() {
+    use super::{assignable, sub};
+    let union = Enum {
+        name: "\"refused\" | \"io\"".into(),
+    };
+    let subset = Enum {
+        name: "\"io\"".into(),
+    };
+    assert!(assignable(&subset, &union));
+    assert_eq!(sub(&String, &Enum { name: "Status".into() }), Some(C::Identity));
+}
+
+#[test]
+fn two_literal_sets_with_no_member_in_common_never_compare_equal() {
+    use super::literal_sets_never_equal;
+    let kinds = Enum { name: "\"refused\" | \"io\"".into() };
+    assert!(literal_sets_never_equal(&kinds, &Enum { name: "\"unconfigured\"".into() }));
+}
+
+#[test]
+fn control_overlapping_or_open_types_may_compare_equal() {
+    use super::literal_sets_never_equal;
+    let kinds = Enum { name: "\"refused\" | \"io\"".into() };
+    assert!(!literal_sets_never_equal(&kinds, &Enum { name: "\"io\"".into() }));
+    assert!(!literal_sets_never_equal(&kinds, &String));
+}

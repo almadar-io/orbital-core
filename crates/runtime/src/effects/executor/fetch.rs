@@ -3,11 +3,27 @@
 use super::*;
 
 impl EffectExecutor {
-    #[allow(clippy::too_many_arguments)] // mirrors FetchHandler::fetch query params
-    /// A failed fetch. The fetch handler reports a refusal only as a message, so the failure carries no code but
-    /// the by-id miss's `not-found` (a typed fetch refusal is a contract gap, `G-FETCH-REFUSAL`).
+    /// A failed fetch with no code; `fetch_refused` adds `denied` for a typed refusal, and the by-id miss carries `not-found`.
     pub(super) fn fetch_failed(effect: Effect, error: &str) -> EffectResult {
         EffectResult::failed(effect, error)
+    }
+
+    /// A handler's refusal: `Denied` completes with `ServerEffectCode::Denied` (EXEC-FETCH-3), any other failure carries no code.
+    fn fetch_refused(&self, effect: Effect, entity_type: &str, error: &FetchError) -> EffectResult {
+        let message = error.to_string();
+        self.log_store_failure("Fetch", entity_type, &message);
+        let failed = Self::fetch_failed(effect, &message);
+        match error {
+            FetchError::Denied(_) => failed.with_code(ServerEffectCode::Denied),
+            FetchError::Failed(_) => failed,
+        }
+    }
+
+    /// A store effect on a host that holds no store handler: a typed failure (EXEC-STEP-7), logged at error level, so
+    /// the effect's declared failure route runs; never a silent no-op.
+    pub(super) fn no_store_handler(effect: Effect, label: &str, entity_type: &str, reason: &str) -> EffectResult {
+        error!(entity_type = entity_type, "{label} effect failed: {reason}");
+        EffectResult::failed(effect, reason)
     }
 
     /// A store error is a failure unless the step is suspended on host I/O, where it only says "no answer yet".
@@ -37,6 +53,7 @@ impl EffectExecutor {
     ) -> EffectResult {
         let effect = Effect::Fetch {
             entity_type: entity_type.to_string(),
+            entity_name: None,
             id: id.cloned(),
             filter: filter.cloned(),
             limit: limit.cloned(),
@@ -108,10 +125,7 @@ impl EffectExecutor {
                         );
                         EffectResult::executed_row_set(effect, &reference, counted(reference.total))
                     }
-                    Err(e) => {
-                        self.log_store_failure("Fetch", entity_type, &e);
-                        Self::fetch_failed(effect, &e)
-                    }
+                    Err(e) => self.fetch_refused(effect, entity_type, &e),
                 };
             }
             let fetched = fetch_handler.fetch_ordered(
@@ -144,13 +158,84 @@ impl EffectExecutor {
                     );
                     EffectResult::executed_fetch(effect, Value::array(rows), entity_type, counted(total))
                 }
-                Err(e) => {
-                    self.log_store_failure("Fetch", entity_type, &e);
-                    Self::fetch_failed(effect, &e)
-                }
+                Err(e) => self.fetch_refused(effect, entity_type, &e),
             }
         } else {
-            EffectResult::noop(effect, "no fetch handler configured")
+            Self::no_store_handler(effect, "Fetch", entity_type, "no fetch handler configured")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orbital_core_base::effect_types::FetchEmit;
+
+    fn fetch_all() -> Effect {
+        Effect::Fetch {
+            entity_type: "Note".to_string(),
+            entity_name: None,
+            id: None,
+            filter: None,
+            limit: None,
+            offset: None,
+            order_by: None,
+            include: None,
+            deliver: FetchDeliver::Rows,
+            total: None,
+            nearest: None,
+            key: None,
+            emit: None,
+        }
+    }
+
+    #[test]
+    fn a_fetch_on_a_host_with_no_fetch_handler_fails_typed_and_routes_its_declared_failure() {
+        let result = EffectExecutor::server().execute(&fetch_all(), &BindingContext::new());
+        assert!(result.is_failed(), "{result:?}");
+        assert_eq!(result.error.as_deref(), Some("no fetch handler configured"));
+        let emit = FetchEmit { success: Some("LOADED".into()), failure: Some("LOAD_FAILED".into()), ..FetchEmit::default() };
+        assert_eq!(result.with_declared_routes(&emit).routed_failure().as_deref(), Some("LOAD_FAILED"));
+    }
+
+    struct Refusing(FetchError);
+
+    impl FetchHandler for Refusing {
+        fn fetch(
+            &self,
+            _entity_type: &str,
+            _id: Option<&str>,
+            _filter: Option<&Value>,
+            _limit: Option<usize>,
+            _offset: Option<usize>,
+            _include: Option<&Vec<String>>,
+            _ctx: &BindingContext,
+        ) -> Result<FetchPage, FetchError> {
+            Err(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn a_handler_that_denies_a_read_completes_the_fetch_denied() {
+        let executor = EffectExecutor::server().with_fetch_handler(Arc::new(Refusing(FetchError::Denied("no".into()))));
+        let result = executor.execute(&fetch_all(), &BindingContext::new());
+        assert!(result.is_failed(), "{result:?}");
+        assert_eq!(result.code, Some(ServerEffectCode::Denied));
+    }
+
+    #[test]
+    fn control_a_failed_fetch_whose_text_says_denied_carries_no_code() {
+        let executor = EffectExecutor::server().with_fetch_handler(Arc::new(Refusing(FetchError::Failed("denied".into()))));
+        let result = executor.execute(&fetch_all(), &BindingContext::new());
+        assert!(result.is_failed(), "{result:?}");
+        assert_eq!(result.code, None);
+    }
+
+    #[test]
+    fn control_a_fetch_on_a_host_with_a_fetch_handler_still_succeeds() {
+        let store = Arc::new(InMemoryPersistence::new());
+        let executor = EffectExecutor::server().with_persistence(store.clone()).with_fetch_handler(store);
+        let result = executor.execute(&fetch_all(), &BindingContext::new());
+        assert!(result.is_executed(), "{result:?}");
     }
 }

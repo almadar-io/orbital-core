@@ -1,6 +1,7 @@
 //! The completion emits a persist, fetch, keyed call or substrate effect fires.
 
 use super::*;
+use crate::resumable::{CompletionKind, CompletionOutcome, CompletionPayload};
 
 /// The consecutive top-level plain `persist` effects of `effects` from `start`: a write run. Effects nested in
 /// `let`/`do`/`if`/`when` are not top-level, and a `persist batch` is its own request, so neither joins a run.
@@ -64,18 +65,15 @@ pub(super) fn keyed_call_completion_emit(
     let (event, payload) = match (verdict, &result.outcome) {
         (Some(CallVerdict::Deferred), _) => return None,
         (Some(CallVerdict::Cancelled), _) => {
-            let key = key?;
             (
                 emit.cancelled.clone()?,
-                Value::object(ValueMap::from_iter([(
-                    "key".into(),
-                    Value::String(key.to_string().into()),
-                )])),
+                CompletionPayload::shape(CompletionKind::CallService, CompletionOutcome::Cancelled, key)?,
             )
         }
         (None, EffectOutcome::Executed) => (
             emit.success.clone()?,
             echo_key(
+                false,
                 result.return_value.clone().unwrap_or(Value::Null),
                 &result.effect,
                 key,
@@ -84,6 +82,7 @@ pub(super) fn keyed_call_completion_emit(
         (None, EffectOutcome::Failed) => (
             emit.failure.clone()?,
             echo_key(
+                true,
                 result
                     .return_value
                     .clone()
@@ -97,11 +96,11 @@ pub(super) fn keyed_call_completion_emit(
     Some(EffectResult::executed(Effect::Emit { event, payload }))
 }
 
-/// A keyed `call-service` echoes its key beside the record it answers with (D-A82); an `http` payload already
-/// carries it (the driver owns it), and a result that is not a record is left as it is.
-pub(super) fn echo_key(payload: Value, effect: &Effect, key: Option<&str>) -> Value {
+/// A keyed `call-service` completion is shaped as every completion is (`CompletionPayload::shape`); an `http` payload
+/// already carries its key (the driver owns it) and is left as it is.
+pub(super) fn echo_key(failed: bool, payload: Value, effect: &Effect, key: Option<&str>) -> Value {
     match effect {
-        Effect::CallService { .. } => with_key(payload, key),
+        Effect::CallService { .. } => keyed(CompletionKind::CallService, failed, payload, key),
         _ => payload,
     }
 }
@@ -114,19 +113,14 @@ pub(super) fn custom_key(effect: &Effect) -> Option<String> {
     }
 }
 
-/// A completion payload with the call's `key` beside it (D-A82); a payload that is not a record is left as it is.
-pub(super) fn with_key(payload: Value, key: Option<&str>) -> Value {
-    match (key, payload) {
-        (Some(key), Value::Object(mut fields)) => {
-            fields.insert("key".into(), Value::string(key.to_string()));
-            Value::Object(fields)
-        }
-        (_, payload) => payload,
-    }
+/// A completion payload shaped by the one rule, `failed` naming its leg.
+pub(super) fn keyed(kind: CompletionKind, failed: bool, payload: Value, key: Option<&str>) -> Value {
+    let outcome = if failed { CompletionOutcome::Failed(payload) } else { CompletionOutcome::Answered(payload) };
+    CompletionPayload::shape(kind, outcome, key).unwrap_or(Value::Null)
 }
 
 /// A substrate op's declared completion — JS `runSubstrate`/`runProgramEffectArm`: `emit.success`
-/// carries `{ result }`, `emit.failure` `{ error }` plus `errors` (a program's validator issues), each with the
+/// carries the answer (`CompletionPayload::shape`), `emit.failure` `{ error }` plus `errors` (a program's validator issues), each with the
 /// op's `key` when it declares one.
 pub(super) fn substrate_completion_emit(
     emit: &FetchEmit,
@@ -136,13 +130,7 @@ pub(super) fn substrate_completion_emit(
     let (event, payload) = match &result.outcome {
         EffectOutcome::Executed => (
             emit.success.clone()?,
-            crate::agent_ports::completion_result(
-                match &result.effect {
-                    Effect::Custom { name, .. } => name.as_str(),
-                    _ => "",
-                },
-                result.return_value.clone().unwrap_or(Value::Null),
-            ),
+            result.return_value.clone().unwrap_or(Value::Null),
         ),
         EffectOutcome::Failed => (
             emit.failure.clone()?,
@@ -150,7 +138,7 @@ pub(super) fn substrate_completion_emit(
         ),
         EffectOutcome::NoOp(_) | EffectOutcome::Delegated(_) | EffectOutcome::HostAsked => return None,
     };
-    let payload = with_key(payload, key);
+    let payload = keyed(CompletionKind::Substrate, matches!(result.outcome, EffectOutcome::Failed), payload, key);
     Some(EffectResult::executed(Effect::Emit { event, payload }))
 }
 
@@ -213,7 +201,7 @@ pub(super) fn fetch_completion_emit(emit: &FetchEmit, result: &EffectResult, key
         }
         EffectOutcome::NoOp(_) | EffectOutcome::Delegated(_) | EffectOutcome::HostAsked => return None,
     };
-    let payload = with_key(payload, key);
+    let payload = keyed(CompletionKind::Fetch, matches!(result.outcome, EffectOutcome::Failed), payload, key);
     Some(EffectResult::executed(Effect::Emit { event, payload }))
 }
 

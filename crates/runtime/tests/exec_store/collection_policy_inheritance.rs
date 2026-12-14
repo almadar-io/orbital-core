@@ -40,6 +40,16 @@ fn declared(collection: &str, read: &str) -> EntityAccessPolicies {
         declared_defaults: Vec::new(),
         declares_created_at: false,
         stamps: Vec::new(),
+        now_defaults: Vec::new(),
+        create_anyone: false,
+        update_anyone: false,
+        delete_anyone: false,
+        read_server: None,
+        persistent: true,
+        read_waived: false,
+        create_waived: false,
+        update_waived: false,
+        delete_waived: false,
     }
 }
 
@@ -60,6 +70,16 @@ fn undeclared(collection: Option<&str>) -> EntityAccessPolicies {
         declared_defaults: Vec::new(),
         declares_created_at: false,
         stamps: Vec::new(),
+        now_defaults: Vec::new(),
+        create_anyone: false,
+        update_anyone: false,
+        delete_anyone: false,
+        read_server: None,
+        persistent: true,
+        read_waived: false,
+        create_waived: false,
+        update_waived: false,
+        delete_waived: false,
     }
 }
 

@@ -99,3 +99,103 @@ fn a_policy_arm_naming_a_viewer_field_the_row_lacks_does_not_hide_every_row() {
     let compiled = compile_predicate(&v(&policy), &stranger, PredicateRole::Policy, &|_| false);
     assert_eq!(serde_json::to_value(compiled.ok()).unwrap(), json!({ "kind": "isNull", "field": "id", "isNull": true }), "control: a client with no account sees only rows with no id, i.e. none");
 }
+
+// G-ORB-648: the guard for an optional date field compiles to a store predicate, not an in-process scan.
+fn period_filter(guard: Json) -> Json {
+    json!(["and", guard, [">=", ["object/get", "@entity", "day"], "2026-01-01"], ["<", ["object/get", "@entity", "day"], "2027-01-01"]])
+}
+
+#[test]
+fn a_required_guard_before_a_date_ordering_compiles_to_not_null_and_not_empty() {
+    let required = json!(["validate/required", ["object/get", "@entity", "day"]]);
+    let compiled = compile_predicate(&v(&period_filter(required)), &BindingContext::new(), PredicateRole::Filter, &|_| false)
+        .expect("the period filter compiles");
+    let shown = serde_json::to_value(&compiled).unwrap().to_string();
+    assert!(shown.contains(r#""isNull":false"#) && shown.contains(r#""value":"""#), "{shown}");
+}
+
+#[test]
+fn control_a_required_guard_next_to_an_equality_only_still_falls_back() {
+    let filter = json!(["and", ["validate/required", ["object/get", "@entity", "day"]], ["==", ["object/get", "@entity", "day"], "2026-01-01"]]);
+    assert!(compile_predicate(&v(&filter), &BindingContext::new(), PredicateRole::Filter, &|_| false).is_err());
+}
+
+#[test]
+fn edge_a_date_ordering_with_no_guard_still_falls_back() {
+    let ordering = json!([">=", ["object/get", "@entity", "day"], "2026-01-01"]);
+    assert!(compile_predicate(&v(&ordering), &BindingContext::new(), PredicateRole::Filter, &|_| false).is_err());
+}
+
+#[test]
+fn a_literal_with_an_at_sign_inside_is_data_and_pushes_down() {
+    let filter = json!(["==", ["object/get", "@entity", "email"], "ann@example.com"]);
+    let compiled = compile_predicate(&v(&filter), &BindingContext::new(), PredicateRole::Filter, &|_| false)
+        .expect("an email literal compiles");
+    assert_eq!(serde_json::to_value(compiled).unwrap(), json!({ "kind": "compare", "field": "email", "op": "==", "value": "ann@example.com" }));
+    let control = json!(["==", ["object/get", "@entity", "email"], "ann"]);
+    assert!(compile_predicate(&v(&control), &BindingContext::new(), PredicateRole::Filter, &|_| false).is_ok());
+}
+
+#[test]
+fn control_a_literal_embedding_a_row_binding_still_falls_back() {
+    let filter = json!(["==", ["object/get", "@entity", "email"], "x @entity.name"]);
+    assert!(compile_predicate(&v(&filter), &BindingContext::new(), PredicateRole::Filter, &|_| false).is_err());
+}
+
+#[test]
+fn an_equality_over_a_defaulted_row_field_compiles_to_equal_or_null() {
+    let filter = json!(["=", ["default", ["object/get", "@entity", "parentId"], ""], ""]);
+    let compiled = compile_predicate(&v(&filter), &BindingContext::new(), PredicateRole::Filter, &|_| false)
+        .expect("the defaulted equality compiles");
+    assert_eq!(
+        serde_json::to_value(compiled).unwrap(),
+        json!({ "kind": "any", "of": [
+            { "kind": "compare", "field": "parentId", "op": "==", "value": "" },
+            { "kind": "isNull", "field": "parentId", "isNull": true }
+        ] })
+    );
+}
+
+#[test]
+fn control_a_defaulted_equality_to_another_value_is_a_plain_comparison() {
+    let filter = json!(["=", ["default", ["object/get", "@entity", "parentId"], ""], "p1"]);
+    let compiled = compile_predicate(&v(&filter), &BindingContext::new(), PredicateRole::Filter, &|_| false)
+        .expect("compiles");
+    assert_eq!(serde_json::to_value(compiled).unwrap(), json!({ "kind": "compare", "field": "parentId", "op": "==", "value": "p1" }));
+}
+
+// G-CROSS-1077: std-reminder-scheduler's date rule is one predicate over the date field and constants, whatever the
+// threshold branch says, because the row-free rule test decides the chain before the threshold branch compiles.
+fn reminder_filter() -> Json {
+    let date = |field: &str| json!(["object/get", "@entity", field]);
+    let threshold = json!(["and", ["=", "@config.guardOp", "present"], [">", ["array/len", ["default", date("@config.guardField"), []]], 0]]);
+    json!(["and",
+        ["==", date("@config.markField"), null],
+        ["or",
+            ["and", ["=", "@config.rule", "threshold"], threshold],
+            ["and", ["!=", "@config.rule", "threshold"],
+                ["or",
+                    ["and", ["=", "@config.direction", "future"], ["validate/required", date("@config.dateField")],
+                        [">", date("@config.dateField"), "@now"], ["<", date("@config.dateField"), ["time/add", "@now", "@config.offsetHours", "hour"]]],
+                    ["and", ["=", "@config.direction", "past"], ["validate/required", date("@config.dateField")],
+                        ["<", date("@config.dateField"), ["time/subtract", "@now", "@config.offsetHours", "hour"]]]]]]])
+}
+
+fn reminder_ctx(rule: &str) -> BindingContext {
+    orbital_core_eval::evaluator::BindingContextBuilder::new()
+        .config(v(&json!({ "rule": rule, "direction": "future", "dateField": "dueAt", "markField": "remindedAt", "guardField": "items", "guardOp": "present", "offsetHours": 24 })))
+        .now(1_700_000_000_000.0)
+        .build()
+}
+
+#[test]
+fn a_date_rule_reminder_filter_compiles_to_store_predicates() {
+    let compiled = compile_predicate(&v(&reminder_filter()), &reminder_ctx("date"), PredicateRole::Filter, &|f| f == "dueAt");
+    let shown = serde_json::to_value(compiled.expect("the date rule compiles")).unwrap().to_string();
+    assert!(shown.contains("dueAt") && shown.contains("remindedAt") && !shown.contains("items"), "{shown}");
+}
+
+#[test]
+fn control_a_threshold_rule_reminder_filter_still_falls_back() {
+    assert!(compile_predicate(&v(&reminder_filter()), &reminder_ctx("threshold"), PredicateRole::Filter, &|_| false).is_err());
+}

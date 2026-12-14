@@ -57,6 +57,9 @@ pub enum EvalError {
 
     #[error("Invalid argument: {0}")]
     InvalidArgument(String),
+
+    #[error("Step budget exceeded: {trait_name} handling {event} evaluated more than {budget} steps; the step fails and nothing of it resumes")]
+    StepBudgetExceeded { trait_name: String, event: String, budget: u64 },
 }
 
 pub type Result<T> = std::result::Result<T, OrbitalError>;

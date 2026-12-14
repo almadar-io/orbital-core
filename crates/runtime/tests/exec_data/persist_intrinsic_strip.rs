@@ -19,6 +19,7 @@ fn schema() -> OrbitalSchema {
                 "name": "Message",
                 "persistence": "persistent",
                 "collection": "messages",
+                "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
                 "fields": [
                     { "name": "id", "type": "string" },
                     { "name": "text", "type": "string" },
@@ -60,7 +61,7 @@ fn run(events: &[&str]) -> Vec<Value> {
     );
     kernel.register_schema(schema()).unwrap();
     for event in events {
-        kernel
+        kernel.program_turn()
             .process_event(
                 "Composer",
                 Some("singleton"),

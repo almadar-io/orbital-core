@@ -130,3 +130,23 @@ fn control_a_streamed_fetch_on_a_browser_kernel_fails_by_name_never_asked() {
         "{failure}"
     );
 }
+
+#[test]
+fn a_beacon_to_an_undeclared_origin_is_refused_by_the_kernel_denied_never_asked() {
+    let response = run(json!(["browser/beacon", "https://elsewhere.example.test/e", { "text": "hit" }, { "emit": { "success": "DONE", "failure": "FAILED" } }]));
+    assert!(host_asks(&response).is_empty(), "{response}");
+    let failure = failed(&response).expect("the failure route");
+    assert!(failure["payload"]["error"].as_str().unwrap_or_default().contains("egress"), "{failure}");
+    assert_eq!(failure["payload"]["kind"], "denied", "{failure}");
+}
+
+#[test]
+fn control_a_beacon_to_a_declared_origin_is_handed_to_the_host_with_its_url_and_request() {
+    let url = format!("{COLLECTOR}/e");
+    let response = run(json!(["browser/beacon", url, { "text": "hit" }, { "emit": { "success": "DONE", "failure": "FAILED" } }]));
+    let asks = host_asks(&response);
+    assert_eq!(asks.len(), 1, "{response}");
+    assert_eq!(asks[0][1], "browser/beacon");
+    assert_eq!(asks[0][2], json!([url, { "text": "hit" }]), "{response}");
+    assert!(failed(&response).is_none(), "{response}");
+}

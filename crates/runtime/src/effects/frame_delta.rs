@@ -1,5 +1,6 @@
-//! The frame delta a response carries (K5, EXEC-DIST-7): `(session, from, to, ops)` against the kernel's client view
-//! record. Ops are absolute and idempotent, so a repeat changes nothing; a client applies a delta only at `from`.
+//! The frame delta a response carries (K5, EXEC-DIST-7): `(session, epoch, from, to, ops)` against the kernel's client
+//! view record. Ops are absolute and idempotent, so a repeat changes nothing; a delta is the net change from `from` to
+//! `to` of the record of that epoch.
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
@@ -24,6 +25,12 @@ pub enum FrameOp {
     },
     /// Forget every frame (a snapshot starts with it).
     Clear,
+    /// A server-run trait instance (`Trait` or `Trait#row`) is in `state`: sent only to a client of frame protocol 2,
+    /// so the state moves with its frame under one version (EXEC-DIST-4).
+    State {
+        frame: String,
+        state: String,
+    },
 }
 
 /// The change a response makes to the frames its client holds. `session` names the record the versions belong to;
@@ -34,6 +41,10 @@ pub enum FrameOp {
 pub struct FrameDelta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// The incarnation of `session`'s record the versions count in; `None` with no `session`. A client that holds
+    /// another epoch's versions takes only a snapshot from this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<Box<FrameEpoch>>,
     pub from: u64,
     pub to: u64,
     pub ops: Vec<FrameOp>,
@@ -58,6 +69,18 @@ pub struct FrameDelta {
 pub struct FrameLocale {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
+}
+
+/// One incarnation of a session's view record: the boot of the kernel that keeps it (`boot`, the host's declared boot
+/// id, else the kernel's clock in ms when it made its first record) and the record's number among that kernel's
+/// records (`life`). A revived session or a restarted server starts a new epoch, so versions of two incarnations never
+/// compare. Sent only to a client of frame protocol 2.
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrameEpoch {
+    pub boot: u64,
+    pub life: u32,
 }
 
 /// The theme key a session is bound to by `theme/set`: absent when none is bound and the declared themes apply.
@@ -90,6 +113,7 @@ impl FrameDelta {
             });
         Self {
             session: None,
+            epoch: None,
             from: 0,
             to: 0,
             ops,
@@ -115,6 +139,7 @@ impl FrameDelta {
                         frames.entry(frame.clone()).or_default().extend(fields.clone());
                     }
                 }
+                FrameOp::State { .. } => {}
             }
         }
     }
@@ -182,6 +207,13 @@ impl Serialize for FrameOp {
                 seq.serialize_element("clear")?;
                 seq.end()
             }
+            FrameOp::State { frame, state } => {
+                let mut seq = serializer.serialize_seq(Some(3))?;
+                seq.serialize_element("state")?;
+                seq.serialize_element(frame)?;
+                seq.serialize_element(state)?;
+                seq.end()
+            }
         }
     }
 }
@@ -192,7 +224,7 @@ impl<'de> Visitor<'de> for FrameOpVisitor {
     type Value = FrameOp;
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a frame op: [\"put\", frame, fields], [\"set\", frame, field, value], [\"del\", frame] or [\"clear\"]")
+        f.write_str("a frame op: [\"put\", frame, fields], [\"set\", frame, field, value], [\"del\", frame], [\"clear\"] or [\"state\", frame, state]")
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<FrameOp, A::Error> {
@@ -216,6 +248,10 @@ impl<'de> Visitor<'de> for FrameOpVisitor {
                 frame: next(&mut seq, "frame")?,
             },
             "clear" => FrameOp::Clear,
+            "state" => FrameOp::State {
+                frame: next(&mut seq, "frame")?,
+                state: next(&mut seq, "state")?,
+            },
             other => return Err(de::Error::custom(format!("unknown frame op `{other}`"))),
         };
         if seq.next_element::<de::IgnoredAny>()?.is_some() {

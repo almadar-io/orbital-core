@@ -144,25 +144,40 @@ pub fn cascade_capped(cap: usize, trait_name: &str, event: &str) -> InboundAnswe
     }
 }
 
-/// The answer for a delivery whose handler never emitted its answer event and has no open call left that could bring
-/// one: a waiting host would otherwise park forever, so the stall is the answer, naming the handler's trait and event.
-pub fn inbound_unanswered(trait_name: &str, event: &str) -> InboundAnswer {
-    inbound_unanswered_after(trait_name, event, &[])
+/// How a delivery's wait for its answer ended without one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InboundEnd<'a> {
+    /// Nothing the delivery caused can answer any more.
+    Unanswered,
+    /// The wait ran out while work of the delivery was still open.
+    Timeout,
+    Crashed(&'a str),
+    Cancelled,
+    Ended(&'a str),
+    Refused(&'a str),
+    ReRegistered(&'a str),
 }
 
-/// [`inbound_unanswered`] naming the deferred dispatches that failed while the delivery waited: a refused payload
-/// deep in the handler's work is the likely reason it never answered.
-pub fn inbound_unanswered_after(trait_name: &str, event: &str, failures: &[String]) -> InboundAnswer {
-    let mut error = format!(
-        "inbound-unanswered: {trait_name} handled {event}, but it never emitted its answer event and no open call is left that could bring one"
-    );
+/// The one rendering of an inbound wait that ended without an answer: a 500 carrying the end's own `code`, the handler's
+/// `trait` and `event`, and, when the other dispatches failed meanwhile, `failures`.
+pub fn inbound_end_answer(end: InboundEnd<'_>, trait_name: &str, event: &str, failures: &[String]) -> InboundAnswer {
+    let (code, reason) = match end {
+        InboundEnd::Unanswered => ("inbound-unanswered", "it never emitted its answer event and no open call is left that could bring one".to_string()),
+        InboundEnd::Timeout => ("inbound-timeout", "its answer did not arrive before the wait ran out, while work it caused was still open".to_string()),
+        InboundEnd::Crashed(why) => ("inbound-crashed", format!("its work crashed: {why}")),
+        InboundEnd::Cancelled => ("inbound-cancelled", "the delivery was cancelled before it answered".to_string()),
+        InboundEnd::Ended(why) => ("inbound-ended", format!("what would answer it ended: {why}")),
+        InboundEnd::Refused(why) => ("inbound-refused", format!("its work was refused: {why}")),
+        InboundEnd::ReRegistered(why) => ("inbound-reregistered", format!("the program was registered again: {why}")),
+    };
+    let mut error = format!("{code}: {trait_name} handled {event}, but {reason}");
     for failure in failures {
         error.push_str("; a deferred dispatch failed meanwhile: ");
         error.push_str(failure);
     }
     let mut body = serde_json::json!({
         "error": error,
-        "code": "inbound-unanswered",
+        "code": code,
         "trait": trait_name,
         "event": event,
     });
@@ -176,6 +191,12 @@ pub fn inbound_unanswered_after(trait_name: &str, event: &str, failures: &[Strin
         headers: None,
         exit: None,
     }
+}
+
+/// [`inbound_end_answer`] of [`InboundEnd::Unanswered`], naming the deferred dispatches that failed while the delivery
+/// waited: a refused payload deep in the handler's work is the likely reason it never answered.
+pub fn inbound_unanswered_after(trait_name: &str, event: &str, failures: &[String]) -> InboundAnswer {
+    inbound_end_answer(InboundEnd::Unanswered, trait_name, event, failures)
 }
 
 /// Equality via `subtle::ConstantTimeEq`: content never decides the time. Unequal lengths answer false
@@ -271,7 +292,7 @@ pub fn inbound_only_message(trait_name: &str, event: &str) -> String {
 /// not that shape, is a 500.
 pub fn answer_of<'a>(route: &InboundRoute, emits: impl IntoIterator<Item = (&'a str, &'a Value)>) -> InboundAnswer {
     let Some((_, payload)) = emits.into_iter().find(|(event, _)| *event == route.answer) else {
-        return dispatch_failed("inbound-unanswered");
+        return inbound_unanswered_after(&route.trait_name, &route.event, &[]);
     };
     let status = payload.get_path("status").and_then(Value::as_number);
     let body = payload.get_path("body").and_then(Value::as_str);
@@ -313,7 +334,7 @@ pub fn answer_of<'a>(route: &InboundRoute, emits: impl IntoIterator<Item = (&'a 
 
 /// The answer a host reads off a finished dispatch's response: [`answer_of`] its emitted events when the route's
 /// answer event is among them; otherwise `failure` (the response's error) or `inbound-unanswered`, as a 500. The
-/// response-level twin of `inboundAnswerOf` in `@almadar/core`.
+/// response-level form of [`answer_of`]: every host reads a dispatch's answer through the kernel, never its own copy.
 pub fn answer_of_response<'a>(
     route: &InboundRoute,
     emitted: impl IntoIterator<Item = (&'a str, &'a Value)> + Clone,
@@ -322,7 +343,10 @@ pub fn answer_of_response<'a>(
     if emitted.clone().into_iter().any(|(event, _)| event == route.answer) {
         return answer_of(route, emitted);
     }
-    dispatch_failed(failure.unwrap_or("inbound-unanswered"))
+    match failure {
+        Some(failure) => dispatch_failed(failure),
+        None => inbound_unanswered_after(&route.trait_name, &route.event, &[]),
+    }
 }
 
 #[cfg(test)]
@@ -552,7 +576,7 @@ mod tests {
 
     #[test]
     fn a_stalled_delivery_answers_naming_the_handler() {
-        let answer = inbound_unanswered("VerifyWalkCli", "VERIFY_WALK_CALLED");
+        let answer = inbound_unanswered_after("VerifyWalkCli", "VERIFY_WALK_CALLED", &[]);
         assert_eq!(answer.status, 500);
         let body: serde_json::Value = from_json_str(&answer.body).unwrap();
         assert_eq!(body["code"], "inbound-unanswered");
@@ -593,10 +617,8 @@ mod tests {
     #[test]
     fn a_dispatch_with_no_answer_or_a_malformed_one_is_a_500() {
         let none = answer_of(&route(), std::iter::empty());
-        assert_eq!(
-            (none.status, none.body.as_str()),
-            (500, r#"{"error":"inbound-unanswered"}"#)
-        );
+        assert_eq!(none, inbound_unanswered_after(&route().trait_name, &route().event, &[]));
+        assert_eq!(none.status, 500);
         for bad in [
             emit(json!("200"), json!("{}")),
             emit(json!(200.5), json!("{}")),
@@ -632,7 +654,32 @@ mod tests {
     fn control_without_the_answer_event_the_responses_error_or_unanswered_is_a_500() {
         let empty: [(&str, &Value); 0] = [];
         assert_eq!(answer_of_response(&calendar_route(), empty, Some("boom")), dispatch_failed("boom"));
-        assert_eq!(answer_of_response(&calendar_route(), empty, None), dispatch_failed("inbound-unanswered"));
+        let route = calendar_route();
+        assert_eq!(answer_of_response(&route, empty, None), inbound_unanswered_after(&route.trait_name, &route.event, &[]));
+    }
+
+    #[test]
+    fn every_end_of_an_inbound_wait_renders_with_its_own_code_trait_and_event() {
+        let ends = [
+            (InboundEnd::Unanswered, "inbound-unanswered"),
+            (InboundEnd::Timeout, "inbound-timeout"),
+            (InboundEnd::Crashed("boom"), "inbound-crashed"),
+            (InboundEnd::Cancelled, "inbound-cancelled"),
+            (InboundEnd::Ended("session ended"), "inbound-ended"),
+            (InboundEnd::Refused("full"), "inbound-refused"),
+            (InboundEnd::ReRegistered("again"), "inbound-reregistered"),
+        ];
+        for (end, code) in ends {
+            let answer = inbound_end_answer(end, "Push", "PUSH", &[]);
+            let body: serde_json::Value = serde_json::from_str(&answer.body).unwrap();
+            assert_eq!(answer.status, 500);
+            assert_eq!((body["code"].as_str(), body["trait"].as_str(), body["event"].as_str()), (Some(code), Some("Push"), Some("PUSH")), "{end:?}");
+            assert!(body["error"].as_str().unwrap().starts_with(&format!("{code}: Push handled PUSH")), "{body}");
+            assert!(body.get("failures").is_none(), "control: no failure, no failures field");
+        }
+        let failed = inbound_end_answer(InboundEnd::Timeout, "Push", "PUSH", &["Later: refused".to_string()]);
+        let body: serde_json::Value = serde_json::from_str(&failed.body).unwrap();
+        assert_eq!(body["failures"], serde_json::json!(["Later: refused"]));
     }
 
     #[test]

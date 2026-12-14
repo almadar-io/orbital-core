@@ -6,23 +6,17 @@
 use std::prelude::v1::*;
 
 use super::*;
+use crate::process_result::ProcessEventResult;
 use crate::resumable::{DispatchError, DispatchOutcomes, Progress};
 use orbital_core_base::inbound::{
     answer_of, cascade_capped, credential_unset, dispatch_failed, find_inbound, inbound_payload,
-    unknown_hook, InboundAnswer, InboundRoute,
+    inbound_end_answer, inbound_unanswered_after, unknown_hook, InboundAnswer, InboundEnd, InboundRoute,
 };
-#[cfg(feature = "std")]
-use orbital_core_base::inbound::inbound_unanswered_after;
-
-/// How long [`RuntimeKernel::await_inbound_answer`] waits for a late answer between checks that a call is still open.
-#[cfg(feature = "std")]
-const INBOUND_OPEN_CHECK: std::time::Duration = std::time::Duration::from_millis(50);
 
 impl RuntimeKernel {
     /// The handler a registered program declares for `name`, or the answer for a hook it does not serve.
     pub fn inbound_route(&self, name: &str) -> Result<InboundRoute, InboundAnswer> {
-        self.registry.schemas
-            .read()
+        self.program().schemas
             .values()
             .find_map(|schema| find_inbound(schema, name).ok())
             .ok_or_else(|| unknown_hook(name))
@@ -53,19 +47,7 @@ impl RuntimeKernel {
         raw_body: &str,
         credential: Option<&str>,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.start_dispatch_program(&route.trait_name, &route.event, inbound_payload(route, headers, raw_body, credential))
-    }
-
-    /// [`Self::start_inbound`] for a delivery that names the session it runs as (the host has entered it): dispatched as
-    /// that session's viewer dispatches to the handler, so `@user` is the identity bound to the session (EXEC-FIELD-3).
-    pub fn start_inbound_as_session<'a>(
-        &self,
-        route: &InboundRoute,
-        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
-        raw_body: &str,
-        credential: Option<&str>,
-    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.start_dispatch(&route.trait_name, None, &route.event, inbound_payload(route, headers, raw_body, credential), None, None)
+        self.program_turn().start_inbound(route, headers, raw_body, credential)
     }
 
     /// [`Self::start_inbound`] run straight through, for a blocking host: the delivery's whole answer.
@@ -85,7 +67,7 @@ impl RuntimeKernel {
             Err(failed) => return failed,
         };
         let payload = inbound_payload(&route, headers, raw_body, credential.as_deref());
-        match self.dispatch_program(&route.trait_name, &route.event, payload) {
+        match self.program_turn().dispatch_program(&route.trait_name, &route.event, payload) {
             Ok(outcomes) => Self::inbound_answer(&route, &outcomes),
             Err(error) => dispatch_failed(&error.to_string()),
         }
@@ -100,7 +82,7 @@ impl RuntimeKernel {
         trait_name: Option<&str>,
         event: &str,
     ) -> Option<String> {
-        self.registry.schemas.read().values().find_map(|schema| {
+        self.program().schemas.values().find_map(|schema| {
             orbital_core_base::inbound::inbound_only_trait(schema, orbital, trait_name, event)
         })
     }
@@ -116,7 +98,7 @@ impl RuntimeKernel {
     }
 
     /// The cap answer for a dispatch of the handler trait that `CROSS_TRAIT_CASCADE_CAP` cut before it answered.
-    fn inbound_cut(route: &InboundRoute, outcomes: &DispatchOutcomes) -> Option<InboundAnswer> {
+    fn inbound_cut(route: &InboundRoute, outcomes: &[(String, ProcessEventResult)]) -> Option<InboundAnswer> {
         if !outcomes
             .iter()
             .any(|(trait_name, _)| *trait_name == route.trait_name)
@@ -133,7 +115,7 @@ impl RuntimeKernel {
     /// answer event (a handler whose keyed I/O completes after the delivering dispatch answers then).
     pub fn inbound_late_answer(
         route: &InboundRoute,
-        outcomes: &DispatchOutcomes,
+        outcomes: &[(String, ProcessEventResult)],
     ) -> Option<InboundAnswer> {
         let emitted = outcomes.iter().filter(|(trait_name, _)| *trait_name == route.trait_name).any(|(_, result)| {
             result.effect_results.iter().any(|run| {
@@ -149,7 +131,7 @@ impl RuntimeKernel {
     /// What went wrong in a whole cascade: the effect failure of every trait the dispatch ran (not only the handler's
     /// own) and the step-cap cut, each named by its trait. A delivery the cascade left unanswered carries these, since
     /// a sibling trait's failed effect is a per-trait rejection no other trait can observe (EXEC-STEP-7).
-    pub fn cascade_failures(outcomes: &DispatchOutcomes) -> Vec<String> {
+    pub fn cascade_failures(outcomes: &[(String, ProcessEventResult)]) -> Vec<String> {
         let mut out = Vec::new();
         for (trait_name, result) in outcomes {
             if let Some(message) = &result.failure {
@@ -162,54 +144,22 @@ impl RuntimeKernel {
         out
     }
 
+    /// The wait for `route`'s answer, registered before the delivering dispatch starts: every dispatch end of the delivery's
+    /// own chain, and every tick's run, offers its emits to it (`observe_dispatch`). The delivering dispatch is
+    /// begun in [`InboundWait::lineage`], and everything it causes (keyed asks, stream items, queued program dispatches)
+    /// holds a ticket of it.
     #[cfg(feature = "std")]
-    /// The answer of a delivery its delivering dispatch left unanswered ([`Self::inbound_answered`] false), on a host
-    /// that waits: the first late answer `late` carries while `open_calls` reports a keyed call still open (a host
-    /// counts a completion open until its dispatch has run, so a late answer is sent before its call closes). With no
-    /// call left and no late answer, nothing can answer any more: `inbound-unanswered`, naming the handler. When
-    /// `timeout` elapses first, or `late` hangs up, the answer is [`Self::inbound_answer`] of `outcomes`.
-    pub fn await_inbound_answer(
-        route: &InboundRoute,
-        outcomes: &DispatchOutcomes,
-        late: &std::sync::mpsc::Receiver<InboundAnswer>,
-        open_calls: impl Fn() -> bool,
-        failures: &dyn Fn() -> Vec<String>,
-        timeout: Option<std::time::Duration>,
-    ) -> InboundAnswer {
-        use std::sync::mpsc::RecvTimeoutError;
-        let deadline = timeout.map(|limit| std::time::Instant::now() + limit);
-        loop {
-            if !open_calls() {
-                return late.try_recv().unwrap_or_else(|_| {
-                    let mut all = Self::cascade_failures(outcomes);
-                    all.extend(failures());
-                    inbound_unanswered_after(&route.trait_name, &route.event, &all)
-                });
-            }
-            let wait = match deadline {
-                Some(deadline) => {
-                    let left = deadline.saturating_duration_since(std::time::Instant::now());
-                    if left.is_zero() {
-                        return Self::inbound_answer(route, outcomes);
-                    }
-                    left.min(INBOUND_OPEN_CHECK)
-                }
-                None => INBOUND_OPEN_CHECK,
-            };
-            match late.recv_timeout(wait) {
-                Ok(answer) => return answer,
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Self::inbound_answer(route, outcomes)
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-            }
-        }
+    pub fn await_inbound(&self, route: &InboundRoute) -> InboundWait {
+        let lineage = Arc::new(super::mount_barrier::MountLineage::default());
+        let (waiter, enrolled) = self.await_inbound_reply(route, Arc::clone(&lineage));
+        let pool = Arc::downgrade(&self.owners);
+        InboundWait { waiter, lineage, pool, _enrolled: enrolled }
     }
 
     /// The answer a finished delivery produced: the first emit (one that did not fail; a kernel with no event bus reports it `NoOp`) of the route's answer event
     /// among the handler trait's outcomes. With none, the first effect failure of the handler is the
     /// answer's message; a dispatch that neither answered nor failed is `inbound-unanswered`.
-    pub fn inbound_answer(route: &InboundRoute, outcomes: &DispatchOutcomes) -> InboundAnswer {
+    pub fn inbound_answer(route: &InboundRoute, outcomes: &[(String, ProcessEventResult)]) -> InboundAnswer {
         let own = || {
             outcomes
                 .iter()
@@ -237,11 +187,136 @@ impl RuntimeKernel {
                 if failures.is_empty() {
                     answer
                 } else {
-                    dispatch_failed(&format!("inbound-unanswered; the cascade failed: {}", failures.join("; ")))
+                    inbound_unanswered_after(&route.trait_name, &route.event, &failures)
                 }
             }),
         }
     }
+}
+
+/// One delivery's wait for its answer ([`RuntimeKernel::await_inbound`]).
+#[cfg(feature = "std")]
+pub struct InboundWait {
+    waiter: Arc<super::reply_wait::InboundWaiter>,
+    lineage: Arc<super::mount_barrier::MountLineage>,
+    pool: std::sync::Weak<super::owners::OwnerPool>,
+    _enrolled: super::reply_wait::Enrolled,
+}
+
+impl RuntimeKernel {
+    /// Where a delivery naming `session` runs: in that session's process when its handler runs per session, else
+    /// (a boot trait) in the program's process working for that session's viewer ([`crate::kernel::Turn::start_inbound_as_session`]).
+    pub fn inbound_session<'s>(&self, route: &InboundRoute, session: Option<&'s str>) -> Option<&'s str> {
+        session.filter(|_| !self.program().boot_traits.contains(&route.trait_name))
+    }
+}
+
+impl crate::kernel::Turn<'_> {
+    /// [`RuntimeKernel::start_inbound`] begun on this turn, so the delivery runs in the delivery chain this turn steps in
+    /// (EXEC-INBOUND-1).
+    pub fn start_inbound<'a>(
+        &self,
+        route: &InboundRoute,
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+        raw_body: &str,
+        credential: Option<&str>,
+    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.start_dispatch_program(&route.trait_name, &route.event, inbound_payload(route, headers, raw_body, credential))
+    }
+
+    /// [`RuntimeKernel::start_inbound`] for a delivery its session's own process runs ([`RuntimeKernel::inbound_session`]):
+    /// dispatched as that session's viewer dispatches to the handler, so `@user` is the identity bound to the session (EXEC-FIELD-3).
+    pub fn start_inbound_in_session<'a>(
+        &self,
+        route: &InboundRoute,
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+        raw_body: &str,
+        credential: Option<&str>,
+    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.start_dispatch(&route.trait_name, None, &route.event, inbound_payload(route, headers, raw_body, credential), None, None)
+    }
+
+    /// [`RuntimeKernel::start_inbound`] for a delivery that names the session it works for: the program's message, as
+    /// every inbound delivery is, working for that session's viewer, so `@user` is the identity bound to the session
+    /// (EXEC-FIELD-3) in the handler and in every boot trait it reaches (EXEC-DIST-9). This turn is the program's.
+    pub fn start_inbound_as_session<'a>(
+        &self,
+        session: &str,
+        route: &InboundRoute,
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+        raw_body: &str,
+        credential: Option<&str>,
+    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        let _asker = self.enter_asker(Some(Arc::from(session)));
+        self.start_dispatch_program(&route.trait_name, &route.event, inbound_payload(route, headers, raw_body, credential))
+    }
+}
+
+#[cfg(feature = "std")]
+impl InboundWait {
+    /// The lineage the delivery is begun in.
+    pub fn lineage(&self) -> Arc<super::mount_barrier::MountLineage> {
+        Arc::clone(&self.lineage)
+    }
+
+    /// The answer of a delivery its delivering dispatch left unanswered ([`RuntimeKernel::inbound_answered`] false): the
+    /// first answer any later dispatch emits. When the delivery's lineage holds no open ticket and no answer has come,
+    /// nothing it caused can answer any more, and `ticks_wanted` is the one reason left to keep waiting (a `[background]`
+    /// tick may answer; whoever runs ticks calls `lineage().notify()` after each pass): the answer is
+    /// `inbound-unanswered`, naming the handler and what the other dispatches failed with. When `timeout` elapses first it
+    /// is [`RuntimeKernel::inbound_answer`] of `outcomes`.
+    pub fn answer(&self, outcomes: &DispatchOutcomes, ticks_wanted: impl Fn() -> bool + Send + Sync + 'static, timeout: Option<std::time::Duration>) -> InboundAnswer {
+        let (slot, route) = (&self.waiter.slot, &self.waiter.route);
+        let deadline = timeout.map(|limit| std::time::Instant::now() + limit);
+        self.settle_without_reply(Arc::new(ticks_wanted));
+        let pool = self.pool.upgrade();
+        super::owners::OwnerPool::wait_on_host(pool.as_deref(), || slot.ready(), || slot.wait_landed_before(deadline));
+        match slot.reply() {
+            Some(Ok(answer)) => answer,
+            Some(Err(down)) => inbound_down_answer(&down, route, &self.waiter.failures.lock()),
+            None => RuntimeKernel::inbound_answer(route, outcomes),
+        }
+    }
+
+    /// Register the decision that nothing can answer any more: each time the lineage changes, the wake that runs it fills
+    /// the reply slot with [`Down::NoReply`] when no ticket is open and `ticks_wanted` is false. No thread waits for it.
+    pub fn settle_without_reply(&self, ticks_wanted: Arc<dyn Fn() -> bool + Send + Sync>) {
+        settle_check(Arc::clone(&self.lineage), Arc::clone(&self.waiter.slot), ticks_wanted);
+    }
+}
+
+#[cfg(feature = "std")]
+fn settle_check(lineage: Arc<super::mount_barrier::MountLineage>, slot: Arc<super::call::CallSlot<InboundAnswer>>, ticks_wanted: Arc<dyn Fn() -> bool + Send + Sync>) {
+    use super::call::Down;
+    let idle = |lineage: &super::mount_barrier::MountLineage| lineage.open_tickets() == 0 && !ticks_wanted();
+    if slot.ready() {
+        return;
+    }
+    if idle(&lineage) {
+        slot.fill(Err(Down::NoReply));
+        return;
+    }
+    let (next_lineage, next_slot, next_ticks) = (Arc::clone(&lineage), Arc::clone(&slot), Arc::clone(&ticks_wanted));
+    lineage.when_changed(Box::new(move || settle_check(next_lineage, next_slot, next_ticks)));
+    if idle(&lineage) {
+        slot.fill(Err(Down::NoReply));
+    }
+}
+
+/// The one rendering of the end of an inbound wait that brought no answer.
+#[cfg(feature = "std")]
+pub(crate) fn inbound_down_answer(down: &super::call::Down, route: &InboundRoute, failures: &[String]) -> InboundAnswer {
+    use super::call::Down;
+    let end = match down {
+        Down::NoReply => InboundEnd::Unanswered,
+        Down::Timeout => InboundEnd::Timeout,
+        Down::Crashed(why) => InboundEnd::Crashed(why),
+        Down::Cancelled => InboundEnd::Cancelled,
+        Down::Ended(why) => InboundEnd::Ended(why),
+        Down::Refused(why) => InboundEnd::Refused(why),
+        Down::ReRegistered(why) => InboundEnd::ReRegistered(why),
+    };
+    inbound_end_answer(end, &route.trait_name, &route.event, failures)
 }
 
 #[cfg(test)]
@@ -252,7 +327,7 @@ mod tests {
     use crate::CascadeCut;
     use serde_json::json;
 
-    fn kernel(inbound: serde_json::Value) -> RuntimeKernel {
+    fn kernel(inbound: serde_json::Value) -> Arc<RuntimeKernel> {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
@@ -295,7 +370,7 @@ mod tests {
         kernel
     }
 
-    fn ledger_kernel() -> (Arc<InMemoryEntityCache>, RuntimeKernel) {
+    fn ledger_kernel() -> (Arc<InMemoryEntityCache>, Arc<RuntimeKernel>) {
         let cache = Arc::new(InMemoryEntityCache::new());
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
         let schema: OrbitalSchema = from_json_value(&json!({
@@ -342,9 +417,9 @@ mod tests {
     #[test]
     fn control_a_sessions_dispatch_of_the_hooks_event_cannot() {
         let (cache, kernel) = ledger_kernel();
-        let _session = kernel.enter_session("s1");
+        let turn = kernel.host_turn(Some("s1"));
         let payload: Value = from_json_value(&json!({ "headers": {}, "rawBody": "{}" })).unwrap();
-        let _ = kernel.dispatch("Hook", None, "CALLED", payload);
+        let _ = turn.dispatch("Hook", None, "CALLED", payload);
         assert!(cache.find("Plan", "p1").unwrap().is_none());
     }
 
@@ -387,6 +462,150 @@ mod tests {
         deliver_with(kernel, name, state, token, &Vault(Some("t")))
     }
 
+    fn late_kernel() -> Arc<RuntimeKernel> {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+        let schema: OrbitalSchema = from_json_value(&json!({
+            "name": "LateApp", "inbound": ["late"], "typeContractVersion": 1, "orbitals": [{
+                "name": "Late",
+                "entity": { "name": "Req", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{
+                    "name": "Hook", "linkedEntity": "Req",
+                    "emits": [{ "event": "HOOK_ANSWERED" }],
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "HOOK", "inbound": { "name": "late", "answers": "HOOK_ANSWERED" } }, { "key": "LATER" }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "HOOK", "effects": [] },
+                            { "from": "idle", "to": "idle", "event": "LATER", "effects": [["emit", "HOOK_ANSWERED", { "status": 200, "body": "{\"late\":true}" }]] }
+                        ]
+                    }
+                }]
+            }]
+        }))
+        .unwrap();
+        kernel.register_schema(schema).unwrap();
+        kernel
+    }
+
+    /// `trait_name`'s `event` dispatched as work of `wait`'s delivery chain.
+    fn in_chain(kernel: &RuntimeKernel, wait: &InboundWait, trait_name: &str, event: &str, payload: Value) -> DispatchOutcomes {
+        let turn = kernel.program_turn();
+        let _chain = turn.in_lineage(Some(wait.lineage()));
+        turn.dispatch_program(trait_name, event, payload).unwrap()
+    }
+
+    fn delivered_unanswered(kernel: &RuntimeKernel) -> (InboundRoute, DispatchOutcomes) {
+        let route = kernel.inbound_route("late").unwrap();
+        let payload = inbound_payload(&route, [], "", None);
+        let outcomes = kernel.program_turn().dispatch_program(&route.trait_name, &route.event, payload).unwrap();
+        assert!(!RuntimeKernel::inbound_answered(&route, &outcomes));
+        (route, outcomes)
+    }
+
+    // G-ORBITAL-CORE-330: the answer is the handler's emit in a dispatch of the delivery's own chain.
+    #[test]
+    fn a_later_dispatch_of_the_deliverys_own_chain_answers_the_kernel_side_wait() {
+        let kernel = late_kernel();
+        let route = kernel.inbound_route("late").unwrap();
+        let wait = kernel.await_inbound(&route);
+        let outcomes = in_chain(&kernel, &wait, &route.trait_name, &route.event, inbound_payload(&route, [], "", None));
+        in_chain(&kernel, &wait, &route.trait_name, "LATER", Value::Null);
+        let answer = wait.answer(&outcomes, || false, Some(std::time::Duration::from_secs(5)));
+        assert_eq!((answer.status, answer.body.as_str()), (200, r#"{"late":true}"#));
+    }
+
+    #[test]
+    fn edge_an_unrelated_dispatchs_emit_of_the_answer_event_does_not_answer_the_wait() {
+        let kernel = late_kernel();
+        let route = kernel.inbound_route("late").unwrap();
+        let wait = kernel.await_inbound(&route);
+        let outcomes = in_chain(&kernel, &wait, &route.trait_name, &route.event, inbound_payload(&route, [], "", None));
+        kernel.program_turn().dispatch_program(&route.trait_name, "LATER", Value::Null).unwrap();
+        let answer = wait.answer(&outcomes, || false, Some(std::time::Duration::from_secs(5)));
+        assert_eq!(answer.status, 500, "{answer:?}");
+        assert!(answer.body.contains("inbound-unanswered"), "{}", answer.body);
+    }
+
+    fn retry_kernel() -> Arc<RuntimeKernel> {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+        let schema: OrbitalSchema = from_json_value(&json!({
+            "name": "RetryApp", "inbound": ["late"], "typeContractVersion": 1, "orbitals": [{
+                "name": "Late",
+                "entity": { "name": "Req", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{
+                    "name": "Hook", "linkedEntity": "Req",
+                    "emits": [{ "event": "HOOK_ANSWERED" }],
+                    "ticks": [{ "name": "retry", "interval": 1000, "runsInBackground": true, "appliesTo": ["waiting"], "effects": [["emit", "HOOK_ANSWERED", { "status": 200, "body": "{\"retried\":true}" }]] }],
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }, { "name": "waiting" }],
+                        "events": [{ "key": "HOOK", "inbound": { "name": "late", "answers": "HOOK_ANSWERED" } }],
+                        "transitions": [{ "from": "idle", "to": "waiting", "event": "HOOK", "effects": [] }]
+                    }
+                }]
+            }]
+        }))
+        .unwrap();
+        kernel.register_schema(schema).unwrap();
+        kernel
+    }
+
+    // G-CROSS-960: a `[background]` tick answers a delivery only when the delivery's own chain moved its trait into a
+    // state the tick waits on.
+    #[test]
+    fn a_background_tick_the_deliverys_chain_armed_answers_the_wait() {
+        let kernel = retry_kernel();
+        let route = kernel.inbound_route("late").unwrap();
+        let wait = kernel.await_inbound(&route);
+        let outcomes = in_chain(&kernel, &wait, &route.trait_name, &route.event, inbound_payload(&route, [], "", None));
+        assert!(!RuntimeKernel::inbound_answered(&route, &outcomes));
+        assert_eq!(kernel.send_due_tick("Hook", "retry"), super::super::owners::DueTickSent::Sent);
+        let answer = wait.answer(&outcomes, || false, Some(std::time::Duration::from_secs(5)));
+        assert_eq!((answer.status, answer.body.as_str()), (200, r#"{"retried":true}"#));
+    }
+
+    #[test]
+    fn control_a_background_tick_armed_outside_the_deliverys_chain_does_not_answer_it() {
+        let kernel = retry_kernel();
+        let route = kernel.inbound_route("late").unwrap();
+        let wait = kernel.await_inbound(&route);
+        let payload = inbound_payload(&route, [], "", None);
+        let outcomes = kernel.program_turn().dispatch_program(&route.trait_name, &route.event, payload).unwrap();
+        assert_eq!(kernel.send_due_tick("Hook", "retry"), super::super::owners::DueTickSent::Sent);
+        let answer = wait.answer(&outcomes, || false, Some(std::time::Duration::from_secs(5)));
+        assert_eq!(answer.status, 500, "{answer:?}");
+        assert!(answer.body.contains("inbound-unanswered"), "{}", answer.body);
+    }
+
+    #[test]
+    fn control_with_no_later_dispatch_and_no_open_ticket_the_wait_is_unanswered() {
+        let kernel = late_kernel();
+        let route = kernel.inbound_route("late").unwrap();
+        let wait = kernel.await_inbound(&route);
+        let payload = inbound_payload(&route, [], "", None);
+        let outcomes = kernel.program_turn().dispatch_program(&route.trait_name, &route.event, payload).unwrap();
+        let answer = wait.answer(&outcomes, || false, Some(std::time::Duration::from_secs(5)));
+        assert_eq!(answer.status, 500);
+        assert!(answer.body.contains("inbound-unanswered"), "{}", answer.body);
+    }
+
+    #[test]
+    fn edge_an_open_ticket_keeps_the_wait_until_its_work_answers() {
+        let kernel = Arc::new(late_kernel());
+        let (route, outcomes) = delivered_unanswered(&kernel);
+        let wait = Arc::new(kernel.await_inbound(&route));
+        let ticket = wait.lineage().ticket();
+        let later = Arc::clone(&kernel);
+        let chain = Arc::clone(&wait);
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            in_chain(&later, &chain, "Hook", "LATER", Value::Null);
+            drop(ticket);
+        });
+        let answer = wait.answer(&outcomes, || false, Some(std::time::Duration::from_secs(5)));
+        worker.join().unwrap();
+        assert_eq!(answer.status, 200, "{answer:?}");
+    }
+
     #[test]
     fn the_handlers_own_emit_is_the_answer() {
         let k = kernel(json!(["google-calendar"]));
@@ -427,7 +646,7 @@ mod tests {
         let answer = deliver(&k, "google-calendar", "not_exists", "t");
         assert_eq!(
             (answer.status, answer.body.as_str()),
-            (500, r#"{"error":"inbound-unanswered"}"#)
+            (500, inbound_unanswered_after("Push", "PUSH", &[]).body.as_str())
         );
     }
 
@@ -487,7 +706,7 @@ mod tests {
         let kernel = kernel(json!(["google-calendar"]));
         let route = kernel.inbound_route("google-calendar").unwrap();
         let answered = kernel
-            .dispatch(
+            .program_turn().dispatch(
                 &route.trait_name,
                 None,
                 "PUSH",
@@ -500,7 +719,7 @@ mod tests {
         assert_eq!(late.status, 200);
         assert!(RuntimeKernel::inbound_answered(&route, &answered));
         let silent = kernel
-            .dispatch(
+            .program_turn().dispatch(
                 &route.trait_name,
                 None,
                 "PUSH",
@@ -523,34 +742,55 @@ mod tests {
         );
     }
 
-    fn unanswered_delivery() -> (InboundRoute, DispatchOutcomes) {
+    fn unanswered_delivery() -> (Arc<RuntimeKernel>, InboundRoute, InboundWait, DispatchOutcomes) {
         let kernel = kernel(json!(["google-calendar"]));
         let route = kernel.inbound_route("google-calendar").unwrap();
+        let wait = kernel.await_inbound(&route);
         let payload = from_json_value(&json!({ "headers": { "x-goog-resource-state": "gone" }, "verified": true }))
         .unwrap();
         let outcomes = kernel
-            .dispatch(&route.trait_name, None, "PUSH", payload)
+            .program_turn().dispatch(&route.trait_name, None, "PUSH", payload)
             .unwrap();
         assert!(!RuntimeKernel::inbound_answered(&route, &outcomes));
-        (route, outcomes)
+        (kernel, route, wait, outcomes)
     }
 
-    fn late_answer() -> InboundAnswer {
-        InboundAnswer {
-            status: 200,
-            body: "late".to_string(),
-            stderr: None,
-            headers: None,
-            exit: None,
-        }
+    // The settle wake decides: with the lineage settled and no ticks wanted the slot holds NoReply before any thread calls `answer`.
+    #[test]
+    fn the_lineage_settling_fills_no_reply_before_any_thread_answers() {
+        let (_kernel, _route, wait, _outcomes) = unanswered_delivery();
+        let ticket = wait.lineage().ticket();
+        wait.settle_without_reply(Arc::new(|| false));
+        assert!(wait.waiter.slot.reply().is_none(), "filled with a ticket open");
+        drop(ticket);
+        assert!(matches!(wait.waiter.slot.reply(), Some(Err(super::super::call::Down::NoReply))));
     }
+
+    // Control: with a tick wanted the settled lineage leaves the slot empty.
+    #[test]
+    fn control_a_wanted_tick_keeps_the_slot_empty_when_the_lineage_settles() {
+        let (_kernel, _route, wait, _outcomes) = unanswered_delivery();
+        let ticket = wait.lineage().ticket();
+        wait.settle_without_reply(Arc::new(|| true));
+        drop(ticket);
+        assert!(wait.waiter.slot.reply().is_none());
+    }
+
+    fn later_answering_dispatch(kernel: &RuntimeKernel, wait: &InboundWait) {
+        let payload = from_json_value(&json!({ "headers": { "x-goog-resource-state": "exists" }, "verified": true })).unwrap();
+        let turn = kernel.program_turn();
+        let _chain = turn.in_lineage(Some(wait.lineage()));
+        turn.dispatch("Push", None, "PUSH", payload).unwrap();
+    }
+
+    const LATE_BODY: &str = r#"{"ok":true,"dispatched":true}"#;
+    const WAIT_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
 
     /// G-ORB-472: a delivery with no answer and no open call left is answered, instead of parking its host forever.
     #[test]
     fn a_delivery_with_no_open_call_left_answers_unanswered_naming_the_handler() {
-        let (route, outcomes) = unanswered_delivery();
-        let (_sender, late) = std::sync::mpsc::channel();
-        let answer = RuntimeKernel::await_inbound_answer(&route, &outcomes, &late, || false, &Vec::new, None);
+        let (_kernel, _route, wait, outcomes) = unanswered_delivery();
+        let answer = wait.answer(&outcomes, || false, None);
         assert_eq!(answer.status, 500, "{}", answer.body);
         let body: serde_json::Value = from_json_str(&answer.body).unwrap();
         assert_eq!(
@@ -565,50 +805,53 @@ mod tests {
 
     #[test]
     fn an_unanswered_delivery_names_the_deferred_dispatches_that_failed_while_it_waited() {
-        let (route, outcomes) = unanswered_delivery();
-        let (_sender, late) = std::sync::mpsc::channel();
-        let failed = || vec!["Input LINT_FILE: Payload validation failed for event 'LINT_INPUT': program (wrong-type)".to_string()];
-        let answer = RuntimeKernel::await_inbound_answer(&route, &outcomes, &late, || false, &failed, None);
+        let (kernel, _route, wait, outcomes) = unanswered_delivery();
+        kernel.note_inbound_failure("Input LINT_FILE: Payload validation failed for event 'LINT_INPUT': program (wrong-type)");
+        let answer = wait.answer(&outcomes, || false, None);
         let body: serde_json::Value = from_json_str(&answer.body).unwrap();
         assert_eq!(body["code"].as_str(), Some("inbound-unanswered"));
         assert!(body["error"].as_str().is_some_and(|e| e.contains("LINT_INPUT")), "{body}");
         assert_eq!(body["failures"].as_array().map(Vec::len), Some(1));
-        let quiet = RuntimeKernel::await_inbound_answer(&route, &outcomes, &late, || false, &Vec::new, None);
+        let (_kernel, _route, quiet_wait, quiet_outcomes) = unanswered_delivery();
+        let quiet = quiet_wait.answer(&quiet_outcomes, || false, None);
         assert!(!quiet.body.contains("failures"), "control: no failure, no failures field");
     }
 
     #[test]
     fn an_unanswered_delivery_names_the_failed_effect_of_a_sibling_trait_in_its_cascade() {
-        let (route, mut outcomes) = unanswered_delivery();
-        let (_sender, late) = std::sync::mpsc::channel();
-        let quiet = RuntimeKernel::await_inbound_answer(&route, &outcomes, &late, || false, &Vec::new, None);
-        assert!(!quiet.body.contains("failures"), "control: a clean cascade names nothing");
+        let (kernel, _route, wait, mut outcomes) = unanswered_delivery();
         let mut sibling = outcomes[0].1.clone();
         sibling.failure = Some("set @entity.found: strict or over objects".to_string());
         outcomes.push(("LintRuleX".to_string(), sibling));
-        let answer = RuntimeKernel::await_inbound_answer(&route, &outcomes, &late, || false, &|| vec!["Deferred LATER: refused".to_string()], None);
+        kernel.offer_replies(&outcomes, Some(&wait.lineage()));
+        kernel.note_inbound_failure("Deferred LATER: refused");
+        let answer = wait.answer(&outcomes, || false, None);
         let body: serde_json::Value = from_json_str(&answer.body).unwrap();
         assert_eq!(body["code"].as_str(), Some("inbound-unanswered"));
         assert_eq!(
             body["failures"],
             json!(["LintRuleX: set @entity.found: strict or over objects", "Deferred LATER: refused"])
         );
+        let (_kernel, _route, clean_wait, clean_outcomes) = unanswered_delivery();
+        let quiet = clean_wait.answer(&clean_outcomes, || false, None);
+        assert!(!quiet.body.contains("failures"), "control: a clean cascade names nothing");
     }
 
     #[test]
     fn a_plain_answer_names_the_cascade_failures_and_stays_bare_without_any() {
-        let (route, mut outcomes) = unanswered_delivery();
-        assert_eq!(RuntimeKernel::inbound_answer(&route, &outcomes).body, r#"{"error":"inbound-unanswered"}"#);
+        let (_kernel, route, _wait, mut outcomes) = unanswered_delivery();
+        assert_eq!(RuntimeKernel::inbound_answer(&route, &outcomes), inbound_unanswered_after("Push", "PUSH", &[]));
         let mut sibling = outcomes[0].1.clone();
         sibling.failure = Some("boom".to_string());
         outcomes.push(("LintRuleX".to_string(), sibling));
-        let body = RuntimeKernel::inbound_answer(&route, &outcomes).body;
-        assert!(body.contains("LintRuleX: boom"), "{body}");
+        let body: serde_json::Value = from_json_str(&RuntimeKernel::inbound_answer(&route, &outcomes).body).unwrap();
+        assert_eq!(body["code"].as_str(), Some("inbound-unanswered"));
+        assert_eq!(body["failures"], json!(["LintRuleX: boom"]));
     }
 
     #[test]
     fn a_step_cap_cut_in_a_sibling_trait_is_one_of_the_cascade_failures() {
-        let (_, mut outcomes) = unanswered_delivery();
+        let (_kernel, _route, _wait, mut outcomes) = unanswered_delivery();
         assert!(RuntimeKernel::cascade_failures(&outcomes).is_empty(), "control: no cut, no failure");
         outcomes[0].1.cascade_cut = Some(CascadeCut { cap: 2000, trait_name: "OrbLintX".to_string(), event: "LINT_FOUND".to_string() });
         let failures = RuntimeKernel::cascade_failures(&outcomes);
@@ -617,58 +860,89 @@ mod tests {
     }
 
     #[test]
-    fn control_a_late_answer_sent_as_the_last_call_closed_is_still_the_answer() {
-        let (route, outcomes) = unanswered_delivery();
-        let (sender, late) = std::sync::mpsc::channel();
-        sender.send(late_answer()).unwrap();
-        assert_eq!(
-            RuntimeKernel::await_inbound_answer(&route, &outcomes, &late, || false, &Vec::new, None),
-            late_answer()
-        );
+    fn control_a_late_answer_emitted_as_the_last_ticket_closes_is_still_the_answer() {
+        let (kernel, _route, wait, outcomes) = unanswered_delivery();
+        let ticket = wait.lineage().ticket();
+        later_answering_dispatch(&kernel, &wait);
+        drop(ticket);
+        let answer = wait.answer(&outcomes, || false, Some(WAIT_BOUND));
+        assert_eq!((answer.status, answer.body.as_str()), (200, LATE_BODY));
     }
 
     #[test]
-    fn control_an_open_call_keeps_the_delivery_waiting_for_its_late_answer() {
-        let (route, outcomes) = unanswered_delivery();
-        let (sender, late) = std::sync::mpsc::channel();
-        let open = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let closer = open.clone();
-        let completion = std::thread::spawn(move || {
-            std::thread::sleep(INBOUND_OPEN_CHECK * 4);
-            sender.send(late_answer()).unwrap();
-            closer.store(false, std::sync::atomic::Ordering::SeqCst);
+    fn control_an_open_ticket_keeps_the_delivery_waiting_for_its_late_answer() {
+        let (kernel, _route, wait, outcomes) = unanswered_delivery();
+        let ticket = wait.lineage().ticket();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let answer = wait.answer(&outcomes, || false, Some(WAIT_BOUND));
+                tx.send(answer).unwrap();
+            });
+            assert!(rx.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "an open ticket holds the delivery");
+            later_answering_dispatch(&kernel, &wait);
+            drop(ticket);
+            let answer = rx.recv_timeout(WAIT_BOUND).expect("answered");
+            assert_eq!((answer.status, answer.body.as_str()), (200, LATE_BODY));
         });
-        let answer = RuntimeKernel::await_inbound_answer(
-            &route,
-            &outcomes,
-            &late,
-            || open.load(std::sync::atomic::Ordering::SeqCst),
-            &Vec::new,
-            Some(std::time::Duration::from_secs(10)),
-        );
-        completion.join().unwrap();
-        assert_eq!(answer, late_answer());
+    }
+
+    // S9a: the host waits on its one reply slot; the lineage settling fills it with `NoReply`.
+    #[test]
+    fn a_lineage_settling_with_no_answer_and_no_ticks_wanted_fills_the_reply_slot_with_no_reply() {
+        use super::super::call::Down;
+        let (_kernel, _route, wait, outcomes) = unanswered_delivery();
+        let ticket = wait.lineage().ticket();
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| wait.answer(&outcomes, || false, Some(WAIT_BOUND)));
+            while wait.lineage().watching() == 0 {
+                std::thread::yield_now();
+            }
+            assert!(wait.waiter.slot.reply().is_none(), "the slot was filled with a ticket open");
+            drop(ticket);
+            let answer = waiting.join().unwrap();
+            assert!(matches!(wait.waiter.slot.reply(), Some(Err(Down::NoReply))));
+            assert_eq!(answer.status, 500);
+        });
     }
 
     #[test]
-    fn control_a_call_open_past_the_timeout_answers_the_delivering_dispatch() {
-        let (route, outcomes) = unanswered_delivery();
-        let (_sender, late) = std::sync::mpsc::channel();
-        let answer = RuntimeKernel::await_inbound_answer(
-            &route,
-            &outcomes,
-            &late,
-            || true,
-            &Vec::new,
-            Some(INBOUND_OPEN_CHECK * 2),
-        );
+    fn control_a_ticket_open_past_the_timeout_answers_the_delivering_dispatch() {
+        let (_kernel, _route, wait, outcomes) = unanswered_delivery();
+        let _open = wait.lineage().ticket();
+        let answer = wait.answer(&outcomes, || false, Some(std::time::Duration::from_millis(100)));
+        let body: serde_json::Value = from_json_str(&answer.body).unwrap();
+        assert_eq!(answer.status, 500);
         assert_eq!(
-            (answer.status, answer.body.as_str()),
-            (500, r#"{"error":"inbound-unanswered"}"#)
+            (body["code"].as_str(), body["trait"].as_str(), body["event"].as_str()),
+            (Some("inbound-timeout"), Some("Push"), Some("PUSH")),
+            "a wait that ran out is a timeout, not the words for nothing could answer"
         );
     }
 
-    fn looping_kernel() -> RuntimeKernel {
+    #[test]
+    fn each_down_of_an_inbound_wait_renders_through_one_function() {
+        use super::super::call::Down;
+        let (_kernel, route, _wait, _outcomes) = unanswered_delivery();
+        let failures = ["Later: refused".to_string()];
+        for (down, code) in [
+            (Down::NoReply, "inbound-unanswered"),
+            (Down::Timeout, "inbound-timeout"),
+            (Down::Crashed("boom".to_string()), "inbound-crashed"),
+            (Down::Cancelled, "inbound-cancelled"),
+            (Down::Ended("gone".to_string()), "inbound-ended"),
+            (Down::Refused("full".to_string()), "inbound-refused"),
+            (Down::ReRegistered("again".to_string()), "inbound-reregistered"),
+        ] {
+            let answer = inbound_down_answer(&down, &route, &failures);
+            let body: serde_json::Value = from_json_str(&answer.body).unwrap();
+            assert_eq!(answer.status, 500);
+            assert_eq!((body["code"].as_str(), body["trait"].as_str(), body["event"].as_str()), (Some(code), Some("Push"), Some("PUSH")), "{down}");
+            assert_eq!(body["failures"], json!(["Later: refused"]));
+        }
+    }
+
+    fn looping_kernel() -> Arc<RuntimeKernel> {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
@@ -723,7 +997,7 @@ mod tests {
         assert_eq!(body["event"], "STEP");
         let route = k.inbound_route("cli-loop").unwrap();
         let payload = from_json_value(&json!({ "body": { "n": steps } })).unwrap();
-        let outcomes = k.dispatch("Loop", None, "LOOP", payload).unwrap();
+        let outcomes = k.program_turn().dispatch("Loop", None, "LOOP", payload).unwrap();
         assert!(
             RuntimeKernel::inbound_answered(&route, &outcomes),
             "the cut settles the delivery"
@@ -744,7 +1018,7 @@ mod tests {
         );
         let route = k.inbound_route("cli-loop").unwrap();
         let payload = from_json_value(&json!({ "body": { "n": 10 } })).unwrap();
-        let outcomes = k.dispatch("Loop", None, "LOOP", payload).unwrap();
+        let outcomes = k.program_turn().dispatch("Loop", None, "LOOP", payload).unwrap();
         assert!(outcomes.iter().all(|(_, r)| r.cascade_cut.is_none()));
         assert_eq!(
             RuntimeKernel::inbound_late_answer(&route, &outcomes).map(|a| a.status),

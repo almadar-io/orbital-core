@@ -8,6 +8,7 @@
 pub mod coverage;
 pub mod lang;
 pub mod localize;
+pub mod localize_lolo;
 pub mod packs;
 pub mod tables;
 pub mod translate;

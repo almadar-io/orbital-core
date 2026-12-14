@@ -8,17 +8,54 @@ use super::*;
 use crate::effects::frame_delta::FrameLocale;
 use orbital_core_base::viewer::is_locale_effect;
 
-/// The session key of the program session (ticks, boot, hooks).
-const PROGRAM_SESSION: &str = "";
 
 impl RuntimeKernel {
-    fn locale_session_key(&self) -> Arc<str> {
-        self.thread_session().unwrap_or_else(|| Arc::from(PROGRAM_SESSION))
+
+    /// `session`'s bound locale as the table holds it now; `None` is the program session.
+    pub(super) fn live_locale(&self, session: Option<&Arc<str>>) -> Option<Arc<str>> {
+        self.records.locale(&table_key(session.map(|session| &**session))?)
+    }
+
+}
+
+impl crate::kernel::Turn<'_> {
+    fn locale_set(&self, args: &[Value]) -> Result<String, (&'static str, String)> {
+        let (code, if_unbound) = match args {
+            [Value::String(code)] => (code.to_string(), false),
+            [Value::String(code), Value::Object(options)] => {
+                (code.to_string(), matches!(options.get("ifUnbound"), Some(Value::Bool(true))))
+            }
+            _ => return Err(("invalid", "locale/set takes one locale code string".to_string())),
+        };
+        if code.is_empty() || !self.program().locales.iter().any(|declared| *declared == code) {
+            return Err(("undeclared-locale", format!("locale/set: `{code}` is not one of the program's `locales`")));
+        }
+        // `ifUnbound`: a restore (the viewer's kept language on a page's open) never undoes the session's own pick.
+        if let Some(bound) = self.session_locale().filter(|_| if_unbound) {
+            return Ok(bound.to_string());
+        }
+        let session = self.session_key().ok_or_else(|| ("reserved-session", "the session this step runs in has a reserved id".to_string()))?;
+        *self.scratch().locale_change.write() = Some((session.record().to_string(), Arc::from(code.as_str())));
+        Ok(code)
     }
 
     /// The locale this thread's session is bound to; `None` when none is bound and the request's locale applies.
     pub fn session_locale(&self) -> Option<Arc<str>> {
-        self.sessions.locales.read().get(&*self.locale_session_key()).cloned()
+        self.records.locale(&self.session_key()?)
+    }
+
+    /// The locale this thread's session's last request entered, for work the session starts with no request in hand.
+    pub(super) fn session_request_locale(&self) -> Option<String> {
+        let session = self.thread_session()?;
+        self.session_lives.request_locale(&session).map(|locale| locale.to_string())
+    }
+
+    /// The locale the run this thread drives reads, fixed for its life (EXEC-SEED-1); the session's binding now when no
+    /// run is driven here.
+    pub(super) fn run_locale(&self) -> Option<Arc<str>> {
+        let Some(run) = self.run_identity() else { return self.session_locale() };
+        let session = self.thread_session();
+        run.fixed_locale(session.as_ref(), || self.live_locale(session.as_ref()))
     }
 
     /// The locale a response's frame delta carries to the client; `None` on a client kernel (it mirrors, never owns).
@@ -31,12 +68,13 @@ impl RuntimeKernel {
 
     /// A client kernel takes the server's bound locale as its own.
     pub(super) fn mirror_locale(&self, locale: &FrameLocale) {
-        let session = self.locale_session_key().to_string();
-        let mut locales = self.sessions.locales.write();
-        match &locale.code {
-            Some(code) => locales.insert(session, Arc::from(code.as_str())),
-            None => locales.remove(&session),
+        let Some(session) = self.session_key() else {
+            return;
         };
+        if let Some(run) = self.run_identity() {
+            run.commit_locale(&session, locale.code.as_deref().map(Arc::from));
+        }
+        self.records.set_locale(&session, locale.code.as_deref().map(Arc::from));
     }
 
     /// `locale/set code { emit, ifUnbound }`: a code the program declares in `locales` is bound to the session when the
@@ -77,7 +115,7 @@ impl RuntimeKernel {
         if !self.effect_executor.environment().is_client() || self.session_locale().is_some() {
             return false;
         }
-        if !self.i18n.read().locales.iter().any(|declared| declared == code) {
+        if !self.program().locales.iter().any(|declared| declared == code) {
             return false;
         }
         self.mirror_locale(&FrameLocale { code: Some(code.to_string()) });
@@ -86,29 +124,16 @@ impl RuntimeKernel {
 
     /// End the step: its locale binding takes hold when `committed`, and is dropped otherwise.
     pub(super) fn settle_locale(&self, committed: bool) {
-        let change = self.step.locale_change.write().take();
+        let change = self.scratch().locale_change.write().take();
         if let (true, Some((session, code))) = (committed, change) {
-            self.sessions.locales.write().insert(session, code);
-        }
-    }
-
-    fn locale_set(&self, args: &[Value]) -> Result<String, (&'static str, String)> {
-        let (code, if_unbound) = match args {
-            [Value::String(code)] => (code.to_string(), false),
-            [Value::String(code), Value::Object(options)] => {
-                (code.to_string(), matches!(options.get("ifUnbound"), Some(Value::Bool(true))))
+            let Ok(session) = SessionKey::from_record(&session) else {
+                return;
+            };
+            if let Some(run) = self.run_identity() {
+                run.commit_locale(&session, Some(Arc::clone(&code)));
             }
-            _ => return Err(("invalid", "locale/set takes one locale code string".to_string())),
-        };
-        if code.is_empty() || !self.i18n.read().locales.iter().any(|declared| *declared == code) {
-            return Err(("undeclared-locale", format!("locale/set: `{code}` is not one of the program's `locales`")));
+            self.records.set_locale(&session, Some(code));
         }
-        // `ifUnbound`: a restore (the viewer's kept language on a page's open) never undoes the session's own pick.
-        if let Some(bound) = self.session_locale().filter(|_| if_unbound) {
-            return Ok(bound.to_string());
-        }
-        *self.step.locale_change.write() = Some((self.locale_session_key().to_string(), Arc::from(code.as_str())));
-        Ok(code)
     }
 }
 
