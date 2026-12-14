@@ -1496,17 +1496,21 @@ const GUEST_VIEWER: &str = "guest-viewer";
 
 /// `page` (and every trait it embeds) is now the guest's viewed page: the ledger holds exactly those traits.
 /// A guest opened with mocked integrations binds no store driver: every row it reads or writes is its own (EXEC-STORE-4).
+/// A mocked guest keeps every row in its own store: its entities name no store, and the orbitals they named as their
+/// stores are not opened, so a driver's knobs (its `env` host, its pool) ask nothing of a guest that holds no grant
+/// (G-CROSS-1205).
 fn unbind_stores(schema: &mut OrbitalSchema) {
-    schema.store = None;
+    let mut drivers: std::collections::HashSet<String> = schema.store.take().into_iter().collect();
     for orbital in schema.orbitals.iter_mut() {
         for entity in std::iter::once(&mut orbital.entity)
             .chain(orbital.auxiliary_entities.iter_mut().flatten())
         {
             if let orbital_core_base::schema::types::EntityRef::Inline(def) = entity {
-                def.store = None;
+                drivers.extend(def.store.take());
             }
         }
     }
+    schema.orbitals.retain(|orbital| !drivers.contains(&orbital.name));
 }
 
 fn view_page(guest: &RuntimeKernel, page: &[String], embedded: &std::collections::HashSet<String>) {
@@ -3775,5 +3779,70 @@ mod withhold_tests {
     fn control_a_plain_command_named_exe_stays_a_command() {
         let passed = passed_grants(Some(&from_json_value::<super::Value>(&json!({ "exec": ["exe"] })).unwrap())).unwrap();
         assert_eq!(passed, grants(json!({ "exec": ["exe"] })));
+    }
+}
+
+#[cfg(test)]
+mod mock_store_tests {
+    use super::GuestPrepare;
+    use orbital_core_base::json_value::from_json_value;
+    use orbital_core_base::schema::types::OrbitalSchema;
+    use serde_json::json;
+
+    /// A program whose rows are bound to a `Rows` driver orbital whose `host` knob reads `env STORE_ADDRESS`.
+    fn store_bound(entity_level: bool) -> OrbitalSchema {
+        let driver_config = json!({ "host": { "type": "string", "default": { "$env": "STORE_ADDRESS" } } });
+        let mut diary = json!({
+            "name": "Diary",
+            "entity": { "name": "Note", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Notes", "linkedEntity": "Note", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }]
+        });
+        let mut program = json!({
+            "name": "Guest",
+            "orbitals": [
+                diary.clone(),
+                {
+                    "name": "Rows",
+                    "entity": { "name": "RowsRun", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                    "traits": [{ "name": "RowsDriver", "linkedEntity": "RowsRun", "config": driver_config, "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }]
+                }
+            ]
+        });
+        if entity_level {
+            diary["entity"]["store"] = json!("Rows");
+            program["orbitals"][0] = diary;
+        } else {
+            program["store"] = json!("Rows");
+        }
+        from_json_value(&program).unwrap()
+    }
+
+    fn prepare(mock: bool) -> GuestPrepare {
+        GuestPrepare { mock, apply_grants: true, keep_declared: false, live: !mock, opener_held: None, opener_egress: None, granted: None, withhold: Vec::new() }
+    }
+
+    fn env_findings(schema: &OrbitalSchema) -> Vec<String> {
+        orbital_core_base::os_grants::config_env_findings(schema).into_iter().map(|f| format!("{} {}", f.code, f.variable)).collect()
+    }
+
+    /// G-CROSS-1205: a mocked guest keeps every row in its own store, so the orbitals its rows were bound to are not
+    /// opened, and their env knobs need no grant the guest never holds.
+    #[test]
+    fn a_mocked_guest_opens_without_its_store_driver_orbitals_so_their_env_knobs_need_no_grant() {
+        for entity_level in [false, true] {
+            let mut schema = store_bound(entity_level);
+            prepare(true).apply(&mut schema);
+            assert!(schema.orbitals.iter().all(|o| o.name != "Rows"), "entity-level {entity_level}: the driver orbital is gone");
+            assert!(schema.orbitals.iter().any(|o| o.name == "Diary"), "entity-level {entity_level}: the app's own orbital stays");
+            assert_eq!(env_findings(&schema), Vec::<String>::new(), "entity-level {entity_level}");
+        }
+    }
+
+    #[test]
+    fn control_a_live_guest_keeps_its_store_driver_and_its_env_knob_still_needs_the_grant() {
+        let mut schema = store_bound(false);
+        prepare(false).apply(&mut schema);
+        assert!(schema.orbitals.iter().any(|o| o.name == "Rows"));
+        assert_eq!(env_findings(&schema), vec!["ORB_CONFIG_ENV_UNGRANTED STORE_ADDRESS".to_string()]);
     }
 }
