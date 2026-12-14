@@ -256,20 +256,7 @@
         "font-weight-medium": "500",
         "font-weight-bold": "700",
         "letter-spacing": "0.03em",
-        "line-height": "1.5",
-        "icon-color": "currentColor",
-        "transition-fast": "100ms",
-        "transition-normal": "160ms",
-        "transition-slow": "240ms",
-        "transition-timing": "linear",
-        "hover-scale": "1",
-        "hover-translate-y": "0",
-        "hover-translate-x": "0",
-        "active-scale": "1",
-        "active-translate-y": "0",
-        "focus-ring-width": "2px",
-        "focus-ring-offset": "2px",
-        "focus-ring-color": "#087391"
+        "line-height": "1.5"
       },
       "diagram": {
         "strokeThin": "1px",
@@ -300,6 +287,17 @@
         "lightKey": "0.9",
         "lightKeyColor": "#cfe6ff",
         "fog": "0"
+      },
+      "interaction": {
+        "hoverScale": "1",
+        "hoverTranslateX": "0",
+        "hoverTranslateY": "0",
+        "activeScale": "1",
+        "activeTranslateY": "0",
+        "focusRingWidth": "2px",
+        "focusRingOffset": "2px",
+        "focusRingColor": "#087391",
+        "iconColor": "currentColor"
       }
     },
     "variants": {
@@ -372,25 +370,33 @@
           "font-weight-medium": "500",
           "font-weight-bold": "700",
           "letter-spacing": "0.03em",
-          "line-height": "1.5",
-          "icon-color": "currentColor",
-          "transition-fast": "100ms",
-          "transition-normal": "160ms",
-          "transition-slow": "240ms",
-          "transition-timing": "linear",
-          "hover-scale": "1",
-          "hover-translate-y": "0",
-          "hover-translate-x": "0",
-          "active-scale": "1",
-          "active-translate-y": "0",
-          "focus-ring-width": "2px",
-          "focus-ring-offset": "2px",
-          "focus-ring-color": "#7fe3ff"
+          "line-height": "1.5"
         },
         "surface": {
           "pageImage": "linear-gradient(rgba(207, 230, 255, 0.12) 1px, transparent 1px), linear-gradient(90deg, rgba(207, 230, 255, 0.12) 1px, transparent 1px), linear-gradient(rgba(207, 230, 255, 0.3) 1px, transparent 1px), linear-gradient(90deg, rgba(207, 230, 255, 0.3) 1px, transparent 1px)",
           "pageImageSize": "8px 8px, 8px 8px, 40px 40px, 40px 40px",
           "diagram": "#143f7c"
+        },
+        "interaction": {
+          "hoverScale": "1",
+          "hoverTranslateX": "0",
+          "hoverTranslateY": "0",
+          "activeScale": "1",
+          "activeTranslateY": "0",
+          "focusRingWidth": "2px",
+          "focusRingOffset": "2px",
+          "focusRingColor": "#7fe3ff",
+          "iconColor": "currentColor"
+        },
+        "motion": {
+          "durations": {
+            "fast": "100ms",
+            "normal": "160ms",
+            "slow": "240ms"
+          },
+          "easings": {
+            "standard": "linear"
+          }
         }
       }
     }

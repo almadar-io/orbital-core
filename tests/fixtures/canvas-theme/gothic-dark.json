@@ -254,20 +254,7 @@
         "font-weight-medium": "500",
         "font-weight-bold": "700",
         "letter-spacing": "0.01em",
-        "line-height": "1.55",
-        "icon-color": "currentColor",
-        "transition-fast": "200ms",
-        "transition-normal": "350ms",
-        "transition-slow": "550ms",
-        "transition-timing": "ease-in-out",
-        "hover-scale": "1",
-        "hover-translate-y": "0",
-        "hover-translate-x": "0",
-        "active-scale": "1",
-        "active-translate-y": "0",
-        "focus-ring-width": "2px",
-        "focus-ring-offset": "2px",
-        "focus-ring-color": "#6b1420"
+        "line-height": "1.55"
       },
       "diagram": {
         "strokeThin": "1",
@@ -298,6 +285,17 @@
         "lightKey": "1.1",
         "lightKeyColor": "#ffd9a0",
         "fog": "0.3"
+      },
+      "interaction": {
+        "hoverScale": "1",
+        "hoverTranslateX": "0",
+        "hoverTranslateY": "0",
+        "activeScale": "1",
+        "activeTranslateY": "0",
+        "focusRingWidth": "2px",
+        "focusRingOffset": "2px",
+        "focusRingColor": "#6b1420",
+        "iconColor": "currentColor"
       }
     },
     "variants": {
@@ -370,24 +368,32 @@
           "font-weight-medium": "500",
           "font-weight-bold": "700",
           "letter-spacing": "0.01em",
-          "line-height": "1.55",
-          "icon-color": "currentColor",
-          "transition-fast": "200ms",
-          "transition-normal": "350ms",
-          "transition-slow": "550ms",
-          "transition-timing": "ease-in-out",
-          "hover-scale": "1",
-          "hover-translate-y": "0",
-          "hover-translate-x": "0",
-          "active-scale": "1",
-          "active-translate-y": "0",
-          "focus-ring-width": "2px",
-          "focus-ring-offset": "2px",
-          "focus-ring-color": "#c9a227"
+          "line-height": "1.55"
         },
         "surface": {
           "pageImage": "url(\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='48' height='48'><path d='M24 4 L44 24 L24 44 L4 24 Z M24 14 L34 24 L24 34 L14 24 Z' fill='none' stroke='rgba(201, 162, 39, 0.09)' stroke-width='1'/></svg>\")",
           "pageImageSize": "48px 48px"
+        },
+        "interaction": {
+          "hoverScale": "1",
+          "hoverTranslateX": "0",
+          "hoverTranslateY": "0",
+          "activeScale": "1",
+          "activeTranslateY": "0",
+          "focusRingWidth": "2px",
+          "focusRingOffset": "2px",
+          "focusRingColor": "#c9a227",
+          "iconColor": "currentColor"
+        },
+        "motion": {
+          "durations": {
+            "fast": "200ms",
+            "normal": "350ms",
+            "slow": "550ms"
+          },
+          "easings": {
+            "standard": "ease-in-out"
+          }
         }
       }
     }

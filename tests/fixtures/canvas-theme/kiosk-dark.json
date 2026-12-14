@@ -241,19 +241,6 @@
         "font-weight-bold": "800",
         "letter-spacing": "0",
         "line-height": "1.5",
-        "icon-color": "#1a1a1a",
-        "transition-fast": "300ms",
-        "transition-normal": "500ms",
-        "transition-slow": "750ms",
-        "transition-timing": "cubic-bezier(0.16, 1, 0.3, 1)",
-        "hover-scale": "1.03",
-        "hover-translate-y": "-3px",
-        "hover-translate-x": "0",
-        "active-scale": "0.96",
-        "active-translate-y": "1px",
-        "focus-ring-width": "3px",
-        "focus-ring-offset": "3px",
-        "focus-ring-color": "#0b57d0",
         "intent-heading-major-size": "28px",
         "intent-heading-major-weight": "var(--font-weight-bold)",
         "intent-heading-major-leading": "36px"
@@ -294,6 +281,17 @@
         "textureMask": "url(\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'><path d='M0 .5H40M.5 0V40' stroke='black' stroke-width='1' fill='none'/></svg>\")",
         "textureSize": "40px 40px",
         "accentImage": "linear-gradient(180deg, color-mix(in oklab, var(--color-primary) 8%, var(--color-background)), var(--color-background))"
+      },
+      "interaction": {
+        "hoverScale": "1.03",
+        "hoverTranslateX": "0",
+        "hoverTranslateY": "-3px",
+        "activeScale": "0.96",
+        "activeTranslateY": "1px",
+        "focusRingWidth": "3px",
+        "focusRingOffset": "3px",
+        "focusRingColor": "#0b57d0",
+        "iconColor": "#1a1a1a"
       }
     },
     "variants": {
@@ -352,19 +350,6 @@
           "font-weight-bold": "800",
           "letter-spacing": "0",
           "line-height": "1.5",
-          "icon-color": "#ffffff",
-          "transition-fast": "300ms",
-          "transition-normal": "500ms",
-          "transition-slow": "750ms",
-          "transition-timing": "cubic-bezier(0.16, 1, 0.3, 1)",
-          "hover-scale": "1.03",
-          "hover-translate-y": "-3px",
-          "hover-translate-x": "0",
-          "active-scale": "0.96",
-          "active-translate-y": "1px",
-          "focus-ring-width": "3px",
-          "focus-ring-offset": "3px",
-          "focus-ring-color": "#6ea0ff",
           "intent-heading-major-size": "28px",
           "intent-heading-major-weight": "var(--font-weight-bold)",
           "intent-heading-major-leading": "36px"
@@ -377,6 +362,27 @@
           "none": "none",
           "hover": "0 14px 36px rgba(0,0,0,0.55)",
           "active": "0 2px 8px rgba(0,0,0,0.5)"
+        },
+        "interaction": {
+          "hoverScale": "1.03",
+          "hoverTranslateX": "0",
+          "hoverTranslateY": "-3px",
+          "activeScale": "0.96",
+          "activeTranslateY": "1px",
+          "focusRingWidth": "3px",
+          "focusRingOffset": "3px",
+          "focusRingColor": "#6ea0ff",
+          "iconColor": "#ffffff"
+        },
+        "motion": {
+          "durations": {
+            "fast": "300ms",
+            "normal": "500ms",
+            "slow": "750ms"
+          },
+          "easings": {
+            "standard": "cubic-bezier(0.16, 1, 0.3, 1)"
+          }
         }
       }
     }

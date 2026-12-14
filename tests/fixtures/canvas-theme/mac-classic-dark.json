@@ -255,20 +255,7 @@
         "font-weight-medium": "500",
         "font-weight-bold": "700",
         "letter-spacing": "0em",
-        "line-height": "1.45",
-        "icon-color": "#000000",
-        "transition-fast": "0ms",
-        "transition-normal": "0ms",
-        "transition-slow": "0ms",
-        "transition-timing": "steps(1, end)",
-        "hover-scale": "1",
-        "hover-translate-y": "0px",
-        "hover-translate-x": "0px",
-        "active-scale": "1",
-        "active-translate-y": "0px",
-        "focus-ring-width": "2px",
-        "focus-ring-offset": "1px",
-        "focus-ring-color": "#000000"
+        "line-height": "1.45"
       },
       "diagram": {
         "strokeThin": "1",
@@ -299,6 +286,17 @@
         "lightKey": "0.9",
         "lightKeyColor": "#ffffff",
         "fog": "0"
+      },
+      "interaction": {
+        "hoverScale": "1",
+        "hoverTranslateX": "0px",
+        "hoverTranslateY": "0px",
+        "activeScale": "1",
+        "activeTranslateY": "0px",
+        "focusRingWidth": "2px",
+        "focusRingOffset": "1px",
+        "focusRingColor": "#000000",
+        "iconColor": "#000000"
       }
     },
     "variants": {
@@ -375,20 +373,28 @@
           "font-weight-medium": "500",
           "font-weight-bold": "700",
           "letter-spacing": "0em",
-          "line-height": "1.45",
-          "icon-color": "#ffffff",
-          "transition-fast": "0ms",
-          "transition-normal": "0ms",
-          "transition-slow": "0ms",
-          "transition-timing": "steps(1, end)",
-          "hover-scale": "1",
-          "hover-translate-y": "0px",
-          "hover-translate-x": "0px",
-          "active-scale": "1",
-          "active-translate-y": "0px",
-          "focus-ring-width": "2px",
-          "focus-ring-offset": "1px",
-          "focus-ring-color": "#ffffff"
+          "line-height": "1.45"
+        },
+        "interaction": {
+          "hoverScale": "1",
+          "hoverTranslateX": "0px",
+          "hoverTranslateY": "0px",
+          "activeScale": "1",
+          "activeTranslateY": "0px",
+          "focusRingWidth": "2px",
+          "focusRingOffset": "1px",
+          "focusRingColor": "#ffffff",
+          "iconColor": "#ffffff"
+        },
+        "motion": {
+          "durations": {
+            "fast": "0ms",
+            "normal": "0ms",
+            "slow": "0ms"
+          },
+          "easings": {
+            "standard": "steps(1, end)"
+          }
         }
       }
     }

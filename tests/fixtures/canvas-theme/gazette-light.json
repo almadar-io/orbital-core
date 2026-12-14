@@ -245,20 +245,7 @@
         "font-weight-medium": "500",
         "font-weight-bold": "700",
         "letter-spacing": "0",
-        "line-height": "1.7",
-        "icon-color": "#1a1614",
-        "transition-fast": "250ms",
-        "transition-normal": "400ms",
-        "transition-slow": "600ms",
-        "transition-timing": "cubic-bezier(0.2, 0, 0, 1)",
-        "hover-scale": "1",
-        "hover-translate-y": "-2px",
-        "hover-translate-x": "0",
-        "active-scale": "0.99",
-        "active-translate-y": "0",
-        "focus-ring-width": "2px",
-        "focus-ring-offset": "3px",
-        "focus-ring-color": "#1f3a5a"
+        "line-height": "1.7"
       },
       "diagram": {
         "strokeThin": "0.75px",
@@ -296,6 +283,17 @@
         "textureMask": "url(\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='32' height='32'><path d='M0 31.5H32' stroke='black' stroke-width='1'/></svg>\")",
         "textureSize": "32px 32px",
         "accentImage": "none"
+      },
+      "interaction": {
+        "hoverScale": "1",
+        "hoverTranslateX": "0",
+        "hoverTranslateY": "-2px",
+        "activeScale": "0.99",
+        "activeTranslateY": "0",
+        "focusRingWidth": "2px",
+        "focusRingOffset": "3px",
+        "focusRingColor": "#1f3a5a",
+        "iconColor": "#1a1614"
       }
     },
     "variants": {
@@ -353,20 +351,28 @@
           "font-weight-medium": "500",
           "font-weight-bold": "700",
           "letter-spacing": "0",
-          "line-height": "1.7",
-          "icon-color": "#f5efe6",
-          "transition-fast": "250ms",
-          "transition-normal": "400ms",
-          "transition-slow": "600ms",
-          "transition-timing": "cubic-bezier(0.2, 0, 0, 1)",
-          "hover-scale": "1",
-          "hover-translate-y": "-2px",
-          "hover-translate-x": "0",
-          "active-scale": "0.99",
-          "active-translate-y": "0",
-          "focus-ring-width": "2px",
-          "focus-ring-offset": "3px",
-          "focus-ring-color": "#8fb0d0"
+          "line-height": "1.7"
+        },
+        "interaction": {
+          "hoverScale": "1",
+          "hoverTranslateX": "0",
+          "hoverTranslateY": "-2px",
+          "activeScale": "0.99",
+          "activeTranslateY": "0",
+          "focusRingWidth": "2px",
+          "focusRingOffset": "3px",
+          "focusRingColor": "#8fb0d0",
+          "iconColor": "#f5efe6"
+        },
+        "motion": {
+          "durations": {
+            "fast": "250ms",
+            "normal": "400ms",
+            "slow": "600ms"
+          },
+          "easings": {
+            "standard": "cubic-bezier(0.2, 0, 0, 1)"
+          }
         }
       }
     }

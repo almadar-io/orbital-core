@@ -11,12 +11,18 @@ use super::*;
 /// call, no default reads null, and a default bound at run time (`@user.…`, a forward) or a structured one is
 /// unresolved. A knob the trait does not declare is left as written.
 pub(super) fn config_read(td: &TraitDefinition, expr: &SExpression) -> SExpression {
+    config_read_in(td, expr, false)
+}
+
+/// [`config_read`], or with `at_configured` every knob read as its configured value: a config-only claim and the
+/// guards that reach it are judged in that one configured world.
+fn config_read_in(td: &TraitDefinition, expr: &SExpression, at_configured: bool) -> SExpression {
     let Some(config) = td.config.as_ref() else {
         return expr.clone();
     };
     subst_fields(expr, "@config", &|knob| {
         let field = config.get(knob)?;
-        if kept_free(field) {
+        if !at_configured && kept_free(field) {
             return None;
         }
         Some(match &field.default {
@@ -54,8 +60,8 @@ fn closed(expr: &SExpression) -> bool {
 pub(super) fn configured(td: &TraitDefinition, mut o: Obligation) -> Obligation {
     let correlations: Vec<SExpression> = td.config.iter().flatten().flat_map(|(k, f)| union_correlations("@config", k, f)).collect();
     let at_configured = reads_only_config(authored(&o.proposition));
-    o.assumptions = o.assumptions.iter().map(|a| config_decided(td, a, at_configured).unwrap_or_else(|| config_read(td, a))).collect();
-    o.goal = config_decided(td, &o.goal, at_configured).unwrap_or_else(|| config_read(td, &o.goal));
+    o.assumptions = o.assumptions.iter().map(|a| config_decided(td, a, at_configured).unwrap_or_else(|| config_read_in(td, a, at_configured))).collect();
+    o.goal = config_decided(td, &o.goal, at_configured).unwrap_or_else(|| config_read_in(td, &o.goal, at_configured));
     o.assumptions.extend(correlations);
     o
 }
