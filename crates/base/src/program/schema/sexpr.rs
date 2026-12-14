@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 /// An S-expression object: keys in authored order, so lowering and codegen are deterministic.
-pub type SObject = crate::collections::IndexMap<crate::value::Shared<String>, SExpression>;
+pub type SObject = crate::value_map::RecordMap<SExpression>;
 
 /// S-Expression - the fundamental unit of Orbital logic
 ///
@@ -186,6 +186,7 @@ impl<'de> serde::de::Visitor<'de> for SExpressionVisitor {
         while let Some(item) = seq.next_element::<SExpression>()? {
             items.push(item);
         }
+        items.shrink_to_fit();
         Ok(crate::intern::list(items))
     }
 
@@ -211,6 +212,7 @@ impl<'de> serde::de::Visitor<'de> for SExpressionVisitor {
         while let Some((key, value)) = map.next_entry::<InternedKey, SExpression>()? {
             object.insert(key.0, value);
         }
+        object.shrink_to_fit();
         Ok(crate::intern::record(object))
     }
 }

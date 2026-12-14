@@ -426,7 +426,7 @@ impl StepKernel {
 /// A `kernel/step` or `kernel/commit` read and checked in the asking step.
 pub(super) struct PreparedStep {
     /// A commit into an opened guest: its run may wait on the guest's own owners, so a keyed, routed call is handed to
-    /// the host to run off the asking dispatch (G-ORBITAL-CORE-290).
+    /// the host to run off the asking dispatch (G-ORBITAL-CORE-371).
     guest: bool,
     run: Box<dyn FnOnce() -> Result<Value, String> + Send>,
 }
@@ -1413,7 +1413,7 @@ impl crate::kernel::Turn<'_> {
                 let answered = move || run().map(|step| record([("step", step)]));
                 // A commit into a guest is a host ask the asker parks on, never a run in its turn (EXEC-CONC-14): the guest
                 // may call back into the asker's process. Keyed and routed, its answer arrives as the call site's keyed
-                // route (G-ORBITAL-CORE-290).
+                // route (G-ORBITAL-CORE-371).
                 if !prepared.guest {
                     return Some(answered().map_err(|failure| OsError::new(OsErrorKind::Invalid, failure)));
                 }

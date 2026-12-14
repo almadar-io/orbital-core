@@ -196,7 +196,7 @@ pub enum IoRequest {
     },
     /// The guest work `op` asks for (`program/open { path }`, `kernel/commit`): the host runs `work` and answers what it
     /// answers; keyed with a declared route it runs off the dispatch and settles through the call site's routes, so the
-    /// asker's turn never waits on the guest (G-ORBITAL-CORE-290).
+    /// asker's turn never waits on the guest (G-ORBITAL-CORE-371).
     GuestWork {
         op: &'static str,
         work: GuestWorkOnce,

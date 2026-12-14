@@ -15,6 +15,8 @@ type Fast = foldhash::fast::FixedState;
 struct Table {
     held: HashSet<Shared<String>, Fast>,
     nodes: HashMap<u64, Vec<SExpression>, Fast>,
+    /// The allocation of every list and record `nodes` holds, so a held subtree is known without hashing it.
+    held_nodes: HashSet<usize, Fast>,
     values: HashMap<u64, Value, Fast>,
     collided: HashMap<u64, Vec<Value>, Fast>,
     defs: HashMap<u64, SExpression, Fast>,
@@ -61,6 +63,7 @@ pub fn scope<R>(read: impl FnOnce() -> R) -> R {
             *table = Some(Table {
                 held: HashSet::default(),
                 nodes: HashMap::default(),
+                held_nodes: HashSet::default(),
                 defs: HashMap::default(),
                 value_defs: HashMap::default(),
                 values: HashMap::default(),
@@ -179,6 +182,69 @@ fn same_fields(a: &SObject, b: &SObject) -> bool {
             .all(|((ka, va), (kb, vb))| Shared::ptr_eq(ka, kb) && same(va, vb))
 }
 
+fn node_allocation(node: &SExpression) -> Option<usize> {
+    match node {
+        SExpression::Array(items) => Some(Shared::as_ptr(items) as usize),
+        SExpression::Object(fields) => Some(Shared::as_ptr(fields) as usize),
+        _ => None,
+    }
+}
+
+/// `expr` with every string, list and record replaced by the one the active scope holds for that content, children
+/// first, so equal subtrees built apart (an import's trait specialized for two importers) become one allocation. A
+/// subtree the scope already holds is kept as it is; outside a scope nothing changes.
+pub fn share(expr: &mut SExpression) {
+    if TABLE.with(|table| table.borrow().is_some()) {
+        share_node(expr);
+    }
+}
+
+fn share_node(expr: &mut SExpression) {
+    match expr {
+        SExpression::String(text) => *text = held_text(text),
+        SExpression::Array(items) => {
+            if is_held(Shared::as_ptr(items) as usize) {
+                return;
+            }
+            let mut children: Vec<SExpression> = items.iter().cloned().collect();
+            children.iter_mut().for_each(share_node);
+            *expr = list(children);
+        }
+        SExpression::Object(fields) => {
+            if is_held(Shared::as_ptr(fields) as usize) {
+                return;
+            }
+            let mut rebuilt = SObject::with_capacity(fields.len());
+            for (key, value) in fields.iter() {
+                let mut value = value.clone();
+                share_node(&mut value);
+                rebuilt.insert(held_text(key), value);
+            }
+            *expr = record(rebuilt);
+        }
+        _ => {}
+    }
+}
+
+fn is_held(allocation: usize) -> bool {
+    TABLE.with(|table| table.borrow().as_ref().is_some_and(|table| table.held_nodes.contains(&allocation)))
+}
+
+/// The scope's allocation of `text`, holding this one when the scope has none.
+fn held_text(text: &Shared<String>) -> Shared<String> {
+    TABLE.with(|table| match table.borrow_mut().as_mut() {
+        Some(table) => match table.held.get(text.as_str()) {
+            Some(found) => found.clone(),
+            None => {
+                table.held_bytes += text.len();
+                table.held.insert(text.clone());
+                text.clone()
+            }
+        },
+        None => text.clone(),
+    })
+}
+
 /// The list `items` as the one shared node the active scope holds for that content, else a new node (held by the
 /// scope, if any). Two nodes are one only when every child is the same shared node, so a merge is never partial.
 pub fn list(items: Vec<SExpression>) -> SExpression {
@@ -195,6 +261,8 @@ pub fn list(items: Vec<SExpression>) -> SExpression {
                 Some(held) => held.clone(),
                 None => {
                     let fresh = SExpression::array(items);
+                    table.held_nodes.extend(node_allocation(&fresh));
+                    let bucket = table.nodes.entry(key).or_default();
                     bucket.push(fresh.clone());
                     table.node_distinct += 1;
                     fresh
@@ -225,6 +293,8 @@ pub fn record(fields: SObject) -> SExpression {
                 Some(held) => held.clone(),
                 None => {
                     let fresh = SExpression::object(fields);
+                    table.held_nodes.extend(node_allocation(&fresh));
+                    let bucket = table.nodes.entry(key).or_default();
                     bucket.push(fresh.clone());
                     table.node_distinct += 1;
                     fresh

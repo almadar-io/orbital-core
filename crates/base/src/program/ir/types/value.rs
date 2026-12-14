@@ -130,7 +130,7 @@ pub fn invoked_services_in(
 ) {
     use {crate::ir::effects::OirEffect, crate::ir::expr::OirExpr};
     if let OirExpr::Effect { effect } = e {
-        if let OirEffect::CallService { service, .. } = effect.as_ref() {
+        if let OirEffect::CallService { service, .. } = &**effect {
             names.insert(service.clone());
         }
     }

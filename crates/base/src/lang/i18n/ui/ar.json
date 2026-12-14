@@ -487,6 +487,7 @@
   "stateMachine.legend.multiEvent": "متعدد الأحداث",
   "common.selected": "محدد",
   "common.dragHandle": "اسحب لإعادة الترتيب",
+  "common.showAll": "عرض الكل ({{count}})",
   "common.showMore": "عرض المزيد",
   "common.showAll": "عرض الكل ({{count}})",
   "common.showLess": "عرض أقل",
@@ -1310,5 +1311,15 @@
   "form.timePlaceholder": "HH:MM",
   "dataList.replyOne": "رد واحد",
   "dataList.replyOther": "{{count}} ردود",
-  "calendar.moreEvents": "+{{count}} المزيد"
+  "aria.selectComment": "تحديد التعليق {{n}}",
+  "filterGroup.moreFilters": "مرشحات إضافية",
+  "filterGroup.anyTime": "أي وقت",
+  "fab.dismissHint": "إغلاق",
+  "calendar.moreEvents": "+{{count}} المزيد",
+  "chatBar.page": "الصفحة",
+  "form.dateOfField": "تاريخ {{label}}",
+  "form.timeOfField": "وقت {{label}}",
+  "form.timePlaceholder": "س س:د د",
+  "dashboardLayout.noNotifications": "لا توجد إشعارات",
+  "dashboardLayout.seeAllNotifications": "عرض كل الإشعارات"
 }

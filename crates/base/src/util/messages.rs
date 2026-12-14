@@ -9,6 +9,7 @@ use crate::json_value::from_json_value;
 use std::prelude::v1::*;
 
 use serde_json::Value;
+use crate::schema::sexpr::SExpression;
 
 pub const TRANSLATE_OP: &str = "i18n/t";
 /// The active locale's reading direction: render-time like `i18n/t`.
@@ -822,45 +823,54 @@ mod catalog_tests {
 /// `i18n/t` and `@locale` are render-time: the client's I18nProvider holds
 /// the active locale's catalog. Every use outside a `render-ui` effect (a
 /// guard, a `set`, an emit payload, a tick) is reported by path.
-pub fn render_only_violations(program: &Value) -> Vec<String> {
+pub fn render_only_violations(program: &crate::schema::types::OrbitalSchema) -> Vec<String> {
+    use crate::schema::types::TraitReference;
     let mut out = Vec::new();
-    let Some(orbitals) = program.get("orbitals").and_then(Value::as_array) else {
-        return out;
-    };
-    for (oi, orbital) in orbitals.iter().enumerate() {
-        for (ti, tr) in orbital.get("traits").and_then(Value::as_array).into_iter().flatten().enumerate() {
+    for (oi, orbital) in program.orbitals.iter().enumerate() {
+        for (ti, tr) in orbital.traits.iter().enumerate() {
+            let TraitReference::Inline(tr) = tr else {
+                continue;
+            };
             let base = format!("orbitals[{oi}].traits[{ti}]");
-            let rows = [
-                ("stateMachine.transitions", tr.get("stateMachine").and_then(|m| m.get("transitions"))),
-                ("ticks", tr.get("ticks")),
-                ("listens", tr.get("listens")),
-            ];
-            for (field, rows) in rows {
-                for (ri, row) in rows.and_then(Value::as_array).into_iter().flatten().enumerate() {
-                    let at = format!("{base}.{field}[{ri}]");
-                    if let Some(guard) = row.get("guard") {
-                        scan(guard, &format!("{at}.guard"), &mut out);
-                    }
-                    for (ei, effect) in row.get("effects").and_then(Value::as_array).into_iter().flatten().enumerate() {
-                        if effect.get(0).and_then(Value::as_str) != Some("render-ui") {
-                            scan(effect, &format!("{at}.effects[{ei}]"), &mut out);
-                        }
-                    }
-                }
+            for (ri, row) in tr.state_machine.transitions.iter().enumerate() {
+                let at = format!("{base}.stateMachine.transitions[{ri}]");
+                scan_row(row.guard.as_ref(), row.effects.iter().flatten(), &at, &mut out);
+            }
+            for (ri, row) in tr.ticks.iter().flatten().enumerate() {
+                scan_row(row.guard.as_ref(), row.effects.iter(), &format!("{base}.ticks[{ri}]"), &mut out);
+            }
+            for (ri, row) in tr.listens.iter().flat_map(|l| l.iter()).enumerate() {
+                scan_row(row.guard.as_ref(), std::iter::empty(), &format!("{base}.listens[{ri}]"), &mut out);
             }
         }
     }
     out
 }
 
-fn scan(value: &Value, path: &str, out: &mut Vec<String>) {
+fn scan_row<'a>(
+    guard: Option<&SExpression>,
+    effects: impl Iterator<Item = &'a SExpression>,
+    at: &str,
+    out: &mut Vec<String>,
+) {
+    if let Some(guard) = guard {
+        scan(guard, &format!("{at}.guard"), out);
+    }
+    for (ei, effect) in effects.enumerate() {
+        if effect.as_array().and_then(|items| items.first()).and_then(SExpression::as_str) != Some("render-ui") {
+            scan(effect, &format!("{at}.effects[{ei}]"), out);
+        }
+    }
+}
+
+fn scan(value: &SExpression, path: &str, out: &mut Vec<String>) {
     match value {
-        Value::String(s) if s == "@locale" || s.starts_with("@locale.") => out.push(path.to_string()),
-        Value::Array(items) => {
-            if items.first().and_then(Value::as_str) == Some("render-ui") {
+        SExpression::String(s) if s.as_str() == "@locale" || s.starts_with("@locale.") => out.push(path.to_string()),
+        SExpression::Array(items) => {
+            if items.first().and_then(SExpression::as_str) == Some("render-ui") {
                 return;
             }
-            if matches!(items.first().and_then(Value::as_str), Some(TRANSLATE_OP | DIRECTION_OP)) {
+            if matches!(items.first().and_then(SExpression::as_str), Some(TRANSLATE_OP | DIRECTION_OP)) {
                 out.push(path.to_string());
                 return;
             }
@@ -868,8 +878,8 @@ fn scan(value: &Value, path: &str, out: &mut Vec<String>) {
                 scan(item, &format!("{path}[{i}]"), out);
             }
         }
-        Value::Object(map) => {
-            for (k, v) in map {
+        SExpression::Object(map) => {
+            for (k, v) in map.iter() {
                 scan(v, &format!("{path}.{k}"), out);
             }
         }
@@ -880,10 +890,28 @@ fn scan(value: &Value, path: &str, out: &mut Vec<String>) {
 #[cfg(test)]
 mod render_only_tests {
     use super::*;
-    use serde_json::json;
+    use crate::json_value::from_json_value;
+    use crate::schema::types::OrbitalSchema;
+    use serde_json::{json, Value};
 
-    fn program(transition: Value) -> Value {
-        json!({ "orbitals": [{ "traits": [{ "stateMachine": { "transitions": [transition] } }] }] })
+    fn schema(trait_body: Value) -> OrbitalSchema {
+        let mut body = json!({ "name": "T", "stateMachine": { "states": [{ "name": "s", "isInitial": true }], "transitions": [] } });
+        for (k, v) in trait_body.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        from_json_value(&json!({
+            "name": "app", "typeContractVersion": 1,
+            "orbitals": [{ "name": "O", "entity": { "name": "E", "fields": [{ "name": "id", "type": "string" }] }, "traits": [body] }]
+        }))
+        .unwrap()
+    }
+
+    fn program(transition: Value) -> OrbitalSchema {
+        let mut t = json!({ "from": "s", "to": "s", "event": "GO" });
+        for (k, v) in transition.as_object().unwrap() {
+            t[k] = v.clone();
+        }
+        schema(json!({ "stateMachine": { "states": [{ "name": "s", "isInitial": true }], "transitions": [t] } }))
     }
 
     #[test]
@@ -916,6 +944,18 @@ mod render_only_tests {
     fn edge_render_ui_nested_in_do_is_allowed() {
         let p = program(json!({ "effects": [["do", ["render-ui", "main", { "content": ["i18n/t", "a:b"] }]]] }));
         assert!(render_only_violations(&p).is_empty());
+    }
+
+    #[test]
+    fn a_tick_effect_and_a_listen_guard_are_read_at_their_paths() {
+        let p = schema(json!({
+            "ticks": [{ "name": "beat", "interval": 1000, "effects": [["set", "@entity.t", { "label": ["i18n/t", "a:b"] }]] }],
+            "listens": [{ "event": "X", "triggers": "Y", "guard": ["=", "@locale.code", "ar"] }]
+        }));
+        assert_eq!(
+            render_only_violations(&p),
+            vec!["orbitals[0].traits[0].ticks[0].effects[0][2].label", "orbitals[0].traits[0].listens[0].guard[1]"]
+        );
     }
 }
 

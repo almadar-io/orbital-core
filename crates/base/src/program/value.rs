@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 /// The fields of an object value, in insertion order: `object/keys`, `object/values` and `object/entries` list
 /// them in the order the fields were written, as the JS evaluator does.
-pub type ValueMap = crate::collections::IndexMap<Shared<String>, Value>;
+pub use crate::value_map::ValueMap;
 
 /// An empty object map holding exactly `fields` entries, so a record of known width keeps no spare entry capacity.
 pub fn value_map_with_capacity(fields: usize) -> ValueMap {
@@ -307,6 +307,9 @@ impl<'de, T: Deserialize<'de> + 'static> serde::de::Visitor<'de> for SharedRead<
         T::deserialize(serde::de::value::EnumAccessDeserializer::new(data)).map(Shared::new)
     }
 }
+
+static EMPTY_LIST: std::sync::LazyLock<Shared<Vec<Value>>> = std::sync::LazyLock::new(|| Shared::new(Vec::new()));
+static EMPTY_RECORD: std::sync::LazyLock<Shared<ValueMap>> = std::sync::LazyLock::new(|| Shared::new(ValueMap::default()));
 
 /// Runtime value resulting from S-expression evaluation
 #[derive(Debug, Clone, Default)]
@@ -728,12 +731,22 @@ impl Value {
         Arc::clone(NULL.get_or_init(|| Arc::new(Value::Null)))
     }
 
+    /// A list; every empty one shares one allocation, which a write copies first.
     pub fn array(items: impl Into<Shared<Vec<Value>>>) -> Value {
-        Value::Array(items.into())
+        let items = items.into();
+        if items.is_empty() {
+            return Value::Array(EMPTY_LIST.clone());
+        }
+        Value::Array(items)
     }
 
+    /// A record; every empty one shares one allocation, which a write copies first.
     pub fn object(fields: impl Into<Shared<ValueMap>>) -> Value {
-        Value::Object(fields.into())
+        let fields = fields.into();
+        if fields.is_empty() {
+            return Value::Object(EMPTY_RECORD.clone());
+        }
+        Value::Object(fields)
     }
 
     pub fn string(text: impl Into<Shared<String>>) -> Value {

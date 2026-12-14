@@ -23,6 +23,41 @@ pub fn lower_sexpr(sexpr: &SExpression) -> Result<OirExpr, LowerError> {
     ExprLowerer.resolve_sexpr(sexpr)
 }
 
+/// [`lower_sexpr`] within `session`: a block the source shares (one list or record reached from several places) is
+/// lowered once, and every later use of it shares that result.
+pub fn lower_sexpr_in(sexpr: &SExpression, session: &LowerSession) -> Result<OirExpr, LowerError> {
+    ExprLowerer.resolve_sexpr_in(sexpr, session)
+}
+
+/// The shared blocks a lowering has already lowered, by the block's allocation. Each entry holds its block, so the
+/// allocation cannot be freed and reused while the session lives.
+#[derive(Default)]
+pub struct LowerSession {
+    lowered: RefCell<HashMap<usize, (SExpression, OirExpr)>>,
+}
+
+impl LowerSession {
+    fn shared_block(node: &SExpression) -> Option<usize> {
+        use orbital_core_base::value::Shared;
+        match node {
+            SExpression::Array(items) if Shared::is_shared(items) => Some(Shared::as_ptr(items) as usize),
+            SExpression::Object(fields) if Shared::is_shared(fields) => Some(Shared::as_ptr(fields) as usize),
+            _ => None,
+        }
+    }
+
+    fn get(&self, node: &SExpression) -> Option<OirExpr> {
+        let key = Self::shared_block(node)?;
+        self.lowered.borrow().get(&key).map(|(_, lowered)| lowered.clone())
+    }
+
+    fn keep(&self, node: &SExpression, lowered: &Lowered) {
+        if let (Some(key), Ok(lowered)) = (Self::shared_block(node), lowered) {
+            self.lowered.borrow_mut().entry(key).or_insert_with(|| (node.clone(), lowered.clone()));
+        }
+    }
+}
+
 /// The existing lowering decision that distinguishes a registered call from literal array data.
 pub fn recognized_call_head(sexpr: &SExpression) -> Option<&str> {
     let op = sexpr.operator()?;
@@ -222,6 +257,10 @@ struct NodeLowerer {
 
 impl ExprLowerer {
     pub fn resolve_sexpr(&self, sexpr: &SExpression) -> Lowered {
+        self.resolve_sexpr_in(sexpr, &LowerSession::default())
+    }
+
+    pub fn resolve_sexpr_in(&self, sexpr: &SExpression, session: &LowerSession) -> Lowered {
         enum Work<'a> {
             Visit(Rc<LowerInput<'a>>, usize),
             Assemble(Rc<LowerInput<'a>>, usize, usize),
@@ -231,6 +270,10 @@ impl ExprLowerer {
         while let Some(next) = work.pop() {
             match next {
                 Work::Visit(input, location) => {
+                    if let Some(lowered) = session.get(input.expression(location)) {
+                        results.push(Ok(lowered));
+                        continue;
+                    }
                     let discover = NodeLowerer {
                         children: RefCell::new(Vec::new()),
                         answers: None,
@@ -257,7 +300,10 @@ impl ExprLowerer {
                         children: RefCell::new(Vec::new()),
                         answers: Some(RefCell::new(children.into_iter())),
                     };
-                    results.push(assemble.resolve_node(input.expression(location)));
+                    let node = input.expression(location);
+                    let lowered = assemble.resolve_node(node);
+                    session.keep(node, &lowered);
+                    results.push(lowered);
                 }
             }
         }
@@ -410,13 +456,13 @@ impl NodeLowerer {
             ">" => self.binary_op(args, OirExpr::gt),
             "<=" | "le" => self.binary_op(args, |l, r| OirExpr::BinaryOp {
                 op: OirBinaryOp::Le,
-                left: Box::new(l),
-                right: Box::new(r),
+                left: orbital_core_base::value::Shared::new(l),
+                right: orbital_core_base::value::Shared::new(r),
             }),
             ">=" | "ge" => self.binary_op(args, |l, r| OirExpr::BinaryOp {
                 op: OirBinaryOp::Ge,
-                left: Box::new(l),
-                right: Box::new(r),
+                left: orbital_core_base::value::Shared::new(l),
+                right: orbital_core_base::value::Shared::new(r),
             }),
 
             // Logical operators
@@ -432,18 +478,18 @@ impl NodeLowerer {
             "*" if args.len() > 2 => self.n_ary_call(op, args),
             "*" => self.variadic_binary_op(args, |l, r| OirExpr::BinaryOp {
                 op: OirBinaryOp::Mul,
-                left: Box::new(l),
-                right: Box::new(r),
+                left: orbital_core_base::value::Shared::new(l),
+                right: orbital_core_base::value::Shared::new(r),
             }),
             "/" => self.binary_op(args, |l, r| OirExpr::BinaryOp {
                 op: OirBinaryOp::Div,
-                left: Box::new(l),
-                right: Box::new(r),
+                left: orbital_core_base::value::Shared::new(l),
+                right: orbital_core_base::value::Shared::new(r),
             }),
             "%" => self.binary_op(args, |l, r| OirExpr::BinaryOp {
                 op: OirBinaryOp::Mod,
-                left: Box::new(l),
-                right: Box::new(r),
+                left: orbital_core_base::value::Shared::new(l),
+                right: orbital_core_base::value::Shared::new(r),
             }),
 
             // Conditional

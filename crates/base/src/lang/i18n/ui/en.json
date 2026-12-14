@@ -66,6 +66,7 @@
   "error.configMissing": "Configuration not found for: {{id}}",
   "common.loading": "Loading...",
   "common.dragHandle": "Drag to reorder",
+  "common.showAll": "Show all ({{count}})",
   "common.showMore": "Show More",
   "common.showAll": "Show all ({{count}})",
   "common.showLess": "Show Less",
@@ -1310,5 +1311,15 @@
   "form.timePlaceholder": "HH:MM",
   "dataList.replyOne": "1 reply",
   "dataList.replyOther": "{{count}} replies",
-  "calendar.moreEvents": "+{{count}} more"
+  "aria.selectComment": "Select comment {{n}}",
+  "filterGroup.moreFilters": "More filters",
+  "filterGroup.anyTime": "Any time",
+  "fab.dismissHint": "Dismiss",
+  "calendar.moreEvents": "+{{count}} more",
+  "chatBar.page": "Page",
+  "form.dateOfField": "{{label}} date",
+  "form.timeOfField": "{{label}} time",
+  "form.timePlaceholder": "HH:MM",
+  "dashboardLayout.noNotifications": "No notifications",
+  "dashboardLayout.seeAllNotifications": "See all notifications"
 }

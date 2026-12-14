@@ -995,3 +995,75 @@ fn a_whole_number_literal_is_written_and_evaluated_as_an_int_and_a_fraction_stay
     assert!(matches!(Value::from(SExpression::Number(7.0)), Value::Int(7)));
     assert_eq!(SExpression::Number(2.0).to_canonical_json(), serde_json::json!(2));
 }
+
+/// Two equal trees built apart, each its own allocation: what an import's trait specialized for two importers is.
+fn built_apart() -> (SExpression, SExpression) {
+    let tree = || SExpression::array(vec![SExpression::string("emit"), SExpression::string("SAVED"), {
+        let mut payload = SObject::default();
+        payload.insert("id".into(), SExpression::string("@entity.id"));
+        payload.insert("rows".into(), SExpression::array(vec![SExpression::Number(1.0), SExpression::Number(2.0)]));
+        SExpression::object(payload)
+    }]);
+    (tree(), tree())
+}
+
+fn same_allocation(a: &SExpression, b: &SExpression) -> bool {
+    match (a, b) {
+        (SExpression::Array(a), SExpression::Array(b)) => crate::value::Shared::ptr_eq(a, b),
+        (SExpression::Object(a), SExpression::Object(b)) => crate::value::Shared::ptr_eq(a, b),
+        (SExpression::String(a), SExpression::String(b)) => crate::value::Shared::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
+#[test]
+fn sharing_makes_equal_trees_built_apart_one_allocation() {
+    let (mut a, mut b) = built_apart();
+    assert!(!same_allocation(&a, &b), "control: built apart, they are two");
+    crate::intern::scope(|| {
+        crate::intern::share(&mut a);
+        crate::intern::share(&mut b);
+    });
+    assert_eq!(a, b);
+    assert!(same_allocation(&a, &b), "equal trees are one allocation");
+    let (SExpression::Array(ia), SExpression::Array(ib)) = (&a, &b) else { panic!("lists") };
+    assert!(same_allocation(&ia[2], &ib[2]), "and so is every equal subtree");
+}
+
+#[test]
+fn control_sharing_keeps_unequal_trees_apart_and_equal_subtrees_together() {
+    let (mut a, _) = built_apart();
+    let mut b = SExpression::array(vec![SExpression::string("emit"), SExpression::string("FAILED"), {
+        let SExpression::Array(items) = &a else { panic!("list") };
+        let SExpression::Object(payload) = &items[2] else { panic!("record") };
+        SExpression::object((**payload).clone())
+    }]);
+    crate::intern::scope(|| {
+        crate::intern::share(&mut a);
+        crate::intern::share(&mut b);
+    });
+    assert!(!same_allocation(&a, &b), "different events stay two trees");
+    let (SExpression::Array(ia), SExpression::Array(ib)) = (&a, &b) else { panic!("lists") };
+    assert!(same_allocation(&ia[2], &ib[2]), "their equal payload is one allocation");
+    assert!(same_allocation(&ia[0], &ib[0]), "and so is their equal operator text");
+}
+
+#[test]
+fn edge_sharing_outside_a_scope_changes_nothing() {
+    let (mut a, mut b) = built_apart();
+    crate::intern::share(&mut a);
+    crate::intern::share(&mut b);
+    assert_eq!(a, b);
+    assert!(!same_allocation(&a, &b), "no scope, no table: each tree stays as it was");
+}
+
+#[test]
+fn edge_a_tree_the_scope_already_holds_is_kept_as_it_is() {
+    let (mut a, _) = built_apart();
+    crate::intern::scope(|| {
+        crate::intern::share(&mut a);
+        let held = a.clone();
+        crate::intern::share(&mut a);
+        assert!(same_allocation(&a, &held), "sharing a held tree again returns that tree");
+    });
+}

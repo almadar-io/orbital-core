@@ -112,7 +112,7 @@ fn synthesized_batch_requests_keep_their_lowered_contracts() {
     let OirExpr::Effect { effect } = lower_sexpr(&batch).expect("batch lowers") else {
         panic!("batch effect");
     };
-    let OirEffect::PersistBatch { ops, entities, .. } = *effect else {
+    let OirEffect::PersistBatch { ops, entities, .. } = orbital_core_base::value::Shared::into_inner(effect) else {
         panic!("batch effect");
     };
     assert_eq!(entities, vec!["Task"]);
@@ -144,7 +144,7 @@ fn lowered_log_level(
     args: Vec<SExpression>,
 ) -> Result<orbital_core_base::ir::effects::OirLogLevel, LowerError> {
     match lower_sexpr(&call("log", args))? {
-        OirExpr::Effect { effect } => match *effect {
+        OirExpr::Effect { effect } => match orbital_core_base::value::Shared::into_inner(effect) {
             OirEffect::Log { level, .. } => Ok(level),
             other => panic!("not a log effect: {other:?}"),
         },
@@ -283,7 +283,7 @@ fn fetch_with(options: serde_json::Value) -> OirEffect {
     let expr: SExpression =
         from_json_value(&serde_json::json!(["fetch", "Doc", options])).unwrap();
     match lower_sexpr(&expr).expect("lowers") {
-        OirExpr::Effect { effect } => *effect,
+        OirExpr::Effect { effect } => orbital_core_base::value::Shared::into_inner(effect),
         other => panic!("not an effect: {other:?}"),
     }
 }
@@ -392,7 +392,7 @@ fn a_browser_tab_effect_lowers_with_its_request_key_and_routes() {
         request,
         key,
         emit,
-    } = *effect
+    } = orbital_core_base::value::Shared::into_inner(effect)
     else {
         panic!("not a tab effect")
     };
@@ -541,7 +541,7 @@ fn lowered_navigate(options: serde_json::Value) -> OirEffect {
     let expr: SExpression =
         from_json_value(&serde_json::json!(["navigate", "?open=task:t1", null, options])).unwrap();
     match lower_sexpr(&expr).expect("lowers") {
-        OirExpr::Effect { effect } => *effect,
+        OirExpr::Effect { effect } => orbital_core_base::value::Shared::into_inner(effect),
         other => panic!("not an effect: {other:?}"),
     }
 }
@@ -603,6 +603,17 @@ fn lowered_effect(json: serde_json::Value) -> Result<OirEffect, LowerError> {
     }
 }
 
+fn shared_block() -> SExpression {
+    from_json_value(&serde_json::json!({ "style": { "padding": 12, "gap": [4, 8] }, "label": "@entity.title" })).expect("block")
+}
+
+fn object_fields(expr: &OirExpr) -> &orbital_core_base::value::Shared<orbital_core_base::ir::expr::OirFields> {
+    match expr {
+        OirExpr::Object { fields } => fields,
+        other => panic!("expected an object, got {other:?}"),
+    }
+}
+
 #[test]
 fn camera_host_asks_lower_with_their_facing_formats_and_three_routes() {
     let routes = serde_json::json!({ "success": "GOT", "failure": "FAILED", "cancelled": "DISMISSED" });
@@ -657,4 +668,43 @@ fn control_a_camera_host_ask_with_a_bad_option_is_refused() {
         lowered_effect(serde_json::json!(["browser/scan-code", { "facing": "user", "formats": ["qr_code"] }])).is_ok(),
         "control: the well-formed ask lowers"
     );
+}
+
+#[test]
+fn a_block_used_twice_lowers_to_one_shared_node() {
+    let block = shared_block();
+    let lowered = lower_sexpr(&call("if", vec![SExpression::Bool(true), block.clone(), block])).expect("lowers");
+    let OirExpr::Conditional { then_branch, else_branch, .. } = lowered else { panic!("a conditional") };
+    assert!(orbital_core_base::value::Shared::ptr_eq(object_fields(&then_branch), object_fields(&else_branch)));
+}
+
+#[test]
+fn a_session_shares_one_block_across_expressions() {
+    let block = shared_block();
+    let session = LowerSession::default();
+    let first = lower_sexpr_in(&call("if", vec![SExpression::Bool(true), block.clone(), SExpression::Null]), &session).expect("first");
+    let second = lower_sexpr_in(&call("if", vec![SExpression::Bool(false), SExpression::Null, block]), &session).expect("second");
+    let (OirExpr::Conditional { then_branch, .. }, OirExpr::Conditional { else_branch, .. }) = (&first, &second) else { panic!("conditionals") };
+    assert!(orbital_core_base::value::Shared::ptr_eq(object_fields(then_branch), object_fields(else_branch)));
+}
+
+#[test]
+fn control_a_shared_block_lowers_to_what_a_copy_lowers_to() {
+    let block = shared_block();
+    let copy: SExpression = from_json_value(&serde_json::json!({ "style": { "padding": 12, "gap": [4, 8] }, "label": "@entity.title" })).expect("copy");
+    let shared = lower_sexpr(&call("if", vec![SExpression::Bool(true), block.clone(), block])).expect("shared");
+    let separate = lower_sexpr(&call("if", vec![SExpression::Bool(true), copy.clone(), copy])).expect("separate");
+    assert_eq!(shared, separate);
+}
+
+#[test]
+fn control_a_write_to_one_lowered_use_leaves_the_other() {
+    let block = shared_block();
+    let lowered = lower_sexpr(&call("if", vec![SExpression::Bool(true), block.clone(), block])).expect("lowers");
+    let OirExpr::Conditional { mut then_branch, else_branch, .. } = lowered else { panic!("a conditional") };
+    if let OirExpr::Object { fields } = &mut *then_branch {
+        fields.insert("label".to_string(), OirExpr::string("changed"));
+    }
+    assert_eq!(object_fields(&else_branch).get("label"), Some(&OirExpr::binding(OirBinding::parse("@entity.title").expect("binding"))));
+    assert_eq!(object_fields(&then_branch).get("label"), Some(&OirExpr::string("changed")));
 }

@@ -487,6 +487,7 @@
   "stateMachine.legend.multiEvent": "Več dogodkov",
   "common.selected": "Izbrano",
   "common.dragHandle": "Povleci za prerazporeditev",
+  "common.showAll": "Pokaži vse ({{count}})",
   "common.showMore": "Pokaži več",
   "common.showAll": "Pokaži vse ({{count}})",
   "common.showLess": "Pokaži manj",
@@ -1310,5 +1311,15 @@
   "form.timePlaceholder": "HH:MM",
   "dataList.replyOne": "1 odgovor",
   "dataList.replyOther": "{{count}} odgovorov",
-  "calendar.moreEvents": "+{{count}} več"
+  "aria.selectComment": "Izberi komentar {{n}}",
+  "filterGroup.moreFilters": "Več filtrov",
+  "filterGroup.anyTime": "Kadarkoli",
+  "fab.dismissHint": "Zapri",
+  "calendar.moreEvents": "+{{count}} več",
+  "chatBar.page": "Stran",
+  "form.dateOfField": "{{label}} – datum",
+  "form.timeOfField": "{{label}} – čas",
+  "form.timePlaceholder": "UU:MM",
+  "dashboardLayout.noNotifications": "Ni obvestil",
+  "dashboardLayout.seeAllNotifications": "Vsa obvestila"
 }

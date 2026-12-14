@@ -32,9 +32,7 @@ impl RuntimeKernel {
             }
         };
         for name in names {
-            let program = serde_json::to_value(schemas[name].as_ref())
-                .map_err(|e| format!("schema `{name}`: {e}"))?;
-            orbital_core_base::secrets::program_credentials(&program)
+            orbital_core_base::secrets::schema_credentials(schemas[name].as_ref())
                 .into_iter()
                 .for_each(&mut add);
         }
