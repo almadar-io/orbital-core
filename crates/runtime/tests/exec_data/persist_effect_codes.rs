@@ -1109,16 +1109,19 @@ fn ensured_after_a_later_program(indexed: bool) -> Vec<serde_json::Value> {
     );
     kernel.register_schema(indexed_store_program(Some("runtime"), false)).unwrap();
     kernel.register_schema(later_program(indexed)).unwrap();
-    let host_rows = InMemoryEntityCache::new();
-    let asked = std::sync::Mutex::new(Vec::new());
+    let host_rows = Arc::new(InMemoryEntityCache::new());
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = crate::support::hosted(&kernel, {
+        let (host_rows, asked) = (Arc::clone(&host_rows), Arc::clone(&asked));
+        Arc::new(move |request: &IoRequest| {
+            asked.lock().unwrap().push(request.clone());
+            BlockingHost { source: &*host_rows, service: None, substrate: None }.answer(request)
+        })
+    });
     let payload: Value = from_json_value(&(serde_json::json!({ "id": "n1" }))).unwrap();
-    let progress = kernel.start_dispatch("NoteDesk", None, "LOOK_NOTE", payload, None, None).unwrap();
-    orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| {
-        asked.lock().unwrap().push(request.clone());
-        BlockingHost { source: &host_rows, service: None, substrate: None }.answer(request)
-    })
-    .unwrap();
-    let asked = asked.into_inner().unwrap();
+    let progress = kernel.program_turn().start_dispatch("NoteDesk", None, "LOOK_NOTE", payload, None, None).unwrap();
+    sink.drive(progress).unwrap();
+    let asked = asked.lock().unwrap().clone();
     ensured(&asked).into_iter().filter(|b| b["entityType"] == "Note").collect()
 }
 

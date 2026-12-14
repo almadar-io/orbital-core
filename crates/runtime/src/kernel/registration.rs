@@ -209,11 +209,8 @@ impl RuntimeKernel {
         }
         // An orbital this program carries is no longer left out of the client: a lazy page's record of its listens is
         // replaced by its own listeners, or the host would run a delivery its leg already carries (EXEC-DIST-2).
-        {
-            let mut held = self.registry.server_listens.write();
-            if held.iter().any(|server| schema.orbitals.iter().any(|o| o.name == server.orbital)) {
-                Arc::make_mut(&mut *held).retain(|server| !schema.orbitals.iter().any(|o| o.name == server.orbital));
-            }
+        if next.server_listens.iter().any(|server| schema.orbitals.iter().any(|o| o.name == server.orbital)) {
+            Arc::make_mut(&mut next.server_listens).retain(|server| !schema.orbitals.iter().any(|o| o.name == server.orbital));
         }
         match schema.metadata.as_ref().and_then(|m| m.protocols.clone()) {
             Some(rows) => orbital_core_base::protocols::install_program_protocols(rows).map_err(KernelError::Internal)?,
