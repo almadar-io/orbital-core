@@ -599,7 +599,7 @@ impl crate::kernel::Turn<'_> {
             return Ok(None);
         }
         self.restore_trait(trait_name, entity_id, TraitSnapshot { state: frame.from, entity: before });
-        self.with_render_viewer(|viewer| self.renders.write().forget_traits(viewer, [trait_name]));
+        self.with_render_viewer(|viewer| self.renders.forget_traits(viewer, [trait_name]));
         Ok(Some(StepRestore { trait_name: trait_name.to_string(), row: entity_id.map(str::to_string), held, unmounted }))
     }
 
@@ -609,7 +609,7 @@ impl crate::kernel::Turn<'_> {
         if unmounted {
             self.remove_instance(&trait_name, row.as_deref().unwrap_or(crate::process_result::RUNTIME_SINGLETON));
         }
-        self.with_render_viewer(|viewer| self.renders.write().forget_traits(viewer, [trait_name.as_str()]));
+        self.with_render_viewer(|viewer| self.renders.forget_traits(viewer, [trait_name.as_str()]));
     }
 
     /// `kernel/step` on this (guest) kernel: the trait set to `from` and `entity`, one `event` processed with no cascade,
@@ -945,7 +945,7 @@ impl crate::kernel::Turn<'_> {
                 self.remove_instance(&child, row);
             }
             self.set_composed(&child, composed);
-            self.with_render_viewer(|viewer| self.renders.write().forget_traits(viewer, [child.as_str()]));
+            self.with_render_viewer(|viewer| self.renders.forget_traits(viewer, [child.as_str()]));
         }
         walked
     }
@@ -1136,10 +1136,7 @@ impl RuntimeKernel {
     /// `program/inputs { turns }`'s `tables`: `[{ table, entries }]`, how many entries each kernel table holds now. The
     /// owner kernels share these tables, so the program kernel's are the whole program's. One lock at a time.
     pub fn tables_fact(&self) -> Value {
-        let (renders, render_maps) = {
-            let store = self.renders.read();
-            (store.instance_count(), store.map_count())
-        };
+        let (renders, render_maps) = (self.renders.instance_count(), self.renders.map_count());
         let frames = self.records.count(|record| record.frames.len());
         let states = self.records.state_count();
         let deferred_asks: usize = self.records.deferred_count();
@@ -1212,9 +1209,9 @@ impl RuntimeKernel {
         let capture_children: usize = self.program().capture_children.values().map(Vec::len).sum();
         let guests = self.guests.read().len();
         let reply_waiters = self.reply_waiters.lock().len();
-        let render_slots = self.renders.read().slot_count();
-        let render_host_paints = self.renders.read().host_paint_count();
-        let render_rows_written = self.renders.read().rows_written_count();
+        let render_slots = self.renders.slot_count();
+        let render_host_paints = self.renders.host_paint_count();
+        let render_rows_written = self.renders.rows_written_count();
         let mem_entries = self.mem.read().entry_count();
         let gpu_entries = self.gpu.entry_count();
         let lazy_pending = self.lazy_pending().len();
@@ -1293,7 +1290,7 @@ impl RuntimeKernel {
             render_scopes += scratch.render_scopes.read().len();
             settled_rows += scratch.settled_rows.read().len();
         }
-        step_costs += self.step_costs.lock().len();
+        step_costs += self.step_costs.iter().map(|shard| shard.lock().values().flat_map(|by_trait| by_trait.values()).map(|by_event| by_event.len()).sum::<usize>()).sum::<usize>();
         dispatch_peaks += self.dispatch_peaks_count();
         counted.extend([
             ("mountHeld", mount_held),

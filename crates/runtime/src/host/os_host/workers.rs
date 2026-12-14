@@ -3,7 +3,7 @@
 //! ([`MAX_WORKERS`], P-058 W19b-2, G-ORBITAL-CORE-309): past it a job waits in arrival order for the next free worker,
 //! which no job blocks on, since no job waits on another job. A worker idle for a while ends.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -11,17 +11,71 @@ type Job = Box<dyn FnOnce() + Send + 'static>;
 
 #[derive(Default)]
 struct State {
-    queue: VecDeque<Job>,
+    /// Each owner's jobs in arrival order; `ring` holds the owners with jobs queued, the next to be served first.
+    queues: HashMap<usize, VecDeque<Job>>,
+    ring: VecDeque<usize>,
+    running: HashMap<usize, usize>,
+    queued: usize,
     /// The waiting workers, the one that waited last on top: work goes to it, so a worker left waiting at the bottom
     /// ends once it has waited `idle_for`.
     idle: Vec<Arc<Condvar>>,
     threads: usize,
 }
 
+impl State {
+    fn push(&mut self, owner: usize, job: Job) {
+        let queue = self.queues.entry(owner).or_default();
+        if queue.is_empty() {
+            self.ring.push_back(owner);
+        }
+        queue.push_back(job);
+        self.queued += 1;
+    }
+
+    fn unpush(&mut self, owner: usize) {
+        if let Some(queue) = self.queues.get_mut(&owner) {
+            if queue.pop_back().is_some() {
+                self.queued -= 1;
+            }
+            if queue.is_empty() {
+                self.queues.remove(&owner);
+                self.ring.retain(|o| *o != owner);
+            }
+        }
+    }
+
+    /// The next job round-robin across owners, skipping an owner already running `share` jobs; jobs no program owns are
+    /// many callers' own, so they are not held to one owner's share.
+    fn take(&mut self, share: usize) -> Option<(usize, Job)> {
+        let at = self.ring.iter().position(|o| *o == NO_OWNER || self.running.get(o).copied().unwrap_or(0) < share)?;
+        let owner = self.ring.remove(at)?;
+        let queue = self.queues.get_mut(&owner)?;
+        let job = queue.pop_front()?;
+        if queue.is_empty() {
+            self.queues.remove(&owner);
+        } else {
+            self.ring.push_back(owner);
+        }
+        self.queued -= 1;
+        *self.running.entry(owner).or_default() += 1;
+        Some((owner, job))
+    }
+
+    fn finish(&mut self, owner: usize) {
+        if let Some(n) = self.running.get_mut(&owner) {
+            *n -= 1;
+            if *n == 0 {
+                self.running.remove(&owner);
+            }
+        }
+    }
+}
+
 pub(crate) struct Workers {
     state: Mutex<State>,
     idle_for: Duration,
     bound: usize,
+    share: usize,
     name: &'static str,
 }
 
@@ -31,13 +85,21 @@ const IDLE_FOR: Duration = Duration::from_secs(30);
 /// dirty I/O schedulers does).
 pub(crate) const MAX_WORKERS: usize = 64;
 
+/// The fraction of the pool one owner may hold at once (1/N): an app whose store is dead holds its workers until each
+/// connect times out, and a quarter of the pool is all it may take from the apps sharing the host (G-ORBITAL-CORE-366).
+const SHARE_DIVISOR: usize = 4;
+
+/// The owner of a job that names none.
+const NO_OWNER: usize = 0;
+
 impl Workers {
     pub(crate) fn new(idle_for: Duration) -> Arc<Self> {
         Self::bounded(idle_for, MAX_WORKERS)
     }
 
     pub(crate) fn bounded(idle_for: Duration, bound: usize) -> Arc<Self> {
-        Arc::new(Self { state: Mutex::new(State::default()), idle_for, bound: bound.max(1), name: "os-worker" })
+        let bound = bound.max(1);
+        Arc::new(Self { state: Mutex::new(State::default()), idle_for, bound, share: (bound / SHARE_DIVISOR).max(1), name: "os-worker" })
     }
 
     /// The process's workers, shared by every kernel and guest host in it.
@@ -47,22 +109,28 @@ impl Workers {
     }
 
     /// The lane for deferred asks that wait on a dispatch (a guest's, a service handler's): kept off the I/O lane, whose
-    /// jobs never wait, so the asks a waiting dispatch makes always find an I/O worker (G-ORBITAL-CORE-366).
+    /// jobs never wait, so the asks a waiting dispatch makes always find an I/O worker (G-ORBITAL-CORE-366). Its jobs
+    /// wait on each other's dispatches, so no owner share applies.
     pub(crate) fn waiting() -> &'static Arc<Workers> {
         static WAITING: OnceLock<Arc<Workers>> = OnceLock::new();
-        WAITING.get_or_init(|| Arc::new(Self { state: Mutex::new(State::default()), idle_for: IDLE_FOR, bound: MAX_WORKERS, name: "dispatch-worker" }))
+        WAITING.get_or_init(|| Arc::new(Self { state: Mutex::new(State::default()), idle_for: IDLE_FOR, bound: MAX_WORKERS, share: MAX_WORKERS, name: "dispatch-worker" }))
     }
 
-    /// Run `job` on a waiting worker, or on a new one when none is waiting.
+    /// Run `job` for no named owner.
     pub(crate) fn submit(self: &Arc<Self>, job: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+        self.submit_for(NO_OWNER, job)
+    }
+
+    /// Run `job` on a waiting worker, or on a new one when none is waiting, within the owner's share (a program instance, named by the address of its completions) of the pool.
+    pub(crate) fn submit_for(self: &Arc<Self>, owner: usize, job: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
         let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.queue.push_back(Box::new(job));
+        state.push(owner, Box::new(job));
         if let Some(waiting) = state.idle.pop() {
             waiting.notify_one();
             return Ok(());
         }
         if state.threads >= self.bound {
-            tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, lane = self.name, workers = state.threads, queued = state.queue.len(), "os-worker:saturated");
+            tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, lane = self.name, workers = state.threads, queued = state.queued, "os-worker:saturated");
             return Ok(());
         }
         state.threads += 1;
@@ -76,7 +144,7 @@ impl Workers {
             let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             state.threads -= 1;
             if state.threads == 0 {
-                state.queue.pop_back();
+                state.unpush(owner);
                 return Err(error);
             }
         }
@@ -86,12 +154,13 @@ impl Workers {
     fn work(self: Arc<Self>) {
         let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
-            if let Some(job) = state.queue.pop_front() {
+            if let Some((owner, job)) = state.take(self.share) {
                 drop(state);
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
                     tracing::error!("a deferred ask panicked on its worker");
                 }
                 state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.finish(owner);
                 continue;
             }
             let mine = Arc::new(Condvar::new());
@@ -99,7 +168,7 @@ impl Workers {
             let (woken, wait) = mine.wait_timeout(state, self.idle_for).unwrap_or_else(std::sync::PoisonError::into_inner);
             state = woken;
             state.idle.retain(|waiting| !Arc::ptr_eq(waiting, &mine));
-            if wait.timed_out() && state.queue.is_empty() {
+            if wait.timed_out() && state.queued == 0 {
                 state.threads -= 1;
                 return;
             }
@@ -146,10 +215,10 @@ mod tests {
         let workers = Workers::bounded(Duration::from_secs(5), 2);
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let started = Arc::new(AtomicUsize::new(0));
-        for _ in 0..3 {
+        for i in 0..3 {
             let (gate, started) = (Arc::clone(&gate), Arc::clone(&started));
             workers
-                .submit(move || {
+                .submit_for(i + 1, move || {
                     started.fetch_add(1, Ordering::SeqCst);
                     let (open, opened) = &*gate;
                     let mut open = open.lock().unwrap();
@@ -200,6 +269,45 @@ mod tests {
         assert_eq!(started.load(Ordering::SeqCst), 8, "eight blocked jobs run at once");
         *gate.0.lock().unwrap() = true;
         gate.1.notify_all();
+    }
+
+    #[test]
+    fn a_blocked_owner_holds_no_more_than_its_share_of_workers_and_another_owner_still_runs() {
+        let workers = Workers::bounded(Duration::from_secs(5), 8);
+        let share = workers.share;
+        assert_eq!(share, 2);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let started = Arc::new(AtomicUsize::new(0));
+        let jobs = share * 3;
+        for _ in 0..jobs {
+            let (gate, started) = (Arc::clone(&gate), Arc::clone(&started));
+            workers
+                .submit_for(1, move || {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    let (open, opened) = &*gate;
+                    let mut open = open.lock().unwrap();
+                    while !*open {
+                        open = opened.wait(open).unwrap();
+                    }
+                })
+                .unwrap();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while started.load(Ordering::SeqCst) < share && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(started.load(Ordering::SeqCst), share, "the blocked owner runs only its share at once");
+        let (tx, rx) = mpsc::channel();
+        workers.submit_for(2, move || tx.send(1).unwrap()).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1, "another owner's job still runs");
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while started.load(Ordering::SeqCst) < jobs && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(started.load(Ordering::SeqCst), jobs, "every job of the blocked owner completes once released");
     }
 
     #[test]

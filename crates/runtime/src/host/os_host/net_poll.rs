@@ -15,6 +15,7 @@ type Job = Box<dyn FnOnce() + Send + 'static>;
 
 struct Waiter {
     socket: Box<dyn AsRawFd + Send>,
+    owner: usize,
     job: Job,
 }
 
@@ -61,10 +62,10 @@ impl NetPoll {
             self.given_up.store(true, Ordering::SeqCst);
             waiting.drain().map(|(_, waiter)| waiter).collect()
         };
-        for Waiter { socket, job } in held {
+        for Waiter { socket, owner, job } in held {
             let _ = self.registry.deregister(&mut SourceFd(&socket.as_raw_fd()));
             drop(socket);
-            if let Err(error) = Workers::shared().submit(job) {
+            if let Err(error) = Workers::shared().submit_for(owner, job) {
                 tracing::error!(%error, "a read the given-up socket poller held could not start");
             }
         }
@@ -73,13 +74,18 @@ impl NetPoll {
     /// Run `job` on a worker once `socket` is readable (data, end of stream, an error or a connection is waiting). The
     /// poller holds `socket` until then; the token names the watch for [`Self::forget`].
     pub(crate) fn when_readable(&self, socket: impl AsRawFd + Send + 'static, job: Job) -> std::io::Result<Token> {
+        self.when_readable_for(0, socket, job)
+    }
+
+    /// [`Self::when_readable`] with the job run within `owner`'s share of the workers.
+    pub(crate) fn when_readable_for(&self, owner: usize, socket: impl AsRawFd + Send + 'static, job: Job) -> std::io::Result<Token> {
         let token = Token(self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let fd = socket.as_raw_fd();
         let mut waiting = self.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.given_up.load(Ordering::SeqCst) {
             return Err(std::io::Error::other("the socket poller crashed too often and was given up on"));
         }
-        waiting.insert(token, Waiter { socket: Box::new(socket), job });
+        waiting.insert(token, Waiter { socket: Box::new(socket), owner, job });
         if let Err(error) = self.registry.register(&mut SourceFd(&fd), token, Interest::READABLE) {
             waiting.remove(&token);
             return Err(error);
@@ -91,7 +97,7 @@ impl NetPoll {
     /// for the caller to run now.
     pub(crate) fn forget(&self, token: Token) -> Option<Job> {
         let waiter = self.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&token);
-        waiter.map(|Waiter { socket, job }| {
+        waiter.map(|Waiter { socket, job, .. }| {
             let _ = self.registry.deregister(&mut SourceFd(&socket.as_raw_fd()));
             job
         })
@@ -116,10 +122,10 @@ impl NetPoll {
             }
             for event in events.iter() {
                 let waiter = self.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&event.token());
-                let Some(Waiter { socket, job }) = waiter else { continue };
+                let Some(Waiter { socket, owner, job }) = waiter else { continue };
                 let _ = self.registry.deregister(&mut SourceFd(&socket.as_raw_fd()));
                 drop(socket);
-                if let Err(error) = Workers::shared().submit(job) {
+                if let Err(error) = Workers::shared().submit_for(owner, job) {
                     tracing::error!(%error, "a readable socket's read could not start");
                 }
             }

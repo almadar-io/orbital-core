@@ -80,11 +80,15 @@ struct Served {
 }
 
 fn served() -> Served {
+    served_program(chain_program())
+}
+
+fn served_program(program: OrbitalSchema) -> Served {
     use orbital_core_base::effect_types::RuntimeEnvironment;
     use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
-    kernel.register_schema(chain_program()).unwrap();
+    kernel.register_schema(program).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
         store,
@@ -248,4 +252,61 @@ fn a_completion_for_a_key_the_yielded_cascade_asked_waits_for_the_whole_cascade(
     assert_eq!(line_state(&served.kernel, "a"), "answered", "the completion stepped the row inside the yielded chain");
     let events: Vec<String> = served.reported.lock().unwrap().iter().map(|(event, _)| event.clone()).collect();
     assert_eq!(events, ["ASK", "DONE"], "the completion was reported before the chain ended");
+}
+
+/// `Desk` sends `PING` (back to the initial state) or `HOP` (away from it) to the row `key` of `Cell`, a keyed row.
+fn resting_program() -> OrbitalSchema {
+    let keyed = json!([{ "name": "key", "type": "string" }]);
+    let listen = |event: &str| json!({ "event": event, "triggers": event, "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } });
+    let send = |event: &str, emitted: &str| json!({ "from": "idle", "to": "idle", "event": event, "effects": [["emit", emitted, { "key": "@payload.key" }]] });
+    from_json_value(&json!({ "name": "resting", "typeContractVersion": 1, "orbitals": [{
+        "name": "Work",
+        "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+        "traits": [
+            { "name": "Desk", "linkedEntity": "Job",
+              "emits": [{ "event": "PING", "scope": "external", "payloadSchema": keyed }, { "event": "HOP", "scope": "external", "payloadSchema": keyed }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [send("SEND_PING", "PING"), send("SEND_HOP", "HOP")] } },
+            { "name": "Cell", "linkedEntity": "Job",
+              "listens": [listen("PING"), listen("HOP")],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "hopped" }],
+                  "transitions": [
+                      { "from": "idle", "to": "idle", "event": "PING" },
+                      { "from": "idle", "to": "hopped", "event": "HOP" }] } }],
+        "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Cell" }] }] }] }))
+    .unwrap()
+}
+
+fn cell_state(kernel: &RuntimeKernel, row: &str) -> String {
+    kernel.program_turn().get_state("Cell", Some(row)).map(|s| s.current_state).unwrap_or_default()
+}
+
+fn send_key(kernel: &RuntimeKernel, event: &str, key: &str) {
+    kernel.detached_turn().dispatch("Desk", None, event, payload(json!({ "key": key }))).unwrap();
+}
+
+// G-ORBITAL-CORE-367: a keyed program-session instance back in its initial state with no open work is freed; one left in
+// another state stays; and a freed key's next use rebuilds it from its initial state like a brand-new key.
+#[test]
+fn a_keyed_instance_back_in_its_initial_state_is_freed_and_one_left_elsewhere_stays() {
+    let served = served_program(resting_program());
+    let kernel = &served.kernel;
+    send_key(kernel, "SEND_PING", "a");
+    until("the pinged row was freed", || !kernel.owner_work_in_flight() && cell_state(kernel, "a").is_empty());
+    let base = table(kernel, "states");
+    send_key(kernel, "SEND_PING", "c");
+    until("the second pinged row was freed", || !kernel.owner_work_in_flight() && cell_state(kernel, "c").is_empty());
+    assert_eq!(table(kernel, "states"), base, "the freed instance is still counted");
+    send_key(kernel, "SEND_HOP", "b");
+    until("the hopped row was stepped", || cell_state(kernel, "b") == "hopped");
+    assert_eq!(table(kernel, "states"), base + 1, "the instance left in another state was freed");
+}
+
+#[test]
+fn control_a_freed_key_used_again_is_built_afresh_in_its_initial_state() {
+    let served = served_program(resting_program());
+    let kernel = &served.kernel;
+    send_key(kernel, "SEND_PING", "a");
+    until("the pinged row was freed", || !kernel.owner_work_in_flight() && cell_state(kernel, "a").is_empty());
+    send_key(kernel, "SEND_HOP", "a");
+    until("the freed key stepped from its initial state again", || cell_state(kernel, "a") == "hopped");
 }

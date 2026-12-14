@@ -2,6 +2,17 @@
 
 use super::*;
 
+#[derive(Default)]
+struct ParsedEffectCache {
+    owner: usize,
+    epoch: u64,
+    entries: std::collections::HashMap<usize, (orbital_core_base::value::Shared<Vec<SExpression>>, Option<Effect>)>,
+}
+
+orbital_core_base::kernel_local! {
+    static PARSED_EFFECTS: std::cell::RefCell<ParsedEffectCache> = std::cell::RefCell::new(ParsedEffectCache::default());
+}
+
 /// A step's effects as they ran: the results, the `set` fields, how each authored effect ran, the thrown failure and the
 /// `let` scope of each `render-ui` result by its position.
 pub(super) type StepRun = (Vec<EffectResult>, Value, Vec<EffectRun>, Option<String>, Vec<(usize, orbital_core_eval::evaluator::context::LocalScope)>);
@@ -398,11 +409,27 @@ impl crate::kernel::Turn<'_> {
             return orbital_core_base::effect_types::parse_effect(expr);
         };
         let key = orbital_core_base::value::Shared::as_ptr(list) as usize;
-        if let Some((_, parsed)) = self.parsed_effects.lock().get(&key) {
-            return Ok(parsed.clone());
+        let epoch = self.parsed_epoch.load(std::sync::atomic::Ordering::Acquire);
+        let owner = std::ptr::from_ref(self) as usize;
+        let cached = PARSED_EFFECTS.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.owner != owner || cache.epoch != epoch {
+                cache.owner = owner;
+                cache.epoch = epoch;
+                cache.entries.clear();
+            }
+            cache.entries.get(&key).map(|(_, parsed)| parsed.clone())
+        });
+        if let Some(parsed) = cached {
+            return Ok(parsed);
         }
         let parsed = orbital_core_base::effect_types::parse_effect(expr)?;
-        self.parsed_effects.lock().insert(key, (list.clone(), parsed.clone()));
+        PARSED_EFFECTS.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.owner == owner && cache.epoch == epoch {
+                cache.entries.insert(key, (list.clone(), parsed.clone()));
+            }
+        });
         Ok(parsed)
     }
 

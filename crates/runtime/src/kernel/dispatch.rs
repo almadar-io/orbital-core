@@ -413,8 +413,20 @@ impl crate::kernel::Turn<'_> {
         let spent = super::scheduler::clock_ns().saturating_sub(began);
         {
             let place = self.owner_index();
-            let mut costs = self.step_costs.lock();
-            let entry = costs.entry((place, trait_name.to_string(), event_name.to_string())).or_default();
+            let shard = place.map_or(0, |p| p % 63 + 1);
+            let mut costs = self.step_costs[shard].lock();
+            let by_trait = match costs.get_mut(&place) {
+                Some(found) => found,
+                None => costs.entry(place).or_default(),
+            };
+            let by_event = match by_trait.get_mut(trait_name) {
+                Some(found) => found,
+                None => by_trait.entry(trait_name.to_string()).or_default(),
+            };
+            let entry = match by_event.get_mut(event_name) {
+                Some(found) => found,
+                None => by_event.entry(event_name.to_string()).or_default(),
+            };
             entry.0 += 1;
             entry.1 += spent;
         }
@@ -721,7 +733,7 @@ impl crate::kernel::Turn<'_> {
             // holds now (EXEC-RENDER-4), and a trait that has painted nothing shows the entering transition's render.
             // What a slot holds is the kernel's own render or, on a client, what the host painted there since.
             drop(unit_steps);
-            let held = self.renders.read().shown(self.thread_session().as_deref(), trait_name, &self.session_eid(entity_id));
+            let held = self.renders.shown(self.thread_session().as_deref(), trait_name, &self.session_eid(entity_id));
             let sources = state_render_sources(&trait_def, &current_state.current_state)?
                 .into_iter()
                 .map(|(slot, content)| (slot, content, None))

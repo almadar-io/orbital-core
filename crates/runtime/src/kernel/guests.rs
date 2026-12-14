@@ -563,6 +563,8 @@ pub(crate) fn run_session(
     reply: Option<&crate::resumable::GuestReply>,
     answer: &(dyn Fn(&crate::resumable::IoRequest) -> crate::resumable::IoAnswer + Sync),
 ) -> Result<Value, crate::effects::executor::SubstrateFailure> {
+    // Run off the asking turn, the guest's work logs under its own tags as it does in place.
+    let _log_tags = session.log_tags.clone().map(orbital_core_base::logging::log_tags);
     if let Some(leg) = leg {
         return serve_leg(session, payload, leg).map_err(|refused| crate::effects::executor::SubstrateFailure {
             message: refused.error,

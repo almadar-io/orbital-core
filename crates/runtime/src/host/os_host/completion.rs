@@ -519,7 +519,8 @@ impl Completions {
         work: impl FnOnce(u64) -> T + Send + 'static,
         deliver: fn(&Completions, &str, &CallSite, T),
     ) -> Result<(), RunLaterError> {
-        Self::spawn_later_on(this, key, site, |job| super::workers::Workers::shared().submit(job), work, deliver)
+        let owner = Arc::as_ptr(this) as usize;
+        Self::spawn_later_on(this, key, site, move |job| super::workers::Workers::shared().submit_for(owner, job), work, deliver)
     }
 
     /// [`Self::spawn_later`] with the job handed to `schedule`, which runs it when it should (at once on a worker, or once

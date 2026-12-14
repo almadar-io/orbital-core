@@ -168,6 +168,9 @@ pub struct BindingContext {
     /// The bindings every scope of one evaluation shares, held behind one `Arc` made for the evaluation's root: a child
     /// scope clones that one counter, which only its own thread touches, instead of one shared counter per binding.
     scope: Arc<StepScope>,
+    /// Entity data (`@entity`), held field by field as the kernel keeps it: kept beside the scope, not in it, because a row
+    /// read (a policy or filter over many rows) binds it per row, and a write into the shared scope would copy the scope.
+    pub entity: SharedEntity,
     /// Local bindings (`let`, callback params, `@item`/`@index`): a chain of shared frames, so a child scope
     /// pushes one frame instead of copying every enclosing binding.
     locals: Arc<LocalFrame>,
@@ -179,8 +182,6 @@ pub struct BindingContext {
 /// The step-wide bindings of a [`BindingContext`] (read and written through it).
 #[derive(Debug, Clone)]
 pub struct StepScope {
-    /// Entity data (`@entity`), held field by field as the kernel keeps it
-    pub entity: SharedEntity,
     /// Event payload (`@payload`)
     pub payload: Arc<Value>,
     /// Current state (`@state`)
@@ -258,8 +259,8 @@ impl Default for BindingContext {
     fn default() -> Self {
         let null = Value::shared_null;
         Self {
+            entity: SharedEntity::default(),
             scope: Arc::new(StepScope {
-                entity: SharedEntity::default(),
                 payload: null(),
                 state: null(),
                 config: null(),
@@ -269,20 +270,28 @@ impl Default for BindingContext {
                 now: None,
                 locale: null(),
                 messages: {
-                    static EMPTY: orbital_core_base::sync::OnceLock<Arc<HashMap<String, String>>> = orbital_core_base::sync::OnceLock::new();
-                    Arc::clone(EMPTY.get_or_init(Arc::default))
+                    orbital_core_base::kernel_local! {
+                        static EMPTY: Arc<HashMap<String, String>> = Arc::default();
+                    }
+                    EMPTY.with(Arc::clone)
                 },
                 catalogs: {
-                    static EMPTY: orbital_core_base::sync::OnceLock<Arc<HashMap<String, Arc<HashMap<String, String>>>>> = orbital_core_base::sync::OnceLock::new();
-                    Arc::clone(EMPTY.get_or_init(Arc::default))
+                    orbital_core_base::kernel_local! {
+                        static EMPTY: Arc<HashMap<String, Arc<HashMap<String, String>>>> = Arc::default();
+                    }
+                    EMPTY.with(Arc::clone)
                 },
                 entity_definitions: {
-                    static EMPTY: orbital_core_base::sync::OnceLock<Arc<HashMap<String, Arc<orbital_core_base::schema::types::EntityDefinition>>>> = orbital_core_base::sync::OnceLock::new();
-                    Arc::clone(EMPTY.get_or_init(Arc::default))
+                    orbital_core_base::kernel_local! {
+                        static EMPTY: Arc<HashMap<String, Arc<orbital_core_base::schema::types::EntityDefinition>>> = Arc::default();
+                    }
+                    EMPTY.with(Arc::clone)
                 },
                 fold_definitions: {
-                    static EMPTY: orbital_core_base::sync::OnceLock<Arc<HashMap<String, Arc<orbital_core_base::schema::types::FieldDefinition>>>> = orbital_core_base::sync::OnceLock::new();
-                    Arc::clone(EMPTY.get_or_init(Arc::default))
+                    orbital_core_base::kernel_local! {
+                        static EMPTY: Arc<HashMap<String, Arc<orbital_core_base::schema::types::FieldDefinition>>> = Arc::default();
+                    }
+                    EMPTY.with(Arc::clone)
                 },
                 event: null(),
                 prev_events: Default::default(),
@@ -734,6 +743,7 @@ impl BindingContext {
     pub fn child(&self) -> Self {
         Self {
             scope: Arc::clone(&self.scope),
+            entity: self.entity.clone(),
             locals: Arc::clone(&self.locals),
             linear: self.linear.clone(),
         }

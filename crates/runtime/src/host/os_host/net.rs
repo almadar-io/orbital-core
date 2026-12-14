@@ -198,7 +198,7 @@ impl WriteQueue {
     }
 
     /// Queue `job` and see that the queue runs: a pool job is submitted unless a thread already runs it or one is due.
-    fn queue_later(self: &Arc<Self>, job: WriteJob) -> io::Result<()> {
+    fn queue_later(self: &Arc<Self>, owner: usize, job: WriteJob) -> io::Result<()> {
         let mut state = self.state.lock();
         state.jobs.push_back(job);
         if state.running || state.scheduled {
@@ -207,7 +207,7 @@ impl WriteQueue {
         state.scheduled = true;
         drop(state);
         let queue = Arc::clone(self);
-        super::workers::Workers::shared().submit(move || {
+        super::workers::Workers::shared().submit_for(owner, move || {
             let mut state = queue.state.lock();
             state.scheduled = false;
             if state.running {
@@ -436,11 +436,12 @@ pub(super) fn send_later(args: &[Value], key: &str, site: &CallSite, host: &OsHo
     let data = arg_bytes(args, 1, op)?;
     let stream = stream_of(&host.handles.net.socks, id, op)?;
     let queue = host.handles.net.queue(id);
+    let owner = Arc::as_ptr(&host.handles.completions) as usize;
     Completions::spawn_later_on(
         &host.handles.completions,
         key,
         site,
-        |job| queue.queue_later(job),
+        |job| queue.queue_later(owner, job),
         move |_| write_all(stream, &data),
         |completions, key, site, outcome| completions.deliver(key, site, outcome),
     )
@@ -500,6 +501,7 @@ pub(super) fn recv_later(args: &[Value], key: &str, site: &CallSite, host: &OsHo
     #[cfg(unix)]
     let behind_a_read = net.reads.busy(id);
     let turn = net.reads.ticket(id);
+    let owner = Arc::as_ptr(&host.handles.completions) as usize;
     let deliver = |completions: &Completions, key: &str, site: &CallSite, (outcome, _, _): (Result<Value, OsError>, Vec<u8>, ReadTicket)| {
         completions.deliver(key, site, outcome)
     };
@@ -510,7 +512,7 @@ pub(super) fn recv_later(args: &[Value], key: &str, site: &CallSite, host: &OsHo
                 &host.handles.completions,
                 key,
                 site,
-                |job| poll.when_readable(watched, job).map(|_| ()),
+                |job| poll.when_readable_for(owner, watched, job).map(|_| ()),
                 move |_| {
                     turn.wait();
                     let (outcome, bytes) = recv_from(&net, id, stream, want);
@@ -522,7 +524,7 @@ pub(super) fn recv_later(args: &[Value], key: &str, site: &CallSite, host: &OsHo
             .map_err(|e| later_error(op, e, key));
         }
     }
-    let start = turn.start();
+    let start = turn.start_for(Arc::as_ptr(&host.handles.completions) as usize);
     Completions::spawn_later_keeping(
         &host.handles.completions,
         key,
@@ -622,7 +624,7 @@ pub(super) fn recvfrom_later(args: &[Value], key: &str, site: &CallSite, host: &
     let socket = datagram_of(&host.handles.net.socks, id, op)?;
     let (net, kept_net) = (host.handles.net.clone(), host.handles.net.clone());
     let turn = net.reads.ticket(id);
-    let start = turn.start();
+    let start = turn.start_for(Arc::as_ptr(&host.handles.completions) as usize);
     Completions::spawn_later_keeping(
         &host.handles.completions,
         key,
@@ -775,7 +777,7 @@ impl Listening {
             let SockEntry::Listener(listener) = entry else { return Ok(()) };
             let watched = listener.try_clone()?;
             let next = Arc::clone(self);
-            let token = self.poll.when_readable(watched, Box::new(move || next.accept_ready()))?;
+            let token = self.poll.when_readable_for(Arc::as_ptr(&self.completions) as usize, watched, Box::new(move || next.accept_ready()))?;
             self.net.watches.lock().insert(self.id, token);
             Ok(())
         });

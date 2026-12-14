@@ -840,6 +840,41 @@ impl EmbeddedServer {
         Wake { ticks, relayed, completions, next_wake_in_ms: self.next_wake_in_ms(now_ms) }
     }
 
+    /// One wake of the program's clock at `now_ms` as what the host starts: each due tick as the `runTick` request the
+    /// kernel builds for the orbital that keys it, the relayed items whose window closed, the released completions, and
+    /// the next wake. The host evaluates these through its ask loop and decides nothing about what is due.
+    pub fn drive_due(&self, now_ms: u64) -> DriveDue {
+        let woke = self.wake(now_ms);
+        let requests = woke.ticks.into_iter().map(|(orbital, fired)| (orbital, fired.iter().map(tick_request).collect())).collect();
+        DriveDue { requests, relayed: woke.relayed, completions: woke.completions, next_wake_in_ms: woke.next_wake_in_ms }
+    }
+
+    /// [`Self::drive_due`] as JSON.
+    pub fn drive_due_json(&self, now_ms: u64) -> Result<String, String> {
+        to_js_readable_json(&self.drive_due(now_ms))
+    }
+
+    /// Where an inbound delivery stands at `now_ms` after the host evaluated what the kernel handed it: its answer once the
+    /// route's answer event was emitted, the delivery failed, or no `[background]` tick waits on a state its trait is in;
+    /// else the kernel-named wait until the clock next has something due.
+    pub fn inbound_step(&self, route: &orbital_core_base::inbound::InboundRoute, emitted: &[crate::kernel::contract_query::EmittedEventQuery], error: Option<&str>, now_ms: u64) -> InboundStep {
+        let empty = Value::object(orbital_core_base::value::ValueMap::default());
+        let emits: Vec<(&str, &Value)> = emitted.iter().map(|e| (e.event.as_str(), e.payload.as_ref().unwrap_or(&empty))).collect();
+        let answered = error.is_some() || emits.iter().any(|(event, _)| *event == route.answer);
+        if !answered && !self.kernel.program_turn().pending_background_ticks().is_empty() {
+            if let Some(in_ms) = self.next_wake_in_ms(now_ms) {
+                return InboundStep::WakeInMs(in_ms);
+            }
+        }
+        InboundStep::Answer(orbital_core_base::inbound::answer_of_response(route, emits, error))
+    }
+
+    /// [`Self::inbound_step`] over JSON: `{ route, emitted, error? }` in, `{ answer }` or `{ wakeInMs }` out.
+    pub fn inbound_step_json(&self, step_json: &str, now_ms: u64) -> Result<String, String> {
+        let step: InboundStepQuery = orbital_core_base::json_value::parse_deep_json(step_json, "step_json")?;
+        to_js_readable_json(&self.inbound_step(&step.route, &step.emitted, step.error.as_deref(), now_ms))
+    }
+
     #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
     fn guests_next_wake_in_ms(&self, now_ms: u64) -> Option<u64> {
         self.kernel.guests_next_wake_in_ms(now_ms)
@@ -1728,6 +1763,43 @@ pub enum CallOutcomeWire {
     Cancelled { cancelled: bool },
     Failed { error: String },
     Answered { ok: Value },
+}
+
+/// The request that runs one due tick: addressed to its trait, keyed by the tick's event, stamped with the tick for the relay.
+pub fn tick_request(fired: &FiredTick) -> EventRequest {
+    EventRequest {
+        event: orbital_core_base::bus_event::tick_event_key(&fired.tick),
+        run_tick: Some(RunTick { trait_name: fired.trait_name.clone(), tick: fired.tick.clone() }),
+        target_trait: Some(fired.trait_name.clone()),
+        tick: Some(fired.tick.clone()),
+        ..Default::default()
+    }
+}
+
+/// What one drive of the program's clock hands its host: the `runTick` requests by orbital, and when to wake next.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveDue {
+    pub requests: BTreeMap<String, Vec<EventRequest>>,
+    pub relayed: Vec<crate::effects::LiveBroadcastItem>,
+    pub completions: Vec<CompletionRequestWire>,
+    pub next_wake_in_ms: Option<u64>,
+}
+
+/// Where an inbound delivery stands: answered, or waiting on the clock.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InboundStep {
+    Answer(orbital_core_base::inbound::InboundAnswer),
+    WakeInMs(u64),
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct InboundStepQuery {
+    route: orbital_core_base::inbound::InboundRoute,
+    emitted: Vec<crate::kernel::contract_query::EmittedEventQuery>,
+    #[serde(default)]
+    error: Option<String>,
 }
 
 /// The request a completion starts, at the orbital it runs on.

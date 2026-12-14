@@ -169,7 +169,6 @@ impl RuntimeKernel {
             .map(|(trait_name, row, settled)| RowDrop { default_row: default_row.to_string(), trait_name, row, settled })
             .collect()
     }
-
 }
 
 impl crate::kernel::Turn<'_> {

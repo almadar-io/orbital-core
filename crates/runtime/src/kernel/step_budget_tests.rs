@@ -288,7 +288,7 @@ fn write_items(kernel: &RuntimeKernel, n: i64) {
 
 fn painted(kernel: &RuntimeKernel) -> Value {
     let turn = kernel.host_turn(Some("ana"));
-    kernel.renders.read().kept("Page", &turn.session_eid(crate::process_result::RUNTIME_SINGLETON), "main").expect("the page is painted").1
+    kernel.renders.kept("Page", &turn.session_eid(crate::process_result::RUNTIME_SINGLETON), "main").expect("the page is painted").1
 }
 
 fn repaint(kernel: &RuntimeKernel) -> Vec<Rerender> {

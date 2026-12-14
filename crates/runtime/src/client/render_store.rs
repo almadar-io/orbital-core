@@ -5,7 +5,7 @@
 //! (`deferEntityBindings` in `almadar-runtime`, `resolveRenderBindingMarkers` in
 //! `almadar-ui`). A kernel hands its host fully resolved content, so it keeps the same
 //! split itself: the unresolved source of each rendered slot, the bindings it was
-//! flushed with, and the `@entity` it was resolved against. [`RenderStore::stale`]
+//! flushed with, and the `@entity` it was resolved against. [`ProcessRenders::stale`]
 //! re-resolves only the marker leaves against the entity as it is now.
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
@@ -17,7 +17,7 @@ use orbital_core_base::session_key::{split_held_key, SessionKey};
 use orbital_core_base::shared_entity::SharedEntity;
 use orbital_core_base::value::Value;
 use orbital_core_eval::evaluator::context::BindingContext;
-use orbital_core_eval::evaluator::map_memo::SharedMapMemo;
+use orbital_core_eval::evaluator::map_memo::{MapMemo, SharedMapMemo};
 use orbital_core_eval::evaluator::operators::get_operator;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -176,12 +176,63 @@ pub(crate) type Stale = (String, String, Vec<Repaint>, Vec<RepaintFault>);
 /// The process a render operation acts for: another process's renders are never read or dropped by it.
 pub(crate) type Process = SessionKey;
 
+/// One `render-ui` of a transition: `(slot, unresolved source, resolved content, the scope it resolved under)`.
+pub(crate) type Painted = (String, Value, Value, Option<orbital_core_eval::evaluator::context::LocalScope>);
+
 /// The process an id renders are held under belongs to; `None` for a reserved id, which holds nothing.
-fn owner_of(held_under: &str) -> Option<Process> {
+pub(crate) fn owner_of(held_under: &str) -> Option<Process> {
     SessionKey::of(split_held_key(held_under).1).ok()
 }
 
-/// What one process last rendered, in `(trait, entity id)` order: dropped as one value with the process.
+type WeakMemo = std::sync::Weak<orbital_core_base::sync::Mutex<MapMemo>>;
+
+/// What no process owns: the immutable content a slot last rendered and the map memo it last made, by `(trait, slot)`,
+/// so another process's equal render shares those allocations. It holds a value, never a process's state: a memo is
+/// held weakly and goes with the slot that owns it. Locked after a process's record, and never calls back into one.
+#[derive(Default)]
+pub(crate) struct SharedRenders {
+    last: orbital_core_base::sync::RwLock<BTreeMap<String, BTreeMap<String, (Value, Value)>>>,
+    memos: orbital_core_base::sync::RwLock<BTreeMap<String, BTreeMap<String, WeakMemo>>>,
+}
+
+impl SharedRenders {
+    fn note(&self, trait_name: &str, slot: &str, source: &Value, resolved: &Value) {
+        let unchanged = self.last.read().get(trait_name).and_then(|slots| slots.get(slot)).is_some_and(|(s, r)| same_allocation(s, source) && same_allocation(r, resolved));
+        if !unchanged {
+            self.last.write().entry(trait_name.to_string()).or_default().insert(slot.to_string(), (source.clone(), resolved.clone()));
+        }
+    }
+
+    fn share_source(&self, trait_name: &str, slot: &str, source: Value) -> Value {
+        match self.last.read().get(trait_name).and_then(|slots| slots.get(slot)) {
+            Some((previous, _)) => source.shared_with(previous),
+            None => source,
+        }
+    }
+
+    fn share_resolved(&self, trait_name: &str, slot: &str, content: Value) -> Value {
+        match self.last.read().get(trait_name).and_then(|slots| slots.get(slot)) {
+            Some((_, previous)) => content.shared_with(previous),
+            None => content,
+        }
+    }
+
+    /// A memo for `slot` of `trait_name` with a render of it begun, sharing the call table of the last one made.
+    fn fresh_memo(&self, trait_name: &str, slot: &str) -> SharedMapMemo {
+        let memo = SharedMapMemo::default();
+        let other = self.memos.read().get(trait_name).and_then(|slots| slots.get(slot)).and_then(std::sync::Weak::upgrade);
+        if let Some(other) = other {
+            memo.lock().share_calls(&other.lock());
+        }
+        memo
+    }
+
+    fn register_memo(&self, trait_name: &str, slot: &str, memo: &SharedMapMemo) {
+        self.memos.write().entry(trait_name.to_string()).or_default().insert(slot.to_string(), Arc::downgrade(memo));
+    }
+}
+
+/// What one process last rendered, in `(trait, entity id)` order: it lives in the process's record and is dropped with it.
 #[derive(Debug, Default)]
 pub(crate) struct ProcessRenders {
     instances: BTreeMap<Instance, Vec<RenderedSlot>>,
@@ -194,6 +245,8 @@ pub(crate) struct ProcessRenders {
     rows_written: BTreeMap<String, BTreeSet<String>>,
     /// What each slot kept from its last render's maps (EXEC-RENDER-9), dropped with the slot.
     maps: BTreeMap<(Instance, String), SharedMapMemo>,
+    /// While a repaint holds this process's instances and maps outside the record: the entity types written meanwhile.
+    missed: Option<BTreeSet<String>>,
 }
 
 impl ProcessRenders {
@@ -201,12 +254,6 @@ impl ProcessRenders {
     pub(crate) fn held(&self) -> usize {
         self.instances.len() + self.host_paints.len() + self.guest_view_traits.len() + self.rows_written.len() + self.maps.len()
     }
-}
-
-/// Every process's renders, by process.
-#[derive(Debug, Default)]
-pub(crate) struct RenderStore {
-    parts: BTreeMap<Process, ProcessRenders>,
 }
 
 fn holds_guest_view(value: &Value) -> bool {
@@ -220,23 +267,43 @@ fn holds_guest_view(value: &Value) -> bool {
     }
 }
 
-impl RenderStore {
+fn kept_of<'a>(own: Option<&'a ProcessRenders>, instance: &Instance, slot: &str) -> Option<&'a RenderedSlot> {
+    own?.instances.get(instance)?.iter().find(|s| s.slot == slot)
+}
+
+/// `source` with every part equal to the source `slot` of this instance last rendered handed back as that allocation: a
+/// step reads its `render-ui` out of the program anew, and what the slot kept is found by allocation (EXEC-RENDER-9).
+/// Falls back to the last render of the slot by any process.
+pub(crate) fn share_source_with_previous(own: Option<&ProcessRenders>, shared: &SharedRenders, trait_name: &str, entity_id: &str, slot: &str, source: Value) -> Value {
+    let instance = (trait_name.to_string(), entity_id.to_string());
+    match kept_of(own, &instance, slot) {
+        Some(previous) => source.shared_with(&previous.source),
+        None => shared.share_source(trait_name, slot, source),
+    }
+}
+
+/// `content` with every subtree equal to what `slot` of this instance last resolved handed back as that
+/// allocation, so a downstream stage can skip an unchanged part by identity.
+pub(crate) fn share_with_previous(own: Option<&ProcessRenders>, shared: &SharedRenders, trait_name: &str, entity_id: &str, slot: &str, content: Value) -> Value {
+    let instance = (trait_name.to_string(), entity_id.to_string());
+    match kept_of(own, &instance, slot) {
+        Some(previous) => content.shared_with(&previous.resolved),
+        None => shared.share_resolved(trait_name, slot, content),
+    }
+}
+
+/// A memo for a slot no process holds one of yet.
+pub(crate) fn fresh_map_memo(shared: &SharedRenders, trait_name: &str, slot: &str) -> SharedMapMemo {
+    let memo = shared.fresh_memo(trait_name, slot);
+    memo.lock().begin();
+    memo
+}
+
+impl ProcessRenders {
     /// `renders` are one transition's `render-ui` effects in run order, as
     /// `(slot, unresolved source, resolved content)`; `flushed` is the context they resolved
     /// against. A null source clears its slot, as it does on the host.
-    pub(crate) fn record(
-        &mut self,
-        viewer: &Process,
-        trait_name: &str,
-        entity_id: &str,
-        renders: Vec<(
-            String,
-            Value,
-            Value,
-            Option<orbital_core_eval::evaluator::context::LocalScope>,
-        )>,
-        flushed: &BindingContext,
-    ) {
+    pub(crate) fn record(&mut self, shared: &SharedRenders, trait_name: &str, entity_id: &str, renders: Vec<Painted>, flushed: &BindingContext) {
         if renders.is_empty() {
             return;
         }
@@ -248,22 +315,19 @@ impl RenderStore {
         };
         let instance = (trait_name.to_string(), entity_id.to_string());
         for (slot, source, resolved, scope) in renders {
-            let source = match self.previous(&instance, &slot) {
-                Some(previous) => source.shared_with(&previous.source),
-                None => source,
-            };
-            let part = self.parts.entry(viewer.clone()).or_default();
-            part.host_paints.remove(&(trait_name.to_string(), slot.clone()));
-            let slots = part.instances.entry(instance.clone()).or_default();
+            let source = share_source_with_previous(Some(&*self), shared, trait_name, entity_id, &slot, source);
+            self.host_paints.remove(&(trait_name.to_string(), slot.clone()));
+            let slots = self.instances.entry(instance.clone()).or_default();
             slots.retain(|s| s.slot != slot);
             if source.is_null() {
-                part.maps.remove(&((trait_name.to_string(), entity_id.to_string()), slot));
+                self.maps.remove(&((trait_name.to_string(), entity_id.to_string()), slot));
                 continue;
             }
             let flushed = match &scope {
                 Some(scope) => Arc::new(flushed.with_local_scope(scope)),
                 None => flushed.clone(),
             };
+            shared.note(trait_name, &slot, &source, &resolved);
             slots.push(RenderedSlot {
                 slot,
                 reads: entity_reads(&source, &flushed, 0),
@@ -276,243 +340,153 @@ impl RenderStore {
                 rows_dirty: false,
             });
         }
-        if let Some(part) = self.parts.get_mut(viewer) {
-            if part.instances.get(&instance).is_some_and(Vec::is_empty) {
-                part.instances.remove(&instance);
-            }
+        if self.instances.get(&instance).is_some_and(Vec::is_empty) {
+            self.instances.remove(&instance);
         }
-        self.refresh_guest_views(viewer, trait_name);
-    }
-
-    fn part_of(&self, held_under: &str) -> Option<&ProcessRenders> {
-        self.parts.get(&owner_of(held_under)?)
+        self.refresh_guest_views(trait_name);
     }
 
     #[cfg(test)]
     pub(crate) fn kept(&self, trait_name: &str, entity_id: &str, slot: &str) -> Option<(Value, Value)> {
-        let slots = self.part_of(entity_id)?.instances.get(&(trait_name.to_string(), entity_id.to_string()))?;
+        let slots = self.instances.get(&(trait_name.to_string(), entity_id.to_string()))?;
         slots.iter().find(|s| s.slot == slot).map(|s| (s.source.clone(), s.resolved.clone()))
-    }
-
-    /// `content` with every subtree equal to what `slot` of this instance last resolved handed back as that
-    /// allocation, so a downstream stage can skip an unchanged part by identity.
-    pub(crate) fn share_with_previous(&self, trait_name: &str, entity_id: &str, slot: &str, content: Value) -> Value {
-        let instance = (trait_name.to_string(), entity_id.to_string());
-        let previous = self.previous(&instance, slot);
-        match previous {
-            Some(previous) => content.shared_with(&previous.resolved),
-            None => content,
-        }
-    }
-
-    /// What `slot` last rendered that a new render may share equal parts with: this instance's own, else any other
-    /// instance's of the trait (another session's row). Only allocations are shared, never what an instance holds: a
-    /// part that differs stays the new render's own.
-    fn previous(&self, instance: &Instance, slot: &str) -> Option<&RenderedSlot> {
-        let of = |slots: &'_ Vec<RenderedSlot>| slots.iter().position(|s| s.slot == slot);
-        if let Some(slots) = self.part_of(&instance.1).and_then(|part| part.instances.get(instance)) {
-            if let Some(at) = of(slots) {
-                return slots.get(at);
-            }
-        }
-        self.parts.values().find_map(|part| {
-            part.instances
-                .range((instance.0.clone(), String::new())..)
-                .take_while(|((held_by, _), _)| *held_by == instance.0)
-                .find_map(|(_, slots)| of(slots).and_then(|at| slots.get(at)))
-        })
-    }
-
-    /// `source` with every part equal to the source `slot` of this instance last rendered handed back as that
-    /// allocation: a step reads its `render-ui` out of the program anew, and what the slot kept is found by
-    /// allocation (EXEC-RENDER-9).
-    pub(crate) fn share_source_with_previous(&self, trait_name: &str, entity_id: &str, slot: &str, source: Value) -> Value {
-        let instance = (trait_name.to_string(), entity_id.to_string());
-        let previous = self.previous(&instance, slot);
-        match previous {
-            Some(previous) => source.shared_with(&previous.source),
-            None => source,
-        }
     }
 
     /// What `slot` of this instance kept from its last render's maps, with a render of it begun: the memo the
     /// slot's content resolves under.
-    pub(crate) fn map_memo(&mut self, trait_name: &str, entity_id: &str, slot: &str) -> SharedMapMemo {
+    pub(crate) fn map_memo(&mut self, shared: &SharedRenders, trait_name: &str, entity_id: &str, slot: &str) -> SharedMapMemo {
         let key = ((trait_name.to_string(), entity_id.to_string()), slot.to_string());
-        let own = owner_of(entity_id);
-        let kept = own.as_ref().and_then(|process| self.parts.get(process)).and_then(|part| part.maps.get(&key));
-        let memo = match kept {
-            Some(memo) => memo.clone(),
+        let memo = match self.maps.get(&key) {
+            Some(memo) => {
+                let memo = memo.clone();
+                memo.lock().begin();
+                memo
+            }
             None => {
-                let memo = SharedMapMemo::default();
-                let other = self.parts.values().find_map(|part| {
-                    part.maps
-                        .range(((trait_name.to_string(), String::new()), String::new())..)
-                        .take_while(|(((held_by, _), _), _)| held_by == trait_name)
-                        .find(|((_, held_slot), _)| held_slot == slot)
-                        .map(|(_, other)| other)
-                });
-                if let Some(other) = other {
-                    memo.lock().share_calls(&other.lock());
-                }
-                if let Some(process) = own {
-                    self.parts.entry(process).or_default().maps.insert(key, memo.clone());
-                }
+                let memo = fresh_map_memo(shared, trait_name, slot);
+                shared.register_memo(trait_name, slot, &memo);
+                self.maps.insert(key, memo.clone());
                 memo
             }
         };
-        memo.lock().begin();
         memo
     }
 
-    /// How many trait instances hold a render.
     pub(crate) fn instance_count(&self) -> usize {
-        self.parts.values().map(|part| part.instances.len()).sum()
+        self.instances.len()
     }
 
-    /// How many slots keep a map memo.
     pub(crate) fn map_count(&self) -> usize {
-        self.parts.values().map(|part| part.maps.len()).sum()
+        self.maps.len()
     }
 
     pub(crate) fn host_paint_count(&self) -> usize {
-        self.parts.values().map(|part| part.host_paints.len()).sum()
+        self.host_paints.len()
     }
 
     pub(crate) fn rows_written_count(&self) -> usize {
-        self.parts.values().flat_map(|part| part.rows_written.values()).map(BTreeSet::len).sum()
+        self.rows_written.values().map(BTreeSet::len).sum()
     }
 
     pub(crate) fn slot_count(&self) -> usize {
-        self.parts.values().flat_map(|part| part.instances.values()).map(Vec::len).sum()
+        self.instances.values().map(Vec::len).sum()
     }
 
-    /// What `process` holds of renders.
-    #[cfg(test)]
-    pub(crate) fn held_for(&self, process: &Process) -> usize {
-        self.parts.get(process).map_or(0, ProcessRenders::held)
-    }
-
-    /// The slots `process` holds painted by `trait_name`, on any instance.
-    #[cfg(test)]
-    pub(crate) fn held_for_trait(&self, process: &Process, trait_name: &str) -> usize {
-        self.parts.get(process).map_or(0, |part| {
-            part.instances.iter().filter(|((t, _), _)| t == trait_name).map(|(_, slots)| slots.len()).sum()
-        })
-    }
-
-    /// `process` ended: everything it rendered goes with it.
-    pub(crate) fn drop_process(&mut self, process: &Process) {
-        self.parts.remove(process);
+    /// Whether any instance holds a render.
+    pub(crate) fn holds_instances(&self) -> bool {
+        !self.instances.is_empty()
     }
 
     /// Whether `trait_name` shows a `guest-view` on any slot, without allocating.
-    pub(crate) fn shows_guest_view(&self, session: Option<&str>, trait_name: &str) -> bool {
-        SessionKey::of(session)
-            .ok()
-            .and_then(|process| self.parts.get(&process))
-            .is_some_and(|part| part.guest_view_traits.contains(trait_name))
+    pub(crate) fn shows_guest_view(&self, trait_name: &str) -> bool {
+        self.guest_view_traits.contains(trait_name)
     }
 
-    fn refresh_guest_views(&mut self, viewer: &Process, trait_name: &str) {
-        let Some(part) = self.parts.get_mut(viewer) else {
-            return;
-        };
-        let shows = part.instances.iter().filter(|((t, _), _)| t == trait_name).flat_map(|(_, slots)| slots.iter()).any(|s| s.guest_view)
-            || part.host_paints.iter().any(|((t, _), content)| t == trait_name && holds_guest_view(content));
+    fn refresh_guest_views(&mut self, trait_name: &str) {
+        let shows = self.instances.iter().filter(|((t, _), _)| t == trait_name).flat_map(|(_, slots)| slots.iter()).any(|s| s.guest_view)
+            || self.host_paints.iter().any(|((t, _), content)| t == trait_name && holds_guest_view(content));
         if shows {
-            part.guest_view_traits.insert(trait_name.to_string());
+            self.guest_view_traits.insert(trait_name.to_string());
         } else {
-            part.guest_view_traits.remove(trait_name);
-        }
-        if part.held() == 0 {
-            self.parts.remove(viewer);
+            self.guest_view_traits.remove(trait_name);
         }
     }
 
     /// What `trait_name` last painted on each slot, as the content the host holds, in paint order.
-    pub(crate) fn held(&self, trait_name: &str, entity_id: &str) -> Vec<(String, Value)> {
-        self.part_of(entity_id)
-            .and_then(|part| part.instances.get(&(trait_name.to_string(), entity_id.to_string())))
+    pub(crate) fn held_slots(&self, trait_name: &str, entity_id: &str) -> Vec<(String, Value)> {
+        self.instances
+            .get(&(trait_name.to_string(), entity_id.to_string()))
             .into_iter()
             .flatten()
             .map(|s| (s.slot.clone(), s.resolved.clone()))
             .collect()
     }
 
-    /// What `trait_name` shows on each slot for `entity_id`: the kernel's own renders, and the host's paints of the
-    /// slots it painted since, in paint order.
-    pub(crate) fn shown(&self, session: Option<&str>, trait_name: &str, entity_id: &str) -> Vec<(String, Value)> {
-        let mut out = self.held(trait_name, entity_id);
-        let painted = SessionKey::of(session).ok().and_then(|process| self.parts.get(&process));
-        out.extend(
-            painted
-                .into_iter()
-                .flat_map(|part| part.host_paints.iter())
-                .filter(|((t, _), _)| t == trait_name)
-                .map(|((_, slot), content)| (slot.clone(), content.clone())),
-        );
-        out
+    /// The slots the host painted from a server leg for `trait_name`, in paint order.
+    pub(crate) fn host_painted_slots(&self, trait_name: &str) -> Vec<(String, Value)> {
+        self.host_paints.iter().filter(|((t, _), _)| t == trait_name).map(|((_, slot), content)| (slot.clone(), content.clone())).collect()
     }
 
     /// The host painted `content` on `slot` of `trait_name` from a server leg: it replaces whatever the kernel last
     /// rendered there (that older source must not repaint over it) and is what the slot shows. A null content
     /// clears the slot.
-    pub(crate) fn host_painted(&mut self, viewer: &Process, trait_name: &str, slot: &str, content: Option<&Value>) {
-        self.forget_slot(viewer, trait_name, slot);
+    pub(crate) fn host_painted(&mut self, trait_name: &str, slot: &str, content: Option<&Value>) {
+        self.forget_slot(trait_name, slot);
         let key = (trait_name.to_string(), slot.to_string());
         match content.filter(|c| !c.is_null()) {
             Some(content) => {
-                self.parts.entry(viewer.clone()).or_default().host_paints.insert(key, content.clone());
+                self.host_paints.insert(key, content.clone());
             }
             None => {
-                if let Some(part) = self.parts.get_mut(viewer) {
-                    part.host_paints.remove(&key);
-                }
+                self.host_paints.remove(&key);
             }
         }
-        self.refresh_guest_views(viewer, trait_name);
+        self.refresh_guest_views(trait_name);
     }
 
-    fn forget_slot(&mut self, viewer: &Process, trait_name: &str, slot: &str) {
-        let Some(part) = self.parts.get_mut(viewer) else {
-            return;
-        };
-        for ((t, _), slots) in &mut part.instances {
+    fn forget_slot(&mut self, trait_name: &str, slot: &str) {
+        for ((t, _), slots) in &mut self.instances {
             if t == trait_name {
                 slots.retain(|s| s.slot != slot);
             }
         }
-        part.instances.retain(|_, slots| !slots.is_empty());
-        part.maps.retain(|((t, _), s), _| !(t == trait_name && s == slot));
+        self.instances.retain(|_, slots| !slots.is_empty());
+        self.maps.retain(|((t, _), s), _| !(t == trait_name && s == slot));
     }
 
-    pub(crate) fn forget_traits<'a>(&mut self, viewer: &Process, traits: impl IntoIterator<Item = &'a str>) {
+    pub(crate) fn forget_traits<'a>(&mut self, traits: impl IntoIterator<Item = &'a str>) {
         let gone: Vec<&str> = traits.into_iter().collect();
-        let Some(part) = self.parts.get_mut(viewer) else {
-            return;
-        };
-        part.instances.retain(|(t, _), _| !gone.contains(&t.as_str()));
-        part.host_paints.retain(|(t, _), _| !gone.contains(&t.as_str()));
-        part.guest_view_traits.retain(|t| !gone.contains(&t.as_str()));
-        part.maps.retain(|((t, _), _), _| !gone.contains(&t.as_str()));
+        self.instances.retain(|(t, _), _| !gone.contains(&t.as_str()));
+        self.host_paints.retain(|(t, _), _| !gone.contains(&t.as_str()));
+        self.guest_view_traits.retain(|t| !gone.contains(&t.as_str()));
+        self.maps.retain(|((t, _), _), _| !gone.contains(&t.as_str()));
     }
 
-    pub(crate) fn clear(&mut self, viewer: &Process) {
-        self.parts.remove(viewer);
+    /// Takes the instances and map memos out for a repaint that runs outside the record's lock; writes to rows
+    /// meanwhile are kept for [`Self::take_back`].
+    pub(crate) fn lend(&mut self) -> ProcessRenders {
+        self.missed = Some(BTreeSet::new());
+        ProcessRenders { instances: std::mem::take(&mut self.instances), maps: std::mem::take(&mut self.maps), ..ProcessRenders::default() }
+    }
+
+    pub(crate) fn take_back(&mut self, lent: ProcessRenders) {
+        for (key, slots) in lent.instances {
+            self.instances.entry(key).or_insert(slots);
+        }
+        for (key, memo) in lent.maps {
+            self.maps.entry(key).or_insert(memo);
+        }
+        if let Some(types) = self.missed.take().filter(|types| !types.is_empty()) {
+            self.mark_rows_changed(&types);
+        }
     }
 
     /// A kernel write to each of `entity_types`: the slots holding a row-set reference to one of them repaint
     /// on the next [`Self::stale`], though the reference itself is unchanged, so a renderer re-resolves it.
     pub(crate) fn mark_rows_changed(&mut self, entity_types: &BTreeSet<String>) {
-        for part in self.parts.values_mut() {
-            part.mark_rows_changed(entity_types);
+        if let Some(missed) = &mut self.missed {
+            missed.extend(entity_types.iter().cloned());
         }
-    }
-}
-
-impl ProcessRenders {
-    fn mark_rows_changed(&mut self, entity_types: &BTreeSet<String>) {
         for ((_, held_under), slots) in &mut self.instances {
             self.rows_written
                 .entry(held_under.clone())
@@ -640,38 +614,6 @@ impl ProcessRenders {
     }
 }
 
-impl RenderStore {
-    /// The entity types whose rows were written since the caller's holders last took them, by the entity id `mine`
-    /// answers for each holder; another caller's holders keep theirs.
-    pub(crate) fn take_rows_written(&mut self, mine: impl Fn(&str) -> Option<String>) -> BTreeMap<String, BTreeSet<String>> {
-        let mut taken: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for part in self.parts.values_mut() {
-            for (entity_id, mut types) in part.take_rows_written(&mine) {
-                taken.entry(entity_id).or_default().append(&mut types);
-            }
-        }
-        taken
-    }
-
-    /// Every instance with a slot whose marker leaves resolve differently now, in every part `mine` names an
-    /// instance of (see [`ProcessRenders::stale`]).
-    pub(crate) fn stale(
-        &mut self,
-        mine: impl Fn(&str) -> Option<String>,
-        reads_live: impl Fn(&str) -> bool,
-        entity_now: impl Fn(&str, &str) -> Option<Value>,
-        user_now: Option<&Value>,
-        locale_now: Option<&Value>,
-        rebind_user: impl Fn(&str, &BindingContext, &Value) -> BindingContext,
-        rebind_locale: impl Fn(&BindingContext, &Value) -> BindingContext,
-    ) -> Vec<Stale> {
-        self.parts
-            .values_mut()
-            .flat_map(|part| part.stale(&mine, &reads_live, &entity_now, user_now, locale_now, &rebind_user, &rebind_locale))
-            .collect()
-    }
-}
-
 /// Whether `a` is `b`'s allocation, which after `shared_with` is exactly whether they are equal.
 fn same_allocation(a: &Value, b: &Value) -> bool {
     match (a, b) {
@@ -778,6 +720,47 @@ mod tests {
 
     fn program() -> Process {
         SessionKey::Program
+    }
+
+    #[derive(Default)]
+    struct RenderStore {
+        part: ProcessRenders,
+        shared: SharedRenders,
+    }
+
+    impl RenderStore {
+        fn record(&mut self, _: &Process, trait_name: &str, entity_id: &str, renders: Vec<Painted>, flushed: &BindingContext) {
+            self.part.record(&self.shared, trait_name, entity_id, renders, flushed);
+        }
+
+        fn forget_traits<'a>(&mut self, _: &Process, traits: impl IntoIterator<Item = &'a str>) {
+            self.part.forget_traits(traits);
+        }
+
+        fn map_memo(&mut self, trait_name: &str, entity_id: &str, slot: &str) -> SharedMapMemo {
+            self.part.map_memo(&self.shared, trait_name, entity_id, slot)
+        }
+
+        fn share_with_previous(&self, trait_name: &str, entity_id: &str, slot: &str, content: Value) -> Value {
+            share_with_previous(Some(&self.part), &self.shared, trait_name, entity_id, slot, content)
+        }
+
+        fn share_source_with_previous(&self, trait_name: &str, entity_id: &str, slot: &str, source: Value) -> Value {
+            share_source_with_previous(Some(&self.part), &self.shared, trait_name, entity_id, slot, source)
+        }
+
+        fn stale(
+            &mut self,
+            mine: impl Fn(&str) -> Option<String>,
+            reads_live: impl Fn(&str) -> bool,
+            entity_now: impl Fn(&str, &str) -> Option<Value>,
+            user_now: Option<&Value>,
+            locale_now: Option<&Value>,
+            rebind_user: impl Fn(&str, &BindingContext, &Value) -> BindingContext,
+            rebind_locale: impl Fn(&BindingContext, &Value) -> BindingContext,
+        ) -> Vec<Stale> {
+            self.part.stale(mine, reads_live, entity_now, user_now, locale_now, rebind_user, rebind_locale)
+        }
     }
 
     fn ctx(entity: serde_json::Value, payload: serde_json::Value) -> BindingContext {

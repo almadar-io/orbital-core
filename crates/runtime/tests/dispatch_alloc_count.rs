@@ -142,7 +142,9 @@ fn search_dispatch_allocation_count_is_pinned() {
 // bumps a count instead of allocating each name (R3, G-ORBITAL-CORE-070, 2026-10-29; 985 was the pin before it, 822 measured on main).
 // 700 -> 701: +1, unattributed. Measured 2026-10-29: `OirType::erased()` is not on the dispatch path (same count with a per-call allocating or a shared name), so the earlier attribution to it was wrong.
 // 701 -> 697 (estimate, not yet measured): a frame is found by borrowed `(key, row)` in its process's own table, so the read and the write of `@entity` build no slot (2 `String`s each).
-const PINNED_SEARCH: usize = 697;
+// 697 -> 588 measured 2026-12-14 (erlang pillar batch, G-ORBITAL-CORE-085, -373): one step scope per step, per-thread caches,
+// `@entity` beside the scope so a row read copies no scope, and the program's mailbox kept rather than re-made per dispatch.
+const PINNED_SEARCH: usize = 588;
 
 fn fetch_schema() -> OrbitalSchema {
     from_json_value(&json!({
@@ -207,7 +209,8 @@ fn fetch_dispatch_allocation_count_is_pinned() {
 // 184 -> 185: +1, unattributed. Measured 2026-10-29: `OirType::erased()` is not on the dispatch path (same count with a per-call allocating or a shared name), so the earlier attribution to it was wrong.
 // 185 -> 183 (estimate, not yet measured): the one read of `@entity` builds no slot (2 `String`s).
 // 183 -> 214: +31 across the 2026-12-10 main merge on erlang, re-pinned on the owner ruling, not attributed (G-ORBITAL-CORE-225).
-const PINNED_FETCH: usize = 214;
+// 214 -> 207 measured 2026-12-14, same changes (G-ORBITAL-CORE-085).
+const PINNED_FETCH: usize = 207;
 
 /// Allocations and bytes `f` allocates, freed or not.
 fn count_bytes<R>(f: impl FnOnce() -> R) -> (usize, usize, R) {
@@ -470,7 +473,8 @@ fn resumable_replay_of_a_list_answer_allocation_count_is_pinned() {
 // 9003 -> 9004: +1, re-pinned 2026-11-21 on the owner ruling (all-tests checkpoint), not attributed (G-ORBITAL-CORE-225).
 // 9004 -> 9041: +37 across the 2026-12-10 main merge on erlang, not attributed (G-ORBITAL-CORE-225).
 // 9041 -> 9070 (2026-12-11 freeze run): the list ask's row limit (G-CROSS-850) and the replay's pinned entity (G-CROSS-1146).
-const PINNED_REPLAY: usize = 9070;
+// 9070 -> 7315 measured 2026-12-14, same changes (G-ORBITAL-CORE-085); it reads 7314 or 7315 run to run.
+const PINNED_REPLAY: usize = 7315;
 
 fn rows_answer(n: usize) -> orbital_core_runtime::resumable::IoAnswer {
     let rows: Vec<Arc<Value>> = (0..n)

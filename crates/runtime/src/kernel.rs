@@ -12,7 +12,6 @@ use super::process_result::{
     DeliveryEntry, EffectRun, EffectRunStatus, EntitySummary, OrbitalDetail, OrbitalInfo,
     null_payload, store_row_id, ProcessEventResult, RuntimeStats, RUNTIME_SINGLETON,
 };
-use super::render_store::RenderStore;
 use super::resumable::{CallRoutes, CallSite, CallVerdict, DeferredCall, IoPort};
 use orbital_core_base::dispatch_mode::DispatchMode;
 
@@ -519,7 +518,7 @@ pub struct RuntimeKernel {
     /// The replay steps recorded for each in-flight dispatch, by dispatch id, while the observer asks for steps.
     trace_steps: orbital_core_base::sync::Mutex<std::collections::BTreeMap<u64, Vec<crate::dispatch_trace::TraceStep>>>,
     /// Each leaf effect parsed once, by the address of its call list; the entry holds the list so the address stays its own.
-    parsed_effects: orbital_core_base::sync::Mutex<std::collections::HashMap<usize, (orbital_core_base::value::Shared<Vec<SExpression>>, Option<Effect>)>>,
+    parsed_epoch: std::sync::atomic::AtomicU64,
     /// The `program/dispatch { reply }` calls into this kernel waiting for a reply emit.
     reply_waiters: Arc<orbital_core_base::sync::Mutex<Vec<Arc<reply_wait::ReplyWaiter>>>>,
     entity_source: Arc<dyn EntitySource>,
@@ -565,8 +564,8 @@ pub struct RuntimeKernel {
     guests: Arc<RwLock<HashMap<String, guests::GuestSession>>>,
     /// The last guest handle number this kernel issued.
     guest_seq: Arc<std::sync::atomic::AtomicU64>,
-    /// Each mounted trait's last `render-ui`, kept to repaint it when the entity it reads changes.
-    renders: Arc<RwLock<RenderStore>>,
+    /// Each mounted trait's last `render-ui`, kept in its process's record to repaint it when the entity it reads changes.
+    renders: Arc<dispatch_scope::Renders>,
     /// The fetch/persist handler over the entity source: where a row-set reference is resolved and the
     /// kernel's own writes are noted for EXEC-RENDER-3.
     rows: Arc<EntitySourceHandler>,
@@ -587,7 +586,7 @@ pub struct RuntimeKernel {
     #[cfg(feature = "std")]
     schedule: RwLock<Option<(Arc<schedule::Schedule>, String)>>,
     /// Steps this kernel ran, by trait and event: how many and their wall nanoseconds, for `program/inputs { turns }`.
-    step_costs: orbital_core_base::sync::Mutex<std::collections::HashMap<(Option<usize>, String, String), (u64, u64)>>,
+    step_costs: Box<[orbital_core_base::sync::Mutex<StepCostShard>]>,
     /// The most evaluation steps one unit took, over the program's kernels, for `program/inputs { turns }`.
     unit_steps_peak: Arc<std::sync::atomic::AtomicU64>,
     /// The refusals the program's kernels made at a declared boundary, by kind (`kernel/refusals.rs`).
@@ -849,7 +848,7 @@ impl RuntimeKernel {
         let mount_ledger: Arc<RwLock<mount_ledger::MountLedger>> = Arc::default();
         let guests: Arc<RwLock<HashMap<String, guests::GuestSession>>> = Arc::default();
         let introspect = Arc::new(kernel_introspect::KernelState::new(Arc::clone(&io), Arc::clone(&program), Arc::downgrade(&guests)));
-        let renders: Arc<RwLock<RenderStore>> = Arc::default();
+        let renders = Arc::new(dispatch_scope::Renders::new(Arc::clone(&records)));
         let deadlines: Arc<deadlines::Deadlines> = Arc::default();
         let self_ref: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>> = Arc::default();
         let postponed: Arc<RwLock<PostponedMail>> = Arc::default();
@@ -861,7 +860,6 @@ impl RuntimeKernel {
             Arc::clone(&view_records),
             dispatch_scope::InstanceTables {
                 records: Arc::clone(&records),
-                renders: Arc::clone(&renders),
                 #[cfg(feature = "wire-drivers")]
                 sockets: Arc::clone(&tls),
             },
@@ -878,7 +876,7 @@ impl RuntimeKernel {
             settings,
             reply_waiters: Arc::default(),
             trace_steps: orbital_core_base::sync::Mutex::default(),
-            parsed_effects: orbital_core_base::sync::Mutex::default(),
+            parsed_epoch: std::sync::atomic::AtomicU64::new(fresh_parsed_epoch()),
             entity_source,
             io,
             rows: entity_handler,
@@ -901,7 +899,7 @@ impl RuntimeKernel {
             owners: owners::OwnerPool::new(std::sync::Weak::new()),
             #[cfg(feature = "std")]
             schedule: RwLock::new(None),
-            step_costs: Default::default(),
+            step_costs: (0..STEP_COST_SHARDS).map(|_| orbital_core_base::sync::Mutex::default()).collect(),
             unit_steps_peak: Arc::default(),
             refusals: Arc::default(),
             heaviest_unit: Arc::default(),
@@ -945,7 +943,7 @@ impl RuntimeKernel {
     fn flush_row_writes(&self) {
         let written = std::mem::take(&mut *self.rows.written.lock());
         if !written.is_empty() {
-            self.renders.write().mark_rows_changed(&written);
+            self.renders.mark_rows_changed(&written);
         }
     }
 
@@ -1525,7 +1523,9 @@ impl RuntimeKernel {
 impl Drop for UnitStepScope<'_> {
     fn drop(&mut self) {
         let used = self.steps.used();
-        if used > self.kernel.unit_steps_peak.fetch_max(used, std::sync::atomic::Ordering::Relaxed) {
+        if used > self.kernel.unit_steps_peak.load(std::sync::atomic::Ordering::Relaxed)
+            && used > self.kernel.unit_steps_peak.fetch_max(used, std::sync::atomic::Ordering::Relaxed)
+        {
             let mut heaviest = self.kernel.heaviest_unit.lock();
             if used > heaviest.0 {
                 heaviest.0 = used;
@@ -1558,6 +1558,11 @@ impl Drop for UnitStepScope<'_> {
 
 #[cfg(test)]
 mod trace_steps_tests;
+
+const STEP_COST_SHARDS: usize = 64;
+
+/// One shard of step costs: place, then trait, then event, to (count, wall nanoseconds).
+type StepCostShard = std::collections::HashMap<Option<usize>, std::collections::HashMap<String, std::collections::HashMap<String, (u64, u64)>>>;
 
 orbital_core_base::kernel_local! {
     static COST_SCOPE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -1634,4 +1639,10 @@ mod failure_names_tests {
             assert_eq!((error.refusal().code, error.refusal().status, error.failure()), (code, status, kind), "{error}");
         }
     }
+}
+
+/// A process-wide unique epoch, so a per-thread parsed-effect cache never serves another kernel or program.
+pub(crate) fn fresh_parsed_epoch() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }

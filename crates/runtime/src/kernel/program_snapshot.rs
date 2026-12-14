@@ -304,8 +304,12 @@ impl RuntimeKernel {
     }
 
     /// Make `next` the registered program, whole.
-    pub(super) fn publish_program(&self, next: ProgramSnapshot) {
+    pub(super) fn publish_program(&self, mut next: ProgramSnapshot) {
+        next.nav_pages = NavPages(next.nav_pages.0.frozen());
+        next.entity_defaults = Arc::new(
+            next.entity_defaults.iter().map(|(name, entity)| (name.clone(), SharedEntity::from_value(entity.to_value().frozen()))).collect(),
+        );
         *self.registry.program.write() = Arc::new(next);
-        self.parsed_effects.lock().clear();
+        self.parsed_epoch.store(crate::kernel::fresh_parsed_epoch(), std::sync::atomic::Ordering::Release);
     }
 }

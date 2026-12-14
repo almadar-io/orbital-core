@@ -42,10 +42,9 @@ impl crate::kernel::Turn<'_> {
             if let Ok(slot) = resolve_render_slot(slot.clone(), ctx) {
                 let mut kept = ctx.clone();
                 {
-                    let mut store = self.renders.write();
                     let held_under = self.session_eid(entity_id);
-                    *content = store.share_source_with_previous(trait_name, &held_under, &slot, std::mem::take(content));
-                    kept.set_map_memo(store.map_memo(trait_name, &held_under, &slot));
+                    *content = self.renders.share_source_with_previous(trait_name, &held_under, &slot, std::mem::take(content));
+                    kept.set_map_memo(self.renders.map_memo(trait_name, &held_under, &slot));
                 }
                 return Self::named_render_failure(trait_name, event_name, entity_id, ctx, resolve_effect_result(result, &kept));
             }
@@ -80,10 +79,9 @@ impl crate::kernel::Turn<'_> {
         // A session's renders are its own (state and frames are held under the same session-folded id).
         let entity_id = &self.session_eid(entity_id);
         {
-            let store = self.renders.read();
             for er in resolved.iter_mut() {
                 if let Effect::RenderUi { slot, content } = &mut er.effect {
-                    *content = store.share_with_previous(trait_name, entity_id, slot, std::mem::take(content));
+                    *content = self.renders.share_with_previous(trait_name, entity_id, slot, std::mem::take(content));
                 }
             }
         }
@@ -96,7 +94,7 @@ impl crate::kernel::Turn<'_> {
             .zip(resolved)
             .map(|((_, source, scope), (slot, content))| (slot, source, content, scope))
             .collect();
-        self.with_render_viewer(|viewer| self.renders.write().record(viewer, trait_name, entity_id, renders, ctx));
+        self.with_render_viewer(|viewer| self.renders.record(viewer, trait_name, entity_id, renders, ctx));
     }
 
     /// Repaint every mounted trait whose last `render-ui` reads an entity that has changed since
@@ -115,12 +113,14 @@ impl crate::kernel::Turn<'_> {
         self.flush_row_writes();
         let _steps = self.enter_unit_steps("repaint", "rerender_stale", "");
         let mine = |held_under: &str| self.session_instance_id(Some(held_under)).flatten();
-        let rows_written = self.renders.write().take_rows_written(mine);
+        let Some(session_key) = self.session_key() else { return Vec::new() };
+        let rows_written = self.renders.take_rows_written(&session_key, mine);
         let user = self.session_user().ok();
         // Only a locale the session bound (`locale/set`) repaints; a request's own locale never does (G-CROSS-958).
         let locale = self.session_locale().map(|code| Value::string(&*code));
         let registered = self.program();
-        let stale = self.renders.write().stale(
+        let stale = self.renders.stale(
+            &session_key,
             mine,
             |trait_name| {
                 let entity_type = registered
@@ -257,7 +257,7 @@ mod session_render_tests {
     fn painted(kernel: &RuntimeKernel, session: &str) -> usize {
         let turn = kernel.host_turn(Some(session));
         let session = turn.thread_session();
-        kernel.renders.read().shown(session.as_deref(), "Page", &turn.session_eid(crate::process_result::RUNTIME_SINGLETON)).len()
+        kernel.renders.shown(session.as_deref(), "Page", &turn.session_eid(crate::process_result::RUNTIME_SINGLETON)).len()
     }
 
     #[test]
@@ -284,7 +284,7 @@ mod session_render_tests {
 
     fn held_by(kernel: &RuntimeKernel, session: &str) -> usize {
         let process = orbital_core_base::session_key::SessionKey::viewer(session).unwrap();
-        kernel.renders.read().held_for(&process) + kernel.view_records.held_for(&process) + kernel.mount_ledger.read().held_for(&process)
+        kernel.renders.held_for(&process) + kernel.view_records.held_for(&process) + kernel.mount_ledger.read().held_for(&process)
     }
 
     fn hold_everything(kernel: &RuntimeKernel, session: &str) {
@@ -292,7 +292,7 @@ mod session_render_tests {
         turn.dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
         let process = turn.session_key().unwrap();
         let guest = from_json_value(&json!({ "type": "guest-view" })).unwrap();
-        kernel.renders.write().host_painted(&process, "Page", "side", Some(&guest));
+        kernel.renders.host_painted(&process, "Page", "side", Some(&guest));
         turn.declare_frames_protocol(2);
         kernel.mount_client(session, "Home", ["Page"]);
     }
@@ -311,7 +311,7 @@ mod session_render_tests {
 
     fn kept(kernel: &RuntimeKernel, session: &str) -> (Value, Value) {
         let turn = kernel.host_turn(Some(session));
-        kernel.renders.read().kept("Page", &turn.session_eid(crate::process_result::RUNTIME_SINGLETON), "main").expect("the session painted the page")
+        kernel.renders.kept("Page", &turn.session_eid(crate::process_result::RUNTIME_SINGLETON), "main").expect("the session painted the page")
     }
 
     #[test]

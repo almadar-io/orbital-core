@@ -6,13 +6,12 @@
 use std::prelude::v1::*;
 
 use super::server::{EmbeddedServer, ServerProgress, ServerRefusal};
-use crate::effects::response::{EventRequest, EventResponse, RunTick};
+use crate::effects::response::{EventRequest, EventResponse};
 use crate::kernel::request::RequestCaller;
 use crate::resumable::{CallSite, IoReply, PendingRequest};
 use orbital_core_base::os::OsError;
 use orbital_core_base::protocols::ProtocolSide;
 use orbital_core_base::value::Value;
-use orbital_core_base::bus_event::tick_event_key;
 use orbital_core_base::sync::Mutex;
 use std::collections::{HashMap, VecDeque};
 
@@ -154,12 +153,7 @@ impl HostPort {
         for (orbital, fired) in self.server.tick_pass(now_ms) {
             for fired in fired {
                 let ticket = self.tickets.lock().mint();
-                let request = EventRequest {
-                    event: tick_event_key(&fired.tick),
-                    run_tick: Some(RunTick { trait_name: fired.trait_name.clone(), tick: fired.tick.clone() }),
-                    target_trait: Some(fired.trait_name.clone()),
-                    ..Default::default()
-                };
+                let request = super::server::tick_request(&fired);
                 let progress = self.server.start(&orbital, request);
                 let origin = Origin::Tick { orbital: orbital.clone(), trait_name: fired.trait_name, tick: fired.tick };
                 self.settle(ticket, origin, progress);

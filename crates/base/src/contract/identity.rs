@@ -332,9 +332,16 @@ pub fn process_seed() -> u64 {
 /// (the clock via `crate::time_util`, never `getrandom`).
 pub fn std_entropy() -> impl FnMut(usize) -> Vec<u8> {
     use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    static THREADS: AtomicU64 = AtomicU64::new(0);
+    crate::kernel_local! {
+        static LOCAL: (u64, std::cell::Cell<u64>) = (THREADS.fetch_add(1, Ordering::Relaxed), std::cell::Cell::new(0));
+    }
     move |n| {
-        let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let counter = LOCAL.with(|(thread, next)| {
+            let c = next.get();
+            next.set(c.wrapping_add(1));
+            (thread << 40) | (c & ((1 << 40) - 1))
+        });
         seeded_entropy(
             process_seed(),
             crate::time_util::now_millis() as u64,

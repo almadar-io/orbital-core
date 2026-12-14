@@ -14,7 +14,7 @@ struct Line {
     retired: BTreeSet<u64>,
     /// Pool jobs of reads not yet at their turn: each is submitted when its place is served, so no worker waits on an
     /// earlier read (EXEC-CONC-3: no job waits on another job).
-    parked: HashMap<u64, Job>,
+    parked: HashMap<u64, (usize, Job)>,
 }
 
 #[derive(Default)]
@@ -54,6 +54,7 @@ pub(super) struct TurnStart {
     gate: Arc<Gate>,
     handle: i64,
     place: u64,
+    owner: usize,
 }
 
 impl TurnStart {
@@ -63,12 +64,12 @@ impl TurnStart {
         let mut lines = self.gate.lines.lock();
         match lines.get_mut(&self.handle) {
             Some(line) if line.serving != self.place => {
-                line.parked.insert(self.place, Box::new(job));
+                line.parked.insert(self.place, (self.owner, Box::new(job)));
                 Ok(())
             }
             _ => {
                 drop(lines);
-                super::workers::Workers::shared().submit(job)
+                super::workers::Workers::shared().submit_for(self.owner, job)
             }
         }
     }
@@ -76,7 +77,12 @@ impl TurnStart {
 
 impl ReadTicket {
     pub(super) fn start(&self) -> TurnStart {
-        TurnStart { gate: self.gate.clone(), handle: self.handle, place: self.place }
+        self.start_for(0)
+    }
+
+    /// [`Self::start`] for a job of `owner`'s share of the workers.
+    pub(super) fn start_for(&self, owner: usize) -> TurnStart {
+        TurnStart { gate: self.gate.clone(), handle: self.handle, place: self.place, owner }
     }
 
     /// Blocks until every earlier read of the handle has finished and kept what it consumed.
@@ -105,8 +111,8 @@ impl Drop for ReadTicket {
         }
         self.gate.turn.notify_all();
         drop(lines);
-        if let Some(job) = due {
-            if let Err(error) = super::workers::Workers::shared().submit(job) {
+        if let Some((owner, job)) = due {
+            if let Err(error) = super::workers::Workers::shared().submit_for(owner, job) {
                 tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, handle = self.handle, %error, "read-gate:submit-failed");
             }
         }

@@ -156,6 +156,8 @@ pub(super) struct ProcessState {
     /// The trait instances this process owns, by `(trait, row)`: no session is part of a key, the record is the owner.
     pub(super) states: StateMachineManager,
     pub(super) links: Links,
+    /// What the process last rendered, freed with it.
+    pub(super) renders: crate::render_store::ProcessRenders,
     /// Set, under the record's lock, by the removal that took it out of the table: a writer that found the record
     /// before then looks it up again.
     gone: bool,
@@ -970,6 +972,11 @@ impl ProcessRecords {
 impl ProcessState {
     /// Whether the record holds no table and no instance: a keyed row's process ends with the last thing it held.
     pub(super) fn is_idle(&self) -> bool {
+        self.holds_no_work() && self.states.instances().next().is_none() && self.renders.held() == 0
+    }
+
+    /// Whether the record holds no open work, whatever instances it keeps.
+    fn holds_no_work(&self) -> bool {
         self.deferred_asks.is_empty()
             && self.keyed_open.is_empty()
             && self.postponed.is_empty()
@@ -979,8 +986,8 @@ impl ProcessState {
             && self.carried_rows.is_empty()
             && self.links.guests.is_empty()
             && self.mem_spare.is_empty()
-            && self.states.instances().next().is_none()
     }
+
 }
 
 impl ProcessRecords {
@@ -1079,13 +1086,159 @@ impl ProcessRecords {
     }
 }
 
-/// The tables a session's trait instances live in: its record, and its renders by the session-folded id.
+/// The table a session's trait instances live in: its record, which holds its renders too.
 #[derive(Clone)]
 pub(super) struct InstanceTables {
     pub(super) records: Arc<ProcessRecords>,
-    pub(super) renders: Arc<RwLock<crate::render_store::RenderStore>>,
     #[cfg(feature = "wire-drivers")]
     pub(super) sockets: Arc<super::tls_sockets::TlsSockets>,
+}
+
+/// Each process's renders, which live in its record, and what no process owns of them (the content another process's
+/// equal render shares). A call locks one record, then at most the shared index.
+pub(super) struct Renders {
+    records: Arc<ProcessRecords>,
+    shared: crate::render_store::SharedRenders,
+}
+
+impl Renders {
+    pub(super) fn new(records: Arc<ProcessRecords>) -> Self {
+        Self { records, shared: crate::render_store::SharedRenders::default() }
+    }
+
+    /// `f` over the renders of the process `process` names, `None` when it has no record.
+    fn with_part<R>(&self, process: Option<&SessionKey>, f: impl FnOnce(Option<&crate::render_store::ProcessRenders>) -> R) -> R {
+        let mut f = Some(f);
+        let read = process.and_then(|process| self.records.read(process, |record| (f.take().expect("f is taken once"))(Some(&record.renders))));
+        match read {
+            Some(answer) => answer,
+            None => (f.take().expect("a record that was not read leaves f"))(None),
+        }
+    }
+
+    pub(super) fn record(&self, viewer: &SessionKey, trait_name: &str, entity_id: &str, renders: Vec<crate::render_store::Painted>, flushed: &BindingContext) {
+        if renders.is_empty() {
+            return;
+        }
+        self.records.write(viewer, |record| record.renders.record(&self.shared, trait_name, entity_id, renders, flushed));
+    }
+
+    pub(super) fn share_with_previous(&self, trait_name: &str, entity_id: &str, slot: &str, content: Value) -> Value {
+        let process = crate::render_store::owner_of(entity_id);
+        self.with_part(process.as_ref(), |own| crate::render_store::share_with_previous(own, &self.shared, trait_name, entity_id, slot, content))
+    }
+
+    pub(super) fn share_source_with_previous(&self, trait_name: &str, entity_id: &str, slot: &str, source: Value) -> Value {
+        let process = crate::render_store::owner_of(entity_id);
+        self.with_part(process.as_ref(), |own| crate::render_store::share_source_with_previous(own, &self.shared, trait_name, entity_id, slot, source))
+    }
+
+    pub(super) fn map_memo(&self, trait_name: &str, entity_id: &str, slot: &str) -> orbital_core_eval::evaluator::map_memo::SharedMapMemo {
+        match crate::render_store::owner_of(entity_id) {
+            Some(process) => self.records.write(&process, |record| record.renders.map_memo(&self.shared, trait_name, entity_id, slot)),
+            None => crate::render_store::fresh_map_memo(&self.shared, trait_name, slot),
+        }
+    }
+
+    /// What `trait_name` shows on each slot for `entity_id`: the kernel's own renders, and the host's paints of the
+    /// slots it painted since, in paint order.
+    pub(super) fn shown(&self, session: Option<&str>, trait_name: &str, entity_id: &str) -> Vec<(String, Value)> {
+        let held = crate::render_store::owner_of(entity_id);
+        let mut out = self.with_part(held.as_ref(), |part| part.map(|part| part.held_slots(trait_name, entity_id)).unwrap_or_default());
+        let painted = SessionKey::of(session).ok();
+        out.extend(self.with_part(painted.as_ref(), |part| part.map(|part| part.host_painted_slots(trait_name)).unwrap_or_default()));
+        out
+    }
+
+    pub(super) fn shows_guest_view(&self, session: Option<&str>, trait_name: &str) -> bool {
+        let process = SessionKey::of(session).ok();
+        self.with_part(process.as_ref(), |part| part.is_some_and(|part| part.shows_guest_view(trait_name)))
+    }
+
+    pub(super) fn host_painted(&self, viewer: &SessionKey, trait_name: &str, slot: &str, content: Option<&Value>) {
+        if content.is_some_and(|content| !content.is_null()) {
+            self.records.write(viewer, |record| record.renders.host_painted(trait_name, slot, content));
+        } else {
+            self.records.write_existing(KeyRef::of(viewer), |record| record.renders.host_painted(trait_name, slot, content));
+        }
+    }
+
+    pub(super) fn forget_traits<'a>(&self, viewer: &SessionKey, traits: impl IntoIterator<Item = &'a str>) {
+        self.records.write_existing(KeyRef::of(viewer), |record| record.renders.forget_traits(traits));
+    }
+
+    pub(super) fn clear(&self, viewer: &SessionKey) {
+        self.records.write_existing(KeyRef::of(viewer), |record| record.renders = crate::render_store::ProcessRenders::default());
+    }
+
+    /// A kernel write to each of `entity_types`, in every process that holds a render.
+    pub(super) fn mark_rows_changed(&self, entity_types: &std::collections::BTreeSet<String>) {
+        let mut holders = Vec::new();
+        self.records.each(|key, record| {
+            if record.renders.holds_instances() {
+                holders.push(key.clone());
+            }
+        });
+        for key in holders {
+            self.records.write_existing(key.key_ref(), |record| record.renders.mark_rows_changed(entity_types));
+        }
+    }
+
+    pub(super) fn take_rows_written(&self, process: &SessionKey, mine: impl Fn(&str) -> Option<String>) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+        self.records.write_existing(KeyRef::of(process), |record| record.renders.take_rows_written(mine)).unwrap_or_default()
+    }
+
+    /// The repaints of `process`'s renders. They run with its instances taken out of the record, so the readers they
+    /// call reach the record as any other would.
+    pub(super) fn stale(
+        &self,
+        process: &SessionKey,
+        mine: impl Fn(&str) -> Option<String>,
+        reads_live: impl Fn(&str) -> bool,
+        entity_now: impl Fn(&str, &str) -> Option<Value>,
+        user_now: Option<&Value>,
+        locale_now: Option<&Value>,
+        rebind_user: impl Fn(&str, &BindingContext, &Value) -> BindingContext,
+        rebind_locale: impl Fn(&BindingContext, &Value) -> BindingContext,
+    ) -> Vec<crate::render_store::Stale> {
+        let Some(mut lent) = self.records.write_existing(KeyRef::of(process), |record| record.renders.lend()) else {
+            return Vec::new();
+        };
+        let out = lent.stale(mine, reads_live, entity_now, user_now, locale_now, rebind_user, rebind_locale);
+        self.records.write(process, |record| record.renders.take_back(lent));
+        out
+    }
+
+    pub(super) fn instance_count(&self) -> usize {
+        self.records.count(|record| record.renders.instance_count())
+    }
+
+    pub(super) fn map_count(&self) -> usize {
+        self.records.count(|record| record.renders.map_count())
+    }
+
+    pub(super) fn host_paint_count(&self) -> usize {
+        self.records.count(|record| record.renders.host_paint_count())
+    }
+
+    pub(super) fn rows_written_count(&self) -> usize {
+        self.records.count(|record| record.renders.rows_written_count())
+    }
+
+    pub(super) fn slot_count(&self) -> usize {
+        self.records.count(|record| record.renders.slot_count())
+    }
+
+    #[cfg(test)]
+    pub(super) fn held_for(&self, process: &SessionKey) -> usize {
+        self.records.read(process, |record| record.renders.held()).unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(super) fn kept(&self, trait_name: &str, entity_id: &str, slot: &str) -> Option<(Value, Value)> {
+        let process = crate::render_store::owner_of(entity_id)?;
+        self.records.read(&process, |record| record.renders.kept(trait_name, entity_id, slot)).flatten()
+    }
 }
 
 /// The page a session opened by its last route mount, with the route and that route's params it opened it with: what
@@ -1112,7 +1265,6 @@ pub(super) struct Dropped {
 pub(super) fn drop_session_instances(tables: &InstanceTables, session: &SessionKey, now: f64) -> Dropped {
     let InstanceTables {
         records,
-        renders: _,
         #[cfg(feature = "wire-drivers")]
         sockets,
     } = tables;

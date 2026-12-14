@@ -30,7 +30,7 @@ impl RuntimeKernel {
         if let Some(built) = program.config_defaults.read().get(&trait_def.name) {
             return built.clone();
         }
-        let built = config_defaults_value(trait_def, &program.trait_definitions);
+        let built = config_defaults_value(trait_def, &program.trait_definitions).frozen();
         program.config_defaults.write().insert(trait_def.name.clone(), built.clone());
         built
     }

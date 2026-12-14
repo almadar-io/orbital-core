@@ -19,51 +19,135 @@ pub fn value_map_with_capacity(fields: usize) -> ValueMap {
     ValueMap::with_capacity_and_hasher(fields, Default::default())
 }
 
-/// The one shared `Shared<String>` for a literal key: built on first use, then a reference-count bump per call.
+/// The per-thread `Shared<String>` for a literal key: built on first use, then a reference-count bump per call.
 #[macro_export]
 macro_rules! static_key {
     ($text:literal) => {{
-        static KEY: $crate::sync::OnceLock<$crate::value::Shared<String>> = $crate::sync::OnceLock::new();
-        KEY.get_or_init(|| $crate::value::Shared::new($text.to_string())).clone()
+        $crate::kernel_local! {
+            static KEY: $crate::value::Shared<String> = $crate::value::Shared::new($text.to_string());
+        }
+        KEY.with(|key| key.clone())
     }};
 }
 
 /// A copy-on-write handle: cloning shares the data; a write through `DerefMut` copies only when it is shared.
 /// It is how a value's lists and records are held, so reading one is a reference-count bump, not a deep copy,
-/// and an accumulator written in a loop is updated in place.
-#[derive(Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Shared<T>(Arc<T>);
+/// and an accumulator written in a loop is updated in place. A frozen handle names program-wide read-only data that
+/// lives for the process: cloning it copies a pointer and touches no counter; a write copies it first. One pointer
+/// wide (K1, a 16-byte `Value`): an `Arc`'s data pointer, its low bit set when frozen.
+pub struct Shared<T: 'static> {
+    ptr: std::ptr::NonNull<T>,
+    owns: std::marker::PhantomData<Arc<T>>,
+}
+
+// SAFETY: a counted handle is an `Arc<T>` and a frozen one a `&'static T`; both are Send and Sync when T is.
+unsafe impl<T: Send + Sync> Send for Shared<T> {}
+unsafe impl<T: Send + Sync> Sync for Shared<T> {}
+
+const FROZEN_BIT: usize = 1;
 
 impl<T> Shared<T> {
     pub fn new(value: T) -> Self {
-        Shared(Arc::new(value))
+        Self::from_arc(Arc::new(value))
+    }
+
+    fn from_arc(arc: Arc<T>) -> Self {
+        let raw = Arc::into_raw(arc).cast_mut();
+        Shared { ptr: std::ptr::NonNull::new(raw).expect("an Arc's data pointer is never null"), owns: std::marker::PhantomData }
+    }
+
+    fn from_static(held: &'static T) -> Self {
+        const { assert!(std::mem::align_of::<T>() >= 2, "a frozen handle tags the pointer's low bit") };
+        let tagged = (held as *const T as usize | FROZEN_BIT) as *mut T;
+        Shared { ptr: std::ptr::NonNull::new(tagged).expect("a reference is never null"), owns: std::marker::PhantomData }
+    }
+
+    fn frozen_bit(&self) -> bool {
+        self.ptr.as_ptr() as usize & FROZEN_BIT != 0
+    }
+
+    fn raw(&self) -> *const T {
+        (self.ptr.as_ptr() as usize & !FROZEN_BIT) as *const T
+    }
+
+    fn pointee(&self) -> &T {
+        // SAFETY: the pointer is a live `Arc`'s data (this handle holds one count) or a leaked `&'static T`.
+        unsafe { &*self.raw() }
+    }
+
+    /// The `Arc` a counted handle holds, lent without touching its count.
+    fn lent_arc(&self) -> std::mem::ManuallyDrop<Arc<T>> {
+        debug_assert!(!self.frozen_bit());
+        // SAFETY: a counted handle's pointer came from `Arc::into_raw`; ManuallyDrop keeps this handle's count.
+        std::mem::ManuallyDrop::new(unsafe { Arc::from_raw(self.raw()) })
     }
 
     /// Whether `a` and `b` hold the same allocation.
     pub fn ptr_eq(a: &Self, b: &Self) -> bool {
-        Arc::ptr_eq(&a.0, &b.0)
+        std::ptr::eq(a.raw(), b.raw())
     }
 
     /// The allocation's address: one shared allocation, however many handles reach it.
     pub fn as_ptr(this: &Self) -> *const T {
-        Arc::as_ptr(&this.0)
+        this.raw()
     }
 
-    /// Whether another handle shares this allocation.
+    /// Whether another handle shares this allocation; a frozen one always counts as shared, so a write copies it.
     pub fn is_shared(this: &Self) -> bool {
-        Arc::strong_count(&this.0) > 1
+        this.frozen_bit() || Arc::strong_count(&this.lent_arc()) > 1
     }
 
-    /// A handle to the allocation that does not keep it alive.
-    pub fn downgrade(this: &Self) -> std::sync::Weak<T> {
-        Arc::downgrade(&this.0)
+    /// A handle to the allocation that does not keep it alive; `None` for a frozen one, which lives forever.
+    pub fn downgrade(this: &Self) -> Option<std::sync::Weak<T>> {
+        (!this.frozen_bit()).then(|| Arc::downgrade(&this.lent_arc()))
+    }
+
+    /// Whether this handle is frozen.
+    pub fn is_frozen(this: &Self) -> bool {
+        this.frozen_bit()
+    }
+}
+
+impl<T> Drop for Shared<T> {
+    fn drop(&mut self) {
+        if !self.frozen_bit() {
+            // SAFETY: a counted handle owns one count of the `Arc` its pointer came from.
+            drop(unsafe { Arc::from_raw(self.raw()) });
+        }
     }
 }
 
 impl<T: Clone> Shared<T> {
     /// The data, moved out when this is its only handle, else copied.
     pub fn into_inner(self) -> T {
-        Arc::unwrap_or_clone(self.0)
+        if self.frozen_bit() {
+            return self.pointee().clone();
+        }
+        let this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: the handle's count moves into this Arc; the handle itself is not dropped.
+        Arc::unwrap_or_clone(unsafe { Arc::from_raw(this.raw()) })
+    }
+
+    /// This handle made frozen: the data is leaked once and every clone after shares it with no counter.
+    pub fn freeze(self) -> Self {
+        if self.frozen_bit() {
+            return self;
+        }
+        Self::from_static(Box::leak(Box::new(self.into_inner())))
+    }
+
+    /// The data to write: copied first when another handle shares it or the handle is frozen.
+    fn own_mut(&mut self) -> &mut T {
+        if self.frozen_bit() {
+            *self = Shared::new(self.pointee().clone());
+        }
+        // SAFETY: the handle's count moves into `arc` and back into the handle below.
+        let mut arc = unsafe { Arc::from_raw(self.raw()) };
+        Arc::make_mut(&mut arc);
+        let raw = Arc::into_raw(arc).cast_mut();
+        self.ptr = std::ptr::NonNull::new(raw).expect("an Arc's data pointer is never null");
+        // SAFETY: make_mut left this handle the only one, so the data is exclusively ours while `self` is borrowed.
+        unsafe { &mut *raw }
     }
 }
 
@@ -71,36 +155,82 @@ impl<T: Clone + PartialEq> Shared<T> {
     /// Runs `edit` on a private copy and swaps it in only when it changed the data, so a pass that finds nothing to
     /// rewrite leaves every holder of this handle sharing one allocation.
     pub fn edit(&mut self, edit: impl FnOnce(&mut T)) {
-        let mut copy = T::clone(&self.0);
+        if !self.frozen_bit() {
+            let mut arc = self.lent_arc();
+            if let Some(own) = Arc::get_mut(&mut arc) {
+                edit(own);
+                return;
+            }
+        }
+        let mut copy = T::clone(self.pointee());
         edit(&mut copy);
-        if copy != *self.0 {
-            self.0 = Arc::new(copy);
+        if copy != *self.pointee() {
+            *self = Shared::new(copy);
         }
     }
 }
 
 impl<T> Clone for Shared<T> {
     fn clone(&self) -> Self {
-        Shared(Arc::clone(&self.0))
+        if !self.frozen_bit() {
+            // SAFETY: a counted handle's pointer came from `Arc::into_raw` and is alive while `self` is.
+            unsafe { Arc::increment_strong_count(self.raw()) };
+        }
+        Shared { ptr: self.ptr, owns: std::marker::PhantomData }
+    }
+}
+
+impl<T> Default for Shared<T>
+where
+    T: Default,
+{
+    fn default() -> Self {
+        Shared::new(T::default())
+    }
+}
+
+impl<T: PartialEq> PartialEq for Shared<T> {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl<T: Eq> Eq for Shared<T> {}
+
+impl<T: PartialOrd> PartialOrd for Shared<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        (**self).partial_cmp(&**other)
+    }
+}
+
+impl<T: Ord> Ord for Shared<T> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (**self).cmp(&**other)
+    }
+}
+
+impl<T: std::hash::Hash> std::hash::Hash for Shared<T> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (**self).hash(state)
     }
 }
 
 impl<T> std::ops::Deref for Shared<T> {
     type Target = T;
     fn deref(&self) -> &T {
-        &self.0
+        self.pointee()
     }
 }
 
 impl<T: Clone> std::ops::DerefMut for Shared<T> {
     fn deref_mut(&mut self) -> &mut T {
-        Arc::make_mut(&mut self.0)
+        self.own_mut()
     }
 }
 
 impl<T: fmt::Display> fmt::Display for Shared<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+        self.pointee().fmt(f)
     }
 }
 
@@ -166,7 +296,7 @@ impl std::borrow::Borrow<str> for Shared<String> {
 
 impl std::borrow::Borrow<String> for Shared<String> {
     fn borrow(&self) -> &String {
-        &self.0
+        self.pointee()
     }
 }
 
@@ -179,7 +309,7 @@ impl From<&str> for Shared<String> {
 
 impl<T: fmt::Debug> fmt::Debug for Shared<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+        self.pointee().fmt(f)
     }
 }
 
@@ -213,7 +343,7 @@ where
     type Item = <&'a T as IntoIterator>::Item;
     type IntoIter = <&'a T as IntoIterator>::IntoIter;
     fn into_iter(self) -> Self::IntoIter {
-        (&*self.0).into_iter()
+        self.pointee().into_iter()
     }
 }
 
@@ -224,13 +354,13 @@ where
     type Item = <&'a mut T as IntoIterator>::Item;
     type IntoIter = <&'a mut T as IntoIterator>::IntoIter;
     fn into_iter(self) -> Self::IntoIter {
-        Arc::make_mut(&mut self.0).into_iter()
+        self.own_mut().into_iter()
     }
 }
 
 impl<T: Serialize> Serialize for Shared<T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize(serializer)
+        self.pointee().serialize(serializer)
     }
 }
 
@@ -308,8 +438,11 @@ impl<'de, T: Deserialize<'de> + 'static> serde::de::Visitor<'de> for SharedRead<
     }
 }
 
-static EMPTY_LIST: std::sync::LazyLock<Shared<Vec<Value>>> = std::sync::LazyLock::new(|| Shared::new(Vec::new()));
-static EMPTY_RECORD: std::sync::LazyLock<Shared<ValueMap>> = std::sync::LazyLock::new(|| Shared::new(ValueMap::default()));
+crate::kernel_local! {
+    static EMPTY_LIST: Shared<Vec<Value>> = Shared::new(Vec::new());
+    static EMPTY_RECORD: Shared<ValueMap> = Shared::new(ValueMap::default());
+    static SHARED_NULL: Arc<Value> = Arc::new(Value::Null);
+}
 
 /// Runtime value resulting from S-expression evaluation
 #[derive(Debug, Clone, Default)]
@@ -725,17 +858,35 @@ pub fn split_path(path: &str) -> Vec<std::borrow::Cow<'_, str>> {
 }
 
 impl Value {
+    /// This value rebuilt deep-frozen: every string, bytes, list and record in it is shared with no counter.
+    pub fn frozen(&self) -> Value {
+        match self {
+            Value::Bytes(b) => Value::Bytes(b.clone().freeze()),
+            Value::String(s) => Value::String(s.clone().freeze()),
+            Value::Array(items) => {
+                Value::Array(Shared::new(items.iter().map(Value::frozen).collect::<Vec<Value>>()).freeze())
+            }
+            Value::Object(map) => {
+                let mut out = value_map_with_capacity(map.len());
+                for (key, value) in map.iter() {
+                    out.insert(key.clone().freeze(), value.frozen());
+                }
+                Value::Object(Shared::new(out).freeze())
+            }
+            other => other.clone(),
+        }
+    }
+
     /// The one shared `Null` behind an `Arc`, so a binding or payload holding no value allocates none.
     pub fn shared_null() -> Arc<Value> {
-        static NULL: crate::sync::OnceLock<Arc<Value>> = crate::sync::OnceLock::new();
-        Arc::clone(NULL.get_or_init(|| Arc::new(Value::Null)))
+        SHARED_NULL.with(Arc::clone)
     }
 
     /// A list; every empty one shares one allocation, which a write copies first.
     pub fn array(items: impl Into<Shared<Vec<Value>>>) -> Value {
         let items = items.into();
         if items.is_empty() {
-            return Value::Array(EMPTY_LIST.clone());
+            return Value::Array(EMPTY_LIST.with(Shared::clone));
         }
         Value::Array(items)
     }
@@ -744,7 +895,7 @@ impl Value {
     pub fn object(fields: impl Into<Shared<ValueMap>>) -> Value {
         let fields = fields.into();
         if fields.is_empty() {
-            return Value::Object(EMPTY_RECORD.clone());
+            return Value::Object(EMPTY_RECORD.with(Shared::clone));
         }
         Value::Object(fields)
     }

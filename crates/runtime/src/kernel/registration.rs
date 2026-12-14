@@ -761,7 +761,7 @@ impl crate::kernel::Turn<'_> {
         if let Some(session) = &session {
             self.records.forget_deadlines_of(session, traits);
         }
-        self.with_render_viewer(|viewer| self.renders.write().forget_traits(viewer, traits.iter().map(String::as_str)));
+        self.with_render_viewer(|viewer| self.renders.forget_traits(viewer, traits.iter().map(String::as_str)));
     }
 
     /// `f` for the process this thread's dispatch runs as: the renders it acts on are its own alone. A reserved session
@@ -803,9 +803,9 @@ impl crate::kernel::Turn<'_> {
         self.with_session_mount(|mount| {
             mount.awaiting.clear();
             mount.held.clear();
-            self.with_render_viewer(|viewer| self.renders.write().clear(viewer));
             mount.awaiting.extend(awaiting);
         });
+        self.with_render_viewer(|viewer| self.renders.clear(viewer));
     }
 
     /// Traits leaving the mount: nothing stays held for them.
@@ -814,17 +814,14 @@ impl crate::kernel::Turn<'_> {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
+        let traits: Vec<String> = traits.into_iter().map(Into::into).collect();
         self.with_session_mount(|mount| {
-            self.with_render_viewer(|viewer| {
-                let mut renders = self.renders.write();
-                for t in traits {
-                    let t = t.into();
-                    mount.awaiting.remove(&t);
-                    mount.held.remove(&t);
-                    renders.forget_traits(viewer, [t.as_str()]);
-                }
-            });
+            for t in &traits {
+                mount.awaiting.remove(t);
+                mount.held.remove(t);
+            }
         });
+        self.with_render_viewer(|viewer| self.renders.forget_traits(viewer, traits.iter().map(String::as_str)));
     }
 
     /// `credential-list`'s raw reply with the credentials the registered programs declare and the installed services registry's catalog beside the store's rows; any

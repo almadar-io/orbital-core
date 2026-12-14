@@ -37,7 +37,26 @@ struct Open {
     merged: HashSet<u64>,
 }
 
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_BLOCK: AtomicU64 = AtomicU64::new(0);
+const ID_BLOCK: u64 = 1 << 20;
+
+thread_local! {
+    static LOCAL_IDS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+fn next_id() -> u64 {
+    LOCAL_IDS.with(|ids| {
+        let (next, end) = ids.get();
+        let (next, end) = if next < end {
+            (next, end)
+        } else {
+            let start = NEXT_BLOCK.fetch_add(1, Ordering::Relaxed) * ID_BLOCK + 1;
+            (start, start + ID_BLOCK)
+        };
+        ids.set((next + 1, end));
+        next
+    })
+}
 
 static IMMUTABLE_ROOTS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
 
@@ -92,7 +111,7 @@ pub fn begin() {
 /// The reads since the matching [`begin`].
 pub fn end() -> ReadSet {
     let mut reads = OPEN.with(|open| open.borrow_mut().pop().map(|o| o.reads).unwrap_or_default());
-    reads.id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    reads.id = next_id();
     reads
 }
 

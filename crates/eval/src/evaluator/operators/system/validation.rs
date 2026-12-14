@@ -77,28 +77,29 @@ impl StrictOperator for ValidateObjectOp {
 /// (`validate/email`, `validate/url`, `validate/phone`, `validate/uuid`). The pattern is `@almadar/core`
 /// `SEMANTIC_STRING_PATTERNS`, carried by the table; a table that lacks it is an error, never a fallback.
 pub fn matches_semantic_pattern(operator: &str, value: &str) -> Result<bool, OrbitalError> {
-    static COMPILED: orbital_core_base::sync::OnceLock<
-        orbital_core_base::sync::Mutex<std::collections::HashMap<String, regex::Regex>>,
-    > = orbital_core_base::sync::OnceLock::new();
-    let cache = COMPILED.get_or_init(Default::default);
-    let mut cache = cache.lock();
-    if !cache.contains_key(operator) {
-        let pattern = orbital_core_base::language::registry::lookup_operator(operator)
-            .map_err(|e| OrbitalError::Eval(EvalError::InvalidArgument(format!("{}: {e}", e.code()))))?
-            .and_then(|meta| meta.pattern.as_deref())
-            .ok_or_else(|| {
-                OrbitalError::Eval(EvalError::InvalidArgument(format!(
-                    "{operator}: the installed operator table declares no `pattern`"
-                )))
-            })?;
-        let regex = super::string::compile_shared_regex(pattern).ok_or_else(|| {
+    orbital_core_base::kernel_local! {
+        static COMPILED: std::cell::RefCell<std::collections::HashMap<String, regex::Regex>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    if let Some(hit) = COMPILED.with(|cache| cache.borrow().get(operator).cloned()) {
+        return Ok(hit.is_match(value));
+    }
+    let pattern = orbital_core_base::language::registry::lookup_operator(operator)
+        .map_err(|e| OrbitalError::Eval(EvalError::InvalidArgument(format!("{}: {e}", e.code()))))?
+        .and_then(|meta| meta.pattern.as_deref())
+        .ok_or_else(|| {
             OrbitalError::Eval(EvalError::InvalidArgument(format!(
-                "{operator}: the declared pattern is outside the shared regex dialect"
+                "{operator}: the installed operator table declares no `pattern`"
             )))
         })?;
-        cache.insert(operator.to_string(), regex);
-    }
-    Ok(cache.get(operator).is_some_and(|re| re.is_match(value)))
+    let regex = super::string::compile_shared_regex(pattern).ok_or_else(|| {
+        OrbitalError::Eval(EvalError::InvalidArgument(format!(
+            "{operator}: the declared pattern is outside the shared regex dialect"
+        )))
+    })?;
+    let matched = regex.is_match(value);
+    COMPILED.with(|cache| cache.borrow_mut().insert(operator.to_string(), regex));
+    Ok(matched)
 }
 
 /// Does `value` satisfy the semantic domain `kind` (`email`, `url`, `image`, `phone`, `uuid`; `image` is a URL)?

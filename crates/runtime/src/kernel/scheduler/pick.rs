@@ -71,6 +71,7 @@ impl<T> RunQueue<T> {
 }
 
 /// The queue among `queues` whose best entry [`pick`] takes first, by the same rule across queues as within one.
+#[cfg(test)]
 pub(crate) fn pick_across<'a, T: 'a>(queues: impl IntoIterator<Item = (usize, &'a RunQueue<T>)>) -> Option<usize> {
     queues.into_iter().filter_map(|(at, queue)| queue.best().map(|key| (key, at))).min_by_key(|(key, _)| *key).map(|(_, at)| at)
 }

@@ -139,7 +139,7 @@ impl StreamPump {
                         site: stream.site.clone(),
                         source: Arc::clone(&stream.source),
                     };
-                    stream.busy = Workers::shared().submit(move || job.run()).is_ok();
+                    stream.busy = Workers::shared().submit_for(Arc::as_ptr(&stream.completions) as usize, move || job.run()).is_ok();
                 } else {
                     next = next.min(stream.due);
                 }

@@ -404,8 +404,15 @@ pub fn runs_on(operator: &str) -> RunsOn {
 
 /// The operator sites a compiled program carries (`_metadata.operatorSites`), for a kernel with no installed
 /// operator table (a browser).
-static PROGRAM_SITES: crate::sync::LazyLock<crate::sync::RwLock<std::collections::BTreeMap<String, RunsOn>>> =
-    crate::sync::LazyLock::new(|| crate::sync::RwLock::new(std::collections::BTreeMap::new()));
+static PROGRAM_SITES: crate::sync::LazyLock<crate::sync::RwLock<std::sync::Arc<std::collections::BTreeMap<String, RunsOn>>>> =
+    crate::sync::LazyLock::new(|| crate::sync::RwLock::new(std::sync::Arc::new(std::collections::BTreeMap::new())));
+
+static PROGRAM_SITES_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+crate::kernel_local! {
+    static SITES_CACHE: std::cell::RefCell<(u64, std::sync::Arc<std::collections::BTreeMap<String, RunsOn>>)> =
+        std::cell::RefCell::new((u64::MAX, std::sync::Arc::new(std::collections::BTreeMap::new())));
+}
 
 impl RunsOn {
     /// The site a registry or program table spells `text`.
@@ -426,7 +433,12 @@ pub fn install_operator_sites(sites: &std::collections::BTreeMap<String, String>
         let site = RunsOn::parse(site).ok_or_else(|| format!("operatorSites: {operator}: `{site}` is not client, server or any"))?;
         parsed.insert(operator.clone(), site);
     }
-    PROGRAM_SITES.write().extend(parsed);
+    let mut guard = PROGRAM_SITES.write();
+    let mut next = (**guard).clone();
+    next.extend(parsed);
+    *guard = std::sync::Arc::new(next);
+    PROGRAM_SITES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    drop(guard);
     Ok(())
 }
 
@@ -443,7 +455,16 @@ pub fn runs_on_known(operator: &str) -> Option<RunsOn> {
     let registry = crate::language_data::operator_data()
         .ok()
         .map(|_| crate::language::registry::get_operator(operator).and_then(|op| op.runs_on.as_deref()));
-    known_site(operator, &PROGRAM_SITES.read(), registry)
+    let generation = PROGRAM_SITES_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let sites = SITES_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.0 != generation {
+            cache.1 = PROGRAM_SITES.read().clone();
+            cache.0 = generation;
+        }
+        cache.1.clone()
+    });
+    known_site(operator, &sites, registry)
 }
 
 /// `registry`: `None` when no operator table is installed, else the operator's declared site if it has one.

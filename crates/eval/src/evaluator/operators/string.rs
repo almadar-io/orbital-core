@@ -1046,22 +1046,22 @@ fn replace_each_match(regex: &regex::Regex, text: &str, replacement: &str) -> St
 const COMPILED_REGEX_CACHE_SIZE: usize = 1000;
 
 /// Compiles a pattern of the shared dialect; `None` when it is outside the dialect. Compilation is memoized
-/// per exact pattern text (failures included) in one process-wide LRU shared by every regex-taking operator.
+/// per exact pattern text (failures included) in a per-thread LRU shared by every regex-taking operator.
 pub fn compile_shared_regex(pattern: &str) -> Option<regex::Regex> {
-    type Cache = orbital_core_base::sync::Mutex<lru::LruCache<String, Option<regex::Regex>>>;
-    static COMPILED: orbital_core_base::sync::OnceLock<Cache> =
-        orbital_core_base::sync::OnceLock::new();
-    let cache = COMPILED.get_or_init(|| {
-        let size = std::num::NonZeroUsize::new(COMPILED_REGEX_CACHE_SIZE).expect("non-zero");
-        orbital_core_base::sync::Mutex::new(lru::LruCache::new(size))
-    });
-    if let Some(hit) = cache.lock().get(pattern) {
-        return hit.clone();
+    orbital_core_base::kernel_local! {
+        static COMPILED: std::cell::RefCell<lru::LruCache<String, Option<regex::Regex>>> = std::cell::RefCell::new(
+            lru::LruCache::new(std::num::NonZeroUsize::new(COMPILED_REGEX_CACHE_SIZE).expect("non-zero")),
+        );
     }
-    let compiled =
-        translate_shared_regex(pattern).and_then(|translated| regex::Regex::new(&translated).ok());
-    cache.lock().put(pattern.to_string(), compiled.clone());
-    compiled
+    COMPILED.with(|cache| {
+        if let Some(hit) = cache.borrow_mut().get(pattern) {
+            return hit.clone();
+        }
+        let compiled = translate_shared_regex(pattern)
+            .and_then(|translated| regex::Regex::new(&translated).ok());
+        cache.borrow_mut().put(pattern.to_string(), compiled.clone());
+        compiled
+    })
 }
 
 #[cfg(test)]

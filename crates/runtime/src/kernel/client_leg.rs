@@ -1165,7 +1165,6 @@ impl crate::kernel::Turn<'_> {
         // The host's paint of a slot is newer than the kernel's own render of it, unless the client stepped that trait past it.
         let stale = self.stale_host_paints(response);
         {
-            let mut renders = self.renders.write();
             for (_, painted) in response
                 .client_effects_by_trait
                 .iter()
@@ -1176,7 +1175,7 @@ impl crate::kernel::Turn<'_> {
                 if let orbital_core_base::client_effect::ClientEffect::RenderUi { slot, config } =
                     &painted.effect
                 {
-                    self.with_render_viewer(|viewer| renders.host_painted(viewer, &painted.trait_name, slot, config.as_ref()));
+                    self.with_render_viewer(|viewer| self.renders.host_painted(viewer, &painted.trait_name, slot, config.as_ref()));
                 }
             }
         }
