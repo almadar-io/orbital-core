@@ -598,7 +598,7 @@ fn control_a_batch_binding_lowers_untouched() {
 fn lowered_effect(json: serde_json::Value) -> Result<OirEffect, LowerError> {
     let sexpr: SExpression = from_json_value(&json).expect("s-expression");
     match lower_sexpr(&sexpr)? {
-        OirExpr::Effect { effect } => Ok(*effect),
+        OirExpr::Effect { effect } => Ok((*effect).clone()),
         other => panic!("not an effect: {other:?}"),
     }
 }

@@ -165,6 +165,20 @@ impl ProbState {
 /// Provides access to runtime values during expression evaluation.
 #[derive(Debug, Clone)]
 pub struct BindingContext {
+    /// The bindings every scope of one evaluation shares, held behind one `Arc` made for the evaluation's root: a child
+    /// scope clones that one counter, which only its own thread touches, instead of one shared counter per binding.
+    scope: Arc<StepScope>,
+    /// Local bindings (`let`, callback params, `@item`/`@index`): a chain of shared frames, so a child scope
+    /// pushes one frame instead of copying every enclosing binding.
+    locals: Arc<LocalFrame>,
+    /// A local the scope reads at most once (a reduce accumulator its body reads once): the read moves it out,
+    /// so a write to it (`array/append @acc …`) is in place instead of a copy of the whole accumulator.
+    linear: Option<Arc<LinearLocal>>,
+}
+
+/// The step-wide bindings of a [`BindingContext`] (read and written through it).
+#[derive(Debug, Clone)]
+pub struct StepScope {
     /// Entity data (`@entity`), held field by field as the kernel keeps it
     pub entity: SharedEntity,
     /// Event payload (`@payload`)
@@ -206,9 +220,6 @@ pub struct BindingContext {
     /// `@fromState` / `@toState`: the transition's ends.
     pub from_state: Option<Arc<str>>,
     pub to_state: Option<Arc<str>>,
-    /// Local bindings (`let`, callback params, `@item`/`@index`): a chain of shared frames, so a child scope
-    /// pushes one frame instead of copying every enclosing binding.
-    locals: Arc<LocalFrame>,
     /// Credential values the kernel resolved for this evaluation, by credential name. Only an operator that takes a
     /// credential slot (`hash/scrypt`'s salt) reads them; they are never reachable as a binding.
     secrets: Arc<SecretValues>,
@@ -222,13 +233,23 @@ pub struct BindingContext {
     kernel_mem: Option<Arc<dyn KernelMem>>,
     /// The kernel state `kernel/*` reads see; `None` outside a kernel step.
     kernel_introspect: Option<Arc<dyn KernelIntrospect>>,
-    /// A local the scope reads at most once (a reduce accumulator its body reads once): the read moves it out,
-    /// so a write to it (`array/append @acc …`) is in place instead of a copy of the whole accumulator.
-    linear: Option<Arc<LinearLocal>>,
     /// What kind of step this evaluation belongs to, for the effects that gate a read or a write on it.
     step_role: StepRole,
     /// What the render slot being resolved kept from its last render's maps (EXEC-RENDER-9); `None` elsewhere.
     map_memo: Option<super::map_memo::SharedMapMemo>,
+}
+
+impl std::ops::Deref for BindingContext {
+    type Target = StepScope;
+    fn deref(&self) -> &StepScope {
+        &self.scope
+    }
+}
+
+impl std::ops::DerefMut for BindingContext {
+    fn deref_mut(&mut self) -> &mut StepScope {
+        Arc::make_mut(&mut self.scope)
+    }
 }
 
 /// Every `@` binding unset: the value bindings share one `Null` instead of allocating one each, so a step's context costs
@@ -237,47 +258,49 @@ impl Default for BindingContext {
     fn default() -> Self {
         let null = Value::shared_null;
         Self {
-            entity: SharedEntity::default(),
-            payload: null(),
-            state: null(),
-            config: null(),
-            user: null(),
-            current_theme: null(),
-            pages: null(),
-            now: None,
-            locale: null(),
-            messages: {
-                static EMPTY: orbital_core_base::sync::OnceLock<Arc<HashMap<String, String>>> = orbital_core_base::sync::OnceLock::new();
-                Arc::clone(EMPTY.get_or_init(Arc::default))
-            },
-            catalogs: {
-                static EMPTY: orbital_core_base::sync::OnceLock<Arc<HashMap<String, Arc<HashMap<String, String>>>>> = orbital_core_base::sync::OnceLock::new();
-                Arc::clone(EMPTY.get_or_init(Arc::default))
-            },
-            entity_definitions: {
-                static EMPTY: orbital_core_base::sync::OnceLock<Arc<HashMap<String, Arc<orbital_core_base::schema::types::EntityDefinition>>>> = orbital_core_base::sync::OnceLock::new();
-                Arc::clone(EMPTY.get_or_init(Arc::default))
-            },
-            fold_definitions: {
-                static EMPTY: orbital_core_base::sync::OnceLock<Arc<HashMap<String, Arc<orbital_core_base::schema::types::FieldDefinition>>>> = orbital_core_base::sync::OnceLock::new();
-                Arc::clone(EMPTY.get_or_init(Arc::default))
-            },
-            event: null(),
-            prev_events: Default::default(),
-            prev_states: Default::default(),
-            callsite_payload: null(),
-            from_state: None,
-            to_state: None,
+            scope: Arc::new(StepScope {
+                entity: SharedEntity::default(),
+                payload: null(),
+                state: null(),
+                config: null(),
+                user: null(),
+                current_theme: null(),
+                pages: null(),
+                now: None,
+                locale: null(),
+                messages: {
+                    static EMPTY: orbital_core_base::sync::OnceLock<Arc<HashMap<String, String>>> = orbital_core_base::sync::OnceLock::new();
+                    Arc::clone(EMPTY.get_or_init(Arc::default))
+                },
+                catalogs: {
+                    static EMPTY: orbital_core_base::sync::OnceLock<Arc<HashMap<String, Arc<HashMap<String, String>>>>> = orbital_core_base::sync::OnceLock::new();
+                    Arc::clone(EMPTY.get_or_init(Arc::default))
+                },
+                entity_definitions: {
+                    static EMPTY: orbital_core_base::sync::OnceLock<Arc<HashMap<String, Arc<orbital_core_base::schema::types::EntityDefinition>>>> = orbital_core_base::sync::OnceLock::new();
+                    Arc::clone(EMPTY.get_or_init(Arc::default))
+                },
+                fold_definitions: {
+                    static EMPTY: orbital_core_base::sync::OnceLock<Arc<HashMap<String, Arc<orbital_core_base::schema::types::FieldDefinition>>>> = orbital_core_base::sync::OnceLock::new();
+                    Arc::clone(EMPTY.get_or_init(Arc::default))
+                },
+                event: null(),
+                prev_events: Default::default(),
+                prev_states: Default::default(),
+                callsite_payload: null(),
+                from_state: None,
+                to_state: None,
+                secrets: Arc::default(),
+                prob: Arc::default(),
+                prob_entropy: None,
+                sealed: None,
+                kernel_mem: None,
+                kernel_introspect: None,
+                step_role: StepRole::default(),
+                map_memo: None,
+            }),
             locals: Arc::default(),
-            secrets: Arc::default(),
-            prob: Arc::default(),
-            prob_entropy: None,
-            sealed: None,
-            kernel_mem: None,
-            kernel_introspect: None,
             linear: None,
-            step_role: StepRole::default(),
-            map_memo: None,
         }
     }
 }
@@ -550,10 +573,9 @@ impl BindingContext {
 
     /// Create a context with entity data
     pub fn with_entity(entity: Value) -> Self {
-        Self {
-            entity: SharedEntity::whole(entity),
-            ..Default::default()
-        }
+        let mut ctx = Self::default();
+        ctx.entity = SharedEntity::whole(entity);
+        ctx
     }
 
     /// Set the entity value
@@ -711,35 +733,9 @@ impl BindingContext {
     /// Useful for `let` expressions and lambda scopes.
     pub fn child(&self) -> Self {
         Self {
-            entity: self.entity.clone(),
-            payload: self.payload.clone(),
-            state: self.state.clone(),
-            config: self.config.clone(),
-            user: self.user.clone(),
-            current_theme: self.current_theme.clone(),
-            pages: self.pages.clone(),
-            now: self.now,
-            locale: self.locale.clone(),
-            messages: Arc::clone(&self.messages),
-            catalogs: Arc::clone(&self.catalogs),
-            entity_definitions: Arc::clone(&self.entity_definitions),
-            fold_definitions: Arc::clone(&self.fold_definitions),
-            event: self.event.clone(),
-            callsite_payload: self.callsite_payload.clone(),
-            prev_events: self.prev_events.clone(),
-            prev_states: self.prev_states.clone(),
-            from_state: self.from_state.clone(),
-            to_state: self.to_state.clone(),
+            scope: Arc::clone(&self.scope),
             locals: Arc::clone(&self.locals),
-            secrets: Arc::clone(&self.secrets),
-            prob: Arc::clone(&self.prob),
-            prob_entropy: self.prob_entropy.clone(),
-            sealed: self.sealed.clone(),
-            kernel_mem: self.kernel_mem.clone(),
-            kernel_introspect: self.kernel_introspect.clone(),
             linear: self.linear.clone(),
-            step_role: self.step_role.clone(),
-            map_memo: self.map_memo.clone(),
         }
     }
 
