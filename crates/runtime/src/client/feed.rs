@@ -63,8 +63,9 @@ enum FeedFrame {
 }
 
 /// What one frame's `data` carries: a dispatch the host ran on its own, a peer's persist, or nothing this client folds.
+/// A part the host wrote once and then named (`$def`, `LiveBroadcastItem::stream_value`) is read as one value.
 pub(crate) fn item_of_frame(data: &str) -> Result<Option<FeedItem>, String> {
-    match orbital_core_base::json_value::from_json_str::<FeedFrame>(data).map_err(|e| e.to_string())? {
+    match orbital_core_base::json_value::program_from_json::<FeedFrame>(data.as_bytes()).map_err(|e| e.to_string())? {
         FeedFrame::Dispatch { orbital_name, request, response } => {
             Ok(Some(FeedItem::Dispatch(PushedDispatch { orbital_name, request, response })))
         }
@@ -77,5 +78,30 @@ pub(crate) fn item_of_frame(data: &str) -> Result<Option<FeedItem>, String> {
         }
         FeedFrame::Resync => Ok(Some(FeedItem::Resync)),
         FeedFrame::Other => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// G-CROSS-1204: the feed's text writes a part it holds more than once once; the client reads the dispatch whole.
+    #[test]
+    fn a_dispatch_frame_whose_parts_repeat_is_read_whole() {
+        let record = Value::object(orbital_core_base::value::ValueMap::from_iter([("name".into(), Value::string("Ledger"))]));
+        let mut payload = orbital_core_base::value::ValueMap::default();
+        payload.insert("program".into(), Value::array(vec![record; 3]));
+        let response = crate::effects::response::EventResponse {
+            emitted_events: vec![orbital_core_base::bus_event::EmittedEvent { event: "GUEST_CLIENT".to_string(), payload: Some(Value::object(payload)), source: None }],
+            ..Default::default()
+        };
+        let item = crate::effects::LiveBroadcastItem::dispatched("Guest".to_string(), "GuestSession", "GUEST_TICKED", &Value::Null, "g1", response, "tab-1");
+        let value = item.stream_value(0.0);
+        let text = value.get("text").and_then(Value::as_str).unwrap();
+        assert!(text.contains("$def"), "{text}");
+        let Some(FeedItem::Dispatch(pushed)) = item_of_frame(text).unwrap() else { panic!("a dispatch") };
+        let program = pushed.response.emitted_events[0].payload.as_ref().and_then(|p| p.get("program")).and_then(Value::as_array).unwrap();
+        assert_eq!(program.len(), 3);
+        assert!(program.iter().all(|r| r.get("name").and_then(Value::as_str) == Some("Ledger")));
     }
 }
