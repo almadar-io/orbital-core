@@ -69,16 +69,29 @@ pub fn held_programs() -> &'static HeldPrograms {
 /// The programs a receiver holds, by content hash: each parsed once, shared by every holder.
 #[derive(Default)]
 pub struct HeldPrograms {
-    by_digest: Mutex<HashMap<ProgramDigest, Arc<OrbitalSchema>>>,
+    by_digest: Mutex<HashMap<ProgramDigest, Held>>,
     /// The last program held without its hash: hashing one serializes all of it, so it waits for a lookup.
     unhashed: Mutex<Option<Arc<OrbitalSchema>>>,
+}
+
+/// A held program, and every other copy of it the table was handed: a runner of one of those still runs the program.
+struct Held {
+    program: Arc<OrbitalSchema>,
+    copies: Vec<std::sync::Weak<OrbitalSchema>>,
 }
 
 impl HeldPrograms {
     /// Holds `schema` and answers its hash; a program already held under that hash is kept as the one copy.
     pub fn hold(&self, schema: Arc<OrbitalSchema>) -> Result<ProgramDigest, ProgramRefError> {
         let digest = ProgramDigest::of(&schema).map_err(|e| ProgramRefError::Unhashable(e.to_string()))?;
-        self.by_digest.lock().unwrap_or_else(|p| p.into_inner()).entry(digest).or_insert(schema);
+        let mut table = self.by_digest.lock().unwrap_or_else(|p| p.into_inner());
+        match table.get_mut(&digest) {
+            Some(held) if !Arc::ptr_eq(&held.program, &schema) => held.copies.push(Arc::downgrade(&schema)),
+            Some(_) => {}
+            None => {
+                table.insert(digest, Held { program: schema, copies: Vec::new() });
+            }
+        }
         Ok(digest)
     }
 
@@ -107,18 +120,22 @@ impl HeldPrograms {
 
     pub fn get(&self, digest: &ProgramDigest) -> Option<Arc<OrbitalSchema>> {
         self.hash_unhashed();
-        self.by_digest.lock().unwrap_or_else(|p| p.into_inner()).get(digest).cloned()
+        self.by_digest.lock().unwrap_or_else(|p| p.into_inner()).get(digest).map(|held| Arc::clone(&held.program))
     }
 
     /// Lets go of every program only this table still holds: one no kernel runs and no holder shares. A later open by
-    /// its hash is then refused `program-not-held`, and the sender sends it whole (G-ORBITAL-CORE-377).
+    /// its hash is then refused `program-not-held`, and the sender sends it whole (G-ORBITAL-CORE-377). Only for a table
+    /// whose runners keep the `Arc` they run (the browser module's); a runner that clones its program out would lose it.
     pub fn release_unrun(&self) {
         let mut unhashed = self.unhashed.lock().unwrap_or_else(|p| p.into_inner());
         if unhashed.as_ref().is_some_and(|schema| Arc::strong_count(schema) == 1) {
             *unhashed = None;
         }
         drop(unhashed);
-        self.by_digest.lock().unwrap_or_else(|p| p.into_inner()).retain(|_, schema| Arc::strong_count(schema) > 1);
+        self.by_digest.lock().unwrap_or_else(|p| p.into_inner()).retain(|_, held| {
+            held.copies.retain(|copy| copy.strong_count() > 0);
+            Arc::strong_count(&held.program) > 1 || !held.copies.is_empty()
+        });
     }
 
     pub fn len(&self) -> usize {
@@ -257,6 +274,21 @@ mod tests {
         assert!(held.get(&kept).is_some(), "a program a kernel still runs stays held");
         assert!(held.get(&gone).is_none(), "a program no kernel runs is let go");
         assert_eq!(held.len(), 1, "an unhashed program no one runs is let go too");
+    }
+
+    #[test]
+    fn a_second_copy_of_a_held_program_still_run_keeps_it_held_after_the_first_closes() {
+        let held = HeldPrograms::default();
+        let first = program("twice");
+        let second = program("twice");
+        let digest = held.hold(Arc::clone(&first)).unwrap();
+        held.hold(Arc::clone(&second)).unwrap();
+        drop(first);
+        held.release_unrun();
+        assert!(held.get(&digest).is_some(), "a kernel running the second copy still runs the program");
+        drop(second);
+        held.release_unrun();
+        assert!(held.get(&digest).is_none(), "control: once no copy runs, it is let go");
     }
 
     #[test]
