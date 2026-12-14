@@ -52,25 +52,4 @@ pub(super) fn value_to_sexpr(value: &Value) -> Result<SExpression, orbital_core_
     Ok(expr)
 }
 
-/// Convert an SExpression to a runtime Value for instance seeding.
-pub(crate) fn sexpr_to_value(sexpr: &SExpression) -> Value {
-    match sexpr {
-        SExpression::String(s) => Value::string(s.clone()),
-        SExpression::Number(n) => orbital_core_base::value::literal_number(*n),
-        SExpression::Bool(b) => Value::Bool(*b),
-        SExpression::Null => Value::Null,
-        SExpression::Array(items) => Value::Array(
-            orbital_core_base::schema::sexpr::strip_literal_list_marker(items)
-                .iter()
-                .map(sexpr_to_value)
-                .collect(),
-        ),
-        SExpression::Object(obj) => {
-            let map: ValueMap = obj
-                .iter()
-                .map(|(k, v)| (k.clone(), sexpr_to_value(v)))
-                .collect();
-            Value::object(map)
-        }
-    }
-}
+pub(crate) use orbital_core_base::schema::sexpr::sexpr_to_value;

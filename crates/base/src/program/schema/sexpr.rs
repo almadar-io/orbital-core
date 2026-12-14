@@ -254,6 +254,22 @@ pub fn strip_literal_list_marker(arr: &[SExpression]) -> &[SExpression] {
     }
 }
 
+/// A declared literal (a knob default, a seed) as the value it holds: lists lose their marker, nothing is evaluated.
+pub fn sexpr_to_value(sexpr: &SExpression) -> crate::value::Value {
+    use crate::value::{Value, ValueMap};
+    match sexpr {
+        SExpression::String(s) => Value::string(s.clone()),
+        SExpression::Number(n) => crate::value::literal_number(*n),
+        SExpression::Bool(b) => Value::Bool(*b),
+        SExpression::Null => Value::Null,
+        SExpression::Array(items) => Value::Array(strip_literal_list_marker(items).iter().map(sexpr_to_value).collect()),
+        SExpression::Object(obj) => {
+            let map: ValueMap = obj.iter().map(|(k, v)| (k.clone(), sexpr_to_value(v))).collect();
+            Value::object(map)
+        }
+    }
+}
+
 pub use json::{json_value_leaves, json_value_leaves_mut};
 pub use walk::{
     ConditionalNode, MappedChildren, OperatorLookup, OperatorReturn, SequentialBindings, ValueSlot,

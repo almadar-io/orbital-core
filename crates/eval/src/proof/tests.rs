@@ -2032,3 +2032,19 @@ fn a_config_only_holds_behind_a_guard_mixing_config_and_payload_is_judged_in_the
     td.config = Some(knobs);
     assert_eq!(only(&schema), Verdict::Proved);
 }
+
+#[test]
+fn a_config_only_holds_over_a_list_knob_is_judged_at_its_declared_list() {
+    use orbital_core_base::schema::types::ConfigField;
+    let t = json!([{ "from": "open", "to": "paid", "event": "PAY" }]);
+    let holds = json!(["array/every", "@config.tools", ["fn", "t", ["validate/pattern", ["object/get", "@t", "name"], "^[a-z]+$"]]]);
+    let mut schema = program(t, J::Null, state_holds("paid", holds));
+    let TraitReference::Inline(td) = &mut schema.orbitals[0].traits[0] else {
+        panic!()
+    };
+    let td = std::sync::Arc::make_mut(td);
+    let knobs: orbital_core_base::collections::IndexMap<String, ConfigField> =
+        from_json_value(&json!({ "tools": { "type": "array", "default": [{ "name": "search" }, { "name": "lookup" }] } })).unwrap();
+    td.config = Some(knobs);
+    assert_eq!(only(&schema), Verdict::Proved);
+}

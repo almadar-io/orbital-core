@@ -117,7 +117,9 @@ fn config_decided(td: &TraitDefinition, goal: &SExpression, goal_only: bool) -> 
             Some(d) if closed(d) => d.clone(),
             Some(_) => return None,
         };
-        folded.insert(knob.clone().into(), evaluator.evaluate(&default, &empty).ok()?);
+        // A closed call folds to its value; a data literal (a list, a record) is the value it declares.
+        let value = evaluator.evaluate(&default, &empty).unwrap_or_else(|_| orbital_core_base::schema::sexpr::sexpr_to_value(&default));
+        folded.insert(knob.clone().into(), value);
     }
     let ctx = crate::evaluator::context::BindingContextBuilder::new()
         .config(orbital_core_base::value::Value::object(folded))

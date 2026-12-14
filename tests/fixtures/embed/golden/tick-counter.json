@@ -634,6 +634,12 @@
         "Ticker": "stopped"
       },
       "emittedEvents": [],
+      "frames": {
+        "session": "$program",
+        "from": 13,
+        "to": 13,
+        "ops": []
+      },
       "clientEffectsByTrait": [
         {
           "traitName": "Ticker",
@@ -828,6 +834,12 @@
         "Ticker": "running"
       },
       "emittedEvents": [],
+      "frames": {
+        "session": "$program",
+        "from": 16,
+        "to": 16,
+        "ops": []
+      },
       "clientEffectsByTrait": [
         {
           "traitName": "Ticker",
