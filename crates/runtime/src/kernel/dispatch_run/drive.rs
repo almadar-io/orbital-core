@@ -657,7 +657,8 @@ impl crate::kernel::Turn<'_> {
     /// EXEC-CONC-1a: once a viewer run has only its program deliveries left, the deliveries to two or more distinct keyed
     /// rows each become a run of their own, grouped by row in delivery order. Each is driven until its first wait, so
     /// their store reads are in flight together, and they finish in that order before the rest steps. A row key that
-    /// cannot be resolved here leaves the deliveries in the one run.
+    /// cannot be resolved here leaves the deliveries in the one run. A program-scope seed's worklist splits the same way
+    /// ([`Self::start_cascade_children`]).
     fn start_keyed_children(&self, c: &mut DispatchContinuation) -> Result<(), DispatchError> {
         self.start_mount_children(c);
         if c.children.is_empty() {
@@ -666,16 +667,64 @@ impl crate::kernel::Turn<'_> {
         if !c.children.is_empty() {
             return Ok(());
         }
-        let run = &mut c.run;
-        if run.seed.is_some() || !run.plans.is_empty() || run.preamble.is_some() || run.provisional.is_some() {
+        if c.run.seed.is_some() {
+            self.start_cascade_children(c);
             return Ok(());
         }
-        if run.program_deliveries.iter().filter(|item| item.listen_key.is_some()).take(2).count() < 2 {
+        let run = &mut c.run;
+        if !run.plans.is_empty() || run.preamble.is_some() || run.provisional.is_some() {
             return Ok(());
+        }
+        match self.keyed_row_groups(std::mem::take(&mut run.program_deliveries)) {
+            Err(items) => run.program_deliveries = items,
+            Ok((groups, rest)) => {
+                run.program_deliveries = rest;
+                self.push_row_children(c, groups);
+            }
+        }
+        Ok(())
+    }
+
+    /// EXEC-CONC-1a for a program-scope seed (owner 2026-12-14): when the worklist of a seed stepping in the program
+    /// session holds deliveries to two or more distinct keyed rows, each row's deliveries become a child run, and the
+    /// rest of the worklist steps after the children end. A tick seed, a seed for one viewer and a worklist waiting on
+    /// a call keep their worklist whole.
+    fn start_cascade_children(&self, c: &mut DispatchContinuation) {
+        let program = c.run.program;
+        let Some(seed) = c.run.seed.as_mut() else {
+            return;
+        };
+        if !(seed.program || program) || seed.tick.is_some() || seed.for_asker.is_some() {
+            return;
+        }
+        let cascade = match &mut seed.stage {
+            Stage::Released(cascade) | Stage::Main(cascade) if cascade.called.is_none() => cascade,
+            _ => return,
+        };
+        let groups = match self.keyed_row_groups(std::mem::take(&mut cascade.queue)) {
+            Err(items) => {
+                cascade.queue = items;
+                return;
+            }
+            Ok((groups, rest)) => {
+                cascade.queue = rest;
+                groups
+            }
+        };
+        self.push_row_children(c, groups);
+    }
+
+    /// `items` grouped by the distinct keyed row of a `boot` trait each delivery steps, in delivery order, and the
+    /// deliveries that step no such row; `items` back whole when fewer than two rows are reached or a key does not
+    /// resolve here.
+    #[allow(clippy::type_complexity)]
+    fn keyed_row_groups(&self, items: VecDeque<CascadeItem>) -> Result<(Vec<VecDeque<CascadeItem>>, VecDeque<CascadeItem>), VecDeque<CascadeItem>> {
+        if items.iter().filter(|item| item.listen_key.is_some()).take(2).count() < 2 {
+            return Err(items);
         }
         let boot = self.program().boot_traits.clone();
-        let mut rows: Vec<Option<(String, String)>> = Vec::with_capacity(run.program_deliveries.len());
-        for item in run.program_deliveries.iter() {
+        let mut rows: Vec<Option<(String, String)>> = Vec::with_capacity(items.len());
+        for item in items.iter() {
             let row = match item.listen_key.as_ref().filter(|_| boot.contains(&item.trait_name)) {
                 None => None,
                 Some(key) => {
@@ -685,7 +734,8 @@ impl crate::kernel::Turn<'_> {
                             Ok(user) => user,
                             Err(_) => {
                                 tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %item.trait_name, "keyed children: the session user is not held, one run");
-                                return Ok(());
+                                rows.clear();
+                                break;
                             }
                         }
                     } else {
@@ -695,40 +745,47 @@ impl crate::kernel::Turn<'_> {
                         Ok(row) => Some(row),
                         Err(reason) => {
                             tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %item.trait_name, %reason, "keyed children: a row key did not resolve, one run");
-                            return Ok(());
+                            rows.clear();
+                            break;
                         }
                     }
                 }
             };
             rows.push(row.map(|row| (item.trait_name.clone(), row)));
         }
+        if rows.len() != items.len() {
+            return Err(items);
+        }
         let mut distinct: Vec<&(String, String)> = rows.iter().flatten().collect();
         distinct.sort();
         distinct.dedup();
         tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, rows = distinct.len(), deliveries = rows.len(), "keyed children");
         if distinct.len() < 2 {
-            return Ok(());
+            return Err(items);
         }
         let mut groups: Vec<((String, String), VecDeque<CascadeItem>)> = Vec::new();
         let mut rest = VecDeque::new();
-        for (item, row) in std::mem::take(&mut run.program_deliveries).into_iter().zip(rows) {
+        for (item, row) in items.into_iter().zip(rows) {
             match row {
                 None => rest.push_back(item),
                 Some(id) => match groups.iter_mut().find(|(g, _)| *g == id) {
-                    Some((_, items)) => items.push_back(item),
+                    Some((_, grouped)) => grouped.push_back(item),
                     None => groups.push((id, VecDeque::from([item]))),
                 },
             }
         }
-        run.program_deliveries = rest;
-        let locale = run.locale.clone();
-        for (_, items) in groups {
+        Ok((groups.into_iter().map(|(_, grouped)| grouped).collect(), rest))
+    }
+
+    /// One child run per row group, in order, stepping its deliveries in the program session (EXEC-CONC-1a).
+    fn push_row_children(&self, c: &mut DispatchContinuation, groups: Vec<VecDeque<CascadeItem>>) {
+        let locale = c.run.locale.clone();
+        for items in groups {
             let mut child_run = self.run_of(Vec::new());
             child_run.locale = locale.clone();
             child_run.program_deliveries = items;
             c.children.push_back(RuntimeKernel::continuation_of(child_run));
         }
-        Ok(())
     }
 
     /// A child that ended gives its run its outcomes in the children's declared order, never in the order their replies

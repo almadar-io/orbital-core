@@ -34,6 +34,17 @@ fn table(kernel: &RuntimeKernel, name: &str) -> u64 {
 /// A viewer's `Desk` sends `ASK` to the keyed rows `k1` and `k2` of the `boot` trait `Worker`, each of which reads the
 /// store-bound `Ticket` named by its key; the `Rows` driver answers only once its keyed `os/wait` completes.
 fn program() -> OrbitalSchema {
+    program_with(false)
+}
+
+/// [`program`], with `Desk` on the `boot` page too when `desk_boot`: its `GO` then steps in the program session.
+fn program_with(desk_boot: bool) -> OrbitalSchema {
+    let pages = if desk_boot {
+        json!([{ "name": "Work", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Worker" }] }])
+    } else {
+        json!([{ "name": "Home", "path": "/", "traits": [{ "ref": "Desk" }] },
+               { "name": "Work", "path": "", "protocol": "boot", "traits": [{ "ref": "Worker" }] }])
+    };
     from_json_value(&json!({ "name": "child-calls", "typeContractVersion": 1, "orbitals": [
         { "name": "Tickets",
           "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows",
@@ -52,8 +63,7 @@ fn program() -> OrbitalSchema {
                   { "from": "idle", "to": "reading", "event": "WORK", "effects": [["set", "@entity.note", "@payload.key"], ["fetch", "Ticket", { "id": "@payload.key", "emit": { "success": "GOT", "failure": "MISSED" } }]] },
                   { "from": "reading", "to": "idle", "event": "GOT", "effects": [["set", "@entity.note", "got"]] },
                   { "from": "reading", "to": "idle", "event": "MISSED", "effects": [["set", "@entity.note", "missed"]] }] } }],
-          "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Desk" }] },
-                    { "name": "Work", "path": "", "protocol": "boot", "traits": [{ "ref": "Worker" }] }] },
+          "pages": pages },
         { "name": "Rows",
           "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
           "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
@@ -300,4 +310,43 @@ fn children_whose_second_reply_lands_first_report_in_declared_order() {
     assert_eq!(order.first().copied(), Some("Worker"), "the twin did not run its first child first: {alone:?}");
     assert_eq!(order.last().copied(), Some("Other"), "the twin did not run its second child last: {alone:?}");
     assert_eq!(steps(&second_child_answered_first()), alone);
+}
+
+/// `GO` begun on a host's thread with no viewer: a message to the program's mailbox.
+fn go_program(served: &Served) -> Receiver<Result<DispatchOutcomes, String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let kernel = Arc::clone(&served.kernel);
+    std::thread::spawn(move || {
+        let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch("Desk", None, "GO", Value::Null, None, None));
+        let result = match kernel.program_turn().send_program_dispatch(ViewerDispatch::new(None, None, start)) {
+            Ok(reply) => reply.wait().map_err(|e| e.to_string()),
+            Err(_) => Err("answered back to run in place".to_string()),
+        };
+        let _ = tx.send(result);
+    });
+    rx
+}
+
+// EXEC-CONC-1a for a program-scope seed (owner 2026-12-14): a dispatch with no viewer whose worklist reaches two keyed
+// rows of a `boot` trait runs each row's deliveries as a child run, so both rows' reads are in flight together before
+// either is answered, and each row's fetch is answered on its own route.
+#[test]
+fn a_program_dispatch_whose_worklist_reaches_two_keyed_rows_runs_them_as_children_and_reads_them_together() {
+    let served = served_with(program_with(true));
+    let warm = go_program(&served);
+    complete_asks_until(&served, "the warm-up ended", || warm.try_recv().is_ok());
+    served.asked.lock().unwrap().clear();
+    let done = go_program(&served);
+    until("both rows' reads are in flight together", || served.asked.lock().unwrap().len() == 2);
+    assert!(done.try_recv().is_err(), "the dispatch ended before either read was answered");
+    let ended: Mutex<Option<Result<DispatchOutcomes, String>>> = Mutex::new(None);
+    complete_asks_until(&served, "the dispatch ended", || {
+        let mut ended = ended.lock().unwrap();
+        if ended.is_none() {
+            *ended = done.try_recv().ok();
+        }
+        ended.is_some()
+    });
+    let outcomes = ended.into_inner().unwrap().unwrap().expect("GO succeeded");
+    assert_eq!(got(&outcomes), 2, "each row's fetch answered on its own route: {:?}", steps(&outcomes));
 }
