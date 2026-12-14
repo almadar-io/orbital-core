@@ -1487,6 +1487,8 @@ mod session_end_tests {
         assert_eq!(rows.len(), 1, "a second session's instance is listed in ana's");
         let by_trait = orbital_core_base::json_value::value_to_json(&Value::array(kernel.instances_by_trait()));
         assert_eq!((by_trait[0]["instances"].as_f64(), by_trait[0]["sessions"].as_f64()), (Some(2.0), Some(2.0)), "control: the program-wide count sees both sessions");
+        assert_eq!(by_trait[0]["processes"], serde_json::json!([{ "process": "session", "instances": 2 }]), "the count names the process kind that holds each instance");
+        assert_eq!(by_trait[0]["waits"], serde_json::json!([{ "on": "session: nothing", "instances": 2 }]), "the count names what each instance waits on");
     }
 
     fn fill_frames(kernel: &RuntimeKernel, session: &SessionKey) {

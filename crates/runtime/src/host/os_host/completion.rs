@@ -1551,7 +1551,7 @@ impl KernelCompletionSink {
                 if failed_outcome {
                     self.release_stream_requester(key);
                 }
-                self.answer_unrouted(key)
+                self.end_unrouted(site, key)
             }
         }
     }
@@ -1564,8 +1564,34 @@ impl KernelCompletionSink {
                 if failed {
                     self.release_stream_requester(key);
                 }
-                self.answer_unrouted(key)
+                self.end_unrouted(site, key)
             }
+        }
+    }
+
+    /// A call's last outcome took no declared route (a send with only a failure route that succeeded): no event comes,
+    /// so the ask is over. It is answered, and its keyed record ends as an ended stream's does, so the row it held is
+    /// checked for quiet (EXEC-STEP-1b) and a retired store frame lets its driver go (EXEC-STORE-4). A stream still
+    /// open keeps its ask: its later items are still to come.
+    fn end_unrouted(&self, site: &CallSite, key: &str) {
+        let requester = {
+            let requesters = self.requesters.lock();
+            match requesters.get(key) {
+                Some((_, true, _)) => None,
+                Some((requester, false, _)) => Some(Arc::clone(requester)),
+                None => Some(Arc::new(Requester::default())),
+            }
+        };
+        self.answer_unrouted(key);
+        let Some(requester) = requester else { return };
+        self.requesters.lock().remove(key);
+        let Some(kernel) = self.owner_turn() else { return };
+        let requester = program_wide_requester(&kernel, site, requester);
+        if requester.session().is_some_and(|session| kernel.session_ended(session)) {
+            return;
+        }
+        if let Err(error) = kernel.host_turn(requester.session()).end_keyed_ask(&site.trait_name, &site.entity_id, key) {
+            tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, key, error = %error, "a keyed call whose outcome took no route could not settle its row");
         }
     }
 

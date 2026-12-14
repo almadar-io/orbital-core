@@ -101,12 +101,30 @@ impl RuntimeKernel {
             sessions: std::collections::BTreeSet<String>,
             entities: std::collections::BTreeSet<String>,
             in_state: std::collections::BTreeMap<String, usize>,
+            in_process: std::collections::BTreeMap<&'static str, usize>,
+            waiting_on: std::collections::BTreeMap<String, usize>,
         }
         let mut held: std::collections::BTreeMap<String, Held> = std::collections::BTreeMap::new();
         self.records.each(|process, record| {
+            let kind = match process {
+                super::process::ProcessKey::Program => "program",
+                super::process::ProcessKey::Session(_) => "session",
+                super::process::ProcessKey::Row(..) => "row",
+                super::process::ProcessKey::Frame(_) if record.frame.open => "frame",
+                super::process::ProcessKey::Frame(_) => "retiredFrame",
+            };
             for state in record.states.instances() {
                 let at = held.entry(state.trait_name.clone()).or_default();
                 at.instances += 1;
+                *at.in_process.entry(kind).or_default() += 1;
+                let row = state.entity_id.clone().unwrap_or_default();
+                let on = record
+                    .deferred_asks
+                    .get(&(state.trait_name.clone(), row))
+                    .and_then(|asks| asks.first())
+                    .map(|ask| format!("{} {}", ask.call.operator, ask.routes.first().map(String::as_str).unwrap_or_default()))
+                    .unwrap_or_else(|| "nothing".to_string());
+                *at.waiting_on.entry(format!("{kind}: {on}")).or_default() += 1;
                 *at.in_state.entry(state.current_state.clone()).or_default() += 1;
                 at.sessions.insert(process.viewer_id().unwrap_or_default().to_string());
                 at.entities.insert(state.entity_id.clone().unwrap_or_default());
@@ -132,6 +150,28 @@ impl RuntimeKernel {
                     })
                     .collect();
                 row.insert("states".into(), Value::array(states));
+                let processes: Vec<Value> = held
+                    .in_process
+                    .into_iter()
+                    .map(|(kind, count)| {
+                        let mut at = ValueMap::default();
+                        at.insert("process".into(), Value::string(kind));
+                        at.insert("instances".into(), Value::Number(count as f64));
+                        Value::object(at)
+                    })
+                    .collect();
+                row.insert("processes".into(), Value::array(processes));
+                let waits: Vec<Value> = held
+                    .waiting_on
+                    .into_iter()
+                    .map(|(on, count)| {
+                        let mut at = ValueMap::default();
+                        at.insert("on".into(), Value::string(on));
+                        at.insert("instances".into(), Value::Number(count as f64));
+                        Value::object(at)
+                    })
+                    .collect();
+                row.insert("waits".into(), Value::array(waits));
                 Some(Value::object(row))
             })
             .collect()

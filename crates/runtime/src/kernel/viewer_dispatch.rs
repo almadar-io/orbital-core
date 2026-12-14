@@ -267,6 +267,7 @@ impl ViewerReply {
     }
 
     /// Wait for the dispatch's result.
+    #[track_caller]
     pub fn wait(self) -> Reply {
         if let Some(pool) = self.here.as_ref().and_then(std::sync::Weak::upgrade) {
             pool.drain_here_until(|| self.slot.ready());

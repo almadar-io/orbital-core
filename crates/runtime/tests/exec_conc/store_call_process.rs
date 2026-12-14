@@ -38,6 +38,27 @@ fn program() -> OrbitalSchema {
           "entity": { "name": "Card", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "store": "Rows",
               "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
           "traits": [], "pages": [] },
+        { "name": "Slows",
+          "entity": { "name": "Slowpoke", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "store": "Slow",
+              "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [], "pages": [] },
+        { "name": "Sents",
+          "entity": { "name": "Sent", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "store": "Sendy",
+              "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [], "pages": [] },
+        { "name": "Sendy",
+          "entity": { "name": "SendyMirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [{ "name": "SendyDriver", "linkedEntity": "SendyMirror",
+              "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
+                  "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "WAITED", "name": "WAITED" }, { "key": "SEND_FAILED", "name": "SEND_FAILED" }],
+                  "transitions": [
+                      { "from": "ready", "to": "ready", "event": "ROW_READ",
+                        "effects": [["os/wait", 7, { "key": "@payload.key", "emit": { "success": "WAITED", "failure": "WAITED" } }]] },
+                      { "from": "ready", "to": "ready", "event": "WAITED",
+                        "effects": [["emit", "ROW_FOUND", { "key": "@payload.key", "row": { "id": "x1" } }],
+                                    ["os/wait", 7, { "key": "send", "emit": { "failure": "SEND_FAILED" } }]] },
+                      { "from": "ready", "to": "ready", "event": "SEND_FAILED" }] } }],
+          "pages": [{ "name": "Sendy", "path": "", "protocol": "boot", "traits": [{ "ref": "SendyDriver" }] }] },
         { "name": "Notes",
           "entity": { "name": "Note", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "store": "Quick",
               "fields": [{ "name": "id", "type": "string" }] },
@@ -53,8 +74,15 @@ fn program() -> OrbitalSchema {
                   { "from": "idle", "to": "idle", "event": "SEEN", "effects": [["emit", "LOOKED", { "outcome": "seen" }]] },
                   { "from": "idle", "to": "idle", "event": "UNSEEN", "effects": [["emit", "LOOKED", { "outcome": ["str/concat", "unseen: ", "@payload.error"] }]] },
                   { "from": "idle", "to": "idle", "event": "QUICK", "effects": [["fetch", "Note", { "id": "q1", "emit": { "success": "QSEEN", "failure": "QUNSEEN" } }]] },
+                  { "from": "idle", "to": "idle", "event": "SLOW", "effects": [["fetch", "Slowpoke", { "id": "s1", "emit": { "success": "SEEN", "failure": "UNSEEN" } }]] },
+                  { "from": "idle", "to": "idle", "event": "SLOW_LIST", "effects": [["fetch", "Slowpoke", { "emit": { "success": "SEEN", "failure": "UNSEEN" } }]] },
+                  { "from": "idle", "to": "idle", "event": "SEND_READ", "effects": [["fetch", "Sent", { "id": "x1", "emit": { "success": "QSEEN", "failure": "QSEEN" } }]] },
                   { "from": "idle", "to": "idle", "event": "QSEEN" },
                   { "from": "idle", "to": "idle", "event": "QUNSEEN" }] } },
+            { "name": "Poller", "linkedEntity": "Job",
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [{ "key": "POLLED", "name": "POLLED" }],
+                  "transitions": [{ "from": "idle", "to": "idle", "event": "POLLED" }] },
+              "ticks": [{ "name": "poll", "interval": 15000, "runsInBackground": true, "effects": [["fetch", "Ticket", { "id": "t1", "emit": { "success": "POLLED", "failure": "POLLED" } }]] }] },
             { "name": "Beat", "linkedEntity": "Job",
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [], "transitions": [] },
               "ticks": [{ "name": "beat", "interval": 1000, "effects": [] }] }],
@@ -72,6 +100,27 @@ fn program() -> OrbitalSchema {
                       { "from": "ready", "to": "ready", "event": "WAIT_FAILED",
                         "effects": [["emit", "STORE_FAILED", { "key": "@payload.key", "message": "@payload.error" }]] }] } }],
           "pages": [{ "name": "Rows", "path": "", "protocol": "boot", "traits": [{ "ref": "RowsDriver" }] }] },
+        { "name": "Slow",
+          "entity": { "name": "SlowMirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [{ "name": "SlowDriver", "linkedEntity": "SlowMirror",
+              "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
+                  "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "WAITED", "name": "WAITED" }, { "key": "CLOSED", "name": "CLOSED" }, { "key": "ROW_LIST", "name": "ROW_LIST" }, { "key": "LISTED_WAIT", "name": "LISTED_WAIT" }, { "key": "POOLED", "name": "POOLED" }, { "key": "COUNTED", "name": "COUNTED" }],
+                  "transitions": [
+                      { "from": "ready", "to": "ready", "event": "ROW_READ",
+                        "effects": [["os/wait", 7, { "key": "@payload.key", "emit": { "success": "WAITED", "failure": "WAITED" } }]] },
+                      { "from": "ready", "to": "ready", "event": "WAITED",
+                        "effects": [["emit", "ROW_FOUND", { "key": "@payload.key", "row": { "id": "s1" } }],
+                                    ["os/wait", 7, { "key": "close", "emit": { "success": "CLOSED", "failure": "CLOSED" } }]] },
+                      { "from": "ready", "to": "ready", "event": "CLOSED" },
+                      { "from": "ready", "to": "ready", "event": "ROW_LIST",
+                        "effects": [["os/wait", 7, { "key": "@payload.key", "emit": { "success": "LISTED_WAIT", "failure": "LISTED_WAIT" } }]] },
+                      { "from": "ready", "to": "ready", "event": "LISTED_WAIT",
+                        "effects": [["emit", "ROWS_LISTED", { "key": "@payload.key", "rows": [] }],
+                                    ["kv/scan", "slow-pool", "", 4, { "emit": { "success": "COUNTED", "failure": "COUNTED" } }]] },
+                      { "from": "ready", "to": "ready", "event": "COUNTED",
+                        "effects": [["kv/put", "slow-pool", "s1", { "sock": 3 }, { "emit": { "success": "POOLED", "failure": "POOLED" } }]] },
+                      { "from": "ready", "to": "ready", "event": "POOLED" }] } }],
+          "pages": [{ "name": "Slow", "path": "", "protocol": "boot", "traits": [{ "ref": "SlowDriver" }] }] },
         { "name": "Quick",
           "entity": { "name": "QuickMirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
           "traits": [{ "name": "QuickDriver", "linkedEntity": "QuickMirror",
@@ -397,6 +446,90 @@ fn a_frame_exit_drops_its_record_and_its_deferred_asks_with_no_scan() {
             && table(&served, "retiredStoreAsks") == 0
             && served.kernel.pending_asks().is_empty()
             && served.kernel.program_turn().get_state("RowsDriver", Some(&frame(0))).is_none()
+    });
+}
+
+// A driver that answers and then still waits on the host (Postgres sends Terminate and closes, EXEC-QUEUE-10) is held by
+// the retired frame; when that last wait settles and the driver is back at rest, its instance and the frame go.
+#[test]
+fn a_driver_still_closing_after_its_answer_is_dropped_when_the_close_settles() {
+    let served = served();
+    let asker = desk_on_a_thread(&served, "tab-a", "SLOW");
+    let asked = deferred_for(&served, &frame(0));
+    complete_on_a_thread(&served, asked).join().unwrap();
+    assert_eq!(asker.recv_timeout(BOUND).expect("the asker ended"), Ok(Some("seen".to_string())));
+    until("control: the driver's close is open", || served.asked.lock().unwrap().iter().filter(|(_, site)| site.entity_id == frame(0)).count() == 2);
+    let close = served.asked.lock().unwrap().iter().filter(|(_, site)| site.entity_id == frame(0)).nth(1).cloned().unwrap();
+    complete_on_a_thread(&served, close).join().unwrap();
+    until("the closed driver's instance and its frame are gone", || {
+        table(&served, "storeAskFrames") == 0
+            && table(&served, "retiredStoreAsks") == 0
+            && served.kernel.program_turn().get_state("SlowDriver", Some(&frame(0))).is_none()
+    });
+}
+
+// The pooled end: a driver that answers and puts its session in a pool (Postgres poolMax > 0) is dropped once that put
+// lands and it is back at rest.
+#[test]
+fn a_driver_pooling_its_session_after_its_answer_is_dropped_when_the_put_lands() {
+    let served = served();
+    let asker = desk_on_a_thread(&served, "tab-a", "SLOW_LIST");
+    let asked = deferred_for(&served, &frame(0));
+    complete_on_a_thread(&served, asked).join().unwrap();
+    assert_eq!(asker.recv_timeout(BOUND).expect("the asker ended"), Ok(Some("seen".to_string())));
+    until("control: the driver put its session in the pool", || served.kernel.program_turn().get_state("SlowDriver", Some(&frame(0))).is_none() || table(&served, "storeAskFrames") == 0);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    until("the pooled driver's instance and its frame are gone", || {
+        table(&served, "storeAskFrames") == 0
+            && table(&served, "retiredStoreAsks") == 0
+            && served.kernel.program_turn().get_state("SlowDriver", Some(&frame(0))).is_none()
+    });
+}
+
+// A background tick's store ask (std-job-runner's poll every 15 s on the box) ends its frame like a viewer's: once the
+// tick's step has read the answer, the frame and the driver's instance go.
+#[test]
+fn a_store_ask_a_background_tick_makes_drops_its_frame_and_driver_once_answered() {
+    let served = served();
+    served.kernel.detached_turn().dispatch("Poller", None, "POLLED", Value::Null).expect("the poller is at rest in the program session");
+    let kernel = Arc::clone(&served.kernel);
+    let ticked = std::thread::spawn(move || match kernel.fire_due_tick("Poller", "poll", None).1 {
+        Some(reply) => reply.map(|_| ()).map_err(|e| e.to_string()),
+        None => Err("the tick was not sent".to_string()),
+    });
+    let asked = deferred_for(&served, &frame(0));
+    complete_on_a_thread(&served, asked).join().unwrap();
+    ticked.join().unwrap().expect("the tick ran");
+    until("the tick's frame and its driver's instance are gone", || {
+        table(&served, "storeAskFrames") == 0
+            && table(&served, "retiredStoreAsks") == 0
+            && served.kernel.program_turn().get_state("RowsDriver", Some(&frame(0))).is_none()
+    });
+}
+
+// A keyed ask that succeeds with only a failure route declared (std-row-store-postgres sends `{ key: "send" emit:
+// { failure: PG_IO_FAILED } }`) is over: no event comes, so the kernel ends it, and a retired frame's driver goes.
+#[test]
+fn a_keyed_ask_whose_success_has_no_route_ends_and_frees_the_retired_driver() {
+    let served = served();
+    let asked = std::thread::spawn({
+        let kernel = Arc::clone(&served.kernel);
+        move || {
+            let turn = kernel.host_turn(Some("tab-a"));
+            let start: DispatchStart = Box::new(|t| t.start_dispatch("Desk", None, "SEND_READ", Value::Null, None, None));
+            turn.post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait().map(|_| ()).map_err(|e| e.to_string())
+        }
+    });
+    let first = deferred_for(&served, &frame(0));
+    complete_on_a_thread(&served, first).join().unwrap();
+    asked.join().unwrap().expect("the asker ended");
+    until("control: the driver's send is open", || served.asked.lock().unwrap().iter().filter(|(_, site)| site.entity_id == frame(0)).count() == 2);
+    let send = served.asked.lock().unwrap().iter().filter(|(_, site)| site.entity_id == frame(0)).nth(1).cloned().unwrap();
+    complete_on_a_thread(&served, send).join().unwrap();
+    until("the driver whose send succeeded unrouted and its frame are gone", || {
+        table(&served, "storeAskFrames") == 0
+            && table(&served, "retiredStoreAsks") == 0
+            && served.kernel.program_turn().get_state("SendyDriver", Some(&frame(0))).is_none()
     });
 }
 
