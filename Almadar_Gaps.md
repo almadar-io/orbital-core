@@ -67,7 +67,19 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Evidence: finding.
   Validate-preventable: no.
 
-Next code: `G-ORBITAL-CORE-297`
+- **G-ORBITAL-CORE-297** [mechanical] — A program registered after the one that declares its store driver (a lazy page program, e.g. Friday chat in `lazy/ChatMessageOrbital.orb`) never read the driver`s declared `queryCapabilities`, so its entities sent no ensure: new stored fields (`channelPrivate`, `channelMemberIds`) were never added as columns and every ChatMessage create failed in Postgres (local box 2026-12-14). Fix in progress: `declare_store_capabilities` reads the driver from the registered program that holds it; test `exec_data::persist_effect_codes::a_later_programs_entity_bound_to_an_earlier_programs_driver_is_sent_its_declared_paths` + control. Open until the fix is committed and the box shows the columns.
+  Severity: critical.
+  Root cause: one-off.
+  Evidence: observed.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-298** [mechanical] — A browser kernel kept a lazy page record`s host-trait listens as left out of the client after that page`s program was registered, so a `[client]` step whose emit the page`s own server trait hears left twice: as a replay of the step (the host cascades into the listener) and as the listener`s leg. Project Friday chat stored every message twice (local box 2026-12-14, `ChatComposer.SEND` → `ChatMessagePersistor.DO_CREATE`). Fix in progress: registering a program drops `server_listens` naming its own orbitals; test `exec_dist::client_wildcard_server_listen::a_registered_lazy_pages_client_send_leaves_once_as_its_persistors_leg` (control `client_lazy_server_listen::g_cross_732_…`). Open until committed and the box stores one row per send.
+  Severity: critical.
+  Root cause: one-off.
+  Evidence: observed.
+  Validate-preventable: no.
+
+Next code: `G-ORBITAL-CORE-299`
 
 - **G-ORBITAL-CORE-290** [architectural] — A `program/dispatch` result lists every event the dispatched trait emitted, internal ones included, with no mark of which are its declared `-> external` outputs, so an agent tool loop that returns the result to a model hands it internal rows. Seen 2026-12-13 on KFlow's local box (P-078 eval e16): a social tool's answer carried other learners' KnowledgePeerSet rows with member ids and stored embeddings, and the companion quoted a member id. std-agent-tool-loop now returns only the keyed reply when one exists (golden `tool-loop-reply`), so keyed tools are safe; a tool with no keyed reply still returns the whole record. Fix (erlang/v20): the result marks external emits, the tool loop returns only those. Prevention: verifier (an agent tool answer holds a non-external event).
   Severity: critical.
