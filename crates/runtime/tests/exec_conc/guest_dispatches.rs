@@ -151,7 +151,8 @@ fn stepping_opener_of(program: OrbitalSchema, hosting: Option<Arc<dyn GuestHosti
                     { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
                     { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
                     { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] },
-                    { "from": "idle", "to": "idle", "event": "STEP", "effects": [["set", "@entity.got", ["kernel/step", "@entity.guest", "@payload.request"]]] }] } }] }]
+                    { "from": "idle", "to": "idle", "event": "STEP", "effects": [["set", "@entity.got", ["kernel/step", "@entity.guest", "@payload.request"]]] },
+                    { "from": "idle", "to": "idle", "event": "TELL", "effects": [["set", "@entity.told", ["program/dispatch", "Sender.SEND_TOUCH", { "key": "k" }, { "guest": "@entity.guest" }]]] }] } }] }]
     }))
     .unwrap();
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
@@ -406,4 +407,24 @@ fn a_hosted_guests_dry_steps_frame_and_restore_inside_their_own_messages() {
     let pair = |from: &str, to: &str| (from.to_string(), to.to_string());
     assert_eq!(ran, vec![pair("idle", "touched"), pair("touched", "again")]);
     assert_eq!(held_state(&guest), before, "a dry step left the trait moved");
+}
+
+fn blocked_in_place(kernel: &RuntimeKernel) -> u64 {
+    let tables = orbital_core_base::json_value::value_to_json(&kernel.tables_fact());
+    tables.as_array().unwrap().iter().find(|t| t["table"] == "blockedInPlaceWaits").map_or(0, |t| t["entries"].as_f64().unwrap() as u64)
+}
+
+// G-ORBITAL-CORE-369: an opener's unkeyed `program/dispatch` into its hosted guest, from a turn that parks, is a host ask the
+// turn parks on; no scheduler thread waits in place on the guest's reply, and the dispatch still answers.
+#[test]
+fn an_unkeyed_hosted_guest_dispatch_from_a_parking_turn_blocks_no_scheduler_thread() {
+    let (kernel, _sink, _handles) = served(walking_program());
+    let host = Arc::new(SteppingHost { kernel, ran: Default::default() });
+    let (opener, _guest) = stepping_opener_of(walking_program(), Some(Arc::new(SteppingHosting(host))));
+    let _ = opener.start_owners();
+    let before = blocked_in_place(&opener);
+    opener.program_turn().dispatch("Opener", None, "TELL", Value::Null).expect("the opener's dispatch into its guest ended");
+    let entity = serde_json::to_value(&opener.program_turn().snapshot_trait("Opener", None).entity).unwrap();
+    assert!(!entity["told"].is_null(), "the guest's answer never reached the opener: {entity}");
+    assert_eq!(blocked_in_place(&opener), before, "a scheduler thread waited in place on the guest's reply");
 }
