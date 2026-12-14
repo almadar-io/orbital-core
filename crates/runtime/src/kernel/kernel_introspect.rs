@@ -65,6 +65,9 @@ impl std::fmt::Debug for KernelState {
 pub(super) struct StepKernel {
     state: Arc<KernelState>,
     scratch: Arc<super::run_scratch::RunScratch>,
+    /// The asking step's port: a hosted guest's step is a host ask through it, which a scheduler turn parks on
+    /// (G-ORBITAL-SHELL-RUST-090).
+    asking: Option<crate::resumable::IoPort>,
 }
 
 impl std::fmt::Debug for StepKernel {
@@ -202,15 +205,25 @@ impl KernelIntrospect for StepKernel {
     }
 
     fn step(&self, guest: &Value, request: &Value) -> Result<Value, String> {
-        Ok(self.stepped(guest, request, false).unwrap_or_else(|failure| refused_step(request, failure)))
+        let prepared = match self.prepared(guest, request, false) {
+            Ok(prepared) => prepared,
+            Err(failure) => return Ok(refused_step(request, failure)),
+        };
+        let Some(io) = self.asking.as_ref().filter(|_| prepared.hosted) else {
+            return Ok((prepared.run)().unwrap_or_else(|failure| refused_step(request, failure)));
+        };
+        let run = prepared.run;
+        let work = crate::resumable::GuestWorkOnce::of(Box::new(move || {
+            run().map_err(|failure| crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Invalid, failure))
+        }));
+        Ok(match io.guest_work_at("kernel/step", work, vec![guest.clone(), request.clone()], None, None) {
+            Ok(answer) => answer.unwrap_or(Value::Null),
+            Err(failure) => refused_step(request, failure.message),
+        })
     }
 }
 
 impl StepKernel {
-    fn stepped(&self, guest: &Value, request: &Value, committing: bool) -> Result<Value, String> {
-        (self.prepared(guest, request, committing)?.run)()
-    }
-
     /// A step read and checked in the asking step, where its grant and position are, ready to run where it is or, for a
     /// guest's commit, wherever the host runs it.
     fn prepared(&self, guest: &Value, request: &Value, committing: bool) -> Result<PreparedStep, String> {
@@ -369,6 +382,7 @@ impl StepKernel {
         };
         drop(entered);
         let kernel = step_kernel;
+        let hosted_guest = step_host.is_some() && !stepping_self;
         let host = step_host;
         let in_leg_host = host.clone();
         let held = held_run.clone();
@@ -419,7 +433,7 @@ impl StepKernel {
             }
             .map_err(|error| format!("{op}: {error}"))
         };
-        Ok(PreparedStep { guest: committing && !stepping_self, run: Box::new(run) })
+        Ok(PreparedStep { guest: committing && !stepping_self, hosted: hosted_guest, run: Box::new(run) })
     }
 }
 
@@ -428,6 +442,8 @@ pub(super) struct PreparedStep {
     /// A commit into an opened guest: its run may wait on the guest's own owners, so a keyed, routed call is handed to
     /// the host to run off the asking dispatch (G-ORBITAL-CORE-371).
     guest: bool,
+    /// A step of a guest its host runs: its run waits on the host's reply.
+    hosted: bool,
     run: Box<dyn FnOnce() -> Result<Value, String> + Send>,
 }
 
@@ -1114,11 +1130,16 @@ fn moved(queue: VecDeque<CascadeItem>, event: &str, front: bool) -> VecDeque<Cas
 impl crate::kernel::Turn<'_> {
     /// What this turn's pure `kernel/*` reads see: the shared kernel state over its own run's scratch.
     pub(super) fn step_kernel(&self) -> StepKernel {
-        StepKernel { state: Arc::clone(&self.introspect), scratch: self.scratch() }
+        StepKernel { state: Arc::clone(&self.introspect), scratch: self.scratch(), asking: None }
+    }
+
+    /// [`Self::step_kernel`] as a step's `kernel/*` operators read it: it asks through the step's own port.
+    pub(super) fn step_kernel_asking(&self) -> StepKernel {
+        StepKernel { asking: Some(self.step_io()), ..self.step_kernel() }
     }
 
     pub(super) fn kernel_introspect(&self) -> Arc<dyn KernelIntrospect> {
-        Arc::new(self.step_kernel())
+        Arc::new(self.step_kernel_asking())
     }
 }
 

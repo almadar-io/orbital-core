@@ -2911,8 +2911,8 @@ impl crate::kernel::Turn<'_> {
 
     /// `program/dispatch address payload { guest }`: dispatch the addressed event into the guest as its client would. The
     /// key decides the lane (EXEC-CONC-0a): unkeyed, it runs in the asking dispatch and answers what it moved, painted and
-    /// emitted (in this kernel for a guest without grants, through the host for one with them; a hosted guest's from a
-    /// turn that parks is a host ask the turn parks on, answered the same); keyed, the host runs it
+    /// emitted (in this kernel for a guest without grants, through the host for one with them; a hosted
+    /// guest's is a host ask a scheduler turn parks on, answered the same); keyed, the host runs it
     /// on the guest's own lane and the answer arrives as the call site's completion event.
     pub(super) fn dispatch_guest(
         &self,
@@ -3147,7 +3147,7 @@ impl crate::kernel::Turn<'_> {
                 "program/dispatch: session names the client session an unkeyed dispatch into a guest with no host runs in",
             ));
         }
-        let parks = !keyed && session.host.is_some() && viewer.is_none() && leg.is_none() && self.parks_here();
+        let parks = !keyed && session.host.is_some() && viewer.is_none() && leg.is_none();
         if keyed || parks || session.grants.is_some() {
             if keyed {
                 self.may_spawn_guest("program/dispatch")?;
