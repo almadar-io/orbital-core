@@ -128,9 +128,31 @@ fn orbital_forwards_folded(schema: &OrbitalSchema) -> Option<OrbitalSchema> {
     use orbital_core_base::schema::types::{TraitDefinition, TraitReference};
     use orbital_core_base::schema::SExpression;
     fn forwarded(outer: &IndexMap<String, ConfigField>, d: &SExpression) -> Option<SExpression> {
-        let SExpression::String(s) = d else { return None };
-        let value = outer.get(s.strip_prefix("@config.")?)?.default.clone()?;
-        (!matches!(&value, SExpression::String(v) if v.starts_with('@'))).then_some(value)
+        match d {
+            SExpression::String(s) => {
+                let value = outer.get(s.strip_prefix("@config.")?)?.default.clone()?;
+                (!matches!(&value, SExpression::String(v) if v.starts_with('@'))).then_some(value)
+            }
+            SExpression::Array(items) => {
+                let mut out: Option<Vec<SExpression>> = None;
+                for (i, item) in items.iter().enumerate() {
+                    if let Some(changed) = forwarded(outer, item) {
+                        out.get_or_insert_with(|| items.iter().cloned().collect())[i] = changed;
+                    }
+                }
+                out.map(|items| SExpression::Array(items.into()))
+            }
+            SExpression::Object(fields) => {
+                let mut out: Option<orbital_core_base::schema::sexpr::SObject> = None;
+                for (key, value) in fields.iter() {
+                    if let Some(changed) = forwarded(outer, value) {
+                        out.get_or_insert_with(|| (**fields).clone()).insert(key.clone(), changed);
+                    }
+                }
+                out.map(|fields| SExpression::Object(fields.into()))
+            }
+            _ => None,
+        }
     }
     fn forwards(outer: &IndexMap<String, ConfigField>, td: &TraitDefinition) -> bool {
         td.config.iter().flatten().any(|(_, f)| f.default.as_ref().and_then(|d| forwarded(outer, d)).is_some())

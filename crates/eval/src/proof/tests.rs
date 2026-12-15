@@ -2066,3 +2066,21 @@ fn a_trait_knob_forwarding_its_orbitals_knob_is_judged_at_the_orbitals_declared_
     std::sync::Arc::make_mut(td).config = Some(knobs);
     assert_eq!(only(&schema), Verdict::Proved);
 }
+
+#[test]
+fn a_trait_knob_literal_holding_an_orbital_knob_forward_is_judged_at_the_orbitals_declared_value() {
+    use orbital_core_base::schema::types::ConfigField;
+    let t = json!([{ "from": "open", "to": "paid", "event": "PAY" }]);
+    let holds = json!(["array/every", "@config.tools", ["fn", "t", ["validate/pattern", ["object/get", "@t", "name"], "^[a-z]+$"]]]);
+    let mut schema = program(t, J::Null, state_holds("paid", holds));
+    let outer: orbital_core_base::collections::IndexMap<String, ConfigField> =
+        from_json_value(&json!({ "roles": { "type": "array", "default": [] } })).unwrap();
+    schema.orbitals[0].config = Some(outer);
+    let TraitReference::Inline(td) = &mut schema.orbitals[0].traits[0] else {
+        panic!()
+    };
+    let knobs: orbital_core_base::collections::IndexMap<String, ConfigField> =
+        from_json_value(&json!({ "tools": { "type": "array", "default": [{ "name": "search", "roles": "@config.roles" }] } })).unwrap();
+    std::sync::Arc::make_mut(td).config = Some(knobs);
+    assert_eq!(only(&schema), Verdict::Proved);
+}
