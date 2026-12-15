@@ -671,6 +671,15 @@ pub struct Lambda {
     pub body: Arc<SExpression>,
 }
 
+/// A record written into a `$def` document with its marker-spelled keys escaped (G-ORBITAL-CORE-378).
+struct EscapedKeys<'a>(&'a ValueMap);
+
+impl Serialize for EscapedKeys<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().map(|(k, v)| (crate::def_refs::escape_key(k), v)))
+    }
+}
+
 // Custom Serialize implementation that handles Lambda by converting to SExpression
 impl Serialize for Value {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
@@ -696,7 +705,12 @@ impl Serialize for Value {
             Value::Object(obj) => match crate::held_values::write(self, serializer) {
                 crate::held_values::Held::Done(out) => out,
                 crate::held_values::Held::Inline(serializer) => {
-                    crate::def_refs::write_node(Shared::as_ptr(obj) as usize, Shared::is_shared(obj) && !obj.is_empty(), serializer, &**obj)
+                    let (at, shared) = (Shared::as_ptr(obj) as usize, Shared::is_shared(obj) && !obj.is_empty());
+                    if crate::def_refs::writing_defs() && obj.keys().any(|k| crate::def_refs::is_marker_key(k)) {
+                        crate::def_refs::write_node(at, shared, serializer, &EscapedKeys(obj))
+                    } else {
+                        crate::def_refs::write_node(at, shared, serializer, &**obj)
+                    }
                 }
             },
             Value::Sealed(sealed) => sealed.fields.serialize(serializer),
@@ -807,9 +821,14 @@ impl<'de> serde::de::Visitor<'de> for ValueVisitor {
                 Some(key) => Err(serde::de::Error::custom(format!("`$def` {id} carries `{key}`, not `value`"))),
             };
         }
-        object.insert(crate::intern::shared_owned(first), map.next_value::<Value>()?);
+        let reading = crate::def_refs::reading();
+        let named = |key: String| match reading && crate::def_refs::unescape_key(&key).len() < key.len() {
+            true => key[1..].to_owned(),
+            false => key,
+        };
+        object.insert(crate::intern::shared_owned(named(first)), map.next_value::<Value>()?);
         while let Some((key, value)) = map.next_entry::<String, Value>()? {
-            object.insert(crate::intern::shared_owned(key), value);
+            object.insert(crate::intern::shared_owned(named(key)), value);
         }
         Ok(crate::intern::value_record(object))
     }

@@ -158,7 +158,7 @@ pub fn blob_json(bytes: &[u8]) -> Result<serde_json::Value, String> {
                 }
                 None => fields
                     .iter()
-                    .map(|(k, v)| expand(v, defined, done, open).map(|v| (k.clone(), v)))
+                    .map(|(k, v)| expand(v, defined, done, open).map(|v| (crate::def_refs::unescape_key(k).to_owned(), v)))
                     .collect::<Result<serde_json::Map<_, _>, _>>()
                     .map(Json::Object),
             },

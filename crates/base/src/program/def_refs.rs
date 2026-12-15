@@ -9,6 +9,35 @@ use std::collections::HashMap;
 /// Key of a repeated-subtree leaf.
 pub const DEF_MARKER: &str = "$def";
 
+/// Whether `key` would be read as [`DEF_MARKER`] in a `$def` document: the marker or one already escaped (`$$def`, …).
+/// A value's own such key is written with one more `$` and read back with one less (G-ORBITAL-CORE-378).
+pub fn is_marker_key(key: &str) -> bool {
+    key.strip_suffix("def").is_some_and(|dollars| !dollars.is_empty() && dollars.bytes().all(|b| b == b'$'))
+}
+
+/// `key` as a `$def` document writes it.
+pub fn escape_key(key: &str) -> std::borrow::Cow<'_, str> {
+    if is_marker_key(key) {
+        std::borrow::Cow::Owned(format!("${key}"))
+    } else {
+        std::borrow::Cow::Borrowed(key)
+    }
+}
+
+/// `key` as a `$def` document reads it back.
+pub fn unescape_key(key: &str) -> &str {
+    if key.starts_with("$$") && is_marker_key(key) {
+        &key[1..]
+    } else {
+        key
+    }
+}
+
+/// Whether a `$def` document is being written, so a value's own marker-spelled key is escaped.
+pub(crate) fn writing_defs() -> bool {
+    WRITING.with(|w| w.borrow().is_some())
+}
+
 struct WriteScope {
     ids: HashMap<usize, u64>,
     next: u64,
@@ -342,6 +371,51 @@ mod tests {
         assert!(!written.contains(DEF_MARKER), "{written}");
         let repeated = String::from_utf8(write_with_repeats(&held, |v| serde_json::to_vec(v)).unwrap()).unwrap();
         assert_eq!(repeated.matches("Ledger").count(), 1, "control: an answer writes it once: {repeated}");
+    }
+
+    fn marker_keyed() -> crate::value::Value {
+        use crate::value::{Value, ValueMap};
+        let mut inner = ValueMap::default();
+        inner.insert("$def".to_owned().into(), Value::Int(3));
+        inner.insert("$$def".to_owned().into(), Value::Int(4));
+        let inner = Value::object(inner);
+        let mut outer = ValueMap::default();
+        outer.insert("a".to_owned().into(), inner.clone());
+        outer.insert("b".to_owned().into(), inner);
+        Value::object(outer)
+    }
+
+    #[test]
+    fn g_orbital_core_378_an_answer_holding_a_marker_keyed_record_reads_back_as_itself() {
+        let value = marker_keyed();
+        let text = crate::json_value::js_json_bytes_with_repeats(&value);
+        let back: crate::value::Value = crate::json_value::program_from_json(&text).unwrap();
+        assert_eq!(back, value, "{}", String::from_utf8_lossy(&text));
+        let blob = crate::json_value::value_json_string_with_defs(&value);
+        assert_eq!(crate::blobs::blob_json(blob.as_bytes()).unwrap(), serde_json::json!({ "a": { "$def": 3, "$$def": 4 }, "b": { "$def": 3, "$$def": 4 } }));
+    }
+
+    #[test]
+    fn g_orbital_core_378_an_expression_holding_a_marker_keyed_record_round_trips() {
+        let tree: SExpression = from_json_value(&serde_json::json!(["set", "@entity.v", { "$$def": 3 }])).unwrap();
+        let SExpression::Array(items) = &tree else { panic!("a list") };
+        let SExpression::Object(fields) = &items[2] else { panic!("a record") };
+        assert!(fields.keys().any(|k| k.as_str() == "$def"), "read back with its own spelling");
+        for written in [serde_json::to_vec(&tree).unwrap(), to_vec_with_defs(&tree).unwrap()] {
+            let back: SExpression = from_json_slice(&written).unwrap();
+            assert_eq!(back, tree, "{}", String::from_utf8_lossy(&written));
+        }
+    }
+
+    #[test]
+    fn control_a_key_that_only_resembles_the_marker_is_written_as_is() {
+        for key in ["define", "$defs", "x$def", "def", "$"] {
+            assert!(!is_marker_key(key), "{key}");
+            assert_eq!(escape_key(key), key);
+            assert_eq!(unescape_key(key), key);
+        }
+        assert_eq!(escape_key("$def"), "$$def");
+        assert_eq!(unescape_key("$$$def"), "$$def");
     }
 
     #[test]

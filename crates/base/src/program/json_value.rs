@@ -113,13 +113,14 @@ fn with_defs_where(value: &Value, pays: impl Fn(u32, usize) -> bool) -> String {
     let mut seen = std::collections::HashMap::new();
     count_nodes(value, &mut seen);
     let repeated: std::collections::HashSet<usize> = seen.into_iter().filter(|(_, (n, size))| *n > 1 && pays(*n, *size)).map(|(at, _)| at).collect();
-    let mut defs = (!repeated.is_empty()).then(|| Defs { repeated, ids: std::collections::HashMap::new() });
+    let mut defs = Some(Defs { repeated, ids: std::collections::HashMap::new() });
     let mut out = String::new();
     write_value_json(value, None, 0, &mut defs, &mut out);
     out
 }
 
 /// The non-empty lists and records written more than once, and the `$def` id each took when first written.
+#[derive(Default)]
 struct Defs {
     repeated: std::collections::HashSet<usize>,
     ids: std::collections::HashMap<usize, usize>,
@@ -188,7 +189,7 @@ fn write_node_json(value: &Value, indent: Option<&str>, depth: usize, defs: &mut
         }
     };
     match value {
-        Value::Sealed(sealed) => write_value_json(&Value::object(sealed.fields().clone()), indent, depth, &mut None, out),
+        Value::Sealed(sealed) => write_value_json(&Value::object(sealed.fields().clone()), indent, depth, &mut defs.as_ref().map(|_| Defs::default()), out),
         Value::Null | Value::Lambda(_) => out.push_str("null"),
         Value::Blob(blob) => {
             out.push_str("{\"");
@@ -231,7 +232,8 @@ fn write_node_json(value: &Value, indent: Option<&str>, depth: usize, defs: &mut
                     out.push(',');
                 }
                 newline(out, depth + 1);
-                out.push_str(&serde_json::to_string(key.as_str()).expect("a string always writes"));
+                let key = if defs.is_some() { crate::def_refs::escape_key(key.as_str()) } else { std::borrow::Cow::Borrowed(key.as_str()) };
+                out.push_str(&serde_json::to_string(key.as_ref()).expect("a string always writes"));
                 out.push_str(if indent.is_some() { ": " } else { ":" });
                 write_value_json(item, indent, depth + 1, defs, out);
             }
@@ -464,10 +466,9 @@ pub fn from_deep_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T,
     })
 }
 
-/// Whether `bytes` holds an object key `$def` (`def_refs`), read by the same scan as the depth: a value that only
+/// Whether `bytes` holds an object key `$def` or an escaped one (`$$def`, `def_refs`), read by the same scan as the depth: a value that only
 /// spells the marker is text.
 pub fn holds_def_key(bytes: &[u8]) -> bool {
-    let marker = crate::def_refs::DEF_MARKER.as_bytes();
     let (mut in_string, mut escaped, mut start, mut pending) = (false, false, 0usize, false);
     for (at, &b) in bytes.iter().enumerate() {
         if in_string {
@@ -476,7 +477,7 @@ pub fn holds_def_key(bytes: &[u8]) -> bool {
                 (false, b'\\') => escaped = true,
                 (false, b'"') => {
                     in_string = false;
-                    pending = &bytes[start..at] == marker;
+                    pending = std::str::from_utf8(&bytes[start..at]).is_ok_and(crate::def_refs::is_marker_key);
                 }
                 _ => {}
             }

@@ -84,7 +84,7 @@ impl Serialize for SExpression {
             fn serialize<S2: serde::Serializer>(&self, serializer: S2) -> Result<S2::Ok, S2::Error> {
                 match self.0 {
                     SExpression::Array(items) => serializer.collect_seq(items.iter()),
-                    SExpression::Object(fields) => serializer.collect_map(fields.iter().map(|(k, v)| (k.as_str(), v))),
+                    SExpression::Object(fields) => serializer.collect_map(fields.iter().map(|(k, v)| (crate::def_refs::escape_key(k.as_str()), v))),
                     other => other.serialize(serializer),
                 }
             }
@@ -120,6 +120,14 @@ impl Serialize for SExpression {
 impl<'de> Deserialize<'de> for SExpression {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         crate::intern::scope(|| deserializer.deserialize_any(SExpressionVisitor))
+    }
+}
+
+/// A key as the program reader gives it back: an escaped marker key loses one `$` (G-ORBITAL-CORE-378).
+fn unescaped(key: crate::value::Shared<String>) -> crate::value::Shared<String> {
+    match crate::def_refs::unescape_key(&key).len() < key.len() {
+        true => crate::intern::shared(&key[1..]),
+        false => key,
     }
 }
 
@@ -217,9 +225,9 @@ impl<'de> serde::de::Visitor<'de> for SExpressionVisitor {
                 Some(key) => Err(A::Error::custom(format!("`$def` {id} carries `{}`, not `value`", key.0.as_str()))),
             };
         }
-        object.insert(first.0, map.next_value::<SExpression>()?);
+        object.insert(unescaped(first.0), map.next_value::<SExpression>()?);
         while let Some((key, value)) = map.next_entry::<InternedKey, SExpression>()? {
-            object.insert(key.0, value);
+            object.insert(unescaped(key.0), value);
         }
         object.shrink_to_fit();
         Ok(crate::intern::record(object))
