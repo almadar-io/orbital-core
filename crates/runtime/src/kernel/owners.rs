@@ -504,7 +504,7 @@ enum Restarted {
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 fn over_intensity(crashes: &mut VecDeque<std::time::Instant>) -> bool {
     use crate::os_host::supervise::{MAX_RESTARTS, RESTART_WINDOW};
-    let now = std::time::Instant::now();
+    let now = orbital_core_base::time_util::instant_now();
     crashes.push_back(now);
     while crashes.front().is_some_and(|at| now.duration_since(*at) > RESTART_WINDOW) {
         crashes.pop_front();

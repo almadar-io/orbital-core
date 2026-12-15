@@ -728,7 +728,7 @@ fn lazy_chat_send_legs() -> Vec<(String, Option<String>)> {
     }))
     .unwrap();
     let chat: OrbitalSchema = from_json_value(&json!({
-        "name": "App", "typeContractVersion": 1,
+        "name": "Chat", "typeContractVersion": 1,
         "orbitals": [{ "name": "Chat",
             "entity": { "name": "Message", "persistence": "persistent", "collection": "messages",
                 "fields": [{ "name": "id", "type": "string" }, { "name": "content", "type": "string" }] },

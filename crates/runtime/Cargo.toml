@@ -76,6 +76,7 @@ ts-export = ["std", "dep:ts-rs", "orbital-core-base/ts-export", "orbital-core-ev
 
 [dev-dependencies]
 tempfile = "3.10"
+trybuild = "1.0"
 syn = { version = "2", features = ["full"] }
 quote = "1"
 orbital-core = { path = "../..", features = ["native"] }

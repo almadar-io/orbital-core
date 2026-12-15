@@ -296,7 +296,7 @@ impl ClientCore {
             awaiting: Vec::new(),
             next_await_token: 0,
             awaiting_motion: None,
-            ticks_started: web_time::Instant::now(),
+            ticks_started: orbital_core_base::time_util::instant_now(),
             on_screen_reported: HashMap::new(),
         };
         match driver {
@@ -652,7 +652,7 @@ impl ClientCore {
         if awaiting.is_empty() {
             return;
         }
-        if let Some(token) = self.begin_awaiting(awaiting, web_time::Instant::now()) {
+        if let Some(token) = self.begin_awaiting(awaiting, orbital_core_base::time_util::instant_now()) {
             self.awaiting_by_input.entry(input).or_default().push(token);
         }
     }

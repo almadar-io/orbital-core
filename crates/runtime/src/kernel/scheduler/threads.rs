@@ -7,7 +7,7 @@ use orbital_core_base::sync::{Condvar, Mutex};
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// A runnable on a queue or in a run-next slot, with its rank, arrival and when it was put there (the pick rule.s keys).
 type Queued = super::pick::Queued<Ready>;
@@ -289,6 +289,7 @@ impl Schedulers {
         let name = format!("{}-{id}", self.name);
         let supervised = name.clone();
         let schedulers = Arc::clone(self);
+        #[allow(clippy::disallowed_methods)] // the scheduler's own threads (EXEC-CONC-0)
         let spawned = std::thread::Builder::new().name(name).spawn(move || {
             let runs = Arc::clone(&schedulers);
             let ended = supervise::supervise(&supervised, move || runs.run(id, slot), || schedulers.ended(id, slot, Supervised::GaveUp));
@@ -451,8 +452,8 @@ impl Schedulers {
     }
 
     fn spin(&self) {
-        let until = Instant::now() + SPIN_BEFORE_SLEEP;
-        while self.queued.load(Ordering::Acquire) == 0 && Instant::now() < until {
+        let until = orbital_core_base::time_util::instant_now() + SPIN_BEFORE_SLEEP;
+        while self.queued.load(Ordering::Acquire) == 0 && orbital_core_base::time_util::instant_now() < until {
             std::hint::spin_loop();
         }
     }
@@ -616,8 +617,8 @@ impl Schedulers {
             }
             slot.signal();
         }
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while self.live.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while self.live.load(Ordering::Acquire) > 0 && std::time::Instant::now() < deadline {
             self.left.wait_for(&mut control, Duration::from_millis(50));
         }
     }

@@ -70,6 +70,7 @@ impl StreamPump {
         });
         let running = Arc::clone(&pump);
         let heard_by = Arc::clone(&pump);
+        #[allow(clippy::disallowed_methods)] // the stream pump: host reads, never a kernel step
         if let Err(error) = supervise::spawn(name, move || running.run(), move || heard_by.give_up()) {
             tracing::error!(%error, "the stream pump could not start");
         }
@@ -120,7 +121,7 @@ impl StreamPump {
             if self.crash_rounds.fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
                 panic!("an injected pump crash");
             }
-            let now = Instant::now();
+            let now = orbital_core_base::time_util::instant_now();
             let epoch = pump.epoch;
             pump.streams.retain(|stream| !stream.done);
             let mut next = now + WAIT_AT_MOST;
@@ -145,7 +146,7 @@ impl StreamPump {
                 }
             }
             pump.signalled = false;
-            let wait = next.saturating_duration_since(Instant::now());
+            let wait = next.saturating_duration_since(orbital_core_base::time_util::instant_now());
             let (woken, _) = self.signal.wait_timeout_while(pump, wait, |p| !p.signalled).unwrap_or_else(std::sync::PoisonError::into_inner);
             pump = woken;
         }
@@ -156,7 +157,7 @@ impl StreamPump {
         if let Some(stream) = pump.streams.iter_mut().find(|s| s.id == id) {
             stream.busy = false;
             match outcome {
-                Some(after) => stream.due = Instant::now() + after,
+                Some(after) => stream.due = orbital_core_base::time_util::instant_now() + after,
                 None => stream.done = true,
             }
         }
@@ -176,7 +177,7 @@ impl StreamPump {
         let mut pump = self.lock();
         if let Some(stream) = pump.streams.iter_mut().find(|s| s.id == id) {
             stream.awaiting = false;
-            stream.due = Instant::now();
+            stream.due = orbital_core_base::time_util::instant_now();
         }
         pump.signalled = true;
         self.signal.notify_one();
@@ -252,7 +253,7 @@ fn open_on(pump: &StreamPump, completions: &Arc<Completions>, key: &str, lease: 
         lease,
         site: site.clone(),
         source: Arc::new(Mutex::new(Some(source))),
-        due: Instant::now(),
+        due: orbital_core_base::time_util::instant_now(),
         woken_at: 0,
         busy: false,
         awaiting: false,

@@ -237,7 +237,7 @@ impl<T> CallSlot<T> {
         {
             let mut state = self.state.lock();
                 while !state.filled {
-                let now = std::time::Instant::now();
+                let now = orbital_core_base::time_util::instant_now();
                 if now >= deadline {
                     break;
                 }
@@ -266,14 +266,14 @@ impl<T> CallSlot<T> {
     /// As [`Self::wait`], ending the call with [`Down::Timeout`] once `timeout` has passed with no reply.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn wait_for(&self, timeout: std::time::Duration) -> Result<T, Down> {
-        let deadline = std::time::Instant::now() + timeout;
+        let deadline = orbital_core_base::time_util::instant_now() + timeout;
         {
             let mut state = self.state.lock();
                 loop {
                 if let Some(reply) = state.reply.take() {
                     return reply;
                 }
-                let now = std::time::Instant::now();
+                let now = orbital_core_base::time_util::instant_now();
                 if now >= deadline {
                     break;
                 }

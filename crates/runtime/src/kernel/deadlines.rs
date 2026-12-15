@@ -78,13 +78,13 @@ impl HostWake {
     /// Block this host thread until a ring after `seen` or until `within` has passed (`None`: until a ring). A scheduler
     /// thread never sleeps here.
     pub fn sleep(&self, seen: u64, within: Option<std::time::Duration>) {
-        let until = within.map(|within| std::time::Instant::now() + within);
+        let until = within.map(|within| orbital_core_base::time_util::instant_now() + within);
         let mut generation = self.generation.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         while *generation == seen {
             generation = match until {
                 None => self.changed.wait(generation).unwrap_or_else(|poisoned| poisoned.into_inner()),
                 Some(until) => {
-                    let left = until.saturating_duration_since(std::time::Instant::now());
+                    let left = until.saturating_duration_since(orbital_core_base::time_util::instant_now());
                     if left.is_zero() {
                         return;
                     }

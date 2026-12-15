@@ -80,7 +80,7 @@ pub fn supervise(name: &str, mut body: impl FnMut() -> Exit, on_give_up: impl Fn
             Ok(Exit::Failed(why)) => why,
             Err(panic) => panic_message(panic.as_ref()),
         };
-        let now = Instant::now();
+        let now = orbital_core_base::time_util::instant_now();
         crashes.push_back(now);
         while crashes.front().is_some_and(|at| now.duration_since(*at) > RESTART_WINDOW) {
             crashes.pop_front();
@@ -110,6 +110,7 @@ pub fn supervise(name: &str, mut body: impl FnMut() -> Exit, on_give_up: impl Fn
 }
 
 /// Spawn a thread named `name` that runs `body` under [`supervise`], `on_give_up` telling its dependents.
+#[allow(clippy::disallowed_methods)] // every caller is itself allowed by name
 pub fn spawn(name: String, body: impl FnMut() -> Exit + Send + 'static, on_give_up: impl FnOnce() + Send + 'static) -> std::io::Result<std::thread::JoinHandle<Supervised>> {
     std::thread::Builder::new().name(name.clone()).spawn(move || supervise(&name, body, on_give_up))
 }

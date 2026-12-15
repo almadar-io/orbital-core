@@ -186,6 +186,7 @@ pub fn answer_batch(
     answer: &(dyn Fn(&IoRequest) -> IoAnswer + Sync),
 ) -> Vec<IoReply> {
     let dispatch_id = crate::dispatch_trace::answer_dispatch_id();
+    #[allow(clippy::disallowed_methods)] // host answers to keyed call-service asks overlap (EXEC-QUEUE-8); no kernel step runs here
     std::thread::scope(|scope| {
         let overlapped: Vec<_> = requests
             .iter()
@@ -207,7 +208,7 @@ pub fn answer_batch(
                         handle.join().unwrap_or_else(|_| IoAnswer::Service(Err("the call-service answerer panicked".to_string())))
                     }
                     None => {
-                        let started = std::time::Instant::now();
+                        let started = orbital_core_base::time_util::instant_now();
                         let answered = answer(&p.request);
                         tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, request = ?std::mem::discriminant(&p.request), ms = started.elapsed().as_millis() as u64, deferred = matches!(answered, IoAnswer::ServiceDeferred), "host ask answered");
                         answered

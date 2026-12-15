@@ -682,6 +682,7 @@ mod native {
     pub(super) fn uptime_seconds(op: OsOp) -> Result<f64, OsError> {
         let mut boot: libc::timeval = unsafe { std::mem::zeroed() };
         sysctl_into(op, "kern.boottime", &mut boot)?;
+        #[allow(clippy::disallowed_methods)] // native-only: uptime is the OS wall clock against the OS boot time
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|e| err(op, OsErrorKind::Io, e))?

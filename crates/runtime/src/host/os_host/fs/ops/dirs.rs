@@ -244,6 +244,7 @@ impl<'a> Cx<'a> {
         let at = self.locate(&base, FsMode::Create, true)?;
         for _ in 0..64 {
             let seq = TEMP_SEQ.fetch_add(1, Ordering::SeqCst);
+            #[allow(clippy::disallowed_methods)] // native-only: a temp name seeds from the OS wall clock, never an installed test clock
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos() as u64)

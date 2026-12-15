@@ -40,11 +40,12 @@ impl Clock {
         let mut table = self.table.lock();
         let id = table.next;
         table.next += 1;
-        table.due.push(Reverse((Instant::now() + delay, id)));
+        table.due.push(Reverse((orbital_core_base::time_util::instant_now() + delay, id)));
         table.jobs.insert(id, Box::new(job));
         if !table.started {
             table.started = true;
             let clock = Arc::clone(self);
+            #[allow(clippy::disallowed_methods)] // the scheduler's clock thread (EXEC-CONC-0)
             if let Err(error) = supervise::spawn("orb-clock".to_string(), move || clock.keep(), supervise::host_unhealthy) {
                 table.started = false;
                 tracing::error!(%error, "the kernel clock could not start");
@@ -63,7 +64,7 @@ impl Clock {
             let due = {
                 let mut table = self.table.lock();
                 loop {
-                    let now = Instant::now();
+                    let now = orbital_core_base::time_util::instant_now();
                     match table.due.peek().map(|Reverse((at, id))| (*at, *id)) {
                         Some((at, id)) if at <= now => {
                             table.due.pop();

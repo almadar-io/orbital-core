@@ -29,6 +29,19 @@ pub fn monotonic_ns() -> u64 {
     u64::try_from(origin.elapsed().as_nanos()).expect("a process runs fewer than 584 years")
 }
 
+/// A reading of the monotonic clock: `std`'s on native, `web_time`'s on wasm32, where `std::time::Instant::now` traps.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+pub type Instant = std::time::Instant;
+#[cfg(target_arch = "wasm32")]
+pub type Instant = web_time::Instant;
+
+/// The one read of [`Instant`] kernel code makes; the core crates' clippy configs refuse every other (G-ORBITAL-CORE-311).
+#[cfg(any(feature = "std", target_arch = "wasm32"))]
+#[allow(clippy::disallowed_methods)]
+pub fn instant_now() -> Instant {
+    Instant::now()
+}
+
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 pub fn install_clock(clock: fn() -> i64) {
     assert!(INSTALLED_CLOCK.set(clock).is_ok(), "the clock is installed once");

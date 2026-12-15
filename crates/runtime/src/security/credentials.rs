@@ -364,7 +364,7 @@ impl SecretSource for Credentials {
                 .lock()
                 .map_err(|_| "credential cache lock poisoned")?;
             if let Some((value, expires_at)) = minted.get(name) {
-                if *expires_at > Instant::now() {
+                if *expires_at > orbital_core_base::time_util::instant_now() {
                     return Ok(Some(value.clone()));
                 }
                 minted.remove(name);
@@ -387,7 +387,7 @@ impl SecretSource for Credentials {
         if ttl_ms == 0 {
             minted.remove(name);
         } else {
-            let expires_at = Instant::now()
+            let expires_at = orbital_core_base::time_util::instant_now()
                 .checked_add(Duration::from_millis(ttl_ms))
                 .ok_or("credential cache lifetime exceeds host clock range")?;
             minted.insert(name.to_string(), (value.to_string(), expires_at));
@@ -407,7 +407,7 @@ impl SecretSource for Credentials {
                 .get(&key)
                 .map(|(value, expires_at)| (value.clone(), *expires_at));
             if let Some((value, expires_at)) = live {
-                if expires_at > Instant::now() {
+                if expires_at > orbital_core_base::time_util::instant_now() {
                     return Ok(Some(value));
                 }
                 users.derived.remove(&key);
@@ -449,7 +449,7 @@ impl SecretSource for Credentials {
         if ttl_ms == 0 {
             users.derived.remove(&key);
         } else {
-            let expires_at = Instant::now()
+            let expires_at = orbital_core_base::time_util::instant_now()
                 .checked_add(Duration::from_millis(ttl_ms))
                 .ok_or("credential cache lifetime exceeds host clock range")?;
             users.derived.insert(key, (value.to_string(), expires_at));

@@ -115,6 +115,7 @@
     "self": "self",
     "background": "background",
     "visible": "visible",
+    "hot": "hot",
     "store": "store"
   },
   "categories": {},
@@ -425,6 +426,7 @@
     "label": "label",
     "lazy": "lazy",
     "lazyPages": "lazyPages",
+    "hot": "hot",
     "after": "after",
     "backgroundTicks": "backgroundTicks",
     "dispatchMode": "dispatchMode",

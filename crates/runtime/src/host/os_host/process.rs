@@ -470,6 +470,7 @@ pub(super) fn wait_later(
     };
     let watcher = {
         let (completions, key) = (completions.clone(), key.clone());
+        #[allow(clippy::disallowed_methods)] // a child process's waiter: host I/O, never a kernel step
         super::supervise::spawn(
             format!("os-wait-{pid}"),
             move || {
@@ -884,6 +885,7 @@ fn stream_stdin<R: Read + Send + 'static>(
             }
         }
     };
+    #[allow(clippy::disallowed_methods)] // a child process's reader: host I/O, never a kernel step
     let started = super::supervise::spawn(
         format!("os-stdin-{key}"),
         {

@@ -1,0 +1,8 @@
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "traps on wasm32: read time_util::now_millis" },
+    { path = "std::time::Instant::now", reason = "traps on wasm32: read time_util::instant_now or time_util::monotonic_ns" },
+    { path = "std::thread::spawn", reason = "one scheduler (EXEC-CONC-0): kernel work runs on the scheduler's threads; a named I/O site allows this by name" },
+    { path = "std::thread::Builder::spawn", reason = "one scheduler (EXEC-CONC-0): kernel work runs on the scheduler's threads; a named I/O site allows this by name" },
+    { path = "std::thread::scope", reason = "one scheduler (EXEC-CONC-0): kernel work runs on the scheduler's threads" },
+    { path = "orbital_core_runtime::os_host::supervise::spawn", reason = "one scheduler (EXEC-CONC-0): a supervised thread is a named I/O pool or the scheduler's clock, allowed by name" },
+]

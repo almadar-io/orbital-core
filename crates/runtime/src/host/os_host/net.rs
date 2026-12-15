@@ -737,6 +737,7 @@ pub(super) fn listen(
             }
         }
     };
+    #[allow(clippy::disallowed_methods)] // a listener's accept loop: host I/O, never a kernel step
     let started = super::supervise::spawn(thread_name, {
         let (completions, socks) = (completions.clone(), socks.clone());
         move || accept_loop(op, id, &socks, &completions, &owned_key, &owned_site, on_accept, lease)

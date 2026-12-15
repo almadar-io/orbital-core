@@ -267,7 +267,7 @@ impl InboundWait {
     /// is [`RuntimeKernel::inbound_answer`] of `outcomes`.
     pub fn answer(&self, outcomes: &DispatchOutcomes, ticks_wanted: impl Fn() -> bool + Send + Sync + 'static, timeout: Option<std::time::Duration>) -> InboundAnswer {
         let (slot, route) = (&self.waiter.slot, &self.waiter.route);
-        let deadline = timeout.map(|limit| std::time::Instant::now() + limit);
+        let deadline = timeout.map(|limit| orbital_core_base::time_util::instant_now() + limit);
         self.settle_without_reply(Arc::new(ticks_wanted));
         let pool = self.pool.upgrade();
         super::owners::OwnerPool::wait_on_host(pool.as_deref(), || slot.ready(), || slot.wait_landed_before(deadline));

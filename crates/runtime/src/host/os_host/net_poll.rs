@@ -50,6 +50,7 @@ impl NetPoll {
         let running = Arc::clone(&shared);
         let mut events = Events::with_capacity(256);
         let heard_by = Arc::clone(&running);
+        #[allow(clippy::disallowed_methods)] // the socket poller: readiness I/O, never a kernel step
         supervise::spawn(name, move || running.run(&mut poll, &mut events), move || heard_by.give_up()).ok()?;
         Some(shared)
     }

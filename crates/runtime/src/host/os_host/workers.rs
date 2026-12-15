@@ -136,6 +136,7 @@ impl Workers {
         state.threads += 1;
         drop(state);
         let workers = Arc::clone(self);
+        #[allow(clippy::disallowed_methods)] // the os worker pool: blocking host I/O, never a kernel step
         let started = super::supervise::spawn(self.name.to_string(), move || {
             Arc::clone(&workers).work();
             super::supervise::Exit::Done

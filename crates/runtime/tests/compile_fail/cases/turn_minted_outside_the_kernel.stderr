@@ -1,0 +1,20 @@
+error[E0624]: associated function `born` is private
+ --> tests/compile_fail/cases/turn_minted_outside_the_kernel.rs
+  |
+  |     Turn::born(kernel, todo!())
+  |           ^^^^ private associated function
+  |
+ ::: src/kernel/viewer_scope/turn.rs
+  |
+  |     fn born(kernel: &'k RuntimeKernel, first: Frame) -> Self {
+  |     -------------------------------------------------------- private associated function defined here
+
+warning: unreachable call
+ --> tests/compile_fail/cases/turn_minted_outside_the_kernel.rs
+  |
+  |     Turn::born(kernel, todo!())
+  |     ^^^^^^^^^^         ------- any code following this expression is unreachable
+  |     |
+  |     unreachable call
+  |
+  = note: `#[warn(unreachable_code)]` (part of `#[warn(unused)]`) on by default
