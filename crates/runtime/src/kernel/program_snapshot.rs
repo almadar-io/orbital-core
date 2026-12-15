@@ -79,6 +79,10 @@ pub(crate) struct ProgramSnapshot {
     pub(crate) config_defaults: RwLock<HashMap<String, Value>>,
     /// The program's external inputs and readable entities, built on first read (G-ORBITAL-SHELL-RUST-051).
     pub(crate) inputs_reflection: RwLock<Option<Arc<InputsReflection>>>,
+    /// Which route page places each browser-run trait (EXEC-QUEUE-15), built on first use.
+    pub(super) page_placement: RwLock<Option<Arc<super::cascade::PagePlacement>>>,
+    /// `server_listens` by event, each row's declared source and orbital, built on first use.
+    pub(super) server_listen_index: RwLock<Option<Arc<super::cascade::ServerListenIndex>>>,
 }
 
 /// What `program/inputs` reflects of the program, which only a registration changes.

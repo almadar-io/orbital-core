@@ -91,7 +91,11 @@ impl ListenerInfo {
 pub struct ListenerTable {
     listeners: HashMap<String, Vec<ListenerInfo>>,
     order: Vec<String>,
+    /// Each event's listeners in fan-out order, built on the first query after the table changed.
+    by_event: std::sync::OnceLock<Arc<ListenersByEvent>>,
 }
+
+type ListenersByEvent = HashMap<String, Vec<ListenerInfo>>;
 
 impl ListenerTable {
     fn add(&mut self, info: ListenerInfo) {
@@ -99,6 +103,7 @@ impl ListenerTable {
             self.order.push(info.trait_name.clone());
         }
         self.listeners.entry(info.trait_name.clone()).or_default().push(info);
+        self.by_event = std::sync::OnceLock::new();
     }
 
     /// Add the listener `listen` declares on `trait_name` of `orbital`.
@@ -108,6 +113,7 @@ impl ListenerTable {
 
     fn remove(&mut self, trait_name: &str) -> Option<Vec<ListenerInfo>> {
         self.order.retain(|name| name != trait_name);
+        self.by_event = std::sync::OnceLock::new();
         self.listeners.remove(trait_name)
     }
 
@@ -124,13 +130,17 @@ impl ListenerTable {
     /// Every listener that reacts to `event` emitted by `source`, in declaration order: its `event_pattern` matches
     /// `event` and its source scope matches `source`.
     pub fn matching(&self, event: &str, source: &BusEventSource) -> Vec<ListenerInfo> {
-        self.order
-            .iter()
-            .filter_map(|name| self.listeners.get(name))
-            .flatten()
-            .filter(|l| l.event_pattern == event && l.matches_source(source))
-            .cloned()
-            .collect()
+        self.by_event().get(event).into_iter().flatten().filter(|l| l.matches_source(source)).cloned().collect()
+    }
+
+    fn by_event(&self) -> &Arc<ListenersByEvent> {
+        self.by_event.get_or_init(|| {
+            let mut index = ListenersByEvent::new();
+            for info in self.order.iter().filter_map(|name| self.listeners.get(name)).flatten() {
+                index.entry(info.event_pattern.clone()).or_default().push(info.clone());
+            }
+            Arc::new(index)
+        })
     }
 
     /// The distinct `per` clauses of `trait_name`'s listeners that trigger `event`.
@@ -162,6 +172,7 @@ impl ListenerTable {
         let rest: Vec<String> = self.order.iter().filter(|n| !next.contains(n)).cloned().collect();
         next.extend(rest);
         self.order = next;
+        self.by_event = std::sync::OnceLock::new();
     }
 
     /// The total count of registered listeners.
@@ -399,6 +410,46 @@ mod tests {
         let manager = ListenerManager::new(shared_bus());
         manager.register("T0", "Orb", &plain_listen()).unwrap();
         assert_eq!(manager.matching("X", &BusEventSource::from_trait("Src")).len(), 1);
+    }
+
+    #[test]
+    fn matching_follows_every_change_to_the_table_after_it_was_queried() {
+        let listen = |event: &str| ListenDefinition {
+            event: event.to_string(),
+            triggers: Some("GOT".to_string()),
+            scope: None,
+            description: None,
+            synonyms: None,
+            tier: None,
+            payload_mapping: None,
+            source: None,
+            guard: None,
+            key: None,
+            event_id: None,
+            triggers_id: None,
+        };
+        let heard = |table: &ListenerTable, event: &str| -> Vec<String> {
+            table.matching(event, &BusEventSource::from_trait("Src")).into_iter().map(|l| l.trait_name).collect()
+        };
+        let mut table = ListenerTable::default();
+        table.register("A", "Orb", &listen("X"));
+        table.register("B", "Orb", &listen("X"));
+        table.register("C", "Orb", &listen("Y"));
+        assert_eq!(heard(&table, "X"), ["A", "B"]);
+        assert_eq!(heard(&table, "Y"), ["C"]);
+        table.register("C", "Orb", &listen("X"));
+        table.register("A", "Orb", &listen("X"));
+        assert_eq!(heard(&table, "X"), ["A", "A", "B", "C"], "a trait's later listen keeps its trait's place");
+        table.follow_order(&["C".to_string(), "B".to_string()]);
+        assert_eq!(heard(&table, "X"), ["C", "B", "A", "A"]);
+        table.remove("B");
+        assert_eq!(heard(&table, "X"), ["C", "A", "A"]);
+        assert!(heard(&table, "Z").is_empty(), "control: an event nobody listens for");
+        let mut next = table.clone();
+        assert_eq!(heard(&next, "X"), ["C", "A", "A"]);
+        next.register("D", "Orb", &listen("X"));
+        assert_eq!(heard(&next, "X"), ["C", "A", "A", "D"]);
+        assert_eq!(heard(&table, "X"), ["C", "A", "A"], "the next snapshot's registration leaves the published table alone");
     }
 
     /// Fan-out order is declaration order (Runtime Spec Clause 5.5: the log is canonical across runtimes).

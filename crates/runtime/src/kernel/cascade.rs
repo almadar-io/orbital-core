@@ -77,14 +77,34 @@ impl RuntimeKernel {
     /// Whether an orbital the client program leaves out listens for `event` from `source` (`_metadata.serverListens`,
     /// matched by the delivery's own source rule): only the host can deliver it, so the emitting step is server work.
     pub(super) fn heard_off_client(&self, event: &str, source: &BusEventSource) -> bool {
-        self.program().server_listens.iter().any(|server| {
+        self.server_listen_index().get(event).is_some_and(|rows| {
+            rows.iter().any(|(declared, orbital)| {
+                orbital_core_base::listen_match::matches_listen_source(declared.as_ref(), orbital, source)
+            })
+        })
+    }
+
+    /// The program's `server_listens` by event, built on first use; a registration publishes a snapshot with none.
+    fn server_listen_index(&self) -> Arc<ServerListenIndex> {
+        let program = self.program();
+        if let Some(index) = program.server_listen_index.read().as_ref() {
+            return Arc::clone(index);
+        }
+        let mut held = program.server_listen_index.write();
+        if let Some(index) = held.as_ref() {
+            return Arc::clone(index);
+        }
+        let mut index = ServerListenIndex::new();
+        for server in program.server_listens.iter() {
             let (pattern, declared) = match &server.listen.source {
                 Some(declared) => (server.listen.event.clone(), Some(declared.clone())),
                 None => orbital_core_base::schema::types::split_event_address(&server.listen.event),
             };
-            pattern == event
-                && orbital_core_base::listen_match::matches_listen_source(declared.as_ref(), &server.orbital, source)
-        })
+            index.entry(pattern).or_default().push((declared, server.orbital.clone()));
+        }
+        let index = Arc::new(index);
+        *held = Some(Arc::clone(&index));
+        index
     }
 
     /// Whether this executed step of `trait_name` emitted an event only the host can deliver ([`Self::heard_off_client`]):
@@ -277,9 +297,44 @@ impl RuntimeKernel {
         };
         mode == Some(DispatchMode::HybridClientOnly)
     }
+
+    /// The browser-run traits route pages place, and each route page's placed traits, built on first use from the
+    /// program's snapshot; a registration publishes a snapshot with none (EXEC-QUEUE-15).
+    fn page_placement(&self) -> Arc<PagePlacement> {
+        let program = self.program();
+        if let Some(placement) = program.page_placement.read().as_ref() {
+            return Arc::clone(placement);
+        }
+        let by_page: HashMap<String, HashSet<String>> =
+            self.placed_by_route_page().into_iter().map(|(page, placed)| (page, placed.into_iter().collect())).collect();
+        let placed: HashSet<String> = by_page.values().flatten().cloned().collect();
+        let browser_run = {
+            let defs = program.trait_definitions.clone();
+            placed.iter().filter(|name| self.is_client_only_in(&defs, name)).cloned().collect()
+        };
+        let placement = Arc::new(PagePlacement { browser_run, by_page });
+        *program.page_placement.write() = Some(Arc::clone(&placement));
+        placement
+    }
 }
 
 impl crate::kernel::Turn<'_> {
+    /// EXEC-QUEUE-15: a browser-run trait a route page places hears a listen only while that page is the turn's session's
+    /// page. A server-run trait is held to no page on any kernel: the server serves every page, and the browser only relays it.
+    fn on_open_page(&self, event: &str, listeners: Vec<crate::listener::ListenerInfo>) -> Vec<crate::listener::ListenerInfo> {
+        if event == crate::effects::response::LifecycleEvent::Mount.as_str() || event == orbital_core_base::bus_event::UNMOUNT_EVENT {
+            return listeners;
+        }
+        let Some(page) = self.session_page() else {
+            return listeners;
+        };
+        let placement = self.page_placement();
+        let Some(open) = placement.by_page.get(&*page) else {
+            return listeners;
+        };
+        listeners.into_iter().filter(|l| !placement.browser_run.contains(&l.trait_name) || open.contains(&l.trait_name)).collect()
+    }
+
     /// Find every listener reacting to `event` from `source_trait`, evaluate each guard +
     /// payload mapping against `source_payload`, and push `(listener_trait, triggers, payload)`
     /// targets for the cascade queue.
@@ -457,6 +512,7 @@ impl crate::kernel::Turn<'_> {
     ) {
         let listeners = self.local_only(self.program().listeners.matching(event, source));
         let listeners = self.without_browser_listeners(listeners);
+        let listeners = self.on_open_page(event, listeners);
         let listeners: Vec<_> = listeners
             .into_iter()
             .filter(|listener| match self.ensure_trait_loaded(&listener.trait_name) {
@@ -520,3 +576,12 @@ impl crate::kernel::Turn<'_> {
         }
     }
 }
+
+/// The browser-run traits route pages place, and each route page's placed traits (EXEC-QUEUE-15).
+pub(crate) struct PagePlacement {
+    browser_run: HashSet<String>,
+    by_page: HashMap<String, HashSet<String>>,
+}
+
+/// The host-run listens a client program leaves out, by event: each one's declared source and orbital (EXEC-DIST-2).
+pub(crate) type ServerListenIndex = HashMap<String, Vec<(Option<orbital_core_base::schema::types::ListenSource>, String)>>;

@@ -359,6 +359,7 @@ mod tests {
                     ]),
                     ensures: None,
                     await_render: None,
+                    hot: false,
                 },
                 TransitionDefinition {
                     from: StringOrArray::Single("registering".to_string()),
@@ -374,6 +375,7 @@ mod tests {
                     ]),
                     ensures: None,
                     await_render: None,
+                    hot: false,
                 },
                 TransitionDefinition {
                     from: StringOrArray::Single("registering".to_string()),
@@ -386,6 +388,7 @@ mod tests {
                     ]),
                     ensures: None,
                     await_render: None,
+                    hot: false,
                 },
                 TransitionDefinition {
                     from: StringOrArray::Single("browsing".to_string()),
@@ -398,6 +401,7 @@ mod tests {
                     ]),
                     ensures: None,
                     await_render: None,
+                    hot: false,
                 },
             ],
         }
@@ -413,6 +417,7 @@ mod tests {
             effects: None,
             ensures: None,
             await_render: None,
+            hot: false,
         };
         StateMachine {
             states: vec![

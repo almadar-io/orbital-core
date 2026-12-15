@@ -360,6 +360,81 @@ mod tests {
     }
 
     #[test]
+    fn vec_add_sub_answer_number_fields_and_follow_the_first_operand_z() {
+        assert_eq!(
+            eval(r#"["vec/add", {"x":1,"y":2}, {"x":3,"y":4}]"#).unwrap(),
+            make_vec(4.0, 6.0, 0.0, false)
+        );
+        assert_eq!(
+            eval(r#"["vec/sub", {"x":5,"y":7}, {"x":3,"y":4}]"#).unwrap(),
+            make_vec(2.0, 3.0, 0.0, false)
+        );
+        assert_eq!(
+            eval(r#"["vec/add", {"x":1,"y":2,"z":3}, {"x":1,"y":1,"z":1}]"#).unwrap(),
+            make_vec(2.0, 3.0, 4.0, true)
+        );
+        assert_eq!(
+            eval(r#"["vec/sub", {"x":1,"y":2,"z":3}, {"x":1,"y":1}]"#).unwrap(),
+            make_vec(0.0, 1.0, 3.0, true)
+        );
+        assert_eq!(
+            eval(r#"["vec/add", {"x":1,"y":2}, {"x":1,"y":1,"z":9}]"#).unwrap(),
+            make_vec(2.0, 3.0, 0.0, false)
+        );
+    }
+
+    #[test]
+    fn control_vec_add_sub_reject_missing_and_non_number_fields() {
+        assert!(error_text(r#"["vec/add", {"x":1}, {"x":3,"y":4}]"#).contains("missing field `y`"));
+        assert!(error_text(r#"["vec/sub", {"x":1,"y":2}, {"y":4}]"#).contains("missing field `x`"));
+        assert!(error_text(r#"["vec/sub", {"x":1,"y":2}, {"x":"3","y":4}]"#).contains("field `x`"));
+        assert!(error_text(r#"["vec/add", {"x":1,"y":true}, {"x":3,"y":4}]"#).contains("field `y`"));
+    }
+
+    #[test]
+    fn vec_scale_by_an_int_and_by_a_float() {
+        assert_eq!(
+            eval(r#"["vec/scale", {"x":1,"y":2}, 3]"#).unwrap(),
+            make_vec(3.0, 6.0, 0.0, false)
+        );
+        assert_eq!(
+            eval(r#"["vec/scale", {"x":1,"y":2}, 0.5]"#).unwrap(),
+            make_vec(0.5, 1.0, 0.0, false)
+        );
+        assert_eq!(
+            eval(r#"["vec/scale", {"x":1,"y":2,"z":4}, 2]"#).unwrap(),
+            make_vec(2.0, 4.0, 8.0, true)
+        );
+    }
+
+    #[test]
+    fn control_vec_scale_rejects_a_missing_field_and_a_non_object() {
+        assert!(error_text(r#"["vec/scale", {"x":1}, 2]"#).contains("missing field `y`"));
+        assert!(error_text(r#"["vec/scale", 5, 2]"#).contains("argument `a`"));
+    }
+
+    #[test]
+    fn vec_length_and_length_sq_answer_numbers() {
+        assert_eq!(eval(r#"["vec/length", {"x":3,"y":4}]"#).unwrap(), Value::Number(5.0));
+        assert_eq!(eval(r#"["vec/length-sq", {"x":3,"y":4}]"#).unwrap(), Value::Number(25.0));
+        assert_eq!(
+            eval(r#"["vec/length-sq", {"x":1,"y":2,"z":2}]"#).unwrap(),
+            Value::Number(9.0)
+        );
+        assert_eq!(
+            eval(r#"["vec/length", {"x":1,"y":2,"z":2}]"#).unwrap(),
+            Value::Number(3.0)
+        );
+    }
+
+    #[test]
+    fn control_vec_length_and_length_sq_reject_bad_fields() {
+        assert!(error_text(r#"["vec/length-sq", {"y":1}]"#).contains("missing field `x`"));
+        assert!(error_text(r#"["vec/length-sq", {"x":"1","y":1}]"#).contains("field `x`"));
+        assert!(error_text(r#"["vec/length", null]"#).contains("argument `a`"));
+    }
+
+    #[test]
     fn whole_numbers_only() {
         assert_eq!(whole("op", "w", 3.0).unwrap(), 3);
         assert!(whole("op", "w", 2.5).is_err());

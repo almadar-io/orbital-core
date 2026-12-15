@@ -82,11 +82,16 @@ impl BusEventSource {
 #[serde(rename_all = "camelCase")]
 pub struct EmittedEvent {
     pub event: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "held_payload")]
     #[cfg_attr(feature = "ts-export", ts(type = "EventPayload"))]
     pub payload: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<BusEventSource>,
+}
+
+/// An emitted payload is a render value too (EXEC-DIST-16): a host republishes it, so what it shares crosses once.
+fn held_payload<S: serde::Serializer>(payload: &Option<Value>, serializer: S) -> Result<S::Ok, S::Error> {
+    crate::held_values::in_held_region(|| serde::Serialize::serialize(payload, serializer))
 }
 
 /// `ServerEffectResult.code` — mirror of core's `"not-found" | "no-row-key" | "duplicate-id" | "denied" | "derived-failed"`.

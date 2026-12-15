@@ -244,6 +244,15 @@ fn compiled_and_interpreted_select_the_same_rows_over_missing_and_null_fields() 
         json!(["or", ["array/includes", ["u1", "u2"], f("o")], ["=", f("n"), 5]]),
         json!(["array/includes", [], f("o")]),
         json!(["or", ["=", "@payload.two", null], ["=", f("o"), "u1"]]),
+        json!(["default", f("b"), false]),
+        json!(["not", ["default", f("b"), false]]),
+        json!(["default", f("b"), true]),
+        json!(["not", ["default", f("b"), true]]),
+        json!(["if", ["=", "@user.role", "member"], ["=", f("b"), true], ["=", f("n"), 0]]),
+        json!(["if", ["=", "@user.role", "owner"], ["=", f("b"), true], ["=", f("n"), 0]]),
+        json!(["and", ["validate/required", f("s")], [">=", f("s"), "b"]]),
+        json!(["and", ["validate/required", f("s")], ["<=", f("s"), "b"]]),
+        json!(["not", ["and", ["validate/required", f("s")], ["<=", f("s"), "b"]]]),
     ];
     let facet = |field: &str, value: Json| json!({ "field": field, "value": value });
     let ctx = ctx_of(&json!({
