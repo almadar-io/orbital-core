@@ -40,7 +40,7 @@ fn schema(extra_fetch: Json, persistence: &str) -> OrbitalSchema {
             "name": "Main",
             "entity": {
                 "name": "Ticket", "persistence": persistence,
-                "access_waivers": if persistence == "persistent" { json!({ "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }) } else { json!(null) },
+                "create_policy": if persistence == "persistent" { json!(true) } else { serde_json::Value::Null }, "update_policy": if persistence == "persistent" { json!(true) } else { serde_json::Value::Null }, "delete_policy": if persistence == "persistent" { json!(true) } else { serde_json::Value::Null },
                 "fields": [
                     { "name": "id", "type": "string" },
                     { "name": "status", "type": "string" },
@@ -534,7 +534,7 @@ fn unordered_queries(declares_created_at: bool) -> Vec<(Option<orbital_core_runt
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "unordered", "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
-            "entity": { "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": fields },
+            "entity": { "name": "Ticket", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "fields": fields },
             "traits": [{ "name": "Tickets", "linkedEntity": "Ticket",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                     { "from": "idle", "to": "idle", "event": "LIST", "effects": [["fetch", "Ticket", {

@@ -3103,16 +3103,12 @@ impl crate::kernel::Turn<'_> {
         self.run_in_guest(session, handle, vec![target], &event, payload, row, None, args)
     }
 
-    /// A leg answered in the asking dispatch is guest work the opener's turn parks on (EXEC-CONC-2): the guest's own waits
+    /// A leg answered in the asking dispatch is guest work the opener's turn parks on (EXEC-CONC-2), answered once the guest's
+    /// dispatch lands with no thread waiting on it (G-ORBITAL-CORE-366): the guest's own waits
     /// (a mount lineage, a child's reply) run where the host answers the ask, never on the opener's scheduler thread.
     fn serve_leg_parked(&self, session: &GuestSession, payload: Value, leg: Value, args: &[Value]) -> Result<Value, AgentPortFailure> {
         let session = session.clone();
-        let work = crate::resumable::GuestWorkOnce::of(Box::new(move || {
-            serve_leg(&session, &payload, &leg).map_err(|refused| crate::effects::executor::SubstrateFailure {
-                message: refused.error,
-                errors: refused.errors,
-            })
-        }));
+        let work = crate::resumable::GuestWorkOnce::later(Box::new(move |done| serve_leg_later(&session, &payload, &leg, done)));
         self.step_io()
             .guest_work_at("program/dispatch", work, args.to_vec(), None, None)
             .map(|answer| answer.unwrap_or(Value::Null))

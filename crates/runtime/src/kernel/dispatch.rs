@@ -306,7 +306,7 @@ impl crate::kernel::Turn<'_> {
     /// `f` over the states of the record that owns `trait_name`'s instance `row`, made when it has none.
     pub(super) fn write_states<R>(&self, trait_name: &str, row: &str, f: impl FnOnce(&mut StateMachineManager) -> R) -> Option<R> {
         let process = self.row_process(trait_name, row)?;
-        Some(self.records.write_key(&process, |record| f(&mut record.states)))
+        Some(self.records.write_states_with(&process, f))
     }
 
     /// The one context every step reads (EXEC-STEP-1a): the dispatch stamp, the viewer, locale, theme, pages and the

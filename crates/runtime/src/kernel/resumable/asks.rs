@@ -26,23 +26,62 @@ impl PartialEq for GuestKernel {
 /// the ask and is never serialized; two asks are equal whatever work they carry.
 pub type GuestWorkFn = Box<dyn FnOnce() -> Result<Value, crate::effects::executor::SubstrateFailure> + Send>;
 
+/// Guest work that answers through `done` once the guest's own dispatch lands, holding no thread while it runs
+/// (G-ORBITAL-CORE-366).
+pub type GuestWorkLaterFn = Box<dyn FnOnce(crate::kernel::guest_hosting::GuestLegDone) + Send>;
+
+enum GuestWorkForm {
+    Now(GuestWorkFn),
+    Later(GuestWorkLaterFn),
+}
+
 #[derive(Clone, Default)]
-pub struct GuestWorkOnce(pub Arc<orbital_core_base::sync::Mutex<Option<GuestWorkFn>>>);
+pub struct GuestWorkOnce(Arc<orbital_core_base::sync::Mutex<Option<GuestWorkForm>>>);
 
 impl GuestWorkOnce {
     pub fn of(work: GuestWorkFn) -> Self {
-        Self(Arc::new(orbital_core_base::sync::Mutex::new(Some(work))))
+        Self(Arc::new(orbital_core_base::sync::Mutex::new(Some(GuestWorkForm::Now(work)))))
     }
 
-    /// Run the work; a second run (a replayed ask) is refused, never repeated.
-    pub fn run(&self) -> Result<Value, crate::effects::executor::SubstrateFailure> {
-        match self.0.lock().take() {
-            Some(work) => work(),
-            None => Err(crate::agent_ports::guest_failure(
-                orbital_core_base::os::OsErrorKind::Invalid,
-                "this guest work already ran",
-            )),
+    pub fn later(work: GuestWorkLaterFn) -> Self {
+        Self(Arc::new(orbital_core_base::sync::Mutex::new(Some(GuestWorkForm::Later(work)))))
+    }
+
+    /// Whether the work answers through a callback: a parked turn's answerer starts it and does not wait.
+    pub fn answers_later(&self) -> bool {
+        matches!(*self.0.lock(), Some(GuestWorkForm::Later(_)))
+    }
+
+    /// Start the work, answering through `done`; a second start (a replayed ask) is refused, never repeated.
+    pub fn start(&self, done: crate::kernel::guest_hosting::GuestLegDone) {
+        let taken = self.0.lock().take();
+        match taken {
+            Some(GuestWorkForm::Now(work)) => done(work()),
+            Some(GuestWorkForm::Later(work)) => work(done),
+            None => done(Err(Self::ran())),
         }
+    }
+
+    /// Run the work and wait for its answer: a host that answers the ask in place.
+    pub fn run(&self) -> Result<Value, crate::effects::executor::SubstrateFailure> {
+        let taken = self.0.lock().take();
+        match taken {
+            Some(GuestWorkForm::Now(work)) => work(),
+            Some(GuestWorkForm::Later(work)) => {
+                let (sent, answer) = std::sync::mpsc::channel();
+                work(Box::new(move |answered| {
+                    let _ = sent.send(answered);
+                }));
+                answer.recv().unwrap_or_else(|_| {
+                    Err(crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Invalid, "the guest work ended without an answer"))
+                })
+            }
+            None => Err(Self::ran()),
+        }
+    }
+
+    fn ran() -> crate::effects::executor::SubstrateFailure {
+        crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Invalid, "this guest work already ran")
     }
 }
 
@@ -343,6 +382,15 @@ impl IoRequest {
     /// when its port declares it does ([`OsOp::defers_completion`]) or it is a stream; a keyed call of any other op (a
     /// connect, a spawn, a `kv` write) is answered when it is made. Every other ask is synchronous host I/O, which a
     /// scheduler thread hands to the I/O pool (S9, P-058 W19b-2).
+    /// The unkeyed guest work this ask carries when it answers through a callback: a parked turn's answerer starts it and
+    /// waits on no thread for it (G-ORBITAL-CORE-366).
+    pub fn later_guest_work(&self) -> Option<&GuestWorkOnce> {
+        match self {
+            IoRequest::GuestWork { work, key: None, .. } if work.answers_later() => Some(work),
+            _ => None,
+        }
+    }
+
     pub fn answers_without_io(&self) -> bool {
         match self {
             IoRequest::CallService { key, site, .. } => key.is_some() && site.is_some(),

@@ -316,7 +316,7 @@ pub struct EntityAccessPolicies {
     pub delete_anyone: bool,
     /// `[persistent]`: its rows outlive a session, so an operation it states nothing about is refused to a viewer.
     pub persistent: bool,
-    /// `@<op> none "<reason>"`: the program states that no predicate holds that operation, so every viewer may make it.
+    /// `@<op> none "<reason>"`: nobody but a program step makes that operation (G-CROSS-1175, owner 2026-12-15).
     pub read_waived: bool,
     pub create_waived: bool,
     pub update_waived: bool,
@@ -355,6 +355,20 @@ impl EntityAccessPolicies {
             PersistOperation::Upsert => create && update,
             PersistOperation::Update => update,
             PersistOperation::Delete => self.delete.is_some() || self.delete_waived || self.delete_anyone,
+        }
+    }
+
+    /// Whether the program declares `@<op> none` for `op` and no predicate: nobody but a program step makes it
+    /// (G-CROSS-1175, owner 2026-12-15).
+    pub fn waives(&self, op: PersistOperation) -> bool {
+        let create = self.create_waived && self.create.is_none();
+        let update = self.update_waived && self.update.is_none();
+        match op {
+            PersistOperation::Read => self.read_waived && self.read.is_none(),
+            PersistOperation::Create => create,
+            PersistOperation::Upsert => create || update,
+            PersistOperation::Update => update,
+            PersistOperation::Delete => self.delete_waived && self.delete.is_none(),
         }
     }
 
@@ -1040,6 +1054,11 @@ pub fn plan_write(
     };
     admit_write(policies, entity, op, actor).map_err(Denied::Access)?;
     let seeding = actor.seed_writer && matches!(op, PersistOperation::Create | PersistOperation::Upsert);
+    if !actor.program_step && !seeding && policies.waives(op) {
+        return Err(Denied::Access(AccessDenied(format!(
+            "@{op:?} denied: `{entity}` declares `@{op:?} none`, so nobody but the program makes this write"
+        ))));
+    }
     if !actor.program_step && !seeding && !policies.states(op) {
         return Err(Denied::Access(AccessDenied(format!(
             "@{op:?} denied: `{entity}` states no @{op:?} rule, so no viewer makes this write (deny by default)"
@@ -1159,6 +1178,9 @@ pub fn read_gate(policies: Option<&EntityAccessPolicies>, entity: &str, site: Re
         return ReadScope::Refused(format!(
             "{entity} declares `@read server`, so only a server trait reads it; this step runs in the client"
         ));
+    }
+    if !site.program_step && policies.waives(PersistOperation::Read) {
+        return ReadScope::Refused(format!("{entity} declares `@read none`, so nobody but the program reads it"));
     }
     if !site.program_step && !policies.states(PersistOperation::Read) {
         return ReadScope::Refused(format!("{entity} states no @read rule, so no viewer reads it (deny by default)"));
@@ -1690,10 +1712,22 @@ mod tests {
     }
 
     #[test]
-    fn control_a_waiver_anyone_or_runtime_entity_states_the_operation_open() {
-        let waived = EntityAccessPolicies { read_waived: true, create_waived: true, ..undeclared() };
-        assert!(plan(&waived, PersistOperation::Create, Existing::Absent, false).is_ok());
-        assert_eq!(read_gate(Some(&waived), "Note", ReadSite::VIEWER), ReadScope::Unscoped);
+    fn g_cross_1175_a_waiver_refuses_every_viewer_and_admits_a_program_step() {
+        let existing = row("n1", "member-1");
+        let waived = EntityAccessPolicies { read_waived: true, create_waived: true, update_waived: true, delete_waived: true, ..undeclared() };
+        assert!(matches!(plan(&waived, PersistOperation::Create, Existing::Absent, false), Err(Denied::Access(_))));
+        assert!(matches!(plan(&waived, PersistOperation::Update, Existing::Check(&existing), false), Err(Denied::Access(_))));
+        assert!(matches!(plan(&waived, PersistOperation::Delete, Existing::Check(&existing), false), Err(Denied::Access(_))));
+        assert!(matches!(read_gate(Some(&waived), "Note", ReadSite::VIEWER), ReadScope::Refused(_)));
+        let runtime_waived = EntityAccessPolicies { update_waived: true, ..EntityAccessPolicies::default() };
+        assert!(matches!(plan(&runtime_waived, PersistOperation::Update, Existing::Check(&existing), false), Err(Denied::Access(_))), "a runtime entity's waiver means nobody too");
+        assert!(plan(&waived, PersistOperation::Create, Existing::Absent, true).is_ok(), "control: a program step writes");
+        assert!(plan(&waived, PersistOperation::Update, Existing::Check(&existing), true).is_ok());
+        assert_eq!(read_gate(Some(&waived), "Note", ReadSite { program_step: true, client_step: false }), ReadScope::Unscoped);
+    }
+
+    #[test]
+    fn control_anyone_or_a_runtime_entity_states_the_operation_open() {
         let anyone = EntityAccessPolicies { create_anyone: true, ..undeclared() };
         assert!(plan(&anyone, PersistOperation::Create, Existing::Absent, false).is_ok());
         let runtime = EntityAccessPolicies::default();

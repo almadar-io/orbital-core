@@ -213,13 +213,7 @@ impl Drop for ParkedCommit {
 /// that committed it, unless another dispatch moved it meanwhile.
 pub(super) fn unmove(records: &super::dispatch_scope::ProcessRecords, commit: &ProvisionalCommit) {
     let Some(process) = commit.process.as_ref() else { return };
-    records.write_existing(process.key_ref(), |record| {
-        if let Some(held) = record.states.get_state_mut(&commit.trait_name, Some(commit.entity_id.as_str())) {
-            if held.current_state == commit.to {
-                *held = commit.from.clone();
-            }
-        }
-    });
+    records.unmove_commit(process.key_ref(), commit);
 }
 
 impl RuntimeKernel {

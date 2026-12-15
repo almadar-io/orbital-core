@@ -428,3 +428,153 @@ fn an_unkeyed_hosted_guest_dispatch_from_a_parking_turn_blocks_no_scheduler_thre
     assert!(!entity["told"].is_null(), "the guest's answer never reached the opener: {entity}");
     assert_eq!(blocked_in_place(&opener), before, "a scheduler thread waited in place on the guest's reply");
 }
+
+/// A split guest's host whose events requests answer only when the test lets them; `request`, the blocking form, records
+/// that it ran.
+struct LaterHost {
+    kernel: Arc<RuntimeKernel>,
+    held: std::sync::Mutex<Option<orbital_core_runtime::kernel::guest_hosting::GuestLegDone>>,
+    blocked: std::sync::atomic::AtomicBool,
+}
+
+impl GuestHost for LaterHost {
+    fn kernel(&self) -> Arc<RuntimeKernel> {
+        Arc::clone(&self.kernel)
+    }
+    fn environment_of(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn credential_of(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn deferred_denials(&self) -> Vec<(String, u64)> {
+        Vec::new()
+    }
+    fn register(&self, schema: OrbitalSchema) -> Result<(), String> {
+        self.kernel.reregister_schema(schema).map_err(|e| e.to_string())
+    }
+    fn mount(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value) -> Result<DispatchOutcomes, String> {
+        Ok(Default::default())
+    }
+    fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value, _: Option<&orbital_core_runtime::kernel::HostViewer>) -> Result<DispatchOutcomes, String> {
+        Ok(Default::default())
+    }
+    fn request(&self, _: &Value, _: &orbital_core_base::value::ValueMap) -> Result<Value, orbital_core_runtime::effects::executor::SubstrateFailure> {
+        self.blocked.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(Value::Null)
+    }
+    fn request_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+        *self.held.lock().unwrap() = Some(done);
+    }
+    fn tick_pass(&self) -> Result<DispatchOutcomes, String> {
+        Ok(Default::default())
+    }
+}
+
+struct LaterHosting(Arc<LaterHost>);
+
+impl GuestHosting for LaterHosting {
+    fn open(&self, _: GuestIntegrations, _: Option<&str>, _: &[(String, Option<String>)], _: bool) -> Arc<dyn GuestHost> {
+        Arc::clone(&self.0) as Arc<dyn GuestHost>
+    }
+}
+
+fn parks_on_host_asks(kernel: &RuntimeKernel) -> u64 {
+    let tables = orbital_core_base::json_value::value_to_json(&kernel.tables_fact());
+    tables.as_array().unwrap().iter().find(|t| t["table"] == "parksOnHostAsks").map_or(0, |t| t["entries"].as_f64().unwrap() as u64)
+}
+
+// G-ORBITAL-CORE-366: a split guest's server leg asked from a turn that parks is guest work answered later: the I/O pool
+// starts it and returns, nothing waits on the guest's dispatch in the blocking form, and the turn resumes with the answer
+// once it lands.
+#[test]
+fn g_orbital_core_366_a_parked_turns_guest_leg_answers_later_and_no_thread_waits_on_it() {
+    let (kernel, _sink, _handles) = served(walking_program());
+    let host = Arc::new(LaterHost { kernel, held: Default::default(), blocked: Default::default() });
+    let opener: OrbitalSchema = from_json_value(&json!({
+        "name": "Opener", "typeContractVersion": 1,
+        "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn"] }] },
+        "orbitals": [{ "name": "Main",
+            "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Opener", "linkedEntity": "Run",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "split": true }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
+                    { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] },
+                    { "from": "idle", "to": "idle", "event": "LEG", "effects": [["program/dispatch", "Back.Walker.WALK", {}, { "guest": "@entity.guest", "orbital": "Back" }, { "emit": { "success": "LANDED", "failure": "REFUSED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "LANDED", "effects": [["set", "@entity.leg", "@payload.value"]] }] } }] }]
+    }))
+    .unwrap();
+    let (opener_kernel, _opener_sink, _opener_handles) = served(opener);
+    opener_kernel.set_guest_hosting(Arc::new(LaterHosting(Arc::clone(&host))));
+    let guest = serde_json::to_value(walking_program()).unwrap();
+    opener_kernel.program_turn().dispatch("Opener", None, "OPEN", from_json_value(&json!({ "program": guest })).unwrap()).unwrap();
+    let entity = |kernel: &RuntimeKernel| serde_json::to_value(&kernel.program_turn().snapshot_trait("Opener", None).entity).unwrap();
+    assert!(entity(&opener_kernel)["guest"].is_string(), "the split guest opened: {}", entity(&opener_kernel));
+    let parked = parks_on_host_asks(&opener_kernel);
+    let asking = {
+        let opener = Arc::clone(&opener_kernel);
+        std::thread::spawn(move || {
+            let start: DispatchStart = Box::new(|turn| turn.start_dispatch("Opener", None, "LEG", Value::Null, None, None));
+            opener.host_turn(None).post_dispatch(ViewerDispatch::new(None, None, start), orbital_core_runtime::kernel::viewer_dispatch::PostTo::Program).wait().map(|_| ()).map_err(|e| e.to_string())
+        })
+    };
+    let deadline = std::time::Instant::now() + BOUND;
+    let done = loop {
+        if let Some(done) = host.held.lock().unwrap().take() {
+            break done;
+        }
+        if asking.is_finished() {
+            panic!("the opener's dispatch ended before the leg reached the guest's host: {:?} {}", asking.join().unwrap(), entity(&opener_kernel));
+        }
+        assert!(std::time::Instant::now() < deadline, "the leg never reached the guest's host");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert!(!asking.is_finished(), "the opener's dispatch ended before the guest answered");
+    done(Ok(from_json_value(&json!({ "answered": "later" })).unwrap()));
+    asking.join().unwrap().expect("the opener's dispatch ended");
+    assert_eq!(entity(&opener_kernel)["leg"]["answered"], "later", "the turn resumed with the guest's answer: {}", entity(&opener_kernel));
+    assert!(parks_on_host_asks(&opener_kernel) > parked, "the opener's turn parked on the leg as a host ask");
+    assert!(!host.blocked.load(std::sync::atomic::Ordering::SeqCst), "a thread waited on the guest's dispatch with the blocking form");
+}
+
+// G-ORBITAL-CORE-371 (owner 2026-12-15, P-084): an unkeyed `program/dispatch` into a guest without a host of its own, made
+// from a scheduler turn of its opener, is a message to the guest's process: it runs there and the opener's step answers
+// with its outcome, never refused.
+#[test]
+fn g_orbital_core_371_an_unkeyed_guest_dispatch_from_an_openers_turn_is_a_message_and_answers() {
+    let opener: OrbitalSchema = from_json_value(&json!({
+        "name": "Opener", "typeContractVersion": 1,
+        "orbitals": [{ "name": "Main",
+            "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Opener", "linkedEntity": "Run",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
+                    { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] },
+                    { "from": "idle", "to": "idle", "event": "TELL", "effects": [["program/dispatch", "Back.Walker.WALK", {}, { "guest": "@entity.guest" }, { "emit": { "success": "TOLD", "failure": "REFUSED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "TOLD", "effects": [["set", "@entity.told", true]] }] } }] }]
+    }))
+    .unwrap();
+    let (opener, _sink, _handles) = served(opener);
+    let guest = serde_json::to_value(walking_program()).unwrap();
+    opener.program_turn().dispatch("Opener", None, "OPEN", from_json_value(&json!({ "program": guest })).unwrap()).unwrap();
+    let entity = |kernel: &RuntimeKernel| serde_json::to_value(&kernel.program_turn().snapshot_trait("Opener", None).entity).unwrap();
+    let handle = entity(&opener)["guest"].as_str().unwrap_or_else(|| panic!("the guest opened: {}", entity(&opener))).to_string();
+    let told = {
+        let opener = Arc::clone(&opener);
+        std::thread::spawn(move || {
+            let start: DispatchStart = Box::new(|turn| turn.start_dispatch("Opener", None, "TELL", Value::Null, None, None));
+            opener.host_turn(None).post_dispatch(ViewerDispatch::new(None, None, start), orbital_core_runtime::kernel::viewer_dispatch::PostTo::Program).wait().map(|_| ()).map_err(|e| e.to_string())
+        })
+    };
+    let deadline = std::time::Instant::now() + BOUND;
+    while !told.is_finished() {
+        assert!(std::time::Instant::now() < deadline, "the opener's dispatch into its guest never ended");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    told.join().unwrap().expect("the opener's dispatch ended");
+    assert_eq!(entity(&opener)["told"], true, "the dispatch into the guest answered its success route: {}", entity(&opener));
+    let guest = opener.guest_kernel(&handle).expect("the guest is open");
+    assert_eq!(guest.program_turn().snapshot_trait("Walker", None).state.to_string(), "touched", "the guest's process ran the dispatch");
+}

@@ -289,6 +289,15 @@ pub struct YieldedTurn {
 
 /// What the I/O pool brought back for a turn parked on host asks: the replies, or why answering them crashed. Its
 /// process admits nothing but this turn's rest until the rest runs (`AskingHold`).
+/// A parked turn waiting on guest work that answers later: the answers so far, how many are still out (the starter
+/// counts as one), and the turn and hold it gives back when the last lands.
+struct LaterAnswers {
+    left: usize,
+    replies: Vec<crate::resumable::IoReply>,
+    turn: Option<YieldedTurn>,
+    hold: Option<AskingHold>,
+}
+
 pub(crate) struct Asked {
     pub(crate) replies: Result<Vec<crate::resumable::IoReply>, String>,
     _hold: Option<AskingHold>,
@@ -2837,8 +2846,9 @@ impl RuntimeKernel {
             pool.procs.with_or_new(&who, |proc| proc.answering.push(thread));
             let answering = HostAnswering { pool: Arc::clone(&pool), process: who.clone(), thread };
             let in_turn = super::scheduler::AnsweringParked::enter(Arc::as_ptr(&pool) as usize);
+            let (later, now): (Vec<_>, Vec<_>) = requests.into_iter().partition(|pending| pending.request.later_guest_work().is_some());
             let replies = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match (kernel.as_deref(), turn.held.as_mut()) {
-                (Some(kernel), Some(held)) => held.answer_asks(kernel, &turn.continuation, &requests),
+                (Some(kernel), Some(held)) => held.answer_asks(kernel, &turn.continuation, &now),
                 _ => Vec::new(),
             }))
             .map_err(|panic| {
@@ -2848,10 +2858,48 @@ impl RuntimeKernel {
                     .or_else(|| panic.downcast_ref::<String>().cloned())
                     .unwrap_or_else(|| "the host's answer to a parked turn's ask panicked".to_string())
             });
+            let (replies, kernel) = match (replies, later.is_empty(), kernel.clone()) {
+                (Ok(replies), false, Some(kernel)) => (replies, kernel),
+                (replies, ..) => {
+                    drop(in_turn);
+                    drop(answering);
+                    turn.asked = Some(Asked { replies, _hold: Some(hold) });
+                    pool.send_front(who, Box::new(turn));
+                    return;
+                }
+            };
+            // Guest work that answers later holds no thread: the turn goes back when its last answer lands (G-ORBITAL-CORE-366).
+            // The starter counts as one answer, so the turn never goes back before its scope is in it again.
+            let dispatch_id = turn.continuation.dispatch_id();
+            let Some(held) = turn.held.take() else { return };
+            let waiting = Arc::new(orbital_core_base::sync::Mutex::new(LaterAnswers { left: later.len() + 1, replies, turn: Some(turn), hold: Some(hold) }));
+            let back = {
+                let (pool, who, waiting) = (Arc::clone(&pool), who.clone(), Arc::clone(&waiting));
+                move |reply: Option<crate::resumable::IoReply>| {
+                    let finished = {
+                        let mut answers = waiting.lock();
+                        answers.replies.extend(reply);
+                        answers.left -= 1;
+                        (answers.left == 0).then(|| (answers.turn.take(), std::mem::take(&mut answers.replies), answers.hold.take()))
+                    };
+                    if let Some((Some(mut turn), replies, hold)) = finished {
+                        turn.asked = Some(Asked { replies: Ok(replies), _hold: hold });
+                        pool.send_front(who.clone(), Box::new(turn));
+                    }
+                }
+            };
+            let back = Arc::new(back);
+            let landed: Arc<dyn Fn(crate::resumable::IoReply) + Send + Sync> = {
+                let back = Arc::clone(&back);
+                Arc::new(move |reply| back(Some(reply)))
+            };
+            held.start_later(&kernel, dispatch_id, &later, &landed);
             drop(in_turn);
             drop(answering);
-            turn.asked = Some(Asked { replies, _hold: Some(hold) });
-            pool.send_front(who, Box::new(turn));
+            if let Some(turn) = waiting.lock().turn.as_mut() {
+                turn.held = Some(held);
+            }
+            back(None);
         };
         // Its asks may wait on a dispatch whose store reads need the I/O pool (G-ORBITAL-CORE-368).
         if let Err(error) = crate::os_host::workers::Workers::waiting().submit(answered) {
@@ -4628,7 +4676,7 @@ mod store_call_tests {
         json!({ "name": "tick-parks", "typeContractVersion": 1, "orbitals": [
             { "name": "Tickets",
               "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows",
-                  "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
+                  "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true,
                   "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
               "traits": [], "pages": [] },
             { "name": "Main",

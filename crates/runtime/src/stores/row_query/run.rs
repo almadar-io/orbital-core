@@ -115,9 +115,12 @@ pub fn run_ids<'a>(rows: impl IntoIterator<Item = &'a Arc<Value>>, query: &RowQu
     run.finish_ids()
 }
 
-/// `a AND b`, either side optional.
+/// `a AND b`, either side optional; `None` holds for every row. A constant decides or drops out as [`super::compile`]'s chain does, so a store sees
+/// only field predicates.
 pub fn and_predicates(a: Option<RowPredicate>, b: Option<RowPredicate>) -> Option<RowPredicate> {
-    match (a, b) {
+    let holds = |p: Option<RowPredicate>| p.filter(|p| !matches!(p, RowPredicate::Const { value: true }));
+    match (holds(a), holds(b)) {
+        (Some(RowPredicate::Const { value: false }), _) | (_, Some(RowPredicate::Const { value: false })) => Some(RowPredicate::Const { value: false }),
         (Some(a), Some(b)) => Some(RowPredicate::All { of: vec![a, b] }),
         (a, b) => a.or(b),
     }

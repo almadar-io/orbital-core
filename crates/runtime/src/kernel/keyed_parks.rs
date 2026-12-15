@@ -54,7 +54,7 @@ impl RuntimeKernel {
         let held: Vec<(ProcessId, Option<ProcessKey>, String)> = keys.into_iter().map(|(receiver, key)| (receiver.clone(), record_key(&receiver), key)).collect();
         for (_, record, key) in &held {
             if let Some(record) = record {
-                self.records.write_key(record, |state| *state.keyed_open.entry(key.clone()).or_insert(0) += 1);
+                self.records.open_key(record, key);
             }
         }
         KeyedHold { records: Arc::clone(&self.records), owners: Arc::clone(&self.owners), held }
@@ -89,14 +89,7 @@ impl Drop for KeyedHold {
     fn drop(&mut self) {
         for (_, record, key) in &self.held {
             let Some(record) = record else { continue };
-            self.records.write_existing(record.key_ref(), |state| {
-                if let Some(count) = state.keyed_open.get_mut(key) {
-                    *count -= 1;
-                    if *count == 0 {
-                        state.keyed_open.remove(key);
-                    }
-                }
-            });
+            self.records.close_key(record.key_ref(), key);
         }
         if !self.held.is_empty() {
             self.owners.wake();

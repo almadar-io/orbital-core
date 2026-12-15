@@ -20,7 +20,7 @@ fn v(value: serde_json::Value) -> Value {
 }
 
 fn schema() -> OrbitalSchema {
-    let message = json!({ "name": "Message", "persistence": "persistent", "collection": "messages", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
+    let message = json!({ "name": "Message", "persistence": "persistent", "collection": "messages", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true,
         "fields": [
             { "name": "id", "type": "string" },
             { "name": "body", "type": "string", "required": true },
@@ -222,7 +222,7 @@ fn shapeless_kernel(cache: &Arc<InMemoryEntityCache>) -> std::sync::Arc<RuntimeK
         "name": "App", "typeContractVersion": 1,
         "orbitals": [{
             "name": "Main",
-            "entity": { "name": "Snapshot", "persistence": "persistent", "collection": "snapshots", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
+            "entity": { "name": "Snapshot", "persistence": "persistent", "collection": "snapshots", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true,
                 "fields": [{ "name": "id", "type": "string" }, { "name": "before", "type": "object" }] },
             "traits": [{ "name": "Recorder", "linkedEntity": "Snapshot",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [

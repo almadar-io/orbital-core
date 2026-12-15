@@ -130,7 +130,7 @@ impl crate::kernel::Turn<'_> {
     /// `f` over this thread's session's frame table, which it holds the record to write.
     pub(super) fn with_frames_mut<R>(&self, f: impl FnOnce(&mut frame_table::FrameTable) -> R) -> R {
         match self.session_key() {
-            Some(session) => self.records.write(&session, |record| f(&mut record.frames)),
+            Some(session) => self.records.write_frames_with(&session, f),
             None => f(&mut frame_table::FrameTable::default()),
         }
     }
@@ -144,10 +144,7 @@ impl crate::kernel::Turn<'_> {
     /// Note that the frame at `slot` reads the row `id` named, or that it reads its own.
     pub(super) fn set_carried_row(&self, slot: (String, String), id: Option<String>) {
         if let Some(session) = self.session_key() {
-            self.records.write(&session, |record| match id {
-                Some(id) => record.carried_rows.insert(slot, id),
-                None => record.carried_rows.remove(&slot),
-            });
+            self.records.set_carried_row(&session, slot, id);
         }
     }
 
@@ -469,7 +466,7 @@ impl crate::kernel::Turn<'_> {
             return;
         };
         let _ = self.with_row_process(trait_name, row, |process| {
-            self.records.write_existing(process, |record| record.states.reset_trait(&trait_def, Some(row), now_ms))
+            self.records.reset_trait_in(process, &trait_def, row, now_ms)
         });
     }
 

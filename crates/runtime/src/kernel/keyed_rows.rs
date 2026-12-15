@@ -99,13 +99,7 @@ impl RuntimeKernel {
     fn forget_row_frames(&self, session: &SessionKey, trait_name: &str, entity_type: &str, row: &str) {
         let key = self.frame_key_for(trait_name, entity_type).into_owned();
         let own = self.shared_intrinsic_fields(entity_type).is_some();
-        self.records.write(session, |record| {
-            record.frames.remove_at(&key, row);
-            if own {
-                record.frames.remove_at(trait_name, row);
-            }
-            record.carried_rows.remove(&(key, row.to_string()));
-        });
+        self.records.remove_row_frames(session, &key, trait_name, row, own);
     }
 
     /// The frame a step of `trait_name` on `row` writes: the trait's own, or for a keyed row the trait's qualified by it.
@@ -505,7 +499,7 @@ impl crate::kernel::Turn<'_> {
         }
         let frame = self.row_frame_key(trait_name, row);
         if let Some(session) = self.session_key() {
-            self.records.write(&session, |record| record.removed_rows.push(frame));
+            self.records.push_removed_row(&session, frame);
         }
         if let Some(session) = self.session_key() {
             self.forget_row_frames(&session, trait_name, &entity_type, row);
@@ -691,7 +685,7 @@ mod session_end_tests {
             seq: kernel.deferred_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         };
         let session = kernel.session_key().expect("a session is entered");
-        kernel.records.write(&session, |record| record.deferred_asks.entry(("Fetch".to_string(), "row-1".to_string())).or_default().push(ask));
+        kernel.records.push_deferred_ask(&session, ("Fetch".to_string(), "row-1".to_string()), ask);
     }
 
     fn defer_in(kernel: &RuntimeKernel, session: &str, key: &str) {
@@ -843,9 +837,7 @@ mod session_end_tests {
     fn a_keyed_rows_exit_drops_its_record_with_its_asks() {
         let kernel = rows_kernel();
         let process = kernel.program_turn().row_process("C", "r1").expect("a process");
-        kernel.records.write_key(&process, |record| {
-            record.postponed.entry(("C".to_string(), "r1".to_string())).or_default();
-        });
+        kernel.records.touch_postponed(&process, ("C".to_string(), "r1".to_string()));
         assert!(kernel.records.holds(process.key_ref()), "control: the row has a record");
         let _ = kernel.program_turn().drop_keyed_row("C", "r1");
         assert!(!kernel.records.holds(process.key_ref()), "the dropped row's record is still held");
@@ -855,9 +847,7 @@ mod session_end_tests {
     fn control_a_keyed_rows_exit_leaves_its_neighbours_record() {
         let kernel = rows_kernel();
         let other = kernel.program_turn().row_process("C", "r2").expect("a process");
-        kernel.records.write_key(&other, |record| {
-            record.postponed.entry(("C".to_string(), "r2".to_string())).or_default();
-        });
+        kernel.records.touch_postponed(&other, ("C".to_string(), "r2".to_string()));
         let _ = kernel.program_turn().drop_keyed_row("C", "r1");
         assert!(kernel.records.holds(other.key_ref()));
     }
@@ -939,9 +929,7 @@ mod session_end_tests {
 
     fn instance_in(kernel: &RuntimeKernel, process: &ProcessKey, trait_name: &str, key: &str) {
         let trait_def = kernel.program().trait_definitions[trait_name].clone();
-        kernel.records.write_key(process, |record| {
-            record.states.get_or_create_state(&trait_def, Some(key), 0).expect("the instance is made");
-        });
+        kernel.records.create_instance_in(process, &trait_def, key);
     }
 
     #[test]

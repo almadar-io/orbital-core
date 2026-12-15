@@ -724,7 +724,7 @@ fn store_bound_response_schema() -> OrbitalSchema {
     let mut schema = serde_json::to_value(server_response_schema()).unwrap();
     schema["orbitals"][0]["entity"]["persistence"] = serde_json::json!("persistent");
     schema["orbitals"][0]["entity"]["store"] = serde_json::json!("Rows");
-    schema["orbitals"][0]["entity"]["access_waivers"] = serde_json::json!({ "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" });
+    schema["orbitals"][0]["entity"]["read_policy"] = serde_json::json!(true); schema["orbitals"][0]["entity"]["create_policy"] = serde_json::json!(true); schema["orbitals"][0]["entity"]["update_policy"] = serde_json::json!(true); schema["orbitals"][0]["entity"]["delete_policy"] = serde_json::json!(true);
     schema["orbitals"].as_array_mut().unwrap().push(serde_json::json!({
         "name": "Rows",
         "entity": { "name": "RowsRun", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
@@ -2197,7 +2197,7 @@ fn server_field_schema() -> OrbitalSchema {
         "orbitals": [{
             "name": "Ui",
             "entity": { "name": "Member", "persistence": "persistent", "collection": "members",
-                "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
+                "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true,
                 "fields": [{ "name": "id", "type": "string" }, { "name": "name", "type": "string" },
                            { "name": "teamId", "type": "string", "update": { "server": "set by the membership flow" } }] },
             "traits": [{
@@ -2211,7 +2211,7 @@ fn server_field_schema() -> OrbitalSchema {
         }, {
             "name": "Jobs",
             "entity": { "name": "Member", "persistence": "persistent", "collection": "members",
-                "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
+                "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true,
                 "fields": [{ "name": "id", "type": "string" }, { "name": "name", "type": "string" },
                            { "name": "teamId", "type": "string", "update": { "server": "set by the membership flow" } }] },
             "traits": [{
@@ -2248,7 +2248,7 @@ fn a_viewer_session_cannot_write_a_server_field_but_the_program_session_step_it_
 /// only on `boot`, so the program session steps it) turns into the same create.
 fn server_create_schema() -> OrbitalSchema {
     let invite = || serde_json::json!({ "name": "Invite", "persistence": "persistent", "collection": "invites",
-        "access_waivers": { "create_server": "created when an invite is accepted, after the server checks it", "read": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
+        "access_waivers": { "create_server": "created when an invite is accepted, after the server checks it" }, "read_policy": true, "update_policy": true, "delete_policy": true,
         "fields": [{ "name": "id", "type": "string" }, { "name": "name", "type": "string" }] });
     let create = |event: &str, id: &str| serde_json::json!({ "from": "idle", "to": "idle", "event": event, "effects": [["persist", "create", "Invite", { "id": id, "name": "Ada" }]] });
     from_json_value(&(serde_json::json!({
@@ -2377,7 +2377,7 @@ fn a_trait_that_states_the_row_as_its_step_owner_is_a_row_owner() {
 /// `Invite` it names. `MADE` is meant to arrive only as the success route of `Viewer`'s own persist.
 fn handover_schema() -> OrbitalSchema {
     let invite = || serde_json::json!({ "name": "Invite", "persistence": "persistent", "collection": "invites",
-        "access_waivers": { "create_server": "created after the server checks the asker", "read": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
+        "access_waivers": { "create_server": "created after the server checks the asker" }, "read_policy": true, "update_policy": true, "delete_policy": true,
         "fields": [{ "name": "id", "type": "string" }, { "name": "name", "type": "string" }] });
     from_json_value(&(serde_json::json!({
         "name": "App", "typeContractVersion": 1,
@@ -2434,14 +2434,14 @@ fn control_a_session_dispatching_a_boot_only_trait_itself_is_not_a_program_sessi
 /// `Invite` only when the team's owner is the `@user` the step reads. `LOOK` fetches a team as the viewer.
 fn checking_schema() -> OrbitalSchema {
     let invite = || serde_json::json!({ "name": "Invite", "persistence": "persistent", "collection": "invites",
-        "access_waivers": { "create_server": "created after the server checks the asker", "read": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
+        "access_waivers": { "create_server": "created after the server checks the asker" }, "read_policy": true, "update_policy": true, "delete_policy": true,
         "fields": [{ "name": "id", "type": "string" }, { "name": "name", "type": "string" }] });
     from_json_value(&(serde_json::json!({
         "name": "App", "typeContractVersion": 1,
         "orbitals": [{
             "name": "Ui",
             "entity": { "name": "Team", "persistence": "persistent", "collection": "teams",
-                "access_waivers": { "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
+                "create_policy": true, "update_policy": true, "delete_policy": true,
                 "read_policy": ["=", "@entity.ownerId", "@user.id"],
                 "fields": [{ "name": "id", "type": "string" }, { "name": "ownerId", "type": "string" }] },
             "traits": [{
@@ -2894,7 +2894,7 @@ fn boot_set_then_fetch_schema() -> OrbitalSchema {
         "orbitals": [{
             "name": "Jobs",
             "entity": { "name": "Note", "persistence": "persistent", "collection": "notes",
-                "access_waivers": { "create": "test fixture: access is not under test", "read": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
+                "create_policy": true, "read_policy": true, "update_policy": true, "delete_policy": true,
                 "fields": [{ "name": "id", "type": "string" }, { "name": "x", "type": "string" }] },
             "traits": [{
                 "name": "Picker", "linkedEntity": "Note",

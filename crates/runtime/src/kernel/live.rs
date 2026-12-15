@@ -214,12 +214,7 @@ impl RuntimeKernel {
         let session = self.open_session_stream(client);
         let (now, window) = self.live_window_now();
         let kept = if self.session_ended(client) { None } else { self.records.take_ended_live(client, now, window) };
-        let cursor = self.records.write(&key, |record| {
-            if record.live.is_none() {
-                record.live = kept.map(Box::new);
-            }
-            record.live.get_or_insert_with(|| Box::new(LiveFrames::new(&live_boot_id(), LIVE_FRAME_CAPACITY))).resume(client, since)
-        });
+        let cursor = self.records.resume_live(&key, kept, &live_boot_id(), LIVE_FRAME_CAPACITY, client, since);
         Some(LiveStream { client: client.to_string(), cursor, _session: session })
     }
 
@@ -335,9 +330,7 @@ impl RuntimeKernel {
     /// page made) is kept there and sent on the stream it opens next.
     fn hold_live_window(&self, client: &str) {
         let Some(key) = dispatch_scope::table_key(Some(client)) else { return };
-        self.records.write_existing(dispatch_scope::KeyRef::of(&key), |record| {
-            record.live.get_or_insert_with(|| Box::new(LiveFrames::new(&live_boot_id(), LIVE_FRAME_CAPACITY)));
-        });
+        self.records.open_live_window(dispatch_scope::KeyRef::of(&key), &live_boot_id(), LIVE_FRAME_CAPACITY);
     }
 
     /// Whether `item` was published to `client`'s window.
@@ -352,12 +345,12 @@ impl RuntimeKernel {
 
     fn live_admit(&self, client: &str, item: LiveBroadcastItem) -> bool {
         let Some(key) = dispatch_scope::table_key(Some(client)) else { return false };
-        self.records.write_existing(dispatch_scope::KeyRef::of(&key), |record| record.live.as_mut().map(|frames| frames.admit(item))).flatten().is_some()
+        self.records.admit_live(dispatch_scope::KeyRef::of(&key), item)
     }
 
     fn live_next(&self, client: &str, cursor: u64) -> Option<(u64, String, LiveBroadcastItem)> {
         let key = dispatch_scope::table_key(Some(client))?;
-        self.records.write_existing(dispatch_scope::KeyRef::of(&key), |record| record.live.as_mut().and_then(|frames| frames.next_after(client, cursor))).flatten()
+        self.records.next_live(dispatch_scope::KeyRef::of(&key), client, cursor)
     }
 
     /// How many frames `client`'s window keeps.

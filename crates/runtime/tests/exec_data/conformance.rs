@@ -13,7 +13,7 @@ fn exec_data_4_a_create_never_re_addresses_the_trait_that_ran_it() {
         "typeContractVersion": 1, "orbitals": [{
             "name": "NotesOrbital",
             "entity": { "name": "Note", "persistence": "persistent", "collection": "notes",
-                "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
+                "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true,
                 "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }, { "name": "scratch", "type": "string" }] },
             "traits": [{ "name": "Composer", "linkedEntity": "Note",
                 "stateMachine": { "states": [{ "name": "on", "isInitial": true }],
@@ -43,7 +43,7 @@ fn carried_kernel(shared: bool) -> std::sync::Arc<orbital_core_runtime::kernel::
         "typeContractVersion": 1, "orbitals": [{
             "name": "NotesOrbital",
             "entity": { "name": "Note", "persistence": "persistent", "shared": shared,
-                "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
+                "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true,
                 "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" },
                     { "name": "fromA", "type": "string" }, { "name": "fromB", "type": "string" },
                     { "name": "seenA", "type": "string", "nullable": true }, { "name": "seenB", "type": "string", "nullable": true }] },
@@ -93,15 +93,15 @@ fn exec_data_3_an_id_carrying_row_of_a_persisted_shared_entity_is_not_folded() {
     assert_eq!(seen_b.as_deref(), Some("client-B"), "control, not shared: the carried copy folds");
 }
 
-fn server_read_fetch_errors(waivers: serde_json::Value, dispatch: Option<&str>) -> Vec<String> {
-    server_read_fetch_errors_on(waivers, dispatch, serde_json::Value::Null)
+fn server_read_fetch_errors(access: serde_json::Value, dispatch: Option<&str>) -> Vec<String> {
+    server_read_fetch_errors_on(access, dispatch, serde_json::Value::Null)
 }
 
-fn server_read_fetch_errors_on(waivers: serde_json::Value, dispatch: Option<&str>, pages: serde_json::Value) -> Vec<String> {
-    server_read_errors_on(serde_json::json!(["fetch", "Ticket", {}]), waivers, dispatch, pages)
+fn server_read_fetch_errors_on(access: serde_json::Value, dispatch: Option<&str>, pages: serde_json::Value) -> Vec<String> {
+    server_read_errors_on(serde_json::json!(["fetch", "Ticket", {}]), access, dispatch, pages)
 }
 
-fn server_read_errors_on(effect: serde_json::Value, waivers: serde_json::Value, dispatch: Option<&str>, pages: serde_json::Value) -> Vec<String> {
+fn server_read_errors_on(effect: serde_json::Value, access: serde_json::Value, dispatch: Option<&str>, pages: serde_json::Value) -> Vec<String> {
     let mut desk = serde_json::json!({ "name": "Desk", "linkedEntity": "Ticket",
         "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
             "transitions": [{ "from": "idle", "to": "idle", "event": "LOOK", "effects": [effect] }] } });
@@ -111,10 +111,13 @@ fn server_read_errors_on(effect: serde_json::Value, waivers: serde_json::Value, 
     let mut program = serde_json::json!({
         "name": "Desk",
         "typeContractVersion": 1, "orbitals": [{ "name": "Tickets",
-            "entity": { "name": "Ticket", "persistence": "persistent", "collection": "tickets", "access_waivers": waivers,
+            "entity": { "name": "Ticket", "persistence": "persistent", "collection": "tickets",
                 "fields": [{ "name": "id", "type": "string" }] },
             "traits": [desk] }]
     });
+    for (key, value) in access.as_object().into_iter().flatten() {
+        program["orbitals"][0]["entity"][key] = value.clone();
+    }
     if !pages.is_null() {
         program["orbitals"][0]["pages"] = pages;
     }
@@ -130,26 +133,26 @@ fn server_read_errors_on(effect: serde_json::Value, waivers: serde_json::Value, 
 
 #[test]
 fn g_std_218_a_client_run_trait_cannot_fetch_an_entity_only_the_server_reads() {
-    let errors = server_read_fetch_errors(serde_json::json!({ "read_server": "looked up before a viewer exists" }), Some("client"));
+    let errors = server_read_fetch_errors(serde_json::json!({ "access_waivers": { "read_server": "looked up before a viewer exists" } }), Some("client"));
     assert!(errors.iter().any(|e| e.contains("declares `@read server`")), "{errors:?}");
 }
 
 /// EXEC-FIELD-3: `@read server` is the read gate's rule, so a door other than `fetch` applies it too.
 #[test]
 fn g_std_218_a_client_run_trait_cannot_persist_read_an_entity_only_the_server_reads() {
-    let waiver = || serde_json::json!({ "read_server": "looked up before a viewer exists" });
+    let waiver = || serde_json::json!({ "access_waivers": { "read_server": "looked up before a viewer exists" } });
     let read = || serde_json::json!(["persist", "read", "Ticket", "t1"]);
     let errors = server_read_errors_on(read(), waiver(), Some("client"), serde_json::Value::Null);
     assert!(errors.iter().any(|e| e.contains("declares `@read server`")), "{errors:?}");
     let server = server_read_errors_on(read(), waiver(), None, serde_json::Value::Null);
     assert!(server.iter().all(|e| !e.contains("@read server")), "control, the server program's own trait reads it: {server:?}");
-    let open = server_read_errors_on(read(), serde_json::json!({ "read": "a public catalogue" }), Some("client"), serde_json::Value::Null);
-    assert!(open.iter().all(|e| !e.contains("@read server")), "control, an open-read waiver refuses nobody: {open:?}");
+    let open = server_read_errors_on(read(), serde_json::json!({ "read_policy": true }), Some("client"), serde_json::Value::Null);
+    assert!(open.iter().all(|e| !e.contains("@read server")), "control, an open read policy refuses nobody: {open:?}");
 }
 
 #[test]
 fn exec_fetch_4_a_server_trait_of_the_servers_own_orbital_reads_a_server_read_entity() {
-    let waiver = || serde_json::json!({ "read_server": "looked up before a viewer exists" });
+    let waiver = || serde_json::json!({ "access_waivers": { "read_server": "looked up before a viewer exists" } });
     for protocol in ["boot", "http"] {
         let pages = serde_json::json!([{ "name": "Bg", "path": "", "protocol": protocol, "traits": [{ "ref": "Desk" }] }]);
         let errors = server_read_fetch_errors_on(waiver(), None, pages);
@@ -162,9 +165,9 @@ fn exec_fetch_4_a_server_trait_of_the_servers_own_orbital_reads_a_server_read_en
 
 #[test]
 fn g_std_218_control_a_server_trait_reads_it_and_an_open_waiver_stays_open_to_a_client_trait() {
-    let server = server_read_fetch_errors(serde_json::json!({ "read_server": "looked up before a viewer exists" }), None);
+    let server = server_read_fetch_errors(serde_json::json!({ "access_waivers": { "read_server": "looked up before a viewer exists" } }), None);
     assert!(server.iter().all(|e| !e.contains("@read server")), "the server program's own trait reads it: {server:?}");
-    let open = server_read_fetch_errors(serde_json::json!({ "read": "a public catalogue" }), Some("client"));
+    let open = server_read_fetch_errors(serde_json::json!({ "read_policy": true }), Some("client"));
     assert!(open.iter().all(|e| !e.contains("@read server")), "an open-read waiver refuses nobody: {open:?}");
 }
 
@@ -175,7 +178,7 @@ fn now_defaulted_kernel() -> (std::sync::Arc<orbital_core_runtime::entity_source
         "typeContractVersion": 1, "orbitals": [{
             "name": "SeenOrbital",
             "entity": { "name": "Note", "persistence": "persistent", "collection": "notes",
-                "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
+                "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true,
                 "fields": [{ "name": "id", "type": "string" }, { "name": "at", "type": "datetime", "nullable": true },
                     { "name": "seenAt", "type": "datetime", "default": "@now" },
                     { "name": "createdAt", "type": "datetime", "default": "@now" },
@@ -213,7 +216,7 @@ fn seeded_note_kernel() -> orbital_core_runtime::embed::EmbeddedKernel {
         "typeContractVersion": 1, "orbitals": [{
             "name": "NotesOrbital",
             "entity": { "name": "Note", "persistence": "persistent", "collection": "notes",
-                "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
+                "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true,
                 "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" },
                     { "name": "createdAt", "type": "datetime" },
                     { "name": "status", "type": "string", "default": "open" }] },
@@ -254,7 +257,7 @@ fn pulse_kernel(persistence: &str, clock: std::sync::Arc<std::sync::atomic::Atom
         entity["collection"] = json!("pulses");
     }
     if persistence == "persistent" {
-        entity["access_waivers"] = json!({ "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" });
+        entity["read_policy"] = json!(true); entity["create_policy"] = json!(true); entity["update_policy"] = json!(true); entity["delete_policy"] = json!(true);
     }
     TestKernel::server()
         .config(orbital_core_runtime::config::KernelConfig {
@@ -355,7 +358,7 @@ fn include_errors(include: bool) -> Vec<String> {
     let options = if include { serde_json::json!({ "include": ["owner"] }) } else { serde_json::json!({}) };
     server_read_errors_on(
         serde_json::json!(["fetch", "Ticket", options]),
-        serde_json::json!({ "read": "test fixture: access is not under test" }),
+        serde_json::json!({ "read_policy": true }),
         None,
         serde_json::Value::Null,
     )

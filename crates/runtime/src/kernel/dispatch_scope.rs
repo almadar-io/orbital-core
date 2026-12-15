@@ -315,12 +315,12 @@ impl ProcessRecords {
         }
     }
 
-    pub(super) fn write<R>(&self, session: &SessionKey, f: impl FnOnce(&mut ProcessState) -> R) -> R {
+    fn write<R>(&self, session: &SessionKey, f: impl FnOnce(&mut ProcessState) -> R) -> R {
         self.write_key(&ProcessKey::from(session), f)
     }
 
     /// `f` over the record of the process `key` names, made when it has none.
-    pub(super) fn write_key<R>(&self, key: &ProcessKey, f: impl FnOnce(&mut ProcessState) -> R) -> R {
+    fn write_key<R>(&self, key: &ProcessKey, f: impl FnOnce(&mut ProcessState) -> R) -> R {
         loop {
             let slot = self.slot_or_insert(key);
             let mut record = slot.write();
@@ -333,7 +333,7 @@ impl ProcessRecords {
     }
 
     /// `f` over the record of the process `key` names when it has one: a process with none gets none made.
-    pub(super) fn write_existing<R>(&self, key: KeyRef<'_>, f: impl FnOnce(&mut ProcessState) -> R) -> Option<R> {
+    fn write_existing<R>(&self, key: KeyRef<'_>, f: impl FnOnce(&mut ProcessState) -> R) -> Option<R> {
         loop {
             let slot = self.slot(&key)?;
             let mut record = slot.write();
@@ -343,6 +343,196 @@ impl ProcessRecords {
                 return Some(answer);
             }
         }
+    }
+
+    /// Records `page` as the page `session` opened.
+    pub(super) fn set_page(&self, session: &SessionKey, page: SessionPage) {
+        self.write(session, |record| record.page = Some(Box::new(page)));
+    }
+
+    /// Forgets the frames at `key` and, when `own`, at `trait_name`, and the carried row, for `row` in `session`'s record.
+    pub(super) fn remove_row_frames(&self, session: &SessionKey, key: &str, trait_name: &str, row: &str, own: bool) {
+        self.write(session, |record| {
+            record.frames.remove_at(key, row);
+            if own {
+                record.frames.remove_at(trait_name, row);
+            }
+            record.carried_rows.remove(&(key.to_string(), row.to_string()));
+        });
+    }
+
+    /// Notes `frame` as a removed row of `session`.
+    pub(super) fn push_removed_row(&self, session: &SessionKey, frame: String) {
+        self.write(session, |record| record.removed_rows.push(frame));
+    }
+
+    /// Drops the frame of `trait_name`'s `row` from the record of `key` and notes `frame` as a removed row.
+    pub(super) fn drop_refused_frame(&self, key: &ProcessKey, trait_name: &str, row: &str, frame: String) {
+        self.write_key(key, |record| {
+            record.frames.remove_at(trait_name, row);
+            record.removed_rows.push(frame);
+        });
+    }
+
+    /// Queues `ask` as a deferred ask of `slot` in `session`'s record.
+    #[cfg(test)]
+    pub(super) fn push_deferred_ask(&self, session: &SessionKey, slot: (String, String), ask: super::keyed_rows::DeferredAsk) {
+        self.write(session, |record| record.deferred_asks.entry(slot).or_default().push(ask));
+    }
+
+    /// Makes an empty postponed queue for `slot` in the record of `key`.
+    #[cfg(test)]
+    pub(super) fn touch_postponed(&self, key: &ProcessKey, slot: (String, String)) {
+        self.write_key(key, |record| {
+            record.postponed.entry(slot).or_default();
+        });
+    }
+
+    /// Makes `trait_def`'s instance `row` in the record of `key`.
+    #[cfg(test)]
+    pub(super) fn create_instance_in(&self, key: &ProcessKey, trait_def: &TraitDefinition, row: &str) {
+        self.write_key(key, |record| {
+            record.states.get_or_create_state(trait_def, Some(row), 0).expect("the instance is made");
+        });
+    }
+
+    /// Marks the frame record of `key` open.
+    #[cfg(test)]
+    pub(super) fn mark_frame_open(&self, key: &ProcessKey) {
+        self.write_key(key, |record| record.frame.open = true);
+    }
+
+    /// Puts the trait of `commit` back to the state its step left, in the record of `process`, unless it moved meanwhile.
+    pub(super) fn unmove_commit(&self, process: KeyRef<'_>, commit: &ProvisionalCommit) {
+        self.write_existing(process, |record| {
+            if let Some(held) = record.states.get_state_mut(&commit.trait_name, Some(commit.entity_id.as_str())) {
+                if held.current_state == commit.to {
+                    *held = commit.from.clone();
+                }
+            }
+        });
+    }
+
+    /// Commits the replayed step of `commit` to `new_state` at `at_millis` in the record of `process`, unless the trait moved.
+    pub(super) fn commit_replayed_in(&self, process: KeyRef<'_>, commit: &ProvisionalCommit, new_state: &str, at_millis: i64) {
+        self.write_existing(process, |record| {
+            if let Some(held) = record.states.get_state_mut(&commit.trait_name, Some(commit.entity_id.as_str())) {
+                if held.current_state == commit.to {
+                    *held = commit.from.clone();
+                    held.transition_to(new_state, at_millis);
+                }
+            }
+        });
+    }
+
+    /// Counts one more open keyed delivery `key` in the record of `process`.
+    pub(super) fn open_key(&self, process: &ProcessKey, key: &str) {
+        self.write_key(process, |state| *state.keyed_open.entry(key.to_string()).or_insert(0) += 1);
+    }
+
+    /// Counts one fewer open keyed delivery `key` in the record of `process`, when it has one.
+    pub(super) fn close_key(&self, process: KeyRef<'_>, key: &str) {
+        self.write_existing(process, |state| {
+            if let Some(count) = state.keyed_open.get_mut(key) {
+                *count -= 1;
+                if *count == 0 {
+                    state.keyed_open.remove(key);
+                }
+            }
+        });
+    }
+
+    /// Takes the last refused keyed delivery of the record of `process`.
+    pub(super) fn take_key_refused(&self, process: KeyRef<'_>) -> Option<orbital_core_base::envelope::DeliveryRefused> {
+        self.write_existing(process, |record| record.key_refused.take()).flatten()
+    }
+
+    /// Notes `refused` as the last refused keyed delivery of `session`.
+    pub(super) fn set_key_refused(&self, session: &SessionKey, refused: orbital_core_base::envelope::DeliveryRefused) {
+        self.write(session, |record| record.key_refused = Some(refused));
+    }
+
+    /// Takes the ids an uncommitted step minted, from the record of `process`.
+    pub(super) fn take_mem_spare(&self, process: KeyRef<'_>) -> std::collections::VecDeque<i64> {
+        self.write_existing(process, |record| std::mem::take(&mut record.mem_spare)).unwrap_or_default()
+    }
+
+    /// Clears the spare ids of the record of `process`, when it has one.
+    pub(super) fn clear_mem_spare(&self, process: KeyRef<'_>) {
+        self.write_existing(process, |record| record.mem_spare.clear());
+    }
+
+    /// Keeps `spare` as the spare ids of `session`.
+    pub(super) fn set_mem_spare(&self, session: &SessionKey, spare: std::collections::VecDeque<i64>) {
+        self.write(session, |record| record.mem_spare = spare);
+    }
+
+    /// Notes `now` as what the repaint of `trait_name`'s `entity_id` last saw in `session`; whether it differs from before.
+    pub(super) fn note_repaint_seen(&self, session: &SessionKey, trait_name: &str, entity_id: &str, now: super::repaint::Seen) -> bool {
+        self.write(session, |record| {
+            let last = record.repaint_seen.get_mut(trait_name).and_then(|by_id| by_id.get_mut(entity_id));
+            match last {
+                Some(last) => {
+                    let moved = !last.same(&now);
+                    *last = now;
+                    moved
+                }
+                None => {
+                    record.repaint_seen.entry(trait_name.to_string()).or_default().insert(entity_id.to_string(), now);
+                    true
+                }
+            }
+        })
+    }
+
+    /// `f` over the frame table of `session`'s record, made when it has none.
+    pub(super) fn write_frames_with<R>(&self, session: &SessionKey, f: impl FnOnce(&mut super::frame_table::FrameTable) -> R) -> R {
+        self.write(session, |record| f(&mut record.frames))
+    }
+
+    /// `f` over the states of the record of `key`, made when it has none.
+    pub(super) fn write_states_with<R>(&self, key: &ProcessKey, f: impl FnOnce(&mut StateMachineManager) -> R) -> R {
+        self.write_key(key, |record| f(&mut record.states))
+    }
+
+    /// Notes `slot` as reading the row `id` named, or as reading its own when `id` is `None`, in `session`'s record.
+    pub(super) fn set_carried_row(&self, session: &SessionKey, slot: super::frame_table::FrameSlot, id: Option<String>) {
+        self.write(session, |record| match id {
+            Some(id) => record.carried_rows.insert(slot, id),
+            None => record.carried_rows.remove(&slot),
+        });
+    }
+
+    /// Resets `trait_def`'s instance `row` to its initial state at `now_ms` in the record of `process`, when it has one.
+    pub(super) fn reset_trait_in(&self, process: KeyRef<'_>, trait_def: &TraitDefinition, row: &str, now_ms: i64) {
+        let _ = self.write_existing(process, |record| record.states.reset_trait(trait_def, Some(row), now_ms));
+    }
+
+    /// Resumes the live window of `client` in the record of `key`, made from `kept` when it has none; its cursor.
+    pub(super) fn resume_live(&self, key: &SessionKey, kept: Option<super::LiveFrames>, boot_id: &str, capacity: usize, client: &str, since: Option<&str>) -> u64 {
+        self.write(key, |record| {
+            if record.live.is_none() {
+                record.live = kept.map(Box::new);
+            }
+            record.live.get_or_insert_with(|| Box::new(super::LiveFrames::new(boot_id, capacity))).resume(client, since)
+        })
+    }
+
+    /// Gives the record of `process` a live window when it has a record and none.
+    pub(super) fn open_live_window(&self, process: KeyRef<'_>, boot_id: &str, capacity: usize) {
+        self.write_existing(process, |record| {
+            record.live.get_or_insert_with(|| Box::new(super::LiveFrames::new(boot_id, capacity)));
+        });
+    }
+
+    /// Admits `item` to the live window of the record of `process`; whether it had one.
+    pub(super) fn admit_live(&self, process: KeyRef<'_>, item: crate::effects::LiveBroadcastItem) -> bool {
+        self.write_existing(process, |record| record.live.as_mut().map(|frames| frames.admit(item))).flatten().is_some()
+    }
+
+    /// The next live frame after `cursor` for `client` in the record of `process`.
+    pub(super) fn next_live(&self, process: KeyRef<'_>, client: &str, cursor: u64) -> Option<(u64, String, crate::effects::LiveBroadcastItem)> {
+        self.write_existing(process, |record| record.live.as_mut().and_then(|frames| frames.next_after(client, cursor))).flatten()
     }
 
     pub(super) fn theme(&self, session: &SessionKey) -> Option<Arc<str>> {

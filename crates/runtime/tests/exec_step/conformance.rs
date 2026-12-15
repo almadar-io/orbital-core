@@ -79,7 +79,7 @@ fn settled_effects(persist: Json) -> Vec<(String, Option<String>)> {
             "name": "Main",
             "entity": { "name": "Note", "persistence": "persistent", "collection": "notes",
                 "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }],
-                "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" } },
+                "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true },
             "traits": [{ "name": "Notes", "linkedEntity": "Note",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                     "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [persist, ["emit", "AFTER", {}]] }] } }]

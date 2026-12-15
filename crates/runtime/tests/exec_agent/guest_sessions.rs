@@ -17,7 +17,7 @@ fn guest() -> serde_json::Value {
         "typeContractVersion": 1,
         "orbitals": [{
             "name": "Diary",
-            "entity": { "name": "DiaryNote", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "diary_notes", "fields": [{ "name": "id", "type": "string" }, { "name": "text", "type": "string" }] },
+            "entity": { "name": "DiaryNote", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "collection": "diary_notes", "fields": [{ "name": "id", "type": "string" }, { "name": "text", "type": "string" }] },
             "traits": [{
                 "name": "DiaryList",
                 "linkedEntity": "DiaryNote",
@@ -284,7 +284,7 @@ fn policed_guest() -> serde_json::Value {
         "typeContractVersion": 1,
         "orbitals": [{
             "name": "Notes",
-            "entity": { "name": "Note", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "notes", "create_policy": ["=", "@user.role", "manager"],
+            "entity": { "name": "Note", "persistence": "persistent", "read_policy": true, "update_policy": true, "delete_policy": true, "collection": "notes", "create_policy": ["=", "@user.role", "manager"],
                         "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
             "traits": [writer("Seeder", "SEED"), writer("Writer", "WRITE")],
             "pages": [{ "name": "NotesPage", "path": "/notes", "traits": [{ "ref": "Seeder" }, { "ref": "Writer" }] }]
@@ -1036,7 +1036,7 @@ fn lists(name: &str) -> serde_json::Value {
 fn shop_orbital(name: &str, entity: &str, traits: serde_json::Value, pages: serde_json::Value) -> serde_json::Value {
     json!({
         "name": name,
-        "entity": { "name": entity, "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": entity.to_lowercase(), "fields": [{ "name": "id", "type": "string" }, { "name": "name", "type": "string" }] },
+        "entity": { "name": entity, "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "collection": entity.to_lowercase(), "fields": [{ "name": "id", "type": "string" }, { "name": "name", "type": "string" }] },
         "traits": traits,
         "pages": pages
     })
@@ -1588,7 +1588,7 @@ fn external_listen_program() -> serde_json::Value {
         "typeContractVersion": 1,
         "orbitals": [{
             "name": "Main",
-            "entity": { "name": "ShopItem", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "shopitem", "fields": [{ "name": "id", "type": "string" }, { "name": "name", "type": "string" }] },
+            "entity": { "name": "ShopItem", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "collection": "shopitem", "fields": [{ "name": "id", "type": "string" }, { "name": "name", "type": "string" }] },
             "auxiliaryEntities": [{ "name": "Tally", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0 }] }],
             "traits": [
                 { "name": "Fetcher", "linkedEntity": "ShopItem", "emits": [{ "event": "LOADED", "scope": "external" }],
@@ -2429,7 +2429,7 @@ mod kernel_step {
             "orbitals": [{
                 "name": "G",
                 "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] },
-                "auxiliaryEntities": [{ "name": "Note", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "notes", "fields": [{ "name": "id", "type": "string" }, { "name": "text", "type": "string" }] }],
+                "auxiliaryEntities": [{ "name": "Note", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "collection": "notes", "fields": [{ "name": "id", "type": "string" }, { "name": "text", "type": "string" }] }],
                 "traits": [
                     { "name": "Src", "linkedEntity": "Cell",
                       "emits": [{ "event": "X", "payloadSchema": [{ "name": "n", "type": "number" }, { "name": "tag", "type": "string" }] }],
@@ -3237,7 +3237,6 @@ mod kernel_step {
     }
 
     fn entered_guest() -> serde_json::Value {
-        let waivers = json!({ "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" });
         let lifecycle = |name: &str, entity: &str| {
             json!({ "name": name, "linkedEntity": entity,
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
@@ -3251,7 +3250,7 @@ mod kernel_step {
             "typeContractVersion": 1,
             "orbitals": [
                 { "name": "Docs",
-                  "entity": { "name": "Doc", "shared": true, "persistence": "persistent", "access_waivers": waivers, "collection": "docs", "fields": fields },
+                  "entity": { "name": "Doc", "shared": true, "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "collection": "docs", "fields": fields },
                   "traits": [lifecycle("Quiet", "Doc")] },
                 { "name": "Cells",
                   "entity": { "name": "Cell", "persistence": "runtime", "fields": fields },
@@ -4571,11 +4570,11 @@ mod guest_anonymous_writes {
             "name": "Roster", "typeContractVersion": 1,
             "orbitals": [{
                 "name": "Main",
-                "entity": { "name": "Note", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "notes",
+                "entity": { "name": "Note", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "collection": "notes",
                             "fields": [{ "name": "id", "type": "string" }, { "name": "body", "type": "string" }] },
                 "auxiliaryEntities": [
                     { "name": "Person", "identity": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-                    { "name": "Ticket", "persistence": "persistent", "collection": "tickets", "access_waivers": { "create_anyone": true, "read": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
+                    { "name": "Ticket", "persistence": "persistent", "collection": "tickets", "access_waivers": { "create_anyone": true }, "read_policy": true, "update_policy": true, "delete_policy": true,
                       "fields": [{ "name": "id", "type": "string" }, { "name": "body", "type": "string" }] }
                 ],
                 "traits": [

@@ -27,17 +27,12 @@ fn schema(persistence: &str) -> OrbitalSchema {
         }
         effects
     };
-    let reason = "test fixture: access is not under test";
-    let waivers = if persistence == "persistent" {
-        json!({ "read": reason, "create": reason, "update": reason, "delete": reason })
-    } else {
-        serde_json::Value::Null
-    };
+    let open = if persistence == "persistent" { json!(true) } else { serde_json::Value::Null };
     from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
-            "entity": { "name": "Person", "identity": true, "persistence": persistence, "access_waivers": waivers,
+            "entity": { "name": "Person", "identity": true, "persistence": persistence, "read_policy": open, "create_policy": open, "update_policy": open, "delete_policy": open,
                 "fields": [{ "name": "id", "type": "string" }, { "name": "email", "type": "string" },
                     { "name": "role", "type": "string", "default": "member" }] },
             "traits": [

@@ -154,20 +154,7 @@ impl crate::kernel::Turn<'_> {
                 let Some(session) = self.session_key() else {
                     return None;
                 };
-                let moved = self.records.write(&session, |record| {
-                    let last = record.repaint_seen.get_mut(trait_name).and_then(|by_id| by_id.get_mut(entity_id));
-                    match last {
-                        Some(last) => {
-                            let moved = !last.same(&now);
-                            *last = now;
-                            moved
-                        }
-                        None => {
-                            record.repaint_seen.entry(trait_name.to_string()).or_default().insert(entity_id.to_string(), now);
-                            true
-                        }
-                    }
-                });
+                let moved = self.records.note_repaint_seen(&session, trait_name, entity_id, now);
                 (moved || rows_written.get(entity_id).is_some_and(|types| types.contains(&entity_type)))
                     .then(|| self.read_trait_entity_at(&slot, trait_name, &entity_type, entity_id).to_value())
             },
@@ -221,7 +208,7 @@ pub(crate) struct Seen {
 }
 
 impl Seen {
-    fn same(&self, now: &Seen) -> bool {
+    pub(super) fn same(&self, now: &Seen) -> bool {
         let row = match (&self.row, &now.row) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (None, None) => true,

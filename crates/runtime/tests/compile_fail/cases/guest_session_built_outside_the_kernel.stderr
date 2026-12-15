@@ -1,0 +1,20 @@
+warning: unreachable expression
+ --> tests/compile_fail/cases/guest_session_built_outside_the_kernel.rs
+  |
+  |     GuestSession { kernel, ..todo!() }
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^-------^^
+  |     |                        |
+  |     |                        any code following this expression is unreachable
+  |     unreachable expression
+  |
+  = note: `#[warn(unreachable_code)]` (part of `#[warn(unused)]`) on by default
+
+error[E0451]: fields `kernel`, `source`, `host`, `grants`, `opener_session`, `split`, `lazy`, `arenas`, `route`, `viewer_ticked_ms`, `outbox`, `log_tags`, `client`, `served` and `host_viewer` of struct `GuestSession` are private
+ --> tests/compile_fail/cases/guest_session_built_outside_the_kernel.rs
+  |
+  |     GuestSession { kernel, ..todo!() }
+  |                    ^^^^^^    ^^^^^^^ fields `source`, `host`, `grants`, `opener_session`, `split`, `lazy`, `arenas`, `route`, `viewer_ticked_ms`, `outbox`, `log_tags`, `client`, `served` and `host_viewer` are private
+  |                    |
+  |                    private field
+  |
+  = note: this error originates in the macro `todo` (in Nightly builds, run with -Z macro-backtrace for more info)

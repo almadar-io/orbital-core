@@ -22,9 +22,7 @@
               "type": "string"
             }
           ],
-          "access_waivers": {
-            "read": "the shared vectors read these entities"
-          }
+          "read_policy": true
         },
         "auxiliaryEntities": [
           {
@@ -36,9 +34,7 @@
                 "type": "string"
               }
             ],
-            "access_waivers": {
-              "read": "the shared vectors read these entities"
-            }
+            "read_policy": true
           }
         ],
         "traits": [

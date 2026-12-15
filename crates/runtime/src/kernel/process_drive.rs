@@ -126,6 +126,22 @@ impl Held {
         replies
     }
 
+    /// Start the guest work of `later`, asks the cascade parked on that answer through a callback, in its own scope as
+    /// [`Self::answer_asks`] answers the rest: each lands through `landed`, and no thread waits on it (G-ORBITAL-CORE-366).
+    pub(crate) fn start_later(&self, kernel: &RuntimeKernel, dispatch_id: u64, later: &[PendingRequest], landed: &Arc<dyn Fn(IoReply) + Send + Sync>) {
+        let program = self.program.upgrade();
+        let on = program.as_deref().unwrap_or(kernel);
+        let _viewer = self.viewer_thread().map(|thread| on.viewer_turn(&thread));
+        let _off = super::scheduler::TurnBudget::off();
+        let _context = crate::dispatch_trace::AnswerContext::enter(Some(dispatch_id));
+        for pending in later {
+            let Some(work) = pending.request.later_guest_work() else { continue };
+            let id = pending.id;
+            let landed = Arc::clone(landed);
+            work.start(Box::new(move |answered| landed(IoReply { id, answer: crate::resumable::IoAnswer::Substrate(answered) })));
+        }
+    }
+
     pub(crate) fn viewer_thread(&self) -> Option<ViewerThread> {
         match &self.reply {
             Some(ReplyTo::Viewer { thread, .. }) => Some(thread.clone()),

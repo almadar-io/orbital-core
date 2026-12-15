@@ -1623,7 +1623,7 @@ fn emit_on_init_schema() -> OrbitalSchema {
     from_json_value(&(serde_json::json!({
         "name": "App", "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
-            "entity": { "name": "Note", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "notes", "fields": [
+            "entity": { "name": "Note", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "collection": "notes", "fields": [
                 { "name": "id", "type": "string" }, { "name": "count", "type": "number" }] },
             "traits": [
                 { "name": "Emitter", "linkedEntity": "Note",

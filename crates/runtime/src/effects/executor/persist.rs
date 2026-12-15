@@ -347,12 +347,7 @@ impl EffectExecutor {
     ) -> Option<Result<Value, String>> {
         let policy_guard = Self::write_guard(operation, policy, ctx, declared_required).ok()?;
         let has_policy_guard = policy_guard.is_some();
-        let guard = match (policy_guard, row_where) {
-            (None, None) => None,
-            (Some(g), None) => Some(g),
-            (None, Some(w)) => Some(w.clone()),
-            (Some(g), Some(w)) => Some(RowPredicate::All { of: vec![g, w.clone()] }),
-        };
+        let guard = crate::row_query::and_predicates(policy_guard, row_where.cloned());
         let op = match operation {
             PersistOperation::Create | PersistOperation::Upsert | PersistOperation::Read => {
                 return None

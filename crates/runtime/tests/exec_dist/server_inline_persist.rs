@@ -24,9 +24,8 @@ fn writer(name: &str, entity: &str) -> Json {
 }
 
 fn entity(name: &str) -> Json {
-    let waiver = "test fixture: access is not under test";
     json!({ "name": name, "persistence": "persistent", "collection": name.to_lowercase(),
-        "access_waivers": { "read": waiver, "create": waiver, "update": waiver, "delete": waiver },
+        "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true,
         "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] })
 }
 

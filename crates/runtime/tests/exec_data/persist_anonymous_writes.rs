@@ -43,17 +43,17 @@ fn writes(name: &str) -> Vec<serde_json::Value> {
     ]
 }
 
-/// `Message` is owner-scoped by a predicate, `Inquiry` is open to anyone, `Note` states nothing and `Waived` states
-/// `none`. `Composer` is a page trait (a viewer's step); `Writer` is a `boot` trait (the program's step).
+/// `Message` is owner-scoped by a predicate, `Inquiry` is open to anyone, `Note` states nothing and `Open` states
+/// `true` for every write. `Composer` is a page trait (a viewer's step); `Writer` is a `boot` trait (the program's step).
 fn schema() -> OrbitalSchema {
     let entities = [
         entity("Message", "messages", json!({ "read_policy": owner_rule(), "create_policy": owner_rule(), "update_policy": owner_rule(), "delete_policy": owner_rule() })),
         entity("Inquiry", "inquiries", json!({ "access_waivers": { "create_anyone": true, "update_anyone": true, "delete_anyone": true } })),
         entity("Note", "notes", json!({})),
-        entity("Waived", "waived", json!({ "access_waivers": { "create": "x", "update": "x", "delete": "x" } })),
+        entity("Open", "open", json!({ "create_policy": true, "update_policy": true, "delete_policy": true })),
     ];
     let transitions: Vec<serde_json::Value> =
-        ["Message", "Inquiry", "Note", "Waived"].iter().flat_map(|name| writes(name)).collect();
+        ["Message", "Inquiry", "Note", "Open"].iter().flat_map(|name| writes(name)).collect();
     from_json_value(&json!({
         "name": "App", "typeContractVersion": 1,
         "orbitals": [{
@@ -136,12 +136,12 @@ fn the_anonymous_viewers_update_and_delete_are_refused_and_the_row_is_kept() {
 }
 
 #[test]
-fn an_entity_with_no_write_rule_or_a_none_waiver_refuses_the_anonymous_viewer() {
+fn an_entity_with_no_write_rule_or_an_open_predicate_refuses_the_anonymous_viewer() {
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = kernel(&cache, true);
     refused(&step(&kernel, Some("s1"), "ADD_Note", json!({ "data": row("n1", "x") })), "`@create anyone` on `Note`");
-    refused(&step(&kernel, Some("s1"), "ADD_Waived", json!({ "data": row("w1", "x") })), "`@create anyone` on `Waived`");
-    assert!(cache.find("Note", "n1").unwrap().is_none() && cache.find("Waived", "w1").unwrap().is_none());
+    refused(&step(&kernel, Some("s1"), "ADD_Open", json!({ "data": row("w1", "x") })), "`@create anyone` on `Open`");
+    assert!(cache.find("Note", "n1").unwrap().is_none() && cache.find("Open", "w1").unwrap().is_none());
 }
 
 #[test]
@@ -156,7 +156,7 @@ fn control_a_signed_in_viewer_is_unchanged() {
     assert!(!other.error.as_deref().unwrap_or("").contains("anonymous viewer"), "{other:?}");
     let note = step(&kernel, Some("s1"), "ADD_Note", json!({ "data": row("n1", "u1") }));
     assert!(matches!(note.outcome, EffectOutcome::Failed) && note.error.as_deref().unwrap_or("").contains("deny by default"), "an entity stating no @create refuses a viewer's write: {note:?}");
-    executed(&step(&kernel, Some("s1"), "ADD_Waived", json!({ "data": row("w1", "u1") })));
+    executed(&step(&kernel, Some("s1"), "ADD_Open", json!({ "data": row("w1", "u1") })));
 }
 
 #[test]
@@ -197,8 +197,8 @@ fn control_a_program_with_no_identity_entity_keeps_todays_writes() {
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = kernel(&cache, false);
     executed(&step(&kernel, Some("s1"), "ADD_Message", json!({ "data": row("m1", "anonymous") })));
-    executed(&step(&kernel, Some("s1"), "ADD_Waived", json!({ "data": row("w1", "x") })));
-    executed(&step(&kernel, Some("s1"), "DROP_Waived", json!({ "id": "w1" })));
+    executed(&step(&kernel, Some("s1"), "ADD_Open", json!({ "data": row("w1", "x") })));
+    executed(&step(&kernel, Some("s1"), "DROP_Open", json!({ "id": "w1" })));
 }
 
 fn served(event: &str, data: serde_json::Value) -> (InMemoryEntityCache, Vec<IoRequest>) {
@@ -261,5 +261,5 @@ fn control_a_signed_in_subject_whose_id_is_anonymous_is_not_the_anonymous_viewer
     let turn = kernel.host_turn(Some("s1"));
     identity::sign_in(&turn, "anonymous", json!({}));
     executed(&step(&kernel, Some("s1"), "ADD_Message", json!({ "data": row("m1", "anonymous") })));
-    executed(&step(&kernel, Some("s1"), "ADD_Waived", json!({ "data": row("w1", "anonymous") })));
+    executed(&step(&kernel, Some("s1"), "ADD_Open", json!({ "data": row("w1", "anonymous") })));
 }

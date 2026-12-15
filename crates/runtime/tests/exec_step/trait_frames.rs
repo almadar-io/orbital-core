@@ -258,7 +258,7 @@ fn external_kernel(external: bool) -> Arc<RuntimeKernel> {
         "name": "external-listen",
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
-            "entity": { "name": "Item", "persistence": "persistent", "collection": "items", "fields": [{ "name": "id", "type": "string" }, { "name": "name", "type": "string" }], "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" } },
+            "entity": { "name": "Item", "persistence": "persistent", "collection": "items", "fields": [{ "name": "id", "type": "string" }, { "name": "name", "type": "string" }], "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true },
             "auxiliaryEntities": [{ "name": "Tally", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0 }] }],
             "traits": [
                 {

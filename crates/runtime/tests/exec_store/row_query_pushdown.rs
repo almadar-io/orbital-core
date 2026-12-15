@@ -693,7 +693,7 @@ fn schema() -> OrbitalSchema {
                            { "name": "embedding", "type": "array", "items": { "name": "component", "type": "number" } }],
                 "read_policy": ["=", ["object/get", "@entity", "owner"], "u1"],
                 "update_policy": [">", ["object/get", "@entity", "score"], 0],
-                "access_waivers": { "create": "test fixture: access is not under test", "delete": "test fixture: access is not under test" } },
+                "create_policy": true, "delete_policy": true },
             "traits": [{
                 "name": "Tickets", "linkedEntity": "Ticket",
                 "stateMachine": {
@@ -1579,7 +1579,7 @@ fn a_batch_on_a_store_without_atomic_writes_restores_what_it_applied() {
             "name": "Main",
             "entity": { "name": "Ticket", "persistence": "persistent", "collection": "tickets",
                 "fields": [{ "name": "id", "type": "string" }, { "name": "score", "type": "number" }],
-                "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" } },
+                "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true },
             "traits": [{ "name": "Tickets", "linkedEntity": "Ticket",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                     "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [

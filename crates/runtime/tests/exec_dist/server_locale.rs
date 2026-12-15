@@ -78,7 +78,7 @@ fn program(shown: &str) -> OrbitalSchema {
               "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Shower" }, { "ref": "Header" }] }] },
             { "name": "Rows",
               "entity": { "name": "Row", "persistence": "persistent", "collection": "rows",
-                  "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
+                  "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true,
                   "fields": [{ "name": "id", "type": "string" }] },
               "traits": [] }
         ]

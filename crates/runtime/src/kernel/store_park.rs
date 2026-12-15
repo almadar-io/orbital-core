@@ -515,7 +515,7 @@ impl RuntimeKernel {
 
     #[cfg(test)]
     pub(crate) fn open_store_call_for_test(&self, key: &str) {
-        self.records.write_key(&super::process::ProcessKey::frame(key), |record| record.frame.open = true);
+        self.records.mark_frame_open(&super::process::ProcessKey::frame(key));
     }
 }
 

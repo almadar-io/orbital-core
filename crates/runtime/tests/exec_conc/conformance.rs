@@ -7,7 +7,7 @@ use serde_json::json;
 use crate::support::TestKernel;
 
 fn fetch_errors(store: Option<&str>) -> Vec<String> {
-    let mut ticket = json!({ "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "tickets",
+    let mut ticket = json!({ "name": "Ticket", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "collection": "tickets",
         "fields": [{ "name": "id", "type": "string" }] });
     if let Some(driver) = store {
         ticket["store"] = json!(driver);
@@ -428,7 +428,7 @@ mod client_fold_order {
         let schema: OrbitalSchema = orbital_core_base::json_value::from_json_value(&json!({
             "name": "books", "typeContractVersion": 1, "orbitals": [{
                 "name": "Books",
-                "entity": { "name": "Invoice", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "invoices",
+                "entity": { "name": "Invoice", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "collection": "invoices",
                     "fields": [{ "name": "id", "type": "string" }] },
                 "traits": [{ "name": "InvoiceList", "linkedEntity": "Invoice",
                     "emits": [{ "event": "ADDED", "scope": "external" }],

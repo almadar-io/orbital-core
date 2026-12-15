@@ -202,7 +202,6 @@ fn a_host_seed_whose_row_contradicts_its_entity_is_refused_and_writes_nothing() 
 fn stamped_kernel() -> (Arc<InMemoryEntityCache>, Arc<RuntimeKernel>) {
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
-    let waiver = "test fixture: access is not under test";
     kernel
         .register_schema(
             from_json_value(&json!({
@@ -210,7 +209,7 @@ fn stamped_kernel() -> (Arc<InMemoryEntityCache>, Arc<RuntimeKernel>) {
                 "typeContractVersion": 1, "orbitals": [{
                     "name": "Main",
                     "entity": { "name": "Mark", "persistence": "persistent", "collection": "marks",
-                        "access_waivers": { "read": waiver, "create": waiver, "update": waiver, "delete": waiver },
+                        "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true,
                         "fields": [{ "name": "id", "type": "string" }, { "name": "at", "type": "datetime" },
                             { "name": "seen", "type": "instant" }, { "name": "label", "type": "string" }, { "name": "echo", "type": "string" }] },
                     "traits": [{ "name": "Writer", "linkedEntity": "Mark",

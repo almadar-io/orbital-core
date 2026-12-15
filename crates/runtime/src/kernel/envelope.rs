@@ -208,7 +208,7 @@ impl crate::kernel::Turn<'_> {
     /// it was going, apart from its envelope id, which numbers the dispatch it was refused in and so differs between kernels.
     pub(super) fn take_key_refusal(&self) -> Option<Value> {
         let session = self.session_key()?;
-        let refused = self.records.write_existing(super::process::KeyRef::of(&session), |record| record.key_refused.take()).flatten()?;
+        let refused = self.records.take_key_refused(super::process::KeyRef::of(&session))?;
         let mut issue = ValueMap::default();
         issue.insert("code".into(), Value::string(refused.reason.as_str().to_string()));
         issue.insert("trait".into(), Value::string(refused.to.trait_name.unwrap_or_default()));
@@ -239,7 +239,7 @@ impl crate::kernel::Turn<'_> {
     pub(super) fn key_refusal(&self, trait_name: &str, event: &str) -> DeliveryRefused {
         let refused = self.refusal_of(trait_name, event, DeliverRefusalKind::KeyInvalid);
         if let Some(session) = self.session_key() {
-            self.records.write(&session, |record| record.key_refused = Some(refused.clone()));
+            self.records.set_key_refused(&session, refused.clone());
         }
         refused
     }

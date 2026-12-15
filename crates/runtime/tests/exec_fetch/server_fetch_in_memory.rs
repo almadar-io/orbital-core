@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 fn run_rows(entity_extra: serde_json::Value, fetch_cfg: serde_json::Value) -> Vec<Value> {
     let mut entity = json!({ "name": "Ticket", "persistence": "persistent",
-        "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
+        "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true,
         "fields": [{ "name": "id", "type": "string" }, { "name": "score", "type": "number", "required": true }] });
     for (k, v) in entity_extra.as_object().unwrap() {
         entity[k] = v.clone();
@@ -90,7 +90,7 @@ fn collection_declared_entity_reads_the_entity_name_key() {
 fn missed_fetch(fetch_cfg: serde_json::Value) -> orbital_core_base::effect_types::EffectResult {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "sf", "typeContractVersion": 1, "orbitals": [{ "name": "Main",
-            "entity": { "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [{ "name": "id", "type": "string" }] },
+            "entity": { "name": "Ticket", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "fields": [{ "name": "id", "type": "string" }] },
             "traits": [{ "name": "T", "linkedEntity": "Ticket", "stateMachine": {
                 "states": [{ "name": "loading", "isInitial": true }, { "name": "error" }],
                 "transitions": [
@@ -127,7 +127,7 @@ fn control_a_missed_fetch_with_no_failure_route_reports_none() {
 fn fetched_ids(rows: serde_json::Value, filter: serde_json::Value, payload: serde_json::Value) -> Vec<String> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "sf", "typeContractVersion": 1, "orbitals": [{ "name": "Main",
-            "entity": { "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [
+            "entity": { "name": "Ticket", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "fields": [
                 { "name": "id", "type": "string" }, { "name": "projectId", "type": "string" },
                 { "name": "status", "type": "string" }, { "name": "score", "type": "number", "required": true }] },
             "traits": [{ "name": "T", "linkedEntity": "Ticket", "stateMachine": {
@@ -219,7 +219,7 @@ fn persisted_then_fetched(persistence: &str, row: serde_json::Value) -> Vec<Stri
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "rt", "typeContractVersion": 1, "orbitals": [{ "name": "Main",
             "entity": { "name": "Card", "persistence": persistence,
-                "access_waivers": if persistence == "persistent" { json!({ "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }) } else { json!(null) },
+                "read_policy": if persistence == "persistent" { json!(true) } else { serde_json::Value::Null }, "create_policy": if persistence == "persistent" { json!(true) } else { serde_json::Value::Null }, "update_policy": if persistence == "persistent" { json!(true) } else { serde_json::Value::Null }, "delete_policy": if persistence == "persistent" { json!(true) } else { serde_json::Value::Null },
                 "fields": [
                 { "name": "id", "type": "string" }, { "name": "label", "type": "string" }] },
             "traits": [{ "name": "T", "linkedEntity": "Card", "stateMachine": {
@@ -265,7 +265,7 @@ fn control_a_runtime_row_persisted_without_an_id_is_fetched() {
 fn fetch_completions(fetch_cfg: serde_json::Value, payload: serde_json::Value) -> Vec<(String, serde_json::Value)> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "sf", "typeContractVersion": 1, "orbitals": [{ "name": "Main",
-            "entity": { "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [{ "name": "id", "type": "string" }] },
+            "entity": { "name": "Ticket", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "fields": [{ "name": "id", "type": "string" }] },
             "traits": [{ "name": "T", "linkedEntity": "Ticket", "stateMachine": {
                 "states": [{ "name": "idle", "isInitial": true }],
                 "transitions": [{ "from": "idle", "to": "idle", "event": "OPEN", "effects": [["fetch", "Ticket", fetch_cfg]] }] } }] }]
@@ -352,7 +352,7 @@ fn an_unsigned_session_fetches_and_resolves_as_the_anonymous_viewer() {
     let policy = json!(["or", ["!=", f("kind"), "memory"], ["=", f("ownerId"), "@user.id"]]);
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "g365", "typeContractVersion": 1, "orbitals": [{ "name": "Main",
-            "entity": { "name": "Chunk", "persistence": "persistent", "read_policy": policy, "access_waivers": { "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
+            "entity": { "name": "Chunk", "persistence": "persistent", "read_policy": policy, "create_policy": true, "update_policy": true, "delete_policy": true,
                 "fields": [{ "name": "id", "type": "string" }, { "name": "kind", "type": "string" }, { "name": "ownerId", "type": "string" }] },
             "traits": [{ "name": "T", "linkedEntity": "Chunk", "stateMachine": {
                 "states": [{ "name": "idle", "isInitial": true }],

@@ -22,7 +22,7 @@ fn schema() -> OrbitalSchema {
         "orbitals": [{
             "name": "Main",
             "entity": { "name": "Task", "persistence": "persistent", "collection": "tasks",
-                "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
+                "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true,
                 "fields": [
                     { "name": "id", "type": "string" },
                     { "name": "title", "type": "string", "required": true },

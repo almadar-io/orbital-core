@@ -399,10 +399,7 @@ impl RuntimeKernel {
             if let Some(misfit) = self.rows_misfit(&entity_type, [&keyed]) {
                 tracing::warn!(trait_name = %trait_name, %misfit, "refused a frame held for a lazy page: it does not fit the page's entity");
                 let frame = if row == RUNTIME_SINGLETON { trait_name.clone() } else { format!("{trait_name}{}{row}", super::keyed_rows::ROW_FRAME_SEPARATOR) };
-                self.records.write_key(&key, |record| {
-                    record.frames.remove_at(&trait_name, &row);
-                    record.removed_rows.push(frame);
-                });
+                self.records.drop_refused_frame(&key, &trait_name, &row, frame);
             }
         }
     }
