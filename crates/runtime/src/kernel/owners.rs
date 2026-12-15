@@ -462,7 +462,7 @@ struct DueTickBook {
     /// The tick whose dispatch a yielded or parked rest goes on, by that dispatch's id, and whether it is a sent part.
     rests: std::collections::HashMap<u64, ((String, String), bool)>,
     /// The recent crashes of each tick and guest pass, oldest first (Erlang's restart intensity, [`over_intensity`]).
-    crashes: std::collections::HashMap<Restarted, VecDeque<std::time::Instant>>,
+    crashes: std::collections::HashMap<Restarted, VecDeque<orbital_core_base::time_util::Instant>>,
     /// What crashed past the limit: never sent again.
     given_up: std::collections::HashSet<Restarted>,
     /// The ticks a full mailbox refused: their due rows name no wake until the mailbox takes a message off.
@@ -502,7 +502,7 @@ enum Restarted {
 /// Record a crash of something a pool sends again, and answer whether it has now crashed more than
 /// `supervise::MAX_RESTARTS` times within `supervise::RESTART_WINDOW`, the limit a supervised thread is given up at.
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-fn over_intensity(crashes: &mut VecDeque<std::time::Instant>) -> bool {
+fn over_intensity(crashes: &mut VecDeque<orbital_core_base::time_util::Instant>) -> bool {
     use crate::os_host::supervise::{MAX_RESTARTS, RESTART_WINDOW};
     let now = orbital_core_base::time_util::instant_now();
     crashes.push_back(now);
@@ -513,7 +513,7 @@ fn over_intensity(crashes: &mut VecDeque<std::time::Instant>) -> bool {
 }
 
 #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
-fn over_intensity(_crashes: &mut VecDeque<std::time::Instant>) -> bool {
+fn over_intensity(_crashes: &mut VecDeque<orbital_core_base::time_util::Instant>) -> bool {
     false
 }
 

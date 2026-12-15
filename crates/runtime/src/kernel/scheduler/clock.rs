@@ -7,7 +7,8 @@ use orbital_core_base::sync::{Condvar, Mutex};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use orbital_core_base::time_util::Instant;
+use std::time::Duration;
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
 

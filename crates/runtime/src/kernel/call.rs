@@ -230,7 +230,7 @@ impl<T> CallSlot<T> {
 
     /// As [`Self::wait_landed`], ending the call with [`Down::Timeout`] once `deadline` has passed with no reply.
     #[cfg(feature = "std")]
-    pub(crate) fn wait_landed_before(&self, deadline: Option<std::time::Instant>) {
+    pub(crate) fn wait_landed_before(&self, deadline: Option<orbital_core_base::time_util::Instant>) {
         let Some(deadline) = deadline else {
             return self.wait_landed();
         };

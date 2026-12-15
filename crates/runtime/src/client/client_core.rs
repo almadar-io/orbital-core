@@ -176,7 +176,7 @@ pub struct ClientCore {
     awaiting: Vec<AwaitingEntry>,
     next_await_token: u64,
     awaiting_motion: Option<std::time::Duration>,
-    ticks_started: web_time::Instant,
+    ticks_started: orbital_core_base::time_util::Instant,
     on_screen_reported: HashMap<String, bool>,
 }
 
@@ -235,7 +235,7 @@ impl HostCall {
 
 struct AwaitingEntry {
     token: u64,
-    since: web_time::Instant,
+    since: orbital_core_base::time_util::Instant,
     renders: Vec<orbital_core_base::ir::types::AwaitRender>,
 }
 
@@ -987,7 +987,7 @@ impl ClientCore {
     pub fn begin_awaiting(
         &mut self,
         awaiting: &[crate::kernel::AwaitingTrait],
-        now: web_time::Instant,
+        now: orbital_core_base::time_util::Instant,
     ) -> Option<u64> {
         self.awaiting_motion?;
         let renders: Vec<_> = self
@@ -1024,7 +1024,7 @@ impl ClientCore {
 
     fn visible_awaiting(
         &self,
-        now: web_time::Instant,
+        now: orbital_core_base::time_util::Instant,
     ) -> impl Iterator<Item = &orbital_core_base::ir::types::AwaitRender> {
         let delay = self.awaiting_motion.unwrap_or_default();
         self.awaiting
@@ -1044,7 +1044,7 @@ impl ClientCore {
     }
 
     /// Skeletons standing in for the `main` writers still awaiting their first content.
-    pub fn awaiting_main_contents(&self, now: web_time::Instant) -> Vec<SlotContent> {
+    pub fn awaiting_main_contents(&self, now: orbital_core_base::time_util::Instant) -> Vec<SlotContent> {
         let written: Vec<&str> = self
             .ui_slots
             .get("main")
@@ -1071,7 +1071,7 @@ impl ClientCore {
 
     /// `trait_content` with a skeleton for an embedded trait that awaits its first content (its
     /// host's `@trait.X` frame shows it).
-    pub fn trait_content_with_awaiting(&self, now: web_time::Instant) -> ValueMap {
+    pub fn trait_content_with_awaiting(&self, now: orbital_core_base::time_util::Instant) -> ValueMap {
         let mut content = self.trait_content.clone();
         for render in self.visible_awaiting(now) {
             if self.embedded.contains(&render.trait_name)
@@ -1086,7 +1086,7 @@ impl ClientCore {
     }
 
     /// Every empty non-`main`, non-portal slot with a visible prediction, with its skeleton.
-    pub fn awaiting_slot_contents(&self, now: web_time::Instant) -> Vec<(String, SlotContent)> {
+    pub fn awaiting_slot_contents(&self, now: orbital_core_base::time_util::Instant) -> Vec<(String, SlotContent)> {
         let mut slots: Vec<String> = self.visible_awaiting(now).map(|r| r.slot.clone()).collect();
         slots.sort();
         slots.dedup();
@@ -1106,7 +1106,7 @@ impl ClientCore {
     }
 
     /// A skeleton for a non-`main`, non-portal slot that is still empty.
-    pub fn awaiting_slot_content(&self, slot: &str, now: web_time::Instant) -> Option<SlotContent> {
+    pub fn awaiting_slot_content(&self, slot: &str, now: orbital_core_base::time_util::Instant) -> Option<SlotContent> {
         if slot == "main" || self.ui_slots.get(slot).is_some_and(|c| !c.is_empty()) {
             return None;
         }

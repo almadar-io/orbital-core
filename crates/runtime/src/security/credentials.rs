@@ -5,7 +5,8 @@ use std::prelude::v1::*;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use orbital_core_base::time_util::Instant;
+use std::time::Duration;
 
 use crate::credential_store::{CredentialTransport, EncryptedCredentialStore};
 use crate::secret_source::SecretSource;
