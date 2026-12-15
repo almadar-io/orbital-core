@@ -422,6 +422,8 @@ struct Registry {
     /// The traits mounted on a server endpoint (`boot`, `http`, `stdio`: a protocol whose side is not the client's) and on
     /// no client page: their keyed rows are owners a scheduler runs (EXEC-CONC-10). Rebuilt with `trait_homes`.
     server_endpoint_traits: Arc<RwLock<Arc<HashSet<String>>>>,
+    /// Which route page places each browser-run trait (EXEC-QUEUE-14): built on first use, dropped by every registration.
+    page_placement: Arc<RwLock<Option<Arc<cascade::PagePlacement>>>>,
     trait_definitions: Arc<RwLock<Arc<HashMap<String, Arc<TraitDefinition>>>>>,
     /// Each trait's embedded children (`@trait.X` in its config or state machine), read once when it registers;
     /// a definition never changes after registration, so a dispatch never re-walks it.
@@ -459,6 +461,8 @@ struct Registry {
     /// The listens of the orbitals a client program leaves out (`_metadata.serverListens`): a client step whose emit
     /// one of them hears owes the host a leg (EXEC-DIST-2). Empty on a server kernel, which registers those orbitals.
     server_listens: Arc<RwLock<Arc<Vec<orbital_core_base::schema::types::ServerListen>>>>,
+    /// `server_listens` by event, each row's declared source and orbital: built on first use, dropped by every change to it.
+    server_listen_index: Arc<RwLock<Option<Arc<cascade::ServerListenIndex>>>>,
 }
 
 /// What the program may reach outside the kernel: its egress origins, its os grants, and the credentials of
@@ -908,6 +912,7 @@ impl RuntimeKernel {
                 endpoint_traits: share(parent, |p| &p.registry.endpoint_traits, Arc::default),
                 boot_traits: share(parent, |p| &p.registry.boot_traits, Arc::default),
                 server_endpoint_traits: share(parent, |p| &p.registry.server_endpoint_traits, Arc::default),
+                page_placement: share(parent, |p| &p.registry.page_placement, Arc::default),
                 trait_definitions,
                 embedded_trait_refs: share(parent, |p| &p.registry.embedded_trait_refs, Arc::default),
                 entity_definitions,
@@ -919,6 +924,7 @@ impl RuntimeKernel {
                 browser_reads: share(parent, |p| &p.registry.browser_reads, Arc::default),
                 config_defaults: share(parent, |p| &p.registry.config_defaults, Arc::default),
                 server_listens: share(parent, |p| &p.registry.server_listens, Arc::default),
+                server_listen_index: share(parent, |p| &p.registry.server_listen_index, Arc::default),
             },
             dispatch_observer: RwLock::new(parent.and_then(|p| p.dispatch_observer.read().clone())),
             trace_steps: orbital_core_base::sync::Mutex::default(),
@@ -1603,3 +1609,6 @@ mod program_context_metadata_tests;
 
 #[cfg(test)]
 mod endpoint_mount_tests;
+
+#[cfg(test)]
+mod page_delivery_tests;

@@ -526,7 +526,10 @@ impl Serialize for Value {
             Value::Number(n) => serializer.serialize_f64(*n),
             Value::Int(i) => serializer.serialize_i64(*i),
             Value::Bytes(b) => serializer.serialize_str(&crate::codec::base64_encode(b)),
-            Value::String(s) => serializer.serialize_str(s),
+            Value::String(s) => match crate::held_values::write(self, serializer) {
+                crate::held_values::Held::Done(out) => out,
+                crate::held_values::Held::Inline(serializer) => serializer.serialize_str(s),
+            },
             Value::Array(arr) => match crate::held_values::write(self, serializer) {
                 crate::held_values::Held::Done(out) => out,
                 crate::held_values::Held::Inline(serializer) => arr.serialize(serializer),
@@ -931,6 +934,11 @@ impl Value {
     /// look up keys.
     pub fn get_path_owned(&self, path: &str) -> Option<Value> {
         self.walk_path_owned(&split_path(path), false)
+    }
+
+    /// [`Value::get_path_owned`] over a path already split into its segments.
+    pub fn get_segments_owned(&self, segments: &[std::borrow::Cow<'_, str>]) -> Option<Value> {
+        self.walk_path_owned(segments, false)
     }
 
     /// [`Value::get_path_owned`] that reads through a `(quote x)` value (`["quote", <body>]`, G-CROSS-041): the path

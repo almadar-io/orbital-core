@@ -32,6 +32,8 @@
 pub mod context;
 pub mod map_memo;
 pub mod operators;
+pub mod islands;
+pub mod step_engine;
 pub mod trace;
 
 #[cfg(test)]
@@ -97,9 +99,9 @@ impl Evaluator {
         expr: &SExpression,
         ctx: &BindingContext,
     ) -> Result<Value, OrbitalError> {
-        // For now, we don't use caching for expressions with bindings
-        // since the result depends on the context
-        // Future: implement context hashing for cacheable expressions
+        if let Some(value) = islands::answer(expr, ctx) {
+            return Ok(value);
+        }
         eval_expr(expr, ctx)
     }
 

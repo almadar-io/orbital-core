@@ -99,6 +99,19 @@ impl RuntimeKernel {
         pages
     }
 
+    /// Each route page's name and the traits it places: those it lists and those they embed through `@trait.X`.
+    pub(super) fn placed_by_route_page(&self) -> Vec<(String, Vec<String>)> {
+        self.route_pages()
+            .into_iter()
+            .map(|page| {
+                let embedded = self.trait_refs_from(&page.traits);
+                let mut placed = page.traits;
+                placed.extend(embedded);
+                (page.name, placed)
+            })
+            .collect()
+    }
+
     /// Every trait reachable from `roots` through `@trait.X` (EXEC-EVAL-9), transitively, in first-met order;
     /// a root appears only when some trait in the walk references it.
     pub(super) fn trait_refs_from(&self, roots: &[String]) -> Vec<String> {

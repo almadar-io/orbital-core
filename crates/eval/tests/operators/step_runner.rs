@@ -1,214 +1,22 @@
-//! Proof of the step IR (P-039): a runner that executes a step function by calling the operators' own value entries,
-//! compared with the evaluator on the same expression and bindings. It is a test harness, not an engine: nothing in
-//! the kernel calls it. Effects and free-standing closures are lowered but not run here.
+//! The step engine (P-039) against the evaluator: each expression lowered to the step IR and run by
+//! `step_engine::Prepared`, which calls the operators' own value entries, must answer what the evaluator answers.
 
-use orbital_core_base::error::OrbitalError;
-use orbital_core_base::ir::expr::OirBinding;
-use orbital_core_base::ir::layout::PathStep;
-use orbital_core_base::ir::step::lower::{CallHead, CallMode, RootLayouts};
-use orbital_core_base::ir::step::{lower_step, Arg, Op, SiteOperand, StepModule, StepRefusal, Terminator, ValueId};
+use orbital_core_base::ir::step::StepModule;
 use orbital_core_base::json_value::from_json_value;
-use orbital_core_base::language::registry::operators;
 use orbital_core_base::schema::sexpr::SExpression;
-use orbital_core_base::value::{value_map_with_capacity, Value};
+use orbital_core_base::value::Value;
 use orbital_core_eval::evaluator::context::{BindingContext, BindingContextBuilder};
-use orbital_core_eval::evaluator::operators::{eval_expr, get_operator, CallSite, EvalResult};
+use orbital_core_eval::evaluator::operators::eval_expr;
+use orbital_core_eval::evaluator::step_engine::Prepared;
 use orbital_core_eval::language_loader::preflight;
-use orbital_core_eval::lower::lower_sexpr;
-use std::sync::Mutex;
-use std::collections::BTreeMap;
 
-/// The step module of `expr`, by the one lowering and the operator table's evaluation modes.
-pub fn step_of(expr: &SExpression) -> Result<StepModule, String> {
-    let lowered = lower_sexpr(expr).map_err(|error| format!("lowering: {error}"))?;
-    let mode = |name: &str| {
-        let operator = operators().get(name)?;
-        match operator.evaluation {
-            Some(evaluation) => Some(CallHead::Operator(CallMode { evaluation, lazy: operator.lazy_operands.clone() })),
-            None if operator.has_side_effects => Some(CallHead::Effect),
-            None => None,
-        }
-    };
-    lower_step(&lowered, &RootLayouts::default(), &mode).map_err(|refusal| refusal_name(&refusal))
-}
-
-pub fn refusal_name(refusal: &StepRefusal) -> String {
-    match refusal {
-        StepRefusal::Quoted(form) => format!("quoted code: {form}"),
-        StepRefusal::FormOperator(name) => format!("form operator: {name}"),
-        StepRefusal::NoMode(name) => format!("no evaluation mode: {name}"),
-        StepRefusal::CollectionNode(kind) => format!("collection node: {kind}"),
-        StepRefusal::Malformed(what) => format!("malformed: {what}"),
-    }
-}
-
-fn path_text(steps: &[PathStep]) -> Vec<String> {
-    steps
-        .iter()
-        .map(|step| match step {
-            PathStep::Key { key } => key.clone(),
-            PathStep::Index { index } => index.to_string(),
-            PathStep::Slot { slot } => panic!("the runner reads dynamic roots, found slot {slot}"),
-            PathStep::Length => "length".to_string(),
-        })
-        .collect()
-}
-
-/// Why a run ended without a value: the program raised, or the module holds something this harness does not run.
-enum Stop {
-    Raised(OrbitalError),
-    NotRun(String),
-}
-
-struct Machine<'a> {
-    module: &'a StepModule,
-    ctx: &'a BindingContext,
-    not_run: Mutex<Option<String>>,
-}
-
-/// The call site of one site call: its literal marks, and each callable as the function and captured values to run.
-struct Site<'a> {
-    machine: &'a Machine<'a>,
-    literal: Vec<bool>,
-    callables: BTreeMap<usize, (u32, Vec<Value>)>,
-}
-
-impl CallSite for Site<'_> {
-    fn literal(&self, index: usize) -> bool {
-        self.literal.get(index).copied().unwrap_or(false)
-    }
-
-    fn invoke(&self, index: usize, values: Vec<Value>) -> EvalResult {
-        let Some((function, captures)) = self.callables.get(&index) else {
-            *self.machine.not_run.lock().expect("the flag") = Some(format!("operand {index} is not a callable"));
-            return Ok(Value::Null);
-        };
-        match self.machine.function(*function, values, captures.clone()) {
-            Ok(value) => Ok(value),
-            Err(Stop::Raised(error)) => Err(error),
-            Err(Stop::NotRun(what)) => {
-                *self.machine.not_run.lock().expect("the flag") = Some(what);
-                Ok(Value::Null)
-            }
-        }
-    }
-}
-
-impl Machine<'_> {
-    fn function(&self, index: u32, given: Vec<Value>, captures: Vec<Value>) -> Result<Value, Stop> {
-        let function = &self.module.functions[index as usize];
-        let own = function.params.len() - function.captures as usize;
-        let mut values: BTreeMap<ValueId, Value> = BTreeMap::new();
-        let mut given = given.into_iter();
-        for (_, param) in &function.params[..own] {
-            values.insert(*param, given.next().unwrap_or(Value::Null));
-        }
-        for ((_, param), value) in function.params[own..].iter().zip(captures) {
-            values.insert(*param, value);
-        }
-        let take = |values: &mut BTreeMap<ValueId, Value>, arg: &Arg| {
-            if arg.moved {
-                values.remove(&arg.value).expect("a moved value is held")
-            } else {
-                values[&arg.value].clone()
-            }
-        };
-        let mut at = 0usize;
-        loop {
-            let block = &function.blocks[at];
-            for inst in &block.insts {
-                let value = match &inst.op {
-                    Op::Null => Value::Null,
-                    Op::Bool { value } => Value::Bool(*value),
-                    Op::Number { value } => Value::Number(*value),
-                    Op::Text { value } => Value::string(value.clone()),
-                    Op::Read { root, steps } => {
-                        let binding = OirBinding::new(root.clone(), path_text(steps)).to_string();
-                        match self.ctx.resolve_binding(&binding) {
-                            Some(value) => value,
-                            None if binding.starts_with("@trait.") => Value::string(binding),
-                            None => Value::Null,
-                        }
-                    }
-                    Op::Path { base, steps } => values[base].get_path_owned(&path_text(steps).join(".")).unwrap_or(Value::Null),
-                    Op::Box { value } => values[value].clone(),
-                    Op::Truth { value } => Value::Bool(values[value].boolean().map_err(|error| Stop::Raised(error.into()))?),
-                    Op::IsNull { value } => Value::Bool(values[value].is_null()),
-                    Op::Call { operator, args } => {
-                        let mut operands: Vec<Value> = args.iter().map(|arg| take(&mut values, arg)).collect();
-                        let site = Site { machine: self, literal: Vec::new(), callables: BTreeMap::new() };
-                        self.operator(operator, &mut operands, &site)?
-                    }
-                    Op::SiteCall { operator, operands } => {
-                        let mut site = Site { machine: self, literal: Vec::new(), callables: BTreeMap::new() };
-                        let mut evaluated = Vec::with_capacity(operands.len());
-                        for (index, operand) in operands.iter().enumerate() {
-                            match operand {
-                                SiteOperand::Value { arg, literal } => {
-                                    site.literal.push(*literal);
-                                    evaluated.push(take(&mut values, arg));
-                                }
-                                SiteOperand::Callable { function, captures } => {
-                                    site.literal.push(false);
-                                    let held = captures.iter().map(|arg| take(&mut values, arg)).collect();
-                                    site.callables.insert(index, (*function, held));
-                                    evaluated.push(Value::Null);
-                                }
-                            }
-                        }
-                        self.operator(operator, &mut evaluated, &site)?
-                    }
-                    Op::List { items } => Value::array(items.iter().map(|arg| take(&mut values, arg)).collect::<Vec<_>>()),
-                    Op::Record { fields } => {
-                        let mut record = value_map_with_capacity(fields.len());
-                        for (name, arg) in fields {
-                            record.insert(name.as_str().into(), take(&mut values, arg));
-                        }
-                        Value::object(record)
-                    }
-                    Op::Effect { effect, .. } => return Err(Stop::NotRun(format!("effect {}", effect.kind()))),
-                    Op::HostEffect { head, .. } => return Err(Stop::NotRun(format!("effect {head}"))),
-                    Op::Closure { .. } => return Err(Stop::NotRun("closure value".to_string())),
-                };
-                values.insert(inst.result, value);
-            }
-            match &block.terminator {
-                Terminator::Return { value } => return Ok(take(&mut values, value)),
-                Terminator::Branch { condition, then, otherwise } => {
-                    at = if values[condition] == Value::Bool(true) { then.0 } else { otherwise.0 } as usize;
-                }
-                Terminator::Jump { to, args } => {
-                    let passed: Vec<Value> = args.iter().map(|arg| take(&mut values, arg)).collect();
-                    at = to.0 as usize;
-                    for ((param, _), value) in function.blocks[at].params.iter().zip(passed) {
-                        values.insert(*param, value);
-                    }
-                }
-            }
-        }
-    }
-
-    fn operator(&self, name: &str, operands: &mut [Value], site: &Site<'_>) -> Result<Value, Stop> {
-        let kind = get_operator(name).ok_or_else(|| Stop::NotRun(format!("unknown operator {name}")))?;
-        let answer = kind
-            .apply_values(operands, site, self.ctx)
-            .ok_or_else(|| Stop::NotRun(format!("{name} has no value entry")))?;
-        if let Some(what) = self.not_run.lock().expect("the flag").take() {
-            return Err(Stop::NotRun(what));
-        }
-        answer.map_err(Stop::Raised)
-    }
-}
+pub use orbital_core_eval::evaluator::step_engine::step_of;
 
 /// What running function 0 of `module` answers: the value or the evaluation error; `Err(what)` when the module holds
-/// something this harness does not run.
+/// something the engine does not run.
 pub fn run(module: &StepModule, ctx: &BindingContext) -> Result<Result<Value, String>, String> {
-    let machine = Machine { module, ctx, not_run: Mutex::new(None) };
-    match machine.function(0, Vec::new(), Vec::new()) {
-        Ok(value) => Ok(Ok(value)),
-        Err(Stop::Raised(error)) => Ok(Err(error.to_string())),
-        Err(Stop::NotRun(what)) => Err(what),
-    }
+    let prepared = Prepared::from_module(module)?;
+    Ok(prepared.run(ctx).map_err(|error| error.to_string()))
 }
 
 pub fn evaluated(expr: &SExpression, ctx: &BindingContext) -> Result<Value, String> {
@@ -337,7 +145,7 @@ fn the_operators_with_no_value_entry_are_the_control_forms_and_six_named_ones() 
         .iter()
         .copied()
         .filter(|name| {
-            operators().get(*name).and_then(|operator| operator.evaluation)
+            orbital_core_base::language::registry::operators().get(*name).and_then(|operator| operator.evaluation)
                 == Some(orbital_core_base::language::registry::OperatorEvaluation::Form)
         })
         .collect();
@@ -453,4 +261,40 @@ fn control_a_head_the_table_does_not_know_is_a_list_not_an_effect() {
     let expr: SExpression = from_json_value(&serde_json::json!(["not/an-operator", 1])).expect("an expression");
     let module = step_of(&expr).expect("lowers");
     assert!(!module.to_string().contains("host-effect"), "{module}");
+}
+
+const FORCE_SIM_LAYOUT: &str = include_str!("fixtures/force_sim_layout.json");
+
+fn force_sim(payload: &str) -> (SExpression, BindingContext) {
+    preflight().expect("the installed language data must load");
+    let expr: SExpression = orbital_core_base::json_value::from_json_str(FORCE_SIM_LAYOUT).expect("the layout expression");
+    let payload: Value = orbital_core_base::json_value::from_json_str(payload).expect("a payload");
+    (expr, BindingContextBuilder::new().payload(payload).build())
+}
+
+#[test]
+fn the_force_layout_of_std_force_sim_runs_alike_on_the_engine() {
+    let (expr, ctx) = force_sim(include_str!("fixtures/force_sim_payload_small.json"));
+    let prepared = Prepared::of(&expr).unwrap_or_else(|what| panic!("the layout is not runnable: {what}"));
+    let ran = prepared.run(&ctx).map_err(|error| error.to_string());
+    assert!(ran.as_ref().is_ok_and(|value| value.as_array().is_some_and(|bodies| bodies.len() == 12)), "{ran:?}");
+    assert_eq!(ran, evaluated(&expr, &ctx));
+}
+
+#[test]
+#[ignore = "tool: ORB_STEP_PAYLOAD=<force-sim payload file> times the evaluator and the engine on std-force-sim's layout"]
+fn force_layout_time_on_the_evaluator_and_the_engine() {
+    let path = std::env::var("ORB_STEP_PAYLOAD").expect("ORB_STEP_PAYLOAD");
+    let (expr, ctx) = force_sim(&std::fs::read_to_string(path).expect("payload file"));
+    let started = std::time::Instant::now();
+    let prepared = Prepared::of(&expr).expect("runnable");
+    let lowered = started.elapsed();
+    let started = std::time::Instant::now();
+    let engine = prepared.run(&ctx).map_err(|error| error.to_string());
+    let engine_time = started.elapsed();
+    let started = std::time::Instant::now();
+    let evaluator = evaluated(&expr, &ctx);
+    let evaluator_time = started.elapsed();
+    println!("FORCE lower={lowered:?} engine={engine_time:?} evaluator={evaluator_time:?} alike={}", engine == evaluator);
+    assert_eq!(engine, evaluator);
 }

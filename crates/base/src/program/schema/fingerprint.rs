@@ -27,6 +27,13 @@ pub fn trait_execution_fingerprint(
     )))
 }
 
+/// The identity of an expression's content: equal for equal expressions, whatever their keys' order.
+pub fn expression_fingerprint(expr: &super::SExpression) -> Result<String, serde_json::Error> {
+    let mut value = serde_json::to_value(expr)?;
+    value.sort_all_objects();
+    Ok(crate::codec::hex(&crate::codec::sha256(&serde_json::to_vec(&value)?)))
+}
+
 pub fn capture_trait_source_declaration(
     definition: &mut TraitDefinition,
 ) -> Result<(), serde_json::Error> {
@@ -113,5 +120,24 @@ mod tests {
             trait_execution_fingerprint(&from_json_value(&first).unwrap()).unwrap(),
             trait_execution_fingerprint(&from_json_value(&second).unwrap()).unwrap()
         );
+    }
+
+    fn expression(json: serde_json::Value) -> crate::schema::SExpression {
+        from_json_value(&json).expect("an expression")
+    }
+
+    #[test]
+    fn equal_expressions_share_a_fingerprint_whatever_their_keys_order() {
+        let a = expression(json!(["let", [["p", {"x": 1, "y": 2}]], ["+", "@p.x", 1]]));
+        let b = expression(json!(["let", [["p", {"y": 2, "x": 1}]], ["+", "@p.x", 1]]));
+        assert_eq!(expression_fingerprint(&a).expect("hashes"), expression_fingerprint(&b).expect("hashes"));
+    }
+
+    #[test]
+    fn control_a_changed_operand_or_operator_changes_the_fingerprint() {
+        let base = expression_fingerprint(&expression(json!(["+", "@p.x", 1]))).expect("hashes");
+        for other in [json!(["+", "@p.x", 2]), json!(["-", "@p.x", 1]), json!(["+", "@p.y", 1]), json!(["+", "@p.x", 1.5])] {
+            assert_ne!(base, expression_fingerprint(&expression(other.clone())).expect("hashes"), "{other}");
+        }
     }
 }

@@ -3361,6 +3361,387 @@
       "expect": {
         "interpreted": "not-expressible"
       }
+    },
+    {
+      "name": "if-row-free-condition-picks-the-then-branch",
+      "why": "an if whose condition reads no row is one branch for the whole read (a reminder sweep's rule knob)",
+      "bindings": {},
+      "sexpr": {
+        "filter": [
+          "and",
+          [
+            "==",
+            [
+              "object/get",
+              "@entity",
+              "remindedAt"
+            ],
+            null
+          ],
+          [
+            "if",
+            [
+              "=",
+              "deadline",
+              "deadline"
+            ],
+            [
+              "=",
+              [
+                "object/get",
+                "@entity",
+                "status"
+              ],
+              "open"
+            ],
+            [
+              "str/lower",
+              [
+                "object/get",
+                "@entity",
+                "title"
+              ]
+            ]
+          ]
+        ]
+      },
+      "expect": {
+        "compiled": {
+          "filter": {
+            "kind": "all",
+            "of": [
+              {
+                "kind": "isNull",
+                "field": "remindedAt",
+                "isNull": true
+              },
+              {
+                "kind": "compare",
+                "field": "status",
+                "op": "==",
+                "value": "open"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "if-row-free-condition-picks-the-else-branch",
+      "why": "the else branch when the condition is false",
+      "bindings": {
+        "payload": {
+          "mode": "deadline"
+        }
+      },
+      "sexpr": {
+        "filter": [
+          "if",
+          [
+            "=",
+            "@payload.mode",
+            "threshold"
+          ],
+          [
+            "str/lower",
+            [
+              "object/get",
+              "@entity",
+              "title"
+            ]
+          ],
+          [
+            "=",
+            [
+              "object/get",
+              "@entity",
+              "status"
+            ],
+            "open"
+          ]
+        ]
+      },
+      "expect": {
+        "compiled": {
+          "filter": {
+            "kind": "compare",
+            "field": "status",
+            "op": "==",
+            "value": "open"
+          }
+        }
+      }
+    },
+    {
+      "name": "control-if-on-a-row-field-is-interpreted",
+      "why": "an if whose condition reads the row has no predicate form",
+      "bindings": {},
+      "sexpr": {
+        "filter": [
+          "if",
+          [
+            "=",
+            [
+              "object/get",
+              "@entity",
+              "status"
+            ],
+            "open"
+          ],
+          [
+            "=",
+            [
+              "object/get",
+              "@entity",
+              "priority"
+            ],
+            1
+          ],
+          [
+            "=",
+            [
+              "object/get",
+              "@entity",
+              "priority"
+            ],
+            2
+          ]
+        ]
+      },
+      "expect": {
+        "interpreted": "not-expressible"
+      }
+    },
+    {
+      "name": "control-if-picks-an-inexpressible-branch",
+      "why": "the chosen branch still has to compile",
+      "bindings": {},
+      "sexpr": {
+        "filter": [
+          "if",
+          true,
+          [
+            "str/lower",
+            [
+              "object/get",
+              "@entity",
+              "title"
+            ]
+          ],
+          [
+            "=",
+            [
+              "object/get",
+              "@entity",
+              "status"
+            ],
+            "open"
+          ]
+        ]
+      },
+      "expect": {
+        "interpreted": "not-expressible"
+      }
+    },
+    {
+      "name": "default-false-boolean-field-under-not",
+      "why": "(not (default f false)) keeps a missing field as not-false: a negated null-checked leaf",
+      "bindings": {},
+      "sexpr": {
+        "readPolicy": [
+          "not",
+          [
+            "default",
+            [
+              "object/get",
+              "@entity",
+              "private"
+            ],
+            false
+          ]
+        ]
+      },
+      "expect": {
+        "compiled": {
+          "policy": {
+            "kind": "not",
+            "of": {
+              "kind": "all",
+              "of": [
+                {
+                  "kind": "isNull",
+                  "field": "private",
+                  "isNull": false
+                },
+                {
+                  "kind": "compare",
+                  "field": "private",
+                  "op": "==",
+                  "value": true
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "default-true-boolean-field",
+      "why": "(default f true) is true where the field is missing or true",
+      "bindings": {},
+      "sexpr": {
+        "filter": [
+          "default",
+          [
+            "object/get",
+            "@entity",
+            "visible"
+          ],
+          true
+        ]
+      },
+      "expect": {
+        "compiled": {
+          "filter": {
+            "kind": "any",
+            "of": [
+              {
+                "kind": "isNull",
+                "field": "visible",
+                "isNull": true
+              },
+              {
+                "kind": "compare",
+                "field": "visible",
+                "op": "==",
+                "value": true
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "control-default-with-a-non-boolean-fallback",
+      "why": "only a boolean default has a predicate form",
+      "bindings": {},
+      "sexpr": {
+        "filter": [
+          "default",
+          [
+            "object/get",
+            "@entity",
+            "visible"
+          ],
+          "yes"
+        ]
+      },
+      "expect": {
+        "interpreted": "not-expressible"
+      }
+    },
+    {
+      "name": "validate-required-on-a-date-ordered-against-a-string",
+      "why": "a date period filter: required on a string field is not null and not empty",
+      "bindings": {},
+      "sexpr": {
+        "filter": [
+          "and",
+          [
+            "validate/required",
+            [
+              "object/get",
+              "@entity",
+              "workDate"
+            ]
+          ],
+          [
+            ">=",
+            [
+              "object/get",
+              "@entity",
+              "workDate"
+            ],
+            "2026-12-01"
+          ],
+          [
+            "<=",
+            [
+              "object/get",
+              "@entity",
+              "workDate"
+            ],
+            "2026-12-31"
+          ]
+        ]
+      },
+      "expect": {
+        "compiled": {
+          "filter": {
+            "kind": "all",
+            "of": [
+              {
+                "kind": "all",
+                "of": [
+                  {
+                    "kind": "isNull",
+                    "field": "workDate",
+                    "isNull": false
+                  },
+                  {
+                    "kind": "compare",
+                    "field": "workDate",
+                    "op": "!=",
+                    "value": ""
+                  }
+                ]
+              },
+              {
+                "kind": "compare",
+                "field": "workDate",
+                "op": ">=",
+                "value": "2026-12-01"
+              },
+              {
+                "kind": "compare",
+                "field": "workDate",
+                "op": "<=",
+                "value": "2026-12-31"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "control-validate-required-on-a-string-without-ordering",
+      "why": "no ordering in the chain: required stays interpreted",
+      "bindings": {},
+      "sexpr": {
+        "filter": [
+          "and",
+          [
+            "validate/required",
+            [
+              "object/get",
+              "@entity",
+              "workDate"
+            ]
+          ],
+          [
+            "=",
+            [
+              "object/get",
+              "@entity",
+              "status"
+            ],
+            "open"
+          ]
+        ]
+      },
+      "expect": {
+        "interpreted": "not-expressible"
+      }
     }
   ]
 }

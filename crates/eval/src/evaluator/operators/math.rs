@@ -91,6 +91,11 @@ impl StrictOperator for MulOp {
     }
 }
 
+/// `math/pow`'s power, the one a compiled island imports so it answers what evaluation answers.
+pub fn pow(base: f64, exp: f64) -> f64 {
+    libm::pow(base, exp)
+}
+
 fn nan_to_null(n: f64) -> Value {
     if n.is_nan() {
         Value::Null
@@ -273,7 +278,7 @@ impl StrictOperator for MathPowOp {
         let base = require_number!(args[0]);
         let exp = require_number!(args[1]);
 
-        Ok(nan_to_null(libm::pow(base, exp)))
+        Ok(nan_to_null(pow(base, exp)))
     }
 }
 

@@ -146,6 +146,7 @@ impl RuntimeKernel {
             .collect();
         if !listens.is_empty() {
             Arc::make_mut(&mut *self.registry.server_listens.write()).extend(listens);
+            *self.registry.server_listen_index.write() = None;
         }
     }
 

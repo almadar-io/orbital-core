@@ -96,6 +96,10 @@ pub struct GenerateRequest {
     /// the folder of the program that boots them. Sent with `resolved`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lazy: Vec<LazyProgram>,
+    /// The compiled islands of `resolved` and its lazy programs (P-039): a browser kernel answers their expressions
+    /// from them. Sent with `resolved`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub islands: Vec<crate::ir::step::island::IslandSpec>,
     /// The resolved program composed with `std-http-server`, sent when the shell declares `needsServed` and the mode
     /// generates a server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -658,6 +662,7 @@ mod tests {
             module: OirModule::new("App", "1.0.0"),
             resolved: None,
             lazy: Vec::new(),
+            islands: Vec::new(),
             served: None,
             source_path: None,
             write: WriteOptions::default(),

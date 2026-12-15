@@ -2088,4 +2088,146 @@ mod strict_tests {
         ]))
         .is_ok());
     }
+
+    #[test]
+    fn predicates_receive_the_item_and_an_int_index() {
+        let at_one = json!(["fn", ["x", "i"], ["=", "@i", 1]]);
+        assert_eq!(
+            run(json!(["array/filter", [5, 6, 7], at_one.clone()])).unwrap(),
+            json!([6.0])
+        );
+        assert_eq!(run(json!(["array/find", [5, 6, 7], at_one.clone()])).unwrap(), json!(6.0));
+        assert_eq!(run(json!(["array/findIndex", [5, 6, 7], at_one.clone()])).unwrap(), json!(1));
+        assert_eq!(run(json!(["array/some", [5, 6, 7], at_one.clone()])).unwrap(), json!(true));
+        assert_eq!(
+            run(json!(["array/every", [5, 6, 7], ["fn", ["x", "i"], [">=", "@i", 0]]])).unwrap(),
+            json!(true)
+        );
+    }
+
+    #[test]
+    fn control_predicates_ignoring_the_index_still_run() {
+        let big = json!(["fn", "x", [">", "@x", 5]]);
+        assert_eq!(run(json!(["array/filter", [5, 6, 7], big.clone()])).unwrap(), json!([6.0, 7.0]));
+        assert_eq!(run(json!(["array/find", [5, 6, 7], big])).unwrap(), json!(6.0));
+    }
+
+    #[test]
+    fn a_predicate_answering_a_number_is_an_error() {
+        let number = json!(["fn", "x", "@x"]);
+        assert!(run(json!(["array/filter", [1], number.clone()])).is_err());
+        assert!(run(json!(["array/find", [1], number.clone()])).is_err());
+        assert!(run(json!(["array/findIndex", [1], number.clone()])).is_err());
+        assert!(run(json!(["array/some", [1], number.clone()])).is_err());
+        assert!(run(json!(["array/every", [1], number])).is_err());
+    }
+
+    #[test]
+    fn control_a_boolean_predicate_is_accepted() {
+        let truthy = json!(["fn", "x", true]);
+        assert_eq!(run(json!(["array/filter", [1], truthy.clone()])).unwrap(), json!([1.0]));
+        assert_eq!(run(json!(["array/some", [1], truthy.clone()])).unwrap(), json!(true));
+        assert_eq!(run(json!(["array/every", [1], truthy])).unwrap(), json!(true));
+    }
+
+    #[test]
+    fn find_is_null_and_find_index_is_minus_one_when_nothing_matches() {
+        let never = json!(["fn", "x", false]);
+        assert_eq!(run(json!(["array/find", [1, 2], never.clone()])).unwrap(), json!(null));
+        assert_eq!(run(json!(["array/findIndex", [1, 2], never.clone()])).unwrap(), json!(-1));
+        assert_eq!(run(json!(["array/filter", [1, 2], never])).unwrap(), json!([]));
+    }
+
+    #[test]
+    fn control_find_index_is_the_first_match() {
+        let big = json!(["fn", "x", [">", "@x", 1]]);
+        assert_eq!(run(json!(["array/findIndex", [1, 2, 3], big])).unwrap(), json!(1));
+    }
+
+    #[test]
+    fn some_is_false_and_every_is_true_on_an_empty_list() {
+        let never = json!(["fn", "x", false]);
+        assert_eq!(run(json!(["array/some", [], never.clone()])).unwrap(), json!(false));
+        assert_eq!(run(json!(["array/every", [], never])).unwrap(), json!(true));
+    }
+
+    #[test]
+    fn some_and_every_stop_before_a_later_element_that_would_error() {
+        let big = json!(["fn", "x", [">", "@x", 0]]);
+        assert_eq!(run(json!(["array/some", [1, "a"], big.clone()])).unwrap(), json!(true));
+        assert_eq!(
+            run(json!(["array/every", [0, "a"], big.clone()])).unwrap(),
+            json!(false)
+        );
+        assert!(run(json!(["array/some", [0, "a"], big.clone()])).is_err(), "control: the later element errors when reached");
+        assert!(run(json!(["array/every", [1, "a"], big])).is_err(), "control: the later element errors when reached");
+    }
+
+    #[test]
+    fn unique_keeps_first_occurrence_order_and_equates_an_int_with_a_float() {
+        assert_eq!(
+            run(json!(["array/unique", [3, 1, 3, 2, 1]])).unwrap(),
+            json!([3.0, 1.0, 2.0])
+        );
+        assert_eq!(
+            run(json!([
+                "array/unique",
+                ["array/concat", ["array/map", [5, 6], ["fn", ["x", "i"], "@i"]], [1.0, 0.0, 2]]
+            ]))
+            .unwrap(),
+            json!([0, 1, 2.0])
+        );
+        assert_eq!(
+            run(json!(["array/unique", [1, "1"]])).unwrap(),
+            json!([1.0, "1"]),
+            "control: another kind is not equal"
+        );
+    }
+
+    #[test]
+    fn index_of_is_an_int_and_minus_one_when_missing() {
+        assert_eq!(run(json!(["array/indexOf", [5, 6], 6])).unwrap(), json!(1));
+        assert_eq!(run(json!(["array/indexOf", [5, 6], 7])).unwrap(), json!(-1));
+    }
+
+    #[test]
+    fn range_steps_fractionally_downward_and_not_against_its_direction() {
+        assert_eq!(
+            run(json!(["array/range", 0, 1, 0.5])).unwrap(),
+            json!([0.0, 0.5])
+        );
+        assert_eq!(
+            run(json!(["array/range", 3, 0, -1])).unwrap(),
+            json!([3.0, 2.0, 1.0])
+        );
+        assert_eq!(run(json!(["array/range", 0, 3, -1])).unwrap(), json!([]));
+        assert_eq!(run(json!(["array/range", 3, 0])).unwrap(), json!([]));
+        assert_eq!(
+            run(json!(["array/range", 0, 3])).unwrap(),
+            json!([0.0, 1.0, 2.0]),
+            "control: the default step walks up"
+        );
+    }
+
+    #[test]
+    fn nth_is_null_out_of_range_and_len_is_an_int() {
+        assert_eq!(run(json!(["array/nth", [5, 6], 2])).unwrap(), json!(null));
+        assert_eq!(run(json!(["array/nth", [], 0])).unwrap(), json!(null));
+        assert_eq!(run(json!(["array/nth", [5, 6], 1])).unwrap(), json!(6.0), "control: in range");
+        assert_eq!(run(json!(["array/len", [5, 6]])).unwrap(), json!(2));
+        assert_eq!(run(json!(["array/len", []])).unwrap(), json!(0));
+    }
+
+    #[test]
+    fn map_passes_the_index_as_an_int() {
+        assert_eq!(
+            run(json!(["array/map", [5, 6, 7], ["fn", ["x", "i"], "@i"]])).unwrap(),
+            json!([0, 1, 2])
+        );
+        assert_eq!(
+            run(json!(["array/map", [5, 6, 7], ["fn", ["x", "i"], "@x"]])).unwrap(),
+            json!([5.0, 6.0, 7.0]),
+            "control: the item keeps its number kind"
+        );
+    }
 }

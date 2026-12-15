@@ -245,6 +245,7 @@ fn step_and_evaluator_time_of_a_corpus() {
                 Ok(ran) if ran == evaluated(&expr, &ctx) => {}
                 _ => continue,
             }
+            let Ok(prepared) = orbital_core_eval::evaluator::step_engine::Prepared::from_module(&module) else { continue };
             let (mut eval_time, mut step_time) = (Duration::ZERO, Duration::ZERO);
             for rep in 0..reps {
                 let mut time_eval = || {
@@ -254,7 +255,7 @@ fn step_and_evaluator_time_of_a_corpus() {
                 };
                 let mut time_step = || {
                     let start = Instant::now();
-                    std::hint::black_box(run(std::hint::black_box(&module), &ctx).is_ok());
+                    std::hint::black_box(prepared.run(std::hint::black_box(&ctx)).is_ok());
                     step_time += start.elapsed();
                 };
                 if rep % 2 == 0 {

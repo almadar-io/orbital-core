@@ -1,6 +1,8 @@
 //! Held values (EXEC-DIST-16): a browser kernel's answer names a render value it already handed that host by
 //! reference. Inside a `render-ui` payload or a state frame's fields, a list or record the kernel also holds elsewhere is written once as
-//! `{ "$held": n, "value": … }` and as `{ "$held": n }` after that; the host keeps `n` until it is released.
+//! `{ "$held": n, "value": … }` and as `{ "$held": n }` after that; the host keeps `n` until it is released. A text of
+//! at least [`HELD_TEXT_MIN`] bytes the kernel also holds elsewhere (a shader every node of a scene names) is held the
+//! same way.
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
@@ -13,10 +15,14 @@ use std::sync::Weak;
 /// Key of a held-value leaf (core's `HELD_MARKER`).
 pub const HELD_MARKER: &str = "$held";
 
+/// The shortest shared text written by reference: below it the reference and the host's entry cost about what they save.
+pub const HELD_TEXT_MIN: usize = 1024;
+
 #[derive(Clone)]
 enum HeldWeak {
     Array(Weak<Vec<Value>>),
     Object(Weak<ValueMap>),
+    Text(Weak<String>),
 }
 
 impl HeldWeak {
@@ -24,6 +30,7 @@ impl HeldWeak {
         match self {
             HeldWeak::Array(w) => w.strong_count() > 0,
             HeldWeak::Object(w) => w.strong_count() > 0,
+            HeldWeak::Text(w) => w.strong_count() > 0,
         }
     }
 }
@@ -174,6 +181,7 @@ pub(crate) fn write<S: Serializer>(value: &Value, serializer: S) -> Held<S> {
     let at = match value {
         Value::Array(a) if Shared::is_shared(a) => Shared::as_ptr(a) as usize,
         Value::Object(o) if Shared::is_shared(o) => Shared::as_ptr(o) as usize,
+        Value::String(t) if t.len() >= HELD_TEXT_MIN && Shared::is_shared(t) => Shared::as_ptr(t) as usize,
         _ => return Held::Inline(serializer),
     };
     let decision = SCOPE.with(|s| {
@@ -192,6 +200,7 @@ pub(crate) fn write<S: Serializer>(value: &Value, serializer: S) -> Held<S> {
                 let weak = match value {
                     Value::Array(a) => HeldWeak::Array(Shared::downgrade(a)),
                     Value::Object(o) => HeldWeak::Object(Shared::downgrade(o)),
+                    Value::String(t) => HeldWeak::Text(Shared::downgrade(t)),
                     _ => return Decision::Inline,
                 };
                 let id = scope.held.next;
@@ -215,6 +224,7 @@ pub(crate) fn write<S: Serializer>(value: &Value, serializer: S) -> Held<S> {
             match value {
                 Value::Array(a) => map.serialize_entry("value", &**a)?,
                 Value::Object(o) => map.serialize_entry("value", &**o)?,
+                Value::String(t) => map.serialize_entry("value", t.as_str())?,
                 _ => {}
             }
             map.end()
@@ -377,6 +387,64 @@ mod tests {
         assert_eq!(text(&out)[2]["program"]["$held"], json!(1));
         assert!(text(&out)[2]["program"].get("value").is_some());
         assert!(held.take_released().is_empty());
+    }
+
+    fn render_text(text: &Shared<String>) -> ClientEffect {
+        let mut view = ValueMap::default();
+        view.insert("type".into(), Value::String(Shared::new("canvas".to_string())));
+        view.insert("wgsl".into(), Value::String(Shared::clone(text)));
+        ClientEffect::RenderUi {
+            slot: "main".to_string(),
+            config: Some(Value::Object(Shared::new(view))),
+        }
+    }
+
+    // EXEC-DIST-16: a long text the kernel holds once (a shader every actor's node names) crosses once.
+    #[test]
+    fn a_long_shared_text_is_sent_once_then_by_reference() {
+        let shader = Shared::new("x".repeat(HELD_TEXT_MIN));
+        let mut held = HeldValues::new();
+        let mut cache = BTreeMap::new();
+        let first = text(&to_js_readable_json_held(&render_text(&shader), &mut held).expect("first"));
+        assert_eq!(first[2]["wgsl"], json!({ "$held": 0, "value": "x".repeat(HELD_TEXT_MIN) }));
+        let second = text(&to_js_readable_json_held(&render_text(&shader), &mut held).expect("second"));
+        assert_eq!(second[2]["wgsl"], json!({ "$held": 0 }));
+        resolve(first, &mut cache);
+        let plain = text(&to_js_readable_json(&render_text(&shader)).expect("plain"));
+        assert_eq!(resolve(second, &mut cache), plain);
+    }
+
+    #[test]
+    fn a_short_shared_text_is_written_inline() {
+        let short = Shared::new("x".repeat(HELD_TEXT_MIN - 1));
+        let mut held = HeldValues::new();
+        let out = text(&to_js_readable_json_held(&render_text(&short), &mut held).expect("short"));
+        assert_eq!(out[2]["wgsl"], json!("x".repeat(HELD_TEXT_MIN - 1)));
+        assert_eq!(held.held(), 0);
+    }
+
+    #[test]
+    fn a_long_text_nothing_else_holds_is_written_inline() {
+        let mut held = HeldValues::new();
+        let mut view = ValueMap::default();
+        view.insert("wgsl".into(), Value::String(Shared::new("x".repeat(HELD_TEXT_MIN))));
+        let only = ClientEffect::RenderUi {
+            slot: "main".to_string(),
+            config: Some(Value::Object(Shared::new(view))),
+        };
+        let out = text(&to_js_readable_json_held(&only, &mut held).expect("unshared"));
+        assert_eq!(out[2]["wgsl"], json!("x".repeat(HELD_TEXT_MIN)));
+        assert_eq!(held.held(), 0);
+    }
+
+    #[test]
+    fn a_long_text_the_kernel_frees_is_released() {
+        let shader = Shared::new("x".repeat(HELD_TEXT_MIN));
+        let mut held = HeldValues::new();
+        to_js_readable_json_held(&render_text(&shader), &mut held).expect("first");
+        drop(shader);
+        to_js_readable_json_held(&render_text(&Shared::new("y".repeat(HELD_TEXT_MIN))), &mut held).expect("after");
+        assert_eq!(held.take_released(), vec![0]);
     }
 
     #[test]

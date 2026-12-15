@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{Arg, Block, BlockId, Inst, Op, SiteOperand, StepFunction, StepModule, Terminator, ValueId};
 use crate::ir::expr::{OirBinaryOp, OirBinding, OirBindingRoot, OirExpr, OirUnaryOp};
 use crate::ir::layout::{resolve_path, Repr};
+use crate::ir::types::OirType;
 use crate::language::registry::OperatorEvaluation;
 
 /// Why an expression has no step form yet.
@@ -44,12 +45,49 @@ pub enum CallHead {
     Effect,
 }
 
+/// How the installed operator table says `name` takes its operands.
+pub fn table_mode(name: &str) -> Option<CallHead> {
+    let operator = crate::language::registry::operators().get(name)?;
+    match operator.evaluation {
+        Some(evaluation) => Some(CallHead::Operator(CallMode { evaluation, lazy: operator.lazy_operands.clone() })),
+        None if operator.has_side_effects => Some(CallHead::Effect),
+        None => None,
+    }
+}
+
 /// The representations of the roots an expression may read; a root not given is a dynamic value.
 #[derive(Debug, Clone, Default)]
 pub struct RootLayouts {
     pub entity: Option<Repr>,
     pub payload: Option<Repr>,
     pub config: Option<Repr>,
+}
+
+/// The types the check inferred for an expression's nodes, read by node address: what lowering stamps on the values
+/// those nodes compute.
+pub trait StepTypes {
+    fn of(&self, node: &OirExpr) -> Option<OirType>;
+    /// The parameter types of the lambda whose body is `body`.
+    fn params(&self, body: &OirExpr) -> Option<Vec<Option<OirType>>>;
+}
+
+impl StepTypes for () {
+    fn of(&self, _: &OirExpr) -> Option<OirType> {
+        None
+    }
+    fn params(&self, _: &OirExpr) -> Option<Vec<Option<OirType>>> {
+        None
+    }
+}
+
+/// The type a value has by how it is made, whatever the check knows.
+fn constructed(repr: &Repr, op: &Op) -> Option<OirType> {
+    match (repr, op) {
+        (Repr::Bool, _) | (_, Op::Bool { .. }) => Some(OirType::Boolean),
+        (_, Op::Number { .. }) => Some(OirType::Number),
+        (_, Op::Text { .. }) => Some(OirType::String),
+        _ => None,
+    }
 }
 
 struct Pending {
@@ -66,6 +104,7 @@ struct Builder {
     current: usize,
     next_value: u32,
     scopes: Vec<Vec<(String, ValueId)>>,
+    types: BTreeMap<u32, OirType>,
 }
 
 impl Builder {
@@ -78,6 +117,7 @@ impl Builder {
             current: 0,
             next_value: 0,
             scopes: vec![Vec::new()],
+            types: BTreeMap::new(),
         };
         for name in params {
             let value = builder.value();
@@ -100,6 +140,9 @@ impl Builder {
 
     fn emit(&mut self, repr: Repr, op: Op, source: u32) -> ValueId {
         let result = self.value();
+        if let Some(ty) = constructed(&repr, &op) {
+            self.types.insert(result.0, ty);
+        }
         self.blocks[self.current].insts.push(Inst { result, repr, op, source });
         result
     }
@@ -125,6 +168,7 @@ impl Builder {
                     terminator: pending.terminator.expect("every block is ended"),
                 })
                 .collect(),
+            types: self.types,
         };
         mark_moves(&mut function);
         function
@@ -230,6 +274,7 @@ fn mark_moves(function: &mut StepFunction) {
 
 struct Lowerer<'a> {
     roots: &'a RootLayouts,
+    types: &'a dyn StepTypes,
     mode: &'a dyn Fn(&str) -> Option<CallHead>,
     stack: Vec<Builder>,
     functions: Vec<Option<StepFunction>>,
@@ -252,8 +297,12 @@ impl Lowerer<'_> {
             return None;
         }
         let outer = self.lookup(level - 1, name)?;
+        let known = self.stack[level - 1].types.get(&outer.0).cloned();
         let builder = &mut self.stack[level];
         let inner = builder.value();
+        if let Some(ty) = known {
+            builder.types.insert(inner.0, ty);
+        }
         builder.params.push((name.to_string(), inner));
         builder.captured.push(outer);
         builder.scopes[0].push((name.to_string(), inner));
@@ -315,7 +364,13 @@ impl Lowerer<'_> {
 
     /// `body` as a function of this module taking `params`, with the values it captures from the enclosing function.
     fn lift(&mut self, params: &[String], body: &OirExpr) -> Result<(u32, Vec<Arg>), StepRefusal> {
-        self.stack.push(Builder::new(params));
+        let mut builder = Builder::new(params);
+        for ((_, value), ty) in builder.params.iter().zip(self.types.params(body).unwrap_or_default()) {
+            if let Some(ty) = ty {
+                builder.types.insert(value.0, ty);
+            }
+        }
+        self.stack.push(builder);
         let answer = self.expr(body);
         let mut builder = self.stack.pop().expect("the function being lifted");
         let value = answer?;
@@ -420,6 +475,14 @@ impl Lowerer<'_> {
     }
 
     fn expr(&mut self, expr: &OirExpr) -> Lowered {
+        let value = self.node(expr)?;
+        if let Some(ty) = self.types.of(expr) {
+            self.top().types.insert(value.0, ty);
+        }
+        Ok(value)
+    }
+
+    fn node(&mut self, expr: &OirExpr) -> Lowered {
         let source = self.source;
         self.source += 1;
         match expr {
@@ -517,7 +580,17 @@ pub fn lower_step(
     roots: &RootLayouts,
     mode: &dyn Fn(&str) -> Option<CallHead>,
 ) -> Result<StepModule, StepRefusal> {
-    let mut lowerer = Lowerer { roots, mode, stack: vec![Builder::new(&[])], functions: vec![None], source: 0 };
+    lower_step_typed(expr, roots, mode, &())
+}
+
+/// [`lower_step`] with the check's types stamped on the values the typed nodes compute.
+pub fn lower_step_typed(
+    expr: &OirExpr,
+    roots: &RootLayouts,
+    mode: &dyn Fn(&str) -> Option<CallHead>,
+    types: &dyn StepTypes,
+) -> Result<StepModule, StepRefusal> {
+    let mut lowerer = Lowerer { roots, types, mode, stack: vec![Builder::new(&[])], functions: vec![None], source: 0 };
     let value = lowerer.expr(expr)?;
     let mut entry = lowerer.stack.pop().expect("the expression being built");
     entry.end(Terminator::Return { value: Arg::of(value) });
@@ -552,6 +625,75 @@ mod tests {
 
     fn text(expr: &OirExpr) -> String {
         lower_step(expr, &RootLayouts::default(), &mode).expect("lowers").to_string()
+    }
+
+    struct Traced {
+        nodes: std::collections::HashMap<*const OirExpr, OirType>,
+        params: std::collections::HashMap<*const OirExpr, Vec<Option<OirType>>>,
+    }
+
+    impl StepTypes for Traced {
+        fn of(&self, node: &OirExpr) -> Option<OirType> {
+            self.nodes.get(&(node as *const OirExpr)).cloned()
+        }
+        fn params(&self, body: &OirExpr) -> Option<Vec<Option<OirType>>> {
+            self.params.get(&(body as *const OirExpr)).cloned()
+        }
+    }
+
+    fn typed(expr: &OirExpr, traced: &Traced) -> StepModule {
+        lower_step_typed(expr, &RootLayouts::default(), &mode, traced).expect("lowers")
+    }
+
+    #[test]
+    fn each_value_a_node_computes_carries_the_type_the_check_inferred_for_that_node() {
+        let expr = OirExpr::add(at("@payload.a"), OirExpr::number(1.0));
+        let OirExpr::BinaryOp { left, .. } = &expr else { panic!("a binary op") };
+        let nodes = [(&expr as *const OirExpr, OirType::Number), (&**left as *const OirExpr, OirType::Integer)];
+        let module = typed(&expr, &Traced { nodes: nodes.into_iter().collect(), params: Default::default() });
+        let types = &module.functions[0].types;
+        assert_eq!(types.get(&0), Some(&OirType::Integer));
+        assert_eq!(types.get(&1), Some(&OirType::Number));
+        assert_eq!(types.get(&2), Some(&OirType::Number));
+    }
+
+    #[test]
+    fn control_without_types_only_a_literal_carries_its_type_and_the_text_is_unchanged() {
+        let expr = OirExpr::add(at("@payload.a"), OirExpr::number(1.0));
+        let module = lower_step(&expr, &RootLayouts::default(), &mode).expect("lowers");
+        assert_eq!(module.functions[0].types, [(1, OirType::Number)].into_iter().collect());
+        assert_eq!(module.to_string(), text(&expr));
+    }
+
+    #[test]
+    fn a_lifted_lambda_takes_its_parameter_types_and_its_captures_keep_the_outer_types() {
+        let body = OirExpr::add(at("@x"), at("@payload.k"));
+        let expr = call("array/map", vec![at("@payload.xs"), OirExpr::Lambda { params: vec!["x".to_string()], body: body.into() }]);
+        let OirExpr::Call { args, .. } = &expr else { panic!("a call") };
+        let OirExpr::Lambda { body, .. } = &args[1] else { panic!("a lambda") };
+        let params = [(&**body as *const OirExpr, vec![Some(OirType::Number)])];
+        let module = typed(&expr, &Traced { nodes: Default::default(), params: params.into_iter().collect() });
+        let lifted = &module.functions[1];
+        let (_, x) = lifted.params[0];
+        assert_eq!(lifted.types.get(&x.0), Some(&OirType::Number));
+    }
+
+    #[test]
+    fn a_let_bound_name_is_the_value_its_initializer_computes_with_that_type() {
+        let initializer = at("@payload.a");
+        let expr = call(
+            "let",
+            vec![
+                OirExpr::array(vec![OirExpr::array(vec![OirExpr::string("x"), initializer])]),
+                OirExpr::add(at("@x"), OirExpr::number(1.0)),
+            ],
+        );
+        let OirExpr::Call { args, .. } = &expr else { panic!("a call") };
+        let OirExpr::Array { items } = &args[0] else { panic!("bindings") };
+        let OirExpr::Array { items: pair } = &items[0] else { panic!("a pair") };
+        let nodes = [(&pair[1] as *const OirExpr, OirType::Number)];
+        let module = typed(&expr, &Traced { nodes: nodes.into_iter().collect(), params: Default::default() });
+        assert_eq!(module.functions[0].types.get(&0), Some(&OirType::Number));
     }
 
     #[test]

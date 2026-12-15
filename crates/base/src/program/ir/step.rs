@@ -16,9 +16,10 @@ use crate::ir::expr::{OirBinding, OirBindingRoot};
 use crate::ir::layout::{PathStep, Repr};
 
 pub mod abi;
+pub mod island;
 pub mod lower;
 
-pub use lower::{lower_step, StepRefusal};
+pub use lower::{lower_step, lower_step_typed, StepRefusal, StepTypes};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ValueId(pub u32);
@@ -118,6 +119,9 @@ pub struct StepFunction {
     /// How many of `params` are captures (the trailing ones).
     pub captures: u32,
     pub blocks: Vec<Block>,
+    /// The type the check inferred for a value of this function, by value id; a value absent has none known.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub types: std::collections::BTreeMap<u32, crate::ir::types::OirType>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

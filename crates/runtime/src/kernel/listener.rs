@@ -3,16 +3,16 @@
 use std::prelude::v1::*;
 
 use orbital_core_base::bus_event::BusEventSource;
-use orbital_core_base::value::ValueMap;
-use orbital_core_base::schema::types::ListenSource;
-use orbital_core_base::schema::sexpr::SExpression;
-use orbital_core_eval::evaluator::context::BindingContextBuilder;
-use orbital_core_eval::evaluator::Evaluator;
-use orbital_core_base::schema::types::ListenDefinition;
 use orbital_core_base::events::bus::SharedEventBus;
 use orbital_core_base::events::types::SubscriptionId;
-use orbital_core_base::value::Value;
+use orbital_core_base::schema::sexpr::SExpression;
+use orbital_core_base::schema::types::ListenDefinition;
+use orbital_core_base::schema::types::ListenSource;
 use orbital_core_base::sync::RwLock;
+use orbital_core_base::value::Value;
+use orbital_core_base::value::ValueMap;
+use orbital_core_eval::evaluator::context::BindingContextBuilder;
+use orbital_core_eval::evaluator::Evaluator;
 use std::collections::HashMap;
 use tracing::debug;
 
@@ -70,6 +70,8 @@ pub struct ListenerManager {
     listeners: RwLock<Arc<HashMap<String, Vec<ListenerInfo>>>>,
     /// Trait names in first-registration order: fan-out follows declaration order on every path.
     order: RwLock<Arc<Vec<String>>>,
+    /// Each event's listeners in fan-out order, built on the first query after the table changed.
+    by_event: RwLock<Option<Arc<ListenersByEvent>>>,
     trigger_callback: Option<TriggerCallback>,
 }
 
@@ -90,6 +92,7 @@ impl ListenerManager {
             event_bus,
             listeners: RwLock::new(Arc::default()),
             order: RwLock::new(Arc::default()),
+            by_event: RwLock::new(None),
             trigger_callback: None,
         }
     }
@@ -128,40 +131,40 @@ impl ListenerManager {
         let subscription_id = match trigger_callback {
             None => SubscriptionId(0),
             Some(trigger_callback) => self.event_bus.on(&event_pattern, move |event| {
-            let evaluator = Evaluator::new();
-            let ctx = BindingContextBuilder::new()
-                .payload(event.payload.clone())
-                .build();
+                let evaluator = Evaluator::new();
+                let ctx = BindingContextBuilder::new()
+                    .payload(event.payload.clone())
+                    .build();
 
-            if let Some(ref guard_expr) = guard {
-                match evaluator.evaluate_guard(guard_expr.as_ref(), &ctx) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        debug!(
-                            event = %event.name,
-                            trait_name = %trait_name_clone,
-                            "Listener guard blocked event"
-                        );
-                        return;
-                    }
-                    Err(_) => return,
-                }
-            }
-
-            let mapped_payload = if let Some(ref mapping) = payload_mapping {
-                let mut mapped = ValueMap::default();
-                for (key, expr) in mapping.as_ref() {
-                    if let Ok(value) = evaluator.evaluate(expr, &ctx) {
-                        mapped.insert(key.to_string().into(), value);
+                if let Some(ref guard_expr) = guard {
+                    match evaluator.evaluate_guard(guard_expr.as_ref(), &ctx) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            debug!(
+                                event = %event.name,
+                                trait_name = %trait_name_clone,
+                                "Listener guard blocked event"
+                            );
+                            return;
+                        }
+                        Err(_) => return,
                     }
                 }
-                Value::object(mapped)
-            } else {
-                event.payload.clone()
-            };
 
-            trigger_callback(&trait_name_clone, &triggers_clone, mapped_payload);
-        }),
+                let mapped_payload = if let Some(ref mapping) = payload_mapping {
+                    let mut mapped = ValueMap::default();
+                    for (key, expr) in mapping.as_ref() {
+                        if let Ok(value) = evaluator.evaluate(expr, &ctx) {
+                            mapped.insert(key.to_string().into(), value);
+                        }
+                    }
+                    Value::object(mapped)
+                } else {
+                    event.payload.clone()
+                };
+
+                trigger_callback(&trait_name_clone, &triggers_clone, mapped_payload);
+            }),
         };
 
         let info = ListenerInfo {
@@ -176,14 +179,17 @@ impl ListenerManager {
             subscription_id,
         };
 
-        let mut order = self.order.write();
-        if !order.contains(&trait_name_owned) {
-            Arc::make_mut(&mut *order).push(trait_name_owned.clone());
+        {
+            let mut order = self.order.write();
+            if !order.contains(&trait_name_owned) {
+                Arc::make_mut(&mut *order).push(trait_name_owned.clone());
+            }
+            Arc::make_mut(&mut *self.listeners.write())
+                .entry(trait_name_owned)
+                .or_default()
+                .push(info);
         }
-        Arc::make_mut(&mut *self.listeners.write())
-            .entry(trait_name_owned)
-            .or_default()
-            .push(info);
+        *self.by_event.write() = None;
 
         Ok(subscription_id)
     }
@@ -204,15 +210,17 @@ impl ListenerManager {
     /// Unregister all listeners for a trait.
     pub fn unregister_trait(&self, trait_name: &str) -> usize {
         Arc::make_mut(&mut *self.order.write()).retain(|name| name != trait_name);
-        let mut held = self.listeners.write();
-        if let Some(infos) = Arc::make_mut(&mut *held).remove(trait_name) {
-            let count = infos.len();
-            for info in infos {
-                self.event_bus.off(info.subscription_id);
+        let removed = Arc::make_mut(&mut *self.listeners.write()).remove(trait_name);
+        *self.by_event.write() = None;
+        match removed {
+            Some(infos) => {
+                let count = infos.len();
+                for info in infos {
+                    self.event_bus.off(info.subscription_id);
+                }
+                count
             }
-            count
-        } else {
-            0
+            None => 0,
         }
     }
 
@@ -236,6 +244,7 @@ impl ListenerManager {
     pub fn share_from(&self, other: &ListenerManager) {
         *self.listeners.write() = Arc::clone(&other.listeners.read());
         *self.order.write() = Arc::clone(&other.order.read());
+        *self.by_event.write() = other.by_event.read().clone();
     }
 
     /// Whether this manager subscribes its listeners to the event bus.
@@ -249,22 +258,50 @@ impl ListenerManager {
     /// dispatch uses (the bus-subscription path needs a `trigger_callback`, which
     /// the wrapping client/server don't set).
     pub fn matching(&self, event: &str, source: &BusEventSource) -> Vec<ListenerInfo> {
+        self.by_event()
+            .get(event)
+            .into_iter()
+            .flatten()
+            .filter(|l| l.matches_source(source))
+            .cloned()
+            .collect()
+    }
+
+    fn by_event(&self) -> Arc<HashMap<String, Vec<ListenerInfo>>> {
+        if let Some(index) = self.by_event.read().as_ref() {
+            return Arc::clone(index);
+        }
+        let mut held = self.by_event.write();
+        if let Some(index) = held.as_ref() {
+            return Arc::clone(index);
+        }
+        let order = self.order.read();
         let listeners = self.listeners.read();
-        self.order
-            .read()
+        let mut index: HashMap<String, Vec<ListenerInfo>> = HashMap::new();
+        for info in order
             .iter()
             .filter_map(|name| listeners.get(name))
             .flatten()
-            .filter(|l| l.event_pattern == event && l.matches_source(source))
-            .cloned()
-            .collect()
+        {
+            index
+                .entry(info.event_pattern.clone())
+                .or_default()
+                .push(info.clone());
+        }
+        let index = Arc::new(index);
+        *held = Some(Arc::clone(&index));
+        index
     }
 
     /// The distinct `per` clauses of `trait_name`'s listeners that trigger `event`.
     pub fn row_keys_for(&self, trait_name: &str, event: &str) -> Vec<Arc<SExpression>> {
         let mut keys: Vec<Arc<SExpression>> = Vec::new();
         if let Some(ls) = self.listeners.read().get(trait_name) {
-            for key in ls.iter().filter(|l| l.triggers == event).filter_map(|l| l.key.clone()) {
+            for key in ls
+                .iter()
+                .filter(|l| l.triggers == event)
+                .filter_map(|l| l.key.clone())
+            {
                 if !keys.iter().any(|k| **k == *key) {
                     keys.push(key);
                 }
@@ -275,7 +312,10 @@ impl ListenerManager {
 
     /// Whether some listener of `trait_name` carries a `per` clause: its rows are addressed by key.
     pub fn is_keyed(&self, trait_name: &str) -> bool {
-        self.listeners.read().get(trait_name).is_some_and(|ls| ls.iter().any(|l| l.key.is_some()))
+        self.listeners
+            .read()
+            .get(trait_name)
+            .is_some_and(|ls| ls.iter().any(|l| l.key.is_some()))
     }
 
     /// The trait names in first-registration order.
@@ -286,11 +326,15 @@ impl ListenerManager {
     /// Put the registered traits in `order`'s order, those it does not name after them in their own order: a fork's fan-out
     /// follows its parent's however its registrations were made.
     pub fn follow_order(&self, order: &[String]) {
-        let mut mine = self.order.write();
-        let mut next: Vec<String> = order.iter().filter(|n| mine.contains(n)).cloned().collect();
-        let rest: Vec<String> = mine.iter().filter(|n| !next.contains(n)).cloned().collect();
-        next.extend(rest);
-        *mine = Arc::new(next);
+        {
+            let mut mine = self.order.write();
+            let mut next: Vec<String> =
+                order.iter().filter(|n| mine.contains(n)).cloned().collect();
+            let rest: Vec<String> = mine.iter().filter(|n| !next.contains(n)).cloned().collect();
+            next.extend(rest);
+            *mine = Arc::new(next);
+        }
+        *self.by_event.write() = None;
     }
 
     /// Get the total count of registered listeners.
@@ -299,12 +343,20 @@ impl ListenerManager {
     }
 }
 
+type ListenersByEvent = HashMap<String, Vec<ListenerInfo>>;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use orbital_core_base::json_value::from_json_str;
-    use {orbital_core_base::schema::types::ListenDefinition, orbital_core_base::schema::sexpr::SExpression};
-    use {orbital_core_base::events::bus::shared_bus, orbital_core_base::events::types::Event, orbital_core_base::value::Value};
+    use {
+        orbital_core_base::events::bus::shared_bus, orbital_core_base::events::types::Event,
+        orbital_core_base::value::Value,
+    };
+    use {
+        orbital_core_base::schema::sexpr::SExpression,
+        orbital_core_base::schema::types::ListenDefinition,
+    };
 
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -381,6 +433,62 @@ mod tests {
             order.last().map(String::as_str),
             Some("Twin"),
             "a re-registered trait goes to the end"
+        );
+    }
+
+    #[test]
+    fn matching_follows_every_change_to_the_table_after_it_was_queried() {
+        let listen = |event: &str| ListenDefinition {
+            event: event.to_string(),
+            triggers: Some("GOT".to_string()),
+            scope: None,
+            description: None,
+            synonyms: None,
+            tier: None,
+            payload_mapping: None,
+            source: None,
+            guard: None,
+            key: None,
+            event_id: None,
+            triggers_id: None,
+        };
+        let heard = |manager: &ListenerManager, event: &str| -> Vec<String> {
+            manager
+                .matching(event, &BusEventSource::from_trait("Src"))
+                .into_iter()
+                .map(|l| l.trait_name)
+                .collect()
+        };
+        let manager = ListenerManager::new(shared_bus());
+        manager.register("A", "Orb", &listen("X")).unwrap();
+        manager.register("B", "Orb", &listen("X")).unwrap();
+        manager.register("C", "Orb", &listen("Y")).unwrap();
+        assert_eq!(heard(&manager, "X"), ["A", "B"]);
+        assert_eq!(heard(&manager, "Y"), ["C"]);
+        manager.register("C", "Orb", &listen("X")).unwrap();
+        manager.register("A", "Orb", &listen("X")).unwrap();
+        assert_eq!(
+            heard(&manager, "X"),
+            ["A", "A", "B", "C"],
+            "a trait's later listen keeps its trait's place"
+        );
+        manager.follow_order(&["C".to_string(), "B".to_string()]);
+        assert_eq!(heard(&manager, "X"), ["C", "B", "A", "A"]);
+        manager.unregister_trait("B");
+        assert_eq!(heard(&manager, "X"), ["C", "A", "A"]);
+        assert!(
+            heard(&manager, "Z").is_empty(),
+            "control: an event nobody listens for"
+        );
+        let fork = ListenerManager::new(shared_bus());
+        fork.share_from(&manager);
+        assert_eq!(heard(&fork, "X"), ["C", "A", "A"]);
+        fork.register("D", "Orb", &listen("X")).unwrap();
+        assert_eq!(heard(&fork, "X"), ["C", "A", "A", "D"]);
+        assert_eq!(
+            heard(&manager, "X"),
+            ["C", "A", "A"],
+            "a fork's registration leaves its parent's table alone"
         );
     }
 
@@ -514,10 +622,14 @@ mod tests {
     }
 
     #[test]
-    fn a_listens_guard_and_mapping_are_one_copy_shared_by_the_bus_handler_and_every_listener_info() {
+    fn a_listens_guard_and_mapping_are_one_copy_shared_by_the_bus_handler_and_every_listener_info()
+    {
         let manager = ListenerManager::new(shared_bus());
         let mut mapping = orbital_core_base::schema::sexpr::SObject::default();
-        mapping.insert("userId".into(), from_json_str::<SExpression>(r#""@payload.id""#).unwrap());
+        mapping.insert(
+            "userId".into(),
+            from_json_str::<SExpression>(r#""@payload.id""#).unwrap(),
+        );
         let listen = ListenDefinition {
             event: "USER_CREATED".to_string(),
             triggers: Some("INIT_PROFILE".to_string()),
@@ -535,14 +647,28 @@ mod tests {
         manager.register("Profile", "Orb", &listen).unwrap();
         let first = manager.get_listeners("Profile").remove(0);
         let second = manager.get_listeners("Profile").remove(0);
-        let (guard, other) = (first.guard.as_ref().unwrap(), second.guard.as_ref().unwrap());
-        assert!(Arc::ptr_eq(guard, other), "a listener info clone must share the guard");
-        assert!(Arc::ptr_eq(first.payload_mapping.as_ref().unwrap(), second.payload_mapping.as_ref().unwrap()));
+        let (guard, other) = (
+            first.guard.as_ref().unwrap(),
+            second.guard.as_ref().unwrap(),
+        );
+        assert!(
+            Arc::ptr_eq(guard, other),
+            "a listener info clone must share the guard"
+        );
+        assert!(Arc::ptr_eq(
+            first.payload_mapping.as_ref().unwrap(),
+            second.payload_mapping.as_ref().unwrap()
+        ));
         assert_eq!(Arc::strong_count(guard), 3, "manager info + the two clones: no trigger callback, so no bus handler and no private copies");
-        let subscribed = ListenerManager::new(shared_bus()).with_trigger_callback(Arc::new(|_, _, _| {}));
+        let subscribed =
+            ListenerManager::new(shared_bus()).with_trigger_callback(Arc::new(|_, _, _| {}));
         subscribed.register("Profile", "Orb", &listen).unwrap();
         let held = subscribed.get_listeners("Profile").remove(0);
-        assert_eq!(Arc::strong_count(held.guard.as_ref().unwrap()), 3, "control: with a callback the bus handler holds the one copy too");
+        assert_eq!(
+            Arc::strong_count(held.guard.as_ref().unwrap()),
+            3,
+            "control: with a callback the bus handler holds the one copy too"
+        );
     }
 
     #[test]
@@ -656,4 +782,4 @@ mod tests {
 }
 
 #[allow(unused_imports)]
-pub use orbital_core_base::listen_match::{matches_listen_source};
+pub use orbital_core_base::listen_match::matches_listen_source;

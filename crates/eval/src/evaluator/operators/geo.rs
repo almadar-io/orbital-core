@@ -156,4 +156,60 @@ mod tests {
                 .contains("argument `b`")
         );
     }
+
+    #[test]
+    fn circle_overlap_counts_touching_and_mixed_number_kinds() {
+        assert_eq!(
+            eval(r#"["geo/circle-overlap", {"x":0,"y":0,"r":3}, {"x":5,"y":0,"r":2}]"#).unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            eval(r#"["geo/circle-overlap", {"x":0,"y":0,"r":3}, {"x":6,"y":0,"r":2}]"#).unwrap(),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            eval(r#"["geo/circle-overlap", {"x":0,"y":0,"r":1.5}, {"x":3,"y":0,"r":1.5}]"#).unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            eval(r#"["geo/circle-overlap", {"x":0.5,"y":0,"r":1}, {"x":3,"y":0,"r":1}]"#).unwrap(),
+            Value::Bool(false)
+        );
+    }
+
+    #[test]
+    fn control_circle_overlap_rejects_a_missing_radius() {
+        assert!(error_text(
+            r#"["geo/circle-overlap", {"x":0,"y":0}, {"x":0,"y":0,"r":1}]"#
+        )
+        .contains("missing field `r`"));
+    }
+
+    #[test]
+    fn point_in_rect_includes_all_four_edges_and_excludes_just_outside() {
+        let rect = r#"{"x":0,"y":0,"w":10,"h":10}"#;
+        for (p, want) in [
+            (r#"{"x":0,"y":5}"#, true),
+            (r#"{"x":10,"y":5}"#, true),
+            (r#"{"x":5,"y":0}"#, true),
+            (r#"{"x":5,"y":10}"#, true),
+            (r#"{"x":0,"y":0}"#, true),
+            (r#"{"x":10,"y":10}"#, true),
+            (r#"{"x":-0.001,"y":5}"#, false),
+            (r#"{"x":10.001,"y":5}"#, false),
+            (r#"{"x":5,"y":-0.001}"#, false),
+            (r#"{"x":5,"y":10.001}"#, false),
+        ] {
+            let form = format!(r#"["geo/point-in-rect", {p}, {rect}]"#);
+            assert_eq!(eval(&form).unwrap(), Value::Bool(want), "{p}");
+        }
+    }
+
+    #[test]
+    fn control_point_in_rect_rejects_a_missing_rect_field() {
+        assert!(error_text(
+            r#"["geo/point-in-rect", {"x":1,"y":1}, {"x":0,"y":0,"w":10}]"#
+        )
+        .contains("missing field `h`"));
+    }
 }

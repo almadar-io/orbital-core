@@ -239,3 +239,184 @@ fn division_and_range_failures_answer_null_with_a_good_control() {
     assert!(matches!(eval_any(serde_json::json!(["prob/histogram", [1, 2], 2])), Value::Object(_)));
     assert!(matches!(eval_any(serde_json::json!(["prob/credible-interval", [1, 2, 3], 0.5])), Value::Array(_)));
 }
+
+fn eval_err(expr: Json) -> bool {
+    let ctx = BindingContextBuilder::new().build();
+    Evaluator::new().evaluate(&from_json_value(&expr).unwrap(), &ctx).is_err()
+}
+
+fn eval_ints(expr: Json, ints: &[(&str, i64)]) -> Result<Value, orbital_core_base::error::OrbitalError> {
+    let mut builder = BindingContextBuilder::new();
+    for (name, value) in ints {
+        builder = builder.local(*name, Value::Int(*value));
+    }
+    Evaluator::new().evaluate(&from_json_value(&expr).unwrap(), &builder.build())
+}
+
+fn is_int(v: &Value, want: i64) -> bool {
+    matches!(v, Value::Int(i) if *i == want)
+}
+
+fn is_number(v: &Value, want: f64) -> bool {
+    matches!(v, Value::Number(n) if n.to_bits() == want.to_bits())
+}
+
+#[test]
+fn arithmetic_stays_int_only_when_every_operand_is_int() {
+    let ints = [("a", 7), ("b", 2), ("c", 3)];
+    let int = |expr: Json| eval_ints(expr, &ints).unwrap();
+    assert!(is_int(&int(serde_json::json!(["+", "@a", "@b"])), 9));
+    assert!(is_int(&int(serde_json::json!(["+", "@a", "@b", "@c"])), 12));
+    assert!(is_int(&int(serde_json::json!(["*", "@b", "@c"])), 6));
+    assert!(is_int(&int(serde_json::json!(["-", "@a", "@b"])), 5));
+    assert!(is_int(&int(serde_json::json!(["-", "@a"])), -7));
+    assert!(is_int(&int(serde_json::json!(["%", "@a", "@b"])), 1));
+    assert!(is_number(&int(serde_json::json!(["+", 1, 2])), 3.0));
+}
+
+#[test]
+fn control_a_float_operand_makes_the_result_a_number() {
+    assert!(is_number(&eval_any(serde_json::json!(["+", 1, 2.5])), 3.5));
+    assert!(is_number(&eval_any(serde_json::json!(["+", 1, 2, 0.5])), 3.5));
+    assert!(is_number(&eval_any(serde_json::json!(["*", 2, 1.5])), 3.0));
+    assert!(is_number(&eval_any(serde_json::json!(["-", 5, 0.5])), 4.5));
+    assert!(is_number(&eval_any(serde_json::json!(["-", 2.5])), -2.5));
+    assert!(is_number(&eval_any(serde_json::json!(["%", 7, 2.5])), 2.0));
+}
+
+#[test]
+fn arithmetic_and_extremes_take_at_least_two_operands() {
+    for head in ["+", "*", "math/max", "math/min"] {
+        assert!(eval_err(serde_json::json!([head])), "{head}");
+    }
+}
+
+#[test]
+fn division_answers_a_number_even_for_whole_int_operands() {
+    assert!(is_number(&eval_any(serde_json::json!(["/", 6, 3])), 2.0));
+    assert!(is_number(&eval_any(serde_json::json!(["/", 7, 2])), 3.5));
+}
+
+#[test]
+fn checked_int_overflow_is_an_error_for_add_sub_and_mul() {
+    let ints = [("max", i64::MAX), ("min", i64::MIN), ("one", 1), ("two", 2)];
+    assert!(eval_ints(serde_json::json!(["+", "@max", "@one"]), &ints).is_err());
+    assert!(eval_ints(serde_json::json!(["-", "@min", "@one"]), &ints).is_err());
+    assert!(eval_ints(serde_json::json!(["*", "@max", "@two"]), &ints).is_err());
+}
+
+#[test]
+fn control_int_results_at_the_limit_and_float_operands_avoid_the_overflow_error() {
+    let ints = [("max", i64::MAX), ("min", i64::MIN), ("zero", 0), ("one", 1)];
+    let int = |expr: Json| eval_ints(expr, &ints).unwrap();
+    assert!(is_int(&int(serde_json::json!(["+", "@max", "@zero"])), i64::MAX));
+    assert!(is_int(&int(serde_json::json!(["-", "@min", "@zero"])), i64::MIN));
+    assert!(is_int(&int(serde_json::json!(["*", "@max", "@one"])), i64::MAX));
+    assert!(is_number(&int(serde_json::json!(["+", "@max", 1])), 9223372036854775808.0));
+    assert!(is_number(&int(serde_json::json!(["*", "@max", 2])), 18446744073709551616.0));
+}
+
+#[test]
+fn math_max_and_min_answer_int_only_when_every_operand_is_int() {
+    let ints = [("a", 1), ("b", 5), ("c", 3)];
+    let int = |expr: Json| eval_ints(expr, &ints).unwrap();
+    assert!(is_int(&int(serde_json::json!(["math/max", "@a", "@b", "@c"])), 5));
+    assert!(is_int(&int(serde_json::json!(["math/min", "@b", "@a", "@c"])), 1));
+    assert!(is_number(&int(serde_json::json!(["math/max", "@b", 2.5])), 5.0));
+    assert!(is_number(&int(serde_json::json!(["math/min", "@b", 2.5])), 2.5));
+}
+
+
+#[test]
+fn math_max_and_min_skip_nan_and_answer_null_when_only_nan_or_infinity_remain() {
+    let inf = serde_json::json!(["str/to-number", "Infinity"]);
+    let nan = serde_json::json!(["-", inf, inf]);
+    assert!(is_number(&eval_any(serde_json::json!(["math/max", nan, 3])), 3.0));
+    assert!(is_number(&eval_any(serde_json::json!(["math/min", 3, nan, 7])), 3.0));
+    assert_eq!(eval_any(serde_json::json!(["math/max", nan, nan])), Value::Null);
+    assert_eq!(eval_any(serde_json::json!(["math/max", inf, 3])), Value::Null);
+    assert_eq!(eval_any(serde_json::json!(["math/min", ["-", inf], 3])), Value::Null);
+}
+
+#[test]
+fn control_math_max_with_a_finite_winner_is_not_null() {
+    let inf = serde_json::json!(["str/to-number", "Infinity"]);
+    assert!(is_number(&eval_any(serde_json::json!(["math/min", inf, 3])), 3.0));
+    assert!(is_number(&eval_any(serde_json::json!(["math/max", ["-", inf], 3])), 3.0));
+}
+
+#[test]
+fn math_clamp_stays_int_when_all_operands_are_int_and_bounds_are_inclusive() {
+    let ints = [("lo", 1), ("hi", 3), ("v0", 0), ("v1", 1), ("v2", 2), ("v3", 3), ("v5", 5)];
+    let int = |expr: Json| eval_ints(expr, &ints).unwrap();
+    for (value, want) in [("@v5", 3), ("@v0", 1), ("@v2", 2), ("@v1", 1), ("@v3", 3)] {
+        assert!(is_int(&int(serde_json::json!(["math/clamp", value, "@lo", "@hi"])), want), "{value}");
+    }
+}
+
+#[test]
+fn control_math_clamp_with_a_float_operand_answers_a_number() {
+    assert!(is_number(&eval_any(serde_json::json!(["math/clamp", 5, 1, 2.5])), 2.5));
+    assert!(is_number(&eval_any(serde_json::json!(["math/clamp", 0.5, 1, 3])), 1.0));
+    assert!(is_number(&eval_any(serde_json::json!(["math/clamp", 2, 1, 3.5])), 2.0));
+}
+
+#[test]
+fn math_sqrt_and_pow_answer_numbers_and_null_only_on_nan() {
+    assert_eq!(eval_any(serde_json::json!(["math/sqrt", -0.5])), Value::Null);
+    assert!(is_number(&eval_any(serde_json::json!(["math/sqrt", 0])), 0.0));
+    assert!(is_number(&eval_any(serde_json::json!(["math/pow", -8, 2])), 64.0));
+    assert!(is_number(&eval_any(serde_json::json!(["math/pow", 2, 3])), 8.0));
+}
+
+#[test]
+fn equality_and_ordering_compare_int_and_float_by_value() {
+    assert!(eval_bool(serde_json::json!(["==", 1, 1.0])));
+    assert!(eval_bool(serde_json::json!(["<", 1, 1.5])));
+    assert!(eval_bool(serde_json::json!([">", 2, 1.5])));
+    assert!(eval_bool(serde_json::json!(["<=", 1, 1.0])));
+    assert!(eval_bool(serde_json::json!([">=", 1.0, 1])));
+    assert!(eval_bool(serde_json::json!(["==", "a", "a"])));
+}
+
+#[test]
+fn control_unequal_and_unordered_values_answer_false() {
+    assert!(!eval_bool(serde_json::json!(["==", 1, 1.5])));
+    assert!(!eval_bool(serde_json::json!(["<", 1.5, 1])));
+    assert!(!eval_bool(serde_json::json!([">", 1, 1.0])));
+    assert!(!eval_bool(serde_json::json!(["==", "a", "b"])));
+    assert!(!eval_bool(serde_json::json!(["==", "a", 1])));
+}
+
+#[test]
+fn int_and_float_order_is_exact_beyond_two_to_the_53() {
+    let ints = [("big", 9007199254740993), ("max", i64::MAX)];
+    let truth = |expr: Json| eval_ints(expr, &ints).unwrap() == Value::Bool(true);
+    assert!(truth(serde_json::json!([">", "@big", 9007199254740992.0])));
+    assert!(!truth(serde_json::json!(["==", "@big", 9007199254740992.0])));
+    assert!(!truth(serde_json::json!(["<", "@big", 9007199254740992.0])));
+    assert!(truth(serde_json::json!(["<", 9007199254740992.0, "@big"])));
+    assert!(truth(serde_json::json!(["<", "@max", 9223372036854775808.0])));
+}
+
+#[test]
+fn control_int_and_float_equal_at_two_to_the_53() {
+    let ints = [("edge", 9007199254740992)];
+    let truth = |expr: Json| eval_ints(expr, &ints).unwrap() == Value::Bool(true);
+    assert!(truth(serde_json::json!(["==", "@edge", 9007199254740992.0])));
+    assert!(truth(serde_json::json!([">=", "@edge", 9007199254740992.0])));
+    assert!(!truth(serde_json::json!([">", "@edge", 9007199254740992.0])));
+}
+
+#[test]
+fn ordering_a_string_against_a_number_is_an_error() {
+    assert!(eval_err(serde_json::json!(["<", "a", 1])));
+    assert!(eval_err(serde_json::json!([">", 1, "a"])));
+    assert!(eval_err(serde_json::json!(["<=", "1", 1.5])));
+}
+
+#[test]
+fn control_ordering_two_strings_is_not_an_error() {
+    assert!(eval_bool(serde_json::json!(["<", "a", "b"])));
+    assert!(!eval_bool(serde_json::json!([">=", "a", "b"])));
+}

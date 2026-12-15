@@ -296,18 +296,36 @@ pub(super) fn erroring_leaf(
     }
 }
 
-/// What the enclosing `and` chains establish: fields shown present, and fields ordered against a number (where
-/// `validate/required` is a null check, since a number has no empty form).
+/// What the enclosing `and` chains establish: fields shown present, fields ordered against a number (where
+/// `validate/required` is a null check, since a number has no empty form), and fields ordered against a string
+/// (where it is a null check and a non-empty check, the empty form of a string).
 #[derive(Clone, Default)]
 pub(super) struct Scope {
     pub(super) guarded: std::collections::HashSet<String>,
     pub(super) numeric: std::collections::HashSet<String>,
+    pub(super) text: std::collections::HashSet<String>,
 }
 
 /// The fields among the direct conjuncts that an ordering compares with a number constant.
 pub(super) fn numeric_ordered(
     args: &[Value],
     ctx: &BindingContext,
+) -> std::collections::HashSet<String> {
+    ordered_against(args, ctx, |c| matches!(c, Value::Number(_) | Value::Int(_)))
+}
+
+/// The fields among the direct conjuncts that an ordering compares with a string constant.
+pub(super) fn text_ordered(
+    args: &[Value],
+    ctx: &BindingContext,
+) -> std::collections::HashSet<String> {
+    ordered_against(args, ctx, |c| matches!(c, Value::String(_)))
+}
+
+fn ordered_against(
+    args: &[Value],
+    ctx: &BindingContext,
+    kind: impl Fn(&Value) -> bool,
 ) -> std::collections::HashSet<String> {
     let mut fields = std::collections::HashSet::new();
     for arg in args {
@@ -317,8 +335,9 @@ pub(super) fn numeric_ordered(
             continue;
         }
         match (term(&items[1], ctx), term(&items[2], ctx)) {
-            (Ok(Term::Field(field)), Ok(Term::Const(Value::Number(_) | Value::Int(_))))
-            | (Ok(Term::Const(Value::Number(_) | Value::Int(_))), Ok(Term::Field(field))) => {
+            (Ok(Term::Field(field)), Ok(Term::Const(c))) | (Ok(Term::Const(c)), Ok(Term::Field(field)))
+                if kind(&c) =>
+            {
                 fields.insert(field);
             }
             _ => {}
@@ -344,10 +363,10 @@ pub(super) fn null_compared_field(expr: &Value, op: &str) -> Option<String> {
 }
 
 /// The fields the direct conjuncts of one `and` show present: `(!= f null)`, `(not (= f null))`, and
-/// `(validate/required f)` where `f` is ordered against a number in the chain.
+/// `(validate/required f)` where `f` is ordered against a number or a string in the chain.
 pub(super) fn present_fields(
     args: &[Value],
-    numeric: &std::collections::HashSet<String>,
+    ordered: &std::collections::HashSet<String>,
 ) -> std::collections::HashSet<String> {
     let mut fields = std::collections::HashSet::new();
     for arg in args {
@@ -361,7 +380,7 @@ pub(super) fn present_fields(
         if let Value::Array(items) = arg {
             if items.len() == 2 && items[0].as_str() == Some("validate/required") {
                 if let Ok(Some(field)) = as_field(&items[1]) {
-                    if numeric.contains(&field) {
+                    if ordered.contains(&field) {
                         fields.insert(field);
                     }
                 }
@@ -428,9 +447,12 @@ pub(super) fn compile_expr(
                     let inner = if head == "and" {
                         let mut numeric = scope.numeric.clone();
                         numeric.extend(numeric_ordered(args, ctx));
+                        let mut text = scope.text.clone();
+                        text.extend(text_ordered(args, ctx));
+                        let ordered: std::collections::HashSet<String> = numeric.union(&text).cloned().collect();
                         let mut guarded = scope.guarded.clone();
-                        guarded.extend(present_fields(args, &numeric));
-                        Scope { guarded, numeric }
+                        guarded.extend(present_fields(args, &ordered));
+                        Scope { guarded, numeric, text }
                     } else {
                         scope.clone()
                     };
@@ -459,20 +481,62 @@ pub(super) fn compile_expr(
                         }),
                     )
                 }
+                // A condition the row does not read picks one branch for the whole read.
+                "if" if args.len() == 3 && !reads_row(&args[0]) => {
+                    match row_free_value(&args[0], ctx).unwrap_or_else(|| {
+                        term(&args[0], ctx).and_then(|t| match t {
+                            Term::Const(value) => Ok(value),
+                            Term::Field(_) => Err(shape("the if condition names a row field")),
+                        })
+                    })? {
+                        Value::Bool(true) => compile_expr(&args[1], ctx, required, exact, scope),
+                        Value::Bool(false) => compile_expr(&args[2], ctx, required, exact, scope),
+                        _ => Err(shape("the if condition is not a boolean")),
+                    }
+                }
+                // A boolean field read with a boolean default: true where the field is true, or where it is missing
+                // and the default is true. Spelled with explicit null checks so a negation keeps the evaluator's answer.
+                "default" if args.len() == 2 && matches!(args[1], Value::Bool(_)) => {
+                    let Some(field) = as_field_in(&args[0], Some(ctx))? else {
+                        return row_free_predicate(expr, ctx)
+                            .unwrap_or_else(|| Err(shape("default names no row field")));
+                    };
+                    let is_true = RowPredicate::Compare {
+                        field: field.clone(),
+                        op: RowCompareOp::Eq,
+                        value: Value::Bool(true),
+                    };
+                    Ok(if args[1] == Value::Bool(true) {
+                        RowPredicate::Any { of: vec![RowPredicate::IsNull { field, is_null: true }, is_true] }
+                    } else {
+                        RowPredicate::All { of: vec![RowPredicate::IsNull { field, is_null: false }, is_true] }
+                    })
+                }
                 "not" if args.len() == 1 => Ok(match compile_expr(&args[0], ctx, required, false, scope)? {
                     RowPredicate::Const { value } => RowPredicate::Const { value: !value },
                     of => RowPredicate::Not { of: Box::new(of) },
                 }),
                 "validate/required" if args.len() == 1 => {
-                    // Equal to "not null" only where the field is ordered against a number in the same chain: a
-                    // string or a list is also "required" only when non-empty.
+                    // Equal to "not null" where the field is ordered against a number in the same chain, and to "not
+                    // null and not empty" where it is ordered against a string: a list is "required" only when
+                    // non-empty, which no ordering shows.
                     match as_field_in(&args[0], Some(ctx))? {
                         Some(field) if scope.numeric.contains(&field) => Ok(RowPredicate::IsNull {
                             field,
                             is_null: false,
                         }),
+                        Some(field) if scope.text.contains(&field) => Ok(RowPredicate::All {
+                            of: vec![
+                                RowPredicate::IsNull { field: field.clone(), is_null: false },
+                                RowPredicate::Compare {
+                                    field,
+                                    op: RowCompareOp::Ne,
+                                    value: Value::from(""),
+                                },
+                            ],
+                        }),
                         Some(_) => Err(shape(
-                            "validate/required is a null check only on a field ordered against a number",
+                            "validate/required is a null check only on a field ordered against a number or a string",
                         )),
                         None => row_free_predicate(expr, ctx)
                             .unwrap_or_else(|| Err(shape("validate/required names no row field"))),
