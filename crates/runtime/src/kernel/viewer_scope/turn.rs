@@ -122,7 +122,7 @@ impl RuntimeKernel {
     }
 
     /// A host's turn in `session` for the dispatch its scope `host` serves: a run it starts carries that scope.
-    pub fn scoped_turn(&self, session: Option<&str>, host: crate::kernel::owners::HostHandle) -> Turn<'_> {
+    pub(crate) fn scoped_turn(&self, session: Option<&str>, host: crate::kernel::owners::HostHandle) -> Turn<'_> {
         let mut turn = self.host_turn(session);
         turn.first.context = Arc::new(RunContext { host: Some(host), ..turn.first.context.copied() });
         turn

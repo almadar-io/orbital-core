@@ -389,6 +389,7 @@ pub struct DeliveryRecord {
     /// The payload of this delivery is the payload of the request that carries it: the wire states it once, as the
     /// request's, and the receiver reads it back from there ([`Self::resolved`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(all(test, feature = "ts-export"), ts(as = "Option<bool>"))]
     pub payload_from_request: bool,
 }
 

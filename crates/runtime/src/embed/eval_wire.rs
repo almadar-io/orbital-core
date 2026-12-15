@@ -6,10 +6,11 @@ use orbital_core_base::json_value::from_json_value;
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use crate::entity_access::{
-    apply_read_access, names_held, plan_write, read_gate, EntityAccessPolicies, Existing, ReadScope, ReadSite, WriteActor, WriteMode,
-};
+use crate::entity_access::{apply_read_access, read_gate, EntityAccessPolicies, ReadScope, ReadSite};
+#[cfg(test)]
+use crate::entity_access::{names_held, plan_write, Existing, WriteActor, WriteMode};
 use crate::kernel::envelope::mapped_listen_payload;
+#[cfg(test)]
 use orbital_core_base::effect_types::PersistOperation;
 use orbital_core_base::schema::sexpr::{SExpression, SObject};
 use orbital_core_base::value::{Value, ValueMap};
@@ -188,29 +189,8 @@ pub struct EvalTracedWire {
     pub trace: Vec<EvalStepWire>,
 }
 
-/// What a binding term folds to for a row predicate (`RowBindingResult` in `@almadar/core`).
-#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum RowBindingWire {
-    Value {
-        #[cfg_attr(all(test, feature = "ts-export"), ts(type = "string | number | boolean | null"))]
-        value: Value,
-    },
-    List {
-        #[cfg_attr(all(test, feature = "ts-export"), ts(type = "Array<string | number | boolean | null>"))]
-        values: Vec<Value>,
-    },
-    Unspecialised {
-        detail: String,
-    },
-    Inexpressible {
-        detail: String,
-    },
-}
-
 /// The mutation a row-access directive guards.
-#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MutationOpWire {
@@ -220,7 +200,7 @@ pub enum MutationOpWire {
 }
 
 /// Whether a mutation passed its access directive, and the denial when it did not.
-#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS), ts(optional_fields))]
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MutationVerdictWire {
@@ -358,6 +338,7 @@ pub fn map_listen_payload_json(
     ))
 }
 
+#[cfg(test)]
 fn optional_value(json: Option<&str>, what: &str) -> Result<Option<Value>, String> {
     match json {
         Some(s) if !s.is_empty() => parse::<Option<Value>>(s, what),
@@ -366,30 +347,10 @@ fn optional_value(json: Option<&str>, what: &str) -> Result<Option<Value>, Strin
 }
 
 /// A policy that reads `@held` is decided where the store of memberships is: a wire door holds none, so it refuses.
+#[cfg(test)]
 const HELD_REFUSAL: &str = "the access policy reads the viewer's memberships (`@held`), which only the kernel holding the store decides; refused here";
 
-/// The rows that pass the declared `@read` policy and the call-site `filter:` (`Value[]` as JSON), under the
-/// bindings' viewer, payload, config and clock. A predicate that fails to evaluate drops its row.
-pub fn scope_rows_json(
-    bindings_json: &str,
-    rows_json: &str,
-    policy_json: Option<&str>,
-    filter_json: Option<&str>,
-    entity_type: &str,
-) -> Result<String, String> {
-    let wire = parse::<EvalContextWire>(bindings_json, "context")?;
-    let rule = wire.read_rule.clone().unwrap_or_default();
-    let ctx = wire.into_context()?;
-    let rows: Vec<Value> = parse(rows_json, "rows")?;
-    let policy = optional_value(policy_json, "policy")?;
-    let filter = optional_value(filter_json, "filter")?;
-    if policy.as_ref().is_some_and(names_held) {
-        return Err(HELD_REFUSAL.to_string());
-    }
-    to_json(&scope_rows(rows, policy, filter.as_ref(), rule, &ctx, entity_type)?)
-}
-
-/// [`scope_rows_json`] over a context the caller built: the rows that pass the entity's `@read` and the `filter:` under `ctx`.
+/// Over a context the caller built: the rows that pass the entity's `@read` and the `filter:` under `ctx`.
 pub(crate) fn scope_rows(
     mut rows: Vec<Value>,
     policy: Option<Value>,
@@ -408,7 +369,8 @@ pub(crate) fn scope_rows(
 }
 
 /// Whether `row` may undergo `operation` under the declared directive: a `MutationVerdictWire`. No directive allows.
-pub fn check_mutation_json(
+#[cfg(test)]
+fn check_mutation_json(
     operation: &str,
     bindings_json: &str,
     row_json: &str,
@@ -465,6 +427,7 @@ pub fn check_mutation_json(
     to_json(&verdict)
 }
 
+#[cfg(test)]
 /// One field's `@update` rule on the wire: the field and its `FieldUpdate` (`{ "policy": expr }` or `{ "server": reason }`).
 #[derive(Debug, Clone, Deserialize)]
 pub struct FieldUpdateRuleWire {
@@ -475,7 +438,8 @@ pub struct FieldUpdateRuleWire {
 /// Whether `patch` over the row as it stands may change the fields it changes under their own `@update`: a
 /// `MutationVerdictWire`. `program_step` is whether the write is a program-session step's. A host asks this beside
 /// [`check_mutation_json`] on every update of an entity that declares a field rule.
-pub fn check_field_updates_json(
+#[cfg(test)]
+fn check_field_updates_json(
     bindings_json: &str,
     row_json: &str,
     patch_json: &str,
@@ -508,54 +472,6 @@ pub fn check_field_updates_json(
     to_json(&verdict)
 }
 
-fn is_row_binding_term(term: &str) -> bool {
-    let root = term.strip_prefix('@');
-    match root {
-        Some("now") => true,
-        Some(rest) => ["user", "payload", "config"].iter().any(|r| {
-            rest == *r
-                || rest
-                    .strip_prefix(r)
-                    .is_some_and(|tail| tail.starts_with('.'))
-        }),
-        None => false,
-    }
-}
-
-fn is_scalar(value: &Value) -> bool {
-    matches!(
-        value,
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Int(_) | Value::Bytes(_) | Value::String(_)
-    )
-}
-
-/// What `term` (`@user.*`, `@payload.*`, `@config.*`, `@now`) folds to under the bindings, for a row predicate
-/// compiled against a store: a `RowBindingWire`. Any other term is not a binding and stays in the predicate.
-pub fn resolve_row_binding_json(term: &str, bindings_json: &str) -> Result<String, String> {
-    let ctx = context_of(bindings_json)?;
-    let resolved = if !is_row_binding_term(term) {
-        RowBindingWire::Inexpressible {
-            detail: format!("binding {term}"),
-        }
-    } else {
-        match ctx.resolve_binding(term) {
-            None => RowBindingWire::Unspecialised {
-                detail: format!("{term} resolves to nothing"),
-            },
-            Some(value) if is_scalar(&value) => RowBindingWire::Value { value },
-            Some(Value::Array(items)) if items.iter().all(is_scalar) => {
-                RowBindingWire::List { values: items.into_inner() }
-            }
-            Some(Value::Array(_)) => RowBindingWire::Inexpressible {
-                detail: format!("{term} is not a list of scalars"),
-            },
-            Some(_) => RowBindingWire::Inexpressible {
-                detail: format!("{term} is not a scalar"),
-            },
-        }
-    };
-    to_json(&resolved)
-}
 
 // ---------------------------------------------------------------------------------------------------------
 // Running effects against a row: `traceEffects`

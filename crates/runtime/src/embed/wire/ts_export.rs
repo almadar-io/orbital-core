@@ -18,7 +18,7 @@ use crate::effects::response::{EventRequest, EventResponse};
 use crate::propositions::{PropositionObservation, PropositionVerdict};
 
 
-use crate::embed::eval_wire::{EvalContextWire, EvalOutcomeWire, EvalTracedWire, GuardOutcomeWire, TraceEffectsWire, MutationOpWire, MutationVerdictWire, RowBindingWire};
+use crate::embed::eval_wire::{EvalContextWire, EvalOutcomeWire, EvalTracedWire, GuardOutcomeWire, TraceEffectsWire};
 use crate::canvas_theme::CanvasTheme;
 use crate::motion::ResolvedMotion;
 use crate::row_query::{QueryCapabilities, WriteCapabilities};
@@ -148,9 +148,6 @@ fn collect_all(cfg: &Config) -> Collect<'_> {
     collect.visit::<GuardOutcomeWire>();
     collect.visit::<EvalTracedWire>();
     collect.visit::<TraceEffectsWire>();
-    collect.visit::<RowBindingWire>();
-    collect.visit::<MutationOpWire>();
-    collect.visit::<MutationVerdictWire>();
     collect.visit::<orbital_core_base::viewer::Viewer>();
     collect.visit::<orbital_core_base::os_grants::OsGrants>();
     collect.visit::<crate::program_machine::MachineRow>();
@@ -1286,9 +1283,6 @@ fn every_wire_type_is_declared() {
         "EvalTracedWire",
         "EvalStepWire",
         "EvalStepKind",
-        "RowBindingWire",
-        "MutationOpWire",
-        "MutationVerdictWire",
     ] {
         assert!(
             ts.contains(&format!("export type {name} = ")),
