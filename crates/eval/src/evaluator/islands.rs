@@ -47,6 +47,11 @@ pub fn stage(stage: usize) -> usize {
         .map_or(0, |count| count.load(Ordering::Relaxed))
 }
 
+/// The power an island imports as `kernel.pow`: `math/pow`'s, so an island answers what evaluation answers.
+pub fn pow(base: f64, exp: f64) -> f64 {
+    super::operators::math::pow(base, exp)
+}
+
 fn reached(stage: usize) {
     STAGES[stage].fetch_add(1, Ordering::Relaxed);
 }

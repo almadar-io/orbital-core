@@ -71,6 +71,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
 
 
 - **G-ORBITAL-CORE-086** — A TLS operation the kernel parks on a deferred raw ask finishes through `RuntimeKernel::tls_complete` (native sink, `tlsComplete` on the add-on and wasm `Server`, `finishTls` in `runtime/kernel` host.ts), but the wasm build of that export and its TS twin run (`bridges/node/tests/tls.test.mjs` against the wasm package, `runtime/kernel/test/os-tls-host-loop.test.ts`) have not been run. orbital-wasm + shell-typescript node host [mechanical] — repro: build the wasm package and run both tests. Rung: (3) verifiers. Severity: low. Root cause: OK4.
+  2026-12-15 (P-084 P3): the wasm `tlsComplete` export builds (`make install-erlang`, wasm target) and the TS twin `runtime/kernel/test/os-tls-host-loop.test.ts` passes 27/27; left: `bridges/node/tests/tls.test.mjs`, which needs a built `kernel.node` add-on (built in P5 with the shell-typescript bridge).
 
 
 - **G-ORBITAL-CORE-125** — A JSON number above `i64::MAX` still deserializes as a rounded `Number` (base program/value.rs `visit_u64`, value_serialize.rs): with `Value::Int` (EXEC-EVAL-11) every other integer is exact, but a u64 beyond the signed range has no exact variant. Needs a ruling: refuse at the typed entry, or a u64 variant. orbital-core base [owner-decision] — rung: (1) the type system. Severity: low. Root cause: OK5.
