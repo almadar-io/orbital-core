@@ -822,3 +822,67 @@ fn control_one_viewer_asking_twice_with_one_call_key_steps_one_row() {
     assert_eq!(rig.outcome("SIGN_IN", "tab-a", credential("rs256_valid")), json!("user-1"));
     assert_eq!(asked_row(&rig, "tab-a"), asked_row(&rig, "tab-a"));
 }
+
+// EXEC-FIELD-1: a program-session tick's fetch follow-up is still a program step, so it may stamp a `server` field on a
+// row whose `@update` only its holder passes (std-reminder-scheduler marks the row it alerted on).
+fn sweep_schema() -> OrbitalSchema {
+    from_json_value(&json!({
+        "name": "App", "typeContractVersion": 1,
+        "orbitals": [{
+            "name": "Budgets",
+            "entity": { "name": "Budget", "persistence": "persistent", "collection": "budgets",
+                "fields": [{ "name": "id", "type": "string" }, { "name": "holder", "type": "string" },
+                           { "name": "markedAt", "type": "string", "update": { "server": "stamped by the alert sweep" } }],
+                "update_policy": ["=", ["object/get", "@entity", "holder"], "@user.id"] },
+            "traits": [{ "name": "Sweep", "linkedEntity": "Budget",
+                "ticks": [{ "name": "scan", "interval": 1000, "effects": [["fetch", "Budget", { "emit": { "success": "SCANNED" } }]] }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "SCANNED",
+                      "effects": [["persist", "update", "Budget", { "id": "b1", "markedAt": "swept" }]] },
+                    { "from": "idle", "to": "idle", "event": "STAMP",
+                      "effects": [["persist", "update", "Budget", { "id": "b1", "markedAt": "viewer" }]] }] } }]
+        }]
+    }))
+    .unwrap()
+}
+
+fn sweep_kernel() -> (orbital_core_runtime::kernel::RuntimeKernel, orbital_core_runtime::entity_source::InMemoryEntityCache) {
+    use orbital_core_runtime::entity_source::EntitySource;
+    let kernel = orbital_core_runtime::kernel::RuntimeKernel::new(
+        orbital_core_base::effect_types::RuntimeEnvironment::Server,
+        std::sync::Arc::new(orbital_core_runtime::entity_source::InMemoryEntityCache::new()) as std::sync::Arc<dyn EntitySource>,
+        orbital_core_runtime::config::KernelConfig::default(),
+    );
+    kernel.register_schema(sweep_schema()).unwrap();
+    let rows = orbital_core_runtime::entity_source::InMemoryEntityCache::new();
+    rows.create("Budget", &from_json_value(&json!({ "id": "b1", "holder": "someone", "markedAt": "" })).unwrap()).unwrap();
+    (kernel, rows)
+}
+
+fn marked(rows: &orbital_core_runtime::entity_source::InMemoryEntityCache) -> Value {
+    use orbital_core_runtime::entity_source::EntitySource;
+    rows.read("Budget", "b1").unwrap().get_path("markedAt").cloned().unwrap_or(Value::Null)
+}
+
+#[test]
+fn a_program_session_ticks_fetch_follow_up_stamps_a_server_field_on_a_row_only_its_holder_may_update() {
+    let (kernel, rows) = sweep_kernel();
+    let progress = kernel.start_dispatch_tick("Sweep", None, "scan").unwrap();
+    orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| {
+        orbital_core_runtime::resumable::BlockingHost { source: &rows, service: None, substrate: None }.answer(request)
+    })
+    .unwrap();
+    assert_eq!(marked(&rows), Value::string("swept"), "the sweep's follow-up step is the program acting");
+}
+
+#[test]
+fn control_a_viewers_step_cannot_stamp_the_server_field() {
+    let (kernel, rows) = sweep_kernel();
+    let _tab = kernel.enter_session("tab-a");
+    let progress = kernel.start_dispatch("Sweep", None, "STAMP", Value::Null, None, None).unwrap();
+    orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| {
+        orbital_core_runtime::resumable::BlockingHost { source: &rows, service: None, substrate: None }.answer(request)
+    })
+    .unwrap();
+    assert_eq!(marked(&rows), Value::string(""), "a viewer's write of a server field is refused");
+}

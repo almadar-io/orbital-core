@@ -164,6 +164,85 @@ pub fn in_held_region<R>(f: impl FnOnce() -> R) -> R {
     out
 }
 
+/// The reading half of held values, for a reader the text arrives at (the web scene canvas, written by its page): each
+/// `{ "$held": n, "value": … }` is kept as `n`, each `{ "$held": n }` reads the value kept, until the writer releases `n`.
+#[derive(Debug, Default)]
+pub struct HeldReader {
+    values: BTreeMap<u64, serde_json::Value>,
+}
+
+impl HeldReader {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// How many values the reader keeps.
+    pub fn held(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Drops the ids the writer let go of.
+    pub fn release(&mut self, ids: &[u64]) {
+        for id in ids {
+            self.values.remove(id);
+        }
+    }
+
+    /// `docs`, read together: every value one of them hands over is kept first, then every reference is replaced by
+    /// the value it names, so a reference may come before the value it names. A reference to an id never handed over,
+    /// or released, is an error and nothing is kept.
+    pub fn resolve(&mut self, docs: &mut [&mut serde_json::Value]) -> Result<(), String> {
+        let mut handed = BTreeMap::new();
+        for doc in docs.iter_mut() {
+            take_handed(doc, &mut handed);
+        }
+        let known = |id: u64| handed.get(&id).or_else(|| self.values.get(&id)).cloned();
+        for doc in docs.iter_mut() {
+            replace_named(doc, &known)?;
+        }
+        self.values.extend(handed);
+        Ok(())
+    }
+}
+
+fn held_id(fields: &serde_json::Map<String, serde_json::Value>) -> Option<u64> {
+    fields.get(HELD_MARKER).and_then(serde_json::Value::as_u64)
+}
+
+fn take_handed(node: &mut serde_json::Value, handed: &mut BTreeMap<u64, serde_json::Value>) {
+    match node {
+        serde_json::Value::Object(fields) => {
+            if let (Some(id), Some(_)) = (held_id(fields), fields.get("value")) {
+                let mut value = fields.remove("value").unwrap_or_default();
+                take_handed(&mut value, handed);
+                handed.insert(id, value.clone());
+                *node = value;
+            } else {
+                fields.values_mut().for_each(|v| take_handed(v, handed));
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(|v| take_handed(v, handed)),
+        _ => {}
+    }
+}
+
+fn replace_named(
+    node: &mut serde_json::Value,
+    known: &impl Fn(u64) -> Option<serde_json::Value>,
+) -> Result<(), String> {
+    match node {
+        serde_json::Value::Object(fields) => match held_id(fields) {
+            Some(id) => {
+                *node = known(id).ok_or_else(|| format!("held value {id} was never handed to this reader, or was released"))?;
+                Ok(())
+            }
+            None => fields.values_mut().try_for_each(|v| replace_named(v, known)),
+        },
+        serde_json::Value::Array(items) => items.iter_mut().try_for_each(|v| replace_named(v, known)),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) enum Held<S: Serializer> {
     Done(Result<S::Ok, S::Error>),
     Inline(S),
@@ -445,6 +524,45 @@ mod tests {
         drop(shader);
         to_js_readable_json_held(&render_text(&Shared::new("y".repeat(HELD_TEXT_MIN))), &mut held).expect("after");
         assert_eq!(held.take_released(), vec![0]);
+    }
+
+    // The reading half: what the writer wrote by reference reads back as the plain text, in any order.
+    #[test]
+    fn a_reader_reads_references_back_to_the_plain_values() {
+        let shader = Shared::new("x".repeat(HELD_TEXT_MIN));
+        let mut held = HeldValues::new();
+        let mut reader = HeldReader::new();
+        let plain = text(&to_js_readable_json(&render_text(&shader)).expect("plain"));
+        for _ in 0..2 {
+            let mut doc = text(&to_js_readable_json_held(&render_text(&shader), &mut held).expect("held"));
+            reader.resolve(&mut [&mut doc]).expect("resolves");
+            assert_eq!(doc, plain);
+        }
+        assert_eq!(reader.held(), 1);
+    }
+
+    #[test]
+    fn a_reference_may_come_before_the_value_it_names() {
+        let mut reader = HeldReader::new();
+        let mut frame = json!({ "ground": { "$held": 4 } });
+        let mut item = json!({ "wgsl": { "$held": 4, "value": "fn shade() {}" } });
+        reader.resolve(&mut [&mut frame, &mut item]).expect("resolves");
+        assert_eq!(frame, json!({ "ground": "fn shade() {}" }));
+        assert_eq!(item, json!({ "wgsl": "fn shade() {}" }));
+    }
+
+    #[test]
+    fn a_released_or_unknown_reference_is_an_error_and_keeps_nothing() {
+        let mut reader = HeldReader::new();
+        let mut first = json!([{ "$held": 1, "value": "a" }]);
+        reader.resolve(&mut [&mut first]).expect("first");
+        reader.release(&[1]);
+        let mut again = json!([{ "$held": 1 }, { "$held": 2, "value": "b" }]);
+        assert!(reader.resolve(&mut [&mut again]).is_err());
+        assert_eq!(reader.held(), 0);
+        let mut control = json!([{ "$held": 3, "value": "c" }, { "$held": 3 }]);
+        reader.resolve(&mut [&mut control]).expect("control");
+        assert_eq!(control, json!(["c", "c"]));
     }
 
     #[test]
