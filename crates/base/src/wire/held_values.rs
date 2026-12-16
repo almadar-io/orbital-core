@@ -77,17 +77,14 @@ impl HeldValues {
     }
 
     fn sweep(&mut self) {
-        let dead: Vec<usize> = self
-            .sent
-            .iter()
-            .filter(|(_, (_, w))| !w.alive())
-            .map(|(at, _)| *at)
-            .collect();
-        for at in dead {
-            if let Some((id, _)) = self.sent.remove(&at) {
-                self.released.push(id);
+        let released = &mut self.released;
+        self.sent.retain(|_, (id, w)| {
+            let alive = w.alive();
+            if !alive {
+                released.push(*id);
             }
-        }
+            alive
+        });
     }
 }
 
@@ -162,10 +159,11 @@ impl KeptList {
 
 impl Kept {
     fn sweep(&mut self) {
-        let dead: Vec<u64> = self.by_id.iter().filter(|(_, held)| !held.alive()).map(|(id, _)| *id).collect();
-        for id in dead {
-            self.by_id.remove(&id);
-            self.by_at.retain(|_, held| *held != id);
+        let before = self.by_id.len();
+        self.by_id.retain(|_, held| held.alive());
+        if self.by_id.len() != before {
+            let by_id = &self.by_id;
+            self.by_at.retain(|_, held| by_id.contains_key(held));
         }
     }
 

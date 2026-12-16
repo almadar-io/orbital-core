@@ -59,6 +59,10 @@ pub struct BusEventSource {
     /// other connected clients. On the wire, not an `@event.source` binding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persist_success: Option<bool>,
+    /// Set beside `persist_success` when the persist declared `before: true`: the payload is its `{ data, before }`
+    /// envelope, so the rows the push is about are `data` and `before`, not the payload itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persist_before: Option<bool>,
     /// The row of the emitting trait's entity that made the emit, when the trait's rows are addressed by a `per`
     /// listener (EXEC-STEP-1a). A listener with a `per` clause evaluates its own key; one without ignores this.
     #[serde(default, skip_serializing_if = "Option::is_none")]

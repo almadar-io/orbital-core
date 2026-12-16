@@ -559,7 +559,7 @@ fn share_unchanged(new: Value, old: &Value) -> (Value, bool) {
             }
         }
         (Value::String(text), Value::String(before)) => {
-            if text == *before {
+            if Shared::ptr_eq(&text, before) || text == *before {
                 (old.clone(), true)
             } else {
                 (Value::String(text), false)

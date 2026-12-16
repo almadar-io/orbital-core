@@ -746,11 +746,7 @@ impl RuntimeKernel {
         else {
             return true;
         };
-        let row = match &item.payload {
-            Some(Value::Object(fields)) => Value::Object(fields.clone()),
-            _ => Value::object(ValueMap::default()),
-        };
-        let mut rows = vec![row];
+        let mut rows = item.judged_rows();
         self.retain_readable_by(&entity, &mut rows, viewer);
         !rows.is_empty()
     }

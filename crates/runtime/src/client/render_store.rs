@@ -35,12 +35,12 @@ struct RenderedSlot {
     resolved: Value,
     /// The row-set references the resolved content carries (EXEC-RENDER-3).
     row_sets: Vec<RowSetRef>,
+    /// The resolved content holds a `guest-view`.
+    guest_view: bool,
     /// A kernel write touched an entity type one of `row_sets` points at since the slot last painted.
     rows_dirty: bool,
     /// The `@entity` fields the slot's marker leaves read: a change to any other field leaves it as it is.
     reads: Reads,
-    /// Whether the resolved content holds a `guest-view` node, read once when the slot is painted.
-    guest_view: bool,
 }
 
 /// The `@entity` fields a slot's marker leaves read.
@@ -299,6 +299,45 @@ pub(crate) fn fresh_map_memo(shared: &SharedRenders, trait_name: &str, slot: &st
     memo
 }
 
+/// What `previous` found in its render that `resolved` still holds, when that is known without a whole walk: all of
+/// it when `resolved` is its allocation, and nothing when it found nothing and the parts of `resolved` it does not
+/// share hold none.
+fn markers_kept(resolved: &Value, previous: &RenderedSlot) -> Option<(Vec<RowSetRef>, bool)> {
+    if same_allocation(resolved, &previous.resolved) {
+        return Some((previous.row_sets.clone(), previous.guest_view));
+    }
+    (previous.row_sets.is_empty() && !previous.guest_view && !holds_marker_beside(resolved, &previous.resolved))
+        .then(|| (Vec::new(), false))
+}
+
+/// Whether a part of `value` that `beside` does not share holds a row-set marker or a `guest-view`.
+fn holds_marker_beside(value: &Value, beside: &Value) -> bool {
+    if same_allocation(value, beside) {
+        return false;
+    }
+    match value {
+        Value::Object(node) => {
+            node.get(orbital_core_base::row_set::ROW_SET_MARKER).is_some()
+                || matches!(node.get("type"), Some(Value::String(t)) if t.as_str() == "guest-view")
+                || node.iter().any(|(key, child)| {
+                    let other = match beside {
+                        Value::Object(was) => was.get(key.as_str()).unwrap_or(&Value::Null),
+                        _ => &Value::Null,
+                    };
+                    holds_marker_beside(child, other)
+                })
+        }
+        Value::Array(items) => items.iter().enumerate().any(|(at, item)| {
+            let other = match beside {
+                Value::Array(was) => was.get(at).unwrap_or(&Value::Null),
+                _ => &Value::Null,
+            };
+            holds_marker_beside(item, other)
+        }),
+        _ => false,
+    }
+}
+
 impl ProcessRenders {
     /// `renders` are one transition's `render-ui` effects in run order, as
     /// `(slot, unresolved source, resolved content)`; `flushed` is the context they resolved
@@ -318,6 +357,7 @@ impl ProcessRenders {
             let source = share_source_with_previous(Some(&*self), shared, trait_name, entity_id, &slot, source);
             self.host_paints.remove(&(trait_name.to_string(), slot.clone()));
             let slots = self.instances.entry(instance.clone()).or_default();
+            let kept = slots.iter().find(|s| s.slot == slot).and_then(|p| markers_kept(&resolved, p));
             slots.retain(|s| s.slot != slot);
             if source.is_null() {
                 self.maps.remove(&((trait_name.to_string(), entity_id.to_string()), slot));
@@ -328,14 +368,15 @@ impl ProcessRenders {
                 None => flushed.clone(),
             };
             shared.note(trait_name, &slot, &source, &resolved);
+            let (row_sets, guest_view) = kept.unwrap_or_else(|| (row_sets_in(&resolved), holds_guest_view(&resolved)));
             slots.push(RenderedSlot {
                 slot,
                 reads: entity_reads(&source, &flushed, 0),
                 source,
                 entity: flushed.entity.clone(),
                 flushed,
-                row_sets: row_sets_in(&resolved),
-                guest_view: holds_guest_view(&resolved),
+                row_sets,
+                guest_view,
                 resolved,
                 rows_dirty: false,
             });
@@ -596,9 +637,11 @@ impl ProcessRenders {
                 }
                 let resolved = resolved.shared_with(&slot.resolved);
                 if rows_changed || !same_allocation(&resolved, &slot.resolved) {
+                    let (row_sets, guest_view) = markers_kept(&resolved, slot)
+                        .unwrap_or_else(|| (row_sets_in(&resolved), holds_guest_view(&resolved)));
                     slot.resolved = resolved.clone();
-                    slot.row_sets = row_sets_in(&resolved);
-                    slot.guest_view = holds_guest_view(&resolved);
+                    slot.row_sets = row_sets;
+                    slot.guest_view = guest_view;
                     repaints.push(Repaint {
                         slot: slot.slot.clone(),
                         content: resolved,
@@ -749,6 +792,10 @@ mod tests {
             share_source_with_previous(Some(&self.part), &self.shared, trait_name, entity_id, slot, source)
         }
 
+        fn shows_guest_view(&self, trait_name: &str) -> bool {
+            self.part.shows_guest_view(trait_name)
+        }
+
         fn stale(
             &mut self,
             mine: impl Fn(&str) -> Option<String>,
@@ -884,6 +931,71 @@ mod tests {
             resolve_deferred(&source, &flushed, &live, 0).unwrap(),
             flushed.resolve_value(&source).into_owned()
         );
+    }
+
+    fn rows(store: &RenderStore, slot: &str) -> Vec<String> {
+        store.part.instances[&("App".to_string(), "e".to_string())]
+            .iter()
+            .find(|s| s.slot == slot)
+            .map(|s| s.row_sets.iter().map(|r| r.entity_type.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_marker_in_the_changed_part_of_a_render_is_found_beside_the_parts_it_shares() {
+        let flushed = ctx(json!({}), json!({}));
+        let mut store = RenderStore::default();
+        let reference = RowSetRef { entity_type: "Task".into(), ids: vec![], total: 0, query: Default::default() };
+        let marker = orbital_core_base::row_set::row_set_marker(&reference);
+        let first = val(json!({ "children": [{ "id": "a", "n": 1 }, { "id": "b", "n": 1 }] }));
+        store.record(&program(), "App", "e", vec![("main".into(), first.clone(), first.clone(), None)], &flushed);
+        assert!(rows(&store, "main").is_empty());
+        let plain = val(json!({ "children": [{ "id": "a", "n": 1 }, { "id": "b", "n": 2 }] }));
+        let plain = store.share_with_previous("App", "e", "main", plain);
+        store.record(&program(), "App", "e", vec![("main".into(), plain.clone(), plain.clone(), None)], &flushed);
+        assert!(rows(&store, "main").is_empty(), "control: a change with no marker carries none");
+        assert!(!store.shows_guest_view("App"), "control: a change with no guest-view shows none");
+        let mut with = match plain.clone() {
+            Value::Object(map) => (*map).clone(),
+            other => panic!("an object, not {other:?}"),
+        };
+        with.insert("rows".to_string().into(), marker.clone());
+        with.insert("guest".to_string().into(), val(json!({ "type": "guest-view" })));
+        let marked = store.share_with_previous("App", "e", "main", Value::object(with));
+        store.record(&program(), "App", "e", vec![("main".into(), marked.clone(), marked.clone(), None)], &flushed);
+        assert_eq!(rows(&store, "main"), vec!["Task".to_string()], "a marker added beside shared parts is found");
+        assert!(store.shows_guest_view("App"), "a guest-view added beside shared parts is found");
+        let again = val(json!({ "children": [{ "id": "a", "n": 1 }, { "id": "b", "n": 3 }] }));
+        let mut again = match again {
+            Value::Object(map) => (*map).clone(),
+            other => panic!("an object, not {other:?}"),
+        };
+        again.insert("rows".to_string().into(), marker);
+        again.insert("guest".to_string().into(), val(json!({ "type": "guest-view" })));
+        let again = store.share_with_previous("App", "e", "main", Value::object(again));
+        store.record(&program(), "App", "e", vec![("main".into(), again.clone(), again.clone(), None)], &flushed);
+        assert_eq!(rows(&store, "main"), vec!["Task".to_string()], "a marker the previous render held and this one shares stays found");
+        assert!(store.shows_guest_view("App"));
+    }
+
+    #[test]
+    fn a_trait_shows_a_guest_view_while_any_slot_holds_one_and_not_after_it_clears() {
+        let flushed = ctx(json!({}), json!({}));
+        let mut store = RenderStore::default();
+        let guest = val(json!({ "type": "stack", "children": [{ "type": "guest-view" }] }));
+        let plain = val(json!({ "type": "stack", "children": [] }));
+        store.record(&program(), "App", "e", vec![("main".into(), guest.clone(), guest.clone(), None)], &flushed);
+        assert!(store.shows_guest_view("App"), "a slot holding a guest-view shows one");
+        store.record(&program(), "App", "e", vec![("side".into(), plain.clone(), plain.clone(), None)], &flushed);
+        assert!(store.shows_guest_view("App"), "another slot painting leaves the guest-view shown");
+        let again = store.share_with_previous("App", "e", "main", guest.clone().shared_with(&Value::Null));
+        store.record(&program(), "App", "e", vec![("main".into(), guest.clone(), again, None)], &flushed);
+        assert!(store.shows_guest_view("App"), "the same allocation painted again still shows it");
+        store.record(&program(), "App", "e", vec![("main".into(), plain.clone(), plain.clone(), None)], &flushed);
+        assert!(!store.shows_guest_view("App"), "control: once no slot holds one, none is shown");
+        store.record(&program(), "App", "e", vec![("main".into(), guest.clone(), guest.clone(), None)], &flushed);
+        store.record(&program(), "App", "e", vec![("main".into(), Value::Null, Value::Null, None)], &flushed);
+        assert!(!store.shows_guest_view("App"), "a cleared slot shows none");
     }
 
     #[test]

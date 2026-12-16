@@ -1076,6 +1076,7 @@ impl EventResponse {
                         source: Some(BusEventSource {
                             dispatched: result.consumed_emits.contains(&index).then_some(true),
                             persist_success: er.persist_success.then_some(true),
+                            persist_before: er.persist_before.then_some(true),
                             ..result.emit_source.clone()
                         }),
                     });

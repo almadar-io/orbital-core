@@ -113,6 +113,7 @@ fn bus_event_source_fields_are_exactly_the_wire_keys() {
         origin_client_id: Some(String::new()),
         pending_key: Some(String::new()),
         persist_success: Some(true),
+        persist_before: Some(true),
         instance_key: Some(String::new()),
         declared_emits: None,
     };
@@ -124,11 +125,12 @@ fn bus_event_source_fields_are_exactly_the_wire_keys() {
         .map(String::as_str)
         .collect();
     keys.sort_unstable();
-    // `pendingKey` is a UI activation key and `persistSuccess` a live-push mark: on the wire, but not
+    // `pendingKey` is a UI activation key and `persistSuccess`/`persistBefore` live-push marks: on the wire, but not
     // `@event.source` bindings.
     let mut declared = super::BUS_EVENT_SOURCE_FIELDS.to_vec();
     declared.push("pendingKey");
     declared.push("persistSuccess");
+    declared.push("persistBefore");
     declared.sort_unstable();
     assert_eq!(keys, declared);
 }
