@@ -6,7 +6,7 @@ use super::*;
 struct ParsedEffectCache {
     owner: usize,
     epoch: u64,
-    entries: std::collections::HashMap<usize, (orbital_core_base::value::Shared<Vec<SExpression>>, Option<Effect>)>,
+    entries: orbital_core_base::value::ByAllocation<Vec<SExpression>, Option<Effect>>,
 }
 
 orbital_core_base::kernel_local! {
@@ -408,7 +408,6 @@ impl crate::kernel::Turn<'_> {
         let SExpression::Array(list) = expr else {
             return orbital_core_base::effect_types::parse_effect(expr);
         };
-        let key = orbital_core_base::value::Shared::as_ptr(list) as usize;
         let epoch = self.parsed_epoch.load(std::sync::atomic::Ordering::Acquire);
         let owner = std::ptr::from_ref(self) as usize;
         let cached = PARSED_EFFECTS.with(|cache| {
@@ -418,7 +417,7 @@ impl crate::kernel::Turn<'_> {
                 cache.epoch = epoch;
                 cache.entries.clear();
             }
-            cache.entries.get(&key).map(|(_, parsed)| parsed.clone())
+            cache.entries.get(list).cloned()
         });
         if let Some(parsed) = cached {
             return Ok(parsed);
@@ -427,7 +426,7 @@ impl crate::kernel::Turn<'_> {
         PARSED_EFFECTS.with(|cache| {
             let mut cache = cache.borrow_mut();
             if cache.owner == owner && cache.epoch == epoch {
-                cache.entries.insert(key, (list.clone(), parsed.clone()));
+                cache.entries.insert(list, parsed.clone());
             }
         });
         Ok(parsed)
@@ -1235,5 +1234,39 @@ mod seed_writer_step_tests {
         assert!(turn.step_is_seed_writer(), "control: the event entry of the seed writer");
         let _tick = turn.enter_tick_step();
         assert!(!turn.step_is_seed_writer(), "a tick of the seed writer");
+    }
+}
+
+#[cfg(test)]
+mod parsed_effect_cache_tests {
+    use super::*;
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+
+    fn effect_list(n: usize) -> SExpression {
+        orbital_core_base::json_value::from_json_value(&serde_json::json!(["emit", "DONE", { "n": n }])).expect("an effect")
+    }
+
+    // G-CROSS-1219: an effect list built for one request and dropped after it is not kept alive by the parse cache
+    // (it held a strong handle on every list, so a scheduler thread kept every per-request effect for the process).
+    #[test]
+    fn g_cross_1219_an_effect_list_built_per_request_is_not_kept_alive_by_the_parse_cache() {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let turn = kernel.program_turn();
+        let held = effect_list(0);
+        assert!(turn.parsed_leaf_effect(&held).expect("parses").is_some());
+        let mut dropped = Vec::new();
+        for n in 1..500 {
+            let transient = effect_list(n);
+            assert!(turn.parsed_leaf_effect(&transient).expect("parses").is_some());
+            if let SExpression::Array(items) = &transient {
+                dropped.push(orbital_core_base::value::Shared::downgrade(items).expect("counted"));
+            }
+        }
+        assert!(dropped.iter().all(|weak| weak.strong_count() == 0), "the cache kept a dropped effect list alive");
+        let kept = PARSED_EFFECTS.with(|cache| cache.borrow().entries.len());
+        assert!(kept <= 1 + orbital_core_base::value::BY_ALLOCATION_DEAD_SLACK + 1, "the cache holds {kept} entries");
+        let SExpression::Array(items) = &held else { unreachable!() };
+        assert!(PARSED_EFFECTS.with(|cache| cache.borrow().entries.get(items).is_some()), "control: a list still held stays cached");
     }
 }

@@ -3,25 +3,11 @@
 
 use super::operators::get_operator;
 use orbital_core_base::schema::sexpr::SExpression;
-use orbital_core_base::value::{value_map_with_capacity, Shared, Value};
+use orbital_core_base::value::{value_map_with_capacity, ByAllocation, Shared, Value};
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::sync::Weak;
-
-/// `source` is `None` for a frozen list, which lives forever.
-struct Entry {
-    source: Option<Weak<Vec<SExpression>>>,
-    value: Value,
-}
-
-#[derive(Default)]
-struct Lists {
-    by_source: HashMap<usize, Entry>,
-    kept_at_sweep: usize,
-}
 
 std::thread_local! {
-    static LISTS: RefCell<Lists> = RefCell::new(Lists::default());
+    static LISTS: RefCell<ByAllocation<Vec<SExpression>, Value>> = RefCell::new(ByAllocation::default());
 }
 
 /// The value of the list `items` when nothing in it reads a binding or calls an operator other than `list`; `None`
@@ -30,37 +16,11 @@ pub(crate) fn shared(items: &Shared<Vec<SExpression>>) -> Option<Value> {
     if !may_be_literal(items) {
         return None;
     }
-    let key = Shared::as_ptr(items) as usize;
-    let kept = LISTS.with(|lists| {
-        let lists = lists.borrow();
-        lists.by_source.get(&key).and_then(|entry| {
-            let same = match &entry.source {
-                Some(source) => std::ptr::eq(std::sync::Arc::as_ptr(&source.upgrade()?), Shared::as_ptr(items)),
-                None => true,
-            };
-            same.then(|| entry.value.clone())
-        })
-    });
-    if kept.is_some() {
-        return kept;
+    if let Some(kept) = LISTS.with(|lists| lists.borrow().get(items).cloned()) {
+        return Some(kept);
     }
     let value = list_value(items)?;
-    LISTS.with(|lists| {
-        let mut lists = lists.borrow_mut();
-        if lists.by_source.len() >= 2 * lists.kept_at_sweep.max(64) {
-            lists
-                .by_source
-                .retain(|_, entry| entry.source.as_ref().is_none_or(|source| source.strong_count() > 0));
-            lists.kept_at_sweep = lists.by_source.len();
-        }
-        lists.by_source.insert(
-            key,
-            Entry {
-                source: Shared::downgrade(items),
-                value: value.clone(),
-            },
-        );
-    });
+    LISTS.with(|lists| lists.borrow_mut().insert(items, value.clone()));
     Some(value)
 }
 
@@ -114,5 +74,31 @@ fn literal_value(expr: &SExpression) -> Option<Value> {
             }
             Some(Value::object(out))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn literal(n: usize) -> Shared<Vec<SExpression>> {
+        match orbital_core_base::json_value::from_json_value(&serde_json::json!(["list", { "n": n }])).expect("a list") {
+            SExpression::Array(items) => items,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // G-CROSS-1219: lists built per request and dropped after it are kept only up to the memo's slack past the live ones.
+    #[test]
+    fn g_cross_1219_dropped_lists_are_held_only_up_to_a_slack_past_the_live_ones() {
+        let live: Vec<_> = (0..2000).map(literal).collect();
+        live.iter().for_each(|items| assert!(shared(items).is_some()));
+        for n in 0..3000 {
+            assert!(shared(&literal(10_000 + n)).is_some());
+        }
+        let held = LISTS.with(|lists| lists.borrow().len());
+        assert!(held <= live.len() + orbital_core_base::value::BY_ALLOCATION_DEAD_SLACK + 1, "held {held} for {} live lists", live.len());
+        assert_eq!(shared(&live[7]), list_value(&live[7]), "control: a live list keeps its value");
+        assert!(LISTS.with(|lists| lists.borrow().get(&live[7]).is_some()), "control: a live list stays cached");
     }
 }

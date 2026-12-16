@@ -7,33 +7,8 @@ use serde::Serialize;
 use serde_json::{Map, Number, Value};
 use xxhash_rust::xxh3::Xxh3;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
-/// A memo's hold on an allocation: a counted one is weak, a frozen one lives forever and is always valid.
-enum Held<T> {
-    Live(Weak<T>),
-    Forever,
-}
-
-impl<T> Held<T> {
-    fn of(handle: &Shared<T>) -> Self {
-        Shared::downgrade(handle).map_or(Held::Forever, Held::Live)
-    }
-
-    fn alive(&self) -> bool {
-        match self {
-            Held::Live(weak) => weak.strong_count() > 0,
-            Held::Forever => true,
-        }
-    }
-
-    fn names(&self, at: usize) -> bool {
-        match self {
-            Held::Live(weak) => weak.upgrade().is_some_and(|live| (&*live as *const T as usize) == at),
-            Held::Forever => true,
-        }
-    }
-}
 
 
 use orbital_core_base::value::{Shared, Value as EvalValue};
@@ -255,29 +230,14 @@ fn digest_float(h: &mut Xxh3, f: f64) {
 const BYTES_MEMO_MIN: usize = 4096;
 
 struct BytesDigests {
-    by_address: HashMap<usize, (Held<Vec<u8>>, u128)>,
+    by_address: orbital_core_base::value::ByAllocation<Vec<u8>, u128>,
 }
 
 orbital_core_base::kernel_local! {
-    static BYTES_DIGESTS: core::cell::RefCell<BytesDigests> = core::cell::RefCell::new(BytesDigests { by_address: HashMap::new() });
+    static BYTES_DIGESTS: core::cell::RefCell<BytesDigests> = core::cell::RefCell::new(BytesDigests { by_address: orbital_core_base::value::ByAllocation::default() });
 }
 
-/// Insert into an address memo, first dropping the entries whose allocation is gone when the insert would grow it: the
-/// memo is sized by what is alive, never by every allocation the process has digested.
-fn insert_held<T>(memo: &mut HashMap<usize, (Held<T>, u128)>, at: usize, entry: (Held<T>, u128)) {
-    if memo.len() == memo.capacity() && !memo.contains_key(&at) {
-        memo.retain(|_, (held, _)| held.alive());
-        if memo.len() * 4 > memo.capacity() * 3 {
-            memo.reserve(memo.len());
-        }
-    }
-    memo.insert(at, entry);
-}
 
-fn bytes_address(bytes: &Shared<Vec<u8>>) -> usize {
-    let held: &Vec<u8> = bytes;
-    held as *const Vec<u8> as usize
-}
 
 /// The xxh3-128 of a bytes value. A large one is digested once per allocation for the life of the process: values are
 /// immutable, and the memo holds only a weak handle, so a freed allocation whose address is reused never matches.
@@ -285,17 +245,12 @@ fn bytes_digest(bytes: &Shared<Vec<u8>>) -> u128 {
     if bytes.len() < BYTES_MEMO_MIN {
         return xxhash_rust::xxh3::xxh3_128(bytes);
     }
-    let at = bytes_address(bytes);
-    let cached = BYTES_DIGESTS.with(|memo| {
-        memo.borrow().by_address.get(&at).and_then(|(held, digest)| {
-            held.names(at).then_some(*digest)
-        })
-    });
+    let cached = BYTES_DIGESTS.with(|memo| memo.borrow().by_address.get(bytes).copied());
     if let Some(digest) = cached {
         return digest;
     }
     let digest = xxhash_rust::xxh3::xxh3_128(bytes);
-    BYTES_DIGESTS.with(|memo| insert_held(&mut memo.borrow_mut().by_address, at, (Held::of(bytes), digest)));
+    BYTES_DIGESTS.with(|memo| memo.borrow_mut().by_address.insert(bytes, digest));
     digest
 }
 
@@ -303,13 +258,13 @@ fn bytes_digest(bytes: &Shared<Vec<u8>>) -> u128 {
 const CONTAINER_MEMO_MIN: usize = 8;
 
 struct ContainerDigests {
-    arrays: HashMap<usize, (Held<Vec<EvalValue>>, u128)>,
-    objects: HashMap<usize, (Held<orbital_core_base::value::ValueMap>, u128)>,
+    arrays: orbital_core_base::value::ByAllocation<Vec<EvalValue>, u128>,
+    objects: orbital_core_base::value::ByAllocation<orbital_core_base::value::ValueMap, u128>,
 }
 
 orbital_core_base::kernel_local! {
     static CONTAINER_DIGESTS: core::cell::RefCell<ContainerDigests> =
-        core::cell::RefCell::new(ContainerDigests { arrays: HashMap::new(), objects: HashMap::new() });
+        core::cell::RefCell::new(ContainerDigests { arrays: orbital_core_base::value::ByAllocation::default(), objects: orbital_core_base::value::ByAllocation::default() });
 }
 
 #[cfg(test)]
@@ -326,13 +281,7 @@ fn container_digests_computed() -> usize {
 /// `Shared`'s copy-on-write, which moves it to a new allocation while this memo's weak handle exists, so a held
 /// address always names the content that was digested. A table that grows by one row digests the new row only.
 fn array_digest(items: &Shared<Vec<EvalValue>>) -> u128 {
-    let held: &Vec<EvalValue> = items;
-    let at = held as *const Vec<EvalValue> as usize;
-    let cached = CONTAINER_DIGESTS.with(|memo| {
-        memo.borrow().arrays.get(&at).and_then(|(weak, digest)| {
-            weak.names(at).then_some(*digest)
-        })
-    });
+    let cached = CONTAINER_DIGESTS.with(|memo| memo.borrow().arrays.get(items).copied());
     if let Some(digest) = cached {
         return digest;
     }
@@ -341,19 +290,13 @@ fn array_digest(items: &Shared<Vec<EvalValue>>) -> u128 {
     let digest = h.digest128();
     #[cfg(test)]
     CONTAINER_DIGESTS_COMPUTED.with(|count| count.set(count.get() + 1));
-    CONTAINER_DIGESTS.with(|memo| insert_held(&mut memo.borrow_mut().arrays, at, (Held::of(items), digest)));
+    CONTAINER_DIGESTS.with(|memo| memo.borrow_mut().arrays.insert(items, digest));
     digest
 }
 
 /// [`array_digest`] for a wide object: its keys sorted, each with its value.
 fn object_digest(map: &Shared<orbital_core_base::value::ValueMap>) -> u128 {
-    let held: &orbital_core_base::value::ValueMap = map;
-    let at = held as *const orbital_core_base::value::ValueMap as usize;
-    let cached = CONTAINER_DIGESTS.with(|memo| {
-        memo.borrow().objects.get(&at).and_then(|(weak, digest)| {
-            weak.names(at).then_some(*digest)
-        })
-    });
+    let cached = CONTAINER_DIGESTS.with(|memo| memo.borrow().objects.get(map).copied());
     if let Some(digest) = cached {
         return digest;
     }
@@ -367,7 +310,7 @@ fn object_digest(map: &Shared<orbital_core_base::value::ValueMap>) -> u128 {
     let digest = h.digest128();
     #[cfg(test)]
     CONTAINER_DIGESTS_COMPUTED.with(|count| count.set(count.get() + 1));
-    CONTAINER_DIGESTS.with(|memo| insert_held(&mut memo.borrow_mut().objects, at, (Held::of(map), digest)));
+    CONTAINER_DIGESTS.with(|memo| memo.borrow_mut().objects.insert(map, digest));
     digest
 }
 
@@ -767,8 +710,8 @@ mod tests {
             let items: Shared<Vec<EValue>> = (0..CONTAINER_MEMO_MIN as i64).map(|k| EValue::Int(i * 100 + k)).collect::<Vec<_>>().into();
             payload_digest(&EValue::Array(items));
         }
-        let capacity = CONTAINER_DIGESTS.with(|memo| memo.borrow().arrays.capacity());
-        assert!(capacity < 1024, "20000 freed arrays left the memo at capacity {capacity}");
+        let held = CONTAINER_DIGESTS.with(|memo| memo.borrow().arrays.len());
+        assert!(held <= orbital_core_base::value::BY_ALLOCATION_DEAD_SLACK + 1, "20000 freed arrays left {held} entries in the memo");
     }
 
     #[test]

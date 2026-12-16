@@ -1547,6 +1547,56 @@ impl<T: Into<Value>> From<Option<T>> for Value {
     }
 }
 
+/// How many entries whose allocation is gone a [`ByAllocation`] keeps before it sweeps them out.
+pub const BY_ALLOCATION_DEAD_SLACK: usize = 64;
+
+/// A memo keyed by the allocation a [`Shared`] handle names. It holds only a weak handle on a counted allocation, so
+/// it never keeps one alive, and a freed address reused by a new allocation never matches; a frozen one lives forever
+/// and always matches. Entries whose allocation is gone are swept once more than [`BY_ALLOCATION_DEAD_SLACK`] of them
+/// can have built up past the live ones (G-CROSS-1219: a strong or doubling memo kept every per-request list per thread).
+pub struct ByAllocation<T: 'static, V> {
+    entries: std::collections::HashMap<usize, (Option<std::sync::Weak<T>>, V)>,
+    live_at_sweep: usize,
+}
+
+impl<T: 'static, V> Default for ByAllocation<T, V> {
+    fn default() -> Self {
+        Self { entries: std::collections::HashMap::new(), live_at_sweep: 0 }
+    }
+}
+
+impl<T: 'static, V> ByAllocation<T, V> {
+    /// The entry for the allocation `handle` names, while that allocation is the one it was made for.
+    pub fn get(&self, handle: &Shared<T>) -> Option<&V> {
+        let at = Shared::as_ptr(handle) as usize;
+        self.entries.get(&at).and_then(|(held, value)| match held {
+            Some(weak) => weak.upgrade().is_some_and(|live| std::ptr::eq(Arc::as_ptr(&live), Shared::as_ptr(handle))).then_some(value),
+            None => Some(value),
+        })
+    }
+
+    pub fn insert(&mut self, handle: &Shared<T>, value: V) {
+        if self.entries.len() >= self.live_at_sweep + BY_ALLOCATION_DEAD_SLACK {
+            self.entries.retain(|_, (held, _)| held.as_ref().is_none_or(|weak| weak.strong_count() > 0));
+            self.live_at_sweep = self.entries.len();
+        }
+        self.entries.insert(Shared::as_ptr(handle) as usize, (Shared::downgrade(handle), value));
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.live_at_sweep = 0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Shared, Value, ValueMap};
@@ -1569,6 +1619,25 @@ mod tests {
             (Value::String(a), Value::String(b)) => Shared::ptr_eq(a, b),
             _ => false,
         }
+    }
+
+    // G-CROSS-1219: a memo keyed by allocation keeps no allocation alive and holds dropped ones only up to its slack.
+    #[test]
+    fn g_cross_1219_a_by_allocation_memo_keeps_nothing_alive_and_sweeps_the_dropped_past_its_slack() {
+        let mut memo = super::ByAllocation::<Vec<u8>, usize>::default();
+        let live: Vec<Shared<Vec<u8>>> = (0..500).map(|n| Shared::new(vec![n as u8])).collect();
+        live.iter().enumerate().for_each(|(n, handle)| memo.insert(handle, n));
+        let dropped = Shared::new(vec![9]);
+        let weak = Shared::downgrade(&dropped).expect("counted");
+        memo.insert(&dropped, 9);
+        drop(dropped);
+        assert_eq!(weak.strong_count(), 0, "the memo kept no strong handle");
+        for n in 0..2000 {
+            memo.insert(&Shared::new(vec![n as u8]), n);
+        }
+        assert!(memo.len() <= live.len() + super::BY_ALLOCATION_DEAD_SLACK + 1, "held {} for {} live", memo.len(), live.len());
+        assert_eq!(memo.get(&live[7]), Some(&7), "control: a live allocation keeps its entry");
+        assert_eq!(memo.get(&Shared::new(vec![7u8])), None, "control: another allocation never matches");
     }
 
     #[test]

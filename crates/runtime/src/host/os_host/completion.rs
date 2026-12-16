@@ -383,10 +383,12 @@ impl Completions {
         work: impl FnOnce() -> Result<Value, SubstrateFailure> + Send + 'static,
     ) -> IoAnswer {
         let (op, args) = (op.to_string(), args.to_vec());
-        let started = Self::spawn_later(
+        // Substrate work waits on dispatches (`program/dispatch`), so it runs on the waiting lane (G-ORBITAL-CORE-381).
+        let started = Self::spawn_later_on(
             this,
             key,
             site,
+            |job| super::workers::Workers::waiting().submit(job),
             move |_| {
                 work()
                     .and_then(|value| crate::agent_ports::program_answer(&op, &args, value))
@@ -4088,5 +4090,43 @@ mod tests {
             !completions.message("read", lease, &site(Some("OK"), None), Value::Null, Taken::unawaited()),
             "a closed stream takes no message"
         );
+    }
+    // G-ORBITAL-CORE-381: a deferred substrate op (a program/dispatch leg) waits on its dispatch, whose own I/O asks run on
+    // the asking program's share of the I/O lane; deferred past that share, the legs must not hold it.
+    #[test]
+    fn g_orbital_core_381_substrate_legs_past_an_owners_io_share_all_answer() {
+        let handles = Arc::new(crate::os_host::OsHandles::default());
+        let completions = handles.completions.clone();
+        let owner = Arc::as_ptr(&completions) as usize;
+        let legs = crate::os_host::workers::MAX_WORKERS / 4 + 4;
+        let (done, landed) = std::sync::mpsc::channel();
+        for n in 0..legs {
+            let done = done.clone();
+            let answer = Completions::defer_substrate(&completions, &format!("leg-{n}"), &rows_site(), "program/dispatch", &[], move || {
+                let (io, io_done) = std::sync::mpsc::channel();
+                crate::os_host::workers::Workers::shared().submit_for(owner, move || { let _ = io.send(()); }).unwrap();
+                let answered = io_done.recv_timeout(std::time::Duration::from_secs(20)).is_ok();
+                let _ = done.send(answered);
+                Ok(Value::Null)
+            });
+            assert!(matches!(answer, IoAnswer::ServiceDeferred), "leg {n}: {answer:?}");
+        }
+        let answered = (0..legs).filter(|_| landed.recv_timeout(std::time::Duration::from_secs(30)).unwrap_or(false)).count();
+        assert_eq!(answered, legs, "every leg's I/O ask ran while the legs waited");
+        drop(handles);
+    }
+
+    // Control: I/O jobs alone past the owner's share still queue and all run (the share bounds, it never drops).
+    #[test]
+    fn control_io_jobs_past_an_owners_share_queue_and_all_run() {
+        let owner = 0x380_usize;
+        let jobs = crate::os_host::workers::MAX_WORKERS / 4 + 4;
+        let (done, ran) = std::sync::mpsc::channel();
+        for _ in 0..jobs {
+            let done = done.clone();
+            crate::os_host::workers::Workers::shared().submit_for(owner, move || { let _ = done.send(()); }).unwrap();
+        }
+        let count = (0..jobs).filter(|_| ran.recv_timeout(std::time::Duration::from_secs(20)).is_ok()).count();
+        assert_eq!(count, jobs);
     }
 }
