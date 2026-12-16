@@ -795,7 +795,7 @@ fn host_answered_attempt() -> EventResponse {
     EventResponse {
         success: true,
         transitioned: true,
-        emitted_events: vec![EmittedEvent {
+        emitted_events: vec![EmittedEvent { external: None,
             event: "ATTEMPT".to_string(),
             payload: None,
             source: Some(BusEventSource { orbital: Some("People".to_string()), r#trait: Some("Retry".to_string()), dispatched: Some(true), ..Default::default() }),

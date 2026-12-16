@@ -2,6 +2,7 @@
 // `_metadata.serverListens` with an `any` source) leaves the forwarding step as a leg, also when the front was reached
 // by another client trait's emit (std-kflow's dashboard → knowledge-paths-front → knowledge-paths).
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use serde_json::json;
@@ -244,7 +245,7 @@ fn folded_legs(server_source: serde_json::Value) -> Vec<(String, Option<String>)
     let answer = orbital_core_runtime::effects::response::EventResponse {
         success: true,
         transitioned: true,
-        emitted_events: vec![orbital_core_base::bus_event::EmittedEvent {
+        emitted_events: vec![orbital_core_base::bus_event::EmittedEvent { external: None,
             event: "MAP_RESULT".to_string(),
             payload: None,
             source: Some(orbital_core_base::bus_event::BusEventSource {
@@ -349,7 +350,7 @@ fn direct_fold_legs(direct: bool) -> Vec<(String, Option<String>)> {
     let answer = orbital_core_runtime::effects::response::EventResponse {
         success: true,
         transitioned: true,
-        emitted_events: vec![orbital_core_base::bus_event::EmittedEvent {
+        emitted_events: vec![orbital_core_base::bus_event::EmittedEvent { external: None,
             event: "MAP_RESULT".to_string(),
             payload: None,
             source: Some(orbital_core_base::bus_event::BusEventSource {

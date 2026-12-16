@@ -63,9 +63,19 @@ pub struct BusEventSource {
     /// listener (EXEC-STEP-1a). A listener with a `per` clause evaluates its own key; one without ignores this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_key: Option<String>,
+    /// The emitting trait's declared emits, shared with the program (G-ORBITAL-CORE-290): what marks an emit external.
+    #[serde(skip)]
+    #[cfg_attr(feature = "ts-export", ts(skip))]
+    pub declared_emits: Option<crate::value::Shared<Vec<crate::schema::types::EmitDefinition>>>,
 }
 
 impl BusEventSource {
+    /// Whether the emitting trait declares `event` `-> external`: one of its outputs, not an internal step.
+    pub fn declares_external(&self, event: &str) -> bool {
+        self.declared_emits.as_ref().is_some_and(|emits| {
+            emits.iter().any(|d| d.event == event && d.scope == Some(crate::schema::types::EventScope::External))
+        })
+    }
     /// The common case: a bare `{ trait: ... }` source (the emitting trait).
     pub fn from_trait(trait_name: impl Into<String>) -> Self {
         Self {
@@ -87,6 +97,9 @@ pub struct EmittedEvent {
     pub payload: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<BusEventSource>,
+    /// `true` when the emitting trait declares this event `-> external` (G-ORBITAL-CORE-290); the declared outputs an agent tool loop may hand its model; the kernel drops no emit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<bool>,
 }
 
 /// An emitted payload is a render value too (EXEC-DIST-16): a host republishes it, so what it shares crosses once.

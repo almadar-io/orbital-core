@@ -399,7 +399,7 @@ impl crate::kernel::Turn<'_> {
     /// `process_event` is the single-trait primitive it builds on. Without this, a user
     /// event sent to one trait (e.g. a "New Item" button's `CREATE`) never reaches the
     /// modal trait that *listens* for it, so nothing happens (RS-G20).
-    pub fn dispatch(
+    pub(crate) fn dispatch(
         &self,
         trait_name: &str,
         entity_id: Option<&str>,
@@ -412,7 +412,7 @@ impl crate::kernel::Turn<'_> {
     /// [`Self::dispatch`] for a request that continues a client-begun dispatch: `delivery` is the
     /// target's `@event` and `log` its `@prevEvents`/`@prevStates` so far (`EventRequest.delivery`
     /// / `.dispatch_log`). `None` for both is a direct dispatch.
-    pub fn dispatch_continuing(
+    pub(crate) fn dispatch_continuing(
         &self,
         trait_name: &str,
         entity_id: Option<&str>,
@@ -520,7 +520,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// [`Self::dispatch`] to each of `traits` as its own seed, in order, with the shared `payload`.
-    pub fn dispatch_each(
+    pub(crate) fn dispatch_each(
         &self,
         traits: &[String],
         entity_id: Option<&str>,
@@ -542,7 +542,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// [`Self::dispatch_each`] as a resumable dispatch.
-    pub fn start_dispatch_each(
+    pub(crate) fn start_dispatch_each(
         &self,
         traits: &[String],
         entity_id: Option<&str>,
@@ -557,12 +557,13 @@ impl crate::kernel::Turn<'_> {
         self.drive_entry(RuntimeKernel::continuation_of(run))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     /// A mount batch (`EventRequest.mount`): each seed runs its own lifecycle event, in
     /// order, with the shared `payload`. The client's mount (`_awaitingInit`) is synced
     /// once against every seed, so no seed's held delivery leaves before its own step.
     /// A seed naming no registered trait is skipped. JS twin: `evaluateOrbitalEvent`'s
     /// `request.mount` branch.
-    pub fn dispatch_mount(
+    pub(crate) fn dispatch_mount(
         &self,
         seeds: &[MountSeed],
         entity_id: Option<&str>,
@@ -571,9 +572,10 @@ impl crate::kernel::Turn<'_> {
         self.dispatch_route_mount(None, seeds, entity_id, payload)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     /// [`Self::dispatch_mount`] for a batch that opens `route`: the traits that listen for `$MOUNT` are delivered it, with the
     /// page's `{ page, route, traits, entities }`, and settle before the first seed runs (EXEC-SEED-7).
-    pub fn dispatch_route_mount(
+    pub(crate) fn dispatch_route_mount(
         &self,
         route: Option<&str>,
         seeds: &[MountSeed],
@@ -584,7 +586,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// [`Self::dispatch_route_mount`] for a route a `(navigate path payload { crumb })` opened: `$MOUNT` carries `crumb`.
-    pub fn dispatch_route_mount_crumbed(
+    pub(crate) fn dispatch_route_mount_crumbed(
         &self,
         route: Option<&str>,
         crumb: Option<&str>,
@@ -665,7 +667,7 @@ impl crate::kernel::Turn<'_> {
 
     /// [`Self::dispatch_continuing`] as a resumable dispatch: it runs until it needs I/O it has no
     /// answer for and returns [`Progress::Await`] with the requests, or [`Progress::Done`] with the outcomes.
-    pub fn start_dispatch(
+    pub(crate) fn start_dispatch(
         &self,
         trait_name: &str,
         entity_id: Option<&str>,
@@ -704,7 +706,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// [`Self::dispatch_mount`] as a resumable dispatch.
-    pub fn start_dispatch_mount(
+    pub(crate) fn start_dispatch_mount(
         &self,
         seeds: &[MountSeed],
         entity_id: Option<&str>,
@@ -714,7 +716,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// [`Self::dispatch_route_mount`] as a resumable dispatch.
-    pub fn start_dispatch_route_mount(
+    pub(crate) fn start_dispatch_route_mount(
         &self,
         route: Option<&str>,
         seeds: &[MountSeed],
@@ -725,7 +727,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// [`Self::start_dispatch_route_mount`] for a route a `(navigate path payload { crumb })` opened: `$MOUNT` carries `crumb`.
-    pub fn start_dispatch_route_mount_crumbed(
+    pub(crate) fn start_dispatch_route_mount_crumbed(
         &self,
         route: Option<&str>,
         crumb: Option<&str>,
@@ -738,7 +740,7 @@ impl crate::kernel::Turn<'_> {
 
     /// [`Self::start_dispatch_route_mount_crumbed`] where `owed` names the browser-run seeds the browser posted to this
     /// host because their step owes it (EXEC-DIST-2): those run here, every other browser-run seed is left to the browser.
-    pub fn start_dispatch_route_mount_owed(
+    pub(crate) fn start_dispatch_route_mount_owed(
         &self,
         route: Option<&str>,
         crumb: Option<&str>,
@@ -813,7 +815,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// Go on with a dispatch that returned [`Progress::Await`], given an answer to each of its requests.
-    pub fn resume(
+    pub(crate) fn resume(
         &self,
         continuation: DispatchContinuation,
         replies: Vec<IoReply>,
@@ -1073,7 +1075,7 @@ impl crate::kernel::Turn<'_> {
     /// One firing of `tick_name` on `trait_name` as a resumable dispatch. With no `entity_id` it runs over
     /// every row of the trait's entity (the kernel asks the host to list them); the trait's state is held
     /// under `entity_id`, else the singleton. JS twin: `OrbitalServerRuntime.executeTick`.
-    pub fn start_dispatch_tick(
+    pub(crate) fn start_dispatch_tick(
         &self,
         trait_name: &str,
         entity_id: Option<&str>,
@@ -1189,7 +1191,7 @@ impl crate::kernel::Turn<'_> {
     /// One step of `trait_name` on `row`, and no cascade: `event` with `payload`, or the tick `tick`. Its own effects run,
     /// each ask parking and resuming as any dispatch's; nothing it emits, releases or drops is delivered. What a guest's
     /// host runs for `kernel/step` (EXEC-METAL-7). With `frame`, this turn first sets the trait up as it says.
-    pub fn start_isolated_step(
+    pub(crate) fn start_isolated_step(
         &self,
         trait_name: &str,
         row: Option<&str>,

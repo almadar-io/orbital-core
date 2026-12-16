@@ -1,6 +1,7 @@
 // A browser dispatch of a host-backed trait's opening step paints that step's frame locally and posts the step as its
 // leg, whether the step fetches itself or leaves the fetch to a later step of its own (G-CROSS-1093).
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::{config::KernelConfig, effects::executor::EffectDelegate, kernel::RuntimeKernel, ServerLegCollector, ClientDispatch};

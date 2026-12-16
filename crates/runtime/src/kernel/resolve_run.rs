@@ -76,7 +76,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// Go on with a resolve that returned [`ResolveProgress::Await`], given an answer to each of its requests.
-    pub fn resume_resolve_rows(
+    pub(crate) fn resume_resolve_rows(
         &self,
         mut continuation: ResolveContinuation,
         replies: Vec<IoReply>,

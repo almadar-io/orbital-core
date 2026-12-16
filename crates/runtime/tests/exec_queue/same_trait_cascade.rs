@@ -1,5 +1,6 @@
 // Runtime Spec 5.3: a trait's own emit that it handles from its new state runs within the same dispatch, before fan-out. Twin of almadar-runtime `same-trait-cascade.test.ts`.
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::effect_types::Effect;
 use orbital_core_runtime::kernel::RuntimeKernel;

@@ -2,6 +2,7 @@
 // service result (call-service) or `{ result }` (substrate), `failure` carries `{ error }`, as JS
 // `EffectExecutor.ts` does. Twin of the JS runtime's call-service / program-effect emit tests.
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::{from_json_str, from_json_value};
 use orbital_core_base::value::ValueMap;
 use orbital_core_runtime::effects::{
@@ -1328,7 +1329,7 @@ mod inbound_wait_over_a_keyed_dispatch {
         let outcomes = {
             let scope = sink.begin_dispatch_in(None, Some(wait.lineage()));
             let ask = |request: &IoRequest| scope.answer(&*answer, request);
-            let started = kernel.start_inbound(&route, [], "", None).expect("delivered");
+            let started = kernel.program_turn().start_inbound(&route, [], "", None).expect("delivered");
             orbital_core_runtime::resumable::drive_blocking(&kernel, started, &ask).expect("the delivering dispatch ran")
         };
         assert!(!RuntimeKernel::inbound_answered(&route, &outcomes), "the handler asked and did not answer: {outcomes:?}");

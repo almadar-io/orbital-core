@@ -5,6 +5,7 @@
 #[path = "support/mod.rs"]
 mod support;
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::{from_json_str, from_json_value};
 use serde_json::json;
 use orbital_core_base::alloc_meter::{self, CountingAlloc};
@@ -391,7 +392,7 @@ fn replay_schema() -> OrbitalSchema {
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
             "entity": { "name": "Item", "persistence": "persistent", "collection": "items",
-                "access_waivers": { "read": "an allocation fixture", "create": "an allocation fixture" },
+                "read_policy": true, "create_policy": true,
                 "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
             "traits": [{
                 "name": "Browse", "linkedEntity": "Item",
@@ -403,7 +404,7 @@ fn replay_schema() -> OrbitalSchema {
         }, {
             "name": "Notes",
             "entity": { "name": "Note", "persistence": "persistent", "collection": "notes",
-                "access_waivers": { "read": "an allocation fixture", "create": "an allocation fixture" },
+                "read_policy": true, "create_policy": true,
                 "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
             "traits": []
         }]
@@ -475,7 +476,10 @@ fn resumable_replay_of_a_list_answer_allocation_count_is_pinned() {
 // 9004 -> 9041: +37 across the 2026-12-10 main merge on erlang, not attributed (G-ORBITAL-CORE-225).
 // 9041 -> 9070 (2026-12-11 freeze run): the list ask's row limit (G-CROSS-850) and the replay's pinned entity (G-CROSS-1146).
 // 9070 -> 7315 measured 2026-12-14, same changes (G-ORBITAL-CORE-085); it reads 7314 or 7315 run to run.
-const PINNED_REPLAY: usize = 7315;
+// 7315 -> 7667 (2026-12-16, P-084 P9): since EXEC-FIELD-6 (P2) the fixture's waivers refused every viewer, so the list was
+// never asked and the pin went red; its read and create are now admitted by `true` predicates, each evaluated where a waiver
+// was not. Measured 7667 on two runs.
+const PINNED_REPLAY: usize = 7667;
 
 fn rows_answer(n: usize) -> orbital_core_runtime::resumable::IoAnswer {
     let rows: Vec<Arc<Value>> = (0..n)
@@ -1309,7 +1313,7 @@ fn fold_peak(program: serde_json::Value) -> (usize, isize, isize, usize) {
     let answer = EventResponse {
         success: true,
         transitioned: true,
-        emitted_events: vec![EmittedEvent {
+        emitted_events: vec![EmittedEvent { external: None,
             event: "GUEST_CLIENT".to_string(),
             payload: Some(from_json_value(&json!({ "guest": "g", "program": program })).unwrap()),
             source: Some(BusEventSource { orbital: Some("Sessions".to_string()), r#trait: Some("GuestSession".to_string()), ..Default::default() }),
@@ -1847,6 +1851,7 @@ fn baking_list_shapes_without_an_xml_parse_holds_no_copy_of_the_orbital() {
 /// The control: an orbital that does call `xml/parse` on a declared shape with lists is still baked.
 #[test]
 fn control_an_xml_parse_on_a_declared_shape_is_still_baked() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut schema = typed_orbital_schema(json!([["set", "@entity.x", ["xml/parse", "@payload.body", "Feed"]]]));
     orbital_core_eval::evaluator::bake_list_shapes(&mut schema).unwrap();
     let tree = serde_json::to_value(&schema).unwrap();
@@ -1894,4 +1899,60 @@ fn counting_a_programs_held_bytes_writes_no_text_and_counts_a_shared_expression_
     println!("HELD_PEAK {peak} HELD {} EXPANDED {expanded}", held.bytes());
     assert!(peak < 64 * 1024, "counting held {peak} bytes");
     assert!(held.bytes() * 100 < expanded, "{} bytes counted for a program that expands to {expanded}", held.bytes());
+}
+
+/// A program of one trait whose transition paints one `i18n/t` text and then sets `literals` large literal strings: the
+/// literals are what a write-out of the program would copy (G-ORBITAL-CORE-376).
+fn wide_program(literals: usize) -> OrbitalSchema {
+    let big = "x".repeat(4096);
+    let mut effects = vec![json!(["render-ui", "main", { "type": "typography", "content": ["i18n/t", "app:title"] }])];
+    effects.extend((0..literals).map(|i| json!(["set", "@entity.note", format!("{big}{i}")])));
+    from_json_value(&json!({ "name": "app", "typeContractVersion": 1, "orbitals": [{
+        "name": "Wide",
+        "entity": { "name": "Wide", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "note", "type": "string" }] },
+        "traits": [{ "name": "WideTrait", "linkedEntity": "Wide", "stateMachine": {
+            "states": [{ "name": "idle", "isInitial": true }],
+            "events": [{ "key": "GO", "name": "GO" }],
+            "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": effects }]
+        } }],
+        "pages": []
+    }] }))
+    .expect("wide program")
+}
+
+/// Bytes `scan` allocates on [`wide_program`] with 200 literals beyond what it allocates with none.
+fn growth(scan: impl Fn(&OrbitalSchema)) -> (usize, usize) {
+    let (narrow, wide) = (wide_program(0), wide_program(200));
+    let (_, small, _) = count_bytes(|| scan(&narrow));
+    let (_, large, _) = count_bytes(|| scan(&wide));
+    (large.saturating_sub(small), serde_json::to_vec(&wide).expect("written").len())
+}
+
+#[test]
+fn g_orbital_core_376_scans_of_a_program_allocate_nothing_per_node_it_holds() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let keys = growth(|schema| {
+        let keys = orbital_core_base::messages::used_message_keys(schema);
+        assert!(keys.contains("app:title"), "{keys:?}");
+    });
+    let env = growth(|schema| {
+        let mut schema = schema.clone();
+        orbital_core_base::os_grants::resolve_config_env(&mut schema, &Default::default()).expect("no env value");
+    });
+    let register = growth(|schema| {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        kernel.register_schema(schema.clone()).expect("registered");
+        let surface = kernel.program_surface().expect("surface");
+        assert!(!surface.traits[0].paints_guest_views);
+    });
+    for (site, (grew, written)) in [("used_message_keys", keys), ("resolve_config_env", env), ("register + program_surface", register)] {
+        assert!(grew < 4096, "{site} allocated {grew} more bytes for a program written as {written} bytes");
+    }
+}
+
+#[test]
+fn control_writing_the_program_out_allocates_per_node() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (grew, written) = growth(|schema| drop(serde_json::to_value(schema).expect("written")));
+    assert!(grew > written / 2, "a write-out grew by {grew} bytes for a program written as {written} bytes");
 }

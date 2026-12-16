@@ -578,11 +578,11 @@ pub fn check_catalogs(
 /// read through a binding was written as one of these where it was declared.
 pub fn used_message_keys(schema: &crate::schema::OrbitalSchema) -> std::collections::BTreeSet<String> {
     let mut keys: std::collections::BTreeSet<String> = config_message_keys(schema).into_iter().collect();
-    if let Ok(program) = serde_json::to_value(schema) {
-        let (mut calls, mut issues) = (Vec::new(), Vec::new());
-        collect_calls(&program, "", &mut calls, &mut issues);
-        keys.extend(calls.into_iter().map(|call| call.key).filter(|key| !key.starts_with('@')));
-    }
+    crate::serde_walk::calls(schema, TRANSLATE_OP, 2, &mut |items| {
+        if let Some(key) = items[1].filter(|key| !key.starts_with('@')) {
+            keys.insert(key.to_string());
+        }
+    });
     keys
 }
 

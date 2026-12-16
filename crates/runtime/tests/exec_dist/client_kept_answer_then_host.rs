@@ -2,6 +2,7 @@
 // ask is folded after. The page must take the host's answer too (KFlow path page, G-BEHAVIORS-221: kept copy painted,
 // host answer with the new level dropped).
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::bus_event::{BusEventSource, EmittedEvent};
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_runtime::effects::response::{EventResponse, TransitionHop};
@@ -70,7 +71,7 @@ fn host_answer() -> EventResponse {
         transitioned: true,
         states: HashMap::from([("Body".to_string(), "loading".to_string()), ("Viewer".to_string(), "idle".to_string())]),
         transitions: Some(vec![hop("Body", "loading", "loading", "INIT"), hop("Viewer", "idle", "idle", "ASK")]),
-        emitted_events: vec![EmittedEvent {
+        emitted_events: vec![EmittedEvent { external: None,
             event: "ANSWER".to_string(),
             payload: Some(from_json_value(&json!({ "key": "k1", "n": 11 })).unwrap()),
             source: Some(BusEventSource { r#trait: Some("Viewer".to_string()), orbital: Some("Paths".to_string()), ..Default::default() }),

@@ -1,6 +1,7 @@
 //! A row is checked against its entity's declaration BEFORE it is written, with the checker a store's answer is read
 //! through (G-CROSS-925): a misfit row is refused, never stored for every later read of the entity to fail on.
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::effect_types::{Effect, EffectOutcome, EffectResult, RuntimeEnvironment};
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;

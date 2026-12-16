@@ -2,6 +2,7 @@
 //! caller. It returns `Await` with no request, the host is woken once the driver's reply lands, and the resume ends
 //! with the rows. The driver's answer comes only from a deferred keyed ask this test completes.
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::row_set::RowSetRef;

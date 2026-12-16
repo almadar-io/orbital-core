@@ -210,7 +210,8 @@
             "trait": "Ticker",
             "traitId": "trt_01M4FRNC8V2N1A7W8BHTZAP1BJ",
             "tick": "beat"
-          }
+          },
+          "external": true
         }
       ],
       "frames": {
@@ -435,7 +436,8 @@
             "trait": "Ticker",
             "traitId": "trt_01M4FRNC8V2N1A7W8BHTZAP1BJ",
             "tick": "beat"
-          }
+          },
+          "external": true
         }
       ],
       "frames": {
@@ -572,7 +574,8 @@
           "trait": "Ticker",
           "traitId": "trt_01M4FRNC8V2N1A7W8BHTZAP1BJ",
           "tick": "beat"
-        }
+        },
+        "external": true
       }
     ],
     "frames": {
@@ -703,7 +706,8 @@
             "trait": "Ticker",
             "traitId": "trt_01M4FRNC8V2N1A7W8BHTZAP1BJ",
             "tick": "beat"
-          }
+          },
+          "external": true
         }
       ],
       "frames": {
@@ -908,7 +912,8 @@
             "trait": "Ticker",
             "traitId": "trt_01M4FRNC8V2N1A7W8BHTZAP1BJ",
             "tick": "beat"
-          }
+          },
+          "external": true
         }
       ],
       "frames": {

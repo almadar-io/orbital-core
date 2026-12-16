@@ -3,6 +3,7 @@
 //! so the program's singletons still step on the program's kernel one after the other; the viewer's dispatch keeps its
 //! own kernel's thread meanwhile and applies the reply where it popped the unit. Each test has a twin on one kernel.
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;

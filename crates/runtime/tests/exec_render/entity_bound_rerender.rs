@@ -1,5 +1,6 @@
 // A client kernel repaints every mounted trait whose last `render-ui` reads an entity that a dispatch or tick just changed. Twin of the web's `RenderBindingMarker` path (`deferEntityBindings` in `almadar-runtime`, `resolveRenderBindingMarkers` in `almadar-ui`).
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::client_effect::ClientEffect;
 use {orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache}, orbital_core_runtime::config::KernelConfig, orbital_core_runtime::kernel::RuntimeKernel};

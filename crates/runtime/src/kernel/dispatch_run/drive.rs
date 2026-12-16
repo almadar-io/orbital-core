@@ -351,6 +351,34 @@ impl crate::kernel::Turn<'_> {
         taken.ok_or_else(|| KernelError::Internal("an entry ended before it made its value".to_string()))
     }
 
+    /// [`Self::run_entry`] answered through `then` once its message has run, holding no thread while it runs
+    /// (G-ORBITAL-CORE-366); a kernel its caller's own thread runs is drained for in place, as [`Self::run_here`] does.
+    pub(in crate::kernel) fn run_entry_later<R: Send + 'static>(
+        &self,
+        body: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<R, KernelError> + Send + 'static,
+        then: impl FnOnce(Result<R, KernelError>) + Send + 'static,
+    ) {
+        let slot: Arc<std::sync::Mutex<Option<R>>> = Arc::default();
+        let put = Arc::clone(&slot);
+        let entry = self.post_entry(move |kernel| {
+            let value = body(kernel)?;
+            *put.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(value);
+            Ok(Progress::Done(Vec::new()))
+        });
+        let finish = move |ran: Result<DispatchOutcomes, KernelError>| {
+            let value = ran.and_then(|_| {
+                let taken = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                taken.ok_or_else(|| KernelError::Internal("an entry ended before it made its value".to_string()))
+            });
+            then(value);
+        };
+        match entry {
+            Entry::Sent { reply, program, here: true } => finish(program.await_entry(reply).map_err(RuntimeKernel::kernel_error)),
+            Entry::Sent { reply, here: false, .. } => reply.when_ready(move |landed| finish(landed.map_err(RuntimeKernel::kernel_error))),
+            Entry::Refused(error) => finish(Err(error)),
+        }
+    }
+
     /// Run units until the dispatch is done or one needs an answer the journal lacks.
     pub(crate) fn drive_resumable(
         &self,
@@ -1027,5 +1055,57 @@ mod ensure_retry_tests {
         let (origin, ask) = retry.into_iter().next().expect("retry");
         kernel.seed_landed(&ask, &IoAnswer::Wrote(Err("cannot connect".into())), &origin);
         assert_eq!(kernel.pending_store_seeds().len(), 1, "once the retry lands, the next run asks it again (EXEC-STORE-6)");
+    }
+}
+
+#[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
+mod later_entry_tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use std::sync::Arc;
+
+    /// A kernel a native host serves, as a shipped host does: its owners run on scheduler threads, not its caller's.
+    fn kernel() -> (Arc<crate::kernel::RuntimeKernel>, Arc<crate::os_host::OsHandles>) {
+        let store = Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn crate::entity_source::EntitySource>;
+        let kernel = crate::kernel::RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store.clone(), Default::default());
+        let handles = Arc::new(crate::os_host::OsHandles::default());
+        let native = Arc::new(crate::native_host::NativeHost::new(
+            store,
+            Arc::new(crate::credentials::Credentials::from_env(Default::default())),
+            crate::os_host::OsGrants::default(),
+            handles.clone(),
+        ));
+        let answer: Arc<crate::os_host::completion::CompletionAnswerer> = Arc::new(move |request: &crate::resumable::IoRequest| native.answer(request));
+        let sink = Arc::new(crate::os_host::completion::KernelCompletionSink::new(kernel.clone(), answer, Arc::new(|_: &crate::resumable::CallSite, _: &str, _: &orbital_core_base::value::Value, _: Option<&str>, _: Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError>| {})));
+        handles.completions.set_sink(sink);
+        let _ = kernel.start_owners();
+        (kernel, handles)
+    }
+
+    // G-ORBITAL-CORE-366: an entry answered later returns to its caller while its message still runs, and answers once it
+    // has run; no thread of the caller's waits on it.
+    #[test]
+    fn g_orbital_core_366_an_entry_answered_later_returns_before_its_message_ends_and_answers_when_it_has() {
+        let (kernel, _handles) = kernel();
+        let (release, gate) = mpsc::channel::<()>();
+        let (answered, answer) = mpsc::channel();
+        kernel.program_turn().run_entry_later(
+            move |_| {
+                let _ = gate.recv_timeout(Duration::from_secs(10));
+                Ok(7u32)
+            },
+            move |value| {
+                let _ = answered.send(value.map_err(|error| error.to_string()));
+            },
+        );
+        assert!(answer.try_recv().is_err(), "the caller waited for the entry's message to end");
+        release.send(()).expect("the entry is still running");
+        assert_eq!(answer.recv_timeout(Duration::from_secs(10)).expect("the entry answered"), Ok(7));
+    }
+
+    #[test]
+    fn control_an_entry_run_in_place_gives_its_value_back() {
+        assert_eq!(kernel().0.program_turn().run_entry(|_| Ok(7u32)).expect("the entry ran"), 7);
     }
 }

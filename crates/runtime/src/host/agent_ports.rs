@@ -1,7 +1,7 @@
 //! The host half of `program/dispatch` (EXEC-AGENT-1): what a dispatch answers a tool-calling model. A host that
 //! dispatches the declared input the kernel asked for, as the dispatch's viewer, through its ordinary input
-//! channel, turns that response into the answer with [`dispatch_outcome`]. Twin of `dispatchOutcomeOf`
-//! (`@almadar/core`); the shared corpus pins both.
+//! channel, turns that response into the answer with [`dispatch_outcome`].
+//! The kernel is its one owner.
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
@@ -58,6 +58,7 @@ pub fn dispatch_failure(response: &EventResponse) -> Option<String> {
 }
 
 /// What a dispatch answers the model: `{ ok: true, emitted: [{ event, payload? }] }`, or `{ ok: false, error }`.
+/// An event its trait declares `-> external` carries `external: true`; a tool answer reads only those (G-ORBITAL-CORE-290).
 pub fn dispatch_outcome(response: &EventResponse) -> Value {
     let mut map = ValueMap::default();
     match dispatch_failure(response) {
@@ -74,6 +75,9 @@ pub fn dispatch_outcome(response: &EventResponse) -> Value {
                     event.insert("event".into(), Value::string(e.event.clone()));
                     if let Some(payload) = &e.payload {
                         event.insert("payload".into(), payload.clone());
+                    }
+                    if e.external == Some(true) {
+                        event.insert("external".into(), Value::Bool(true));
                     }
                     Value::object(event)
                 })

@@ -1,5 +1,6 @@
 // Runtime Spec Clause 2.3 on the Rust kernel: a `[shared]` entity is one frame for every trait bound to it, any other trait keeps a private frame over the row. Twin of `almadar-runtime/test/trait-frames.test.ts`.
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::effect_types::Effect;
 use {orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache}, orbital_core_runtime::kernel::RuntimeKernel};

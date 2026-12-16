@@ -2,6 +2,7 @@
 //! kernel runs on whatever thread serves it, and threads are preempted by the OS, so one kernel's long dispatch
 //! never holds another kernel's request, nor another request of the same kernel (a kernel is no unit of exclusion).
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;

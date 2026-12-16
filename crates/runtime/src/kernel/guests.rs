@@ -105,6 +105,12 @@ fn guest_ticks_now_ms() -> u64 {
 pub(crate) type DueSink = Arc<dyn Fn(&super::resumable::DispatchOutcomes) + Send + Sync>;
 
 impl RuntimeKernel {
+    /// `program/live { kind: "guest", guest }` for the host's stream: what the hosted guest `handle`'s own ticks and
+    /// completions already ran on the scheduler since the last pass, drained and painted. Steps nothing itself.
+    pub fn guest_live_pass(&self, handle: &str) -> Result<GuestTicks, String> {
+        self.program_turn().guest_tick_pass(handle)
+    }
+
     /// Where the outcomes of this kernel's due ticks go when no waiter hears them (set at guest open).
     pub(crate) fn set_due_sink(&self, sink: Option<DueSink>) {
         *self.settings.due_sink.write() = sink;
@@ -1405,10 +1411,14 @@ fn guest_answer_unchecked(
         .emitted_events
         .iter()
         .map(|e| {
-            record(vec![
+            let mut fields = vec![
                 ("event", Value::string(e.event.clone())),
                 ("payload", e.payload.clone().unwrap_or(Value::Null)),
-            ])
+            ];
+            if e.external == Some(true) {
+                fields.push(("external", Value::Bool(true)));
+            }
+            record(fields)
         })
         .collect();
     let owners = kernel.outcome_owners(outcomes);
@@ -2824,7 +2834,7 @@ impl crate::kernel::Turn<'_> {
 
     /// `program/live { kind: "guest", guest }`, polled by the host's stream: one tick pass of the hosted guest `handle`,
     /// with what its deferred completions moved, painted and emitted since the last pass (EXEC-DIST-14, EXEC-CONC-7). A guest without a host of its own has no clock to tick on and is refused.
-    pub fn guest_tick_pass(&self, handle: &str) -> Result<GuestTicks, String> {
+    pub(crate) fn guest_tick_pass(&self, handle: &str) -> Result<GuestTicks, String> {
         let Some(session) = self.guests.read().get(handle).cloned() else {
             return Ok(GuestTicks::Closed);
         };

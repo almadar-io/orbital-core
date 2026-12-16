@@ -1,6 +1,7 @@
 //! EXEC-DIST conformance: where the kernel says a leg runs.
 
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::effects::response::LegResidence;
 use orbital_core_runtime::kernel::ClientDispatch;
@@ -99,7 +100,7 @@ fn exec_dist_4_the_fold_skips_what_the_client_delivered_and_ignores_a_hosts_stat
     }));
     let echo = EventResponse {
         success: true,
-        emitted_events: vec![EmittedEvent {
+        emitted_events: vec![EmittedEvent { external: None,
             event: "PING".to_string(),
             payload: None,
             source: Some(BusEventSource {

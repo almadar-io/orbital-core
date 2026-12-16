@@ -1,6 +1,7 @@
 //! Builders shared by the runtime integration tests: one way to parse a test schema and one way to stand up a kernel over it.
 #![allow(dead_code)]
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::schema::types::OrbitalSchema;

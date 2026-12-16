@@ -2,6 +2,7 @@
 // program only registered in a kernel of its own. These pin what that read relies on: registering runs nothing of the
 // program, and the fact is the one `program/inputs { owners: true }` answers on the same registration.
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::json_value::{from_json_value, value_to_json};
 use orbital_core_base::schema::types::OrbitalSchema;

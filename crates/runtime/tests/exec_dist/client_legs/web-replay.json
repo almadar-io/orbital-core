@@ -473,6 +473,7 @@
             "emittedEvents": [
               {
                 "event": "BENCH_APPROVE",
+                "external": true,
                 "payload": {},
                 "source": {
                   "orbital": "Bench",
@@ -1091,6 +1092,7 @@
             "emittedEvents": [
               {
                 "event": "BENCH_APPROVE",
+                "external": true,
                 "payload": {},
                 "source": {
                   "orbital": "Bench",
@@ -1630,6 +1632,7 @@
             "emittedEvents": [
               {
                 "event": "BENCH_APPROVE",
+                "external": true,
                 "payload": {},
                 "source": {
                   "orbital": "Bench",
@@ -2228,6 +2231,7 @@
             "emittedEvents": [
               {
                 "event": "BENCH_APPROVE",
+                "external": true,
                 "payload": {},
                 "source": {
                   "orbital": "Bench",
@@ -2835,6 +2839,7 @@
               "emittedEvents": [
                 {
                   "event": "ASK",
+                  "external": true,
                   "payload": {
                     "page": 2
                   },
@@ -3018,6 +3023,7 @@
               "emittedEvents": [
                 {
                   "event": "ASK",
+                  "external": true,
                   "payload": {
                     "page": 2
                   },
@@ -3392,6 +3398,7 @@
             "emittedEvents": [
               {
                 "event": "MODEL_FIT",
+                "external": true,
                 "payload": {},
                 "source": {
                   "dispatched": true,
@@ -3607,6 +3614,7 @@
             "emittedEvents": [
               {
                 "event": "MODEL_FIT",
+                "external": true,
                 "payload": {},
                 "source": {
                   "orbital": "Setup",
@@ -3715,6 +3723,7 @@
             "emittedEvents": [
               {
                 "event": "MODEL_FIT",
+                "external": true,
                 "payload": {},
                 "source": {
                   "dispatched": true,
@@ -3930,6 +3939,7 @@
             "emittedEvents": [
               {
                 "event": "MODEL_FIT",
+                "external": true,
                 "payload": {},
                 "source": {
                   "orbital": "Setup",
@@ -4162,6 +4172,7 @@
             "emittedEvents": [
               {
                 "event": "MODEL_FIT",
+                "external": true,
                 "payload": {},
                 "source": {
                   "orbital": "Setup",
@@ -4514,6 +4525,7 @@
             "emittedEvents": [
               {
                 "event": "MODEL_FIT",
+                "external": true,
                 "payload": {},
                 "source": {
                   "orbital": "Setup",
@@ -4762,6 +4774,7 @@
             "emittedEvents": [
               {
                 "event": "MODEL_FIT",
+                "external": true,
                 "payload": {},
                 "source": {
                   "dispatched": true,
@@ -5092,6 +5105,7 @@
             "emittedEvents": [
               {
                 "event": "MODEL_FIT",
+                "external": true,
                 "payload": {},
                 "source": {
                   "dispatched": true,

@@ -188,6 +188,9 @@ impl NativeHost {
             };
             self.handles.completions.sink()?;
             let work = work.clone();
+            if work.answers_later() {
+                return Some(crate::os_host::completion::Completions::defer_guest_later(&self.handles.completions, key, site, move |done| work.start(done)));
+            }
             return Some(crate::os_host::completion::Completions::defer_guest(&self.handles.completions, key, site, move || work.run()));
         }
         let IoRequest::Guest { key, site, .. } = request else {

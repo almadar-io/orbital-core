@@ -5,6 +5,7 @@
 // matches, the owned return of the uninstalled input, the wire bytes, and the measured layout, so
 // growth fails a test instead of passing silently under an expectation.
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_runtime::embed::wire::{PendingRequestWire, ServerProgressWire};
 use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress, ServerResolve};
@@ -82,7 +83,7 @@ fn tickets_schema() -> OrbitalSchema {
             "name": "Main",
             "entity": {
                 "name": "Ticket", "persistence": "persistent",
-                "access_waivers": { "read": "a layout fixture: no viewer scopes its rows" },
+                "read_policy": true,
                 "fields": [
                     { "name": "id", "type": "string" },
                     { "name": "status", "type": "string" },

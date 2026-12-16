@@ -3940,7 +3940,7 @@ mod tests {
                 }
                 scope.answer(&*sink.answer, request)
             };
-            let started = kernel.start_inbound(&route, [], "", None).expect("delivered");
+            let started = kernel.program_turn().start_inbound(&route, [], "", None).expect("delivered");
             crate::resumable::drive_blocking(kernel, started, &answer).expect("the delivering dispatch ran")
         };
         assert!(!RuntimeKernel::inbound_answered(&route, &outcomes), "the handler asked and did not answer");

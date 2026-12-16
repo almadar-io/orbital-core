@@ -1,6 +1,7 @@
 //! EXEC-EVAL-9a in an effect's data: a binding that holds no value is null wherever it is written. It is never left
 //! out of its record and never passed on as its own text (G-ORBITAL-CORE-207, owner ruling 2026-11-16).
 
+use orbital_core_runtime::kernel::TurnSteps;
 use crate::support::TestKernel;
 use orbital_core_base::effect_types::Effect;
 use orbital_core_base::json_value::from_json_value;

@@ -50,7 +50,7 @@ fn added() -> EventResponse {
     EventResponse {
         success: true,
         transitioned: true,
-        emitted_events: vec![EmittedEvent {
+        emitted_events: vec![EmittedEvent { external: None,
             event: "ADDED".to_string(),
             payload: None,
             source: Some(BusEventSource {
@@ -215,7 +215,7 @@ fn answered(dispatched: bool) -> EventResponse {
     EventResponse {
         success: true,
         transitioned: true,
-        emitted_events: vec![EmittedEvent {
+        emitted_events: vec![EmittedEvent { external: None,
             event: "ANSWERED".to_string(),
             payload: None,
             source: Some(BusEventSource {
@@ -278,7 +278,7 @@ fn host_framed() -> EventResponse {
     EventResponse {
         success: true,
         transitioned: true,
-        emitted_events: vec![EmittedEvent {
+        emitted_events: vec![EmittedEvent { external: None,
             event: "FRAME".to_string(),
             payload: None,
             source: Some(BusEventSource {
@@ -370,7 +370,7 @@ fn host_answered_resolve(k: &EmbeddedKernel, seeded: &[&str]) -> String {
     let answer = EventResponse {
         success: true,
         transitioned: true,
-        emitted_events: vec![EmittedEvent {
+        emitted_events: vec![EmittedEvent { external: None,
             event: "VM_RESOLVE".to_string(),
             payload: None,
             source: Some(BusEventSource { orbital: Some("Finder".to_string()), r#trait: Some("Match".to_string()), ..Default::default() }),
@@ -424,7 +424,7 @@ fn host_read() -> EventResponse {
     EventResponse {
         success: true,
         transitioned: true,
-        emitted_events: vec![EmittedEvent {
+        emitted_events: vec![EmittedEvent { external: None,
             event: "FIGURES_READ".to_string(),
             payload: Some(from_json_value(&json!({ "count": 3 })).unwrap()),
             source: Some(BusEventSource { orbital: Some("Home".to_string()), r#trait: Some("Fetcher".to_string()), ..Default::default() }),

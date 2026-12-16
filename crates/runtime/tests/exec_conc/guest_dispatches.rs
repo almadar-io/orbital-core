@@ -3,6 +3,7 @@
 //! mailbox and the opener's turn waits on the reply, compensated; a guest that calls back into its opener runs where it
 //! is, counted, since the opener's turn would wait holding what the call back needs.
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;

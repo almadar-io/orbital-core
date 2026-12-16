@@ -212,10 +212,12 @@
           "event": "NOTE_ADDED",
           "payload": {
             "id": "n9"
-          }
+          },
+          "external": true
         },
         {
-          "event": "TICK"
+          "event": "TICK",
+          "external": true
         }
       ]
     },
@@ -388,10 +390,12 @@
             "event": "A",
             "payload": {
               "n": 1
-            }
+            },
+            "external": true
           },
           {
-            "event": "B"
+            "event": "B",
+            "external": true
           }
         ]
       },
@@ -402,10 +406,61 @@
             "event": "A",
             "payload": {
               "n": 1
+            },
+            "external": true
+          },
+          {
+            "event": "B",
+            "external": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "an emit carries external: true only when its trait declares it external; a tool answer reads only those (G-ORBITAL-CORE-290)",
+      "response": {
+        "success": true,
+        "transitioned": true,
+        "states": {},
+        "emittedEvents": [
+          {
+            "event": "ROWS_READ",
+            "payload": {
+              "rows": [
+                {
+                  "memberId": "m2"
+                }
+              ]
             }
           },
           {
-            "event": "B"
+            "event": "ANSWERED",
+            "payload": {
+              "n": 1
+            },
+            "external": true
+          }
+        ]
+      },
+      "outcome": {
+        "ok": true,
+        "emitted": [
+          {
+            "event": "ROWS_READ",
+            "payload": {
+              "rows": [
+                {
+                  "memberId": "m2"
+                }
+              ]
+            }
+          },
+          {
+            "event": "ANSWERED",
+            "payload": {
+              "n": 1
+            },
+            "external": true
           }
         ]
       }
@@ -1539,10 +1594,12 @@
               "event": "NOTE_ADDED",
               "payload": {
                 "id": "n9"
-              }
+              },
+              "external": true
             },
             {
-              "event": "TICK"
+              "event": "TICK",
+              "external": true
             }
           ]
         }
@@ -1572,10 +1629,12 @@
               "event": "NOTE_ADDED",
               "payload": {
                 "id": "n9"
-              }
+              },
+              "external": true
             },
             {
-              "event": "TICK"
+              "event": "TICK",
+              "external": true
             }
           ]
         }
@@ -1605,10 +1664,12 @@
               "event": "NOTE_ADDED",
               "payload": {
                 "id": "n9"
-              }
+              },
+              "external": true
             },
             {
-              "event": "TICK"
+              "event": "TICK",
+              "external": true
             }
           ]
         }
@@ -1636,10 +1697,12 @@
               "event": "NOTE_ADDED",
               "payload": {
                 "id": "n9"
-              }
+              },
+              "external": true
             },
             {
-              "event": "TICK"
+              "event": "TICK",
+              "external": true
             }
           ]
         }

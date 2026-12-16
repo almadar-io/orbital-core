@@ -2,6 +2,7 @@
 //! another thread must never see that state rewound to the one the step left while the step is replayed (Erlang: a
 //! process's state is seen only after it handled a message). Order is decided by a controlled schedule, never by time.
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;

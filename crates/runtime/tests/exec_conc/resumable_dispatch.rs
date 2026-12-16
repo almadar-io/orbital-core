@@ -3,6 +3,7 @@
 // the correctness scenarios of persist_success_emit, client_fetch_success_emit, same_trait_cascade,
 // dispatch_roots, cross_trait_dispatch and completion_events.
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::{from_json_str, from_json_value};
 use orbital_core_runtime::effects::{
     LifecycleEvent, MountSeed, ServiceHandler, SubstrateFailure, SubstrateHandler,

@@ -336,7 +336,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// Process an event for a specific entity.
-    pub fn process_event(
+    pub(crate) fn process_event(
         &self,
         trait_name: &str,
         entity_id: Option<&str>,

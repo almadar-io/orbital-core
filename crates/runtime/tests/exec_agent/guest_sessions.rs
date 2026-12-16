@@ -1,6 +1,7 @@
 // EXEC-CONC-7 guest sessions: `program/open` runs a program value as a guest kernel the opener's kernel keeps, with
 // its own rows; `program/dispatch` and `program/inputs` reach it by its handle; `program/close` ends it.
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::{from_json_str, from_json_value};
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::schema::types::OrbitalSchema;

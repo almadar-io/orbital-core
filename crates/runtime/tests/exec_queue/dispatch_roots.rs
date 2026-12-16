@@ -1,5 +1,6 @@
 // Runtime Spec Clauses 3.3 + 5.5 on the Rust kernel. Twin of `almadar-runtime/test/dispatch-roots.test.ts`.
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::effect_types::Effect;
 use orbital_core_runtime::kernel::RuntimeKernel;

@@ -20,6 +20,8 @@ pub mod num_width;
 pub mod intern;
 #[path = "program/def_refs.rs"]
 pub mod def_refs;
+#[path = "program/serde_walk.rs"]
+pub mod serde_walk;
 #[path = "program/value_serialize.rs"]
 pub mod value_serialize;
 #[path = "program/value_deserialize.rs"]

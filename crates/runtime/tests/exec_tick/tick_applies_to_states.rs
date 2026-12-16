@@ -1,5 +1,6 @@
 // `appliesTo` lists the trait states a tick runs in (G-ORB-181); an absent or empty list runs it in every state.
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use {orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::value::Value};

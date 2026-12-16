@@ -2,6 +2,7 @@
 //! and instance tables. Two owners' dispatches run in parallel, and what each commits is the one state every kernel of
 //! the program reads.
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_runtime::kernel::schedule::Schedule;

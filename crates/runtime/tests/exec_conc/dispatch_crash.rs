@@ -3,6 +3,7 @@
 //! host-supplied callbacks the kernel calls inside a dispatch: the service handler, the dispatch clock and the dispatch
 //! observer.
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::{from_json_value, value_to_json};
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;

@@ -1,6 +1,7 @@
 // G-CROSS-973: a client trait whose arm for an event leaves for `loading` on a delegated fetch and returns on the fetch's
 // own answer takes the same event again, each time.
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;

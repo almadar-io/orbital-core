@@ -3,6 +3,7 @@
 //! for an event leg to replay under (owner ruling 2026-10-12, drift D-1). Server-owned data in a
 //! browser-run tick is an `orb validate` error (`ORB_T_CLIENT_TICK_SERVER_EFFECT`).
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_runtime::effects::RunTick;
 use {orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache}, orbital_core_runtime::config::KernelConfig, orbital_core_runtime::kernel::{RuntimeKernel, TickDispatch}};

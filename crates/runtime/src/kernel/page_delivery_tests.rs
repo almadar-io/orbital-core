@@ -76,7 +76,7 @@ fn browser_kernel() -> Arc<RuntimeKernel> {
 }
 
 fn ping() -> EmittedEvent {
-    EmittedEvent {
+    EmittedEvent { external: None,
         event: "PING".to_string(),
         payload: Some(Value::Null),
         source: Some(BusEventSource {

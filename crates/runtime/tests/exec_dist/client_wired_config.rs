@@ -2,6 +2,7 @@
 // and a wired expression is evaluated with that trait's config and the composing payload, never another trait's
 // same-named knob nor left unevaluated (G-CROSS-1093).
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::{config::KernelConfig, effects::executor::EffectDelegate, kernel::RuntimeKernel, ServerLegCollector};

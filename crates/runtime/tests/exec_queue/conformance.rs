@@ -1,6 +1,7 @@
 //! EXEC-QUEUE conformance: who hears an emit, and what a listener's guard reads.
 
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::value::Value;
 use serde_json::{json, Value as Json};
@@ -137,7 +138,7 @@ fn sink_runs_in_fold(first: Json, second: Json) -> usize {
     use orbital_core_runtime::effects::response::EventResponse;
     use std::collections::HashSet;
     let kernel = TestKernel::client().build(diamond_with_sink(json!({}), json!({}), Some("client")));
-    let done = |who: &str, payload: Json| EmittedEvent {
+    let done = |who: &str, payload: Json| EmittedEvent { external: None,
         event: "DONE".to_string(),
         payload: Some(from_json_value::<Value>(&payload).unwrap()),
         source: Some(BusEventSource {

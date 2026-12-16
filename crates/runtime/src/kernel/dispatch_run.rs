@@ -308,6 +308,7 @@ pub enum InboundStart {
 
 impl RuntimeKernel {
 
+    #[cfg(any(test, feature = "test-support"))]
     fn envelope_down(envelope: &Envelope, error: &KernelError) -> EnvelopeVerdict {
         tracing::error!(
             target: orbital_core_base::logging::ns::RUNTIME_KERNEL,
@@ -391,15 +392,17 @@ impl EnvelopeReply {
 }
 
 impl crate::kernel::Turn<'_> {
+    #[cfg(any(test, feature = "test-support"))]
     /// Run an inbound [`Envelope`] as a fresh dispatch of `envelope.event` with `envelope.payload` at its target,
     /// carrying the envelope's hop and causal id so the emits it makes continue the chain (EXEC-QUEUE-9). The
     /// verdict is `Accepted` once the dispatch has run, `Duplicate` for an id already accepted from the sender,
     /// `Rejected` for `hop-cap`, `unknown-instance`, or `down` when the dispatch itself failed.
-    pub fn dispatch_envelope(&self, envelope: Envelope) -> EnvelopeVerdict {
+    pub(crate) fn dispatch_envelope(&self, envelope: Envelope) -> EnvelopeVerdict {
         self.contain_dispatch(|| Ok::<_, KernelError>(self.dispatch_envelope_uncontained(&envelope)))
             .unwrap_or_else(|error| RuntimeKernel::envelope_down(&envelope, &error))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn dispatch_envelope_uncontained(&self, envelope: &Envelope) -> EnvelopeVerdict {
         let early: Arc<std::sync::Mutex<Option<EnvelopeVerdict>>> = Arc::default();
         let admission = Admission::default();
@@ -494,9 +497,10 @@ impl crate::kernel::Turn<'_> {
         self.listen_guard_passes(&guard, target, crate::process_result::RUNTIME_SINGLETON, &listen.payload, &from, self.stamp_now(), &viewer, &crate::kernel::DispatchView::default())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     /// [`Self::dispatch_envelope`] as a resumable dispatch: the host answers the dispatch's asks, and `Accepted`
     /// is its `Progress::Done`.
-    pub fn start_dispatch_envelope(&self, envelope: Envelope) -> InboundStart {
+    pub(crate) fn start_dispatch_envelope(&self, envelope: Envelope) -> InboundStart {
         if let Err(error) = self.program_turn().admit_entry() {
             return InboundStart::Admitted(Box::new(Err(error.into())));
         }

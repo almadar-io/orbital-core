@@ -1,0 +1,22 @@
+error[E0624]: method `dispatch` is private
+ --> tests/compile_fail/cases/step_run_outside_the_scheduler.rs
+  |
+  |       let _ = kernel.program_turn().dispatch("Trait", None, "GO", Value::Null);
+  |                                     ^^^^^^^^ private method
+  |
+ ::: src/kernel/dispatch_run/entry.rs
+  |
+  | /     pub(crate) fn dispatch(
+  | |         &self,
+  | |         trait_name: &str,
+  | |         entity_id: Option<&str>,
+  | |         event_name: &str,
+  | |         payload: Value,
+  | |     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
+  | |_______________________________________________________________- private method defined here
+  |
+  = help: items from traits can only be used if the trait is in scope
+help: trait `TurnSteps` which provides `dispatch` is implemented but not in scope; perhaps you want to import it
+  |
+3 + use orbital_core_runtime::kernel::TurnSteps;
+  |

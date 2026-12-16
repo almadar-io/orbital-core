@@ -43,7 +43,7 @@ fn kernel() -> EmbeddedKernel {
 fn loaded(dispatched: Option<bool>) -> EventResponse {
     EventResponse {
         success: true,
-        emitted_events: vec![EmittedEvent {
+        emitted_events: vec![EmittedEvent { external: None,
             event: "LOADED".to_string(),
             payload: None,
             source: Some(BusEventSource {
@@ -153,7 +153,7 @@ fn self_handling_kernel() -> EmbeddedKernel {
 }
 
 fn progress() -> EmittedEvent {
-    EmittedEvent {
+    EmittedEvent { external: None,
         event: "PROGRESS".to_string(),
         payload: None,
         source: Some(BusEventSource { orbital: Some("O".to_string()), r#trait: Some("Maker".to_string()), ..Default::default() }),
@@ -200,7 +200,7 @@ fn self_listening_kernel() -> EmbeddedKernel {
 }
 
 fn caller_progress() -> EmittedEvent {
-    EmittedEvent {
+    EmittedEvent { external: None,
         event: "PROGRESS".to_string(),
         payload: None,
         source: Some(BusEventSource { orbital: Some("O".to_string()), r#trait: Some("Caller".to_string()), ..Default::default() }),

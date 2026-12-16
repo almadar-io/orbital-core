@@ -3,6 +3,7 @@
 // has since moved on would otherwise take the event again. JS twin: `runTraitCascade` + the worklist in
 // `evaluateOrbitalEvent`, `task-comments-scoped-and-nested.test.ts`.
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use {orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache}, orbital_core_runtime::kernel::RuntimeKernel};
 use {orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::effect_types::RuntimeEnvironment, orbital_core_base::value::Value};

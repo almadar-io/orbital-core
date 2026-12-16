@@ -1120,7 +1120,7 @@ fn added_answer() -> EventResponse {
     EventResponse {
         success: true,
         transitioned: true,
-        emitted_events: vec![EmittedEvent {
+        emitted_events: vec![EmittedEvent { external: None,
             event: "ADDED".to_string(),
             payload: None,
             source: Some(BusEventSource {
@@ -1255,8 +1255,8 @@ fn a_settled_answer_carries_the_servers_own_renders_and_undelivered_emits() {
         success: true,
         client_effects_by_trait: Some(vec![render]),
         emitted_events: vec![
-            EmittedEvent { event: "CREATED".to_string(), payload: None, source: Some(BusEventSource::from_trait("Persistor")) },
-            EmittedEvent { event: "SERVER_ONLY".to_string(), payload: None, source: Some(BusEventSource::from_trait("Persistor")) },
+            EmittedEvent { external: None, event: "CREATED".to_string(), payload: None, source: Some(BusEventSource::from_trait("Persistor")) },
+            EmittedEvent { external: None, event: "SERVER_ONLY".to_string(), payload: None, source: Some(BusEventSource::from_trait("Persistor")) },
         ],
         ..Default::default()
     };
@@ -1778,7 +1778,7 @@ fn pushed_part(offset: f64) -> crate::client::http::PushedDispatch {
         },
         response: EventResponse {
             success: true,
-            emitted_events: vec![EmittedEvent {
+            emitted_events: vec![EmittedEvent { external: None,
                 event: "PART".into(),
                 payload: Some(payload),
                 source: Some(BusEventSource { orbital: Some("LivePage".into()), r#trait: Some("Vault".into()), dispatched: Some(true), ..Default::default() }),
@@ -4117,7 +4117,7 @@ fn a_server_emit_heard_by_a_client_trait_paints_in_the_same_settle() {
     use orbital_core_base::bus_event::{BusEventSource, EmittedEvent};
     let answer = EventResponse {
         success: true,
-        emitted_events: vec![EmittedEvent {
+        emitted_events: vec![EmittedEvent { external: None,
             event: "PAINTS".to_string(),
             payload: None,
             source: Some(BusEventSource { r#trait: Some("Session".to_string()), orbital: Some("Main".to_string()), ..Default::default() }),
@@ -4145,7 +4145,7 @@ fn a_server_emit_heard_by_a_client_trait_paints_in_the_ports_fold_for_that_dispa
     let outs = answered_by(&port, || {
         as_http(Ok(EventResponse {
             success: true,
-            emitted_events: vec![EmittedEvent {
+            emitted_events: vec![EmittedEvent { external: None,
                 event: "PAINTS".to_string(),
                 payload: None,
                 source: Some(BusEventSource { r#trait: Some("Session".to_string()), orbital: Some("Main".to_string()), ..Default::default() }),
@@ -4170,7 +4170,7 @@ fn a_server_emit_in_a_mount_answer_paints_the_client_listener_in_that_mount() {
     let outs = answered_by(&port, || {
         as_http(Ok(EventResponse {
             success: true,
-            emitted_events: vec![EmittedEvent {
+            emitted_events: vec![EmittedEvent { external: None,
                 event: "PAINTS".to_string(),
                 payload: None,
                 source: Some(BusEventSource { r#trait: Some("Session".to_string()), orbital: Some("Main".to_string()), ..Default::default() }),
@@ -4258,7 +4258,7 @@ fn a_live_frames_own_fold_is_handed_out_before_the_folds_of_the_legs_it_owed() {
     let outs = answered_by(&port, || {
         as_http(Ok(EventResponse {
             success: true,
-            emitted_events: vec![EmittedEvent {
+            emitted_events: vec![EmittedEvent { external: None,
                 event: "PAINTS".to_string(),
                 payload: None,
                 source: Some(BusEventSource { r#trait: Some("Session".to_string()), orbital: Some("Main".to_string()), ..Default::default() }),

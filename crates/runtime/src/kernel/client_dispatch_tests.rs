@@ -849,7 +849,7 @@ fn repeated_emit_schema() -> OrbitalSchema {
 fn show_emitted(id: &str) -> EmittedEvent {
     let mut payload = ValueMap::default();
     payload.insert("id".into(), Value::string(id));
-    EmittedEvent {
+    EmittedEvent { external: None,
         event: "SHOW".to_string(),
         payload: Some(Value::object(payload)),
         source: Some(BusEventSource { orbital: Some("Main".to_string()), ..BusEventSource::from_trait("Emitter") }),
@@ -885,7 +885,7 @@ fn apply_server_response_dedupes_locally_delivered_echo() {
         success: true,
         transitioned: true,
         states: HashMap::new(),
-        emitted_events: vec![EmittedEvent {
+        emitted_events: vec![EmittedEvent { external: None,
             event: "PING".to_string(),
             payload: None,
             source: Some(BusEventSource {
@@ -994,7 +994,7 @@ fn kernel_concurrent_dispatch_and_apply_no_deadlock() {
         for _ in 0..200 {
             let response = EventResponse {
                 success: true,
-                emitted_events: vec![EmittedEvent {
+                emitted_events: vec![EmittedEvent { external: None,
                     event: "PING".to_string(),
                     payload: None,
                     source: Some(BusEventSource::from_trait("Emitter")),

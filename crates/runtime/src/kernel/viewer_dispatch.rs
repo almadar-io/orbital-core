@@ -14,6 +14,42 @@ pub(crate) use super::viewer_scope::RunContext;
 /// What starts a dispatch: everything it reads is its own, so any thread may run it.
 pub type DispatchStart = Box<dyn for<'k> FnOnce(&super::Turn<'k>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send>;
 
+/// The start of `event` delivered to `trait_name` (on `row`), as the viewer `viewer` when one is named: what a host posts
+/// through [`super::Turn::post_dispatch`] to run a step, never running it itself (G-ORBITAL-CORE-379).
+pub fn event_start(
+    trait_name: String,
+    row: Option<String>,
+    event: String,
+    payload: orbital_core_base::value::Value,
+    delivery: Option<crate::effects::response::DeliveryRecord>,
+    log: Option<crate::effects::response::DispatchLog>,
+    viewer: Option<super::HostViewer>,
+) -> DispatchStart {
+    Box::new(move |turn| {
+        let _as_viewer = viewer.as_ref().map(|viewer| turn.enter_host_viewer(viewer));
+        turn.start_dispatch(&trait_name, row.as_deref(), &event, payload, delivery.as_ref(), log.as_ref())
+    })
+}
+
+/// The start of `event` delivered to each of `traits` (on `row`) as one dispatch: what a host posts for a mount's
+/// lifecycle or a broadcast to the traits a page places (G-ORBITAL-CORE-379).
+pub fn each_event_start(traits: Vec<String>, row: Option<String>, event: String, payload: orbital_core_base::value::Value) -> DispatchStart {
+    Box::new(move |turn| turn.start_dispatch_each(&traits, row.as_deref(), &event, payload, None, None))
+}
+
+/// The start of one isolated step of `trait_name` on `row` (`kernel/step`, EXEC-METAL-7): `event` with `payload`, or the
+/// tick `tick`, with `frame` set up first when given. What a guest's host posts for a step (G-ORBITAL-CORE-379).
+pub fn isolated_step_start(
+    trait_name: String,
+    row: Option<String>,
+    event: String,
+    payload: orbital_core_base::value::Value,
+    tick: Option<String>,
+    frame: Option<super::guest_hosting::IsolatedFrame>,
+) -> DispatchStart {
+    Box::new(move |turn| turn.start_isolated_step(&trait_name, row.as_deref(), &event, payload, tick.as_deref(), frame))
+}
+
 /// A dispatch a host begins for a viewer, as a message carries it.
 pub struct ViewerDispatch {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]

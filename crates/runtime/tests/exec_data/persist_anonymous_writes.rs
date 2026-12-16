@@ -2,6 +2,7 @@
 //! `@<op> anyone` opens; a predicate it happens to satisfy (`sender = @user.id` with sender "anonymous"), `none` or no
 //! directive refuses it (G-CROSS-925). Program-session steps and programs with no identity entity are unchanged.
 
+use orbital_core_runtime::kernel::TurnSteps;
 use crate::support::identity;
 use orbital_core_base::bus_event::ServerEffectCode;
 use orbital_core_base::effect_types::{Effect, EffectOutcome, EffectResult, RuntimeEnvironment};

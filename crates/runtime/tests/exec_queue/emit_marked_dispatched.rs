@@ -1,5 +1,6 @@
 // An emit the dispatch itself consumed (its own arm for it, or a listener target) leaves marked `source.dispatched: true`, so a client fold does not run it again (G-ORB-275; twin of `TraitCascade` / `evaluateOrbitalEvent`).
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use {orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache}, orbital_core_runtime::kernel::RuntimeKernel};
 use {orbital_core_runtime::effects::response::EventResponse, orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::effect_types::RuntimeEnvironment, orbital_core_base::value::Value};
@@ -126,4 +127,25 @@ fn a_quoted_emit_payload_is_carried_as_data_on_both_roles() {
         assert!(failures.is_empty(), "{env:?}: {failures:?}");
         assert_eq!(payload.unwrap()["result"]["guard"][0], "array/some", "{env:?}");
     }
+}
+
+/// G-ORBITAL-CORE-290: an emit is marked `external` exactly when its trait declares it `-> external`, so a
+/// tool loop answers the model only the trait's outputs; control: an emit the trait does not declare external stays unmarked.
+#[test]
+fn g_orbital_core_290_an_emit_is_marked_external_only_when_its_trait_declares_it_external() {
+    let mut src = source(json!([
+        { "from": "idle", "to": "loading", "event": "GO", "effects": [["emit", "ROWS_READ", {}], ["emit", "LOADED", {}]] }
+    ]));
+    src["emits"] = json!([{ "event": "LOADED", "scope": "external" }, { "event": "ROWS_READ", "scope": "internal" }]);
+    let schema: OrbitalSchema =
+        from_json_value(&json!({ "name": "App", "typeContractVersion": 1, "orbitals": [orbital("Src", json!([src]))] })).unwrap();
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+    k.register_schema(schema).unwrap();
+    let outcomes = k.program_turn().dispatch("Source", None, "GO", Value::Null).unwrap();
+    let response = EventResponse::from_process_results(&outcomes, "Source", "GO");
+    let mark = |name: &str| response.emitted_events.iter().find(|e| e.event == name).expect(name).external;
+    assert_eq!(mark("LOADED"), Some(true));
+    assert_eq!(mark("ROWS_READ"), None, "control: an internal emit stays unmarked");
+    let answered = orbital_core_runtime::agent_ports::dispatch_outcome(&response);
+    assert_eq!(serde_json::to_value(&answered).unwrap()["emitted"], json!([{ "event": "ROWS_READ", "payload": {} }, { "event": "LOADED", "payload": {}, "external": true }]));
 }

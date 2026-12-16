@@ -1,5 +1,6 @@
 // EXEC-TICK-8: a tick with `afterEntryMs` runs only once its row has been in its state that long (a state's `for Ns`).
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_runtime::config::KernelConfig;
 use orbital_core_runtime::kernel::RuntimeKernel;

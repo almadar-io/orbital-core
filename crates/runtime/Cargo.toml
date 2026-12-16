@@ -79,7 +79,7 @@ tempfile = "3.10"
 trybuild = "1.0"
 syn = { version = "2", features = ["full"] }
 quote = "1"
-orbital-core = { path = "../..", features = ["native"] }
+orbital-core = { path = "../..", features = ["native", "test-support"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "0.3"

@@ -573,7 +573,7 @@ mod tests {
         let mut payload = orbital_core_base::value::ValueMap::default();
         payload.insert("program".into(), Value::array(vec![record; 400]));
         let response = EventResponse {
-            emitted_events: vec![orbital_core_base::bus_event::EmittedEvent {
+            emitted_events: vec![orbital_core_base::bus_event::EmittedEvent { external: None,
                 event: "GUEST_CLIENT".to_string(),
                 payload: Some(Value::object(payload)),
                 source: Some(orbital_core_base::bus_event::BusEventSource::from_trait("GuestSession")),

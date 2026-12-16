@@ -2,6 +2,7 @@
 //! (`tests/baked/pushdown/*.json`, mirrored from `tests/baked/pushdown`), the sexpr
 //! compiler against the interpreter, and the kernel's tiers (pushed / compiled / interpreted) and writes.
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::{from_json_str, from_json_value};
 use orbital_core_eval::evaluator::BindingContext;
 use orbital_core_runtime::entity_access::apply_read_access;

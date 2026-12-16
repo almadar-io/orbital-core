@@ -38,19 +38,7 @@ impl RuntimeKernel {
         }
     }
 
-    /// Deliver a request to its handler as a resumable dispatch: a handler that asks the host for I/O
-    /// returns [`Progress::Await`], as any dispatch does. `credential` is [`Self::inbound_credential`].
-    pub fn start_inbound<'a>(
-        &self,
-        route: &InboundRoute,
-        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
-        raw_body: &str,
-        credential: Option<&str>,
-    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.program_turn().start_inbound(route, headers, raw_body, credential)
-    }
-
-    /// [`Self::start_inbound`] run straight through, for a blocking host: the delivery's whole answer.
+    /// A delivery run straight through, for a blocking host: the delivery's whole answer.
     pub fn deliver_inbound<'a>(
         &self,
         name: &str,
@@ -212,9 +200,9 @@ impl RuntimeKernel {
 }
 
 impl crate::kernel::Turn<'_> {
-    /// [`RuntimeKernel::start_inbound`] begun on this turn, so the delivery runs in the delivery chain this turn steps in
+    /// Deliver a request to its handler as a resumable dispatch begun on this turn, so the delivery runs in the delivery chain this turn steps in
     /// (EXEC-INBOUND-1).
-    pub fn start_inbound<'a>(
+    pub(crate) fn start_inbound<'a>(
         &self,
         route: &InboundRoute,
         headers: impl IntoIterator<Item = (&'a str, &'a str)>,
@@ -224,9 +212,9 @@ impl crate::kernel::Turn<'_> {
         self.start_dispatch_program(&route.trait_name, &route.event, inbound_payload(route, headers, raw_body, credential))
     }
 
-    /// [`RuntimeKernel::start_inbound`] for a delivery its session's own process runs ([`RuntimeKernel::inbound_session`]):
+    /// [`Self::start_inbound`] for a delivery its session's own process runs ([`RuntimeKernel::inbound_session`]):
     /// dispatched as that session's viewer dispatches to the handler, so `@user` is the identity bound to the session (EXEC-FIELD-3).
-    pub fn start_inbound_in_session<'a>(
+    pub(crate) fn start_inbound_in_session<'a>(
         &self,
         route: &InboundRoute,
         headers: impl IntoIterator<Item = (&'a str, &'a str)>,
@@ -236,10 +224,10 @@ impl crate::kernel::Turn<'_> {
         self.start_dispatch(&route.trait_name, None, &route.event, inbound_payload(route, headers, raw_body, credential), None, None)
     }
 
-    /// [`RuntimeKernel::start_inbound`] for a delivery that names the session it works for: the program's message, as
+    /// [`Self::start_inbound`] for a delivery that names the session it works for: the program's message, as
     /// every inbound delivery is, working for that session's viewer, so `@user` is the identity bound to the session
     /// (EXEC-FIELD-3) in the handler and in every boot trait it reaches (EXEC-DIST-9). This turn is the program's.
-    pub fn start_inbound_as_session<'a>(
+    pub(crate) fn start_inbound_as_session<'a>(
         &self,
         session: &str,
         route: &InboundRoute,
@@ -1025,4 +1013,27 @@ mod tests {
             Some(200)
         );
     }
+}
+
+/// The start of the delivery `route` with `headers` and `raw_body`, for a host to post through the scheduler's door and
+/// never run itself (G-ORBITAL-CORE-379): naming `as_session`, it runs in that session's process when its handler runs per
+/// session, else as the program's message working for that session's viewer ([`RuntimeKernel::inbound_session`]).
+pub fn inbound_start(
+    kernel: Arc<RuntimeKernel>,
+    route: InboundRoute,
+    headers: Vec<(String, String)>,
+    raw_body: String,
+    credential: Option<String>,
+    as_session: Option<String>,
+) -> super::viewer_dispatch::DispatchStart {
+    Box::new(move |turn| {
+        let headers = headers.iter().map(|(name, value)| (name.as_str(), value.as_str()));
+        match as_session.as_deref() {
+            Some(session) if kernel.inbound_session(&route, Some(session)).is_some() => {
+                turn.start_inbound_in_session(&route, headers, &raw_body, credential.as_deref())
+            }
+            Some(session) => turn.start_inbound_as_session(session, &route, headers, &raw_body, credential.as_deref()),
+            None => turn.start_inbound(&route, headers, &raw_body, credential.as_deref()),
+        }
+    })
 }

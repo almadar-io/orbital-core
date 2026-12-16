@@ -271,7 +271,7 @@ fn arithmetic_stays_int_only_when_every_operand_is_int() {
     assert!(is_int(&int(serde_json::json!(["-", "@a", "@b"])), 5));
     assert!(is_int(&int(serde_json::json!(["-", "@a"])), -7));
     assert!(is_int(&int(serde_json::json!(["%", "@a", "@b"])), 1));
-    assert!(is_number(&int(serde_json::json!(["+", 1, 2])), 3.0));
+    assert!(is_int(&int(serde_json::json!(["+", 1, 2])), 3), "a whole-number literal is an int (P-074)");
 }
 
 #[test]
@@ -312,8 +312,9 @@ fn control_int_results_at_the_limit_and_float_operands_avoid_the_overflow_error(
     assert!(is_int(&int(serde_json::json!(["+", "@max", "@zero"])), i64::MAX));
     assert!(is_int(&int(serde_json::json!(["-", "@min", "@zero"])), i64::MIN));
     assert!(is_int(&int(serde_json::json!(["*", "@max", "@one"])), i64::MAX));
-    assert!(is_number(&int(serde_json::json!(["+", "@max", 1])), 9223372036854775808.0));
-    assert!(is_number(&int(serde_json::json!(["*", "@max", 2])), 18446744073709551616.0));
+    assert!(is_number(&int(serde_json::json!(["+", "@max", 0.5])), i64::MAX as f64 + 0.5));
+    assert!(is_number(&int(serde_json::json!(["*", "@max", 2.5])), i64::MAX as f64 * 2.5));
+    assert!(eval_ints(serde_json::json!(["+", "@max", 1]), &ints).is_err(), "an int literal keeps the sum int, so it overflows");
 }
 
 #[test]

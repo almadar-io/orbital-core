@@ -1,5 +1,6 @@
 // A client kernel whose seed delegated a `fetch` to the server must leave `loading` once the server's response (carrying the fetch's success emit) is applied.
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use {orbital_core_base::bus_event::{BusEventSource, EmittedEvent}, orbital_core_runtime::effects::{EffectDelegate, EventResponse}};
 use {orbital_core_runtime::kernel::{already_delivered_from, RuntimeKernel}, orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache}, orbital_core_runtime::config::KernelConfig};
@@ -122,7 +123,7 @@ fn generated_server_answer(dispatched: bool) -> EventResponse {
         } else {
             HashMap::from([("Browse".to_string(), "loading".to_string())])
         },
-        emitted_events: vec![EmittedEvent {
+        emitted_events: vec![EmittedEvent { external: None,
             event: "Loaded".to_string(),
             payload: Some(
                 from_json_value(&json!({ "data": [{ "id": "i-1" }], "totalCount": 1 }))
@@ -183,7 +184,7 @@ fn edge_the_echo_of_the_delivered_init_is_skipped_but_the_emit_is_not() {
     let mut r = generated_server_answer(false);
     r.emitted_events.insert(
         0,
-        EmittedEvent {
+        EmittedEvent { external: None,
             event: "INIT".to_string(),
             payload: None,
             source: Some(BusEventSource::from_trait("Browse")),

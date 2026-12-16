@@ -1,6 +1,7 @@
 //! EXEC-CONC conformance: what the straight-through dispatch may answer in place.
 
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::{from_json_str, from_json_value};
 use orbital_core_base::value::Value;
 use serde_json::json;
@@ -455,7 +456,7 @@ mod client_fold_order {
         EventResponse {
             success: true,
             transitioned: true,
-            emitted_events: vec![EmittedEvent {
+            emitted_events: vec![EmittedEvent { external: None,
                 event: "ADDED".to_string(),
                 payload: None,
                 source: Some(BusEventSource { r#trait: Some("InvoiceList".to_string()), ..Default::default() }),

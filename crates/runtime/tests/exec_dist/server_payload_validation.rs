@@ -3,6 +3,7 @@
 // JS twin: `PayloadValidator.validateEventPayload` + `evaluateOrbitalEvent` step 3
 // (`payload-validation-scope.test.ts`, `payload-validation-container.test.ts`).
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
 use orbital_core_runtime::resumable::{IoAnswer, IoReply, IoRequest};

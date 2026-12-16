@@ -29,7 +29,7 @@ fn kernel() -> Arc<RuntimeKernel> {
 }
 
 fn emitted(emitter: &str) -> EmittedEvent {
-    EmittedEvent { event: format!("{emitter}_SAID"), payload: None, source: Some(BusEventSource { r#trait: Some(emitter.to_string()), ..Default::default() }) }
+    EmittedEvent { external: None, event: format!("{emitter}_SAID"), payload: None, source: Some(BusEventSource { r#trait: Some(emitter.to_string()), ..Default::default() }) }
 }
 
 fn response() -> EventResponse {

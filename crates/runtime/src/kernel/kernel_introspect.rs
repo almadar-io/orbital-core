@@ -210,11 +210,10 @@ impl KernelIntrospect for StepKernel {
             Err(failure) => return Ok(refused_step(request, failure)),
         };
         let Some(io) = self.asking.as_ref().filter(|_| prepared.hosted) else {
-            return Ok((prepared.run)().unwrap_or_else(|failure| refused_step(request, failure)));
+            return Ok(prepared.now().unwrap_or_else(|failure| refused_step(request, failure)));
         };
-        let run = prepared.run;
         let work = crate::resumable::GuestWorkOnce::of(Box::new(move || {
-            run().map_err(|failure| crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Invalid, failure))
+            prepared.now().map_err(|failure| crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Invalid, failure))
         }));
         Ok(match io.guest_work_at("kernel/step", work, vec![guest.clone(), request.clone()], None, None) {
             Ok(answer) => answer.unwrap_or(Value::Null),
@@ -386,7 +385,8 @@ impl StepKernel {
         let host = step_host;
         let in_leg_host = host.clone();
         let held = held_run.clone();
-        let run = move || {
+        let later = committing && !stepping_self && host.is_none();
+        let run = move |done: Option<StepDone>| -> Option<Result<Value, String>> {
             // A step of "self" is the asking process's own work inside its own turn (EXEC-METAL-7): it runs on that turn,
             // never as a message to the mailbox the turn holds. A hosted guest's step is posted by its host as the
             // guest's message; any other kernel's step is that kernel's message.
@@ -421,19 +421,33 @@ impl StepKernel {
                 };
                 Ok(process.step_isolated(input))
             };
-            let sent = if posted_by_host { step(&kernel.program_turn()) } else { kernel.program_turn().run_entry(step) };
-            sent.map_err(|error| error.to_string()).and_then(|answer| answer)
+            let settled = |sent: Result<Result<Value, String>, KernelError>| sent.map_err(|error| error.to_string()).and_then(|answer| answer);
+            match done {
+                // A commit into a guest kernel is the guest's message, answered when it has run (G-ORBITAL-CORE-366).
+                Some(done) if !posted_by_host => {
+                    kernel.program_turn().run_entry_later(step, move |sent| done(settled(sent)));
+                    None
+                }
+                Some(done) => {
+                    done(settled(step(&kernel.program_turn())));
+                    None
+                }
+                None if posted_by_host => Some(settled(step(&kernel.program_turn()))),
+                None => Some(settled(kernel.program_turn().run_entry(step))),
+            }
         };
         let in_leg = request.leg.clone();
-        let run = move || {
-            match (in_leg_host, in_leg.as_deref(), held_run.as_deref()) {
-                (Some(host), Some(leg), Some(held)) => host.in_leg_run(leg, held, Box::new(run)),
-                (Some(host), Some(leg), None) => host.in_leg(leg, Box::new(run)),
-                _ => run(),
+        let unanswered = || Err("the step ended without an answer".to_string());
+        let run = move |done: Option<StepDone>| -> Option<Result<Value, String>> {
+            let tagged = move |answer: Result<Value, String>| answer.map_err(|error| format!("{op}: {error}"));
+            match (in_leg_host, in_leg.as_deref(), held_run.as_deref(), done) {
+                (Some(host), Some(leg), Some(held), done) => finish(tagged(host.in_leg_run(leg, held, Box::new(move || run(None).unwrap_or_else(unanswered)))), done),
+                (Some(host), Some(leg), None, done) => finish(tagged(host.in_leg(leg, Box::new(move || run(None).unwrap_or_else(unanswered)))), done),
+                (_, _, _, Some(done)) => run(Some(Box::new(move |answer| done(tagged(answer))))),
+                (_, _, _, None) => run(None).map(tagged),
             }
-            .map_err(|error| format!("{op}: {error}"))
         };
-        Ok(PreparedStep { guest: committing && !stepping_self, hosted: hosted_guest, run: Box::new(run) })
+        Ok(PreparedStep { guest: committing && !stepping_self, hosted: hosted_guest, later, run: Box::new(run) })
     }
 }
 
@@ -444,7 +458,35 @@ pub(super) struct PreparedStep {
     guest: bool,
     /// A step of a guest its host runs: its run waits on the host's reply.
     hosted: bool,
-    run: Box<dyn FnOnce() -> Result<Value, String> + Send>,
+    /// A commit into a guest kernel no host runs: it can answer through a callback, holding no thread (G-ORBITAL-CORE-366).
+    later: bool,
+    run: Box<dyn FnOnce(Option<StepDone>) -> Option<Result<Value, String>> + Send>,
+}
+
+/// Where a step that answers later is answered.
+type StepDone = Box<dyn FnOnce(Result<Value, String>) + Send>;
+
+/// An answer made in place, handed to `done` when the step was asked to answer later.
+fn finish(answer: Result<Value, String>, done: Option<StepDone>) -> Option<Result<Value, String>> {
+    match done {
+        Some(done) => {
+            done(answer);
+            None
+        }
+        None => Some(answer),
+    }
+}
+
+impl PreparedStep {
+    /// Run the step and wait for its answer.
+    fn now(self) -> Result<Value, String> {
+        (self.run)(None).unwrap_or_else(|| Err("the step ended without an answer".to_string()))
+    }
+
+    /// Start the step, answering through `done`.
+    fn start(self, done: StepDone) {
+        let _ = (self.run)(Some(done));
+    }
 }
 
 /// The kernel a step runs on, as the host of its own `kernel/step "self"`: each step runs isolated on it, committed,
@@ -1427,18 +1469,22 @@ impl crate::kernel::Turn<'_> {
                     Err(failure) => return Some(Err(OsError::new(OsErrorKind::Invalid, failure))),
                 };
                 // The answer goes under `step`: its own `key` (a keyed delivery's row) is not the call's key.
-                let run = prepared.run;
-                let answered = move || run().map(|step| record([("step", step)]));
+                let committed = |step: Value| record([("step", step)]);
                 // A commit into a guest is a host ask the asker parks on, never a run in its turn (EXEC-CONC-14): the guest
                 // may call back into the asker's process. Keyed and routed, its answer arrives as the call site's keyed
                 // route (G-ORBITAL-CORE-371).
                 if !prepared.guest {
-                    return Some(answered().map_err(|failure| OsError::new(OsErrorKind::Invalid, failure)));
+                    return Some(prepared.now().map(committed).map_err(|failure| OsError::new(OsErrorKind::Invalid, failure)));
                 }
                 let (key, site) = key.zip(self.step_io().routed_os_site()).map(|(key, site)| (Some(key.to_string()), Some(site))).unwrap_or_default();
-                let work = crate::resumable::GuestWorkOnce::of(Box::new(move || {
-                    answered().map_err(|failure| crate::agent_ports::guest_failure(OsErrorKind::Invalid, failure))
-                }));
+                let refused = |failure: String| crate::agent_ports::guest_failure(OsErrorKind::Invalid, failure);
+                let work = if prepared.later {
+                    crate::resumable::GuestWorkOnce::later(Box::new(move |done| {
+                        prepared.start(Box::new(move |answer| done(answer.map(committed).map_err(refused))));
+                    }))
+                } else {
+                    crate::resumable::GuestWorkOnce::of(Box::new(move || prepared.now().map(committed).map_err(refused)))
+                };
                 return Some(match self.step_io().guest_work_at("kernel/commit", work, args.to_vec(), key, site) {
                     Ok(answer) => Ok(answer.unwrap_or(Value::Null)),
                     Err(failure) => Err(OsError::new(OsErrorKind::Invalid, failure.message)),

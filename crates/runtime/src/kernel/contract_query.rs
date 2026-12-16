@@ -230,16 +230,15 @@ pub struct TraitSurface {
     pub paints_guest_views: bool,
 }
 
-/// Whether `value` (an effect as written) holds a `guest-view` node.
-fn holds_guest_view(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Object(node) => {
-            node.get("type").and_then(serde_json::Value::as_str) == Some("guest-view")
-                || node.values().any(holds_guest_view)
-        }
-        serde_json::Value::Array(items) => items.iter().any(holds_guest_view),
-        _ => false,
-    }
+/// Whether `value` (an effect) writes a `guest-view` node, read without writing it (G-ORBITAL-CORE-376).
+fn holds_guest_view<T: serde::Serialize + ?Sized>(value: &T) -> bool {
+    use orbital_core_base::serde_walk::{walk, Step};
+    let (mut typed, mut found) = (false, false);
+    walk(value, &mut |step| {
+        found |= typed && step == (Step::Str { at: None, text: "guest-view" });
+        typed = step == Step::Key("type");
+    });
+    found
 }
 
 /// What a host reads of the whole program: every registered trait in name order, and the browser-stored entities.
@@ -527,7 +526,7 @@ impl RuntimeKernel {
             paints_guest_views: machine
                 .transitions
                 .iter()
-                .any(|t| t.effects.iter().flatten().any(|effect| serde_json::to_value(effect).is_ok_and(|json| holds_guest_view(&json)))),
+                .any(|t| t.effects.iter().flatten().any(holds_guest_view)),
             events,
             emits,
             listens,

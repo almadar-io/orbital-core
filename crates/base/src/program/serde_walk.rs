@@ -1,0 +1,399 @@
+//! A program part read as the JSON it would write, without writing it (G-ORBITAL-CORE-376): the steps
+//! `serde_json::to_value` would build, in order, handed to a visitor one at a time, so a scan of a shared program
+//! allocates nothing per node.
+
+#[cfg(not(feature = "std"))]
+use std::prelude::v1::*;
+
+use serde::ser::{self, Serialize};
+
+/// One step of the JSON a value writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step<'a> {
+    /// A list or a record starts.
+    Open,
+    /// The list or record last opened ends.
+    Close,
+    /// A record's key; its value's steps follow.
+    Key(&'a str),
+    /// A string value: `at` is its position in the list that holds it, `None` when a record or nothing holds it.
+    Str { at: Option<usize>, text: &'a str },
+}
+
+/// Hand `value`'s steps to `visit` in the order its JSON writes them.
+pub fn walk<T: Serialize + ?Sized>(value: &T, visit: &mut dyn FnMut(Step<'_>)) {
+    let _ = value.serialize(Walker { visit, at: None });
+}
+
+/// Every string value `value` writes, in order (record keys excluded).
+pub fn strings<T: Serialize + ?Sized>(value: &T, visit: &mut dyn FnMut(&str)) {
+    walk(value, &mut |step| {
+        if let Step::Str { text, .. } = step {
+            visit(text);
+        }
+    });
+}
+
+/// Every list `value` writes whose first item is the string `head`, as the strings at its first `width` positions
+/// (`None` where the item is not a string), in the order the lists close.
+pub fn calls<T: Serialize + ?Sized>(value: &T, head: &str, width: usize, found: &mut dyn FnMut(&[Option<&str>])) {
+    struct Open {
+        hit: bool,
+        items: Vec<Option<String>>,
+    }
+    let mut stack: Vec<Open> = Vec::new();
+    walk(value, &mut |step| match step {
+        Step::Open => stack.push(Open { hit: false, items: Vec::new() }),
+        Step::Close => {
+            if let Some(open) = stack.pop().filter(|open| open.hit) {
+                let items: Vec<Option<&str>> = (0..width).map(|i| open.items.get(i).and_then(|item| item.as_deref())).collect();
+                found(&items);
+            }
+        }
+        Step::Str { at: Some(at), text } => {
+            if let Some(open) = stack.last_mut() {
+                if at == 0 {
+                    open.hit = text == head;
+                }
+                if open.hit && at < width {
+                    open.items.resize(at, None);
+                    open.items.push(Some(text.to_string()));
+                }
+            }
+        }
+        Step::Str { at: None, .. } | Step::Key(_) => {}
+    });
+}
+
+#[derive(Debug)]
+struct Never;
+
+impl core::fmt::Display for Never {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("walk failed")
+    }
+}
+
+impl std::error::Error for Never {}
+
+impl ser::Error for Never {
+    fn custom<T: core::fmt::Display>(_msg: T) -> Self {
+        Never
+    }
+}
+
+struct Walker<'a> {
+    visit: &'a mut dyn FnMut(Step<'_>),
+    at: Option<usize>,
+}
+
+/// A list or record being written: `next` counts a list's items.
+struct Nested<'a> {
+    visit: &'a mut dyn FnMut(Step<'_>),
+    next: usize,
+}
+
+impl Nested<'_> {
+    fn item<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Never> {
+        let at = self.next;
+        self.next += 1;
+        value.serialize(Walker { visit: &mut *self.visit, at: Some(at) })
+    }
+    fn field<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<(), Never> {
+        (self.visit)(Step::Key(key));
+        value.serialize(Walker { visit: &mut *self.visit, at: None })
+    }
+    fn close(self) -> Result<(), Never> {
+        (self.visit)(Step::Close);
+        Ok(())
+    }
+}
+
+impl<'a> Walker<'a> {
+    fn open(self) -> Nested<'a> {
+        (self.visit)(Step::Open);
+        Nested { visit: self.visit, next: 0 }
+    }
+    /// `{ variant: … }`, as serde_json writes an enum variant that holds data.
+    fn variant(self, variant: &str) -> Nested<'a> {
+        (self.visit)(Step::Open);
+        (self.visit)(Step::Key(variant));
+        Nested { visit: self.visit, next: 0 }
+    }
+    fn text(self, text: &str) -> Result<(), Never> {
+        (self.visit)(Step::Str { at: self.at, text });
+        Ok(())
+    }
+}
+
+/// A tuple or struct variant: the variant's own record closes after the inner list or record.
+struct InVariant<'a>(Nested<'a>);
+
+impl<'a> ser::Serializer for Walker<'a> {
+    type Ok = ();
+    type Error = Never;
+    type SerializeSeq = Nested<'a>;
+    type SerializeTuple = Nested<'a>;
+    type SerializeTupleStruct = Nested<'a>;
+    type SerializeTupleVariant = InVariant<'a>;
+    type SerializeMap = Nested<'a>;
+    type SerializeStruct = Nested<'a>;
+    type SerializeStructVariant = InVariant<'a>;
+
+    fn serialize_bool(self, _: bool) -> Result<(), Never> { Ok(()) }
+    fn serialize_i8(self, _: i8) -> Result<(), Never> { Ok(()) }
+    fn serialize_i16(self, _: i16) -> Result<(), Never> { Ok(()) }
+    fn serialize_i32(self, _: i32) -> Result<(), Never> { Ok(()) }
+    fn serialize_i64(self, _: i64) -> Result<(), Never> { Ok(()) }
+    fn serialize_u8(self, _: u8) -> Result<(), Never> { Ok(()) }
+    fn serialize_u16(self, _: u16) -> Result<(), Never> { Ok(()) }
+    fn serialize_u32(self, _: u32) -> Result<(), Never> { Ok(()) }
+    fn serialize_u64(self, _: u64) -> Result<(), Never> { Ok(()) }
+    fn serialize_f32(self, _: f32) -> Result<(), Never> { Ok(()) }
+    fn serialize_f64(self, _: f64) -> Result<(), Never> { Ok(()) }
+    fn serialize_char(self, v: char) -> Result<(), Never> {
+        let mut buf = [0u8; 4];
+        self.text(v.encode_utf8(&mut buf))
+    }
+    fn serialize_str(self, v: &str) -> Result<(), Never> {
+        self.text(v)
+    }
+    fn serialize_bytes(self, bytes: &[u8]) -> Result<(), Never> {
+        let mut list = self.open();
+        bytes.iter().try_for_each(|byte| list.item(byte))?;
+        list.close()
+    }
+    fn serialize_none(self) -> Result<(), Never> { Ok(()) }
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<(), Never> { value.serialize(self) }
+    fn serialize_unit(self) -> Result<(), Never> { Ok(()) }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), Never> { Ok(()) }
+    fn serialize_unit_variant(self, _: &'static str, _: u32, variant: &'static str) -> Result<(), Never> {
+        self.text(variant)
+    }
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(self, _: &'static str, value: &T) -> Result<(), Never> {
+        value.serialize(self)
+    }
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(self, _: &'static str, _: u32, variant: &'static str, value: &T) -> Result<(), Never> {
+        let record = self.variant(variant);
+        value.serialize(Walker { visit: &mut *record.visit, at: None })?;
+        record.close()
+    }
+    fn serialize_seq(self, _: Option<usize>) -> Result<Nested<'a>, Never> { Ok(self.open()) }
+    fn serialize_tuple(self, _: usize) -> Result<Nested<'a>, Never> { Ok(self.open()) }
+    fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Nested<'a>, Never> { Ok(self.open()) }
+    fn serialize_tuple_variant(self, _: &'static str, _: u32, variant: &'static str, _: usize) -> Result<InVariant<'a>, Never> {
+        let record = self.variant(variant);
+        (record.visit)(Step::Open);
+        Ok(InVariant(record))
+    }
+    fn serialize_map(self, _: Option<usize>) -> Result<Nested<'a>, Never> { Ok(self.open()) }
+    fn serialize_struct(self, _: &'static str, _: usize) -> Result<Nested<'a>, Never> { Ok(self.open()) }
+    fn serialize_struct_variant(self, _: &'static str, _: u32, variant: &'static str, _: usize) -> Result<InVariant<'a>, Never> {
+        let record = self.variant(variant);
+        (record.visit)(Step::Open);
+        Ok(InVariant(record))
+    }
+}
+
+impl ser::SerializeSeq for Nested<'_> {
+    type Ok = ();
+    type Error = Never;
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Never> { self.item(value) }
+    fn end(self) -> Result<(), Never> { self.close() }
+}
+
+impl ser::SerializeTuple for Nested<'_> {
+    type Ok = ();
+    type Error = Never;
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Never> { self.item(value) }
+    fn end(self) -> Result<(), Never> { self.close() }
+}
+
+impl ser::SerializeTupleStruct for Nested<'_> {
+    type Ok = ();
+    type Error = Never;
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Never> { self.item(value) }
+    fn end(self) -> Result<(), Never> { self.close() }
+}
+
+impl ser::SerializeTupleVariant for InVariant<'_> {
+    type Ok = ();
+    type Error = Never;
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Never> { self.0.item(value) }
+    fn end(self) -> Result<(), Never> {
+        (self.0.visit)(Step::Close);
+        self.0.close()
+    }
+}
+
+impl ser::SerializeMap for Nested<'_> {
+    type Ok = ();
+    type Error = Never;
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), Never> {
+        let visit = &mut *self.visit;
+        key.serialize(KeyWalker { visit })
+    }
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Never> {
+        value.serialize(Walker { visit: &mut *self.visit, at: None })
+    }
+    fn end(self) -> Result<(), Never> { self.close() }
+}
+
+impl ser::SerializeStruct for Nested<'_> {
+    type Ok = ();
+    type Error = Never;
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &'static str, value: &T) -> Result<(), Never> { self.field(key, value) }
+    fn end(self) -> Result<(), Never> { self.close() }
+}
+
+impl ser::SerializeStructVariant for InVariant<'_> {
+    type Ok = ();
+    type Error = Never;
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &'static str, value: &T) -> Result<(), Never> { self.0.field(key, value) }
+    fn end(self) -> Result<(), Never> {
+        (self.0.visit)(Step::Close);
+        self.0.close()
+    }
+}
+
+/// A record key: serde_json writes string, char, integer and unit-variant keys as text.
+struct KeyWalker<'a> {
+    visit: &'a mut dyn FnMut(Step<'_>),
+}
+
+impl KeyWalker<'_> {
+    fn key(self, text: &str) -> Result<(), Never> {
+        (self.visit)(Step::Key(text));
+        Ok(())
+    }
+    fn number(self, n: impl core::fmt::Display) -> Result<(), Never> {
+        self.key(&n.to_string())
+    }
+}
+
+impl ser::Serializer for KeyWalker<'_> {
+    type Ok = ();
+    type Error = Never;
+    type SerializeSeq = ser::Impossible<(), Never>;
+    type SerializeTuple = ser::Impossible<(), Never>;
+    type SerializeTupleStruct = ser::Impossible<(), Never>;
+    type SerializeTupleVariant = ser::Impossible<(), Never>;
+    type SerializeMap = ser::Impossible<(), Never>;
+    type SerializeStruct = ser::Impossible<(), Never>;
+    type SerializeStructVariant = ser::Impossible<(), Never>;
+
+    fn serialize_bool(self, v: bool) -> Result<(), Never> { self.key(if v { "true" } else { "false" }) }
+    fn serialize_i8(self, v: i8) -> Result<(), Never> { self.number(v) }
+    fn serialize_i16(self, v: i16) -> Result<(), Never> { self.number(v) }
+    fn serialize_i32(self, v: i32) -> Result<(), Never> { self.number(v) }
+    fn serialize_i64(self, v: i64) -> Result<(), Never> { self.number(v) }
+    fn serialize_u8(self, v: u8) -> Result<(), Never> { self.number(v) }
+    fn serialize_u16(self, v: u16) -> Result<(), Never> { self.number(v) }
+    fn serialize_u32(self, v: u32) -> Result<(), Never> { self.number(v) }
+    fn serialize_u64(self, v: u64) -> Result<(), Never> { self.number(v) }
+    fn serialize_f32(self, _: f32) -> Result<(), Never> { Err(Never) }
+    fn serialize_f64(self, _: f64) -> Result<(), Never> { Err(Never) }
+    fn serialize_char(self, v: char) -> Result<(), Never> {
+        let mut buf = [0u8; 4];
+        self.key(v.encode_utf8(&mut buf))
+    }
+    fn serialize_str(self, v: &str) -> Result<(), Never> { self.key(v) }
+    fn serialize_bytes(self, _: &[u8]) -> Result<(), Never> { Err(Never) }
+    fn serialize_none(self) -> Result<(), Never> { Err(Never) }
+    fn serialize_some<T: Serialize + ?Sized>(self, _: &T) -> Result<(), Never> { Err(Never) }
+    fn serialize_unit(self) -> Result<(), Never> { Err(Never) }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), Never> { Err(Never) }
+    fn serialize_unit_variant(self, _: &'static str, _: u32, variant: &'static str) -> Result<(), Never> { self.key(variant) }
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(self, _: &'static str, value: &T) -> Result<(), Never> { value.serialize(self) }
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(self, _: &'static str, _: u32, _: &'static str, _: &T) -> Result<(), Never> { Err(Never) }
+    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Never> { Err(Never) }
+    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Never> { Err(Never) }
+    fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeTupleStruct, Never> { Err(Never) }
+    fn serialize_tuple_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeTupleVariant, Never> { Err(Never) }
+    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Never> { Err(Never) }
+    fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeStruct, Never> { Err(Never) }
+    fn serialize_struct_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeStructVariant, Never> { Err(Never) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The steps a JSON value writes, as `serde_json` itself holds them: the walk of a typed value must equal this.
+    fn json_steps(value: &serde_json::Value, at: Option<usize>, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(s) => out.push(format!("s{at:?}:{s}")),
+            serde_json::Value::Array(items) => {
+                out.push("[".into());
+                items.iter().enumerate().for_each(|(i, item)| json_steps(item, Some(i), out));
+                out.push("]".into());
+            }
+            serde_json::Value::Object(map) => {
+                out.push("[".into());
+                for (key, item) in map {
+                    out.push(format!("k:{key}"));
+                    json_steps(item, None, out);
+                }
+                out.push("]".into());
+            }
+            _ => {}
+        }
+    }
+
+    fn walked<T: Serialize>(value: &T) -> Vec<String> {
+        let mut out = Vec::new();
+        walk(value, &mut |step| {
+            out.push(match step {
+                Step::Open => "[".into(),
+                Step::Close => "]".into(),
+                Step::Key(key) => format!("k:{key}"),
+                Step::Str { at, text } => format!("s{at:?}:{text}"),
+            })
+        });
+        out
+    }
+
+    #[derive(serde::Serialize)]
+    enum Shape {
+        Unit,
+        New(String),
+        Pair(String, u8),
+        Named { label: String },
+    }
+
+    #[derive(serde::Serialize)]
+    struct Holder {
+        shapes: Vec<Shape>,
+        map: std::collections::BTreeMap<u32, String>,
+        skipped: Option<String>,
+    }
+
+    #[test]
+    fn g_orbital_core_376_a_walk_steps_through_what_serde_json_writes_without_writing_it() {
+        let holder = Holder {
+            shapes: vec![Shape::Unit, Shape::New("n".into()), Shape::Pair("p".into(), 1), Shape::Named { label: "l".into() }],
+            map: [(7, "seven".to_string())].into_iter().collect(),
+            skipped: None,
+        };
+        let mut expected = Vec::new();
+        json_steps(&serde_json::to_value(&holder).unwrap(), None, &mut expected);
+        assert_eq!(walked(&holder), expected);
+    }
+
+    #[test]
+    fn control_a_walk_of_plain_json_is_that_json() {
+        let value = json!(["do", ["i18n/t", "home:title", { "n": 3 }], { "type": "guest-view" }]);
+        let mut expected = Vec::new();
+        json_steps(&value, None, &mut expected);
+        assert_eq!(walked(&value), expected);
+    }
+
+    #[test]
+    fn calls_finds_each_list_headed_by_its_operator_with_its_leading_strings() {
+        let value = json!(["do", ["i18n/t", "home:title", { "n": 3 }], ["i18n/t", ["str/concat", "a"]], ["other", "x"]]);
+        let mut found = Vec::new();
+        calls(&value, "i18n/t", 2, &mut |items| found.push(items.iter().map(|i| i.map(str::to_string)).collect::<Vec<_>>()));
+        assert_eq!(found, vec![vec![Some("i18n/t".to_string()), Some("home:title".to_string())], vec![Some("i18n/t".to_string()), None]]);
+    }
+}

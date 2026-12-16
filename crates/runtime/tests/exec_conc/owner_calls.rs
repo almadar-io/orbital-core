@@ -3,6 +3,7 @@
 //! kernel's thread meanwhile, applies the reply where it popped the unit. Each test has a twin on one kernel with no
 //! owners, which steps the unit in place.
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::effect_types::Effect;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;

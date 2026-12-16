@@ -36,6 +36,13 @@ impl core::fmt::Display for ConfigEnvFinding {
     }
 }
 
+/// Whether `value` writes a `{"$env": …}` record anywhere, read without writing it (G-ORBITAL-CORE-376).
+fn holds_env_value<T: serde::Serialize + ?Sized>(value: &T) -> bool {
+    let mut found = false;
+    crate::serde_walk::walk(value, &mut |step| found |= step == crate::serde_walk::Step::Key(CONFIG_ENV_KEY));
+    found
+}
+
 /// The variable a value names, when the value is exactly `{"$env": "NAME"}`.
 pub fn is_env_value(value: &SExpression) -> Option<&str> {
     let object = value.as_object()?;
@@ -85,6 +92,9 @@ pub fn resolve_config_env(schema: &mut OrbitalSchema, env: &EnvSnapshot) -> Resu
             let TraitReference::Inline(trait_def) = trait_ref else {
                 continue;
             };
+            if !holds_env_value(&**trait_def) {
+                continue;
+            }
             let unresolved = |error: serde_json::Error| ConfigEnvFinding { code: CONFIG_ENV_UNRESOLVED, orbital: orbital.name.clone(), trait_name: trait_def.name.clone(), knob: String::new(), variable: error.to_string() };
             let body: SExpression = serde_json::to_value(&**trait_def).and_then(serde_json::from_value).map_err(unresolved)?;
             match resolve_body(&body, env) {

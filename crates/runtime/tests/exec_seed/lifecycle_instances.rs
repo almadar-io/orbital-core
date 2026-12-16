@@ -1,5 +1,6 @@
 //! EXEC-SEED-8 and EXEC-SEED-2: an instance is entered and held per instance (trait + row), never per trait.
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::config::KernelConfig;

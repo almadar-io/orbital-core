@@ -2,6 +2,7 @@
 // row's removal is taken by whichever seal of its session comes first; when another dispatch's seal takes it before the
 // dropping dispatch seals its own step, that late seal must still not leave the row's frame in the record.
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::{from_json_value, value_to_json};
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;

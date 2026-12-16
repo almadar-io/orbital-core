@@ -2,6 +2,7 @@
 //! once its turn has run `UNITS_PER_TURN` units; the rest is its owner's next turn, ahead of the owner's other mail, so
 //! other owners run in between while the dispatch stays one dispatch. Order is decided by a controlled schedule.
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::{from_json_value, value_to_json};
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;

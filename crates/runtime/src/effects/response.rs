@@ -1062,6 +1062,7 @@ impl EventResponse {
                 }
                 if let Effect::Emit { event, payload } = &er.effect {
                     emitted_events.push(EmittedEvent {
+                        external: result.emit_source.declares_external(event).then_some(true),
                         event: event.clone(),
                         payload: if payload.is_null() {
                             None

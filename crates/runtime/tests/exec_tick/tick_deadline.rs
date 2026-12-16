@@ -1,6 +1,7 @@
 // EXEC-TICK-9: a deadline tick (`NAME at <instant>`) is due per row at the instant its `at` reads after the row's last
 // step, and never on a clock; a bounded state's tick (EXEC-TICK-8) is due at its row's entry plus the bound.
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_runtime::config::KernelConfig;
 use orbital_core_runtime::kernel::RuntimeKernel;

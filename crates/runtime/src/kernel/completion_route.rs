@@ -86,7 +86,7 @@ impl crate::kernel::Turn<'_> {
     /// success payload that breaks its route's declared contract is refused at entry (G-CROSS-335) and the ask still
     /// ends: the failure route fires as `{ error, kind: invalid, key }`, never nothing. A refusal raised by an emit further
     /// down the cascade is that cascade's error, not the completion's: the route event stands.
-    pub fn dispatch_route(
+    pub(crate) fn dispatch_route(
         &self,
         site: &CallSite,
         key: &str,

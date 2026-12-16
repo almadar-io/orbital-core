@@ -2,6 +2,7 @@
 // drift D-2): nothing a trait received earlier carries over, an empty payload reads `{}`, and a
 // tick has no payload. Twin of `@almadar/runtime` `test/payload-is-the-events-own.test.ts`.
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use {orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::value::Value};

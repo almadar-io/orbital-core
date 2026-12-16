@@ -57,6 +57,7 @@ impl StreamItem {
                     items.push(Self::effect(effect));
                 } else if let orbital_core_base::effect_types::Effect::Emit { event, payload } = &effect_result.effect {
                     items.push(Self::event(EmittedEvent {
+                        external: result.emit_source.declares_external(event).then_some(true),
                         event: event.clone(),
                         payload: (!payload.is_null()).then(|| payload.clone()),
                         source: Some(result.emit_source.clone()),
@@ -360,7 +361,7 @@ mod tests {
     }
 
     fn emitted(event: &str) -> EmittedEvent {
-        EmittedEvent { event: event.to_string(), payload: None, source: Some(BusEventSource::from_trait("Lister")) }
+        EmittedEvent { external: None, event: event.to_string(), payload: None, source: Some(BusEventSource::from_trait("Lister")) }
     }
 
     // EXEC-DIST-9: a completion routed to a program-wide trait runs in the program session, and the client that asked
@@ -407,7 +408,7 @@ mod tests {
     #[test]
     fn a_deferred_completion_reaches_only_the_client_that_asked_as_a_dispatch_to_fold() {
         let mut response = EventResponse::success("idle");
-        response.emitted_events = vec![EmittedEvent { event: "FILE_READ".to_string(), payload: None, source: Some(BusEventSource::from_trait("Reader")) }];
+        response.emitted_events = vec![EmittedEvent { external: None, event: "FILE_READ".to_string(), payload: None, source: Some(BusEventSource::from_trait("Reader")) }];
         let payload = Value::object(orbital_core_base::value::ValueMap::from_iter([("key".into(), Value::String(("r1".to_string()).into()))]));
         let item = LiveBroadcastItem::dispatched("Files".to_string(), "Reader", "READ_DONE", &payload, "singleton", response.clone(), "tab-1");
         assert!(item.delivered_to(Some("tab-1"), |_| false));
@@ -426,7 +427,7 @@ mod tests {
 
     #[test]
     fn stream_item_event_shape() {
-        let item = StreamItem::event(EmittedEvent {
+        let item = StreamItem::event(EmittedEvent { external: None,
             event: "DRAFT_CREATED".to_string(),
             payload: None,
             source: Some(BusEventSource::from_trait("NotePersistor")),

@@ -249,6 +249,7 @@ impl RuntimeKernel {
                 .find(|r| r.trait_name() == Some(trait_name));
             if let Some(TraitReference::Inline(def)) = found {
                 source.trait_id = def.id.as_deref().map(|id| TraitId::try_from(id).expect("schema ids are checked at load"));
+                source.declared_emits = def.emits.clone();
             }
         }
         source

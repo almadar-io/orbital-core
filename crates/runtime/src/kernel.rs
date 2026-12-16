@@ -216,6 +216,10 @@ use program_snapshot::TableView;
 pub mod reply_wait;
 pub mod guest_hosting;
 pub use guests::{GuestSession, GuestTicks};
+#[cfg(feature = "test-support")]
+mod turn_steps;
+#[cfg(feature = "test-support")]
+pub use turn_steps::TurnSteps;
 #[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
 pub(crate) use guests::run_session as run_guest_session;
 pub(crate) use guests::serve_leg_later as serve_guest_leg_later;

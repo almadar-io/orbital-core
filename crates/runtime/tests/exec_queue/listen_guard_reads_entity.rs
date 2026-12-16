@@ -1,6 +1,7 @@
 // EXEC-STEP-1 / EXEC-QUEUE-5 (G-CROSS-993): a listen's `when` guard reads the listener's own frame as `@entity`, so a
 // delivery the guard admits on what the listener holds steps it, and one it rules out does not.
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;

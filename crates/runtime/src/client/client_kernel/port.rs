@@ -1353,7 +1353,7 @@ impl ClientPort {
                 Err(e) => self.out(ClientOut::failed(input, None, e.to_string())),
             },
             ClientIn::Emit { event, payload, source } => {
-                let emitted = orbital_core_base::bus_event::EmittedEvent { event, payload, source };
+                let emitted = orbital_core_base::bus_event::EmittedEvent { event, payload, source, external: None };
                 match self.kernel.page_emit_job(&emitted) {
                     Ok(job) => self.enqueue(input, None, job),
                     Err(e) => self.out(ClientOut::failed_by(input, None, &e)),

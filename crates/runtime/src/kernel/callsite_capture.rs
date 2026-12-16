@@ -10,6 +10,7 @@
 use std::prelude::v1::*;
 
 use orbital_core_base::schema::sexpr::SExpression;
+use orbital_core_base::serde_walk;
 use orbital_core_base::schema::types::TraitDefinition;
 use std::collections::{HashMap, HashSet};
 
@@ -29,49 +30,37 @@ fn add(into: &mut Names, name: &str) {
     }
 }
 
+#[cfg(test)]
 fn as_json<T: serde::Serialize>(value: &T) -> serde_json::Value {
     serde_json::to_value(value).unwrap_or(serde_json::Value::Null)
 }
 
-fn trait_refs(value: &serde_json::Value, into: &mut Names) {
-    match value {
-        serde_json::Value::String(s) => {
-            if let Some(rest) = s.strip_prefix(TRAIT_BINDING_PREFIX) {
-                let name = rest.split('.').next().unwrap_or_default();
-                if !name.is_empty() {
-                    add(into, name);
-                }
+fn trait_refs<T: serde::Serialize + ?Sized>(value: &T, into: &mut Names) {
+    serde_walk::strings(value, &mut |s| {
+        if let Some(rest) = s.strip_prefix(TRAIT_BINDING_PREFIX) {
+            let name = rest.split('.').next().unwrap_or_default();
+            if !name.is_empty() {
+                add(into, name);
             }
         }
-        serde_json::Value::Array(items) => items.iter().for_each(|v| trait_refs(v, into)),
-        serde_json::Value::Object(map) => map.values().for_each(|v| trait_refs(v, into)),
-        _ => {}
-    }
+    });
 }
 
-fn config_keys(value: &serde_json::Value, into: &mut Names) {
-    match value {
-        serde_json::Value::String(s) => {
-            if let Some(rest) = s.strip_prefix(CONFIG_BINDING_PREFIX) {
-                let key = rest.split('.').next().unwrap_or_default();
-                if !key.is_empty() {
-                    add(into, key);
-                }
+fn config_keys<T: serde::Serialize + ?Sized>(value: &T, into: &mut Names) {
+    serde_walk::strings(value, &mut |s| {
+        if let Some(rest) = s.strip_prefix(CONFIG_BINDING_PREFIX) {
+            let key = rest.split('.').next().unwrap_or_default();
+            if !key.is_empty() {
+                add(into, key);
             }
         }
-        serde_json::Value::Array(items) => items.iter().for_each(|v| config_keys(v, into)),
-        serde_json::Value::Object(map) => map.values().for_each(|v| config_keys(v, into)),
-        _ => {}
-    }
+    });
 }
 
-fn contains_prefixed(value: &serde_json::Value, prefix: &str) -> bool {
-    match value {
-        serde_json::Value::String(s) => s.starts_with(prefix),
-        serde_json::Value::Array(items) => items.iter().any(|v| contains_prefixed(v, prefix)),
-        serde_json::Value::Object(map) => map.values().any(|v| contains_prefixed(v, prefix)),
-        _ => false,
-    }
+fn contains_prefixed<T: serde::Serialize + ?Sized>(value: &T, prefix: &str) -> bool {
+    let mut found = false;
+    serde_walk::strings(value, &mut |s| found |= s.starts_with(prefix));
+    found
 }
 
 /// Whether a resolved config value holds an `@callsitePayload.<field>` binding.
@@ -83,8 +72,8 @@ pub fn config_references_callsite_payload(config: &serde_json::Value) -> bool {
 pub fn references_callsite_payload(def: &TraitDefinition) -> bool {
     def.config
         .as_ref()
-        .is_some_and(|config| contains_prefixed(&as_json(config), CALLSITE_PAYLOAD_PREFIX))
-        || contains_prefixed(&as_json(&def.state_machine), CALLSITE_PAYLOAD_PREFIX)
+        .is_some_and(|config| contains_prefixed(config, CALLSITE_PAYLOAD_PREFIX))
+        || contains_prefixed(&def.state_machine, CALLSITE_PAYLOAD_PREFIX)
 }
 
 /// Every `@trait.X` a trait names in its config or state machine, in the order first met, itself excluded.
@@ -114,156 +103,11 @@ pub(crate) fn scan(def: &TraitDefinition) -> TraitScan {
         callsite_payload |= text.starts_with(CALLSITE_PAYLOAD_PREFIX);
     };
     if let Some(config) = &def.config {
-        string_values::visit(config, &mut visit);
+        serde_walk::strings(config, &mut visit);
     }
-    string_values::visit(&def.state_machine, &mut visit);
+    serde_walk::strings(&def.state_machine, &mut visit);
     refs.retain(|name| name != &def.name);
     TraitScan { refs, callsite_payload }
-}
-
-/// Every string value a type serializes, in order, read without building its JSON: what `serde_json::to_value`
-/// would hold as a string value (map keys excluded, a unit variant's name included).
-mod string_values {
-    #[cfg(not(feature = "std"))]
-    use std::prelude::v1::*;
-
-    use serde::ser::{self, Serialize};
-
-    #[derive(Debug)]
-    pub(super) struct Never;
-
-    impl core::fmt::Display for Never {
-        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            f.write_str("string visit failed")
-        }
-    }
-
-    impl std::error::Error for Never {}
-
-    impl ser::Error for Never {
-        fn custom<T: core::fmt::Display>(_msg: T) -> Self {
-            Never
-        }
-    }
-
-    pub(super) fn visit<T: Serialize + ?Sized>(value: &T, f: &mut dyn FnMut(&str)) {
-        let _ = value.serialize(Visitor { f });
-    }
-
-    struct Visitor<'a> {
-        f: &'a mut dyn FnMut(&str),
-    }
-
-    impl<'a> Visitor<'a> {
-        fn again(&mut self) -> Visitor<'_> {
-            Visitor { f: &mut *self.f }
-        }
-    }
-
-    impl<'a> ser::Serializer for Visitor<'a> {
-        type Ok = ();
-        type Error = Never;
-        type SerializeSeq = Self;
-        type SerializeTuple = Self;
-        type SerializeTupleStruct = Self;
-        type SerializeTupleVariant = Self;
-        type SerializeMap = Self;
-        type SerializeStruct = Self;
-        type SerializeStructVariant = Self;
-
-        fn serialize_bool(self, _: bool) -> Result<(), Never> { Ok(()) }
-        fn serialize_i8(self, _: i8) -> Result<(), Never> { Ok(()) }
-        fn serialize_i16(self, _: i16) -> Result<(), Never> { Ok(()) }
-        fn serialize_i32(self, _: i32) -> Result<(), Never> { Ok(()) }
-        fn serialize_i64(self, _: i64) -> Result<(), Never> { Ok(()) }
-        fn serialize_u8(self, _: u8) -> Result<(), Never> { Ok(()) }
-        fn serialize_u16(self, _: u16) -> Result<(), Never> { Ok(()) }
-        fn serialize_u32(self, _: u32) -> Result<(), Never> { Ok(()) }
-        fn serialize_u64(self, _: u64) -> Result<(), Never> { Ok(()) }
-        fn serialize_f32(self, _: f32) -> Result<(), Never> { Ok(()) }
-        fn serialize_f64(self, _: f64) -> Result<(), Never> { Ok(()) }
-        fn serialize_char(self, v: char) -> Result<(), Never> {
-            let mut buf = [0u8; 4];
-            (self.f)(v.encode_utf8(&mut buf));
-            Ok(())
-        }
-        fn serialize_str(self, v: &str) -> Result<(), Never> {
-            (self.f)(v);
-            Ok(())
-        }
-        fn serialize_bytes(self, _: &[u8]) -> Result<(), Never> { Ok(()) }
-        fn serialize_none(self) -> Result<(), Never> { Ok(()) }
-        fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<(), Never> { value.serialize(self) }
-        fn serialize_unit(self) -> Result<(), Never> { Ok(()) }
-        fn serialize_unit_struct(self, _: &'static str) -> Result<(), Never> { Ok(()) }
-        fn serialize_unit_variant(self, _: &'static str, _: u32, variant: &'static str) -> Result<(), Never> {
-            (self.f)(variant);
-            Ok(())
-        }
-        fn serialize_newtype_struct<T: Serialize + ?Sized>(self, _: &'static str, value: &T) -> Result<(), Never> {
-            value.serialize(self)
-        }
-        fn serialize_newtype_variant<T: Serialize + ?Sized>(self, _: &'static str, _: u32, _: &'static str, value: &T) -> Result<(), Never> {
-            value.serialize(self)
-        }
-        fn serialize_seq(self, _: Option<usize>) -> Result<Self, Never> { Ok(self) }
-        fn serialize_tuple(self, _: usize) -> Result<Self, Never> { Ok(self) }
-        fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self, Never> { Ok(self) }
-        fn serialize_tuple_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self, Never> { Ok(self) }
-        fn serialize_map(self, _: Option<usize>) -> Result<Self, Never> { Ok(self) }
-        fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self, Never> { Ok(self) }
-        fn serialize_struct_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self, Never> { Ok(self) }
-    }
-
-    impl<'a> ser::SerializeSeq for Visitor<'a> {
-        type Ok = ();
-        type Error = Never;
-        fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Never> { value.serialize(self.again()) }
-        fn end(self) -> Result<(), Never> { Ok(()) }
-    }
-
-    impl<'a> ser::SerializeTuple for Visitor<'a> {
-        type Ok = ();
-        type Error = Never;
-        fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Never> { value.serialize(self.again()) }
-        fn end(self) -> Result<(), Never> { Ok(()) }
-    }
-
-    impl<'a> ser::SerializeTupleStruct for Visitor<'a> {
-        type Ok = ();
-        type Error = Never;
-        fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Never> { value.serialize(self.again()) }
-        fn end(self) -> Result<(), Never> { Ok(()) }
-    }
-
-    impl<'a> ser::SerializeTupleVariant for Visitor<'a> {
-        type Ok = ();
-        type Error = Never;
-        fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Never> { value.serialize(self.again()) }
-        fn end(self) -> Result<(), Never> { Ok(()) }
-    }
-
-    impl<'a> ser::SerializeMap for Visitor<'a> {
-        type Ok = ();
-        type Error = Never;
-        fn serialize_key<T: Serialize + ?Sized>(&mut self, _: &T) -> Result<(), Never> { Ok(()) }
-        fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Never> { value.serialize(self.again()) }
-        fn end(self) -> Result<(), Never> { Ok(()) }
-    }
-
-    impl<'a> ser::SerializeStruct for Visitor<'a> {
-        type Ok = ();
-        type Error = Never;
-        fn serialize_field<T: Serialize + ?Sized>(&mut self, _: &'static str, value: &T) -> Result<(), Never> { value.serialize(self.again()) }
-        fn end(self) -> Result<(), Never> { Ok(()) }
-    }
-
-    impl<'a> ser::SerializeStructVariant for Visitor<'a> {
-        type Ok = ();
-        type Error = Never;
-        fn serialize_field<T: Serialize + ?Sized>(&mut self, _: &'static str, value: &T) -> Result<(), Never> { value.serialize(self.again()) }
-        fn end(self) -> Result<(), Never> { Ok(()) }
-    }
 }
 
 /// The states `def` shows `child` in: the target of each transition whose effects embed it (`@trait.<child>`, or
@@ -272,18 +116,18 @@ pub(super) fn embedding_states(def: &TraitDefinition, child: &str) -> Names {
     let mut via_config = Names::new();
     for (key, field) in def.config.iter().flatten() {
         let mut refs = Names::new();
-        trait_refs(&as_json(field), &mut refs);
+        trait_refs(field, &mut refs);
         if refs.iter().any(|r| r == child) {
             add(&mut via_config, key);
         }
     }
     let mut states = Names::new();
     for transition in &def.state_machine.transitions {
-        let effects = as_json(&transition.effects);
+        let effects = &transition.effects;
         let mut refs = Names::new();
-        trait_refs(&effects, &mut refs);
+        trait_refs(effects, &mut refs);
         let mut keys = Names::new();
-        config_keys(&effects, &mut keys);
+        config_keys(effects, &mut keys);
         if refs.iter().any(|r| r == child) || keys.iter().any(|k| via_config.contains(k)) {
             add(&mut states, &transition.to);
         }
@@ -293,16 +137,11 @@ pub(super) fn embedding_states(def: &TraitDefinition, child: &str) -> Names {
 
 /// Whether any transition of `def` paints a slot (`render-ui`).
 pub(super) fn renders(def: &TraitDefinition) -> bool {
-    fn paints(value: &serde_json::Value) -> bool {
-        match value {
-            serde_json::Value::Array(items) => {
-                items.first().and_then(serde_json::Value::as_str) == Some("render-ui") || items.iter().any(paints)
-            }
-            serde_json::Value::Object(map) => map.values().any(paints),
-            _ => false,
-        }
+    let mut paints = false;
+    for t in &def.state_machine.transitions {
+        serde_walk::walk(&t.effects, &mut |step| paints |= step == serde_walk::Step::Str { at: Some(0), text: "render-ui" });
     }
-    def.state_machine.transitions.iter().any(|t| paints(&as_json(&t.effects)))
+    paints
 }
 
 /// Referrer trait -> the embedded children (`@trait.X` in its config or state machine) whose subtree
@@ -353,15 +192,14 @@ pub(crate) fn capture_children_scanned(traits: &[(&str, &TraitScan)]) -> HashMap
 /// The `@trait.X` children some fired effects compose: directly, or through an `@config.K` they render
 /// whose value on `def` holds `@trait.X`.
 pub fn embedded_by_effects(def: &TraitDefinition, effects: &[&SExpression]) -> Names {
-    let effects_json = serde_json::Value::Array(effects.iter().map(|e| as_json(*e)).collect());
     let mut refs = Names::new();
-    trait_refs(&effects_json, &mut refs);
+    trait_refs(effects, &mut refs);
     if let Some(config) = &def.config {
         let mut keys = Names::new();
-        config_keys(&effects_json, &mut keys);
+        config_keys(effects, &mut keys);
         for key in keys {
             if let Some(field) = config.get(&key) {
-                trait_refs(&as_json(field), &mut refs);
+                trait_refs(field, &mut refs);
             }
         }
     }

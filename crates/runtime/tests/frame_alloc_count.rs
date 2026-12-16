@@ -2,6 +2,7 @@
 //! `frame-60hz-100` / `frame-60hz-1000` (one frame tick per trait, one `set` each, a shared
 //! entity). Allocations per frame are pinned and only ever go down; time per frame is printed.
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::{from_json_str, from_json_value};
 use orbital_core_runtime::embed::EmbeddedKernel;
 use orbital_core_base::schema::types::OrbitalSchema;

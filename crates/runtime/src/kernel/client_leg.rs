@@ -475,7 +475,7 @@ impl crate::kernel::Turn<'_> {
     /// `orbital` is carried through for tracing/attribution only (no field on
     /// the wire [`EventRequest`] needs it yet — multiple orbitals sharing one
     /// client kernel is future work).
-    pub fn dispatch_with_server_leg(
+    pub(crate) fn dispatch_with_server_leg(
         &self,
         orbital: &str,
         trait_name: &str,
@@ -1315,7 +1315,7 @@ impl crate::kernel::Turn<'_> {
     /// Deliver an emit to its declared listeners only: guards and payload mapping run, the emitter's own arm does not,
     /// and the emit's `dispatched` stamp narrows who hears it (the push of another
     /// client's emit, which must run the listeners here and nothing else).
-    pub fn deliver_emit_to_listeners(
+    pub(crate) fn deliver_emit_to_listeners(
         &self,
         emitted: &orbital_core_base::bus_event::EmittedEvent,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
@@ -1324,7 +1324,7 @@ impl crate::kernel::Turn<'_> {
 
     /// [`Self::deliver_emit_to_listeners`] for the live message of this client's own running call: the emitter ran its own
     /// arm as that call's progress dispatch, so a same-name listener route back to it is that arm again (EXEC-DIST-8).
-    pub fn deliver_origin_emit_to_listeners(
+    pub(crate) fn deliver_origin_emit_to_listeners(
         &self,
         emitted: &orbital_core_base::bus_event::EmittedEvent,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {

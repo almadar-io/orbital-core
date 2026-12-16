@@ -3,6 +3,7 @@
 //! so another viewer's request lands between them, and it never moves what this viewer's traits receive. A session's
 //! end drops what its mount held.
 
+use orbital_core_runtime::kernel::TurnSteps;
 use super::owner_kernels::served_with;
 use crate::support::{mount_session, TestKernel};
 use orbital_core_base::json_value::from_json_value;

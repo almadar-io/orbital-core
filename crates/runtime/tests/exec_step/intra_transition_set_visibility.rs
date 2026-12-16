@@ -11,6 +11,7 @@
 //! (`EffectExecutor.ts`); these are the missing Rust twin's regression tests
 //! (C-KERNEL-INTRA-TRANSITION-SET-INVISIBLE).
 
+use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::value::ValueMap;
 use orbital_core_base::effect_types::{Effect, EffectOutcome};

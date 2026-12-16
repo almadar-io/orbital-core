@@ -138,7 +138,7 @@ impl crate::kernel::Turn<'_> {
     /// sibling entry point to `process_event` that shares its effect execution + binding
     /// resolution, returning the same [`ProcessEventResult`] shape so the existing
     /// `EventResponse` conversion folds tick effects into the client response unchanged.
-    pub fn process_tick(
+    pub(crate) fn process_tick(
         &self,
         trait_name: &str,
         entity_id: Option<&str>,
@@ -405,7 +405,7 @@ impl crate::kernel::Turn<'_> {
     /// no event exists to replay it under), so it is discarded here too and must not ride the
     /// next dispatch's leg. Server work done by the emit's listeners does produce a leg, as a
     /// listener's dispatch does on web.
-    pub fn dispatch_tick(
+    pub(crate) fn dispatch_tick(
         &self,
         orbital: &str,
         trait_name: &str,
@@ -426,7 +426,7 @@ impl crate::kernel::Turn<'_> {
     /// [`Self::dispatch_tick`] without the repaint pass: `rerenders` is empty and the caller owns the
     /// [`Self::rerender_stale`] call. A host frame running many ticks calls it once after the last
     /// one, so the render store is scanned once per frame instead of once per tick.
-    pub fn dispatch_tick_unrepainted(
+    pub(crate) fn dispatch_tick_unrepainted(
         &self,
         orbital: &str,
         trait_name: &str,
@@ -444,7 +444,7 @@ impl crate::kernel::Turn<'_> {
     /// The tick's own effects only: no emit of it has run through the cascade yet ([`Self::dispatch_tick_emits`]).
     /// A host frame seals each tick's own writes against the view record before that tick's cascade reads them,
     /// keeping the server-role order: one tick's own effects, then its cascade, then the next tick (K5).
-    pub fn dispatch_tick_own(
+    pub(crate) fn dispatch_tick_own(
         &self,
         trait_name: &str,
         entity_id: Option<&str>,
@@ -546,7 +546,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// Take each `emit` an executed tick ran (`outcome`, from [`Self::dispatch_tick_own`]) through the normal cascade.
-    pub fn dispatch_tick_emits(
+    pub(crate) fn dispatch_tick_emits(
         &self,
         orbital: &str,
         trait_name: &str,
