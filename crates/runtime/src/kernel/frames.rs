@@ -115,16 +115,29 @@ impl RuntimeKernel {
         entity_type: &str,
         entity_id: &str,
     ) -> SharedEntity {
-        let frame = self.frames.read().get(slot).cloned().unwrap_or_default();
-        let entity = self.unframed_entity_at(slot, entity_type, entity_id).merged(&frame);
-        if self.shared_intrinsic_fields(entity_type).is_some() {
-            let own = self
-                .frames
-                .read()
-                .get(&self.own_frame_slot(trait_name, entity_id))
-                .cloned()
-                .unwrap_or_default();
-            return entity.merged(&own);
+        let own_slot = self.shared_intrinsic_fields(entity_type).map(|_| self.own_frame_slot(trait_name, entity_id));
+        let row = self.instance_row_at(slot, entity_type, entity_id);
+        let (frame, own, from) = {
+            let frames = self.frames.read();
+            let from = frames.version(slot).map(|version| frame_table::ReadFrom {
+                version,
+                own: own_slot.as_ref().map(|own| frames.version(own)),
+                epoch: frames.epoch(),
+                row: row.clone(),
+            });
+            if let Some(kept) = from.as_ref().and_then(|from| frames.read_from(slot, from)) {
+                return kept;
+            }
+            let own = own_slot.as_ref().map(|own| frames.get(own).cloned().unwrap_or_default());
+            (frames.get(slot).cloned().unwrap_or_default(), own, from)
+        };
+        let entity = self.unframed_from(entity_type, row.as_deref()).merged(&frame);
+        let entity = match own {
+            Some(own) => entity.merged(&own),
+            None => entity,
+        };
+        if let Some(from) = from {
+            self.frames.read().remember_read(slot, from, &entity);
         }
         entity
     }
@@ -157,20 +170,18 @@ impl RuntimeKernel {
 
     /// [`Self::unframed_trait_entity`] for the frame slot already found.
     fn unframed_entity_at(&self, slot: &(String, String), entity_type: &str, entity_id: &str) -> SharedEntity {
+        self.unframed_from(entity_type, self.instance_row_at(slot, entity_type, entity_id).as_deref())
+    }
+
+    /// The declared field defaults of `entity_type` with `row` laid over them.
+    fn unframed_from(&self, entity_type: &str, row: Option<&Value>) -> SharedEntity {
         let defaults = self
             .registry.entity_defaults
             .read()
             .get(entity_type)
             .cloned()
             .unwrap_or_default();
-        let row_id = self.carried_rows.read().get(slot).cloned();
-        let row = self
-            .entity_source
-            .read(entity_type, row_id.as_deref().unwrap_or(store_row_id(entity_id)))
-            .ok()
-            .map(|row| SharedEntity::from_value_ref(&row))
-            .unwrap_or_default();
-        defaults.merged(&row)
+        defaults.merged(&row.map(SharedEntity::from_value_ref).unwrap_or_default())
     }
 
     /// The `@entity` a step of `trait_name` would read now, for the cascade's visit key.

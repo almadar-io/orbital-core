@@ -2,8 +2,10 @@
 //! versions it last saw for an instance's slots and reads its `@entity` again only when one moved.
 
 use crate::shared_entity::SharedEntity;
+use orbital_core_base::value::Value;
 use std::collections::HashMap;
 use std::ops::Deref;
+use std::sync::Arc;
 
 pub(crate) type FrameSlot = (String, String);
 
@@ -14,6 +16,36 @@ pub(crate) struct FrameTable {
     next: u64,
     /// Bumped when something every frame reads changes (the registered entity defaults).
     epoch: u64,
+    /// Each framed slot's last read `@entity`, with what it was read from: it lives as long as the slot's frame.
+    reads: orbital_core_base::sync::Mutex<HashMap<FrameSlot, EntityRead>>,
+}
+
+/// What one read of a framed slot's `@entity` was made from: the frame versions (its own, and the trait's own
+/// `@intrinsic` frame), the epoch, and the row the store handed out.
+#[derive(Clone)]
+pub(crate) struct ReadFrom {
+    pub version: u64,
+    pub own: Option<Option<u64>>,
+    pub epoch: u64,
+    pub row: Option<Arc<Value>>,
+}
+
+impl PartialEq for ReadFrom {
+    fn eq(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.own == other.own
+            && self.epoch == other.epoch
+            && match (&self.row, &other.row) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+struct EntityRead {
+    from: ReadFrom,
+    entity: SharedEntity,
 }
 
 impl Deref for FrameTable {
@@ -38,6 +70,7 @@ impl FrameTable {
 
     pub(crate) fn remove(&mut self, slot: &FrameSlot) -> Option<SharedEntity> {
         self.versions.remove(slot);
+        self.reads.get_mut().remove(slot);
         self.frames.remove(slot)
     }
 
@@ -45,6 +78,19 @@ impl FrameTable {
         self.frames.retain(|slot, frame| keep(slot, frame));
         let frames = &self.frames;
         self.versions.retain(|slot, _| frames.contains_key(slot));
+        self.reads.get_mut().retain(|slot, _| frames.contains_key(slot));
+    }
+
+    /// The `@entity` last read for `slot` when it was read from exactly `from`.
+    pub(crate) fn read_from(&self, slot: &FrameSlot, from: &ReadFrom) -> Option<SharedEntity> {
+        self.reads.lock().get(slot).filter(|read| read.from == *from).map(|read| read.entity.clone())
+    }
+
+    /// Keep `entity` as `slot`'s read from `from`, while the slot holds a frame.
+    pub(crate) fn remember_read(&self, slot: &FrameSlot, from: ReadFrom, entity: &SharedEntity) {
+        if self.frames.contains_key(slot) {
+            self.reads.lock().insert(slot.clone(), EntityRead { from, entity: entity.clone() });
+        }
     }
 
     /// The version of `slot`'s last write, `None` when it holds no frame.
@@ -92,6 +138,41 @@ mod tests {
         assert_eq!(table.version(&slot("A")), None);
         assert_eq!(table.version(&slot("B")), None);
         assert!(table.versions.is_empty(), "a version lives only as long as its frame, so a server keeps none for ended sessions");
+    }
+
+    fn from(table: &FrameTable, s: &FrameSlot, row: Option<Arc<Value>>) -> ReadFrom {
+        ReadFrom { version: table.version(s).unwrap_or(0), own: None, epoch: table.epoch(), row }
+    }
+
+    #[test]
+    fn a_read_is_kept_while_its_frame_version_epoch_and_row_hold() {
+        let mut table = FrameTable::default();
+        table.insert(slot("A"), SharedEntity::empty_object());
+        let row = Arc::new(Value::Null);
+        let read = SharedEntity::empty_object();
+        table.remember_read(&slot("A"), from(&table, &slot("A"), Some(row.clone())), &read);
+        assert!(table.read_from(&slot("A"), &from(&table, &slot("A"), Some(row.clone()))).is_some(), "the same frame, epoch and row read the kept entity");
+        assert!(table.read_from(&slot("A"), &from(&table, &slot("A"), Some(Arc::new(Value::Null)))).is_none(), "control: another row allocation reads anew");
+        table.mark_all();
+        assert!(table.read_from(&slot("A"), &from(&table, &slot("A"), Some(row.clone()))).is_none(), "a new epoch reads anew");
+        table.remember_read(&slot("A"), from(&table, &slot("A"), Some(row.clone())), &read);
+        table.insert(slot("A"), SharedEntity::empty_object());
+        assert!(table.read_from(&slot("A"), &from(&table, &slot("A"), Some(row.clone()))).is_none(), "a frame write reads anew");
+    }
+
+    #[test]
+    fn a_kept_read_lives_only_as_long_as_its_frame() {
+        let mut table = FrameTable::default();
+        let read = SharedEntity::empty_object();
+        table.remember_read(&slot("A"), from(&table, &slot("A"), None), &read);
+        assert!(table.reads.lock().is_empty(), "a slot with no frame keeps no read");
+        table.insert(slot("A"), SharedEntity::empty_object());
+        table.insert(slot("B"), SharedEntity::empty_object());
+        table.remember_read(&slot("A"), from(&table, &slot("A"), None), &read);
+        table.remember_read(&slot("B"), from(&table, &slot("B"), None), &read);
+        table.remove(&slot("A"));
+        table.retain(|s, _| *s != slot("B"));
+        assert!(table.reads.lock().is_empty(), "a removed or dropped frame drops its read");
     }
 
     #[test]
