@@ -2,6 +2,27 @@
 
 use super::*;
 
+/// An emit named by a config knob (`emits { @config.<knob> }`) goes out under the knob's value, so listens hear it.
+fn resolve_emit_event(event: String, ctx: &BindingContext) -> Result<String, EvalError> {
+    if orbital_core_base::schema::types::config_ref_event_knob(&event).is_none() {
+        return Ok(event);
+    }
+    match ctx
+        .resolve_data_checked(&Value::string(event.clone()))?
+        .into_owned()
+    {
+        Value::String(name)
+            if orbital_core_base::schema::types::config_ref_event_knob(&name).is_none() =>
+        {
+            Ok(name.to_string())
+        }
+        other => Err(EvalError::InvalidArgument(format!(
+            "emit: {event} names no event (the knob holds {})",
+            other.to_string_value()
+        ))),
+    }
+}
+
 /// Resolve every `@`-binding in a client-facing effect's content/payload against `ctx`,
 /// via the canonical `BindingContext::resolve_value`. Non-client effects pass through.
 pub(super) fn resolve_effect_bindings(effect: Effect, ctx: &BindingContext) -> Result<Effect, EvalError> {
@@ -22,7 +43,7 @@ pub(super) fn resolve_effect_bindings(effect: Effect, ctx: &BindingContext) -> R
             }
         }
         Effect::Emit { event, payload } => Effect::Emit {
-            event,
+            event: resolve_emit_event(event, ctx)?,
             payload: ctx.resolve_data_checked(&payload)?.into_owned(),
         },
         Effect::Log { level, message, data } => Effect::Log {

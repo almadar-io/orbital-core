@@ -2819,3 +2819,46 @@ fn control_a_program_session_dispatch_to_a_page_trait_is_not_a_program_step() {
     kernel.dispatch("Viewer", None, "TRY", Value::Null).unwrap();
     assert!(cache.find("Invite", "i-viewer").unwrap().is_none(), "a route trait's create still needs a program-session step");
 }
+
+fn config_named_emit_schema(emit_name: &str, declared: &str) -> OrbitalSchema {
+    from_json_value(&(serde_json::json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Note", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "View", "dispatch": "client", "linkedEntity": "Note",
+                  "config": { "onPick": { "type": "event", "default": "OPEN_ROW" } },
+                  "emits": [{ "event": declared, "scope": "external" }],
+                  "stateMachine": {
+                    "states": [{ "name": "ready", "isInitial": true }],
+                    "transitions": [{ "from": "ready", "to": "ready", "event": "PICK", "effects": [["emit", emit_name, { "id": "@payload.id" }]] }] } },
+                { "name": "Drawer", "dispatch": "client", "linkedEntity": "Note",
+                  "listens": [{ "event": "OPEN_ROW", "triggers": "VIEW", "source": { "kind": "trait", "trait": "View" } }],
+                  "stateMachine": {
+                    "states": [{ "name": "closed", "isInitial": true }, { "name": "open" }],
+                    "transitions": [{ "from": "closed", "to": "open", "event": "VIEW" }] } }
+            ]
+        }]
+    })))
+    .unwrap()
+}
+
+/// G-BEHAVIORS-321: a client view's emit named by its config reaches a client listener in the same browser.
+#[test]
+fn a_config_named_emit_reaches_a_client_listener() {
+    let (kernel, _collector) = client_kernel_with(config_named_emit_schema("@config.onPick", "@config.onPick"));
+    kernel
+        .dispatch_with_server_leg("App", "View", None, "PICK", from_json_value::<Value>(&serde_json::json!({ "id": "r1" })).unwrap(), None)
+        .unwrap();
+    assert_eq!(kernel.get_state("Drawer", None).unwrap().current_state, "open");
+}
+
+#[test]
+fn control_a_static_emit_reaches_a_client_listener() {
+    let (kernel, _collector) = client_kernel_with(config_named_emit_schema("OPEN_ROW", "OPEN_ROW"));
+    kernel
+        .dispatch_with_server_leg("App", "View", None, "PICK", from_json_value::<Value>(&serde_json::json!({ "id": "r1" })).unwrap(), None)
+        .unwrap();
+    assert_eq!(kernel.get_state("Drawer", None).unwrap().current_state, "open");
+}
