@@ -1004,11 +1004,10 @@ pub fn check_update_write(
     check_field_updates(existing, &changed, &policies.field_updates, program_step, ctx, entity)
 }
 
-/// EXEC-FIELD-1: the step owner travels in the step's context, so an `@update` predicate reads whether the program
-/// acts as `@user.program`; a viewer's step carries no such fact.
-/// `ctx` as an `@update` rule of `operation` reads it: with the program fact when the step is the program's.
-pub(crate) fn update_context(operation: PersistOperation, ctx: &BindingContext) -> std::borrow::Cow<'_, BindingContext> {
-    if operation == PersistOperation::Update && ctx.step_role().program_step {
+/// EXEC-FIELD-1: the step owner travels in the step's context, so a write rule (`@create`, `@update`, `@delete`)
+/// reads whether the program acts as `@user.program`; a viewer's step carries no such fact (G-STD-686).
+pub(crate) fn write_context(operation: PersistOperation, ctx: &BindingContext) -> std::borrow::Cow<'_, BindingContext> {
+    if operation != PersistOperation::Read && ctx.step_role().program_step {
         std::borrow::Cow::Owned(with_program_fact(ctx))
     } else {
         std::borrow::Cow::Borrowed(ctx)
@@ -1111,7 +1110,7 @@ pub fn plan_write(
             match create_rule(create_server, policy.is_some(), actor.program_step, entity).map_err(Denied::Access)? {
                 CreateRule::Allowed => {}
                 CreateRule::CheckPredicate => {
-                    check_mutation_access(PersistOperation::Create, &data, policy, ctx, entity).map_err(Denied::Access)?;
+                    check_mutation_access(PersistOperation::Create, &data, policy, &write_context(op, ctx), entity).map_err(Denied::Access)?;
                 }
             }
         }
@@ -1122,7 +1121,7 @@ pub fn plan_write(
         }
         PersistOperation::Delete => {
             if let (Existing::Check(row), Some(policy)) = (existing, policies.delete.as_ref()) {
-                check_mutation_access(PersistOperation::Delete, row, Some(policy), ctx, entity).map_err(Denied::Access)?;
+                check_mutation_access(PersistOperation::Delete, row, Some(policy), &write_context(op, ctx), entity).map_err(Denied::Access)?;
             }
         }
         PersistOperation::Read => {}
@@ -1769,6 +1768,30 @@ mod tests {
         assert!(step.is_ok(), "a boot or tick step is the program: {step:?}");
         let refused = check_update_write(&policies, &existing, &patch, false, WriteMode::Apply, &unbound, "Note");
         assert!(refused.is_err(), "control: an anonymous viewer's step carries no program fact");
+    }
+
+    #[test]
+    fn g_std_686_a_create_or_delete_predicate_reads_the_program_step_owner_as_user_program() {
+        let policies = EntityAccessPolicies {
+            persistent: true,
+            create: Some(program_arm_policy()),
+            delete: Some(program_arm_policy()),
+            ..EntityAccessPolicies::default()
+        };
+        let existing = row("n1", "member-2");
+        let at = |program_step: bool| {
+            BindingContextBuilder::new()
+                .user(viewer("anonymous"))
+                .step_role(orbital_core_eval::evaluator::context::StepRole { program_step, ..Default::default() })
+                .build()
+        };
+        let actor = |program_step: bool| WriteActor { program_step, ..WriteActor::default() };
+        for (op, row_at) in [(PersistOperation::Create, Existing::Absent), (PersistOperation::Delete, Existing::Check(&existing))] {
+            let step = plan_write(Some(&policies), "Note", op, &row("n1", "member-2"), row_at, actor(true), WriteMode::Apply, &at(true));
+            assert!(step.is_ok(), "{op:?}: an anonymous requester's program step is admitted by the program arm: {step:?}");
+            let refused = plan_write(Some(&policies), "Note", op, &row("n1", "member-2"), row_at, actor(false), WriteMode::Apply, &at(false));
+            assert!(refused.is_err(), "{op:?}: control: an anonymous viewer's own step carries no program fact");
+        }
     }
 
     #[test]

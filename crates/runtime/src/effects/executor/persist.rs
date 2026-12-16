@@ -319,7 +319,7 @@ impl EffectExecutor {
         declared_required: &[String],
     ) -> Result<Option<RowPredicate>, ()> {
         // The pushed predicate reads what the read-then-write path reads (EXEC-FIELD-1).
-        let ctx = &*crate::entity_access::update_context(operation, ctx);
+        let ctx = &*crate::entity_access::write_context(operation, ctx);
         match policy {
             None => Ok(None),
             Some(policy) => compile_predicate(policy, ctx, PredicateRole::Filter, &|f| {
