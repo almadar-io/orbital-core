@@ -482,7 +482,7 @@ pub enum Value {
 /// A `new` allocation something else also holds (a row field a render reads) stays that allocation, so the wire names it
 /// once by reference; `old` replaces it only when they are equal.
 fn keep_held(new: Value, old: &Value) -> (Value, bool) {
-    if new == *old {
+    if new.equals_sharing(old) {
         (old.clone(), true)
     } else {
         (new, false)
@@ -1710,6 +1710,21 @@ mod tests {
             !same(&items(&plain_old)[0], &items(&plain)[1]),
             "control: without ids elements are matched by position"
         );
+    }
+
+    // P-086: a list a row also holds is compared with the previous paint without reading the elements both share. A
+    // shared element holding NaN is unequal to itself under deep equality, so the old answer would be a new list.
+    #[test]
+    fn p_086_a_held_list_of_the_previous_elements_is_the_previous_list_without_reading_them() {
+        let element = Value::array(vec![Value::Number(f64::NAN)]);
+        let old = Value::array(vec![element.clone(), parsed("1")]);
+        let held = Value::array(vec![element.clone(), parsed("1")]);
+        let row = held.clone();
+        assert!(same(&old, &held.shared_with(&old)), "the held list is the previous list");
+        let changed = Value::array(vec![element, parsed("2")]);
+        let also = changed.clone();
+        assert!(!same(&old, &changed.shared_with(&old)), "control: a held list with a changed element stays new");
+        drop((row, also));
     }
 
     #[test]
