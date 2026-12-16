@@ -95,9 +95,9 @@ pub struct EntityDefinition {
 
     /// `@<op> none "<reason>"` — the omission of a directive, DECLARED.
     ///
-    /// At runtime a waived operation is open to every viewer step; leaving the
-    /// directive out on a persistent entity refuses every viewer step (deny by
-    /// default, G-ORBITAL-CORE-314). The point is to record that the author
+    /// At runtime a waived operation admits no viewer step, only a program step
+    /// (EXEC-FIELD-6, owner 2026-12-15), the same as leaving the directive out on
+    /// a persistent entity (deny by default, G-ORBITAL-CORE-314). The point is to record that the author
     /// weighed it and concluded no per-row predicate can express the rule —
     /// typically because visibility depends on a DIFFERENT entity, which a
     /// per-row predicate cannot join across. Without this, a lint has no way to
