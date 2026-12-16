@@ -31,6 +31,10 @@ struct LaneState {
     parked: Option<String>,
     /// The thread answering the parked holder's ask in place; `None` when no answer is being produced.
     answering_on: Option<ThreadId>,
+    /// The store ask lineage a nested holder lent the lane to while it waits on that ask's reply: the ask's driver work
+    /// re-enters as the holder's own (G-ORBITAL-CORE-258).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    lent: Option<Arc<crate::kernel::mount_barrier::MountLineage>>,
     /// The entries waiting their turn, by ticket: a release wakes only the one whose turn it is.
     waiting: std::collections::HashMap<u64, Arc<Condvar>>,
     /// How long turns took and waited, for the host's report ([`DispatchLane::turn_stats`]).
@@ -88,6 +92,15 @@ impl DispatchLane {
         let mut s = self.state.lock();
         if s.held {
             let holder = LaneTurn(s.serving);
+            #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+            if turn.is_none() && s.lent.as_ref().is_some_and(|lent| crate::kernel::mount_barrier::thread_lineage().is_some_and(|own| Arc::ptr_eq(lent, &own))) {
+                s.depth += 1;
+                return Ok(LaneGuard {
+                    lane: Some(self.clone()),
+                    turn: holder,
+                    outer: false,
+                });
+            }
             let here = Some(orbital_core_base::sync::current_thread());
             if turn.is_none() && s.parked.is_some() && s.answering_on == here {
                 s.depth += 1;
@@ -176,6 +189,15 @@ impl LaneGuard {
         self.outer
     }
 
+    /// Lend the held lane to `lineage` until the scope drops: a nested holder waiting on a store ask's reply lets that
+    /// ask's driver work run as its own nested work.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn lend(&self, lineage: Arc<crate::kernel::mount_barrier::MountLineage>) -> Option<LendScope> {
+        let lane = self.lane.clone()?;
+        let outer = lane.state.lock().lent.replace(lineage);
+        Some(LendScope { lane, outer })
+    }
+
     /// The dispatch parked on an ask: keep the lane for it, detached from any thread. A re-entered guard has
     /// nothing of its own to keep (its holder still runs), so it only steps out. `event` names the parked dispatch.
     pub(crate) fn park(mut self, event: String) -> Option<LaneHold> {
@@ -206,6 +228,19 @@ impl Drop for LaneGuard {
         if s.depth == 0 && s.parked.is_none() {
             lane.release(&mut s);
         }
+    }
+}
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+pub(crate) struct LendScope {
+    lane: Arc<DispatchLane>,
+    outer: Option<Arc<crate::kernel::mount_barrier::MountLineage>>,
+}
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+impl Drop for LendScope {
+    fn drop(&mut self) {
+        self.lane.state.lock().lent = self.outer.take();
     }
 }
 

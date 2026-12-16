@@ -71,6 +71,12 @@ mod native {
             }
         }
 
+        /// Wait as a nested holder of `lane`: the lane is lent to this ask's driver work until the wait ends.
+        pub(crate) fn wait_lent(&self, lane: &crate::kernel::lane::LaneGuard) {
+            let _lent = lane.lend(self.lineage.clone());
+            self.wait();
+        }
+
         pub(crate) fn take_reply(&self) -> Option<DispatchOutcomes> {
             self.lineage.take_reply()
         }
@@ -330,6 +336,8 @@ mod native {
         }
 
         pub(crate) fn wait(&self) {}
+
+        pub(crate) fn wait_lent(&self, _lane: &crate::kernel::lane::LaneGuard) {}
 
         pub(crate) fn take_reply(&self) -> Option<DispatchOutcomes> {
             None

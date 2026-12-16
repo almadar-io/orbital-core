@@ -501,7 +501,7 @@ impl RuntimeKernel {
                     continuation: parked,
                     requests,
                 } if requests.is_empty() && parked.parked_on_reply().is_some() => {
-                    // An in-place nested dispatch cannot give up its holder's lane: its ask ends with no reply.
+                    // An in-place nested dispatch cannot give up its holder's lane: it lends it to its ask's driver work.
                     if lane.is_outermost() {
                         let wait = parked.parked_on_reply().cloned();
                         drop(lane);
@@ -509,6 +509,8 @@ impl RuntimeKernel {
                             wait.wait();
                         }
                         lane = self.lane.enter(None)?;
+                    } else if let Some(wait) = parked.parked_on_reply() {
+                        wait.wait_lent(&lane);
                     }
                     continuation = parked;
                 }

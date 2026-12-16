@@ -772,11 +772,13 @@ impl KernelCompletionSink {
                 owner.ended.wait(&mut over);
             }
         }
-        let store_leg_work = self.requesters.lock().get(key).is_some_and(|(requester, _, _)| {
-            requester.lineage.as_ref().is_some_and(|lineage| lineage.store_ask().is_some())
+        let store_leg = self.requesters.lock().get(key).and_then(|(requester, _, _)| {
+            requester.lineage.clone().filter(|lineage| lineage.store_ask().is_some())
         });
-        if store_leg_work {
+        if let Some(lineage) = store_leg {
             self.owners.lock().remove(key);
+            // In its ask's lineage: a nested asker waiting on this reply lent its lane to that work.
+            let _leg = crate::kernel::mount_barrier::enter_lineage(Some(lineage));
             kernel.wait_for_lane_turn();
         }
     }
