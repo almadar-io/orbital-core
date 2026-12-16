@@ -532,4 +532,19 @@ mod tests {
         let back: crate::value::Value = crate::json_value::program_from_json(written.as_bytes()).unwrap();
         assert_eq!(crate::json_value::value_to_json(&back), crate::json_value::value_to_json(&large));
     }
+
+    /// G-ORBITAL-CORE-376: a shell's embedded program and `resolved.orb` are written by `program_document` from one
+    /// interned value, and every reader (`schema::parse_schema`) reads back the program that was written.
+    #[test]
+    fn g_orbital_core_376_a_program_document_reads_back_as_the_program_written() {
+        let effect = r#"["render-ui","main",{"type":"stack","children":[{"type":"typography","text":"a long enough shared cell"},{"type":"typography","text":"a second long enough shared cell"}]}]"#;
+        let text = format!(r#"{{"name":"App","typeContractVersion":1,"orbitals":[{{"name":"Home","entity":{{"name":"Row","fields":[{{"name":"id","type":"string"}}]}},"traits":[{{"name":"T","stateMachine":{{"states":[{{"name":"idle","isInitial":true}}],"events":[{{"key":"A"}},{{"key":"B"}}],"transitions":[{{"from":"idle","to":"idle","event":"A","effects":[{effect}]}},{{"from":"idle","to":"idle","event":"B","effects":[{effect}]}}]}}}}],"pages":[]}}]}}"#);
+        let program: crate::schema::OrbitalSchema = crate::intern::scope(|| from_json_str(&text)).unwrap();
+        let written = crate::json_value::program_document(&program).unwrap();
+        assert!(written.contains(DEF_MARKER), "the shared effect is written once: {written}");
+        let back = crate::schema::parse_schema(&written).unwrap();
+        assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value(&program).unwrap());
+        let plain = serde_json::to_string(&program).unwrap();
+        assert_eq!(serde_json::to_value(crate::schema::parse_schema(&plain).unwrap()).unwrap(), serde_json::to_value(&program).unwrap(), "control: the plain text reads the same");
+    }
 }

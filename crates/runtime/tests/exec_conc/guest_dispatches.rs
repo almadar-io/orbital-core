@@ -539,6 +539,103 @@ fn g_orbital_core_366_a_parked_turns_guest_leg_answers_later_and_no_thread_waits
     assert!(!host.blocked.load(std::sync::atomic::Ordering::SeqCst), "a thread waited on the guest's dispatch with the blocking form");
 }
 
+/// A guest host whose mount lands only when the test lets it; `mount`, the blocking form, records that it ran.
+struct MountLaterHost {
+    kernel: Arc<RuntimeKernel>,
+    held: std::sync::Mutex<Option<orbital_core_runtime::kernel::guest_hosting::MountDone>>,
+    blocked: std::sync::atomic::AtomicBool,
+}
+
+impl GuestHost for MountLaterHost {
+    fn kernel(&self) -> Arc<RuntimeKernel> {
+        Arc::clone(&self.kernel)
+    }
+    fn environment_of(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn credential_of(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn deferred_denials(&self) -> Vec<(String, u64)> {
+        Vec::new()
+    }
+    fn register(&self, schema: OrbitalSchema) -> Result<(), String> {
+        self.kernel.reregister_schema(schema).map_err(|e| e.to_string())
+    }
+    fn mount(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value) -> Result<DispatchOutcomes, String> {
+        self.blocked.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(Default::default())
+    }
+    fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
+        *self.held.lock().unwrap() = Some(done);
+    }
+    fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value, _: Option<&orbital_core_runtime::kernel::HostViewer>) -> Result<DispatchOutcomes, String> {
+        Ok(Default::default())
+    }
+    fn request(&self, _: &Value, _: &orbital_core_base::value::ValueMap) -> Result<Value, orbital_core_runtime::effects::executor::SubstrateFailure> {
+        Ok(Value::Null)
+    }
+    fn tick_pass(&self) -> Result<DispatchOutcomes, String> {
+        Ok(Default::default())
+    }
+}
+
+struct MountLaterHosting(Arc<MountLaterHost>);
+
+impl GuestHosting for MountLaterHosting {
+    fn open(&self, _: GuestIntegrations, _: Option<&str>, _: &[(String, Option<String>)], _: bool) -> Arc<dyn GuestHost> {
+        Arc::clone(&self.0) as Arc<dyn GuestHost>
+    }
+}
+
+// G-ORBITAL-CORE-366 (P-084 P12): opening a hosted guest answers when its host's mount lands: the opener's turn parks on
+// the open, no thread waits on the mount in the blocking form, and the open answers once the host lets the mount land.
+#[test]
+fn g_orbital_core_366_a_hosted_guests_open_answers_when_its_mount_lands_and_no_thread_waits_on_it() {
+    let (kernel, _sink, _handles) = served(walking_program());
+    let host = Arc::new(MountLaterHost { kernel, held: Default::default(), blocked: Default::default() });
+    let opener: OrbitalSchema = from_json_value(&json!({
+        "name": "Opener", "typeContractVersion": 1,
+        "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn"] }] },
+        "orbitals": [{ "name": "Main",
+            "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Opener", "linkedEntity": "Run",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
+                    { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] }] } }] }]
+    }))
+    .unwrap();
+    let (opener_kernel, _opener_sink, _opener_handles) = served(opener);
+    opener_kernel.set_guest_hosting(Arc::new(MountLaterHosting(Arc::clone(&host))));
+    let guest = serde_json::to_value(walking_program()).unwrap();
+    let entity = |kernel: &RuntimeKernel| serde_json::to_value(&kernel.program_turn().snapshot_trait("Opener", None).entity).unwrap();
+    let asking = {
+        let opener = Arc::clone(&opener_kernel);
+        let payload: Value = from_json_value(&json!({ "program": guest })).unwrap();
+        std::thread::spawn(move || {
+            let start: DispatchStart = Box::new(move |turn| turn.start_dispatch("Opener", None, "OPEN", payload, None, None));
+            opener.host_turn(None).post_dispatch(ViewerDispatch::new(None, None, start), orbital_core_runtime::kernel::viewer_dispatch::PostTo::Program).wait().map(|_| ()).map_err(|e| e.to_string())
+        })
+    };
+    let deadline = std::time::Instant::now() + BOUND;
+    let done = loop {
+        if let Some(done) = host.held.lock().unwrap().take() {
+            break done;
+        }
+        if asking.is_finished() {
+            panic!("the open ended before the guest's mount was asked: {:?} {}", asking.join().unwrap(), entity(&opener_kernel));
+        }
+        assert!(std::time::Instant::now() < deadline, "the guest's mount was never asked of its host");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert!(!asking.is_finished(), "the open answered before its mount landed");
+    done(Ok(Default::default()));
+    asking.join().unwrap().expect("the opener's dispatch ended");
+    assert!(entity(&opener_kernel)["guest"].is_string(), "the open answered once its mount landed: {}", entity(&opener_kernel));
+    assert!(!host.blocked.load(std::sync::atomic::Ordering::SeqCst), "a thread mounted the guest with the blocking form");
+}
+
 // G-ORBITAL-CORE-371 (owner 2026-12-15, P-084): an unkeyed `program/dispatch` into a guest without a host of its own, made
 // from a scheduler turn of its opener, is a message to the guest's process: it runs there and the opener's step answers
 // with its outcome, never refused.

@@ -104,6 +104,13 @@ pub fn program_json_string_with_defs(value: &Value) -> String {
     })
 }
 
+/// A program as the document every reader parses (`schema::parse_schema`): its keys sorted and each repeated list or record
+/// written once (`$def`), from one interned value rather than an expanded JSON tree and a sorted copy of it
+/// (G-ORBITAL-CORE-376). The one writer for `resolved.orb`, a shell's embedded `program.orb` and a lazy page's file.
+pub fn program_document<T: serde::Serialize + ?Sized>(program: &T) -> Result<String, crate::value_serialize::ValueSerializeError> {
+    Ok(program_json_string_with_defs(&crate::value_serialize::to_canonical_value(program)?))
+}
+
 /// `{"$def":n,"value":` and `}` around the first copy, with a two-digit id.
 const DEF_WRAP_BYTES: usize = 22;
 /// `{"$def":n}` for a two-digit id.

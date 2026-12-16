@@ -247,7 +247,7 @@ impl ViewerReply {
     }
 
     /// Run `then` with the result once it lands, on the thread that lands it, at once when it has.
-    pub(crate) fn when_ready(self, then: impl FnOnce(Reply) + Send + 'static) {
+    pub fn when_ready(self, then: impl FnOnce(Reply) + Send + 'static) {
         let slot = Arc::clone(&self.slot);
         slot.when_ready(Box::new(move || {
             let landed = self.slot.take().unwrap_or(Err(Down::NoReply));

@@ -64,6 +64,9 @@ pub struct IsolatedFrame {
 }
 
 /// How a split guest's server leg answers once its dispatch lands ([`GuestHost::request_later`]).
+/// Where a hosted guest's mount is answered.
+pub type MountDone = Box<dyn FnOnce(Result<DispatchOutcomes, String>) + Send + 'static>;
+
 pub type GuestLegDone = Box<dyn FnOnce(Result<Value, crate::effects::executor::SubstrateFailure>) + Send + 'static>;
 
 /// One guest's host over its own kernel.
@@ -78,6 +81,11 @@ pub trait GuestHost: Send + Sync {
     fn register(&self, schema: OrbitalSchema) -> Result<(), String>;
     /// The route mount of `route` (`$MOUNT` first, its deferred work settled), then `seeds`.
     fn mount(&self, route: Option<&str>, crumb: Option<&str>, seeds: &[MountSeed], payload: Value) -> Result<DispatchOutcomes, String>;
+    /// [`Self::mount`] answered through `done` once the mount lands, holding no thread while it runs (G-ORBITAL-CORE-366); a
+    /// host with no later form answers in place.
+    fn mount_later(&self, route: Option<&str>, crumb: Option<&str>, seeds: &[MountSeed], payload: Value, done: MountDone) {
+        done(self.mount(route, crumb, seeds, payload))
+    }
     /// `event` to `trait_name` on the keyed row `row` names (`None`: its default row). With `viewer`, the run steps as
     /// the host's viewer that made the dispatch ([`super::Turn::enter_host_viewer`]); its binding lives in that run only.
     fn dispatch(
