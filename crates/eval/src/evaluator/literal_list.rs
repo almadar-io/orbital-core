@@ -96,7 +96,7 @@ fn literal_value(expr: &SExpression) -> Option<Value> {
     match expr {
         SExpression::Null => Some(Value::Null),
         SExpression::Bool(b) => Some(Value::Bool(*b)),
-        SExpression::Number(n) => Some(Value::Number(*n)),
+        SExpression::Number(n) => Some(orbital_core_base::value::literal_number(*n)),
         SExpression::String(s) if s.starts_with('@') => None,
         SExpression::String(s) => Some(Value::String(s.clone())),
         SExpression::Array(items) if items.is_empty() => Some(Value::array(Vec::new())),
