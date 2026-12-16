@@ -2,7 +2,8 @@
 //! reference. Inside a `render-ui` payload or a state frame's fields, a list or record the kernel also holds elsewhere is written once as
 //! `{ "$held": n, "value": … }` and as `{ "$held": n }` after that; the host keeps `n` until it is released. A text of
 //! at least [`HELD_TEXT_MIN`] bytes the kernel also holds elsewhere (a shader every node of a scene names) is held the
-//! same way.
+//! same way. A record with a text `id` (an identified render node, the key a repaint pairs nodes by) is held whether or not
+//! another holder shares it yet: its next paint is the same allocation when unchanged (P-086), named by reference.
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
@@ -385,6 +386,10 @@ enum Decision {
     First(u64),
 }
 
+fn identified(record: &Shared<ValueMap>) -> bool {
+    matches!(record.get("id"), Some(Value::String(_)))
+}
+
 fn keeps(at: usize) -> bool {
     SCOPE.with(|s| s.borrow().as_ref().is_some_and(|scope| scope.keep_list == Some(at)))
 }
@@ -393,7 +398,7 @@ fn keeps(at: usize) -> bool {
 pub(crate) fn write<S: Serializer>(value: &Value, serializer: S) -> Held<S> {
     let at = match value {
         Value::Array(a) if Shared::is_shared(a) || keeps(Shared::as_ptr(a) as usize) => Shared::as_ptr(a) as usize,
-        Value::Object(o) if Shared::is_shared(o) => Shared::as_ptr(o) as usize,
+        Value::Object(o) if Shared::is_shared(o) || identified(o) => Shared::as_ptr(o) as usize,
         Value::String(t) if t.len() >= HELD_TEXT_MIN && Shared::is_shared(t) => Shared::as_ptr(t) as usize,
         _ => return Held::Inline(serializer),
     };
@@ -505,6 +510,44 @@ mod tests {
             pattern: "canvas".to_string(),
             props: BTreeMap::from([("painter".to_string(), "orbital".to_string())]),
         }]);
+    }
+
+    fn node(id: Option<&str>) -> Value {
+        let mut fields = ValueMap::default();
+        fields.insert("type".into(), Value::String(Shared::new("draw-group".to_string())));
+        if let Some(id) = id {
+            fields.insert("id".into(), Value::String(Shared::new(id.to_string())));
+        }
+        Value::Object(Shared::new(fields))
+    }
+
+    // P-086: an identified node nothing else holds yet crosses held, so the next paint that keeps it names it by id; a
+    // new list around the same node (a sibling changed) re-sends only the list.
+    #[test]
+    fn p_086_an_identified_node_is_held_on_first_paint_and_named_by_reference_in_a_changed_list() {
+        let mut held = HeldValues::new();
+        let first = Value::Array(Shared::new(vec![node(Some("rasm:in:top")), node(Some("a"))]));
+        let text = to_js_readable_json_held(&canvas_render("react", &first), &mut held).expect("written");
+        let out: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let id = out[2]["drawables"]["value"][0][HELD_MARKER].as_u64().expect("the identified node is held on first paint");
+        let group = match &first {
+            Value::Array(items) => items[0].clone(),
+            _ => unreachable!(),
+        };
+        drop(first);
+        let changed = Value::Array(Shared::new(vec![group, node(Some("b"))]));
+        let text = to_js_readable_json_held(&canvas_render("react", &changed), &mut held).expect("again");
+        let out: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(out[2]["drawables"]["value"][0], json!({ HELD_MARKER: id }), "the kept node is named, not re-sent: {out}");
+    }
+
+    #[test]
+    fn control_a_node_without_an_id_nothing_else_holds_is_written_out() {
+        let list = Value::Array(Shared::new(vec![node(None)]));
+        let mut held = HeldValues::new();
+        let text = to_js_readable_json_held(&canvas_render("react", &list), &mut held).expect("written");
+        let out: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(out[2]["drawables"]["value"][0], json!({ "type": "draw-group" }), "{out}");
     }
 
     #[test]
