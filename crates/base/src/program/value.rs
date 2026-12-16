@@ -50,6 +50,11 @@ impl<T> Shared<T> {
     }
 
     /// Whether another handle shares this allocation.
+    /// The value a weak reference names, while something still holds it.
+    pub fn upgrade(weak: &std::sync::Weak<T>) -> Option<Self> {
+        weak.upgrade().map(Shared)
+    }
+
     pub fn is_shared(this: &Self) -> bool {
         Arc::strong_count(&this.0) > 1
     }

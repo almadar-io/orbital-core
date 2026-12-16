@@ -15,6 +15,18 @@ use std::sync::Weak;
 /// Key of a held-value leaf (core's `HELD_MARKER`).
 pub const HELD_MARKER: &str = "$held";
 
+/// Key of a kept scene's drawables: `{ "$kept": n }` names a list the kernel holds, read in this process by [`kept`].
+pub const KEPT_MARKER: &str = "$kept";
+
+/// A `render-ui` whose drawables the host's canvas reads in this process: its `type` and the string props it carries.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct KeepScenes {
+    #[serde(rename = "type")]
+    pub pattern: String,
+    #[serde(default)]
+    pub props: BTreeMap<String, String>,
+}
+
 /// The shortest shared text written by reference: below it the reference and the host's entry cost about what they save.
 pub const HELD_TEXT_MIN: usize = 1024;
 
@@ -41,6 +53,7 @@ pub struct HeldValues {
     sent: BTreeMap<usize, (u64, HeldWeak)>,
     next: u64,
     released: Vec<u64>,
+    keep: Vec<KeepScenes>,
 }
 
 impl HeldValues {
@@ -51,6 +64,11 @@ impl HeldValues {
     /// The ids whose values the kernel no longer holds, oldest first; the host drops them.
     pub fn take_released(&mut self) -> Vec<u64> {
         core::mem::take(&mut self.released)
+    }
+
+    /// The `render-ui`s whose drawables this host reads as kept (EXEC-DIST-16): none until the host declares them.
+    pub fn keep_scenes(&mut self, keep: Vec<KeepScenes>) {
+        self.keep = keep;
     }
 
     /// How many values the host holds for this kernel.
@@ -78,6 +96,8 @@ struct Scope {
     pending: Vec<(usize, u64, HeldWeak)>,
     writing: bool,
     render_depth: u32,
+    /// The drawables list of the `render-ui` being written, when the host keeps it.
+    keep_list: Option<usize>,
 }
 
 impl Scope {
@@ -102,6 +122,82 @@ impl Scope {
 
 crate::kernel_local! {
     static SCOPE: RefCell<Option<Scope>> = const { RefCell::new(None) };
+    static KEPT: RefCell<Kept> = RefCell::new(Kept::default());
+}
+
+/// Every kept drawables list handed over in this process, by id and by allocation; an entry lives while the kernel
+/// holds its list.
+#[derive(Default)]
+struct Kept {
+    by_id: BTreeMap<u64, Weak<Vec<Value>>>,
+    by_at: BTreeMap<usize, u64>,
+    next: u64,
+}
+
+impl Kept {
+    fn sweep(&mut self) {
+        let dead: Vec<u64> = self.by_id.iter().filter(|(_, w)| w.strong_count() == 0).map(|(id, _)| *id).collect();
+        for id in dead {
+            self.by_id.remove(&id);
+            self.by_at.retain(|_, held| *held != id);
+        }
+    }
+
+    fn id_of(&mut self, list: &Shared<Vec<Value>>) -> u64 {
+        let at = Shared::as_ptr(list) as usize;
+        if let Some(id) = self.by_at.get(&at).filter(|id| self.by_id.get(id).is_some_and(|w| w.strong_count() > 0)) {
+            return *id;
+        }
+        let id = self.next;
+        self.next += 1;
+        self.by_id.insert(id, Shared::downgrade(list));
+        self.by_at.insert(at, id);
+        id
+    }
+}
+
+/// The drawables list a `{ "$kept": n }` names, while the kernel that wrote it still holds it.
+pub fn kept(id: u64) -> Option<Value> {
+    KEPT.with(|k| k.borrow().by_id.get(&id).and_then(Shared::upgrade)).map(Value::Array)
+}
+
+/// Runs `f` (a `render-ui` config's serialization) as [`in_held_region`], with the config's drawables written as kept
+/// when the host declared its pattern.
+pub fn in_render_ui<R>(config: Option<&Value>, f: impl FnOnce() -> R) -> R {
+    let keep = SCOPE.with(|s| {
+        let mut slot = s.borrow_mut();
+        let scope = slot.as_mut()?;
+        if scope.held.keep.is_empty() || scope.render_depth != 0 {
+            return None;
+        }
+        let Some(Value::Object(fields)) = config else {
+            return None;
+        };
+        let text = |key: &str| match fields.get(key) {
+            Some(Value::String(t)) => Some(t.as_str()),
+            _ => None,
+        };
+        let declared = scope.held.keep.iter().any(|rule| {
+            text("type") == Some(rule.pattern.as_str()) && rule.props.iter().all(|(k, v)| text(k) == Some(v.as_str()))
+        });
+        match (declared, fields.get("drawables")) {
+            (true, Some(Value::Array(list))) => {
+                let at = Shared::as_ptr(list) as usize;
+                scope.keep_list = Some(at);
+                Some(at)
+            }
+            _ => None,
+        }
+    });
+    let out = in_held_region(f);
+    if keep.is_some() {
+        SCOPE.with(|s| {
+            if let Some(scope) = s.borrow_mut().as_mut() {
+                scope.keep_list = None;
+            }
+        });
+    }
+    out
 }
 
 /// `value` as JSON text a JavaScript host reads exactly, naming each held render value `held` records as handed
@@ -111,12 +207,14 @@ pub fn to_js_readable_json_held<T: serde::Serialize + ?Sized>(
     held: &mut HeldValues,
 ) -> Result<String, String> {
     held.sweep();
+    KEPT.with(|k| k.borrow_mut().sweep());
     let next = held.next;
     let open = Scope {
         held: core::mem::take(held),
         pending: Vec::new(),
         writing: false,
         render_depth: 0,
+        keep_list: None,
     };
     SCOPE.with(|s| *s.borrow_mut() = Some(open));
     let checked = crate::js_readable::js_readable(value).map_err(|e| e.to_string());
@@ -254,16 +352,21 @@ pub(crate) enum Held<S: Serializer> {
 }
 
 enum Decision {
+    Kept(u64),
     Inline,
     Skip,
     Reference(u64),
     First(u64),
 }
 
+fn keeps(at: usize) -> bool {
+    SCOPE.with(|s| s.borrow().as_ref().is_some_and(|scope| scope.keep_list == Some(at)))
+}
+
 /// `value` written by reference when a scope is open, it sits in a `render-ui` payload and another holder shares it.
 pub(crate) fn write<S: Serializer>(value: &Value, serializer: S) -> Held<S> {
     let at = match value {
-        Value::Array(a) if Shared::is_shared(a) => Shared::as_ptr(a) as usize,
+        Value::Array(a) if Shared::is_shared(a) || keeps(Shared::as_ptr(a) as usize) => Shared::as_ptr(a) as usize,
         Value::Object(o) if Shared::is_shared(o) => Shared::as_ptr(o) as usize,
         Value::String(t) if t.len() >= HELD_TEXT_MIN && Shared::is_shared(t) => Shared::as_ptr(t) as usize,
         _ => return Held::Inline(serializer),
@@ -275,6 +378,15 @@ pub(crate) fn write<S: Serializer>(value: &Value, serializer: S) -> Held<S> {
         };
         if scope.render_depth == 0 {
             return Decision::Inline;
+        }
+        if scope.keep_list == Some(at) {
+            if let Value::Array(list) = value {
+                scope.keep_list = None;
+                return match scope.writing {
+                    true => Decision::Kept(KEPT.with(|k| k.borrow_mut().id_of(list))),
+                    false => Decision::Skip,
+                };
+            }
         }
         match (scope.id_of(at), scope.writing) {
             (Some(_), false) => Decision::Skip,
@@ -295,6 +407,11 @@ pub(crate) fn write<S: Serializer>(value: &Value, serializer: S) -> Held<S> {
         }
     });
     match decision {
+        Decision::Kept(id) => Held::Done((|| {
+            let mut map = serializer.serialize_map(Some(1))?;
+            map.serialize_entry(KEPT_MARKER, &id)?;
+            map.end()
+        })()),
         Decision::Inline => Held::Inline(serializer),
         Decision::Skip => Held::Done(serializer.serialize_unit()),
         Decision::Reference(id) => Held::Done((|| {
@@ -332,6 +449,61 @@ mod tests {
             Value::Array(Shared::new(vec![Value::Int(1), Value::Int(2)])),
         );
         Value::Object(Shared::new(m))
+    }
+
+    fn canvas_render(painter: &str, drawables: &Value) -> ClientEffect {
+        let mut view = ValueMap::default();
+        view.insert("type".into(), Value::String(Shared::new("canvas".to_string())));
+        view.insert("painter".into(), Value::String(Shared::new(painter.to_string())));
+        view.insert("drawables".into(), drawables.clone());
+        ClientEffect::RenderUi { slot: "main".to_string(), config: Some(Value::Object(Shared::new(view))) }
+    }
+
+    fn drawables_list() -> Value {
+        let mut shape = ValueMap::default();
+        shape.insert("type".into(), Value::String(Shared::new("draw-shape".to_string())));
+        Value::Array(Shared::new(vec![Value::Object(Shared::new(shape))]))
+    }
+
+    fn keep_orbital_canvas(held: &mut HeldValues) {
+        held.keep_scenes(vec![KeepScenes {
+            pattern: "canvas".to_string(),
+            props: BTreeMap::from([("painter".to_string(), "orbital".to_string())]),
+        }]);
+    }
+
+    #[test]
+    fn a_declared_canvas_render_names_its_drawables_as_kept_and_the_list_reads_back_in_process() {
+        let list = drawables_list();
+        let mut held = HeldValues::new();
+        keep_orbital_canvas(&mut held);
+        let text = to_js_readable_json_held(&canvas_render("orbital", &list), &mut held).expect("written");
+        let out: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let id = out[2]["drawables"][KEPT_MARKER].as_u64().expect("kept marker");
+        assert_eq!(out[2]["drawables"].as_object().unwrap().len(), 1, "only the marker crosses: {out}");
+        assert_eq!(out[2]["painter"], json!("orbital"));
+        assert_eq!(kept(id), Some(list.clone()), "the canvas reads the kernel's own list");
+        let again = to_js_readable_json_held(&canvas_render("orbital", &list), &mut held).expect("again");
+        let again: serde_json::Value = serde_json::from_str(&again).unwrap();
+        assert_eq!(again[2]["drawables"][KEPT_MARKER].as_u64(), Some(id), "edge: the same list keeps its id");
+        drop(list);
+        let _ = to_js_readable_json_held(&Value::Null, &mut held);
+        assert_eq!(kept(id), None, "edge: a list the kernel let go of is no longer kept");
+    }
+
+    #[test]
+    fn control_an_undeclared_host_or_another_painter_gets_the_drawables_written_out() {
+        let list = drawables_list();
+        let mut plain = HeldValues::new();
+        let text = to_js_readable_json_held(&canvas_render("orbital", &list), &mut plain).expect("written");
+        let out: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(out[2]["drawables"].get(KEPT_MARKER).is_none(), "no declaration: not kept: {out}");
+        assert_eq!(out[2]["drawables"]["value"], json!([{ "type": "draw-shape" }]), "no declaration: written as today");
+        let mut held = HeldValues::new();
+        keep_orbital_canvas(&mut held);
+        let text = to_js_readable_json_held(&canvas_render("react", &list), &mut held).expect("written");
+        let out: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(out[2]["drawables"].get(KEPT_MARKER).is_none(), "edge: a prop the rule names differs: {out}");
     }
 
     fn render(program: Value) -> ClientEffect {
