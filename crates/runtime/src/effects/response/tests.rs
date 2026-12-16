@@ -745,3 +745,44 @@ fn edge_a_delivery_record_reads_as_its_serde_form_did() {
     }
     assert_eq!(super::DeliveryRecord::from_value(&value_of(serde_json::json!(["E"]))), None, "a delivery record is an object; a list is not one");
 }
+
+fn long_shared_text() -> orbital_core_base::value::Shared<String> {
+    orbital_core_base::value::Shared::new("w".repeat(orbital_core_base::held_values::HELD_TEXT_MIN))
+}
+
+fn entity_holding(text: &orbital_core_base::value::Shared<String>) -> Value {
+    let mut fields = orbital_core_base::value::ValueMap::default();
+    fields.insert("wgsl".into(), Value::String(orbital_core_base::value::Shared::clone(text)));
+    Value::Object(orbital_core_base::value::Shared::new(fields))
+}
+
+fn held_json<T: serde::Serialize>(value: &T) -> String {
+    let mut held = orbital_core_base::held_values::HeldValues::new();
+    orbital_core_base::held_values::to_js_readable_json_held(value, &mut held).expect("held json")
+}
+
+// EXEC-DIST-16: a verifier's hop record crosses what the kernel shares once, like a render does.
+#[test]
+fn an_observed_hops_shared_text_crosses_once() {
+    let shader = long_shared_text();
+    let observed = HopObservation { payload: entity_holding(&shader), entity_before: entity_holding(&shader), entity_after: entity_holding(&shader) };
+    let out = held_json(&observed);
+    assert_eq!(out.matches(shader.as_str()).count(), 1, "{out}");
+}
+
+#[test]
+fn a_server_results_shared_text_crosses_once() {
+    let shader = long_shared_text();
+    let mut result = denied_persist();
+    result.data = Some(entity_holding(&shader));
+    let out = held_json(&vec![result.clone(), result]);
+    assert_eq!(out.matches(shader.as_str()).count(), 1, "{out}");
+}
+
+#[test]
+fn control_the_plain_encoder_writes_an_observed_hops_text_in_full() {
+    let shader = long_shared_text();
+    let observed = HopObservation { payload: entity_holding(&shader), entity_before: entity_holding(&shader), entity_after: entity_holding(&shader) };
+    let out = orbital_core_base::js_readable::to_js_readable_json(&observed).expect("plain");
+    assert_eq!(out.matches(shader.as_str()).count(), 3);
+}

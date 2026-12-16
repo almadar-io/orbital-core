@@ -144,6 +144,11 @@ pub fn to_js_readable_json_held<T: serde::Serialize + ?Sized>(
     written
 }
 
+/// A field's serde `serialize_with`: the field crosses as a held region, so what it shares crosses once (EXEC-DIST-16).
+pub fn serialize_held<T: serde::Serialize + ?Sized, S: serde::Serializer>(value: &T, serializer: S) -> Result<S::Ok, S::Error> {
+    in_held_region(|| value.serialize(serializer))
+}
+
 /// Runs `f` (a `render-ui` payload's or a state frame's fields' serialization) with held values written by reference
 /// when a scope is open.
 pub fn in_held_region<R>(f: impl FnOnce() -> R) -> R {
