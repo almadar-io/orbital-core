@@ -128,6 +128,13 @@ pub(crate) fn write_node<S: serde::Serializer, B: serde::Serialize + ?Sized>(at:
     if counted_before(at, shared) || tallied_before(at, shared) {
         return serializer.serialize_unit();
     }
+    // A shared value is hashed once in a digest scope, as a shared expression is (G-ORBITAL-CORE-376).
+    if digesting() {
+        let digest = node_digest(at, shared, || sha256_of(body)).map_err(serde::ser::Error::custom)?;
+        let mut map = serializer.serialize_map(Some(1))?;
+        map.serialize_entry("$sha256", &digest.iter().map(|b| format!("{b:02x}")).collect::<String>())?;
+        return map.end();
+    }
     if !writing_repeats() {
         return body.serialize(serializer);
     }
@@ -546,5 +553,25 @@ mod tests {
         assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value(&program).unwrap());
         let plain = serde_json::to_string(&program).unwrap();
         assert_eq!(serde_json::to_value(crate::schema::parse_schema(&plain).unwrap()).unwrap(), serde_json::to_value(&program).unwrap(), "control: the plain text reads the same");
+    }
+
+    fn record(text: &str) -> crate::value::Value {
+        let mut fields = crate::value::ValueMap::new();
+        fields.insert("text".into(), crate::value::Value::string(text));
+        crate::value::Value::Object(crate::value::Shared::new(fields))
+    }
+
+    #[test]
+    fn g_orbital_core_376_a_shared_value_is_hashed_once_however_many_places_hold_it() {
+        let one = record("a config default many traits hold");
+        let held = crate::value::Value::Array(crate::value::Shared::new(vec![one.clone(); 64]));
+        let (digest, memo) = digest_scope(|| {
+            let digest = sha256_of(&held).unwrap();
+            (digest, DIGESTING.with(|d| d.borrow().as_ref().map_or(0, |scope| scope.shared.len())))
+        });
+        assert_eq!(memo, 1, "the one shared value is hashed once and kept");
+        let apart = crate::value::Value::Array(crate::value::Shared::new((0..64).map(|_| record("a config default many traits hold")).collect()));
+        assert_eq!(digest_scope(|| sha256_of(&apart).unwrap()), digest, "control: equal values held apart hash the same");
+        assert_ne!(digest_scope(|| sha256_of(&crate::value::Value::Array(crate::value::Shared::new(vec![record("another"); 64]))).unwrap()), digest);
     }
 }
