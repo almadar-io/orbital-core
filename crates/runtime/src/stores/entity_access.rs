@@ -986,7 +986,11 @@ pub fn check_update_write(
     ctx: &BindingContext,
     entity: &str,
 ) -> Result<(), AccessDenied> {
-    let changed = changed_fields(existing, patch);
+    // A `@derived` value is the kernel's recomputation of the other fields, never a change the step made.
+    let changed: Vec<String> = changed_fields(existing, patch)
+        .into_iter()
+        .filter(|field| !policies.derived_fields.iter().any(|(name, _)| name == field))
+        .collect();
     let server_only = mode == WriteMode::Apply
         && program_step
         && (changed.is_empty() || changes_only_server_fields(&changed, &policies.field_updates));

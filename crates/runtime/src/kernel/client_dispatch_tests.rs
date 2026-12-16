@@ -3083,3 +3083,109 @@ fn control_a_client_only_top_level_emit_reaches_the_routed_sibling() {
     let state = catalog_state_after_tab_open(client_emit_inside_when_schema(serde_json::json!(true), true));
     assert_eq!(state, "loading");
 }
+
+fn config_named_emit_schema(emit_name: &str, declared: &str) -> OrbitalSchema {
+    from_json_value(&(serde_json::json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Note", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "View", "dispatch": "client", "linkedEntity": "Note",
+                  "config": { "onPick": { "type": "event", "default": "OPEN_ROW" } },
+                  "emits": [{ "event": declared, "scope": "external" }],
+                  "stateMachine": {
+                    "states": [{ "name": "ready", "isInitial": true }],
+                    "transitions": [{ "from": "ready", "to": "ready", "event": "PICK", "effects": [["emit", emit_name, { "id": "@payload.id" }]] }] } },
+                { "name": "Drawer", "dispatch": "client", "linkedEntity": "Note",
+                  "listens": [{ "event": "OPEN_ROW", "triggers": "VIEW", "source": { "kind": "trait", "trait": "View" } }],
+                  "stateMachine": {
+                    "states": [{ "name": "closed", "isInitial": true }, { "name": "open" }],
+                    "transitions": [{ "from": "closed", "to": "open", "event": "VIEW" }] } }
+            ]
+        }]
+    })))
+    .unwrap()
+}
+
+/// G-BEHAVIORS-321: a client view's emit named by its config reaches a client listener in the same browser.
+#[test]
+fn a_config_named_emit_reaches_a_client_listener() {
+    let (kernel, _collector) = client_kernel_with(config_named_emit_schema("@config.onPick", "@config.onPick"));
+    kernel
+        .program_turn()
+        .dispatch_with_server_leg("App", "View", None, "PICK", from_json_value::<Value>(&serde_json::json!({ "id": "r1" })).unwrap(), None)
+        .unwrap();
+    assert_eq!(kernel.program_turn().get_state("Drawer", None).unwrap().current_state, "open");
+}
+
+#[test]
+fn control_a_static_emit_reaches_a_client_listener() {
+    let (kernel, _collector) = client_kernel_with(config_named_emit_schema("OPEN_ROW", "OPEN_ROW"));
+    kernel
+        .program_turn()
+        .dispatch_with_server_leg("App", "View", None, "PICK", from_json_value::<Value>(&serde_json::json!({ "id": "r1" })).unwrap(), None)
+        .unwrap();
+    assert_eq!(kernel.program_turn().get_state("Drawer", None).unwrap().current_state, "open");
+}
+
+/// G-BEHAVIORS-321: on the server, a client view's config-named emit reaches the server-run listener.
+#[test]
+fn a_config_named_emit_reaches_a_server_listener() {
+    let kernel = server_kernel_with(config_named_emit_schema("@config.onPick", "@config.onPick"));
+    kernel
+        .program_turn()
+        .dispatch("View", None, "PICK", from_json_value::<Value>(&serde_json::json!({ "id": "r1" })).unwrap())
+        .unwrap();
+    assert_eq!(kernel.program_turn().get_state("Drawer", None).unwrap().current_state, "open");
+}
+
+#[test]
+fn control_a_static_emit_reaches_a_server_listener() {
+    let kernel = server_kernel_with(config_named_emit_schema("OPEN_ROW", "OPEN_ROW"));
+    kernel
+        .program_turn()
+        .dispatch("View", None, "PICK", from_json_value::<Value>(&serde_json::json!({ "id": "r1" })).unwrap())
+        .unwrap();
+    assert_eq!(kernel.program_turn().get_state("Drawer", None).unwrap().current_state, "open");
+}
+
+fn config_named_emit_to_server_schema(emit_name: &str) -> OrbitalSchema {
+    from_json_value(&(serde_json::json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Note", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "View", "dispatch": "client", "linkedEntity": "Note",
+                  "config": { "onPick": { "type": "event", "default": "OPEN_ROW" } },
+                  "emits": [{ "event": "@config.onPick", "scope": "external" }],
+                  "stateMachine": {
+                    "states": [{ "name": "ready", "isInitial": true }],
+                    "transitions": [{ "from": "ready", "to": "ready", "event": "PICK", "effects": [["emit", emit_name, { "id": "@payload.id" }]] }] } },
+                { "name": "Drawer", "linkedEntity": "Note",
+                  "listens": [{ "event": "OPEN_ROW", "triggers": "VIEW", "source": { "kind": "trait", "trait": "View" } }],
+                  "stateMachine": {
+                    "states": [{ "name": "closed", "isInitial": true }, { "name": "open" }],
+                    "transitions": [{ "from": "closed", "to": "open", "event": "VIEW", "effects": [["persist", "create", "Note", {}]] }] } }
+            ]
+        }]
+    })))
+    .unwrap()
+}
+
+fn server_legs_after_pick(emit_name: &str) -> Vec<(Option<String>, String)> {
+    let (kernel, _collector) = client_kernel_with(config_named_emit_to_server_schema(emit_name));
+    let dispatch = kernel
+        .program_turn()
+        .dispatch_with_server_leg("App", "View", None, "PICK", from_json_value::<Value>(&serde_json::json!({ "id": "r1" })).unwrap(), None)
+        .unwrap();
+    dispatch.server_legs.iter().map(|leg| (leg.target_trait.clone(), leg.event.clone())).collect()
+}
+
+/// G-BEHAVIORS-321: a client view's config-named emit is posted to the server-run listener, as a static one is.
+#[test]
+fn a_config_named_emit_posts_a_leg_to_a_server_listener() {
+    assert_eq!(server_legs_after_pick("@config.onPick"), server_legs_after_pick("OPEN_ROW"));
+    assert!(!server_legs_after_pick("OPEN_ROW").is_empty());
+}

@@ -965,3 +965,44 @@ fn control_a_viewers_step_cannot_stamp_the_server_field() {
     .unwrap();
     assert_eq!(marked(&rows), Value::string(""), "a viewer's write of a server field is refused");
 }
+
+/// A row the store kept before its `@derived` field existed: the kernel recomputes the field on the stamp's write.
+fn derived_sweep_kernel() -> (std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel>, std::sync::Arc<orbital_core_runtime::entity_source::InMemoryEntityCache>) {
+    use orbital_core_runtime::entity_source::EntitySource;
+    let mut schema = serde_json::to_value(sweep_schema()).unwrap();
+    schema["orbitals"][0]["entity"]["fields"].as_array_mut().unwrap().extend([
+        json!({ "name": "used", "type": "number" }),
+        json!({ "name": "usedPercent", "type": "number", "derived": ["*", ["object/get", "@entity", "used"], 10] }),
+    ]);
+    let rows = std::sync::Arc::new(orbital_core_runtime::entity_source::InMemoryEntityCache::new());
+    let kernel = orbital_core_runtime::kernel::RuntimeKernel::new(
+        orbital_core_base::effect_types::RuntimeEnvironment::Server,
+        rows.clone() as std::sync::Arc<dyn EntitySource>,
+        orbital_core_runtime::config::KernelConfig::default(),
+    );
+    kernel.register_schema(from_json_value(&schema).unwrap()).unwrap();
+    rows.create("Budget", &from_json_value(&json!({ "id": "b1", "holder": "someone", "markedAt": "", "used": 9 })).unwrap()).unwrap();
+    (kernel, rows)
+}
+
+#[test]
+fn a_program_steps_server_stamp_is_admitted_when_the_kernel_recomputes_a_stale_derived_field() {
+    let (kernel, rows) = derived_sweep_kernel();
+    let progress = kernel.program_turn().start_dispatch_tick("Sweep", None, "scan").unwrap();
+    orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| {
+        orbital_core_runtime::resumable::BlockingHost { source: rows.as_ref(), service: None, substrate: None }.answer(request)
+    })
+    .unwrap();
+    assert_eq!(marked(&rows), Value::string("swept"), "the recomputed derived field is the kernel's, not a change the step made");
+}
+
+#[test]
+fn control_a_viewers_server_stamp_stays_refused_when_a_derived_field_is_recomputed() {
+    let (kernel, rows) = derived_sweep_kernel();
+    let progress = kernel.host_turn(Some("tab-a")).start_dispatch("Sweep", None, "STAMP", Value::Null, None, None).unwrap();
+    orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| {
+        orbital_core_runtime::resumable::BlockingHost { source: rows.as_ref(), service: None, substrate: None }.answer(request)
+    })
+    .unwrap();
+    assert_eq!(marked(&rows), Value::string(""), "a viewer still may not write a server field");
+}

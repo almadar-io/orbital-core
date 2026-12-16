@@ -810,6 +810,11 @@ fn eval_node(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
             if arr.is_empty() {
                 return Ok(Value::array(vec![]));
             }
+            if !super::trace::is_active() {
+                if let Some(value) = super::literal_list::shared(arr) {
+                    return Ok(value);
+                }
+            }
 
             // Check if this is a function call (first element is a string operator)
             if let SExpression::String(op) = &arr[0] {

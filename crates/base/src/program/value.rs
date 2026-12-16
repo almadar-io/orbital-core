@@ -92,6 +92,11 @@ impl<T> Shared<T> {
         this.raw()
     }
 
+    /// The value a weak reference names, while something still holds it.
+    pub fn upgrade(weak: &std::sync::Weak<T>) -> Option<Self> {
+        weak.upgrade().map(Self::from_arc)
+    }
+
     /// Whether another handle shares this allocation; a frozen one always counts as shared, so a write copies it.
     pub fn is_shared(this: &Self) -> bool {
         this.frozen_bit() || Arc::strong_count(&this.lent_arc()) > 1

@@ -136,6 +136,7 @@ pub struct ServerEffectResult {
     #[cfg_attr(all(test, feature = "ts-export"), ts(type = "NamespacedEffectName"))]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(serialize_with = "orbital_core_base::held_values::serialize_held")]
     #[cfg_attr(all(test, feature = "ts-export"), ts(type = "EntityRow | ServerBatchSummary | EventPayloadValue"))]
     pub data: Option<Value>,
     pub success: bool,
@@ -673,10 +674,13 @@ pub struct TransitionHop {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HopObservation {
+    #[serde(serialize_with = "orbital_core_base::held_values::serialize_held")]
     #[cfg_attr(all(test, feature = "ts-export"), ts(type = "JsonValue"))]
     pub payload: Value,
+    #[serde(serialize_with = "orbital_core_base::held_values::serialize_held")]
     #[cfg_attr(all(test, feature = "ts-export"), ts(type = "JsonValue"))]
     pub entity_before: Value,
+    #[serde(serialize_with = "orbital_core_base::held_values::serialize_held")]
     #[cfg_attr(all(test, feature = "ts-export"), ts(type = "JsonValue"))]
     pub entity_after: Value,
 }
