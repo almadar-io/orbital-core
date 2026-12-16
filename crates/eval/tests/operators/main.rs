@@ -8,6 +8,7 @@ mod array_sum_avg_key;
 mod behavior_apply;
 mod behavior_ref_value;
 mod bytes_reads_borrow;
+mod literal_list_built_once;
 mod binding_token_contract;
 mod codec_arity;
 mod codec_operators;
