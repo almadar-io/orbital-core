@@ -272,7 +272,7 @@ pub(super) fn persist_completion_emit(
     };
     let envelope = EffectResult::executed(Effect::Emit { event, payload });
     Some(match result.outcome {
-        EffectOutcome::Executed => envelope.as_persist_success(),
+        EffectOutcome::Executed => envelope.as_persist_success(matches!(effect, Effect::Persist { before: true, .. })),
         _ => envelope,
     })
 }

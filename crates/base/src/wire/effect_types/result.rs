@@ -68,6 +68,9 @@ pub struct EffectResult {
     /// fans out to every other connected client.
     pub persist_success: bool,
 
+    /// The persist that made this `emit.success` declared `before: true`: its payload is the `{ data, before }` envelope.
+    pub persist_before: bool,
+
     /// This `emit` is the reply or failure an effect's declared `emit` route fires on completion (`http`, `os`,
     /// `persist`, `fetch`, `random-bytes`, `credential-*`, `oauth-*`, a keyed `call-service`, ...): it carries that
     /// completion's identity, so the dispatch loop never collapses it into an earlier identical delivery
@@ -103,6 +106,7 @@ impl EffectResult {
             entity_type: None,
             total_count: None,
             persist_success: false,
+            persist_before: false,
             completion: false,
             code: None,
             refused: Vec::new(),
@@ -120,6 +124,7 @@ impl EffectResult {
             entity_type: None,
             total_count: None,
             persist_success: false,
+            persist_before: false,
             completion: false,
             code: None,
             refused: Vec::new(),
@@ -144,6 +149,7 @@ impl EffectResult {
             entity_type: Some(entity_type.to_string()),
             total_count: total,
             persist_success: false,
+            persist_before: false,
             completion: false,
             code: None,
             refused: Vec::new(),
@@ -166,6 +172,7 @@ impl EffectResult {
             entity_type: Some(reference.entity_type.clone()),
             total_count: total,
             persist_success: false,
+            persist_before: false,
             completion: false,
             code: None,
             refused: Vec::new(),
@@ -183,6 +190,7 @@ impl EffectResult {
             entity_type: None,
             total_count: None,
             persist_success: false,
+            persist_before: false,
             completion: false,
             code: None,
             refused: Vec::new(),
@@ -200,6 +208,7 @@ impl EffectResult {
             entity_type: None,
             total_count: None,
             persist_success: false,
+            persist_before: false,
             completion: false,
             code: None,
             refused: Vec::new(),
@@ -223,8 +232,9 @@ impl EffectResult {
         self
     }
 
-    pub fn as_persist_success(mut self) -> Self {
+    pub fn as_persist_success(mut self, before: bool) -> Self {
         self.persist_success = true;
+        self.persist_before = before;
         self
     }
 
@@ -264,6 +274,7 @@ impl EffectResult {
             entity_type: None,
             total_count: None,
             persist_success: false,
+            persist_before: false,
             completion: false,
             code: None,
             refused: Vec::new(),

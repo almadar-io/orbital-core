@@ -146,6 +146,16 @@ pub struct HostDispatch {
 }
 
 impl LiveBroadcastItem {
+    /// The rows a viewer's `@read` judges for this item: the written row and the row as it was for a `before: true`
+    /// persist (its payload is the `{ data, before }` envelope, marked by `source.persist_before`), else the payload.
+    pub fn judged_rows(&self) -> Vec<Value> {
+        match (&self.payload, self.source.persist_before) {
+            (Some(Value::Object(envelope)), Some(true)) => ["data", "before"].iter().filter_map(|key| envelope.get(*key).cloned()).collect(),
+            (Some(Value::Object(fields)), _) => vec![Value::Object(fields.clone())],
+            _ => vec![Value::object(orbital_core_base::value::ValueMap::default())],
+        }
+    }
+
     /// The emits of program-wide traits a browser listens to ([`crate::kernel::RuntimeKernel::program_wide_emits`]): each
     /// goes to every connection but the request's own (EXEC-DIST-9).
     pub fn program_wide(emitted: Vec<EmittedEvent>, client_id: Option<&str>) -> Vec<Self> {
@@ -364,6 +374,33 @@ mod tests {
             json.get("data").and_then(|d| d.get("message")),
             Some(&serde_json::json!("boom"))
         );
+    }
+
+    // P5: a host that hands the kernel the item as JSON (the TS host's liveItemDelivered) judges the same rows.
+    #[test]
+    fn a_before_persists_item_judges_its_written_and_prior_rows_after_a_json_round_trip() {
+        let payload = from_json_str::<Value>(r#"{"data":{"id":"n1","assignee":"bob"},"before":{"id":"n1","assignee":"amy"}}"#).unwrap();
+        let response = EventResponse {
+            emitted_events: vec![EmittedEvent {
+                event: "SAVED".to_string(),
+                payload: Some(payload),
+                source: Some(BusEventSource { persist_success: Some(true), persist_before: Some(true), ..BusEventSource::from_trait("Notes") }),
+            }],
+            ..Default::default()
+        };
+        let items = LiveBroadcastItem::persisted(&response, Some("tab-1"));
+        let back: LiveBroadcastItem = from_json_str(&serde_json::to_string(&items[0]).unwrap()).unwrap();
+        let assignees: Vec<String> = back.judged_rows().iter().map(|row| row.get_path("assignee").and_then(|v| v.as_str()).unwrap_or_default().to_string()).collect();
+        assert_eq!(assignees, ["bob", "amy"]);
+        assert_eq!(back.source.persist_success, None, "the persist mark is not carried to peers");
+    }
+
+    #[test]
+    fn control_a_plain_items_judged_row_is_its_payload() {
+        let mut item = item(LiveTarget::Peers, None);
+        item.payload = Some(from_json_str::<Value>(r#"{"id":"n1","assignee":"bob"}"#).unwrap());
+        assert_eq!(item.judged_rows().len(), 1);
+        assert_eq!(item.judged_rows()[0].get_path("assignee").and_then(|v| v.as_str()), Some("bob"));
     }
 
     #[test]
