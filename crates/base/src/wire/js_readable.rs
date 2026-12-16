@@ -8,8 +8,51 @@ use serde::ser::{self, Serialize};
 
 /// `value` as JSON text a JavaScript host reads exactly, or the path and value of the first integer it cannot.
 pub fn to_js_readable_json<T: Serialize + ?Sized>(value: &T) -> Result<String, String> {
-    js_readable(value).map_err(|e| e.to_string())?;
-    serde_json::to_string(value).map_err(|e| format!("serialize: {e}"))
+    to_js_exact_json(value).map_err(|refused| js_readable(value).map_or_else(|beyond| beyond.to_string(), |()| refused))
+}
+
+/// `value` as JSON text in one walk, refusing an integer beyond 2^53 where it is written; the refusal names no path,
+/// so a caller that reports one walks again only on that rare path.
+pub(crate) fn to_js_exact_json<T: Serialize + ?Sized>(value: &T) -> Result<String, String> {
+    let mut out = Vec::with_capacity(256);
+    value
+        .serialize(&mut serde_json::Serializer::with_formatter(&mut out, Exact))
+        .map_err(|e| format!("serialize: {e}"))?;
+    String::from_utf8(out).map_err(|e| format!("serialize: {e}"))
+}
+
+/// The compact JSON writer, refusing an integer a JavaScript host would round.
+struct Exact;
+
+fn refused(number: impl core::fmt::Display) -> std::io::Error {
+    std::io::Error::other(format!("the int {number} is beyond 2^53"))
+}
+
+impl serde_json::ser::Formatter for Exact {
+    fn write_i64<W: ?Sized + std::io::Write>(&mut self, writer: &mut W, value: i64) -> std::io::Result<()> {
+        if value.unsigned_abs() > MAX_EXACT_INT as u64 {
+            return Err(refused(value));
+        }
+        serde_json::ser::CompactFormatter.write_i64(writer, value)
+    }
+    fn write_u64<W: ?Sized + std::io::Write>(&mut self, writer: &mut W, value: u64) -> std::io::Result<()> {
+        if value > MAX_EXACT_INT as u64 {
+            return Err(refused(value));
+        }
+        serde_json::ser::CompactFormatter.write_u64(writer, value)
+    }
+    fn write_i128<W: ?Sized + std::io::Write>(&mut self, writer: &mut W, value: i128) -> std::io::Result<()> {
+        if value.unsigned_abs() > MAX_EXACT_INT as u128 {
+            return Err(refused(value));
+        }
+        serde_json::ser::CompactFormatter.write_i128(writer, value)
+    }
+    fn write_u128<W: ?Sized + std::io::Write>(&mut self, writer: &mut W, value: u128) -> std::io::Result<()> {
+        if value > MAX_EXACT_INT as u128 {
+            return Err(refused(value));
+        }
+        serde_json::ser::CompactFormatter.write_u128(writer, value)
+    }
 }
 
 /// Whether every integer in `value` is one a JavaScript host reads exactly.
@@ -285,6 +328,25 @@ mod tests {
         row.insert("id".into(), Value::Int(BEYOND));
         assert!(to_js_readable_json(&Value::Object(row.into())).unwrap_err().starts_with("id is the int"));
         assert!(to_js_readable_json(&(u64::MAX,)).unwrap_err().starts_with("0 is the int 18446744073709551615"));
+    }
+
+    struct Walks(core::cell::Cell<u32>);
+
+    impl Serialize for Walks {
+        fn serialize<S: ser::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            self.0.set(self.0.get() + 1);
+            serializer.serialize_i64(7)
+        }
+    }
+
+    // P-086: an answer a JavaScript host reads is written in one walk; the check walk runs only to name a refusal.
+    #[test]
+    fn p_086_an_exact_answer_is_walked_once_and_a_refused_one_again_for_its_path() {
+        let walks = Walks(core::cell::Cell::new(0));
+        assert_eq!(to_js_readable_json(&walks).unwrap(), "7");
+        assert_eq!(walks.0.get(), 1, "one walk writes and checks");
+        let beyond = json!({ "n": MAX_EXACT_INT + 1 });
+        assert_eq!(to_js_readable_json(&beyond).unwrap_err(), "n is the int 9007199254740993, beyond 2^53, which a JavaScript host cannot read exactly", "control: the refusal still names its path");
     }
 
     #[test]

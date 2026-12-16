@@ -1324,7 +1324,7 @@ impl EmbeddedServer {
         let item: crate::effects::LiveBroadcastItem = orbital_core_base::json_value::parse_deep_json(item_json, "item_json")?;
         let (_, clients) = self.kernel.live_release_reaching(item);
         let ready: Vec<u64> = self.live_streams.lock().iter().filter(|(_, stream)| clients.iter().any(|client| client == stream.client())).map(|(id, _)| *id).collect();
-        serde_json::to_string(&ready).map_err(|e| e.to_string())
+        to_js_readable_json(&ready)
     }
 
     /// [`Self::live_publish`] in frame-version order: answers `{ items, streams }`, the items the kernel released (the
@@ -1348,7 +1348,12 @@ impl EmbeddedServer {
 
     fn released_json(&self, items: Vec<crate::effects::LiveBroadcastItem>, clients: &[String]) -> Result<String, String> {
         let streams: Vec<u64> = self.live_streams.lock().iter().filter(|(_, stream)| clients.iter().any(|client| client == stream.client())).map(|(id, _)| *id).collect();
-        serde_json::to_string(&serde_json::json!({ "items": items, "streams": streams })).map_err(|e| e.to_string())
+        #[derive(serde::Serialize)]
+        struct Released<'a> {
+            items: &'a [crate::effects::LiveBroadcastItem],
+            streams: Vec<u64>,
+        }
+        to_js_readable_json(&Released { items: &items, streams })
     }
 
     /// Whether `flight` is a dispatch parked on host asks: it holds its process, so a request for that process queues

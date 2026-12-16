@@ -236,19 +236,21 @@ pub fn to_js_readable_json_held<T: serde::Serialize + ?Sized>(
     let open = Scope {
         held: core::mem::take(held),
         pending: Vec::new(),
-        writing: false,
+        writing: true,
         render_depth: 0,
         keep_list: None,
     };
     SCOPE.with(|s| *s.borrow_mut() = Some(open));
-    let checked = crate::js_readable::js_readable(value).map_err(|e| e.to_string());
-    let written = checked.and_then(|()| {
+    let written = crate::js_readable::to_js_exact_json(value).map_err(|refused| {
         SCOPE.with(|s| {
             if let Some(scope) = s.borrow_mut().as_mut() {
-                scope.writing = true
+                scope.writing = false;
+                scope.pending.clear();
+                scope.render_depth = 0;
+                scope.keep_list = None;
             }
         });
-        serde_json::to_string(value).map_err(|e| format!("serialize: {e}"))
+        crate::js_readable::js_readable(value).map_or_else(|beyond| beyond.to_string(), |()| refused)
     });
     let scope = SCOPE.with(|s| s.borrow_mut().take());
     let Some(mut scope) = scope else {
