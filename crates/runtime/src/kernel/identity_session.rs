@@ -23,6 +23,20 @@ pub(super) enum IdentityBinding {
 /// write to the identity entity clears them.
 pub(super) type StepIdentityReads = Arc<orbital_core_base::sync::Mutex<Vec<(Arc<str>, Arc<str>, Value)>>>;
 
+/// Whether the running step wrote the persistent identity entity: until it commits, its own `@user` reads re-read the
+/// row, and the sessions' held rows are dropped only when it commits (EXEC-IDENTITY-1), so a step that suspends replays
+/// the asks it recorded.
+pub(super) type StepIdentityDropped = Arc<std::sync::atomic::AtomicBool>;
+
+/// Every session's held `[identity]` row is no longer what the store holds: the next `@user` read reads it again.
+pub(super) fn drop_held_identity_rows(identities: &RwLock<HashMap<String, IdentityBinding>>) {
+    for binding in identities.write().values_mut() {
+        if let IdentityBinding::Subject { user, .. } = binding {
+            *user = None;
+        }
+    }
+}
+
 /// Holds a step's harness identity; dropping it restores the identity the session had.
 pub(crate) struct ReplayIdentity {
     identities: Arc<RwLock<HashMap<String, IdentityBinding>>>,
@@ -171,8 +185,12 @@ impl RuntimeKernel {
         };
         match binding {
             None | Some(IdentityBinding::Anonymous) => Ok(self.sessions.anonymous.clone()),
-            Some(IdentityBinding::Subject { user: Some(user), .. }) => Ok(user),
-            Some(IdentityBinding::Subject { subject, user: None }) => {
+            Some(IdentityBinding::Subject { user: Some(user), .. })
+                if !(self.io.in_step() && self.step.identity_dropped.load(std::sync::atomic::Ordering::Acquire)) =>
+            {
+                Ok(user)
+            }
+            Some(IdentityBinding::Subject { subject, .. }) => {
                 let Some(decl) = self.identity_decl() else {
                     return Ok(subject_user(&subject, None));
                 };
@@ -299,6 +317,10 @@ impl RuntimeKernel {
     /// End the step: its identity change takes hold when `committed`, and is dropped otherwise.
     pub(super) fn settle_identity(&self, committed: bool) {
         let reads = std::mem::take(&mut *self.step.identity_reads.lock());
+        let dropped = self.step.identity_dropped.swap(false, std::sync::atomic::Ordering::AcqRel);
+        if committed && dropped {
+            drop_held_identity_rows(&self.sessions.identities);
+        }
         if committed {
             for (key, subject, user) in &reads {
                 self.hold_identity_row(key, subject, user);

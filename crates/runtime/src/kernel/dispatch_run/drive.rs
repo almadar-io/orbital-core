@@ -127,11 +127,17 @@ impl RuntimeKernel {
                             }
                             Ok(Progress::Done(outcomes)) => {
                                 tracing::debug!(ask = %ask.key, open_work = wait.has_open_work(), replied = super::store_park::carries_reply(&ask.key, &outcomes), "store-leg: driver run done");
-                                if wait.has_open_work() && !super::store_park::carries_reply(&ask.key, &outcomes) {
+                                if super::store_park::carries_reply(&ask.key, &outcomes) {
+                                    outcomes
+                                } else if let Some(reply) = wait.take_reply() {
+                                    // The driver's deferred work replied while its run was still going.
+                                    reply
+                                } else if wait.has_open_work() {
                                     c.store = Some(Box::new(StoreLeg { ask, driver: None, seed, wait }));
                                     return Ok(Progress::Await { continuation: c, requests: Vec::new() });
+                                } else {
+                                    outcomes
                                 }
-                                outcomes
                             }
                         }
                     }

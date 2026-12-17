@@ -58,6 +58,18 @@ fn program() -> OrbitalSchema {
     .unwrap()
 }
 
+/// The same program whose driver, after deferring its keyed `os/wait`, goes on to a `HOLD` step that asks the host a
+/// `call-service`:
+/// its run goes on after its pass commits, while its deferred work may already have replied.
+fn program_driver_works_on() -> OrbitalSchema {
+    let mut schema = serde_json::to_value(program()).unwrap();
+    let machine = &mut schema["orbitals"][2]["traits"][0]["stateMachine"];
+    machine["transitions"][0]["effects"].as_array_mut().unwrap().push(json!(["emit", "HOLD", {}]));
+    machine["events"].as_array_mut().unwrap().push(json!({ "key": "HOLD", "name": "HOLD" }));
+    machine["transitions"].as_array_mut().unwrap().push(json!({ "from": "ready", "to": "ready", "event": "HOLD", "effects": [["call-service", "gate", "hold", {}]] }));
+    from_json_value(&schema).unwrap()
+}
+
 /// The program on a server kernel whose host answers `call-service`: every keyed, routed `os/*` ask defers and is
 /// recorded with its call site.
 struct Served {
@@ -69,13 +81,23 @@ struct Served {
 }
 
 fn served() -> Served {
+    serving(program(), false)
+}
+
+/// The driver's `hold` call is answered only once its deferred `os/wait` has completed and that completion's dispatch
+/// has run: the reply lands while the driver's own run is still going.
+fn served_driver_works_on() -> Served {
+    serving(program_driver_works_on(), true)
+}
+
+fn serving(schema: OrbitalSchema, complete_before_hold: bool) -> Served {
     let config = orbital_core_runtime::config::KernelConfig {
         service_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>),
         ..Default::default()
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
-    kernel.register_schema(program()).unwrap();
+    kernel.register_schema(schema).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
         store,
@@ -85,21 +107,34 @@ fn served() -> Served {
         Arc::new(|_: Option<&CallSite>, _: Value| {}),
     ));
     let asked: Arc<Mutex<Vec<(String, CallSite)>>> = Arc::default();
+    let ran: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink_slot: Arc<Mutex<Option<std::sync::Weak<KernelCompletionSink>>>> = Arc::default();
     let answer: Arc<CompletionAnswerer> = {
-        let asked = Arc::clone(&asked);
+        let (asked, ran, sink_slot) = (Arc::clone(&asked), Arc::clone(&ran), Arc::clone(&sink_slot));
         Arc::new(move |request: &IoRequest| match request {
             IoRequest::Os { key: Some(key), site: Some(site), .. } => {
                 asked.lock().unwrap().push((key.clone(), site.clone()));
                 IoAnswer::ServiceDeferred
             }
+            IoRequest::CallService { .. } if complete_before_hold => {
+                let (key, site) = asked.lock().unwrap()[0].clone();
+                let sink = sink_slot.lock().unwrap().as_ref().and_then(std::sync::Weak::upgrade).expect("the sink is set");
+                let completer = std::thread::spawn(move || sink.complete(&site, &key, Ok(from_json_value(&json!({ "code": 0 })).unwrap())));
+                assert!(within_bound(|| ran.lock().unwrap().iter().any(|event| event == "WAITED")), "the driver's completion did not run while its run was held");
+                completer.join().unwrap();
+                IoAnswer::Service(Ok(Value::Null))
+            }
             other => native.answer(other),
         })
     };
-    let sink = Arc::new(KernelCompletionSink::new(
-        kernel.clone(),
-        Arc::clone(&answer),
-        Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {}),
-    ));
+    let done: Arc<orbital_core_runtime::os_host::completion::CompletionDone> = {
+        let ran = Arc::clone(&ran);
+        Arc::new(move |_: &CallSite, event: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {
+            ran.lock().unwrap().push(event.to_string());
+        })
+    };
+    let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), Arc::clone(&answer), done));
+    *sink_slot.lock().unwrap() = Some(Arc::downgrade(&sink));
     handles.completions.set_sink(sink.clone());
     Served { kernel, sink, answer, asked, _handles: handles }
 }
@@ -222,5 +257,32 @@ fn control_an_outermost_dispatchs_store_ask_waits_for_the_drivers_deferred_reply
         .recv_timeout(BOUND)
         .unwrap_or_else(|_| panic!("the asker is still blocked {BOUND:?} after its driver's ask completed"));
     completer.join().unwrap();
+    assert_eq!(seen, Ok(Some("seen".to_string())));
+}
+
+/// `Desk`'s `LOOK` in the program session on a scheduler kernel of the served program, as a hosted request's work runs:
+/// its store driver's completion runs on the program's kernel, beside the asker's run.
+fn look_on_a_scheduler(served: &Served) -> Receiver<Looked> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (kernel, sink, answer) = (Arc::clone(&served.kernel), Arc::clone(&served.sink), Arc::clone(&served.answer));
+    std::thread::spawn(move || {
+        let owner = kernel.viewer_owner("scheduler-of-a-request").expect("a served program has schedulers");
+        assert!(!Arc::ptr_eq(&owner, &kernel), "the scheduler is a kernel of its own");
+        let scope = sink.begin_dispatch();
+        let ask = |request: &IoRequest| scope.answer(&*answer, request);
+        let result = owner.start_dispatch("Desk", None, "LOOK", Value::Null, None, None).and_then(|progress| drive_blocking(&owner, progress, &ask));
+        drop(scope);
+        let _ = tx.send(result.map(|outcomes| looked(&outcomes)).map_err(|e| e.to_string()));
+    });
+    rx
+}
+
+// The reply the driver's deferred work sent while the driver's own run was still going is the ask's answer.
+#[test]
+fn a_reply_that_lands_before_the_drivers_run_ends_answers_the_ask() {
+    let served = served_driver_works_on();
+    let seen = look_on_a_scheduler(&served)
+        .recv_timeout(BOUND)
+        .unwrap_or_else(|_| panic!("the asker did not end within {BOUND:?}"));
     assert_eq!(seen, Ok(Some("seen".to_string())));
 }

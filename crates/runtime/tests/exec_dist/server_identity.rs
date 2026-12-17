@@ -55,6 +55,10 @@ fn schema(persistence: &str) -> OrbitalSchema {
                             { "from": "idle", "to": "idle", "event": "ASK_IT", "effects": [["emit", "ASK", { "key": "k" }]] },
                             { "from": "idle", "to": "idle", "event": "SIGN_OUT", "effects": [
                                 ["identity/sign-out", { "emit": { "success": "OUT_OK" } }]] },
+                            { "from": "idle", "to": "idle", "event": "EDIT_THEN_WAIT", "guard": ["=", "@user.role", "admin"], "effects": [
+                                ["persist", "update", "Person", { "id": "@payload.id", "role": "@payload.role" }],
+                                ["call-service", "svc", "work", {}],
+                                ["set", "@entity.who", "@user.id"], ["set", "@entity.role", "@user.role"]] },
                             { "from": "idle", "to": "idle", "event": "READ", "effects": [
                                 ["set", "@entity.who", "@user.id"], ["set", "@entity.role", "@user.role"], ["set", "@entity.email", "@user.email"]] }
                         ] } },
@@ -258,6 +262,68 @@ fn exec_identity_1_an_unbound_session_reads_the_anonymous_viewer_and_a_bound_one
     rig.run("SIGN_IN", "tab-b", credential("rs256_valid"));
     assert_eq!(rig.viewer("tab-b"), (json!("user-1"), json!("admin")), "control: the signed-in session reads its identity row");
     assert_eq!(rig.viewer("tab-c").0, json!("anonymous"), "control: signing in one session leaves another anonymous");
+}
+
+/// Run `request` to its end against a store the host's row writes change, and keep the asks in order.
+fn finish_writing(server: &EmbeddedServer, request: EventRequest, store: &mut [serde_json::Value]) -> EventResponse {
+    let mut progress = server.start("Main", request).unwrap();
+    loop {
+        match progress {
+            ServerProgress::Done(response) => return response,
+            ServerProgress::Await { flight, requests } => {
+                let replies = requests
+                    .into_iter()
+                    .map(|p| {
+                        let answer = match &p.request {
+                            IoRequest::ReadRow { id, .. } => IoAnswer::Row(Ok(store
+                                .iter()
+                                .find(|row| row["id"] == json!(id))
+                                .map(|row| from_json_value(row).unwrap())
+                                .unwrap_or(Value::Null))),
+                            IoRequest::WriteRow { id, data, .. } => {
+                                let data = orbital_core_base::json_value::value_to_json(data);
+                                let row = store.iter_mut().find(|row| row["id"] == json!(id)).expect("the written row exists");
+                                for (k, v) in data.as_object().expect("a row write is an object") {
+                                    row[k] = v.clone();
+                                }
+                                IoAnswer::Row(Ok(from_json_value(row).unwrap()))
+                            }
+                            IoRequest::CallService { .. } => IoAnswer::Service(Ok(Value::Null)),
+                            other => panic!("an unexpected ask: {other:?}"),
+                        };
+                        IoReply { id: p.id, answer }
+                    })
+                    .collect();
+                progress = server.resume(flight, replies).unwrap();
+            }
+            ServerProgress::Queued { ticket } => panic!("a lone request is never queued (ticket {ticket})"),
+        }
+    }
+}
+
+/// EXEC-IDENTITY-1 with a resumed step: a write to the `[identity]` entity drops the session's held row only when the
+/// step commits, so a step that writes it, then waits on the host, replays its asks exactly as it recorded them.
+#[test]
+fn exec_identity_1_a_step_that_writes_another_identity_row_then_waits_replays_as_its_viewer() {
+    let server = EmbeddedServer::new(schema("persistent")).unwrap();
+    let mut store = vec![person("user-1", "admin"), person("user-2", "member")];
+    frames(&finish_writing(&server, request("SIGN_IN", "tab-a", credential("rs256_valid")), &mut store));
+    let edit = request("EDIT_THEN_WAIT", "tab-a", json!({ "id": "user-2", "role": "lead" }));
+    let after = frames(&finish_writing(&server, edit, &mut store));
+    assert_eq!(after["Gate"]["who"], json!("user-1"), "the step finished as its viewer");
+    assert_eq!(after["Gate"]["role"], json!("admin"));
+    assert_eq!(store[1]["role"], json!("lead"), "the other person's row was written");
+}
+
+#[test]
+fn exec_identity_1_control_a_step_that_writes_its_own_identity_row_leaves_the_next_step_reading_the_new_row() {
+    let server = EmbeddedServer::new(schema("persistent")).unwrap();
+    let mut store = vec![person("user-1", "admin")];
+    frames(&finish_writing(&server, request("SIGN_IN", "tab-a", credential("rs256_valid")), &mut store));
+    let edit = request("EDIT_THEN_WAIT", "tab-a", json!({ "id": "user-1", "role": "lead" }));
+    frames(&finish_writing(&server, edit, &mut store));
+    let read = frames(&finish_writing(&server, request("READ", "tab-a", json!({})), &mut store));
+    assert_eq!(read["Gate"]["role"], json!("lead"), "the held row was dropped when the step committed");
 }
 
 #[test]

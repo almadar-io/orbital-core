@@ -362,6 +362,7 @@ struct StepScope {
     /// when it suspends or fails, so a replayed step starts from the identity the first attempt started from.
     identity_change: RwLock<Option<(String, identity_session::IdentityBinding)>>,
     identity_reads: identity_session::StepIdentityReads,
+    identity_dropped: identity_session::StepIdentityDropped,
     /// The theme change the running step made (session key, bound key or `None` for cleared), settled with the step
     /// like `identity_change`.
     theme_change: RwLock<Option<(String, Option<Arc<str>>)>>,
@@ -831,6 +832,7 @@ impl RuntimeKernel {
         let entity_definitions: Arc<RwLock<Arc<HashMap<String, Arc<EntityDefinition>>>>> = share(parent, |p| &p.registry.entity_definitions, Arc::default);
         let identities: Arc<RwLock<HashMap<String, identity_session::IdentityBinding>>> = share(parent, |p| &p.sessions.identities, Arc::default);
         let identity_reads = identity_session::StepIdentityReads::default();
+        let identity_dropped = identity_session::StepIdentityDropped::default();
         let entity_handler = Arc::new(EntitySourceHandler {
             source: entity_source.clone(),
             io: io.clone(),
@@ -839,6 +841,7 @@ impl RuntimeKernel {
             written: share(parent, |p| &p.rows.written, Arc::default),
             identities: Arc::clone(&identities),
             identity_reads: Arc::clone(&identity_reads),
+            identity_dropped: Arc::clone(&identity_dropped),
         });
         let trait_definitions: Arc<RwLock<Arc<HashMap<String, Arc<TraitDefinition>>>>> = share(parent, |p| &p.registry.trait_definitions, Arc::default);
         let mode_table = Arc::clone(&trait_definitions);
@@ -983,6 +986,7 @@ impl RuntimeKernel {
                 render_scopes: Arc::new(RwLock::new(Vec::new())),
                 identity_change: RwLock::new(None),
                 identity_reads,
+                identity_dropped,
                 theme_change: RwLock::new(None),
                 locale_change: RwLock::new(None),
                 mem_change,

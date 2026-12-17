@@ -1764,6 +1764,25 @@ impl RuntimeKernel {
         Some(response)
     }
 
+    /// The push a host dispatch owes `client` (EXEC-DIST-9): `None` when there is no client or no browser takes it,
+    /// else the response with its frames sealed against the client's record. The dispatch's frame writes are taken
+    /// either way, but only a pushed delta advances the record, so its version and the identity, theme and locale it
+    /// marks sent stay what the browser holds (G-CROSS-1208).
+    pub fn sealed_completion_push(
+        &self,
+        completing: &str,
+        response: EventResponse,
+        outcomes: &[(String, ProcessEventResult)],
+        client: Option<&str>,
+    ) -> Option<EventResponse> {
+        let _session = client.map(|client| self.enter_session(client));
+        let writes = self.frame_writes(outcomes, None, false);
+        client?;
+        let mut response = self.completion_push(completing, response)?;
+        self.seal_frames(&mut response, writes);
+        Some(response)
+    }
+
     pub fn browser_runs(&self, trait_name: &str) -> bool {
         !self.program_wide(trait_name)
             && !self

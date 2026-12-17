@@ -14,6 +14,7 @@ pub(super) struct EntitySourceHandler {
     /// The sessions' identity bindings: a write to the persistent `[identity]` entity drops each held row (EXEC-IDENTITY-1).
     pub(super) identities: Arc<RwLock<HashMap<String, identity_session::IdentityBinding>>>,
     pub(super) identity_reads: identity_session::StepIdentityReads,
+    pub(super) identity_dropped: identity_session::StepIdentityDropped,
 }
 
 impl EntitySourceHandler {
@@ -26,10 +27,10 @@ impl EntitySourceHandler {
             .is_some_and(|def| def.identity && def.persistence != Some(orbital_core_base::schema::Persistence::Runtime));
         if persistent_identity {
             self.identity_reads.lock().clear();
-            for binding in self.identities.write().values_mut() {
-                if let identity_session::IdentityBinding::Subject { user, .. } = binding {
-                    *user = None;
-                }
+            if self.io.in_step() {
+                self.identity_dropped.store(true, std::sync::atomic::Ordering::Release);
+            } else {
+                identity_session::drop_held_identity_rows(&self.identities);
             }
         }
     }

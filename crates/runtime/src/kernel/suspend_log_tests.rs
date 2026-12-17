@@ -34,6 +34,7 @@ fn bound_executor(port: &Arc<IoPort>) -> EffectExecutor {
         written: Arc::default(),
             identities: Arc::default(),
         identity_reads: Arc::default(),
+        identity_dropped: Arc::default(),
     });
     EffectExecutor::server()
         .with_fetch_handler(rows.clone())
