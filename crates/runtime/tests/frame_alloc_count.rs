@@ -574,3 +574,94 @@ fn a_frame_fold_equals_the_whole_fold_with_unmoved_states_dropped() {
     assert_eq!(frame.states.len(), 3);
     assert_eq!(frame, whole);
 }
+
+fn list_kernel(rows: usize) -> EmbeddedKernel {
+    let rows: Vec<_> = (0..rows).map(|i| json!({ "id": format!("r{i}"), "label": format!("Row {i}"), "score": i })).collect();
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "list-bench", "typeContractVersion": 1, "orbitals": [{
+            "name": "ListOrbital",
+            "entity": { "name": "Board", "persistence": "runtime", "fields": [
+                { "name": "id", "type": "string", "required": true },
+                { "name": "title", "type": "string", "default": "t" },
+                { "name": "rows", "type": "array", "items": { "type": "object", "properties": { "id": { "type": "string" }, "label": { "type": "string" }, "score": { "type": "number" } } }, "default": rows }] },
+            "traits": [{ "id": "trt_list", "name": "ListView", "linkedEntity": "Board", "dispatch": "client",
+                "stateMachine": {
+                    "states": [{ "name": "shown", "isInitial": true }],
+                    "transitions": [
+                        { "from": "shown", "to": "shown", "event": "INIT", "effects": [["render-ui", "main", { "type": "stack", "children": [
+                            { "type": "typography", "content": "@entity.title" },
+                            { "type": "data-list", "items": "@entity.rows" }] }]] },
+                        { "from": "shown", "to": "shown", "event": "RETITLE", "effects": [
+                            ["set", "@entity.title", "@payload.title"],
+                            ["render-ui", "main", { "type": "stack", "children": [
+                                { "type": "typography", "content": "@entity.title" },
+                                { "type": "data-list", "items": "@entity.rows" }] }]] }]
+                } }],
+            "pages": [{ "id": "pag_list", "name": "ListPage", "path": "/list", "traits": [{ "ref": "ListView", "refId": "trt_list" }] }]
+        }]
+    }))
+    .unwrap();
+    EmbeddedKernel::new(schema, "list").unwrap()
+}
+
+/// Allocations of one repaint that changes the title above a list of `rows` rows the change does not touch.
+fn retitle_allocs(rows: usize) -> usize {
+    let k = list_kernel(rows);
+    k.dispatch("ListView", None, "INIT", orbital_core_base::value::Value::Null).unwrap();
+    let title = |n: usize| orbital_core_base::json_value::from_json_value::<orbital_core_base::value::Value>(&json!({ "title": format!("t{n}") })).unwrap();
+    for n in 0..3 {
+        k.dispatch("ListView", None, "RETITLE", title(n)).unwrap();
+    }
+    let payload = title(99);
+    let before = alloc_meter::totals().allocs;
+    k.dispatch("ListView", None, "RETITLE", payload).unwrap();
+    alloc_meter::totals().allocs - before
+}
+
+/// P-086 B6 (P-085 phase 3): a repaint that changes one field above a list costs what the change costs, not the list:
+/// the rows it does not touch are held, not rebuilt or compared field by field.
+#[test]
+fn a_repaint_beside_an_untouched_list_costs_the_change_not_the_list() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    retitle_allocs(10);
+    let small = retitle_allocs(100);
+    let large = retitle_allocs(400);
+    println!("RETITLE_100 allocs={small} RETITLE_400 allocs={large}");
+    assert!(large <= small + 64, "a retitle beside 400 rows allocated {large}, beside 100 rows {small}");
+}
+
+#[test]
+#[ignore = "tool: lists where a retitle beside a 200-row list allocates, by nearest orbital_core frame"]
+fn retitle_alloc_sites() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let k = list_kernel(200);
+    k.dispatch("ListView", None, "INIT", orbital_core_base::value::Value::Null).unwrap();
+    let title = |n: usize| orbital_core_base::json_value::from_json_value::<orbital_core_base::value::Value>(&json!({ "title": format!("t{n}") })).unwrap();
+    for n in 0..3 {
+        k.dispatch("ListView", None, "RETITLE", title(n)).unwrap();
+    }
+    let payload = title(99);
+    SITES.with(|s| s.borrow_mut().clear());
+    SAMPLING.with(|s| s.set(true));
+    k.dispatch("ListView", None, "RETITLE", payload).unwrap();
+    SAMPLING.with(|s| s.set(false));
+    let mut tally: std::collections::BTreeMap<String, usize> = Default::default();
+    let sites = SITES.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    for trace in &sites {
+        let frames: Vec<String> = trace
+            .lines()
+            .map(str::trim)
+            .filter_map(|l| l.strip_prefix("at "))
+            .filter(|l| l.contains("/crates/orbital-core/crates/") && !l.contains("frame_alloc_count"))
+            .map(|l| l.rsplit("/crates/").next().unwrap_or(l).to_string())
+            .take(5)
+            .collect();
+        *tally.entry(frames.join("  <-  ")).or_default() += 1;
+    }
+    let mut rows: Vec<_> = tally.into_iter().collect();
+    rows.sort_by(|a, b| b.1.cmp(&a.1));
+    println!("TOTAL {}", sites.len());
+    for (site, n) in rows.iter().take(14) {
+        println!("{n:4}  {site}");
+    }
+}

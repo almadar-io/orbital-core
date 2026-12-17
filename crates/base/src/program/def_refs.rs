@@ -297,9 +297,23 @@ impl Drop for EndCount {
     }
 }
 
-/// Inside [`len_once`]: whether the shared node at `at` was already written in this document, so it is not counted again.
+/// Inside a once-pass ([`len_once`], [`once`]): whether the shared node at `at` was already met, so it is not read again.
 pub(crate) fn counted_before(at: usize, shared: bool) -> bool {
     shared && COUNTING.with(|c| c.borrow_mut().as_mut().is_some_and(|seen| !seen.insert(at)))
+}
+
+/// `f` with a once-pass installed: a shared node is read the first time and skipped after, nested passes each with
+/// their own set.
+pub(crate) fn once<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<std::collections::HashSet<usize>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let outer = self.0.take();
+            COUNTING.with(|c| *c.borrow_mut() = outer);
+        }
+    }
+    let _restore = Restore(COUNTING.with(|c| c.borrow_mut().replace(std::collections::HashSet::new())));
+    f()
 }
 
 /// How many bytes `value` takes written as JSON with each expression list or record it holds in several places counted

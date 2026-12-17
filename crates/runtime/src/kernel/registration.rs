@@ -1061,6 +1061,7 @@ fn register_fold_definitions(
         }
     };
     let mut walked: HashSet<*const TraitDefinition> = HashSet::new();
+    orbital_core_base::serde_walk::once(|| {
     for orbital in &schema.orbitals {
         let orbital_core_base::schema::types::Orbital {
             name: _, id: _, uses, expects, spec: _, theme, services, entity, auxiliary_entities, traits, pages, emits, listens,
@@ -1094,6 +1095,7 @@ fn register_fold_definitions(
             }
         }
     }
+    });
     for text in found {
         if table.contains_key(&text) {
             continue;

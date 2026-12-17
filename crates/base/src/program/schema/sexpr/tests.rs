@@ -1067,3 +1067,35 @@ fn edge_a_tree_the_scope_already_holds_is_kept_as_it_is() {
         assert!(same_allocation(&a, &held), "sharing a held tree again returns that tree");
     });
 }
+
+/// P-086 B6 (G-ORBITAL-CORE-376): a program document reads an expression shared through `$def` once, however many
+/// places hold it, so its open costs the shared form.
+#[test]
+fn g_orbital_core_376_a_def_shared_expression_is_read_once_for_all_its_holders() {
+    let body = r#"["do", ["set", "@entity.a", ["+", 1, ["*", 2, 3]]], ["emit", "SAVED", {"id": "@entity.id"}]]"#;
+    let requests = |text: String| {
+        crate::intern::scope(|| {
+            let read: Vec<SExpression> = crate::json_value::program_from_json(text.as_bytes()).unwrap();
+            (read.len(), crate::intern::stats().unwrap().node_requests)
+        })
+    };
+    let one = requests(format!(r#"[{{"$def": 1, "value": {body}}}]"#));
+    let fifty = requests(format!(r#"[{{"$def": 1, "value": {body}}}{}]"#, r#", {"$def": 1}"#.repeat(49)));
+    assert_eq!(fifty.0, 50);
+    assert_eq!(fifty.1, one.1, "fifty holders of one shared expression cost what one does");
+}
+
+#[test]
+fn control_fifty_written_copies_are_each_read() {
+    let body = r#"["do", ["set", "@entity.a", ["+", 1, ["*", 2, 3]]], ["emit", "SAVED", {"id": "@entity.id"}]]"#;
+    let requests = |text: String| {
+        crate::intern::scope(|| {
+            let _: Vec<SExpression> = crate::json_value::program_from_json(text.as_bytes()).unwrap();
+            crate::intern::stats().unwrap().node_requests
+        })
+    };
+    let marker = r#"{"$def": 9, "value": 0}"#;
+    let one = requests(format!("[{marker}, {body}]"));
+    let fifty = requests(format!("[{marker}{}]", format!(", {body}").repeat(50)));
+    assert!(fifty > one * 10, "written copies are separate nodes, each read: {one} vs {fifty}");
+}

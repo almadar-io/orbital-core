@@ -1953,16 +1953,20 @@ fn g_orbital_core_376_scans_of_a_program_allocate_nothing_per_node_it_holds() {
 /// [`wide_program`]-style program of `holders` orbitals that all hold one trait (one shared definition) whose body has
 /// 300 `tree/fold` calls and `@trait.Child` references.
 fn program_sharing_one_trait(holders: usize, shared: bool) -> OrbitalSchema {
+    // Each holder's body is its own text: equal text is one node once read, so copies of one text are not distinct.
     let fold = r#"{"name":"n","type":"string"}"#;
-    let mut effects: Vec<serde_json::Value> = (0..300).map(|_| json!(["set", "@entity.note", ["tree/fold", "a", "b", "c", fold]])).collect();
-    effects.extend((0..300).map(|n| json!(["render-ui", "main", { "type": format!("@trait.Child{n}") }])));
+    let effects = |holder: usize| {
+        let mut effects: Vec<serde_json::Value> = (0..300).map(|i| json!(["set", "@entity.note", ["tree/fold", format!("a{holder}-{i}"), "b", "c", fold]])).collect();
+        effects.extend((0..300).map(|n| json!(["render-ui", "main", { "type": format!("@trait.Child{n}") }])));
+        effects
+    };
     let orbital = |n: usize| json!({
         "name": format!("Holder{n}"),
         "entity": { "name": format!("Holder{n}"), "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "note", "type": "string" }] },
         "traits": [{ "name": "SharedTrait", "linkedEntity": format!("Holder{n}"), "stateMachine": {
             "states": [{ "name": "idle", "isInitial": true }],
             "events": [{ "key": "GO", "name": "GO" }],
-            "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": effects }]
+            "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": effects(n) }]
         } }],
         "pages": []
     });
@@ -2039,4 +2043,48 @@ fn g_orbital_core_376_load_check_allocates_nothing_per_clean_node() {
     let findings = orbital_core_runtime::kernel::load_check::check(&broken);
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert_eq!(findings[0].path, "Main.Flow.transitions[0].effects[0]");
+}
+
+fn checked_schema(effects: impl Fn(usize) -> serde_json::Value, holders: usize) -> OrbitalSchema {
+    let transitions: Vec<_> = (0..holders).map(|i| json!({ "from": "idle", "to": "idle", "event": format!("E{i}"), "effects": [effects(i)] })).collect();
+    orbital_core_base::json_value::from_json_str(
+        &json!({
+            "name": "alloc-check", "typeContractVersion": 1, "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Ticket", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+                "traits": [{ "name": "Tickets", "linkedEntity": "Ticket", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": transitions } }]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap()
+}
+
+/// P-086 B6 (G-ORBITAL-CORE-376): the load check reads an effect the program holds in many places (equal text is one
+/// node once read) once, when its first reading found nothing.
+#[test]
+fn g_orbital_core_376_the_load_check_reads_a_shared_effect_once() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let same = |_| json!(["set", "@entity.title", ["str/concat", "@entity.title", "@payload.q", ["str/upper", "@payload.q"]]]);
+    orbital_core_runtime::kernel::load_check::check(&checked_schema(same, 1));
+    let one_schema = checked_schema(same, 1);
+    let many_schema = checked_schema(same, 200);
+    let (one, findings) = count(|| orbital_core_runtime::kernel::load_check::check(&one_schema));
+    assert!(findings.is_empty(), "{findings:?}");
+    let (many, findings) = count(|| orbital_core_runtime::kernel::load_check::check(&many_schema));
+    assert!(findings.is_empty(), "{findings:?}");
+    assert!(many <= one + 200, "two hundred holders of one effect cost about what one does: {one} vs {many}");
+}
+
+#[test]
+fn control_the_load_check_reads_every_distinct_effect() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let distinct = |i: usize| json!(["set", "@entity.title", ["str/concat", "@entity.title", format!("@payload.q{i}"), ["str/upper", "@payload.q"]]]);
+    orbital_core_runtime::kernel::load_check::check(&checked_schema(distinct, 1));
+    let one_schema = checked_schema(distinct, 1);
+    let many_schema = checked_schema(distinct, 200);
+    let (one, _) = count(|| orbital_core_runtime::kernel::load_check::check(&one_schema));
+    let (many, findings) = count(|| orbital_core_runtime::kernel::load_check::check(&many_schema));
+    assert!(findings.is_empty(), "{findings:?}");
+    assert!(many > one * 50, "distinct effects are each read: {one} vs {many}");
 }

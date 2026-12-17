@@ -119,7 +119,73 @@ impl Serialize for SExpression {
 /// makes parsing a guard cost more than evaluating it.
 impl<'de> Deserialize<'de> for SExpression {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        crate::intern::scope(|| deserializer.deserialize_any(SExpressionVisitor))
+        crate::intern::scope(|| deserializer.deserialize_newtype_struct(crate::value_deserialize::SHARED_NEWTYPE, HeldNode))
+    }
+}
+
+/// An expression read from a held program node is read once per node: every other holder of the node (a `$def` repeat)
+/// takes the first read (G-ORBITAL-CORE-376). Any other source reads as [`SExpressionVisitor`] reads.
+struct HeldNode;
+
+impl<'de> serde::de::Visitor<'de> for HeldNode {
+    type Value = SExpression;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        SExpressionVisitor.expecting(f)
+    }
+
+    fn visit_newtype_struct<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<SExpression, D::Error> {
+        let node = crate::value_deserialize::take_shared_node();
+        if let Some(read) = crate::value_deserialize::shared_read::<SExpression>(node) {
+            return Ok(read);
+        }
+        let read = deserializer.deserialize_any(SExpressionVisitor)?;
+        crate::value_deserialize::shared_keep(node, &read);
+        Ok(read)
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<SExpression, E> {
+        SExpressionVisitor.visit_unit()
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<SExpression, E> {
+        SExpressionVisitor.visit_none()
+    }
+
+    fn visit_some<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<SExpression, D::Error> {
+        SExpressionVisitor.visit_some(deserializer)
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<SExpression, E> {
+        SExpressionVisitor.visit_bool(value)
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<SExpression, E> {
+        SExpressionVisitor.visit_i64(value)
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<SExpression, E> {
+        SExpressionVisitor.visit_u64(value)
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<SExpression, E> {
+        SExpressionVisitor.visit_f64(value)
+    }
+
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<SExpression, E> {
+        SExpressionVisitor.visit_str(value)
+    }
+
+    fn visit_string<E: serde::de::Error>(self, value: String) -> Result<SExpression, E> {
+        SExpressionVisitor.visit_string(value)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<SExpression, A::Error> {
+        SExpressionVisitor.visit_seq(seq)
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<SExpression, A::Error> {
+        SExpressionVisitor.visit_map(map)
     }
 }
 

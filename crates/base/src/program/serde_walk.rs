@@ -25,6 +25,22 @@ pub fn walk<T: Serialize + ?Sized>(value: &T, visit: &mut dyn FnMut(Step<'_>)) {
     let _ = value.serialize(Walker { visit, at: None });
 }
 
+/// `f` with a once-pass installed (`def_refs::once`): a shared expression or value is read the first time any walk
+/// inside meets it and never again, for a scan whose answer is a set of what it finds, so a repeat adds nothing.
+pub fn once<R>(f: impl FnOnce() -> R) -> R {
+    crate::def_refs::once(f)
+}
+
+/// [`strings`] reading each shared allocation once.
+pub fn once_strings<T: Serialize + ?Sized>(value: &T, visit: &mut dyn FnMut(&str)) {
+    once(|| strings(value, visit))
+}
+
+/// [`calls`] reading each shared allocation once.
+pub fn once_calls<T: Serialize + ?Sized>(value: &T, head: &str, width: usize, found: &mut dyn FnMut(&[Option<&str>])) {
+    once(|| calls(value, head, width, found))
+}
+
 /// Every string value `value` writes, in order (record keys excluded).
 pub fn strings<T: Serialize + ?Sized>(value: &T, visit: &mut dyn FnMut(&str)) {
     walk(value, &mut |step| {
@@ -319,6 +335,25 @@ impl ser::Serializer for KeyWalker<'_> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// P-086 B6 (G-ORBITAL-CORE-376): a once-walk reads a shared allocation the first time it meets it, so a scan of
+    /// a program costs its shared form, not every holder of it.
+    #[test]
+    fn a_once_walk_reads_a_shared_subtree_once() {
+        use crate::schema::sexpr::SExpression;
+        use crate::value::Shared;
+        let inner = SExpression::Array(Shared::new(vec![SExpression::String(Shared::new("tree/fold".to_string())), SExpression::String(Shared::new("x".to_string()))]));
+        let outer = SExpression::Array(Shared::new(vec![inner.clone(), inner.clone(), inner]));
+        let mut once = Vec::new();
+        once_strings(&outer, &mut |text| once.push(text.to_string()));
+        assert_eq!(once, ["tree/fold", "x"]);
+        let mut every = Vec::new();
+        strings(&outer, &mut |text| every.push(text.to_string()));
+        assert_eq!(every.len(), 6, "control: a plain walk reads every holder");
+        let mut found = 0;
+        once_calls(&outer, "tree/fold", 2, &mut |_| found += 1);
+        assert_eq!(found, 1);
+    }
 
     /// The steps a JSON value writes, as `serde_json` itself holds them: the walk of a typed value must equal this.
     fn json_steps(value: &serde_json::Value, at: Option<usize>, out: &mut Vec<String>) {

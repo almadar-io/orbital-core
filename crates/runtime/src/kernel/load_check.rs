@@ -151,7 +151,7 @@ fn clock_ns() -> u64 {
 /// table alone, which registers nothing. One pass; what it allocates is its findings, the parsed effect `parse_effect`
 /// builds for each leaf effect, and the field list of each literal record checked against a closed parameter.
 pub fn check(schema: &OrbitalSchema) -> Vec<ValidationJsonError> {
-    let mut walk = Walk { findings: Vec::new(), at: Vec::new(), table: orbital_core_base::language_data::operator_data().is_ok() };
+    let mut walk = Walk { findings: Vec::new(), at: Vec::new(), table: orbital_core_base::language_data::operator_data().is_ok(), clean: HashSet::new() };
     if let Some(types) = &schema.types {
         walk.aliases(types);
     }
@@ -194,6 +194,9 @@ struct Walk<'a> {
     at: Vec<Seg<'a>>,
     /// An operator table is installed: without one no head can be told unknown.
     table: bool,
+    /// Shared expression and effect nodes whose reading found nothing, read once (G-ORBITAL-CORE-376): a node whose
+    /// reading found something is read again wherever it is held, so each place is named.
+    clean: HashSet<(usize, bool)>,
 }
 
 impl<'a> Walk<'a> {
@@ -326,6 +329,10 @@ impl<'a> Walk<'a> {
     /// flow whose bodies are effects; a literal `null` is a declared no effect (the `(if c x null)` else arm), which
     /// the step and validate both accept; anything else is a leaf effect.
     fn effect(&mut self, effect: &'a SExpression) {
+        self.once(effect, true, Self::effect_read);
+    }
+
+    fn effect_read(&mut self, effect: &'a SExpression) {
         if matches!(effect, SExpression::Null) {
             return;
         }
@@ -412,6 +419,28 @@ impl<'a> Walk<'a> {
     /// dispatch table answers is a call; a namespaced head no table declares is refused; any other list is a literal
     /// whose items are evaluated; a record's values are evaluated.
     fn expr(&mut self, expr: &'a SExpression) {
+        self.once(expr, false, Self::expr_read);
+    }
+
+    /// `read` over a node unless it is shared and an earlier reading of it (as an expression, or as an effect: `effect`)
+    /// found nothing.
+    fn once(&mut self, node: &'a SExpression, effect: bool, read: fn(&mut Self, &'a SExpression)) {
+        let key = match node {
+            SExpression::Array(items) if orbital_core_base::value::Shared::is_shared(items) => Some((orbital_core_base::value::Shared::as_ptr(items) as usize, effect)),
+            SExpression::Object(fields) if orbital_core_base::value::Shared::is_shared(fields) => Some((orbital_core_base::value::Shared::as_ptr(fields) as usize, effect)),
+            _ => None,
+        };
+        if key.is_some_and(|key| self.clean.contains(&key)) {
+            return;
+        }
+        let before = self.findings.len();
+        read(self, node);
+        if let Some(key) = key.filter(|_| self.findings.len() == before) {
+            self.clean.insert(key);
+        }
+    }
+
+    fn expr_read(&mut self, expr: &'a SExpression) {
         match expr {
             SExpression::Array(items) => match items.first() {
                 None => {}
@@ -670,6 +699,21 @@ mod tests {
             );
         }
         kernel.register_schema(named("orb_A", "trt_A", "evt_A")).expect("well-formed ids register");
+    }
+
+    #[test]
+    fn a_broken_effect_held_in_several_places_is_named_at_each() {
+        let broken = json!(["emit"]);
+        let transitions: Vec<_> = (0..3).map(|i| json!({ "from": "idle", "to": "idle", "event": format!("E{i}"), "effects": [broken.clone()] })).collect();
+        let schema: OrbitalSchema = orbital_core_base::json_value::from_json_str(
+            &json!({ "name": "Checked", "typeContractVersion": 1, "orbitals": [{ "name": "Main",
+                "entity": { "name": "Note", "persistence": "runtime", "fields": id_only() },
+                "traits": [{ "name": "Flow", "linkedEntity": "Note", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": transitions } }] }] })
+            .to_string(),
+        )
+        .unwrap();
+        let paths: Vec<String> = check(&schema).into_iter().map(|finding| finding.path).collect();
+        assert_eq!(paths, ["Main.Flow.transitions[0].effects[0]", "Main.Flow.transitions[1].effects[0]", "Main.Flow.transitions[2].effects[0]"]);
     }
 
     #[test]

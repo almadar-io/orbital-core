@@ -288,7 +288,7 @@ impl RowCheck<'_> {
 
 /// What makes a stored row of one entity whole (EXEC-EVAL-10, G-CROSS-724): the declared defaults of its stored
 /// fields and the fields a create must carry ([`orbital_core_base::schema::types::EntityDefinition::required_create_field_names`]).
-struct WholeRow {
+pub(crate) struct WholeRow {
     defaults: Vec<(String, Value, bool)>,
     required: Vec<String>,
 }
@@ -318,14 +318,33 @@ impl WholeRow {
 }
 
 impl RowCheck<'_> {
-    fn whole_row(&self, entity_type: &str) -> Option<WholeRow> {
+    /// Read once per entity and program: a row read on every step must not convert the declared defaults again
+    /// (G-ORBITAL-CORE-376). A default the program already holds (`entity_defaults`) is that allocation.
+    fn whole_row(&self, entity_type: &str) -> Option<Arc<WholeRow>> {
+        if let Some(kept) = self.program.whole_rows.read().get(entity_type) {
+            return kept.clone();
+        }
+        let built = self.build_whole_row(entity_type).map(Arc::new);
+        self.program.whole_rows.write().insert(entity_type.to_string(), built.clone());
+        built
+    }
+
+    fn build_whole_row(&self, entity_type: &str) -> Option<WholeRow> {
         let definitions = &self.program.entity_definitions;
         let definition = definitions.get(entity_type)?;
+        let held = self.program.entity_defaults.get(entity_type);
         let defaults: Vec<(String, Value, bool)> = definition
             .fields
             .iter()
             .filter(|f| f.intrinsic != Some(true) && f.derived.is_none())
-            .filter_map(|f| Some((f.name.clone()?, super::field_default(f)?, f.nullable != Some(true))))
+            .filter_map(|f| {
+                let name = f.name.clone()?;
+                let default = match held.and_then(|held| held.get(&name)) {
+                    Some(value) => value.clone(),
+                    None => super::field_default(f)?,
+                };
+                Some((name, default, f.nullable != Some(true)))
+            })
             .collect();
         let required = definition.required_create_field_names();
         (!defaults.is_empty() || !required.is_empty()).then_some(WholeRow { defaults, required })

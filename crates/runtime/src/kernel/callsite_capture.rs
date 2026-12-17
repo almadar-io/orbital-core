@@ -102,10 +102,12 @@ pub(crate) fn scan(def: &TraitDefinition) -> TraitScan {
         }
         callsite_payload |= text.starts_with(CALLSITE_PAYLOAD_PREFIX);
     };
-    if let Some(config) = &def.config {
-        serde_walk::strings(config, &mut visit);
-    }
-    serde_walk::strings(&def.state_machine, &mut visit);
+    serde_walk::once(|| {
+        if let Some(config) = &def.config {
+            serde_walk::strings(config, &mut visit);
+        }
+        serde_walk::strings(&def.state_machine, &mut visit);
+    });
     refs.retain(|name| name != &def.name);
     TraitScan { refs, callsite_payload }
 }
