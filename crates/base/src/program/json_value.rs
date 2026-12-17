@@ -558,6 +558,16 @@ pub fn parse_deep_json<T: serde::de::DeserializeOwned>(json: &str, what: &str) -
 mod deep_json_tests {
     use super::*;
 
+    /// Twin of @almadar/core `readProgramDocument` (`core/__tests__/program-document.test.ts`, the same case): a part
+    /// defined inside another, referred to from a list and a record, and a value's own escaped marker key.
+    #[test]
+    fn a_program_document_reads_as_its_ts_twin_reads_it() {
+        let doc = r#"{"defs":[{"$def":1,"value":{"inner":{"$def":2,"value":["x",{"$$def":5}]}}},{"$def":2},{"$def":1}],"tail":{"$def":2}}"#;
+        let read: serde_json::Value = program_from_json(doc.as_bytes()).unwrap();
+        let expected = serde_json::json!({ "defs": [{ "inner": ["x", { "$def": 5 }] }, ["x", { "$def": 5 }], { "inner": ["x", { "$def": 5 }] }], "tail": ["x", { "$def": 5 }] });
+        assert_eq!(read, expected);
+    }
+
     fn nested(depth: usize) -> String {
         format!("{}1{}", "[".repeat(depth), "]".repeat(depth))
     }
