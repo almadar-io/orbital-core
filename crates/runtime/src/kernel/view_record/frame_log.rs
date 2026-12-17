@@ -424,4 +424,30 @@ mod tests {
         sealed(&mut record, vec![vec![set("A", json!({ "v": 1 }))]]);
         assert!(record.log.merged_since(record.version + 1, record.version).is_none());
     }
+
+    /// P-086 B6 (P-085 phase 3): a field written again as the allocation the record holds is the same value, decided
+    /// without reading it (`Value::equals_sharing`); a NaN inside makes `==` call it changed, so the red is observable.
+    #[test]
+    fn a_field_written_again_as_the_same_allocation_sends_nothing() {
+        let mut inner = ValueMap::default();
+        inner.insert("n".into(), orbital_core_base::value::literal_number(f64::NAN));
+        let shared = orbital_core_base::value::Value::object(inner);
+        let write = || {
+            let mut fields = ValueMap::default();
+            fields.insert("big".into(), shared.clone());
+            ("A".to_string(), FrameWrite::Fields(fields))
+        };
+        let mut record = record();
+        assert!(!record.diff(vec![write()]).is_empty(), "the first write is sent");
+        assert!(record.diff(vec![write()]).is_empty(), "the same allocation again is no change");
+    }
+
+    #[test]
+    fn control_an_equal_copy_sends_nothing_and_a_changed_value_is_sent() {
+        use serde_json::json;
+        let mut record = record();
+        assert!(!record.diff(vec![set("A", json!({ "big": { "xs": [1, 2, 3] } }))]).is_empty());
+        assert!(record.diff(vec![set("A", json!({ "big": { "xs": [1, 2, 3] } }))]).is_empty(), "an equal copy is no change");
+        assert!(!record.diff(vec![set("A", json!({ "big": { "xs": [1, 2, 4] } }))]).is_empty(), "a changed value is sent");
+    }
 }

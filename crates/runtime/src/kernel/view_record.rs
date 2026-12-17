@@ -136,7 +136,7 @@ impl ViewRecord {
                     let same = self
                         .frames
                         .get(&frame)
-                        .is_some_and(|held| held.entity.to_value() == whole.to_value());
+                        .is_some_and(|held| held.entity.to_value().equals_sharing(&whole.to_value()));
                     if !same {
                         if self.hold(frame.clone(), whole) {
                             ops.push(FrameOp::Del {
@@ -157,7 +157,7 @@ impl ViewRecord {
                     Some(held) => {
                         let mut changed = ValueMap::default();
                         for (field, value) in fields {
-                            if held.entity.get(&field) != Some(&value) {
+                            if !held.entity.get(&field).is_some_and(|held| held.equals_sharing(&value)) {
                                 held.entity.set_field(field.clone(), value.clone());
                                 changed.insert(field, value);
                             }
