@@ -534,13 +534,13 @@ pub fn from_json_str<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, se
 /// for `&Value` alone rather than once per deserializer. For the heavy internally tagged enums.
 pub fn deserialize_via_value<'de, D, T>(
     deserializer: D,
-    read: fn(&serde_json::Value) -> Result<T, serde_json::Error>,
+    read: fn(crate::value_deserialize::Reader<'_>) -> Result<T, serde_json::Error>,
 ) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
-    read(&value).map_err(<D::Error as serde::de::Error>::custom)
+    let held: crate::value_deserialize::HeldValue = serde::Deserialize::deserialize(deserializer)?;
+    held.read(|value| crate::value_deserialize::read_with(value, read)).map_err(<D::Error as serde::de::Error>::custom)
 }
 
 /// The kernel's one `Value` entry: deserializes from a borrowed `Value`, so each type is compiled

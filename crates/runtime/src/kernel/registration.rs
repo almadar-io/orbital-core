@@ -349,11 +349,17 @@ impl RuntimeKernel {
 
         let boot_lazy = self.register_lazy_stubs(next, &schema, file)?;
         Self::register_stub_listeners(next, &schema.name, None);
+        let mut scanned: HashMap<*const TraitDefinition, (Arc<TraitDefinition>, super::callsite_capture::TraitScan)> = HashMap::new();
         for orbital in &schema.orbitals {
             let mut registered = Vec::new();
             for trait_ref in &orbital.traits {
                 if let Some(trait_def) = self.resolve_trait_definition(trait_ref, &schema) {
-                    let scan = Self::register_trait_into(next, Arc::clone(&trait_def));
+                    let scan = match scanned.get(&Arc::as_ptr(&trait_def)) {
+                        Some((_, scan)) => scan.clone(),
+                        None => super::callsite_capture::scan(&trait_def),
+                    };
+                    scanned.entry(Arc::as_ptr(&trait_def)).or_insert_with(|| (Arc::clone(&trait_def), scan.clone()));
+                    Self::register_trait_scanned(next, Arc::clone(&trait_def), &scan);
                     if !super::lazy::holds_listeners_of(next, &trait_def.name) {
                         Self::register_trait_listeners(next, &trait_def, &orbital.name);
                     }
@@ -652,13 +658,19 @@ impl RuntimeKernel {
     }
 
     /// One definition per trait, held by the registry alone.
+    #[cfg(test)]
     pub(super) fn register_trait_into(next: &mut ProgramSnapshot, trait_def: Arc<TraitDefinition>) -> super::callsite_capture::TraitScan {
+        let scan = super::callsite_capture::scan(&trait_def);
+        Self::register_trait_scanned(next, trait_def, &scan);
+        scan
+    }
+
+    /// [`Self::register_trait_into`] with the body's scan already read (a trait the program shares is scanned once).
+    fn register_trait_scanned(next: &mut ProgramSnapshot, trait_def: Arc<TraitDefinition>, scan: &super::callsite_capture::TraitScan) {
         debug!(trait_name = %trait_def.name, "Registering trait");
         Self::register_sealed_emit_fields(next, &trait_def);
-        let scan = super::callsite_capture::scan(&trait_def);
         Arc::make_mut(&mut next.embedded_trait_refs).insert(trait_def.name.clone(), Arc::new(scan.refs.clone()));
         Arc::make_mut(&mut next.trait_definitions).insert(trait_def.name.clone(), trait_def);
-        scan
     }
 
     /// [`Self::register_trait_into`] as a registration of its own.
@@ -1043,11 +1055,45 @@ fn register_fold_definitions(
     schema: &OrbitalSchema,
 ) -> Result<(), KernelError> {
     let mut found: Vec<String> = Vec::new();
-    orbital_core_base::serde_walk::calls(&schema.orbitals, "tree/fold", 5, &mut |items| {
+    let mut collect = |items: &[Option<&str>]| {
         if let Some(text) = items[4] {
             found.push(text.to_string());
         }
-    });
+    };
+    let mut walked: HashSet<*const TraitDefinition> = HashSet::new();
+    for orbital in &schema.orbitals {
+        let orbital_core_base::schema::types::Orbital {
+            name: _, id: _, uses, expects, spec: _, theme, services, entity, auxiliary_entities, traits, pages, emits, listens,
+            exposes, reference, config, os_grants, domain_context, design, types,
+        } = orbital;
+        macro_rules! fold_in {
+            ($part:expr) => {
+                orbital_core_base::serde_walk::calls($part, "tree/fold", 5, &mut collect)
+            };
+        }
+        fold_in!(uses);
+        fold_in!(expects);
+        fold_in!(theme);
+        fold_in!(services);
+        fold_in!(entity);
+        fold_in!(auxiliary_entities);
+        fold_in!(pages);
+        fold_in!(emits);
+        fold_in!(listens);
+        fold_in!(exposes);
+        fold_in!(reference);
+        fold_in!(config);
+        fold_in!(os_grants);
+        fold_in!(domain_context);
+        fold_in!(design);
+        fold_in!(types);
+        for trait_ref in traits {
+            match trait_ref {
+                TraitReference::Inline(def) if !walked.insert(Arc::as_ptr(def)) => {}
+                other => fold_in!(other),
+            }
+        }
+    }
     for text in found {
         if table.contains_key(&text) {
             continue;

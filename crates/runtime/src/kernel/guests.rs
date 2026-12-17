@@ -1100,15 +1100,34 @@ fn seed_guest_rows(guest: &RuntimeKernel, rows: &Value, op: &str) -> Result<(), 
                 "{op}: a seeded row does not fit: {misfit}"
             )));
         }
+        let mut ops = Vec::with_capacity(list.len());
         for row in list.iter() {
-            let id = row
-                .get("id")
+            row.get("id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| failure(format!("{op}: a seeded {entity} row has no string id")))?;
-            guest
-                .entity_source
-                .write(entity, id, row)
-                .map_err(|e| failure(format!("{op}: seeding {entity}: {e}")))?;
+            ops.push(crate::row_query::RowWriteOp::Upsert { entity_type: entity.to_string(), data: row.clone() });
+        }
+        // A seed states each row whole, so it upserts: a host's `write` may only update an existing row.
+        let batch = crate::row_query::RowWriteBatch { ops, on_failure: crate::row_query::RowWriteFailureMode::Stop };
+        match guest.entity_source.write_batch(&batch) {
+            Some(Ok(outcomes)) => {
+                if let Some(bad) = outcomes.iter().find(|o| !matches!(o, crate::row_query::RowWriteOutcome::Created { .. } | crate::row_query::RowWriteOutcome::Updated { .. })) {
+                    return Err(failure(format!("{op}: seeding {entity}: the store answered {bad:?}")));
+                }
+            }
+            Some(Err(e)) => return Err(failure(format!("{op}: seeding {entity}: {e}"))),
+            None => {
+                for row in list.iter() {
+                    let id = row.get("id").and_then(Value::as_str).unwrap_or_default();
+                    let source = &guest.entity_source;
+                    let seeded = match source.find(entity, id) {
+                        Ok(Some(_)) => source.write(entity, id, row),
+                        Ok(None) => source.create(entity, row),
+                        Err(e) => Err(e),
+                    };
+                    seeded.map_err(|e| failure(format!("{op}: seeding {entity}: {e}")))?;
+                }
+            }
         }
         guest.rows.note_write(entity);
     }
@@ -1950,7 +1969,7 @@ impl RuntimeKernel {
                 .legs
                 .into_iter()
                 .map(|posted| {
-                    let request = if posted.keeps_state { posted.leg } else { embedded.stateful_leg(posted.leg) };
+                    let request = embedded.posted_leg(posted.leg, posted.keeps_state, topology);
                     leg(kind, &posted.orbital, &request)
                 })
                 .collect();
@@ -3936,5 +3955,117 @@ mod mock_store_tests {
         prepare(false).apply(&mut schema);
         assert!(schema.orbitals.iter().any(|o| o.name == "Rows"));
         assert_eq!(env_findings(&schema), vec!["ORB_CONFIG_ENV_UNGRANTED STORE_ADDRESS".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod seed_rows_tests {
+    use super::seed_guest_rows;
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use crate::row_query::{RowWriteBatch, RowWriteOutcome};
+    use super::{KernelConfig, RuntimeEnvironment, RuntimeKernel};
+    use orbital_core_base::json_value::from_json_value;
+    use orbital_core_base::value::Value;
+    use std::sync::Arc;
+
+    /// A server host's rows: `write` updates an existing row only (`PersistenceEntitySource`), a batch is the store's.
+    struct UpdateOnly(InMemoryEntityCache);
+
+    impl EntitySource for UpdateOnly {
+        fn read(&self, entity_type: &str, id: &str) -> Result<Arc<Value>, String> {
+            self.0.read(entity_type, id)
+        }
+        fn find(&self, entity_type: &str, id: &str) -> Result<Option<Arc<Value>>, String> {
+            self.0.find(entity_type, id)
+        }
+        fn write(&self, entity_type: &str, id: &str, data: &Value) -> Result<Value, String> {
+            if self.0.find(entity_type, id)?.is_none() {
+                return Err(format!("Entity not found: {entity_type}:{id}"));
+            }
+            self.0.write(entity_type, id, data)
+        }
+        fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
+            self.0.create(entity_type, data)
+        }
+        fn delete(&self, entity_type: &str, id: &str) -> Result<(), String> {
+            self.0.delete(entity_type, id)
+        }
+        fn clear(&self) {
+            self.0.clear()
+        }
+        fn count(&self) -> Result<usize, String> {
+            self.0.count()
+        }
+        fn list(&self, entity_type: &str) -> Result<Vec<Arc<Value>>, String> {
+            self.0.list(entity_type)
+        }
+        fn write_batch(&self, batch: &RowWriteBatch) -> Option<Result<Vec<RowWriteOutcome>, String>> {
+            self.0.write_batch(batch)
+        }
+    }
+
+    fn guest_over(source: Arc<dyn EntitySource>) -> Arc<RuntimeKernel> {
+        let guest = RuntimeKernel::new(RuntimeEnvironment::Server, source, KernelConfig::default());
+        let schema = from_json_value(&serde_json::json!({ "name": "g", "typeContractVersion": 1, "orbitals": [{
+            "name": "Notes",
+            "entity": { "name": "DiaryNote", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }, { "name": "text", "type": "string" }] },
+            "traits": [], "pages": []
+        }] }))
+        .expect("schema");
+        guest.register_schema(schema).expect("registered");
+        guest
+    }
+
+    fn rows() -> Value {
+        from_json_value(&serde_json::json!([{ "entity": "DiaryNote", "rows": [{ "id": "n1", "text": "Seeded note" }] }])).unwrap()
+    }
+
+    /// The same store answering no batches: the seed creates what is missing and writes what is there.
+    struct NoBatches(UpdateOnly);
+
+    impl EntitySource for NoBatches {
+        fn read(&self, entity_type: &str, id: &str) -> Result<Arc<Value>, String> {
+            self.0.read(entity_type, id)
+        }
+        fn find(&self, entity_type: &str, id: &str) -> Result<Option<Arc<Value>>, String> {
+            self.0.find(entity_type, id)
+        }
+        fn write(&self, entity_type: &str, id: &str, data: &Value) -> Result<Value, String> {
+            self.0.write(entity_type, id, data)
+        }
+        fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
+            self.0.create(entity_type, data)
+        }
+        fn delete(&self, entity_type: &str, id: &str) -> Result<(), String> {
+            self.0.delete(entity_type, id)
+        }
+        fn clear(&self) {
+            self.0.clear()
+        }
+        fn count(&self) -> Result<usize, String> {
+            self.0.count()
+        }
+        fn list(&self, entity_type: &str) -> Result<Vec<Arc<Value>>, String> {
+            self.0.list(entity_type)
+        }
+    }
+
+    #[test]
+    fn a_guest_seeded_into_a_store_with_no_batches_creates_then_writes() {
+        let store = Arc::new(NoBatches(UpdateOnly(InMemoryEntityCache::new())));
+        let guest = guest_over(store.clone());
+        assert!(seed_guest_rows(&guest, &rows(), "program/open").is_ok(), "a missing row is created");
+        assert_eq!(store.read("DiaryNote", "n1").expect("stored").get("text").and_then(Value::as_str), Some("Seeded note"));
+        assert!(seed_guest_rows(&guest, &rows(), "program/open").is_ok(), "a present row is written");
+    }
+
+    #[test]
+    fn a_guest_seeded_into_a_store_whose_write_only_updates_gets_its_new_rows() {
+        let store = Arc::new(UpdateOnly(InMemoryEntityCache::new()));
+        let guest = guest_over(store.clone());
+        assert!(seed_guest_rows(&guest, &rows(), "program/open").is_ok(), "a new seeded row is created");
+        let row = store.read("DiaryNote", "n1").expect("the seeded row is stored");
+        assert_eq!(row.get("text").and_then(Value::as_str), Some("Seeded note"));
+        assert!(seed_guest_rows(&guest, &rows(), "program/open").is_ok(), "seeding the same row again replaces it");
     }
 }

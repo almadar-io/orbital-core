@@ -1950,9 +1950,93 @@ fn g_orbital_core_376_scans_of_a_program_allocate_nothing_per_node_it_holds() {
     }
 }
 
+/// [`wide_program`]-style program of `holders` orbitals that all hold one trait (one shared definition) whose body has
+/// 300 `tree/fold` calls and `@trait.Child` references.
+fn program_sharing_one_trait(holders: usize, shared: bool) -> OrbitalSchema {
+    let fold = r#"{"name":"n","type":"string"}"#;
+    let mut effects: Vec<serde_json::Value> = (0..300).map(|_| json!(["set", "@entity.note", ["tree/fold", "a", "b", "c", fold]])).collect();
+    effects.extend((0..300).map(|n| json!(["render-ui", "main", { "type": format!("@trait.Child{n}") }])));
+    let orbital = |n: usize| json!({
+        "name": format!("Holder{n}"),
+        "entity": { "name": format!("Holder{n}"), "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "note", "type": "string" }] },
+        "traits": [{ "name": "SharedTrait", "linkedEntity": format!("Holder{n}"), "stateMachine": {
+            "states": [{ "name": "idle", "isInitial": true }],
+            "events": [{ "key": "GO", "name": "GO" }],
+            "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": effects }]
+        } }],
+        "pages": []
+    });
+    let mut schema: OrbitalSchema =
+        from_json_value(&json!({ "name": "app", "typeContractVersion": 1, "orbitals": (0..holders).map(orbital).collect::<Vec<_>>() })).expect("shared program");
+    if shared {
+        let one = schema.orbitals[0].traits[0].clone();
+        schema.orbitals.iter_mut().skip(1).for_each(|o| o.traits = vec![one.clone()]);
+    }
+    schema
+}
+
+/// This thread's allocations registering `holders` orbitals, all holding one shared body or each its own copy.
+fn register_holders(holders: usize, shared: bool) -> usize {
+    let schema = program_sharing_one_trait(holders, shared);
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+    let before = alloc_meter::thread_counts();
+    kernel.register_schema(schema).expect("registered");
+    alloc_meter::thread_counts().since(before).allocs
+}
+
+/// G-ORBITAL-CORE-376: registering reads a trait body the program shares once, however many orbitals hold it.
+#[test]
+fn g_orbital_core_376_register_walks_a_shared_subtree_once() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    register_holders(1, true);
+    let shared = register_holders(40, true);
+    let distinct = register_holders(40, false);
+    assert!(shared * 3 < distinct, "40 holders of one body allocated {shared} times against {distinct} for 40 copies");
+}
+
+/// The control: holders of their own bodies are each read, so 40 of them cost many times one.
+#[test]
+fn control_registering_distinct_trait_bodies_reads_each() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    register_holders(1, false);
+    let one = register_holders(1, false);
+    let forty = register_holders(40, false);
+    assert!(forty > one * 20, "40 copies allocated {forty} times against {one} for one");
+}
+
 #[test]
 fn control_writing_the_program_out_allocates_per_node() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (grew, written) = growth(|schema| drop(serde_json::to_value(schema).expect("written")));
     assert!(grew > written / 2, "a write-out grew by {grew} bytes for a program written as {written} bytes");
+}
+
+fn guarded_program(nodes: usize, effects: serde_json::Value) -> OrbitalSchema {
+    let guard: Vec<serde_json::Value> = (0..nodes).map(|_| json!(["=", 1, 1])).collect();
+    from_json_value(&json!({ "name": "Checked", "typeContractVersion": 1, "orbitals": [{
+        "name": "Main",
+        "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+        "traits": [{ "name": "Flow", "linkedEntity": "Note", "stateMachine": {
+            "states": [{ "name": "idle", "isInitial": true }],
+            "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "guard": guard, "effects": effects }]
+        } }]
+    }] }))
+    .expect("guarded program")
+}
+
+#[test]
+fn g_orbital_core_376_load_check_allocates_nothing_per_clean_node() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let small = guarded_program(100, json!([]));
+    let large = guarded_program(400, json!([]));
+    let (few, _, found) = count_bytes(|| orbital_core_runtime::kernel::load_check::check(&small));
+    assert!(found.is_empty(), "{found:?}");
+    let (many, _, found) = count_bytes(|| orbital_core_runtime::kernel::load_check::check(&large));
+    assert!(found.is_empty(), "{found:?}");
+    // 300 more calls (600 more nodes); the path stack and findings vector may grow a few times, nothing per node.
+    assert!(many.saturating_sub(few) <= 8, "400 guard calls allocated {many}, 100 allocated {few}");
+    let broken = guarded_program(400, json!([["emit"]]));
+    let findings = orbital_core_runtime::kernel::load_check::check(&broken);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0].path, "Main.Flow.transitions[0].effects[0]");
 }

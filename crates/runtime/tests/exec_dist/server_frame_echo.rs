@@ -627,10 +627,14 @@ fn an_intrinsic_field_of_a_shared_entity_reaches_the_client_in_its_traits_own_fr
 }
 
 // The client view sends a session's frames narrowed to the fields the browser reads (EXEC-DIST-8): a server-awaited
-// trait's render reads, and the reads of the steps the browser can run; a server-site effect's arguments and routes
+// trait's render reads, and, of a client-run trait, the reads of the steps the browser can run; a server-site effect's arguments and routes
 // are the host's.
 
 fn held_schema() -> OrbitalSchema {
+    held_schema_with("server")
+}
+
+fn held_schema_with(holder_dispatch: &str) -> OrbitalSchema {
     let machine = |arms: Json| json!({ "states": [{ "name": "idle", "isInitial": true }], "transitions": arms });
     let fields = |names: &[&str]| {
         let mut all = vec![json!({ "name": "id", "type": "string" })];
@@ -647,7 +651,7 @@ fn held_schema() -> OrbitalSchema {
                 { "name": "Pane", "persistence": "runtime", "fields": fields(&["x", "y"]) }
             ],
             "traits": [
-                { "name": "Holder", "linkedEntity": "Box",
+                { "name": "Holder", "linkedEntity": "Box", "dispatch": holder_dispatch,
                   "stateMachine": machine(json!([
                       { "from": "idle", "to": "idle", "event": "INIT", "guard": ["=", "@entity.guarded", null], "effects": [
                           ["call-service", "mailer", "send", { "body": "@entity.blob" }, { "emit": { "success": "TAKEN" } }],
@@ -686,8 +690,18 @@ fn the_client_view_keeps_a_server_traits_held_field_no_browser_step_reads_on_the
 }
 
 #[test]
-fn control_the_client_view_keeps_the_fields_a_render_or_a_browser_step_reads() {
+fn control_the_client_view_of_a_server_trait_keeps_only_the_field_a_render_reads() {
     let server = EmbeddedServer::new(held_schema()).unwrap();
+    let (_, view) = viewed(&server, "GO", "Holder");
+    let shown = rows(&view);
+    assert_eq!(shown["Holder"]["label"], json!("shown"), "a render reads it, inside text: {shown}");
+    assert!(shown["Holder"].get("guarded").is_none(), "a server trait's guard is the host's, the browser never steps it: {shown}");
+    assert!(shown["Holder"].get("chained").is_none(), "a server trait's step reached by an emit is the host's: {shown}");
+}
+
+#[test]
+fn control_the_client_view_of_a_client_trait_keeps_the_fields_a_browser_step_reads() {
+    let server = EmbeddedServer::new(held_schema_with("client")).unwrap();
     let (_, view) = viewed(&server, "GO", "Holder");
     let shown = rows(&view);
     assert_eq!(shown["Holder"]["label"], json!("shown"), "a render reads it, inside text: {shown}");

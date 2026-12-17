@@ -565,7 +565,8 @@ pub fn client_origin(
     for def in traits {
         let mut fields = render_reads.get(&def.name).map_or(BrowserFields::Named(HashSet::new()), Part::fields);
         let mut ran = false;
-        for (event, part) in steps.get(&def.name).into_iter().flatten() {
+        let runs_here = client_run(def);
+        for (event, part) in steps.get(&def.name).into_iter().flatten().filter(|_| runs_here) {
             if reachable.contains(&(def.name.clone(), event.clone())) {
                 ran = true;
                 fields.union(&part.fields());
@@ -577,7 +578,7 @@ pub fn client_origin(
                 fields.union(&part.fields());
             }
         }
-        for listen in def.listens.iter().flat_map(|l| l.iter()) {
+        for listen in def.listens.iter().flat_map(|l| l.iter()).filter(|_| runs_here) {
             let triggers = listen.triggers.clone().unwrap_or_else(|| split_event_address(&listen.event).0);
             if reachable.contains(&(def.name.clone(), triggers)) {
                 let mut part = Part::default();
@@ -751,5 +752,31 @@ mod tests {
         sorted.sort();
         assert_eq!(keys, sorted);
         assert!(table.pattern_events.contains("REFRESH"));
+    }
+
+    fn reads_of(traits: Vec<TraitDefinition>) -> HashMap<String, BrowserFields> {
+        let refs: Vec<&TraitDefinition> = traits.iter().collect();
+        let routed: HashSet<String> = ["Stage", "Session"].into_iter().map(str::to_string).collect();
+        client_origin(&refs, &Residence::none(), &routed, []).reads
+    }
+
+    #[test]
+    fn g_cross_1233_a_server_traits_steps_add_no_field_to_what_the_browser_holds() {
+        let reads = reads_of(vec![
+            def(serde_json::json!({ "name": "Stage", "dispatch": "client", "stateMachine": machine(serde_json::json!([
+                { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "HELD", {}]] }])) })),
+            def(serde_json::json!({ "name": "Session",
+                "listens": [{ "event": "HELD", "triggers": "HELD", "source": { "kind": "trait", "trait": "Stage" } }],
+                "stateMachine": machine(serde_json::json!([
+                    { "from": "idle", "to": "idle", "event": "HELD", "effects": [["set", "@entity.cache", "payload"]] }])) })),
+        ]);
+        assert!(!reads["Session"].keeps("cache"), "the browser never runs a server trait's step");
+    }
+
+    #[test]
+    fn control_a_client_traits_step_still_holds_what_it_writes() {
+        let reads = reads_of(vec![def(serde_json::json!({ "name": "Stage", "dispatch": "client", "stateMachine": machine(serde_json::json!([
+            { "from": "idle", "to": "idle", "event": "GO", "effects": [["set", "@entity.note", "payload"]] }])) }))]);
+        assert!(reads["Stage"].keeps("note"));
     }
 }

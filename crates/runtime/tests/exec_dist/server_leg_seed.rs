@@ -18,13 +18,17 @@ use {
 };
 
 fn schema() -> OrbitalSchema {
+    schema_with_composer("server")
+}
+
+fn schema_with_composer(composer_dispatch: &str) -> OrbitalSchema {
     from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
             "name": "ChatOrbital",
             "entity": { "name": "Message", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "fields": [{ "name": "id", "type": "string" }, { "name": "content", "type": "string" }] },
             "traits": [
-                { "name": "Composer", "linkedEntity": "Message",
+                { "name": "Composer", "linkedEntity": "Message", "dispatch": composer_dispatch,
                   "stateMachine": {
                       "states": [{ "name": "ready", "isInitial": true }],
                       "transitions": [
@@ -201,6 +205,12 @@ fn stateful() -> EmbeddedServer {
     server
 }
 
+fn stateful_with_client_composer() -> EmbeddedServer {
+    let server = EmbeddedServer::new(schema_with_composer("client")).unwrap();
+    server.set_stateful(true);
+    server
+}
+
 fn refusal_code(response: &EventResponse) -> TransitionRejectionCode {
     response.rejections.as_ref().expect("a typed rejection")[0].code
 }
@@ -233,7 +243,7 @@ fn a_stateful_host_refuses_carried_rows_without_a_target_or_a_mount_too() {
 
 #[test]
 fn control_a_stateful_host_admits_a_delegated_leg_and_a_request_carrying_nothing() {
-    let (leg, created) = drive(&stateful(), send(Some(json!({ "content": "typed" }))));
+    let (leg, created) = drive(&stateful_with_client_composer(), send(Some(json!({ "content": "typed" }))));
     assert!(leg.success && created.len() == 1, "a targeted leg is the client role's delegated leg");
     let mount = EventRequest {
         event: "INIT".to_string(),
@@ -601,6 +611,10 @@ fn a_stateless_request_reads_back_the_frame_its_client_carries_not_another_viewe
 // EXEC-DIST-8: a session's browser holds only the fields it reads, so a stateful host's delegated leg folds only those
 // from the carried row; the fields the host holds alone stay as the session left them.
 fn browser_held_schema() -> OrbitalSchema {
+    browser_held_schema_with("server")
+}
+
+fn browser_held_schema_with(keeper_dispatch: &str) -> OrbitalSchema {
     from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -611,12 +625,12 @@ fn browser_held_schema() -> OrbitalSchema {
                 { "name": "kept", "type": "string", "default": "" },
                 { "name": "draft", "type": "string", "default": "" }
             ] },
-            "traits": [{ "name": "Keeper", "linkedEntity": "Note",
+            "traits": [{ "name": "Keeper", "linkedEntity": "Note", "dispatch": keeper_dispatch,
                 "stateMachine": {
                     "states": [{ "name": "idle", "isInitial": true }],
                     "transitions": [
                         { "from": "idle", "to": "idle", "event": "INIT", "guard": ["!=", "@entity.shown", "never"],
-                          "effects": [["render-ui", "main", { "type": "button", "label": "Type", "action": "TYPED" }]] },
+                          "effects": [["render-ui", "main", { "type": "button", "label": "Type @entity.shown", "action": "TYPED" }]] },
                         { "from": "idle", "to": "idle", "event": "TYPED", "effects": [["set", "@entity.draft", "@payload.text"]] },
                         { "from": "idle", "to": "idle", "event": "FILL",
                           "effects": [["set", "@entity.kept", "server-only"], ["set", "@entity.shown", "s1"]] },
@@ -677,8 +691,8 @@ fn control_a_stateless_leg_takes_the_whole_carried_row() {
 }
 
 #[test]
-fn a_stateful_leg_folds_a_field_a_browser_run_step_wrote() {
-    let server = EmbeddedServer::new(browser_held_schema()).unwrap();
+fn a_stateful_leg_folds_a_field_a_client_trait_step_wrote() {
+    let server = EmbeddedServer::new(browser_held_schema_with("client")).unwrap();
     server.set_stateful(true);
     let shown = shown_after_a_leg(&server, json!({ "shown": "s1", "kept": "", "draft": "typed" }));
     assert_eq!(shown["draft"], "typed", "a field the browser wrote is the browser's, so the leg takes it");

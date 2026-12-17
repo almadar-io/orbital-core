@@ -19,9 +19,13 @@ pub(crate) const SHARED_NEWTYPE: &str = "$orbital::Shared";
 
 type SharedMemo = std::collections::HashMap<(usize, std::any::TypeId), Box<dyn std::any::Any>>;
 
+const HELD_VALUE: &str = "$orbital::held-value";
+
 thread_local! {
+    static HELD_NODE: std::cell::RefCell<Option<Value>> = const { std::cell::RefCell::new(None) };
     static SHARED_MEMO: std::cell::RefCell<Option<SharedMemo>> = const { std::cell::RefCell::new(None) };
     static SHARED_NODE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static EXACT_NUMBERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The memo lives for the outermost `from_value` only, while every node it is keyed by is borrowed.
@@ -92,8 +96,25 @@ fn visit_integer<'de, V: Visitor<'de>>(i: i64, visitor: V) -> Result<V::Value, E
     }
 }
 
+/// `read(value)` once per source node and type within one `from_value` read: later holders of the same shared node get a clone.
+pub(crate) fn read_shared_with<R: Clone + 'static>(value: &Value, read: impl FnOnce(&Value) -> Result<R, Error>) -> Result<R, Error> {
+    let node = node_key(value);
+    if let Some(hit) = shared_read::<R>(node) {
+        return Ok(hit);
+    }
+    let made = read(value)?;
+    shared_keep(node, &made);
+    Ok(made)
+}
+
+/// `read` run over `value` with the shared-record memo open, for a hand-written reader that buffered its input.
+pub(crate) fn read_with<'v, T>(value: &'v Value, read: fn(Reader<'v>) -> Result<T, Error>) -> Result<T, Error> {
+    let _scope = SharedScope::open();
+    read(Reader(value))
+}
+
 #[derive(Clone, Copy)]
-struct Reader<'de>(&'de Value);
+pub struct Reader<'de>(&'de Value);
 
 impl<'de> de::Deserializer<'de> for Reader<'de> {
     type Error = Error;
@@ -102,6 +123,7 @@ impl<'de> de::Deserializer<'de> for Reader<'de> {
         match self.0 {
             Value::Null | Value::Lambda(_) => visitor.visit_unit(),
             Value::Bool(b) => visitor.visit_bool(*b),
+            Value::Number(n) if n.is_finite() && EXACT_NUMBERS.with(std::cell::Cell::get) => visitor.visit_f64(*n),
             Value::Number(n) => match json_integer(*n) {
                 Some(i) => visit_integer(i, visitor),
                 None if n.is_finite() => visitor.visit_f64(*n),
@@ -160,6 +182,8 @@ impl<'de> de::Deserializer<'de> for Reader<'de> {
     fn deserialize_newtype_struct<V: Visitor<'de>>(self, name: &'static str, visitor: V) -> Result<V::Value, Error> {
         if name == SHARED_NEWTYPE {
             SHARED_NODE.with(|n| n.set(node_key(self.0)));
+        } else if name == HELD_VALUE {
+            HELD_NODE.with(|n| *n.borrow_mut() = Some(self.0.clone()));
         }
         visitor.visit_newtype_struct(self)
     }
@@ -458,11 +482,68 @@ mod tests {
         assert!(std::mem::size_of::<ConfigField>() <= 336, "ConfigField grew to {}", std::mem::size_of::<ConfigField>());
     }
 
+    struct Probe(Value);
+
+    impl<'de> serde::Deserialize<'de> for Probe {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            crate::json_value::deserialize_via_value(deserializer, |r| <Value as serde::Deserialize>::deserialize(r).map(Probe))
+        }
+    }
+
+    #[test]
+    fn a_value_read_through_a_held_handoff_from_text_keeps_a_float_a_float() {
+        let Probe(read) = crate::json_value::from_json_str::<Probe>("[1.0, 2]").expect("parses");
+        assert_eq!(read, Value::array(vec![Value::Number(1.0), Value::Int(2)]), "text 1.0 stays a float, as serde_json reads it");
+        let Probe(held) = from_value::<Probe>(&Value::array(vec![Value::Number(1.0)])).expect("reads");
+        assert_eq!(held, Value::array(vec![Value::Int(1)]), "control: a held node reads as the reader reads it");
+    }
+
     #[test]
     fn control_a_shape_mismatch_is_refused_like_the_round_trip() {
         let value = value_of(serde_json::json!({ "name": 3 }));
         let direct = from_value::<crate::schema::types::OrbitalSchema>(&value);
         let through_json = from_json_value::<crate::schema::types::OrbitalSchema>(&value_to_json(&value));
         assert!(direct.is_err() && through_json.is_err());
+    }
+}
+
+/// A `Value` taken from a deserializer: the node itself (a shared-pointer clone) when the deserializer is a
+/// [`Reader`], otherwise read as `Value` reads (`parsed`).
+pub(crate) struct HeldValue(pub Value, pub bool);
+
+impl HeldValue {
+    /// Read the held value as its source would have been read: a parsed value keeps a float a float, as `serde_json`
+    /// reads `2.0`; a held node reads as the reader it came from reads.
+    pub(crate) fn read<R>(&self, read: impl FnOnce(&Value) -> R) -> R {
+        if !self.1 {
+            return read(&self.0);
+        }
+        let outer = EXACT_NUMBERS.with(|e| e.replace(true));
+        let out = read(&self.0);
+        EXACT_NUMBERS.with(|e| e.set(outer));
+        out
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for HeldValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_newtype_struct(HELD_VALUE, HeldVisitor)
+    }
+}
+
+struct HeldVisitor;
+
+impl<'de> Visitor<'de> for HeldVisitor {
+    type Value = HeldValue;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a value")
+    }
+
+    fn visit_newtype_struct<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<HeldValue, D::Error> {
+        match HELD_NODE.with(|n| n.borrow_mut().take()) {
+            Some(node) => Ok(HeldValue(node, false)),
+            None => <Value as serde::Deserialize>::deserialize(deserializer).map(|v| HeldValue(v, true)),
+        }
     }
 }

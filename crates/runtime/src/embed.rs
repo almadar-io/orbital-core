@@ -866,6 +866,32 @@ impl EmbeddedKernel {
             .collect()
     }
 
+    /// The leg a client posts of a planned one: shaped by [`Self::stateful_leg`] unless the plan keeps its state, and then,
+    /// to a host that holds the circuit state, with only the fields the browser holds in each carried row (EXEC-DIST-11).
+    pub fn posted_leg(&self, leg: EventRequest, keeps_state: bool, topology: crate::client::bridge::HostTopology) -> EventRequest {
+        match (keeps_state, topology) {
+            (false, _) => self.stateful_leg(leg),
+            (true, crate::client::bridge::HostTopology::HoldsCircuitState) => self.narrowed_leg_rows(leg),
+            (true, crate::client::bridge::HostTopology::CarriesCircuitState) => leg,
+        }
+    }
+
+    fn narrowed_leg_rows(&self, mut leg: EventRequest) -> EventRequest {
+        leg.entity_by_trait = leg
+            .entity_by_trait
+            .take()
+            .map(|rows| {
+                rows.into_iter()
+                    .filter_map(|(trait_name, row)| {
+                        let held = self.kernel.narrow_to_browser_held(&trait_name, &row)?;
+                        held.as_object().is_none_or(|fields| !fields.is_empty()).then_some((trait_name, held))
+                    })
+                    .collect::<ValueMap>()
+            })
+            .filter(|rows| !rows.is_empty());
+        leg
+    }
+
     /// `leg` as a host that holds the circuit state takes it: no carried states, and only the rows of the `[shared]`
     /// frames its traits read, each narrowed to the fields the browser holds of it (EXEC-DIST-11, G-CROSS-412), since a client-side write into a shared frame is the one piece of state that host lacks.
     pub fn stateful_leg(&self, mut leg: EventRequest) -> EventRequest {

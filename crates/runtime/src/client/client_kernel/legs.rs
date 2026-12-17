@@ -228,7 +228,8 @@ impl Legs {
         let Some(planned) = self.queue.pop_front() else {
             return Step::Done(Ok(std::mem::take(&mut self.settled)));
         };
-        let sent = if planned.keeps_state { planned.leg } else { client.embedded.stateful_leg(planned.leg) };
+        let topology = client.known_topology().ok().flatten().unwrap_or_default();
+        let sent = client.embedded.posted_leg(planned.leg, planned.keeps_state, topology);
         let client_id = sent.client_id.clone();
         let orbital = planned.orbital;
         let purpose = Purpose::Leg { orbital: orbital.clone(), already: planned.already_delivered, client_id };

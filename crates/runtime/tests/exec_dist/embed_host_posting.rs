@@ -321,7 +321,7 @@ fn shared_schema() -> OrbitalSchema {
             "traits": [
                 { "name": "Room", "linkedEntity": "Message", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                     "transitions": [{ "from": "idle", "to": "idle", "event": "SELECT", "effects": [["set", "@entity.activeChannel", "@payload.channel"]] }] } },
-                { "name": "Thread", "linkedEntity": "Message", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                { "name": "Thread", "linkedEntity": "Message", "dispatch": "client", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                     "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "guard": ["!=", "@entity.activeChannel", "never"], "effects": [] }] } }
             ]
         }, {
@@ -1619,4 +1619,46 @@ fn a_stateful_mount_leg_carries_only_the_fields_the_browser_holds_and_a_stateles
         let stateless = serde_json::to_value(rows).unwrap();
         assert_eq!(stateless["Thread"]["scratch"], json!("a-large-unread-value"), "{stateless}");
     }
+}
+
+// EXEC-DIST-11 (G-CROSS-1233): a stateful host folds only the fields the browser holds, so no leg to it carries another field.
+fn hybrid_client_only_server_leg(k: &EmbeddedKernel, topology: orbital_core_runtime::client::bridge::HostTopology) -> serde_json::Value {
+    use orbital_core_runtime::client::bridge::DispatchLegs;
+    use orbital_core_runtime::embed::wire::RoutedLeg;
+    let routed = RoutedLeg {
+        orbital: "Shop".to_string(),
+        leg: from_json_value(&json!({
+            "event": "LOAD",
+            "targetTrait": "Lister",
+            "entityByTrait": { "Lister": { "id": "i1", "cachedProgram": "a-very-large-value-the-browser-never-reads" } }
+        }))
+        .unwrap(),
+    };
+    let wire = DispatchLegs {
+        server_legs: vec![routed],
+        mode: orbital_core_base::dispatch_mode::DispatchMode::HybridClientOnly,
+        already_delivered: Vec::new(),
+        awaiting: Vec::new(),
+        flight: None,
+        stateful_leg: None,
+    };
+    let planned = topology.plan_dispatch(&wire).legs.remove(0);
+    serde_json::to_value(k.posted_leg(planned.leg, planned.keeps_state, topology)).unwrap()
+}
+
+#[test]
+fn g_cross_1233_a_leg_to_a_stateful_host_never_carries_a_field_the_browser_does_not_hold() {
+    use orbital_core_runtime::client::bridge::HostTopology;
+    let k = kernel();
+    let posted = hybrid_client_only_server_leg(&k, HostTopology::HoldsCircuitState);
+    assert!(!posted.to_string().contains("cachedProgram"), "{posted}");
+    assert_eq!(posted["targetTrait"], json!("Lister"));
+}
+
+#[test]
+fn control_a_leg_to_a_stateless_host_carries_the_whole_row() {
+    use orbital_core_runtime::client::bridge::HostTopology;
+    let k = kernel();
+    let posted = hybrid_client_only_server_leg(&k, HostTopology::CarriesCircuitState);
+    assert_eq!(posted["entityByTrait"]["Lister"]["cachedProgram"], json!("a-very-large-value-the-browser-never-reads"));
 }

@@ -1,6 +1,6 @@
 //! Trait definitions, trait references and config fields.
 
-use crate::json_value::from_json_value;
+use crate::value_deserialize::from_value;
 use super::*;
 
 // =============================================================================
@@ -317,16 +317,13 @@ impl RetiredTraitKey {
 }
 
 fn retired_keys_of(
-    trait_obj: &serde_json::Map<String, serde_json::Value>,
+    has_key: impl Fn(&str) -> bool,
+    trait_name: Option<String>,
     path: &str,
 ) -> Vec<RetiredTraitKey> {
-    let trait_name = trait_obj
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string);
     RETIRED_TRAIT_KEYS
         .iter()
-        .filter(|(key, _)| trait_obj.contains_key(*key))
+        .filter(|(key, _)| has_key(key))
         .map(|(key, replacement)| RetiredTraitKey {
             path: format!("{path}.{key}"),
             trait_name: trait_name.clone(),
@@ -349,7 +346,8 @@ pub fn retired_trait_keys(doc: &serde_json::Value) -> Vec<RetiredTraitKey> {
         for (ti, trait_value) in traits.iter().enumerate() {
             if let Some(obj) = trait_value.as_object() {
                 found.extend(retired_keys_of(
-                    obj,
+                    |key| obj.contains_key(key),
+                    obj.get("name").and_then(serde_json::Value::as_str).map(str::to_string),
                     &format!("orbitals[{oi}].traits[{ti}]"),
                 ));
             }
@@ -373,19 +371,21 @@ impl<'de> Deserialize<'de> for TraitReference {
         // makes the resulting error name the offending field (`unknown field`,
         // `missing field`, type mismatch) rather than the opaque "did not match
         // any variant of untagged enum".
-        let value = serde_json::Value::deserialize(deserializer)?;
-        let obj = value.as_object().ok_or_else(|| {
-            D::Error::custom("trait reference must be a JSON object (inline trait or { ref: ... })")
-        })?;
+        let held = crate::value_deserialize::HeldValue::deserialize(deserializer)?;
+        let value = &held.0;
+        let crate::value::Value::Object(obj) = value else {
+            return Err(D::Error::custom("trait reference must be a JSON object (inline trait or { ref: ... })"));
+        };
 
-        if let Some(retired) = retired_keys_of(obj, "").into_iter().next() {
+        let trait_name = obj.get("name").and_then(crate::value::Value::as_str).map(str::to_string);
+        if let Some(retired) = retired_keys_of(|key| obj.contains_key(key), trait_name, "").into_iter().next() {
             return Err(D::Error::custom(retired.message()));
         }
 
         let is_reference = obj.contains_key("ref") || !obj.contains_key("stateMachine");
         if is_reference {
             let f: TraitReferenceFields =
-                from_json_value(&value).map_err(D::Error::custom)?;
+                held.read(from_value).map_err(D::Error::custom)?;
             Ok(TraitReference::Reference {
                 reference: f.reference,
                 ref_id: f.ref_id,
@@ -403,8 +403,10 @@ impl<'de> Deserialize<'de> for TraitReference {
                 dispatch: f.dispatch,
             })
         } else {
-            let td: TraitDefinition = from_json_value(&value).map_err(D::Error::custom)?;
-            Ok(TraitReference::Inline(Arc::new(td)))
+            let td = held
+                .read(|value| crate::value_deserialize::read_shared_with(value, |v| from_value::<TraitDefinition>(v).map(Arc::new)))
+                .map_err(D::Error::custom)?;
+            Ok(TraitReference::Inline(td))
         }
     }
 }

@@ -315,6 +315,12 @@ impl EventRequest {
             request.entry("mount".to_string()).or_insert_with(|| serde_json::Value::Array(Vec::new()));
             request.entry("event".to_string()).or_insert_with(|| serde_json::Value::String(String::new()));
         }
+        // Seeds or an unmount with no event are a mount batch too (EXEC-SEED-7), as a page change forwards them.
+        if request.contains_key("mount") && option("mount").is_some_and(|m| m.as_array().is_some_and(|a| !a.is_empty()))
+            || request.contains_key("unmount")
+        {
+            request.entry("event".to_string()).or_insert_with(|| serde_json::Value::String(String::new()));
+        }
         if option("viewer").is_some_and(|v| !v.is_null()) {
             return Err("program/dispatch: `viewer` is retired; a session's `@user` is its bound identity (identity/sign-in)".to_string());
         }

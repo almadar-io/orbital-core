@@ -11,7 +11,7 @@ use crate::collections::IndexMap;
 use crate::os::{split_envelope, OsOp};
 use crate::schema::types::{ListenDefinition, ListenSource, TickDefinition, TransitionDefinition};
 use crate::schema::{ConfigField, Orbital, OrbitalSchema, SExpression, TraitDefinition, TraitReference};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 #[cfg(not(feature = "std"))]
@@ -306,18 +306,24 @@ fn live_reach(orbital: &Orbital, trait_def: &TraitDefinition) -> Reach {
             _ => None,
         })
     };
-    let raised_by = |source: &TraitDefinition| {
-        let mut named = BTreeSet::new();
-        for transition in source.state_machine.transitions.iter() {
-            if transition.guard.as_ref().is_some_and(SExpression::is_statically_false) {
-                continue;
-            }
-            transition.effects.iter().flatten().for_each(|effect| mentions(effect, &mut named));
-        }
-        for tick in source.ticks.iter().flatten() {
-            tick.effects.iter().for_each(|effect| mentions(effect, &mut named));
-        }
-        named
+    let mut raised_cache: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut raised_by = |source: &TraitDefinition| {
+        raised_cache
+            .entry(source.name.clone())
+            .or_insert_with(|| {
+                let mut named = BTreeSet::new();
+                for transition in source.state_machine.transitions.iter() {
+                    if transition.guard.as_ref().is_some_and(SExpression::is_statically_false) {
+                        continue;
+                    }
+                    transition.effects.iter().flatten().for_each(|effect| mentions(effect, &mut named));
+                }
+                for tick in source.ticks.iter().flatten() {
+                    tick.effects.iter().for_each(|effect| mentions(effect, &mut named));
+                }
+                named
+            })
+            .clone()
     };
     let mut live: BTreeSet<String> = BTreeSet::new();
     let mut listened: BTreeSet<&str> = BTreeSet::new();
@@ -335,13 +341,27 @@ fn live_reach(orbital: &Orbital, trait_def: &TraitDefinition) -> Reach {
             live.insert(trigger.to_string());
         }
     }
-    let mut named_here = BTreeSet::new();
-    for transition in trait_def.state_machine.transitions.iter() {
-        transition.effects.iter().flatten().for_each(|effect| mentions(effect, &mut named_here));
-    }
-    for tick in trait_def.ticks.iter().flatten() {
-        tick.effects.iter().for_each(|effect| mentions(effect, &mut named_here));
-    }
+    let transition_mentions: Vec<BTreeSet<String>> = trait_def
+        .state_machine
+        .transitions
+        .iter()
+        .map(|transition| {
+            let mut named = BTreeSet::new();
+            transition.effects.iter().flatten().for_each(|effect| mentions(effect, &mut named));
+            named
+        })
+        .collect();
+    let tick_mentions: Vec<BTreeSet<String>> = trait_def
+        .ticks
+        .iter()
+        .flatten()
+        .map(|tick| {
+            let mut named = BTreeSet::new();
+            tick.effects.iter().for_each(|effect| mentions(effect, &mut named));
+            named
+        })
+        .collect();
+    let named_here: BTreeSet<&str> = transition_mentions.iter().chain(&tick_mentions).flatten().map(String::as_str).collect();
     for transition in trait_def.state_machine.transitions.iter() {
         let event = transition.event.as_str();
         if is_lifecycle(event) || !(listened.contains(event) || named_here.contains(event)) {
@@ -356,17 +376,17 @@ fn live_reach(orbital: &Orbital, trait_def: &TraitDefinition) -> Reach {
     };
     loop {
         let before = (reach.events.len(), reach.states.len());
-        let mut raised = BTreeSet::new();
+        let mut raised: BTreeSet<String> = BTreeSet::new();
         let mut entered = BTreeSet::new();
-        for transition in trait_def.state_machine.transitions.iter() {
+        for (transition, named) in trait_def.state_machine.transitions.iter().zip(&transition_mentions) {
             if reach.transition_runs(transition) && !transition.guard.as_ref().is_some_and(SExpression::is_statically_false) {
-                transition.effects.iter().flatten().for_each(|effect| mentions(effect, &mut raised));
+                raised.extend(named.iter().cloned());
                 entered.insert(transition.to.clone());
             }
         }
-        for tick in trait_def.ticks.iter().flatten() {
+        for (tick, named) in trait_def.ticks.iter().flatten().zip(&tick_mentions) {
             if reach.tick_runs(tick) {
-                tick.effects.iter().for_each(|effect| mentions(effect, &mut raised));
+                raised.extend(named.iter().cloned());
             }
         }
         reach.events.extend(raised);
