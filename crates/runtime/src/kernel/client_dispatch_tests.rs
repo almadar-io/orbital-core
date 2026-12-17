@@ -1914,6 +1914,40 @@ fn a_store_driver_orbitals_trait_is_not_browser_run() {
     assert!(!kernel.browser_runs("RowsDriver"));
 }
 
+/// A client whose record the browser holds at one version, with a locale bound to its session it has not been sent.
+fn client_holding_an_unsent_locale(kernel: &RuntimeKernel) -> u64 {
+    let mut shown = EventResponse::default();
+    let mut row = ValueMap::default();
+    row.insert("id".into(), Value::string("n-1"));
+    kernel.host_turn(Some("c-1")).seal_frames(&mut shown, vec![("Listener".to_string(), FrameWrite::Fields(row))]);
+    kernel.records.set_locale(&orbital_core_base::session_key::SessionKey::viewer("c-1").unwrap(), Some(Arc::from("sl")));
+    shown.frames.expect("the first paint is sealed").to
+}
+
+// G-CROSS-1208 / EXEC-DIST-9: a completion the host does not push leaves the client's record where the browser holds
+// it, so the locale bound meanwhile reaches the browser on its next delta.
+#[test]
+fn a_completion_no_browser_takes_leaves_the_clients_record_unsealed() {
+    let kernel = server_kernel_with(store_bound_response_schema());
+    let held = client_holding_an_unsent_locale(&kernel);
+    assert!(kernel.sealed_completion_push("RowsDriver", EventResponse::default(), &[], Some("c-1")).is_none());
+    let mut next = EventResponse::default();
+    kernel.host_turn(Some("c-1")).seal_frames(&mut next, Vec::new());
+    let next = next.frames.expect("the bound locale is owed");
+    assert_eq!(next.from, held, "the delta continues from the version the browser holds");
+    assert_eq!(next.locale.and_then(|locale| locale.code).as_deref(), Some("sl"));
+}
+
+#[test]
+fn control_a_completion_a_browser_takes_carries_the_unsent_locale() {
+    let kernel = server_kernel_with(store_bound_response_schema());
+    let held = client_holding_an_unsent_locale(&kernel);
+    let pushed = kernel.sealed_completion_push("Listener", EventResponse::default(), &[], Some("c-1")).expect("a browser runs Listener");
+    let frames = pushed.frames.expect("the bound locale is owed");
+    assert_eq!(frames.from, held);
+    assert_eq!(frames.locale.and_then(|locale| locale.code).as_deref(), Some("sl"));
+}
+
 #[test]
 fn a_boot_only_trait_is_not_browser_run() {
     let kernel = server_kernel_with(program_wide_schema());

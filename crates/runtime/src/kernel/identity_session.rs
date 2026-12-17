@@ -556,7 +556,7 @@ impl crate::kernel::Turn<'_> {
         match binding {
             None | Some(IdentityBinding::Anonymous) => Ok(self.sessions.anonymous.clone()),
             Some(IdentityBinding::Subject { user: Some(user), .. }) => Ok(user),
-            Some(IdentityBinding::Subject { subject, user: None }) => {
+            Some(IdentityBinding::Subject { subject, .. }) => {
                 let Some(decl) = self.identity_decl() else {
                     return Ok(subject_user(&subject, None));
                 };
