@@ -431,6 +431,21 @@ impl RuntimeKernel {
         }
     }
 
+    /// Whether `listener` hears an event whose payload is `payload`, without loading its part: false only when its trait
+    /// is in a still-pending lazy orbital and a guard that reads just the payload refuses.
+    pub(super) fn pending_listener_guard_admits(&self, listener: &crate::listener::ListenerInfo, payload: &Value) -> bool {
+        let Some(guard) = listener.guard.as_deref() else {
+            return true;
+        };
+        let pending = self.program().lazy_pending.iter().any(|s| s.traits.iter().any(|t| t.name == listener.trait_name));
+        if !pending || !reads_only_payload(guard) {
+            return true;
+        }
+        let mut ctx = BindingContext::new();
+        ctx.set_payload(payload.clone());
+        matches!(Evaluator::new().evaluate_guard(guard, &ctx), Ok(true))
+    }
+
     /// Load the lazy orbital that owns `trait_name`, when there is one still pending.
     pub fn ensure_trait_loaded(&self, trait_name: &str) -> Result<(), KernelError> {
         let owner = self
@@ -470,6 +485,16 @@ impl RuntimeKernel {
             .filter(|s| s.route_patterns().any(|path| path == best))
             .map(|s| (s.orbital.clone(), s.file.clone()))
             .collect()
+    }
+}
+
+/// Whether `expr` binds nothing but the event payload: every `@` token is `@payload` or `@payload.<path>`.
+fn reads_only_payload(expr: &SExpression) -> bool {
+    match expr {
+        SExpression::String(text) => !text.starts_with('@') || text.as_str() == "@payload" || text.starts_with("@payload."),
+        SExpression::Array(items) => items.iter().all(reads_only_payload),
+        SExpression::Object(map) => map.values().all(reads_only_payload),
+        _ => true,
     }
 }
 
@@ -1198,5 +1223,66 @@ mod tests {
         let source = Arc::new(XPart(serde_json::json!("Y.entity"), AtomicUsize::new(0)));
         let kernel = split_importer(source);
         assert!(matches!(kernel.ensure_orbital_loaded("X"), Err(KernelError::LazyLoad { .. })));
+    }
+
+    struct TwoParts(AtomicUsize);
+
+    impl LazySource for TwoParts {
+        fn read(&self, file: &str) -> Result<LazyProgram, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let name = file.trim_start_matches("lazy/").trim_end_matches(".orb");
+            let trait_def = serde_json::json!({
+                "name": format!("Hear{name}"),
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "heard" }],
+                    "transitions": [{ "from": "idle", "to": "heard", "event": "HEARD", "effects": [] }]
+                }
+            });
+            Ok(LazyProgram {
+                schema: from_json_value(&serde_json::json!({
+                    "name": format!("{name}Part"), "typeContractVersion": 1,
+                    "orbitals": [orbital(name, &format!("{name}Row"), trait_def, serde_json::json!([]))]
+                }))
+                .unwrap(),
+            })
+        }
+    }
+
+    fn guarded_parts(guard: serde_json::Value) -> (Arc<TwoParts>, Arc<RuntimeKernel>) {
+        let source = Arc::new(TwoParts(AtomicUsize::new(0)));
+        let kernel = bare_kernel();
+        kernel.set_lazy_source(source.clone() as Arc<dyn LazySource>);
+        let mut emitting = emitter();
+        emitting["stateMachine"]["transitions"][0]["effects"] = serde_json::json!([["emit", "PING", { "target": "A" }]]);
+        let entry = orbital("R", "E", emitting, serde_json::json!([{ "name": "Home", "path": "/", "traits": [{ "ref": "Emitter" }] }]));
+        let orbitals = vec![entry];
+        let mut lazy = Vec::new();
+        for name in ["A", "B"] {
+            let mut g = guard.clone();
+            g[2] = serde_json::json!(name);
+            lazy.push(serde_json::json!({
+                "path": format!("/{name}"), "orbital": name, "orbRef": format!("lazy/{name}.orb"),
+                "traits": [{ "name": format!("Hear{name}"), "dispatchMode": "persistedAwaited",
+                    "listens": [{ "event": "PING", "triggers": "HEARD", "guard": g }] }]
+            }));
+        }
+        kernel.register_schema(program(orbitals, serde_json::json!(lazy))).unwrap();
+        (source, kernel)
+    }
+
+    #[test]
+    fn a_stub_listener_whose_payload_guard_refuses_leaves_its_part_unloaded() {
+        let (source, kernel) = guarded_parts(serde_json::json!(["=", "@payload.target", ""]));
+        kernel.program_turn().dispatch("Emitter", None, "GO", Value::Null).unwrap();
+        assert_eq!(source.0.load(Ordering::SeqCst), 1, "only the part the payload names loads");
+        assert_eq!(kernel.lazy_pending(), ["B"]);
+    }
+
+    #[test]
+    fn control_a_stub_listener_whose_guard_reads_its_entity_loads_its_part() {
+        let (source, kernel) = guarded_parts(serde_json::json!(["=", "@entity.id", ""]));
+        kernel.program_turn().dispatch("Emitter", None, "GO", Value::Null).unwrap();
+        assert_eq!(source.0.load(Ordering::SeqCst), 2, "a guard that reads the entity loads both parts first");
+        assert!(kernel.lazy_pending().is_empty());
     }
 }
