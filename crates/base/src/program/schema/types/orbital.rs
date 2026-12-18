@@ -42,7 +42,8 @@ pub struct UseDeclaration {
 /// `orb_ref`, relative to the importer's `.orb`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LazyPage {
-    pub path: NonEmptyText,
+    /// The page's route; empty for an endpoint page (`protocol`), the same as the page's own `path`.
+    pub path: String,
     pub orbital: NonEmptyText,
     #[serde(rename = "orbRef")]
     pub orb_ref: NonEmptyText,
