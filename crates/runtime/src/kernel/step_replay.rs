@@ -432,6 +432,11 @@ pub fn played_steps(
                     StepRefusal::new(format!("trait \"{}\" did not run", request.trait_name))
                 })?;
             let timestamp = i as u64;
+            let event = match (&request.event, &request.tick) {
+                (Some(event), None) => event.clone(),
+                (None, Some(tick)) => orbital_core_base::bus_event::tick_event_key(tick),
+                _ => return Err(StepRefusal::new(format!("request {i} names an `event` or a `tick`, exactly one"))),
+            };
             let guards = outcome
                 .guards
                 .iter()
@@ -463,12 +468,13 @@ pub fn played_steps(
                 orbital: request.orbital.clone(),
                 trait_name: request.trait_name.clone(),
                 from: request.from.clone(),
-                event: request.event.clone(),
+                event: event.clone(),
+                tick: request.tick.clone(),
                 payload: request.payload.clone(),
                 seeds: request.seeds.clone(),
                 result: PlayedResult {
                     trait_name: outcome.trait_name.clone(),
-                    event: request.event.clone(),
+                    event,
                     transition_fired: outcome.executed,
                     guard,
                     fired_arm: outcome.fired_arm.map(|a| a as u32),

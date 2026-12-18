@@ -1441,7 +1441,8 @@ impl crate::kernel::Turn<'_> {
             orbital,
             trait_name,
             from,
-            event: begun.event_name.clone(),
+            event: Some(begun.event_name.clone()),
+            tick: None,
             payload: (*begun.payload).clone(),
             seeds: crate::program_machine::StepSeeds { now: Some(begun.now), ..Default::default() },
         };

@@ -364,7 +364,7 @@ fn empty_payload() -> Value {
     Value::Object(Default::default())
 }
 
-/// A request `program/step` plays: the event for `trait_name` in `orbital`, from the state `from`.
+/// A request `program/step` plays: the event, or the named tick, for `trait_name` in `orbital`, from the state `from`.
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlayRequest {
@@ -372,7 +372,12 @@ pub struct PlayRequest {
     #[serde(rename = "trait")]
     pub trait_name: String,
     pub from: String,
-    pub event: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
+    pub event: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
+    pub tick: Option<String>,
     #[serde(default = "empty_payload")]
     #[cfg_attr(all(test, feature = "ts-export"), ts(type = "EventPayload"))]
     pub payload: Value,
@@ -388,7 +393,11 @@ pub struct PlayedStep {
     #[serde(rename = "trait")]
     pub trait_name: String,
     pub from: String,
+    /// The event played; for a tick step, the tick's event key.
     pub event: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
+    pub tick: Option<String>,
     #[cfg_attr(all(test, feature = "ts-export"), ts(type = "EventPayload"))]
     pub payload: Value,
     #[serde(flatten)]

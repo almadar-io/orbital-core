@@ -63,7 +63,7 @@ fn steps_a_stream_asking_for_steps_sees_each_seed_as_the_request_that_replays_it
     assert!(request["now"].as_f64().is_some_and(|now| now > 0.0), "the dispatch's stamp: {request}");
     assert!(first[0].get("entityId").is_none(), "a singleton seed names no row");
     let replayed: crate::program_machine::PlayRequest = serde_json::from_value(request.clone()).expect("a step is a program/step request");
-    assert_eq!(replayed.event, "SAVE");
+    assert_eq!(replayed.event.as_deref(), Some("SAVE"));
     let second = items[1].steps.as_ref().expect("second dispatch stepped");
     assert_eq!(second[0]["request"]["from"], "saved", "each step names the state it started from");
 }
