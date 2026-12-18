@@ -19,6 +19,10 @@ pub struct FieldInfo {
     pub ty: Type,
     pub default: DefaultKind,
     pub skippable: bool,
+    /// `ts(optional = nullable)`: the TypeScript the field declares is optional and null.
+    pub ts_nullable: bool,
+    /// `ts(type = "...")`: the TypeScript the field declares in place of the one its Rust type derives.
+    pub ts_type: Option<String>,
 }
 
 #[derive(Clone)]
@@ -98,7 +102,16 @@ struct Attrs {
     skippable: bool,
     flatten: bool,
     custom: Option<String>,
+    de_with: Option<String>,
     alias: bool,
+}
+
+impl Attrs {
+    /// Why the form is not the derive's: a `deserialize_with` only reads what the field's type already describes, so
+    /// a caller that wants that shape (`shape_index`) does not count it.
+    fn custom_for(&self, tolerant: bool) -> Option<String> {
+        self.custom.clone().or_else(|| if tolerant { None } else { self.de_with.clone() })
+    }
 }
 
 fn serde_attrs(attrs: &[Attribute]) -> Attrs {
@@ -133,7 +146,8 @@ fn serde_attrs(attrs: &[Attribute]) -> Attrs {
                 ("flatten", None) => out.flatten = true,
                 ("transparent", None) => out.custom = Some("transparent".to_string()),
                 ("alias", _) => out.alias = true,
-                ("with" | "deserialize_with" | "from" | "try_from" | "into", v) => out.custom = Some(format!("{key} = {v:?}")),
+                ("deserialize_with", v) => out.de_with = Some(format!("{key} = {v:?}")),
+                ("with" | "from" | "try_from" | "into", v) => out.custom = Some(format!("{key} = {v:?}")),
                 (other, _) => out.custom = Some(format!("serde attribute `{other}`")),
             }
             Ok(())
@@ -143,6 +157,41 @@ fn serde_attrs(attrs: &[Attribute]) -> Attrs {
         });
     }
     out
+}
+
+/// The `ts-rs` attributes of a field (`ts(...)`, also inside a `cfg_attr`): `optional = nullable` and `type = ".."`.
+fn ts_attrs(attrs: &[Attribute]) -> (bool, Option<String>) {
+    let (mut nullable, mut ty) = (false, None);
+    let mut read = |list: &syn::MetaList| {
+        let _ = list.parse_nested_meta(|meta| {
+            if meta.path.is_ident("optional") && meta.input.peek(syn::Token![=]) {
+                let value: syn::Ident = meta.value()?.parse()?;
+                nullable |= value == "nullable";
+            } else if meta.path.is_ident("type") {
+                ty = Some(meta.value()?.parse::<syn::LitStr>()?.value());
+            } else if meta.input.peek(syn::Token![=]) {
+                let _: syn::Expr = meta.value()?.parse()?;
+            }
+            Ok(())
+        });
+    };
+    for attr in attrs {
+        if attr.path().is_ident("ts") {
+            if let syn::Meta::List(list) = &attr.meta {
+                read(list);
+            }
+        } else if attr.path().is_ident("cfg_attr") {
+            let Ok(metas) = attr.parse_args_with(syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated) else { continue };
+            for meta in metas.iter().skip(1) {
+                if let syn::Meta::List(list) = meta {
+                    if list.path.is_ident("ts") {
+                        read(list);
+                    }
+                }
+            }
+        }
+    }
+    (nullable, ty)
 }
 
 fn derives_serde(attrs: &[Attribute]) -> bool {
@@ -178,7 +227,7 @@ fn derives(attrs: &[Attribute], name: &str) -> bool {
     })
 }
 
-fn fields_of(fields: &Fields, rule: Option<&str>, container_default: bool) -> Result<Vec<FieldInfo>, String> {
+fn fields_of(fields: &Fields, rule: Option<&str>, container_default: bool, tolerant: bool) -> Result<Vec<FieldInfo>, String> {
     let Fields::Named(named) = fields else { return Ok(Vec::new()) };
     let mut out = Vec::new();
     for field in &named.named {
@@ -189,7 +238,7 @@ fn fields_of(fields: &Fields, rule: Option<&str>, container_default: bool) -> Re
         if attrs.alias {
             return Err("a field alias".to_string());
         }
-        if let Some(why) = attrs.custom {
+        if let Some(why) = attrs.custom_for(tolerant) {
             return Err(why);
         }
         if attrs.skip {
@@ -198,21 +247,22 @@ fn fields_of(fields: &Fields, rule: Option<&str>, container_default: bool) -> Re
         let ident = field.ident.as_ref().expect("named").to_string().trim_start_matches("r#").to_string();
         let key = attrs.rename.or_else(|| rule.map(|r| renamed(&ident, r, false))).unwrap_or(ident);
         let default = attrs.default.unwrap_or(if container_default { DefaultKind::Trait } else { DefaultKind::No });
-        out.push(FieldInfo { key, ty: field.ty.clone(), default, skippable: attrs.skippable });
+        let (ts_nullable, ts_type) = ts_attrs(&field.attrs);
+        out.push(FieldInfo { key, ty: field.ty.clone(), default, skippable: attrs.skippable, ts_nullable, ts_type });
     }
     Ok(out)
 }
 
-fn collect(items: &[Item], out: &mut BTreeMap<String, Vec<TypeInfo>>) {
+fn collect(items: &[Item], out: &mut BTreeMap<String, Vec<TypeInfo>>, tolerant: bool) {
     for item in items {
         match item {
             Item::Struct(s) if derives_serde(&s.attrs) => {
                 let attrs = serde_attrs(&s.attrs);
                 let name = s.ident.to_string();
-                let info = match attrs.custom {
+                let info = match attrs.custom_for(tolerant) {
                     Some(why) => TypeInfo::Custom(why),
                     None => match &s.fields {
-                        Fields::Named(_) => match fields_of(&s.fields, attrs.rename_all.as_deref(), attrs.default.is_some()) {
+                        Fields::Named(_) => match fields_of(&s.fields, attrs.rename_all.as_deref(), attrs.default.is_some(), tolerant) {
                             Ok(fields) => TypeInfo::Struct { fields, deny: attrs.deny, derives_default: derives(&s.attrs, "Default") },
                             Err(why) => TypeInfo::Custom(why),
                         },
@@ -224,7 +274,7 @@ fn collect(items: &[Item], out: &mut BTreeMap<String, Vec<TypeInfo>>) {
             Item::Enum(e) if derives_serde(&e.attrs) => {
                 let attrs = serde_attrs(&e.attrs);
                 let name = e.ident.to_string();
-                let info = if let Some(why) = attrs.custom {
+                let info = if let Some(why) = attrs.custom_for(tolerant) {
                     TypeInfo::Custom(why)
                 } else if attrs.untagged || attrs.content {
                     TypeInfo::Custom("an untagged or adjacently tagged enum".to_string())
@@ -238,7 +288,7 @@ fn collect(items: &[Item], out: &mut BTreeMap<String, Vec<TypeInfo>>) {
                             if va.skip {
                                 return None;
                             }
-                            if let Some(why) = va.custom {
+                            if let Some(why) = va.custom_for(tolerant) {
                                 failure = Some(why);
                                 return None;
                             }
@@ -249,7 +299,7 @@ fn collect(items: &[Item], out: &mut BTreeMap<String, Vec<TypeInfo>>) {
                                 .or_else(|| attrs.rename_all.as_deref().map(|r| renamed(&ident, r, true)))
                                 .unwrap_or(ident);
                             let rule = va.rename_all.as_deref().or(attrs.rename_all_fields.as_deref());
-                            match fields_of(&v.fields, rule, va.default.is_some()) {
+                            match fields_of(&v.fields, rule, va.default.is_some(), tolerant) {
                                 Ok(fields) => Some(VariantInfo { tag, fields }),
                                 Err(why) => {
                                     failure = Some(why);
@@ -267,7 +317,7 @@ fn collect(items: &[Item], out: &mut BTreeMap<String, Vec<TypeInfo>>) {
             }
             Item::Mod(m) => {
                 if let Some((_, inner)) = &m.content {
-                    collect(inner, out);
+                    collect(inner, out, tolerant);
                 }
             }
             _ => {}
@@ -275,16 +325,16 @@ fn collect(items: &[Item], out: &mut BTreeMap<String, Vec<TypeInfo>>) {
     }
 }
 
-fn walk(dir: &Path, out: &mut BTreeMap<String, Vec<TypeInfo>>) {
+fn walk(dir: &Path, out: &mut BTreeMap<String, Vec<TypeInfo>>, tolerant: bool) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            walk(&path, out);
+            walk(&path, out, tolerant);
         } else if path.extension().is_some_and(|e| e == "rs") {
             let source = std::fs::read_to_string(&path).expect("a readable source file");
             let Ok(file) = syn::parse_file(&source) else { continue };
-            collect(&file.items, out);
+            collect(&file.items, out, tolerant);
         }
     }
 }
@@ -292,17 +342,26 @@ fn walk(dir: &Path, out: &mut BTreeMap<String, Vec<TypeInfo>>) {
 pub fn index_of_source(source: &str) -> BTreeMap<String, Vec<TypeInfo>> {
     let file = syn::parse_file(source).unwrap_or_else(|e| panic!("serde_index: the source does not parse: {e}"));
     let mut out = BTreeMap::new();
-    collect(&file.items, &mut out);
+    collect(&file.items, &mut out, false);
     out
 }
 
 /// Every `Deserialize`- or `Serialize`-deriving struct and enum under the orbital-core crates' `src`, by Rust name; the
 /// definitions of one name that read the same collapse to one.
 pub fn index() -> BTreeMap<String, Vec<TypeInfo>> {
+    index_with(false)
+}
+
+/// [`index`] for a reader of the serialized shape: a `deserialize_with` leaves a type readable as its fields declare.
+pub fn shape_index() -> BTreeMap<String, Vec<TypeInfo>> {
+    index_with(true)
+}
+
+fn index_with(tolerant: bool) -> BTreeMap<String, Vec<TypeInfo>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut out = BTreeMap::new();
     for krate in std::fs::read_dir(&root).expect("the orbital-core crates directory").flatten() {
-        walk(&krate.path().join("src"), &mut out);
+        walk(&krate.path().join("src"), &mut out, tolerant);
     }
     for infos in out.values_mut() {
         let mut seen = Vec::new();
@@ -347,7 +406,8 @@ fn collect_flat(items: &[Item], out: &mut BTreeMap<String, Flat>) {
                         .rename
                         .or_else(|| container.rename_all.as_deref().map(|r| renamed(&ident, r, false)))
                         .unwrap_or(ident);
-                    own.push(FieldInfo { key, ty: field.ty.clone(), default: DefaultKind::No, skippable: attrs.skippable });
+                    let (ts_nullable, ts_type) = ts_attrs(&field.attrs);
+                    own.push(FieldInfo { key, ty: field.ty.clone(), default: DefaultKind::No, skippable: attrs.skippable, ts_nullable, ts_type });
                 }
                 if !flattened.is_empty() {
                     out.insert(s.ident.to_string(), Flat { own, flattened });

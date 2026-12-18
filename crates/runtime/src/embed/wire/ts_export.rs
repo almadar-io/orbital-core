@@ -25,7 +25,7 @@ use crate::row_query::{QueryCapabilities, WriteCapabilities};
 use orbital_core_base::row_set::RowSetRef;
 use crate::kernel::{AwaitingTrait, TraitSnapshot};
 
-use super::serde_index::{index, DefaultKind, FieldInfo, TypeInfo, VariantInfo};
+use super::serde_index::{flat_index, index, shape_index, DefaultKind, FieldInfo, Flat, TypeInfo, VariantInfo};
 use std::any::TypeId;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -1139,6 +1139,232 @@ fn wire_checks(declared: &BTreeMap<String, String>, rust: &BTreeMap<String, Stri
         ));
     }
     out
+}
+
+/// The program types the language names, by the Rust type they are read from.
+const PROGRAM_TYPE_ROOTS: &[&str] = &["BehaviorRef", "MachineRow", "OrbitalValue", "PlayedStep", "TraitValue", "Viewer"];
+
+/// What the language holds as `SExpr` and never reads member by member: an expression, a JSON-shaped config value, a
+/// page title that is a literal or an `i18n/t` call, a JSON value or event payload, a trace path, the nested effects
+/// of a compound effect. A Rust type name, or `Owner.key` for one field.
+const PROGRAM_DATA: &[&str] = &["SExpression", "Value", "PageMeta", "PlayedEffect.nested", "EvalStepWire.path"];
+
+fn is_sexpr(field: &serde_json::Value) -> bool {
+    field == &serde_json::json!({ "type": "SExpr" })
+}
+
+fn peel_options(ty: &syn::Type) -> (&syn::Type, usize) {
+    let (mut current, mut layers) = (ty, 0);
+    while let syn::Type::Path(path) = current {
+        let segment = path.path.segments.last().expect("a path segment");
+        if segment.ident != "Option" {
+            break;
+        }
+        current = type_args(segment).first().copied().expect("an Option argument");
+        layers += 1;
+    }
+    (current, layers)
+}
+
+/// A field's `ts(type = "..")` as a table type: the closed set of TypeScript forms the wire types declare.
+fn ts_type_field(declared: &str, at: &str) -> serde_json::Value {
+    use serde_json::json;
+    let text = declared.trim();
+    if let Some(inner) = text.strip_suffix("| null") {
+        let mut field = ts_type_field(inner, at);
+        if !is_sexpr(&field) {
+            field["nullable"] = serde_json::Value::Bool(true);
+        }
+        return field;
+    }
+    if let Some(value) = text.strip_prefix("{ [key in string]: ").and_then(|t| t.strip_suffix(" }")) {
+        return json!({ "type": "object", "items": ts_type_field(value, at) });
+    }
+    if let Some(item) = text.strip_prefix("Array<").and_then(|t| t.strip_suffix('>')) {
+        return json!({ "type": "array", "items": ts_type_field(item, at) });
+    }
+    match text {
+        "number" => json!({ "type": "number" }),
+        "string" => json!({ "type": "string" }),
+        "boolean" => json!({ "type": "boolean" }),
+        "JsonValue" | "JsonObject" | "EventPayload" => json!({ "type": "SExpr" }),
+        other => panic!("program_types_json: `{at}` declares ts(type = \"{other}\"), which the table has no type for"),
+    }
+}
+
+/// The program type table: each root's serde form, read from its Rust source, as `.orb` field definitions.
+struct ProgramTypes {
+    shapes: BTreeMap<String, Vec<TypeInfo>>,
+    flat: BTreeMap<String, Flat>,
+}
+
+impl ProgramTypes {
+    fn node(&self, ty: &syn::Type, trail: &mut Vec<String>) -> serde_json::Value {
+        let (inner, layers) = peel_options(ty);
+        let mut field = self.base(inner, trail);
+        if layers > 0 && !is_sexpr(&field) {
+            field["nullable"] = serde_json::Value::Bool(true);
+        }
+        field
+    }
+
+    fn base(&self, ty: &syn::Type, trail: &mut Vec<String>) -> serde_json::Value {
+        use serde_json::json;
+        let syn::Type::Path(path) = ty else { panic!("program_types_json: a type the generator does not read: {}", quote::ToTokens::to_token_stream(ty)) };
+        let segment = path.path.segments.last().expect("a path segment");
+        let name = segment.ident.to_string();
+        let args = type_args(segment);
+        if PROGRAM_DATA.contains(&name.as_str()) {
+            return json!({ "type": "SExpr" });
+        }
+        match name.as_str() {
+            "String" | "str" => json!({ "type": "string" }),
+            "bool" => json!({ "type": "boolean" }),
+            "f32" | "f64" => json!({ "type": "number" }),
+            n if is_int_type(n) => json!({ "type": "number" }),
+            "Box" => self.node(args[0], trail),
+            "Vec" | "VecDeque" | "HashSet" | "BTreeSet" => json!({ "type": "array", "items": self.node(args[0], trail) }),
+            "SObject" => json!({ "type": "object", "items": { "type": "SExpr" } }),
+            "IndexMap" | "BTreeMap" | "HashMap" | "Map" | "RecordMap" => {
+                let items = match args.get(1).or(args.first()) {
+                    Some(value) => self.node(value, trail),
+                    None => json!({ "type": "SExpr" }),
+                };
+                json!({ "type": "object", "items": items })
+            }
+            _ => self.named(&name, trail),
+        }
+    }
+
+    fn named(&self, name: &str, trail: &mut Vec<String>) -> serde_json::Value {
+        assert!(!trail.iter().any(|t| t == name), "program_types_json: `{name}` is recursive and PROGRAM_DATA names no field to cut it at");
+        trail.push(name.to_string());
+        let out = self.record(name, trail);
+        trail.pop();
+        out
+    }
+
+    fn record(&self, name: &str, trail: &mut Vec<String>) -> serde_json::Value {
+        use serde_json::json;
+        if let Some(flat) = self.flat.get(name) {
+            let mut fields = flat.own.clone();
+            for (field, target) in &flat.flattened {
+                let infos = self.shapes.get(target).unwrap_or_else(|| panic!("program_types_json: `{name}` flattens `{field}: {target}`, which is not a serde type"));
+                let [TypeInfo::Struct { fields: inner, .. }] = infos.as_slice() else {
+                    panic!("program_types_json: `{name}` flattens `{target}`, which the serde index does not resolve to one struct")
+                };
+                fields.extend(inner.iter().cloned());
+            }
+            return self.object(name, &fields, trail);
+        }
+        let infos = self.shapes.get(name).unwrap_or_else(|| panic!("program_types_json: `{name}` is not a serde type under the orbital-core crates"));
+        let [info] = infos.as_slice() else { panic!("program_types_json: `{name}` is defined {} times with different serde forms", infos.len()) };
+        match info {
+            TypeInfo::Struct { fields, .. } => self.object(name, fields, trail),
+            TypeInfo::Enum { tag: None, variants, .. } if variants.iter().all(|v| v.fields.is_empty()) => {
+                json!({ "type": "enum", "values": variants.iter().map(|v| v.tag.clone()).collect::<Vec<_>>() })
+            }
+            TypeInfo::Enum { tag: Some(tag), variants, .. } => {
+                let mut by_tag = serde_json::Map::new();
+                for variant in variants {
+                    let mut properties = serde_json::Map::new();
+                    properties.insert(tag.clone(), json!({ "type": "enum", "values": [variant.tag.clone()], "required": true }));
+                    for field in &variant.fields {
+                        properties.insert(field.key.clone(), self.member(name, field, trail));
+                    }
+                    by_tag.insert(variant.tag.clone(), json!({ "type": "object", "properties": properties }));
+                }
+                json!({ "type": "union", "values": variants.iter().map(|v| v.tag.clone()).collect::<Vec<_>>(), "properties": by_tag })
+            }
+            TypeInfo::Enum { .. } => panic!("program_types_json: `{name}` is an enum the table has no shape for (neither unit-only nor internally tagged)"),
+            TypeInfo::Custom(why) => panic!("program_types_json: `{name}` has a serde form the generator cannot read: {why}"),
+        }
+    }
+
+    fn object(&self, name: &str, fields: &[FieldInfo], trail: &mut Vec<String>) -> serde_json::Value {
+        let mut properties = serde_json::Map::new();
+        for field in fields {
+            let member = self.member(name, field, trail);
+            assert!(properties.insert(field.key.clone(), member).is_none(), "program_types_json: `{name}` has the key `{}` twice", field.key);
+        }
+        serde_json::json!({ "type": "object", "properties": properties })
+    }
+
+    /// One member as a reader of the serialized value sees it: present unless serde skips it, null when it is an `Option`
+    /// serde writes as null.
+    fn member(&self, owner: &str, field: &FieldInfo, trail: &mut Vec<String>) -> serde_json::Value {
+        let (inner, layers) = peel_options(&field.ty);
+        let mut out = if PROGRAM_DATA.contains(&format!("{owner}.{}", field.key).as_str()) {
+            serde_json::json!({ "type": "SExpr" })
+        } else if let Some(declared) = &field.ts_type {
+            ts_type_field(declared, &format!("{owner}.{}", field.key))
+        } else {
+            self.node(inner, trail)
+        };
+        if !is_sexpr(&out) && (field.ts_nullable || layers >= 2 || (layers == 1 && !field.skippable)) {
+            out["nullable"] = serde_json::Value::Bool(true);
+        }
+        if !field.skippable {
+            out["required"] = serde_json::Value::Bool(true);
+        }
+        out
+    }
+}
+
+/// The language's program type table (`program-types.json`): `orb` types a read out of an `orbital`, `trait`,
+/// `behavior`, the `Viewer`, a `MachineRow` or a `PlayedStep` by it.
+fn program_types_json() -> String {
+    let table = ProgramTypes { shapes: shape_index(), flat: flat_index() };
+    let mut out = serde_json::Map::new();
+    for root in PROGRAM_TYPE_ROOTS {
+        out.insert((*root).to_string(), table.named(root, &mut Vec::new()));
+    }
+    format!("{}\n", serde_json::to_string_pretty(&serde_json::Value::Object(out)).expect("a JSON table"))
+}
+
+fn committed_program_types_path() -> PathBuf {
+    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+        .join("../orbital-shell-typescript/core/src/generated/language/program-types.json")
+}
+
+#[test]
+fn program_types_json_is_current() {
+    let generated = program_types_json();
+    let path = committed_program_types_path();
+    if std::env::var("PROGRAM_TYPES_JSON_WRITE").as_deref() == Ok("1") {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &generated).unwrap();
+        return;
+    }
+    match std::fs::read_to_string(&path) {
+        Ok(committed) => assert_eq!(
+            committed, generated,
+            "program-types.json is stale: PROGRAM_TYPES_JSON_WRITE=1 cargo test -p orbital-core-runtime --features ts-export --lib program_types_json_is_current"
+        ),
+        Err(_) => panic!(
+            "program-types.json is missing: PROGRAM_TYPES_JSON_WRITE=1 cargo test -p orbital-core-runtime --features ts-export --lib program_types_json_is_current"
+        ),
+    }
+}
+
+#[test]
+fn the_generated_program_types_parse_through_the_language_reader() {
+    let table = orbital_core_base::language::program_types::parse(&program_types_json()).expect("the generated table parses");
+    assert_eq!(table.keys().map(String::as_str).collect::<Vec<_>>(), PROGRAM_TYPE_ROOTS);
+}
+
+#[test]
+fn program_data_is_held_as_sexpr_and_a_nullable_option_is_told_from_an_optional_one() {
+    let table: serde_json::Value = serde_json::from_str(&program_types_json()).unwrap();
+    let step = &table["PlayedStep"]["properties"];
+    assert_eq!(step["payload"], serde_json::json!({ "type": "SExpr", "required": true }));
+    assert_eq!(step["result"]["properties"]["state"]["properties"]["before"], serde_json::json!({ "type": "string", "nullable": true, "required": true }));
+    assert_eq!(step["identity"]["nullable"], serde_json::Value::Bool(true), "an Option<Option<_>> is optional and nullable");
+    let viewer = &table["Viewer"]["properties"];
+    assert_eq!(viewer["email"], serde_json::json!({ "type": "string", "nullable": true }), "ts(optional = nullable) is optional and nullable");
+    assert_eq!(viewer["role"], serde_json::json!({ "type": "string" }));
+    assert_eq!(step["credentials"], serde_json::json!({ "type": "object", "items": { "type": "string" } }), "ts(type) declares the items");
+    assert!(table["OrbitalValue"]["properties"]["name"].get("required").is_none(), "a flattened body member is read through the flatten");
 }
 
 fn committed_path() -> PathBuf {
