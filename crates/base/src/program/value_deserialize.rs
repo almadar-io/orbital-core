@@ -113,6 +113,12 @@ pub(crate) fn read_with<'v, T>(value: &'v Value, read: fn(Reader<'v>) -> Result<
     read(Reader(value))
 }
 
+/// `from_value` whose failure names the path to the value it refused (`traits.Foo.linkedEntity`).
+pub(crate) fn from_value_at_path<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, String> {
+    let _scope = SharedScope::open();
+    serde_path_to_error::deserialize(Reader(value)).map_err(|e| format!("at `{}`: {}", e.path(), e.inner()))
+}
+
 #[derive(Clone, Copy)]
 pub struct Reader<'de>(&'de Value);
 

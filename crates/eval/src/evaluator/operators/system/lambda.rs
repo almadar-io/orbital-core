@@ -208,12 +208,11 @@ impl StrictOperator for BehaviorApplyOp {
         }
         let value = args[0];
         let overrides = args[1];
-        orbital_core_base::schema::behavior_value::apply_behavior_overrides(value, overrides)
-            .ok_or_else(|| {
+        orbital_core_base::schema::behavior_value::try_apply_behavior_overrides(value, overrides)
+            .map_err(|refused| {
                 OrbitalError::Eval(EvalError::TypeMismatch {
                     expected: "a behavior value and overrides of its kind".to_string(),
-                    actual: "a non-behavior value, or overrides with a key its kind lacks"
-                        .to_string(),
+                    actual: refused,
                 })
             })
     }

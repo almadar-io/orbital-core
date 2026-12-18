@@ -16,38 +16,114 @@ use crate::value::ValueMap;
 const TRAITS_SEGMENT: &str = ".traits.";
 const ORBITALS_SEGMENT: &str = ".orbitals.";
 
-/// Override keys on the TraitReference wire form that merge key-wise (later wins).
-const MERGE_KEYS: [&str; 3] = ["config", "events", "fields"];
-/// Override keys that replace wholesale.
-const REPLACE_KEYS: [&str; 3] = ["listens", "emitsScope", "linkedEntity"];
-/// §8b import-body keys that merge key-wise on an orbital value (later wins).
-const ORBITAL_MAP_KEYS: [&str; 10] = [
-    "app",
-    "config",
-    "events",
-    "fields",
-    "pages",
-    "pageModifiers",
-    "roles",
-    "entities",
-    "mounts",
-    "mock",
-];
-/// §8b field lists merged by field name.
-const ORBITAL_FIELD_LIST_KEYS: [&str; 2] = ["extend", "retype"];
-/// §8b keys that replace wholesale (`name` is the orbital's name in the importer).
-const ORBITAL_REPLACE_KEYS: [&str; 10] = [
-    "name",
-    "entity",
-    "persistence",
-    "collection",
-    "only",
-    "omit",
-    "listens",
-    "shared",
-    "identity",
-    "browser",
-];
+use super::SExpression;
+use super::types::{EventScope, ListenDefinition, OrbitalRefListen, PageModifiers, Persistence};
+use crate::collections::IndexMap;
+use serde::{Deserialize, Serialize};
+
+/// The §8 call-site override surface a trait value records.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct TraitOverrides {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config: Option<IndexMap<String, SExpression>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub events: Option<IndexMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fields: Option<IndexMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listens: Option<Vec<ListenDefinition>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub emits_scope: Option<EventScope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linked_entity: Option<String>,
+}
+
+/// A trait of an installed behavior plus its recorded overrides: the typed form of `{"behavior", "trait", ...overrides}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct TraitValue {
+    pub behavior: String,
+    #[serde(rename = "trait")]
+    pub trait_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config: Option<IndexMap<String, SExpression>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub events: Option<IndexMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fields: Option<IndexMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listens: Option<Vec<ListenDefinition>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub emits_scope: Option<EventScope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linked_entity: Option<String>,
+}
+
+/// One import an orbital value's own sibling traits compose from.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrbitalValueUse {
+    pub from: String,
+    #[serde(rename = "as")]
+    pub alias: String,
+}
+
+/// A trait an orbital value's import orbital declares beside the imported ones.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct OrbitalValueSibling {
+    pub name: String,
+    #[serde(rename = "ref")]
+    pub reference: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linked_entity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config: Option<IndexMap<String, SExpression>>,
+}
+
+/// An orbital of an installed behavior plus its recorded §8b import body: the typed form of `{"behavior", "orbital", ...body}`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrbitalValue {
+    pub behavior: String,
+    pub orbital: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uses: Option<Vec<OrbitalValueUse>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub siblings: Option<Vec<OrbitalValueSibling>>,
+    #[serde(flatten)]
+    pub body: OrbitalOverrides,
+}
+
+// serde refuses `deny_unknown_fields` beside `flatten`, so the identity keys are taken out by hand and the
+// rest is read strictly as the one body shape.
+impl<'de> Deserialize<'de> for OrbitalValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let Value::Object(mut fields) = Value::deserialize(deserializer)? else {
+            return Err(D::Error::custom("an orbital value is a record"));
+        };
+        let mut take = |key: &str| fields.shift_remove(key);
+        let text = |value: Option<Value>, key: &str| match value {
+            Some(Value::String(text)) => Ok(text.to_string()),
+            _ => Err(D::Error::custom(format!("an orbital value needs a text `{key}`"))),
+        };
+        let behavior = text(take("behavior"), "behavior")?;
+        let orbital = text(take("orbital"), "orbital")?;
+        let uses = take("uses").map(|v| crate::value_deserialize::from_value_at_path(&v)).transpose().map_err(D::Error::custom)?;
+        let siblings = take("siblings").map(|v| crate::value_deserialize::from_value_at_path(&v)).transpose().map_err(D::Error::custom)?;
+        let body = crate::value_deserialize::from_value_at_path(&Value::object(fields)).map_err(D::Error::custom)?;
+        Ok(Self { behavior, orbital, uses, siblings, body })
+    }
+}
+
+/// A whole behavior named by its specifier alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BehaviorRef {
+    pub behavior: String,
+}
 
 /// The identity of a trait value, without overrides.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,163 +231,217 @@ pub fn is_trait_value(value: &Value) -> bool {
     TraitValueRef::from_value(value).is_some()
 }
 
-fn merge_object_key(out: &mut ValueMap, key: &str, new: &Value) {
-    match (new, out.get(key)) {
-        (Value::Object(new), Some(Value::Object(old))) => {
-            let mut merged = old.clone();
-            merged.extend(new.iter().map(|(k, v)| (k.clone(), v.clone())));
-            out.insert(key.to_string().into(), Value::Object(merged));
-        }
-        _ => {
-            out.insert(key.to_string().into(), new.clone());
+/// The §8b call-site body an orbital value's `behavior/apply` records: every orbital value key but its identity, `uses` and `siblings`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct OrbitalOverrides {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fields: Option<IndexMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pages: Option<IndexMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_modifiers: Option<std::collections::BTreeMap<String, PageModifiers>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub omit: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub only: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<IndexMap<String, SExpression>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config: Option<IndexMap<String, SExpression>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub events: Option<IndexMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub roles: Option<IndexMap<String, Vec<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entities: Option<IndexMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mounts: Option<IndexMap<String, Vec<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extend: Option<Vec<SExpression>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mock: Option<IndexMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retype: Option<Vec<SExpression>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub persistence: Option<Persistence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collection: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub traits: Option<IndexMap<String, TraitOverrides>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listens: Option<Vec<OrbitalRefListen>>,
+}
+
+fn read_typed<T: serde::de::DeserializeOwned>(value: &Value, what: &str) -> Result<T, String> {
+    crate::value_deserialize::from_value_at_path(value).map_err(|e| format!("{what}: {e}"))
+}
+
+fn typed_to_value<T: Serialize>(typed: &T) -> Result<Value, String> {
+    crate::value_serialize::to_value(typed).map_err(|e| e.to_string())
+}
+
+fn merge_map<M: IntoIterator + Extend<<M as IntoIterator>::Item>>(base: &mut Option<M>, new: Option<M>) {
+    if let Some(new) = new {
+        match base.as_mut() {
+            Some(existing) => existing.extend(new),
+            None => *base = Some(new),
         }
     }
 }
 
-fn merge_trait_overrides(base: &ValueMap, over: &ValueMap) -> Option<ValueMap> {
-    if over
-        .keys()
-        .any(|k| !MERGE_KEYS.contains(&k.as_str()) && !REPLACE_KEYS.contains(&k.as_str()))
-    {
-        return None;
+fn replace<T>(base: &mut Option<T>, new: Option<T>) {
+    if new.is_some() {
+        *base = new;
     }
-    let mut out = base.clone();
-    for key in MERGE_KEYS {
-        if let Some(new) = over.get(key) {
-            if !matches!(new, Value::Object(_)) {
-                return None;
-            }
-            merge_object_key(&mut out, key, new);
-        }
-    }
-    for key in REPLACE_KEYS {
-        if let Some(new) = over.get(key) {
-            out.insert(key.to_string().into(), new.clone());
-        }
-    }
-    Some(out)
 }
 
-fn field_name(field: &Value) -> Option<&str> {
+fn sexpr_field_name(field: &SExpression) -> Option<&str> {
     match field {
-        Value::Object(map) => match map.get("name") {
-            Some(Value::String(name)) => Some(name.as_str()),
+        SExpression::Object(map) => match map.get("name") {
+            Some(SExpression::String(name)) => Some(name.as_str()),
             _ => None,
         },
         _ => None,
     }
 }
 
-fn merge_fields_by_name(base: Option<&Value>, next: &[Value]) -> Vec<Value> {
-    let mut out = match base {
-        Some(Value::Array(items)) => items.clone(),
-        _ => Vec::new().into(),
+fn merge_fields_by_name(base: &mut Option<Vec<SExpression>>, new: Option<Vec<SExpression>>) {
+    let Some(new) = new else {
+        return;
     };
-    for field in next {
-        let at =
-            field_name(field).and_then(|name| out.iter().position(|f| field_name(f) == Some(name)));
+    let out = base.get_or_insert_with(Vec::new);
+    for field in new {
+        let at = sexpr_field_name(&field)
+            .and_then(|name| out.iter().position(|f| sexpr_field_name(f) == Some(name)));
         match at {
-            Some(i) => out[i] = field.clone(),
-            None => out.push(field.clone()),
+            Some(i) => out[i] = field,
+            None => out.push(field),
         }
     }
-    out.into_inner()
+}
+
+macro_rules! merge_trait_fields {
+    ($base:expr, $new:expr) => {{
+        let new = $new;
+        merge_map(&mut $base.config, new.config);
+        merge_map(&mut $base.events, new.events);
+        merge_map(&mut $base.fields, new.fields);
+        replace(&mut $base.listens, new.listens);
+        replace(&mut $base.emits_scope, new.emits_scope);
+        replace(&mut $base.linked_entity, new.linked_entity);
+    }};
+}
+
+impl TraitOverrides {
+    fn merge(&mut self, new: TraitOverrides) {
+        merge_trait_fields!(self, new);
+    }
+}
+
+fn merge_orbital_overrides(base: &mut OrbitalValue, new: OrbitalOverrides) {
+    merge_map(&mut base.body.app, new.app);
+    merge_map(&mut base.body.config, new.config);
+    merge_map(&mut base.body.events, new.events);
+    merge_map(&mut base.body.fields, new.fields);
+    merge_map(&mut base.body.pages, new.pages);
+    merge_map(&mut base.body.page_modifiers, new.page_modifiers);
+    merge_map(&mut base.body.roles, new.roles);
+    merge_map(&mut base.body.entities, new.entities);
+    merge_map(&mut base.body.mounts, new.mounts);
+    merge_map(&mut base.body.mock, new.mock);
+    merge_fields_by_name(&mut base.body.extend, new.extend);
+    merge_fields_by_name(&mut base.body.retype, new.retype);
+    replace(&mut base.body.name, new.name);
+    replace(&mut base.body.entity, new.entity);
+    replace(&mut base.body.persistence, new.persistence);
+    replace(&mut base.body.collection, new.collection);
+    replace(&mut base.body.only, new.only);
+    replace(&mut base.body.omit, new.omit);
+    replace(&mut base.body.listens, new.listens);
+    replace(&mut base.body.shared, new.shared);
+    replace(&mut base.body.identity, new.identity);
+    replace(&mut base.body.browser, new.browser);
+    if let Some(new_traits) = new.traits {
+        let traits = base.body.traits.get_or_insert_with(Default::default);
+        for (name, over) in new_traits {
+            traits.entry(name).or_default().merge(over);
+        }
+    }
 }
 
 /// `behavior/apply` on a trait value: `config`, `events` and `fields` merge
 /// key-wise with the later value winning; `listens`, `emitsScope` and
-/// `linkedEntity` replace. Pure; `None` when `value` is not a trait value or
-/// `overrides` is not an object of override keys (an unknown key is refused).
-pub fn apply_trait_overrides(value: &Value, overrides: &Value) -> Option<Value> {
-    if !is_trait_value(value) {
-        return None;
+/// `linkedEntity` replace. Pure; an `Err` names the key and value refused.
+pub fn try_apply_trait_overrides(value: &Value, overrides: &Value) -> Result<Value, String> {
+    let mut base: TraitValue = read_typed(value, "behavior/apply: trait value")?;
+    if !is_behavior_specifier(&base.behavior) || !is_pascal(&base.trait_name) {
+        return Err(format!(
+            "behavior/apply: trait value `{}` `{}` is not a behavior specifier and a PascalCase trait",
+            base.behavior, base.trait_name
+        ));
     }
-    let (Value::Object(base), Value::Object(over)) = (value, overrides) else {
-        return None;
-    };
-    merge_trait_overrides(base, over).map(Value::object)
+    let over: TraitOverrides = read_typed(
+        overrides,
+        &format!("behavior/apply: overrides of trait {}.traits.{}", base.behavior, base.trait_name),
+    )?;
+    merge_trait_fields!(base, over);
+    typed_to_value(&base)
 }
 
-/// `behavior/apply` on an orbital value — the §8b merge table: the map keys
+/// [`try_apply_trait_overrides`] as an `Option`.
+pub fn apply_trait_overrides(value: &Value, overrides: &Value) -> Option<Value> {
+    try_apply_trait_overrides(value, overrides).ok()
+}
+
+/// `behavior/apply` on an orbital value, the §8b merge table: map fields
 /// merge key-wise, `traits` per trait with the trait rules, `extend`/`retype`
-/// by field name, the rest replaces. `None` on a non-orbital value, non-object
-/// overrides, or an unknown key.
+/// by field name, the rest replaces. An `Err` names the key and value refused.
+pub fn try_apply_orbital_overrides(value: &Value, overrides: &Value) -> Result<Value, String> {
+    let mut base: OrbitalValue = read_typed(value, "behavior/apply: orbital value")?;
+    if !is_behavior_specifier(&base.behavior) || !is_pascal(&base.orbital) {
+        return Err(format!(
+            "behavior/apply: orbital value `{}` `{}` is not a behavior specifier and a PascalCase orbital",
+            base.behavior, base.orbital
+        ));
+    }
+    let over: OrbitalOverrides = read_typed(
+        overrides,
+        &format!("behavior/apply: overrides of orbital {}.orbitals.{}", base.behavior, base.orbital),
+    )?;
+    merge_orbital_overrides(&mut base, over);
+    typed_to_value(&base)
+}
+
+/// [`try_apply_orbital_overrides`] as an `Option`.
 pub fn apply_orbital_overrides(value: &Value, overrides: &Value) -> Option<Value> {
-    if !is_orbital_value(value) {
-        return None;
-    }
-    let (Value::Object(base), Value::Object(over)) = (value, overrides) else {
-        return None;
-    };
-    let known = |k: &str| {
-        k == "traits"
-            || ORBITAL_MAP_KEYS.contains(&k)
-            || ORBITAL_FIELD_LIST_KEYS.contains(&k)
-            || ORBITAL_REPLACE_KEYS.contains(&k)
-    };
-    if over.keys().any(|k| !known(k.as_str())) {
-        return None;
-    }
-    let mut out = base.clone();
-    for key in ORBITAL_MAP_KEYS {
-        if let Some(new) = over.get(key) {
-            if !matches!(new, Value::Object(_)) {
-                return None;
-            }
-            merge_object_key(&mut out, key, new);
-        }
-    }
-    for key in ORBITAL_FIELD_LIST_KEYS {
-        if let Some(new) = over.get(key) {
-            let Value::Array(next) = new else {
-                return None;
-            };
-            out.insert(
-                key.to_string().into(),
-                Value::array(merge_fields_by_name(base.get(key), next)),
-            );
-        }
-    }
-    for key in ORBITAL_REPLACE_KEYS {
-        if let Some(new) = over.get(key) {
-            out.insert(key.to_string().into(), new.clone());
-        }
-    }
-    if let Some(new) = over.get("traits") {
-        let Value::Object(new_traits) = new else {
-            return None;
-        };
-        let mut traits = match base.get("traits") {
-            Some(Value::Object(old)) => old.clone(),
-            _ => ValueMap::default().into(),
-        };
-        for (name, entry) in new_traits {
-            let Value::Object(entry) = entry else {
-                return None;
-            };
-            let prior = match traits.get(name) {
-                Some(Value::Object(old)) => old.clone(),
-                _ => ValueMap::default().into(),
-            };
-            traits.insert(
-                name.clone(),
-                Value::object(merge_trait_overrides(&prior, entry)?),
-            );
-        }
-        out.insert("traits".into(), Value::Object(traits));
-    }
-    Some(Value::Object(out))
+    try_apply_orbital_overrides(value, overrides).ok()
 }
 
 /// `behavior/apply` on a trait value or an orbital value; a whole behavior value takes no override.
-pub fn apply_behavior_overrides(value: &Value, overrides: &Value) -> Option<Value> {
+pub fn try_apply_behavior_overrides(value: &Value, overrides: &Value) -> Result<Value, String> {
     if is_behavior_ref_value(value) {
-        None
+        Err("behavior/apply: a whole behavior value takes no override".to_string())
     } else if is_orbital_value(value) {
-        apply_orbital_overrides(value, overrides)
+        try_apply_orbital_overrides(value, overrides)
     } else {
-        apply_trait_overrides(value, overrides)
+        try_apply_trait_overrides(value, overrides)
     }
+}
+
+/// [`try_apply_behavior_overrides`] as an `Option`.
+pub fn apply_behavior_overrides(value: &Value, overrides: &Value) -> Option<Value> {
+    try_apply_behavior_overrides(value, overrides).ok()
 }
 
 /// The identity of an orbital value, without its recorded body.
@@ -553,11 +683,8 @@ pub fn behavior_ref(specifier: &str) -> Option<Value> {
 
 /// Structural guard for a behavior value: exactly its specifier.
 pub fn is_behavior_ref_value(value: &Value) -> bool {
-    let Value::Object(map) = value else {
-        return false;
-    };
-    map.len() == 1
-        && matches!(map.get("behavior"), Some(Value::String(spec)) if is_behavior_specifier(spec))
+    serde_json::from_value::<BehaviorRef>(crate::json_value::value_to_json(value))
+        .is_ok_and(|r| is_behavior_specifier(&r.behavior))
 }
 
 /// Parse either literal form.
@@ -649,6 +776,95 @@ mod tests {
                 &serde_json::json!({ "behavior": "not a spec", "orbital": "X" })
             ),
             "control: a non-specifier is no value"
+        );
+    }
+
+    fn roundtrips<T: serde::Serialize + serde::de::DeserializeOwned>(json: serde_json::Value) {
+        let typed: T = serde_json::from_value(json.clone()).expect("deserialize");
+        assert_eq!(serde_json::to_value(&typed).expect("serialize"), json);
+    }
+
+    #[test]
+    fn a_ts_shaped_trait_value_roundtrips_and_refuses_an_unknown_key() {
+        let json = serde_json::json!({
+            "behavior": "std/std-kanban", "trait": "KanbanBoard",
+            "config": { "pageSize": 20, "dense": { "type": "boolean", "default": true } },
+            "events": { "OPEN": "VIEW" }, "fields": { "title": "name" },
+            "listens": [{ "event": "SAVED", "triggers": "REFRESH" }],
+            "emitsScope": "external", "linkedEntity": "Card"
+        });
+        roundtrips::<TraitValue>(json.clone());
+        let mut extra = json;
+        extra["bogus"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<TraitValue>(extra).is_err());
+        assert!(serde_json::from_value::<TraitValue>(serde_json::json!({ "behavior": "std/std-kanban" })).is_err());
+        assert!(serde_json::from_value::<TraitOverrides>(serde_json::json!({ "dispatch": "client" })).is_err());
+    }
+
+    #[test]
+    fn a_ts_shaped_orbital_value_roundtrips_and_refuses_an_unknown_key() {
+        let json = serde_json::json!({
+            "behavior": "almadar-behaviors/std-crm", "orbital": "ContactOrbital", "name": "Contacts",
+            "entity": "Person", "fields": { "a": "b" }, "pages": { "/x": "/y" },
+            "pageModifiers": { "/x": { "label": "X" } }, "omit": ["A"], "only": ["B"],
+            "app": { "appName": "Crm" }, "config": { "pageSize": 20 }, "events": { "E": "F" },
+            "roles": { "admin": ["owner"] }, "entities": { "Person": "Customer" },
+            "mounts": { "/x": ["Extra"] }, "mock": { "a": "1, 2" },
+            "extend": [{ "name": "age", "type": "number" }], "retype": [{ "name": "a", "type": "string" }],
+            "persistence": "runtime", "collection": "people", "shared": true, "identity": false, "browser": true,
+            "traits": { "ContactList": { "config": { "dense": true }, "events": { "OPEN": "VIEW" }, "linkedEntity": "Contact", "emitsScope": "internal" } },
+            "listens": [{ "trait": "ContactList", "event": "SAVED", "triggers": "REFRESH" }],
+            "uses": [{ "from": "std/std-y", "as": "Y" }],
+            "siblings": [{ "name": "Extra", "ref": "Y.traits.Card", "linkedEntity": "Contact", "config": { "k": 1 } }]
+        });
+        roundtrips::<OrbitalValue>(json.clone());
+        let mut extra = json;
+        extra["bogus"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<OrbitalValue>(extra).is_err());
+        assert!(serde_json::from_value::<OrbitalValue>(serde_json::json!({ "behavior": "std/std-y", "orbital": "X", "uses": [{ "from": "a", "as": "B", "x": 1 }] })).is_err());
+    }
+
+    #[test]
+    fn a_behavior_ref_roundtrips_and_refuses_an_unknown_key() {
+        roundtrips::<BehaviorRef>(serde_json::json!({ "behavior": "std/std-kanban" }));
+        assert!(serde_json::from_value::<BehaviorRef>(serde_json::json!({ "behavior": "std/std-kanban", "trait": "X" })).is_err());
+    }
+
+    #[test]
+    fn a_trait_override_of_the_wrong_type_is_refused_naming_its_key() {
+        let base = val(serde_json::json!({ "behavior": "std/std-kanban", "trait": "KanbanBoard" }));
+        let err = try_apply_trait_overrides(&base, &val(serde_json::json!({ "linkedEntity": 5 }))).unwrap_err();
+        assert!(err.contains("linkedEntity"), "{err}");
+        let err = try_apply_behavior_overrides(&base, &val(serde_json::json!({ "dispatch": "client" }))).unwrap_err();
+        assert!(err.contains("dispatch") && err.contains("KanbanBoard"), "{err}");
+    }
+
+    #[test]
+    fn an_unknown_key_on_an_orbital_override_is_refused_naming_it() {
+        let base = val(serde_json::json!({ "behavior": "std/std-kanban", "orbital": "KanbanOrbital" }));
+        let err = try_apply_orbital_overrides(&base, &val(serde_json::json!({ "bogus": 1 }))).unwrap_err();
+        assert!(err.contains("bogus"), "{err}");
+        let err = try_apply_orbital_overrides(&base, &val(serde_json::json!({ "uses": [] }))).unwrap_err();
+        assert!(err.contains("uses"), "{err}");
+    }
+
+    #[test]
+    fn control_a_well_formed_override_merges_and_replaces_as_before() {
+        let base = val(serde_json::json!({
+            "behavior": "std/std-kanban", "trait": "KanbanBoard",
+            "config": { "a": 1, "b": 2 }, "linkedEntity": "Task"
+        }));
+        let out = try_apply_trait_overrides(
+            &base,
+            &val(serde_json::json!({ "config": { "b": 3 }, "linkedEntity": "Card" })),
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            val(serde_json::json!({
+                "behavior": "std/std-kanban", "trait": "KanbanBoard",
+                "config": { "a": 1, "b": 3 }, "linkedEntity": "Card"
+            }))
         );
     }
 }
