@@ -261,6 +261,19 @@ mod tests {
         at
     }
 
+    // P-086 R6: a replaced frame equal to the one held answers no op; one that differs in a value, a missing field or an
+    // extra field is replaced.
+    #[test]
+    fn a_replaced_frame_answers_an_op_only_when_its_fields_differ() {
+        let mut record = record();
+        assert!(!record.diff(vec![replace("Card", serde_json::json!({ "a": 1, "b": [1, 2] }))]).is_empty());
+        assert!(record.diff(vec![replace("Card", serde_json::json!({ "b": [1, 2], "a": 1 }))]).is_empty(), "the same fields answered an op");
+        for changed in [serde_json::json!({ "a": 2, "b": [1, 2] }), serde_json::json!({ "a": 1 }), serde_json::json!({ "a": 1, "b": [1, 2], "c": null })] {
+            let ops = record.diff(vec![replace("Card", changed.clone())]);
+            assert!(matches!(ops.as_slice(), [FrameOp::Del { .. }, FrameOp::Put { .. }]), "control: {changed} is replaced: {ops:?}");
+        }
+    }
+
     fn sealed(record: &mut ViewRecord, dispatches: Vec<Vec<(String, FrameWrite)>>) -> Vec<Held> {
         sealed_with(record, dispatches, false)
     }

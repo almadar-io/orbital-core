@@ -132,12 +132,15 @@ impl ViewRecord {
                     }
                 }
                 FrameWrite::Replaced(fields) => {
-                    let whole = SharedEntity::from_value_ref(&Value::object(fields.clone()));
-                    let same = self
-                        .frames
-                        .get(&frame)
-                        .is_some_and(|held| held.entity.to_value().equals_sharing(&whole.to_value()));
+                    let same = self.frames.get(&frame).is_some_and(|held| match held.entity.fields() {
+                        Some(held_fields) => {
+                            held_fields.len() == fields.len()
+                                && fields.iter().all(|(field, value)| held.entity.get(field).is_some_and(|held| held.equals_sharing(value)))
+                        }
+                        None => held.entity.to_value().equals_sharing(&Value::object(fields.clone())),
+                    });
                     if !same {
+                        let whole = SharedEntity::from_value_ref(&Value::object(fields.clone()));
                         if self.hold(frame.clone(), whole) {
                             ops.push(FrameOp::Del {
                                 frame: frame.clone(),
@@ -419,14 +422,15 @@ impl crate::kernel::Turn<'_> {
 
     /// The diff itself, for a caller that holds no response (a fold reporting what it painted).
     pub fn diff_frames(&self, writes: Vec<(String, FrameWrite)>) -> Option<FrameDelta> {
-        let mut merged: Vec<(String, FrameWrite)> = Vec::new();
+        let mut merged: Vec<(String, FrameWrite)> = Vec::with_capacity(writes.len());
+        let mut last_of: HashMap<String, usize> = HashMap::with_capacity(writes.len());
         for (frame, write) in writes {
-            let last = merged.iter_mut().rev().find(|(held, _)| *held == frame);
-            match (last, write) {
-                (Some((_, FrameWrite::Fields(held))), FrameWrite::Fields(more)) => {
-                    held.extend(more)
+            match (last_of.get(&frame).map(|at| &mut merged[*at].1), write) {
+                (Some(FrameWrite::Fields(held)), FrameWrite::Fields(more)) => held.extend(more),
+                (_, write) => {
+                    last_of.insert(frame.clone(), merged.len());
+                    merged.push((frame, write));
                 }
-                (_, write) => merged.push((frame, write)),
             }
         }
         let writes = merged;
