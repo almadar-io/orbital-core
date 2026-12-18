@@ -2419,6 +2419,57 @@ mod guest_draws {
         assert_ne!(drawn(json!({})), drawn(json!({})));
     }
 
+    fn bytes_guest() -> serde_json::Value {
+        json!({
+            "name": "Bytes", "typeContractVersion": 1,
+            "orbitals": [{ "name": "G",
+                "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Dice", "linkedEntity": "Cell",
+                    "emits": [{ "event": "DREW", "payloadSchema": [{ "name": "b", "type": "string" }, { "name": "n", "type": "number" }] }],
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "ROLL", "effects": [["random-bytes", 40, { "emit": { "success": "GOT", "failure": "NOGOT" } }]] },
+                            { "from": "idle", "to": "idle", "event": "GOT", "effects": [["emit", "DREW", { "b": "@payload.value", "n": ["math/randomInt", 0, 1_000_000_000] }]] },
+                            { "from": "idle", "to": "idle", "event": "NOGOT" }] } }],
+                "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Dice" }] }] }]
+        })
+    }
+
+    /// The bytes and the next math draw a guest opened with `options` made at one ROLL.
+    fn bytes_drawn(options: serde_json::Value) -> serde_json::Value {
+        let kernel = opener(json!([
+            { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/open", "@payload.program", "@payload.options", { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
+            { "from": "idle", "to": "idle", "event": "ROLL", "effects": [["program/dispatch", "G.Dice.ROLL", {}, { "guest": "@entity.guest", "emit": emit() }]] }
+        ]));
+        let program: Value = from_json_value(&json!({ "program": bytes_guest(), "options": options })).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
+        assert!(entity(&kernel)["guest"].is_string(), "the guest opened: {}", entity(&kernel));
+        kernel.program_turn().dispatch("Opener", None, "ROLL", Value::Null).unwrap();
+        let got = entity(&kernel)["got"].clone();
+        got["emitted"].as_array().and_then(|emitted| emitted.iter().find(|e| e["event"] == "DREW")).map(|e| e["payload"].clone()).unwrap_or_else(|| panic!("the roll emitted DREW: {got}"))
+    }
+
+    #[test]
+    fn seeded_kernels_answer_random_bytes_identically() {
+        let (a, b) = (bytes_drawn(json!({ "drawSeed": "parity" })), bytes_drawn(json!({ "drawSeed": "parity" })));
+        assert!(a["b"].as_str().is_some_and(|text| !text.is_empty()), "{a}");
+        assert_eq!(a["b"], b["b"]);
+    }
+
+    #[test]
+    fn seeded_kernels_draw_the_same_math_value_after_random_bytes() {
+        let (a, b) = (bytes_drawn(json!({ "drawSeed": "parity" })), bytes_drawn(json!({ "drawSeed": "parity" })));
+        assert!(a["n"].is_number(), "{a}");
+        assert_eq!(a["n"], b["n"]);
+    }
+
+    #[test]
+    fn control_unseeded_random_bytes_differ_between_kernels() {
+        let (a, b) = (bytes_drawn(json!({})), bytes_drawn(json!({})));
+        assert!(a["b"].is_string(), "{a}");
+        assert_ne!(a["b"], b["b"]);
+    }
+
     #[test]
     fn edge_a_draw_seed_is_non_empty_text() {
         for bad in [json!(7), json!(""), json!(["x"])] {
@@ -2502,6 +2553,18 @@ mod kernel_step {
 
     fn request(event: &str, payload: serde_json::Value) -> serde_json::Value {
         json!({ "trait": "Src", "from": "idle", "event": event, "payload": payload, "entity": {} })
+    }
+
+    // Native dispatch renders a declared instant as `.mmmZ` at intake; a stepped entity enters the same way.
+    #[test]
+    fn kernel_step_entity_canonicalises_a_declared_instant_as_dispatch_does() {
+        let mut guest = stepped_guest();
+        guest["orbitals"][0]["entity"]["fields"].as_array_mut().unwrap().extend([json!({ "name": "at", "type": "instant" }), json!({ "name": "label", "type": "string" })]);
+        let ping = json!({ "trait": "Src", "from": "idle", "event": "PING", "payload": {}, "entity": { "at": "2026-01-01T00:00:00Z", "label": "2026-01-01T00:00:00Z" } });
+        let kernel = stepping_over(guest, step_grant(), &[ping]);
+        let got = step(&kernel, 0);
+        assert_eq!(got["entity"]["at"], json!("2026-01-01T00:00:00.000Z"), "{got}");
+        assert_eq!(got["entity"]["label"], json!("2026-01-01T00:00:00Z"), "a non-instant string is untouched: {got}");
     }
 
     /// A kernel with the guest open, whose `STEP_<n>` runs `kernel/step` with `requests[n]` and keeps the answer in `got`.

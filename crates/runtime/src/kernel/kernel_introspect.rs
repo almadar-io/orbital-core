@@ -1163,6 +1163,11 @@ impl crate::kernel::Turn<'_> {
             .get(input.trait_name)
             .cloned()
             .ok_or_else(|| format!("the guest has no trait \"{}\"", input.trait_name))?;
+        // The row enters as native dispatch's intake renders it: declared instants in the `.mmmZ` form.
+        let entity_type = trait_def.linked_entity.as_deref().unwrap_or(input.trait_name);
+        if let Some(canonical) = input.entity.as_ref().and_then(|row| super::row_intake::RowCheck { program: &self.program() }.canonical_row(entity_type, row)) {
+            input.entity = Some(canonical);
+        }
         if let Some((route, crumb)) = input.mount.take() {
             match self.route_mount_announcement(&route, crumb.as_deref()).map_err(|error| error.to_string())? {
                 Some((_, announced)) => input.payload = announced,

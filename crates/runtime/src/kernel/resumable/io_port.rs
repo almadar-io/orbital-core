@@ -18,7 +18,7 @@ pub trait DirectOs: Send + Sync {
 
 /// The one door the kernel's I/O goes through.
 /// The sealed operators a `drawSeed` reaches: the draws a program makes for its own values, never a cryptographic one.
-const SEEDED_DRAWS: [&str; 3] = ["math/random", "math/randomInt", "array/shuffle"];
+const SEEDED_DRAWS: [&str; 4] = ["math/random", "math/randomInt", "array/shuffle", "random-bytes"];
 
 pub(crate) struct IoPort {
     shared: Arc<PortShared>,
@@ -386,6 +386,11 @@ impl IoPort {
     /// From here on the draw operators of this port's kernel take their bytes from the stream `seed` starts.
     pub(crate) fn seed_draws(&self, seed: [u8; 32]) {
         *self.draws.lock() = Some(rand_chacha::rand_core::SeedableRng::from_seed(seed));
+    }
+
+    /// Whether a `drawSeed` started this port's draw stream.
+    pub(crate) fn draws_seeded(&self) -> bool {
+        self.draws.lock().is_some()
     }
 
     /// Run the sealed operator `op` over `args`: `compute` gets fresh entropy that is never journaled, and the journal

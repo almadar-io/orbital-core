@@ -145,7 +145,22 @@ impl crate::kernel::Turn<'_> {
                 )
             }
         };
-        match self.step_io().random(count) {
+        let io = self.step_io();
+        // A seeded kernel draws these bytes from its one draw stream, journaled as the sealed draws are; unseeded they stay OS entropy.
+        let drawn = if io.draws_seeded() {
+            io.sealed("random-bytes", &[Value::Number(f64::from(count))], &mut |entropy| {
+                let mut raw = vec![0u8; count as usize];
+                rand_chacha::rand_core::RngCore::fill_bytes(&mut <rand_chacha::ChaCha20Rng as rand_chacha::rand_core::SeedableRng>::from_seed(entropy), &mut raw);
+                Value::String(codec::base64url_encode(&raw).into())
+            })
+            .and_then(|out| match out {
+                Value::String(text) => codec::base64url_decode(&text),
+                other => Err(format!("random-bytes: the journaled draw is not text: {}", other.to_string_value())),
+            })
+        } else {
+            io.random(count)
+        };
+        match drawn {
             Ok(raw) => EffectResult::executed_with_value(
                 effect.clone(),
                 Value::object(ValueMap::from_iter([(
