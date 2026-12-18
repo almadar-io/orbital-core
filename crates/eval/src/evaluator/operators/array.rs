@@ -1480,11 +1480,6 @@ impl AccReads {
 /// on every path (in evaluation order) is exactly `@name.<field>`, read as often on each path, and follows every whole
 /// read of `name`. The two branches of an `if` are separate paths. `None` when the body binds `name` itself or reads it
 /// inside a nested lambda or another lazy operand (either may run again, or later).
-fn field_moves(body: &SExpression, name: &str) -> Option<Vec<(String, usize)>> {
-    field_moves_of(&acc_reads(body, name)?)
-}
-
-/// [`field_moves`] of a body's reads already walked.
 fn field_moves_of(reads: &AccReads) -> Option<Vec<(String, usize)>> {
     let moves: Vec<(String, usize)> = reads
         .counts
