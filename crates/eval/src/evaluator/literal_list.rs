@@ -1,27 +1,58 @@
-//! A literal list with no binding in it is the same value at every read: it is built once and every read shares it
-//! (a compiler-substituted config list read per item was rebuilt per item, 168 MB a trait-wars paint).
+//! What an evaluated list is, read once per list allocation: a literal list with no binding in it is the same value at
+//! every read, built once and shared (a compiler-substituted config list read per item was rebuilt per item, 168 MB a
+//! trait-wars paint); a call names its operator, found and arity-checked once.
 
+use super::operators::arg_types::declared_signature;
 use super::operators::get_operator;
+use super::operators::kind::OperatorKind;
 use orbital_core_base::schema::sexpr::SExpression;
 use orbital_core_base::value::{value_map_with_capacity, ByAllocation, Shared, Value};
 use std::cell::RefCell;
 
-std::thread_local! {
-    static LISTS: RefCell<ByAllocation<Vec<SExpression>, Option<Value>>> = RefCell::new(ByAllocation::default());
+/// What a list evaluates as.
+#[derive(Clone, Debug)]
+pub(crate) enum Plan {
+    /// A literal: this value.
+    Literal(Value),
+    /// A call of this operator, its operand count already checked against the operator's declared signature.
+    Call(OperatorKind),
+    /// Anything else, which the evaluator reads as before.
+    Evaluate,
 }
 
-/// The value of the list `items` when nothing in it reads a binding or calls an operator other than `list`; `None`
-/// for any other list, which the caller evaluates as before.
-pub(crate) fn shared(items: &Shared<Vec<SExpression>>) -> Option<Value> {
-    if !may_be_literal(items) {
-        return None;
-    }
+std::thread_local! {
+    static LISTS: RefCell<ByAllocation<Vec<SExpression>, Plan>> = RefCell::new(ByAllocation::default());
+}
+
+/// What the list `items` evaluates as.
+pub(crate) fn plan(items: &Shared<Vec<SExpression>>) -> Plan {
     if let Some(kept) = LISTS.with(|lists| lists.borrow().get(items).cloned()) {
         return kept;
     }
-    let value = list_value(items);
-    LISTS.with(|lists| lists.borrow_mut().insert(items, value.clone()));
-    value
+    let plan = plan_of(items);
+    LISTS.with(|lists| lists.borrow_mut().insert(items, plan.clone()));
+    plan
+}
+
+fn plan_of(items: &[SExpression]) -> Plan {
+    if let Some(value) = may_be_literal(items).then(|| list_value(items)).flatten() {
+        return Plan::Literal(value);
+    }
+    let Some(operator) = items.first().and_then(SExpression::as_str).and_then(get_operator) else {
+        return Plan::Evaluate;
+    };
+    let checked = orbital_core_base::language_data::operator_data_if_loaded().is_some()
+        && declared_signature(&operator).is_none_or(|signature| signature.arity_breach(&items[1..]).is_none());
+    if checked { Plan::Call(operator) } else { Plan::Evaluate }
+}
+
+/// The value of the list `items` when nothing in it reads a binding or calls an operator other than `list`.
+#[cfg(test)]
+fn shared(items: &Shared<Vec<SExpression>>) -> Option<Value> {
+    match plan(items) {
+        Plan::Literal(value) => Some(value),
+        _ => None,
+    }
 }
 
 /// Whether the list's head leaves it a literal: `list`, or a head the evaluator reads as data (not a string, or a
@@ -96,8 +127,24 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert_eq!(shared(&items), None);
-        assert_eq!(LISTS.with(|lists| lists.borrow().get(&items).cloned()), Some(None), "the verdict is kept with the list");
+        assert!(matches!(LISTS.with(|lists| lists.borrow().get(&items).cloned()), Some(Plan::Evaluate)), "the verdict is kept with the list");
         assert_eq!(shared(&items), None, "control: it still answers no value");
+    }
+
+    #[test]
+    fn a_call_finds_its_operator_once() {
+        crate::language_loader::operator_data().expect("the operator table");
+        let items = match orbital_core_base::json_value::from_json_value(&serde_json::json!(["+", "@x", 1])).expect("a call") {
+            SExpression::Array(items) => items,
+            other => panic!("{other:?}"),
+        };
+        assert!(matches!(plan(&items), Plan::Call(OperatorKind::AddOp)));
+        assert!(matches!(LISTS.with(|lists| lists.borrow().get(&items).cloned()), Some(Plan::Call(_))), "the operator is kept with the call");
+        let wrong = match orbital_core_base::json_value::from_json_value(&serde_json::json!(["not", 1, 2, 3])).expect("a call") {
+            SExpression::Array(items) => items,
+            other => panic!("{other:?}"),
+        };
+        assert!(matches!(plan(&wrong), Plan::Evaluate), "control: a call breaking its arity is left to the evaluator to refuse");
     }
 
     #[test]

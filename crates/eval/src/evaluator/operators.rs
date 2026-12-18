@@ -810,10 +810,14 @@ fn eval_node(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
             if arr.is_empty() {
                 return Ok(Value::array(vec![]));
             }
-            if !super::trace::is_active() {
-                if let Some(value) = super::literal_list::shared(arr) {
-                    return Ok(value);
+            match super::literal_list::plan(arr) {
+                super::literal_list::Plan::Literal(value) if !super::trace::is_active() => return Ok(value),
+                super::literal_list::Plan::Call(operator) => {
+                    return operator.evaluate(&arr[1..], ctx).inspect_err(|error| {
+                        tracing::debug!(target: orbital_core_base::logging::ns::EVAL_RAISE, operator = %arr[0].as_str().unwrap_or_default(), %error, call = %serde_json::to_string(expr).unwrap_or_default(), "operator raised");
+                    });
                 }
+                _ => {}
             }
 
             // Check if this is a function call (first element is a string operator)
