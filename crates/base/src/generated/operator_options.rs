@@ -198,11 +198,12 @@ pub struct BehaviorResolveRequest {
     pub path: Option<bool>,
     pub expects: Option<bool>,
     pub lazy: Option<String>,
+    pub split_pages: Option<bool>,
 }
 
 impl BehaviorResolveRequest {
     pub const OPERATOR: &'static str = "behavior/resolve";
-    pub const FIELDS: &'static [&'static str] = &["path", "expects", "lazy"];
+    pub const FIELDS: &'static [&'static str] = &["path", "expects", "lazy", "splitPages"];
 
     pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
         let empty = ValueMap::default();
@@ -222,12 +223,16 @@ impl BehaviorResolveRequest {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "lazy", expected: "text" })?),
         };
-        Ok(Self { path, expects, lazy })
+        let split_pages = match fields.get("splitPages") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_bool().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "splitPages", expected: "true or false" })?),
+        };
+        Ok(Self { path, expects, lazy, split_pages })
     }
 
     /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
     pub fn field_names(&self) -> &'static [&'static str] {
-        let Self { path: _, expects: _, lazy: _ } = self;
+        let Self { path: _, expects: _, lazy: _, split_pages: _ } = self;
         Self::FIELDS
     }
 }
@@ -1946,7 +1951,7 @@ pub struct ProgramReadInspection {
     pub origin: Option<bool>,
     pub hosts: Option<bool>,
     pub guests: Option<bool>,
-    pub guest_paths: Option<Vec<String>>,
+    pub guest_paths: Option<Value>,
     pub client_dropped: Option<bool>,
 }
 
@@ -2045,7 +2050,7 @@ impl ProgramReadInspection {
         };
         let guest_paths = match fields.get("guestPaths") {
             None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_array().and_then(|items| items.iter().map(|item| item.as_str().map(|text| text.to_string())).collect::<Option<Vec<String>>>()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "guestPaths", expected: "a list of text" })?),
+            Some(v) => Some(bool::then(v.as_array().is_some_and(|items| items.iter().all(|item0| item0.as_object().is_some())), || v.clone()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "guestPaths", expected: "a list of records" })?),
         };
         let client_dropped = match fields.get("clientDropped") {
             None | Some(Value::Null) => None,
