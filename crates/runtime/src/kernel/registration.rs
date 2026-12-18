@@ -348,16 +348,16 @@ impl RuntimeKernel {
 
         let boot_lazy = self.register_lazy_stubs(next, &schema, file)?;
         Self::register_stub_listeners(next, &schema.name, None);
-        let mut scanned: HashMap<*const TraitDefinition, (Arc<TraitDefinition>, super::callsite_capture::TraitScan)> = HashMap::new();
+        let mut scanned: HashMap<*const TraitDefinition, (Arc<TraitDefinition>, Arc<super::callsite_capture::TraitScan>)> = HashMap::new();
         for orbital in &schema.orbitals {
             let mut registered = Vec::new();
             for trait_ref in &orbital.traits {
                 if let Some(trait_def) = self.resolve_trait_definition(trait_ref, &schema) {
                     let scan = match scanned.get(&Arc::as_ptr(&trait_def)) {
-                        Some((_, scan)) => scan.clone(),
-                        None => super::callsite_capture::scan(&trait_def),
+                        Some((_, scan)) => Arc::clone(scan),
+                        None => Arc::new(super::callsite_capture::scan(&trait_def)),
                     };
-                    scanned.entry(Arc::as_ptr(&trait_def)).or_insert_with(|| (Arc::clone(&trait_def), scan.clone()));
+                    scanned.entry(Arc::as_ptr(&trait_def)).or_insert_with(|| (Arc::clone(&trait_def), Arc::clone(&scan)));
                     Self::register_trait_scanned(next, Arc::clone(&trait_def), &scan);
                     if !super::lazy::holds_listeners_of(next, &trait_def.name) {
                         Self::register_trait_listeners(next, &trait_def, &orbital.name);
@@ -366,7 +366,7 @@ impl RuntimeKernel {
                 }
             }
             Arc::make_mut(&mut next.capture_children).extend(super::callsite_capture::capture_children_scanned(
-                &registered.iter().map(|(def, scan)| (def.name.as_str(), scan)).collect::<Vec<_>>(),
+                &registered.iter().map(|(def, scan)| (def.name.as_str(), &**scan)).collect::<Vec<_>>(),
             ));
             Self::register_stub_listeners(next, &schema.name, Some(&orbital.name));
         }
@@ -669,7 +669,7 @@ impl RuntimeKernel {
     fn register_trait_scanned(next: &mut ProgramSnapshot, trait_def: Arc<TraitDefinition>, scan: &super::callsite_capture::TraitScan) {
         debug!(trait_name = %trait_def.name, "Registering trait");
         Self::register_sealed_emit_fields(next, &trait_def);
-        Arc::make_mut(&mut next.embedded_trait_refs).insert(trait_def.name.clone(), Arc::new(scan.refs.clone()));
+        Arc::make_mut(&mut next.embedded_trait_refs).insert(trait_def.name.clone(), Arc::clone(&scan.refs));
         Arc::make_mut(&mut next.trait_definitions).insert(trait_def.name.clone(), trait_def);
     }
 
@@ -1053,7 +1053,7 @@ mod re_registration_tests {
 fn register_fold_definitions(
     table: &mut Arc<std::collections::HashMap<String, Arc<orbital_core_base::schema::types::FieldDefinition>>>,
     schema: &OrbitalSchema,
-    scanned: &HashMap<*const TraitDefinition, (Arc<TraitDefinition>, super::callsite_capture::TraitScan)>,
+    scanned: &HashMap<*const TraitDefinition, (Arc<TraitDefinition>, Arc<super::callsite_capture::TraitScan>)>,
 ) -> Result<(), KernelError> {
     let mut found: Vec<String> = scanned.values().flat_map(|(_, scan)| scan.folds.iter().cloned()).collect();
     let mut collect = |items: &[Option<&str>]| {

@@ -6,12 +6,12 @@
 //! lifecycle arm under the composing payload. This module is the static half: the adjacency, the
 //! children a set of fired effects compose, and the lifecycle event a repaint may use. JS twin:
 //! `@almadar/core` `embedded-trait-config.ts` + `StateMachineCore.repaintLifecycleEvent`.
-#[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
+use std::sync::Arc;
 
 use orbital_core_base::schema::sexpr::SExpression;
 use orbital_core_base::serde_walk;
-use orbital_core_base::schema::types::TraitDefinition;
+use orbital_core_base::schema::types::{ConfigField, StateDefinition, StateMachine, TraitDefinition, TransitionDefinition};
 use std::collections::{HashMap, HashSet};
 
 const TRAIT_BINDING_PREFIX: &str = "@trait.";
@@ -78,14 +78,14 @@ pub fn references_callsite_payload(def: &TraitDefinition) -> bool {
 
 /// Every `@trait.X` a trait names in its config or state machine, in the order first met, itself excluded.
 pub(crate) fn embedded_trait_refs(def: &TraitDefinition) -> Names {
-    scan(def).refs
+    Arc::unwrap_or_clone(scan(def).refs)
 }
 
 /// What registration reads from a trait's body, from one JSON reading of its config and state machine.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TraitScan {
     /// [`embedded_trait_refs`].
-    pub(crate) refs: Names,
+    pub(crate) refs: Arc<Names>,
     /// [`references_callsite_payload`].
     pub(crate) callsite_payload: bool,
     /// Each `tree/fold` declaration text the whole trait writes.
@@ -95,6 +95,82 @@ pub(crate) struct TraitScan {
 const FOLD_HEAD: &str = "tree/fold";
 const FOLD_WIDTH: usize = 5;
 const FOLD_TEXT_AT: usize = 4;
+
+struct Typed<'a, 'v, 'f> {
+    visit: &'a mut (dyn FnMut(&str) + 'v),
+    found: &'a mut (dyn FnMut(&[Option<&str>]) + 'f),
+}
+
+impl Typed<'_, '_, '_> {
+    fn expr(&mut self, e: &SExpression) {
+        e.walk_strings_and_calls(&mut *self.visit, FOLD_HEAD, FOLD_WIDTH, &mut *self.found);
+    }
+
+    fn list(&mut self, items: &[SExpression]) {
+        SExpression::walk_list_strings_and_calls(items, &mut *self.visit, FOLD_HEAD, FOLD_WIDTH, &mut *self.found);
+    }
+
+    fn untyped<T: serde::Serialize + ?Sized>(&mut self, value: &T) {
+        serde_walk::strings_and_calls(value, &mut *self.visit, FOLD_HEAD, FOLD_WIDTH, &mut *self.found);
+    }
+
+    fn text(&mut self, text: &str) {
+        (self.visit)(text);
+    }
+
+    fn config_field(&mut self, field: &ConfigField) {
+        let ConfigField {
+            record, nullable: _, additional_properties, field_type, default, label, description, synonyms, tier, values, union: _,
+            items, properties, required: _, ref_id, projected_from, forwarded_from, nested_forwarded_from, forward_source: _,
+            payload_for, wired: _,
+        } = field;
+        record.iter().for_each(|t| self.text(t));
+        self.untyped(additional_properties);
+        self.text(field_type);
+        if let Some(default) = default {
+            self.expr(default);
+        }
+        [label, description, synonyms, tier].into_iter().flatten().for_each(|t| self.text(t));
+        self.untyped(values);
+        self.untyped(items);
+        self.untyped(properties);
+        ref_id.iter().for_each(|t| self.text(t));
+        self.untyped(projected_from);
+        forwarded_from.iter().for_each(|t| self.text(t));
+        self.untyped(nested_forwarded_from);
+        payload_for.iter().for_each(|t| self.text(t));
+    }
+
+    fn state_machine(&mut self, machine: &StateMachine) {
+        let StateMachine { states, events, transitions } = machine;
+        for state in states {
+            let StateDefinition { name, is_initial: _, is_terminal: _, description, time_bound_ms: _, holds } = state;
+            self.text(name.as_str());
+            description.iter().for_each(|t| self.text(t));
+            if let Some(holds) = holds {
+                self.expr(holds);
+            }
+        }
+        self.untyped(events);
+        for transition in transitions {
+            let TransitionDefinition { from, to, event, event_id, guard, effects, ensures, await_render, hot: _ } = transition;
+            self.untyped(from);
+            self.text(to);
+            self.text(event);
+            event_id.iter().for_each(|t| self.text(t));
+            if let Some(guard) = guard {
+                self.expr(guard);
+            }
+            if let Some(effects) = effects {
+                self.list(effects);
+            }
+            if let Some(ensures) = ensures {
+                self.list(ensures);
+            }
+            self.untyped(await_render);
+        }
+    }
+}
 
 pub(crate) fn scan(def: &TraitDefinition) -> TraitScan {
     let mut refs = Names::new();
@@ -120,10 +196,13 @@ pub(crate) fn scan(def: &TraitDefinition) -> TraitScan {
         dispatch: _, source_behavior, source_declaration, source_entity_definition, type_params, type_args: _,
     } = def;
     serde_walk::once(|| {
+        let mut typed = Typed { visit: &mut visit, found: &mut found };
         if let Some(config) = config {
-            serde_walk::strings_and_calls(config, &mut visit, FOLD_HEAD, FOLD_WIDTH, &mut found);
+            for field in config.values() {
+                typed.config_field(field);
+            }
         }
-        serde_walk::strings_and_calls(state_machine, &mut visit, FOLD_HEAD, FOLD_WIDTH, &mut found);
+        typed.state_machine(state_machine);
         serde_walk::calls(entity_contract, FOLD_HEAD, FOLD_WIDTH, &mut found);
         serde_walk::calls(effect_row, FOLD_HEAD, FOLD_WIDTH, &mut found);
         serde_walk::calls(emits, FOLD_HEAD, FOLD_WIDTH, &mut found);
@@ -137,7 +216,7 @@ pub(crate) fn scan(def: &TraitDefinition) -> TraitScan {
         serde_walk::calls(type_params, FOLD_HEAD, FOLD_WIDTH, &mut found);
     });
     refs.retain(|name| name != &def.name);
-    TraitScan { refs, callsite_payload, folds }
+    TraitScan { refs: Arc::new(refs), callsite_payload, folds }
 }
 
 /// The states `def` shows `child` in: the target of each transition whose effects embed it (`@trait.<child>`, or
@@ -192,12 +271,12 @@ pub(crate) fn capture_children_scanned(traits: &[(&str, &TraitScan)]) -> HashMap
         by_name: &HashMap<&str, &TraitScan>,
         seen: &mut HashSet<String>,
     ) -> bool {
-        if !seen.insert(name.to_string()) {
-            return false;
-        }
         let Some(scan) = by_name.get(name) else {
             return false;
         };
+        if !seen.insert(name.to_string()) {
+            return false;
+        }
         scan.callsite_payload || scan.refs.iter().any(|c| reaches_capture(c, by_name, seen))
     }
 
@@ -294,6 +373,58 @@ mod tests {
         )
     }
 
+    fn scan_by_serde(def: &TraitDefinition) -> TraitScan {
+        let mut refs = Names::new();
+        let mut callsite_payload = false;
+        let mut folds = Vec::new();
+        let mut visit = |text: &str| {
+            if let Some(rest) = text.strip_prefix(TRAIT_BINDING_PREFIX) {
+                let name = rest.split('.').next().unwrap_or_default();
+                if !name.is_empty() {
+                    add(&mut refs, name);
+                }
+            }
+            callsite_payload |= text.starts_with(CALLSITE_PAYLOAD_PREFIX);
+        };
+        let mut found = |items: &[Option<&str>]| {
+            if let Some(text) = items[FOLD_TEXT_AT] {
+                folds.push(text.to_string());
+            }
+        };
+        serde_walk::once(|| {
+            if let Some(config) = &def.config {
+                serde_walk::strings_and_calls(config, &mut visit, FOLD_HEAD, FOLD_WIDTH, &mut found);
+            }
+            serde_walk::strings_and_calls(&def.state_machine, &mut visit, FOLD_HEAD, FOLD_WIDTH, &mut found);
+        });
+        refs.retain(|name| name != &def.name);
+        TraitScan { refs: Arc::new(refs), callsite_payload, folds }
+    }
+
+    #[test]
+    fn the_typed_scan_equals_the_serde_scan_of_the_config_and_state_machine() {
+        let rich = def(json!({
+            "name": "Host",
+            "config": { "panel": { "type": "string", "default": "@trait.Panel", "label": "@trait.L", "values": ["a", "b"] },
+                        "n": { "type": "string", "default": ["tree/fold", "a", 1, 2, "decl"] } },
+            "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true, "description": "@trait.D" }],
+                "events": [{ "key": "GO", "description": "@callsitePayload.d" }],
+                "transitions": [
+                    { "from": ["idle"], "to": "idle", "event": "GO", "guard": ["=", "@trait.G", 1], "effects": [
+                        ["render-ui", "main", { "children": ["@trait.Child", ["tree/fold", "x", 0, 0, "text"]] }],
+                        ["set", "@callsitePayload.id"]
+                    ] }
+                ]
+            }
+        }));
+        for d in [host(), child(true), child(false), rich] {
+            let (typed, serde) = (scan(&d), scan_by_serde(&d));
+            assert_eq!((typed.refs, typed.callsite_payload), (serde.refs, serde.callsite_payload));
+            assert_eq!(typed.folds, serde.folds);
+        }
+    }
+
     fn json_scan(d: &TraitDefinition) -> (Names, bool) {
         let config = d.config.as_ref().map(as_json);
         let machine = as_json(&d.state_machine);
@@ -323,11 +454,11 @@ mod tests {
             }
         }));
         let scanned = scan(&d);
-        assert_eq!((scanned.refs.clone(), scanned.callsite_payload), json_scan(&d));
-        assert_eq!(scanned.refs, vec!["Panel".to_string(), "Child".to_string()], "a key never counts, nor the trait itself");
+        assert_eq!(((*scanned.refs).clone(), scanned.callsite_payload), json_scan(&d));
+        assert_eq!(*scanned.refs, vec!["Panel".to_string(), "Child".to_string()], "a key never counts, nor the trait itself");
         assert!(scanned.callsite_payload);
         let plain = host();
-        assert_eq!({ let s = scan(&plain); (s.refs, s.callsite_payload) }, json_scan(&plain), "control: the fixture host");
+        assert_eq!({ let s = scan(&plain); (Arc::unwrap_or_clone(s.refs), s.callsite_payload) }, json_scan(&plain), "control: the fixture host");
     }
 
     #[test]

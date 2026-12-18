@@ -1099,3 +1099,32 @@ fn control_fifty_written_copies_are_each_read() {
     let fifty = requests(format!("[{marker}{}]", format!(", {body}").repeat(50)));
     assert!(fifty > one * 10, "written copies are separate nodes, each read: {one} vs {fifty}");
 }
+
+#[test]
+fn walk_strings_and_calls_equals_the_serde_walk_with_and_without_a_once_pass() {
+    let expr = rewrite_input(serde_json::json!([
+        "root", "@trait.A",
+        ["tree/fold", "x", 1, null, "decl", "extra"],
+        {"k": ["tree/fold", "y"], "@trait.Key": "v", "n": [3, "tree/fold"]},
+        ["list", ["tree/fold", ["tree/fold", "inner", 0, 0, "deep"]]],
+        ["tree/fold", "z", "z", "z", "z"]
+    ]));
+    let SExpression::Array(items) = &expr else { panic!("an array") };
+    let shared = SExpression::Array(items.clone());
+    let doubled = SExpression::Array(crate::value::Shared::new(vec![expr.clone(), shared.clone(), shared]));
+    let typed = |e: &SExpression| {
+        let (mut strings, mut calls) = (Vec::new(), Vec::new());
+        e.walk_strings_and_calls(&mut |s| strings.push(s.to_string()), "tree/fold", 5, &mut |i| calls.push(i.iter().map(|x| x.map(str::to_string)).collect::<Vec<_>>()));
+        (strings, calls)
+    };
+    let by_serde = |e: &SExpression| {
+        let (mut strings, mut calls) = (Vec::new(), Vec::new());
+        crate::serde_walk::strings_and_calls(e, &mut |s| strings.push(s.to_string()), "tree/fold", 5, &mut |i| calls.push(i.iter().map(|x| x.map(str::to_string)).collect::<Vec<_>>()));
+        (strings, calls)
+    };
+    for e in [&expr, &doubled] {
+        assert_eq!(typed(e), by_serde(e));
+        assert_eq!(crate::serde_walk::once(|| typed(e)), crate::serde_walk::once(|| by_serde(e)));
+    }
+    assert!(!typed(&expr).1.is_empty());
+}

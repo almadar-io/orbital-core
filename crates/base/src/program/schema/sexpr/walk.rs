@@ -204,3 +204,71 @@ pub struct ConditionalNode<'a> {
     /// The render node produced otherwise; `None` for the 3-element form.
     pub else_node: Option<&'a SExpression>,
 }
+
+struct StringsAndCalls<'a, 'f> {
+    visit: &'a mut dyn FnMut(&str),
+    head: &'a str,
+    width: usize,
+    found: &'f mut dyn FnMut(&[Option<&str>]),
+}
+
+impl StringsAndCalls<'_, '_> {
+    fn node<'e>(&mut self, node: &'e SExpression) {
+        match node {
+            SExpression::Null | SExpression::Bool(_) | SExpression::Number(_) => {}
+            SExpression::String(text) => (self.visit)(text.as_str()),
+            SExpression::Array(items) => {
+                let at = crate::value::Shared::as_ptr(items) as usize;
+                let shared = crate::value::Shared::is_shared(items);
+                if !(crate::def_refs::counted_before(at, shared) || crate::def_refs::tallied_before(at, shared)) {
+                    self.list(items.as_slice());
+                }
+            }
+            SExpression::Object(fields) => {
+                let at = crate::value::Shared::as_ptr(fields) as usize;
+                let shared = crate::value::Shared::is_shared(fields);
+                if !(crate::def_refs::counted_before(at, shared) || crate::def_refs::tallied_before(at, shared)) {
+                    for (_, value) in fields.iter() {
+                        self.node(value);
+                    }
+                }
+            }
+        }
+    }
+
+    fn list<'e>(&mut self, items: &'e [SExpression]) {
+        let mut hit = false;
+        let mut leading: Vec<Option<&'e str>> = Vec::new();
+        for (at, item) in items.iter().enumerate() {
+            if let SExpression::String(text) = item {
+                let text = text.as_str();
+                (self.visit)(text);
+                if at == 0 {
+                    hit = text == self.head;
+                }
+                if hit && at < self.width {
+                    leading.resize(at, None);
+                    leading.push(Some(text));
+                }
+            } else {
+                self.node(item);
+            }
+        }
+        if hit {
+            leading.resize(self.width, None);
+            (self.found)(&leading);
+        }
+    }
+}
+
+impl SExpression {
+    /// What `serde_walk::strings_and_calls` yields on this expression, read from the tree without writing it.
+    pub fn walk_strings_and_calls(&self, visit: &mut dyn FnMut(&str), head: &str, width: usize, found: &mut dyn FnMut(&[Option<&str>])) {
+        StringsAndCalls { visit, head, width, found }.node(self);
+    }
+
+    /// [`Self::walk_strings_and_calls`] of a list of expressions, as the list a `Vec<SExpression>` field writes.
+    pub fn walk_list_strings_and_calls(items: &[SExpression], visit: &mut dyn FnMut(&str), head: &str, width: usize, found: &mut dyn FnMut(&[Option<&str>])) {
+        StringsAndCalls { visit, head, width, found }.list(items);
+    }
+}

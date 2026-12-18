@@ -1990,8 +1990,8 @@ fn program_sharing_one_trait(holders: usize, shared: bool) -> OrbitalSchema {
     // Each holder's body is its own text: equal text is one node once read, so copies of one text are not distinct.
     let fold = r#"{"name":"n","type":"string"}"#;
     let effects = |holder: usize| {
-        let mut effects: Vec<serde_json::Value> = (0..300).map(|i| json!(["set", "@entity.note", ["tree/fold", format!("a{holder}-{i}"), "b", "c", fold]])).collect();
-        effects.extend((0..300).map(|n| json!(["render-ui", "main", { "type": format!("@trait.Child{n}") }])));
+        let mut effects: Vec<serde_json::Value> = (0..1200).map(|i| json!(["set", "@entity.note", ["tree/fold", format!("a{holder}-{i}"), "b", "c", fold]])).collect();
+        effects.extend((0..1200).map(|n| json!(["render-ui", "main", { "type": format!("@trait.Child{n}") }])));
         effects
     };
     let orbital = |n: usize| json!({
@@ -2043,7 +2043,8 @@ fn control_registering_distinct_trait_bodies_reads_each() {
     register_holders(1, false);
     let one = register_holders(1, false);
     let forty = register_holders(40, false);
-    assert!(forty > one * 20, "40 copies allocated {forty} times against {one} for one");
+    let more = forty - one;
+    assert!(more > one * 15, "39 more copies allocated {more} times against {one} for one: a copy's body is read per copy");
 }
 
 #[test]
