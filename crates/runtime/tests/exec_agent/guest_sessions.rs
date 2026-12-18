@@ -3318,6 +3318,72 @@ mod kernel_step {
         assert_eq!(keys, vec!["initial", "orbitals", "shares"], "{all}");
     }
 
+    fn owners_guest() -> serde_json::Value {
+        let machine = json!({ "states": [{ "name": "s", "isInitial": true }], "transitions": [] });
+        json!({
+            "name": "Owners",
+            "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "A",
+                "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [
+                    { "name": "Prog", "linkedEntity": "Cell", "config": { "stepOwner": { "type": "string", "default": "program" } }, "stateMachine": machine },
+                    { "name": "Rows", "linkedEntity": "Cell", "listens": [{ "event": "OPEN", "key": ["str/concat", "", "@payload.key"] }], "stateMachine": machine }
+                ]
+            }]
+        })
+    }
+
+    #[test]
+    fn index_owners_answers_the_declared_step_owner_and_per_of_each_trait() {
+        let kernel = stepping_reading("kernel/index", owners_guest(), step_grant(), &[json!({ "want": ["owners"] })], KernelConfig::default());
+        let got = step(&kernel, 0);
+        let rows = got["owners"].as_array().expect("owners rows");
+        assert_eq!(rows.len(), 2, "{got}");
+        assert_eq!(rows[0], json!({ "orbital": "A", "trait": "Prog", "stepOwner": "program", "per": null, "keyed": false }), "{got}");
+        assert_eq!((rows[1]["trait"].as_str(), rows[1]["keyed"].as_bool(), rows[1]["stepOwner"].as_str()), (Some("Rows"), Some(true), Some("")), "{got}");
+        assert!(rows[1]["per"].is_array(), "{got}");
+    }
+
+    #[test]
+    fn control_index_without_owners_in_want_omits_it() {
+        let kernel = stepping_reading("kernel/index", owners_guest(), step_grant(), &[json!({}), json!({ "want": ["hosts"] })], KernelConfig::default());
+        assert!(step(&kernel, 0).get("owners").is_none());
+        assert!(step(&kernel, 1).get("owners").is_none());
+    }
+
+    fn sched_reading(queries: serde_json::Value) -> Arc<RuntimeKernel> {
+        let mut transitions = vec![open_transition()];
+        for (n, query) in queries.as_array().unwrap().iter().enumerate() {
+            transitions.push(json!({ "from": "idle", "to": "idle", "event": format!("STEP_{n}"), "effects": [["set", "@entity.got", query]] }));
+        }
+        let grants = json!({ "sched": [{ "target": "introspect", "kinds": ["read"] }] });
+        let kernel = opener_configured(serde_json::Value::Array(transitions), grants, KernelConfig::default());
+        kernel.attach_self();
+        let program: Value = from_json_value(&json!({ "program": owners_guest() })).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
+        kernel
+    }
+
+    #[test]
+    fn sched_reads_with_a_guest_option_answer_that_guests_kernel() {
+        let kernel = sched_reading(json!([["sched/queues"], ["sched/queues", { "guest": "@entity.guest" }], ["sched/units", { "guest": "@entity.guest" }], ["sched/queues", { "guest": "no-such" }]]));
+        let own = step(&kernel, 0);
+        let guest = step(&kernel, 1);
+        assert_eq!(guest[0]["queue"], "here", "{guest}");
+        assert!(own.is_array() && guest.is_array(), "{own} {guest}");
+        assert_eq!(step(&kernel, 2)["perTurn"], 64);
+        let outcomes = kernel.program_turn().dispatch("Opener", None, "STEP_3", Value::Null).unwrap();
+        let failure = format!("{:?}", outcomes.iter().find_map(|(_, hop)| hop.failure.clone()));
+        assert!(failure.contains("no open guest 'no-such'"), "{failure}");
+    }
+
+    #[test]
+    fn control_sched_reads_without_options_answer_the_asking_kernel() {
+        let kernel = sched_reading(json!([["sched/queues"], ["sched/queues", { "guest": "self" }]]));
+        assert_eq!(step(&kernel, 0), step(&kernel, 1));
+    }
+
     fn delivery(payload: serde_json::Value) -> serde_json::Value {
         json!({ "trait": "Keyed", "from": "waiting", "delivery": { "at": 0 }, "payload": payload, "entity": {} })
     }

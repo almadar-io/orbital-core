@@ -681,7 +681,7 @@ fn used_by_any(atom: &OsGrants, needs: &[OsRequirement], declared_guest: bool) -
     })
 }
 
-/// What a call that is not an `os/` call uses of the grants: a guest it opens, reads or dispatches into
+/// What a call that is not an `os/` call uses of the grants: a pure read whose operator-table entry carries a `grant` (`sched/queues`, `proc/table`), a guest it opens, reads or dispatches into
 /// (`kernel: { guest: [...] }`) and a credential it names (the `env` grant of the same name), literally or through the
 /// knob the composing call site sets.
 fn program_uses(expr: &SExpression, config: &IndexMap<String, ConfigField>, out: &mut Vec<OsRequirement>) {
@@ -721,7 +721,15 @@ fn program_uses(expr: &SExpression, config: &IndexMap<String, ConfigField>, out:
                             credential_uses(name, config, out);
                         }
                     }
-                    _ => {}
+                    name => {
+                        if OsOp::from_name(name).is_none() {
+                            if let Some(grant) = crate::language::registry::try_get_operator(name).and_then(|operator| operator.grant.as_deref()) {
+                                for need in grant {
+                                    out.extend(super::requirements::need_of(need, &items[1..], &|_| false).unwrap_or_default());
+                                }
+                            }
+                        }
+                    }
                 }
             }
             items.iter().for_each(|item| program_uses(item, config, out));

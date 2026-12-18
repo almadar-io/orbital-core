@@ -2971,6 +2971,22 @@ mod static_check {
     }
 
     #[test]
+    fn a_pure_read_with_a_table_grant_uses_its_introspect_grant() {
+        let sched = json!({ "sched": [{ "target": "introspect", "kinds": ["read"] }] });
+        let proc_ = json!({ "proc": [{ "target": "introspect", "kinds": ["read"] }] });
+        assert!(!unused_final(sched.clone(), json!([["set", "@entity.q", ["sched/queues"]]])));
+        assert!(!unused_final(sched, json!([["set", "@entity.q", ["sched/units", { "guest": "@entity.g" }]]])));
+        assert!(!unused_final(proc_, json!([["set", "@entity.t", ["proc/table"]]])));
+    }
+
+    #[test]
+    fn control_an_introspect_grant_with_no_read_is_unused_and_a_read_of_another_family_does_not_use_it() {
+        let sched = json!({ "sched": [{ "target": "introspect", "kinds": ["read"] }] });
+        assert!(unused_final(sched.clone(), json!([["set", "@entity.q", 1]])));
+        assert!(unused_final(sched, json!([["set", "@entity.t", ["proc/table"]]])));
+    }
+
+    #[test]
     fn control_an_env_grant_used_nowhere_is_unused() {
         let grants = json!({ "env": ["ORB_CHROME"] });
         assert!(unused_final(grants, json!([["os/spawn", "chrome", [], {}]])));

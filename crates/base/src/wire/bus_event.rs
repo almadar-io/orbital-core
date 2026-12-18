@@ -150,3 +150,13 @@ pub const PROC_DOWN_EVENT: &str = "$PROC_DOWN";
 pub fn tick_event_key(tick: &str) -> String {
     format!("$TICK_{tick}")
 }
+#[cfg(test)]
+mod kernel_produced_tests {
+    use super::PROC_DOWN_EVENT;
+
+    #[test]
+    fn the_kernel_produced_events_of_the_operator_table_include_proc_down() {
+        assert!(crate::events::kernel_produced_events().iter().any(|e| e == PROC_DOWN_EVENT));
+        assert!(!crate::events::kernel_produced_events().iter().any(|e| e == "$FOO"), "control: an unknown event is not kernel-produced");
+    }
+}

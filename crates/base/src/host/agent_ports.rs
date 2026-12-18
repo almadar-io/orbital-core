@@ -1402,6 +1402,7 @@ mod tests {
         };
         assert_eq!(request_target_options(), listed("program/dispatch", "targetOptions").as_slice());
         assert_eq!(crate::events::bus_excluded_events(), listed("emit", "busExcluded").as_slice());
+        assert_eq!(crate::events::kernel_produced_events(), listed("emit", "kernelProduced").as_slice());
         assert!(crate::events::is_bus_excluded_event("$MOUNT"));
         assert!(!crate::events::is_bus_excluded_event("SAVE"), "control: an ordinary event is delivered");
     }

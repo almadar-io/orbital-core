@@ -125,6 +125,28 @@ impl RuntimeKernel {
         Value::array(routes)
     }
 
+    /// One row per trait: the owner its `stepOwner` knob declares ("" when it declares none) and its first `per` key, `keyed` when any listens entry carries one.
+    pub(super) fn index_owners(&self) -> Value {
+        let mut rows: Vec<Value> = Vec::new();
+        for (orbital, traits) in self.declared_orbitals() {
+            for def in traits {
+                let per = def.listens.iter().flatten().find_map(|listen| listen.key.as_ref());
+                let per_value = per
+                    .and_then(|expr| serde_json::to_value(expr).ok())
+                    .and_then(|json| orbital_core_base::json_value::from_json_value::<Value>(&json).ok())
+                    .unwrap_or(Value::Null);
+                rows.push(record([
+                    ("orbital", Value::string(orbital.as_str())),
+                    ("trait", Value::string(def.name.as_str())),
+                    ("stepOwner", Value::string(def.declared_step_owner().map_or("", |owner| owner.as_str()))),
+                    ("per", per_value),
+                    ("keyed", Value::Bool(per.is_some())),
+                ]));
+            }
+        }
+        Value::array(rows)
+    }
+
     /// std-machine's `mounts`: one per page of every orbital, with the traits it lists and the traits those embed.
     pub(super) fn index_mounts(&self) -> Value {
         let program = self.program();

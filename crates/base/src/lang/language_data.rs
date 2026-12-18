@@ -354,7 +354,7 @@ pub fn check_operator_entries(data: &OperatorData) -> Result<(), LanguageDataErr
             }
         }
     }
-    for (name, field) in [("emit", "busExcluded"), ("program/dispatch", "targetOptions")] {
+    for (name, field) in [("emit", "busExcluded"), ("emit", "kernelProduced"), ("program/dispatch", "targetOptions")] {
         if operators.get(name).and_then(|meta| meta.get(field)).and_then(Value::as_array).is_none() {
             return Err(LanguageDataError::Unreadable {
                 package: STD_PACKAGE,

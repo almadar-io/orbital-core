@@ -125,12 +125,14 @@ pub trait KernelIntrospect: Send + Sync + std::fmt::Debug {
     fn may_sched_read(&self) -> bool {
         false
     }
-    /// `sched/slots`: the scheduler's slots, `[{ slot, queued, sleeping }]`.
-    fn sched_slots(&self) -> Result<Value, String> {
+    /// `sched/slots`: the scheduler's slots (of the open guest `guest` when named), `[{ slot, queued, sleeping }]`.
+    fn sched_slots(&self, guest: Option<&str>) -> Result<Value, String> {
+        let _ = guest;
         Err("sched/slots: no kernel here answers it".to_string())
     }
     /// `sched/queues`: the run queues the kernel sees, each with its entries in pick order.
-    fn sched_queues(&self) -> Result<Value, String> {
+    fn sched_queues(&self, guest: Option<&str>) -> Result<Value, String> {
+        let _ = guest;
         Err("sched/queues: no kernel here answers it".to_string())
     }
     /// `sched/recorded`: the schedule the kernel followed, as the records of `twin.schema.json`.
@@ -138,7 +140,8 @@ pub trait KernelIntrospect: Send + Sync + std::fmt::Debug {
         Err("sched/recorded: no kernel here answers it".to_string())
     }
     /// `sched/units`: the running turn's unit counter, `{ perTurn, left }`.
-    fn sched_units(&self) -> Result<Value, String> {
+    fn sched_units(&self, guest: Option<&str>) -> Result<Value, String> {
+        let _ = guest;
         Err("sched/units: no kernel here answers it".to_string())
     }
 }

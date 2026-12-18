@@ -403,6 +403,9 @@ pub struct EmbeddedOperator {
     /// The event names the bus never delivers (`busExcluded`, on `emit`): a control or emit naming one fires nothing.
     #[serde(rename = "busExcluded", default)]
     pub bus_excluded: Vec<String>,
+    /// The events the kernel itself emits and the bus delivers (`kernelProduced`, on `emit`).
+    #[serde(rename = "kernelProduced", default)]
+    pub kernel_produced: Vec<String>,
     /// The options that name a dispatch's target (`targetOptions`, on `program/dispatch`).
     #[serde(rename = "targetOptions", default)]
     pub target_options: Vec<String>,
@@ -675,6 +678,11 @@ pub fn takes_emit_options(name: &str) -> bool {
             matches!(&param.ty, OperatorTypeRef::Tagged(OperatorTypeRefKind::Object { fields, .. }) if fields.contains_key("emit"))
         })
     })
+}
+
+/// The events the kernel itself emits and the bus delivers (`emit` `kernelProduced`); empty until the operator table is installed.
+pub fn kernel_produced_events() -> &'static [String] {
+    try_get_operator("emit").map(|op| op.kernel_produced.as_slice()).unwrap_or(&[])
 }
 
 /// What a kernel reads at dispatch from the operator table: the events the bus never delivers (`emit` `busExcluded`)

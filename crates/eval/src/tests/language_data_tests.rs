@@ -345,7 +345,7 @@ mod tests {
         let mut doc: Value = orbital_core_base::json_value::from_json_str(&format!(
             r#"{{"categories":{{"arithmetic":{{"description":"","target":["rust","ts"]}},"other":{{"description":"","target":{category_targets}}},"effect":{{"description":"","target":[]}}}},
                 "operators":{{"+":{{"category":"arithmetic","minArity":2,"returnType":"number"}},"{op}":{{"category":"other","minArity":0,"returnType":"number"}},
-                "emit":{{"category":"effect","minArity":1,"returnType":"void","busExcluded":["INIT","LOAD","$MOUNT"]}},
+                "emit":{{"category":"effect","minArity":1,"returnType":"void","busExcluded":["INIT","LOAD","$MOUNT"],"kernelProduced":["$PROC_DOWN"]}},
                 "program/dispatch":{{"category":"effect","minArity":1,"returnType":"void","targetOptions":["orbital","targetTrait","event"]}}}}}}"#
         ))
         .unwrap();
@@ -424,7 +424,7 @@ mod tests {
 
     #[test]
     fn a_table_without_the_bus_excluded_events_or_the_dispatch_target_options_is_refused() {
-        for (op, field) in [("emit", "busExcluded"), ("program/dispatch", "targetOptions")] {
+        for (op, field) in [("emit", "busExcluded"), ("emit", "kernelProduced"), ("program/dispatch", "targetOptions")] {
             let tmp = Tmp::new(&format!("ops-no-{field}"));
             let mut v: Value = orbital_core_base::json_value::from_json_str(&table("-", r#"["rust"]"#)).unwrap();
             v["operators"][op].as_object_mut().unwrap().remove(field);

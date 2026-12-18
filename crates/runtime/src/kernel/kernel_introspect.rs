@@ -245,15 +245,16 @@ impl KernelIntrospect for StepKernel {
         self.enabled() && self.position(|position| self.grants().allows(position.orbital.as_deref(), &need))
     }
 
-    fn sched_slots(&self) -> Result<Value, String> {
+    fn sched_slots(&self, guest: Option<&str>) -> Result<Value, String> {
+        self.proc_kernel_of("sched/slots", guest)?;
         let rows = super::scheduler::slot_rows().into_iter().map(|slot| {
             record([("slot", count(slot.slot as u64)), ("queued", count(slot.queued as u64)), ("sleeping", Value::Bool(slot.sleeping))])
         });
         Ok(Value::Array(rows.collect::<Vec<Value>>().into()))
     }
 
-    fn sched_queues(&self) -> Result<Value, String> {
-        Ok(self.proc_kernel_of("sched/queues", None)?.sched_queue_rows())
+    fn sched_queues(&self, guest: Option<&str>) -> Result<Value, String> {
+        Ok(self.proc_kernel_of("sched/queues", guest)?.sched_queue_rows())
     }
 
     fn sched_recorded(&self) -> Result<Value, String> {
@@ -262,7 +263,8 @@ impl KernelIntrospect for StepKernel {
         orbital_core_base::json_value::from_json_value::<Value>(&json).map_err(|_| "sched/recorded: the recorded schedule is not a value".to_string())
     }
 
-    fn sched_units(&self) -> Result<Value, String> {
+    fn sched_units(&self, guest: Option<&str>) -> Result<Value, String> {
+        self.proc_kernel_of("sched/units", guest)?;
         Ok(record([("perTurn", count(super::scheduler::UNITS_PER_TURN as u64)), ("left", super::scheduler::units_left().map_or(Value::Null, |left| count(left as u64)))]))
     }
 
@@ -371,7 +373,7 @@ impl RuntimeKernel {
 }
 
 /// The fields `kernel/index` answers.
-const INDEX_FIELDS: &[&str] = &["orbitals", "initial", "shares", "transitions", "routes", "mounts", "hosts"];
+const INDEX_FIELDS: &[&str] = &["orbitals", "initial", "shares", "transitions", "routes", "mounts", "hosts", "owners"];
 
 /// The fields a `kernel/index` read answers when it names none: the per-trait lookups, as before.
 const INDEX_DEFAULT: &[&str] = &["orbitals", "initial", "shares"];
@@ -433,6 +435,7 @@ impl RuntimeKernel {
                 "routes" => self.index_routes(),
                 "mounts" => self.index_mounts(),
                 "hosts" => self.index_hosts(),
+                "owners" => self.index_owners(),
                 _ => continue,
             };
             answer.insert(name.as_str().into(), value);

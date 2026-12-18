@@ -53,6 +53,11 @@ pub fn bus_excluded_events() -> &'static [String] {
         .expect("a kernel dispatches only after its operator table or a registered program supplied the dispatch facts")
 }
 
+/// Event names the kernel itself emits and the bus delivers (the operator table's `emit` `kernelProduced` list).
+pub fn kernel_produced_events() -> &'static [String] {
+    crate::language::registry::kernel_produced_events()
+}
+
 /// True when the bus will never deliver `event`, so a control wired to it is
 /// dead on both execution paths.
 pub fn is_bus_excluded_event(event: &str) -> bool {
