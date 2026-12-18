@@ -256,7 +256,7 @@ impl SharedEntity {
         };
         match self.object_fields() {
             Some(base) => {
-                if set_fields.iter().all(|(k, v)| base.get(k.as_str()).is_some_and(|held| Arc::ptr_eq(held, v) || **held == **v)) {
+                if set_fields.iter().all(|(k, v)| base.get(k.as_str()).is_some_and(|held| Arc::ptr_eq(held, v) || unchanged_at_once(held, v))) {
                     return self.clone();
                 }
                 let added = set_fields.keys().filter(|k| !base.contains_key(k.as_str())).count();
@@ -315,6 +315,20 @@ impl Serialize for SharedEntity {
     }
 }
 
+/// Whether `held` is `set` without reading either: one allocation, or an equal scalar. A merge's no-change short-cut
+/// must cost what the rebuild it skips costs, so an equal value in another allocation is a change here.
+fn unchanged_at_once(held: &Value, set: &Value) -> bool {
+    match (held, set) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::Int(a), Value::Int(b)) => a == b,
+        (Value::Number(a), Value::Number(b)) => a.to_bits() == b.to_bits(),
+        (Value::String(a), Value::String(b)) => Shared::ptr_eq(a, b),
+        (Value::Bytes(a), Value::Bytes(b)) => Shared::ptr_eq(a, b),
+        _ => held.shares_allocation(set),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,6 +376,13 @@ mod tests {
         assert!(std::ptr::eq(merged.fields().unwrap(), base.fields().unwrap()));
         let equal = SharedEntity::from_value(val(json!({ "b": 2 })));
         assert!(std::ptr::eq(base.merged(&equal).fields().unwrap(), base.fields().unwrap()));
+        let text = SharedEntity::from_value(val(json!({ "t": "a long text" })));
+        assert!(std::ptr::eq(text.merged(&text).fields().unwrap(), text.fields().unwrap()), "one allocation is unchanged");
+        let copy = SharedEntity::from_value(val(json!({ "t": "a long text" })));
+        assert!(
+            !std::ptr::eq(text.merged(&copy).fields().unwrap(), text.fields().unwrap()),
+            "an equal text in another allocation is never read to decide: the merge rebuilds, as before the short-cut"
+        );
         let changed = SharedEntity::from_value(val(json!({ "b": 3 })));
         assert!(!std::ptr::eq(base.merged(&changed).fields().unwrap(), base.fields().unwrap()), "control: a change builds a new map");
     }

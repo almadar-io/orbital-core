@@ -3114,10 +3114,11 @@ fn control_a_page_emit_with_no_source_reaches_listeners_only() {
 }
 
 /// P-058 step 11 (Track B's ask k): a ported dispatch's local paint carries the hops it ran, as the legacy wire did, for
-/// the host's transition observer.
+/// the host's transition observer, once the host declares it observes transitions.
 #[test]
 fn a_ported_dispatchs_local_paint_carries_the_hops_it_ran() {
     let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    port.kernel().set_observes_transitions(true);
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     let input = port.post(tally_init());
     port.run(0);
