@@ -2166,6 +2166,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     pub(super) fn open_guest(&self, args: &[Value]) -> Result<Value, AgentPortFailure> {
+        let opener_clock = self.config.clock.clone();
         let program = args
             .first()
             .ok_or_else(|| failure("program/open: name the program to open"))?;
@@ -2366,6 +2367,7 @@ impl crate::kernel::Turn<'_> {
                         KernelConfig {
                             runtime_rows_in_kernel: true,
                             step_budget: guest_step_budget,
+                            clock: opener_clock.clone(),
                             ..KernelConfig::default()
                         },
                     );
@@ -3440,6 +3442,17 @@ impl crate::kernel::Turn<'_> {
         // A deadline tick's due rows fire each in the session that armed it (EXEC-TICK-9), one run per session.
         for (trait_name, tick) in deadlines {
             if !guest.tick_runs(&trait_name, &tick) {
+                continue;
+            }
+            if guest.is_armed_tick(&tick) {
+                let (start_trait, start_tick) = (trait_name.clone(), tick.clone());
+                let start: super::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch_tick(&start_trait, None, &start_tick));
+                let event = orbital_core_base::bus_event::tick_event_key(&tick);
+                let done = ticked(post_guest_start(guest, &guest.host_turn(None), None, Some((trait_name.as_str(), event.as_str())), None, start, &no_host, None), &trait_name, &tick)?;
+                starts.push(outcomes.len());
+                stepped_in.extend(std::iter::repeat_n(None, done.len()));
+                outcomes.extend(done);
+                ran.push(ran_row(trait_name.to_string(), tick.to_string(), Vec::new(), None));
                 continue;
             }
             let mut by_session: Vec<(Option<Arc<str>>, Vec<(String, String)>)> = Vec::new();

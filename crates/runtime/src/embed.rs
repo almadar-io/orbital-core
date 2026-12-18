@@ -1100,7 +1100,7 @@ impl EmbeddedKernel {
                     self.kernel
                         .due_deadline_ticks()
                         .into_iter()
-                        .filter(|(trait_name, tick)| mounted.as_ref().is_none_or(|m| m.contains(trait_name.as_str())) && self.kernel.browser_fires_tick(trait_name, tick)),
+                        .filter(|(trait_name, tick)| mounted.as_ref().is_none_or(|m| m.contains(trait_name.as_str())) && (self.kernel.is_armed_tick(tick) || self.kernel.browser_fires_tick(trait_name, tick))),
                 );
             }
             due
@@ -1133,6 +1133,17 @@ impl EmbeddedKernel {
         let owners = self.trait_owners();
         for (trait_name, tick) in due {
             let orbital = owners.owning_orbital(&trait_name)?;
+            if self.kernel.is_armed_tick(&tick) {
+                match turn.dispatch_armed_tick(&trait_name, &tick) {
+                    Ok(done) if done.is_empty() => {}
+                    Ok(done) => {
+                        outcomes.extend(done);
+                        fired.entry(orbital.to_string()).or_default().push(FiredTick { trait_name: trait_name.to_string(), tick: tick.to_string() });
+                    }
+                    Err(e) => errors.push(format!("tick {trait_name}.{tick}: {e}")),
+                }
+                continue;
+            }
             match turn.dispatch_tick_own(&trait_name, None, &tick, Some(&self.client_id)) {
                 Ok(dispatched) => {
                     dropped_server_effects += dispatched.discarded_server_effects;

@@ -408,3 +408,53 @@ fn a_deadline_armed_by_a_pushed_emit_fires_on_the_next_frame() {
     assert_eq!(k.get_state("W", None), "armed", "control: the push stepped the listener");
     assert_eq!(fired(&k, 16), ["W"]);
 }
+
+// `clock/submit` arm (EXEC-TICK-9, EXEC-METAL-9): an armed event is a row of the same deadline table, so the client's frame delivers it when due.
+fn clock_armed() -> EmbeddedKernel {
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "App", "typeContractVersion": 1,
+        "osGrants": { "clock": [{ "target": "deadline", "kinds": ["arm"] }] },
+        "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "E", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0 }] },
+            "traits": [{
+                "name": "W", "linkedEntity": "E", "dispatch": "client",
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "ARM", "effects": [["clock/submit", "@payload.cmds", { "emit": { "success": "ARMED", "failure": "REFUSED" } }]] },
+                        { "from": "idle", "to": "idle", "event": "ARMED" },
+                        { "from": "idle", "to": "idle", "event": "REFUSED" },
+                        { "from": "idle", "to": "idle", "event": "WORK", "effects": [["set", "@entity.n", ["+", "@entity.n", 1]]] }
+                    ]
+                }
+            }]
+        }]
+    }))
+    .unwrap();
+    EmbeddedKernel::new(schema, "c").unwrap()
+}
+
+fn arm_work(k: &EmbeddedKernel, at: f64) {
+    let cmds = json!([{ "arm": { "key": "nudge", "at": at, "trait": "W", "event": "WORK" } }]);
+    k.dispatch("W", None, "ARM", from_json_value(&json!({ "cmds": cmds })).unwrap()).unwrap();
+}
+
+fn epoch_ms() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as f64
+}
+
+#[test]
+fn a_clock_armed_event_fires_on_the_clients_next_frame() {
+    let k = clock_armed();
+    arm_work(&k, epoch_ms() - 1000.0);
+    assert_eq!(fired(&k, 16), ["W"]);
+    assert_eq!(fired(&k, 32), Vec::<String>::new(), "an armed event fires once");
+}
+
+#[test]
+fn control_a_clock_armed_event_not_yet_due_does_not_fire_on_the_clients_frame() {
+    let k = clock_armed();
+    arm_work(&k, epoch_ms() + 3_600_000.0);
+    assert_eq!(fired(&k, 16), Vec::<String>::new());
+}

@@ -449,6 +449,15 @@ impl crate::kernel::Turn<'_> {
         })
     }
 
+    /// The armed events of `tick_name` that are due, delivered through the one tick start the server's firing uses
+    /// (`start_dispatch_tick`), run to their end here: a client frame's way to fire what `clock/submit` armed.
+    pub(crate) fn dispatch_armed_tick(&self, trait_name: &str, tick_name: &str) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
+        self.contain_dispatch(move || {
+            let (trait_name, tick_name) = (trait_name.to_string(), tick_name.to_string());
+            self.run_here_to(None, move |kernel| kernel.start_dispatch_tick(&trait_name, None, &tick_name))
+        })
+    }
+
     /// The tick's own effects only: no emit of it has run through the cascade yet ([`Self::dispatch_tick_emits`]).
     /// A host frame seals each tick's own writes against the view record before that tick's cascade reads them,
     /// keeping the server-role order: one tick's own effects, then its cascade, then the next tick (K5).

@@ -38,6 +38,7 @@ pub trait TurnSteps {
     fn dispatch_tick( &self, orbital: &str, trait_name: &str, entity_id: Option<&str>, tick_name: &str, client_id: Option<&str>, ) -> Result<TickDispatch, KernelError>;
     fn dispatch_tick_unrepainted( &self, orbital: &str, trait_name: &str, entity_id: Option<&str>, tick_name: &str, client_id: Option<&str>, ) -> Result<TickDispatch, KernelError>;
     fn dispatch_tick_own( &self, trait_name: &str, entity_id: Option<&str>, tick_name: &str, client_id: Option<&str>, ) -> Result<TickDispatch, KernelError>;
+    fn dispatch_armed_tick( &self, trait_name: &str, tick_name: &str, ) -> Result<Vec<(String, ProcessEventResult)>, KernelError>;
     fn dispatch_tick_emits( &self, orbital: &str, trait_name: &str, entity_id: Option<&str>, tick_name: &str, client_id: Option<&str>, outcome: &ProcessEventResult, ) -> Result<Vec<TickEmit>, KernelError>;
     fn start_inbound<'a>(&self, route: &orbital_core_base::inbound::InboundRoute, headers: impl IntoIterator<Item = (&'a str, &'a str)>, raw_body: &str, credential: Option<&str>) -> Result<Progress<DispatchOutcomes>, DispatchError>;
     fn start_inbound_in_session<'a>(&self, route: &orbital_core_base::inbound::InboundRoute, headers: impl IntoIterator<Item = (&'a str, &'a str)>, raw_body: &str, credential: Option<&str>) -> Result<Progress<DispatchOutcomes>, DispatchError>;
@@ -128,6 +129,9 @@ impl TurnSteps for crate::kernel::Turn<'_> {
     }
     fn dispatch_tick_own( &self, trait_name: &str, entity_id: Option<&str>, tick_name: &str, client_id: Option<&str>, ) -> Result<TickDispatch, KernelError> {
         crate::kernel::Turn::dispatch_tick_own(self, trait_name, entity_id, tick_name, client_id)
+    }
+    fn dispatch_armed_tick( &self, trait_name: &str, tick_name: &str, ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
+        crate::kernel::Turn::dispatch_armed_tick(self, trait_name, tick_name)
     }
     fn dispatch_tick_emits( &self, orbital: &str, trait_name: &str, entity_id: Option<&str>, tick_name: &str, client_id: Option<&str>, outcome: &ProcessEventResult, ) -> Result<Vec<TickEmit>, KernelError> {
         crate::kernel::Turn::dispatch_tick_emits(self, orbital, trait_name, entity_id, tick_name, client_id, outcome)

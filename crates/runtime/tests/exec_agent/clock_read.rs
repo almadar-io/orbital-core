@@ -197,3 +197,84 @@ fn a_due_armed_row_delivers_its_event_exactly_once_and_the_next_wake_moves_on() 
     assert!(kernel.next_deadline_in_ms().is_none(), "the next wake moved on: no deadline remains");
     assert_eq!(read(&kernel, "NEXT")["key"], "Beat.pulse");
 }
+
+// EXEC-TICK-9, EXEC-METAL-9: an event armed in a guest (`clock/submit` with `guest`) is delivered by the guest's own tick
+// pass, through the same tick start the program's clock uses.
+mod guest_armed {
+    use super::*;
+
+    const EMIT: &str = r#"{ "success": "ANSWERED", "failure": "REFUSED" }"#;
+
+    fn guest_program() -> Json {
+        json!({ "name": "Guest", "typeContractVersion": 1, "orbitals": [{ "name": "G",
+            "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "hits", "type": "number", "default": 0 }] },
+            "traits": [{ "name": "Sink", "linkedEntity": "Cell",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "INIT" },
+                    { "from": "idle", "to": "idle", "event": "WORK", "effects": [["set", "@entity.hits", ["+", "@entity.hits", 1]]] }] } }],
+            "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Sink" }] }] }] })
+    }
+
+    fn opener() -> (Arc<RuntimeKernel>, Arc<AtomicU64>) {
+        let emit: Json = serde_json::from_str(EMIT).unwrap();
+        let transitions = json!([
+            { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
+            { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
+            { "from": "idle", "to": "idle", "event": "SUBMIT", "effects": [["clock/submit", "@payload.cmds", { "emit": emit.clone() }]] },
+            { "from": "idle", "to": "idle", "event": "TICK", "effects": [["program/tick", { "guest": "@entity.guest", "emit": emit }]] },
+            { "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [["set", "@entity.got", "@payload.value"]] },
+            { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] }]);
+        let program = from_json_value(&json!({ "name": "Opener", "typeContractVersion": 1,
+            "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn"] }], "clock": [{ "target": "deadline", "kinds": ["arm"] }] },
+            "orbitals": [{ "name": "Main", "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Opener", "linkedEntity": "Run", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": transitions } }] }] }))
+        .unwrap();
+        let now = Arc::new(AtomicU64::new(START));
+        let seen = Arc::clone(&now);
+        let config = KernelConfig { clock: Some(Arc::new(move || seen.load(Ordering::SeqCst) as f64)), ..KernelConfig::default() };
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, config);
+        kernel.register_schema(program).expect("the opener registers");
+        kernel.attach_self();
+        kernel.serve_here();
+        let open: Value = from_json_value(&json!({ "program": guest_program() })).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", open).expect("the guest opens");
+        (kernel, now)
+    }
+
+    fn entity(kernel: &RuntimeKernel) -> Json {
+        serde_json::to_value(&kernel.program_turn().snapshot_trait("Opener", None).entity).unwrap()
+    }
+
+    fn arm_in_guest(kernel: &RuntimeKernel, at: u64) {
+        let guest = entity(kernel)["guest"].clone();
+        let cmds = json!([{ "arm": { "key": "nudge", "at": at, "trait": "Sink", "event": "WORK", "guest": guest } }]);
+        kernel.program_turn().dispatch("Opener", None, "SUBMIT", from_json_value::<Value>(&json!({ "cmds": cmds })).unwrap()).expect("the submit runs");
+        assert_eq!(entity(kernel)["got"]["failed"], Json::Null, "{}", entity(kernel));
+    }
+
+    fn tick_pass(kernel: &RuntimeKernel) -> Json {
+        kernel.program_turn().dispatch("Opener", None, "TICK", Value::Null).expect("the tick pass runs");
+        entity(kernel)["got"].clone()
+    }
+
+    #[test]
+    fn a_due_event_armed_in_a_guest_fires_on_the_guests_tick_pass() {
+        let (kernel, now) = opener();
+        arm_in_guest(&kernel, START + 100);
+        now.store(START + 100, Ordering::SeqCst);
+        let got = tick_pass(&kernel);
+        let ran = got["ran"].as_array().unwrap_or_else(|| panic!("a tick pass answered its ran rows: {got}"));
+        assert!(ran.iter().any(|row| row["trait"] == "Sink" && row["tick"].as_str().is_some_and(|t| t.starts_with("$armed:"))), "{got}");
+        let again = tick_pass(&kernel);
+        assert!(again["ran"].as_array().is_some_and(|ran| ran.iter().all(|row| !row["tick"].as_str().is_some_and(|t| t.starts_with("$armed:")))), "an armed event fires once: {again}");
+    }
+
+    #[test]
+    fn control_an_event_armed_in_a_guest_that_is_not_due_does_not_fire_on_its_tick_pass() {
+        let (kernel, _) = opener();
+        arm_in_guest(&kernel, START + 100);
+        let got = tick_pass(&kernel);
+        let ran = got["ran"].as_array().cloned().unwrap_or_default();
+        assert!(ran.iter().all(|row| !row["tick"].as_str().is_some_and(|t| t.starts_with("$armed:"))), "{got}");
+    }
+}
