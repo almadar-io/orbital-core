@@ -168,6 +168,7 @@ pub mod signal;
 pub mod kernel;
 pub mod proc;
 pub mod sched;
+pub mod clock;
 pub mod cast;
 pub mod csv;
 pub mod digest;
@@ -205,6 +206,7 @@ pub use signal::*;
 pub use kernel::*;
 pub use proc::*;
 pub use sched::*;
+pub use clock::*;
 pub use cast::*;
 pub use csv::*;
 pub use digest::*;
@@ -548,6 +550,8 @@ operator_dispatch! {
         "sched/queues" => K::SchedQueuesOp,
         "sched/recorded" => K::SchedRecordedOp,
         "sched/units" => K::SchedUnitsOp,
+        "clock/next" => K::ClockNextOp,
+        "clock/table" => K::ClockTableOp,
         "base64/encode" => K::Base64EncodeOp,
         "base64/decode" => K::Base64DecodeOp,
         "base64/valid" => K::Base64ValidOp,

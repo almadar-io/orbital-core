@@ -232,6 +232,13 @@ pub enum OsGrantNeed {
         #[serde(default)]
         commands: Option<usize>,
     },
+    /// A clock call: a read of the armed table or next wake, or a deadline arm or cancel. `commands` (`clock/submit`)
+    /// is the argument holding a literal command list: each entry's key names what it needs.
+    Clock {
+        access: ClockKind,
+        #[serde(default)]
+        commands: Option<usize>,
+    },
 }
 
 /// The needs the installed operator table declares for `op`; empty for a call on a handle, whose grant was checked
@@ -558,6 +565,9 @@ pub struct OsGrants {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "ts-export", ts(as = "Option<Vec<SchedGrant>>"))]
     pub sched: Vec<SchedGrant>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "ts-export", ts(as = "Option<Vec<ClockGrant>>"))]
+    pub clock: Vec<ClockGrant>,
     /// `credentials: [admin]`: the raw credential-store operators, closed unless declared.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "ts-export", ts(as = "Option<Vec<CredentialKind>>"))]
@@ -592,6 +602,7 @@ mod ffi;
 mod gpu;
 mod proc_grant;
 mod sched_grant;
+mod clock_grant;
 mod requirements;
 mod static_check;
 #[cfg(feature = "wgsl")]
@@ -601,6 +612,7 @@ pub use table::OsGrantTable;
 pub use gpu::{gpu_target, GpuGrant, GpuKind, GpuTarget};
 pub use proc_grant::{proc_target, ProcGrant, ProcKind, ProcTarget};
 pub use sched_grant::{sched_target, SchedGrant, SchedKind, SchedTarget};
+pub use clock_grant::{clock_target, ClockGrant, ClockKind, ClockTarget};
 pub use ffi::{parse_ffi_signature, FfiGrant, FfiRet, FfiSignature, FfiType, FFI_MAX_PARAMS};
 pub use static_check::{config_gated_uses, config_guard_knobs, config_guarded_transitions, os_grant_findings, prune_composed_unused_grants, OsGrantFinding, OsGrantFindingCode, OsGrantPass, OsGrantVia, OsGrantsReport};
 use matching::*;

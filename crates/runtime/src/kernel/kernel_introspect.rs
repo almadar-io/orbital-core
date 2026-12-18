@@ -3,9 +3,9 @@
 
 use super::*;
 use orbital_core_base::os::OsOp;
-use orbital_core_base::os_grants::{KernelKind, OsRequirement, ProcKind, SchedKind};
+use orbital_core_base::os_grants::{ClockKind, KernelKind, OsRequirement, ProcKind, SchedKind};
 use orbital_core_eval::evaluator::context::KernelIntrospect;
-use super::owners::{ProcCommand, ProcFailure, SchedCommand};
+use super::owners::{ClockCommand, ProcCommand, ProcFailure, SchedCommand};
 
 #[derive(Debug, Clone)]
 struct WorklistEntry {
@@ -167,6 +167,26 @@ impl StepKernel {
 
 }
 
+/// Keep `held` the holds a submit list has taken and not yet given back.
+fn track_holds(held: &mut Vec<(Arc<RuntimeKernel>, super::process::ProcessId)>, kernel: &Arc<RuntimeKernel>, command: &ProcCommand) {
+    match command {
+        ProcCommand::Hold { id } => held.push((Arc::clone(kernel), id.clone())),
+        ProcCommand::Release { id } => {
+            if let Some(took) = held.iter().position(|(owner, taken)| Arc::ptr_eq(owner, kernel) && taken == id) {
+                held.swap_remove(took);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A failed submit list gives back the holds it took.
+fn give_back_holds(held: Vec<(Arc<RuntimeKernel>, super::process::ProcessId)>, asker: &super::process::ProcessId) {
+    for (kernel, id) in held {
+        kernel.proc_command(&ProcCommand::Release { id }, asker).ok();
+    }
+}
+
 fn read_need() -> OsRequirement {
     OsRequirement::Kernel { kind: KernelKind::Read, operator: None }
 }
@@ -266,6 +286,28 @@ impl KernelIntrospect for StepKernel {
     fn sched_units(&self, guest: Option<&str>) -> Result<Value, String> {
         self.proc_kernel_of("sched/units", guest)?;
         Ok(record([("perTurn", count(super::scheduler::UNITS_PER_TURN as u64)), ("left", super::scheduler::units_left().map_or(Value::Null, |left| count(left as u64)))]))
+    }
+
+    fn may_clock_read(&self) -> bool {
+        let need = OsRequirement::Clock { kind: ClockKind::Read };
+        self.enabled() && self.position(|position| self.grants().allows(position.orbital.as_deref(), &need))
+    }
+
+    fn clock_next(&self, guest: Option<&str>) -> Result<Value, String> {
+        let rows = self.proc_kernel_of("clock/next", guest)?.clock_rows();
+        Ok(match rows.first() {
+            Some(row) => record([("at", Value::Int(row.at as i64)), ("key", Value::string(row.key.as_str()))]),
+            None => record([("at", Value::Null), ("key", Value::Null)]),
+        })
+    }
+
+    fn clock_table(&self, guest: Option<&str>) -> Result<Value, String> {
+        let rows = self.proc_kernel_of("clock/table", guest)?.clock_rows();
+        Ok(Value::array(
+            rows.iter()
+                .map(|row| record([("key", Value::string(row.key.as_str())), ("at", Value::Int(row.at as i64)), ("trait", Value::string(row.trait_name.as_str())), ("kind", Value::string(row.kind))]))
+                .collect::<Vec<Value>>(),
+        ))
     }
 
     fn may_apply(&self, operator: &str) -> bool {
@@ -1964,6 +2006,7 @@ impl crate::kernel::Turn<'_> {
             OsOp::KernelSubmit => Some(self.submit_kernel(args, orbital, key)),
             OsOp::ProcSubmit => Some(self.submit_proc(args, orbital)),
             OsOp::SchedSubmit => Some(self.submit_sched(args, orbital)),
+            OsOp::ClockSubmit => Some(self.submit_clock(args, orbital)),
             _ => None,
         }
     }
@@ -1989,6 +2032,7 @@ impl crate::kernel::Turn<'_> {
         };
         let commands = list.iter().map(SchedCommand::read).collect::<Result<Vec<_>, String>>().map_err(|message| invalid(&message))?;
         let step = self.step_kernel();
+        let mut held: Vec<(Arc<RuntimeKernel>, super::process::ProcessId)> = Vec::new();
         let mut answers = Vec::with_capacity(commands.len());
         let mut failed: Option<usize> = None;
         for (at, (command, guest)) in commands.iter().enumerate() {
@@ -2000,7 +2044,55 @@ impl crate::kernel::Turn<'_> {
             let outcome = if !self.program().os_grants.allows(orbital, &need) {
                 Err(ProcFailure::new("denied", format!("no sched grant covers {}", command.kind().name())))
             } else {
-                step.proc_kernel_of("sched/submit", guest.as_deref()).map_err(|message| ProcFailure::new("not-found", message)).and_then(|kernel| kernel.sched_command(command))
+                step.proc_kernel_of("sched/submit", guest.as_deref()).map_err(|message| ProcFailure::new("not-found", message)).and_then(|kernel| {
+                    let answered = kernel.sched_command(command)?;
+                    match command {
+                        SchedCommand::Park { id } => track_holds(&mut held, &kernel, &ProcCommand::Hold { id: id.clone() }),
+                        SchedCommand::Unpark { id } => track_holds(&mut held, &kernel, &ProcCommand::Release { id: id.clone() }),
+                        _ => {}
+                    }
+                    Ok(answered)
+                })
+            };
+            match outcome {
+                Ok(answer) => answers.push(answer),
+                Err(failure) => {
+                    failed = Some(at);
+                    answers.push(record([("failure", failure.value())]));
+                }
+            }
+        }
+        if failed.is_some() {
+            give_back_holds(held, &super::process::ProcessId::Program);
+        }
+        Ok(record([("answers", Value::array(answers)), ("failed", failed.map_or(Value::Null, |at| count(at as u64)))]))
+    }
+
+    /// `clock/submit` (EXEC-METAL-9): the commands run in list order as one ask on the asking kernel's deadline table or a
+    /// guest's. A failing command stops the list and is answered as data with every later command `skipped`.
+    fn submit_clock(&self, args: &[Value], orbital: Option<&str>) -> Result<Value, OsError> {
+        let invalid = |message: &str| OsError::new(OsErrorKind::Invalid, format!("clock/submit: {message}"));
+        let Some(list) = args.first().and_then(Value::as_array) else {
+            return Err(invalid("commands must be a list"));
+        };
+        let commands = list.iter().map(ClockCommand::read).collect::<Result<Vec<_>, String>>().map_err(|message| invalid(&message))?;
+        let step = self.step_kernel();
+        let session = match step.proc_actor("clock/submit") {
+            Ok((_, super::process::ProcessId::Session(viewer))) => Some(viewer.to_string()),
+            _ => None,
+        };
+        let mut answers = Vec::with_capacity(commands.len());
+        let mut failed: Option<usize> = None;
+        for (at, (command, guest)) in commands.iter().enumerate() {
+            if failed.is_some() {
+                answers.push(Value::string("skipped"));
+                continue;
+            }
+            let need = OsRequirement::Clock { kind: command.kind() };
+            let outcome = if !self.program().os_grants.allows(orbital, &need) {
+                Err(ProcFailure::new("denied", format!("no clock grant covers {}", command.kind().name())))
+            } else {
+                step.proc_kernel_of("clock/submit", guest.as_deref()).map_err(|message| ProcFailure::new("not-found", message)).and_then(|kernel| kernel.clock_command(command, if guest.as_deref().is_some_and(|handle| handle != "self") { None } else { session.as_deref() }))
             };
             match outcome {
                 Ok(answer) => answers.push(answer),
@@ -2023,7 +2115,8 @@ impl crate::kernel::Turn<'_> {
         };
         let commands = list.iter().map(ProcCommand::read).collect::<Result<Vec<_>, String>>().map_err(|message| invalid(&message))?;
         let step = self.step_kernel();
-        let (_, asker) = step.proc_actor("proc/submit").map_err(|message| OsError::new(OsErrorKind::Invalid, message))?;
+        let (asking, asker) = step.proc_actor("proc/submit").map_err(|message| OsError::new(OsErrorKind::Invalid, message))?;
+        let unkeyed_row = asker == super::process::ProcessId::Program && step.position(|position| !position.entity_id.is_empty() && !asking.program_wide(&position.trait_name));
         let mut answers = Vec::with_capacity(commands.len());
         let mut held: Vec<(Arc<RuntimeKernel>, super::process::ProcessId)> = Vec::new();
         let mut failed: Option<usize> = None;
@@ -2037,16 +2130,11 @@ impl crate::kernel::Turn<'_> {
                 Err(ProcFailure::new("denied", format!("no proc grant covers {}", command.kind().name())))
             } else {
                 step.proc_kernel_of("proc/submit", guest.as_deref()).map_err(|message| ProcFailure::new("not-found", message)).and_then(|kernel| {
-                    let answered = kernel.proc_command(command, &asker)?;
-                    match command {
-                        ProcCommand::Hold { id } => held.push((Arc::clone(&kernel), id.clone())),
-                        ProcCommand::Release { id } => {
-                            if let Some(took) = held.iter().position(|(owner, taken)| Arc::ptr_eq(owner, &kernel) && taken == id) {
-                                held.swap_remove(took);
-                            }
-                        }
-                        _ => {}
+                    if matches!(command, ProcCommand::Monitor { .. }) && unkeyed_row {
+                        return Err(ProcFailure::new("invalid", "a monitor asked from an unkeyed trait's row would be heard by the program, not by this row: give the trait's $PROC_DOWN listen a key"));
                     }
+                    let answered = kernel.proc_command(command, &asker)?;
+                    track_holds(&mut held, &kernel, command);
                     Ok(answered)
                 })
             };
@@ -2059,9 +2147,7 @@ impl crate::kernel::Turn<'_> {
             }
         }
         if failed.is_some() {
-            for (kernel, id) in held {
-                kernel.proc_command(&ProcCommand::Release { id }, &asker).ok();
-            }
+            give_back_holds(held, &asker);
         }
         Ok(record([("answers", Value::array(answers)), ("failed", failed.map_or(Value::Null, |at| count(at as u64)))]))
     }

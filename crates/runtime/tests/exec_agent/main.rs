@@ -12,6 +12,8 @@ mod guest_sessions;
 
 mod owners_read;
 
+mod clock_read;
+
 mod sched_read;
 
 mod store_sample;

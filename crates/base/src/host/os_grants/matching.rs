@@ -265,6 +265,12 @@ impl OsGrants {
                 None => self.sched.push(grant.clone()),
             }
         }
+        for grant in &other.clock {
+            match self.clock.iter_mut().find(|g| g.target == grant.target) {
+                Some(held) => extend_missing(&mut held.kinds, &grant.kinds),
+                None => self.clock.push(grant.clone()),
+            }
+        }
         for grant in &other.anchored.fs {
             match self
                 .anchored
@@ -668,6 +674,12 @@ pub fn covers(asker: &OsGrants, guest: &OsGrants) -> Result<(), Vec<String>> {
             missing.push(format!("sched {:?} [{kind}]", grant.target));
         }
     }
+    for grant in &guest.clock {
+        let held: Vec<ClockKind> = asker.clock.iter().filter(|g| g.target == grant.target).flat_map(|g| g.kinds.iter().copied()).collect();
+        for kind in missing_kinds(&held, &grant.kinds, ClockKind::name) {
+            missing.push(format!("clock {:?} [{kind}]", grant.target));
+        }
+    }
     for grant in guest.ffi.iter().filter(|grant| !asker.ffi.contains(grant)) {
         missing.push(format!("ffi {:?} {}", grant.library, grant.symbol));
     }
@@ -771,6 +783,12 @@ pub fn narrow(asker: &OsGrants, guest: &OsGrants) -> OsGrants {
             out.sched.push(SchedGrant { target: grant.target.clone(), kinds });
         }
     }
+    for grant in &guest.clock {
+        let kinds = held_kinds(asker.clock.iter().filter(|g| g.target == grant.target).flat_map(|g| g.kinds.iter().copied()), &grant.kinds);
+        if !kinds.is_empty() {
+            out.clock.push(ClockGrant { target: grant.target.clone(), kinds });
+        }
+    }
     out.ffi = guest.ffi.iter().filter(|grant| asker.ffi.contains(grant)).cloned().collect();
     for (store, modes) in &guest.kv {
         let literal = !store.contains(['*', '?']);
@@ -817,6 +835,7 @@ pub fn union(a: &OsGrants, b: &OsGrants) -> OsGrants {
     out.gpu.extend(b.gpu.iter().cloned());
     out.proc.extend(b.proc.iter().cloned());
     out.sched.extend(b.sched.iter().cloned());
+    out.clock.extend(b.clock.iter().cloned());
     out.ffi.extend(b.ffi.iter().filter(|g| !a.ffi.contains(g)).cloned());
     for (store, modes) in &b.kv {
         let held = out.kv.entry(store.clone()).or_default();

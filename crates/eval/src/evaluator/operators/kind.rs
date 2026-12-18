@@ -325,6 +325,8 @@ operator_kind! {
     SchedQueuesOp => SchedQueuesOp,
     SchedRecordedOp => SchedRecordedOp,
     SchedUnitsOp => SchedUnitsOp,
+    ClockNextOp => ClockNextOp,
+    ClockTableOp => ClockTableOp,
     ArrayPmapOp => ArrayPmapOp,
     ArrayPreduceOp => ArrayPreduceOp,
     Base64EncodeOp => Base64EncodeOp,

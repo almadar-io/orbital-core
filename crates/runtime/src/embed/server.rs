@@ -421,7 +421,7 @@ impl Core {
 
     fn start_tick(&self, tick: &RunTick, run: Box<RequestRun>) -> Result<ServerProgress, ServerRefusal> {
         let event = run.request.event.as_str();
-        if self.kernel.tick_of(&tick.trait_name, &tick.tick).is_none() {
+        if self.kernel.tick_of(&tick.trait_name, &tick.tick).is_none() && !self.kernel.is_armed_tick(&tick.tick) {
             return Ok(ServerProgress::Done(EventResponse::from_discovery(&[], &[], event, HashMap::new())));
         }
         if !self.kernel.tick_runs(&tick.trait_name, &tick.tick) {

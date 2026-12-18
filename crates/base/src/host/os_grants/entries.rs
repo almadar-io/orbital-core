@@ -132,6 +132,18 @@ impl OsGrants {
                 });
             }
         }
+        for (i, g) in self.clock.iter().enumerate() {
+            for kind in &g.kinds {
+                out.push(GrantAtom {
+                    path: format!("clock[{i}]"),
+                    label: format!("clock {:?} {}", g.target, kind.name()),
+                    grants: OsGrants {
+                        clock: vec![ClockGrant { target: g.target.clone(), kinds: vec![*kind] }],
+                        ..OsGrants::default()
+                    },
+                });
+            }
+        }
         for (i, g) in self.ffi.iter().enumerate() {
             out.push(GrantAtom {
                 path: format!("ffi[{i}]"),
@@ -311,6 +323,19 @@ impl OsGrants {
             }
             if g.kinds.is_empty() {
                 problem(format!("proc[{i}]"), format!("{:?} grants no kind", g.target));
+            }
+        }
+        for (i, g) in self.clock.iter().enumerate() {
+            match clock_target(&g.target) {
+                None => problem(format!("clock[{i}]"), format!("{:?} is not `introspect` or `deadline`", g.target)),
+                Some(target) => {
+                    for kind in g.kinds.iter().filter(|kind| kind.target() != target) {
+                        problem(format!("clock[{i}]"), format!("{:?} does not grant `{}`; `{}` is a `{}` kind", g.target, kind.name(), kind.name(), kind.target().name()));
+                    }
+                }
+            }
+            if g.kinds.is_empty() {
+                problem(format!("clock[{i}]"), format!("{:?} grants no kind", g.target));
             }
         }
         for (i, g) in self.sched.iter().enumerate() {

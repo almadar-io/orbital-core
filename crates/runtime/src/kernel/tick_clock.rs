@@ -260,6 +260,29 @@ impl TickClock {
             .min()
     }
 
+    /// Every declared interval and cron tick with how many milliseconds after `now_ms` its next pass can fire it, as
+    /// [`Self::next_due_among`] reads each: `(trait, tick, kind, in_ms)`, `kind` `"interval"` or `"cron"`. Empty while paused.
+    pub fn rows(&self, now_ms: u64) -> Vec<(String, String, &'static str, u64)> {
+        if self.paused {
+            return Vec::new();
+        }
+        self.entries
+            .iter()
+            .map(|entry| {
+                let left = |period: u64, accumulated: u64| match entry.last_ms {
+                    None => 0,
+                    Some(last) => period.saturating_sub(accumulated + now_ms.saturating_sub(last)),
+                };
+                let (kind, in_ms) = match &entry.schedule {
+                    Schedule::EveryPass => ("interval", 0),
+                    Schedule::Interval { interval_ms, accumulated_ms } => ("interval", left(*interval_ms, *accumulated_ms)),
+                    Schedule::Cron { accumulated_ms, .. } => ("cron", left(CRON_CHECK_INTERVAL_MS, *accumulated_ms)),
+                };
+                (entry.trait_name.to_string(), entry.tick_name.to_string(), kind, in_ms)
+            })
+            .collect()
+    }
+
     /// The `(trait, tick)` pairs due on this pass, in declaration order. `calendar` is read only
     /// when a cron tick reaches its once-a-second check.
     pub fn due(

@@ -280,6 +280,28 @@ fn sched_submit_park_blocks_the_process_and_unpark_lets_its_turn_run() {
 }
 
 #[test]
+fn sched_submit_a_failed_list_gives_back_the_holds_its_parks_took() {
+    let kernel = sched_kernel(all_granted());
+    created(&kernel);
+    let got = submit(&kernel, json!([{ "park": { "process": "Line#r9" } }, { "push": { "id": "Line#nobody" } }]));
+    assert_eq!(got["value"]["failed"], 1, "{got}");
+    psubmit(&kernel, json!([{ "post": { "id": "Line#r9", "message": { "event": "WORK" } } }]));
+    settle(&kernel);
+    assert_eq!(line_ran(&kernel), json!(true), "the failed list's park was given back, so the mail ran");
+}
+
+#[test]
+fn control_sched_submit_a_successful_park_list_keeps_the_hold() {
+    let kernel = sched_kernel(all_granted());
+    created(&kernel);
+    let got = submit(&kernel, json!([{ "park": { "process": "Line#r9" } }]));
+    assert_eq!(got["value"]["failed"], Json::Null, "{got}");
+    psubmit(&kernel, json!([{ "post": { "id": "Line#r9", "message": { "event": "WORK" } } }]));
+    settle(&kernel);
+    assert_eq!(line_ran(&kernel), Json::Null, "a successful list keeps its park");
+}
+
+#[test]
 fn control_sched_submit_unpark_without_a_park_is_refused() {
     let kernel = sched_kernel(all_granted());
     psubmit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }]));

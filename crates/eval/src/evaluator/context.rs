@@ -144,6 +144,20 @@ pub trait KernelIntrospect: Send + Sync + std::fmt::Debug {
         let _ = guest;
         Err("sched/units: no kernel here answers it".to_string())
     }
+    /// Whether the grant covers the `clock/*` reads (`clock: { "introspect": [read] }`).
+    fn may_clock_read(&self) -> bool {
+        false
+    }
+    /// `clock/next`: the next instant the kernel asks its host to wake it, `{ at, key }`.
+    fn clock_next(&self, guest: Option<&str>) -> Result<Value, String> {
+        let _ = guest;
+        Err("clock/next: no kernel here answers it".to_string())
+    }
+    /// `clock/table`: every armed tick, deadline, interval and cron row, `[{ key, at, trait, kind }]` by instant.
+    fn clock_table(&self, guest: Option<&str>) -> Result<Value, String> {
+        let _ = guest;
+        Err("clock/table: no kernel here answers it".to_string())
+    }
 }
 
 /// The `prob/*` stream of one evaluation: Mulberry32, the generator `@almadar/evaluator` ran, and the rejection flag

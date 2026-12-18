@@ -472,6 +472,7 @@ fn describe(need: &OsRequirement) -> String {
         OsRequirement::Gpu { kind } => format!("gpu device {}", kind.name()),
         OsRequirement::Proc { kind } => format!("proc {}", kind.name()),
         OsRequirement::Sched { kind } => format!("sched {}", kind.name()),
+        OsRequirement::Clock { kind } => format!("clock {}", kind.name()),
     }
 }
 
@@ -568,6 +569,7 @@ fn grant_entry(need: &OsRequirement) -> (String, bool) {
         OsRequirement::Gpu { kind } => (format!("gpu: {{ \"device:<maxBytes>\": [{}] }}", kind.name()), true),
         OsRequirement::Proc { kind } => (format!("proc: {{ \"{}\": [{}] }}", kind.target().name(), kind.name()), true),
         OsRequirement::Sched { kind } => (format!("sched: {{ \"{}\": [{}] }}", kind.target().name(), kind.name()), true),
+        OsRequirement::Clock { kind } => (format!("clock: {{ \"{}\": [{}] }}", kind.target().name(), kind.name()), true),
         OsRequirement::Mem { kind: MemKind::Atomic, .. } => ("mem: { \"shared:<maxBytes>\": [atomic] }".to_string(), true),
         OsRequirement::Mem { kind, capacity } => (
             match capacity {

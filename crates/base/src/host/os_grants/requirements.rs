@@ -46,6 +46,8 @@ pub enum OsRequirement {
     Proc { kind: ProcKind },
     /// A scheduler read or queue act.
     Sched { kind: SchedKind },
+    /// A clock read, or a deadline armed or cancelled.
+    Clock { kind: ClockKind },
 }
 
 impl serde::Serialize for OsRequirement {
@@ -121,6 +123,7 @@ impl OsGrants {
             OsRequirement::Gpu { kind } => self.gpu_allows(*kind),
             OsRequirement::Proc { kind } => self.proc_allows(*kind),
             OsRequirement::Sched { kind } => self.sched_allows(*kind),
+            OsRequirement::Clock { kind } => self.clock_allows(*kind),
         }
     }
 }
@@ -322,6 +325,11 @@ pub(super) fn proc_commands_need(args: &[SExpression], commands: usize) -> Vec<O
 /// `sched/submit`: each command needs the sched kind its key names.
 pub(super) fn sched_commands_need(args: &[SExpression], commands: usize) -> Vec<OsRequirement> {
     commands_need(args, commands, |key| SchedKind::ALL.iter().find(|kind| kind.name() == key && **kind != SchedKind::Read).map(|kind| OsRequirement::Sched { kind: *kind }))
+}
+
+/// `clock/submit`: each command needs the clock kind its key names.
+pub(super) fn clock_commands_need(args: &[SExpression], commands: usize) -> Vec<OsRequirement> {
+    commands_need(args, commands, |key| ClockKind::ALL.iter().find(|kind| kind.name() == key && **kind != ClockKind::Read).map(|kind| OsRequirement::Clock { kind: *kind }))
 }
 
 /// The leading pieces of a `str/concat` target that are known before the call runs, cut after the last
@@ -709,6 +717,7 @@ pub fn requirement_target_positions(op: OsOp) -> Vec<usize> {
             OsGrantNeed::Gpu { commands, .. } => at.extend(*commands),
             OsGrantNeed::Proc { commands, .. } => at.extend(*commands),
             OsGrantNeed::Sched { commands, .. } => at.extend(*commands),
+            OsGrantNeed::Clock { commands, .. } => at.extend(*commands),
             OsGrantNeed::Stdio { .. }
             | OsGrantNeed::Sys { .. }
             | OsGrantNeed::SelfSignal { .. }
@@ -850,6 +859,9 @@ pub fn os_possible_uses(op: OsOp, args: &[SExpression]) -> Vec<OsRequirement> {
             OsGrantNeed::Sched { commands: Some(at), .. } if !literal_commands(args.get(*at)) => {
                 SchedKind::ALL.iter().filter(|kind| **kind != SchedKind::Read).map(|kind| OsRequirement::Sched { kind: *kind }).collect()
             }
+            OsGrantNeed::Clock { commands: Some(at), .. } if !literal_commands(args.get(*at)) => {
+                ClockKind::ALL.iter().filter(|kind| **kind != ClockKind::Read).map(|kind| OsRequirement::Clock { kind: *kind }).collect()
+            }
             OsGrantNeed::Kernel { commands: Some(at), .. } if !literal_commands(args.get(*at)) => vec![
                 OsRequirement::Kernel { kind: KernelKind::Reorder, operator: None },
                 OsRequirement::Kernel { kind: KernelKind::Step, operator: None },
@@ -967,5 +979,7 @@ pub(super) fn need_of(need: &OsGrantNeed, args: &[SExpression], deferred: Deferr
         OsGrantNeed::Proc { access, .. } => Ok(vec![OsRequirement::Proc { kind: *access }]),
         OsGrantNeed::Sched { commands: Some(commands), .. } => Ok(sched_commands_need(args, *commands)),
         OsGrantNeed::Sched { access, .. } => Ok(vec![OsRequirement::Sched { kind: *access }]),
+        OsGrantNeed::Clock { commands: Some(commands), .. } => Ok(clock_commands_need(args, *commands)),
+        OsGrantNeed::Clock { access, .. } => Ok(vec![OsRequirement::Clock { kind: *access }]),
     }
 }

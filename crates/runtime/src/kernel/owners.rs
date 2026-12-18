@@ -10,8 +10,10 @@ use super::process::ProcessId;
 
 mod proc_submit;
 mod sched_submit;
+mod clock_submit;
 pub(super) use proc_submit::{ProcCommand, ProcFailure};
 pub(super) use sched_submit::SchedCommand;
+pub(super) use clock_submit::ClockCommand;
 use std::collections::BTreeMap;
 
 /// The class of owner a trait's state belongs to.

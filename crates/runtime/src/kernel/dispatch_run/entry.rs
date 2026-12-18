@@ -1098,6 +1098,9 @@ impl crate::kernel::Turn<'_> {
         firing: bool,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         self.admit_entry()?;
+        if super::super::deadlines::armed_key(tick_name).is_some() {
+            return self.start_armed_events(trait_name, tick_name);
+        }
         self.ensure_trait_loaded(trait_name)?;
         let defs = self.program().trait_definitions.clone();
         let declared = defs.get(trait_name).ok_or_else(|| {
@@ -1157,6 +1160,27 @@ impl crate::kernel::Turn<'_> {
             };
             let _asker = asker.map(|asker| self.enter_asker(Some(asker)));
             runs.push(self.run_of(kept.iter().map(|(state_entity, row)| RuntimeKernel::due_tick_plan(trait_name, state_entity, row, tick_name)).collect()));
+        }
+        if runs.len() == 1 {
+            let run = runs.remove(0);
+            return self.drive_entry(RuntimeKernel::continuation_of(run));
+        }
+        let mut continuation = RuntimeKernel::continuation_of(self.run_of(Vec::new()));
+        continuation.children.extend(runs.into_iter().map(RuntimeKernel::continuation_of));
+        self.drive_entry(continuation)
+    }
+
+    /// The armed events (`clock/submit` `arm`) of `tick_name` that are due, each delivered as an ordinary dispatch of its
+    /// event to `trait_name` in the session that armed it; they left the table as they were taken, so each fires once.
+    fn start_armed_events(&self, trait_name: &str, tick_name: &str) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.ensure_trait_loaded(trait_name)?;
+        let mut runs: Vec<DispatchRun> = Vec::new();
+        for (session, event) in self.take_due_events(trait_name, tick_name) {
+            let _owner = match &session {
+                Some(session) => self.enter_session(session),
+                None => self.enter_program_session(),
+            };
+            runs.push(self.run_of_dispatch(trait_name, None, &event, Value::object(orbital_core_base::value::ValueMap::default()), None, None));
         }
         if runs.len() == 1 {
             let run = runs.remove(0);

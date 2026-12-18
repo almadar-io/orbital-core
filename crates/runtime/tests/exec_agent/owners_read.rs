@@ -542,6 +542,55 @@ fn proc_down_a_program_trait_monitor_hears_it() {
     assert_eq!((down["id"].clone(), down["reason"].clone()), (json!("Line#r9"), json!("ended")), "{down}");
 }
 
+fn unkeyed_probe_program() -> OrbitalSchema {
+    let sm = |transitions: Json| json!({ "states": [{ "name": "idle", "isInitial": true }], "transitions": transitions });
+    let monitor = |event: &str| json!({ "from": "idle", "to": "idle", "event": event, "effects": [["proc/submit", [{ "monitor": { "id": "Line#r9" } }], { "emit": { "success": "ANSWER", "failure": "ANSWER" } }]] });
+    from_json_value(&json!({ "name": "proc-unkeyed", "typeContractVersion": 1, "osGrants": proc_all_granted(), "orbitals": [{
+        "name": "Shop",
+        "entity": { "name": "Cart", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+        "traits": [
+            { "name": "Desk", "linkedEntity": "Cart",
+              "stateMachine": sm(json!([
+                  { "from": "idle", "to": "idle", "event": "SUBMIT", "effects": [["proc/submit", "@payload.cmds", { "emit": { "success": "DONE", "failure": "FAILED" } }]] },
+                  { "from": "idle", "to": "idle", "event": "DONE", "effects": [["set", "@entity.got", "@payload"]] },
+                  { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.got", "@payload"]] }])) },
+            { "name": "Line", "linkedEntity": "Cart", "stateMachine": sm(json!([])) },
+            { "name": "Probe", "linkedEntity": "Cart",
+              "stateMachine": sm(json!([monitor("MON"), { "from": "idle", "to": "idle", "event": "ANSWER", "effects": [["set", "@entity.answer", "@payload"]] }])) }
+        ],
+        "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Probe" }] },
+                  { "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Line" }] }] }] }))
+    .unwrap()
+}
+
+fn unkeyed_probe_kernel() -> Arc<RuntimeKernel> {
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+    kernel.register_schema(unkeyed_probe_program()).expect("the program registers");
+    kernel.attach_self();
+    kernel.serve_here();
+    submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }]));
+    kernel
+}
+
+#[test]
+fn proc_submit_a_monitor_from_an_unkeyed_traits_row_is_refused_as_invalid() {
+    let kernel = unkeyed_probe_kernel();
+    kernel.program_turn().dispatch("Probe", Some("p1"), "MON", Value::Null).expect("the probe row steps");
+    let answer = held(&kernel, "Probe", Some("p1"), "answer");
+    assert_eq!(answer["value"]["failed"], 0, "{answer}");
+    assert_eq!(answer["value"]["answers"][0]["failure"]["kind"], "invalid", "{answer}");
+    let message = answer["value"]["answers"][0]["failure"]["message"].as_str().unwrap_or_default().to_string();
+    assert!(message.contains("give the trait's $PROC_DOWN listen a key"), "{message}");
+}
+
+#[test]
+fn control_proc_submit_a_monitor_from_an_unkeyed_traits_singleton_still_registers() {
+    let kernel = unkeyed_probe_kernel();
+    kernel.program_turn().dispatch("Probe", None, "MON", Value::Null).expect("the probe steps");
+    let answer = held(&kernel, "Probe", None, "answer");
+    assert_eq!(answer["value"]["failed"], Json::Null, "{answer}");
+}
+
 #[test]
 fn proc_down_a_monitored_session_that_ends_notifies_with_ended() {
     let kernel = monitored_of(sentinel_program());

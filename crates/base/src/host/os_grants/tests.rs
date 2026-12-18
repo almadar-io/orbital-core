@@ -469,6 +469,26 @@ fn sched_submit_needs_what_its_literal_commands_name() {
     assert!(os_possible_uses(OsOp::SchedSubmit, &exprs(json!([[{ "park": { "id": "program" } }]]))).is_empty(), "control: a literal list");
 }
 
+#[test]
+fn clock_submit_needs_what_its_literal_commands_name() {
+    let list = json!([[
+        { "arm": { "key": "a", "at": 1, "trait": "T", "event": "E" } },
+        { "arm": { "key": "b", "at": 2, "trait": "T", "event": "E" } },
+        { "cancel": { "key": "a" } }
+    ]]);
+    assert_eq!(
+        call(OsOp::ClockSubmit, list),
+        Ok(vec![OsRequirement::Clock { kind: ClockKind::Arm }, OsRequirement::Clock { kind: ClockKind::Cancel }])
+    );
+    assert_eq!(call(OsOp::ClockSubmit, json!([[{ "frobnicate": {} }]])), Ok(Vec::new()), "control: an unknown key needs nothing");
+    assert_eq!(
+        os_possible_uses(OsOp::ClockSubmit, &exprs(json!(["@entity.commands"]))).len(),
+        2,
+        "a computed list may use every command"
+    );
+    assert!(os_possible_uses(OsOp::ClockSubmit, &exprs(json!([[{ "cancel": { "key": "a" } }]]))).is_empty(), "control: a literal list");
+}
+
 fn exprs(args: serde_json::Value) -> Vec<SExpression> {
     from_json_value(&args).expect("args")
 }
@@ -2277,6 +2297,7 @@ fn every_os_operation_reads_its_needs_from_the_operator_table_at_arguments_that_
                 | OsGrantNeed::Sys { .. }
                 | OsGrantNeed::Proc { .. }
                 | OsGrantNeed::Sched { .. }
+                | OsGrantNeed::Clock { .. }
                 | OsGrantNeed::Desktop { .. } => Vec::new(),
             };
             for at in positions {

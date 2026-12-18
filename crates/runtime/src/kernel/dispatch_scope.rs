@@ -955,6 +955,18 @@ impl ProcessRecords {
         }
     }
 
+    /// Every armed row of every process, copied out: its process, tick, row and due instant.
+    pub(super) fn armed_table(&self) -> Vec<(ProcessKey, TickKey, (String, String), f64)> {
+        let mut table = Vec::new();
+        for (key, session) in self.armed_index() {
+            let rows = self.read_at(session.key_ref(), |record| record.deadlines.rows.get(&key).map(|armed| armed.iter().map(|(row, at)| (row.clone(), *at)).collect::<Vec<_>>())).flatten();
+            for (row, at) in rows.into_iter().flatten() {
+                table.push((session.clone(), key.clone(), row, at));
+            }
+        }
+        table
+    }
+
     /// Records whom `row` of `trait_name` is armed for: the viewer `asker` the step that armed it worked for while any of
     /// its deadline ticks is still armed, and no one otherwise.
     pub(super) fn deadline_armed_for(&self, session: &SessionKey, trait_name: &str, row: (String, String), asker: Option<Arc<str>>) {

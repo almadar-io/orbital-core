@@ -1,0 +1,199 @@
+// EXEC-METAL-9 (P-092 Phase 8): the `clock/` family. `clock/next` and `clock/table` read the kernel's one clock; `clock/submit`
+// arms an event on the same deadline table the declared deadline ticks use (EXEC-TICK-9) and cancels it, with no timer of its own.
+
+use orbital_core_base::effect_types::RuntimeEnvironment;
+use orbital_core_base::json_value::from_json_value;
+use orbital_core_base::schema::types::OrbitalSchema;
+use orbital_core_base::value::Value;
+use orbital_core_runtime::config::KernelConfig;
+use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
+use orbital_core_runtime::kernel::{RuntimeKernel, TurnSteps};
+use orbital_core_runtime::tick_clock::Calendar;
+use serde_json::{json, Value as Json};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+const START: u64 = 1_000_000;
+
+fn clock_program(grants: Json) -> OrbitalSchema {
+    let sm = |transitions: Json| json!({ "states": [{ "name": "idle", "isInitial": true }], "transitions": transitions });
+    let read = |event: &str, op: &str| json!({ "from": "idle", "to": "idle", "event": event, "effects": [["set", "@entity.got", [op]]] });
+    from_json_value(&json!({ "name": "clock-read", "typeContractVersion": 1, "osGrants": grants, "orbitals": [{
+        "name": "Shop",
+        "entity": { "name": "Cart", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "hits", "type": "number", "default": 0 }] },
+        "traits": [
+            { "name": "View", "linkedEntity": "Cart",
+              "stateMachine": sm(json!([{ "from": "idle", "to": "idle", "event": "NOTE", "effects": [["set", "@entity.noted", true]] }])) },
+            { "name": "Desk", "linkedEntity": "Cart",
+              "stateMachine": sm(json!([
+                  read("NEXT", "clock/next"),
+                  read("TABLE", "clock/table"),
+                  { "from": "idle", "to": "idle", "event": "SUBMIT", "effects": [["clock/submit", "@payload.cmds", { "emit": { "success": "DONE", "failure": "FAILED" } }]] },
+                  { "from": "idle", "to": "idle", "event": "DONE", "effects": [["set", "@entity.got", "@payload"]] },
+                  { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.got", "@payload"]] }])) },
+            { "name": "Sink", "linkedEntity": "Cart",
+              "stateMachine": sm(json!([{ "from": "idle", "to": "idle", "event": "WORK", "effects": [["set", "@entity.hits", ["+", "@entity.hits", 1]]] }])) },
+            { "name": "Beat", "linkedEntity": "Cart",
+              "stateMachine": sm(json!([])),
+              "ticks": [{ "name": "pulse", "interval": 1000, "runsInBackground": true, "effects": [["log", "tick"]] }] }
+        ],
+        "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] },
+                  { "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Sink" }, { "ref": "Beat" }] }] }] }))
+    .unwrap()
+}
+
+fn clock_kernel(grants: Json) -> (Arc<RuntimeKernel>, Arc<AtomicU64>) {
+    let now = Arc::new(AtomicU64::new(START));
+    let seen = Arc::clone(&now);
+    let config = KernelConfig { clock: Some(Arc::new(move || seen.load(Ordering::SeqCst) as f64)), ..KernelConfig::default() };
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, config);
+    kernel.register_schema(clock_program(grants)).expect("the program registers");
+    kernel.attach_self();
+    kernel.serve_here();
+    (kernel, now)
+}
+
+fn read_granted() -> Json {
+    json!({ "clock": [{ "target": "introspect", "kinds": ["read"] }] })
+}
+
+fn all_granted() -> Json {
+    json!({ "clock": [{ "target": "introspect", "kinds": ["read"] }, { "target": "deadline", "kinds": ["arm", "cancel"] }] })
+}
+
+fn held(kernel: &RuntimeKernel) -> Json {
+    serde_json::to_value(&kernel.program_turn().snapshot_trait("Desk", None).entity).unwrap()["got"].clone()
+}
+
+fn read(kernel: &RuntimeKernel, event: &str) -> Json {
+    kernel.program_turn().dispatch("Desk", None, event, Value::Null).expect("the read runs");
+    held(kernel)
+}
+
+fn submit(kernel: &RuntimeKernel, cmds: Json) -> Json {
+    kernel.program_turn().dispatch("Desk", None, "SUBMIT", from_json_value::<Value>(&json!({ "cmds": cmds })).unwrap()).expect("the submit runs");
+    held(kernel)
+}
+
+fn answers(got: &Json) -> Vec<Json> {
+    got["value"]["answers"].as_array().unwrap_or_else(|| panic!("a submit answered: {got}")).clone()
+}
+
+fn failure_kind(got: &Json, at: usize) -> Json {
+    answers(got)[at]["failure"]["kind"].clone()
+}
+
+fn arm(key: &str, at: u64) -> Json {
+    json!({ "arm": { "key": key, "at": at, "trait": "Sink", "event": "WORK" } })
+}
+
+fn keys(table: &Json) -> Vec<String> {
+    table.as_array().unwrap_or_else(|| panic!("a list: {table}")).iter().map(|row| row["key"].as_str().unwrap().to_string()).collect()
+}
+
+fn noon() -> Calendar {
+    Calendar::at(43_200_000)
+}
+
+fn hits(kernel: &RuntimeKernel) -> Json {
+    serde_json::to_value(&kernel.program_turn().snapshot_trait("Sink", None).entity).unwrap()["hits"].clone()
+}
+
+#[test]
+fn clock_table_lists_the_declared_interval_tick() {
+    let (kernel, _) = clock_kernel(read_granted());
+    let table = read(&kernel, "TABLE");
+    let rows = table.as_array().unwrap_or_else(|| panic!("a list: {table}"));
+    let beat = rows.iter().find(|row| row["key"] == "Beat.pulse").unwrap_or_else(|| panic!("the interval tick is a row: {table}"));
+    assert_eq!((beat["trait"].clone(), beat["kind"].clone()), (json!("Beat"), json!("interval")));
+    assert!(beat["at"].as_u64().is_some_and(|at| at >= START), "{beat}");
+    assert_eq!(read(&kernel, "NEXT")["key"], "Beat.pulse", "with nothing else armed the next wake is the tick's");
+}
+
+#[test]
+fn clock_arm_adds_a_row_and_next_moves_to_it() {
+    let (kernel, _) = clock_kernel(all_granted());
+    let armed = submit(&kernel, json!([arm("nudge", START + 100)]));
+    assert_eq!(armed["value"]["failed"], Json::Null, "{armed}");
+    let table = read(&kernel, "TABLE");
+    assert!(keys(&table).contains(&"nudge".to_string()), "{table}");
+    let row = table.as_array().unwrap().iter().find(|row| row["key"] == "nudge").unwrap();
+    assert_eq!((row["at"].clone(), row["trait"].clone(), row["kind"].clone()), (json!(START + 100), json!("Sink"), json!("deadline")));
+    let next = read(&kernel, "NEXT");
+    let earliest = table.as_array().unwrap().iter().min_by_key(|row| row["at"].as_u64().unwrap_or(u64::MAX)).unwrap();
+    assert_eq!((next["at"].clone(), next["key"].clone()), (earliest["at"].clone(), earliest["key"].clone()), "the host is told the earliest instant of the one table, armed rows included: {next}");
+}
+
+#[test]
+fn clock_cancel_removes_the_row_and_next_moves_on() {
+    let (kernel, _) = clock_kernel(all_granted());
+    submit(&kernel, json!([arm("nudge", START + 100)]));
+    let cancelled = submit(&kernel, json!([{ "cancel": { "key": "nudge" } }]));
+    assert_eq!(cancelled["value"]["failed"], Json::Null, "{cancelled}");
+    assert!(!keys(&read(&kernel, "TABLE")).contains(&"nudge".to_string()));
+    assert_eq!(read(&kernel, "NEXT")["key"], "Beat.pulse");
+}
+
+#[test]
+fn control_cancel_of_an_absent_key_is_not_found() {
+    let (kernel, _) = clock_kernel(all_granted());
+    let got = submit(&kernel, json!([{ "cancel": { "key": "never" } }, { "cancel": { "key": "later" } }]));
+    assert_eq!(failure_kind(&got, 0), "not-found", "{got}");
+    assert_eq!(answers(&got)[1], "skipped", "a failing command stops the list: {got}");
+    assert_eq!(got["value"]["failed"], 0);
+}
+
+#[test]
+fn control_arm_for_a_trait_the_program_lacks_is_not_found() {
+    let (kernel, _) = clock_kernel(all_granted());
+    let got = submit(&kernel, json!([{ "arm": { "key": "k", "at": START + 1, "trait": "Nobody", "event": "WORK" } }]));
+    assert_eq!(failure_kind(&got, 0), "not-found", "{got}");
+}
+
+#[test]
+fn clock_submit_of_n_commands_is_n_singles() {
+    let list = json!([arm("a", START + 100), arm("b", START + 200), { "cancel": { "key": "a" } }]);
+    let (together, _) = clock_kernel(all_granted());
+    submit(&together, list.clone());
+    let (apart, _) = clock_kernel(all_granted());
+    for command in list.as_array().unwrap() {
+        submit(&apart, json!([command]));
+    }
+    let (one, other) = (read(&together, "TABLE"), read(&apart, "TABLE"));
+    assert_eq!(one, other);
+    assert!(keys(&one).contains(&"b".to_string()) && !keys(&one).contains(&"a".to_string()), "{one}");
+}
+
+#[test]
+fn control_clock_acts_without_the_deadline_grant_are_denied_and_reads_without_the_read_grant() {
+    let (kernel, _) = clock_kernel(read_granted());
+    let got = submit(&kernel, json!([arm("nudge", START + 100)]));
+    assert_eq!(failure_kind(&got, 0), "denied", "{got}");
+    let (kernel, _) = clock_kernel(json!({ "kernel": [{ "target": "introspect", "kinds": ["read"] }] }));
+    for (event, op) in [("NEXT", "clock/next"), ("TABLE", "clock/table")] {
+        let outcomes = kernel.program_turn().dispatch("Desk", None, event, Value::Null).unwrap();
+        let failure = format!("{:?}", outcomes.iter().find_map(|(_, hop)| hop.failure.clone()));
+        assert!(failure.contains(&format!("{op}: denied")), "{failure}");
+    }
+}
+
+#[test]
+fn a_due_armed_row_delivers_its_event_exactly_once_and_the_next_wake_moves_on() {
+    let (kernel, now) = clock_kernel(all_granted());
+    submit(&kernel, json!([arm("nudge", START + 100)]));
+    assert!(kernel.next_deadline_in_ms().is_some_and(|wait| wait <= 100), "the host is told the armed instant as it is told any deadline's");
+    assert!(kernel.due_deadline_ticks().is_empty(), "control: not due before its instant");
+    now.store(START + 100, Ordering::SeqCst);
+    let due = kernel.due_deadline_ticks();
+    assert_eq!(due.len(), 1, "{due:?}");
+    for (trait_name, tick) in due {
+        let (_, outcomes) = kernel.fire_due_tick(trait_name.as_str(), tick.as_str(), None);
+        outcomes.expect("the firing was waited for").expect("the event dispatch ran");
+    }
+    assert_eq!(hits(&kernel), 1, "the event reached its trait once");
+    assert!(kernel.due_deadline_ticks().is_empty(), "the row left the table as it fired");
+    assert!(kernel.due_ticks_at(0, noon).iter().all(|(_, tick)| !tick.as_str().starts_with("$armed:")), "and nothing fires it again");
+    assert_eq!(hits(&kernel), 1, "exactly once");
+    assert!(kernel.next_deadline_in_ms().is_none(), "the next wake moved on: no deadline remains");
+    assert_eq!(read(&kernel, "NEXT")["key"], "Beat.pulse");
+}

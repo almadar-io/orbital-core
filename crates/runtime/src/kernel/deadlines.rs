@@ -8,6 +8,24 @@ use super::resumable::DispatchOutcomes;
 /// An armed row: the session that owns it (`None` for the program session), its state entity and its entity id.
 pub(super) type ArmedRow = (Option<Arc<str>>, String, String);
 
+/// The tick name an armed event (`clock/submit` `arm`) holds in the deadline table: `$armed:<key>`, its row the event.
+const ARMED_PREFIX: &str = "$armed:";
+const ARMED_ROW: &str = "$armed";
+
+/// The key an armed event's tick name carries; `None` for a declared tick.
+pub(super) fn armed_key(tick: &str) -> Option<&str> {
+    tick.strip_prefix(ARMED_PREFIX)
+}
+
+/// One row of the kernel's clock table (`clock/table`): what is armed, when, for which trait.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ClockRow {
+    pub key: String,
+    pub at: f64,
+    pub trait_name: String,
+    pub kind: &'static str,
+}
+
 /// The program's one clock (P-058 step 11 W7b): the declared interval and cron ticks' phases, beside the armed deadline
 /// rows each process's record holds, and how many times a deadline tick's `at` failed to evaluate.
 pub(crate) struct Deadlines {
@@ -271,6 +289,85 @@ impl RuntimeKernel {
 }
 
 impl RuntimeKernel {
+    /// Whether `tick` names an armed event and no declared tick.
+    pub fn is_armed_tick(&self, tick: &str) -> bool {
+        armed_key(tick).is_some()
+    }
+
+    /// Arm `event` for `trait_name` at the epoch instant `at` under `key`, held by the process of `session` (`None`: the
+    /// program's): the one deadline table fires it, so the host is told its instant as any deadline's. A key armed again
+    /// moves; answers whether it replaced one.
+    pub(crate) fn arm_event(&self, session: Option<&str>, key: &str, trait_name: &str, event: &str, at: f64) -> Result<bool, String> {
+        let table = table_key(session).ok_or_else(|| "the session id is reserved".to_string())?;
+        let replaced = self.cancel_event(key);
+        self.records.rearm_deadline(&table, trait_name, &format!("{ARMED_PREFIX}{key}"), (ARMED_ROW.to_string(), format!("{ARMED_ROW}:{event}")), Some(at));
+        self.wake_moved();
+        Ok(replaced)
+    }
+
+    /// Take `key`'s armed event off the table; answers whether one was armed.
+    pub(crate) fn cancel_event(&self, key: &str) -> bool {
+        let tick = format!("{ARMED_PREFIX}{key}");
+        let mut cancelled = false;
+        for (process, (trait_name, name), row, _) in self.records.armed_table() {
+            if name.as_str() != tick {
+                continue;
+            }
+            if let Some(session) = process.session() {
+                self.records.rearm_deadline(&session, trait_name.as_str(), &tick, row, None);
+                cancelled = true;
+            }
+        }
+        if cancelled {
+            self.wake_moved();
+        }
+        cancelled
+    }
+
+    /// Take the armed events of `tick` whose instant has come off the table as it fires, each with the session that holds
+    /// it: an event fires once, and its key is free to arm again at the same instant.
+    pub(super) fn take_due_events(&self, trait_name: &str, tick: &str) -> Vec<(Option<Arc<str>>, String)> {
+        let mut events = Vec::new();
+        for (session, state_entity, entity_id) in self.take_due_rows(trait_name, tick) {
+            if let Some(table) = table_key(session.as_deref()) {
+                self.records.rearm_deadline(&table, trait_name, tick, (state_entity, entity_id.clone()), None);
+            }
+            if let Some(event) = entity_id.strip_prefix(&format!("{ARMED_ROW}:")) {
+                events.push((session, event.to_string()));
+            }
+        }
+        events
+    }
+
+    /// The monotonic `now` the clock's interval phases are read at: this host's own, where the kernel keeps one.
+    fn clock_monotonic_ms(&self) -> u64 {
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        return self.monotonic_ms();
+        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+        0
+    }
+
+    /// Everything the clock will fire, by instant (`clock/table`): the declared interval and cron ticks (`interval`,
+    /// `cron`), each armed row of a declared deadline tick (`tick`) and each armed event (`deadline`).
+    pub(crate) fn clock_rows(&self) -> Vec<ClockRow> {
+        let now = self.clock_now();
+        let mut rows: Vec<ClockRow> = Vec::new();
+        for (trait_name, tick, kind, in_ms) in self.deadlines.clock.lock().rows(self.clock_monotonic_ms()) {
+            rows.push(ClockRow { key: format!("{trait_name}.{tick}"), at: now + in_ms as f64, trait_name, kind });
+        }
+        if !self.tick_paused() {
+            for (_, (trait_name, tick), (state_entity, entity_id), at) in self.records.armed_table() {
+                let (key, kind) = match armed_key(tick.as_str()) {
+                    Some(key) => (key.to_string(), "deadline"),
+                    None if self.tick_runs(trait_name.as_str(), tick.as_str()) && !self.due_tick_held(trait_name.as_str(), tick.as_str()) => (format!("{}.{}:{state_entity}:{entity_id}", trait_name.as_str(), tick.as_str()), "tick"),
+                    None => continue,
+                };
+                rows.push(ClockRow { key, at, trait_name: trait_name.to_string(), kind });
+            }
+        }
+        rows.sort_by(|a, b| a.at.total_cmp(&b.at).then_with(|| a.key.cmp(&b.key)));
+        rows
+    }
 
     pub(super) fn fired_rows(&self) -> usize {
         self.records.fired_rows()

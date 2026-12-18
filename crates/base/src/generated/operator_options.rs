@@ -262,6 +262,97 @@ impl BehaviorSourceOptions {
     }
 }
 
+/// The `arm` command of `clock/submit`'s list (operand 1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClockSubmitArm {
+    pub key: String,
+    pub at: f64,
+    pub r#trait: String,
+    pub event: String,
+    pub guest: Option<String>,
+}
+
+impl ClockSubmitArm {
+    pub const OPERATOR: &'static str = "clock/submit";
+    pub const FIELDS: &'static [&'static str] = &["key", "at", "trait", "event", "guest"];
+
+    pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
+        let empty = ValueMap::default();
+        let fields = match value {
+            None | Some(Value::Null) => &empty,
+            Some(value) => value.as_object().ok_or(OptionError::NotRecord { operator: Self::OPERATOR, param: "arm" })?,
+        };
+        if let Some(key) = fields.keys().find(|key| !Self::FIELDS.contains(&key.as_str())) {
+            return Err(OptionError::Unknown { operator: Self::OPERATOR, field: key.as_str().to_string() });
+        }
+        let key = match fields.get("key") {
+            None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "key", expected: "text" }),
+            Some(v) => v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "key", expected: "text" })?,
+        };
+        let at = match fields.get("at") {
+            None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "at", expected: "a number" }),
+            Some(v) => v.as_number().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "at", expected: "a number" })?,
+        };
+        let trait_ = match fields.get("trait") {
+            None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "trait", expected: "text" }),
+            Some(v) => v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "trait", expected: "text" })?,
+        };
+        let event = match fields.get("event") {
+            None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "event", expected: "text" }),
+            Some(v) => v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "event", expected: "text" })?,
+        };
+        let guest = match fields.get("guest") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "guest", expected: "text" })?),
+        };
+        Ok(Self { key, at, r#trait: trait_, event, guest })
+    }
+
+    /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
+    pub fn field_names(&self) -> &'static [&'static str] {
+        let Self { key: _, at: _, r#trait: _, event: _, guest: _ } = self;
+        Self::FIELDS
+    }
+}
+
+/// The `cancel` command of `clock/submit`'s list (operand 1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClockSubmitCancel {
+    pub key: String,
+    pub guest: Option<String>,
+}
+
+impl ClockSubmitCancel {
+    pub const OPERATOR: &'static str = "clock/submit";
+    pub const FIELDS: &'static [&'static str] = &["key", "guest"];
+
+    pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
+        let empty = ValueMap::default();
+        let fields = match value {
+            None | Some(Value::Null) => &empty,
+            Some(value) => value.as_object().ok_or(OptionError::NotRecord { operator: Self::OPERATOR, param: "cancel" })?,
+        };
+        if let Some(key) = fields.keys().find(|key| !Self::FIELDS.contains(&key.as_str())) {
+            return Err(OptionError::Unknown { operator: Self::OPERATOR, field: key.as_str().to_string() });
+        }
+        let key = match fields.get("key") {
+            None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "key", expected: "text" }),
+            Some(v) => v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "key", expected: "text" })?,
+        };
+        let guest = match fields.get("guest") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "guest", expected: "text" })?),
+        };
+        Ok(Self { key, guest })
+    }
+
+    /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
+    pub fn field_names(&self) -> &'static [&'static str] {
+        let Self { key: _, guest: _ } = self;
+        Self::FIELDS
+    }
+}
+
 /// The `request` record of `kernel/guards` (operand 2).
 #[derive(Debug, Clone, PartialEq)]
 pub struct KernelGuardsRequest {
