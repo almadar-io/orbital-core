@@ -151,14 +151,17 @@ impl HereQueue {
             #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
             if let Some(schedule) = state.following.clone() {
                 if let Some(next) = schedule.expected_front() {
-                    if let Some(Queued { item: run, .. }) = state.ready.take_where(|run| run.process() == next) {
-                        schedule.expected_pop();
-                        state = self.run_locked(state, run).0;
-                        continue;
+                    let others = |state: &Queue| state.running.iter().chain(&state.holding).any(|thread| *thread != me);
+                    if !others(&state) {
+                        if let Some(Queued { item: run, .. }) = state.ready.take_where(|run| run.process() == next) {
+                            schedule.expected_pop();
+                            state = self.run_locked(state, run).0;
+                            continue;
+                        }
                     }
                     let (next_state, waited) = self.turn_ended.wait_timeout(state, std::time::Duration::from_secs(30)).unwrap_or_else(|poisoned| poisoned.into_inner());
                     state = next_state;
-                    if waited.timed_out() {
+                    if waited.timed_out() && !others(&state) {
                         return Drained::Idle;
                     }
                     continue;

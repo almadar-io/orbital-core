@@ -36,6 +36,9 @@ struct Points {
     /// The processes a followed recording runs next, in order: while any remain, a pick passes only the runnable of the first.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     expected: std::collections::VecDeque<String>,
+    /// A calling-thread queue picks by `expected` itself ([`HereQueue::follow`]): the one-slot gate then leaves it alone, so one pick pops one entry.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    here_picks: bool,
 }
 
 pub use super::process::RecordedEntry;
@@ -207,7 +210,7 @@ impl Schedule {
         let mut points = self.points.lock().unwrap_or_else(PoisonError::into_inner);
         let passes = |label: &String| point.strip_prefix(label.as_str()).is_some_and(|rest| rest.starts_with(':')) || (label == "program" && point == "pick:program");
         let allowed = points.allowed.iter().position(|p| *p == point);
-        if let Some(next) = points.expected.front() {
+        if let Some(next) = points.expected.front().filter(|_| !points.here_picks) {
             if *next == held.process() {
                 points.expected.pop_front();
                 let released = Self::next_held(&mut points);
@@ -334,6 +337,7 @@ impl RuntimeKernel {
     pub fn follow_schedule(&self, schedule: Arc<Schedule>, label: &str) {
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         if let Some(runner) = self.here_runner.read().as_ref() {
+            schedule.points.lock().unwrap_or_else(PoisonError::into_inner).here_picks = true;
             runner.queue().follow(schedule.clone());
         }
         *self.schedule.write() = Some((schedule, label.to_string()));
