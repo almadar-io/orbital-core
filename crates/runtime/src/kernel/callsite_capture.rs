@@ -88,11 +88,18 @@ pub(crate) struct TraitScan {
     pub(crate) refs: Names,
     /// [`references_callsite_payload`].
     pub(crate) callsite_payload: bool,
+    /// Each `tree/fold` declaration text the whole trait writes.
+    pub(crate) folds: Vec<String>,
 }
+
+const FOLD_HEAD: &str = "tree/fold";
+const FOLD_WIDTH: usize = 5;
+const FOLD_TEXT_AT: usize = 4;
 
 pub(crate) fn scan(def: &TraitDefinition) -> TraitScan {
     let mut refs = Names::new();
     let mut callsite_payload = false;
+    let mut folds = Vec::new();
     let mut visit = |text: &str| {
         if let Some(rest) = text.strip_prefix(TRAIT_BINDING_PREFIX) {
             let name = rest.split('.').next().unwrap_or_default();
@@ -102,14 +109,35 @@ pub(crate) fn scan(def: &TraitDefinition) -> TraitScan {
         }
         callsite_payload |= text.starts_with(CALLSITE_PAYLOAD_PREFIX);
     };
-    serde_walk::once(|| {
-        if let Some(config) = &def.config {
-            serde_walk::strings(config, &mut visit);
+    let mut found = |items: &[Option<&str>]| {
+        if let Some(text) = items[FOLD_TEXT_AT] {
+            folds.push(text.to_string());
         }
-        serde_walk::strings(&def.state_machine, &mut visit);
+    };
+    let TraitDefinition {
+        name: _, id: _, entity_rebindable: _, entity_contract, effect_row, description: _, linked_entity: _, linked_entity_id: _,
+        entity_ref_ids: _, trait_embed_ids: _, emits, listens, dropped_listens, state_machine, ticks, config, data_entities,
+        dispatch: _, source_behavior, source_declaration, source_entity_definition, type_params, type_args: _,
+    } = def;
+    serde_walk::once(|| {
+        if let Some(config) = config {
+            serde_walk::strings_and_calls(config, &mut visit, FOLD_HEAD, FOLD_WIDTH, &mut found);
+        }
+        serde_walk::strings_and_calls(state_machine, &mut visit, FOLD_HEAD, FOLD_WIDTH, &mut found);
+        serde_walk::calls(entity_contract, FOLD_HEAD, FOLD_WIDTH, &mut found);
+        serde_walk::calls(effect_row, FOLD_HEAD, FOLD_WIDTH, &mut found);
+        serde_walk::calls(emits, FOLD_HEAD, FOLD_WIDTH, &mut found);
+        serde_walk::calls(listens, FOLD_HEAD, FOLD_WIDTH, &mut found);
+        serde_walk::calls(dropped_listens, FOLD_HEAD, FOLD_WIDTH, &mut found);
+        serde_walk::calls(ticks, FOLD_HEAD, FOLD_WIDTH, &mut found);
+        serde_walk::calls(data_entities, FOLD_HEAD, FOLD_WIDTH, &mut found);
+        serde_walk::calls(source_behavior, FOLD_HEAD, FOLD_WIDTH, &mut found);
+        serde_walk::calls(source_declaration, FOLD_HEAD, FOLD_WIDTH, &mut found);
+        serde_walk::calls(source_entity_definition, FOLD_HEAD, FOLD_WIDTH, &mut found);
+        serde_walk::calls(type_params, FOLD_HEAD, FOLD_WIDTH, &mut found);
     });
     refs.retain(|name| name != &def.name);
-    TraitScan { refs, callsite_payload }
+    TraitScan { refs, callsite_payload, folds }
 }
 
 /// The states `def` shows `child` in: the target of each transition whose effects embed it (`@trait.<child>`, or
@@ -378,5 +406,21 @@ mod tests {
         );
         assert_eq!(repaint_lifecycle_event(&reloads, "a"), None);
         assert_eq!(repaint_lifecycle_event(&child(true), "elsewhere"), None);
+    }
+
+    #[test]
+    fn the_scan_collects_a_fold_from_every_part_of_a_trait_and_none_from_a_trait_without() {
+        let fold = |text: &str| json!(["tree/fold", "items", "acc", "item", text]);
+        let d = def(json!({
+            "name": "Folder",
+            "config": { "f": { "type": "string", "default": fold("config-fold") } },
+            "ticks": [{ "name": "t", "interval": 1000, "effects": [fold("tick-fold")] }],
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [["set", "@entity.x", fold("effect-fold")]] }] }
+        }));
+        let mut folds = scan(&d).folds;
+        folds.sort();
+        assert_eq!(folds, ["config-fold", "effect-fold", "tick-fold"]);
+        assert!(scan(&host()).folds.is_empty());
     }
 }

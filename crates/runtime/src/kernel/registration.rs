@@ -317,7 +317,6 @@ impl RuntimeKernel {
                 }
             }
         }
-        register_fold_definitions(&mut next.fold_definitions, &schema)?;
         let expected: Vec<&orbital_core_base::schema::ExpectDeclaration> = schema
             .orbitals
             .iter()
@@ -371,6 +370,7 @@ impl RuntimeKernel {
             ));
             Self::register_stub_listeners(next, &schema.name, Some(&orbital.name));
         }
+        register_fold_definitions(&mut next.fold_definitions, &schema, &scanned)?;
         super::lazy::require_stub_listeners_placed(next, &schema.name)?;
         landed.schemas.push(schema_name.clone());
         let nav_items = app_nav_items(&schema);
@@ -1053,8 +1053,9 @@ mod re_registration_tests {
 fn register_fold_definitions(
     table: &mut Arc<std::collections::HashMap<String, Arc<orbital_core_base::schema::types::FieldDefinition>>>,
     schema: &OrbitalSchema,
+    scanned: &HashMap<*const TraitDefinition, (Arc<TraitDefinition>, super::callsite_capture::TraitScan)>,
 ) -> Result<(), KernelError> {
-    let mut found: Vec<String> = Vec::new();
+    let mut found: Vec<String> = scanned.values().flat_map(|(_, scan)| scan.folds.iter().cloned()).collect();
     let mut collect = |items: &[Option<&str>]| {
         if let Some(text) = items[4] {
             found.push(text.to_string());
@@ -1090,7 +1091,7 @@ fn register_fold_definitions(
         fold_in!(types);
         for trait_ref in traits {
             match trait_ref {
-                TraitReference::Inline(def) if !walked.insert(Arc::as_ptr(def)) => {}
+                TraitReference::Inline(def) if scanned.contains_key(&Arc::as_ptr(def)) || !walked.insert(Arc::as_ptr(def)) => {}
                 other => fold_in!(other),
             }
         }

@@ -53,6 +53,17 @@ pub fn strings<T: Serialize + ?Sized>(value: &T, visit: &mut dyn FnMut(&str)) {
 /// Every list `value` writes whose first item is the string `head`, as the strings at its first `width` positions
 /// (`None` where the item is not a string), in the order the lists close.
 pub fn calls<T: Serialize + ?Sized>(value: &T, head: &str, width: usize, found: &mut dyn FnMut(&[Option<&str>])) {
+    strings_and_calls(value, &mut |_| {}, head, width, found);
+}
+
+/// [`strings`] and [`calls`] in one pass over `value`.
+pub fn strings_and_calls<T: Serialize + ?Sized>(
+    value: &T,
+    visit: &mut dyn FnMut(&str),
+    head: &str,
+    width: usize,
+    found: &mut dyn FnMut(&[Option<&str>]),
+) {
     struct Open {
         hit: bool,
         items: Vec<Option<String>>,
@@ -66,8 +77,9 @@ pub fn calls<T: Serialize + ?Sized>(value: &T, head: &str, width: usize, found: 
                 found(&items);
             }
         }
-        Step::Str { at: Some(at), text } => {
-            if let Some(open) = stack.last_mut() {
+        Step::Str { at, text } => {
+            visit(text);
+            if let (Some(at), Some(open)) = (at, stack.last_mut()) {
                 if at == 0 {
                     open.hit = text == head;
                 }
@@ -77,7 +89,7 @@ pub fn calls<T: Serialize + ?Sized>(value: &T, head: &str, width: usize, found: 
                 }
             }
         }
-        Step::Str { at: None, .. } | Step::Key(_) => {}
+        Step::Key(_) => {}
     });
 }
 
@@ -430,5 +442,20 @@ mod tests {
         let mut found = Vec::new();
         calls(&value, "i18n/t", 2, &mut |items| found.push(items.iter().map(|i| i.map(str::to_string)).collect::<Vec<_>>()));
         assert_eq!(found, vec![vec![Some("i18n/t".to_string()), Some("home:title".to_string())], vec![Some("i18n/t".to_string()), None]]);
+    }
+
+    #[test]
+    fn strings_and_calls_yields_what_strings_and_calls_yield() {
+        let value = json!(["do", ["tree/fold", "a", "b"], { "k": ["tree/fold", "c"] }, ["other", "x"]]);
+        let (mut both_strings, mut both_calls) = (Vec::new(), Vec::new());
+        strings_and_calls(&value, &mut |s| both_strings.push(s.to_string()), "tree/fold", 3, &mut |items| {
+            both_calls.push(items.iter().map(|i| i.map(str::to_string)).collect::<Vec<_>>())
+        });
+        let (mut only_strings, mut only_calls) = (Vec::new(), Vec::new());
+        strings(&value, &mut |s| only_strings.push(s.to_string()));
+        calls(&value, "tree/fold", 3, &mut |items| only_calls.push(items.iter().map(|i| i.map(str::to_string)).collect::<Vec<_>>()));
+        assert_eq!(both_strings, only_strings);
+        assert_eq!(both_calls, only_calls);
+        assert_eq!(both_calls.len(), 2);
     }
 }

@@ -792,14 +792,17 @@ impl<'de> serde::de::Visitor<'de> for ValueVisitor {
     }
 
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        nested(|| {
         let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(4096));
         while let Some(item) = seq.next_element::<Value>()? {
             items.push(item);
         }
         Ok(crate::intern::value_list(items))
+        })
     }
 
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        nested(|| {
         let mut object = ValueMap::with_capacity_and_hasher(map.size_hint().unwrap_or(0).min(4096), Default::default());
         let Some(first) = map.next_key::<String>()? else {
             return Ok(crate::intern::value_record(object));
@@ -836,7 +839,61 @@ impl<'de> serde::de::Visitor<'de> for ValueVisitor {
             object.insert(crate::intern::shared_owned(named(key)), value);
         }
         Ok(crate::intern::value_record(object))
+        })
     }
+}
+
+thread_local! {
+    static NESTING: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static REFUSED_TOO_DEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct NestingGuard;
+
+impl Drop for NestingGuard {
+    fn drop(&mut self) {
+        NESTING.with(|n| n.set(n.get().map(|d| d.saturating_sub(1))));
+    }
+}
+
+/// One array or object level of a `Value` read inside [`counting_nesting`]: counts the depth against `MAX_JSON_DEPTH`
+/// and grows the stack (std). Any other read runs as it is.
+fn nested<R, E: serde::de::Error>(run: impl FnOnce() -> Result<R, E>) -> Result<R, E> {
+    let Some(depth) = NESTING.with(|n| {
+        let depth = n.get()?.checked_add(1)?;
+        n.set(Some(depth));
+        Some(depth)
+    }) else {
+        return run();
+    };
+    let _guard = NestingGuard;
+    if depth > crate::json_value::MAX_JSON_DEPTH {
+        REFUSED_TOO_DEEP.with(|r| r.set(true));
+        return Err(E::custom(crate::json_value::DeepJsonError::TooDeep { limit: crate::json_value::MAX_JSON_DEPTH }));
+    }
+    #[cfg(feature = "std")]
+    {
+        stacker::maybe_grow(128 * 1024, 2 << 20, run)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        run()
+    }
+}
+
+/// Runs a `Value` read with a fresh depth count; reports whether the read was refused for its nesting.
+pub(crate) fn counting_nesting<R>(run: impl FnOnce() -> R) -> (R, bool) {
+    struct Restore(Option<usize>, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NESTING.with(|n| n.set(self.0));
+            REFUSED_TOO_DEEP.with(|r| r.set(self.1));
+        }
+    }
+    let _restore = Restore(NESTING.with(|n| n.replace(Some(0))), REFUSED_TOO_DEEP.with(|r| r.replace(false)));
+    let out = run();
+    let refused = REFUSED_TOO_DEEP.with(|r| r.get());
+    (out, refused)
 }
 
 /// The segments of a value path: `.` separates them, `\.` is a literal dot and `\\` a literal backslash inside a

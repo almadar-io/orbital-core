@@ -511,7 +511,7 @@ pub fn program_from_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result
         return from_json_slice(bytes);
     }
     crate::intern::scope(|| {
-        let value: Value = crate::def_refs::reading_program(|| from_json_slice(bytes))?;
+        let value: Value = crate::def_refs::reading_program(|| from_json_slice_value(bytes))?;
         crate::value_deserialize::from_value(&value)
     })
 }
@@ -523,6 +523,22 @@ pub fn from_json_slice<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T
         DeepJsonError::Json(e) => e,
         too_deep => <serde_json::Error as serde::de::Error>::custom(too_deep),
     })
+}
+
+/// [`from_json_slice`] for a [`Value`]: the depth bound and the stack growth happen inside the read (`value::nested`),
+/// with no pre-scan of the text.
+pub fn from_json_slice_value(bytes: &[u8]) -> Result<Value, serde_json::Error> {
+    let (read, too_deep) = crate::value::counting_nesting(|| {
+        let mut de = serde_json::Deserializer::from_slice(bytes);
+        de.disable_recursion_limit();
+        let value = <Value as serde::Deserialize>::deserialize(&mut de)?;
+        de.end()?;
+        Ok(value)
+    });
+    match (read, too_deep) {
+        (_, true) => Err(<serde_json::Error as serde::de::Error>::custom(DeepJsonError::TooDeep { limit: MAX_JSON_DEPTH })),
+        (read, false) => read,
+    }
 }
 
 /// [`from_json_slice`] over text.
@@ -585,6 +601,40 @@ mod deep_json_tests {
         assert!(matches!(err, DeepJsonError::TooDeep { limit: MAX_JSON_DEPTH }));
         let text = parse_deep_json::<serde_json::Value>(&nested(MAX_JSON_DEPTH + 1), "values").unwrap_err();
         assert_eq!(text, "parse values: nesting exceeds 8192 levels");
+    }
+
+    #[test]
+    fn value_read_at_the_bound_equals_the_generic_path() {
+        stacker::grow(256 << 20, || {
+            let text = nested(MAX_JSON_DEPTH);
+            let fast = from_json_slice_value(text.as_bytes()).unwrap();
+            let generic: Value = from_json_slice(text.as_bytes()).unwrap();
+            assert!(fast == generic);
+            std::mem::forget((fast, generic));
+        });
+    }
+
+    #[test]
+    fn value_read_one_past_the_bound_has_the_generic_refusal_text() {
+        let text = nested(MAX_JSON_DEPTH + 1);
+        let fast = from_json_slice_value(text.as_bytes()).unwrap_err().to_string();
+        let generic = from_json_slice::<serde_json::Value>(text.as_bytes()).unwrap_err().to_string();
+        assert_eq!(fast, generic);
+        assert!(from_json_slice_value(nested(3).as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn value_read_deep_but_allowed_does_not_overflow_the_stack() {
+        let value = from_json_slice_value(nested(5000).as_bytes()).unwrap();
+        std::mem::forget(value);
+    }
+
+    #[test]
+    fn value_read_of_a_program_shaped_text_equals_the_generic_path() {
+        let text = br#"{"name":"A","orbitals":[{"traits":[{"transitions":[{"from":"x","effects":[["set","@entity.a",[1,2.5,null,true]]]}]}]}]}"#;
+        let fast = from_json_slice_value(text).unwrap();
+        let generic: Value = from_json_slice(text).unwrap();
+        assert_eq!(fast, generic);
     }
 }
 

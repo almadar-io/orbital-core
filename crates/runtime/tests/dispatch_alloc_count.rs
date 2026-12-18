@@ -2028,9 +2028,12 @@ fn register_holders(holders: usize, shared: bool) -> usize {
 fn g_orbital_core_376_register_walks_a_shared_subtree_once() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     register_holders(1, true);
+    let one = register_holders(1, true);
     let shared = register_holders(40, true);
     let distinct = register_holders(40, false);
-    assert!(shared * 3 < distinct, "40 holders of one body allocated {shared} times against {distinct} for 40 copies");
+    // Each extra holder is compared, the first holder's registration taken off both (P-086 P2 made a copy's walk one pass).
+    let (shared_more, distinct_more) = (shared - one, distinct - one);
+    assert!(shared_more * 3 < distinct_more, "39 more holders of one body allocated {shared_more} times against {distinct_more} for 39 copies");
 }
 
 /// The control: holders of their own bodies are each read, so 40 of them cost many times one.
