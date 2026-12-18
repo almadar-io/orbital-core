@@ -212,8 +212,11 @@ impl KernelIntrospect for StepKernel {
         let Some(io) = self.asking.as_ref().filter(|_| prepared.hosted) else {
             return Ok(prepared.now().unwrap_or_else(|failure| refused_step(request, failure)));
         };
-        let work = crate::resumable::GuestWorkOnce::of(Box::new(move || {
-            prepared.now().map_err(|failure| crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Invalid, failure))
+        // The step answers when its host has run it, holding no thread while it runs (G-ORBITAL-CORE-366).
+        let work = crate::resumable::GuestWorkOnce::later(Box::new(move |done| {
+            prepared.start(Box::new(move |answer| {
+                done(answer.map_err(|failure| crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Invalid, failure)))
+            }))
         }));
         Ok(match io.guest_work_at("kernel/step", work, vec![guest.clone(), request.clone()], None, None) {
             Ok(answer) => answer.unwrap_or(Value::Null),
@@ -391,7 +394,8 @@ impl StepKernel {
             // never as a message to the mailbox the turn holds. A hosted guest's step is posted by its host as the
             // guest's message; any other kernel's step is that kernel's message.
             let posted_by_host = stepping_self || host.is_some();
-            let step = move |process: &crate::kernel::Turn<'_>| -> Result<_, KernelError> {
+            let hosted_later = host.is_some() && !stepping_self;
+            let step = move |process: &crate::kernel::Turn<'_>, later: Option<(Arc<RuntimeKernel>, Arc<orbital_core_base::sync::Mutex<Option<StepDone>>>)>| -> Result<_, KernelError> {
                 let _session = session.as_deref().map(|name| process.enter_session(name));
                 let from = match from {
                     Some(from) => from,
@@ -418,6 +422,8 @@ impl StepKernel {
                     payload,
                     entity,
                     now,
+                    session: session.as_deref(),
+                    later,
                 };
                 Ok(process.step_isolated(input))
             };
@@ -425,15 +431,25 @@ impl StepKernel {
             match done {
                 // A commit into a guest kernel is the guest's message, answered when it has run (G-ORBITAL-CORE-366).
                 Some(done) if !posted_by_host => {
-                    kernel.program_turn().run_entry_later(step, move |sent| done(settled(sent)));
+                    kernel.program_turn().run_entry_later(move |process| step(process, None), move |sent| done(settled(sent)));
+                    None
+                }
+                // A hosted guest's step is handed to its host's later form; its answer comes when the step's message lands.
+                Some(done) if hosted_later => {
+                    let slot = Arc::new(orbital_core_base::sync::Mutex::new(Some(done)));
+                    let answered = settled(step(&kernel.program_turn(), Some((Arc::clone(&kernel), Arc::clone(&slot)))));
+                    let unhanded = slot.lock().take();
+                    if let Some(done) = unhanded {
+                        done(answered);
+                    }
                     None
                 }
                 Some(done) => {
-                    done(settled(step(&kernel.program_turn())));
+                    done(settled(step(&kernel.program_turn(), None)));
                     None
                 }
-                None if posted_by_host => Some(settled(step(&kernel.program_turn()))),
-                None => Some(settled(kernel.program_turn().run_entry(step))),
+                None if posted_by_host => Some(settled(step(&kernel.program_turn(), None))),
+                None => Some(settled(kernel.program_turn().run_entry(move |process| step(process, None)))),
             }
         };
         let in_leg = request.leg.clone();
@@ -576,6 +592,44 @@ pub(super) struct IsolatedStep<'a> {
     /// stored row, as a native step reads a trait nothing has touched.
     entity: Option<Value>,
     now: f64,
+    /// The session the step runs in, re-entered where a hosted guest's step lands.
+    session: Option<&'a str>,
+    /// For a hosted guest's step asked to answer later: the kernel it ends on and where its answer goes, taken when the
+    /// step is handed to its host's later form (G-ORBITAL-CORE-366).
+    later: Option<(Arc<RuntimeKernel>, Arc<orbital_core_base::sync::Mutex<Option<StepDone>>>)>,
+}
+
+/// What a step's answer is built from once its run has landed: owned, so a hosted guest's step can finish where its host
+/// answers it.
+struct IsolatedTail {
+    hosted: bool,
+    trait_name: String,
+    event: String,
+    row: String,
+    entity_id: Option<String>,
+    keyed: Option<String>,
+    commit: bool,
+    facts: bool,
+    emitter: Option<String>,
+    embedded: std::collections::HashSet<String>,
+    trait_def: Arc<TraitDefinition>,
+    before_slot: Arc<orbital_core_base::sync::Mutex<Option<Value>>>,
+    program: bool,
+    identity: Option<Arc<super::identity_session::RunIdentity>>,
+    session: Option<String>,
+}
+
+/// The result of `trait_name` among a hosted guest's step outcomes.
+fn hosted_step_of(outcomes: Result<crate::resumable::DispatchOutcomes, String>, trait_name: &str) -> Result<ProcessEventResult, Fault> {
+    outcomes
+        .and_then(|outcomes| {
+            outcomes
+                .into_iter()
+                .find(|(name, _)| name == trait_name)
+                .map(|(_, result)| result)
+                .ok_or_else(|| format!("the host ran no step of {trait_name}"))
+        })
+        .map_err(|error| Fault::Kernel(KernelError::Internal(error)))
 }
 
 /// The effects a step may run as data; every other effect with a host or a side effect is an ask.
@@ -865,30 +919,61 @@ impl crate::kernel::Turn<'_> {
             }
         };
         let _program_step = self.enter_program_step(program);
-        let _identity = self
+        let identity = self
             .run_identity()
             .is_none()
-            .then(|| self.enter_run_identity(self.starting_identity(self.thread_asker().as_ref().or(self.thread_session().as_ref()))));
+            .then(|| self.starting_identity(self.thread_asker().as_ref().or(self.thread_session().as_ref())));
+        let _identity = identity.clone().map(|identity| self.enter_run_identity(identity));
         let _kernel_answers = input.host.is_none().then(|| self.kernel().answer_contained_now_in(self.scratch()));
+        let tail = IsolatedTail {
+            hosted: input.host.is_some(),
+            trait_name: input.trait_name.to_string(),
+            event: event.to_string(),
+            row: row.to_string(),
+            entity_id: entity_id.map(str::to_string),
+            keyed: keyed.clone(),
+            commit,
+            facts: input.facts,
+            emitter: input.emitter.map(str::to_string),
+            embedded: std::mem::take(&mut input.embedded),
+            trait_def: Arc::clone(&trait_def),
+            before_slot,
+            program,
+            identity,
+            session: input.session.map(str::to_string),
+        };
+        let stepped_row = if input.tick.is_some() { Some(row) } else { entity_id };
+        if let (Some(host), Some((kernel, slot))) = (&input.host, &input.later) {
+            if let Some(done) = slot.lock().take() {
+                let kernel = Arc::clone(kernel);
+                host.step_later(input.trait_name, stepped_row, event, input.payload, input.tick, hosted_frame, Box::new(move |outcomes| {
+                    let turn = kernel.program_turn();
+                    let _session = tail.session.clone().map(|name| turn.enter_session(&name));
+                    let _program_step = turn.enter_program_step(tail.program);
+                    let _identity = tail.identity.clone().map(|identity| turn.enter_run_identity(identity));
+                    let ran = hosted_step_of(outcomes, &tail.trait_name);
+                    done(turn.finish_isolated(tail, ran, None));
+                }));
+                return Ok(Value::Null);
+            }
+        }
         let ran = match (&input.host, input.tick) {
             (Some(host), tick) => {
                 let _host_answers = self.answer_now_in(self.scratch(), Arc::new(|_: &crate::resumable::IoRequest| None));
-                host
-                .step(input.trait_name, if tick.is_some() { Some(row) } else { entity_id }, event, input.payload, tick, input.leg, input.held, hosted_frame)
-                .and_then(|outcomes| {
-                    outcomes
-                        .into_iter()
-                        .find(|(name, _)| name == input.trait_name)
-                        .map(|(_, result)| result)
-                        .ok_or_else(|| format!("the host ran no step of {}", input.trait_name))
-                })
-                .map_err(|error| Fault::Kernel(KernelError::Internal(error)))
+                hosted_step_of(host.step(input.trait_name, stepped_row, event, input.payload, tick, input.leg, input.held, hosted_frame), input.trait_name)
             }
             (None, Some(tick)) => self.process_tick_in_dispatch(input.trait_name, row, row, tick),
             (None, None) => self.process_event_in_dispatch(input.trait_name, entity_id, event, Arc::new(input.payload), delivery_view.as_ref(), false),
         };
-        let framed = (input.host.is_none() && ran.is_ok()).then(|| self.step_frame(input.trait_name, row));
         drop(_kernel_answers);
+        self.finish_isolated(tail, ran, restore)
+    }
+
+    /// A step's answer, built from its run once it has landed: framed, settled, its emits, repaints and paints.
+    fn finish_isolated(&self, tail: IsolatedTail, ran: Result<ProcessEventResult, Fault>, restore: Option<StepRestore>) -> Result<Value, String> {
+        let IsolatedTail { hosted, trait_name, event, row, entity_id, keyed, commit, facts, emitter, embedded, trait_def, before_slot, .. } = tail;
+        let (trait_name, event, row, entity_id) = (trait_name.as_str(), event.as_str(), row.as_str(), entity_id.as_deref());
+        let framed = (!hosted && ran.is_ok()).then(|| self.step_frame(trait_name, row));
         self.settle_mem(commit && ran.is_ok());
         self.settle_gpu(commit && ran.is_ok());
         *self.scratch().dispatch_now.write() = None;
@@ -898,25 +983,24 @@ impl crate::kernel::Turn<'_> {
             self.restore_isolated_step(restore);
         }
         let mut result = ran.map_err(|fault| fault.into_kernel().to_string())?;
-        self.canonical_emits(input.trait_name, Some(&mut result));
+        self.canonical_emits(trait_name, Some(&mut result));
         let before = before_slot.lock().take().ok_or_else(|| "the host ran the step without framing it".to_string())?;
-        let residence = input
-            .facts
+        let residence = facts
             .then(|| orbital_core_base::runs_on::Residence::of_entities(self.program().entity_definitions.values()));
         let mut answer = step_answer(&result, keyed.as_deref(), before, residence.as_ref());
         if let (Some(framed), Value::Object(fields)) = (framed, &mut answer) {
             fields.insert("entity".into(), result.entity_data.merged(&framed).to_value());
         }
-        if let (true, Value::Object(fields)) = (input.facts, &mut answer) {
-            fields.insert("owesHost".into(), Value::Bool(self.step_owes_host(input.trait_name, &result)));
+        if let (true, Value::Object(fields)) = (facts, &mut answer) {
+            fields.insert("owesHost".into(), Value::Bool(self.step_owes_host(trait_name, &result)));
             fields.insert("entryBefore".into(), result.entry.as_ref().map_or(Value::Null, |entry| entry.entity_before.to_value()));
             fields.insert("payload".into(), Value::clone(&result.payload));
-            fields.insert("trait".into(), Value::string(input.trait_name));
+            fields.insert("trait".into(), Value::string(trait_name));
             fields.insert("event".into(), Value::string(event));
-            fields.insert("emitter".into(), input.emitter.map_or(Value::Null, Value::string));
-            fields.insert("viewerGuarded".into(), Value::Bool(self.guards_read_viewer(input.trait_name, event)));
+            fields.insert("emitter".into(), emitter.as_deref().map_or(Value::Null, Value::string));
+            fields.insert("viewerGuarded".into(), Value::Bool(self.guards_read_viewer(trait_name, event)));
         }
-        let repainted = self.step_repaints(input.trait_name, row, &result, commit)?;
+        let repainted = self.step_repaints(trait_name, row, &result, commit)?;
         if let Value::Object(fields) = &mut answer {
             let repaints = repainted.iter().map(|(child, ran)| {
                 record([
@@ -930,15 +1014,15 @@ impl crate::kernel::Turn<'_> {
             });
             fields.insert("repaints".into(), Value::array(repaints.collect::<Vec<Value>>()));
         }
-        let ran: Vec<(String, ProcessEventResult)> = std::iter::once((input.trait_name.to_string(), result.clone())).chain(repainted).collect();
-        let response = crate::effects::response::EventResponse::from_process_results(&ran, input.trait_name, event);
-        let (rendered, navigations) = super::guests::paints_of(&response, &super::guests::painter_orbitals(self.kernel(), &ran), &input.embedded);
+        let ran: Vec<(String, ProcessEventResult)> = std::iter::once((trait_name.to_string(), result.clone())).chain(repainted).collect();
+        let response = crate::effects::response::EventResponse::from_process_results(&ran, trait_name, event);
+        let (rendered, navigations) = super::guests::paints_of(&response, &super::guests::painter_orbitals(self.kernel(), &ran), &embedded);
         if let Value::Object(fields) = &mut answer {
             let seen = |emit: &Value| -> Value {
                 let Value::Object(emit) = emit else { return emit.clone() };
                 let mut shown = emit.get("payload").cloned();
                 if let Some(Value::String(event)) = emit.get("event") {
-                    self.redact_sealed_payload(input.trait_name, event.as_str(), &mut shown);
+                    self.redact_sealed_payload(trait_name, event.as_str(), &mut shown);
                 }
                 let mut emit = (**emit).clone();
                 emit.insert("seen".into(), shown.unwrap_or(Value::Null));
@@ -953,11 +1037,11 @@ impl crate::kernel::Turn<'_> {
             fields.insert("rendered".into(), Value::array(rendered));
             fields.insert("navigations".into(), Value::array(navigations));
         }
-        if let (Some(row), Value::Object(fields)) = (entity_id.filter(|row| self.is_keyed_row(input.trait_name, row)), &mut answer) {
-            let entity_type = trait_def.linked_entity.as_deref().unwrap_or(input.trait_name);
+        if let (Some(row), Value::Object(fields)) = (entity_id.filter(|row| self.is_keyed_row(trait_name, row)), &mut answer) {
+            let entity_type = trait_def.linked_entity.as_deref().unwrap_or(trait_name);
             fields.insert("quiet".into(), Value::Bool(self.row_quiet(&trait_def, entity_type, row, &result.new_state, &result.entity_data)));
         }
-        if let (Some(message), Value::Object(fields)) = (self.emit_rejection(input.trait_name, Some(&result)), &mut answer) {
+        if let (Some(message), Value::Object(fields)) = (self.emit_rejection(trait_name, Some(&result)), &mut answer) {
             fields.insert("rejected".into(), Value::string(message));
         }
         Ok(answer)

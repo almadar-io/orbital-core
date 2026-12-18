@@ -307,7 +307,9 @@ fn walking_program() -> OrbitalSchema {
 /// records the states each step went between.
 struct SteppingHost {
     kernel: Arc<RuntimeKernel>,
-    ran: std::sync::Mutex<Vec<(String, String)>>,
+    ran: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    /// A thread ran a step with the blocking form.
+    blocked: std::sync::atomic::AtomicBool,
 }
 
 impl GuestHost for SteppingHost {
@@ -341,10 +343,25 @@ impl GuestHost for SteppingHost {
     fn step(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, _leg: Option<&str>, _held: Option<&str>, frame: Option<IsolatedFrame>) -> Result<DispatchOutcomes, String> {
         let (trait_name, row, event, tick) = (trait_name.to_string(), row.map(str::to_string), event.to_string(), tick.map(str::to_string));
         let start: DispatchStart = Box::new(move |turn| turn.start_isolated_step(&trait_name, row.as_deref(), &event, payload, tick.as_deref(), frame));
+        self.blocked.store(true, std::sync::atomic::Ordering::SeqCst);
         let reply = self.kernel.program_turn().send_guest_dispatch(ViewerDispatch::new(None, None, start), false).map_err(|_| "the step was not sent".to_string())?;
         let outcomes = reply.wait().map_err(|e| e.to_string())?;
         self.ran.lock().unwrap().extend(outcomes.iter().map(|(_, r)| (r.previous_state.to_string(), r.new_state.to_string())));
         Ok(outcomes)
+    }
+    fn step_later(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, frame: Option<IsolatedFrame>, done: orbital_core_runtime::kernel::guest_hosting::StepDone) {
+        let (trait_name, row, event, tick) = (trait_name.to_string(), row.map(str::to_string), event.to_string(), tick.map(str::to_string));
+        let start: DispatchStart = Box::new(move |turn| turn.start_isolated_step(&trait_name, row.as_deref(), &event, payload, tick.as_deref(), frame));
+        let ran = Arc::clone(&self.ran);
+        match self.kernel.program_turn().send_guest_dispatch(ViewerDispatch::new(None, None, start), false) {
+            Ok(reply) => reply.when_ready(move |landed| {
+                if let Ok(outcomes) = &landed {
+                    ran.lock().unwrap().extend(outcomes.iter().map(|(_, r)| (r.previous_state.to_string(), r.new_state.to_string())));
+                }
+                done(landed.map_err(|e| e.to_string()))
+            }),
+            Err(_) => done(Err("the step was not sent".to_string())),
+        }
     }
 }
 
@@ -362,7 +379,7 @@ impl GuestHosting for SteppingHosting {
 #[test]
 fn a_hosted_guests_dry_steps_frame_and_restore_inside_their_own_messages() {
     let (kernel, _sink, _handles) = served(walking_program());
-    let host = Arc::new(SteppingHost { kernel, ran: Default::default() });
+    let host = Arc::new(SteppingHost { kernel, ran: Default::default(), blocked: Default::default() });
     let (opener, guest) = stepping_opener_of(walking_program(), Some(Arc::new(SteppingHosting(Arc::clone(&host)))));
     let held_state = |guest: &RuntimeKernel| guest.program_turn().snapshot_trait("Walker", None).state;
     let before = held_state(&guest);
@@ -420,7 +437,7 @@ fn blocked_in_place(kernel: &RuntimeKernel) -> u64 {
 #[test]
 fn an_unkeyed_hosted_guest_dispatch_from_a_parking_turn_blocks_no_scheduler_thread() {
     let (kernel, _sink, _handles) = served(walking_program());
-    let host = Arc::new(SteppingHost { kernel, ran: Default::default() });
+    let host = Arc::new(SteppingHost { kernel, ran: Default::default(), blocked: Default::default() });
     let (opener, _guest) = stepping_opener_of(walking_program(), Some(Arc::new(SteppingHosting(host))));
     let _ = opener.start_owners();
     let before = blocked_in_place(&opener);
@@ -428,6 +445,20 @@ fn an_unkeyed_hosted_guest_dispatch_from_a_parking_turn_blocks_no_scheduler_thre
     let entity = serde_json::to_value(&opener.program_turn().snapshot_trait("Opener", None).entity).unwrap();
     assert!(!entity["told"].is_null(), "the guest's answer never reached the opener: {entity}");
     assert_eq!(blocked_in_place(&opener), before, "a scheduler thread waited in place on the guest's reply");
+}
+
+// G-ORBITAL-CORE-366: an opener's `kernel/step` of its hosted guest, from a turn that parks, hands the step to the host's
+// later form: no thread runs it with the blocking form, and the step still answers.
+#[test]
+fn g_orbital_core_366_a_hosted_guests_step_from_a_parking_turn_answers_later_and_no_thread_waits_on_it() {
+    let (kernel, _sink, _handles) = served(walking_program());
+    let host = Arc::new(SteppingHost { kernel, ran: Default::default(), blocked: Default::default() });
+    let (opener, _guest) = stepping_opener_of(walking_program(), Some(Arc::new(SteppingHosting(Arc::clone(&host)))));
+    let _ = opener.start_owners();
+    let request = from_json_value(&json!({ "request": { "trait": "Walker", "from": "idle", "event": "WALK", "entity": {} } })).unwrap();
+    opener.program_turn().dispatch("Opener", None, "STEP", request).expect("the opener's step of its guest ended");
+    assert_eq!(fired(&opener), serde_json::json!(true), "the step answered");
+    assert!(!host.blocked.load(std::sync::atomic::Ordering::SeqCst), "a thread ran the guest's step with the blocking form");
 }
 
 /// A split guest's host whose events requests answer only when the test lets them; `request`, the blocking form, records

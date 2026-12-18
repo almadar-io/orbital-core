@@ -69,6 +69,9 @@ pub type MountDone = Box<dyn FnOnce(Result<DispatchOutcomes, String>) + Send + '
 
 pub type GuestLegDone = Box<dyn FnOnce(Result<Value, crate::effects::executor::SubstrateFailure>) + Send + 'static>;
 
+/// Where a hosted guest's single step is answered ([`GuestHost::step_later`]).
+pub type StepDone = Box<dyn FnOnce(Result<DispatchOutcomes, String>) + Send + 'static>;
+
 /// One guest's host over its own kernel.
 pub trait GuestHost: Send + Sync {
     fn kernel(&self) -> Arc<RuntimeKernel>;
@@ -126,6 +129,12 @@ pub trait GuestHost: Send + Sync {
     fn step(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, leg: Option<&str>, held: Option<&str>, frame: Option<IsolatedFrame>) -> Result<DispatchOutcomes, String> {
         let _ = (trait_name, row, event, payload, tick, leg, held, frame);
         Err("this guest's host runs no single step".to_string())
+    }
+    /// [`Self::step`] answered through `done` once the step's message lands, holding no thread while it runs
+    /// (G-ORBITAL-CORE-366); a host with no later form answers in place.
+    #[allow(clippy::too_many_arguments)]
+    fn step_later(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, frame: Option<IsolatedFrame>, done: StepDone) {
+        done(self.step(trait_name, row, event, payload, tick, None, None, frame))
     }
     /// A split guest's server leg up to its dispatch, for a `.lolo` kernel to run the dispatch (`program/dispatch
     /// { lolo: "begin" }`): answered `{ answered }` when the request is answered before any dispatch, else

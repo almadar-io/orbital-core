@@ -495,12 +495,6 @@ pub fn check_anonymous_write(
 /// with both the fetch and persist paths.
 pub type EntityAccessTable = HashMap<String, EntityAccessPolicies>;
 
-/// Retain only the rows BOTH the declared `@read` policy and the call-site
-/// `filter:` accept — the policy can only narrow what the call site sees,
-/// never widen it. A no-op when neither is declared.
-///
-/// A predicate that fails to evaluate drops its row: a filter/policy that
-/// cannot be evaluated must never widen the result set.
 orbital_core_base::kernel_local! {
     static POLICY_EXPRESSIONS: std::cell::RefCell<orbital_core_base::value::ByAllocation<Vec<Value>, Result<SExpression, String>>> =
         std::cell::RefCell::new(orbital_core_base::value::ByAllocation::default());
@@ -519,6 +513,12 @@ fn policy_expression(policy: &Value) -> Result<SExpression, String> {
     converted
 }
 
+/// Retain only the rows BOTH the declared `@read` policy and the call-site
+/// `filter:` accept — the policy can only narrow what the call site sees,
+/// never widen it. A no-op when neither is declared.
+///
+/// A predicate that fails to evaluate drops its row: a filter/policy that
+/// cannot be evaluated must never widen the result set.
 pub fn apply_read_access(
     rows: &mut Vec<Value>,
     policy: Option<&Value>,
