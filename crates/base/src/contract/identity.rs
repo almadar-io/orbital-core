@@ -199,7 +199,7 @@ pub struct RenameRecord {
 /// The workspace name ledger. `entries` is keyed by id.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IdentityLedger {
-    #[serde(rename = "schemaVersion")]
+    #[serde(rename = "schemaVersion", deserialize_with = "crate::ir::types::deserialize_ledger_schema_version")]
     pub schema_version: u32,
     /// Ordered, so a serialized ledger is byte-identical across runs.
     pub entries: BTreeMap<String, LedgerEntry>,
@@ -567,6 +567,13 @@ mod tests {
 
     /// Wire-parity fixture: the exact JSON shape `@almadar/core`'s
     /// `IdentityLedger` serializes (camelCase keys, lowercase kind/owner).
+    #[test]
+    fn a_ledger_schema_version_other_than_one_is_refused() {
+        let err = from_json_str::<IdentityLedger>(r#"{"schemaVersion":2,"entries":{}}"#).unwrap_err().to_string();
+        assert!(err.contains("unsupported type contract version 2; this build reads 1"), "{err}");
+        assert!(from_json_str::<IdentityLedger>(r#"{"schemaVersion":1,"entries":{}}"#).is_ok());
+    }
+
     #[test]
     fn ledger_round_trips_ts_wire_shape() {
         let json = r#"{

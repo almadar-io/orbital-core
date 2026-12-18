@@ -177,7 +177,7 @@ mod tests {
             state_machine: StateMachine {
                 states: vec![
                     StateDefinition {
-                        name: "browsing".to_string(),
+                        name: orbital_core_base::schema::NonEmptyText::lit("browsing"),
                         is_initial: Some(true),
                         is_terminal: None,
                         description: None,
@@ -185,7 +185,7 @@ mod tests {
                         holds: None,
                     },
                     StateDefinition {
-                        name: "registering".to_string(),
+                        name: orbital_core_base::schema::NonEmptyText::lit("registering"),
                         is_initial: None,
                         is_terminal: None,
                         description: None,
@@ -193,7 +193,7 @@ mod tests {
                         holds: None,
                     },
                     StateDefinition {
-                        name: "viewing".to_string(),
+                        name: orbital_core_base::schema::NonEmptyText::lit("viewing"),
                         is_initial: None,
                         is_terminal: None,
                         description: None,
@@ -201,7 +201,7 @@ mod tests {
                         holds: None,
                     },
                     StateDefinition {
-                        name: "editing".to_string(),
+                        name: orbital_core_base::schema::NonEmptyText::lit("editing"),
                         is_initial: None,
                         is_terminal: None,
                         description: None,
@@ -404,7 +404,7 @@ mod tests {
             state_machine: StateMachine {
                 states: vec![
                     StateDefinition {
-                        name: "open".to_string(),
+                        name: orbital_core_base::schema::NonEmptyText::lit("open"),
                         is_initial: Some(true),
                         is_terminal: None,
                         description: None,
@@ -412,7 +412,7 @@ mod tests {
                         holds: None,
                     },
                     StateDefinition {
-                        name: "closed".to_string(),
+                        name: orbital_core_base::schema::NonEmptyText::lit("closed"),
                         is_initial: None,
                         is_terminal: None,
                         description: None,

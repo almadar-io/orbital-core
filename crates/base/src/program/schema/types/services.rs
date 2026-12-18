@@ -6,6 +6,46 @@ use super::*;
 // Service Definition
 // =============================================================================
 
+fn check_rest_base_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://") || url.starts_with("${")
+}
+
+fn check_socket_url(url: &str) -> bool {
+    url.starts_with("ws://") || url.starts_with("wss://")
+}
+
+fn deserialize_rest_base_url<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let url = String::deserialize(deserializer)?;
+    if !check_rest_base_url(&url) {
+        return Err(serde::de::Error::custom(format!("Invalid URL: '{url}'; a REST baseUrl starts with http://, https:// or ${{")));
+    }
+    Ok(url)
+}
+
+fn deserialize_rest_base_url_opt<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    let url = Option::<String>::deserialize(deserializer)?;
+    if url.as_deref().is_some_and(|url| !check_rest_base_url(url)) {
+        return Err(serde::de::Error::custom(format!("Invalid URL: '{}'; a REST baseUrl starts with http://, https:// or ${{", url.unwrap_or_default())));
+    }
+    Ok(url)
+}
+
+fn deserialize_socket_url<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let url = String::deserialize(deserializer)?;
+    if !check_socket_url(&url) {
+        return Err(serde::de::Error::custom(format!("Socket URL must start with ws:// or wss://, got: '{url}'")));
+    }
+    Ok(url)
+}
+
+fn deserialize_socket_url_opt<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    let url = Option::<String>::deserialize(deserializer)?;
+    if url.as_deref().is_some_and(|url| !check_socket_url(url)) {
+        return Err(serde::de::Error::custom(format!("Socket URL must start with ws:// or wss://, got: '{}'", url.unwrap_or_default())));
+    }
+    Ok(url)
+}
+
 /// REST authentication configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RestAuthConfig {
@@ -59,7 +99,7 @@ pub struct RestServiceDef {
     pub description: Option<String>,
 
     /// Base URL for the API
-    #[serde(rename = "baseUrl")]
+    #[serde(rename = "baseUrl", deserialize_with = "deserialize_rest_base_url")]
     pub base_url: String,
 
     /// Default headers
@@ -72,7 +112,7 @@ pub struct RestServiceDef {
 
     /// Timeout in milliseconds
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub timeout: Option<u32>,
+    pub timeout: Option<std::num::NonZeroU32>,
 }
 
 /// Socket event definitions
@@ -93,11 +133,11 @@ pub struct SocketReconnect {
 
     /// Maximum reconnection attempts
     #[serde(rename = "maxAttempts", skip_serializing_if = "Option::is_none")]
-    pub max_attempts: Option<u32>,
+    pub max_attempts: Option<std::num::NonZeroU32>,
 
     /// Delay between attempts in ms
     #[serde(rename = "delayMs", skip_serializing_if = "Option::is_none")]
-    pub delay_ms: Option<u32>,
+    pub delay_ms: Option<std::num::NonZeroU32>,
 }
 
 /// Socket service definition
@@ -115,6 +155,7 @@ pub struct SocketServiceDef {
     pub description: Option<String>,
 
     /// WebSocket URL
+    #[serde(deserialize_with = "deserialize_socket_url")]
     pub url: String,
 
     /// Event definitions
@@ -169,14 +210,14 @@ pub struct RestServiceDefInner {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    #[serde(rename = "baseUrl")]
+    #[serde(rename = "baseUrl", deserialize_with = "deserialize_rest_base_url")]
     pub base_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub headers: Option<crate::collections::IndexMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth: Option<RestAuthConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub timeout: Option<u32>,
+    pub timeout: Option<std::num::NonZeroU32>,
 }
 
 /// Inner Socket service definition (without type field, used in tagged enum)
@@ -185,6 +226,7 @@ pub struct SocketServiceDefInner {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(deserialize_with = "deserialize_socket_url")]
     pub url: String,
     pub events: SocketEvents,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -238,6 +280,7 @@ impl ServiceDefinition {
 /// the resolved service variant are silently ignored (mirroring how
 /// `PageRefObject::path` only applies when the resolved page is inline).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServiceRefObject {
     /// Reference to imported service: "Alias.services.ServiceName"
     #[serde(rename = "ref")]
@@ -248,7 +291,7 @@ pub struct ServiceRefObject {
     pub description: Option<String>,
 
     /// Optional REST `baseUrl` override.
-    #[serde(rename = "baseUrl", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "baseUrl", default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_rest_base_url_opt")]
     pub base_url: Option<String>,
 
     /// Optional REST `headers` override (full replacement, not merge).
@@ -256,7 +299,7 @@ pub struct ServiceRefObject {
     pub headers: Option<crate::collections::IndexMap<String, String>>,
 
     /// Optional Socket `url` override.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_socket_url_opt")]
     pub url: Option<String>,
 
     /// Optional MCP `serverPath` override.

@@ -19,12 +19,12 @@ pub struct UseDeclaration {
     /// - "./shared/health.orb" - Local .orb file (relative path)
     /// - "../common/physics.orb" - Parent directory .orb file
     /// - "@game-lib/enemies.orb" - Scoped package (configured base)
-    pub from: String,
+    pub from: NonEmptyText,
 
     /// Alias for accessing imported components.
     /// Used as namespace: Alias.entity, Alias.traits.X, Alias.pages.X
-    #[serde(rename = "as")]
-    pub alias: String,
+    #[serde(rename = "as", deserialize_with = "deserialize_pascal_name")]
+    pub alias: NonEmptyText,
 
     /// `uses A from "…" { config { … } }` — call-site override of the imported
     /// organism's app-level declared config knobs (Almadar_Orbital_Import.md §4.5).
@@ -42,23 +42,23 @@ pub struct UseDeclaration {
 /// `orb_ref`, relative to the importer's `.orb`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LazyPage {
-    pub path: String,
-    pub orbital: String,
+    pub path: NonEmptyText,
+    pub orbital: NonEmptyText,
     #[serde(rename = "orbRef")]
-    pub orb_ref: String,
+    pub orb_ref: NonEmptyText,
     /// The link and navigate targets inside this page's resolved behavior, sorted and unique, recorded at split time
     /// so page reachability follows links between lazy pages.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub links: Vec<String>,
+    pub links: Vec<NonEmptyText>,
     /// The page's protocol (`http`, `stdio`, `boot`); absent for a route. A lazy orbital with an endpoint page is loaded when the host starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub protocol: Option<String>,
+    pub protocol: Option<NonEmptyText>,
     /// The eager orbital that preceded the lazy one in the importer (`None`: it was first): where its listeners sit in registration and fan-out order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub after: Option<String>,
+    pub after: Option<NonEmptyText>,
     /// The traits the page places, by name: with a trait's dispatch mode, whether a `[client]` trait is mounted by a browser route.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub places: Vec<String>,
+    pub places: Vec<NonEmptyText>,
     /// The traits of the page's orbital as the importer's stub knows them: what the kernel registers before the behavior is
     /// loaded (EXEC-LOAD-2). Every page of one orbital records the same list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -68,7 +68,7 @@ pub struct LazyPage {
 /// A trait of a lazily-used orbital, as recorded on its importer: its name, the events it listens to and whether it has a background tick.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LazyTrait {
-    pub name: String,
+    pub name: NonEmptyText,
     /// The trait's declared dispatch mode: a `[client]` trait never triggers a server load.
     #[serde(rename = "dispatchMode")]
     pub dispatch_mode: crate::dispatch_mode::DispatchMode,
@@ -77,6 +77,14 @@ pub struct LazyTrait {
     /// Whether the trait declares a `[background]` tick that can run in its initial state (`TraitDefinition::ticks_in_background_at_rest`): the host runs it with no client mounted, so the orbital loads at boot.
     #[serde(default, rename = "backgroundTicks", skip_serializing_if = "std::ops::Not::not")]
     pub background_ticks: bool,
+}
+
+fn deserialize_route_path<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    let path = Option::<String>::deserialize(deserializer)?;
+    if path.as_deref().is_some_and(|path| !path.starts_with('/')) {
+        return Err(serde::de::Error::custom(format!("path `{}` must start with `/`", path.unwrap_or_default())));
+    }
+    Ok(path)
 }
 
 // =============================================================================
@@ -372,6 +380,7 @@ impl EntityRef {
 /// The inline phase applies these by rewriting identifiers in the imported page
 /// (linked_entity) and replacing its trait list (traits).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PageRefObject {
     /// Reference to imported page: "Alias.pages.PageName"
     #[serde(rename = "ref")]
@@ -382,7 +391,7 @@ pub struct PageRefObject {
     pub ref_id: Option<String>,
 
     /// Optional path override
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_route_path")]
     pub path: Option<String>,
 
     /// The call site's protocol word; it must equal the referenced page's protocol.
@@ -438,17 +447,17 @@ pub struct PageRefObject {
         default,
         skip_serializing_if = "Option::is_none"
     )]
-    pub translation_of: Option<String>,
+    pub translation_of: Option<NonEmptyText>,
     /// `image:` — the page's share image on the reference form.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image: Option<String>,
+    pub image: Option<NonEmptyText>,
     /// The page's nav entry (`@label`/`@icon`/`@roles` on the reference form).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub roles: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_non_empty_list_opt")]
+    pub roles: Option<Vec<NonEmptyText>>,
 }
 
 /// PageRef - Page can be inline definition OR reference to imported page.
@@ -510,6 +519,7 @@ impl PageRef {
 /// declaration, cleared by the inline phase's orbital-reference resolution — must be
 /// `None` in any schema reaching validation, codegen, or a committed `.orb`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OrbitalRefObject {
     /// Reference to imported orbital: "Alias.orbitals.UpstreamName"
     #[serde(rename = "ref")]

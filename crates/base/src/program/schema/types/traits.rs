@@ -3,6 +3,23 @@
 use crate::value_deserialize::from_value;
 use super::*;
 
+fn deserialize_data_entities<'de, D>(d: D) -> Result<Option<Vec<EntityDefinition>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    let entities = Option::<Vec<EntityDefinition>>::deserialize(d)?;
+    if let Some(list) = &entities {
+        if let Some(e) = list.iter().find(|e| e.fields.is_empty()) {
+            return Err(D::Error::custom(format!(
+                "dataEntities: entity `{}` has no fields, expected at least one",
+                e.name
+            )));
+        }
+    }
+    Ok(entities)
+}
+
 // =============================================================================
 // Trait Definition
 // =============================================================================
@@ -26,10 +43,10 @@ use super::*;
 /// gave no default) — see `resolve_type_param_sentinels`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TraitTypeParamDef {
-    pub name: String,
-    pub kind: String,
+    pub name: NonEmptyText,
+    pub kind: NonEmptyText,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default: Option<String>,
+    pub default: Option<NonEmptyText>,
 }
 
 /// Trait reference in an orbital
@@ -83,17 +100,17 @@ pub enum TraitReference {
         /// key (StateMachine.events[*].key, transitions[*].event, emits[*].event,
         /// listens[*].event/triggers, and any SExpression event references) to
         /// the caller-supplied value.
-        events: Option<crate::collections::IndexMap<String, String>>,
+        events: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
         /// V4 dual-carry id siblings of `events` keys (baked event name → id) —
         /// optional until the Phase-7 flip.
-        event_ids: Option<crate::collections::IndexMap<String, String>>,
+        event_ids: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
         /// Per-key entity-field rename map, e.g. {"title": "dishName"}. Mirrors
         /// `events`: the inline phase rewrites every `@entity.<old>` read inside
         /// the resolved trait to `@entity.<new>` at the call site, so a DATA
         /// field the trait reads can be satisfied by a differently-named field
         /// on the rebind target. Keys are the trait's declared field names;
         /// values are the target entity's field names.
-        fields: Option<crate::collections::IndexMap<String, String>>,
+        fields: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
         /// Phase F.7: replace the imported trait's `listens` array with the
         /// caller-supplied list. Empty array clears all upstream listens.
         /// Applied AFTER the substitution pass, overwriting whatever the
@@ -113,7 +130,7 @@ pub enum TraitReference {
         /// resolved source trait's `type_params` to substitute each
         /// `"$<param>"` payload sentinel; unconsumed keys (source declares no
         /// matching param) are a harmless no-op.
-        type_args: Option<crate::collections::IndexMap<String, String>>,
+        type_args: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
         /// Call-site dispatch mode (`trait X = Alias.traits.Y -> E [client]`):
         /// replaces the mode the atom declared when present.
         dispatch: Option<DispatchMode>,
@@ -172,17 +189,17 @@ pub(super) struct TraitReferenceFields {
     #[serde(default)]
     pub(super) config: Option<crate::collections::IndexMap<String, ConfigField>>,
     #[serde(default)]
-    pub(super) events: Option<crate::collections::IndexMap<String, String>>,
+    pub(super) events: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
     #[serde(rename = "eventIds", default)]
-    pub(super) event_ids: Option<crate::collections::IndexMap<String, String>>,
+    pub(super) event_ids: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
     #[serde(default)]
-    pub(super) fields: Option<crate::collections::IndexMap<String, String>>,
+    pub(super) fields: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
     #[serde(default)]
     pub(super) listens: Option<Vec<ListenDefinition>>,
     #[serde(rename = "emitsScope", default)]
     pub(super) emits_scope: Option<EventScope>,
     #[serde(rename = "typeArgs", default)]
-    pub(super) type_args: Option<crate::collections::IndexMap<String, String>>,
+    pub(super) type_args: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
     #[serde(default)]
     pub(super) dispatch: Option<DispatchMode>,
 }
@@ -209,17 +226,17 @@ pub(super) struct TraitReferenceFieldsRef<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) config: &'a Option<crate::collections::IndexMap<String, ConfigField>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) events: &'a Option<crate::collections::IndexMap<String, String>>,
+    pub(super) events: &'a Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
     #[serde(rename = "eventIds", skip_serializing_if = "Option::is_none")]
-    pub(super) event_ids: &'a Option<crate::collections::IndexMap<String, String>>,
+    pub(super) event_ids: &'a Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) fields: &'a Option<crate::collections::IndexMap<String, String>>,
+    pub(super) fields: &'a Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) listens: &'a Option<Vec<ListenDefinition>>,
     #[serde(rename = "emitsScope", skip_serializing_if = "Option::is_none")]
     pub(super) emits_scope: &'a Option<EventScope>,
     #[serde(rename = "typeArgs", skip_serializing_if = "Option::is_none")]
-    pub(super) type_args: &'a Option<crate::collections::IndexMap<String, String>>,
+    pub(super) type_args: &'a Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) dispatch: &'a Option<DispatchMode>,
 }
@@ -538,7 +555,12 @@ pub struct TraitDefinition {
     pub config: Option<crate::collections::IndexMap<String, ConfigField>>,
 
     /// Data entities created by this trait
-    #[serde(rename = "dataEntities", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "dataEntities",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_data_entities"
+    )]
     pub data_entities: Option<Vec<EntityDefinition>>,
 
     /// Declared dispatch mode (`[client]` in the `.lolo` trait
@@ -789,15 +811,15 @@ impl TraitDefinition {
 #[serde(rename_all = "camelCase")]
 pub struct SourceBehaviorMetadata {
     /// Behavior name (e.g. `"std-stat-card"`) — the resolved `from:` value.
-    pub behavior: String,
+    pub behavior: NonEmptyText,
 
     /// Alias used at the import site (e.g. `"Stat"`). Multiple imports of
     /// the same atom under different aliases group separately.
-    pub alias: String,
+    pub alias: NonEmptyText,
 
     /// Original trait name inside the imported behavior, before any
     /// call-site `name:` rename.
-    pub original_name: String,
+    pub original_name: NonEmptyText,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

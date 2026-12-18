@@ -40,7 +40,7 @@ fn program() -> OrbitalSchema {
                 { "from": "waiting", "to": "done", "event": "WAITED", "effects": [] }] } });
     let ticker = json!({ "name": "Ticker", "linkedEntity": "Job",
         "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [], "transitions": [] },
-        "ticks": [{ "name": "beat", "interval": 1000, "effects": [] }] });
+        "ticks": [{ "name": "beat", "interval": 1000, "effects": [["log", "tick"]] }] });
     from_json_value(&json!({ "name": "dispatch-crash", "typeContractVersion": 1, "orbitals": [{
         "name": "Work",
         "entity": { "name": "Job", "persistence": "runtime", "fields": [

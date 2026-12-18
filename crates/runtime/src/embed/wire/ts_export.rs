@@ -1218,9 +1218,9 @@ impl ProgramTypes {
             return json!({ "type": "SExpr" });
         }
         match name.as_str() {
-            "String" | "str" => json!({ "type": "string" }),
+            "String" | "str" | "NonEmptyText" => json!({ "type": "string" }),
             "bool" => json!({ "type": "boolean" }),
-            "f32" | "f64" => json!({ "type": "number" }),
+            "f32" | "f64" | "NonZeroU32" | "NonZeroU64" => json!({ "type": "number" }),
             n if is_int_type(n) => json!({ "type": "number" }),
             "Box" => self.node(args[0], trail),
             "Vec" | "VecDeque" | "HashSet" | "BTreeSet" => json!({ "type": "array", "items": self.node(args[0], trail) }),

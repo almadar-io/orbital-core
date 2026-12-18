@@ -67,10 +67,10 @@ impl ListenerInfo {
     /// The listener `listen` declares on `trait_name` of `orbital`.
     fn declared(trait_name: &str, orbital: &str, listen: &ListenDefinition, subscription_id: SubscriptionId) -> Self {
         let (event_pattern, source) = match &listen.source {
-            Some(source) => (listen.event.clone(), Some(source.clone())),
+            Some(source) => (listen.event.to_string(), Some(source.clone())),
             None => orbital_core_base::schema::types::split_event_address(&listen.event),
         };
-        let triggers = listen.triggers.clone().unwrap_or_else(|| event_pattern.clone());
+        let triggers = listen.triggers.as_ref().map_or_else(|| event_pattern.clone(), |t| t.to_string());
         Self {
             event_pattern,
             trait_name: trait_name.to_string(),
@@ -343,8 +343,8 @@ mod tests {
         let manager = ListenerManager::new(bus.clone());
 
         let listen = ListenDefinition {
-            event: "USER_REGISTERED".to_string(),
-            triggers: Some("CREATE_PROFILE".to_string()),
+            event: orbital_core_base::schema::NonEmptyText::lit("USER_REGISTERED"),
+            triggers: Some(orbital_core_base::schema::NonEmptyText::lit("CREATE_PROFILE")),
             scope: None,
             description: None,
             synonyms: None,
@@ -368,8 +368,8 @@ mod tests {
 
     fn plain_listen() -> ListenDefinition {
         ListenDefinition {
-            event: "X".to_string(),
-            triggers: Some("GOT".to_string()),
+            event: orbital_core_base::schema::NonEmptyText::lit("X"),
+            triggers: Some(orbital_core_base::schema::NonEmptyText::lit("GOT")),
             scope: None,
             description: None,
             synonyms: None,
@@ -415,8 +415,8 @@ mod tests {
     #[test]
     fn matching_follows_every_change_to_the_table_after_it_was_queried() {
         let listen = |event: &str| ListenDefinition {
-            event: event.to_string(),
-            triggers: Some("GOT".to_string()),
+            event: orbital_core_base::schema::NonEmptyText::new(event.to_string()).expect("test event is non-empty"),
+            triggers: Some(orbital_core_base::schema::NonEmptyText::lit("GOT")),
             scope: None,
             description: None,
             synonyms: None,
@@ -460,8 +460,8 @@ mod tests {
         ];
         let manager = ListenerManager::new(shared_bus());
         let listen = ListenDefinition {
-            event: "X".to_string(),
-            triggers: Some("GOT".to_string()),
+            event: orbital_core_base::schema::NonEmptyText::lit("X"),
+            triggers: Some(orbital_core_base::schema::NonEmptyText::lit("GOT")),
             scope: None,
             description: None,
             synonyms: None,
@@ -513,8 +513,8 @@ mod tests {
         ));
 
         let listen = ListenDefinition {
-            event: "USER_REGISTERED".to_string(),
-            triggers: Some("CREATE_PROFILE".to_string()),
+            event: orbital_core_base::schema::NonEmptyText::lit("USER_REGISTERED"),
+            triggers: Some(orbital_core_base::schema::NonEmptyText::lit("CREATE_PROFILE")),
             scope: None,
             description: None,
             synonyms: None,
@@ -548,8 +548,8 @@ mod tests {
             }));
 
         let listen = ListenDefinition {
-            event: "USER_UPDATED".to_string(),
-            triggers: Some("SYNC_PROFILE".to_string()),
+            event: orbital_core_base::schema::NonEmptyText::lit("USER_UPDATED"),
+            triggers: Some(orbital_core_base::schema::NonEmptyText::lit("SYNC_PROFILE")),
             scope: None,
             source: None,
             description: None,
@@ -598,8 +598,8 @@ mod tests {
         );
 
         let listen = ListenDefinition {
-            event: "USER_CREATED".to_string(),
-            triggers: Some("INIT_PROFILE".to_string()),
+            event: orbital_core_base::schema::NonEmptyText::lit("USER_CREATED"),
+            triggers: Some(orbital_core_base::schema::NonEmptyText::lit("INIT_PROFILE")),
             scope: None,
             description: None,
             synonyms: None,
@@ -633,8 +633,8 @@ mod tests {
         let mut mapping = orbital_core_base::schema::sexpr::SObject::default();
         mapping.insert("userId".into(), from_json_str::<SExpression>(r#""@payload.id""#).unwrap());
         let listen = ListenDefinition {
-            event: "USER_CREATED".to_string(),
-            triggers: Some("INIT_PROFILE".to_string()),
+            event: orbital_core_base::schema::NonEmptyText::lit("USER_CREATED"),
+            triggers: Some(orbital_core_base::schema::NonEmptyText::lit("INIT_PROFILE")),
             scope: None,
             description: None,
             synonyms: None,
@@ -663,7 +663,7 @@ mod tests {
     fn control_a_listen_without_a_guard_or_mapping_holds_neither() {
         let manager = ListenerManager::new(shared_bus());
         let listen = ListenDefinition {
-            event: "USER_CREATED".to_string(),
+            event: orbital_core_base::schema::NonEmptyText::lit("USER_CREATED"),
             triggers: None,
             scope: None,
             description: None,
@@ -687,8 +687,8 @@ mod tests {
         let manager = ListenerManager::new(bus.clone());
 
         let listen1 = ListenDefinition {
-            event: "EVENT_1".to_string(),
-            triggers: Some("TRIGGER_1".to_string()),
+            event: orbital_core_base::schema::NonEmptyText::lit("EVENT_1"),
+            triggers: Some(orbital_core_base::schema::NonEmptyText::lit("TRIGGER_1")),
             scope: None,
             description: None,
             synonyms: None,
@@ -702,8 +702,8 @@ mod tests {
         };
 
         let listen2 = ListenDefinition {
-            event: "EVENT_2".to_string(),
-            triggers: Some("TRIGGER_2".to_string()),
+            event: orbital_core_base::schema::NonEmptyText::lit("EVENT_2"),
+            triggers: Some(orbital_core_base::schema::NonEmptyText::lit("TRIGGER_2")),
             scope: None,
             description: None,
             synonyms: None,
@@ -733,8 +733,8 @@ mod tests {
 
         let listens = vec![
             ListenDefinition {
-                event: "EVENT_1".to_string(),
-                triggers: Some("TRIGGER_1".to_string()),
+                event: orbital_core_base::schema::NonEmptyText::lit("EVENT_1"),
+                triggers: Some(orbital_core_base::schema::NonEmptyText::lit("TRIGGER_1")),
                 scope: None,
                 source: None,
                 description: None,
@@ -747,8 +747,8 @@ mod tests {
                 triggers_id: None,
             },
             ListenDefinition {
-                event: "EVENT_2".to_string(),
-                triggers: Some("TRIGGER_2".to_string()),
+                event: orbital_core_base::schema::NonEmptyText::lit("EVENT_2"),
+                triggers: Some(orbital_core_base::schema::NonEmptyText::lit("TRIGGER_2")),
                 scope: None,
                 source: None,
                 description: None,

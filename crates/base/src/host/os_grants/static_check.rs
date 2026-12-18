@@ -332,7 +332,7 @@ fn live_reach(orbital: &Orbital, trait_def: &TraitDefinition) -> Reach {
         listened.insert(trigger);
         let reaches = match &listen.source {
             Some(ListenSource::Trait { trait_name, .. }) => match trait_named(trait_name) {
-                Some(source) => raised_by(source).contains(&listen.event),
+                Some(source) => raised_by(source).contains(listen.event.as_str()),
                 None => true,
             },
             _ => true,

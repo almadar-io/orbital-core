@@ -322,7 +322,7 @@ mod tests {
         StateMachine {
             states: vec![
                 StateDefinition {
-                    name: "browsing".to_string(),
+                    name: orbital_core_base::schema::NonEmptyText::lit("browsing"),
                     is_initial: Some(true),
                     is_terminal: None,
                     description: None,
@@ -330,7 +330,7 @@ mod tests {
                     holds: None,
                 },
                 StateDefinition {
-                    name: "registering".to_string(),
+                    name: orbital_core_base::schema::NonEmptyText::lit("registering"),
                     is_initial: None,
                     is_terminal: None,
                     description: None,
@@ -338,7 +338,7 @@ mod tests {
                     holds: None,
                 },
                 StateDefinition {
-                    name: "viewing".to_string(),
+                    name: orbital_core_base::schema::NonEmptyText::lit("viewing"),
                     is_initial: None,
                     is_terminal: None,
                     description: None,
@@ -422,7 +422,7 @@ mod tests {
         StateMachine {
             states: vec![
                 StateDefinition {
-                    name: "NORMAL".to_string(),
+                    name: orbital_core_base::schema::NonEmptyText::lit("NORMAL"),
                     is_initial: Some(true),
                     is_terminal: None,
                     description: None,
@@ -430,7 +430,7 @@ mod tests {
                     holds: None,
                 },
                 StateDefinition {
-                    name: "INSERT".to_string(),
+                    name: orbital_core_base::schema::NonEmptyText::lit("INSERT"),
                     is_initial: None,
                     is_terminal: None,
                     description: None,
@@ -438,7 +438,7 @@ mod tests {
                     holds: None,
                 },
                 StateDefinition {
-                    name: "VISUAL".to_string(),
+                    name: orbital_core_base::schema::NonEmptyText::lit("VISUAL"),
                     is_initial: None,
                     is_terminal: None,
                     description: None,

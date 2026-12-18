@@ -256,7 +256,7 @@ fn carried(schema: &OrbitalSchema) -> Vec<String> {
         .theme_definitions
         .iter()
         .flatten()
-        .map(|d| d.name.clone())
+        .map(|d| d.name.to_string())
         .collect()
 }
 

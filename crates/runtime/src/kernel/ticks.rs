@@ -123,7 +123,7 @@ impl crate::kernel::Turn<'_> {
             for tick in def.ticks.iter().flatten() {
                 let applies = tick.applies_to.as_deref().unwrap_or_default();
                 if tick.background && applies.contains(&state.current_state) {
-                    pending.push((def.name.clone(), tick.name.clone()));
+                    pending.push((def.name.clone(), tick.name.to_string()));
                 }
             }
         }

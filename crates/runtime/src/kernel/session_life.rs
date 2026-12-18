@@ -685,7 +685,7 @@ mod tests {
             "traits": [{ "name": "Ask", "linkedEntity": "Item",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "asking", "timeBoundMs": 60000 }], "transitions": [
                     { "from": "idle", "to": "asking", "event": "ASK" }] },
-                "ticks": [{ "name": "late", "interval": 100, "runsInBackground": true, "appliesTo": ["asking"], "afterEntryMs": 60000, "effects": [] }] }] }] }))
+                "ticks": [{ "name": "late", "interval": 100, "runsInBackground": true, "appliesTo": ["asking"], "afterEntryMs": 60000, "effects": [["log", "tick"]] }] }] }] }))
         .unwrap();
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());

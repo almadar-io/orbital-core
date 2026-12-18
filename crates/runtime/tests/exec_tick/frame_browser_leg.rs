@@ -18,7 +18,7 @@ fn kernel(effects: Value) -> EmbeddedKernel {
             "traits": [{
                 "name": "Editor", "linkedEntity": "Draft", "dispatch": "client",
                 "stateMachine": { "states": [{ "name": "editing", "isInitial": true }], "transitions": [] },
-                "ticks": [{ "name": "autosave", "interval": 0, "effects": effects }]
+                "ticks": [{ "name": "autosave", "interval": "frame", "effects": effects }]
             }]
         }]
     }))

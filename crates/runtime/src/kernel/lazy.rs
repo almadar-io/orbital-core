@@ -130,7 +130,7 @@ fn hear_lazy_server_listens(next: &mut ProgramSnapshot, schema: &OrbitalSchema) 
                 .iter()
                 .filter(|t| t.dispatch_mode != DispatchMode::HybridClientOnly)
                 .flat_map(|t| t.listens.iter())
-                .map(|listen| orbital_core_base::schema::types::ServerListen { orbital: page.orbital.clone(), listen: listen.clone() })
+                .map(|listen| orbital_core_base::schema::types::ServerListen { orbital: page.orbital.to_string(), listen: listen.clone() })
         })
         .collect();
     if !listens.is_empty() {
@@ -193,13 +193,13 @@ impl RuntimeKernel {
         importer_file: &str,
     ) -> Result<(), KernelError> {
         if let Some(stub) = stubs.iter_mut().find(|s| s.orbital == page.orbital) {
-            stub.pages.push((page.path.clone(), page.protocol.clone()));
+            stub.pages.push((page.path.to_string(), page.protocol.as_ref().map(|p| p.to_string())));
             if page.protocol.is_none() {
-                stub.places.extend(page.places.iter().cloned());
+                stub.places.extend(page.places.iter().map(|p| p.to_string()));
             }
             return Ok(());
         }
-        if next.lazy_pending.iter().any(|s| s.orbital == page.orbital) || next.schemas.contains_key(&page.orbital)
+        if next.lazy_pending.iter().any(|s| s.orbital == page.orbital) || next.schemas.contains_key(page.orbital.as_str())
         {
             return Ok(());
         }
@@ -210,17 +210,17 @@ impl RuntimeKernel {
         // A host that reads each lazy file when its page opens (a client port) has none to boot: the server runs it.
         let host_reads = self.lazy.source.read().as_ref().is_some_and(|source| !source.reads_in_place());
         if !host_reads && (serves_endpoint || page.traits.iter().any(|t| t.background_ticks)) {
-            boot.push(page.orbital.clone());
+            boot.push(page.orbital.to_string());
         }
-        let places = if page.protocol.is_none() { page.places.clone() } else { Vec::new() };
+        let places = if page.protocol.is_none() { page.places.iter().map(|p| p.to_string()).collect() } else { Vec::new() };
         stubs.push(Stub {
             schema: schema_name.to_string(),
-            after: page.after.clone(),
+            after: page.after.as_ref().map(|a| a.to_string()),
             listeners_registered: false,
             places,
-            orbital: page.orbital.clone(),
+            orbital: page.orbital.to_string(),
             file: joined(importer_file, &page.orb_ref),
-            pages: vec![(page.path.clone(), page.protocol.clone())],
+            pages: vec![(page.path.to_string(), page.protocol.as_ref().map(|p| p.to_string()))],
             traits: page.traits.clone(),
         });
         Ok(())
@@ -355,7 +355,7 @@ impl RuntimeKernel {
         let schema = program.schema.name.clone();
         let orbitals = program.schema.orbitals.iter().map(|o| o.name.clone()).collect();
         self.register_schema_body(next, program.schema, &stub.file, false, landed)?;
-        let traits = stub.traits.iter().map(|t| t.name.clone()).collect();
+        let traits = stub.traits.iter().map(|t| t.name.to_string()).collect();
         landed.lazy.push(LazyLoaded { schema, orbitals, orbital: stub.orbital, file: stub.file, traits });
         Ok(true)
     }
@@ -474,7 +474,7 @@ mod tests {
             "listens": [{ "event": "PING", "triggers": "HEARD" }]
         });
         if ticks {
-            def["ticks"] = serde_json::json!([{ "name": "beat", "interval": 1000, "runsInBackground": true, "effects": [] }]);
+            def["ticks"] = serde_json::json!([{ "name": "beat", "interval": 1000, "runsInBackground": true, "effects": [["log", "tick"]] }]);
         }
         def
     }

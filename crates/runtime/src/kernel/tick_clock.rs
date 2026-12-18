@@ -3,7 +3,7 @@
 //! Mirrors `packages/almadar-runtime/src/time/TickScheduler.ts` as `useClientTicks` drives it on
 //! web: ONE accumulator pass per host frame; an interval tick fires at most once per pass (missed
 //! beats are dropped, the phase remainder is kept, so there is never a catch-up burst); an
-//! interval of `0` / `"frame"` fires on every pass; a cron tick is checked at most once a second
+//! interval of `"frame"` fires on every pass; a cron tick is checked at most once a second
 //! and fires at most once per matching calendar minute; `pause`/`resume` stop the clock and reset
 //! every tick's timestamp (not its accumulated phase) so the paused span is never counted.
 //!
@@ -130,10 +130,10 @@ impl TickClock {
                     continue;
                 };
                 for tick in def.ticks.iter().flatten().filter(|tick| tick.is_deadline() && (!browser || def.browser_fires(tick))) {
-                    deadlines.insert((def.name.clone(), tick.name.clone()));
+                    deadlines.insert((def.name.clone(), tick.name.to_string()));
                 }
                 for tick in def.ticks.iter().flatten().filter(|tick| !tick.is_deadline() && (!browser || def.browser_fires(tick))) {
-                    if !seen.insert((def.name.clone(), tick.name.clone())) {
+                    if !seen.insert((def.name.clone(), tick.name.to_string())) {
                         continue;
                     }
                     let cron = match &tick.interval {
@@ -155,7 +155,7 @@ impl TickClock {
                     entries.push(Entry {
                         orbital: orbital.name.clone(),
                         trait_name: Shared::new(def.name.clone()),
-                        tick_name: Shared::new(tick.name.clone()),
+                        tick_name: Shared::new(tick.name.to_string()),
                         schedule,
                         last_ms: None,
                         while_visible: tick.while_visible,
@@ -397,7 +397,7 @@ mod tests {
 
     #[test]
     fn interval_tick_fires_once_per_elapsed_interval_and_not_before() {
-        let mut c = clock(json!([{ "name": "beat", "interval": 100, "effects": [] }]));
+        let mut c = clock(json!([{ "name": "beat", "interval": 100, "effects": [["log", "tick"]] }]));
         assert!(
             c.due(1000, || cal(1, 0)).is_empty(),
             "first pass only captures the timestamp"
@@ -418,7 +418,7 @@ mod tests {
     // at that instant fires, and one before it does not.
     #[test]
     fn the_next_due_instant_is_when_the_next_pass_fires() {
-        let mut c = clock(json!([{ "name": "beat", "interval": 100, "effects": [] }, { "name": "slow", "interval": 1000, "effects": [] }]));
+        let mut c = clock(json!([{ "name": "beat", "interval": 100, "effects": [["log", "tick"]] }, { "name": "slow", "interval": 1000, "effects": [["log", "tick"]] }]));
         assert_eq!(c.next_due_in_ms(1000), Some(0), "an uncaptured tick asks for a pass now");
         c.due(1000, || cal(1, 0));
         assert_eq!(c.next_due_in_ms(1030), Some(70));
@@ -431,17 +431,17 @@ mod tests {
     // Control: a paused clock and a clock with only a frame tick: no instant, and every pass.
     #[test]
     fn control_a_paused_clock_names_no_instant_and_a_frame_tick_every_pass() {
-        let mut c = clock(json!([{ "name": "beat", "interval": 100, "effects": [] }]));
+        let mut c = clock(json!([{ "name": "beat", "interval": 100, "effects": [["log", "tick"]] }]));
         c.pause();
         assert_eq!(c.next_due_in_ms(0), None);
-        let frame = clock(json!([{ "name": "f", "interval": "frame", "effects": [] }]));
+        let frame = clock(json!([{ "name": "f", "interval": "frame", "effects": [["log", "tick"]] }]));
         assert_eq!(frame.next_due_in_ms(5), Some(0));
         assert_eq!(clock(json!([])).next_due_in_ms(5), None);
     }
 
     #[test]
     fn an_overloaded_pass_fires_once_and_drops_the_missed_beats() {
-        let mut c = clock(json!([{ "name": "beat", "interval": 100, "effects": [] }]));
+        let mut c = clock(json!([{ "name": "beat", "interval": 100, "effects": [["log", "tick"]] }]));
         c.due(0, || cal(1, 0));
         assert_eq!(
             names(c.due(1050, || cal(1, 0))),
@@ -462,9 +462,9 @@ mod tests {
     #[test]
     fn frame_and_zero_interval_ticks_fire_on_every_pass_including_the_first() {
         let mut c = clock(json!([
-            { "name": "f", "interval": "frame", "effects": [] },
-            { "name": "z", "interval": 0, "effects": [] },
-            { "name": "slow", "interval": 1000, "effects": [] }
+            { "name": "f", "interval": "frame", "effects": [["log", "tick"]] },
+            { "name": "z", "interval": "frame", "effects": [["log", "tick"]] },
+            { "name": "slow", "interval": 1000, "effects": [["log", "tick"]] }
         ]));
         assert_eq!(names(c.due(10, || cal(1, 0))), ["f", "z"]);
         assert_eq!(names(c.due(11, || cal(1, 0))), ["f", "z"]);
@@ -472,7 +472,7 @@ mod tests {
 
     #[test]
     fn duration_strings_resolve_through_the_schema_interval() {
-        let mut c = clock(json!([{ "name": "s", "interval": "2s", "effects": [] }]));
+        let mut c = clock(json!([{ "name": "s", "interval": "2s", "effects": [["log", "tick"]] }]));
         c.due(0, || cal(1, 0));
         assert!(c.due(1999, || cal(1, 0)).is_empty());
         assert_eq!(names(c.due(2000, || cal(1, 0))), ["s"]);
@@ -481,8 +481,8 @@ mod tests {
     #[test]
     fn pause_stops_every_tick_and_resume_never_counts_the_paused_span() {
         let mut c = clock(json!([
-            { "name": "beat", "interval": 100, "effects": [] },
-            { "name": "f", "interval": "frame", "effects": [] }
+            { "name": "beat", "interval": 100, "effects": [["log", "tick"]] },
+            { "name": "f", "interval": "frame", "effects": [["log", "tick"]] }
         ]));
         c.due(0, || cal(1, 0));
         c.pause();
@@ -506,14 +506,14 @@ mod tests {
 
     #[test]
     fn control_without_a_pause_the_same_gap_fires_the_interval_tick() {
-        let mut c = clock(json!([{ "name": "beat", "interval": 100, "effects": [] }]));
+        let mut c = clock(json!([{ "name": "beat", "interval": 100, "effects": [["log", "tick"]] }]));
         c.due(0, || cal(1, 0));
         assert_eq!(names(c.due(10_000, || cal(1, 0))), ["beat"]);
     }
 
     #[test]
     fn resume_without_a_pause_does_not_reset_phase() {
-        let mut c = clock(json!([{ "name": "beat", "interval": 100, "effects": [] }]));
+        let mut c = clock(json!([{ "name": "beat", "interval": 100, "effects": [["log", "tick"]] }]));
         c.due(0, || cal(1, 0));
         c.due(60, || cal(1, 0));
         c.resume();
@@ -522,7 +522,7 @@ mod tests {
 
     #[test]
     fn cron_tick_checks_once_a_second_and_fires_once_per_matching_minute() {
-        let mut c = clock(json!([{ "name": "daily", "interval": "0 9 * * *", "effects": [] }]));
+        let mut c = clock(json!([{ "name": "daily", "interval": "0 9 * * *", "effects": [["log", "tick"]] }]));
         assert!(
             c.due(0, || cal(7, 0)).is_empty(),
             "first pass captures the timestamp"
@@ -545,7 +545,7 @@ mod tests {
 
     #[test]
     fn cron_tick_does_not_fire_off_the_matching_minute_and_throttles_its_check() {
-        let mut c = clock(json!([{ "name": "daily", "interval": "0 9 * * *", "effects": [] }]));
+        let mut c = clock(json!([{ "name": "daily", "interval": "0 9 * * *", "effects": [["log", "tick"]] }]));
         c.due(0, || cal(7, 5));
         assert!(
             c.due(10, || cal(7, 5)).is_empty(),
@@ -565,7 +565,7 @@ mod tests {
     #[test]
     fn a_visible_tick_off_screen_drops_its_fires_and_keeps_its_phase() {
         let mut c = clock(
-            json!([{ "name": "beat", "interval": 100, "whileVisible": true, "effects": [] }]),
+            json!([{ "name": "beat", "interval": 100, "whileVisible": true, "effects": [["log", "tick"]] }]),
         );
         c.due(0, || cal(1, 0));
         c.set_on_screen("T", false);
@@ -585,8 +585,8 @@ mod tests {
     #[test]
     fn control_a_plain_tick_fires_off_screen() {
         let mut c = clock(json!([
-            { "name": "beat", "interval": 100, "effects": [] },
-            { "name": "seen", "interval": 100, "whileVisible": true, "effects": [] }
+            { "name": "beat", "interval": 100, "effects": [["log", "tick"]] },
+            { "name": "seen", "interval": 100, "whileVisible": true, "effects": [["log", "tick"]] }
         ]));
         c.due(0, || cal(1, 0));
         c.set_on_screen("T", false);
@@ -596,7 +596,7 @@ mod tests {
     #[test]
     fn edge_a_visible_tick_never_reported_counts_as_on_screen() {
         let mut c = clock(
-            json!([{ "name": "f", "interval": "frame", "whileVisible": true, "effects": [] }]),
+            json!([{ "name": "f", "interval": "frame", "whileVisible": true, "effects": [["log", "tick"]] }]),
         );
         assert_eq!(names(c.due(0, || cal(1, 0))), ["f"]);
         c.set_on_screen("Other", false);
@@ -609,7 +609,7 @@ mod tests {
 
     #[test]
     fn a_trait_tick_declared_twice_is_registered_once() {
-        let mut s = schema(json!([{ "name": "beat", "interval": 100, "effects": [] }]));
+        let mut s = schema(json!([{ "name": "beat", "interval": 100, "effects": [["log", "tick"]] }]));
         let dup = s.orbitals[0].traits[0].clone();
         s.orbitals[0].traits.push(dup);
         assert_eq!(TickClock::from_schema(&s).len(), 1);
@@ -624,7 +624,7 @@ mod tests {
 
     #[test]
     fn from_orbitals_registers_only_the_given_orbitals_ticks() {
-        let mut s = schema(json!([{ "name": "beat", "interval": 100, "effects": [] }]));
+        let mut s = schema(json!([{ "name": "beat", "interval": 100, "effects": [["log", "tick"]] }]));
         let mut second = s.orbitals[0].clone();
         second.name = "Other".into();
         if let TraitReference::Inline(def) = &mut second.traits[0] {

@@ -97,7 +97,7 @@ impl RuntimeKernel {
         let mut index = ServerListenIndex::new();
         for server in program.server_listens.iter() {
             let (pattern, declared) = match &server.listen.source {
-                Some(declared) => (server.listen.event.clone(), Some(declared.clone())),
+                Some(declared) => (server.listen.event.to_string(), Some(declared.clone())),
                 None => orbital_core_base::schema::types::split_event_address(&server.listen.event),
             };
             index.entry(pattern).or_default().push((declared, server.orbital.clone()));

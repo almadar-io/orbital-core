@@ -148,7 +148,7 @@ fn payload_reads_of<'d>(defs: impl Iterator<Item = &'d Arc<TraitDefinition>>) ->
     let mut out: HashMap<(String, String), BrowserFields> = HashMap::new();
     for def in defs {
         for listen in def.listens.iter().flatten() {
-            let triggers = listen.triggers.clone().unwrap_or_else(|| orbital_core_base::schema::types::split_event_address(&listen.event).0);
+            let triggers = listen.triggers.as_ref().map_or_else(|| orbital_core_base::schema::types::split_event_address(&listen.event).0, |t| t.to_string());
             let (mut named, mut whole) = (HashSet::new(), false);
             listen.guard.iter().chain(listen.key.iter()).for_each(|e| read_payload(e, &mut named, &mut whole));
             match &listen.payload_mapping {

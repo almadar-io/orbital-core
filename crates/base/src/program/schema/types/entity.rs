@@ -148,7 +148,7 @@ pub struct EntityIndex {
 #[serde(deny_unknown_fields)]
 pub struct IndexNearest {
     pub field: String,
-    pub dimension: u32,
+    pub dimension: std::num::NonZeroU32,
 }
 
 /// Twin of `@almadar/core`'s entity asset metadata.

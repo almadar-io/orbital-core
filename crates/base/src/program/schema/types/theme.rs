@@ -927,7 +927,7 @@ pub struct ThemeVariant {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThemeDefinition {
     /// Theme name
-    pub name: String,
+    pub name: NonEmptyText,
 
     /// Human-readable name for theme pickers
     #[serde(

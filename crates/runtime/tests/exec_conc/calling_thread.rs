@@ -150,8 +150,8 @@ fn chains() -> OrbitalSchema {
                 { "from": "idle", "to": "running", "event": "STEP", "guard": [">", "@payload.n", 0], "effects": [["emit", "STEP", { "n": ["-", "@payload.n", 1] }]] },
                 { "from": "idle", "to": "finished", "event": "STEP", "guard": ["=", "@payload.n", 0] }] },
             "ticks": [
-                { "name": "long", "interval": 0, "effects": [["emit", "STEP", { "n": 200 }]] },
-                { "name": "short", "interval": 0, "effects": [["emit", "STEP", { "n": 16 }]] }] }],
+                { "name": "long", "interval": "frame", "effects": [["emit", "STEP", { "n": 200 }]] },
+                { "name": "short", "interval": "frame", "effects": [["emit", "STEP", { "n": 16 }]] }] }],
         "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Chain" }] }] }] }))
     .unwrap()
 }

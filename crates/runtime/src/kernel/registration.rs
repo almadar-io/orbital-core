@@ -528,7 +528,7 @@ impl RuntimeKernel {
                     }
                     // A client kernel never runs a store driver: its rows are the copy the server sent (EXEC-STORE-4).
                     if def.persistence != Some(Persistence::Runtime) && !def.browser && !client {
-                        if let Some(driver) = def.store.as_ref().or(schema.store.as_ref()) {
+                        if let Some(driver) = def.store.as_deref().or(schema.store.as_deref()) {
                             self.io.bind_store(&def.name, driver);
                             self.declare_store_capabilities(schema, &def.name, driver);
                             let capabilities = self.io.query_capabilities_of(&def.name);

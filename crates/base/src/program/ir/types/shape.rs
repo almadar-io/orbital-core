@@ -488,12 +488,33 @@ pub struct DeclaredShape {
     pub named: std::collections::BTreeMap<String, OirType>,
 }
 
-pub(crate) fn deserialize_type_contract_version<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u32>, D::Error> {
-    let version = Option::<u32>::deserialize(deserializer)?;
-    if version.is_some_and(|version| version != 1) {
-        return Err(serde::de::Error::custom("unsupported declared-shape version"));
+/// Reads a `u32` that must equal `expected`; any other version is refused naming both.
+pub(crate) fn exact_version<'de, D: serde::Deserializer<'de>>(deserializer: D, expected: u32) -> Result<u32, D::Error> {
+    let got = u32::deserialize(deserializer)?;
+    if got != expected {
+        return Err(serde::de::Error::custom(format!("unsupported type contract version {got}; this build reads {expected}")));
     }
-    Ok(version)
+    Ok(got)
+}
+
+pub(crate) fn deserialize_type_contract_version<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u32>, D::Error> {
+    Option::<ExactVersion<1>>::deserialize(deserializer).map(|version| version.map(|version| version.0))
+}
+
+pub(crate) fn deserialize_resolved_contract_version<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    exact_version(deserializer, crate::schema::types::TYPE_CONTRACT_VERSION)
+}
+
+pub(crate) fn deserialize_ledger_schema_version<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    exact_version(deserializer, 1)
+}
+
+struct ExactVersion<const V: u32>(u32);
+
+impl<'de, const V: u32> Deserialize<'de> for ExactVersion<V> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        exact_version(deserializer, V).map(Self)
+    }
 }
 
 impl DeclaredShape {

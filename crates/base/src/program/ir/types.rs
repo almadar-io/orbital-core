@@ -362,7 +362,7 @@ pub use page::{
     initial_of, OirEntityBinding, OirNavigation, OirPage, OirPattern, OirSection, OirSectionEvent,
     OirTraitBinding, OirViewType,
 };
-pub(crate) use shape::deserialize_type_contract_version;
+pub(crate) use shape::{deserialize_ledger_schema_version, deserialize_resolved_contract_version, deserialize_type_contract_version, exact_version};
 pub use shape::{
     declared_alias_shape, declared_alias_shape_named, entity_payload_row_type, entity_row_type, field_shape, names_in, payload_array_item_type,
     payload_field_shape, payload_field_shape_named, payload_field_shape_with_entity, payload_tuple_slots, payload_type_shape,

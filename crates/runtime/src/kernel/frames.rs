@@ -101,11 +101,11 @@ impl RuntimeKernel {
                                 let sm = &trait_def.state_machine;
                                 for state in &sm.states {
                                     if state.is_initial.unwrap_or(false) {
-                                        return Some(state.name.clone());
+                                        return Some(state.name.to_string());
                                     }
                                 }
                                 if let Some(first_state) = sm.states.first() {
-                                    return Some(first_state.clone().name);
+                                    return Some(first_state.name.to_string());
                                 }
                             }
                         }

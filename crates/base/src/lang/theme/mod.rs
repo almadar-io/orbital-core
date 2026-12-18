@@ -122,7 +122,7 @@ impl ThemePresets {
         let def: ThemeDefinition = from_json_str(json)?;
         check_axis_keys(&def)?;
         let mut definitions = HashMap::new();
-        definitions.insert(def.name.clone(), def);
+        definitions.insert(def.name.to_string(), def);
         Ok(Self { definitions })
     }
 
@@ -165,7 +165,7 @@ impl ThemePresets {
         Self {
             definitions: definitions
                 .into_iter()
-                .map(|d| (d.name.clone(), d.clone()))
+                .map(|d| (d.name.to_string(), d.clone()))
                 .collect(),
         }
     }
@@ -279,7 +279,7 @@ struct ThemeChoice<'a> {
 
 impl<'a> ThemeChoice<'a> {
     fn of(definition: &'a ThemeDefinition, mode: ThemeMode) -> Self {
-        ThemeChoice { key: format!("{}-{}", definition.name, mode.as_str()), base: definition.name.clone(), mode, definition: Some(definition) }
+        ThemeChoice { key: format!("{}-{}", definition.name, mode.as_str()), base: definition.name.to_string(), mode, definition: Some(definition) }
     }
 
     fn build(self) -> ResolvedTheme {

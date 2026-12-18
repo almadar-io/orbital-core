@@ -40,8 +40,8 @@ fn schema_with_fire_in_background(background: bool) -> OrbitalSchema {
                     { "name": "fire", "at": "@entity.dueAt", "runsInBackground": background, "appliesTo": ["armed"],
                       "effects": [["set", "@entity.fired", ["+", "@entity.fired", 1]], ["set", "@entity.dueAt", null]] },
                     { "name": "askingStateTimeout", "interval": 100, "runsInBackground": true, "appliesTo": ["asking"],
-                      "afterEntryMs": 1000, "effects": [] },
-                    { "name": "beat", "interval": 100, "runsInBackground": true, "effects": [] }
+                      "afterEntryMs": 1000, "effects": [["log", "tick"]] },
+                    { "name": "beat", "interval": 100, "runsInBackground": true, "effects": [["log", "tick"]] }
                 ]
             }]
         }]

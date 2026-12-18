@@ -22,7 +22,7 @@ pub struct PageDefinition {
 
     /// Endpoint protocol (`http`, `stdio`, `boot`); absent = a route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub protocol: Option<String>,
+    pub protocol: Option<NonEmptyText>,
 
     /// The protocol's address record (`page http { host: …, port: … }`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -67,8 +67,8 @@ pub struct PageDefinition {
     pub label: Option<String>,
 
     /// Roles the nav entry shows for — `@roles "a, b"` annotation. Absent = everyone.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub roles: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_non_empty_list_opt")]
+    pub roles: Option<Vec<NonEmptyText>>,
 
     /// `access:` page modifier. Absent = the app's authored behavior, no gate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -93,7 +93,7 @@ pub struct PageDefinition {
         default,
         skip_serializing_if = "Option::is_none"
     )]
-    pub source_page: Option<String>,
+    pub source_page: Option<NonEmptyText>,
     /// `translationOf:` page modifier — pages sharing it in different locales
     /// are language alternates (takes precedence over `sourcePage`).
     #[serde(
@@ -101,10 +101,10 @@ pub struct PageDefinition {
         default,
         skip_serializing_if = "Option::is_none"
     )]
-    pub translation_of: Option<String>,
+    pub translation_of: Option<NonEmptyText>,
     /// `image:` page modifier — the page's share image in a link preview (a path under the app's origin or an absolute URL).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image: Option<String>,
+    pub image: Option<NonEmptyText>,
     /// The head the compiler resolved for this route (`routes.json`); absent until a build stamps it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<PageHead>,
@@ -129,7 +129,7 @@ pub fn nav_entries<'a>(pages: impl IntoIterator<Item = &'a PageRef>) -> Vec<NavE
         if page.path.contains(':') || !seen.insert(page.path.clone()) {
             continue;
         }
-        entries.push(NavEntry { href: page.path.clone(), label: label.clone(), icon: page.icon.clone(), roles: page.roles.clone() });
+        entries.push(NavEntry { href: page.path.clone(), label: label.clone(), icon: page.icon.clone(), roles: page.roles.as_ref().map(|roles| roles.iter().map(|role| role.to_string()).collect::<Vec<String>>()) });
     }
     entries
 }
@@ -213,7 +213,7 @@ pub enum PageMeta {
 
 /// `["i18n/t", "<key>"]`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PageMessage(pub I18nHead, pub String);
+pub struct PageMessage(pub I18nHead, pub NonEmptyText);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum I18nHead {
@@ -222,15 +222,15 @@ pub enum I18nHead {
 }
 
 impl PageMeta {
-    pub fn message(key: impl Into<String>) -> Self {
-        PageMeta::Message(PageMessage(I18nHead::T, key.into()))
+    pub fn message(key: NonEmptyText) -> Self {
+        PageMeta::Message(PageMessage(I18nHead::T, key))
     }
 
     /// The literal text, or the message resolved through `lookup`.
     pub fn resolve<'a>(&'a self, lookup: impl Fn(&str) -> Option<&'a str>) -> Option<&'a str> {
         match self {
             PageMeta::Literal(s) => Some(s),
-            PageMeta::Message(PageMessage(_, key)) => lookup(key),
+            PageMeta::Message(PageMessage(_, key)) => lookup(key.as_str()),
         }
     }
 }
@@ -251,7 +251,7 @@ pub struct PageModifiers {
         default,
         skip_serializing_if = "Option::is_none"
     )]
-    pub translation_of: Option<String>,
+    pub translation_of: Option<NonEmptyText>,
     /// The page's nav entry label (a `pages {}` remap entry's `label:`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
@@ -259,11 +259,11 @@ pub struct PageModifiers {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     /// The roles the page's nav entry shows for (a `pages {}` remap entry's `roles:`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub roles: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_non_empty_list_opt")]
+    pub roles: Option<Vec<NonEmptyText>>,
     /// `image:` — the page's share image, declared on a `pages {}` remap entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image: Option<String>,
+    pub image: Option<NonEmptyText>,
 }
 
 /// The sign-in route every host provides itself (the compiled shell's login form, the
@@ -280,8 +280,8 @@ pub fn is_host_sign_in_route(path: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocaleAlternate {
-    pub locale: String,
-    pub path: String,
+    pub locale: NonEmptyText,
+    pub path: NonEmptyText,
 }
 
 /// The document head the compiler resolved for one route: its title and description in the route's locale and its
@@ -297,24 +297,25 @@ pub struct PageHead {
     pub alternates: Vec<LocaleAlternate>,
     /// The share image as an absolute URL: the page's own `image:`, else the app's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image: Option<String>,
+    pub image: Option<NonEmptyText>,
 }
 
 /// App-level site modifiers from the `app … [ … ]` bracket.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SiteMeta {
     /// Canonical production origin, e.g. `https://orb.almadar.io`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_absolute_url_opt")]
     pub origin: Option<String>,
     /// Site icon path served from the public folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icon: Option<String>,
+    pub icon: Option<NonEmptyText>,
     /// Site name (og:site_name).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+    pub name: Option<NonEmptyText>,
     /// `image:` — the share image of a page that declares none (og:image), a path under the origin or an absolute URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image: Option<String>,
+    pub image: Option<NonEmptyText>,
     /// Route an `access: authenticated` page sends a non-admitted viewer to.
     #[serde(rename = "signIn", default, skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<String>,

@@ -675,7 +675,7 @@ fn schema_of(orbitals: Vec<serde_json::Value>) -> OrbitalSchema {
 
 const BEAT_TICK: &str =
     r#"[{ "name": "beat", "interval": 1000, "effects": [["emit", "BEAT", {}]] }]"#;
-const QUIET_TICK: &str = r#"[{ "name": "beat", "interval": 1000, "effects": [] }]"#;
+const QUIET_TICK: &str = r#"[{ "name": "beat", "interval": 1000, "effects": [["log", "tick"]] }]"#;
 
 fn ticks(raw: &str) -> serde_json::Value {
     from_json_str(raw).unwrap()
@@ -3168,7 +3168,7 @@ fn browser_store_ticker(effects: serde_json::Value) -> OrbitalSchema {
             "traits": [{
                 "name": "Editor", "linkedEntity": "Draft", "dispatch": "client",
                 "stateMachine": { "states": [{ "name": "editing", "isInitial": true }], "transitions": [] },
-                "ticks": [{ "name": "autosave", "interval": 0, "effects": effects }]
+                "ticks": [{ "name": "autosave", "interval": "frame", "effects": effects }]
             }]
         }]
     }))

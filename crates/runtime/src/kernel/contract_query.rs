@@ -444,7 +444,7 @@ impl RuntimeKernel {
             .iter()
             .flatten()
             .map(|t| SurfaceTick {
-                name: t.name.clone(),
+                name: t.name.to_string(),
                 while_visible: t.while_visible,
                 runs_in_background: t.background,
             })
@@ -478,7 +478,7 @@ impl RuntimeKernel {
             .iter()
             .flat_map(|listens| listens.iter())
             .map(|listen| SurfaceListen {
-                event: listen.event.clone(),
+                event: listen.event.to_string(),
                 source: match &listen.source {
                     None | Some(orbital_core_base::schema::ListenSource::Any) => None,
                     Some(orbital_core_base::schema::ListenSource::Trait { trait_name, .. }) => {
@@ -517,12 +517,12 @@ impl RuntimeKernel {
             browser,
             frame_key,
             ticks,
-            states: machine.states.iter().map(|s| s.name.clone()).collect(),
+            states: machine.states.iter().map(|s| s.name.to_string()).collect(),
             initial: machine
                 .states
                 .iter()
                 .find(|s| s.is_initial == Some(true))
-                .map(|s| s.name.clone()),
+                .map(|s| s.name.to_string()),
             paints_guest_views: machine
                 .transitions
                 .iter()
@@ -701,8 +701,8 @@ mod tests {
                     "name": "Gate",
                     "linkedEntity": "Lock",
                     "ticks": [
-                        { "name": "poll", "interval": 1000, "effects": [], "whileVisible": true },
-                        { "name": "sweep", "interval": "5s", "effects": [], "runsInBackground": true }
+                        { "name": "poll", "interval": 1000, "effects": [["log", "tick"]], "whileVisible": true },
+                        { "name": "sweep", "interval": "5s", "effects": [["log", "tick"]], "runsInBackground": true }
                     ],
                     "listens": [{ "event": "PING", "triggers": "OPEN", "source": { "kind": "trait", "trait": "Bell" } }],
                     "stateMachine": {

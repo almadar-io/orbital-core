@@ -170,7 +170,7 @@ fn a_nearest_index_round_trips_its_vector_field_and_dimension() {
     let e: super::EntityDefinition = from_json_value(&entity).unwrap();
     let indexes = e.indexes.as_ref().expect("indexes parsed");
     let nearest = indexes[0].nearest.as_ref().expect("nearest parsed");
-    assert_eq!((nearest.field.as_str(), nearest.dimension), ("embedding", 1536));
+    assert_eq!((nearest.field.as_str(), nearest.dimension.get()), ("embedding", 1536));
     assert!(indexes[1].fields.is_empty());
     assert_eq!(serde_json::to_value(&e).unwrap()["indexes"], entity["indexes"]);
     let unknown = json!({ "name": "A", "fields": [], "indexes": [{ "fields": [], "nearest": { "field": "v", "dimension": 3, "metric": "dot" } }] });
@@ -266,7 +266,7 @@ fn control_declarations_without_propositions_serialize_no_proposition_keys() {
 fn a_tick_interval_is_a_duration_only_when_it_is_a_number_or_digits_with_a_known_unit() {
     let tick = |interval: StringOrNumber| TickDefinition {
         interval: Some(interval),
-        ..from_json_value(&(serde_json::json!({ "name": "t", "interval": 1, "effects": [] })))
+        ..from_json_value(&(serde_json::json!({ "name": "t", "interval": 1, "effects": [["noop"]] })))
             .unwrap()
     };
     let text = |s: &str| tick(StringOrNumber::String(s.to_string()));
@@ -800,7 +800,7 @@ fn test_parse_listen_definition() {
 
     let listen: ListenDefinition = from_json_str(json).unwrap();
     assert_eq!(listen.event, "CONNECTION_ACCEPTED");
-    assert_eq!(listen.triggers, Some("CREATE_RELATIONSHIP".to_string()));
+    assert_eq!(listen.triggers.as_deref(), Some("CREATE_RELATIONSHIP"));
     assert_eq!(listen.scope, Some(EventScope::External));
     assert!(listen.payload_mapping.is_some());
 }
@@ -1498,7 +1498,7 @@ fn a_background_tick_counts_at_rest_only_when_it_can_run_in_the_initial_state() 
         .expect("a trait")
     };
     let tick = |extra: serde_json::Value| {
-        let mut t = serde_json::json!({ "name": "check", "interval": 100, "effects": [] });
+        let mut t = serde_json::json!({ "name": "check", "interval": 100, "effects": [["noop"]] });
         for (k, v) in extra.as_object().unwrap() {
             t[k] = v.clone();
         }
@@ -1532,4 +1532,180 @@ fn a_trait_states_its_step_owner_by_the_step_owner_config_knob() {
     assert_eq!(trait_with(knob("row")).declared_step_owner(), Some(StepOwner::Row));
     assert_eq!(trait_with(knob("other")).declared_step_owner(), None);
     assert_eq!(trait_with(serde_json::json!({ "stepOwner": { "type": "string" } })).declared_step_owner(), None);
+}
+
+mod sh3_refusals {
+    use super::*;
+    use serde_json::json;
+
+    fn refusal<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> String {
+        match from_json_value::<T>(&value) {
+            Ok(_) => panic!("expected a refusal for {value}"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    fn accepts<T: serde::de::DeserializeOwned>(value: serde_json::Value) {
+        if let Err(e) = from_json_value::<T>(&value) {
+            panic!("control refused {value}: {e}");
+        }
+    }
+
+    fn naming_empty<T: serde::de::DeserializeOwned>(value: serde_json::Value) {
+        let message = refusal::<T>(value);
+        assert!(message.contains("\"\""), "the refusal names the empty string: {message}");
+    }
+
+    #[test]
+    fn an_empty_name_is_refused_on_each_named_type() {
+        naming_empty::<StateDefinition>(json!({ "name": "" }));
+        accepts::<StateDefinition>(json!({ "name": "idle" }));
+        naming_empty::<TickDefinition>(json!({ "name": "", "interval": 1000, "effects": [["noop"]] }));
+        accepts::<TickDefinition>(json!({ "name": "t", "interval": 1000, "effects": [["noop"]] }));
+        naming_empty::<ThemeDefinition>(json!({ "name": "", "tokens": {} }));
+        accepts::<ThemeDefinition>(json!({ "name": "ocean", "tokens": {} }));
+        naming_empty::<ListenDefinition>(json!({ "event": "" }));
+        naming_empty::<ListenDefinition>(json!({ "event": "A", "triggers": "" }));
+        naming_empty::<ListenDefinition>(json!({ "event": "A", "eventId": "" }));
+        naming_empty::<ListenDefinition>(json!({ "event": "A", "triggersId": "" }));
+        accepts::<ListenDefinition>(json!({ "event": "A", "triggers": "B" }));
+        naming_empty::<PayloadField>(json!({ "type": "object", "entity": "" }));
+        accepts::<PayloadField>(json!({ "type": "object", "entity": "Note" }));
+        naming_empty::<TraitTypeParamDef>(json!({ "name": "", "kind": "Type" }));
+        naming_empty::<TraitTypeParamDef>(json!({ "name": "T", "kind": "" }));
+        naming_empty::<TraitTypeParamDef>(json!({ "name": "T", "kind": "Type", "default": "" }));
+        accepts::<TraitTypeParamDef>(json!({ "name": "T", "kind": "Type" }));
+        naming_empty::<SourceBehaviorMetadata>(json!({ "behavior": "", "alias": "A", "originalName": "X" }));
+        naming_empty::<SourceBehaviorMetadata>(json!({ "behavior": "b", "alias": "", "originalName": "X" }));
+        naming_empty::<SourceBehaviorMetadata>(json!({ "behavior": "b", "alias": "A", "originalName": "" }));
+        accepts::<SourceBehaviorMetadata>(json!({ "behavior": "b", "alias": "A", "originalName": "X" }));
+    }
+
+    #[test]
+    fn an_empty_override_key_or_value_is_refused_on_a_trait_reference() {
+        naming_empty::<TraitReference>(json!({ "ref": "A.traits.T", "events": { "": "X" } }));
+        naming_empty::<TraitReference>(json!({ "ref": "A.traits.T", "events": { "E": "" } }));
+        naming_empty::<TraitReference>(json!({ "ref": "A.traits.T", "eventIds": { "E": "" } }));
+        naming_empty::<TraitReference>(json!({ "ref": "A.traits.T", "fields": { "": "f" } }));
+        naming_empty::<TraitReference>(json!({ "ref": "A.traits.T", "typeArgs": { "T": "" } }));
+        accepts::<TraitReference>(json!({ "ref": "A.traits.T", "events": { "E": "X" }, "typeArgs": { "T": "Note" } }));
+    }
+
+    #[test]
+    fn a_data_entity_without_fields_is_refused_while_an_entity_elsewhere_may_have_none() {
+        let trait_with = |data: serde_json::Value| {
+            json!({
+                "name": "T",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] },
+                "dataEntities": data
+            })
+        };
+        let message = refusal::<TraitDefinition>(trait_with(json!([{ "name": "Row", "fields": [] }])));
+        assert!(message.contains("Row"), "{message}");
+        accepts::<TraitDefinition>(trait_with(json!([{ "name": "Row", "fields": [{ "name": "n", "type": "number" }] }])));
+        accepts::<EntityDefinition>(json!({ "name": "Row", "fields": [] }));
+    }
+
+    #[test]
+    fn a_zero_nearest_dimension_is_refused() {
+        let index = |dimension: u32| json!({ "fields": [], "nearest": { "field": "v", "dimension": dimension } });
+        assert!(from_json_value::<EntityIndex>(&index(0)).is_err());
+        accepts::<EntityIndex>(index(3));
+    }
+
+    #[test]
+    fn an_event_definition_refuses_an_unknown_key() {
+        refusal::<EventDefinition>(json!({ "key": "A", "classification": "x" }));
+        accepts::<EventDefinition>(json!({ "key": "A", "name": "a" }));
+    }
+
+    #[test]
+    fn the_root_and_the_ref_objects_refuse_an_unknown_key() {
+        refusal::<OrbitalSchema>(json!({ "name": "app", "orbitals": [], "designTokens": {} }));
+        accepts::<OrbitalSchema>(json!({ "name": "app", "orbitals": [] }));
+        refusal::<SiteMeta>(json!({ "nickname": "x" }));
+        accepts::<SiteMeta>(json!({ "name": "x" }));
+        refusal::<PageRefObject>(json!({ "ref": "A.pages.P", "extra": 1 }));
+        accepts::<PageRefObject>(json!({ "ref": "A.pages.P" }));
+        refusal::<OrbitalRefObject>(json!({ "ref": "A.orbitals.O", "extra": 1 }));
+        accepts::<OrbitalRefObject>(json!({ "ref": "A.orbitals.O" }));
+        refusal::<ServiceRefObject>(json!({ "ref": "A.services.Api", "baseUrll": "https://x" }));
+        accepts::<ServiceRefObject>(json!({ "ref": "A.services.Api", "baseUrl": "https://x" }));
+    }
+
+    #[test]
+    fn a_resolved_mark_reads_exactly_the_current_contract_version() {
+        let mark = |version: u32| json!({ "orb": "1.0.0", "typeContractVersion": version });
+        let message = refusal::<ResolvedMark>(mark(1));
+        assert!(message.contains('1'), "{message}");
+        refusal::<ResolvedMark>(mark(TYPE_CONTRACT_VERSION + 1));
+        accepts::<ResolvedMark>(mark(TYPE_CONTRACT_VERSION));
+    }
+
+    #[test]
+    fn an_operator_site_must_be_client_server_or_any() {
+        let sites = |site: &str| json!({ "name": "app", "orbitals": [], "_metadata": { "operatorSites": { "http/get": site } } });
+        let message = refusal::<OrbitalSchema>(sites("edge"));
+        assert!(message.contains("edge"), "{message}");
+        for site in ["client", "server", "any"] {
+            accepts::<OrbitalSchema>(sites(site));
+        }
+    }
+
+    #[test]
+    fn a_page_reference_path_starts_with_a_slash() {
+        refusal::<PageRefObject>(json!({ "ref": "A.pages.P", "path": "notes" }));
+        accepts::<PageRefObject>(json!({ "ref": "A.pages.P", "path": "/notes" }));
+    }
+
+    #[test]
+    fn a_site_origin_is_an_absolute_url() {
+        refusal::<SiteMeta>(json!({ "origin": "/relative" }));
+        refusal::<SiteMeta>(json!({ "origin": "orb.almadar.io" }));
+        accepts::<SiteMeta>(json!({ "origin": "https://orb.almadar.io" }));
+    }
+
+    #[test]
+    fn a_use_alias_is_pascal_case() {
+        refusal::<UseDeclaration>(json!({ "from": "std/x", "as": "notes" }));
+        naming_empty::<UseDeclaration>(json!({ "from": "std/x", "as": "" }));
+        naming_empty::<UseDeclaration>(json!({ "from": "", "as": "Notes" }));
+        accepts::<UseDeclaration>(json!({ "from": "std/x", "as": "Notes" }));
+    }
+
+    #[test]
+    fn a_transition_and_a_tick_take_only_calls_as_effects() {
+        let transition = |effects: serde_json::Value| json!({ "from": "a", "to": "b", "event": "GO", "effects": effects });
+        refusal::<TransitionDefinition>(transition(json!(["noop"])));
+        refusal::<TransitionDefinition>(transition(json!([[]])));
+        refusal::<TransitionDefinition>(transition(json!([[1, "x"]])));
+        refusal::<TransitionDefinition>(transition(json!([["set", "@a", 1], "@b"])));
+        accepts::<TransitionDefinition>(transition(json!([["set", "@a", 1], ["emit", "X"]])));
+        accepts::<TransitionDefinition>(transition(json!([])));
+        let tick = |effects: serde_json::Value| json!({ "name": "t", "interval": 1000, "effects": effects });
+        refusal::<TickDefinition>(tick(json!([])));
+        refusal::<TickDefinition>(tick(json!([true])));
+        refusal::<TickDefinition>(tick(json!([[]])));
+        accepts::<TickDefinition>(tick(json!([["noop"]])));
+    }
+
+    #[test]
+    fn a_data_list_outside_an_effect_slot_is_not_held_to_the_call_shape() {
+        accepts::<TransitionDefinition>(json!({
+            "from": "a", "to": "b", "event": "GO",
+            "guard": ["and", true, false],
+            "ensures": [[1, 2, 3], "@x", []],
+            "effects": [["set", "@list", [1, 2, 3]]]
+        }));
+        accepts::<TickDefinition>(json!({ "name": "t", "at": [1, 2], "effects": [["set", "@x", [[], 1]]] }));
+    }
+
+    #[test]
+    fn a_numeric_tick_interval_is_a_positive_number() {
+        let tick = |interval: serde_json::Value| json!({ "name": "t", "interval": interval, "effects": [["noop"]] });
+        refusal::<TickDefinition>(tick(json!(0)));
+        refusal::<TickDefinition>(tick(json!(-5)));
+        accepts::<TickDefinition>(tick(json!(1)));
+        accepts::<TickDefinition>(tick(json!("5s")));
+    }
 }

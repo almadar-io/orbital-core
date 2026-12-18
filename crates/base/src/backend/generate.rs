@@ -95,6 +95,7 @@ pub fn locale_alternates(
     page: &crate::ir::types::OirPage,
 ) -> Option<Vec<crate::schema::types::LocaleAlternate>> {
     use crate::schema::types::{LocaleAlternate, PageAccess, PageIndexing};
+    use crate::schema::NonEmptyText;
     let indexable = |p: &crate::ir::types::OirPage| {
         p.access == Some(PageAccess::Public) && p.indexing != Some(PageIndexing::Noindex)
     };
@@ -121,10 +122,13 @@ pub fn locale_alternates(
         return None;
     }
     by_locale.sort_by_key(|(l, _)| oir.locales.iter().position(|x| x == l));
-    Some(
-        by_locale
-            .into_iter()
-            .map(|(locale, path)| LocaleAlternate { locale: locale.to_string(), path: path.to_string() })
-            .collect(),
-    )
+    by_locale
+        .into_iter()
+        .map(|(locale, path)| {
+            Some(LocaleAlternate {
+                locale: NonEmptyText::new(locale.to_string()).ok()?,
+                path: NonEmptyText::new(path.to_string()).ok()?,
+            })
+        })
+        .collect()
 }

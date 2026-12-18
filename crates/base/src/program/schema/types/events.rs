@@ -319,15 +319,15 @@ pub struct EmitDefinition {
 pub struct ListenDefinition {
     /// Event to listen for (bare event name once `source` is populated;
     /// legacy concatenated form `"Source.EVENT"` when older .orb files are loaded)
-    pub event: String,
+    pub event: NonEmptyText,
 
     /// V4 dual-carry id sibling of `event` — optional until the Phase-7 flip.
     #[serde(rename = "eventId", default, skip_serializing_if = "Option::is_none")]
-    pub event_id: Option<String>,
+    pub event_id: Option<NonEmptyText>,
 
     /// Internal event to trigger (defaults to same as event if not specified)
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub triggers: Option<String>,
+    pub triggers: Option<NonEmptyText>,
 
     /// V4 dual-carry id sibling of `triggers` — optional until the Phase-7 flip.
     #[serde(
@@ -335,7 +335,7 @@ pub struct ListenDefinition {
         default,
         skip_serializing_if = "Option::is_none"
     )]
-    pub triggers_id: Option<String>,
+    pub triggers_id: Option<NonEmptyText>,
 
     /// Event scope
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -514,7 +514,7 @@ pub struct PayloadField {
     /// Never inferred from shape or name downstream — this is the only
     /// source of entity identity for a payload field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub entity: Option<String>,
+    pub entity: Option<NonEmptyText>,
     /// The declared field this payload field's value — each element's, for an
     /// array type — was projected from: `.lolo` `T.f` / `[T.f]`
     /// (`tagId : NoteTagRef.id`); see [`FieldDefinition::projected_from`].

@@ -210,7 +210,7 @@ impl std::fmt::Display for OirTransitionFrom {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OirGuard {
-    pub name: String,
+    pub name: crate::schema::NonEmptyText,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub expression: crate::ir::expr::OirExpr,
@@ -218,9 +218,9 @@ pub struct OirGuard {
 
 impl OirGuard {
     /// Create a new guard
-    pub fn new(name: impl Into<String>, expression: crate::ir::expr::OirExpr) -> Self {
+    pub fn new(name: crate::schema::NonEmptyText, expression: crate::ir::expr::OirExpr) -> Self {
         Self {
-            name: name.into(),
+            name,
             description: None,
             expression,
         }

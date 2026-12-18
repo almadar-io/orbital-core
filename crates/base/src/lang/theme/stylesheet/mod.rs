@@ -74,7 +74,7 @@ mod tests {
         );
 
         ThemeDefinition {
-            name: "ocean".to_string(),
+            name: crate::schema::NonEmptyText::new("ocean".to_string()).unwrap(),
             display_name: None,
             tokens: ThemeTokens {
                 color: None,

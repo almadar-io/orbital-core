@@ -419,7 +419,7 @@ mod clock_tests {
     // and answers what is due, so no host keeps a clock of its own.
     #[test]
     fn a_registered_programs_ticks_are_on_its_kernels_clock_which_names_the_next_wake() {
-        let kernel = registered(serde_json::json!([{ "name": "beat", "interval": 1000, "runsInBackground": true, "effects": [] }]));
+        let kernel = registered(serde_json::json!([{ "name": "beat", "interval": 1000, "runsInBackground": true, "effects": [["log", "tick"]] }]));
         assert!(kernel.declares_ticks());
         assert_eq!(kernel.next_wake_in_ms(0), Some(0), "a tick no pass has captured is due on the next pass");
         assert!(kernel.due_ticks_at(0, noon).is_empty(), "the first pass only captures the clock");
@@ -441,7 +441,7 @@ mod clock_tests {
     // no timer of its own.
     #[test]
     fn a_host_sleeping_on_the_bell_wakes_when_the_kernel_rings_it() {
-        let kernel = registered(serde_json::json!([{ "name": "beat", "interval": 1000, "runsInBackground": true, "effects": [] }]));
+        let kernel = registered(serde_json::json!([{ "name": "beat", "interval": 1000, "runsInBackground": true, "effects": [["log", "tick"]] }]));
         let bell = kernel.host_wake();
         kernel.tick_pause();
         let seen = bell.generation();
@@ -464,7 +464,7 @@ mod clock_tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn control_a_kernel_on_the_calling_thread_or_unserved_keeps_no_clock() {
-        let kernel = Arc::new(registered(serde_json::json!([{ "name": "beat", "interval": 1000, "runsInBackground": true, "effects": [] }])));
+        let kernel = Arc::new(registered(serde_json::json!([{ "name": "beat", "interval": 1000, "runsInBackground": true, "effects": [["log", "tick"]] }])));
         assert!(!kernel.keep_clock(), "unserved");
         kernel.serve_here();
         assert!(!kernel.keep_clock(), "served on the calling thread");
@@ -474,7 +474,7 @@ mod clock_tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_served_here_guest_kernel_keeps_a_clock_that_hands_its_due_ticks_to_the_host() {
-        let kernel = registered(serde_json::json!([{ "name": "beat", "interval": 20, "runsInBackground": true, "effects": [] }]));
+        let kernel = registered(serde_json::json!([{ "name": "beat", "interval": 20, "runsInBackground": true, "effects": [["log", "tick"]] }]));
         let (sent, due) = std::sync::mpsc::channel();
         let sent = std::sync::Mutex::new(sent);
         kernel.keep_guest_clock(Arc::new(move |ticks| {
@@ -491,7 +491,7 @@ mod clock_tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn control_a_stopped_guest_clock_fires_no_more() {
-        let kernel = registered(serde_json::json!([{ "name": "beat", "interval": 20, "runsInBackground": true, "effects": [] }]));
+        let kernel = registered(serde_json::json!([{ "name": "beat", "interval": 20, "runsInBackground": true, "effects": [["log", "tick"]] }]));
         let (sent, due) = std::sync::mpsc::channel();
         let sent = std::sync::Mutex::new(sent);
         kernel.keep_guest_clock(Arc::new(move |ticks| {

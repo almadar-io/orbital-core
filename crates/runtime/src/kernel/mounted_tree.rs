@@ -48,7 +48,7 @@ fn machine_entry(def: &TraitDefinition) -> (Value, Value) {
         .iter()
         .map(|s| {
             let mut out = ValueMap::default();
-            out.insert("name".into(), Value::string(s.name.clone()));
+            out.insert("name".into(), Value::string(s.name.to_string()));
             out.insert("isInitial".into(), Value::Bool(s.is_initial == Some(true)));
             out.insert(
                 "isTerminal".into(),
@@ -383,8 +383,8 @@ impl crate::kernel::Turn<'_> {
                 .flat_map(|l| l.iter())
                 .map(|l| {
                     let mut item = ValueMap::default();
-                    item.insert("event".into(), Value::string(l.event.clone()));
-                    item.insert("triggers".into(), opt_string(l.triggers.clone()));
+                    item.insert("event".into(), Value::string(l.event.to_string()));
+                    item.insert("triggers".into(), opt_string(l.triggers.as_ref().map(|t| t.to_string())));
                     Value::object(item)
                 })
                 .collect::<Vec<_>>();

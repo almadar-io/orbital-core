@@ -60,7 +60,7 @@ fn timer_kernel(clock: Arc<AtomicU64>) -> std::sync::Arc<RuntimeKernel> {
                     "states": [{ "name": "idle", "isInitial": true }, { "name": "armed" }],
                     "transitions": [{ "from": "idle", "to": "armed", "event": "ARM", "effects": [["set", "@entity.dueAt", ["time/add", "@now", 500, "ms"]]] }]
                 },
-                "ticks": [{ "name": "fire", "at": "@entity.dueAt", "runsInBackground": true, "appliesTo": ["armed"], "effects": [] }]
+                "ticks": [{ "name": "fire", "at": "@entity.dueAt", "runsInBackground": true, "appliesTo": ["armed"], "effects": [["log", "tick"]] }]
             }]
         }]
     }))

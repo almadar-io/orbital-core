@@ -1,6 +1,54 @@
 //! State machines, transitions and ticks.
 
 use super::*;
+use serde::de::Error as _;
+
+fn check_calls<E: serde::de::Error>(slot: &str, effects: &[SExpression]) -> Result<(), E> {
+    match effects.iter().position(|e| !e.is_call() && !matches!(e, SExpression::Null)) {
+        Some(i) => Err(E::custom(format!(
+            "{slot}[{i}] is not a call: expected a non-empty array whose first element is a string, or null (no effect)"
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn deserialize_transition_effects<'de, D>(d: D) -> Result<Option<Vec<SExpression>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let effects = Option::<Vec<SExpression>>::deserialize(d)?;
+    if let Some(list) = &effects {
+        check_calls::<D::Error>("effects", list)?;
+    }
+    Ok(effects)
+}
+
+fn deserialize_tick_effects<'de, D>(d: D) -> Result<Vec<SExpression>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let effects = Vec::<SExpression>::deserialize(d)?;
+    if effects.is_empty() {
+        return Err(D::Error::custom("a tick needs at least one effect, found an empty list"));
+    }
+    check_calls::<D::Error>("effects", &effects)?;
+    Ok(effects)
+}
+
+fn deserialize_tick_interval<'de, D>(d: D) -> Result<Option<StringOrNumber>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let interval = Option::<StringOrNumber>::deserialize(d)?;
+    if let Some(StringOrNumber::Number(n)) = &interval {
+        if !n.is_finite() || *n <= 0.0 || *n > u64::MAX as f64 {
+            return Err(D::Error::custom(format!(
+                "a numeric tick interval is a positive number of milliseconds, found {n}"
+            )));
+        }
+    }
+    Ok(interval)
+}
 
 // =============================================================================
 // State Machine
@@ -35,7 +83,7 @@ impl StateMachine {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StateDefinition {
     /// State name
-    pub name: String,
+    pub name: NonEmptyText,
 
     /// Whether this is the initial state
     #[serde(rename = "isInitial", skip_serializing_if = "Option::is_none")]
@@ -63,6 +111,7 @@ pub struct StateDefinition {
 
 /// Event definition (for documentation)
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct EventDefinition {
     /// Event key
     pub key: String,
@@ -180,7 +229,11 @@ pub struct TransitionDefinition {
     pub guard: Option<SExpression>,
 
     /// Effects to execute (S-expressions)
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_transition_effects"
+    )]
     pub effects: Option<Vec<SExpression>>,
 
     /// `@ensures <expr>`: the outcome contract owed at this transition (`@fromEntity` is the row before it), proved
@@ -241,10 +294,14 @@ impl StringOrArray {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TickDefinition {
     /// Tick name
-    pub name: String,
+    pub name: NonEmptyText,
 
     /// Interval (milliseconds, "5s", "1m", or cron expression). Absent on a deadline tick (`at`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_tick_interval"
+    )]
     pub interval: Option<StringOrNumber>,
 
     /// A deadline tick (`NAME at <instant>`): the instant a row's tick is due, read again after every step of the
@@ -257,6 +314,7 @@ pub struct TickDefinition {
     pub guard: Option<SExpression>,
 
     /// Effects to execute
+    #[serde(deserialize_with = "deserialize_tick_effects")]
     pub effects: Vec<SExpression>,
 
     /// The trait states the tick runs in; absent or empty = every state.

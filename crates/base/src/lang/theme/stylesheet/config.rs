@@ -24,7 +24,7 @@ pub fn client_themes(
     let listed = themes
         .iter()
         .map(|theme| ClientTheme {
-            name: theme.name.clone(),
+            name: theme.name.to_string(),
             display_name: theme
                 .display_name
                 .clone()
@@ -44,7 +44,7 @@ pub fn client_themes(
                 "light",
             ),
         },
-        None => (themes.first().map(|t| t.name.clone()), "light"),
+        None => (themes.first().map(|t| t.name.to_string()), "light"),
     };
     (listed, default, mode)
 }

@@ -518,8 +518,8 @@ impl RuntimeKernel {
     /// Add a registered program's declared locales (the first registered stays the default) and its messages.
     pub(super) fn install_messages(next: &mut super::program_snapshot::ProgramSnapshot, schema: &OrbitalSchema) {
         for locale in schema.locales.iter().flatten() {
-            if !next.locales.contains(locale) {
-                Arc::make_mut(&mut next.locales).push(locale.clone());
+            if !next.locales.iter().any(|l| l == locale.as_str()) {
+                Arc::make_mut(&mut next.locales).push(locale.to_string());
             }
         }
         for (locale, messages) in schema.messages.iter().flatten() {

@@ -911,7 +911,7 @@ impl crate::kernel::Turn<'_> {
                 .as_ref()
                 .and_then(|all| all.get(at).cloned())
                 .ok_or_else(|| format!("trait \"{}\" has no listen at position {at}", input.trait_name))?;
-            trigger = listen.triggers.clone().unwrap_or_else(|| listen.event.clone());
+            trigger = listen.triggers.as_ref().unwrap_or(&listen.event).to_string();
             let passes = |guard: &SExpression| -> Result<bool, String> {
                 let viewer = self.session_user().map_err(|fault| fault.into_kernel().to_string())?;
                 // EXEC-EVAL-13: a listen's guard and its `per` key are units on the step budget, as the native cascade runs them.

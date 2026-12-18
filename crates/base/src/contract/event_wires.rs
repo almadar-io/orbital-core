@@ -72,13 +72,13 @@ pub fn event_wires(schema: &OrbitalSchema) -> Result<Vec<EventWire>, MalformedId
     for (index, listener) in instances.iter().enumerate() {
         for listen in listener.def.listens.iter().flat_map(|l| l.iter()) {
             let (event, source) = match &listen.source {
-                Some(source) => (listen.event.clone(), Some(source.clone())),
+                Some(source) => (listen.event.to_string(), Some(source.clone())),
                 None => split_event_address(&listen.event),
             };
             by_event
                 .entry(event)
                 .or_default()
-                .push((index, source, listen.triggers.clone()));
+                .push((index, source, listen.triggers.as_ref().map(ToString::to_string)));
         }
     }
     let mut wires = Vec::new();

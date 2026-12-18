@@ -10,6 +10,9 @@ use std::sync::Arc;
 
 use crate::schema::sexpr::SExpression;
 use crate::effect_row::EffectRow;
+use crate::schema::non_empty::{
+    deserialize_absolute_url_opt, deserialize_non_empty_list_opt, deserialize_pascal_name, NonEmptyText,
+};
 
 /// `ConfigField.default`'s deserializer: distinguishes an ABSENT `default`
 /// key (→ `None`, via `#[serde(default)]` on the field, which short-circuits
@@ -43,13 +46,13 @@ pub struct ResolvedMark {
     /// The `orb` version that resolved the program.
     pub orb: String,
     /// The type contract version the resolved program was written under.
-    #[serde(rename = "typeContractVersion")]
+    #[serde(rename = "typeContractVersion", deserialize_with = "crate::ir::types::deserialize_resolved_contract_version")]
     pub type_contract_version: u32,
 }
 
 /// The root OrbitalSchema type
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(remote = "Self")]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct OrbitalSchema {
     #[serde(default, rename = "typeContractVersion", skip_serializing_if = "Option::is_none", deserialize_with = "crate::ir::types::deserialize_type_contract_version")]
     pub type_contract_version: Option<u32>,
@@ -107,7 +110,7 @@ pub struct OrbitalSchema {
     /// `locales [en, ar, sl]` — the locales this program ships. Every
     /// `(i18n/t …)` key must exist in the catalog of each one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub locales: Option<Vec<String>>,
+    pub locales: Option<Vec<NonEmptyText>>,
 
     /// `formatLocale: "sl-SI"` — the BCP 47 language-region tag whose rules the app's dates, times and numbers
     /// follow (a 24-hour clock for sl-SI); absent, they follow the UI locale. Independent of `locales`.
@@ -131,7 +134,7 @@ pub struct OrbitalSchema {
     /// `public "./public"` — a folder beside the program copied verbatim to
     /// the built site's root (logos, favicons, downloads).
     #[serde(rename = "publicDir", default, skip_serializing_if = "Option::is_none")]
-    pub public_dir: Option<String>,
+    pub public_dir: Option<NonEmptyText>,
 
     /// Site modifiers (`origin`, `icon`, `siteName`, `signIn`, `entries`) from the app bracket.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -139,7 +142,7 @@ pub struct OrbitalSchema {
 
     /// `app … [store: Driver]` — the default store-driver orbital for persistent entities that name none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub store: Option<String>,
+    pub store: Option<NonEmptyText>,
 
     /// `egress: [...]` — the exact `scheme://host[:port]` origins the `http` effect may reach.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -296,7 +299,7 @@ pub struct SchemaMetadata {
 
     /// Where each effect operator the client's traits run executes (`server`, `client`, `any`), written into a
     /// compiled client program so a browser kernel with no installed operator table places every effect.
-    #[serde(rename = "operatorSites", default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "operatorSites", default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_operator_sites")]
     pub operator_sites: Option<std::collections::BTreeMap<String, String>>,
 
     /// The operator table's dispatch facts, written into a compiled client program for a browser kernel with no table.
@@ -321,6 +324,16 @@ pub struct SchemaMetadata {
     /// which `orb compile` does not validate again as a source program.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projection: Option<String>,
+}
+
+fn deserialize_operator_sites<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<std::collections::BTreeMap<String, String>>, D::Error> {
+    let sites = Option::<std::collections::BTreeMap<String, String>>::deserialize(deserializer)?;
+    for (operator, site) in sites.iter().flatten() {
+        crate::runs_on::parse_operator_site(operator, site).map_err(serde::de::Error::custom)?;
+    }
+    Ok(sites)
 }
 
 /// One declared external input of an orbital the client program leaves out.

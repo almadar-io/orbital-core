@@ -426,11 +426,16 @@ impl RunsOn {
     }
 }
 
+/// The site `operator`'s entry in a program's `operatorSites` spells; the one refusal text.
+pub fn parse_operator_site(operator: &str, site: &str) -> Result<RunsOn, String> {
+    RunsOn::parse(site).ok_or_else(|| format!("operatorSites: {operator}: `{site}` is not client, server or any"))
+}
+
 /// Install the sites a compiled program carries; refuses a site that is not `client`, `server` or `any`.
 pub fn install_operator_sites(sites: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
     let mut parsed = std::collections::BTreeMap::new();
     for (operator, site) in sites {
-        let site = RunsOn::parse(site).ok_or_else(|| format!("operatorSites: {operator}: `{site}` is not client, server or any"))?;
+        let site = parse_operator_site(operator, site)?;
         parsed.insert(operator.clone(), site);
     }
     let mut guard = PROGRAM_SITES.write();
@@ -939,6 +944,13 @@ pub fn expr_leg_touches(
 mod tests {
     use super::*;
     use crate::json_value::from_json_value;
+
+    #[test]
+    fn an_operator_site_outside_the_three_is_refused_naming_it() {
+        assert_eq!(parse_operator_site("x/y", "server"), Ok(RunsOn::Server));
+        let err = parse_operator_site("x/y", "cloud").unwrap_err();
+        assert!(err.contains("operatorSites: x/y: `cloud` is not client, server or any"), "{err}");
+    }
 
     #[test]
     fn camera_host_asks_run_on_the_client_and_are_never_forwarded() {

@@ -328,7 +328,7 @@ fn the_page_marked_initial_opens_not_the_first() {
 #[test]
 fn navigating_sets_the_viewer_locale_from_the_route() {
     let mut schema = two_page_schema();
-    schema.locales = Some(vec!["en".into(), "ar".into()]);
+    schema.locales = Some(vec![orbital_core_base::schema::NonEmptyText::lit("en"), orbital_core_base::schema::NonEmptyText::lit("ar")]);
     schema.orbitals[0].pages.as_mut().unwrap().push(
         from_json_value(&(serde_json::json!(
             { "name": "ArPage", "path": "/ar/notes", "traits": [{ "ref": "ListTrait" }] }
@@ -346,7 +346,7 @@ fn navigating_sets_the_viewer_locale_from_the_route() {
 #[test]
 fn a_client_started_on_a_locale_path_paints_that_locale() {
     let mut schema = two_page_schema();
-    schema.locales = Some(vec!["en".into(), "ar".into()]);
+    schema.locales = Some(vec![orbital_core_base::schema::NonEmptyText::lit("en"), orbital_core_base::schema::NonEmptyText::lit("ar")]);
     schema.orbitals[0].pages.as_mut().unwrap().push(
         from_json_value(&(serde_json::json!(
             { "name": "ArPage", "path": "/ar/notes", "isInitial": true, "traits": [{ "ref": "ListTrait" }] }
@@ -914,7 +914,7 @@ fn kernel_core(ticks: serde_json::Value) -> ClientCore {
 
 #[test]
 fn a_frame_tick_runs_through_the_kernel_frame_on_every_host_frame() {
-    let ticks = serde_json::json!([{ "name": "f", "interval": "frame", "effects": [] }]);
+    let ticks = serde_json::json!([{ "name": "f", "interval": "frame", "effects": [["log", "tick"]] }]);
     let twin = crate::embed::EmbeddedKernel::new(ticking_schema(ticks.clone()), "twin").unwrap();
     let wire = twin
         .frame(0)
@@ -932,10 +932,10 @@ fn a_frame_tick_runs_through_the_kernel_frame_on_every_host_frame() {
 
 #[test]
 fn exec_tick_4_control_a_host_that_reports_the_trait_off_screen_pauses_its_visible_tick() {
-    let ticks = serde_json::json!([{ "name": "f", "interval": "frame", "whileVisible": true, "effects": [] }]);
+    let ticks = serde_json::json!([{ "name": "f", "interval": "frame", "whileVisible": true, "effects": [["log", "tick"]] }]);
     let schema = ticking_schema(ticks);
     let name = schema.orbitals[0].traits[0].trait_name().expect("the fixture's trait").to_string();
-    let mut core = kernel_core(serde_json::json!([{ "name": "f", "interval": "frame", "whileVisible": true, "effects": [] }]));
+    let mut core = kernel_core(serde_json::json!([{ "name": "f", "interval": "frame", "whileVisible": true, "effects": [["log", "tick"]] }]));
     core.post(ClientIn::OnScreen { trait_name: name, on_screen: false });
     core.run_blocking();
     core.take_painted();
@@ -944,7 +944,7 @@ fn exec_tick_4_control_a_host_that_reports_the_trait_off_screen_pauses_its_visib
 
 #[test]
 fn split_frame_processes_the_local_tick_before_settlement() {
-    let ticks = serde_json::json!([{ "name": "f", "interval": "frame", "effects": [] }]);
+    let ticks = serde_json::json!([{ "name": "f", "interval": "frame", "effects": [["log", "tick"]] }]);
     let mut core = kernel_core(ticks);
     assert_eq!(core.next_wake_in_ms(), Some(0), "the frame tick is due");
     core.post(ClientIn::Wake);
@@ -958,7 +958,7 @@ fn split_frame_processes_the_local_tick_before_settlement() {
 fn control_an_interval_tick_waits_out_its_interval_a_tickless_orbital_runs_nothing_and_a_bridge_core_runs_no_ticks(
 ) {
     let mut slow =
-        kernel_core(serde_json::json!([{ "name": "slow", "interval": "1h", "effects": [] }]));
+        kernel_core(serde_json::json!([{ "name": "slow", "interval": "1h", "effects": [["log", "tick"]] }]));
     assert!(slow.has_ticks());
     assert!(!slow.drive_ticks_blocking());
     assert!(!slow.drive_ticks_blocking(), "still inside the hour");
@@ -966,7 +966,7 @@ fn control_an_interval_tick_waits_out_its_interval_a_tickless_orbital_runs_nothi
     assert!(!tickless.has_ticks());
     assert!(!tickless.drive_ticks_blocking());
     let mut bare = ClientCore::new(
-        ticking_schema(serde_json::json!([{ "name": "f", "interval": "frame", "effects": [] }])),
+        ticking_schema(serde_json::json!([{ "name": "f", "interval": "frame", "effects": [["log", "tick"]] }])),
         None,
     );
     assert!(
@@ -977,7 +977,7 @@ fn control_an_interval_tick_waits_out_its_interval_a_tickless_orbital_runs_nothi
 
 #[test]
 fn exec_tick_4_a_visible_tick_runs_whether_or_not_its_trait_has_rendered_output_on_a_host_with_no_viewport() {
-    let ticks = serde_json::json!([{ "name": "v", "interval": "frame", "whileVisible": true, "effects": [] }]);
+    let ticks = serde_json::json!([{ "name": "v", "interval": "frame", "whileVisible": true, "effects": [["log", "tick"]] }]);
     let mut core = kernel_core(ticks.clone());
     assert!(
         core.drive_ticks_blocking(),
@@ -991,7 +991,7 @@ fn exec_tick_4_a_visible_tick_runs_whether_or_not_its_trait_has_rendered_output_
     core.trait_content.shift_remove("T");
     assert!(core.drive_ticks_blocking(), "no output again: still not off screen");
     let mut always =
-        kernel_core(serde_json::json!([{ "name": "f", "interval": "frame", "effects": [] }]));
+        kernel_core(serde_json::json!([{ "name": "f", "interval": "frame", "effects": [["log", "tick"]] }]));
     assert!(
         always.drive_ticks_blocking(),
         "control: a tick that is not [visible] needs no presence"
@@ -1000,7 +1000,7 @@ fn exec_tick_4_a_visible_tick_runs_whether_or_not_its_trait_has_rendered_output_
 
 #[test]
 fn the_mount_scopes_the_tick_clock_of_a_client_kernel_core() {
-    let ticks = serde_json::json!([{ "name": "f", "interval": "frame", "effects": [] }]);
+    let ticks = serde_json::json!([{ "name": "f", "interval": "frame", "effects": [["log", "tick"]] }]);
     let mut value = serde_json::to_value(ticking_schema(ticks)).unwrap();
     let other = serde_json::json!({
         "name": "Other", "linkedEntity": "E",
@@ -1724,7 +1724,7 @@ fn a_group_is_on_screen_unless_it_painted_and_none_of_it_is_visible() {
 
 #[test]
 fn report_presence_pauses_and_resumes_a_visible_tick() {
-    let mut core = kernel_core(serde_json::json!([{ "name": "f", "interval": "frame", "whileVisible": true, "effects": [] }]));
+    let mut core = kernel_core(serde_json::json!([{ "name": "f", "interval": "frame", "whileVisible": true, "effects": [["log", "tick"]] }]));
     let name = core.schema.orbitals[0].traits[0].trait_name().expect("the fixture's trait").to_string();
     core.report_presence(&HashMap::from([(name.clone(), false)]));
     core.run_blocking();

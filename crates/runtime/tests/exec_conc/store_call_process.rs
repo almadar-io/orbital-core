@@ -86,7 +86,7 @@ fn program() -> OrbitalSchema {
               "ticks": [{ "name": "poll", "interval": 15000, "runsInBackground": true, "effects": [["fetch", "Ticket", { "id": "t1", "emit": { "success": "POLLED", "failure": "POLLED" } }]] }] },
             { "name": "Beat", "linkedEntity": "Job",
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [], "transitions": [] },
-              "ticks": [{ "name": "beat", "interval": 1000, "effects": [] }] }],
+              "ticks": [{ "name": "beat", "interval": 1000, "effects": [["log", "tick"]] }] }],
           "pages": [] },
         { "name": "Rows",
           "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },

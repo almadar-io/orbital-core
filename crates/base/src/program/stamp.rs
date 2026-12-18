@@ -23,6 +23,7 @@ use std::prelude::v1::*;
 use crate::identity::{
     derive_id, derive_node_id, IdKind, IdentityLedger, LedgerEntry, LedgerOwner,
 };
+use crate::schema::NonEmptyText;
 use crate::schema::sexpr::SExpression;
 use crate::schema::types::{
     ConfigField, EntityRef, FieldDefinition, ListenSource, Orbital, OrbitalSchema, PageRef,
@@ -786,12 +787,13 @@ fn resolve_inline_trait_edges(td: &mut TraitDefinition, ids: &OrbitalIds) {
         for l in listens {
             // The listened-for event belongs to a source trait (cross-orbital);
             // resolve best-effort against any same-named event in this file.
-            l.event_id = ids.events_any.get(&l.event).cloned();
+            l.event_id = ids.events_any.get(l.event.as_str()).and_then(|id| NonEmptyText::new(id.clone()).ok());
             // The internal event a listen triggers is this trait's own event.
             if let Some(trigger) = &l.triggers {
                 l.triggers_id = own_events
-                    .and_then(|m| m.get(trigger).cloned())
-                    .or_else(|| ids.events_any.get(trigger).cloned());
+                    .and_then(|m| m.get(trigger.as_str()))
+                    .or_else(|| ids.events_any.get(trigger.as_str()))
+                    .and_then(|id| NonEmptyText::new(id.clone()).ok());
             }
             if let Some(source) = l.source.as_mut() {
                 resolve_listen_source(source, ids);

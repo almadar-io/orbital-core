@@ -1321,7 +1321,7 @@ mod tests {
         assert_eq!(title(false), serde_json::Value::Null, "control: a key no catalog holds is null");
 
         let mut embedded = embedded_program(true);
-        embedded.locales = Some(vec!["sl".to_string(), "en".to_string()]);
+        embedded.locales = Some(vec![orbital_core_base::schema::NonEmptyText::lit("sl"), orbital_core_base::schema::NonEmptyText::lit("en")]);
         embedded.messages = translated_program(true).messages;
         let schema = serde_json::to_string(&embedded).unwrap().replace(r#""initialData":"@entity""#, r#""title":["i18n/t","t:greeting"]"#);
         let embedded: OrbitalSchema = from_json_value(&serde_json::from_str::<serde_json::Value>(&schema).unwrap()).unwrap();

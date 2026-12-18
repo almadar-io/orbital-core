@@ -1241,6 +1241,14 @@ fn edge_navigate_refuses_an_unknown_guest_and_rows_for_an_undeclared_entity() {
 }
 
 #[test]
+fn control_an_unknown_top_level_key_refuses_the_open_naming_it_while_the_lazy_carrier_does_not() {
+    let mut program = shop_with_lazy_page();
+    program["strayKey"] = json!(1);
+    let (_, refused) = open_shop(program, json!({}));
+    assert!(refused["refused"]["error"].as_str().is_some_and(|e| e.contains("strayKey")), "{refused}");
+}
+
+#[test]
 fn a_lazy_page_in_the_value_loads_only_when_navigated_to() {
     let (kernel, opened) = open_shop(shop_with_lazy_page(), json!({}));
     assert!(opened.get("refused").is_none_or(serde_json::Value::is_null), "{opened}");
@@ -1271,7 +1279,7 @@ fn shop_with_mount_seeder(listens: bool) -> serde_json::Value {
         "linkedEntity": "ShopItem",
         "stateMachine": {
             "states": [{ "name": "idle", "isInitial": true }],
-            "events": [{ "key": "SEED", "name": "SEED", "payload": [
+            "events": [{ "key": "SEED", "name": "SEED", "payloadSchema": [
                 { "name": "page", "type": "string", "required": true },
                 { "name": "route", "type": "string", "required": true },
                 { "name": "traits", "type": "array", "items": { "type": "string" }, "required": true },
@@ -1309,8 +1317,8 @@ fn shop_with_remembering_seeder() -> serde_json::Value {
             "stateMachine": {
                 "states": [{ "name": "ready", "isInitial": true }],
                 "events": [
-                    { "key": "SEED", "name": "SEED", "payload": [{ "name": "route", "type": "string", "required": true }] },
-                    { "key": "SAID", "name": "SAID", "payload": [{ "name": "heard", "type": "string", "required": true }] }
+                    { "key": "SEED", "name": "SEED", "payloadSchema": [{ "name": "route", "type": "string", "required": true }] },
+                    { "key": "SAID", "name": "SAID", "payloadSchema": [{ "name": "heard", "type": "string", "required": true }] }
                 ],
                 "transitions": [
                     { "from": "ready", "to": "ready", "event": "INIT", "effects": [] },
@@ -1383,7 +1391,7 @@ fn shop_with_crumb_seeder() -> serde_json::Value {
         "listens": [{ "event": "$MOUNT", "triggers": "SEED" }],
         "stateMachine": {
             "states": [{ "name": "idle", "isInitial": true }],
-            "events": [{ "key": "SEED", "name": "SEED", "payload": [
+            "events": [{ "key": "SEED", "name": "SEED", "payloadSchema": [
                 { "name": "route", "type": "string", "required": true },
                 { "name": "crumb", "type": "string" }
             ] }],
@@ -3567,7 +3575,7 @@ mod guest_tick {
                 "name": "G",
                 "entity": { "name": "Cell", "persistence": persistence, "collection": "cells", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0 }] },
                 "traits": [{ "name": "Ticker", "linkedEntity": "Cell",
-                    "ticks": [{ "name": "bump", "interval": 0, "background": true, "effects": [["set", "@entity.n", ["+", "@entity.n", 1]]] }],
+                    "ticks": [{ "name": "bump", "interval": "frame", "background": true, "effects": [["set", "@entity.n", ["+", "@entity.n", 1]]] }],
                     "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }],
                         "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": init }] } }],
@@ -4248,7 +4256,7 @@ mod guest_named_session {
                 "traits": [
                     { "name": "Ticker", "linkedEntity": "Cell",
                       "ticks": [
-                          { "name": "beat", "interval": 0, "runsInBackground": true, "appliesTo": ["idle"], "effects": [["set", "@entity.n", ["+", "@entity.n", 1]]] },
+                          { "name": "beat", "interval": "frame", "runsInBackground": true, "appliesTo": ["idle"], "effects": [["set", "@entity.n", ["+", "@entity.n", 1]]] },
                           { "name": "ring", "at": "@entity.dueAt", "runsInBackground": true, "appliesTo": ["armed"], "effects": [["set", "@entity.n", ["+", "@entity.n", 10]]] }
                       ],
                       "stateMachine": {
@@ -4279,7 +4287,7 @@ mod guest_named_session {
         let mut program = session_guest();
         program["orbitals"][0]["traits"].as_array_mut().unwrap().push(json!(
             { "name": "Clock", "linkedEntity": "Cell",
-              "ticks": [{ "name": "chime", "interval": 0, "runsInBackground": true, "appliesTo": ["idle"], "effects": [["set", "@entity.n", ["+", "@entity.n", 1]]] }],
+              "ticks": [{ "name": "chime", "interval": "frame", "runsInBackground": true, "appliesTo": ["idle"], "effects": [["set", "@entity.n", ["+", "@entity.n", 1]]] }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }] } }
         ));
         program["orbitals"][0]["pages"].as_array_mut().unwrap().push(json!({ "name": "Start", "path": "", "protocol": "boot", "traits": [{ "ref": "Clock" }] }));

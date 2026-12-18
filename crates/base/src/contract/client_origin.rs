@@ -371,7 +371,7 @@ pub fn client_origin(
         for listen in def.listens.iter().flat_map(|l| l.iter()) {
             let (event, legacy) = split_event_address(&listen.event);
             let source = listen.source.clone().or(legacy);
-            let triggers = listen.triggers.clone().unwrap_or_else(|| event.clone());
+            let triggers = listen.triggers.as_ref().map_or_else(|| event.clone(), ToString::to_string);
             listens.push((source, event, def.name.clone(), triggers));
         }
     }
@@ -579,7 +579,7 @@ pub fn client_origin(
             }
         }
         for listen in def.listens.iter().flat_map(|l| l.iter()).filter(|_| runs_here) {
-            let triggers = listen.triggers.clone().unwrap_or_else(|| split_event_address(&listen.event).0);
+            let triggers = listen.triggers.as_ref().map_or_else(|| split_event_address(&listen.event).0, ToString::to_string);
             if reachable.contains(&(def.name.clone(), triggers)) {
                 let mut part = Part::default();
                 listen.guard.iter().for_each(|g| part.walk(g, residence));
@@ -712,10 +712,10 @@ mod tests {
         let sign = serde_json::json!(["let", [["s", ["ed25519/sign", "@config.signingKey", "payload"]]], ["emit", "SIGNED", { "s": "@s" }]]);
         assert_eq!(signing_origin(sign.clone(), sign.clone(), sign), [None, None, Some(Origin::Input)], "neither a leg nor a control reaches it; a declared input still does");
         let keyed_hmac = serde_json::json!(["hmac/sha", "sha256", "credential", "@config.hookSecret", "body"]);
-        assert_eq!(signing_origin(keyed_hmac.clone(), keyed_hmac, serde_json::json!(null)), [None, None, Some(Origin::Input)], "an hmac keyed by a credential");
+        assert_eq!(signing_origin(keyed_hmac.clone(), keyed_hmac, serde_json::json!(["emit", "PONG", {}])), [None, None, Some(Origin::Input)], "an hmac keyed by a credential");
         let plain_hmac = serde_json::json!(["hmac/sha", "sha256", "text", "k", "body"]);
         assert_eq!(
-            signing_origin(plain_hmac.clone(), plain_hmac, serde_json::json!(null)),
+            signing_origin(plain_hmac.clone(), plain_hmac, serde_json::json!(["emit", "PONG", {}])),
             [Some(Origin::Leg), Some(Origin::Control), Some(Origin::Input)],
             "control: an hmac over a plain key carries no credential"
         );

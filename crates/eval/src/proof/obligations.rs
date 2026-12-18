@@ -165,7 +165,7 @@ pub fn propositions(schema: &OrbitalSchema) -> Vec<Proposition> {
                 if let Some(expr) = &st.holds {
                     add(Proposition::State {
                         trait_name: td.name.clone(),
-                        state: st.name.clone(),
+                        state: st.name.to_string(),
                         expr: expr.clone(),
                     });
                 }

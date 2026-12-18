@@ -441,7 +441,7 @@ mod tests {
             vec![EntityIndex {
                 fields: vec!["kind".to_string()],
                 order_by: None,
-                nearest: Some(orbital_core_base::schema::types::IndexNearest { field: "embedding".to_string(), dimension: 3 }),
+                nearest: Some(orbital_core_base::schema::types::IndexNearest { field: "embedding".to_string(), dimension: std::num::NonZeroU32::MIN.saturating_add(2) }),
             }]
         } else {
             Vec::new()

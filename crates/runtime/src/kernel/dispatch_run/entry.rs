@@ -1416,7 +1416,7 @@ impl crate::kernel::Turn<'_> {
                 .iter()
                 .flatten()
                 .filter(|tick| tick.background && tick.applies_to.as_deref().unwrap_or_default().contains(&outcome.new_state))
-                .map(|tick| tick.name.clone())
+                .map(|tick| tick.name.to_string())
                 .collect();
             if !ticks.is_empty() {
                 self.note_ticks_armed(trait_name, &ticks, run.context.lineage());

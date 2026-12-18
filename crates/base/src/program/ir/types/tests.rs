@@ -1155,3 +1155,32 @@ fn close_named_types_registers_an_alias_reached_only_through_a_union_or_map() {
     control.close_named_types(|_| Ok::<_, ()>(Some(OirType::String))).unwrap();
     assert!(control.named_types.is_empty(), "control: nothing referenced, nothing registered");
 }
+
+#[test]
+fn the_exact_version_helper_refuses_the_wrong_version_and_accepts_the_right_one() {
+    #[derive(serde::Deserialize)]
+    struct Declared {
+        #[serde(default, deserialize_with = "deserialize_type_contract_version")]
+        v: Option<u32>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Resolved {
+        #[serde(deserialize_with = "deserialize_resolved_contract_version")]
+        v: u32,
+    }
+    assert_eq!(from_json_str::<Declared>(r#"{"v":1}"#).unwrap().v, Some(1));
+    assert_eq!(from_json_str::<Declared>("{}").unwrap().v, None);
+    let err = from_json_str::<Declared>(r#"{"v":2}"#).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(err.contains("unsupported type contract version 2; this build reads 1"), "{err}");
+    assert_eq!(from_json_str::<Resolved>(r#"{"v":2}"#).unwrap().v, 2);
+    assert!(from_json_str::<Resolved>(r#"{"v":1}"#).is_err());
+}
+
+#[test]
+fn a_guard_with_an_empty_name_is_refused_naming_the_value() {
+    let expression = r#""expression":{"type":"bool","value":true}"#;
+    let guard = from_json_str::<OirGuard>(&format!(r#"{{"name":"g",{expression}}}"#)).unwrap();
+    assert_eq!(guard.name, "g");
+    let err = from_json_str::<OirGuard>(&format!(r#"{{"name":"",{expression}}}"#));
+    assert!(err.unwrap_err().to_string().contains(r#"string "", expected a non-empty string"#));
+}

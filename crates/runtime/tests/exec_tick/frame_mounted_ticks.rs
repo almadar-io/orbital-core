@@ -10,7 +10,7 @@ fn kernel() -> EmbeddedKernel {
         json!({
             "name": trait_name, "linkedEntity": "E", "dispatch": "client",
             "stateMachine": { "states": [{ "name": "on", "isInitial": true }], "transitions": [] },
-            "ticks": [{ "name": "beat", "interval": 0, "effects": [["set", "@entity.n", 1]] }]
+            "ticks": [{ "name": "beat", "interval": "frame", "effects": [["set", "@entity.n", 1]] }]
         })
     };
     let schema: OrbitalSchema = from_json_value(&json!({
@@ -243,7 +243,7 @@ fn placed() -> EmbeddedKernel {
         let mut def = json!({
             "name": trait_name, "linkedEntity": "E",
             "stateMachine": { "states": [{ "name": "on", "isInitial": true }], "transitions": [] },
-            "ticks": [{ "name": "beat", "interval": 0, "runsInBackground": background, "effects": [["set", "@entity.n", 1]] }]
+            "ticks": [{ "name": "beat", "interval": "frame", "runsInBackground": background, "effects": [["set", "@entity.n", 1]] }]
         });
         if let Some(dispatch) = dispatch {
             def["dispatch"] = json!(dispatch);

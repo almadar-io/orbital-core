@@ -234,7 +234,16 @@ fn parse_open_program(program: &Value) -> Result<OpenedProgram, AgentPortFailure
         ));
     }
     // Read straight from the value: a `serde_json` copy of a resolved program is ~10x the value (P-049).
-    let schema: OrbitalSchema = from_value(program).map_err(|e| failure(format!("program/open: the program is not a resolved program: {e}")))?;
+    let bare = match program {
+        Value::Object(fields) => {
+            let mut fields = fields.clone();
+            fields.shift_remove("lazyPrograms");
+            fields.shift_remove("lazySource");
+            Value::object(fields)
+        }
+        other => other.clone(),
+    };
+    let schema: OrbitalSchema = from_value(&bare).map_err(|e| failure(format!("program/open: the program is not a resolved program: {e}")))?;
     if schema.orbitals.is_empty() {
         return Err(failure("program/open: the program has no orbitals"));
     }
@@ -1531,7 +1540,7 @@ const GUEST_VIEWER: &str = "guest-viewer";
 /// stores are not opened, so a driver's knobs (its `env` host, its pool) ask nothing of a guest that holds no grant
 /// (G-CROSS-1205).
 fn unbind_stores(schema: &mut OrbitalSchema) {
-    let mut drivers: std::collections::HashSet<String> = schema.store.take().into_iter().collect();
+    let mut drivers: std::collections::HashSet<String> = schema.store.take().into_iter().map(|s| s.to_string()).collect();
     for orbital in schema.orbitals.iter_mut() {
         for entity in std::iter::once(&mut orbital.entity)
             .chain(orbital.auxiliary_entities.iter_mut().flatten())
@@ -2810,7 +2819,7 @@ impl crate::kernel::Turn<'_> {
                             .iter()
                             .find(|s| s.is_initial == Some(true))
                             .or_else(|| states.first())
-                            .map(|s| s.name.clone())
+                            .map(|s| s.name.to_string())
                     });
                 if let Some(state) = initial {
                     guest.program_turn().restore_trait(
