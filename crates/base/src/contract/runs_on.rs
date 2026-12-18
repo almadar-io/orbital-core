@@ -548,6 +548,46 @@ fn mentions_name(value: &Value, name: &str) -> bool {
     }
 }
 
+/// What kept route pages list as their traits: a reference's `refId` matches a trait's `id`; only a reference with no id
+/// matches by `name` (or a bare string). A page's trait list is the `.lolo` declaration that the client runs them
+/// (EXEC-ENDPOINT-5).
+#[derive(Default)]
+struct ListedTraits {
+    ids: std::collections::BTreeSet<String>,
+    names: std::collections::BTreeSet<String>,
+}
+
+fn listed_page_traits(orbitals: &[Value]) -> ListedTraits {
+    let mut listed = ListedTraits::default();
+    for orbital in orbitals.iter().filter(|orbital| !serves_only_protocol_pages(orbital)) {
+        let pages = orbital.get("pages").and_then(Value::as_array).into_iter().flatten();
+        for page in pages.filter(|page| page.get("protocol").is_none()) {
+            for entry in page.get("traits").and_then(Value::as_array).into_iter().flatten() {
+                if let Value::String(text) = entry {
+                    listed.names.insert(text.to_string());
+                } else if let Some(id) = entry.get("refId").and_then(Value::as_str) {
+                    listed.ids.insert(id.to_string());
+                } else if let Some(name) = entry.get("ref").or_else(|| entry.get("name")).and_then(Value::as_str) {
+                    listed.names.insert(name.to_string());
+                }
+            }
+        }
+    }
+    listed
+}
+
+fn orbital_name(orbital: &Value) -> &str {
+    orbital.get("name").and_then(Value::as_str).unwrap_or_default()
+}
+
+fn is_listed_trait(owner: &str, trait_def: &Value, listed: &ListedTraits) -> bool {
+    trait_def.get("id").and_then(Value::as_str).is_some_and(|id| listed.ids.contains(id))
+        || trait_def
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| listed.names.contains(name) || listed.names.contains(&format!("{owner}.{name}")))
+}
+
 /// Program keys no client reads.
 const CLIENT_UNREAD_PROGRAM_KEYS: [&str; 2] = ["_metadata", "ledger"];
 
@@ -571,9 +611,10 @@ pub fn client_program(mut program: Value) -> Value {
     let mut server_inputs = Vec::new();
     let server_origin = root.get("orbitals").and_then(declared_server_origin);
     if let Some(orbitals) = root.get_mut("orbitals").and_then(Value::as_array_mut) {
+        let listed = listed_page_traits(orbitals);
         for orbital in orbitals.iter().filter(|orbital| serves_only_protocol_pages(orbital)) {
             let name = orbital.get("name").cloned().unwrap_or(Value::Null);
-            let traits = orbital.get("traits").and_then(Value::as_array).into_iter().flatten();
+            let traits = orbital.get("traits").and_then(Value::as_array).into_iter().flatten().filter(|t| !is_listed_trait(orbital_name(orbital), t, &listed));
             for listen in traits.clone().filter_map(|t| t.get("listens").and_then(Value::as_array)).flatten() {
                 server_listens.push(Value::object(ValueMap::from_iter([
                     ("orbital".into(), name.clone()),
@@ -595,9 +636,10 @@ pub fn client_program(mut program: Value) -> Value {
             .iter()
             .map(|orbital| {
                 serves_only_protocol_pages(orbital)
-                    && orbital_entity_name(orbital).is_some_and(|entity| {
+                    && (orbital.get("traits").and_then(Value::as_array).is_some_and(|traits| traits.iter().any(|t| is_listed_trait(orbital_name(orbital), t, &listed)))
+                        || orbital_entity_name(orbital).is_some_and(|entity| {
                         orbitals.iter().filter(|other| !serves_only_protocol_pages(other)).any(|other| other.get("traits").is_some_and(|traits| mentions_name(traits, entity)))
-                    })
+                        }))
             })
             .collect();
         let mut at = 0;
@@ -607,9 +649,26 @@ pub fn client_program(mut program: Value) -> Value {
         });
         for orbital in orbitals {
             if serves_only_protocol_pages(orbital) {
+                let owner = orbital_name(orbital).to_string();
                 if let Some(fields) = orbital.as_object_mut() {
                     fields.shift_remove("pages");
-                    fields.insert("traits".into(), Value::array(Vec::new()));
+                    let kept: Vec<Value> = fields
+                        .get("traits")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter(|t| is_listed_trait(&owner, t, &listed))
+                        .cloned()
+                        .map(|mut trait_def| {
+                            if let Some(trait_def) = trait_def.as_object_mut() {
+                                for key in CLIENT_UNREAD_TRAIT_KEYS {
+                                    trait_def.shift_remove(key);
+                                }
+                            }
+                            trait_def
+                        })
+                        .collect();
+                    fields.insert("traits".into(), Value::array(kept));
                 }
                 continue;
             }
@@ -1025,6 +1084,70 @@ mod tests {
         ] });
         let client = client_program(v(program));
         assert_eq!(client.get("orbitals").and_then(Value::as_array).map(Vec::len), Some(1), "a listen names the orbital it hears, not an entity the trait reads");
+    }
+
+    #[test]
+    fn a_client_program_keeps_a_trait_a_kept_page_lists_though_its_orbital_serves_only_endpoints() {
+        use serde_json::json;
+        let program = json!({ "name": "App", "orbitals": [
+            { "name": "Ui", "pages": [{ "name": "Users", "path": "/users", "traits": [{ "refId": "t-browse" }] }], "traits": [{ "name": "Page" }] },
+            { "name": "User", "entity": { "name": "UserRow", "fields": [] }, "pages": [{ "name": "Boot", "protocol": "boot" }],
+              "traits": [{ "name": "UserBrowseListModel", "id": "t-browse" }, { "name": "Other", "id": "t-other", "listens": [{ "event": "X" }] }] }
+        ] });
+        let client = client_program(v(program));
+        let orbitals = client.get("orbitals").and_then(Value::as_array).expect("orbitals");
+        assert_eq!(orbitals.len(), 2);
+        assert_eq!(orbitals[1].get("entity").and_then(|e| e.get("name")).and_then(Value::as_str), Some("UserRow"));
+        assert!(orbitals[1].get("pages").is_none(), "the boot page stays the server's");
+        let traits = orbitals[1].get("traits").and_then(Value::as_array).expect("traits");
+        assert_eq!(traits.len(), 1);
+        assert_eq!(traits[0].get("name").and_then(Value::as_str), Some("UserBrowseListModel"));
+        assert_eq!(client.get("_metadata").and_then(|m| m.get("serverListens")).and_then(Value::as_array).map(Vec::len), Some(1), "the unlisted trait's listen stays the server's");
+    }
+
+    #[test]
+    fn a_client_program_keeps_a_trait_a_page_lists_by_ref_bare_or_qualified() {
+        use serde_json::json;
+        let program = json!({ "name": "App", "orbitals": [
+            { "name": "Ui", "pages": [{ "name": "Users", "path": "/users", "traits": [{ "ref": "UserOptionRows" }, { "ref": "Team.TeamRows" }] }], "traits": [{ "name": "Page" }] },
+            { "name": "User", "entity": { "name": "UserRow" }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "UserOptionRows" }, { "name": "TeamRows" }] },
+            { "name": "Team", "entity": { "name": "TeamRow" }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "TeamRows" }] }
+        ] });
+        let client = client_program(v(program));
+        let orbitals = client.get("orbitals").and_then(Value::as_array).expect("orbitals");
+        let kept: Vec<(String, Vec<String>)> = orbitals
+            .iter()
+            .map(|o| {
+                let traits = o.get("traits").and_then(Value::as_array).into_iter().flatten().filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string)).collect();
+                (o.get("name").and_then(Value::as_str).unwrap_or_default().to_string(), traits)
+            })
+            .collect();
+        assert_eq!(kept, [("Ui".to_string(), vec!["Page".to_string()]), ("User".to_string(), vec!["UserOptionRows".to_string()]), ("Team".to_string(), vec!["TeamRows".to_string()])]);
+    }
+
+    #[test]
+    fn control_a_page_trait_reference_with_an_id_matches_by_id_never_by_a_shared_name() {
+        use serde_json::json;
+        let program = json!({ "name": "App", "orbitals": [
+            { "name": "Ui", "pages": [{ "name": "Users", "path": "/users", "traits": [{ "refId": "id-b", "name": "Shared" }] }], "traits": [{ "name": "Page" }] },
+            { "name": "A", "entity": { "name": "RowA" }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "Shared", "id": "id-a" }] },
+            { "name": "B", "entity": { "name": "RowB" }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "Shared", "id": "id-b" }] }
+        ] });
+        let client = client_program(v(program));
+        let orbitals = client.get("orbitals").and_then(Value::as_array).expect("orbitals");
+        let names: Vec<_> = orbitals.iter().filter_map(|o| o.get("name").and_then(Value::as_str)).collect();
+        assert_eq!(names, ["Ui", "B"]);
+    }
+
+    #[test]
+    fn control_a_boot_only_orbital_whose_traits_no_kept_page_lists_is_still_left_out() {
+        use serde_json::json;
+        let program = json!({ "name": "App", "orbitals": [
+            { "name": "Ui", "pages": [{ "name": "Users", "path": "/users", "traits": [{ "name": "Page" }] }], "traits": [{ "name": "Page" }] },
+            { "name": "User", "entity": { "name": "UserRow" }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "UserBrowseListModel" }] }
+        ] });
+        let client = client_program(v(program));
+        assert_eq!(client.get("orbitals").and_then(Value::as_array).map(Vec::len), Some(1));
     }
 
     #[test]

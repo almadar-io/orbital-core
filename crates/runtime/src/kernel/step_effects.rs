@@ -490,7 +490,22 @@ impl crate::kernel::Turn<'_> {
                 else {
                     return Ok(());
                 };
-                let field_name = path.strip_prefix("@entity.").unwrap_or(path);
+                let field_path = path.strip_prefix("@entity.").unwrap_or(path);
+                let (field_name, evaluated_value) = match field_path.split_once('.') {
+                    None => (field_path, evaluated_value),
+                    Some((top, rest)) => {
+                        let parent = mirrored.entity.get_path_owned(top).unwrap_or(Value::Null);
+                        match write_nested(parent, rest, evaluated_value) {
+                            Ok(updated) => (top, updated),
+                            Err(why) => {
+                                let refusal = format!("set {path}: {why}");
+                                tracing::error!(site = %self.effect_site(), path = %path, error = %refusal, "kernel: set refused");
+                                effect_results.push(EffectResult::failed(effect.clone(), &refusal));
+                                return Ok(());
+                            }
+                        }
+                    }
+                };
                 if evaluated_value.is_null() {
                     if let Some(refusal) = self.null_refused_by(field_name) {
                         tracing::error!(site = %self.effect_site(), path = %path, error = %refusal, "kernel: set refused");
@@ -1272,4 +1287,25 @@ mod parsed_effect_cache_tests {
         let SExpression::Array(items) = &held else { unreachable!() };
         assert!(PARSED_EFFECTS.with(|cache| cache.borrow().entries.get(items).is_some()), "control: a list still held stays cached");
     }
+}
+
+/// `value` written at the dotted `path` inside `parent`, every other member kept; a parent that is not an object, or a
+/// middle segment that is not one, refuses.
+fn write_nested(parent: Value, path: &str, value: Value) -> Result<Value, String> {
+    let Some(mut fields) = parent.as_object().cloned() else {
+        return Err("the parent is not a record (null or missing), so there is nothing to write into".to_string());
+    };
+    let (head, rest) = match path.split_once('.') {
+        Some((head, rest)) => (head, Some(rest)),
+        None => (path, None),
+    };
+    let next = match rest {
+        None => value,
+        Some(rest) => {
+            let inner = fields.get(head).cloned().unwrap_or(Value::Null);
+            write_nested(inner, rest, value).map_err(|why| format!("`{head}`: {why}"))?
+        }
+    };
+    fields.insert(orbital_core_base::value::Shared::new(head.to_string()), next);
+    Ok(Value::object(fields))
 }

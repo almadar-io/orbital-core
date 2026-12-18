@@ -49,9 +49,8 @@ pub fn family_of(op: OsOp) -> OsFamily {
         | VolumeMute | Suspend | Hibernate => OsFamily::Sys,
         KvGet | KvPut | KvDelete | KvScan | KvBatch => OsFamily::Kv,
         MmioRead | MmioWrite | IrqWait | IrqAck => OsFamily::Dev,
-        ArenaNew | ArenaDrop | Alloc | Free | Borrow | Release | MemWrite | Freeze | AtomicLoad | AtomicStore
-        | AtomicAdd | AtomicCas | AudioDecode => OsFamily::Mem,
-        QueueFront | QueueBack | KernelCommit => OsFamily::Kernel,
+        MemSubmit | AudioDecode => OsFamily::Mem,
+        KernelSubmit => OsFamily::Kernel,
         FfiCall => OsFamily::Ffi,
         GpuDeviceOpen | GpuDeviceClose | GpuBufferCreate | GpuTextureCreate | GpuSamplerCreate | GpuQueryCreate
         | GpuShaderCreate | GpuPipelineCreate | GpuBindGroupCreate | GpuSubmit | GpuRelease => OsFamily::Gpu,
@@ -193,22 +192,9 @@ os_ops! {
     KvDelete => ("kv/delete", Single),
     KvScan => ("kv/scan", Single),
     KvBatch => ("kv/batch", Single),
-    ArenaNew => ("mem/arena-new", Single),
-    ArenaDrop => ("mem/arena-drop", Single),
-    Alloc => ("mem/alloc", Single),
-    Free => ("mem/free", Single),
-    Borrow => ("mem/borrow", Single),
-    Release => ("mem/release", Single),
-    MemWrite => ("mem/write", Single),
-    Freeze => ("mem/freeze", Single),
-    AtomicLoad => ("mem/atomic-load", Single),
-    AtomicStore => ("mem/atomic-store", Single),
-    AtomicAdd => ("mem/atomic-add", Single),
-    AtomicCas => ("mem/atomic-cas", Single),
+    MemSubmit => ("mem/submit", Single),
     AudioDecode => ("audio/decode", Single),
-    QueueFront => ("kernel/queue-front", Single),
-    QueueBack => ("kernel/queue-back", Single),
-    KernelCommit => ("kernel/commit", Single),
+    KernelSubmit => ("kernel/submit", Single),
     FfiCall => ("ffi/call", Single),
     GpuDeviceOpen => ("gpu/device-open", Single),
     GpuDeviceClose => ("gpu/device-close", Single),
@@ -626,7 +612,7 @@ mod tests {
             );
             assert!(op.min_args().expect("table") <= op.max_args().expect("table"));
         }
-        assert_eq!(OsOp::ALL.len(), 131);
+        assert_eq!(OsOp::ALL.len(), 118);
         assert_eq!(OsOp::from_name("http"), None);
     }
 
@@ -725,42 +711,22 @@ mod tests {
     }
 
     #[test]
-    fn the_mem_family_is_exactly_the_thirteen_kernel_owned_mem_ops() {
+    fn the_mem_family_is_exactly_the_submit_and_the_decode() {
         let mem: Vec<&str> = OsOp::ALL.iter().filter(|op| family_of(**op) == OsFamily::Mem).map(|op| op.name()).collect();
-        assert_eq!(
-            mem,
-            vec![
-                "mem/arena-new",
-                "mem/arena-drop",
-                "mem/alloc",
-                "mem/free",
-                "mem/borrow",
-                "mem/release",
-                "mem/write",
-                "mem/freeze",
-                "mem/atomic-load",
-                "mem/atomic-store",
-                "mem/atomic-add",
-                "mem/atomic-cas",
-                "audio/decode"
-            ]
-        );
+        assert_eq!(mem, vec!["mem/submit", "audio/decode"]);
         assert!(OsOp::ALL.iter().filter(|op| op.is_kernel_owned()).all(|op| {
             op == &OsOp::TlsUpgrade || op == &OsOp::AudioDecode || op.name().starts_with("mem/") || op.name().starts_with("kernel/")
         }));
         assert!(!OsOp::ReadFile.is_kernel_owned(), "control: a host-answered op");
-        assert!(OsOp::Alloc.runs_on_any_host() && !OsOp::ReadFile.runs_on_any_host());
-        for op in [OsOp::Freeze, OsOp::AtomicLoad, OsOp::AtomicStore, OsOp::AtomicAdd, OsOp::AtomicCas] {
-            assert!(op.runs_on_any_host() && op.is_kernel_owned(), "{}", op.name());
-        }
+        assert!(OsOp::MemSubmit.runs_on_any_host() && !OsOp::ReadFile.runs_on_any_host());
+        assert!(OsOp::MemSubmit.is_kernel_owned());
     }
 
     #[test]
-    fn the_kernel_family_is_exactly_the_two_queue_ops_and_the_commit() {
+    fn the_kernel_family_is_exactly_the_submit() {
         let kernel: Vec<&str> = OsOp::ALL.iter().filter(|op| family_of(**op) == OsFamily::Kernel).map(|op| op.name()).collect();
-        assert_eq!(kernel, vec!["kernel/queue-front", "kernel/queue-back", "kernel/commit"]);
-        assert!(OsOp::KernelCommit.is_kernel_owned() && OsOp::KernelCommit.runs_on_any_host(), "kernel/commit steps the kernel it names wherever it runs");
-        assert!(OsOp::QueueFront.is_kernel_owned() && OsOp::QueueBack.runs_on_any_host());
+        assert_eq!(kernel, vec!["kernel/submit"]);
+        assert!(OsOp::KernelSubmit.is_kernel_owned() && OsOp::KernelSubmit.runs_on_any_host(), "kernel/submit steps the kernel it names wherever it runs");
         assert!(!OsOp::Stat.runs_on_any_host(), "control: a host-answered op");
     }
 

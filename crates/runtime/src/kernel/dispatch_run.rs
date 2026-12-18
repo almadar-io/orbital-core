@@ -88,7 +88,7 @@ enum Stage {
         own: Vec<CascadeItem>,
         fanned: Vec<CascadeItem>,
         drops: VecDeque<keyed_rows::RowDrop>,
-        /// The `kernel/queue-*` directives the seed steps staged, applied when the queue is formed.
+        /// The `kernel/submit` queue directives the seed steps staged, applied when the queue is formed.
         directives: Vec<(String, bool)>,
         /// The drops the `ROW_INIT`s of the keyed rows the seed made owe, judged once the seed has stepped (EXEC-STEP-1a).
         owed: Option<Box<VecDeque<keyed_rows::RowDrop>>>,

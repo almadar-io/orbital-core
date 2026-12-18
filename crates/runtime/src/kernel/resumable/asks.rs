@@ -22,7 +22,7 @@ impl PartialEq for GuestKernel {
 }
 
 /// A guest's work the host runs once, off the asking dispatch when keyed (EXEC-CONC-7): a `program/open { path }` reads,
-/// builds, registers and mounts the guest; a `kernel/commit` steps it. Like [`GuestKernel`] it is live state that rides beside
+/// builds, registers and mounts the guest; a `kernel/submit` commit steps it. Like [`GuestKernel`] it is live state that rides beside
 /// the ask and is never serialized; two asks are equal whatever work they carry.
 pub type GuestWorkFn = Box<dyn FnOnce() -> Result<Value, crate::effects::executor::SubstrateFailure> + Send>;
 
@@ -233,7 +233,7 @@ pub enum IoRequest {
         /// `options.reply`: the dispatch answers once the guest emits one of these events for the same request.
         reply: Option<GuestReply>,
     },
-    /// The guest work `op` asks for (`program/open { path }`, `kernel/commit`): the host runs `work` and answers what it
+    /// The guest work `op` asks for (`program/open { path }`, `kernel/submit`): the host runs `work` and answers what it
     /// answers; keyed with a declared route it runs off the dispatch and settles through the call site's routes, so the
     /// asker's turn never waits on the guest (G-ORBITAL-CORE-371).
     GuestWork {

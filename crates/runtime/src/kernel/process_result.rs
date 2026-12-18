@@ -114,6 +114,9 @@ pub struct ProcessEventResult {
 
     /// What the step cost, when it ran inside a cost scope with a meter (EXEC-COST-1).
     pub cost: Option<orbital_core_base::cost::StepCost>,
+
+    /// The planner notices (`kernel.fetch.pushdown-fallback`, `kernel.write.pushdown-fallback`) this step hit, in order, when it ran in a cost scope (EXEC-COST-1).
+    pub notices: Vec<String>,
 }
 
 impl ProcessEventResult {

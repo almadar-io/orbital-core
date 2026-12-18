@@ -100,6 +100,17 @@ impl StrictOperator for KernelStepOp {
     }
 }
 
+/// kernel/guards (guest, request) - the arm kernel/step's request would fire and the guards tried, answered with no effect
+/// run and nothing kept (EXEC-METAL-7); the same arguments, grant and guest handle as kernel/step.
+pub struct KernelGuardsOp;
+impl StrictOperator for KernelGuardsOp {
+    fn apply(&self, args: &[&Value], ctx: &BindingContext) -> EvalResult {
+        const OP: &str = "kernel/guards";
+        require_arity!(args, OP, == 2);
+        ctx.kernel_introspect(OP)?.guards(args[0], args[1]).map_err(refuse)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,5 +230,16 @@ mod tests {
         assert!(message.contains("kernel/step"), "control: the arity is checked first: {message}");
         let message = refusal(serde_json::json!(["kernel/step", "g1", {}]), &BindingContext::default());
         assert!(message.contains("kernel/step"), "edge: no kernel at all is refused by name: {message}");
+    }
+
+    #[test]
+    fn guards_takes_the_same_arguments_as_step_and_is_refused_where_no_kernel_answers_it() {
+        let ctx = ctx_with(true);
+        let message = refusal(serde_json::json!(["kernel/guards", "g1", { "trait": "T", "from": "idle", "event": "GO" }]), &ctx);
+        assert!(message.contains("kernel/guards: no kernel here answers it"), "{message}");
+        let message = refusal(serde_json::json!(["kernel/guards", "g1"]), &ctx);
+        assert!(message.contains("kernel/guards"), "control: the arity is checked first: {message}");
+        let message = refusal(serde_json::json!(["kernel/guards", "g1", {}]), &BindingContext::default());
+        assert!(message.contains("kernel/guards"), "edge: no kernel at all is refused by name: {message}");
     }
 }

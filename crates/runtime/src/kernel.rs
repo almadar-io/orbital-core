@@ -224,6 +224,7 @@ pub use turn_steps::TurnSteps;
 pub(crate) use guests::run_session as run_guest_session;
 pub(crate) use guests::serve_leg_later as serve_guest_leg_later;
 mod guest_controls;
+mod guest_snapshots;
 pub mod dispatch_run;
 pub(crate) mod envelope;
 pub mod inbound;
@@ -1026,6 +1027,30 @@ impl RuntimeKernel {
         self.settings.cost_meter.read().clone().map(orbital_core_base::cost::CostStart::begin)
     }
 
+    /// Record a planner notice for the measured step running on this thread; nothing outside a cost scope.
+    pub(crate) fn cost_notice(code: &str) {
+        if COST_SCOPE.with(std::cell::Cell::get) != 0 {
+            COST_NOTICES.with(|notices| notices.borrow_mut().push(code.to_string()));
+        }
+    }
+
+    /// Where this thread's notice list stands as a measured step starts.
+    pub(crate) fn cost_notice_mark(started: &Option<orbital_core_base::cost::CostStart>) -> usize {
+        if started.is_none() {
+            return 0;
+        }
+        COST_NOTICES.with(|notices| notices.borrow().len())
+    }
+
+    /// The notices a measured step recorded since `mark`, removed from the list.
+    pub(crate) fn cost_notices_since(mark: usize) -> Vec<String> {
+        COST_NOTICES.with(|notices| {
+            let mut notices = notices.borrow_mut();
+            let at = mark.min(notices.len());
+            notices.split_off(at)
+        })
+    }
+
     /// The bytes each of this kernel's tables holds (EXEC-COST-2).
     pub fn held_bytes(&self) -> HeldTables {
         let mut tables = self.held_into(&mut orbital_core_base::held::HeldBytes::default());
@@ -1054,6 +1079,7 @@ impl RuntimeKernel {
         for guest in self.guests.read().values() {
             guest.kernel.held_into(held);
             guest.held_lazy(held);
+            guest.snapshots.held(held);
             if let Some(source) = &guest.source {
                 source.held(held);
             }
@@ -1587,6 +1613,7 @@ type StepCostShard = std::collections::HashMap<Option<usize>, std::collections::
 
 orbital_core_base::kernel_local! {
     static COST_SCOPE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static COST_NOTICES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// What [`RuntimeKernel::held_bytes`] answers: the bytes of each table, every shared allocation counted once across

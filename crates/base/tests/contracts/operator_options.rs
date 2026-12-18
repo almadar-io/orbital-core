@@ -2,7 +2,7 @@
 
 use orbital_core_base::json_value::{from_json_str, from_json_value};
 use orbital_core_base::operator_options::{
-    BehaviorCatalogOptions, KernelCommitRequest, KernelStepRequest, OptionError, ProgramOpenOptions, ProgramReadInspection, READERS,
+    BehaviorCatalogOptions, KernelSubmitCommit, KernelStepRequest, OptionError, ProgramOpenOptions, ProgramReadInspection, READERS,
 };
 use orbital_core_base::value::Value;
 use serde_json::json;
@@ -59,8 +59,8 @@ fn an_undeclared_option_is_refused_naming_the_operator_and_the_field() {
     assert_eq!((refused.operator(), refused.field()), ("program/open", Some("bogus")));
     assert_eq!(refused.to_string(), "program/open: unsupported option \"bogus\"");
     let refused = KernelStepRequest::read(Some(&v(json!({ "trait": "T", "leg": "l1" })))).unwrap_err();
-    assert_eq!(refused.field(), Some("leg"), "kernel/step declares no leg; kernel/commit does");
-    assert!(KernelCommitRequest::read(Some(&v(json!({ "trait": "T", "leg": "l1" })))).is_ok(), "control: kernel/commit reads it");
+    assert_eq!(refused.field(), Some("leg"), "kernel/step declares no leg; a kernel/submit commit does");
+    assert!(KernelSubmitCommit::read(Some(&v(json!({ "trait": "T", "leg": "l1" })))).is_ok(), "control: a kernel/submit commit reads it");
 }
 
 #[test]

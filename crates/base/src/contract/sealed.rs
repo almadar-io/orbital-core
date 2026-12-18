@@ -13,7 +13,7 @@ pub const VERIFIED: &str = "Verified";
 /// shared arena a guest adopted also lists the owner's committed blocks, in the order the owner made them.
 pub const ARENA: &str = "Arena";
 
-/// A span `mem/alloc` took from an arena: its id, the arena's id and its length in bytes.
+/// A span a `mem/submit` alloc command took from an arena: its id, the arena's id and its length in bytes.
 pub const BLOCK: &str = "Block";
 
 /// A live hold `mem/borrow` took on a block: its id, the block's id and the mode (`shared` or `exclusive`).

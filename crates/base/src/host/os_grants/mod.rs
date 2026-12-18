@@ -204,8 +204,12 @@ pub enum OsGrantNeed {
         /// The argument holding the arena kind: a literal `"shared"` is checked against `shared:` targets.
         #[serde(default, rename = "arenaKind")]
         arena_kind: Option<usize>,
+        /// The argument holding a literal command list: each entry names its own need (`arena-new`, `arena-drop`, an atomic).
+        #[serde(default)]
+        commands: Option<usize>,
     },
-    Kernel { access: KernelKind, #[serde(default)] operator: Option<usize> },
+    /// `commands` (`kernel/submit`) is the argument holding a literal command list: each entry's key names what it needs.
+    Kernel { access: KernelKind, #[serde(default)] operator: Option<usize>, #[serde(default)] commands: Option<usize> },
     Ffi { library: usize, symbol: usize },
     /// A gpu call: `commands` is the argument holding a literal command list, each entry of which names the kind of
     /// work it needs (`compute` or `render`).

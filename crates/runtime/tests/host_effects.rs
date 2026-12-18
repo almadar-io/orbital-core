@@ -2924,6 +2924,26 @@ mod os_grants_per_orbital {
     }
 }
 
+/// The payload a one-command `mem/submit` answers as the `{ value }` the single op answered, or the kind it failed with.
+fn one_command(payload: &Value) -> Result<Value, String> {
+    let result = payload
+        .get("value")
+        .and_then(|value| value.get("results"))
+        .and_then(Value::as_array)
+        .and_then(|results| results.get(0))
+        .expect("a one-command submit answers one result");
+    if let Some(kind) = result.get("error").and_then(|error| error.get("kind")).and_then(Value::as_str) {
+        return Err(kind.to_string());
+    }
+    let mut fields = orbital_core_base::value::ValueMap::default();
+    let made = match result.get("ok") {
+        Some(Value::Null) | None => Value::object(orbital_core_base::value::ValueMap::default()),
+        Some(made) => made.clone(),
+    };
+    fields.insert("value".into(), made);
+    Ok(Value::object(fields))
+}
+
 mod mem_effects {
     use super::*;
     use orbital_core_base::os::{OsError, OsErrorKind, OsOp};
@@ -2931,17 +2951,40 @@ mod mem_effects {
 
     fn ops() -> Vec<(&'static str, Json)> {
         vec![
-            ("NEW_BUMP", json!(["mem/arena-new", "bump", 64])),
-            ("NEW_STACK", json!(["mem/arena-new", "stack", 64])),
-            ("NEW_BIG", json!(["mem/arena-new", "bump", 4096])),
-            ("ALLOC", json!(["mem/alloc", "@payload.arena", 16, 8])),
-            ("BORROW_X", json!(["mem/borrow", "@payload.block", "exclusive"])),
-            ("BORROW_S", json!(["mem/borrow", "@payload.block", "shared"])),
-            ("WRITE", json!(["mem/write", "@payload.xborrow", 0, "@payload.data"])),
-            ("RELEASE_X", json!(["mem/release", "@payload.xborrow"])),
-            ("RELEASE_S", json!(["mem/release", "@payload.sborrow"])),
-            ("FREE", json!(["mem/free", "@payload.block"])),
-            ("DROP", json!(["mem/arena-drop", "@payload.arena"])),
+            ("NEW_BUMP", json!(["mem/submit", [{ "arena-new": { "kind": "bump", "capacity": 64 } }]])),
+            ("NEW_STACK", json!(["mem/submit", [{ "arena-new": { "kind": "stack", "capacity": 64 } }]])),
+            ("NEW_BIG", json!(["mem/submit", [{ "arena-new": { "kind": "bump", "capacity": 4096 } }]])),
+            ("ALLOC", json!(["mem/submit", [{ "alloc": { "arena": "@payload.arena", "length": 16, "align": 8 } }]])),
+            ("BORROW_X", json!(["mem/submit", [{ "borrow": { "block": "@payload.block", "mode": "exclusive" } }]])),
+            ("BORROW_S", json!(["mem/submit", [{ "borrow": { "block": "@payload.block", "mode": "shared" } }]])),
+            ("WRITE", json!(["mem/submit", [{ "write": { "borrow": "@payload.xborrow", "offset": 0, "data": "@payload.data" } }]])),
+            ("RELEASE_X", json!(["mem/submit", [{ "release": { "borrow": "@payload.xborrow" } }]])),
+            ("RELEASE_S", json!(["mem/submit", [{ "release": { "borrow": "@payload.sborrow" } }]])),
+            ("FREE", json!(["mem/submit", [{ "free": { "block": "@payload.block" } }]])),
+            ("DROP", json!(["mem/submit", [{ "arena-drop": { "arena": "@payload.arena" } }]])),
+            ("NEW_SHARED", json!(["mem/submit", [{ "arena-new": { "kind": "shared", "capacity": 64 } }]])),
+            ("FREEZE", json!(["mem/submit", [{ "freeze": { "block": "@payload.block" } }]])),
+            ("SUBMIT_FROZEN", json!(["mem/submit", [
+                { "arena-new": { "kind": "shared", "capacity": 64 } },
+                { "alloc": { "arena": { "ref": 0 }, "length": 16, "align": 8 } },
+                { "borrow": { "block": { "ref": 1 }, "mode": "exclusive" } },
+                { "write": { "borrow": { "ref": 2 }, "offset": 0, "data": "@payload.data" } },
+                { "release": { "borrow": { "ref": 2 } } },
+                { "freeze": { "block": { "ref": 1 } } }
+            ]])),
+            ("SUBMIT_HOLD", json!(["mem/submit", [
+                { "arena-new": { "kind": "bump", "capacity": 64 } },
+                { "alloc": { "arena": { "ref": 0 }, "length": 16, "align": 8 } },
+                { "borrow": { "block": { "ref": 1 }, "mode": "exclusive" } },
+                { "write": { "borrow": { "ref": 2 }, "offset": "@payload.offset", "data": "@payload.data" } }
+            ]])),
+            ("SUBMIT_HOLD_RELEASE", json!(["mem/submit", [
+                { "arena-new": { "kind": "bump", "capacity": 64 } },
+                { "alloc": { "arena": { "ref": 0 }, "length": 16, "align": 8 } },
+                { "borrow": { "block": { "ref": 1 }, "mode": "exclusive" } },
+                { "write": { "borrow": { "ref": 2 }, "offset": "@payload.offset", "data": "@payload.data" } },
+                { "release": { "borrow": { "ref": 2 } } }
+            ]])),
         ]
     }
 
@@ -2957,7 +3000,14 @@ mod mem_effects {
             ["emit", "OK", { "data": ["mem/read", "@payload.sborrow", 0, 4], "length": ["mem/length", "@payload.sborrow"] }]
         ] }));
         transitions.push(json!({ "from": "idle", "to": "idle", "event": "PARK", "effects": [
-            ["mem/arena-new", "bump", 8, routes()],
+            ["mem/submit", [{ "arena-new": { "kind": "bump", "capacity": 8 } }], routes()],
+            ["os/read-file", "/data/a.txt", { "emit": { "success": "READ_OK", "failure": "BAD" } }]
+        ] }));
+        transitions.push(json!({ "from": "idle", "to": "idle", "event": "PARK_SUBMIT", "effects": [
+            ["mem/submit", [
+                { "arena-new": { "kind": "bump", "capacity": 8 } },
+                { "alloc": { "arena": { "ref": 0 }, "length": 8, "align": 8 } }
+            ], routes()],
             ["os/read-file", "/data/a.txt", { "emit": { "success": "READ_OK", "failure": "BAD" } }]
         ] }));
         transitions.push(json!({ "from": "idle", "to": "idle", "event": "OK" }));
@@ -2965,7 +3015,7 @@ mod mem_effects {
         transitions.push(json!({ "from": "idle", "to": "idle", "event": "READ_OK" }));
         let schema: OrbitalSchema = from_json_value(&json!({
             "name": "App",
-            "osGrants": { "mem": [{ "target": "arena:1024", "kinds": ["create", "free"] }] },
+            "osGrants": { "mem": [{ "target": "arena:1024", "kinds": ["create", "free"] }, { "target": "shared:1024", "kinds": ["create"] }] },
             "typeContractVersion": 1, "orbitals": [{
                 "name": "Main",
                 "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
@@ -3020,7 +3070,15 @@ mod mem_effects {
 
         fn call(&mut self, event: &str, keep_borrow_as: Option<&str>) -> Answer {
             let (response, _) = drive(&self.server, self.request(event), |request| panic!("a mem op asked the host: {request:?}"));
-            let answer = Self::answer(&response);
+            let mut answer = Self::answer(&response);
+            if !event.starts_with("SUBMIT") {
+                if let Answer::Ok(payload) = &answer {
+                    answer = match one_command(payload) {
+                        Ok(unwrapped) => Answer::Ok(unwrapped),
+                        Err(kind) => Answer::Failed(kind),
+                    };
+                }
+            }
             if let Answer::Ok(Value::Object(fields)) = &answer {
                 let inner = match fields.get("value") {
                     Some(Value::Object(inner)) => inner.clone(),
@@ -3169,11 +3227,102 @@ mod mem_effects {
         assert_eq!(seen.len(), 1);
         let oks: Vec<_> = response.emitted_events.iter().filter(|e| e.event == "OK").collect();
         assert_eq!(oks.len(), 1);
-        let arena = oks[0].payload.as_ref().and_then(|p| p.get("value")).and_then(|p| p.get("arena")).and_then(|a| a.get("id")).and_then(Value::as_int);
+        let arena = oks[0].payload.as_ref().and_then(|p| p.get("value")).and_then(|v| v.get("results")).and_then(Value::as_array).and_then(|r| r.get(0)).and_then(|r| r.get("ok")).and_then(|o| o.get("arena")).and_then(|a| a.get("id")).and_then(Value::as_int);
         assert_eq!(arena, Some(1));
         let Answer::Ok(next) = session.call("NEW_BUMP", None) else { panic!("a second arena") };
         let id = next.get("value").and_then(|v| v.get("arena")).and_then(|a| a.get("id")).and_then(Value::as_int);
         assert_eq!(id, Some(2));
+    }
+
+    fn made(session: &Session, index: usize, key: &str) -> Value {
+        session
+            .held
+            .get("results")
+            .and_then(Value::as_array)
+            .and_then(|results| results.get(index))
+            .and_then(|result| result.get("ok"))
+            .and_then(|ok| ok.get(key))
+            .cloned()
+            .unwrap_or_else(|| panic!("command {index} made no {key}"))
+    }
+
+    fn read_back(session: &mut Session) -> (Option<Vec<u8>>, Option<i64>) {
+        session.ok("BORROW_S", Some("sborrow"));
+        let (response, _) = drive(&session.server, session.request("READ"), |request| panic!("asked the host: {request:?}"));
+        let Answer::Ok(read) = Session::answer(&response) else { panic!("read answered") };
+        (read.get("data").and_then(Value::as_bytes).map(<[u8]>::to_vec), read.get("length").and_then(Value::as_int))
+    }
+
+    #[test]
+    fn mem_submit_arena_alloc_write_freeze_equals_the_single_calls() {
+        let mut single = Session::new();
+        single.held.insert("data".into(), Value::bytes(b"abcd".to_vec()));
+        single.ok("NEW_SHARED", None);
+        single.ok("ALLOC", None);
+        single.ok("BORROW_X", Some("xborrow"));
+        single.ok("WRITE", None);
+        single.ok("RELEASE_X", None);
+        single.ok("FREEZE", None);
+        let singles = read_back(&mut single);
+
+        let mut submitted = Session::new();
+        submitted.held.insert("data".into(), Value::bytes(b"abcd".to_vec()));
+        submitted.ok("SUBMIT_FROZEN", None);
+        assert_eq!(submitted.held.get("failed"), Some(&Value::Null));
+        let block = made(&submitted, 1, "block");
+        submitted.held.insert("block".into(), block);
+        let batched = read_back(&mut submitted);
+
+        assert_eq!(batched, singles);
+        assert_eq!(batched, (Some(b"abcd".to_vec()), Some(16)));
+        submitted.fails_with("BORROW_X", "borrowed");
+    }
+
+    #[test]
+    fn mem_submit_a_failing_middle_command_stops_the_list_and_releases_its_borrows() {
+        let mut session = Session::new();
+        session.held.insert("data".into(), Value::bytes(b"abcd".to_vec()));
+        session.held.insert("offset".into(), Value::Int(100));
+        session.ok("SUBMIT_HOLD_RELEASE", None);
+        assert_eq!(session.held.get("failed"), Some(&Value::Int(3)));
+        let results = session.held.get("results").and_then(Value::as_array).cloned().unwrap();
+        assert_eq!(results.len(), 5);
+        assert_eq!(results[3].get("error").and_then(|e| e.get("kind")).and_then(Value::as_str), Some("invalid"));
+        assert_eq!(results[4].get("skipped").and_then(Value::as_int), Some(3), "the command after the failure is skipped, naming it");
+        let block = made(&session, 1, "block");
+        session.held.insert("block".into(), block);
+        session.ok("BORROW_X", Some("xborrow"));
+    }
+
+    #[test]
+    fn mem_submit_control_a_list_that_succeeds_keeps_the_borrow_it_took() {
+        let mut session = Session::new();
+        session.held.insert("data".into(), Value::bytes(b"abcd".to_vec()));
+        session.held.insert("offset".into(), Value::Int(0));
+        session.ok("SUBMIT_HOLD", None);
+        assert_eq!(session.held.get("failed"), Some(&Value::Null));
+        let block = made(&session, 1, "block");
+        session.held.insert("block".into(), block);
+        session.fails_with("BORROW_X", "borrowed");
+    }
+
+    #[test]
+    fn mem_submit_a_step_that_parks_and_replays_makes_the_same_arena_once() {
+        let mut session = Session::new();
+        let (response, seen) = drive(&session.server, session.request("PARK_SUBMIT"), |request| match request {
+            IoRequest::Os { op: OsOp::ReadFile, .. } => IoAnswer::Os(Err(OsError::new(OsErrorKind::Denied, "no"))),
+            other => panic!("the fixture asks for {other:?}"),
+        });
+        assert_eq!(seen.len(), 1);
+        let oks: Vec<_> = response.emitted_events.iter().filter(|e| e.event == "OK").collect();
+        assert_eq!(oks.len(), 1);
+        let value = oks[0].payload.as_ref().and_then(|p| p.get("value")).unwrap();
+        let results = value.get("results").and_then(Value::as_array).unwrap();
+        let id = |index: usize, key: &str| results[index].get("ok").and_then(|ok| ok.get(key)).and_then(|h| h.get("id")).and_then(Value::as_int);
+        assert_eq!((id(0, "arena"), id(1, "block")), (Some(1), Some(2)), "the replay mints the ids the first run minted");
+        let Answer::Ok(next) = session.call("NEW_BUMP", None) else { panic!("a second arena") };
+        let next = next.get("value").and_then(|v| v.get("arena")).and_then(|a| a.get("id")).and_then(Value::as_int);
+        assert_eq!(next, Some(3), "control: the ids the list made are held once");
     }
 }
 
@@ -3195,23 +3344,28 @@ mod kernel_effects {
         })
     };
 
+    /// The events that are one `mem/submit` command each.
+    const SINGLE: &[&str] = &["NEW_SHARED", "NEW_BIG_SHARED", "NEW_BUMP", "ALLOC", "ADD", "LOAD", "STORE", "CAS", "FREEZE", "BORROW_X", "BORROW_S", "RELEASE_X", "WRITE"];
+
     fn host_ops() -> Vec<(&'static str, Json)> {
         vec![
-            ("GO_FRONT", json!(["kernel/queue-front", "T2"])),
-            ("GO_BACK", json!(["kernel/queue-back", "T1"])),
-            ("NEW_SHARED", json!(["mem/arena-new", "shared", 64])),
-            ("NEW_BIG_SHARED", json!(["mem/arena-new", "shared", 4096])),
-            ("NEW_BUMP", json!(["mem/arena-new", "bump", 64])),
-            ("ALLOC", json!(["mem/alloc", "@payload.arena", 16, 8])),
-            ("ADD", json!(["mem/atomic-add", "@payload.block", 0, 5])),
-            ("LOAD", json!(["mem/atomic-load", "@payload.block", 0])),
-            ("STORE", json!(["mem/atomic-store", "@payload.block", 0, 3])),
-            ("CAS", json!(["mem/atomic-cas", "@payload.block", 0, 10, 7])),
-            ("FREEZE", json!(["mem/freeze", "@payload.block"])),
-            ("BORROW_X", json!(["mem/borrow", "@payload.block", "exclusive"])),
-            ("BORROW_S", json!(["mem/borrow", "@payload.block", "shared"])),
-            ("RELEASE_X", json!(["mem/release", "@payload.xborrow"])),
-            ("WRITE", json!(["mem/write", "@payload.xborrow", 0, "@payload.data"])),
+            ("GO_SUBMIT_FRONT", json!(["kernel/submit", "none", [{ "queue-front": "T2" }]])),
+            ("GO_SUBMIT_BACK", json!(["kernel/submit", "none", [{ "queue-back": "T1" }]])),
+            ("GO_SUBMIT_FORWARD", json!(["kernel/submit", "none", [{ "queue-back": "T1" }, { "queue-back": "T2" }]])),
+            ("GO_SUBMIT_REVERSED", json!(["kernel/submit", "none", [{ "queue-back": "T2" }, { "queue-back": "T1" }]])),
+            ("NEW_SHARED", json!(["mem/submit", [{ "arena-new": { "kind": "shared", "capacity": 64 } }]])),
+            ("NEW_BIG_SHARED", json!(["mem/submit", [{ "arena-new": { "kind": "shared", "capacity": 4096 } }]])),
+            ("NEW_BUMP", json!(["mem/submit", [{ "arena-new": { "kind": "bump", "capacity": 64 } }]])),
+            ("ALLOC", json!(["mem/submit", [{ "alloc": { "arena": "@payload.arena", "length": 16, "align": 8 } }]])),
+            ("ADD", json!(["mem/submit", [{ "atomic-add": { "block": "@payload.block", "offset": 0, "delta": 5 } }]])),
+            ("LOAD", json!(["mem/submit", [{ "atomic-load": { "block": "@payload.block", "offset": 0 } }]])),
+            ("STORE", json!(["mem/submit", [{ "atomic-store": { "block": "@payload.block", "offset": 0, "value": 3 } }]])),
+            ("CAS", json!(["mem/submit", [{ "atomic-cas": { "block": "@payload.block", "offset": 0, "expected": 10, "new": 7 } }]])),
+            ("FREEZE", json!(["mem/submit", [{ "freeze": { "block": "@payload.block" } }]])),
+            ("BORROW_X", json!(["mem/submit", [{ "borrow": { "block": "@payload.block", "mode": "exclusive" } }]])),
+            ("BORROW_S", json!(["mem/submit", [{ "borrow": { "block": "@payload.block", "mode": "shared" } }]])),
+            ("RELEASE_X", json!(["mem/submit", [{ "release": { "borrow": "@payload.xborrow" } }]])),
+            ("WRITE", json!(["mem/submit", [{ "write": { "borrow": "@payload.xborrow", "offset": 0, "data": "@payload.data" } }]])),
             ("OPEN", json!(["program/open", "@payload.program", { "grants": "@payload.grants", "arenas": "@payload.arenas" }])),
             ("OPEN_BARE", json!(["program/open", "@payload.program", {}])),
         ]
@@ -3232,20 +3386,20 @@ mod kernel_effects {
             .collect();
         transitions.push(json!({ "from": "idle", "to": "idle", "event": "GO_PLAIN", "effects": [["emit", "E1"], ["emit", "E2"]] }));
         transitions.push(json!({ "from": "idle", "to": "idle", "event": "GO_OWN", "effects": [
-            ["emit", "E1"], ["emit", "OWN"], ["kernel/queue-front", "NOPE", routes()]
+            ["emit", "E1"], ["emit", "OWN"], ["kernel/submit", "none", [{ "queue-front": "NOPE" }], routes()]
         ] }));
         transitions.push(json!({ "from": "idle", "to": "idle", "event": "OWN", "effects": [["emit", "OWNED"]] }));
         transitions.push(json!({ "from": "idle", "to": "idle", "event": "FAIL_WRITE", "effects": [
-            ["mem/write", "@payload.xborrow", 0, "@payload.data", routes()],
+            ["mem/submit", [{ "write": { "borrow": "@payload.xborrow", "offset": 0, "data": "@payload.data" } }], routes()],
             ["emit", "BADEMIT", { "n": "not a number" }]
         ] }));
         transitions.push(json!({ "from": "idle", "to": "idle", "event": "FAIL_FREEZE", "effects": [
-            ["mem/freeze", "@payload.block", routes()],
+            ["mem/submit", [{ "freeze": { "block": "@payload.block" } }], routes()],
             ["emit", "BADEMIT", { "n": "not a number" }]
         ] }));
         transitions.push(json!({ "from": "idle", "to": "idle", "event": "WRITE_ADD", "effects": [
-            ["mem/write", "@payload.xborrow", 0, "@payload.data", { "emit": { "success": "WROTE", "failure": "BAD" } }],
-            ["mem/atomic-add", "@payload.block", 0, 1, routes()]
+            ["mem/submit", [{ "write": { "borrow": "@payload.xborrow", "offset": 0, "data": "@payload.data" } }], { "emit": { "success": "WROTE", "failure": "BAD" } }],
+            ["mem/submit", [{ "atomic-add": { "block": "@payload.block", "offset": 0, "delta": 1 } }], routes()]
         ] }));
         transitions.push(json!({ "from": "idle", "to": "idle", "event": "READ", "effects": [
             ["emit", "OK", { "value": { "data": ["mem/read", "@payload.xborrow", 0, 4] } }]
@@ -3254,7 +3408,7 @@ mod kernel_effects {
             transitions.push(json!({ "from": "idle", "to": "idle", "event": event }));
         }
         transitions.push(json!({ "from": "idle", "to": "idle", "event": "PARK", "effects": [
-            ["mem/atomic-add", "@payload.block", 0, 1, routes()],
+            ["mem/submit", [{ "atomic-add": { "block": "@payload.block", "offset": 0, "delta": 1 } }], routes()],
             ["os/read-file", "/data/a.txt", { "emit": { "success": "READ_OK", "failure": "BAD" } }]
         ] }));
         let spawn = |options: Json| {
@@ -3349,7 +3503,15 @@ mod kernel_effects {
 
         fn call(&mut self, event: &str) -> Answer {
             let (response, _) = drive(&self.server, request(event, &self.held), |request| panic!("asked the host: {request:?}"));
-            let answer = Self::answer(&response);
+            let mut answer = Self::answer(&response);
+            if SINGLE.contains(&event) {
+                if let Answer::Ok(payload) = &answer {
+                    answer = match one_command(payload) {
+                        Ok(unwrapped) => Answer::Ok(unwrapped),
+                        Err(kind) => Answer::Failed(kind),
+                    };
+                }
+            }
             if let Answer::Ok(Value::Object(fields)) = &answer {
                 let inner = match fields.get("value") {
                     Some(Value::Object(inner)) => inner.clone(),
@@ -3400,13 +3562,27 @@ mod kernel_effects {
 
     #[test]
     fn queue_front_moves_a_pending_listener_delivery_ahead() {
-        let events = order(FULL(), "GO_FRONT");
+        let events = order(FULL(), "GO_SUBMIT_FRONT");
         assert!(at(&events, "R2") < at(&events, "R1"), "{events:?}");
     }
 
     #[test]
+    fn submit_queue_commands_reorder_the_worklist() {
+        assert!(at(&order(FULL(), "GO_SUBMIT_FRONT"), "R2") < at(&order(FULL(), "GO_SUBMIT_FRONT"), "R1"));
+        assert!(at(&order(FULL(), "GO_SUBMIT_BACK"), "R2") < at(&order(FULL(), "GO_SUBMIT_BACK"), "R1"));
+    }
+
+    #[test]
+    fn submit_queue_commands_apply_in_written_order() {
+        let forward = order(FULL(), "GO_SUBMIT_FORWARD");
+        assert!(at(&forward, "R1") < at(&forward, "R2"), "{forward:?}");
+        let reversed = order(FULL(), "GO_SUBMIT_REVERSED");
+        assert!(at(&reversed, "R2") < at(&reversed, "R1"), "{reversed:?}");
+    }
+
+    #[test]
     fn queue_back_moves_a_pending_listener_delivery_behind() {
-        let events = order(FULL(), "GO_BACK");
+        let events = order(FULL(), "GO_SUBMIT_BACK");
         assert!(at(&events, "R2") < at(&events, "R1"), "{events:?}");
     }
 
@@ -3414,8 +3590,9 @@ mod kernel_effects {
     fn queue_front_without_the_reorder_grant_is_denied_and_changes_nothing() {
         let grants = json!({ "kernel": [{ "target": "introspect", "kinds": ["read"] }] });
         let mut session = Session::new(grants.clone());
-        session.fails_with("GO_FRONT", "denied");
-        let events = order(grants, "GO_FRONT");
+        let Answer::Ok(denied) = session.call("GO_SUBMIT_FRONT") else { panic!("a refused command is answered as data") };
+        assert_eq!(denied.get("value").and_then(|v| v.get("failed")).and_then(Value::as_int), Some(0));
+        let events = order(grants, "GO_SUBMIT_FRONT");
         assert!(at(&events, "R1") < at(&events, "R2"), "{events:?}");
     }
 
@@ -3512,8 +3689,8 @@ mod kernel_effects {
                         "stateMachine": {
                             "states": [{ "name": "idle", "isInitial": true }],
                             "transitions": [
-                                { "from": "idle", "to": "idle", "event": "BUMP", "effects": [["mem/atomic-add", "@payload.arena.blocks.0", 0, 5, routes()]] },
-                                { "from": "idle", "to": "idle", "event": "BORROW", "effects": [["mem/borrow", "@payload.arena.blocks.0", "shared", routes()]] },
+                                { "from": "idle", "to": "idle", "event": "BUMP", "effects": [["mem/submit", [{ "atomic-add": { "block": "@payload.arena.blocks.0", "offset": 0, "delta": 5 } }], routes()]] },
+                                { "from": "idle", "to": "idle", "event": "BORROW", "effects": [["mem/submit", [{ "borrow": { "block": "@payload.arena.blocks.0", "mode": "shared" } }], routes()]] },
                                 { "from": "idle", "to": "idle", "event": "OK" },
                                 { "from": "idle", "to": "idle", "event": "BAD" }
                             ]
@@ -3645,8 +3822,9 @@ mod kernel_effects {
         fn a_guest_borrows_a_frozen_shared_block_but_not_a_live_one() {
             let live = opened(parent_grants(), atomic_grants());
             let emitted = guest_emitted(&live, "G.Work.BORROW");
-            assert_eq!(emitted[0].get("event"), Some(&Value::string("BAD")), "{emitted:?}");
-            assert_eq!(emitted[0].get("payload").and_then(|p| p.get("kind")), Some(&Value::string("invalid")));
+            let result = |emitted: &Value| emitted.get("payload").and_then(|p| p.get("value")).and_then(|v| v.get("results")).and_then(Value::as_array).and_then(|r| r.get(0)).cloned();
+            let refused = result(&emitted[0]).expect("a result");
+            assert_eq!(refused.get("error").and_then(|e| e.get("kind")), Some(&Value::string("invalid")), "{emitted:?}");
             let mut frozen = Session::new(parent_grants());
             frozen.ok("NEW_SHARED");
             frozen.ok("ALLOC");
@@ -3654,6 +3832,7 @@ mod kernel_effects {
             open(&mut frozen, atomic_grants());
             let emitted = guest_emitted(&frozen, "G.Work.BORROW");
             assert_eq!(emitted[0].get("event"), Some(&Value::string("OK")), "{emitted:?}");
+            assert!(result(&emitted[0]).and_then(|r| r.get("ok").cloned()).is_some(), "{emitted:?}");
         }
 
         #[test]
@@ -3729,8 +3908,9 @@ mod kernel_effects {
             other => panic!("the fixture asks for {other:?}"),
         });
         assert_eq!(seen.len(), 1);
-        let Answer::Ok(added) = Session::answer(&response) else { panic!("the add answered") };
-        assert_eq!(value_of(added.get("value").expect("an answer is `{ value, key }`")), 1);
+        let Answer::Ok(payload) = Session::answer(&response) else { panic!("the add answered") };
+        let added = one_command(&payload).expect("the one-command add succeeded");
+        assert_eq!(value_of(added.get("value").expect("an answer is `{ value }`")), 1);
         assert_eq!(value_of(&session.ok("LOAD")), 1);
     }
 

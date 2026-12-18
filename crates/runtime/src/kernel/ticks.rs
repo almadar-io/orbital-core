@@ -204,7 +204,11 @@ impl crate::kernel::Turn<'_> {
         tick_name: &str,
     ) -> Result<ProcessEventResult, Fault> {
         let started = self.cost_begin();
+        let notice_mark = RuntimeKernel::cost_notice_mark(&started);
         let mut result = self.process_tick_unmetered(trait_name, entity_id, state_entity, tick_name)?;
+        if started.is_some() {
+            result.notices = RuntimeKernel::cost_notices_since(notice_mark);
+        }
         result.cost = started.map(orbital_core_base::cost::CostStart::finish);
         Ok(result)
     }
@@ -249,6 +253,7 @@ impl crate::kernel::Turn<'_> {
         {
             return Ok(ProcessEventResult {
                 cost: None,
+                notices: Vec::new(),
                 event: None,
                 executed: false,
                 previous_state: current_state.clone(),
@@ -294,6 +299,7 @@ impl crate::kernel::Turn<'_> {
             {
                 return Ok(ProcessEventResult {
                     cost: None,
+                    notices: Vec::new(),
                     event: None,
                     executed: false,
                     previous_state: current_state.clone(),
@@ -367,6 +373,7 @@ impl crate::kernel::Turn<'_> {
 
         Ok(ProcessEventResult {
             cost: None,
+            notices: Vec::new(),
             event: None,
             executed: true,
             previous_state: current_state.clone(),

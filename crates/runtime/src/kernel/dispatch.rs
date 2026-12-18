@@ -410,6 +410,7 @@ impl crate::kernel::Turn<'_> {
         callsite: Option<&Value>,
     ) -> Result<ProcessEventResult, Fault> {
         let started = self.cost_begin();
+        let notice_mark = RuntimeKernel::cost_notice_mark(&started);
         let began = super::scheduler::clock_ns();
         let weight = self.payload_weight(&payload);
         let stepped = self.process_event_unmetered(trait_name, entity_id, event_name, payload, view, follow_on, callsite);
@@ -436,6 +437,9 @@ impl crate::kernel::Turn<'_> {
             entry.1 += spent;
         }
         let mut result = stepped?;
+        if started.is_some() {
+            result.notices = RuntimeKernel::cost_notices_since(notice_mark);
+        }
         result.cost = started.map(orbital_core_base::cost::CostStart::finish);
         Ok(result)
     }
@@ -575,6 +579,36 @@ impl crate::kernel::Turn<'_> {
             .map_err(|e| KernelError::Internal(e.to_string()))?;
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         self.schedule_point("guard-end");
+        if *self.scratch().guards_only.read() {
+            drop(unit_steps);
+            return Ok(ProcessEventResult {
+                cost: None,
+                notices: Vec::new(),
+                event: None,
+                executed: false,
+                previous_state: current_state.current_state.clone(),
+                new_state: current_state.current_state.clone(),
+                effects_executed: 0,
+                effect_results: Vec::new(),
+                entity_data: SharedEntity::empty_object(),
+                linked_entity: entity_type.to_string(),
+                payload: payload.clone(),
+                entry: None,
+                fired_arm: result.fired_arm,
+                transition_index: result.transition_index,
+                entity_id: entity_id.to_string(),
+                state_entity_id: entity_id.to_string(),
+                guards: result.guards.clone(),
+                effect_runs: Vec::new(),
+                cascade_dropped: Vec::new(),
+                cascade_cut: None,
+                consumed_emits: Vec::new(),
+                emit_source: self.emit_source_on(trait_name, entity_id),
+                failure: None,
+                written: SharedEntity::null(),
+                callsite_payload: None,
+            });
+        }
         if result.executed {
             match (replay.as_mut().and_then(|r| r.commit.take()), &result.new_state) {
                 (Some(commit), Some(new_state)) => self.commit_replayed(commit, new_state, ctx.now_millis() as i64),
@@ -692,6 +726,7 @@ impl crate::kernel::Turn<'_> {
 
             Ok(ProcessEventResult {
                 cost: None,
+                notices: Vec::new(),
                 executed: true,
                 previous_state: current_state.current_state.clone(),
                 new_state,
@@ -783,6 +818,7 @@ impl crate::kernel::Turn<'_> {
 
             Ok(ProcessEventResult {
                 cost: None,
+                notices: Vec::new(),
                 event: None,
                 executed: false,
                 previous_state: current_state.current_state.clone(),

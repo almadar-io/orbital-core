@@ -69,6 +69,8 @@ pub struct GuestSession {
     outbox: Arc<orbital_core_base::sync::Mutex<super::resumable::DispatchOutcomes>>,
     /// The tags (`program/open { log }`, e.g. app and release) every JSON log line of the guest's work carries.
     log_tags: Option<serde_json::Map<String, serde_json::Value>>,
+    /// The snapshots `kernel/submit` sealed of this guest; they end with it.
+    pub(crate) snapshots: Arc<super::guest_snapshots::Snapshots>,
     /// A client-role guest (`program/open { role: "client" }`): its dispatches answer the legs it plans.
     pub(crate) client: Option<ClientGuest>,
     /// The runner that serves a test-only served guest's owners (`program/open { serve: true }`), held for its life.
@@ -1462,7 +1464,7 @@ fn guest_answer_unchecked(
                 ("crossing", Value::Bool(*crossing)),
             ];
             if let Some(cost) = result.cost {
-                fields.push(("cost", cost_record(&cost)));
+                fields.push(("cost", cost_record(&cost, &result.notices)));
             }
             record(fields)
         })
@@ -2467,6 +2469,7 @@ impl crate::kernel::Turn<'_> {
                 })),
                 viewer_ticked_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             outbox: Arc::default(),
+                snapshots: Arc::default(),
                 log_tags: log_tags.clone(),
                 client: None,
                 served,
@@ -2684,6 +2687,7 @@ impl crate::kernel::Turn<'_> {
             })),
             viewer_ticked_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             outbox: Arc::default(),
+            snapshots: Arc::default(),
             log_tags: None,
             client: Some(ClientGuest { embedded, holds }),
             served: None,
@@ -3808,6 +3812,7 @@ impl GuestSession {
             }),
             viewer_ticked_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             outbox: Arc::default(),
+            snapshots: Arc::default(),
             client: None,
             served: None,
         }
@@ -3815,12 +3820,15 @@ impl GuestSession {
 }
 
 /// A step's cost as a guest answer carries it (EXEC-COST-1).
-fn cost_record(cost: &orbital_core_base::cost::StepCost) -> Value {
+fn cost_record(cost: &orbital_core_base::cost::StepCost, notices: &[String]) -> Value {
     let mut fields = ValueMap::default();
     fields.insert("startNs".into(), Value::Number(cost.start_ns as f64));
     fields.insert("ns".into(), Value::Number(cost.ns as f64));
     fields.insert("allocs".into(), Value::Number(cost.allocs as f64));
     fields.insert("allocBytes".into(), Value::Number(cost.alloc_bytes as f64));
+    if !notices.is_empty() {
+        fields.insert("notices".into(), Value::array(notices.iter().cloned().map(Value::string).collect::<Vec<Value>>()));
+    }
     Value::object(fields)
 }
 

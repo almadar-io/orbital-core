@@ -1054,7 +1054,7 @@ mod tests {
         let ProducedPayload::Shape(shape) = failure else { unreachable!() };
         let issues = shape.iter().find(|f| f.name == "errors").map(|f| f.fields.iter().map(|m| m.name).collect::<Vec<_>>());
         assert_eq!(issues, Some(vec!["code", "column", "event", "expected", "kind", "line", "message", "path", "reason", "received", "status", "suggestion", "trait"]));
-        assert_eq!(failure_payload("kernel/commit", CallVariant::Plain, false), ProducedPayload::Shape(OS_FAILURE_SHAPE), "control: an os op keeps its own failure");
+        assert_eq!(failure_payload("kernel/submit", CallVariant::Plain, false), ProducedPayload::Shape(OS_FAILURE_SHAPE), "control: an os op keeps its own failure");
     }
 
     #[test]

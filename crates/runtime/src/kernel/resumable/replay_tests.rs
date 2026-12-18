@@ -901,7 +901,7 @@ fn guest_commit_in(contained: bool) -> (Result<Option<Value>, String>, bool) {
         Ok(Value::Null)
     }));
     let step = StepHandle::mint(Vec::new(), Reads::default(), Asker::default());
-    let out = port.view_in(Some(step), run).guest_work_at("kernel/commit", work, Vec::new(), None, None).map_err(|failure| failure.message);
+    let out = port.view_in(Some(step), run).guest_work_at("kernel/submit", work, Vec::new(), None, None).map_err(|failure| failure.message);
     (out, ran.load(Ordering::SeqCst))
 }
 

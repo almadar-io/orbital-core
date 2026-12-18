@@ -202,6 +202,47 @@ pub(super) fn mem_need(
     }])
 }
 
+/// The needs of a literal `mem/submit` command list: an `arena-new` entry needs its kind and capacity written out, an
+/// `arena-drop` entry `free`, an atomic entry `atomic`; every other entry needs nothing. A list that is not literal is checked at run time.
+pub(super) fn mem_commands_need(args: &[SExpression], at: usize, deferred: Deferred) -> Result<Vec<OsRequirement>, usize> {
+    let Some(SExpression::Array(list)) = args.get(at) else {
+        return Ok(Vec::new());
+    };
+    let mut needs: Vec<OsRequirement> = Vec::new();
+    for entry in list.iter() {
+        let SExpression::Object(object) = entry else { continue };
+        if object.len() != 1 {
+            continue;
+        }
+        let Some((name, body)) = object.iter().next() else { continue };
+        let found = match (name.as_str(), body) {
+            ("arena-new", SExpression::Object(fields)) => {
+                let field = |key: &str| fields.get(key).map(|value| std::slice::from_ref(value));
+                let (kind, capacity) = (field("kind").unwrap_or(&[]), field("capacity").unwrap_or(&[]));
+                mem_need(kind, MemKind::Create, (None, Some(0)), deferred)
+                    .and_then(|kind_need| {
+                        let capacity = literal_int(capacity, 0, deferred)?;
+                        Ok(match kind_need.into_iter().next() {
+                            Some(OsRequirement::MemShared { .. }) => OsRequirement::MemShared { capacity },
+                            _ => OsRequirement::Mem { kind: MemKind::Create, capacity },
+                        })
+                    })
+                    .map(Some)
+                    .map_err(|_| at)?
+            }
+            ("arena-drop", _) => Some(OsRequirement::Mem { kind: MemKind::Free, capacity: None }),
+            ("atomic-load" | "atomic-store" | "atomic-add" | "atomic-cas", _) => Some(OsRequirement::Mem { kind: MemKind::Atomic, capacity: None }),
+            _ => None,
+        };
+        if let Some(need) = found {
+            if !needs.contains(&need) {
+                needs.push(need);
+            }
+        }
+    }
+    Ok(needs)
+}
+
 pub(super) fn kernel_need(
     args: &[SExpression],
     kind: KernelKind,
@@ -226,10 +267,9 @@ pub(super) fn ffi_need(args: &[SExpression], library: usize, symbol: usize, defe
     })
 }
 
-pub(super) fn gpu_need(args: &[SExpression], access: GpuKind, commands: Option<usize>) -> Vec<OsRequirement> {
-    let Some(at) = commands else {
-        return vec![OsRequirement::Gpu { kind: access }];
-    };
+/// The needs of a literal command list: each entry is an object of exactly one key, and `kind_of` names the need that key
+/// carries (none for a key that needs nothing). Shared by every `<family>/submit` (EXEC-GPU-3).
+fn commands_need(args: &[SExpression], at: usize, kind_of: impl Fn(&str) -> Option<OsRequirement>) -> Vec<OsRequirement> {
     let Some(SExpression::Array(list)) = args.get(at) else {
         return Vec::new();
     };
@@ -239,21 +279,33 @@ pub(super) fn gpu_need(args: &[SExpression], access: GpuKind, commands: Option<u
         if object.len() != 1 {
             continue;
         }
-        let kind = if object.keys().any(|k| k == "compute") {
-            GpuKind::Compute
-        } else if object.keys().any(|k| k == "render") {
-            GpuKind::Render
-        } else if object.keys().any(|k| k == "read") {
-            GpuKind::Readback
-        } else {
-            continue;
-        };
-        let need = OsRequirement::Gpu { kind };
+        let Some(need) = object.keys().find_map(|key| kind_of(key)) else { continue };
         if !needs.contains(&need) {
             needs.push(need);
         }
     }
     needs
+}
+
+pub(super) fn gpu_need(args: &[SExpression], access: GpuKind, commands: Option<usize>) -> Vec<OsRequirement> {
+    let Some(at) = commands else {
+        return vec![OsRequirement::Gpu { kind: access }];
+    };
+    commands_need(args, at, |key| match key {
+        "compute" => Some(OsRequirement::Gpu { kind: GpuKind::Compute }),
+        "render" => Some(OsRequirement::Gpu { kind: GpuKind::Render }),
+        "read" => Some(OsRequirement::Gpu { kind: GpuKind::Readback }),
+        _ => None,
+    })
+}
+
+/// `kernel/submit`: a queue command needs `reorder`, any other command `step`.
+pub(super) fn kernel_commands_need(args: &[SExpression], commands: usize) -> Vec<OsRequirement> {
+    commands_need(args, commands, |key| match key {
+        "queue-front" | "queue-back" => Some(OsRequirement::Kernel { kind: KernelKind::Reorder, operator: None }),
+        "commit" | "snapshot" | "restore" | "drop-snapshot" => Some(OsRequirement::Kernel { kind: KernelKind::Step, operator: None }),
+        _ => None,
+    })
 }
 
 /// The leading pieces of a `str/concat` target that are known before the call runs, cut after the last
@@ -635,8 +687,8 @@ pub fn requirement_target_positions(op: OsOp) -> Vec<usize> {
             OsGrantNeed::Kv { store, .. } => at.push(*store),
             OsGrantNeed::Mmio { base, offset, width, .. } => at.extend([*base, *offset, *width]),
             OsGrantNeed::Irq { line, .. } => at.push(*line),
-            OsGrantNeed::Mem { capacity, arena_kind, .. } => at.extend(capacity.iter().chain(arena_kind)),
-            OsGrantNeed::Kernel { operator, .. } => at.extend(*operator),
+            OsGrantNeed::Mem { capacity, arena_kind, commands, .. } => at.extend(capacity.iter().chain(arena_kind).chain(commands)),
+            OsGrantNeed::Kernel { operator, commands, .. } => at.extend(operator.iter().chain(commands)),
             OsGrantNeed::Ffi { library, symbol } => at.extend([*library, *symbol]),
             OsGrantNeed::Gpu { commands, .. } => at.extend(*commands),
             OsGrantNeed::Stdio { .. }
@@ -749,7 +801,7 @@ pub(super) fn kv_need(args: &[SExpression], store: usize, mode: KvMode, deferred
 /// own, or a process it did not spawn, which a literal cannot be told to be); `create` on the target of a write the
 /// host routes through `write_target` (`os/write-file`, `os/append-file`, the destination of `os/copy`), which asks for
 /// `create` only when the target is missing; `create` on each ancestor of a recursive `os/mkdir` target; and every GPU command kind for a
-/// `gpu/submit` whose command list is not written out as command objects (it is built from data). Read by the unused-grant analysis only; a requirement is never derived from it.
+/// `gpu/submit` or `kernel/submit` whose command list is not written out as command objects (it is built from data). Read by the unused-grant analysis only; a requirement is never derived from it.
 pub fn os_possible_uses(op: OsOp, args: &[SExpression]) -> Vec<OsRequirement> {
     let Ok(needs) = super::try_os_grant_needs(op) else {
         return Vec::new();
@@ -765,6 +817,18 @@ pub fn os_possible_uses(op: OsOp, args: &[SExpression]) -> Vec<OsRequirement> {
                 OsRequirement::Gpu { kind: GpuKind::Compute },
                 OsRequirement::Gpu { kind: GpuKind::Render },
                 OsRequirement::Gpu { kind: GpuKind::Readback },
+            ],
+            OsGrantNeed::Mem { commands: Some(at), .. } if !literal_commands(args.get(*at)) => vec![
+                OsRequirement::Mem { kind: MemKind::Create, capacity: None },
+                OsRequirement::Mem { kind: MemKind::Free, capacity: None },
+                OsRequirement::Mem { kind: MemKind::Atomic, capacity: None },
+            ],
+            OsGrantNeed::Mem { commands: Some(at), .. } if arena_new_capacity_unstated(args.get(*at)) => {
+                vec![OsRequirement::Mem { kind: MemKind::Create, capacity: None }]
+            }
+            OsGrantNeed::Kernel { commands: Some(at), .. } if !literal_commands(args.get(*at)) => vec![
+                OsRequirement::Kernel { kind: KernelKind::Reorder, operator: None },
+                OsRequirement::Kernel { kind: KernelKind::Step, operator: None },
             ],
             OsGrantNeed::Mem { access: MemKind::Create, capacity: Some(at), .. } if !matches!(args.get(*at), Some(SExpression::Number(_))) => {
                 vec![OsRequirement::Mem { kind: MemKind::Create, capacity: None }]
@@ -804,6 +868,15 @@ fn mkdir_ancestor_uses(args: &[SExpression], path: usize) -> Vec<OsRequirement> 
             .collect(),
         FsTarget::Tree(_) | FsTarget::AnchoredTree(..) => Vec::new(),
     }
+}
+
+/// A literal command list holding an `arena-new` whose capacity is not a written number: it may use any arena grant.
+fn arena_new_capacity_unstated(list: Option<&SExpression>) -> bool {
+    let Some(SExpression::Array(entries)) = list else { return false };
+    entries.iter().any(|entry| {
+        let SExpression::Object(object) = entry else { return false };
+        matches!(object.get("arena-new"), Some(SExpression::Object(fields)) if !matches!(fields.get("capacity"), Some(SExpression::Number(_))))
+    })
 }
 
 /// A command list written out as command objects; a call (`array/concat`, `array/map`, a binding) builds one from data.
@@ -860,8 +933,10 @@ pub(super) fn need_of(need: &OsGrantNeed, args: &[SExpression], deferred: Deferr
         OsGrantNeed::Kv { access, store } => kv_need(args, *store, *access, deferred),
         OsGrantNeed::Mmio { access, base, offset, width } => mmio_need(args, (*base, *offset, *width), *access, deferred),
         OsGrantNeed::Irq { access, line } => irq_need(args, *line, *access, deferred),
-        OsGrantNeed::Mem { access, capacity, arena_kind } => mem_need(args, *access, (*capacity, *arena_kind), deferred),
-        OsGrantNeed::Kernel { access, operator } => kernel_need(args, *access, *operator, deferred),
+        OsGrantNeed::Mem { commands: Some(at), .. } => mem_commands_need(args, *at, deferred),
+        OsGrantNeed::Mem { access, capacity, arena_kind, .. } => mem_need(args, *access, (*capacity, *arena_kind), deferred),
+        OsGrantNeed::Kernel { commands: Some(commands), .. } => Ok(kernel_commands_need(args, *commands)),
+        OsGrantNeed::Kernel { access, operator, .. } => kernel_need(args, *access, *operator, deferred),
         OsGrantNeed::Ffi { library, symbol } => ffi_need(args, *library, *symbol, deferred),
         OsGrantNeed::Gpu { access, commands } => Ok(gpu_need(args, *access, *commands)),
     }

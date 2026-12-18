@@ -276,3 +276,77 @@ fn a_false_when_runs_no_body_and_records_no_failure() {
         result.effect_results
     );
 }
+
+fn nested_run(effects: serde_json::Value) -> ProcessEventResult {
+    let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
+        "name": "SetNested",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Page",
+            "entity": { "name": "View", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{
+                "name": "Preview",
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "GO", "effects": effects }
+                    ]
+                }
+            }]
+        }]
+    })))
+    .unwrap();
+    let kernel = RuntimeKernel::new(
+        RuntimeEnvironment::Server,
+        Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+        KernelConfig::default(),
+    );
+    kernel.register_schema(schema).unwrap();
+    kernel
+        .program_turn().dispatch("Preview", None, "GO", Value::Null)
+        .unwrap()
+        .into_iter()
+        .find(|(t, _)| t == "Preview")
+        .expect("Preview ran")
+        .1
+}
+
+#[test]
+fn a_nested_set_writes_the_member_and_keeps_its_siblings() {
+    let result = nested_run(serde_json::json!([
+        ["set", "@entity.current", { "id": "a", "arguments": { "x": "1" } }],
+        ["set", "@entity.current.arguments", { "k": "v" }]
+    ]));
+    assert!(result.failure.is_none(), "{:?}", result.failure);
+    let row = result.entity_data.to_value();
+    let current = row.get("current").expect("current is written");
+    assert_eq!(current.get("id"), Some(&Value::from("a")));
+    assert_eq!(current.get("arguments").and_then(|a| a.get("k")), Some(&Value::from("v")));
+    assert!(row.get("current.arguments").is_none(), "{row:?}");
+}
+
+#[test]
+fn control_a_top_level_set_replaces_the_whole_record() {
+    let result = nested_run(serde_json::json!([
+        ["set", "@entity.current", { "id": "a", "arguments": { "x": "1" } }],
+        ["set", "@entity.current", { "id": "b" }]
+    ]));
+    let row = result.entity_data.to_value();
+    let current = row.get("current").expect("current is written");
+    assert_eq!(current.get("id"), Some(&Value::from("b")));
+    assert!(current.get("arguments").is_none(), "{current:?}");
+}
+
+#[test]
+fn a_nested_set_through_a_null_parent_is_refused() {
+    let result = nested_run(serde_json::json!([
+        ["set", "@entity.current", null],
+        ["set", "@entity.current.arguments", { "k": "v" }]
+    ]));
+    let refused = result
+        .effect_results
+        .iter()
+        .find(|r| matches!(r.effect, Effect::Set { ref path, .. } if path.as_str() == "@entity.current.arguments"))
+        .expect("the nested set is recorded");
+    assert!(matches!(refused.outcome, EffectOutcome::Failed), "{:?}", refused.outcome);
+    assert!(refused.error.as_deref().unwrap_or_default().contains("not a record"), "{:?}", refused.error);
+}

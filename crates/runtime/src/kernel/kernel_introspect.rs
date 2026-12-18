@@ -1,5 +1,5 @@
 //! The kernel's view of its own step (EXEC-METAL-5/6): the pending worklist, the step's frame and stamp that a pure
-//! `kernel/*` read answers, and the `kernel/queue-front|back` directives a step stages and the cascade applies after it.
+//! `kernel/*` read answers, and the `queue-front` and `queue-back` commands' directives a step stages and the cascade applies after it.
 
 use super::*;
 use orbital_core_base::os::OsOp;
@@ -205,7 +205,25 @@ impl KernelIntrospect for StepKernel {
     }
 
     fn step(&self, guest: &Value, request: &Value) -> Result<Value, String> {
-        let prepared = match self.prepared(guest, request, false) {
+        let want = match wanted(request) {
+            Ok(want) => want,
+            Err(failure) => return Ok(refused_step(request, failure)),
+        };
+        Ok(narrowed(self.answer_step(guest, request, false)?, want.as_deref()))
+    }
+
+    fn guards(&self, guest: &Value, request: &Value) -> Result<Value, String> {
+        if request.get("want").is_some() {
+            return Ok(narrowed(refused_step(request, "kernel/guards: `want` is kernel/step's".to_string()), Some(GUARDS_ANSWER)));
+        }
+        Ok(narrowed(self.answer_step(guest, request, true)?, Some(GUARDS_ANSWER)))
+    }
+}
+
+impl StepKernel {
+    /// The answer of `kernel/step`, or with `guards_only` of `kernel/guards`: the arm selection alone, no effect run.
+    fn answer_step(&self, guest: &Value, request: &Value, guards_only: bool) -> Result<Value, String> {
+        let prepared = match self.prepared_as(guest, request, false, guards_only) {
             Ok(prepared) => prepared,
             Err(failure) => return Ok(refused_step(request, failure)),
         };
@@ -223,13 +241,74 @@ impl KernelIntrospect for StepKernel {
             Err(failure) => refused_step(request, failure.message),
         })
     }
-}
 
-impl StepKernel {
+    /// A `snapshot`, `restore` or `drop-snapshot` command of `kernel/submit`, checked in the asking step and run in list order.
+    fn sealing(&self, command: &str, guest: &Value, body: &Value) -> Result<Box<dyn FnOnce() -> Result<Value, String> + Send>, String> {
+        let op = format!("kernel/submit: {command}");
+        let need = OsRequirement::Kernel { kind: KernelKind::Step, operator: None };
+        if !(self.enabled() && self.position(|position| self.grants().allows(position.orbital.as_deref(), &need))) {
+            return Err(format!("{op}: denied: no `kernel: {{ \"guest\": [step] }}` grant covers it"));
+        }
+        let Value::String(handle) = guest else {
+            return Err(format!("{op}: guest must be the handle program/open answered"));
+        };
+        if handle.as_str() == "self" {
+            return Err(format!("{op}: invalid: a kernel does not seal its own state; name an opened guest"));
+        }
+        let session = self
+            .guests
+            .upgrade()
+            .and_then(|open| open.read().get(handle.as_str()).cloned())
+            .ok_or_else(|| format!("{op}: no open guest '{}' (it was never opened or is closed)", handle.as_str()))?;
+        let source = match (&session.source, &session.host) {
+            (Some(source), None) => Arc::clone(source),
+            _ => return Err(format!("{op}: invalid: this guest's rows live in its host's store, not in memory; it cannot be sealed")),
+        };
+        let named = |body: &Value| match body.get("snapshot") {
+            Some(Value::String(id)) => Ok(id.to_string()),
+            _ => Err(format!("{op}: takes {{ snapshot: <the handle snapshot answered> }}")),
+        };
+        let (kernel, snapshots) = (Arc::clone(&session.kernel), Arc::clone(&session.snapshots));
+        match command {
+            "snapshot" => {
+                if !matches!(body, Value::Bool(true)) {
+                    return Err(format!("{op}: is written {{ snapshot: true }}"));
+                }
+                Ok(Box::new(move || {
+                    let sealed = kernel.seal(source.copy_rows());
+                    Ok(record([("snapshot", Value::string(snapshots.keep(sealed)))]))
+                }))
+            }
+            "restore" => {
+                let id = named(body)?;
+                Ok(Box::new(move || {
+                    let sealed = snapshots.get(&id).ok_or_else(|| format!("{op}: no snapshot '{id}' of this guest (it was never taken, was dropped, or is another guest's)"))?;
+                    source.restore_rows(&sealed.rows);
+                    kernel.unseal(&sealed);
+                    Ok(Value::object(ValueMap::default()))
+                }))
+            }
+            _ => {
+                let id = named(body)?;
+                Ok(Box::new(move || {
+                    if snapshots.drop_one(&id) {
+                        Ok(Value::object(ValueMap::default()))
+                    } else {
+                        Err(format!("{op}: no snapshot '{id}' of this guest (it was never taken, was dropped, or is another guest's)"))
+                    }
+                }))
+            }
+        }
+    }
+
+    fn prepared(&self, guest: &Value, request: &Value, committing: bool) -> Result<PreparedStep, String> {
+        self.prepared_as(guest, request, committing, false)
+    }
+
     /// A step read and checked in the asking step, where its grant and position are, ready to run where it is or, for a
     /// guest's commit, wherever the host runs it.
-    fn prepared(&self, guest: &Value, request: &Value, committing: bool) -> Result<PreparedStep, String> {
-        let op = if committing { "kernel/commit" } else { "kernel/step" };
+    fn prepared_as(&self, guest: &Value, request: &Value, committing: bool, guards_only: bool) -> Result<PreparedStep, String> {
+        let op = if committing { "kernel/commit" } else if guards_only { "kernel/guards" } else { "kernel/step" };
         let need = OsRequirement::Kernel { kind: KernelKind::Step, operator: None };
         if !(self.enabled() && self.position(|position| self.grants().allows(position.orbital.as_deref(), &need))) {
             return Err(format!("{op}: denied: no `kernel: {{ \"guest\": [step] }}` grant covers it"));
@@ -259,17 +338,17 @@ impl StepKernel {
                 .ok_or_else(|| format!("{op}: no open guest '{}' (it was never opened or is closed)", handle.as_str()))?;
             (Arc::clone(&session.kernel), session.host.clone(), session.embedded_traits())
         };
-        use orbital_core_base::operator_options::{KernelCommitRequest, KernelStepRequest, OptionError};
+        use orbital_core_base::operator_options::{KernelSubmitCommit, KernelStepRequest, OptionError};
         let read = if committing {
-            KernelCommitRequest::read(Some(request))
+            KernelSubmitCommit::read(Some(request))
         } else {
             KernelStepRequest::read(Some(request)).map(|dry| {
-                let KernelStepRequest { r#trait, from, event, payload, entity, entity_id, now, entry, delivery, mount, emitter, tick, facts } = dry;
-                KernelCommitRequest { r#trait, from, event, payload, entity, entity_id, now, entry, delivery, mount, emitter, tick, facts, leg: None, run: None, session: None, request: None, route: None }
+                let KernelStepRequest { r#trait, from, event, payload, entity, entity_id, now, entry, delivery, mount, emitter, tick, facts, want: _ } = dry;
+                KernelSubmitCommit { r#trait, from, event, payload, entity, entity_id, now, entry, delivery, mount, emitter, tick, facts, leg: None, run: None, session: None, request: None, route: None }
             })
         };
         let request = read.map_err(|error| match &error {
-            OptionError::Unknown { field, .. } if !committing && KernelCommitRequest::FIELDS.contains(&field.as_str()) => {
+            OptionError::Unknown { field, .. } if !committing && KernelSubmitCommit::FIELDS.contains(&field.as_str()) => {
                 format!("{op}: `{field}` is kernel/commit's, as a dry step never keeps a step; step it with kernel/commit")
             }
             _ => error.to_string(),
@@ -328,6 +407,9 @@ impl StepKernel {
             Some(name) if delivery.is_none() => Some(name.clone()),
             Some(_) => return Err(format!("{op}: a tick is not a delivery; name `tick` or `delivery`, not both")),
         };
+        if guards_only && (tick.is_some() || step_host.is_some()) {
+            return Err(format!("{op}: a tick has no arms and a hosted guest's steps are its host's; step it with kernel/step"));
+        }
         let event = match (delivery, &tick, &request.event) {
             (Some(_), _, event) | (None, Some(_), event) => event.clone().unwrap_or_default(),
             (None, None, Some(event)) => event.clone(),
@@ -411,6 +493,7 @@ impl StepKernel {
                     facts,
                     mount,
                     tick: tick.as_deref(),
+                    guards_only,
                     emitter: emitter.as_deref(),
                     leg: leg.as_deref(),
                     held: held.as_deref(),
@@ -467,7 +550,7 @@ impl StepKernel {
     }
 }
 
-/// A `kernel/step` or `kernel/commit` read and checked in the asking step.
+/// A `kernel/step` or a `kernel/submit` commit read and checked in the asking step.
 pub(super) struct PreparedStep {
     /// A commit into an opened guest: its run may wait on the guest's own owners, so a keyed, routed call is handed to
     /// the host to run off the asking dispatch (G-ORBITAL-CORE-371).
@@ -477,6 +560,83 @@ pub(super) struct PreparedStep {
     /// A commit into a guest kernel no host runs: it can answer through a callback, holding no thread (G-ORBITAL-CORE-366).
     later: bool,
     run: Box<dyn FnOnce(Option<StepDone>) -> Option<Result<Value, String>> + Send>,
+}
+
+/// One command of a `kernel/submit`, read and checked in the asking step.
+enum SubmitItem {
+    Commit(Result<PreparedStep, String>),
+    Queue(Result<(), String>),
+    /// A snapshot, restore or drop of the guest's sealed state, run in list order.
+    Seal(Result<Box<dyn FnOnce() -> Result<Value, String> + Send>, String>),
+}
+
+/// What is left of a `kernel/submit` and what it has answered.
+struct SubmitChain {
+    rest: std::collections::VecDeque<SubmitItem>,
+    answers: Vec<Value>,
+}
+
+enum SubmitAdvance {
+    Done(Value),
+    Waiting(PreparedStep, SubmitChain),
+}
+
+/// The index `kernel/submit` answered as failed, `total` when none failed.
+fn failed_at(answer: &Value, total: usize) -> usize {
+    answer.get("failed").and_then(Value::as_number).map(|at| at as usize).unwrap_or(total)
+}
+
+impl SubmitChain {
+    fn push_step(&mut self, step: Value) {
+        self.answers.push(record([("step", step)]));
+    }
+
+    fn fail(mut self, message: String) -> SubmitAdvance {
+        let at = self.answers.len();
+        self.answers.push(record([("failure", Value::string(message))]));
+        self.answers.extend(self.rest.iter().map(|_| Value::string("skipped".to_string())));
+        SubmitAdvance::Done(record([("answers", Value::array(self.answers)), ("failed", count(at as u64))]))
+    }
+
+    /// Run the commands until one answers later or the list ends.
+    fn advance(mut self) -> SubmitAdvance {
+        while let Some(item) = self.rest.pop_front() {
+            match item {
+                SubmitItem::Queue(Ok(())) => self.answers.push(Value::object(ValueMap::default())),
+                SubmitItem::Queue(Err(message)) | SubmitItem::Commit(Err(message)) | SubmitItem::Seal(Err(message)) => return self.fail(message),
+                SubmitItem::Seal(Ok(run)) => match run() {
+                    Ok(answer) => self.answers.push(answer),
+                    Err(message) => return self.fail(message),
+                },
+                SubmitItem::Commit(Ok(prepared)) if prepared.later => return SubmitAdvance::Waiting(prepared, self),
+                SubmitItem::Commit(Ok(prepared)) => match prepared.now() {
+                    Ok(step) => self.push_step(step),
+                    Err(message) => return self.fail(message),
+                },
+            }
+        }
+        SubmitAdvance::Done(record([("answers", Value::array(self.answers)), ("failed", Value::Null)]))
+    }
+
+    fn drive(self, done: crate::kernel::guest_hosting::GuestLegDone) {
+        match self.advance() {
+            SubmitAdvance::Done(answer) => done(Ok(answer)),
+            SubmitAdvance::Waiting(prepared, chain) => prepared.start(Box::new(move |answer| {
+                let next = match answer {
+                    Ok(step) => {
+                        let mut chain = chain;
+                        chain.push_step(step);
+                        chain.drive(done);
+                        return;
+                    }
+                    Err(message) => chain.fail(message),
+                };
+                if let SubmitAdvance::Done(answer) = next {
+                    done(Ok(answer));
+                }
+            })),
+        }
+    }
 }
 
 /// Where a step that answers later is answered.
@@ -573,6 +733,8 @@ pub(super) struct IsolatedStep<'a> {
     /// The tick of `trait_name` this step runs (its `appliesTo`, `afterEntryMs` and guard judged as a tick pass judges
     /// them, no payload), in place of an event.
     tick: Option<&'a str>,
+    /// Only the arm selection runs: the answer is `kernel/guards`', and no effect runs.
+    guards_only: bool,
     /// The open server leg this step commits into (`program/dispatch { lolo: "begin" }`): the step runs in the leg's
     /// session, its writes stay and its outcome joins the leg's.
     leg: Option<&'a str>,
@@ -862,7 +1024,7 @@ impl crate::kernel::Turn<'_> {
                 asks_in(effect, &mut asks);
             }
         }
-        if !asks.is_empty() && input.host.is_none() {
+        if !asks.is_empty() && input.host.is_none() && !input.guards_only {
             return Ok(record([
                 ("fired", Value::Bool(false)),
                 ("from", Value::string(input.from)),
@@ -957,6 +1119,7 @@ impl crate::kernel::Turn<'_> {
                 return Ok(Value::Null);
             }
         }
+        *self.scratch().guards_only.write() = input.guards_only;
         let ran = match (&input.host, input.tick) {
             (Some(host), tick) => {
                 let _host_answers = self.answer_now_in(self.scratch(), Arc::new(|_: &crate::resumable::IoRequest| None));
@@ -966,6 +1129,7 @@ impl crate::kernel::Turn<'_> {
             (None, None) => self.process_event_in_dispatch(input.trait_name, entity_id, event, Arc::new(input.payload), delivery_view.as_ref(), false),
         };
         drop(_kernel_answers);
+        *self.scratch().guards_only.write() = false;
         self.finish_isolated(tail, ran, restore)
     }
 
@@ -1105,6 +1269,37 @@ fn rejected(input: &IsolatedStep<'_>, message: String) -> Value {
 }
 
 /// The answer of a `kernel/step` that could not run (G-STD-446): nothing ran, and `failure` carries the reason.
+/// The answer fields `kernel/guards` keeps of a step's.
+const GUARDS_ANSWER: &[&str] = &["arm", "guards", "failure"];
+
+/// The fields of a step's answer a `want` may name.
+const STEP_ANSWER_FIELDS: &[&str] = &[
+    "fired", "from", "to", "arm", "before", "entity", "emits", "effects", "guards", "failure", "refused", "asks", "delivered", "key", "keyRefused", "keyRequired",
+    "rejected", "deliveryRejected", "quiet", "rendered", "navigations", "queue", "repaints", "owesHost", "entryBefore", "payload", "trait", "event", "emitter", "viewerGuarded",
+    "refusal",
+];
+
+/// The `want` of a `kernel/step` request: the answer fields it asks for, `None` when it names none.
+fn wanted(request: &Value) -> Result<Option<Vec<String>>, String> {
+    let names = match request.get("want") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(want) => want
+            .as_array()
+            .and_then(|items| items.iter().map(|item| item.as_str().map(str::to_string)).collect::<Option<Vec<String>>>())
+            .ok_or_else(|| "kernel/step: `want` must be a list of text".to_string())?,
+    };
+    match names.iter().find(|name| !STEP_ANSWER_FIELDS.contains(&name.as_str())) {
+        Some(unknown) => Err(format!("kernel/step: `want` names `{unknown}`, which a step does not answer")),
+        None => Ok(Some(names)),
+    }
+}
+
+/// `answer` holding only the fields `want` names, in the order it names them; a field the step did not answer is absent.
+fn narrowed<N: AsRef<str>>(answer: Value, want: Option<&[N]>) -> Value {
+    let (Some(want), Value::Object(fields)) = (want, &answer) else { return answer };
+    Value::object(want.iter().filter_map(|name| fields.get(name.as_ref()).map(|value| (name.as_ref().into(), value.clone()))).collect::<ValueMap>())
+}
+
 fn refused_step(request: &Value, failure: String) -> Value {
     let from = request.get("from").and_then(Value::as_str).map_or(Value::Null, Value::string);
     record([
@@ -1541,53 +1736,98 @@ impl crate::kernel::Turn<'_> {
 
     /// Answer a `kernel/*` op the kernel owns. `None` for an op outside the family. `key` is the call's host key.
     pub(super) fn kernel_os(&self, op: OsOp, args: &[Value], orbital: Option<&str>, key: Option<&str>) -> Option<Result<Value, OsError>> {
-        let front = match op {
-            OsOp::QueueFront => true,
-            OsOp::QueueBack => false,
-            OsOp::KernelCommit => {
-                let (Some(guest), Some(request)) = (args.first(), args.get(1)) else {
-                    return Some(Err(OsError::new(OsErrorKind::Invalid, "kernel/commit: takes the guest handle and the request")));
-                };
-                let prepared = match self.step_kernel().prepared(guest, request, true) {
-                    Ok(prepared) => prepared,
-                    Err(failure) => return Some(Err(OsError::new(OsErrorKind::Invalid, failure))),
-                };
-                // The answer goes under `step`: its own `key` (a keyed delivery's row) is not the call's key.
-                let committed = |step: Value| record([("step", step)]);
-                // A commit into a guest is a host ask the asker parks on, never a run in its turn (EXEC-CONC-14): the guest
-                // may call back into the asker's process. Keyed and routed, its answer arrives as the call site's keyed
-                // route (G-ORBITAL-CORE-371).
-                if !prepared.guest {
-                    return Some(prepared.now().map(committed).map_err(|failure| OsError::new(OsErrorKind::Invalid, failure)));
-                }
-                let (key, site) = key.zip(self.step_io().routed_os_site()).map(|(key, site)| (Some(key.to_string()), Some(site))).unwrap_or_default();
-                let refused = |failure: String| crate::agent_ports::guest_failure(OsErrorKind::Invalid, failure);
-                let work = if prepared.later {
-                    crate::resumable::GuestWorkOnce::later(Box::new(move |done| {
-                        prepared.start(Box::new(move |answer| done(answer.map(committed).map_err(refused))));
-                    }))
-                } else {
-                    crate::resumable::GuestWorkOnce::of(Box::new(move || prepared.now().map(committed).map_err(refused)))
-                };
-                return Some(match self.step_io().guest_work_at("kernel/commit", work, args.to_vec(), key, site) {
-                    Ok(answer) => Ok(answer.unwrap_or(Value::Null)),
-                    Err(failure) => Err(OsError::new(OsErrorKind::Invalid, failure.message)),
-                });
-            }
-            _ => return None,
+        match op {
+            OsOp::KernelSubmit => Some(self.submit_kernel(args, orbital, key)),
+            _ => None,
+        }
+    }
+
+    /// The event a queue command names, once the reorder grant covers it.
+    fn checked_queue_event(&self, orbital: Option<&str>, event: Option<&Value>) -> Result<String, OsError> {
+        let need = OsRequirement::Kernel { kind: KernelKind::Reorder, operator: None };
+        if !self.program().os_grants.allows(orbital, &need) {
+            return Err(OsError::new(OsErrorKind::Denied, "no kernel grant covers it"));
+        }
+        match event {
+            Some(Value::String(event)) => Ok(event.to_string()),
+            _ => Err(OsError::new(OsErrorKind::Invalid, "the event must be text")),
+        }
+    }
+
+    /// `kernel/submit`: the commands run in list order as one ask. A failing command stops the list and is answered as data
+    /// with every later command `skipped`. A queue command stages its directive in the asking step, once its answer is known.
+    fn submit_kernel(&self, args: &[Value], orbital: Option<&str>, key: Option<&str>) -> Result<Value, OsError> {
+        let invalid = |message: &str| OsError::new(OsErrorKind::Invalid, format!("kernel/submit: {message}"));
+        let (Some(guest), Some(list)) = (args.first(), args.get(1)) else {
+            return Err(invalid("takes the guest handle and the command list"));
         };
-        let stage = || -> Result<Value, OsError> {
-            let need = OsRequirement::Kernel { kind: KernelKind::Reorder, operator: None };
-            if !self.program().os_grants.allows(orbital, &need) {
-                return Err(OsError::new(OsErrorKind::Denied, "no kernel grant covers it"));
-            }
-            let Some(Value::String(event)) = args.first() else {
-                return Err(OsError::new(OsErrorKind::Invalid, "the event must be text"));
+        let Some(list) = list.as_array() else {
+            return Err(invalid("commands must be a list"));
+        };
+        let mut rest = std::collections::VecDeque::with_capacity(list.len());
+        let mut queued: Vec<(usize, String, bool)> = Vec::new();
+        for (at, command) in list.iter().enumerate() {
+            let Some((name, body)) = command.as_object().filter(|object| object.len() == 1).and_then(|object| object.get_index(0)) else {
+                return Err(invalid("a command is a record with exactly one key"));
             };
-            self.scratch().queue_directives.write().push((event.to_string(), front));
-            Ok(Value::object(ValueMap::default()))
+            rest.push_back(match name.as_str() {
+                "commit" => SubmitItem::Commit(self.step_kernel().prepared(guest, body, true)),
+                "queue-front" | "queue-back" => {
+                    let front = name.as_str() == "queue-front";
+                    SubmitItem::Queue(self.checked_queue_event(orbital, Some(body)).map(|event| {
+                        queued.push((at, event, front));
+                    }).map_err(|error| format!("{}: {}", if front { "kernel/queue-front" } else { "kernel/queue-back" }, error.message)))
+                }
+                "snapshot" | "restore" | "drop-snapshot" => SubmitItem::Seal(self.step_kernel().sealing(name, guest, body)),
+                other => return Err(invalid(&format!("`{other}` is not a command; commit, snapshot, restore, drop-snapshot, queue-front and queue-back are"))),
+            });
+        }
+        let total = rest.len();
+        let guest_commits = rest.iter().any(|item| matches!(item, SubmitItem::Commit(Ok(prepared)) if prepared.guest));
+        let first_commit = rest.iter().position(|item| matches!(item, SubmitItem::Commit(_))).unwrap_or(total);
+        let site = key.zip(self.step_io().routed_os_site());
+        let deferring = guest_commits && site.is_some();
+        if deferring && queued.iter().any(|(at, ..)| *at > first_commit) {
+            return Err(invalid("a queue command after a commit cannot reorder a step that has ended; submit without a route, or queue before the commit"));
+        }
+        let chain = SubmitChain { rest, answers: Vec::with_capacity(total) };
+        let stage = |failed: usize| {
+            let scratch = self.scratch();
+            let mut directives = scratch.queue_directives.write();
+            for (at, event, front) in &queued {
+                if *at < failed {
+                    directives.push((event.clone(), *front));
+                }
+            }
         };
-        Some(stage().map_err(|error| OsError::new(error.kind, format!("{}: {}", op.name(), error.message))))
+        if !guest_commits {
+            let SubmitAdvance::Done(answer) = chain.advance() else {
+                return Err(invalid("a step that answers later needs a guest"));
+            };
+            stage(failed_at(&answer, total));
+            return Ok(answer);
+        }
+        let any_later = chain.rest.iter().any(|item| matches!(item, SubmitItem::Commit(Ok(prepared)) if prepared.later));
+        let work = if any_later {
+            crate::resumable::GuestWorkOnce::later(Box::new(move |done| chain.drive(done)))
+        } else {
+            crate::resumable::GuestWorkOnce::of(Box::new(move || match chain.advance() {
+                SubmitAdvance::Done(answer) => Ok(answer),
+                SubmitAdvance::Waiting(..) => Err(crate::agent_ports::guest_failure(OsErrorKind::Invalid, "kernel/submit: a step answered later in a list run in place")),
+            }))
+        };
+        let (key, site) = site.map(|(key, site)| (Some(key.to_string()), Some(site))).unwrap_or_default();
+        match self.step_io().guest_work_at("kernel/submit", work, args.to_vec(), key, site) {
+            Ok(Some(answer)) => {
+                stage(failed_at(&answer, total));
+                Ok(answer)
+            }
+            Ok(None) => {
+                stage(first_commit);
+                Ok(Value::Null)
+            }
+            Err(failure) => Err(OsError::new(OsErrorKind::Invalid, failure.message)),
+        }
     }
 
     pub(super) fn take_queue_directives(&self) -> Vec<(String, bool)> {

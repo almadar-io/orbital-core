@@ -687,6 +687,7 @@ impl IoPort {
 
     /// One warn per (kind, entity, reason) per port.
     pub(super) fn notice(&self, kind: &str, entity_type: &str, reason: &str, detail: &str) {
+        crate::kernel::RuntimeKernel::cost_notice(kind);
         if self
             .noticed
             .lock()

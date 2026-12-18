@@ -97,6 +97,11 @@ pub trait KernelIntrospect: Send + Sync + std::fmt::Debug {
         let _ = (guest, request);
         Err("kernel/step: no kernel here answers it".to_string())
     }
+    /// `kernel/guards`: the arm `kernel/step`'s arguments would fire and the guards tried, with no effect run and nothing kept.
+    fn guards(&self, guest: &Value, request: &Value) -> Result<Value, String> {
+        let _ = (guest, request);
+        Err("kernel/guards: no kernel here answers it".to_string())
+    }
 }
 
 /// The `prob/*` stream of one evaluation: Mulberry32, the generator `@almadar/evaluator` ran, and the rejection flag

@@ -51,7 +51,7 @@ pub trait GuestHosting: Send + Sync {
     }
 }
 
-/// Where one `kernel/step` or `kernel/commit` of a hosted guest begins. It travels with the step into the guest's own
+/// Where one `kernel/step` or a `kernel/submit` commit of a hosted guest begins. It travels with the step into the guest's own
 /// message, which sets it up and, on a dry step, puts back what the guest held when the step's run ends.
 pub struct IsolatedFrame {
     pub(crate) from: String,

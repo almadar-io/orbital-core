@@ -1766,6 +1766,53 @@ fn a_proposition_with_a_non_config_free_read_keeps_the_solver_path() {
     assert!(matches!(v, Verdict::Unproved { .. } | Verdict::Violated { .. }), "{v:?}");
 }
 
+fn tools_have_no_read_expr() -> J {
+    json!(["array/every", "@config.tools", ["fn", "t", ["not", ["object/has", "@t", "read"]]]])
+}
+
+#[test]
+fn a_key_presence_claim_over_records_with_a_run_time_value_is_decided_by_the_keys() {
+    let tools = json!([{ "scope": "declared", "fireAndForget": true, "roles": "@config.toolRoles" }]);
+    assert_eq!(only(&tool_loop(tools, tools_have_no_read_expr())), Verdict::Proved);
+}
+
+#[test]
+fn control_a_key_presence_claim_stays_unproved_when_the_key_set_is_dynamic() {
+    let tools = json!(["object/merge", { "scope": "declared" }, "@config.extra"]);
+    let v = only(&tool_loop(tools, tools_have_no_read_expr()));
+    assert!(!matches!(v, Verdict::Proved), "{v:?}");
+}
+
+#[test]
+fn control_a_claim_comparing_a_member_value_stays_unproved() {
+    let tools = json!([{ "scope": "declared", "roles": "@config.toolRoles" }]);
+    let holds = json!(["array/every", "@config.tools", ["fn", "t", ["=", ["object/get", "@t", "roles"], "x"]]]);
+    let v = only(&tool_loop(tools, holds));
+    assert!(!matches!(v, Verdict::Proved), "{v:?}");
+}
+
+fn real_tool_loop_claim() -> J {
+    json!(["array/every", "@config.tools", ["fn", "t",
+        ["if", ["object/has", "@t", "read"],
+            ["validate/pattern", ["str/concat", "read__", ["object/get", "@t", "read"]], "^[a-zA-Z0-9_-]{1,64}$"],
+            ["if", ["object/has", "@t", "event"],
+                ["validate/pattern", ["str/replaceAll", ["object/get", "@t", "event"], ".", "__"], "^[a-zA-Z0-9_-]{1,64}$"],
+                true]]]])
+}
+
+#[test]
+fn the_tool_loop_claim_is_proved_over_tools_whose_only_run_time_value_is_roles() {
+    let tools = json!([{ "scope": "declared", "fireAndForget": true, "roles": "@config.toolRoles" }]);
+    assert_eq!(only(&tool_loop(tools, real_tool_loop_claim())), Verdict::Proved);
+}
+
+#[test]
+fn control_the_tool_loop_claim_stays_unproved_when_a_read_value_is_run_time_bound() {
+    let tools = json!([{ "read": "@config.toolRead", "roles": "@config.toolRoles" }]);
+    let v = only(&tool_loop(tools, real_tool_loop_claim()));
+    assert!(!matches!(v, Verdict::Proved), "{v:?}");
+}
+
 fn with_foreign_writer(mut schema: OrbitalSchema, effects: J) -> OrbitalSchema {
     let writer: orbital_core_base::schema::types::TraitDefinition = from_json_value(&json!({
         "name": "Seeder",

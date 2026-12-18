@@ -2132,3 +2132,68 @@ fn rows_order_an_int_between_the_numbers_either_side_of_it_and_a_whole_number_ti
         "control: Int(2) and Number(2.0) tie on the field, so the id decides"
     );
 }
+
+struct StepMeter(std::sync::atomic::AtomicU64);
+
+impl orbital_core_base::cost::CostMeter for StepMeter {
+    fn now_ns(&self) -> u64 {
+        self.0.fetch_add(10, std::sync::atomic::Ordering::SeqCst)
+    }
+    fn allocations(&self) -> (u64, u64) {
+        (0, 0)
+    }
+}
+
+fn metered_kernel() -> std::sync::Arc<RuntimeKernel> {
+    let k = host_kernel();
+    k.set_query_capabilities("Ticket", QueryCapabilities::full());
+    k.set_cost_meter(Some(Arc::new(StepMeter(std::sync::atomic::AtomicU64::new(0)))));
+    k
+}
+
+fn decline_all(r: &IoRequest) -> Option<IoAnswer> {
+    match r {
+        IoRequest::QueryRows { .. } => Some(IoAnswer::QueryUnsupported("no index".into())),
+        _ => None,
+    }
+}
+
+fn pushed(r: &IoRequest) -> Option<IoAnswer> {
+    match r {
+        IoRequest::QueryRows { entity_type, query, project: RowProjection::Rows, .. } => Some(IoAnswer::Page(host_page(entity_type, query))),
+        _ => None,
+    }
+}
+
+fn notices_of(out: &[(String, orbital_core_runtime::process_result::ProcessEventResult)]) -> Vec<String> {
+    out.iter().flat_map(|(_, r)| r.notices.iter().cloned()).collect()
+}
+
+/// EXEC-COST-1: a pushdown-fallback reaches the measured step, every time it happens (the log dedups, the notice list does not).
+#[test]
+fn cost_notices_a_declined_fetch_lists_its_fallback_in_every_measured_step() {
+    let k = metered_kernel();
+    for _ in 0..2 {
+        let out = k.with_cost(|| fly(&k, "LIST", &seeded(), &decline_all).1.unwrap());
+        assert!(out.iter().all(|(_, r)| r.cost.is_some()));
+        let notices = notices_of(&out);
+        assert!(!notices.is_empty(), "{notices:?}");
+        assert!(notices.iter().all(|n| n == "kernel.fetch.pushdown-fallback"), "{notices:?}");
+    }
+}
+
+#[test]
+fn cost_notices_control_a_pushed_down_fetch_lists_none() {
+    let k = metered_kernel();
+    let out = k.with_cost(|| fly(&k, "LIST", &seeded(), &pushed).1.unwrap());
+    assert!(out.iter().all(|(_, r)| r.cost.is_some()));
+    assert_eq!(notices_of(&out), Vec::<String>::new());
+}
+
+#[test]
+fn cost_notices_control_without_a_cost_scope_nothing_is_listed() {
+    let k = metered_kernel();
+    let out = fly(&k, "LIST", &seeded(), &decline_all).1.unwrap();
+    assert!(out.iter().all(|(_, r)| r.cost.is_none()));
+    assert_eq!(notices_of(&out), Vec::<String>::new());
+}

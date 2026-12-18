@@ -66,7 +66,7 @@ pub const READERS: &[ReaderEntry] = &[
     ReaderEntry { operator: BehaviorDescribeOptions::OPERATOR, operand: 1, fields: BehaviorDescribeOptions::FIELDS, open: true },
     ReaderEntry { operator: BehaviorResolveRequest::OPERATOR, operand: 1, fields: BehaviorResolveRequest::FIELDS, open: true },
     ReaderEntry { operator: BehaviorSourceOptions::OPERATOR, operand: 1, fields: BehaviorSourceOptions::FIELDS, open: true },
-    ReaderEntry { operator: KernelCommitRequest::OPERATOR, operand: 1, fields: KernelCommitRequest::FIELDS, open: false },
+    ReaderEntry { operator: KernelGuardsRequest::OPERATOR, operand: 1, fields: KernelGuardsRequest::FIELDS, open: false },
     ReaderEntry { operator: KernelStepRequest::OPERATOR, operand: 1, fields: KernelStepRequest::FIELDS, open: false },
     ReaderEntry { operator: ProgramComposeOptions::OPERATOR, operand: 1, fields: ProgramComposeOptions::FIELDS, open: false },
     ReaderEntry { operator: ProgramDispatchOptions::OPERATOR, operand: 2, fields: ProgramDispatchOptions::FIELDS, open: true },
@@ -261,9 +261,205 @@ impl BehaviorSourceOptions {
     }
 }
 
-/// The `request` record of `kernel/commit` (operand 2).
+/// The `request` record of `kernel/guards` (operand 2).
 #[derive(Debug, Clone, PartialEq)]
-pub struct KernelCommitRequest {
+pub struct KernelGuardsRequest {
+    pub r#trait: String,
+    pub from: Option<String>,
+    pub event: Option<String>,
+    pub payload: Option<Value>,
+    pub entity: Option<Value>,
+    pub entity_id: Option<String>,
+    pub now: Option<f64>,
+    pub entry: Option<bool>,
+    pub delivery: Option<Value>,
+    pub mount: Option<Value>,
+    pub emitter: Option<String>,
+    pub tick: Option<String>,
+    pub facts: Option<bool>,
+    pub want: Option<Vec<String>>,
+}
+
+impl KernelGuardsRequest {
+    pub const OPERATOR: &'static str = "kernel/guards";
+    pub const FIELDS: &'static [&'static str] = &["trait", "from", "event", "payload", "entity", "entityId", "now", "entry", "delivery", "mount", "emitter", "tick", "facts", "want"];
+
+    pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
+        let empty = ValueMap::default();
+        let fields = match value {
+            None | Some(Value::Null) => &empty,
+            Some(value) => value.as_object().ok_or(OptionError::NotRecord { operator: Self::OPERATOR, param: "request" })?,
+        };
+        if let Some(key) = fields.keys().find(|key| !Self::FIELDS.contains(&key.as_str())) {
+            return Err(OptionError::Unknown { operator: Self::OPERATOR, field: key.as_str().to_string() });
+        }
+        let trait_ = match fields.get("trait") {
+            None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "trait", expected: "text" }),
+            Some(v) => v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "trait", expected: "text" })?,
+        };
+        let from = match fields.get("from") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "from", expected: "text" })?),
+        };
+        let event = match fields.get("event") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "event", expected: "text" })?),
+        };
+        let payload = match fields.get("payload") {
+            None => None,
+            Some(v) => Some(v.clone()),
+        };
+        let entity = match fields.get("entity") {
+            None => None,
+            Some(v) => Some(v.clone()),
+        };
+        let entity_id = match fields.get("entityId") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "entityId", expected: "text" })?),
+        };
+        let now = match fields.get("now") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_number().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "now", expected: "a number" })?),
+        };
+        let entry = match fields.get("entry") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_bool().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "entry", expected: "true or false" })?),
+        };
+        let delivery = match fields.get("delivery") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(bool::then(v.as_object().is_some(), || v.clone()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "delivery", expected: "a record" })?),
+        };
+        let mount = match fields.get("mount") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(bool::then(v.as_object().is_some(), || v.clone()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "mount", expected: "a record" })?),
+        };
+        let emitter = match fields.get("emitter") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "emitter", expected: "text" })?),
+        };
+        let tick = match fields.get("tick") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "tick", expected: "text" })?),
+        };
+        let facts = match fields.get("facts") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_bool().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "facts", expected: "true or false" })?),
+        };
+        let want = match fields.get("want") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_array().and_then(|items| items.iter().map(|item| item.as_str().filter(|word| ["fired", "from", "to", "arm", "before", "entity", "emits", "effects", "guards", "failure", "refused", "asks", "delivered", "key", "keyRefused", "keyRequired", "rejected", "deliveryRejected", "quiet", "rendered", "navigations", "queue", "repaints", "owesHost", "entryBefore", "payload", "trait", "event", "emitter", "viewerGuarded", "refusal"].contains(word)).map(|word| word.to_string())).collect::<Option<Vec<String>>>()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "want", expected: "a list of \"fired\", \"from\", \"to\", \"arm\", \"before\", \"entity\", \"emits\", \"effects\", \"guards\", \"failure\", \"refused\", \"asks\", \"delivered\", \"key\", \"keyRefused\", \"keyRequired\", \"rejected\", \"deliveryRejected\", \"quiet\", \"rendered\", \"navigations\", \"queue\", \"repaints\", \"owesHost\", \"entryBefore\", \"payload\", \"trait\", \"event\", \"emitter\", \"viewerGuarded\" and \"refusal\"" })?),
+        };
+        Ok(Self { r#trait: trait_, from, event, payload, entity, entity_id, now, entry, delivery, mount, emitter, tick, facts, want })
+    }
+
+    /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
+    pub fn field_names(&self) -> &'static [&'static str] {
+        let Self { r#trait: _, from: _, event: _, payload: _, entity: _, entity_id: _, now: _, entry: _, delivery: _, mount: _, emitter: _, tick: _, facts: _, want: _ } = self;
+        Self::FIELDS
+    }
+}
+
+/// The `request` record of `kernel/step` (operand 2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct KernelStepRequest {
+    pub r#trait: String,
+    pub from: Option<String>,
+    pub event: Option<String>,
+    pub payload: Option<Value>,
+    pub entity: Option<Value>,
+    pub entity_id: Option<String>,
+    pub now: Option<f64>,
+    pub entry: Option<bool>,
+    pub delivery: Option<Value>,
+    pub mount: Option<Value>,
+    pub emitter: Option<String>,
+    pub tick: Option<String>,
+    pub facts: Option<bool>,
+    pub want: Option<Vec<String>>,
+}
+
+impl KernelStepRequest {
+    pub const OPERATOR: &'static str = "kernel/step";
+    pub const FIELDS: &'static [&'static str] = &["trait", "from", "event", "payload", "entity", "entityId", "now", "entry", "delivery", "mount", "emitter", "tick", "facts", "want"];
+
+    pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
+        let empty = ValueMap::default();
+        let fields = match value {
+            None | Some(Value::Null) => &empty,
+            Some(value) => value.as_object().ok_or(OptionError::NotRecord { operator: Self::OPERATOR, param: "request" })?,
+        };
+        if let Some(key) = fields.keys().find(|key| !Self::FIELDS.contains(&key.as_str())) {
+            return Err(OptionError::Unknown { operator: Self::OPERATOR, field: key.as_str().to_string() });
+        }
+        let trait_ = match fields.get("trait") {
+            None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "trait", expected: "text" }),
+            Some(v) => v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "trait", expected: "text" })?,
+        };
+        let from = match fields.get("from") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "from", expected: "text" })?),
+        };
+        let event = match fields.get("event") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "event", expected: "text" })?),
+        };
+        let payload = match fields.get("payload") {
+            None => None,
+            Some(v) => Some(v.clone()),
+        };
+        let entity = match fields.get("entity") {
+            None => None,
+            Some(v) => Some(v.clone()),
+        };
+        let entity_id = match fields.get("entityId") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "entityId", expected: "text" })?),
+        };
+        let now = match fields.get("now") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_number().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "now", expected: "a number" })?),
+        };
+        let entry = match fields.get("entry") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_bool().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "entry", expected: "true or false" })?),
+        };
+        let delivery = match fields.get("delivery") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(bool::then(v.as_object().is_some(), || v.clone()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "delivery", expected: "a record" })?),
+        };
+        let mount = match fields.get("mount") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(bool::then(v.as_object().is_some(), || v.clone()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "mount", expected: "a record" })?),
+        };
+        let emitter = match fields.get("emitter") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "emitter", expected: "text" })?),
+        };
+        let tick = match fields.get("tick") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "tick", expected: "text" })?),
+        };
+        let facts = match fields.get("facts") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_bool().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "facts", expected: "true or false" })?),
+        };
+        let want = match fields.get("want") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_array().and_then(|items| items.iter().map(|item| item.as_str().filter(|word| ["fired", "from", "to", "arm", "before", "entity", "emits", "effects", "guards", "failure", "refused", "asks", "delivered", "key", "keyRefused", "keyRequired", "rejected", "deliveryRejected", "quiet", "rendered", "navigations", "queue", "repaints", "owesHost", "entryBefore", "payload", "trait", "event", "emitter", "viewerGuarded", "refusal"].contains(word)).map(|word| word.to_string())).collect::<Option<Vec<String>>>()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "want", expected: "a list of \"fired\", \"from\", \"to\", \"arm\", \"before\", \"entity\", \"emits\", \"effects\", \"guards\", \"failure\", \"refused\", \"asks\", \"delivered\", \"key\", \"keyRefused\", \"keyRequired\", \"rejected\", \"deliveryRejected\", \"quiet\", \"rendered\", \"navigations\", \"queue\", \"repaints\", \"owesHost\", \"entryBefore\", \"payload\", \"trait\", \"event\", \"emitter\", \"viewerGuarded\" and \"refusal\"" })?),
+        };
+        Ok(Self { r#trait: trait_, from, event, payload, entity, entity_id, now, entry, delivery, mount, emitter, tick, facts, want })
+    }
+
+    /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
+    pub fn field_names(&self) -> &'static [&'static str] {
+        let Self { r#trait: _, from: _, event: _, payload: _, entity: _, entity_id: _, now: _, entry: _, delivery: _, mount: _, emitter: _, tick: _, facts: _, want: _ } = self;
+        Self::FIELDS
+    }
+}
+
+/// The `commit` command of `kernel/submit`'s list (operand 2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct KernelSubmitCommit {
     pub r#trait: String,
     pub from: Option<String>,
     pub event: Option<String>,
@@ -284,15 +480,15 @@ pub struct KernelCommitRequest {
     pub route: Option<String>,
 }
 
-impl KernelCommitRequest {
-    pub const OPERATOR: &'static str = "kernel/commit";
+impl KernelSubmitCommit {
+    pub const OPERATOR: &'static str = "kernel/submit";
     pub const FIELDS: &'static [&'static str] = &["trait", "from", "event", "payload", "entity", "entityId", "now", "entry", "delivery", "mount", "emitter", "tick", "facts", "leg", "run", "session", "request", "route"];
 
     pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
         let empty = ValueMap::default();
         let fields = match value {
             None | Some(Value::Null) => &empty,
-            Some(value) => value.as_object().ok_or(OptionError::NotRecord { operator: Self::OPERATOR, param: "request" })?,
+            Some(value) => value.as_object().ok_or(OptionError::NotRecord { operator: Self::OPERATOR, param: "commit" })?,
         };
         if let Some(key) = fields.keys().find(|key| !Self::FIELDS.contains(&key.as_str())) {
             return Err(OptionError::Unknown { operator: Self::OPERATOR, field: key.as_str().to_string() });
@@ -379,95 +575,68 @@ impl KernelCommitRequest {
     }
 }
 
-/// The `request` record of `kernel/step` (operand 2).
+/// The `restore` command of `kernel/submit`'s list (operand 2).
 #[derive(Debug, Clone, PartialEq)]
-pub struct KernelStepRequest {
-    pub r#trait: String,
-    pub from: Option<String>,
-    pub event: Option<String>,
-    pub payload: Option<Value>,
-    pub entity: Option<Value>,
-    pub entity_id: Option<String>,
-    pub now: Option<f64>,
-    pub entry: Option<bool>,
-    pub delivery: Option<Value>,
-    pub mount: Option<Value>,
-    pub emitter: Option<String>,
-    pub tick: Option<String>,
-    pub facts: Option<bool>,
+pub struct KernelSubmitRestore {
+    pub snapshot: String,
 }
 
-impl KernelStepRequest {
-    pub const OPERATOR: &'static str = "kernel/step";
-    pub const FIELDS: &'static [&'static str] = &["trait", "from", "event", "payload", "entity", "entityId", "now", "entry", "delivery", "mount", "emitter", "tick", "facts"];
+impl KernelSubmitRestore {
+    pub const OPERATOR: &'static str = "kernel/submit";
+    pub const FIELDS: &'static [&'static str] = &["snapshot"];
 
     pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
         let empty = ValueMap::default();
         let fields = match value {
             None | Some(Value::Null) => &empty,
-            Some(value) => value.as_object().ok_or(OptionError::NotRecord { operator: Self::OPERATOR, param: "request" })?,
+            Some(value) => value.as_object().ok_or(OptionError::NotRecord { operator: Self::OPERATOR, param: "restore" })?,
         };
         if let Some(key) = fields.keys().find(|key| !Self::FIELDS.contains(&key.as_str())) {
             return Err(OptionError::Unknown { operator: Self::OPERATOR, field: key.as_str().to_string() });
         }
-        let trait_ = match fields.get("trait") {
-            None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "trait", expected: "text" }),
-            Some(v) => v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "trait", expected: "text" })?,
+        let snapshot = match fields.get("snapshot") {
+            None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "snapshot", expected: "text" }),
+            Some(v) => v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "snapshot", expected: "text" })?,
         };
-        let from = match fields.get("from") {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "from", expected: "text" })?),
-        };
-        let event = match fields.get("event") {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "event", expected: "text" })?),
-        };
-        let payload = match fields.get("payload") {
-            None => None,
-            Some(v) => Some(v.clone()),
-        };
-        let entity = match fields.get("entity") {
-            None => None,
-            Some(v) => Some(v.clone()),
-        };
-        let entity_id = match fields.get("entityId") {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "entityId", expected: "text" })?),
-        };
-        let now = match fields.get("now") {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_number().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "now", expected: "a number" })?),
-        };
-        let entry = match fields.get("entry") {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_bool().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "entry", expected: "true or false" })?),
-        };
-        let delivery = match fields.get("delivery") {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(bool::then(v.as_object().is_some(), || v.clone()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "delivery", expected: "a record" })?),
-        };
-        let mount = match fields.get("mount") {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(bool::then(v.as_object().is_some(), || v.clone()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "mount", expected: "a record" })?),
-        };
-        let emitter = match fields.get("emitter") {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "emitter", expected: "text" })?),
-        };
-        let tick = match fields.get("tick") {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "tick", expected: "text" })?),
-        };
-        let facts = match fields.get("facts") {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_bool().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "facts", expected: "true or false" })?),
-        };
-        Ok(Self { r#trait: trait_, from, event, payload, entity, entity_id, now, entry, delivery, mount, emitter, tick, facts })
+        Ok(Self { snapshot })
     }
 
     /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
     pub fn field_names(&self) -> &'static [&'static str] {
-        let Self { r#trait: _, from: _, event: _, payload: _, entity: _, entity_id: _, now: _, entry: _, delivery: _, mount: _, emitter: _, tick: _, facts: _ } = self;
+        let Self { snapshot: _ } = self;
+        Self::FIELDS
+    }
+}
+
+/// The `drop-snapshot` command of `kernel/submit`'s list (operand 2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct KernelSubmitDropSnapshot {
+    pub snapshot: String,
+}
+
+impl KernelSubmitDropSnapshot {
+    pub const OPERATOR: &'static str = "kernel/submit";
+    pub const FIELDS: &'static [&'static str] = &["snapshot"];
+
+    pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
+        let empty = ValueMap::default();
+        let fields = match value {
+            None | Some(Value::Null) => &empty,
+            Some(value) => value.as_object().ok_or(OptionError::NotRecord { operator: Self::OPERATOR, param: "drop-snapshot" })?,
+        };
+        if let Some(key) = fields.keys().find(|key| !Self::FIELDS.contains(&key.as_str())) {
+            return Err(OptionError::Unknown { operator: Self::OPERATOR, field: key.as_str().to_string() });
+        }
+        let snapshot = match fields.get("snapshot") {
+            None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "snapshot", expected: "text" }),
+            Some(v) => v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "snapshot", expected: "text" })?,
+        };
+        Ok(Self { snapshot })
+    }
+
+    /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
+    pub fn field_names(&self) -> &'static [&'static str] {
+        let Self { snapshot: _ } = self;
         Self::FIELDS
     }
 }
@@ -1372,11 +1541,12 @@ pub struct ProgramReadInspection {
     pub hosts: Option<bool>,
     pub guests: Option<bool>,
     pub guest_paths: Option<Vec<String>>,
+    pub client_dropped: Option<bool>,
 }
 
 impl ProgramReadInspection {
     pub const OPERATOR: &'static str = "program/read";
-    pub const FIELDS: &'static [&'static str] = &["inspect", "anchors", "loaded", "embeds", "resolve", "stamp", "references", "path", "output", "version", "prior", "imports", "findings", "text", "owners", "placements", "loadCheck", "origin", "hosts", "guests", "guestPaths"];
+    pub const FIELDS: &'static [&'static str] = &["inspect", "anchors", "loaded", "embeds", "resolve", "stamp", "references", "path", "output", "version", "prior", "imports", "findings", "text", "owners", "placements", "loadCheck", "origin", "hosts", "guests", "guestPaths", "clientDropped"];
 
     pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
         let empty = ValueMap::default();
@@ -1471,12 +1641,16 @@ impl ProgramReadInspection {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_array().and_then(|items| items.iter().map(|item| item.as_str().map(|text| text.to_string())).collect::<Option<Vec<String>>>()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "guestPaths", expected: "a list of text" })?),
         };
-        Ok(Self { inspect, anchors, loaded, embeds, resolve, stamp, references, path, output, version, prior, imports, findings, text, owners, placements, load_check, origin, hosts, guests, guest_paths })
+        let client_dropped = match fields.get("clientDropped") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_bool().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "clientDropped", expected: "true or false" })?),
+        };
+        Ok(Self { inspect, anchors, loaded, embeds, resolve, stamp, references, path, output, version, prior, imports, findings, text, owners, placements, load_check, origin, hosts, guests, guest_paths, client_dropped })
     }
 
     /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
     pub fn field_names(&self) -> &'static [&'static str] {
-        let Self { inspect: _, anchors: _, loaded: _, embeds: _, resolve: _, stamp: _, references: _, path: _, output: _, version: _, prior: _, imports: _, findings: _, text: _, owners: _, placements: _, load_check: _, origin: _, hosts: _, guests: _, guest_paths: _ } = self;
+        let Self { inspect: _, anchors: _, loaded: _, embeds: _, resolve: _, stamp: _, references: _, path: _, output: _, version: _, prior: _, imports: _, findings: _, text: _, owners: _, placements: _, load_check: _, origin: _, hosts: _, guests: _, guest_paths: _, client_dropped: _ } = self;
         Self::FIELDS
     }
 }

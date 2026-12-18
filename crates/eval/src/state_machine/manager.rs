@@ -121,6 +121,17 @@ impl StateMachineManager {
         self.states.remove(&instance_id);
     }
 
+    /// Put `state` back as the instance it names, replacing any held under the same id.
+    pub fn insert_state(&mut self, state: TraitState) {
+        let id = TraitInstanceId::new(&state.trait_name, state.entity_id.as_deref());
+        self.states.insert(id, state);
+    }
+
+    /// Drop every instance held.
+    pub fn clear_instances(&mut self) {
+        self.states.clear();
+    }
+
     /// Every instance held, in table order.
     pub fn instances(&self) -> impl Iterator<Item = &TraitState> {
         self.states.values()

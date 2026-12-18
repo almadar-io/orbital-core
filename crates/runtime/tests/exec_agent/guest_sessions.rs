@@ -2506,6 +2506,11 @@ mod kernel_step {
     }
 
     fn stepping_configured(guest: serde_json::Value, grants: serde_json::Value, requests: &[serde_json::Value], config: KernelConfig) -> Arc<RuntimeKernel> {
+        stepping_reading("kernel/step", guest, grants, requests, config)
+    }
+
+    /// [`stepping_configured`] with `op` the read each `STEP_<n>` runs (`kernel/step`, or the sibling read of its arguments).
+    fn stepping_reading(op: &str, guest: serde_json::Value, grants: serde_json::Value, requests: &[serde_json::Value], config: KernelConfig) -> Arc<RuntimeKernel> {
         let mut transitions = vec![
             open_transition(),
             json!({ "from": "idle", "to": "idle", "event": "NATIVE_GO", "effects": [
@@ -2520,7 +2525,7 @@ mod kernel_step {
         ];
         for (n, req) in requests.iter().enumerate() {
             transitions.push(json!({ "from": "idle", "to": "idle", "event": format!("STEP_{n}"), "effects": [
-                ["set", "@entity.got", ["kernel/step", "@entity.guest", req]]
+                ["set", "@entity.got", [op, "@entity.guest", req]]
             ] }));
         }
         let kernel = opener_configured(serde_json::Value::Array(transitions), grants, config);
@@ -2570,7 +2575,7 @@ mod kernel_step {
         let mut guest = stepped_guest();
         guest["osGrants"] = json!({ "kernel": [{ "target": "queue", "kinds": ["reorder"] }] });
         guest["orbitals"][0]["traits"][0]["stateMachine"]["transitions"].as_array_mut().unwrap().push(json!(
-            { "from": "idle", "to": "idle", "event": "REORDER", "effects": [["kernel/queue-back", "X"], ["kernel/queue-front", "GOT"]] }
+            { "from": "idle", "to": "idle", "event": "REORDER", "effects": [["kernel/submit", "none", [{ "queue-back": "X" }, { "queue-front": "GOT" }]]] }
         ));
         guest
     }
@@ -2824,8 +2829,8 @@ mod kernel_step {
         let request = json!({ "trait": "Keyed", "from": "waiting", "delivery": { "at": 0 }, "payload": { "n": 5.0, "tag": "b" }, "entityId": "rb" });
         let kernel = opener_granted(json!([
             open_transition(),
-            { "from": "idle", "to": "idle", "event": "STEP", "effects": [["kernel/commit", "@entity.guest", request, { "emit": { "success": "KEPT", "failure": "REFUSED" } }]] },
-            { "from": "idle", "to": "idle", "event": "KEPT", "effects": [["set", "@entity.stepped", "@payload.value.step"]] },
+            { "from": "idle", "to": "idle", "event": "STEP", "effects": [["kernel/submit", "@entity.guest", [{ "commit": request }], { "emit": { "success": "KEPT", "failure": "REFUSED" } }]] },
+            { "from": "idle", "to": "idle", "event": "KEPT", "effects": [["set", "@entity.stepped", "@payload.value.answers.0.step"]] },
             { "from": "idle", "to": "idle", "event": "READ", "effects": [["program/inputs", { "state": "G", "frames": true, "guest": "@entity.guest", "emit": emit() }]] }
         ]), step_grant());
         let program: Value = from_json_value(&json!({ "program": stepped_guest() })).unwrap();
@@ -3112,6 +3117,76 @@ mod kernel_step {
         assert_eq!(got["emits"], json!([]), "{got}");
     }
 
+    fn reading(op: &str, requests: &[serde_json::Value]) -> Arc<RuntimeKernel> {
+        stepping_reading(op, stepped_guest(), step_grant(), requests, KernelConfig::default())
+    }
+
+    fn with_want(mut req: serde_json::Value, want: serde_json::Value) -> serde_json::Value {
+        req["want"] = want;
+        req
+    }
+
+    #[test]
+    fn a_step_asked_for_fields_answers_only_those_fields() {
+        let req = with_want(request("GO", json!({ "v": 4 })), json!(["entity", "emits"]));
+        let got = step(&stepping(step_grant(), &[req]), 0);
+        let mut names = got.as_object().map(|fields| fields.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
+        names.sort();
+        assert_eq!(names, vec!["emits".to_string(), "entity".to_string()], "{got}");
+        assert_eq!(got["entity"]["n"], 5, "{got}");
+    }
+
+    #[test]
+    fn control_a_step_with_no_want_answers_every_field_and_each_wanted_field_matches_it() {
+        let whole = step(&stepping(step_grant(), &[request("GO", json!({ "v": 4 }))]), 0);
+        assert!(["fired", "from", "to", "arm", "before", "entity", "emits", "effects", "guards", "failure", "refused", "asks", "delivered"].iter().all(|field| whole.get(field).is_some()), "{whole}");
+        let narrow = step(&stepping(step_grant(), &[with_want(request("GO", json!({ "v": 4 })), json!(["entity", "emits"]))]), 0);
+        assert_eq!((&narrow["entity"], &narrow["emits"]), (&whole["entity"], &whole["emits"]));
+    }
+
+    #[test]
+    fn edge_a_want_naming_no_answer_field_is_refused_as_data() {
+        let kernel = stepping(step_grant(), &[with_want(request("GO", json!({ "v": 4 })), json!(["entity", "nope"]))]);
+        assert!(refusal(&kernel, "STEP_0").contains("`want` names `nope`"));
+        let kernel = stepping(step_grant(), &[with_want(request("GO", json!({ "v": 4 })), json!("entity"))]);
+        assert!(refusal(&kernel, "STEP_0").contains("`want` must be a list of text"));
+    }
+
+    #[test]
+    fn guards_answers_the_arm_and_the_guards_the_step_answers() {
+        for v in [4, 0] {
+            let req = request("GO", json!({ "v": v }));
+            let stepped = step(&stepping(step_grant(), &[req.clone()]), 0);
+            let read = step(&reading("kernel/guards", &[req]), 0);
+            assert_eq!((&read["guards"], &read["arm"]), (&stepped["guards"], &stepped["arm"]), "v={v}: {read} vs {stepped}");
+            assert_eq!(read.as_object().map(serde_json::Map::len), Some(3), "{read}");
+        }
+    }
+
+    #[test]
+    fn guards_runs_no_effect_and_leaves_the_guest_as_it_was() {
+        let bad = request("BAD", json!({}));
+        let stepped = step(&stepping(step_grant(), &[bad.clone()]), 0);
+        assert!(stepped["rejected"].is_string(), "control: the step runs the arm's emit and is refused its payload: {stepped}");
+        let kernel = reading("kernel/guards", &[bad, request("GO", json!({ "v": 4 }))]);
+        let before = guest_states(&kernel);
+        let read = step(&kernel, 0);
+        assert_eq!((read["arm"].clone(), read["failure"].clone()), (json!(0), json!(null)), "{read}");
+        assert_eq!(step(&kernel, 1)["guards"], json!([{ "arm": 0, "passed": true }]));
+        assert_eq!(guest_states(&kernel), before, "the guest's states are as they were");
+    }
+
+    #[test]
+    fn edge_guards_refuses_a_tick_a_want_and_a_missing_grant() {
+        let tick = json!({ "trait": "Src", "from": "idle", "tick": "bump", "entity": {} });
+        let kernel = reading("kernel/guards", &[tick, with_want(request("GO", json!({ "v": 4 })), json!(["arm"])), request("GO", json!({}))]);
+        let failure = |kernel: &RuntimeKernel| step(kernel, 0)["failure"].as_str().unwrap_or_default().to_string();
+        assert!(failure(&kernel).contains("a tick has no arms"), "{}", failure(&kernel));
+        assert!(run(&kernel, "STEP_1")["got"]["failure"].as_str().is_some_and(|m| m.contains("`want` is kernel/step's")));
+        let ungranted = stepping_reading("kernel/guards", stepped_guest(), serde_json::Value::Null, &[request("GO", json!({}))], KernelConfig::default());
+        assert!(failure(&ungranted).contains("kernel/guards: denied"), "{}", failure(&ungranted));
+    }
+
     fn delivery(payload: serde_json::Value) -> serde_json::Value {
         json!({ "trait": "Keyed", "from": "waiting", "delivery": { "at": 0 }, "payload": payload, "entity": {} })
     }
@@ -3272,10 +3347,10 @@ mod kernel_step {
         let mut transitions = vec![open_transition()];
         for (n, req) in requests.iter().enumerate() {
             transitions.push(json!({ "from": "idle", "to": "idle", "event": format!("STEP_{n}"), "effects": [
-                ["kernel/commit", "@entity.guest", req, { "emit": { "success": format!("KEPT_{n}"), "failure": "REFUSED" } }]
+                ["kernel/submit", "@entity.guest", [{ "commit": req }], { "emit": { "success": format!("KEPT_{n}"), "failure": "REFUSED" } }]
             ] }));
             transitions.push(json!({ "from": "idle", "to": "idle", "event": format!("KEPT_{n}"), "effects": [
-                ["set", format!("@entity.stepped_{n}"), "@payload.value.step"]
+                ["set", format!("@entity.stepped_{n}"), "@payload.value.answers.0.step"]
             ] }));
         }
         let kernel = opener_granted(serde_json::Value::Array(transitions), step_grant());
@@ -3289,6 +3364,149 @@ mod kernel_step {
         let answer = run(kernel, &format!("STEP_{n}"));
         assert!(answer["refused"].is_null(), "the commit ran: {answer}");
         answer[format!("stepped_{n}")].clone()
+    }
+
+    fn submit_grants() -> serde_json::Value {
+        json!({ "kernel": [{ "target": "guest", "kinds": ["step"] }, { "target": "queue", "kinds": ["reorder"] }] })
+    }
+
+    /// A kernel with the entered guest open, whose `SUBMIT` runs `commands` as one `kernel/submit` and keeps the answer in
+    /// `submitted`; `STEP_<n>` commits `probes[n]` on its own.
+    fn submitting_kernel(commands: serde_json::Value, probes: &[serde_json::Value]) -> Arc<RuntimeKernel> {
+        let mut transitions = vec![open_transition()];
+        transitions.push(json!({ "from": "idle", "to": "idle", "event": "SUBMIT", "effects": [
+            ["kernel/submit", "@entity.guest", commands, { "emit": { "success": "SUBMITTED", "failure": "REFUSED" } }]
+        ] }));
+        transitions.push(json!({ "from": "idle", "to": "idle", "event": "SUBMITTED", "effects": [["set", "@entity.submitted", "@payload.value"]] }));
+        for (n, req) in probes.iter().enumerate() {
+            transitions.push(json!({ "from": "idle", "to": "idle", "event": format!("STEP_{n}"), "effects": [
+                ["kernel/submit", "@entity.guest", [{ "commit": req }], { "emit": { "success": format!("KEPT_{n}"), "failure": "REFUSED" } }]
+            ] }));
+            transitions.push(json!({ "from": "idle", "to": "idle", "event": format!("KEPT_{n}"), "effects": [["set", format!("@entity.stepped_{n}"), "@payload.value.answers.0.step"]] }));
+        }
+        let kernel = opener_granted(serde_json::Value::Array(transitions), submit_grants());
+        let program: Value = from_json_value(&json!({ "program": entered_guest() })).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
+        assert!(entity(&kernel)["guest"].is_string(), "the guest opened: {}", entity(&kernel));
+        kernel
+    }
+
+    #[test]
+    fn submit_n_commits_leave_the_guest_as_n_single_commits() {
+        let requests = [kept("Marker", "WRITE", false), kept("Marker", "INIT", false)];
+        let control = committing_kernel(&requests);
+        let singles = [committed(&control, 0), committed(&control, 1)];
+        let kernel = submitting_kernel(json!(requests.iter().map(|request| json!({ "commit": request })).collect::<Vec<_>>()), &[]);
+        let got = run(&kernel, "SUBMIT");
+        assert!(got["refused"].is_null(), "{got}");
+        let submitted = &got["submitted"];
+        assert_eq!(submitted["failed"], serde_json::Value::Null, "{submitted}");
+        assert_eq!(submitted["answers"], json!([{ "step": singles[0] }, { "step": singles[1] }]), "one answer per command, each the single commit's");
+        assert_eq!(singles[1]["before"]["n"], 9.0, "control: the second commit saw the first's write");
+    }
+
+    #[test]
+    fn submit_a_failing_middle_command_stops_the_list_and_skips_the_rest() {
+        let probe = kept("Marker", "INIT", false);
+        let missing_event = json!({ "trait": "Marker", "from": "idle" });
+        let kernel = submitting_kernel(
+            json!([{ "commit": kept("Quiet", "INIT", false) }, { "commit": missing_event }, { "commit": kept("Marker", "WRITE", false) }]),
+            &[probe],
+        );
+        let got = run(&kernel, "SUBMIT");
+        let submitted = &got["submitted"];
+        assert_eq!(submitted["failed"], 1, "{submitted}");
+        let answers = submitted["answers"].as_array().expect("a list of answers");
+        assert!(answers[0]["step"]["fired"] == true, "{submitted}");
+        assert!(answers[1]["failure"].as_str().is_some_and(|reason| reason.contains("event")), "{submitted}");
+        assert_eq!(answers[2], "skipped", "{submitted}");
+        let after = committed(&kernel, 0);
+        assert_eq!(after["before"]["n"], 5.0, "the skipped WRITE never ran: {after}");
+    }
+
+    /// A kernel with the entered guest open, whose `SEAL` runs the commands its payload carries as one `kernel/submit` and
+    /// keeps the answer in `submitted`; `STEP_0` commits a Marker WRITE and `STEP_1` a Marker INIT that reads the frame.
+    fn sealing_kernel() -> Arc<RuntimeKernel> {
+        let mut transitions = vec![open_transition()];
+        transitions.push(json!({ "from": "idle", "to": "idle", "event": "SEAL", "effects": [
+            ["kernel/submit", "@entity.guest", "@payload.commands", { "emit": { "success": "SUBMITTED", "failure": "REFUSED" } }]
+        ] }));
+        transitions.push(json!({ "from": "idle", "to": "idle", "event": "SUBMITTED", "effects": [["set", "@entity.submitted", "@payload.value"]] }));
+        for (n, request) in [kept("Marker", "WRITE", false), kept("Marker", "INIT", false)].iter().enumerate() {
+            transitions.push(json!({ "from": "idle", "to": "idle", "event": format!("STEP_{n}"), "effects": [
+                ["kernel/submit", "@entity.guest", [{ "commit": request }], { "emit": { "success": format!("KEPT_{n}"), "failure": "REFUSED" } }]
+            ] }));
+            transitions.push(json!({ "from": "idle", "to": "idle", "event": format!("KEPT_{n}"), "effects": [["set", format!("@entity.stepped_{n}"), "@payload.value.answers.0.step"]] }));
+        }
+        let kernel = opener_granted(serde_json::Value::Array(transitions), submit_grants());
+        let program: Value = from_json_value(&json!({ "program": entered_guest() })).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
+        assert!(entity(&kernel)["guest"].is_string(), "the guest opened: {}", entity(&kernel));
+        kernel
+    }
+
+    fn seal(kernel: &RuntimeKernel, commands: serde_json::Value) -> serde_json::Value {
+        let payload: Value = from_json_value(&json!({ "commands": commands })).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "SEAL", payload).unwrap();
+        let got = entity(kernel);
+        assert!(got["refused"].is_null(), "{got}");
+        got["submitted"].clone()
+    }
+
+    fn snapshot_of(kernel: &RuntimeKernel) -> String {
+        let answer = seal(kernel, json!([{ "snapshot": true }]));
+        answer["answers"][0]["snapshot"].as_str().unwrap_or_else(|| panic!("no snapshot handle: {answer}")).to_string()
+    }
+
+    #[test]
+    fn submit_snapshot_then_restore_puts_back_the_frame_a_later_commit_wrote() {
+        let kernel = sealing_kernel();
+        let id = snapshot_of(&kernel);
+        assert_eq!(committed(&kernel, 0)["entity"]["n"], 9.0);
+        assert_eq!(committed(&kernel, 1)["before"]["n"], 9.0, "the write is visible before the restore");
+        let restored = seal(&kernel, json!([{ "restore": { "snapshot": id } }]));
+        assert_eq!(restored["failed"], serde_json::Value::Null, "{restored}");
+        assert_eq!(committed(&kernel, 1)["before"]["n"], 5.0, "the step reads the frame the snapshot sealed");
+    }
+
+    #[test]
+    fn submit_snapshot_control_without_a_restore_the_write_stays_visible() {
+        let kernel = sealing_kernel();
+        let _ = snapshot_of(&kernel);
+        committed(&kernel, 0);
+        assert_eq!(committed(&kernel, 1)["before"]["n"], 9.0);
+    }
+
+    #[test]
+    fn submit_snapshot_restore_after_drop_is_refused() {
+        let kernel = sealing_kernel();
+        let id = snapshot_of(&kernel);
+        let dropped = seal(&kernel, json!([{ "drop-snapshot": { "snapshot": id } }]));
+        assert_eq!(dropped["failed"], serde_json::Value::Null, "{dropped}");
+        committed(&kernel, 0);
+        let restored = seal(&kernel, json!([{ "restore": { "snapshot": id } }]));
+        assert_eq!(restored["failed"], 0, "{restored}");
+        assert!(restored["answers"][0]["failure"].as_str().is_some_and(|reason| reason.contains("no snapshot")), "{restored}");
+        assert_eq!(committed(&kernel, 1)["before"]["n"], 9.0, "a refused restore changed nothing");
+    }
+
+    #[test]
+    fn submit_snapshot_is_counted_in_held_bytes_until_it_is_dropped() {
+        let kernel = sealing_kernel();
+        committed(&kernel, 0);
+        let before = kernel.held_bytes().guests;
+        let id = snapshot_of(&kernel);
+        let sealed = kernel.held_bytes().guests;
+        assert!(sealed > before, "a snapshot is held: {before} -> {sealed}");
+        seal(&kernel, json!([{ "drop-snapshot": { "snapshot": id } }]));
+        assert!(kernel.held_bytes().guests < sealed, "a dropped snapshot is freed");
+    }
+
+    #[test]
+    fn control_submit_without_a_failure_answers_no_failed_index() {
+        let kernel = submitting_kernel(json!([{ "commit": kept("Quiet", "INIT", false) }]), &[]);
+        let got = run(&kernel, "SUBMIT");
+        assert_eq!(got["submitted"]["failed"], serde_json::Value::Null, "{got}");
     }
 
     #[test]
@@ -3541,11 +3759,11 @@ mod hosted_step {
         })
     }
 
-    /// A hosted guest's BUMP stepped with `request`, kept (`kernel/commit`) or not (`kernel/step`); the guest kernel's
+    /// A hosted guest's BUMP stepped with `request`, kept (a `kernel/submit` commit) or not (`kernel/step`); the guest kernel's
     /// Bump state after it.
     fn bumped(request: serde_json::Value, kept: bool) -> (serde_json::Value, String) {
         let step = if kept {
-            json!(["kernel/commit", "@entity.guest", request, { "emit": { "success": "KEPT", "failure": "REFUSED" } }])
+            json!(["kernel/submit", "@entity.guest", [{ "commit": request }], { "emit": { "success": "KEPT", "failure": "REFUSED" } }])
         } else {
             json!(["set", "@entity.got", ["kernel/step", "@entity.guest", request]])
         };
@@ -3554,7 +3772,7 @@ mod hosted_step {
                 ["program/open", "@payload.program", { "split": true }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
             ] },
             { "from": "idle", "to": "idle", "event": "STEP", "effects": [step] },
-            { "from": "idle", "to": "idle", "event": "KEPT", "effects": [["set", "@entity.got", "@payload.value.step"]] }
+            { "from": "idle", "to": "idle", "event": "KEPT", "effects": [["set", "@entity.got", "@payload.value.answers.0.step"]] }
         ]), json!({ "kernel": [{ "target": "guest", "kinds": ["step"] }] }));
         let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
         kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: Arc::clone(&guest_kernel), reads: Arc::default() }))));
@@ -3761,19 +3979,19 @@ mod hosted_step {
         assert_ne!(state, "done", "a step that does not commit leaves the guest as it was: {got}");
     }
 
-    /// A guest with no host stepped once, kept (`kernel/commit`) or not (`kernel/step`): the step's answer and the
+    /// A guest with no host stepped once, kept (a `kernel/submit` commit) or not (`kernel/step`): the step's answer and the
     /// guest's Bump state as `program/inputs { state, guest }` reads it after.
     fn bumped_in_place(kept: bool) -> (serde_json::Value, serde_json::Value) {
         let request = json!({ "trait": "Bump", "from": "idle", "event": "BUMP", "payload": {} });
         let step = if kept {
-            json!(["kernel/commit", "@entity.guest", request, { "emit": { "success": "KEPT", "failure": "REFUSED" } }])
+            json!(["kernel/submit", "@entity.guest", [{ "commit": request }], { "emit": { "success": "KEPT", "failure": "REFUSED" } }])
         } else {
             json!(["set", "@entity.stepped", ["kernel/step", "@entity.guest", request]])
         };
         let kernel = opener_granted(json!([
             open_transition(),
             { "from": "idle", "to": "idle", "event": "STEP", "effects": [step] },
-            { "from": "idle", "to": "idle", "event": "KEPT", "effects": [["set", "@entity.stepped", "@payload.value.step"]] },
+            { "from": "idle", "to": "idle", "event": "KEPT", "effects": [["set", "@entity.stepped", "@payload.value.answers.0.step"]] },
             { "from": "idle", "to": "idle", "event": "READ", "effects": [["program/inputs", { "state": "B", "guest": "@entity.guest", "emit": emit() }]] }
         ]), json!({ "kernel": [{ "target": "guest", "kinds": ["step"] }] }));
         let program: Value = from_json_value(&json!({ "program": bumping_guest() })).unwrap();
@@ -4221,14 +4439,14 @@ mod guest_named_session {
         json!({ "kernel": [{ "target": "guest", "kinds": ["step"] }] })
     }
 
-    /// `kernel/commit` of Ticker's `event` from `from`, in `session` when one is named; `KEPT` keeps its answer in `got`.
+    /// a `kernel/submit` commit of Ticker's `event` from `from`, in `session` when one is named; `KEPT` keeps its answer in `got`.
     fn commit(event: &str, from: &str, session: Option<&str>) -> serde_json::Value {
         let request = in_session(json!({ "trait": "Ticker", "from": from, "event": event, "payload": {} }), session);
-        json!(["kernel/commit", "@entity.guest", request, { "emit": { "success": "KEPT", "failure": "REFUSED" } }])
+        json!(["kernel/submit", "@entity.guest", [{ "commit": request }], { "emit": { "success": "KEPT", "failure": "REFUSED" } }])
     }
 
     fn kept() -> (&'static str, serde_json::Value) {
-        ("KEPT", json!(["set", "@entity.got", "@payload.value.step"]))
+        ("KEPT", json!(["set", "@entity.got", "@payload.value.answers.0.step"]))
     }
 
     fn outcomes(got: &serde_json::Value) -> Vec<serde_json::Value> {
@@ -4277,10 +4495,11 @@ mod guest_named_session {
     #[test]
     fn edge_a_commit_whose_session_is_not_text_is_refused() {
         let mut bad = commit("STOP", "idle", None);
-        bad[2]["session"] = json!(7);
-        let kernel = named(stepping(), &[("STOP", bad), kept()]);
-        let refused = run(&kernel, "STOP")["refused"].to_string();
-        assert!(refused.contains("session"), "{refused}");
+        bad[2][0]["commit"]["session"] = json!(7);
+        let kernel = named(stepping(), &[("STOP", bad), ("KEPT", json!(["set", "@entity.got", "@payload.value"]))]);
+        let got = run(&kernel, "STOP")["got"].clone();
+        let refused = got["answers"][0]["failure"].to_string();
+        assert!(refused.contains("session"), "{got}");
     }
 
     // G-ORBITAL-CORE-265: each tick of a pass is a run of its own (EXEC-CONC-10), so its first outcome is never crossing.
@@ -4695,14 +4914,14 @@ mod guest_anonymous_writes {
         assert_eq!(after["got"]["states"]["Signer"], "out", "{after}");
     }
 
-    /// The answer of `kernel/commit` stepping the guest's `trait` on `event` in `session` (else its program session).
+    /// The answer of a `kernel/submit` commit stepping the guest's `trait` on `event` in `session` (else its program session).
     fn committed(trait_name: &str, event: &str, session: Option<&str>) -> serde_json::Value {
         let mut request = json!({ "trait": trait_name, "from": "idle", "event": event, "payload": {} });
         if let Some(session) = session {
             request["session"] = json!(session);
         }
         let kernel = boot_opener(json!([
-            { "from": "idle", "to": "idle", "event": "ASK", "effects": [["kernel/commit", "@entity.guest", request, { "emit": { "success": "KEPT", "failure": "REFUSED" } }]] },
+            { "from": "idle", "to": "idle", "event": "ASK", "effects": [["kernel/submit", "@entity.guest", [{ "commit": request }], { "emit": { "success": "KEPT", "failure": "REFUSED" } }]] },
             { "from": "idle", "to": "idle", "event": "KEPT", "effects": [["set", "@entity.got", "@payload"]] }
         ]));
         kernel.program_turn().dispatch("Opener", None, "ASK", Value::Null).unwrap();
@@ -4723,7 +4942,7 @@ mod guest_anonymous_writes {
     fn control_a_committed_guest_program_step_writes() {
         let answer = committed("Booter", "SEED", None);
         assert!(!answer.to_string().contains(REFUSAL), "{answer}");
-        assert_eq!(answer["value"]["step"]["fired"], true, "{answer}");
+        assert_eq!(answer["value"]["answers"][0]["step"]["fired"], true, "{answer}");
     }
 }
 

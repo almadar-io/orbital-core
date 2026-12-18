@@ -217,6 +217,26 @@ pub struct InMemoryEntityCache {
 
 type Table = Arc<RwLock<RowTable>>;
 
+/// The rows of an [`InMemoryEntityCache`] at a point in time.
+#[derive(Debug)]
+pub(crate) struct RowsCopy {
+    tables: Vec<(String, RowTable)>,
+    next_id: usize,
+}
+
+impl RowsCopy {
+    pub(crate) fn held(&self, held: &mut orbital_core_base::held::HeldBytes) {
+        for (key, table) in &self.tables {
+            held.raw(key.capacity() as u64);
+            held.raw((table.capacity() * core::mem::size_of::<(String, Arc<Value>)>()) as u64);
+            for (id, row) in table {
+                held.raw(id.capacity() as u64);
+                held.shared_value(row);
+            }
+        }
+    }
+}
+
 /// One index key component: a scalar the equality comparison can match (`same_value`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum IndexKey {
@@ -368,6 +388,38 @@ impl InMemoryEntityCache {
     }
 
     /// The store an entity's rows live in: its bound collection, else its name.
+    /// A copy of every table's rows (pointer copies of the rows themselves) and the id counter, for [`Self::restore_rows`].
+    pub(crate) fn copy_rows(&self) -> RowsCopy {
+        let tables = self.data.read().iter().map(|(key, table)| (key.clone(), table.read().clone())).collect();
+        RowsCopy { tables, next_id: self.id_counter.load(std::sync::atomic::Ordering::SeqCst) }
+    }
+
+    /// Put the rows back exactly as `copy` holds them: a table the copy lacks is emptied, the declared indexes are rebuilt.
+    pub(crate) fn restore_rows(&self, copy: &RowsCopy) {
+        let existing: Vec<(String, Table)> = self.data.read().iter().map(|(key, table)| (key.clone(), table.clone())).collect();
+        for (key, table) in &existing {
+            match copy.tables.iter().find(|(held, _)| held == key) {
+                Some((_, rows)) => *table.write() = rows.clone(),
+                None => table.write().clear(),
+            }
+        }
+        for (key, rows) in &copy.tables {
+            if !existing.iter().any(|(held, _)| held == key) {
+                *self.table_or_create(key).write() = rows.clone();
+            }
+        }
+        self.id_counter.store(copy.next_id, std::sync::atomic::Ordering::SeqCst);
+        let tables: HashMap<String, Table> = self.data.read().clone();
+        for (key, store) in self.indexes.write().iter_mut() {
+            store.clear();
+            if let Some(table) = tables.get(key) {
+                for (id, row) in table.read().iter() {
+                    store.add(id, row);
+                }
+            }
+        }
+    }
+
     fn store_key(&self, entity_type: &str) -> String {
         self.collections
             .read()

@@ -389,20 +389,39 @@ fn a_malformed_mem_target_is_an_entry_problem() {
 }
 
 #[test]
-fn mem_calls_need_the_capacity_they_name() {
+fn mem_submit_needs_what_its_literal_commands_name() {
+    let list = json!([[
+        { "arena-new": { "kind": "shared", "capacity": 64 } },
+        { "arena-new": { "kind": "bump", "capacity": 32 } },
+        { "alloc": { "arena": { "ref": 0 }, "length": 8, "align": 8 } },
+        { "atomic-add": { "block": { "ref": 1 }, "offset": 0, "delta": 1 } },
+        { "arena-drop": { "arena": { "ref": 1 } } }
+    ]]);
     assert_eq!(
-        call(OsOp::ArenaNew, json!(["bump", 512])),
-        Ok(vec![OsRequirement::Mem { kind: MemKind::Create, capacity: Some(512) }])
+        call(OsOp::MemSubmit, list),
+        Ok(vec![
+            OsRequirement::MemShared { capacity: Some(64) },
+            OsRequirement::Mem { kind: MemKind::Create, capacity: Some(32) },
+            OsRequirement::Mem { kind: MemKind::Atomic, capacity: None },
+            OsRequirement::Mem { kind: MemKind::Free, capacity: None },
+        ])
     );
     assert_eq!(
-        call(OsOp::ArenaNew, json!(["bump", "@entity.size"])),
-        Err(1),
-        "control: a computed capacity is not literal"
+        call(OsOp::MemSubmit, json!([[{ "alloc": { "arena": { "ref": 0 }, "length": 8, "align": 8 } }]])),
+        Ok(Vec::new()),
+        "control: entries that make nothing need nothing"
     );
     assert_eq!(
-        call(OsOp::ArenaDrop, json!(["@entity.arena"])),
-        Ok(vec![OsRequirement::Mem { kind: MemKind::Free, capacity: None }])
+        call(OsOp::MemSubmit, json!([[{ "arena-new": { "kind": "bump", "capacity": "@entity.size" } }]])),
+        Err(0),
+        "a computed capacity is not literal"
     );
+    assert_eq!(
+        os_possible_uses(OsOp::MemSubmit, &exprs(json!(["@entity.commands"]))).len(),
+        3,
+        "a computed list may use create, free and atomic"
+    );
+    assert!(os_possible_uses(OsOp::MemSubmit, &exprs(json!([[{ "freeze": { "block": { "ref": 0 } } }]]))).is_empty(), "control: a literal list");
 }
 
 fn exprs(args: serde_json::Value) -> Vec<SExpression> {
@@ -443,7 +462,7 @@ fn arena_new_of_kind_shared_needs_a_shared_target() {
     assert_eq!(need(json!(["@entity.kind", 256])), Err(0), "a computed kind is not literal");
     assert_eq!(need(json!(["shared", "@entity.size"])), Err(1), "a computed capacity is not literal");
     let grant: OsGrantNeed = from_json_value(&json!({"kind": "mem", "access": "create", "capacity": 1, "arenaKind": 0})).expect("need");
-    assert_eq!(grant, OsGrantNeed::Mem { access: MemKind::Create, capacity: Some(1), arena_kind: Some(0) });
+    assert_eq!(grant, OsGrantNeed::Mem { access: MemKind::Create, capacity: Some(1), arena_kind: Some(0), commands: None });
     let atomic = mem_need(&exprs(json!(["@x", 0])), MemKind::Atomic, (None, None), &never);
     assert_eq!(atomic, Ok(vec![OsRequirement::Mem { kind: MemKind::Atomic, capacity: None }]));
 }
@@ -2249,12 +2268,6 @@ fn every_os_operation_reads_its_needs_from_the_operator_table_at_arguments_that_
         "os/clock-monotonic",
         "os/watch-cron",
         "os/fetch",
-        "mem/alloc",
-        "mem/free",
-        "mem/borrow",
-        "mem/release",
-        "mem/write",
-        "mem/freeze",
         "audio/decode",
         "gpu/device-close",
         "gpu/buffer-create",
@@ -2904,6 +2917,19 @@ mod static_check {
 
     // A write that may create its target (`write_target` asks for `create` when the target is missing) uses `create`.
     #[test]
+    fn an_env_grant_used_only_as_an_exec_anchor_is_not_unused() {
+        let grants = json!({ "env": ["ORB_CHROME"] });
+        let effects = json!([["os/spawn", "chrome", [], { "commands": [{ "anchor": { "env": "ORB_CHROME" } }] }]]);
+        assert!(!unused_final(grants, effects));
+    }
+
+    #[test]
+    fn control_an_env_grant_used_nowhere_is_unused() {
+        let grants = json!({ "env": ["ORB_CHROME"] });
+        assert!(unused_final(grants, json!([["os/spawn", "chrome", [], {}]])));
+    }
+
+    #[test]
     fn a_write_that_may_create_its_target_uses_the_create_mode() {
         let wc = json!({ "fs": [{ "glob": "/data/**", "modes": ["write", "create"] }] });
         for effects in [
@@ -2956,6 +2982,49 @@ mod static_check {
             json!({}),
         );
         assert!(!has(&copied, OsGrantFindingCode::Missing), "{copied:?}");
+    }
+
+    fn suffix_write(pieces: serde_json::Value, glob: &str) -> Vec<OsGrantFinding> {
+        one(
+            json!({ "fs": [{ "glob": glob, "modes": ["write"] }] }),
+            json!([["os/write-file", pieces, "x"]]),
+        )
+    }
+
+    fn cost_path() -> serde_json::Value {
+        json!(["str/concat", "/", ["str/slice", "@entity.file", 1, ["str/len", "@entity.file"]], ".cost.json"])
+    }
+
+    #[test]
+    fn an_unanchored_concat_with_a_literal_suffix_is_covered_by_a_grant_scoped_to_that_suffix() {
+        let found = suffix_write(cost_path(), "/**/*.cost.json");
+        assert!(!has(&found, OsGrantFindingCode::Missing), "{found:?}");
+        let wide = suffix_write(cost_path(), "/**");
+        assert!(!has(&wide, OsGrantFindingCode::Missing), "control: the whole tree still covers it: {wide:?}");
+    }
+
+    #[test]
+    fn an_unanchored_concat_with_a_literal_suffix_is_missing_under_a_grant_for_another_tree() {
+        let found = suffix_write(cost_path(), "/tmp/**");
+        assert!(has(&found, OsGrantFindingCode::Missing), "{found:?}");
+        let other = suffix_write(cost_path(), "/**/*.txt");
+        assert!(has(&other, OsGrantFindingCode::Missing), "{other:?}");
+    }
+
+    #[test]
+    fn an_unanchored_concat_without_a_literal_suffix_still_needs_the_whole_tree() {
+        let path = json!(["str/concat", "/", "@entity.file"]);
+        let found = suffix_write(path.clone(), "/**/*.cost.json");
+        assert!(has(&found, OsGrantFindingCode::Missing), "{found:?}");
+        let wide = suffix_write(path, "/**");
+        assert!(!has(&wide, OsGrantFindingCode::Missing), "{wide:?}");
+    }
+
+    #[test]
+    fn an_unanchored_concat_whose_suffix_holds_a_slash_still_needs_the_whole_tree() {
+        let path = json!(["str/concat", "/", "@entity.file", "/x.cost.json"]);
+        let found = suffix_write(path, "/**/*.cost.json");
+        assert!(has(&found, OsGrantFindingCode::Missing), "{found:?}");
     }
 
     // G-CROSS-265: the entry a missing grant suggests is one the entry check accepts: an absolute glob, never a relative path.
@@ -3682,7 +3751,7 @@ mod static_check {
     #[test]
     fn an_arena_grant_is_used_by_an_arena_made_with_a_capacity_the_call_does_not_state() {
         let grant = json!({"mem": [{"target": "arena:1024", "kinds": ["create"]}]});
-        let make = json!([["mem/arena-new", "private", "@payload.bytes"]]);
+        let make = json!([["mem/submit", [{ "arena-new": { "kind": "bump", "capacity": "@payload.bytes" } }]]]);
         let found = run_final(grant, make, json!({}));
         assert!(!has(&found, OsGrantFindingCode::Unused), "{found:?}");
     }
@@ -4591,7 +4660,7 @@ fn control_narrow_of_what_the_asker_fully_holds_is_unchanged_and_of_nothing_is_n
 }
 
 /// Owner ruling 2026-11-24 (a composed atom's grant carries): a guest keeps the worklist grant its program declares,
-/// since `kernel/queue-back` reorders only that guest's own worklist. std-rasm-stack declares it, so every Rasm page a
+/// since a `kernel/submit` queue-back command reorders only that guest's own worklist. std-rasm-stack declares it, so every Rasm page a
 /// launchpad opens with `declared` failed to start when the opener did not hold it.
 #[test]
 fn narrow_keeps_the_guests_own_worklist_grant() {

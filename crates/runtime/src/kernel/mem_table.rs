@@ -995,14 +995,14 @@ impl crate::kernel::Turn<'_> {
     /// Atomics act at once on committed shared blocks only; a block the step made or touched is refused (`invalid`).
     /// An atomic cell op acts on shared memory at once, so it is a journaled kernel answer: a replayed step returns the
     /// recorded answer and never runs the op again.
-    fn answer_atomic(&self, op: OsOp, args: &[Value], orbital: Option<&str>) -> Result<Value, OsError> {
+    fn answer_atomic(&self, op: MemCmd, args: &[Value], orbital: Option<&str>) -> Result<Value, OsError> {
         let block = handle(args.first(), BLOCK)?;
         let offset = non_negative(args.get(1), "the offset")?;
         let action = match op {
-            OsOp::AtomicLoad => Atomic::Load,
-            OsOp::AtomicStore => Atomic::Store(int(args.get(2), "the value")?),
-            OsOp::AtomicAdd => Atomic::Add(int(args.get(2), "the delta")?),
-            OsOp::AtomicCas => Atomic::Cas { expected: int(args.get(2), "expected")?, new: int(args.get(3), "new")? },
+            MemCmd::AtomicLoad => Atomic::Load,
+            MemCmd::AtomicStore => Atomic::Store(int(args.get(2), "the value")?),
+            MemCmd::AtomicAdd => Atomic::Add(int(args.get(2), "the delta")?),
+            MemCmd::AtomicCas => Atomic::Cas { expected: int(args.get(2), "expected")?, new: int(args.get(3), "new")? },
             _ => return Err(refuse(OsErrorKind::Unsupported, "not an atomic op")),
         };
         self.mem_granted(orbital, &OsRequirement::Mem { kind: MemKind::Atomic, capacity: None })?;
@@ -1068,31 +1068,16 @@ impl crate::kernel::Turn<'_> {
     /// Answer a `mem/*` op (EXEC-METAL-1): the kernel's own table answers it in every build, never a host. `None` for an
     /// op outside the family.
     pub(super) fn mem_os(&self, op: OsOp, args: &[Value], orbital: Option<&str>) -> Option<Result<Value, OsError>> {
-        if !matches!(
-            op,
-            OsOp::ArenaNew
-                | OsOp::ArenaDrop
-                | OsOp::Alloc
-                | OsOp::Free
-                | OsOp::Borrow
-                | OsOp::Release
-                | OsOp::MemWrite
-                | OsOp::Freeze
-                | OsOp::AtomicLoad
-                | OsOp::AtomicStore
-                | OsOp::AtomicAdd
-                | OsOp::AtomicCas
-                | OsOp::AudioDecode
-        ) {
+        if !matches!(op, OsOp::MemSubmit | OsOp::AudioDecode) {
             return None;
         }
         let answer = self.answer_mem(op, args, orbital);
         Some(answer.map_err(|error| OsError::new(error.kind, format!("{}: {}", op.name(), error.message))))
     }
 
-    fn answer_mem(&self, op: OsOp, args: &[Value], orbital: Option<&str>) -> Result<Value, OsError> {
-        match op {
-            OsOp::ArenaNew => {
+    fn answer_command(&self, cmd: MemCmd, args: &[Value], orbital: Option<&str>) -> Result<Value, OsError> {
+        match cmd {
+            MemCmd::ArenaNew => {
                 let kind = match args.first() {
                     Some(Value::String(kind)) if *kind == "bump" => ArenaKind::Bump,
                     Some(Value::String(kind)) if *kind == "stack" => ArenaKind::Stack,
@@ -1114,22 +1099,22 @@ impl crate::kernel::Turn<'_> {
                 let session = self.thread_session();
                 self.with_staged_mem(|table| table.arena_new(kind, capacity, dispatch, session))
             }
-            OsOp::ArenaDrop => {
+            MemCmd::ArenaDrop => {
                 let arena = handle(args.first(), ARENA)?;
                 self.mem_granted(orbital, &OsRequirement::Mem { kind: MemKind::Free, capacity: None })?;
                 self.with_staged_mem(|table| table.arena_drop(arena))
             }
-            OsOp::Alloc => {
+            MemCmd::Alloc => {
                 let arena = handle(args.first(), ARENA)?;
                 let length = non_negative(args.get(1), "the length")?;
                 let align = non_negative(args.get(2), "the align")?;
                 self.with_staged_mem(|table| table.alloc(arena, length, align))
             }
-            OsOp::Free => {
+            MemCmd::Free => {
                 let block = handle(args.first(), BLOCK)?;
                 self.with_staged_mem(|table| table.free(block))
             }
-            OsOp::Borrow => {
+            MemCmd::Borrow => {
                 let block = handle(args.first(), BLOCK)?;
                 let exclusive = match args.get(1) {
                     Some(Value::String(mode)) if *mode == "shared" => false,
@@ -1138,11 +1123,11 @@ impl crate::kernel::Turn<'_> {
                 };
                 self.with_staged_mem(|table| table.borrow(block, exclusive))
             }
-            OsOp::Release => {
+            MemCmd::Release => {
                 let borrow = handle(args.first(), BORROW)?;
                 self.with_staged_mem(|table| table.release(borrow))
             }
-            OsOp::MemWrite => {
+            MemCmd::Write => {
                 let borrow = handle(args.first(), BORROW)?;
                 let offset = non_negative(args.get(1), "the offset")?;
                 let data = args
@@ -1152,11 +1137,17 @@ impl crate::kernel::Turn<'_> {
                     .map_err(|e| refuse(OsErrorKind::Invalid, format!("the data must be bytes: {e}")))?;
                 self.with_staged_mem(|table| table.write(borrow, offset, &data))
             }
-            OsOp::Freeze => {
+            MemCmd::Freeze => {
                 let block = handle(args.first(), BLOCK)?;
                 self.with_staged_mem(|table| table.freeze(block))
             }
-            OsOp::AtomicLoad | OsOp::AtomicStore | OsOp::AtomicAdd | OsOp::AtomicCas => self.answer_atomic(op, args, orbital),
+            MemCmd::AtomicLoad | MemCmd::AtomicStore | MemCmd::AtomicAdd | MemCmd::AtomicCas => self.answer_atomic(cmd, args, orbital),
+        }
+    }
+
+    fn answer_mem(&self, op: OsOp, args: &[Value], orbital: Option<&str>) -> Result<Value, OsError> {
+        match op {
+            OsOp::MemSubmit => self.submit_mem(args, orbital),
             OsOp::AudioDecode => {
                 let arena = handle(args.first(), ARENA)?;
                 let source = args.get(1).ok_or_else(|| refuse(OsErrorKind::Invalid, "the data must be bytes"))?;
@@ -1178,6 +1169,141 @@ impl crate::kernel::Turn<'_> {
             _ => Err(refuse(OsErrorKind::Unsupported, "not a mem op")),
         }
     }
+}
+
+/// A command of `mem/submit` (EXEC-METAL-8).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MemCmd {
+    ArenaNew,
+    ArenaDrop,
+    Alloc,
+    Free,
+    Borrow,
+    Release,
+    Write,
+    Freeze,
+    AtomicLoad,
+    AtomicStore,
+    AtomicAdd,
+    AtomicCas,
+}
+
+impl MemCmd {
+    /// The journal key of an atomic command, unchanged from when it was its own op.
+    fn name(self) -> &'static str {
+        match self {
+            MemCmd::AtomicLoad => "mem/atomic-load",
+            MemCmd::AtomicStore => "mem/atomic-store",
+            MemCmd::AtomicAdd => "mem/atomic-add",
+            MemCmd::AtomicCas => "mem/atomic-cas",
+            _ => "mem/submit",
+        }
+    }
+}
+
+/// The commands of `mem/submit`, with their arguments read by field name.
+const SUBMIT_COMMANDS: &[(&str, MemCmd, &[&str])] = &[
+    ("arena-new", MemCmd::ArenaNew, &["kind", "capacity"]),
+    ("arena-drop", MemCmd::ArenaDrop, &["arena"]),
+    ("alloc", MemCmd::Alloc, &["arena", "length", "align"]),
+    ("free", MemCmd::Free, &["block"]),
+    ("borrow", MemCmd::Borrow, &["block", "mode"]),
+    ("release", MemCmd::Release, &["borrow"]),
+    ("write", MemCmd::Write, &["borrow", "offset", "data"]),
+    ("freeze", MemCmd::Freeze, &["block"]),
+    ("atomic-load", MemCmd::AtomicLoad, &["block", "offset"]),
+    ("atomic-store", MemCmd::AtomicStore, &["block", "offset", "value"]),
+    ("atomic-add", MemCmd::AtomicAdd, &["block", "offset", "delta"]),
+    ("atomic-cas", MemCmd::AtomicCas, &["block", "offset", "expected", "new"]),
+];
+
+impl crate::kernel::Turn<'_> {
+    /// `mem/submit` (EXEC-METAL): the commands run in list order, each through the code path of its single-step op, and
+    /// answer one record `{ results, failed }`. A handle an earlier command made is named `{ ref: <index> }`. A failing
+    /// command stops the list: the borrows the list took and still holds are released, the commands after it answer
+    /// `{ skipped: <failing index> }` and `failed` names the index; what earlier commands did stays.
+    fn submit_mem(&self, args: &[Value], orbital: Option<&str>) -> Result<Value, OsError> {
+        let commands = args
+            .first()
+            .and_then(Value::as_array)
+            .ok_or_else(|| refuse(OsErrorKind::Invalid, "the commands must be a list"))?;
+        let mut answers: Vec<Option<Value>> = Vec::with_capacity(commands.len());
+        let mut results: Vec<Value> = Vec::with_capacity(commands.len());
+        let mut held_borrows: Vec<i64> = Vec::new();
+        let mut failed: Option<usize> = None;
+        for (index, command) in commands.iter().enumerate() {
+            if let Some(at) = failed {
+                answers.push(None);
+                results.push(record([("skipped", Value::Int(at as i64))]));
+                continue;
+            }
+            match self.submit_command(command, &answers, orbital) {
+                Ok((op, call, answer)) => {
+                    match op {
+                        MemCmd::Borrow => held_borrows.extend(answer.get("borrow").and_then(|taken| handle(Some(taken), BORROW).ok())),
+                        MemCmd::Release => {
+                            if let Ok(released) = handle(call.first(), BORROW) {
+                                held_borrows.retain(|id| *id != released);
+                            }
+                        }
+                        _ => {}
+                    }
+                    let done = if matches!(&answer, Value::Object(fields) if fields.is_empty()) { Value::Null } else { answer.clone() };
+                    results.push(record([("ok", done)]));
+                    answers.push(Some(answer));
+                }
+                Err(error) => {
+                    failed = Some(index);
+                    answers.push(None);
+                    results.push(record([(
+                        "error",
+                        record([("kind", Value::string(error.kind.as_str())), ("message", Value::string(error.message))]),
+                    )]));
+                }
+            }
+        }
+        if failed.is_some() {
+            for id in held_borrows {
+                self.with_staged_mem(|table| table.release(id)).ok();
+            }
+        }
+        let failed = failed.map_or(Value::Null, |at| Value::Int(at as i64));
+        Ok(record([("results", Value::array(results)), ("failed", failed)]))
+    }
+
+    fn submit_command(&self, command: &Value, answers: &[Option<Value>], orbital: Option<&str>) -> Result<(MemCmd, Vec<Value>, Value), OsError> {
+        let object = command.as_object().filter(|object| object.len() == 1).ok_or_else(|| refuse(OsErrorKind::Invalid, "a command has exactly one key"))?;
+        let (name, body) = object.iter().next().ok_or_else(|| refuse(OsErrorKind::Invalid, "a command has exactly one key"))?;
+        let (_, op, fields) = SUBMIT_COMMANDS
+            .iter()
+            .find(|(known, _, _)| *known == name.as_str())
+            .ok_or_else(|| refuse(OsErrorKind::Invalid, format!("`{}` is not a mem command", name.as_str())))?;
+        let mut call = Vec::with_capacity(fields.len());
+        for field in *fields {
+            let value = body.get(field).ok_or_else(|| refuse(OsErrorKind::Invalid, format!("{}: `{field}` is missing", name.as_str())))?;
+            call.push(submit_target(value, answers)?);
+        }
+        let answer = self.answer_command(*op, &call, orbital).map_err(|error| OsError::new(error.kind, format!("{}: {}", name.as_str(), error.message)))?;
+        Ok((*op, call, answer))
+    }
+}
+
+/// An argument of a command: the value itself, or for `{ ref: N }` the handle the answer of command N holds.
+fn submit_target(value: &Value, answers: &[Option<Value>]) -> Result<Value, OsError> {
+    let Some(reference) = value.as_object().filter(|object| object.len() == 1).and_then(|_| value.get("ref")) else {
+        return Ok(value.clone());
+    };
+    let at = usize::try_from(int(Some(reference), "a ref")?).map_err(|_| refuse(OsErrorKind::Invalid, "a ref must not be negative"))?;
+    let answer = answers
+        .get(at)
+        .ok_or_else(|| refuse(OsErrorKind::Invalid, format!("ref {at} names a command that has not run")))?
+        .as_ref()
+        .ok_or_else(|| refuse(OsErrorKind::Invalid, format!("ref {at} names a command that failed")))?;
+    let fields = answer.as_object().filter(|fields| fields.len() == 1);
+    fields
+        .and_then(|fields| fields.iter().next().map(|(_, value)| value.clone()))
+        .filter(|value| value.is_sealed_as(ARENA) || value.is_sealed_as(BLOCK) || value.is_sealed_as(BORROW))
+        .ok_or_else(|| refuse(OsErrorKind::Invalid, format!("ref {at} names a command that made no handle")))
 }
 
 #[cfg(test)]

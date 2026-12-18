@@ -726,6 +726,14 @@ fn program_uses(expr: &SExpression, config: &IndexMap<String, ConfigField>, out:
             for (key, value) in fields.iter() {
                 match key.as_str() {
                     "credential" => credential_uses(value, config, out),
+                    "anchor" => match value {
+                        SExpression::Object(anchor) => match anchor.get("env") {
+                            Some(SExpression::String(name)) if !name.starts_with('@') => out.push(OsRequirement::Env { name: name.to_string() }),
+                            Some(name) => credential_uses(name, config, out),
+                            None => program_uses(value, config, out),
+                        },
+                        _ => program_uses(value, config, out),
+                    },
                     _ => program_uses(value, config, out),
                 }
             }
@@ -928,8 +936,10 @@ fn written(schema: &OrbitalSchema) -> Result<Vec<OsGrantFinding>, crate::languag
                         Err(arg) => out.push(not_static(&orbital.name, op, arg + 1, &site, None)),
                         Ok(found) => {
                             for need in found {
-                                if !grants.allows(&need) {
-                                    out.push(missing(&orbital.name, op, &need, &site, None));
+                                for need in literal_suffix_needs(positional, need) {
+                                    if !grants.allows(&need) {
+                                        out.push(missing(&orbital.name, op, &need, &site, None));
+                                    }
                                 }
                             }
                         }
@@ -940,6 +950,44 @@ fn written(schema: &OrbitalSchema) -> Result<Vec<OsGrantFinding>, crate::languag
         }
     }
     Ok(out)
+}
+
+/// An unanchored `str/concat` target `<dir/> <dynamic...> <suffix>` whose literal suffix holds no `/` needs
+/// `<dir/>**/*<suffix>` (and `<dir/>*<suffix>` for the zero-directory case), not the whole tree under `<dir/>`.
+fn literal_suffix_needs(positional: &[SExpression], need: OsRequirement) -> Vec<OsRequirement> {
+    let OsRequirement::FsTree { root, mode } = &need else {
+        return vec![need];
+    };
+    for arg in positional {
+        let SExpression::Array(arr) = arg else {
+            continue;
+        };
+        let Some(prefix) = concat_static_prefix(arg, &knob_fed) else {
+            continue;
+        };
+        let written: String = prefix.iter().filter_map(SExpression::as_str).collect();
+        let pieces = &arr[1..];
+        let literal = |piece: &SExpression| matches!(piece, SExpression::String(s) if !s.starts_with('@'));
+        if written != *root || pieces.iter().all(literal) {
+            continue;
+        }
+        let mut tail: Vec<&str> = pieces
+            .iter()
+            .rev()
+            .take_while(|piece| literal(piece))
+            .filter_map(|piece| piece.as_str())
+            .collect();
+        tail.reverse();
+        let suffix: String = tail.concat();
+        if suffix.is_empty() || suffix.contains('/') {
+            continue;
+        }
+        return vec![
+            OsRequirement::Fs { path: format!("{root}**/*{suffix}"), mode: *mode },
+            OsRequirement::Fs { path: format!("{root}*{suffix}"), mode: *mode },
+        ];
+    }
+    vec![need]
 }
 
 /// The values a config-fed `os/` target can take in the finished program, read from the trait's composed knob

@@ -627,6 +627,7 @@ mod tests {
         let emit = EffectResult::executed(Effect::Emit { event: event.to_string(), payload });
         let result = crate::process_result::ProcessEventResult {
             cost: None,
+            notices: Vec::new(),
             event: Some("TIMER_DUE".to_string()),
             executed: true,
             previous_state: "running".to_string(),

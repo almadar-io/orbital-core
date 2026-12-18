@@ -317,6 +317,7 @@ operator_kind! {
     KernelStampOp => KernelStampOp,
     KernelApplyOp => KernelApplyOp,
     KernelStepOp => KernelStepOp,
+    KernelGuardsOp => KernelGuardsOp,
     ArrayPmapOp => ArrayPmapOp,
     ArrayPreduceOp => ArrayPreduceOp,
     Base64EncodeOp => Base64EncodeOp,

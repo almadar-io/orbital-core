@@ -329,22 +329,9 @@ mod tests {
     /// Operators whose success payload the table declares but this host cannot answer in a unit fixture, each
     /// with the reason; every other declared payload is run below.
     const NOT_RUN: &[(&str, &str)] = &[
-        ("mem/arena-new", "kernel-owned: answered by the kernel, never a host (EXEC-METAL-1)"),
-        ("mem/arena-drop", "kernel-owned: answered by the kernel, never a host (EXEC-METAL-1)"),
-        ("mem/alloc", "kernel-owned: answered by the kernel, never a host (EXEC-METAL-1)"),
-        ("mem/free", "kernel-owned: answered by the kernel, never a host (EXEC-METAL-1)"),
-        ("mem/borrow", "kernel-owned: answered by the kernel, never a host (EXEC-METAL-1)"),
-        ("mem/release", "kernel-owned: answered by the kernel, never a host (EXEC-METAL-1)"),
-        ("mem/write", "kernel-owned: answered by the kernel, never a host (EXEC-METAL-1)"),
-        ("mem/freeze", "kernel-owned: answered by the kernel, never a host (EXEC-METAL-1)"),
-        ("mem/atomic-load", "kernel-owned: answered by the kernel, never a host (EXEC-METAL-1)"),
-        ("mem/atomic-store", "kernel-owned: answered by the kernel, never a host (EXEC-METAL-1)"),
-        ("mem/atomic-add", "kernel-owned: answered by the kernel, never a host (EXEC-METAL-1)"),
-        ("mem/atomic-cas", "kernel-owned: answered by the kernel, never a host (EXEC-METAL-1)"),
+        ("mem/submit", "kernel-owned: answered by the kernel, never a host (EXEC-METAL-1)"),
         ("audio/decode", "kernel-owned: answered by the kernel, never a host (EXEC-METAL-1)"),
-        ("kernel/queue-front", "kernel-owned: answered by the kernel, never a host (EXEC-METAL-1)"),
-        ("kernel/queue-back", "kernel-owned: answered by the kernel, never a host (EXEC-METAL-1)"),
-        ("kernel/commit", "kernel-owned: answered by the kernel, never a host (EXEC-METAL-1)"),
+        ("kernel/submit", "kernel-owned: answered by the kernel, never a host (EXEC-METAL-1)"),
         ("ffi/call", "needs a foreign library; answered by the native host's ffi feature, exercised in its own tests"),
         ("gpu/device-open", "needs a GPU; answered by the installed answerer (orbital-canvas), its payloads exercised in canvas's own tests"),
         ("gpu/device-close", "needs a GPU; answered by the installed answerer (orbital-canvas), its payloads exercised in canvas's own tests"),
@@ -904,7 +891,7 @@ mod tests {
             counts[slot] += 1;
         }
         assert_eq!(counts.iter().sum::<usize>(), OsOp::ALL.len());
-        assert_eq!(counts, [32, 18, 12, 32, 5, 4, 13, 3, 1, 11]);
+        assert_eq!(counts, [32, 18, 12, 32, 5, 4, 2, 1, 1, 11]);
     }
 
     #[test]

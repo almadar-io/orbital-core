@@ -106,18 +106,23 @@ fn config_decided(td: &TraitDefinition, goal: &SExpression, goal_only: bool) -> 
     }
     let evaluator = crate::evaluator::Evaluator::new();
     let empty = crate::evaluator::context::BindingContextBuilder::new().build();
+    let open = |knob: &str| config.get(knob).and_then(|f| f.default.as_ref()).is_some_and(|d| !closed(d));
+    let mut keys = BTreeSet::new();
+    knobs.iter().filter(|k| open(k)).filter_map(|k| config.get(k)?.default.as_ref()).for_each(|d| open_keys(d, &mut keys));
+    if knobs.iter().any(|k| open(k)) && !key_only(goal, &mut Vec::new(), &keys, &open) {
+        return None;
+    }
     let mut folded = orbital_core_base::value::ValueMap::default();
     for knob in &knobs {
         let field = config.get(knob)?;
         if !goal_only && kept_free(field) {
             return None;
         }
-        let default = match &config.get(knob)?.default {
+        let default = match &field.default {
             None => SExpression::Null,
             Some(d) if closed(d) => d.clone(),
-            Some(_) => return None,
+            Some(d) => keys_skeleton(d)?,
         };
-        // A closed call folds to its value; a data literal (a list, a record) is the value it declares.
         let value = evaluator.evaluate(&default, &empty).unwrap_or_else(|_| orbital_core_base::schema::sexpr::sexpr_to_value(&default));
         folded.insert(knob.clone().into(), value);
     }
@@ -125,6 +130,72 @@ fn config_decided(td: &TraitDefinition, goal: &SExpression, goal_only: bool) -> 
         .config(orbital_core_base::value::Value::object(folded))
         .build();
     Some(SExpression::Bool(evaluator.evaluate_guard(goal, &ctx).ok()?))
+}
+
+/// A record literal (or a list of them) with its keys fixed and some values bound at run time; those values are
+/// nulled, which is sound only for a claim `key_only` accepts.
+fn keys_skeleton(expr: &SExpression) -> Option<SExpression> {
+    match expr {
+        SExpression::Object(map) => Some(SExpression::object(
+            map.iter().map(|(k, v)| (k.clone(), if closed(v) { v.clone() } else { SExpression::Null })).collect(),
+        )),
+        SExpression::Array(items) if items.iter().all(|i| matches!(i, SExpression::Object(_))) => Some(SExpression::Array(
+            items.iter().map(keys_skeleton).collect::<Option<Vec<_>>>()?.into_iter().collect(),
+        )),
+        _ => None,
+    }
+}
+
+/// The keys of an open knob's records whose value is bound at run time in at least one record.
+fn open_keys(expr: &SExpression, out: &mut BTreeSet<String>) {
+    match expr {
+        SExpression::Object(map) => {
+            out.extend(map.iter().filter(|(_, v)| !closed(v)).map(|(k, _)| k.to_string()));
+        }
+        SExpression::Array(items) => items.iter().for_each(|i| open_keys(i, out)),
+        _ => {}
+    }
+}
+
+/// Whether a claim never reads a run-time value of an open knob: an element of the knob's list (the `fn` parameter of
+/// a walk over it) is used only as `(object/has @t <literal>)` or `(object/get @t <closed literal key> [default])`,
+/// and the list itself only as the walked list. Every other operator then sees closed values only.
+fn key_only(expr: &SExpression, params: &mut Vec<String>, open_keys: &BTreeSet<String>, open: &dyn Fn(&str) -> bool) -> bool {
+    let literal = |e: &SExpression| matches!(e, SExpression::String(s) if !s.starts_with('@'));
+    let is_open_list = |e: &SExpression| matches!(e, SExpression::String(s) if s.strip_prefix("@config.").is_some_and(|k| open(k.split('.').next().unwrap_or(k))));
+    match expr {
+        SExpression::String(s) => {
+            !is_open_list(expr) && !params.iter().any(|p| s.strip_prefix('@').is_some_and(|n| n == p || n.starts_with(&format!("{p}."))))
+        }
+        SExpression::Object(map) => map.values().all(|v| key_only(v, params, open_keys, open)),
+        SExpression::Array(items) => {
+            let Some(SExpression::String(op)) = items.first() else {
+                return items.iter().all(|i| key_only(i, params, open_keys, open));
+            };
+            let args = &items[1..];
+            let param_ref = |e: &SExpression| match e {
+                SExpression::String(s) => s.strip_prefix('@').filter(|n| params.iter().any(|p| p == n)).is_some(),
+                _ => false,
+            };
+            match (op.as_str(), args) {
+                ("object/has", [rec, k]) if param_ref(rec) => literal(k),
+                ("object/get", [rec, SExpression::String(k), rest @ ..]) if param_ref(rec) && rest.len() <= 1 => {
+                    !k.starts_with('@') && !open_keys.contains(k.as_str()) && rest.iter().all(|r| key_only(r, params, open_keys, open))
+                }
+                ("fn", [SExpression::String(_), body]) => key_only(body, params, open_keys, open),
+                (_, [list, SExpression::Array(f)]) if is_open_list(list) && f.first().and_then(SExpression::as_str) == Some("fn") => {
+                    let Some(p) = f.get(1).and_then(SExpression::as_str) else { return false };
+                    params.push(p.to_string());
+                    let ok = f.len() == 3 && key_only(&f[2], params, open_keys, open);
+                    params.pop();
+                    ok
+                }
+                ("array/len", [list]) if is_open_list(list) => true,
+                _ => args.iter().all(|a| key_only(a, params, open_keys, open)),
+            }
+        }
+        _ => true,
+    }
 }
 
 pub(super) fn bind(root: &str, field: &str) -> SExpression {

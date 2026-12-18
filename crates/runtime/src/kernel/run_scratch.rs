@@ -56,11 +56,13 @@ pub(crate) struct RunScratch {
     /// The step's working copy of the `mem/*` table, cloned from the committed one on its first `mem/*` effect and swapped
     /// in when the step commits (EXEC-METAL-4); shared with the reads the step's expressions make.
     pub(super) mem_change: RwLock<Option<mem_table::MemTable>>,
-    /// The `kernel/queue-front|back` directives the running step staged (event, to the front): applied to the worklist
+    /// The `kernel/submit` queue directives the running step staged (event, to the front): applied to the worklist
     /// after the step, dropped when it does not commit.
     pub(super) queue_directives: RwLock<Vec<(String, bool)>>,
     /// What an isolated step asked of the worklist, kept for `kernel/step`'s answer: its caller holds the worklist.
     pub(super) isolated_directives: RwLock<Vec<(String, bool)>>,
+    /// The isolated step running now is a `kernel/guards` read: its arm selection answers and no effect runs.
+    pub(super) guards_only: RwLock<bool>,
     /// Deliveries a viewer's dispatch made to a trait of an orbital whose every page is a protocol endpoint: taken into the
     /// run after each unit and stepped in the program session once the viewer's own work is done (EXEC-DIST-9).
     pub(super) program_inbox: RwLock<VecDeque<CascadeItem>>,
