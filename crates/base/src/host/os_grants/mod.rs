@@ -616,7 +616,7 @@ pub use clock_grant::{clock_target, ClockGrant, ClockKind, ClockTarget};
 pub use ffi::{parse_ffi_signature, FfiGrant, FfiRet, FfiSignature, FfiType, FFI_MAX_PARAMS};
 pub use static_check::{config_gated_uses, config_guard_knobs, config_guarded_transitions, os_grant_findings, prune_composed_unused_grants, OsGrantFinding, OsGrantFindingCode, OsGrantPass, OsGrantVia, OsGrantsReport};
 use matching::*;
-pub use matching::{covers, narrow, narrow_egress, narrow_program_egress, narrow_program_grants, union};
+pub use matching::{covers, open_refusals, narrow, narrow_egress, narrow_program_egress, narrow_program_grants, union};
 use anchors::*;
 pub use config_env::{config_env_findings, is_env_value, resolve_config_env, ConfigEnvFinding, CONFIG_ENV_KEY, CONFIG_ENV_UNGRANTED, CONFIG_ENV_UNRESOLVED, CONFIG_ENV_UNSET};
 pub use anchors::{AnchoredPath, EntryProblem, EnvSnapshot, GrantAtom, OsAnchors};

@@ -603,6 +603,14 @@ fn kernel_target_within(held: &str, asked: &str) -> bool {
     }
 }
 
+/// The admission rule of `program/open`: what the opener refuses, from the grants it holds, the grants it passes and the `env`
+/// names it passes. The guest's declared grants are not an input. Each entry is spelled as `covers` spells it.
+pub fn open_refusals(held: &OsGrants, passed: Option<&OsGrants>, env_names: &[&str]) -> Vec<String> {
+    let mut refused = passed.and_then(|passed| covers(held, passed).err()).unwrap_or_default();
+    refused.extend(env_names.iter().filter(|name| !held.env_allows(name)).map(|name| format!("env {name:?}")));
+    refused
+}
+
 /// Whether `asker`'s grants cover every grant `guest` names: what a kernel may hand a guest kernel it starts. `Err` names
 /// each guest grant the asker does not hold, as the program would declare it. Sound, not complete: a glob or pattern the
 /// check cannot show contained is refused, never admitted.

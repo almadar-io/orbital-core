@@ -4853,3 +4853,13 @@ fn a_config_env_value_needs_an_env_grant() {
     assert_eq!(ungranted.iter().map(|f| f.code).collect::<Vec<_>>(), vec![CONFIG_ENV_UNGRANTED]);
     assert_eq!((ungranted[0].knob.as_str(), ungranted[0].variable.as_str()), ("dir", "S3_DATA_DIR"));
 }
+
+#[test]
+fn open_refusals_name_passed_grants_and_env_names_the_opener_does_not_hold() {
+    let held = OsGrants { env: vec!["SHARED".to_string()], ..fs_grants("/data/**", &[FsMode::Read]) };
+    assert!(open_refusals(&held, None, &["SHARED"]).is_empty());
+    assert!(open_refusals(&held, Some(&fs_grants("/data/x", &[FsMode::Read])), &[]).is_empty());
+    let refused = open_refusals(&held, Some(&fs_grants("/etc/**", &[FsMode::Read])), &[]);
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(open_refusals(&held, None, &["SHARED", "OTHER"]), vec!["env \"OTHER\"".to_string()]);
+}
