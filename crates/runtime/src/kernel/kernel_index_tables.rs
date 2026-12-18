@@ -193,4 +193,11 @@ impl RuntimeKernel {
                 .collect::<Vec<Value>>(),
         )
     }
+
+    /// The traits this kernel leaves to the other half, sorted (EXEC-ENDPOINT-3a, EXEC-DIST-1): the one rule the cascade filter reads.
+    pub(super) fn index_browser(&self) -> Value {
+        let mut names: Vec<String> = self.host_browser_traits().into_iter().collect();
+        names.sort();
+        texts(names)
+    }
 }

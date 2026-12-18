@@ -274,19 +274,34 @@ impl RuntimeKernel {
         if self.runs_client_traits() {
             return listeners;
         }
-        if self.effect_executor.environment().is_client() {
-            let defs = self.program().trait_definitions.clone();
-            return listeners.into_iter().filter(|l| self.is_client_only_in(&defs, &l.trait_name)).collect();
-        }
-        let client_only: HashSet<String> = {
-            let defs = self.program().trait_definitions.clone();
-            listeners.iter().filter(|l| self.is_client_only_in(&defs, &l.trait_name)).map(|l| l.trait_name.clone()).collect()
-        };
-        if client_only.is_empty() {
+        let left = self.left_to_other_half(listeners.iter().map(|l| l.trait_name.as_str()));
+        if left.is_empty() {
             return listeners;
         }
-        let routed = self.route_page_traits();
-        listeners.into_iter().filter(|l| !(client_only.contains(&l.trait_name) && routed.contains(&l.trait_name))).collect()
+        listeners.into_iter().filter(|l| !left.contains(&l.trait_name)).collect()
+    }
+
+    /// Of `names`, the traits this kernel does not step itself because they belong to the other half (EXEC-ENDPOINT-3a,
+    /// EXEC-DIST-1): on a browser kernel the non-`[client]` ones, on a host the `[client]` ones a route page places.
+    pub(super) fn left_to_other_half<'a>(&self, names: impl Iterator<Item = &'a str>) -> HashSet<String> {
+        if self.runs_client_traits() {
+            return HashSet::new();
+        }
+        let defs = self.program().trait_definitions.clone();
+        if self.effect_executor.environment().is_client() {
+            return names.filter(|name| !self.is_client_only_in(&defs, name)).map(str::to_string).collect();
+        }
+        self.host_leaves(&defs, names)
+    }
+
+    /// Of `names`, the `[client]` traits a route page places or a route page trait embeds: a host serving a browser leaves them to it.
+    fn host_leaves<'a>(&self, defs: &HashMap<String, Arc<TraitDefinition>>, names: impl Iterator<Item = &'a str>) -> HashSet<String> {
+        let mut client_only: HashSet<String> = names.filter(|name| self.is_client_only_in(defs, name)).map(str::to_string).collect();
+        if !client_only.is_empty() {
+            let routed = self.route_page_traits();
+            client_only.retain(|name| routed.contains(name));
+        }
+        client_only
     }
 
     /// The `[client]` traits a browser runs (EXEC-ENDPOINT-3a): the ones a route page places or a route page trait
@@ -295,9 +310,14 @@ impl RuntimeKernel {
         if self.runs_client_traits() {
             return HashSet::new();
         }
-        let routed = self.route_page_traits();
+        self.host_browser_traits()
+    }
+
+    /// The program's fact behind both, whatever this kernel's own role (`kernel/index` `browser`): what a host serving a
+    /// browser leaves to it.
+    pub(crate) fn host_browser_traits(&self) -> HashSet<String> {
         let defs = self.program().trait_definitions.clone();
-        routed.into_iter().filter(|name| self.is_client_only_in(&defs, name)).collect()
+        self.host_leaves(&defs, defs.keys().map(String::as_str))
     }
 
     fn is_client_only_in(&self, defs: &HashMap<String, Arc<TraitDefinition>>, name: &str) -> bool {

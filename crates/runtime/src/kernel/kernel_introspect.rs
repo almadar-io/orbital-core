@@ -415,7 +415,7 @@ impl RuntimeKernel {
 }
 
 /// The fields `kernel/index` answers.
-const INDEX_FIELDS: &[&str] = &["orbitals", "initial", "shares", "transitions", "routes", "mounts", "hosts", "owners"];
+const INDEX_FIELDS: &[&str] = &["orbitals", "initial", "shares", "transitions", "routes", "mounts", "hosts", "owners", "browser"];
 
 /// The fields a `kernel/index` read answers when it names none: the per-trait lookups, as before.
 const INDEX_DEFAULT: &[&str] = &["orbitals", "initial", "shares"];
@@ -478,6 +478,7 @@ impl RuntimeKernel {
                 "mounts" => self.index_mounts(),
                 "hosts" => self.index_hosts(),
                 "owners" => self.index_owners(),
+                "browser" => self.index_browser(),
                 _ => continue,
             };
             answer.insert(name.as_str().into(), value);

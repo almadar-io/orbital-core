@@ -3352,6 +3352,59 @@ mod kernel_step {
         assert!(step(&kernel, 1).get("owners").is_none());
     }
 
+    fn browser_guest() -> serde_json::Value {
+        let machine = json!({ "states": [{ "name": "s", "isInitial": true }], "transitions": [] });
+        let trait_of = |name: &str, dispatch: Option<&str>| {
+            let mut def = json!({ "name": name, "linkedEntity": "Cell", "stateMachine": machine });
+            if let Some(mode) = dispatch {
+                def["dispatch"] = json!(mode);
+            }
+            def
+        };
+        json!({
+            "name": "Browser",
+            "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "A",
+                "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [trait_of("Shown", Some("client")), trait_of("Server", None), trait_of("BootOnly", Some("client"))],
+                "pages": [
+                    { "name": "Home", "path": "/", "traits": [{ "ref": "Shown" }, { "ref": "Server" }] },
+                    { "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "BootOnly" }] }
+                ]
+            }]
+        })
+    }
+
+    fn browser_read(open_options: serde_json::Value) -> serde_json::Value {
+        let transitions = json!([
+            { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/open", "@payload.program", open_options, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
+            { "from": "idle", "to": "idle", "event": "STEP_0", "effects": [["set", "@entity.got", ["kernel/index", "@entity.guest", { "want": ["browser"] }]]] }
+        ]);
+        let kernel = opener_configured(transitions, step_grant(), KernelConfig::default());
+        let program: Value = from_json_value(&json!({ "program": browser_guest() })).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
+        step(&kernel, 0)
+    }
+
+    #[test]
+    fn kernel_index_browser_lists_the_client_traits_a_route_page_places() {
+        let got = browser_read(json!({}));
+        assert_eq!(got["browser"], json!(["Shown"]), "{got}");
+    }
+
+    #[test]
+    fn control_kernel_index_browser_leaves_out_a_server_trait_on_the_same_route_page() {
+        let got = browser_read(json!({}));
+        assert!(got["browser"].as_array().is_some_and(|names| !names.iter().any(|name| name == "Server")), "{got}");
+    }
+
+    #[test]
+    fn control_kernel_index_browser_leaves_out_a_client_trait_on_a_boot_page_only() {
+        let got = browser_read(json!({}));
+        assert!(!got["browser"].as_array().expect("browser list").iter().any(|name| name == "BootOnly"), "{got}");
+    }
+
     fn sched_reading(queries: serde_json::Value) -> Arc<RuntimeKernel> {
         let mut transitions = vec![open_transition()];
         for (n, query) in queries.as_array().unwrap().iter().enumerate() {

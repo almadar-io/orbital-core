@@ -472,7 +472,7 @@ impl KernelIndexOptions {
         }
         let want = match fields.get("want") {
             None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_array().and_then(|items| items.iter().map(|item| item.as_str().filter(|word| ["orbitals", "initial", "shares", "transitions", "routes", "mounts", "hosts", "owners"].contains(word)).map(|word| word.to_string())).collect::<Option<Vec<String>>>()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "want", expected: "a list of \"orbitals\", \"initial\", \"shares\", \"transitions\", \"routes\", \"mounts\", \"hosts\" and \"owners\"" })?),
+            Some(v) => Some(v.as_array().and_then(|items| items.iter().map(|item| item.as_str().filter(|word| ["orbitals", "initial", "shares", "transitions", "routes", "mounts", "hosts", "owners", "browser"].contains(word)).map(|word| word.to_string())).collect::<Option<Vec<String>>>()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "want", expected: "a list of \"orbitals\", \"initial\", \"shares\", \"transitions\", \"routes\", \"mounts\", \"hosts\", \"owners\" and \"browser\"" })?),
         };
         Ok(Self { want })
     }
