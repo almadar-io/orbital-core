@@ -129,12 +129,6 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
 
 Next code: `G-ORBITAL-CORE-410`
 
-- **G-ORBITAL-CORE-388** [mechanical] — A guest opened with no opener session is never freed: `kernel/guests.rs:2480` calls `lives.link_guest(session.opener_session.as_deref(), &handle)`, and `kernel/session_life.rs:143` `link_guest` does nothing when the opener is `None`, so no session end ever unlinks it (`unlink_guest` is likewise a no-op). The guest stays in the `guests` map with its kernel, clock and host until the process exits, and its host's completion tap (shell-rust `runtime.rs` `tap_completions`, drained only by a viewer's `program/live` pass) grows for as long as it lives. A guest with an opener is freed when the opener's streams drop, which also frees its tap. Each opener-less `program/open` (a server-side open, `opener_session: None`) leaks one guest. Owner: orbital-core runtime (`kernel/guests.rs`, `kernel/session_life.rs`). Reproduce: open guests in a loop with no session and count `guests`. Prevention rung: none in validate; an exec_conc test that an opener-less guest is freed when its program-level owner ends, or is refused at open. Note: routing the tap's completions through the due-tick sink (dropped while unwatched) was tried on 2026-12-18 and reverted: it drops one-time results such as a deferred completion's emit before the viewer's first pass (`a_guests_late_completion_emits_reach_the_opener_on_its_live_pass`).
-  Severity: high.
-  Root cause: one-off.
-  Evidence: finding.
-  Validate-preventable: no.
-
 - **G-ORBITAL-CORE-384** [mechanical] — `client::client_core::tests::host_feed::a_keyed_completion_pushed_to_the_window_folds_into_its_state_and_paint` fails under a loaded parallel lib run and passes alone: `heard_until` polls the window 50 times 100 ms apart (wall clock), so a busy machine runs out the 5 s before the host's completion lands (seen 2026-12-18 in a filtered `cargo test -p orbital-core-runtime --lib -- callsite fold capture` run, load ~3.5; passed alone 0.22 s). Owner: orbital-core runtime tests (wait on the completion itself, or drive the host feed deterministically, not on a wall-clock budget). Reproduce: run the runtime lib suite while another cargo build loads the machine. Prevention rung: none (a test-harness timing defect).
   Severity: low.
   Root cause: one-off.
