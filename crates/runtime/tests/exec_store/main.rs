@@ -9,4 +9,5 @@ mod row_intake;
 mod row_query_pushdown;
 mod row_rekey;
 mod server_resolve_rows;
+mod step_asks;
 mod store_sample_limit;
