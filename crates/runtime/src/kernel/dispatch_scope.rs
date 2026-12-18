@@ -1987,8 +1987,41 @@ mod session_end_tests {
         let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, source.clone() as Arc<dyn EntitySource>, Default::default());
         let mut guest = crate::kernel::GuestSession::fresh(guest_kernel, source, None);
         guest.opener_session = Some(opener.to_string());
-        kernel.session_lives.link_guest(Some(opener), handle);
+        guest.owner = ProcessKey::from(&SessionKey::viewer(opener).unwrap());
+        kernel.session_lives.link_guest(&guest.owner, handle);
         kernel.guests.write().insert(handle.to_string(), guest);
+    }
+
+    fn open_owned_guest(kernel: &RuntimeKernel, owner: ProcessKey, handle: &str) {
+        let source = Arc::new(InMemoryEntityCache::new());
+        let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, source.clone() as Arc<dyn EntitySource>, Default::default());
+        let mut guest = crate::kernel::GuestSession::fresh(guest_kernel, source, None);
+        guest.owner = owner;
+        kernel.session_lives.link_guest(&guest.owner, handle);
+        kernel.guests.write().insert(handle.to_string(), guest);
+    }
+
+    /// G-ORBITAL-CORE-388: a guest a keyed row's process opened ends when the row does.
+    #[test]
+    fn a_guest_a_keyed_row_opened_ends_with_the_row() {
+        let kernel = kernel();
+        open_owned_guest(&kernel, ProcessKey::Row("T".into(), "r1".into()), "guest-1");
+        kernel.session_lives.close_guests_of(KeyRef::Row("T", "r1"));
+        assert!(kernel.guests.read().get("guest-1").is_none());
+        assert_eq!(kernel.session_lives.guest_link_count(), 0);
+    }
+
+    /// G-ORBITAL-CORE-388: a guest the program process opened outlives every session; `program/close` unlinks it.
+    #[test]
+    fn a_program_process_guest_stays_until_program_close() {
+        let kernel = kernel();
+        open_owned_guest(&kernel, ProcessKey::Program, "guest-1");
+        open_named_guest_for(&kernel, "ana", "guest-2");
+        kernel.session_lives.end("ana", true);
+        assert!(kernel.guests.read().get("guest-1").is_some());
+        assert_eq!(kernel.session_lives.guest_link_count(), 1);
+        kernel.host_turn(None).close_guest(&[Value::string("guest-1".to_string())]).expect("close");
+        assert_eq!(kernel.session_lives.guest_link_count(), 0);
     }
 
     /// EXEC-CONC-7 with EXEC-DIST-9: a guest belongs to the session that opened it, a scratch session included.

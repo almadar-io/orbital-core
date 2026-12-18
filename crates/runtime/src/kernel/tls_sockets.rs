@@ -2558,7 +2558,8 @@ mod tests {
         guest_kernel.tls.note_opened(5);
         let mut guest = GuestSession::fresh(guest_kernel, source, None);
         guest.opener_session = Some("ana".to_string());
-        opener.kernel().session_lives.link_guest(Some("ana"), "guest-1");
+        guest.owner = super::dispatch_scope::ProcessKey::from(&super::dispatch_scope::SessionKey::viewer("ana").unwrap());
+        opener.kernel().session_lives.link_guest(&guest.owner, "guest-1");
         opener.kernel().guests.write().insert("guest-1".to_string(), guest);
         opener.kernel().session_lives.end("ana", true);
         assert_eq!(*host.closes.lock(), vec![5], "the guest ended with its opener's session and its socket closed with it");

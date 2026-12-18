@@ -139,21 +139,28 @@ impl SessionLives {
         Self { lives: Mutex::new(HashMap::new()), busy_expired: std::sync::atomic::AtomicBool::new(false), unconnected_expiry_ms: RwLock::new(None), pending: RwLock::new(None), guests, mounts, views, tables, rows: std::sync::OnceLock::new(), ended, ended_at: Mutex::new(HashMap::new()), ended_expiry_ms: RwLock::new(Some(DEFAULT_ENDED_SESSION_EXPIRY_MS)), request_locales: Mutex::new(HashMap::new()), left_waiting: Mutex::new(HashMap::new()), program, ending: Mutex::new(HashSet::new()), ask_identities: Arc::default(), ask_calls: Arc::default() }
     }
 
-    /// Link guest `handle` to the process that opened it; a program-wide guest (`None`) is linked to the program.
-    pub(super) fn link_guest(&self, opener: Option<&str>, handle: &str) {
-        if let Some(owner) = Self::owner(opener) {
-            self.tables.records.link_guest(&owner, handle);
-        }
+    /// Link guest `handle` to the process `owner` that opened it.
+    pub(super) fn link_guest(&self, owner: &dispatch_scope::ProcessKey, handle: &str) {
+        self.tables.records.link_guest(owner, handle);
     }
 
-    pub(super) fn unlink_guest(&self, opener: Option<&str>, handle: &str) {
-        if let Some(owner) = Self::owner(opener) {
-            self.tables.records.unlink_guest(&owner, handle);
-        }
+    pub(super) fn unlink_guest(&self, owner: &dispatch_scope::ProcessKey, handle: &str) {
+        self.tables.records.unlink_guest(owner, handle);
     }
 
-    fn owner(opener: Option<&str>) -> Option<dispatch_scope::ProcessKey> {
-        SessionKey::of(opener).ok().map(|session| dispatch_scope::ProcessKey::from(&session))
+    /// End every guest the process `owner` is linked to.
+    pub(super) fn close_guests_of(&self, owner: dispatch_scope::KeyRef<'_>) {
+        let linked = self.tables.records.take_guest_links(owner);
+        for name in linked {
+            let closed = self.guests.write().remove(&name);
+            if let Some(guest) = closed {
+                #[cfg(feature = "wire-drivers")]
+                let host = self.program.read().as_ref().and_then(std::sync::Weak::upgrade).and_then(|kernel| kernel.tls.host_handle());
+                #[cfg(not(feature = "wire-drivers"))]
+                let host = None;
+                super::guests::end_guest_process(&name, &guest, host);
+            }
+        }
     }
 
     /// How many guest links every process holds.
@@ -238,17 +245,7 @@ impl SessionLives {
             self.ended.write().entry(session.to_string()).or_default();
         }
         contain_end_step(session, "guests", || {
-            let linked = self.tables.records.take_guest_links(dispatch_scope::KeyRef::of(&key));
-            for name in linked {
-                let closed = self.guests.write().remove(&name);
-                if let Some(guest) = closed {
-                    #[cfg(feature = "wire-drivers")]
-                    let host = self.program.read().as_ref().and_then(std::sync::Weak::upgrade).and_then(|kernel| kernel.tls.host_handle());
-                    #[cfg(not(feature = "wire-drivers"))]
-                    let host = None;
-                    super::guests::end_guest_process(&name, &guest, host);
-                }
-            }
+            self.close_guests_of(dispatch_scope::KeyRef::of(&key));
         });
         contain_end_step(session, "monitors", || {
             if let Some(kernel) = self.program.read().as_ref().and_then(std::sync::Weak::upgrade) {

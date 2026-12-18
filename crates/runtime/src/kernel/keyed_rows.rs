@@ -504,6 +504,9 @@ impl crate::kernel::Turn<'_> {
         if let Some(session) = self.session_key() {
             self.forget_row_frames(&session, trait_name, &entity_type, row);
         }
+        if let Some(process @ ProcessKey::Row(..)) = &here {
+            self.session_lives.close_guests_of(process.key_ref());
+        }
         if let Some(process) = &here {
             self.records.remove_state(process.key_ref(), trait_name, row);
             self.records.exit_row(process.key_ref(), trait_name, row);

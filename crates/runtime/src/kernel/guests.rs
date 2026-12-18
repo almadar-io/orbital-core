@@ -57,6 +57,8 @@ pub struct GuestSession {
     pub(crate) grants: Option<OsGrants>,
     /// The session that opened the guest (`None`: the program): the guest ends with it and only it may address the guest (EXEC-CONC-7).
     pub(crate) opener_session: Option<String>,
+    /// The process the guest is linked to and ends with: the opener's session, else the keyed row, else the program.
+    pub(crate) owner: super::dispatch_scope::ProcessKey,
     /// The opener's viewer runs the guest's `[client]` traits and mounts its pages; the guest answers its server legs.
     pub(crate) split: bool,
     /// The guest's lazy programs: a split guest's viewer asks for one with `program/lazy`.
@@ -2298,6 +2300,7 @@ impl crate::kernel::Turn<'_> {
         let cost_meter = self.cost_meter();
         let guest_seq = Arc::clone(&self.guest_seq);
         let opener_session = self.thread_session().map(|session| session.to_string());
+        let owner = self.guest_owner();
         let guests = Arc::clone(&self.guests);
         let lives = Arc::clone(&self.session_lives);
         let settler = self.settings.memory_settler.read().clone();
@@ -2471,6 +2474,7 @@ impl crate::kernel::Turn<'_> {
                 host,
                 grants: granted,
                 opener_session,
+                owner: owner.clone(),
                 split,
                 lazy,
                 arenas,
@@ -2491,7 +2495,7 @@ impl crate::kernel::Turn<'_> {
                 Some(host) => Some((Arc::clone(host), Arc::clone(&session.viewer_ticked_ms), Arc::clone(&session.outbox))),
                 _ => None,
             };
-            lives.link_guest(session.opener_session.as_deref(), &handle);
+            lives.link_guest(&session.owner, &handle);
             guests.write().insert(handle.clone(), session);
             if let Some((host, viewer_ticked_ms, outbox)) = ticker {
                 keep_guest_clock(&opened_kernel, Arc::downgrade(&guests), handle.clone(), &host, viewer_ticked_ms, outbox);
@@ -2676,6 +2680,7 @@ impl crate::kernel::Turn<'_> {
             host: None,
             grants: None,
             opener_session: self.thread_session().map(|session| session.to_string()),
+            owner: self.guest_owner(),
             split: false,
             lazy: Arc::new(GuestLazy {
                 from: LazyFrom::None,
@@ -2704,7 +2709,7 @@ impl crate::kernel::Turn<'_> {
             served: None,
             host_viewer: None,
         };
-        self.session_lives.link_guest(session.opener_session.as_deref(), &handle);
+        self.session_lives.link_guest(&session.owner, &handle);
         self.guests.write().insert(handle.clone(), session);
         let mut answer = guest_answer(
             &kernel,
@@ -3019,6 +3024,24 @@ impl crate::kernel::Turn<'_> {
         Ok(GuestTicks::Painted(answer))
     }
 
+    /// The process a guest opened by the running step belongs to: the viewer session's, else the keyed row's, else the program.
+    fn guest_owner(&self) -> super::dispatch_scope::ProcessKey {
+        use super::dispatch_scope::{table_key, ProcessKey};
+        let session = self.thread_session();
+        if session.is_some() {
+            return table_key(session.as_deref()).map_or(ProcessKey::Program, |key| ProcessKey::from(&key));
+        }
+        let site = self.scratch().step_site.read().clone();
+        let frame = self.scratch().step_frame.read().clone();
+        match (site, frame) {
+            (Some((trait_name, _)), Some(row)) => match self.row_process(&trait_name, &row) {
+                Some(row_key @ ProcessKey::Row(..)) => row_key,
+                _ => ProcessKey::Program,
+            },
+            _ => ProcessKey::Program,
+        }
+    }
+
     /// `program/close guest`: end the guest; `{ closed: true }`.
     pub(super) fn close_guest(&self, args: &[Value]) -> Result<Value, AgentPortFailure> {
         let handle = args
@@ -3026,7 +3049,7 @@ impl crate::kernel::Turn<'_> {
             .ok_or_else(|| failure("program/close: name the guest to close"))?;
         let opened = self.guest(handle, "program/close")?;
         if let Value::String(name) = handle {
-            self.session_lives.unlink_guest(opened.opener_session.as_deref(), name.as_str());
+            self.session_lives.unlink_guest(&opened.owner, name.as_str());
             let closed = self.guests.write().remove(name.as_str());
             if let Some(closed) = &closed {
                 #[cfg(feature = "wire-drivers")]
@@ -3815,6 +3838,7 @@ impl GuestSession {
             grants,
             log_tags: None,
             opener_session: None,
+            owner: super::dispatch_scope::ProcessKey::Program,
             split: false,
             arenas: Vec::new(),
             route: Arc::default(),
