@@ -1,5 +1,6 @@
-//! The one counting allocator. A binary installs `CountingAlloc::thread_only(System)` and reads the current thread's
-//! counts (a step's cost, EXEC-COST-1); a pin test installs `CountingAlloc::with_totals(System)` and also reads the
+//! The one counting allocator. A binary installs `CountingAlloc::thread_only(System)`, which counts only while
+//! [`set_metering`] is on, and reads the current thread's
+//! counts (a step's cost, EXEC-COST-1); a pin test installs `CountingAlloc::with_totals(System)`, which always counts, and also reads the
 //! process totals (allocations, bytes, live and peak), which take shared atomics on every allocation.
 
 use core::alloc::{GlobalAlloc, Layout};
@@ -205,7 +206,7 @@ impl crate::cost::CostMeter for NativeMeter {
 
 #[inline(always)]
 fn count(totals: bool, requested: usize, grow: isize) {
-    if !metering() {
+    if !totals && !metering() {
         return;
     }
     if totals {
@@ -233,7 +234,7 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for CountingAlloc<A> {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        if metering() {
+        if self.totals || metering() {
             thread_grow(-(layout.size() as isize));
             if self.totals {
                 LIVE.fetch_sub(layout.size() as isize, Ordering::Relaxed);
@@ -269,13 +270,12 @@ mod tests {
     fn metering_off_an_allocation_leaves_the_thread_count_alone() {
         let _serial = SERIAL.lock().unwrap();
         set_metering(false);
-        let meter = CountingAlloc::with_totals(System);
-        let (mine, held, all) = (thread_counts(), thread_held(), totals());
+        let meter = CountingAlloc::thread_only(System);
+        let (mine, held) = (thread_counts(), thread_held());
         let layout = Layout::from_size_align(64, 8).unwrap();
         unsafe { meter.dealloc(meter.alloc(layout), layout) };
         assert_eq!(thread_counts(), mine);
         assert_eq!(thread_held(), held);
-        assert_eq!(totals(), all);
         assert!(!metering());
     }
 

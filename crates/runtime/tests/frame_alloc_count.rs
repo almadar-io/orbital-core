@@ -426,6 +426,7 @@ fn load_memory_of_a_resolved_program() {
     let t = alloc_meter::totals();
     println!("text {:.1} MB; parse: live +{:.1} MB, peak +{:.1} MB", mb(after_text - base), mb(t.live - after_text), mb(t.peak - after_text));
     drop(text);
+    alloc_meter::set_metering(true);
     let before_value = alloc_meter::totals().live;
     alloc_meter::reset_peak(before_value);
     let as_value = orbital_core_base::value_serialize::to_value(&schema).expect("a program is a value");
@@ -438,6 +439,7 @@ fn load_memory_of_a_resolved_program() {
     println!("Value to serde_json (program/open): live +{:.1} MB, peak +{:.1} MB", mb(t.live - before_json), mb(t.peak - before_json));
     let through_json: OrbitalSchema = from_json_value(&as_json).expect("reads through json");
     drop(as_json);
+    alloc_meter::set_metering(true);
     let before_direct = alloc_meter::totals().live;
     alloc_meter::reset_peak(before_direct);
     let direct: OrbitalSchema = orbital_core_base::value_deserialize::from_value(&as_value).expect("reads directly");
@@ -450,6 +452,7 @@ fn load_memory_of_a_resolved_program() {
     println!("direct write equals the json round trip");
     drop((direct, through_json));
     drop(as_value);
+    alloc_meter::set_metering(true);
     let before_kernel = alloc_meter::totals().live;
     alloc_meter::reset_peak(before_kernel);
     let kernel = EmbeddedKernel::new(schema, "load").expect("registers");

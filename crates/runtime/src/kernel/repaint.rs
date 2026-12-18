@@ -36,6 +36,7 @@ impl crate::kernel::Turn<'_> {
         entity_id: &str,
         mut result: EffectResult,
         ctx: &BindingContext,
+        sources: &mut std::slice::IterMut<'_, RenderSource>,
     ) -> EffectResult {
         let _steps = self.enter_unit_steps(trait_name, "render-ui", entity_id);
         if let Effect::RenderUi { slot, content } = &mut result.effect {
@@ -44,10 +45,14 @@ impl crate::kernel::Turn<'_> {
                 {
                     let held_under = self.session_eid(entity_id);
                     *content = self.renders.share_source_with_previous(trait_name, &held_under, &slot, std::mem::take(content));
+                    if let Some(source) = sources.next() {
+                        source.1 = content.clone();
+                    }
                     kept.set_map_memo(self.renders.map_memo(trait_name, &held_under, &slot));
                 }
                 return Self::named_render_failure(trait_name, event_name, entity_id, ctx, resolve_effect_result(result, &kept));
             }
+            sources.next();
         }
         Self::named_render_failure(trait_name, event_name, entity_id, ctx, resolve_effect_result(result, ctx))
     }

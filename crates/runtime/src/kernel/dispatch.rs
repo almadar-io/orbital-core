@@ -656,11 +656,12 @@ impl crate::kernel::Turn<'_> {
             // canonical resolver — `@payload` is a typed payload so `X` is arbitrary; no
             // per-field special-cases. The entity is the post-Set effective entity.
             ctx.set_entity_shared(effective_entity.clone());
-            let sources = render_sources(&effect_results, &scopes);
+            let mut sources = render_sources(&effect_results, &scopes);
+            let mut shared = sources.iter_mut();
             let mut effect_results = effect_results
                 .into_iter()
                 .enumerate()
-                .map(|(index, er)| self.resolve_render_result(trait_name, event_name, entity_id, er, &scoped(&ctx, scope_at(&scopes, index))))
+                .map(|(index, er)| self.resolve_render_result(trait_name, event_name, entity_id, er, &scoped(&ctx, scope_at(&scopes, index)), &mut shared))
                 .collect::<Vec<_>>();
             let mut failure = failure;
             if failure.is_none() {

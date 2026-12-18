@@ -344,11 +344,12 @@ impl crate::kernel::Turn<'_> {
         let effective_entity = entity_data.merged(&captured_entity_data);
 
         ctx.set_entity_shared(effective_entity.clone());
-        let sources = render_sources(&effect_results, &scopes);
+        let mut sources = render_sources(&effect_results, &scopes);
+        let mut shared = sources.iter_mut();
         let mut effect_results = effect_results
             .into_iter()
             .enumerate()
-            .map(|(index, er)| self.resolve_render_result(trait_name, "tick", entity_id, er, &scoped(&ctx, scope_at(&scopes, index))))
+            .map(|(index, er)| self.resolve_render_result(trait_name, "tick", entity_id, er, &scoped(&ctx, scope_at(&scopes, index)), &mut shared))
             .collect::<Vec<_>>();
         self.stamp_render_fields(trait_name, &mut effect_results);
         let failure = self.deliver_remote_emits(trait_name, false, &mut effect_results);
