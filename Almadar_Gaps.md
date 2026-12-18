@@ -124,8 +124,6 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Severity: medium. Root cause: one-off. Evidence: latent. Validate-preventable: no.
 - **G-ORBITAL-CORE-406** [mechanical] — `sched/slots` and `sched/units` with a `guest` option answer process-wide values (the slots and the unit counter are global); the guest is only checked to exist. orbital-core runtime. Reproduce: read `sched/slots` with two different guests. Prevention rung: (3) a goldens case.
   Severity: low. Root cause: one-off. Evidence: finding. Validate-preventable: no.
-- **G-ORBITAL-CORE-408** [mechanical] — A guest running with its stores unbound (`unbind_stores`, `guests.rs`) mints a created row's id from the entity name (`NotificationRecord-1`), while a host keys the same ask by the entity's declared collection (`store_of`, `io_port.rs`; `notifications-1`): one program, two id spellings by host. orbital-core runtime. Reproduce: T7 `connect/inbox-delivery` parity (2 cases). Prevention rung: (3) T7 parity (found by it).
-  Severity: medium. Root cause: one-off. Evidence: finding. Validate-preventable: no.
 - **G-ORBITAL-CORE-409** [mechanical] — T7 parity: on INIT with an empty `askQueue`, the `.lolo` kernel reports an unfired own-emit outcome (`BoardItemBoardModel BoardAskNext fired:false`) that the native kernel does not list, though native lists other unfired deliveries; the native rule that keeps it out is not yet found. orbital-core runtime / std-kernel-dispatch. Reproduce: `orb goldens --parity` on `ui/core/board-move-filter` (4) and `board-filter-selections` (3). Prevention rung: (3) T7 parity.
   Severity: medium. Root cause: one-off. Evidence: finding. Validate-preventable: no.
 

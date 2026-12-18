@@ -382,3 +382,26 @@ fn control_a_create_naming_a_held_id_still_merges_in_the_client_cache() {
     assert_eq!(title_of(&cache, "Task-1"), Value::string("named"));
     assert_eq!(cache.list("Task").unwrap().len(), 1);
 }
+
+fn created_id(cache: &InMemoryEntityCache, entity: &str) -> String {
+    let row = cache.create(entity, &obj(&[("title", Value::string("x"))])).expect("create");
+    row.as_object().and_then(|o| o.get("id")).and_then(|v| v.as_str().map(str::to_string)).expect("id")
+}
+
+#[test]
+fn an_unbound_guest_names_a_created_row_by_its_declared_collection() {
+    let cache = InMemoryEntityCache::new();
+    cache.bind_collection("NotificationRecord", "notifications");
+    let id = created_id(&cache, "NotificationRecord");
+    assert_eq!(id, "notifications-1");
+    assert_eq!(cache.read("NotificationRecord", &id).expect("read back").as_object().and_then(|o| o.get("title")), Some(&Value::string("x")));
+    assert_eq!(cache.list("NotificationRecord").expect("list").len(), 1);
+}
+
+#[test]
+fn control_an_entity_without_a_declared_collection_is_named_by_the_entity() {
+    let cache = InMemoryEntityCache::new();
+    let id = created_id(&cache, "Thing");
+    assert_eq!(id, "Thing-1");
+    assert_eq!(cache.read("Thing", &id).expect("read back").as_object().and_then(|o| o.get("title")), Some(&Value::string("x")));
+}

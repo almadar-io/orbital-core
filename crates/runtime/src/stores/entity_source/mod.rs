@@ -448,10 +448,10 @@ impl InMemoryEntityCache {
             .id_counter
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
-        format!("{entity_type}-{n}")
+        format!("{}-{n}", self.store_key(entity_type))
     }
 
-    /// A minted id no row of the entity's store holds: a mock seed names its rows in the same `<Entity>-<n>` form.
+    /// A minted id no row of the entity's store holds: a mock seed names its rows in the same `<store>-<n>` form.
     fn free_id(&self, entity_type: &str) -> String {
         let key = self.store_key(entity_type);
         let table = self.table(&key);
