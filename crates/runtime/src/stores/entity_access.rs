@@ -513,6 +513,23 @@ fn policy_expression(policy: &Value) -> Result<SExpression, String> {
     converted
 }
 
+/// One read-access predicate, as the compiled row test when it compiles to one (`row_query::compile_predicate`, the
+/// form drivers run, so both answer alike), else the expression the evaluator walks per row.
+enum RowCheck {
+    Compiled(orbital_core_base::row_set::RowPredicate),
+    Walked(SExpression),
+}
+
+/// Only an ordering on `id` is taken as safe to compile here: the entity's required fields are not known at this seam.
+fn row_check(value: &Value, role: crate::row_query::PredicateRole, ctx: &BindingContext) -> Result<RowCheck, String> {
+    if matches!(value, Value::Array(_) | Value::Bool(_)) {
+        if let Ok(predicate) = crate::row_query::compile_predicate(value, ctx, role, &|field| field == "id") {
+            return Ok(RowCheck::Compiled(predicate));
+        }
+    }
+    policy_expression(value).map(RowCheck::Walked)
+}
+
 /// Retain only the rows BOTH the declared `@read` policy and the call-site
 /// `filter:` accept — the policy can only narrow what the call site sees,
 /// never widen it. A no-op when neither is declared.
@@ -531,21 +548,31 @@ pub fn apply_read_access(
     }
     let evaluator = Evaluator::new();
     let before = rows.len();
-    let predicates: Result<Vec<SExpression>, _> = [policy, filter].into_iter().flatten().map(policy_expression).collect();
-    let predicates = match predicates {
-        Ok(predicates) => predicates,
+    let roles = [(policy, crate::row_query::PredicateRole::Policy), (filter, crate::row_query::PredicateRole::Filter)];
+    let checks: Result<Vec<RowCheck>, _> = roles.into_iter().filter_map(|(value, role)| value.map(|value| row_check(value, role, ctx))).collect();
+    let checks = match checks {
+        Ok(checks) => checks,
         Err(err) => {
             tracing::warn!(entity_type, error = %err, "read access predicate has no expression form; every row dropped");
             rows.clear();
             return;
         }
     };
+    if checks.iter().all(|check| matches!(check, RowCheck::Compiled(_))) {
+        rows.retain(|row| checks.iter().all(|check| matches!(check, RowCheck::Compiled(predicate) if predicate.matches(row))));
+        tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_FETCH, entity = %entity_type, before, after = rows.len(), "fetch:read-access-applied");
+        return;
+    }
     let mut row_ctx = ctx.clone();
     let candidates = std::mem::take(rows);
     for row in candidates {
+        let mut keep = checks.iter().all(|check| !matches!(check, RowCheck::Compiled(predicate) if !predicate.matches(&row)));
         row_ctx.entity = SharedEntity::whole(row);
-        let mut keep = true;
-        for predicate in &predicates {
+        for check in &checks {
+            let RowCheck::Walked(predicate) = check else { continue };
+            if !keep {
+                break;
+            }
             match evaluator.evaluate(predicate, &row_ctx).and_then(|v| Ok(v.boolean()?)) {
                 Ok(true) => continue,
                 Ok(false) => keep = false,
@@ -1509,6 +1536,64 @@ mod tests {
         m.insert("memberId".into(), Value::string(owner.to_string()));
         m.insert("status".into(), Value::string(status.to_string()));
         Value::object(m)
+    }
+
+    fn walked(rows: &[Value], predicates: &[&Value], ctx: &BindingContext) -> Vec<Value> {
+        let mut row_ctx = ctx.clone();
+        rows.iter()
+            .filter(|row| {
+                row_ctx.entity = SharedEntity::whole((*row).clone());
+                predicates.iter().all(|p| {
+                    let expression = SExpression::try_from((*p).clone()).unwrap();
+                    Evaluator::new().evaluate(&expression, &row_ctx).and_then(|v| Ok(v.boolean()?)).unwrap_or(false)
+                })
+            })
+            .cloned()
+            .collect()
+    }
+
+    // P-086 R5: a read-access predicate that compiles is tested by the compiled row test, and keeps exactly the rows the
+    // evaluator's walk keeps: nulls, missing fields, conjunctions, and a predicate that does not compile.
+    #[test]
+    fn a_compiled_read_access_keeps_the_rows_the_walk_keeps() {
+        let json = |v: serde_json::Value| orbital_core_base::json_value::from_json_value(&v).unwrap();
+        let rows: Vec<Value> = [
+            serde_json::json!({ "id": "a", "memberId": "member-1", "status": "open", "n": 3 }),
+            serde_json::json!({ "id": "b", "memberId": "member-2", "status": "archived", "n": 9 }),
+            serde_json::json!({ "id": "c", "memberId": null, "status": "open" }),
+            serde_json::json!({ "id": "d", "status": "open", "n": "x" }),
+            serde_json::json!({ "id": "e", "memberId": "member-1", "status": null, "n": 12 }),
+        ]
+        .into_iter()
+        .map(json)
+        .collect();
+        let predicates = [
+            json(serde_json::json!(["=", "@entity.memberId", "@user.id"])),
+            json(serde_json::json!(["and", ["!=", "@entity.status", "archived"], ["=", "@entity.memberId", "@user.id"]])),
+            json(serde_json::json!(["or", ["=", "@entity.memberId", null], ["=", "@entity.status", "open"]])),
+            json(serde_json::json!(["not", ["=", "@entity.status", "archived"]])),
+            json(serde_json::json!([">", "@entity.id", "b"])),
+            json(serde_json::json!([">", "@entity.n", 4])),
+            json(serde_json::json!(true)),
+            json(serde_json::json!(false)),
+        ];
+        for user in ["member-1", "member-2"] {
+            let ctx = BindingContextBuilder::new().user(viewer(user)).build();
+            for policy in &predicates {
+                let mut kept = rows.clone();
+                apply_read_access(&mut kept, Some(policy), None, &ctx, "RosterEntry");
+                assert_eq!(kept, walked(&rows, &[policy], &ctx), "policy {policy:?} as {user}");
+                for filter in &predicates {
+                    let mut kept = rows.clone();
+                    apply_read_access(&mut kept, Some(policy), Some(filter), &ctx, "RosterEntry");
+                    assert_eq!(kept, walked(&rows, &[policy, filter], &ctx), "policy {policy:?} and filter {filter:?} as {user}");
+                }
+            }
+        }
+        let compiled = row_check(&predicates[0], crate::row_query::PredicateRole::Policy, &BindingContextBuilder::new().user(viewer("member-1")).build());
+        assert!(matches!(compiled, Ok(RowCheck::Compiled(_))), "the viewer's equality compiles");
+        let walked_only = row_check(&predicates[5], crate::row_query::PredicateRole::Policy, &BindingContextBuilder::new().build());
+        assert!(matches!(walked_only, Ok(RowCheck::Walked(_))), "control: an ordering on a field not known required is walked");
     }
 
     #[test]
