@@ -6,7 +6,6 @@
 //! `{"behavior": "<spec>", "orbital": "<Pascal>", ...§8b import body}`, spelled
 //! `<spec>.orbitals.<Pascal>`. A local embed (`@trait.X`) is a different, string
 //! form and never a behavior value.
-use crate::json_value::from_json_value;
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
@@ -500,28 +499,29 @@ impl OrbitalValueRef {
 /// The alias an orbital value's import names its source behavior by (`Source.orbitals.<Orbital>`).
 pub const ORBITAL_VALUE_IMPORT_ALIAS: &str = "Source";
 
-fn json_is_call_site_declaration(entry: &serde_json::Value) -> bool {
-    entry.as_object().is_some_and(|o| {
-        o.get("type").is_some_and(serde_json::Value::is_string) && o.contains_key("default")
-    })
+fn is_call_site_declaration(entry: &Value) -> bool {
+    entry.get("type").is_some_and(Value::is_string) && entry.get("default").is_some()
 }
 
 /// Call-site config values as declarations: a declaration stays, any other value becomes `{ type: "unknown", default }`.
-fn json_config_declarations(config: &serde_json::Value) -> serde_json::Value {
-    serde_json::Value::Object(
+fn config_declarations(config: &Value) -> Value {
+    Value::object(
         config
             .as_object()
             .into_iter()
             .flatten()
             .map(|(k, v)| {
-                let declared = if json_is_call_site_declaration(v) {
+                let declared = if is_call_site_declaration(v) {
                     v.clone()
                 } else {
-                    serde_json::json!({ "type": "unknown", "default": v })
+                    Value::object(ValueMap::from_iter([
+                        ("type".into(), Value::from("unknown")),
+                        ("default".into(), v.clone()),
+                    ]))
                 };
                 (k.clone(), declared)
             })
-            .collect(),
+            .collect::<ValueMap>(),
     )
 }
 
@@ -539,94 +539,80 @@ pub fn is_json_orbital_value(value: &serde_json::Value) -> bool {
 /// The import orbital an orbital value stands for (LOLO §8b): its source behavior used as `Source`, the value's
 /// overrides as the import body, its siblings as the orbital's own traits. Twin of `@almadar/core`
 /// `orbitalImportFromValue`.
-pub fn orbital_import_from_value(value: &serde_json::Value) -> Result<serde_json::Value, String> {
-    use serde_json::{json, Map, Value as J};
-    let o = value.as_object().ok_or("an orbital value is an object")?;
-    let behavior = o
-        .get("behavior")
-        .and_then(J::as_str)
-        .ok_or("an orbital value names its behavior")?;
-    let orbital = o
-        .get("orbital")
-        .and_then(J::as_str)
-        .ok_or("an orbital value names its orbital")?;
+pub fn orbital_import_from_value(value: &Value) -> Result<Value, String> {
+    let typed = read_typed::<OrbitalValue>(value, "orbital value")?;
+    let orbital = typed.orbital.as_str();
     let reference_ref = format!("{ORBITAL_VALUE_IMPORT_ALIAS}.orbitals.{orbital}");
-    let uses: Vec<J> = o
-        .get("uses")
-        .and_then(J::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if let Some(clash) = uses
-        .iter()
-        .find(|u| u.get("as").and_then(J::as_str) == Some(ORBITAL_VALUE_IMPORT_ALIAS))
-    {
+    let uses = typed.uses.clone().unwrap_or_default();
+    if let Some(clash) = uses.iter().find(|u| u.alias == ORBITAL_VALUE_IMPORT_ALIAS) {
         return Err(format!(
             "orbital value {orbital}: an import aliased '{ORBITAL_VALUE_IMPORT_ALIAS}' (from {}) collides with the value's own source alias",
-            clash.get("from").and_then(J::as_str).unwrap_or("")
+            clash.from
         ));
     }
-    let mut source_use = json!({ "from": behavior, "as": ORBITAL_VALUE_IMPORT_ALIAS });
-    if let Some(app) = o.get("app") {
-        source_use["config"] = json_config_declarations(app);
+    let body = typed_to_value(&typed.body)?;
+    let mut source_use = ValueMap::from_iter([
+        ("from".into(), Value::from(typed.behavior.as_str())),
+        ("as".into(), Value::from(ORBITAL_VALUE_IMPORT_ALIAS)),
+    ]);
+    if let Some(app) = body.get("app") {
+        source_use.insert("config".into(), config_declarations(app));
     }
-    let mut all_uses = vec![source_use];
-    all_uses.extend(uses);
-    let traits: Vec<J> = o
-        .get("siblings")
-        .and_then(J::as_array)
-        .into_iter()
-        .flatten()
-        .map(|sibling| {
-            let mut t = json!({ "name": sibling.get("name").cloned().unwrap_or(J::Null), "ref": sibling.get("ref").cloned().unwrap_or(J::Null) });
-            if let Some(linked) = sibling.get("linkedEntity") {
-                t["linkedEntity"] = linked.clone();
-            }
-            if let Some(config) = sibling.get("config") {
-                t["config"] = json_config_declarations(config);
-            }
-            t
-        })
-        .collect();
-    let mut reference = Map::new();
-    reference.insert("ref".into(), J::String(reference_ref.clone()));
-    for (k, v) in o {
-        if !matches!(
-            k.as_str(),
-            "behavior" | "orbital" | "name" | "app" | "config" | "traits" | "uses" | "siblings"
-        ) {
+    let mut all_uses = vec![Value::object(source_use)];
+    for u in &uses {
+        all_uses.push(typed_to_value(u)?);
+    }
+    let mut traits = Vec::new();
+    for sibling in typed.siblings.iter().flatten() {
+        let sibling = typed_to_value(sibling)?;
+        let mut t = ValueMap::from_iter([
+            ("name".into(), sibling.get("name").cloned().unwrap_or(Value::Null)),
+            ("ref".into(), sibling.get("ref").cloned().unwrap_or(Value::Null)),
+        ]);
+        if let Some(linked) = sibling.get("linkedEntity") {
+            t.insert("linkedEntity".into(), linked.clone());
+        }
+        if let Some(config) = sibling.get("config") {
+            t.insert("config".into(), config_declarations(config));
+        }
+        traits.push(Value::object(t));
+    }
+    let mut reference = ValueMap::from_iter([("ref".into(), Value::from(reference_ref.as_str()))]);
+    for (k, v) in body.as_object().into_iter().flatten() {
+        if !matches!(k.as_str(), "name" | "app" | "config" | "traits") {
             reference.insert(k.clone(), v.clone());
         }
     }
-    if let Some(config) = o.get("config") {
-        reference.insert("config".into(), json_config_declarations(config));
+    if let Some(config) = body.get("config") {
+        reference.insert("config".into(), config_declarations(config));
     }
-    if let Some(trait_overrides) = o.get("traits").and_then(J::as_object) {
-        let overrides: Map<String, J> = trait_overrides
+    if let Some(trait_overrides) = body.get("traits").and_then(Value::as_object) {
+        let overrides: ValueMap = trait_overrides
             .iter()
             .map(|(name, over)| {
-                let mut next: Map<String, J> = over
+                let mut next: ValueMap = over
                     .as_object()
                     .into_iter()
                     .flatten()
-                    .filter(|(k, _)| *k != "config")
+                    .filter(|(k, _)| k.as_str() != "config")
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
                 if let Some(config) = over.get("config") {
-                    next.insert("config".into(), json_config_declarations(config));
+                    next.insert("config".into(), config_declarations(config));
                 }
-                (name.clone(), J::Object(next))
+                (name.clone(), Value::object(next))
             })
             .collect();
-        reference.insert("traits".into(), J::Object(overrides));
+        reference.insert("traits".into(), Value::object(overrides));
     }
-    Ok(json!({
-        "name": o.get("name").and_then(J::as_str).unwrap_or(orbital),
-        "uses": all_uses,
-        "entity": format!("{reference_ref}.entity"),
-        "traits": traits,
-        "pages": [],
-        "reference": J::Object(reference),
-    }))
+    Ok(Value::object(ValueMap::from_iter([
+        ("name".into(), Value::from(typed.body.name.as_deref().unwrap_or(orbital))),
+        ("uses".into(), Value::array(all_uses)),
+        ("entity".into(), Value::from(format!("{reference_ref}.entity"))),
+        ("traits".into(), Value::array(traits)),
+        ("pages".into(), Value::array(Vec::new())),
+        ("reference".into(), Value::object(reference)),
+    ])))
 }
 
 /// A program held as data with every orbital value at `orbitals[i]` replaced by the import orbital it stands for.
@@ -654,9 +640,7 @@ pub fn into_program_with_orbital_imports(mut program: Value) -> Result<Value, St
         None => return Ok(program),
     };
     for i in at {
-        let entry = crate::json_value::value_to_json(&program["orbitals"][i]);
-        let converted = orbital_import_from_value(&entry)?;
-        program["orbitals"][i] = from_json_value(&converted).map_err(|e| e.to_string())?;
+        program["orbitals"][i] = orbital_import_from_value(&program["orbitals"][i])?;
     }
     Ok(program)
 }
@@ -697,6 +681,7 @@ pub fn parse_behavior_value_literal(raw: &str) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::json_value::from_json_value;
 
     fn val(json: serde_json::Value) -> Value {
         from_json_value(&json).expect("literal")
@@ -767,7 +752,7 @@ mod tests {
 
     #[test]
     fn edge_an_orbital_value_using_the_source_alias_itself_is_refused() {
-        let value = serde_json::json!({ "behavior": "std/behaviors/std-x", "orbital": "XOrbital", "uses": [{ "from": "std/behaviors/std-y", "as": "Source" }] });
+        let value = val(serde_json::json!({ "behavior": "std/behaviors/std-x", "orbital": "XOrbital", "uses": [{ "from": "std/behaviors/std-y", "as": "Source" }] }));
         let err = orbital_import_from_value(&value).unwrap_err();
         assert!(
             err.contains("collides with the value's own source alias"),
@@ -860,6 +845,31 @@ mod tests {
         assert!(err.contains("linkedEntity"), "{err}");
         let err = try_apply_behavior_overrides(&base, &val(serde_json::json!({ "dispatch": "client" }))).unwrap_err();
         assert!(err.contains("dispatch") && err.contains("KanbanBoard"), "{err}");
+    }
+
+    #[test]
+    fn an_orbital_import_keeps_every_config_value_as_written() {
+        use serde_json::json;
+        let value = val(json!({
+            "behavior": "std/std-list",
+            "orbital": "ListOrbital",
+            "app": { "title": "Tasks", "limit": { "type": "number", "default": 5 }, "tags": ["a", "b"], "look": { "dense": true } },
+            "siblings": [{ "name": "Pager", "ref": "Source.traits.Pager", "config": { "size": 20 } }],
+            "traits": { "ListBrowse": { "config": { "columns": ["name"] } } }
+        }));
+        let import = crate::json_value::value_to_json(&orbital_import_from_value(&value).expect("imports"));
+        assert_eq!(
+            import["uses"][0]["config"],
+            json!({
+                "title": { "type": "unknown", "default": "Tasks" },
+                "limit": { "type": "number", "default": 5 },
+                "tags": { "type": "unknown", "default": ["a", "b"] },
+                "look": { "type": "unknown", "default": { "dense": true } }
+            })
+        );
+        assert_eq!(import["traits"][0]["config"], json!({ "size": { "type": "unknown", "default": 20 } }));
+        assert_eq!(import["reference"]["traits"]["ListBrowse"]["config"], json!({ "columns": { "type": "unknown", "default": ["name"] } }));
+        assert_eq!(import["entity"], json!(format!("{ORBITAL_VALUE_IMPORT_ALIAS}.orbitals.ListOrbital.entity")));
     }
 
     #[test]
