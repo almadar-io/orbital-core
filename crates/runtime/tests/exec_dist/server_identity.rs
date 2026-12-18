@@ -60,7 +60,9 @@ fn schema(persistence: &str) -> OrbitalSchema {
                             { "from": "idle", "to": "idle", "event": "EDIT_THEN_WAIT", "guard": ["=", "@user.role", "admin"], "effects": [
                                 ["persist", "update", "Person", { "id": "@payload.id", "role": "@payload.role" }],
                                 ["call-service", "svc", "work", {}],
-                                ["set", "@entity.who", "@user.id"], ["set", "@entity.role", "@user.role"]] },
+                                ["set", "@entity.who", ["str/concat", "@user.id", "/", "@user.role"]]] },
+                            { "from": "idle", "to": "idle", "event": "WHO", "effects": [
+                                ["set", "@entity.who", ["str/concat", "@user.id", "/", "@user.role"]]] },
                             { "from": "idle", "to": "idle", "event": "READ", "effects": [
                                 ["set", "@entity.who", "@user.id"], ["set", "@entity.role", "@user.role"], ["set", "@entity.email", "@user.email"]] }
                         ] } },
@@ -314,8 +316,8 @@ fn finish_writing(server: &EmbeddedServer, request: EventRequest, store: &mut [s
     }
 }
 
-/// EXEC-IDENTITY-1 with a resumed step: a write to the `[identity]` entity drops the session's held row only when the
-/// step commits, so a step that writes it, then waits on the host, replays its asks exactly as it recorded them.
+/// EXEC-IDENTITY-1 with a resumed step: a step that writes the `[identity]` entity, then waits on the host, replays as the
+/// viewer it started as. `who` carries the viewer's id and role; the persisted row refreshes the frame's own fields.
 #[test]
 fn exec_identity_1_a_step_that_writes_another_identity_row_then_waits_replays_as_its_viewer() {
     let server = EmbeddedServer::new(schema("persistent")).unwrap();
@@ -324,8 +326,7 @@ fn exec_identity_1_a_step_that_writes_another_identity_row_then_waits_replays_as
     frames(&finish_writing(&server, request("SIGN_IN", "tab-a", credential("rs256_valid")), &mut store));
     let edit = request("EDIT_THEN_WAIT", "tab-a", json!({ "id": "user-2", "role": "lead" }));
     let after = frames(&finish_writing(&server, edit, &mut store));
-    assert_eq!(after["Gate"]["who"], json!("user-1"), "the step finished as its viewer");
-    assert_eq!(after["Gate"]["role"], json!("admin"));
+    assert_eq!(after["Gate"]["who"], json!("user-1/admin"), "the step finished as its viewer");
     assert_eq!(store[1]["role"], json!("lead"), "the other person's row was written");
 }
 
@@ -336,9 +337,10 @@ fn exec_identity_1_control_a_step_that_writes_its_own_identity_row_leaves_the_ne
     let mut store = vec![person("user-1", "admin")];
     frames(&finish_writing(&server, request("SIGN_IN", "tab-a", credential("rs256_valid")), &mut store));
     let edit = request("EDIT_THEN_WAIT", "tab-a", json!({ "id": "user-1", "role": "lead" }));
-    frames(&finish_writing(&server, edit, &mut store));
-    let read = frames(&finish_writing(&server, request("READ", "tab-a", json!({})), &mut store));
-    assert_eq!(read["Gate"]["role"], json!("lead"), "the held row was dropped when the step committed");
+    let during = frames(&finish_writing(&server, edit, &mut store));
+    assert_eq!(during["Gate"]["who"], json!("user-1/admin"), "the step itself finished as the viewer it started as");
+    let next = frames(&finish_writing(&server, request("WHO", "tab-a", json!({})), &mut store));
+    assert_eq!(next["Gate"]["who"], json!("user-1/lead"), "the next step reads the written row");
 }
 
 #[test]
