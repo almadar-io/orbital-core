@@ -24,6 +24,9 @@ struct Queue {
     holding: Vec<ThreadId>,
     /// Runnables a program took off a queue (`sched/submit` `take`): on no queue until `run` runs them.
     taken: Vec<Queued<Ready>>,
+    /// The schedule this queue's kernel follows: while its recording has processes left, only the next one's runnable is taken.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    following: Option<std::sync::Arc<crate::kernel::schedule::Schedule>>,
 }
 
 /// One program's run queue and wake.
@@ -57,6 +60,13 @@ impl HereQueue {
     /// The runnables waiting here as `(process, rank, arrival)`, in the order the pick rule takes them.
     pub(crate) fn rows(&self) -> Vec<(String, u8, u64)> {
         self.lock().ready.rows(|run| run.process())
+    }
+
+    /// Take runnables in the order `schedule`'s followed recording names their processes.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn follow(&self, schedule: std::sync::Arc<crate::kernel::schedule::Schedule>) {
+        self.lock().following = Some(schedule);
+        self.turn_ended.notify_all();
     }
 
     /// The runnable of `process` removed from the ready queue, handed back.
@@ -137,6 +147,22 @@ impl HereQueue {
         loop {
             if ready() {
                 return Drained::Ready;
+            }
+            #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+            if let Some(schedule) = state.following.clone() {
+                if let Some(next) = schedule.expected_front() {
+                    if let Some(Queued { item: run, .. }) = state.ready.take_where(|run| run.process() == next) {
+                        schedule.expected_pop();
+                        state = self.run_locked(state, run).0;
+                        continue;
+                    }
+                    let (next_state, waited) = self.turn_ended.wait_timeout(state, std::time::Duration::from_secs(30)).unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state = next_state;
+                    if waited.timed_out() {
+                        return Drained::Idle;
+                    }
+                    continue;
+                }
             }
             if let Some(Queued { item: run, .. }) = state.ready.take() {
                 state = self.run_locked(state, run).0;

@@ -188,6 +188,110 @@ fn sched_recorded_reads_the_followed_schedule_and_feeds_back_in_the_same_order()
     assert!(allowed.iter().all(|point| point.starts_with("program:")), "{allowed:?}");
 }
 
+type Begun = std::sync::mpsc::Receiver<Result<(), String>>;
+
+fn note_as(kernel: &Arc<RuntimeKernel>, session: &str) -> Begun {
+    use orbital_core_runtime::kernel::viewer_dispatch::{event_start, ViewerDispatch};
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (kernel, session) = (Arc::clone(kernel), session.to_string());
+    std::thread::spawn(move || {
+        let start = event_start("View".into(), None, "NOTE".into(), Value::Null, None, None, None);
+        let sent = kernel.host_turn(Some(session.as_str())).send_viewer_dispatch(ViewerDispatch::new(Some(session.clone()), None, start).naming("View", "NOTE"));
+        let _ = tx.send(match sent {
+            Ok(reply) => reply.wait().map(|_| ()).map_err(|e| e.to_string()),
+            Err(_) => Err("answered back to run in place".to_string()),
+        });
+    });
+    rx
+}
+
+/// Each session's NOTE dispatched in `arrival` order: one at a time, each ended before the next begins, or all begun at
+/// once (a followed recording holds the ones that are not next).
+fn arrive(kernel: &Arc<RuntimeKernel>, arrival: &[&str], together: bool) {
+    let end = |session: &str, begun: Begun| {
+        begun.recv_timeout(std::time::Duration::from_secs(30)).unwrap_or_else(|_| panic!("{session}'s dispatch did not end")).unwrap_or_else(|e| panic!("{session}'s dispatch failed: {e}"));
+    };
+    if together {
+        let all: Vec<_> = arrival.iter().map(|session| (*session, note_as(kernel, session))).collect();
+        all.into_iter().for_each(|(session, begun)| end(session, begun));
+    } else {
+        arrival.iter().for_each(|session| end(session, note_as(kernel, session)));
+    }
+}
+
+fn session_order(entries: &[RecordedEntry]) -> Vec<(String, &'static str, Option<String>, Option<String>)> {
+    entries.iter().filter(|e| e.process.starts_with("session:")).map(|e| (e.process.clone(), e.message, e.trait_name.clone(), e.event.clone())).collect()
+}
+
+fn noted(kernel: &Arc<RuntimeKernel>, session: &str) -> Json {
+    serde_json::to_value(&kernel.host_turn(Some(session)).snapshot_trait("View", None).entity).unwrap()["noted"].clone()
+}
+
+/// `arrival`'s dispatches under a one-slot picker that runs free, then `sched/recorded` read as data: the entries, the
+/// kernel, and the order its sessions' messages ran in.
+fn recorded_by_operator(arrival: &[&str]) -> (Arc<RuntimeKernel>, Vec<RecordedEntry>) {
+    let kernel = sched_kernel(read_granted());
+    let schedule = Schedule::new();
+    schedule.pick_runnables();
+    schedule.run_free();
+    kernel.follow_schedule(schedule, "program");
+    arrive(&kernel, arrival, false);
+    let seen = read(&kernel, "RECORDED");
+    let entries = seen.as_array().unwrap_or_else(|| panic!("a list: {seen}")).iter().map(|record| RecordedEntry::read(&from_json_value::<Value>(record).unwrap()).unwrap_or_else(|why| panic!("{why}: {record}"))).collect();
+    (kernel, entries)
+}
+
+/// Kernel B: the same program following the entries `sched/recorded` gave, the dispatches arriving in `arrival` order.
+fn replayed_by_following(entries: &[RecordedEntry], arrival: &[&str]) -> (Arc<RuntimeKernel>, Vec<RecordedEntry>) {
+    let kernel = sched_kernel(read_granted());
+    let schedule = Schedule::new();
+    schedule.pick_runnables();
+    schedule.run_free();
+    kernel.follow_schedule(schedule.clone(), "program");
+    let allowed = schedule.allow_recorded("program", entries);
+    assert_eq!(allowed.len(), entries.len());
+    arrive(&kernel, arrival, true);
+    let ran = schedule.recorded();
+    (kernel, ran)
+}
+
+// G-CROSS-993: the order of two sessions' messages, read as `sched/recorded` data and followed by a second kernel, is the
+// order the second kernel runs them in, whichever order its dispatches arrive in.
+#[test]
+fn sched_recorded_two_interleaved_sessions_replay_in_the_recorded_order() {
+    let (a, entries) = recorded_by_operator(&["s1", "s2", "s1", "s2"]);
+    let first = session_order(&entries);
+    assert_eq!(first.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["session:s1", "session:s2", "session:s1", "session:s2"], "{entries:?}");
+    let (b, ran) = replayed_by_following(&entries, &["s2", "s1", "s2", "s1"]);
+    assert_eq!(session_order(&ran), first, "the followed kernel ran its sessions' messages in another order than the recorded one");
+    for session in ["s1", "s2"] {
+        assert_eq!(noted(&b, session), noted(&a, session), "{session}'s final state");
+    }
+}
+
+#[test]
+fn control_sched_recorded_single_process_order_is_its_own_arrival_order() {
+    let (a, entries) = recorded_by_operator(&["s1", "s1"]);
+    let first = session_order(&entries);
+    assert_eq!(first.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["session:s1", "session:s1"], "{entries:?}");
+    let (b, ran) = replayed_by_following(&entries, &["s1", "s1"]);
+    assert_eq!(session_order(&ran), first);
+    assert_eq!(noted(&b, "s1"), noted(&a, "s1"));
+}
+
+// Control: with no recording followed, a free picking schedule keeps the pick rule: arrival order across sessions.
+#[test]
+fn control_sched_recorded_unfollowed_picker_keeps_arrival_order() {
+    let kernel = sched_kernel(read_granted());
+    let schedule = Schedule::new();
+    schedule.pick_runnables();
+    schedule.run_free();
+    kernel.follow_schedule(schedule.clone(), "program");
+    arrive(&kernel, &["s2", "s1", "s2"], false);
+    let order: Vec<_> = session_order(&schedule.recorded()).into_iter().map(|e| e.0).collect();
+    assert_eq!(order, ["session:s2", "session:s1", "session:s2"]);
+}
+
 #[test]
 fn control_sched_recorded_is_empty_while_no_schedule_is_followed_and_a_bad_record_is_refused() {
     assert_eq!(read(&sched_kernel(read_granted()), "RECORDED"), json!([]));

@@ -33,6 +33,9 @@ struct Points {
     /// The runnables offered at a pick point not yet allowed: held here, on no queue and no thread, until it is.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     held: Vec<(String, Ready)>,
+    /// The processes a followed recording runs next, in order: while any remain, a pick passes only the runnable of the first.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    expected: std::collections::VecDeque<String>,
 }
 
 pub use super::process::RecordedEntry;
@@ -187,6 +190,7 @@ impl Schedule {
     /// is spelled without it.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     pub fn allow_recorded(&self, label: &str, entries: &[RecordedEntry]) -> Vec<String> {
+        self.points.lock().unwrap_or_else(PoisonError::into_inner).expected.extend(entries.iter().map(|entry| entry.process.clone()));
         entries
             .iter()
             .map(|entry| {
@@ -203,6 +207,21 @@ impl Schedule {
         let mut points = self.points.lock().unwrap_or_else(PoisonError::into_inner);
         let passes = |label: &String| point.strip_prefix(label.as_str()).is_some_and(|rest| rest.starts_with(':')) || (label == "program" && point == "pick:program");
         let allowed = points.allowed.iter().position(|p| *p == point);
+        if let Some(next) = points.expected.front() {
+            if *next == held.process() {
+                points.expected.pop_front();
+                let released = Self::next_held(&mut points);
+                points.passed.push(point);
+                drop(points);
+                self.moved.notify_all();
+                self.requeue(released);
+                return true;
+            }
+            points.parked.push(point.clone());
+            points.held.push((point, held));
+            self.moved.notify_all();
+            return false;
+        }
         if points.free || points.passing.iter().any(passes) || allowed.is_some() {
             if let Some(at) = allowed {
                 points.allowed.remove(at);
@@ -218,6 +237,31 @@ impl Schedule {
         points.held.push((point, held));
         self.moved.notify_all();
         false
+    }
+
+    /// The process the followed recording runs next, when any remain.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn expected_front(&self) -> Option<String> {
+        self.points.lock().unwrap_or_else(PoisonError::into_inner).expected.front().cloned()
+    }
+
+    /// The next recorded process ran: the one after it is next.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn expected_pop(&self) {
+        let mut points = self.points.lock().unwrap_or_else(PoisonError::into_inner);
+        points.expected.pop_front();
+        let released = Self::next_held(&mut points);
+        drop(points);
+        self.moved.notify_all();
+        self.requeue(released);
+    }
+
+    /// The held runnable of the recording's next process, taken out.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    fn next_held(points: &mut Points) -> Option<(String, Ready)> {
+        let next = points.expected.front()?;
+        let at = points.held.iter().position(|(_, ready)| ready.process() == *next)?;
+        Some(points.held.remove(at))
     }
 
     /// Queue the held runnables `released` again on the schedule's scheduler.
@@ -288,6 +332,10 @@ impl RuntimeKernel {
     /// Stop at this kernel's points under `schedule`, each named `<label>:<point>`. The scheduler kernels a served
     /// program runs its owners on follow it too, as `scheduler-<n>`.
     pub fn follow_schedule(&self, schedule: Arc<Schedule>, label: &str) {
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        if let Some(runner) = self.here_runner.read().as_ref() {
+            runner.queue().follow(schedule.clone());
+        }
         *self.schedule.write() = Some((schedule, label.to_string()));
         self.store_calls.follow(self.schedule_tap());
     }
