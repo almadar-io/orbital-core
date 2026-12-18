@@ -374,8 +374,8 @@ fn read_access_allocation_count_is_pinned() {
 
 // 683: copy-on-write `Value` and `SExpression` strings, lists and maps (P-014, 2026-10-26).
 // 183: measured on main before and after R3 (interned `ValueMap` keys), 2026-10-29.
-// 184: the evaluator's per-list plan memo keeps one entry for the policy, re-converted per call until P-086 R5.
-const PINNED_READ_ACCESS: usize = 184;
+// 183: P-086 R5, a declared policy is converted to its expression once, not per call.
+const PINNED_READ_ACCESS: usize = 183;
 
 const REPLAY_ROWS: usize = 1000;
 const REPLAY_WRITES: usize = 6;

@@ -501,6 +501,24 @@ pub type EntityAccessTable = HashMap<String, EntityAccessPolicies>;
 ///
 /// A predicate that fails to evaluate drops its row: a filter/policy that
 /// cannot be evaluated must never widen the result set.
+orbital_core_base::kernel_local! {
+    static POLICY_EXPRESSIONS: std::cell::RefCell<orbital_core_base::value::ByAllocation<Vec<Value>, Result<SExpression, String>>> =
+        std::cell::RefCell::new(orbital_core_base::value::ByAllocation::default());
+}
+
+/// A declared policy or filter as its expression: a list the program holds is converted once, not on every read or write.
+fn policy_expression(policy: &Value) -> Result<SExpression, String> {
+    let Value::Array(items) = policy else {
+        return SExpression::try_from(policy.clone()).map_err(|err| err.to_string());
+    };
+    if let Some(found) = POLICY_EXPRESSIONS.with(|memo| memo.borrow().get(items).cloned()) {
+        return found;
+    }
+    let converted = SExpression::try_from(policy.clone()).map_err(|err| err.to_string());
+    POLICY_EXPRESSIONS.with(|memo| memo.borrow_mut().insert(items, converted.clone()));
+    converted
+}
+
 pub fn apply_read_access(
     rows: &mut Vec<Value>,
     policy: Option<&Value>,
@@ -513,11 +531,7 @@ pub fn apply_read_access(
     }
     let evaluator = Evaluator::new();
     let before = rows.len();
-    let predicates: Result<Vec<SExpression>, _> = [policy, filter]
-        .into_iter()
-        .flatten()
-        .map(|predicate| SExpression::try_from(predicate.clone()))
-        .collect();
+    let predicates: Result<Vec<SExpression>, _> = [policy, filter].into_iter().flatten().map(policy_expression).collect();
     let predicates = match predicates {
         Ok(predicates) => predicates,
         Err(err) => {
@@ -621,7 +635,7 @@ pub fn check_mutation_access(
     let Some(policy) = policy else {
         return Ok(());
     };
-    let predicate = SExpression::try_from(policy.clone())
+    let predicate = policy_expression(policy)
         .map_err(|err| AccessDenied(format!("{entity_type}: the access policy has no expression form: {err}")))?;
     let mut row_ctx = ctx.clone();
     row_ctx.set_entity(row.clone());
