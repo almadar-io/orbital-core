@@ -17,6 +17,10 @@ fn schema() -> OrbitalSchema {
 }
 
 fn schema_with(fetches: Vec<serde_json::Value>) -> OrbitalSchema {
+    schema_of(json!([{ "from": "idle", "to": "idle", "event": "OPEN", "effects": fetches }]))
+}
+
+fn schema_of(transitions: serde_json::Value) -> OrbitalSchema {
     let orbital = |name: &str, traits: serde_json::Value| {
         json!({
             "name": format!("{name}Orbital"),
@@ -29,7 +33,7 @@ fn schema_with(fetches: Vec<serde_json::Value>) -> OrbitalSchema {
     let main = json!([{
         "name": "Page", "linkedEntity": "Alpha",
         "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
-            "transitions": [{ "from": "idle", "to": "idle", "event": "OPEN", "effects": fetches }] }
+            "transitions": transitions }
     }]);
     let mut orbitals = vec![orbital("Alpha", main)];
     orbitals.extend(ENTITIES[1..].iter().map(|e| orbital(e, json!([]))));
