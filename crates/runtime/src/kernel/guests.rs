@@ -21,7 +21,7 @@ use orbital_core_base::agent_ports::AgentPortFailure;
 use orbital_core_base::client_effect::ClientEffect;
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::json_value::value_to_json;
-use orbital_core_base::os_grants::{covers, narrow, narrow_program_egress, narrow_program_grants, union, KernelKind, OsGrants};
+use orbital_core_base::os_grants::{covers, narrow, open_refusals, narrow_program_egress, narrow_program_grants, union, KernelKind, OsGrants};
 use orbital_core_base::protocols::ProtocolSide;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::sync::RwLock;
@@ -2225,12 +2225,13 @@ impl crate::kernel::Turn<'_> {
                     format!("program/open: the guest's grants are not os grants: {e}"),
                 )
             })?;
-            covers(&held, &guest).map_err(|missing| {
-                guest_refusal(
+            let missing = open_refusals(&held, Some(&guest), &[]);
+            if !missing.is_empty() {
+                return Err(guest_refusal(
                     orbital_core_base::os::OsErrorKind::Denied,
                     format!("program/open: the guest asks for grants the opening orbital does not hold: {}", missing.join(", ")),
-                )
-            })?;
+                ));
+            }
             if let Some(dir) = &cwd {
                 let asked: OsGrants = from_json_value(&(serde_json::json!({
                     "fs": [{ "glob": format!("{dir}/**"), "modes": ["read", "write", "create", "remove"] }]
@@ -2277,7 +2278,7 @@ impl crate::kernel::Turn<'_> {
             let held = opener_held.as_ref().ok_or_else(|| {
                 failure("program/open: `env` needs the guest grant `declared` or `grants`")
             })?;
-            if let Some((name, _)) = env.iter().find(|(name, _)| !held.env_allows(name)) {
+            if let Some((name, _)) = env.iter().find(|(name, _)| !open_refusals(held, None, &[name.as_str()]).is_empty()) {
                 return Err(failure(format!(
                     "program/open: `env` names {name}, which the opener holds no grant for"
                 )));
