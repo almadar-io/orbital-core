@@ -123,8 +123,36 @@ fn entity_reads(source: &Value, flushed: &BindingContext, hops: u8) -> Reads {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+orbital_core_base::kernel_local! {
+    /// A render source's marker verdict and the entity fields it names, per array allocation: the source does not change
+    /// while it is held, and a repaint asks of every node in it.
+    static SOURCE_FACTS: std::cell::RefCell<orbital_core_base::value::ByAllocation<Vec<Value>, (Option<bool>, Option<Reads>)>> =
+        std::cell::RefCell::new(Default::default());
+}
+
 /// Every `@entity.<field>` a value names; a bare `@entity` names them all.
 fn fields_named(value: &Value) -> Reads {
+    let Value::Array(items) = value else { return fields_named_scanned(value) };
+    if let Some(found) = SOURCE_FACTS.with(|facts| facts.borrow().get(items).and_then(|(_, reads)| reads.clone())) {
+        return found;
+    }
+    let reads = fields_named_scanned(value);
+    SOURCE_FACTS.with(|facts| {
+        let mut facts = facts.borrow_mut();
+        let marker = facts.get(items).and_then(|(marker, _)| *marker);
+        facts.insert(items, (marker, Some(reads.clone())));
+    });
+    reads
+}
+
+fn fields_named_scanned(value: &Value) -> Reads {
+    #[cfg(test)]
+    SCANS.with(|scans| scans.set(scans.get() + 1));
     match value {
         Value::String(s) => {
             let mut fields = BTreeSet::new();
@@ -687,6 +715,22 @@ fn holds_binding(value: &Value, names: &[&str]) -> bool {
 
 /// A leaf the host re-evaluates against the live entity: it reads `@entity` and no payload.
 fn is_marker(value: &Value) -> bool {
+    let Value::Array(items) = value else { return is_marker_scanned(value) };
+    if let Some(found) = SOURCE_FACTS.with(|facts| facts.borrow().get(items).and_then(|(marker, _)| *marker)) {
+        return found;
+    }
+    let marker = is_marker_scanned(value);
+    SOURCE_FACTS.with(|facts| {
+        let mut facts = facts.borrow_mut();
+        let reads = facts.get(items).and_then(|(_, reads)| reads.clone());
+        facts.insert(items, (Some(marker), reads));
+    });
+    marker
+}
+
+fn is_marker_scanned(value: &Value) -> bool {
+    #[cfg(test)]
+    SCANS.with(|scans| scans.set(scans.get() + 1));
     holds_binding(value, &["@entity"]) && !holds_binding(value, &["@payload", "@callsitePayload"])
 }
 
@@ -760,6 +804,26 @@ mod tests {
     use super::*;
     use orbital_core_base::json_value::from_json_value;
     use serde_json::json;
+
+    // P-086 R6: a render source's marker verdict and the fields it names are scanned once per allocation, not on every
+    // repaint.
+    #[test]
+    fn a_render_sources_marker_and_reads_are_scanned_once_per_allocation() {
+        let source = from_json_value(&json!(["str/concat", "@entity.title", " · ", ["math/add", "@entity.count", 1]])).unwrap();
+        let payloaded = from_json_value(&json!(["str/concat", "@entity.title", "@payload.note"])).unwrap();
+        let scans = || SCANS.with(|scans| scans.get());
+        let (marker, reads) = (is_marker(&source), fields_named(&source));
+        let after_first = scans();
+        assert_eq!((is_marker(&source), fields_named(&source)), (marker.clone(), reads.clone()));
+        assert_eq!(scans(), after_first, "the same source was scanned again");
+        assert!(marker);
+        assert_eq!(reads, Reads::Fields(["count".to_string(), "title".to_string()].into_iter().collect()));
+        assert_eq!(is_marker(&payloaded), is_marker_scanned(&payloaded), "control: a payload-reading leaf is no marker");
+        assert!(!is_marker(&payloaded));
+        let mut changed = source.clone();
+        changed.as_array_mut().unwrap()[1] = Value::string("@entity.other".to_string());
+        assert_eq!(fields_named(&changed), Reads::Fields(["count".to_string(), "other".to_string()].into_iter().collect()), "control: a changed copy answers for itself");
+    }
 
     fn program() -> Process {
         SessionKey::Program

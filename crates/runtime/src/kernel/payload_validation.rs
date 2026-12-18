@@ -140,16 +140,6 @@ pub(crate) fn field_shape(
 
 /// `payload` with the instants its `schema` declares in the rendered form, or `None` when nothing changes. A field with
 /// no shape was already refused by the check.
-pub(crate) fn canonical_event_payload(
-    payload: &Value,
-    schema: &[PayloadField],
-    resolve: &dyn Fn(&str) -> Result<Option<OirType>, ShapeError>,
-    entity_row: &dyn Fn(&str) -> Option<Result<OirType, ShapeError>>,
-) -> Option<Value> {
-    canonical_with_shapes(payload, schema, &|field| field_shape(field, resolve, entity_row))
-}
-
-/// [`canonical_event_payload`] with each field's shape from `shape`.
 pub(crate) fn canonical_with_shapes(payload: &Value, schema: &[PayloadField], shape: &dyn Fn(&PayloadField) -> FieldShape) -> Option<Value> {
     if !crate::kernel::row_intake::holds_uncanonical_instant(payload) {
         return None;
