@@ -154,6 +154,13 @@ pub(super) fn unprovided_answer(request: &IoRequest) -> IoAnswer {
         IoRequest::Substrate { .. } | IoRequest::Guest { .. } | IoRequest::GuestWork { .. } => {
             IoAnswer::Substrate(Err(unprovided(request).substrate_failure()))
         }
+        IoRequest::ReadRow { .. } | IoRequest::CreateRow { .. } | IoRequest::WriteRow { .. } => IoAnswer::Row(Err(unprovided(request).message)),
+        IoRequest::ListRows { .. } => IoAnswer::Rows(Err(unprovided(request).message)),
+        IoRequest::QueryRows { project: RowProjection::Rows, .. } => IoAnswer::Page(Err(unprovided(request).message)),
+        IoRequest::QueryRows { project: RowProjection::Ids, .. } => IoAnswer::IdPage(Err(unprovided(request).message)),
+        IoRequest::WriteRows { .. } => IoAnswer::Wrote(Err(unprovided(request).message)),
+        IoRequest::CommitRows { .. } => IoAnswer::Committed(Err(unprovided(request).message)),
+        IoRequest::DeleteRow { .. } => IoAnswer::Deleted(Err(unprovided(request).message)),
         other => answer_ports(None, other),
     }
 }
@@ -338,6 +345,22 @@ mod unprovided_tests {
         let IoAnswer::Substrate(Err(failure)) = accepted(sign_out.clone()) else { panic!("a substrate refusal") };
         assert_eq!(failure.message, "no host sign-out is configured for auth/sign-out");
         assert_eq!(accepted(sign_out.clone()), unprovided_answer(&sign_out));
+    }
+
+    #[test]
+    fn an_unanswered_read_row_fails_the_ask_not_the_dispatch() {
+        let read = IoRequest::ReadRow { entity_type: "DevPersonaRow".into(), collection: "dev_personas".into(), id: "singleton".into() };
+        assert!(matches!(accepted(read), IoAnswer::Row(Err(_))));
+        let list = IoRequest::ListRows { entity_type: "E".into(), collection: "c".into(), limit: None };
+        assert!(matches!(accepted(list), IoAnswer::Rows(Err(_))));
+        let delete = IoRequest::DeleteRow { entity_type: "E".into(), collection: "c".into(), id: "1".into() };
+        assert!(matches!(accepted(delete), IoAnswer::Deleted(Err(_))));
+    }
+
+    #[test]
+    fn control_an_unanswered_http_ask_still_fails_as_a_service_error() {
+        let call = IoRequest::CallService { service: "s".into(), method: "m".into(), args: Value::Null, key: None, caller: None, site: None };
+        assert_eq!(accepted(call), IoAnswer::Service(Err("Integration not configured: s.m".to_string())));
     }
 
     #[test]
