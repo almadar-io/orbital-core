@@ -424,35 +424,41 @@ fn resumable_replay_of_a_list_answer_allocation_count_is_pinned() {
         drive_blocking, DispatchOutcomes, HostAnswered, IoAnswer, IoRequest, Progress,
     };
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let k = RuntimeKernel::new(
-        RuntimeEnvironment::Server,
-        Arc::new(HostAnswered) as Arc<dyn EntitySource>,
-        Default::default(),
-    );
-    k.register_schema(replay_schema()).unwrap();
-    let listed = std::cell::RefCell::new(Some(rows_answer(REPLAY_ROWS)));
-    let asked_lists = std::cell::Cell::new(0usize);
-    let answer = |request: &IoRequest| match request {
-        IoRequest::QueryRows { .. } => IoAnswer::QueryUnsupported("no push-down".to_string()),
-        IoRequest::ListRows { .. } => {
-            asked_lists.set(asked_lists.get() + 1);
-            listed
-                .borrow_mut()
-                .take()
-                .expect("the list is asked for once")
-        }
-        IoRequest::CreateRow { data, .. } => IoAnswer::Row(Ok(data.clone())),
-        IoRequest::ReadRow { .. } => IoAnswer::Row(Ok(Value::Null)),
-        other => panic!("unexpected {other:?}"),
+    // One uncounted run first: a filtered run otherwise counts the one-time tables an earlier test in this binary warms.
+    let replay = || {
+        let k = RuntimeKernel::new(
+            RuntimeEnvironment::Server,
+            Arc::new(HostAnswered) as Arc<dyn EntitySource>,
+            Default::default(),
+        );
+        k.register_schema(replay_schema()).unwrap();
+        let listed = std::cell::RefCell::new(Some(rows_answer(REPLAY_ROWS)));
+        let asked_lists = std::cell::Cell::new(0usize);
+        let answer = |request: &IoRequest| match request {
+            IoRequest::QueryRows { .. } => IoAnswer::QueryUnsupported("no push-down".to_string()),
+            IoRequest::ListRows { .. } => {
+                asked_lists.set(asked_lists.get() + 1);
+                listed
+                    .borrow_mut()
+                    .take()
+                    .expect("the list is asked for once")
+            }
+            IoRequest::CreateRow { data, .. } => IoAnswer::Row(Ok(data.clone())),
+            IoRequest::ReadRow { .. } => IoAnswer::Row(Ok(Value::Null)),
+            other => panic!("unexpected {other:?}"),
+        };
+        let turn = k.program_turn();
+        let measured = count(|| {
+            let progress: Progress<DispatchOutcomes> = turn
+                .start_dispatch("Browse", None, "GO", Value::Null, None, None)
+                .unwrap();
+            drive_blocking(&k, progress, &answer).unwrap()
+        });
+        (measured, asked_lists.get())
     };
-    let turn = k.program_turn();
-    let (n, outcomes): (usize, DispatchOutcomes) = count(|| {
-        let progress: Progress<DispatchOutcomes> = turn
-            .start_dispatch("Browse", None, "GO", Value::Null, None, None)
-            .unwrap();
-        drive_blocking(&k, progress, &answer).unwrap()
-    });
-    assert_eq!(asked_lists.get(), 1);
+    replay();
+    let ((n, outcomes), asked): ((usize, DispatchOutcomes), usize) = replay();
+    assert_eq!(asked, 1);
     assert!(!outcomes.is_empty());
     println!("ALLOC_REPLAY {n}");
     assert!(
@@ -487,7 +493,8 @@ fn resumable_replay_of_a_list_answer_allocation_count_is_pinned() {
 // was not. Measured 7667 on two runs.
 // 7591: P-086 hot path 2026-12-18 (merge short-cut, foldhash maps, epoch-keyed parse cache, visit digest).
 // 7595: P-086 P1 2026-12-18, +4 for the program's emit-source cache filled on first use (a cold replay pays it once).
-const PINNED_REPLAY: usize = 7595;
+// 7577: 2026-12-18, the count follows an uncounted warm-up replay, so a filtered run (7627 before) and the whole binary (7595) agree.
+const PINNED_REPLAY: usize = 7577;
 
 fn rows_answer(n: usize) -> orbital_core_runtime::resumable::IoAnswer {
     let rows: Vec<Arc<Value>> = (0..n)
