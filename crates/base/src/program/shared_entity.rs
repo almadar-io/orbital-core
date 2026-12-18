@@ -260,8 +260,8 @@ impl SharedEntity {
                     return self.clone();
                 }
                 let added = set_fields.keys().filter(|k| !base.contains_key(k.as_str())).count();
-                let mut merged = SharedFields::with_capacity_and_hasher(base.len() + added, Default::default());
-                merged.extend(base.iter().map(|(k, v)| (k.clone(), Arc::clone(v))));
+                let mut merged = base.into_owned();
+                merged.reserve(added);
                 for (k, v) in set_fields.iter() {
                     match merged.get_mut(k.as_str()) {
                         Some(slot) => *slot = Arc::clone(v),
@@ -367,6 +367,19 @@ mod tests {
         assert_eq!(keys, ["a", "b", "c", "d"]);
         assert_eq!(merged.to_value(), val(json!({ "a": 10, "b": 2, "c": 30, "d": 4 })));
         assert_eq!(base.to_value(), val(json!({ "a": 1, "b": 2, "c": 3 })), "control: the base is untouched");
+    }
+
+    #[test]
+    fn a_merge_adding_two_keys_and_changing_one_keeps_the_field_order() {
+        let base = SharedEntity::from_value(val(json!({ "a": 1, "b": 2, "c": 3 })));
+        let set = SharedEntity::from_value(val(json!({ "y": 8, "b": 20, "x": 9 })));
+        let merged = base.merged(&set);
+        let keys: Vec<String> = match merged.to_value() {
+            Value::Object(o) => o.keys().map(|k| k.to_string()).collect(),
+            other => panic!("not an object: {other:?}"),
+        };
+        assert_eq!(keys, ["a", "b", "c", "y", "x"]);
+        assert_eq!(merged.to_value(), val(json!({ "a": 1, "b": 20, "c": 3, "y": 8, "x": 9 })));
     }
 
     #[test]

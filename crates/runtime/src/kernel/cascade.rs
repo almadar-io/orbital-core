@@ -233,8 +233,17 @@ impl RuntimeKernel {
 
     /// The envelope this trait stamps on its emits: `{ orbital, trait }` plus the ids the schema carries.
     pub(super) fn emit_source(&self, trait_name: &str) -> BusEventSource {
+        let program = self.program();
+        if let Some(source) = program.emit_sources.read().get(trait_name) {
+            return source.clone();
+        }
+        let source = Self::build_emit_source(&program, trait_name);
+        program.emit_sources.write().insert(trait_name.to_string(), source.clone());
+        source
+    }
+
+    fn build_emit_source(registered: &super::program_snapshot::ProgramSnapshot, trait_name: &str) -> BusEventSource {
         let mut source = BusEventSource::from_trait(trait_name);
-        let registered = self.program();
         let schemas = &registered.schemas;
         let homes = &registered.trait_homes;
         let Some((schema, index)) = homes.get(trait_name) else {

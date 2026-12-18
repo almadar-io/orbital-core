@@ -486,7 +486,8 @@ fn resumable_replay_of_a_list_answer_allocation_count_is_pinned() {
 // never asked and the pin went red; its read and create are now admitted by `true` predicates, each evaluated where a waiver
 // was not. Measured 7667 on two runs.
 // 7591: P-086 hot path 2026-12-18 (merge short-cut, foldhash maps, epoch-keyed parse cache, visit digest).
-const PINNED_REPLAY: usize = 7591;
+// 7595: P-086 P1 2026-12-18, +4 for the program's emit-source cache filled on first use (a cold replay pays it once).
+const PINNED_REPLAY: usize = 7595;
 
 fn rows_answer(n: usize) -> orbital_core_runtime::resumable::IoAnswer {
     let rows: Vec<Arc<Value>> = (0..n)

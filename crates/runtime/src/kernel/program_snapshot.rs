@@ -87,6 +87,8 @@ pub(crate) struct ProgramSnapshot {
     pub(super) page_placement: RwLock<Option<Arc<super::cascade::PagePlacement>>>,
     /// `server_listens` by event, each row's declared source and orbital, built on first use.
     pub(super) server_listen_index: RwLock<Option<Arc<super::cascade::ServerListenIndex>>>,
+    /// Each trait's emit envelope without an instance key, built on first use per trait.
+    pub(super) emit_sources: RwLock<HashMap<String, orbital_core_base::bus_event::BusEventSource>>,
 }
 
 /// What `program/inputs` reflects of the program, which only a registration changes.

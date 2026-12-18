@@ -184,8 +184,12 @@ impl<T> ByTopology<T> {
 impl ByTopology<PlannedDispatch> {
     /// What `wire` posts to a host of each topology.
     pub fn of_dispatch(wire: &DispatchWire) -> Self {
-        let legs = DispatchLegs::from(wire);
-        ByTopology { carries: HostTopology::CarriesCircuitState.plan_dispatch(&legs), holds: HostTopology::HoldsCircuitState.plan_dispatch(&legs) }
+        Self::of_legs(&DispatchLegs::from(wire))
+    }
+
+    /// What `legs` posts to a host of each topology.
+    pub fn of_legs(legs: &DispatchLegs) -> Self {
+        ByTopology { carries: HostTopology::CarriesCircuitState.plan_dispatch(legs), holds: HostTopology::HoldsCircuitState.plan_dispatch(legs) }
     }
 }
 

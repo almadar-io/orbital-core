@@ -4,7 +4,7 @@ use std::prelude::v1::*;
 
 use serde_json::{Number, Value};
 use xxhash_rust::xxh3::Xxh3;
-use std::collections::{HashMap, HashSet};
+use orbital_core_base::collections::HashMap;
 use std::sync::Arc;
 
 
@@ -42,7 +42,7 @@ impl<'a> VisitFrame<'a> {
 /// unchanged is not digested again and two traits with one field name do not evict each other.
 #[derive(Debug, Default, Clone)]
 pub struct DispatchVisits {
-    steps: HashSet<(u128, u128)>,
+    steps: HashMap<(u128, u128), ()>,
     fields: HashMap<u128, (Arc<EvalValue>, u128)>,
 }
 
@@ -70,12 +70,12 @@ impl DispatchVisits {
     }
 
     pub fn seen(&self, visit: &Visit) -> bool {
-        self.steps.contains(&(visit.step, visit.digest))
+        self.steps.contains_key(&(visit.step, visit.digest))
     }
 
     /// `true` when the step was not visited before (as `HashSet::insert`).
     pub fn record(&mut self, visit: Visit) -> bool {
-        self.steps.insert((visit.step, visit.digest))
+        self.steps.insert((visit.step, visit.digest), ()).is_none()
     }
 
     pub fn contains(&mut self, trait_name: &str, event: &str, from: &str, payload: &EvalValue, frame: &VisitFrame<'_>) -> bool {
@@ -105,10 +105,8 @@ impl DispatchVisits {
                 digest_len(&mut h, fields.len());
                 let mut sum = 0u128;
                 for (name, value) in fields.iter() {
-                    let mut f = Xxh3::new();
-                    digest_str(&mut f, name.as_str());
-                    f.update(&self.field_digest(trait_name, name.as_str(), value).to_le_bytes());
-                    sum = sum.wrapping_add(f.digest128());
+                    let fd = self.field_digest(trait_name, name.as_str(), value).to_le_bytes();
+                    sum = sum.wrapping_add(strs_digest(&[name.as_str()], &fd));
                 }
                 h.update(&sum.to_le_bytes());
             }
@@ -117,10 +115,7 @@ impl DispatchVisits {
     }
 
     fn field_digest(&mut self, trait_name: &str, name: &str, value: &Arc<EvalValue>) -> u128 {
-        let mut k = Xxh3::new();
-        digest_str(&mut k, trait_name);
-        digest_str(&mut k, name);
-        let key = k.digest128();
+        let key = strs_digest(&[trait_name, name], &[]);
         if let Some((held, digest)) = self.fields.get(&key) {
             if Arc::ptr_eq(held, value) {
                 return *digest;
@@ -135,11 +130,30 @@ impl DispatchVisits {
 }
 
 fn step_digest(trait_name: &str, event: &str, from: &str) -> u128 {
-    let mut h = Xxh3::new();
-    digest_str(&mut h, trait_name);
-    digest_str(&mut h, event);
-    digest_str(&mut h, from);
-    h.digest128()
+    strs_digest(&[trait_name, event, from], &[])
+}
+
+/// One-shot xxh3-128 of each string behind its length, then `tail`; short inputs build on the stack.
+fn strs_digest(parts: &[&str], tail: &[u8]) -> u128 {
+    const STACK: usize = 128;
+    let total = tail.len() + parts.iter().map(|p| 8 + p.len()).sum::<usize>();
+    let mut stack = [0u8; STACK];
+    let mut heap = Vec::new();
+    let buf: &mut [u8] = if total <= STACK {
+        &mut stack[..total]
+    } else {
+        heap.resize(total, 0);
+        &mut heap
+    };
+    let mut at = 0;
+    for p in parts {
+        buf[at..at + 8].copy_from_slice(&(p.len() as u64).to_le_bytes());
+        at += 8;
+        buf[at..at + p.len()].copy_from_slice(p.as_bytes());
+        at += p.len();
+    }
+    buf[at..].copy_from_slice(tail);
+    xxhash_rust::xxh3::xxh3_128(buf)
 }
 
 /// The xxh3-128 of a payload's canonical encoding, as a visit folds it in.
@@ -356,6 +370,12 @@ mod tests {
     use orbital_core_base::value::Value as EValue;
     use serde_json::json;
     use std::sync::Arc;
+
+    #[test]
+    fn step_key_separates_name_boundaries() {
+        assert_ne!(step_digest("ab", "c", "x"), step_digest("a", "bc", "x"));
+        assert_eq!(step_digest("ab", "c", "x"), step_digest("ab", "c", "x"));
+    }
 
     fn fields_of(pairs: &[(&str, Arc<EValue>)]) -> SharedFields {
         pairs.iter().map(|(k, v)| (Shared::from(k.to_string()), Arc::clone(v))).collect()

@@ -51,6 +51,12 @@ use wire::{
     MountLegWire, MountWire, RoutedLeg, SeedWire, SnapshotWire, StatefulLegWire,
 };
 
+pub(crate) fn sorted_already_delivered(dispatch: &ClientDispatch) -> Vec<(String, String)> {
+    let mut delivered: Vec<(String, String)> = already_delivered_from(dispatch).into_iter().collect();
+    delivered.sort();
+    delivered
+}
+
 /// One host frame, before it is given a wire form: each emit cascade is the `D` the caller asked for.
 pub struct FrameParts<D> {
     pub fired: BTreeMap<String, Vec<FiredTick>>,
@@ -347,18 +353,15 @@ impl EmbeddedKernel {
         Ok(wire)
     }
 
-    pub(crate) fn unflown_wire(
+    pub(crate) fn routed_legs(
         &self,
-        orbital: &str,
-        mut dispatch: ClientDispatch,
-    ) -> Result<DispatchWire, String> {
-        let mut already_delivered: Vec<(String, String)> =
-            already_delivered_from(&dispatch).into_iter().collect();
-        already_delivered.sort();
-        let hops = self.kernel.hops_of(&dispatch.outcomes, self.kernel.hop_effects());
-        dispatch.response.transitions = (!hops.is_empty()).then_some(hops);
-        let stateful_leg = dispatch
-            .stateful_leg
+        server_legs: Vec<EventRequest>,
+        stateful_leg: Option<crate::kernel::StatefulLeg>,
+        awaiting: Vec<crate::kernel::AwaitingTrait>,
+        mode: DispatchMode,
+        already_delivered: Vec<(String, String)>,
+    ) -> Result<crate::client::bridge::DispatchLegs, String> {
+        let stateful_leg = stateful_leg
             .map(|mut stateful| {
                 stateful.leg.frames_protocol = crate::kernel::FRAMES_PROTOCOL_LOG;
                 let target = stateful.leg.target_trait.as_deref().unwrap_or_default();
@@ -370,8 +373,7 @@ impl EmbeddedKernel {
                     })
             })
             .transpose()?;
-        let server_legs = dispatch
-            .server_legs
+        let server_legs = server_legs
             .into_iter()
             .map(|mut leg| {
                 leg.frames_protocol = crate::kernel::FRAMES_PROTOCOL_LOG;
@@ -379,6 +381,24 @@ impl EmbeddedKernel {
                 self.owning_orbital(target).map(|orbital| RoutedLeg { orbital, leg })
             })
             .collect::<Result<Vec<_>, String>>()?;
+        Ok(crate::client::bridge::DispatchLegs { server_legs, mode, already_delivered, awaiting, flight: None, stateful_leg })
+    }
+
+    pub(crate) fn unflown_wire(
+        &self,
+        orbital: &str,
+        mut dispatch: ClientDispatch,
+    ) -> Result<DispatchWire, String> {
+        let already_delivered = sorted_already_delivered(&dispatch);
+        let hops = self.kernel.hops_of(&dispatch.outcomes, self.kernel.hop_effects());
+        dispatch.response.transitions = (!hops.is_empty()).then_some(hops);
+        let legs = self.routed_legs(
+            dispatch.server_legs,
+            dispatch.stateful_leg,
+            dispatch.awaiting,
+            dispatch.mode,
+            already_delivered,
+        )?;
         let steps = batch_steps(&dispatch.outcomes);
         Ok(DispatchWire {
             orbital: orbital.to_string(),
@@ -388,11 +408,11 @@ impl EmbeddedKernel {
                 event: dispatch.seed.1,
             },
             response: dispatch.response,
-            server_legs,
-            mode: dispatch.mode,
-            already_delivered,
-            awaiting: dispatch.awaiting,
-            stateful_leg,
+            server_legs: legs.server_legs,
+            mode: legs.mode,
+            already_delivered: legs.already_delivered,
+            awaiting: legs.awaiting,
+            stateful_leg: legs.stateful_leg,
             steps,
         })
     }

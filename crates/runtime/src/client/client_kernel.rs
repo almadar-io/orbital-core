@@ -983,9 +983,18 @@ impl ClientKernel {
 
     /// What `dispatch` posts to the bridge's host: the kernel's planned legs for a host of each topology.
     fn plan(&self, dispatch: &ClientDispatch) -> Result<DispatchPlan, BridgeError> {
-        let orbital = self.owning_orbital(&dispatch.seed.0)?;
-        let wire = self.embedded.unflown_wire(&orbital, dispatch.clone()).map_err(BridgeError::Server)?;
-        Ok(DispatchPlan { by: ByTopology::of_dispatch(&wire), known: self.known_topology()? })
+        self.owning_orbital(&dispatch.seed.0)?;
+        let legs = self
+            .embedded
+            .routed_legs(
+                dispatch.server_legs.clone(),
+                dispatch.stateful_leg.clone(),
+                dispatch.awaiting.clone(),
+                dispatch.mode,
+                crate::embed::sorted_already_delivered(dispatch),
+            )
+            .map_err(BridgeError::Server)?;
+        Ok(DispatchPlan { by: ByTopology::of_legs(&legs), known: self.known_topology()? })
     }
 
     /// The server half: post `begun`'s legs and fold them. The response carries only what the

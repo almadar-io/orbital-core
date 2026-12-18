@@ -197,3 +197,15 @@ fn exec_eval_11_a_response_bound_for_javascript_refuses_an_int_beyond_2_53() {
     assert!(refused.message.contains("n is the int 9007199254740993, beyond 2^53"), "{refused}");
     assert!(respond("9007199254740992").unwrap().contains("9007199254740992"), "control: 2^53 crosses");
 }
+
+#[test]
+fn a_program_with_a_renamed_orbital_stamps_the_new_name() {
+    let mut renamed = serde_json::to_value(schema()).unwrap();
+    renamed["orbitals"][0]["name"] = json!("Renamed");
+    let server = EmbeddedServer::new(from_json_value(&renamed).unwrap()).unwrap();
+    let request = EventRequest { event: "GO".to_string(), target_trait: Some("Emitter".to_string()), ..Default::default() };
+    let ServerProgress::Done(response) = server.start("Renamed", request).unwrap() else { panic!("expected a finished run") };
+    let source = response.emitted_events[0].source.as_ref().unwrap();
+    assert_eq!(source.orbital.as_deref(), Some("Renamed"));
+    assert_eq!(go().emitted_events[0].source.as_ref().unwrap().orbital.as_deref(), Some("Main"));
+}

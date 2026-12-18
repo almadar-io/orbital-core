@@ -4349,3 +4349,61 @@ fn local_answer_carries_transitions_only_when_the_host_observes() {
     let begun = watching.begin("Mover", None, "GO", Value::Null).unwrap();
     assert!(begun.local.transitions.as_ref().is_some_and(|hops| !hops.is_empty()), "declared: {:?}", begun.local.transitions);
 }
+
+fn dispatch_of(kernel: &ClientKernel, trait_name: &str, event: &str) -> ClientDispatch {
+    use crate::kernel::TurnSteps as _;
+    let orbital = kernel.embedded.owning_orbital(trait_name).unwrap();
+    kernel
+        .embedded
+        .kernel()
+        .program_turn()
+        .dispatch_with_server_leg(&orbital, trait_name, None, event, Value::Null, None)
+        .unwrap()
+}
+
+fn planned_json(by: &ByTopology<PlannedDispatch>) -> serde_json::Value {
+    serde_json::json!([
+        serde_json::to_value(&by.carries).unwrap(),
+        serde_json::to_value(&by.holds).unwrap()
+    ])
+}
+
+#[test]
+fn a_plan_equals_the_plan_of_the_unflown_wire_for_a_dispatch_with_server_legs() {
+    let schema = schema_of(vec![
+        orbital(
+            "Alpha",
+            "Note",
+            vec![serde_json::json!({
+                "name": "Ticker", "dispatch": "client",
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "INIT" },
+                        { "from": "idle", "to": "idle", "event": "FIRE", "effects": [["emit", "BEAT", {}]] }
+                    ]
+                }
+            })],
+        ),
+        orbital("Beta", "Task", vec![persistor_trait()]),
+    ]);
+    let kernel = ClientKernel::new(schema, None).unwrap();
+    kernel.dispatch("Ticker", None, "INIT", Value::Null).unwrap();
+    let dispatch = dispatch_of(&kernel, "Ticker", "FIRE");
+    assert!(!dispatch.server_legs.is_empty());
+    let wire = kernel.embedded.unflown_wire("Alpha", dispatch.clone()).unwrap();
+    let plan = kernel.plan(&dispatch).unwrap();
+    assert_eq!(planned_json(&plan.by), planned_json(&ByTopology::of_dispatch(&wire)));
+    assert!(!plan.by.carries.legs.is_empty());
+}
+
+#[test]
+fn control_a_plan_of_a_dispatch_with_no_legs_equals_the_unflown_wires() {
+    let kernel = fan_out_kernel(BEAT_TICK);
+    let dispatch = dispatch_of(&kernel, "Ticker", "INIT");
+    assert!(dispatch.server_legs.is_empty());
+    let orbital = kernel.embedded.owning_orbital("Ticker").unwrap();
+    let wire = kernel.embedded.unflown_wire(&orbital, dispatch.clone()).unwrap();
+    let plan = kernel.plan(&dispatch).unwrap();
+    assert_eq!(planned_json(&plan.by), planned_json(&ByTopology::of_dispatch(&wire)));
+}
