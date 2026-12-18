@@ -228,7 +228,8 @@ pub fn parse_trait_value_literal(raw: &str) -> Option<Value> {
 
 /// Structural guard for a trait value carried as data.
 pub fn is_trait_value(value: &Value) -> bool {
-    TraitValueRef::from_value(value).is_some()
+    read_typed::<TraitValue>(value, "trait value")
+        .is_ok_and(|t| is_behavior_specifier(&t.behavior) && is_pascal(&t.trait_name))
 }
 
 /// The §8b call-site body an orbital value's `behavior/apply` records: every orbital value key but its identity, `uses` and `siblings`.
@@ -432,7 +433,7 @@ pub fn apply_orbital_overrides(value: &Value, overrides: &Value) -> Option<Value
 pub fn try_apply_behavior_overrides(value: &Value, overrides: &Value) -> Result<Value, String> {
     if is_behavior_ref_value(value) {
         Err("behavior/apply: a whole behavior value takes no override".to_string())
-    } else if is_orbital_value(value) {
+    } else if OrbitalValueRef::from_value(value).is_some() {
         try_apply_orbital_overrides(value, overrides)
     } else {
         try_apply_trait_overrides(value, overrides)
@@ -667,7 +668,8 @@ pub fn parse_orbital_value_literal(raw: &str) -> Option<Value> {
 
 /// Structural guard for an orbital value carried as data.
 pub fn is_orbital_value(value: &Value) -> bool {
-    OrbitalValueRef::from_value(value).is_some()
+    read_typed::<OrbitalValue>(value, "orbital value")
+        .is_ok_and(|o| is_behavior_specifier(&o.behavior) && is_pascal(&o.orbital))
 }
 
 /// A whole behavior as a value (`.lolo` type `behavior`): `{"behavior"}` for a
@@ -822,6 +824,27 @@ mod tests {
         extra["bogus"] = serde_json::json!(1);
         assert!(serde_json::from_value::<OrbitalValue>(extra).is_err());
         assert!(serde_json::from_value::<OrbitalValue>(serde_json::json!({ "behavior": "std/std-y", "orbital": "X", "uses": [{ "from": "a", "as": "B", "x": 1 }] })).is_err());
+    }
+
+    #[test]
+    fn the_value_guards_read_the_typed_shape_strictly() {
+        let trait_ok = val(serde_json::json!({ "behavior": "std/std-kanban", "trait": "KanbanBoard", "linkedEntity": "Card" }));
+        assert!(is_trait_value(&trait_ok));
+        assert!(!is_trait_value(&val(serde_json::json!({ "behavior": "std/std-kanban", "trait": "KanbanBoard", "linkedEntity": 5 }))));
+        assert!(!is_trait_value(&val(serde_json::json!({ "behavior": "std/std-kanban", "trait": "KanbanBoard", "bogus": 1 }))));
+        assert!(!is_trait_value(&val(serde_json::json!({ "behavior": "std/std-kanban", "trait": "lower" }))));
+        let orbital_ok = val(serde_json::json!({ "behavior": "std/std-kanban", "orbital": "KanbanOrbital", "name": "K" }));
+        assert!(is_orbital_value(&orbital_ok));
+        assert!(!is_orbital_value(&val(serde_json::json!({ "behavior": "std/std-kanban", "orbital": "KanbanOrbital", "name": 5 }))));
+        assert!(!is_orbital_value(&val(serde_json::json!({ "behavior": "std/std-kanban", "orbital": "KanbanOrbital", "bogus": 1 }))));
+        assert!(!is_orbital_value(&val(serde_json::json!({ "behavior": "not a spec", "orbital": "KanbanOrbital" }))));
+    }
+
+    #[test]
+    fn an_orbital_value_with_a_bad_key_still_reports_through_the_orbital_apply_path() {
+        let bad = val(serde_json::json!({ "behavior": "std/std-kanban", "orbital": "KanbanOrbital", "name": 5 }));
+        let err = try_apply_behavior_overrides(&bad, &val(serde_json::json!({}))).unwrap_err();
+        assert!(err.contains("orbital"), "{err}");
     }
 
     #[test]
