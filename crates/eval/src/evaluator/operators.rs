@@ -537,6 +537,7 @@ operator_dispatch! {
         "kernel/apply" => K::KernelApplyOp,
         "kernel/step" => K::KernelStepOp,
         "kernel/guards" => K::KernelGuardsOp,
+        "kernel/index" => K::KernelIndexOp,
         "base64/encode" => K::Base64EncodeOp,
         "base64/decode" => K::Base64DecodeOp,
         "base64/valid" => K::Base64ValidOp,

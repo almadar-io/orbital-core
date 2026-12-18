@@ -3195,6 +3195,53 @@ mod kernel_step {
         assert!(failure(&ungranted).contains("kernel/guards: denied"), "{}", failure(&ungranted));
     }
 
+    fn indexed_guest() -> serde_json::Value {
+        let machine = |states: serde_json::Value| json!({ "states": states, "transitions": [] });
+        json!({
+            "name": "Indexed",
+            "typeContractVersion": 1,
+            "orbitals": [
+                {
+                    "name": "A",
+                    "entity": { "name": "Cell", "shared": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "mode", "type": "string", "intrinsic": true }, { "name": "n", "type": "number" }] },
+                    "traits": [
+                        { "name": "T1", "linkedEntity": "Cell", "stateMachine": machine(json!([{ "name": "idle", "isInitial": true }])) },
+                        { "name": "T2", "linkedEntity": "Cell", "stateMachine": machine(json!([{ "name": "a" }, { "name": "b", "isInitial": true }])) }
+                    ]
+                },
+                {
+                    "name": "B",
+                    "entity": { "name": "Plain", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                    "traits": [{ "name": "T3", "linkedEntity": "Plain", "stateMachine": machine(json!([{ "name": "go", "isInitial": true }])) }]
+                }
+            ]
+        })
+    }
+
+    fn indexed(requests: &[serde_json::Value]) -> Arc<RuntimeKernel> {
+        stepping_reading("kernel/index", indexed_guest(), step_grant(), requests, KernelConfig::default())
+    }
+
+    #[test]
+    fn index_answers_orbitals_initial_and_shares_of_a_two_orbital_program() {
+        let got = step(&indexed(&[json!({})]), 0);
+        assert_eq!(got["orbitals"], json!({ "T1": "A", "T2": "A", "T3": "B" }), "{got}");
+        assert_eq!(got["initial"], json!({ "T1": "idle", "T2": "b", "T3": "go" }), "{got}");
+        let shared = json!({ "key": "$shared::Cell", "intrinsic": ["mode"] });
+        assert_eq!(got["shares"], json!({ "T1": shared, "T2": shared }), "{got}");
+    }
+
+    #[test]
+    fn control_index_with_want_answers_only_the_fields_it_names() {
+        let kernel = indexed(&[json!({ "want": ["initial"] }), json!({ "want": ["shares", "orbitals"] }), json!({ "want": ["nope"] })]);
+        let narrow = step(&kernel, 0);
+        assert_eq!(narrow, json!({ "initial": { "T1": "idle", "T2": "b", "T3": "go" } }));
+        assert_eq!(step(&kernel, 1).as_object().map(serde_json::Map::len), Some(2));
+        let outcomes = kernel.program_turn().dispatch("Opener", None, "STEP_2", Value::Null).unwrap();
+        let failure = format!("{:?}", outcomes.iter().find_map(|(_, hop)| hop.failure.clone()));
+        assert!(failure.contains("`want` names `nope`"), "{failure}");
+    }
+
     fn delivery(payload: serde_json::Value) -> serde_json::Value {
         json!({ "trait": "Keyed", "from": "waiting", "delivery": { "at": 0 }, "payload": payload, "entity": {} })
     }

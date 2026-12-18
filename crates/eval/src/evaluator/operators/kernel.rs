@@ -111,6 +111,21 @@ impl StrictOperator for KernelGuardsOp {
     }
 }
 
+/// kernel/index (guest, options?) - the program tables the guest's loader holds: `{ orbitals, initial, shares }`, or
+/// the fields `options.want` names; the grant and guest handle are kernel/step's.
+pub struct KernelIndexOp;
+impl StrictOperator for KernelIndexOp {
+    fn apply(&self, args: &[&Value], ctx: &BindingContext) -> EvalResult {
+        const OP: &str = "kernel/index";
+        require_arity!(args, OP, 1);
+        if args.len() > 2 {
+            return Err(OrbitalError::Eval(EvalError::ArityMismatch { operator: OP.to_string(), expected: 2, actual: args.len() }));
+        }
+        let options = args.get(1).copied().unwrap_or(&Value::Null);
+        ctx.kernel_introspect(OP)?.index(args[0], options).map_err(refuse)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

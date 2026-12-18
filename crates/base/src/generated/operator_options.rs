@@ -67,6 +67,7 @@ pub const READERS: &[ReaderEntry] = &[
     ReaderEntry { operator: BehaviorResolveRequest::OPERATOR, operand: 1, fields: BehaviorResolveRequest::FIELDS, open: true },
     ReaderEntry { operator: BehaviorSourceOptions::OPERATOR, operand: 1, fields: BehaviorSourceOptions::FIELDS, open: true },
     ReaderEntry { operator: KernelGuardsRequest::OPERATOR, operand: 1, fields: KernelGuardsRequest::FIELDS, open: false },
+    ReaderEntry { operator: KernelIndexOptions::OPERATOR, operand: 1, fields: KernelIndexOptions::FIELDS, open: false },
     ReaderEntry { operator: KernelStepRequest::OPERATOR, operand: 1, fields: KernelStepRequest::FIELDS, open: false },
     ReaderEntry { operator: ProgramComposeOptions::OPERATOR, operand: 1, fields: ProgramComposeOptions::FIELDS, open: false },
     ReaderEntry { operator: ProgramDispatchOptions::OPERATOR, operand: 2, fields: ProgramDispatchOptions::FIELDS, open: true },
@@ -355,6 +356,39 @@ impl KernelGuardsRequest {
     /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
     pub fn field_names(&self) -> &'static [&'static str] {
         let Self { r#trait: _, from: _, event: _, payload: _, entity: _, entity_id: _, now: _, entry: _, delivery: _, mount: _, emitter: _, tick: _, facts: _, want: _ } = self;
+        Self::FIELDS
+    }
+}
+
+/// The `options` record of `kernel/index` (operand 2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct KernelIndexOptions {
+    pub want: Option<Vec<String>>,
+}
+
+impl KernelIndexOptions {
+    pub const OPERATOR: &'static str = "kernel/index";
+    pub const FIELDS: &'static [&'static str] = &["want"];
+
+    pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
+        let empty = ValueMap::default();
+        let fields = match value {
+            None | Some(Value::Null) => &empty,
+            Some(value) => value.as_object().ok_or(OptionError::NotRecord { operator: Self::OPERATOR, param: "options" })?,
+        };
+        if let Some(key) = fields.keys().find(|key| !Self::FIELDS.contains(&key.as_str())) {
+            return Err(OptionError::Unknown { operator: Self::OPERATOR, field: key.as_str().to_string() });
+        }
+        let want = match fields.get("want") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_array().and_then(|items| items.iter().map(|item| item.as_str().filter(|word| ["orbitals", "initial", "shares"].contains(word)).map(|word| word.to_string())).collect::<Option<Vec<String>>>()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "want", expected: "a list of \"orbitals\", \"initial\" and \"shares\"" })?),
+        };
+        Ok(Self { want })
+    }
+
+    /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
+    pub fn field_names(&self) -> &'static [&'static str] {
+        let Self { want: _ } = self;
         Self::FIELDS
     }
 }

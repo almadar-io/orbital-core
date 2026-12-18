@@ -318,6 +318,7 @@ operator_kind! {
     KernelApplyOp => KernelApplyOp,
     KernelStepOp => KernelStepOp,
     KernelGuardsOp => KernelGuardsOp,
+    KernelIndexOp => KernelIndexOp,
     ArrayPmapOp => ArrayPmapOp,
     ArrayPreduceOp => ArrayPreduceOp,
     Base64EncodeOp => Base64EncodeOp,

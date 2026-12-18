@@ -102,6 +102,12 @@ pub trait KernelIntrospect: Send + Sync + std::fmt::Debug {
         let _ = (guest, request);
         Err("kernel/guards: no kernel here answers it".to_string())
     }
+    /// `kernel/index`: the program tables the guest's loader already holds (trait to orbital, initial state, shared key),
+    /// narrowed by the options' `want`.
+    fn index(&self, guest: &Value, options: &Value) -> Result<Value, String> {
+        let _ = (guest, options);
+        Err("kernel/index: no kernel here answers it".to_string())
+    }
 }
 
 /// The `prob/*` stream of one evaluation: Mulberry32, the generator `@almadar/evaluator` ran, and the rejection flag

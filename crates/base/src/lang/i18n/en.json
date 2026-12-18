@@ -880,6 +880,7 @@
     "kernel/apply": "kernel/apply",
     "kernel/frame": "kernel/frame",
     "kernel/guards": "kernel/guards",
+    "kernel/index": "kernel/index",
     "kernel/stamp": "kernel/stamp",
     "kernel/step": "kernel/step",
     "kernel/submit": "kernel/submit",

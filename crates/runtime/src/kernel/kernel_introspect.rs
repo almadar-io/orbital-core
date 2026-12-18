@@ -218,6 +218,87 @@ impl KernelIntrospect for StepKernel {
         }
         Ok(narrowed(self.answer_step(guest, request, true)?, Some(GUARDS_ANSWER)))
     }
+
+    fn index(&self, guest: &Value, options: &Value) -> Result<Value, String> {
+        const OP: &str = "kernel/index";
+        let need = OsRequirement::Kernel { kind: KernelKind::Step, operator: None };
+        if !(self.enabled() && self.position(|position| self.grants().allows(position.orbital.as_deref(), &need))) {
+            return Err(format!("{OP}: denied: no `kernel: {{ \"guest\": [step] }}` grant covers it"));
+        }
+        let Value::String(handle) = guest else {
+            return Err(format!("{OP}: guest must be the handle program/open answered"));
+        };
+        let want = index_want(options)?;
+        let kernel = if handle.as_str() == "self" {
+            self.owner
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .ok_or_else(|| format!("{OP}: \"self\" names the kernel the read runs on, and this one is not shared"))?
+        } else {
+            let session = self
+                .guests
+                .upgrade()
+                .and_then(|open| open.read().get(handle.as_str()).cloned())
+                .ok_or_else(|| format!("{OP}: no open guest '{}' (it was never opened or is closed)", handle.as_str()))?;
+            Arc::clone(&session.kernel)
+        };
+        Ok(kernel.program_index(&want))
+    }
+}
+
+/// The fields `kernel/index` answers.
+const INDEX_FIELDS: &[&str] = &["orbitals", "initial", "shares"];
+
+/// The `want` of a `kernel/index` read: the fields asked for, every field when it names none.
+fn index_want(options: &Value) -> Result<Vec<String>, String> {
+    let all = || INDEX_FIELDS.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+    let fields = match options {
+        Value::Null => return Ok(all()),
+        other => other.as_object().ok_or_else(|| "kernel/index: the options are a record { want? }".to_string())?,
+    };
+    if let Some(key) = fields.keys().find(|key| key.as_str() != "want") {
+        return Err(format!("kernel/index: the options name `{}`, which it does not take", key.as_str()));
+    }
+    match fields.get("want") {
+        None | Some(Value::Null) => Ok(all()),
+        Some(want) => {
+            let names = want
+                .as_array()
+                .and_then(|items| items.iter().map(|item| item.as_str().map(str::to_string)).collect::<Option<Vec<String>>>())
+                .ok_or_else(|| "kernel/index: `want` must be a list of text".to_string())?;
+            match names.iter().find(|name| !INDEX_FIELDS.contains(&name.as_str())) {
+                Some(unknown) => Err(format!("kernel/index: `want` names `{unknown}`, which the index does not answer")),
+                None => Ok(names),
+            }
+        }
+    }
+}
+
+impl RuntimeKernel {
+    /// The program tables the loader already holds, as `kernel/index` answers them: trait -> orbital, trait -> initial
+    /// state name ("" when it declares none), and trait -> `$shared::<Entity>` key with the entity's intrinsic fields for
+    /// each trait bound to a `[shared]` entity.
+    pub(super) fn program_index(&self, want: &[String]) -> Value {
+        let program = self.program();
+        let mut orbitals = ValueMap::default();
+        let mut initial = ValueMap::default();
+        let mut shares = ValueMap::default();
+        for (orbital, traits) in self.orbital_trait_names() {
+            for name in traits {
+                orbitals.insert(name.as_str().into(), Value::string(orbital.as_str()));
+                let Some(def) = program.trait_definitions.get(&name) else { continue };
+                let start = def.state_machine.states.iter().find(|state| state.is_initial == Some(true)).map_or("", |state| state.name.as_ref());
+                initial.insert(name.as_str().into(), Value::string(start));
+                let shared = def.linked_entity.as_deref().and_then(|linked| program.entity_definitions.get(linked).filter(|entity| entity.shared).map(|entity| (linked, entity)));
+                if let Some((linked, entity)) = shared {
+                    let intrinsic = crate::entity_access::intrinsic_field_names(entity).into_iter().map(Value::string).collect::<Vec<Value>>();
+                    shares.insert(name.as_str().into(), record([("key", Value::string(format!("$shared::{linked}"))), ("intrinsic", Value::array(intrinsic))]));
+                }
+            }
+        }
+        let mut tables = [("orbitals", Value::object(orbitals)), ("initial", Value::object(initial)), ("shares", Value::object(shares))].into_iter().collect::<Vec<_>>();
+        Value::object(want.iter().filter_map(|name| tables.iter_mut().find(|(field, _)| *field == name.as_str()).map(|(field, value)| ((*field).into(), value.clone()))).collect::<ValueMap>())
+    }
 }
 
 impl StepKernel {
