@@ -707,7 +707,7 @@ fn a_sealed_operator_journals_its_output_only_and_a_replay_answers_without_runni
     let first = first.expect("an exchange");
     assert!(end.pending.is_empty() && end.diverged.is_none());
     assert_eq!(runs.load(Ordering::SeqCst), 1);
-    assert!(matches!(end.journal.as_slice(), [Exchange { request: IoRequest::Sealed { .. }, answer: IoAnswer::Sealed(Ok(_)) }]));
+    assert!(matches!(end.journal.as_slice(), [Exchange { request: IoRequest::Sealed { .. }, answer: IoAnswer::Sealed(Ok(_)), .. }]));
 
     let mut rng = rand_chacha::ChaCha20Rng::from_seed(seed);
     let scalar = p256::FieldBytes::from(p256::NonZeroScalar::random(&mut rng));

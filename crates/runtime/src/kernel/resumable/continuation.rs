@@ -58,6 +58,8 @@ pub enum ResumeError {
         recorded: Box<IoRequest>,
         got: Box<IoRequest>,
     },
+    #[error("the replayed step never asked for {0:?}, answered with its fetch group")]
+    Unclaimed(Box<IoRequest>),
 }
 
 /// A failure of a resumable dispatch.
@@ -226,7 +228,12 @@ pub(crate) fn accept_into(
     } else if let Some(child) = c.children.front_mut() {
         accept_into(child, replies, check)?;
     } else {
-        let answered = accept_replies(&c.pending, replies, check)?;
+        let mut answered = accept_replies(&c.pending, replies, check)?;
+        if answered.len() > 1 {
+            for exchange in answered.iter_mut().filter(|e| !matches!(e.request, IoRequest::CallService { key: Some(_), .. })) {
+                exchange.ahead = true;
+            }
+        }
         c.journal.extend(answered);
     }
     c.pending.clear();

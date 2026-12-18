@@ -80,6 +80,8 @@ impl crate::kernel::Turn<'_> {
                 });
                 continue;
             }
+            let io = self.step_io();
+            io.set_fetch_group(fetch_group(effects, index).map(|start| (effects.as_ptr() as usize, start)));
             let started = self.cost_begin();
             let before = effect_results.len();
             let mut nested = Vec::new();
@@ -154,6 +156,7 @@ impl crate::kernel::Turn<'_> {
                 collector.attribute(trait_name);
             }
         }
+        self.step_io().set_fetch_group(None);
         let mut scopes = std::mem::replace(&mut *self.scratch().render_scopes.write(), outer_scopes);
         if failure.is_some() {
             effect_results.retain(is_thrown_failure);

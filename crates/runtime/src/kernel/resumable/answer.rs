@@ -459,6 +459,51 @@ mod answer_now_tests {
         assert_eq!(evaluated.get(), 3);
     }
 
+    /// A group of two fetches (EXEC-QUEUE-8a): the first reads row 1 and, once it has it, row 1b; the second reads row 2.
+    fn group_step(port: &IoPort) -> (Result<Option<Arc<Value>>, String>, Result<Option<Arc<Value>>, String>) {
+        port.set_fetch_group(Some((1, 0)));
+        let first = port.find("T", "1").and_then(|found| match found {
+            Some(_) => port.find("T", "1b"),
+            None => Ok(None),
+        });
+        let second = port.find("T", "2");
+        port.set_fetch_group(None);
+        (first, second)
+    }
+
+    fn answer_round(journal: &mut Vec<Exchange>, pending: &[IoRequest]) {
+        let ahead = pending.len() > 1;
+        journal.extend(pending.iter().map(|request| Exchange { ahead, ..Exchange::new(request.clone(), answered_row(request)) }));
+    }
+
+    #[test]
+    fn exec_queue_8a_a_group_fetch_asking_again_in_a_later_round_replays_without_diverging() {
+        let port = port();
+        let mut journal = Vec::new();
+        let mut rounds = Vec::new();
+        let found = loop {
+            let (found, end) = port.run_step(journal, group_step);
+            assert!(end.diverged.is_none(), "{:?}", end.diverged);
+            if end.pending.is_empty() {
+                break found;
+            }
+            rounds.push(end.pending.clone());
+            journal = end.journal;
+            answer_round(&mut journal, &end.pending);
+        };
+        assert_eq!(rounds, vec![vec![read("1"), read("2")], vec![read("1b")]]);
+        assert!(matches!(&found, (Ok(Some(_)), Ok(Some(_)))), "{found:?}");
+    }
+
+    #[test]
+    fn control_exec_queue_8a_an_answer_taken_ahead_that_the_replay_never_asks_is_a_divergence() {
+        let port = port();
+        let mut journal = Vec::new();
+        answer_round(&mut journal, &[read("1"), read("2")]);
+        let (_, end) = port.run_step(journal, |port| port.find("T", "1"));
+        assert!(matches!(&end.diverged, Some(ResumeError::Unclaimed(request)) if **request == read("2")), "{:?}", end.diverged);
+    }
+
     #[test]
     fn an_ask_the_driver_cannot_answer_at_once_parks_the_step_after_the_ones_it_answered() {
         let port = port();

@@ -806,6 +806,11 @@ impl IoPort {
         }
     }
 
+    /// Stamp the fetch group of the effect about to run (EXEC-QUEUE-8a); `None` for an effect outside any group.
+    pub(crate) fn set_fetch_group(&self, group: Option<(usize, usize)>) {
+        *self.scratch().fetch_group.lock() = group;
+    }
+
     /// Stamp `site` on the `call-service` made while it is set.
     pub(crate) fn set_call_site(&self, site: Option<CallSite>) {
         let scratch = self.scratch();
@@ -961,7 +966,9 @@ impl IoPort {
         };
         let mut slot = step.ledger();
         let ledger = &mut *slot;
-        if ledger.diverged.is_some() || (ledger.blocked && ledger.claimed.covers(ledger.journal.len())) {
+        let group = *self.scratch().fetch_group.lock();
+        let in_group = ledger.blocked && group.is_some() && ledger.group == group;
+        if ledger.diverged.is_some() || (ledger.blocked && !in_group && ledger.claimed.covers(ledger.journal.len())) {
             return Asked::Withheld;
         }
         let request = request();
@@ -988,9 +995,10 @@ impl IoPort {
                         &recorded.request,
                         IoRequest::CallService { key: Some(recorded_key), .. } if recorded_key == key
                     ),
-                    None => true,
+                    None => !recorded.ahead || recorded.request == request,
                 }
         });
+        let joins = in_group && store_driver.is_none() && is_row_read(&request) && self.local_entity(&request).is_none();
         if let Some(driver) = store_driver.filter(|_| at.is_none() && !ledger.blocked) {
             ledger.store_asks.push(StoreAsk { driver, key: self.next_store_key(), request, ensure: None });
             ledger.blocked = true;
@@ -1047,6 +1055,9 @@ impl IoPort {
             }
             None => {
                 if ledger.pending.is_empty() && !ledger.blocked {
+                    ledger.pending.push(request);
+                    ledger.group = group;
+                } else if joins {
                     ledger.pending.push(request);
                 }
                 ledger.blocked = true;
@@ -1193,4 +1204,9 @@ mod tests {
         assert_eq!(view.host_key("list"), view.host_key_in(None, &run, "list"));
         assert_eq!(view.host_key("list"), host_call_key(None, "Owner", "r1", "list"));
     }
+}
+
+/// A store read a fetch makes, the only ask that joins a fetch group's round.
+fn is_row_read(request: &IoRequest) -> bool {
+    matches!(request, IoRequest::ReadRow { .. } | IoRequest::ListRows { .. } | IoRequest::QueryRows { .. })
 }

@@ -13,6 +13,10 @@ use std::sync::Arc;
 const ENTITIES: [&str; 5] = ["Alpha", "Beta", "Gamma", "Delta", "Omega"];
 
 fn schema() -> OrbitalSchema {
+    schema_with(ENTITIES.iter().map(|e| json!(["fetch", e, {}])).collect())
+}
+
+fn schema_with(fetches: Vec<serde_json::Value>) -> OrbitalSchema {
     let orbital = |name: &str, traits: serde_json::Value| {
         json!({
             "name": format!("{name}Orbital"),
@@ -22,7 +26,6 @@ fn schema() -> OrbitalSchema {
             "traits": traits
         })
     };
-    let fetches: Vec<_> = ENTITIES.iter().map(|e| json!(["fetch", e, {}])).collect();
     let main = json!([{
         "name": "Page", "linkedEntity": "Alpha",
         "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
@@ -35,7 +38,11 @@ fn schema() -> OrbitalSchema {
 
 /// The asks of each host round, in order, for one `OPEN`.
 fn rounds() -> Vec<Vec<String>> {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    rounds_of(schema())
+}
+
+fn rounds_of(schema: OrbitalSchema) -> Vec<Vec<String>> {
+    let server = EmbeddedServer::new(schema).unwrap();
     crate::support::mount_session(&server, "AlphaOrbital", "tab-a");
     let request = EventRequest {
         event: "OPEN".to_string(),
@@ -85,4 +92,24 @@ fn kind(request: &IoRequest) -> String {
 fn p_086_a_step_reading_five_entities_counts_its_host_rounds() {
     let rounds = rounds();
     println!("P086 rounds={} asks={} {rounds:?}", rounds.len(), rounds.iter().map(Vec::len).sum::<usize>());
+}
+
+#[test]
+fn exec_queue_8a_the_independent_fetches_of_one_step_are_asked_in_one_round() {
+    let rounds = rounds();
+    let lists: Vec<String> = ENTITIES.iter().map(|e| format!("list {e}")).collect();
+    assert_eq!(rounds.last(), Some(&lists), "every fetch of the group in one round: {rounds:?}");
+    assert_eq!(rounds.len(), 2, "the entity read, then the group: {rounds:?}");
+}
+
+#[test]
+fn control_exec_queue_8a_a_fetch_reading_what_an_earlier_fetch_set_waits_for_its_answer() {
+    let rounds = rounds_of(schema_with(vec![json!(["fetch", "Beta", {}]), json!(["fetch", "Gamma", { "id": "@entity.label" }])]));
+    assert_eq!(&rounds[rounds.len() - 2..], &[vec!["list Beta".to_string()], vec!["read Gamma".to_string()]], "{rounds:?}");
+}
+
+#[test]
+fn control_exec_queue_8a_an_effect_between_two_fetches_ends_the_group() {
+    let rounds = rounds_of(schema_with(vec![json!(["fetch", "Beta", {}]), json!(["set", "@entity.label", "x"]), json!(["fetch", "Gamma", {}])]));
+    assert_eq!(&rounds[rounds.len() - 2..], &[vec!["list Beta".to_string()], vec!["list Gamma".to_string()]], "{rounds:?}");
 }

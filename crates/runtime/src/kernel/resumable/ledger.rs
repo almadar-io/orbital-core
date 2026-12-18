@@ -7,11 +7,13 @@ use super::*;
 pub(crate) struct Exchange {
     pub(super) request: IoRequest,
     pub(super) answer: IoAnswer,
+    /// Answered in a round of several asks (EXEC-QUEUE-8a): a replayed ask claims it only by an equal request.
+    pub(super) ahead: bool,
 }
 
 impl Exchange {
     pub(crate) fn new(request: IoRequest, answer: IoAnswer) -> Self {
-        Self { request, answer }
+        Self { request, answer, ahead: false }
     }
 }
 
@@ -138,6 +140,8 @@ pub(super) struct StepLedger {
     pub(super) keys: HashSet<String>,
     pub(super) blocked: bool,
     pub(super) diverged: Option<ResumeError>,
+    /// The fetch group of the ask the step blocked on: later asks of that group join its round (EXEC-QUEUE-8a).
+    pub(super) group: Option<(usize, usize)>,
 }
 
 /// The call facts one step stamps on the asks it makes: the call site, how the host settled the last call, the call the host
@@ -151,6 +155,8 @@ pub(crate) struct Scratch {
     /// The trait and row whose transition the step runs, stamped while its effects run: what its keyed asks are scoped
     /// by, whichever thread records or replays it (G-ORBITAL-CORE-319).
     pub(super) owner: Mutex<Option<(String, String)>>,
+    /// The fetch group of the effect running now: its effect list and the index of its first fetch (EXEC-QUEUE-8a).
+    pub(super) fetch_group: Mutex<Option<(usize, usize)>>,
 }
 
 pub(super) struct StepInner {
@@ -193,7 +199,12 @@ impl StepHandle {
 
     /// What the step left behind.
     pub(super) fn finish(&self) -> StepEnd {
-        let l = std::mem::take(&mut *self.ledger());
+        let mut l = std::mem::take(&mut *self.ledger());
+        if l.pending.is_empty() && l.store_asks.is_empty() && l.diverged.is_none() {
+            if let Some(left) = l.journal.iter().enumerate().find(|(i, e)| e.ahead && !l.claimed.has(*i)) {
+                l.diverged = Some(ResumeError::Unclaimed(Box::new(left.1.request.clone())));
+            }
+        }
         StepEnd {
             reads: if l.pending.is_empty() && l.store_asks.is_empty() && l.diverged.is_none() { l.reads } else { l.reads_at_start },
             journal: l.journal,

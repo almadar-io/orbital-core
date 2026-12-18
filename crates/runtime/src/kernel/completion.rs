@@ -21,6 +21,45 @@ pub(super) fn persist_run(effects: &[SExpression], start: usize) -> Result<Vec<E
     Ok(run)
 }
 
+/// The fetch group `effects[index]` runs in (EXEC-QUEUE-8a): the index of the group's first fetch, `None` for an effect
+/// that is not a `fetch`. A fetch joins the group of the fetch before it unless its request reads `@entity` or an entity an
+/// earlier fetch of the group names.
+pub(super) fn fetch_group(effects: &[SExpression], index: usize) -> Option<usize> {
+    if effects[index].operator() != Some("fetch") {
+        return None;
+    }
+    let mut start = index;
+    while start > 0 && effects[start - 1].operator() == Some("fetch") {
+        start -= 1;
+    }
+    let mut group = start;
+    for at in start + 1..=index {
+        let set_earlier = |root: &str| root == "entity" || effects[group..at].iter().any(|fetch| fetch_entity(fetch) == Some(root));
+        if effects[at].as_array().is_some_and(|items| items.iter().skip(2).any(|arg| reads_root(arg, &set_earlier))) {
+            group = at;
+        }
+    }
+    Some(group)
+}
+
+fn fetch_entity(fetch: &SExpression) -> Option<&str> {
+    fetch.as_array()?.get(1)?.as_str()
+}
+
+/// Whether `expr` reads a binding whose root `set` names, in a bare binding or inside a template string.
+fn reads_root(expr: &SExpression, set: &dyn Fn(&str) -> bool) -> bool {
+    match expr {
+        SExpression::String(text) => text.match_indices('@').any(|(at, _)| {
+            let rest = &text[at + 1..];
+            let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
+            end > 0 && set(&rest[..end])
+        }),
+        SExpression::Array(items) => items.iter().any(|item| reads_root(item, set)),
+        SExpression::Object(fields) => fields.values().any(|value| reads_root(value, set)),
+        _ => false,
+    }
+}
+
 /// Whether a failed effect is one the JS executor throws, the failure a response reports as `effect-failed`.
 /// A `set` that cannot evaluate, and a `call-service` or substrate operator with no declared `emit.failure`
 /// route, are; a `persist` refusal (policy, required column) and a `fetch` miss are handled outcomes. A thrown
