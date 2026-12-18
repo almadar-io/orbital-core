@@ -396,6 +396,9 @@ impl ProcessRenders {
                 None => flushed.clone(),
             };
             shared.note(trait_name, &slot, &source, &resolved);
+            if let Some(memo) = self.maps.get(&((trait_name.to_string(), entity_id.to_string()), slot.clone())) {
+                memo.lock().repoint(&source, &resolved);
+            }
             let (row_sets, guest_view) = kept.unwrap_or_else(|| (row_sets_in(&resolved), holds_guest_view(&resolved)));
             slots.push(RenderedSlot {
                 slot,
@@ -1121,6 +1124,54 @@ mod tests {
         assert!(store.stale(|held: &str| Some(held.to_string()), |_| true, |_, _| Some(now.clone()), None, None, |_, c, _| c.clone(), |c, _| c.clone()).is_empty());
     }
 
+    // EXEC-RENDER-9a: an operator call of a slot's source answers what it answered last time while what it reads is the
+    // same; a changed field it reads, an operator that is not pure, a changed locale and an applied lambda value each
+    // run it again.
+    #[test]
+    fn exec_render_9a_a_calls_answer_is_reused_only_while_what_it_reads_is_the_same() {
+        let mut store = RenderStore::default();
+        let memo = store.map_memo("Card", "e", "main");
+        let (messages, catalogs): (Arc<std::collections::HashMap<String, String>>, Arc<std::collections::HashMap<String, Arc<std::collections::HashMap<String, String>>>>) = Default::default();
+        let render = |source: &Value, entity: Value, locale: &str| {
+            let mut under = BindingContext::new();
+            under.set_entity(entity);
+            under.set_i18n(Value::string(locale.to_string()), Arc::clone(&messages), Arc::clone(&catalogs));
+            under.set_map_memo(memo.clone());
+            under.resolve_value_checked(source).unwrap().into_owned()
+        };
+        let reused = || memo.lock().subtrees_reused();
+        let named = |name: &str| val(json!({ "name": name, "rows": [{ "name": "a" }] }));
+
+        let source = val(json!({ "t": ["str/concat", "@entity.name", "!"] }));
+        assert_eq!(render(&source, named("x"), "en"), val(json!({ "t": "x!" })));
+        let before = reused();
+        assert_eq!(render(&source, named("x"), "en"), val(json!({ "t": "x!" })));
+        assert_eq!(reused(), before + 1, "the same field read answers the kept value");
+        assert_eq!(render(&source, named("y"), "en"), val(json!({ "t": "y!" })), "control: a changed field runs the call again");
+        assert_eq!(reused(), before + 1);
+
+        let random = val(json!({ "t": ["time/isPast", "2000-01-01T00:00:00Z"] }));
+        render(&random, named("x"), "en");
+        let before = reused();
+        render(&random, named("x"), "en");
+        assert_eq!(reused(), before, "control: an operator that is not pure is never answered from what was kept");
+
+        let direction = val(json!({ "t": ["i18n/direction"] }));
+        let en = render(&direction, named("x"), "en");
+        let before = reused();
+        assert_eq!(render(&direction, named("x"), "en"), en);
+        assert_eq!(reused(), before + 1, "the same locale answers the kept value");
+        let ar = render(&direction, named("x"), "ar");
+        assert_eq!(reused(), before + 1, "control: a changed locale runs a locale reader again");
+        assert_ne!(ar, en);
+
+        let lambda = val(json!({ "t": ["array/map", "@entity.rows", ["if", true, ["fn", "r", ["str/concat", "@r.name", "?"]], null]] }));
+        assert_eq!(render(&lambda, named("x"), "en"), val(json!({ "t": ["a?"] })));
+        let before = reused();
+        render(&lambda, named("x"), "en");
+        assert_eq!(reused(), before, "control: a call that applied a lambda value is not kept");
+    }
+
     #[test]
     fn a_repaint_computes_only_the_mapped_rows_that_changed_and_a_cleared_slot_keeps_nothing() {
         let rows = |second: Value| {
@@ -1150,8 +1201,11 @@ mod tests {
         assert_eq!(memo.lock().counts(), (1, 3), "the repaint answers row a from the first render and computes only the new row");
 
         let read = || val(json!({ "items": ["array/map", "@entity.rows", ["fn", "r", { "label": ["str/concat", "@r.name", "!"] }]] }));
+        let mut fields = orbital_core_base::value::value_map_with_capacity(1);
+        let a = now.as_object().unwrap().get("rows").unwrap().as_array().unwrap()[0].clone();
+        fields.insert("rows".to_string().into(), Value::array(vec![a, val(json!({ "name": "e" }))]));
         let mut live = flushed.clone();
-        live.set_entity(now.clone());
+        live.set_entity(Value::object(fields));
         let step = |store: &mut RenderStore, source: &Value| {
             let mut under = live.clone();
             under.set_map_memo(store.map_memo("List", "e", "main"));
@@ -1159,13 +1213,15 @@ mod tests {
         };
         let shared = store.share_source_with_previous("List", "e", "main", read());
         let resolved = step(&mut store, &shared);
-        assert_eq!(memo.lock().counts(), (3, 3), "a step reads its source anew: shared with the slot's last source, both rows are answered from what was kept");
+        assert_eq!(memo.lock().counts(), (2, 4), "a step reads its source anew: shared with the slot's last source, the unchanged row is answered from what was kept");
         store.record(&program(), "List", "e", vec![("main".into(), read(), resolved, None)], &live);
         let again = store.share_source_with_previous("List", "e", "main", read());
+        let whole = memo.lock().subtrees_reused();
         step(&mut store, &again);
-        assert_eq!(memo.lock().counts(), (5, 3), "a recorded source keeps the allocations of the one before it, so the next step still finds what was kept");
+        assert_eq!(memo.lock().counts(), (2, 4), "EXEC-RENDER-9a: the map reads the same rows, so the call answers what it answered last time and maps nothing");
+        assert_eq!(memo.lock().subtrees_reused(), whole + 1);
         step(&mut store, &read());
-        assert_eq!(memo.lock().counts(), (5, 5), "control: the source as read, in its own allocations, is another callback and computes both rows");
+        assert_eq!(memo.lock().counts(), (2, 6), "control: the source as read, in its own allocations, is another call and callback and computes both rows");
 
         store.record(&program(), "List", "e", vec![("main".into(), Value::Null, Value::Null, None)], &flushed);
         assert_eq!(store.map_memo("List", "e", "main").lock().counts(), (0, 0), "a cleared slot starts with nothing kept");

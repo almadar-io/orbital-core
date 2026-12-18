@@ -12,9 +12,8 @@ impl RuntimeKernel {
     /// written once (`$def`). Decoded, the body is the plain answer exactly.
     pub fn framed_answer(
         &self,
-        response: &EventResponse,
+        mut head: EventResponse,
     ) -> Result<(EventResponse, Vec<u8>), String> {
-        let mut head = response.clone();
         let mut blobs = Vec::new();
         let definitions = self.program().trait_definitions.clone();
         for emitted in &mut head.emitted_events {

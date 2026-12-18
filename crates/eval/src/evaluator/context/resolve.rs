@@ -470,10 +470,22 @@ impl BindingContext {
                     if super::operators::get_operator(op).is_some() {
                         // An operator-headed array is a call: its failure is a fault the checked
                         // resolution reports (G-ORBITAL-CORE-033); the unchecked one keeps the value.
-                        let call = self
-                            .call_expression(arr, value)
-                            .map_err(OrbitalError::Eval)
-                            .and_then(|sexpr| super::operators::eval_expr(&sexpr, self));
+                        let call = self.call_expression(arr, value).map_err(OrbitalError::Eval).and_then(|sexpr| {
+                            // EXEC-RENDER-9a: a call of the slot's source answers what it answered last time while
+                            // what it reads is the same.
+                            let Some(memo) = self.map_memo() else {
+                                return super::operators::eval_expr(&sexpr, self);
+                            };
+                            match crate::evaluator::map_memo::KeptCall::open(memo, arr, &sexpr, self) {
+                                crate::evaluator::map_memo::KeptCall::Answered(result) => Ok(result),
+                                crate::evaluator::map_memo::KeptCall::Unkept => super::operators::eval_expr(&sexpr, self),
+                                crate::evaluator::map_memo::KeptCall::Run(run) => {
+                                    let result = super::operators::eval_expr(&sexpr, self);
+                                    run.keep(memo, result.as_ref().ok());
+                                    result
+                                }
+                            }
+                        });
                         match call {
                             Ok(result) => return Cow::Owned(result),
                             Err(OrbitalError::Eval(fault)) => {

@@ -1,5 +1,5 @@
 // A render that maps over a list computes only the elements that changed since its last render and answers the
-// rest from what the slot kept (EXEC-RENDER-9). Every case checks the result against the same render with nothing kept.
+// rest from what the slot kept (EXEC-RENDER-9); a call whose reads are all the same answers whole (EXEC-RENDER-9a). Every case checks the result against the same render with nothing kept.
 
 use orbital_core_base::value::{value_map_with_capacity, Value};
 use orbital_core_eval::evaluator::context::BindingContextBuilder;
@@ -73,7 +73,7 @@ fn a_render_computes_only_the_mapped_elements_that_changed() {
     assert_eq!(out["rows"][1]["label"], json!("b!"));
     assert_eq!((reused, computed), (0, 3), "control: a first render computes every element");
     let (_, reused, computed) = slot.render(&first);
-    assert_eq!((reused, computed), (3, 0), "nothing changed: every element is the one kept");
+    assert_eq!((reused, computed), (0, 0), "nothing changed: the whole call answers what it answered last time (EXEC-RENDER-9a)");
     let (out, reused, computed) = slot.render(&entity(vec![a.clone(), row("b2", 20), c.clone()], 10, 0));
     assert_eq!((reused, computed), (2, 1), "one element is new: only it is computed");
     assert_eq!(out["rows"][1]["label"], json!("b2!"));
@@ -93,7 +93,7 @@ fn a_binding_the_callback_reads_changes_every_element_and_one_it_does_not_read_c
     assert_eq!((reused, computed), (0, 2), "`@entity.bias` is read by the callback: nothing kept answers for it");
     assert_eq!(out["rows"][0]["sum"], json!(12));
     let (_, reused, computed) = slot.render(&entity(items.clone(), 11, 5));
-    assert_eq!((reused, computed), (2, 0), "control: `@entity.other` is not read, so its change costs nothing");
+    assert_eq!((reused, computed), (0, 0), "control: `@entity.other` is not read, so its change costs nothing: the whole call is answered (EXEC-RENDER-9a)");
 }
 
 #[test]
@@ -105,7 +105,7 @@ fn a_callback_that_names_the_index_is_kept_by_place() {
     assert_eq!((reused, computed), (0, 2), "an element at another place is computed");
     assert_eq!(out["rows"][0], json!({ "at": 0, "name": "b" }));
     let (_, reused, computed) = slot.render(&entity(vec![b.clone(), a.clone()], 0, 0));
-    assert_eq!((reused, computed), (2, 0), "control: at the same places they are kept");
+    assert_eq!((reused, computed), (0, 0), "control: at the same places nothing changed, so the whole call is answered (EXEC-RENDER-9a)");
 }
 
 #[test]
@@ -121,7 +121,7 @@ fn a_callback_with_an_operator_that_is_not_pure_is_computed_every_render() {
     }
     let slot = Slot::of(value(json!({ "rows": ["array/len", ["array/map", "@entity.items", ["fn", "it", { "v": ["math/max", 1, "@it.n"] }]]] })));
     slot.render(&items);
-    assert_eq!(slot.render(&items).1, 2, "control: the same shape with a pure operator is kept");
+    assert_eq!(slot.render(&items), (json!({ "rows": 2 }), 0, 0), "control: the same shape with a pure operator is kept, as a whole call (EXEC-RENDER-9a)");
 }
 
 #[test]
@@ -161,7 +161,7 @@ fn a_translated_callback_is_kept_under_one_locale_and_computed_under_another() {
     assert_eq!(out["rows"][0]["said"], json!("Hello"));
     assert_eq!((reused, computed), (0, 2));
     let (_, reused, computed) = again(&slot);
-    assert_eq!((reused, computed), (2, 0), "control: the same locale and catalog keep the translated rows");
+    assert_eq!((reused, computed), (0, 0), "control: the same locale and catalog keep the translated call whole (EXEC-RENDER-9a)");
     let (out, reused, computed) = slot.render_in(under("sl", catalog("Živjo", "Adijo")));
     assert_eq!((reused, computed), (0, 2), "another locale: nothing kept answers");
     assert_eq!(out["rows"][0]["said"], json!("Živjo"));
@@ -213,12 +213,12 @@ fn a_predicate_is_kept_per_element_and_one_that_stops_early_computes_no_further(
     assert_eq!(out["row"]["name"], json!("b"));
     assert_eq!((reused, computed), (0, 2), "find stops at the first element it accepts, as it does with nothing kept");
     let (_, reused, computed) = found.render(&items);
-    assert_eq!((reused, computed), (2, 0));
+    assert_eq!((reused, computed), (0, 0), "the same elements: the whole call is answered (EXEC-RENDER-9a)");
 
     let any = Slot::of(value(json!({ "some": ["array/some", "@entity.items", big.clone()], "every": ["array/every", "@entity.items", big] })));
     let (out, _, computed) = any.render(&items);
     assert_eq!(out, json!({ "some": true, "every": false }));
     assert_eq!(computed, 3, "some stops at b and every stops at a");
     let (_, reused, computed) = any.render(&items);
-    assert_eq!((reused, computed), (3, 0));
+    assert_eq!((reused, computed), (0, 0), "the same elements: both calls are answered whole (EXEC-RENDER-9a)");
 }

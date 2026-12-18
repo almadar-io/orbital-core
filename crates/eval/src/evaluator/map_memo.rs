@@ -28,6 +28,31 @@ pub struct MapMemo {
     opaque: u64,
     reused: usize,
     computed: usize,
+    /// What each operator call of a source answered last time (EXEC-RENDER-9a), by its allocation: read from the source
+    /// and what the call reads alone, so every instance rendering that source shares one table ([`Self::share_calls`]).
+    subtrees: Arc<Mutex<HashMap<usize, Subtree>>>,
+    subtrees_reused: usize,
+    /// The map sites each running call has opened so far, innermost last.
+    collecting: Vec<Vec<SiteKey>>,
+}
+
+/// One operator call of a slot's source and what it answered when it last ran.
+#[derive(Debug)]
+struct Subtree {
+    /// Held so the allocation the call is keyed by stays this one.
+    _source: Shared<Vec<Value>>,
+    /// `None` when the call reads an operator the table does not declare `pure` or `readsLocale`: never kept.
+    reads: Option<Arc<Reads>>,
+    kept: Option<KeptSubtree>,
+    /// The map sites its last run opened: answered whole, the call keeps what they kept alive.
+    sites: Vec<SiteKey>,
+}
+
+#[derive(Debug)]
+struct KeptSubtree {
+    seen: Vec<Option<Value>>,
+    locale: Option<LocaleStamp>,
+    result: Value,
 }
 
 /// A callback body's allocation and the parameters it is read under.
@@ -75,6 +100,12 @@ impl MapMemo {
         let render = self.render;
         self.calls.lock().retain(|_, call| Shared::is_shared(&call._source));
         self.sites.retain(|_, site| site.render + 1 >= render);
+        self.subtrees.lock().retain(|_, subtree| Shared::is_shared(&subtree._source));
+    }
+
+    /// How many operator calls of the slot's source were answered from what they answered last time.
+    pub fn subtrees_reused(&self) -> usize {
+        self.subtrees_reused
     }
 
     /// How many mapped elements were answered from what was kept, and how many were computed.
@@ -97,10 +128,145 @@ impl MapMemo {
     /// its calls were read into once.
     pub fn share_calls(&mut self, other: &MapMemo) {
         self.calls = Arc::clone(&other.calls);
+        self.subtrees = Arc::clone(&other.subtrees);
     }
 
     pub(crate) fn applied_a_lambda_value(&mut self) {
         self.opaque += 1;
+    }
+
+    /// Hold each kept call answer as the allocation the slot's recorded render holds at that call's place in
+    /// `source`, so the memo keeps no copy of what the slot shares with another render.
+    pub fn repoint(&mut self, source: &Value, resolved: &Value) {
+        if self.subtrees.lock().is_empty() {
+            return;
+        }
+        match source {
+            Value::Array(items) => {
+                if let Some(Value::String(op)) = items.first() {
+                    if op.as_str() != "fn" && get_operator(op).is_some() {
+                        if let Some(kept) = self.subtrees.lock().get_mut(&(Shared::as_ptr(items) as usize)).and_then(|subtree| subtree.kept.as_mut()) {
+                            if kept.result.equals_sharing(resolved) {
+                                kept.result = resolved.clone();
+                            }
+                        }
+                        return;
+                    }
+                }
+                if let Value::Array(held) = resolved {
+                    for (item, held) in items.iter().zip(held.iter()) {
+                        self.repoint(item, held);
+                    }
+                }
+            }
+            Value::Object(fields) => {
+                if let Value::Object(held) = resolved {
+                    for (key, value) in fields.iter() {
+                        if let Some(held) = held.get(key) {
+                            self.repoint(value, held);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// An operator call of a slot's source, answered from what it answered last time when what it reads is the same
+/// (EXEC-RENDER-9a); otherwise the caller runs it and hands its answer to [`CallToRun::keep`].
+pub(crate) enum KeptCall {
+    /// The call reads an operator that is not `pure` or `readsLocale`, or a linear local: run it, keep nothing.
+    Unkept,
+    Answered(Value),
+    Run(CallToRun),
+}
+
+/// What a call that has to run reads now, to keep its answer under.
+pub(crate) struct CallToRun {
+    source: Shared<Vec<Value>>,
+    seen: Vec<Option<Value>>,
+    locale: Option<LocaleStamp>,
+    opaque: u64,
+}
+
+impl KeptCall {
+    pub(crate) fn open(memo: &SharedMapMemo, source: &Shared<Vec<Value>>, expression: &SExpression, ctx: &BindingContext) -> Self {
+        if ctx.holds_linear_local() {
+            return Self::Unkept;
+        }
+        let at = Shared::as_ptr(source) as usize;
+        let read = {
+            let subtrees = Arc::clone(&memo.lock().subtrees);
+            let mut subtrees = subtrees.lock();
+            let subtree = subtrees.entry(at).or_insert_with(|| Subtree {
+                _source: source.clone(),
+                reads: reads(&[], expression).map(Arc::new),
+                kept: None,
+                sites: Vec::new(),
+            });
+            match &subtree.reads {
+                Some(read) => Arc::clone(read),
+                None => return Self::Unkept,
+            }
+        };
+        let seen: Vec<Option<Value>> = read.tokens.iter().map(|token| ctx.resolve_binding(token)).collect();
+        let locale = read.locale.then(|| ctx.locale_stamp());
+        let mut held = memo.lock();
+        let opaque = held.opaque;
+        let subtrees = Arc::clone(&held.subtrees);
+        let subtrees = subtrees.lock();
+        let answered = subtrees.get(&at).and_then(|subtree| subtree.kept.as_ref()).filter(|kept| {
+            kept.locale == locale
+                && kept.seen.len() == seen.len()
+                && kept.seen.iter().zip(&seen).all(|(was, now)| match (was, now) {
+                    (Some(was), Some(now)) => was.equals_sharing(now),
+                    (None, None) => true,
+                    _ => false,
+                })
+        });
+        if let Some(kept) = answered {
+            let result = kept.result.clone();
+            held.subtrees_reused += 1;
+            let render = held.render;
+            let sites = subtrees.get(&at).map(|subtree| subtree.sites.clone()).unwrap_or_default();
+            drop(subtrees);
+            for key in &sites {
+                if let Some(site) = held.sites.get_mut(key) {
+                    site.render = render;
+                    for kept in site.kept.values_mut() {
+                        kept.render = render;
+                    }
+                }
+            }
+            return Self::Answered(result);
+        }
+        drop(subtrees);
+        held.collecting.push(Vec::new());
+        Self::Run(CallToRun { source: source.clone(), seen, locale, opaque })
+    }
+}
+
+impl CallToRun {
+    /// The call has run: keep its answer, unless it failed or a lambda value was applied while it ran.
+    pub(crate) fn keep(self, memo: &SharedMapMemo, result: Option<&Value>) {
+        let mut memo = memo.lock();
+        let sites = memo.collecting.pop().unwrap_or_default();
+        if let Some(outer) = memo.collecting.last_mut() {
+            for key in &sites {
+                if !outer.contains(key) {
+                    outer.push(key.clone());
+                }
+            }
+        }
+        let Some(result) = result.filter(|_| memo.opaque == self.opaque) else { return };
+        let subtrees = Arc::clone(&memo.subtrees);
+        drop(memo);
+        let mut subtrees = subtrees.lock();
+        if let Some(subtree) = subtrees.get_mut(&(Shared::as_ptr(&self.source) as usize)) {
+            subtree.kept = Some(KeptSubtree { seen: self.seen, locale: self.locale, result: result.clone() });
+            subtree.sites = sites;
+        }
     }
 }
 
@@ -201,6 +367,11 @@ impl<'a> Kept<'a> {
         let seen: Vec<Option<Value>> = read.tokens.iter().map(|token| ctx.resolve_binding(token)).collect();
         let locale = read.locale.then(|| ctx.locale_stamp());
         let mut held = memo.lock();
+        if let Some(running) = held.collecting.last_mut() {
+            if !running.contains(&key) {
+                running.push(key.clone());
+            }
+        }
         let render = held.render;
         let site = held.sites.get_mut(&key)?;
         let same = site.seen.len() == seen.len()

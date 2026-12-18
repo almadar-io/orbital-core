@@ -68,7 +68,7 @@ fn decoded(body: &[u8]) -> (Json, usize) {
 fn an_sexpr_typed_emit_payload_value_rides_as_a_blob() {
     let server = server();
     let response = go(&server);
-    let body = server.kernel().framed_answer(&response).unwrap().1;
+    let body = server.kernel().framed_answer(response.clone()).unwrap().1;
     let (head, blobs) = unframe(&body).unwrap();
     let head: Json = orbital_core_base::json_value::program_from_json(head).unwrap();
     let client = head["emittedEvents"]
@@ -108,7 +108,7 @@ fn a_part_the_program_holds_twice_rides_once_and_decodes_to_the_plain_answer() {
         .unwrap();
     program.insert("program".to_owned().into(), Value::array(vec![style.clone(), Value::array(vec![style])]));
     let plain: Json = serde_json::from_str(&js_json_string(&response)).unwrap();
-    let body = server.kernel().framed_answer(&response).unwrap().1;
+    let body = server.kernel().framed_answer(response.clone()).unwrap().1;
     let (_, blobs) = unframe(&body).unwrap();
     assert_eq!(String::from_utf8_lossy(blobs[0]).matches("#0d0f1e").count(), 1, "the part is written once");
     let (decoded, _) = decoded(&body);
@@ -120,7 +120,7 @@ fn a_framed_answer_decodes_to_the_plain_answer() {
     let server = server();
     let response = go(&server);
     let plain: Json = serde_json::from_str(&js_json_string(&response)).unwrap();
-    let (decoded, blobs) = decoded(&server.kernel().framed_answer(&response).unwrap().1);
+    let (decoded, blobs) = decoded(&server.kernel().framed_answer(response.clone()).unwrap().1);
     assert_eq!(blobs, 1);
     assert_eq!(decoded, plain);
 }
@@ -131,7 +131,7 @@ fn control_an_answer_with_no_sexpr_typed_value_is_framed_with_no_blobs() {
     let mut response = go(&server);
     response.emitted_events.retain(|e| e.event == "NOTE");
     let plain: Json = serde_json::from_str(&js_json_string(&response)).unwrap();
-    let (decoded, blobs) = decoded(&server.kernel().framed_answer(&response).unwrap().1);
+    let (decoded, blobs) = decoded(&server.kernel().framed_answer(response.clone()).unwrap().1);
     assert_eq!(blobs, 0);
     assert_eq!(decoded, plain);
 }
@@ -157,7 +157,7 @@ fn a_record_the_head_holds_many_times_is_written_once_and_decodes_to_the_plain_a
     header.insert("header".to_owned().into(), Value::array(vec![program.clone(); 400]));
     let plain_text = js_json_string(&response);
     let plain: Json = serde_json::from_str(&plain_text).unwrap();
-    let body = server.kernel().framed_answer(&response).unwrap().1;
+    let body = server.kernel().framed_answer(response.clone()).unwrap().1;
     assert!(body.len() * 50 < plain_text.len(), "the head writes the record once: {} bytes against {} plain", body.len(), plain_text.len());
     assert_eq!(decoded(&body).0, plain);
 }
@@ -166,7 +166,26 @@ fn a_record_the_head_holds_many_times_is_written_once_and_decodes_to_the_plain_a
 fn control_a_head_that_repeats_nothing_has_no_definition() {
     let server = server();
     let response = go(&server);
-    let body = server.kernel().framed_answer(&response).unwrap().1;
+    let body = server.kernel().framed_answer(response.clone()).unwrap().1;
     let (head, _) = unframe(&body).unwrap();
     assert!(!String::from_utf8_lossy(head).contains("$def"), "{}", String::from_utf8_lossy(head));
+}
+
+#[test]
+fn the_returned_head_is_the_head_the_body_carries_and_the_answer_is_byte_identical_each_time() {
+    let server = server();
+    let response = go(&server);
+    let (head, body) = server.kernel().framed_answer(response.clone()).unwrap();
+    let (written, _) = unframe(&body).unwrap();
+    assert_eq!(written, orbital_core_base::json_value::js_json_bytes_with_repeats(&head).as_slice());
+    assert_eq!(server.kernel().framed_answer(response).unwrap().1, body);
+}
+
+#[test]
+fn control_a_different_answer_frames_different_bytes() {
+    let server = server();
+    let response = go(&server);
+    let mut other = response.clone();
+    other.emitted_events.retain(|e| e.event == "NOTE");
+    assert_ne!(server.kernel().framed_answer(other).unwrap().1, server.kernel().framed_answer(response).unwrap().1);
 }
