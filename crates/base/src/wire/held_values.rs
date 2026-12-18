@@ -93,6 +93,14 @@ impl HeldValues {
         self.sweep();
     }
 
+    /// Holds `id` at `at`. A dead value an unswept entry still names at that address is freed now, so its id is
+    /// reported even though the sweep has not run.
+    fn hold(&mut self, at: usize, id: u64, weak: HeldWeak) {
+        if let Some((gone, _)) = self.sent.insert(at, (id, weak)).filter(|(gone, w)| *gone != id && !w.alive()) {
+            self.released.push(gone);
+        }
+    }
+
     fn sweep(&mut self) {
         #[cfg(test)]
         {
@@ -294,7 +302,7 @@ pub fn to_js_readable_json_held<T: serde::Serialize + ?Sized>(
     match &written {
         Ok(_) => {
             for (at, id, weak) in scope.pending.drain(..) {
-                scope.held.sent.insert(at, (id, weak));
+                scope.held.hold(at, id, weak);
             }
         }
         Err(_) => scope.held.next = next,
@@ -755,6 +763,21 @@ mod tests {
         }
         assert_eq!(held.held(), 100);
         assert!(held.sweeps <= 4, "swept {} times", held.sweeps);
+    }
+
+    #[test]
+    fn a_dead_value_displaced_from_its_address_is_reported_freed_before_any_sweep() {
+        let mut held = HeldValues::new();
+        let gone = Shared::new(String::from("gone"));
+        let at = Shared::as_ptr(&gone) as usize;
+        held.hold(at, 7, HeldWeak::Text(Shared::downgrade(&gone).unwrap()));
+        drop(gone);
+        let next = Shared::new(String::from("next"));
+        held.hold(at, 8, HeldWeak::Text(Shared::downgrade(&next).unwrap()));
+        assert_eq!(held.take_released(), vec![7], "the displaced dead id is freed");
+        held.hold(at, 8, HeldWeak::Text(Shared::downgrade(&next).unwrap()));
+        assert!(held.take_released().is_empty(), "control: re-holding a live value frees nothing");
+        assert_eq!(held.held(), 1);
     }
 
     #[test]
