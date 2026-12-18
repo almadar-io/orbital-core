@@ -1561,24 +1561,38 @@ pub const BY_ALLOCATION_DEAD_SLACK: usize = 64;
 /// and always matches. Entries whose allocation is gone are swept once more than [`BY_ALLOCATION_DEAD_SLACK`] of them
 /// can have built up past the live ones (G-CROSS-1219: a strong or doubling memo kept every per-request list per thread).
 pub struct ByAllocation<T: 'static, V> {
-    entries: std::collections::HashMap<usize, (Option<std::sync::Weak<T>>, V)>,
+    entries: std::collections::HashMap<usize, (Option<std::sync::Weak<T>>, V), std::hash::BuildHasherDefault<WordHasher>>,
     live_at_sweep: usize,
+}
+
+/// Hashes a small integer key (an address, a discriminant) without a keyed hash: tables read on every evaluated call
+/// spent most of a lookup hashing one word.
+#[derive(Default)]
+pub struct WordHasher(u64);
+
+impl std::hash::Hasher for WordHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 = self.0.wrapping_mul(0x100_0000_01b3).wrapping_add(u64::from(*byte) + 1);
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
 }
 
 impl<T: 'static, V> Default for ByAllocation<T, V> {
     fn default() -> Self {
-        Self { entries: std::collections::HashMap::new(), live_at_sweep: 0 }
+        Self { entries: std::collections::HashMap::default(), live_at_sweep: 0 }
     }
 }
 
 impl<T: 'static, V> ByAllocation<T, V> {
-    /// The entry for the allocation `handle` names, while that allocation is the one it was made for.
+    /// The entry for the allocation `handle` names. An entry's `Weak` keeps its allocation's memory reserved until the
+    /// entry is swept, so no other allocation can sit at its address: an address match is the same allocation.
     pub fn get(&self, handle: &Shared<T>) -> Option<&V> {
-        let at = Shared::as_ptr(handle) as usize;
-        self.entries.get(&at).and_then(|(held, value)| match held {
-            Some(weak) => weak.upgrade().is_some_and(|live| std::ptr::eq(Arc::as_ptr(&live), Shared::as_ptr(handle))).then_some(value),
-            None => Some(value),
-        })
+        self.entries.get(&(Shared::as_ptr(handle) as usize)).map(|(_, value)| value)
     }
 
     pub fn insert(&mut self, handle: &Shared<T>, value: V) {

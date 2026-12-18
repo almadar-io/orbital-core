@@ -22,30 +22,12 @@ use orbital_core_base::signature::Signature;
 use orbital_core_base::value::Value;
 use std::collections::BTreeMap;
 
-/// Hashes an operator's discriminant to itself: the table is read on every operator call, and a keyed hash of one
-/// small integer is most of what a lookup cost.
-#[derive(Default)]
-struct DiscriminantHasher(u64);
-
-impl std::hash::Hasher for DiscriminantHasher {
-    fn write(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.0 = self
-                .0
-                .wrapping_mul(0x100_0000_01b3)
-                .wrapping_add(u64::from(*byte) + 1);
-        }
-    }
-
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
+use orbital_core_base::value::WordHasher;
 
 type SignatureTable = HashMap<
     Discriminant<OperatorKind>,
     Signature<'static>,
-    std::hash::BuildHasherDefault<DiscriminantHasher>,
+    std::hash::BuildHasherDefault<WordHasher>,
 >;
 
 /// The signatures of the operators the evaluator dispatches, by operator.
@@ -100,7 +82,7 @@ orbital_core_base::kernel_local! {
     static DECLARED: RefCell<HashMap<String, std::rc::Rc<DeclaredShape>>> = RefCell::new(HashMap::new());
     /// The shapes by the address of the shared text they were read from, which each entry keeps alive so the address
     /// is never reused: a program's declared-shape text is one allocation read on every call, and hashing it whole was the cost.
-    static DECLARED_AT: RefCell<HashMap<usize, (orbital_core_base::value::Shared<String>, std::rc::Rc<DeclaredShape>), std::hash::BuildHasherDefault<DiscriminantHasher>>> = RefCell::new(HashMap::default());
+    static DECLARED_AT: RefCell<HashMap<usize, (orbital_core_base::value::Shared<String>, std::rc::Rc<DeclaredShape>), std::hash::BuildHasherDefault<WordHasher>>> = RefCell::new(HashMap::default());
 }
 
 /// The declared shape a `let` binding or a `json/parse` shape records as JSON text: a bare `OirType`, or the type with

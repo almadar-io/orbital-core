@@ -7,7 +7,7 @@ use orbital_core_base::value::{value_map_with_capacity, ByAllocation, Shared, Va
 use std::cell::RefCell;
 
 std::thread_local! {
-    static LISTS: RefCell<ByAllocation<Vec<SExpression>, Value>> = RefCell::new(ByAllocation::default());
+    static LISTS: RefCell<ByAllocation<Vec<SExpression>, Option<Value>>> = RefCell::new(ByAllocation::default());
 }
 
 /// The value of the list `items` when nothing in it reads a binding or calls an operator other than `list`; `None`
@@ -17,11 +17,11 @@ pub(crate) fn shared(items: &Shared<Vec<SExpression>>) -> Option<Value> {
         return None;
     }
     if let Some(kept) = LISTS.with(|lists| lists.borrow().get(items).cloned()) {
-        return Some(kept);
+        return kept;
     }
-    let value = list_value(items)?;
+    let value = list_value(items);
     LISTS.with(|lists| lists.borrow_mut().insert(items, value.clone()));
-    Some(value)
+    value
 }
 
 /// Whether the list's head leaves it a literal: `list`, or a head the evaluator reads as data (not a string, or a
@@ -89,6 +89,17 @@ mod tests {
     }
 
     // G-CROSS-1219: lists built per request and dropped after it are kept only up to the memo's slack past the live ones.
+    #[test]
+    fn a_list_that_reads_a_binding_is_scanned_once() {
+        let items = match orbital_core_base::json_value::from_json_value(&serde_json::json!(["list", { "n": 1 }, "@x"])).expect("a list") {
+            SExpression::Array(items) => items,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(shared(&items), None);
+        assert_eq!(LISTS.with(|lists| lists.borrow().get(&items).cloned()), Some(None), "the verdict is kept with the list");
+        assert_eq!(shared(&items), None, "control: it still answers no value");
+    }
+
     #[test]
     fn g_cross_1219_dropped_lists_are_held_only_up_to_a_slack_past_the_live_ones() {
         let live: Vec<_> = (0..2000).map(literal).collect();
