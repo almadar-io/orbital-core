@@ -1390,16 +1390,23 @@ fn each_in_parallel(items: Vec<Value>, callback: &Callback, ctx: &BindingContext
 /// How a fold binds its accumulator: moved on its one read, its fields moved on their last reads, or copied.
 #[derive(Clone)]
 enum AccBinding {
-    Once,
+    /// Read this many times on its longest path; the last read moves it.
+    Counted(usize),
     Moves(Vec<(String, usize)>),
     Copied,
 }
 
 fn acc_binding(body: &SExpression, acc: &str) -> AccBinding {
     if read_once(body, acc) {
-        AccBinding::Once
-    } else {
-        field_moves(body, acc).map_or(AccBinding::Copied, AccBinding::Moves)
+        return AccBinding::Counted(1);
+    }
+    let Some(reads) = acc_reads(body, acc) else {
+        return AccBinding::Copied;
+    };
+    match field_moves_of(&reads) {
+        Some(moves) => AccBinding::Moves(moves),
+        None if reads.counts.is_empty() && reads.reads > 1 => AccBinding::Counted(reads.reads),
+        None => AccBinding::Copied,
     }
 }
 
@@ -1410,6 +1417,8 @@ struct AccReads {
     last_exact: std::collections::BTreeMap<String, bool>,
     dead: std::collections::BTreeSet<String>,
     whole: bool,
+    /// Every read of the accumulator, whole or a field, on the path that reads it most.
+    reads: usize,
 }
 
 impl AccReads {
@@ -1417,11 +1426,12 @@ impl AccReads {
         let mut reads = AccReads::default();
         reads.counts.insert(field.clone(), 1);
         reads.last_exact.insert(field, exact);
+        reads.reads = 1;
         reads
     }
 
     fn whole() -> Self {
-        AccReads { whole: true, ..AccReads::default() }
+        AccReads { whole: true, reads: 1, ..AccReads::default() }
     }
 
     fn then(&mut self, next: AccReads) {
@@ -1442,6 +1452,7 @@ impl AccReads {
             }
         }
         self.whole |= next.whole;
+        self.reads += next.reads;
     }
 
     /// Exactly one of `branches` runs. The counter of a field counts the longest path's reads: that path moves it on
@@ -1460,6 +1471,7 @@ impl AccReads {
             }
         }
         merged.whole = branches.iter().any(|b| b.whole);
+        merged.reads = branches.iter().map(|b| b.reads).max().unwrap_or(0);
         merged
     }
 }
@@ -1469,6 +1481,27 @@ impl AccReads {
 /// read of `name`. The two branches of an `if` are separate paths. `None` when the body binds `name` itself or reads it
 /// inside a nested lambda or another lazy operand (either may run again, or later).
 fn field_moves(body: &SExpression, name: &str) -> Option<Vec<(String, usize)>> {
+    field_moves_of(&acc_reads(body, name)?)
+}
+
+/// [`field_moves`] of a body's reads already walked.
+fn field_moves_of(reads: &AccReads) -> Option<Vec<(String, usize)>> {
+    let moves: Vec<(String, usize)> = reads
+        .counts
+        .iter()
+        .filter(|(field, count)| {
+            **count > 0
+                && !reads.dead.contains(*field)
+                && reads.last_exact.get(*field).copied().unwrap_or(false)
+        })
+        .map(|(field, count)| (field.clone(), *count))
+        .collect();
+    (!moves.is_empty()).then_some(moves)
+}
+
+/// What `body` reads of `name` along its paths; `None` when it binds `name` itself or reads it inside a nested lambda
+/// or another lazy operand.
+fn acc_reads(body: &SExpression, name: &str) -> Option<AccReads> {
     fn walk(node: &SExpression, name: &str, token: &str, deferred: bool) -> Option<AccReads> {
         match node {
             SExpression::String(text) => {
@@ -1526,26 +1559,15 @@ fn field_moves(body: &SExpression, name: &str) -> Option<Vec<(String, usize)>> {
         }
     }
     let token = format!("@{name}");
-    let reads = walk(body, name, &token, false)?;
-    let moves: Vec<(String, usize)> = reads
-        .counts
-        .iter()
-        .filter(|(field, count)| {
-            **count > 0
-                && !reads.dead.contains(*field)
-                && reads.last_exact.get(*field).copied().unwrap_or(false)
-        })
-        .map(|(field, count)| (field.clone(), *count))
-        .collect();
-    (!moves.is_empty()).then_some(moves)
+    walk(body, name, &token, false)
 }
 
 /// [`fold_step`] in a context the fold keeps across its steps: only the accumulator and element bindings change per step.
 fn fold_step_in(child: &mut BindingContext, params: &[String], body: &SExpression, binding: &AccBinding, acc: Value, item: Value) -> EvalResult {
     if let Some(name) = params.first() {
         match binding {
-            AccBinding::Once => child.rebind_linear(name, acc, None),
-            AccBinding::Moves(moves) => child.rebind_linear(name, acc, Some(moves)),
+            AccBinding::Counted(reads) => child.rebind_linear(name, acc, None, *reads),
+            AccBinding::Moves(moves) => child.rebind_linear(name, acc, Some(moves), 0),
             AccBinding::Copied => {
                 child.set_local_again(name, acc);
             }
@@ -1561,8 +1583,8 @@ fn fold_step(params: &[String], body: &SExpression, binding: &AccBinding, acc: V
     let mut child = ctx.child();
     if let Some(name) = params.first() {
         match binding {
-            AccBinding::Once => {
-                child.set_linear_local(name, acc);
+            AccBinding::Counted(reads) => {
+                child.set_counted_local(name, acc, *reads);
             }
             AccBinding::Moves(moves) => {
                 child.set_moving_local(name, acc, moves.clone());

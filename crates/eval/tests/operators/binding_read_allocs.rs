@@ -71,3 +71,36 @@ fn control_a_nested_callback_reads_the_outer_element_it_runs_inside() {
     assert_eq!(got, from_json_value(&json!([[1, 2], [2, 3], [3, 4]])).unwrap());
 }
 
+
+fn bytes(expr: &serde_json::Value, ctx: &BindingContext) -> usize {
+    let sexpr = from_json_value(expr).unwrap();
+    let evaluator = Evaluator::new();
+    let before = alloc_meter::thread_counts();
+    evaluator.evaluate(&sexpr, ctx).unwrap();
+    alloc_meter::thread_counts().since(before).bytes
+}
+
+#[test]
+fn a_reduce_that_reads_its_accumulator_before_writing_it_grows_in_linear_time() {
+    let body = json!(["if", [">", ["array/len", "@acc"], 100000], "@acc", ["array/append", "@acc", "@x"]]);
+    let expr = json!(["array/reduce", "@xs", ["list"], ["fn", ["acc", "x"], body]]);
+    bytes(&expr, &numbers(10));
+    let (small, large) = (bytes(&expr, &numbers(1000)), bytes(&expr, &numbers(4000)));
+    assert!(large < small * 8, "4x the items cost {large} bytes against {small}: the accumulator is copied each step");
+}
+
+#[test]
+fn control_a_path_that_reads_the_accumulator_fewer_times_still_answers_it() {
+    let body = json!(["if", [">", ["array/len", "@acc"], 1], ["array/append", "@acc", "@x"], ["list", "@x", "@x"]]);
+    let expr = json!(["array/reduce", "@xs", ["list"], ["fn", ["acc", "x"], body]]);
+    let (got, _) = allocs(&expr, &numbers(4));
+    assert_eq!(got, from_json_value(&json!([0, 0, 1, 2, 3])).unwrap());
+}
+
+#[test]
+fn control_a_lazy_operand_reading_the_accumulator_keeps_it_copied() {
+    let body = json!(["array/concat", ["array/filter", "@acc", ["fn", "y", [">", ["array/len", "@acc"], 0]]], ["list", "@x"]]);
+    let expr = json!(["array/reduce", "@xs", ["list"], ["fn", ["acc", "x"], body]]);
+    let (got, _) = allocs(&expr, &numbers(3));
+    assert_eq!(got, from_json_value(&json!([0, 1, 2])).unwrap());
+}

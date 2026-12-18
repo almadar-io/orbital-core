@@ -369,6 +369,8 @@ pub(crate) struct LinearLocal {
     slot: std::sync::Mutex<Option<Value>>,
     /// A record local read field by field: each field whose last read moves it out, with the reads of it left.
     moves: Option<std::sync::Mutex<Vec<(String, usize)>>>,
+    /// An unplanned local's reads left: the last one moves it out, every one before it copies.
+    left: std::sync::atomic::AtomicUsize,
 }
 
 impl LinearLocal {
@@ -377,6 +379,12 @@ impl LinearLocal {
     fn read(&self, rest: Option<&str>) -> Option<Value> {
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         let Some(moves) = &self.moves else {
+            if self.left.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) > 1 {
+                return match rest {
+                    Some(path) => slot.as_ref()?.get_path_owned(path),
+                    None => slot.clone(),
+                };
+            }
             let taken = slot.take()?;
             return match rest {
                 Some(path) => taken.get_path_owned(path),
@@ -820,7 +828,20 @@ impl BindingContext {
         if self.locals.get(name).is_some() {
             self.own_frame().put(name.into(), None);
         }
-        self.linear = Some(Arc::new(LinearLocal { name: name.to_string(), slot: std::sync::Mutex::new(Some(value)), moves: None }));
+        self.set_counted_local(name, value, 1)
+    }
+
+    /// [`Self::set_linear_local`] for a local read `reads` times on its longest path: the last read moves it.
+    pub(crate) fn set_counted_local(&mut self, name: &str, value: Value, reads: usize) -> &mut Self {
+        if self.locals.get(name).is_some() {
+            self.own_frame().put(name.into(), None);
+        }
+        self.linear = Some(Arc::new(LinearLocal {
+            name: name.to_string(),
+            slot: std::sync::Mutex::new(Some(value)),
+            moves: None,
+            left: std::sync::atomic::AtomicUsize::new(reads),
+        }));
         self
     }
 
@@ -834,6 +855,7 @@ impl BindingContext {
             name: name.to_string(),
             slot: std::sync::Mutex::new(Some(value)),
             moves: Some(std::sync::Mutex::new(moves)),
+            left: std::sync::atomic::AtomicUsize::new(0),
         }));
         self
     }
@@ -847,8 +869,9 @@ impl BindingContext {
     /// [`Self::set_linear_local`] / [`Self::set_moving_local`] for the next step of a loop that keeps this context: the
     /// slot this context already holds is refilled and its read counts reset, so a step builds no new one. A slot some
     /// other context still holds, or another kind of slot, is replaced as the setters do.
-    pub(crate) fn rebind_linear(&mut self, name: &str, value: Value, moves: Option<&[(String, usize)]>) {
+    pub(crate) fn rebind_linear(&mut self, name: &str, value: Value, moves: Option<&[(String, usize)]>, reads: usize) {
         if let Some(linear) = self.linear.as_mut().and_then(Arc::get_mut) {
+            *linear.left.get_mut() = reads;
             let counts_fit = match (&mut linear.moves, moves) {
                 (None, None) => true,
                 (Some(held), Some(fresh)) => {
@@ -870,7 +893,7 @@ impl BindingContext {
         }
         match moves {
             Some(moves) => self.set_moving_local(name, value, moves.to_vec()),
-            None => self.set_linear_local(name, value),
+            None => self.set_counted_local(name, value, reads),
         };
     }
 
