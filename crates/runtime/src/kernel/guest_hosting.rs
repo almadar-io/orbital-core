@@ -42,8 +42,8 @@ pub trait GuestHosting: Send + Sync {
 
     /// One `uses lazy` program of the installed `behavior`, resolved, by the file its lazy page names: how a guest opened
     /// from a program value naming `lazySource: { behavior }` loads a lazy page when it first needs it (EXEC-LOAD-2).
-    fn lazy_program(&self, behavior: &str, file: &str) -> Result<OrbitalSchema, crate::effects::executor::SubstrateFailure> {
-        let _ = file;
+    fn lazy_program(&self, behavior: &str, file: &str, split_pages: bool) -> Result<OrbitalSchema, crate::effects::executor::SubstrateFailure> {
+        let _ = (file, split_pages);
         Err(crate::agent_ports::guest_failure(
             orbital_core_base::os::OsErrorKind::Unsupported,
             format!("program/open: this host resolves no installed behavior, so the lazy pages of `{behavior}` cannot load"),

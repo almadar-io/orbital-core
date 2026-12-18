@@ -138,10 +138,12 @@ fn hear_lazy_server_listens(next: &mut ProgramSnapshot, schema: &OrbitalSchema) 
     }
 }
 
-/// Drop the stubs `schema` resolves: its orbitals are registered now.
+/// Drop the stubs `schema` resolves: its orbitals are registered now. An importer never resolves its own stubs: the
+/// orbital it holds of that name is the eager stub of a page split, and the part still has to load.
 pub(super) fn resolve_lazy_stubs(next: &mut ProgramSnapshot, schema: &OrbitalSchema) {
-    if next.lazy_pending.iter().any(|s| schema.orbitals.iter().any(|o| o.name == s.orbital)) {
-        Arc::make_mut(&mut next.lazy_pending).retain(|s| !schema.orbitals.iter().any(|o| o.name == s.orbital));
+    let resolves = |s: &Stub| s.schema != schema.name && schema.orbitals.iter().any(|o| o.name == s.orbital);
+    if next.lazy_pending.iter().any(resolves) {
+        Arc::make_mut(&mut next.lazy_pending).retain(|s| !resolves(s));
     }
 }
 
@@ -352,12 +354,37 @@ impl RuntimeKernel {
                     .join(", ")
             )));
         }
+        let mut program = program;
+        Self::merge_into_eager_stub(next, &mut program.schema, &stub.orbital).map_err(&failed)?;
         let schema = program.schema.name.clone();
         let orbitals = program.schema.orbitals.iter().map(|o| o.name.clone()).collect();
         self.register_schema_body(next, program.schema, &stub.file, false, landed)?;
         let traits = stub.traits.iter().map(|t| t.name.to_string()).collect();
         landed.lazy.push(LazyLoaded { schema, orbitals, orbital: stub.orbital, file: stub.file, traits });
         Ok(true)
+    }
+
+    /// A page split keeps a lazy orbital's entity in an eager stub of the same orbital (no traits, no pages) and the part
+    /// names it `<orbital>.entity`: the stub leaves the importer and its entity moves into the part, so one orbital holds it.
+    fn merge_into_eager_stub(next: &mut ProgramSnapshot, part: &mut OrbitalSchema, orbital: &str) -> Result<(), String> {
+        let Some(importer) = next.schemas.iter().find(|(_, s)| s.orbitals.iter().any(|o| o.name == orbital)).map(|(k, _)| k.clone()) else {
+            return Ok(());
+        };
+        let Some(into) = part.orbitals.iter_mut().find(|o| o.name == orbital) else {
+            return Ok(());
+        };
+        let expected = format!("{orbital}.entity");
+        match &into.entity {
+            EntityRef::Reference(reference) if *reference == expected => {}
+            other => return Err(format!("the part's `{orbital}` holds {other:?} as its entity; its eager stub holds the entity, named `{expected}`")),
+        }
+        let schemas = Arc::make_mut(&mut next.schemas);
+        let held = Arc::make_mut(schemas.get_mut(&importer).expect("found above"));
+        let at = held.orbitals.iter().position(|o| o.name == orbital).expect("found above");
+        let stub = held.orbitals.remove(at);
+        into.entity = stub.entity;
+        into.auxiliary_entities = stub.auxiliary_entities;
+        Ok(())
     }
 
     /// The lazy programs a published registration loaded: a store driver among them answers none of its earlier
@@ -1115,5 +1142,61 @@ mod tests {
         assert_eq!(read.schema.orbitals.len(), 1);
         assert!(source.read("lazy/Missing.orb").is_err(), "control: a file that is not there is an error, never an empty program");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn stub_orbital(entity_ref: serde_json::Value) -> OrbitalSchema {
+        from_json_value(&serde_json::json!({
+            "name": "XPart", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "X", "entity": entity_ref, "traits": [hear(false)],
+                "pages": [{ "name": "XPage", "path": "/x", "traits": [{ "ref": "Hear" }] }]
+            }]
+        }))
+        .unwrap()
+    }
+
+    struct XPart(serde_json::Value, AtomicUsize);
+
+    impl LazySource for XPart {
+        fn read(&self, _file: &str) -> Result<LazyProgram, String> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            Ok(LazyProgram { schema: stub_orbital(self.0.clone()) })
+        }
+    }
+
+    fn split_importer(source: Arc<XPart>) -> Arc<RuntimeKernel> {
+        let kernel = bare_kernel();
+        kernel.set_lazy_source(source as Arc<dyn LazySource>);
+        let entry = orbital("R", "E", emitter(), serde_json::json!([{ "name": "Home", "path": "/", "traits": [{ "ref": "Emitter" }] }]));
+        let stub = serde_json::json!({ "name": "X", "entity": { "name": "E2", "fields": [{ "name": "id", "type": "string" }] }, "traits": [] });
+        let lazy = serde_json::json!([{
+            "path": "/x", "orbital": "X", "orbRef": "lazy/X.orb",
+            "traits": [{ "name": "Hear", "dispatchMode": "persistedAwaited", "listens": [{ "event": "PING", "triggers": "HEARD" }] }]
+        }]);
+        kernel.register_schema(program(vec![entry, stub], lazy)).unwrap();
+        kernel
+    }
+
+    #[test]
+    fn a_lazy_part_merges_into_its_eager_entity_stub_once() {
+        let source = Arc::new(XPart(serde_json::json!("X.entity"), AtomicUsize::new(0)));
+        let kernel = split_importer(source.clone());
+        assert_eq!(kernel.lazy_pending(), ["X"]);
+        assert!(kernel.program().entity_definitions.contains_key("E2"), "the stub's entity is known before the part loads");
+        kernel.ensure_orbital_loaded("X").unwrap();
+        assert!(kernel.lazy_pending().is_empty());
+        assert!(kernel.program().trait_definitions.contains_key("Hear"), "the part's trait registered");
+        assert_eq!(kernel.program().entity_definitions.len(), 2, "the entity is held once (R's E and the stub's E2)");
+        let holders: Vec<_> = kernel.program().schemas.values().flat_map(|s| s.orbitals.iter().filter(|o| o.name == "X").map(|o| (o.traits.len(), matches!(&o.entity, EntityRef::Inline(e) if e.name == "E2")))).collect();
+        assert_eq!(holders, [(1, true)], "one orbital X after the merge: the part's traits with the stub's entity");
+        kernel.ensure_orbital_loaded("X").unwrap();
+        assert_eq!(source.1.load(Ordering::SeqCst), 1, "a second load is a no-op");
+    }
+
+    #[test]
+    fn a_lazy_part_whose_entity_reference_misses_its_stub_fails_to_load() {
+        let source = Arc::new(XPart(serde_json::json!("Y.entity"), AtomicUsize::new(0)));
+        let kernel = split_importer(source);
+        assert!(matches!(kernel.ensure_orbital_loaded("X"), Err(KernelError::LazyLoad { .. })));
     }
 }

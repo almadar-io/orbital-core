@@ -202,7 +202,7 @@ fn held_client_programs() -> &'static orbital_core_base::program_ref::HeldProgra
 type OpenedProgram = (
     OrbitalSchema,
     Option<std::collections::HashMap<String, OrbitalSchema>>,
-    Option<String>,
+    Option<(String, bool)>,
 );
 
 /// A `program/open` program value: the resolved program, the lazy programs it carries (`lazyPrograms`) or the installed
@@ -223,7 +223,14 @@ fn parse_open_program(program: &Value) -> Result<OpenedProgram, AgentPortFailure
         None => None,
         Some(source) => match source {
             Value::Object(source) => match source.get("behavior") {
-                Some(Value::String(behavior)) => Some(behavior.to_string()),
+                Some(Value::String(behavior)) => {
+                    let split_pages = match source.get("splitPages") {
+                        None => false,
+                        Some(Value::Bool(split)) => *split,
+                        Some(_) => return Err(failure("program/open: `lazySource.splitPages` is a boolean")),
+                    };
+                    Some((behavior.to_string(), split_pages))
+                }
                 _ => return Err(failure("program/open: `lazySource` names the installed behavior its lazy programs are read from: `{ behavior }`")),
             },
             _ => return Err(failure("program/open: `lazySource` names the installed behavior its lazy programs are read from: `{ behavior }`")),
@@ -387,7 +394,7 @@ impl GuestPrepare {
 enum LazyFrom {
     None,
     Carried(std::collections::HashMap<String, OrbitalSchema>),
-    Behavior(Arc<dyn super::guest_hosting::GuestHosting>, String),
+    Behavior(Arc<dyn super::guest_hosting::GuestHosting>, String, bool),
     Beside(Arc<dyn super::guest_hosting::GuestHosting>, String),
 }
 
@@ -415,7 +422,7 @@ impl GuestLazy {
         let mut program = match &self.from {
             LazyFrom::None => return Err(carried_none()),
             LazyFrom::Carried(programs) => programs.get(file).cloned().ok_or_else(carried_none)?,
-            LazyFrom::Behavior(hosting, behavior) => hosting.lazy_program(behavior, file)?,
+            LazyFrom::Behavior(hosting, behavior, split_pages) => hosting.lazy_program(behavior, file, *split_pages)?,
             LazyFrom::Beside(hosting, program) => {
                 let beside = match program.rsplit_once('/') {
                     Some((dir, _)) => format!("{dir}/{file}"),
@@ -2307,7 +2314,7 @@ impl crate::kernel::Turn<'_> {
         let settler = self.settings.memory_settler.read().clone();
         let finish = move |mut schema: OrbitalSchema,
                            carried: Option<std::collections::HashMap<String, OrbitalSchema>>,
-                           lazy_behavior: Option<String>,
+                           lazy_behavior: Option<(String, bool)>,
                            opened_from: Option<String>|
               -> Result<Opened, AgentPortFailure> {
             let declares_program = schema.os_grants.as_ref().is_some_and(|grants| grants.kernel_allows(KernelKind::Program, None));
@@ -2343,8 +2350,8 @@ impl crate::kernel::Turn<'_> {
             prepare.apply(&mut schema);
             let from = match (carried, lazy_behavior, &hosting) {
             (Some(programs), _, _) => LazyFrom::Carried(programs),
-            (None, Some(behavior), Some(hosting)) => LazyFrom::Behavior(Arc::clone(hosting), behavior),
-            (None, Some(behavior), None) => {
+            (None, Some((behavior, split_pages)), Some(hosting)) => LazyFrom::Behavior(Arc::clone(hosting), behavior, split_pages),
+            (None, Some((behavior, _)), None) => {
                 return Err(guest_refusal(
                     orbital_core_base::os::OsErrorKind::Unsupported,
                     format!("program/open: `lazySource` names `{behavior}`, but this host offers no guest hosting to read its lazy programs"),
@@ -4126,5 +4133,56 @@ mod seed_rows_tests {
         let row = store.read("DiaryNote", "n1").expect("the seeded row is stored");
         assert_eq!(row.get("text").and_then(Value::as_str), Some("Seeded note"));
         assert!(seed_guest_rows(&guest, &rows(), "program/open").is_ok(), "seeding the same row again replaces it");
+    }
+}
+
+#[cfg(test)]
+mod lazy_source_tests {
+    use super::{parse_open_program, GuestLazy, GuestPrepare, LazyFrom};
+    use crate::kernel::guest_hosting::{GuestHost, GuestHosting, GuestIntegrations};
+    use orbital_core_base::json_value::from_json_value;
+    use orbital_core_base::schema::types::OrbitalSchema;
+    use orbital_core_base::sync::Mutex;
+    use orbital_core_base::value::Value;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    struct AskedHosting(Mutex<Vec<bool>>);
+
+    impl GuestHosting for AskedHosting {
+        fn open(&self, _: GuestIntegrations, _: Option<&str>, _: &[(String, Option<String>)], _: bool) -> Arc<dyn GuestHost> {
+            unreachable!("a lazy read opens no guest")
+        }
+
+        fn lazy_program(&self, _: &str, _: &str, split_pages: bool) -> Result<OrbitalSchema, crate::effects::executor::SubstrateFailure> {
+            self.0.lock().push(split_pages);
+            Ok(from_json_value(&json!({ "name": "Late", "orbitals": [] })).expect("program"))
+        }
+    }
+
+    fn asked_for(source: serde_json::Value) -> Vec<bool> {
+        let home = json!({ "name": "Home", "entity": { "name": "HomeState", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] }, "traits": [] });
+        let value: Value = from_json_value(&json!({ "name": "Site", "orbitals": [home], "lazySource": source })).expect("value");
+        let (_, _, behavior) = parse_open_program(&value).expect("parses");
+        let (behavior, split_pages) = behavior.expect("names a behavior");
+        let hosting = Arc::new(AskedHosting(Mutex::new(Vec::new())));
+        let lazy = GuestLazy {
+            from: LazyFrom::Behavior(hosting.clone(), behavior, split_pages),
+            prepare: GuestPrepare { mock: false, apply_grants: false, keep_declared: false, live: true, opener_held: None, opener_egress: None, granted: None, withhold: Vec::new() },
+            read: Mutex::new(std::collections::HashMap::new()),
+        };
+        lazy.program("lazy/Late.orb").expect("reads");
+        let asked = hosting.0.lock().clone();
+        asked
+    }
+
+    #[test]
+    fn a_split_lazy_source_reads_its_pages_split() {
+        assert_eq!(asked_for(json!({ "behavior": "pkg/site", "splitPages": true })), vec![true]);
+    }
+
+    #[test]
+    fn control_a_lazy_source_without_split_pages_reads_its_pages_whole() {
+        assert_eq!(asked_for(json!({ "behavior": "pkg/site" })), vec![false]);
     }
 }
