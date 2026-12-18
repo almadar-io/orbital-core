@@ -1440,6 +1440,7 @@ mod gpu_call;
 mod completion_route;
 pub use completion_route::DeliveredCompletion;
 mod kernel_introspect;
+mod kernel_index_tables;
 pub use mem_table::SharedArena;
 mod mount_ledger;
 mod mounted_tree;

@@ -95,3 +95,461 @@ fn control_program_inputs_owners_on_the_registered_program_gives_the_same_fact()
     assert_eq!(snapshot.state, "done", "{got}");
     assert_eq!(got["value"]["owners"], read);
 }
+
+// EXEC-METAL-8: `proc/table` and `proc/self` read the processes the kernel holds.
+fn proc_program(grants: Json) -> OrbitalSchema {
+    let sm = |transitions: Json| json!({ "states": [{ "name": "idle", "isInitial": true }], "transitions": transitions });
+    from_json_value(&json!({ "name": "proc-read", "typeContractVersion": 1, "osGrants": grants, "orbitals": [{
+        "name": "Shop",
+        "entity": { "name": "Cart", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+        "traits": [
+            { "name": "View", "linkedEntity": "Cart",
+              "stateMachine": sm(json!([{ "from": "idle", "to": "idle", "event": "NOTE", "effects": [["set", "@entity.noted", true]] }])) },
+            { "name": "Desk", "linkedEntity": "Cart",
+              "stateMachine": sm(json!([
+                  { "from": "idle", "to": "idle", "event": "TABLE", "effects": [["set", "@entity.got", ["proc/table"]]] },
+                  { "from": "idle", "to": "idle", "event": "ROWS", "effects": [["set", "@entity.got", ["proc/table", { "kinds": ["row"] }]]] },
+                  { "from": "idle", "to": "idle", "event": "ME", "effects": [["set", "@entity.me", ["proc/self"]]] },
+                  { "from": "idle", "to": "idle", "event": "SUBMIT", "effects": [["proc/submit", "@payload.cmds", { "emit": { "success": "DONE", "failure": "FAILED" } }]] },
+                  { "from": "idle", "to": "idle", "event": "DONE", "effects": [["set", "@entity.got", "@payload"]] },
+                  { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.got", "@payload"]] }])) },
+            { "name": "Line", "linkedEntity": "Cart",
+              "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
+              "stateMachine": sm(json!([{ "from": "idle", "to": "idle", "event": "WORK", "effects": [["set", "@entity.me", ["proc/self"]]] }])) }
+        ],
+        "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] },
+                  { "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Line" }] }] }] }))
+    .unwrap()
+}
+
+fn proc_kernel(grants: Json) -> Arc<RuntimeKernel> {
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+    kernel.register_schema(proc_program(grants)).expect("the program registers");
+    kernel.attach_self();
+    kernel.serve_here();
+    kernel
+}
+
+fn proc_granted() -> Json {
+    json!({ "proc": [{ "target": "introspect", "kinds": ["read"] }] })
+}
+
+fn held(kernel: &RuntimeKernel, trait_name: &str, row: Option<&str>, field: &str) -> Json {
+    serde_json::to_value(&kernel.program_turn().snapshot_trait(trait_name, row).entity).unwrap()[field].clone()
+}
+
+fn ids(table: &Json) -> Vec<String> {
+    table.as_array().unwrap_or_else(|| panic!("a table: {table}")).iter().map(|entry| entry["id"].as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn proc_table_lists_a_row_and_a_session_sorted_with_their_kinds() {
+    let kernel = proc_kernel(proc_granted());
+    kernel.program_turn().dispatch("Line", Some("r1"), "WORK", Value::Null).expect("the row steps");
+    kernel.host_turn(Some("s1")).dispatch("View", None, "NOTE", Value::Null).expect("the session steps");
+    kernel.program_turn().dispatch("Desk", None, "TABLE", Value::Null).expect("the table reads");
+    let table = held(&kernel, "Desk", None, "got");
+    let listed = ids(&table);
+    assert_eq!(listed, { let mut sorted = listed.clone(); sorted.sort(); sorted }, "sorted by id: {table}");
+    let kind = |id: &str| table.as_array().unwrap().iter().find(|entry| entry["id"] == id).unwrap_or_else(|| panic!("no {id}: {table}"))["kind"].clone();
+    assert_eq!((kind("program"), kind("Line#r1"), kind("session:s1")), (json!("program"), json!("row"), json!("session")), "{table}");
+    let entry = &table.as_array().unwrap()[0];
+    assert_eq!((entry["mailbox"].is_number(), entry["held"].is_boolean(), entry["asking"].is_boolean()), (true, true, true), "{entry}");
+}
+
+#[test]
+fn control_proc_table_kinds_keeps_only_the_named_kinds() {
+    let kernel = proc_kernel(proc_granted());
+    kernel.program_turn().dispatch("Line", Some("r1"), "WORK", Value::Null).expect("the row steps");
+    kernel.program_turn().dispatch("Desk", None, "ROWS", Value::Null).expect("the table reads");
+    assert_eq!(ids(&held(&kernel, "Desk", None, "got")), vec!["Line#r1".to_string()]);
+}
+
+#[test]
+fn proc_self_inside_a_row_step_answers_the_rows_process() {
+    let kernel = proc_kernel(proc_granted());
+    kernel.program_turn().dispatch("Line", Some("r1"), "WORK", Value::Null).expect("the row steps");
+    let me = held(&kernel, "Line", Some("r1"), "me");
+    assert_eq!((me["id"].clone(), me["kind"].clone()), (json!("Line#r1"), json!("row")), "{me}");
+}
+
+#[test]
+fn control_proc_self_in_a_program_step_answers_the_program() {
+    let kernel = proc_kernel(proc_granted());
+    kernel.program_turn().dispatch("Desk", None, "ME", Value::Null).expect("the step runs");
+    let me = held(&kernel, "Desk", None, "me");
+    assert_eq!((me["id"].clone(), me["kind"].clone()), (json!("program"), json!("program")), "{me}");
+}
+
+#[test]
+fn control_proc_reads_without_the_grant_are_denied() {
+    let kernel = proc_kernel(json!({ "kernel": [{ "target": "introspect", "kinds": ["read"] }] }));
+    let outcomes = kernel.program_turn().dispatch("Desk", None, "TABLE", Value::Null).unwrap();
+    let failure = format!("{:?}", outcomes.iter().find_map(|(_, hop)| hop.failure.clone()));
+    assert!(failure.contains("proc/table: denied"), "{failure}");
+}
+
+// EXEC-METAL-8: `proc/submit` runs a typed list of process commands as one ask.
+fn proc_all_granted() -> Json {
+    json!({ "proc": [
+        { "target": "introspect", "kinds": ["read"] },
+        { "target": "lifecycle", "kinds": ["create", "drop"] },
+        { "target": "mailbox", "kinds": ["post", "take", "hold", "release", "monitor"] }] })
+}
+
+/// What a submit answered: `{ value: { answers, failed } }`, or the failure the whole ask met.
+fn submit(kernel: &RuntimeKernel, cmds: Json) -> Json {
+    kernel.program_turn().dispatch("Desk", None, "SUBMIT", from_json_value::<Value>(&json!({ "cmds": cmds })).unwrap()).expect("the submit runs");
+    held(kernel, "Desk", None, "got")
+}
+
+/// A send only enqueues on the calling-thread scheduler: a dispatch that waits on a reply of its own runs what the sends before it left.
+fn settle(kernel: &RuntimeKernel) {
+    submit(kernel, json!([{ "release": { "id": "Line#settle" } }]));
+}
+
+fn answers(got: &Json) -> Vec<Json> {
+    got["value"]["answers"].as_array().unwrap_or_else(|| panic!("a submit answered: {got}")).clone()
+}
+
+fn table(kernel: &RuntimeKernel) -> Json {
+    kernel.program_turn().dispatch("Desk", None, "TABLE", Value::Null).expect("the table reads");
+    held(kernel, "Desk", None, "got")
+}
+
+fn entry(table: &Json, id: &str) -> Option<Json> {
+    table.as_array().unwrap().iter().find(|entry| entry["id"] == id).cloned()
+}
+
+#[test]
+fn proc_submit_create_makes_a_row_process_and_answers_its_id() {
+    let kernel = proc_kernel(proc_all_granted());
+    let got = submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }]));
+    assert_eq!((got["value"]["failed"].clone(), answers(&got)[0].clone()), (Json::Null, json!({ "id": "Line#r9" })), "{got}");
+    let listed = entry(&table(&kernel), "Line#r9").unwrap_or_else(|| panic!("the created row is listed"));
+    assert_eq!((listed["kind"].clone(), listed["mailbox"].clone()), (json!("row"), json!(0)), "{listed}");
+}
+
+#[test]
+fn proc_submit_create_makes_a_session_and_a_store_call() {
+    let kernel = proc_kernel(proc_all_granted());
+    let got = submit(&kernel, json!([{ "create": { "kind": "session", "key": "s9" } }, { "create": { "kind": "store-call", "key": "k9" } }]));
+    assert_eq!(answers(&got), vec![json!({ "id": "session:s9" }), json!({ "id": "store-call:k9" })], "{got}");
+    let listed = table(&kernel);
+    assert_eq!((entry(&listed, "session:s9").unwrap()["kind"].clone(), entry(&listed, "store-call:k9").unwrap()["kind"].clone()), (json!("session"), json!("store-call")), "{listed}");
+}
+
+#[test]
+fn control_proc_submit_create_twice_or_a_bad_key_stops_the_list_with_the_kind() {
+    let kernel = proc_kernel(proc_all_granted());
+    submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }]));
+    let again = submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }]));
+    assert_eq!((again["value"]["failed"].clone(), answers(&again)[0]["failure"]["kind"].clone()), (json!(0), json!("exists")), "{again}");
+    let bad = submit(&kernel, json!([{ "create": { "kind": "row", "key": "no-hash" } }]));
+    assert_eq!(answers(&bad)[0]["failure"]["kind"], "invalid", "{bad}");
+}
+
+#[test]
+fn proc_submit_create_without_the_lifecycle_grant_is_refused() {
+    let kernel = proc_kernel(json!({ "proc": [{ "target": "mailbox", "kinds": ["post"] }, { "target": "introspect", "kinds": ["read"] }] }));
+    let got = submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }]));
+    assert_eq!((got["value"]["failed"].clone(), answers(&got)[0]["failure"]["kind"].clone()), (json!(0), json!("denied")), "{got}");
+    assert!(entry(&table(&kernel), "Line#r9").is_none(), "nothing was made");
+}
+
+#[test]
+fn proc_submit_drop_removes_the_process() {
+    let kernel = proc_kernel(proc_all_granted());
+    submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }]));
+    assert!(entry(&table(&kernel), "Line#r9").is_some(), "control: it is there before the drop");
+    let got = submit(&kernel, json!([{ "drop": { "id": "Line#r9" } }]));
+    assert_eq!(got["value"]["failed"], Json::Null, "{got}");
+    assert!(entry(&table(&kernel), "Line#r9").is_none(), "the dropped process is gone");
+}
+
+#[test]
+fn control_proc_submit_drop_of_an_unknown_process_or_the_program_is_refused() {
+    let kernel = proc_kernel(proc_all_granted());
+    let unknown = submit(&kernel, json!([{ "drop": { "id": "Line#nobody" } }]));
+    assert_eq!(answers(&unknown)[0]["failure"]["kind"], "not-found", "{unknown}");
+    let program = submit(&kernel, json!([{ "drop": { "id": "program" } }]));
+    assert_eq!(answers(&program)[0]["failure"]["kind"], "invalid", "{program}");
+}
+
+#[test]
+fn proc_submit_post_then_take_hands_the_message_back_in_order() {
+    let kernel = proc_kernel(proc_all_granted());
+    submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }, { "hold": { "id": "Line#r9" } }]));
+    let posted = submit(&kernel, json!([
+        { "post": { "id": "Line#r9", "message": { "event": "PING", "payload": { "n": 1 } } } },
+        { "post": { "id": "Line#r9", "message": { "event": "PONG" } } }]));
+    assert_eq!(posted["value"]["failed"], Json::Null, "{posted}");
+    assert_eq!(entry(&table(&kernel), "Line#r9").unwrap()["mailbox"], 2, "both are waiting");
+    let taken = submit(&kernel, json!([{ "take": { "id": "Line#r9" } }, { "take": { "id": "Line#r9" } }, { "take": { "id": "Line#r9" } }]));
+    assert_eq!(
+        answers(&taken),
+        vec![json!({ "event": "PING", "payload": { "n": 1 } }), json!({ "event": "PONG", "payload": null }), Json::Null],
+        "first in, first out, then none: {taken}"
+    );
+}
+
+// A post is an ordinary delivery in the process's one mailbox: a message nobody takes is run by the trait as a delivery.
+#[test]
+fn proc_submit_a_posted_message_nobody_takes_is_delivered_to_the_trait() {
+    let kernel = proc_kernel(proc_all_granted());
+    submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }, { "post": { "id": "Line#r9", "message": { "event": "WORK" } } }]));
+    settle(&kernel);
+    assert_eq!(held(&kernel, "Line", Some("r9"), "me")["id"], json!("Line#r9"), "the row's WORK transition ran on the posted event");
+}
+
+#[test]
+fn control_proc_submit_a_taken_message_is_not_delivered_to_the_trait() {
+    let kernel = proc_kernel(proc_all_granted());
+    submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }, { "hold": { "id": "Line#r9" } }, { "post": { "id": "Line#r9", "message": { "event": "WORK" } } }, { "take": { "id": "Line#r9" } }, { "release": { "id": "Line#r9" } }]));
+    settle(&kernel);
+    assert_eq!(held(&kernel, "Line", Some("r9"), "me"), Json::Null, "nothing was left to deliver");
+}
+
+#[test]
+fn control_proc_submit_post_to_the_program_or_a_session_is_refused() {
+    let kernel = proc_kernel(proc_all_granted());
+    let got = submit(&kernel, json!([{ "post": { "id": "program", "message": { "event": "PING" } } }]));
+    assert_eq!(answers(&got)[0]["failure"]["kind"], "invalid", "{got}");
+}
+
+#[test]
+fn control_proc_submit_take_of_a_kernel_message_kind_or_an_unknown_process_is_refused() {
+    let kernel = proc_kernel(proc_all_granted());
+    submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }]));
+    let kind = submit(&kernel, json!([{ "take": { "id": "Line#r9", "kind": "call" } }]));
+    assert_eq!(answers(&kind)[0]["failure"]["kind"], "invalid", "{kind}");
+    let unknown = submit(&kernel, json!([{ "take": { "id": "Line#nobody" } }]));
+    assert_eq!(answers(&unknown)[0]["failure"]["kind"], "not-found", "{unknown}");
+}
+
+#[test]
+fn proc_submit_post_past_the_mailbox_bound_answers_mailbox_full() {
+    let kernel = proc_kernel(proc_all_granted());
+    submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }]));
+    let post = || json!({ "post": { "id": "Line#r9", "message": { "event": "PING" } } });
+    let bound = 65_536usize;
+    let hold = json!({ "hold": { "id": "Line#r9" } });
+    let got = submit(&kernel, Json::Array(std::iter::once(hold).chain((0..=bound).map(|_| post())).collect()));
+    assert_eq!(got["value"]["failed"], json!(bound + 1), "the post past the native bound is the one that failed");
+    assert_eq!(answers(&got)[bound + 1]["failure"]["kind"], "mailbox-full", "refused, never silently");
+    assert_eq!(answers(&got)[bound], json!({}), "control: the post at the bound was accepted");
+}
+
+#[test]
+fn proc_submit_hold_parks_the_process_and_release_gives_it_back() {
+    let kernel = proc_kernel(proc_all_granted());
+    submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }]));
+    submit(&kernel, json!([{ "hold": { "id": "Line#r9" } }]));
+    assert_eq!(entry(&table(&kernel), "Line#r9").unwrap()["held"], true, "held");
+    let released = submit(&kernel, json!([{ "release": { "id": "Line#r9" } }]));
+    assert_eq!(released["value"]["failed"], Json::Null, "{released}");
+    assert_eq!(entry(&table(&kernel), "Line#r9").unwrap()["held"], false, "released");
+}
+
+#[test]
+fn control_proc_submit_release_without_a_hold_is_refused() {
+    let kernel = proc_kernel(proc_all_granted());
+    submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }]));
+    let got = submit(&kernel, json!([{ "release": { "id": "Line#r9" } }]));
+    assert_eq!(answers(&got)[0]["failure"]["kind"], "invalid", "{got}");
+}
+
+#[test]
+fn proc_submit_monitor_registers_and_answers_ok_and_a_missing_process_is_refused() {
+    let kernel = proc_kernel(proc_all_granted());
+    submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }]));
+    let got = submit(&kernel, json!([{ "monitor": { "id": "Line#r9" } }]));
+    assert_eq!((got["value"]["failed"].clone(), answers(&got)[0].clone()), (Json::Null, json!({})), "{got}");
+    let missing = submit(&kernel, json!([{ "monitor": { "id": "Line#nobody" } }]));
+    assert_eq!(answers(&missing)[0]["failure"]["kind"], "not-found", "control: {missing}");
+}
+
+#[test]
+fn proc_submit_n_commands_in_one_list_equal_n_single_submits() {
+    let commands = vec![
+        json!({ "create": { "kind": "row", "key": "Line#r9" } }),
+        json!({ "hold": { "id": "Line#r9" } }),
+        json!({ "post": { "id": "Line#r9", "message": { "event": "PING", "payload": { "n": 1 } } } }),
+        json!({ "take": { "id": "Line#r9" } }),
+        json!({ "release": { "id": "Line#r9" } }),
+    ];
+    let listed = proc_kernel(proc_all_granted());
+    let together = submit(&listed, Json::Array(commands.clone()));
+    assert_eq!(together["value"]["failed"], Json::Null, "{together}");
+    let singles = proc_kernel(proc_all_granted());
+    let apart: Vec<Json> = commands.iter().map(|command| answers(&submit(&singles, json!([command])))[0].clone()).collect();
+    assert_eq!(answers(&together), apart, "one answer per command, the same as when each went alone");
+    assert_eq!(table(&listed), table(&singles), "the same processes are left");
+}
+
+#[test]
+fn proc_submit_a_failing_middle_command_stops_the_list_and_later_commands_do_not_run() {
+    let kernel = proc_kernel(proc_all_granted());
+    let got = submit(&kernel, json!([
+        { "create": { "kind": "row", "key": "Line#r7" } },
+        { "drop": { "id": "Line#nobody" } },
+        { "create": { "kind": "row", "key": "Line#r8" } }]));
+    assert_eq!(got["value"]["failed"], 1, "{got}");
+    let all = answers(&got);
+    assert_eq!((all[0].clone(), all[1]["failure"]["kind"].clone(), all[2].clone()), (json!({ "id": "Line#r7" }), json!("not-found"), json!("skipped")), "{got}");
+    let listed = table(&kernel);
+    assert_eq!((entry(&listed, "Line#r7").is_some(), entry(&listed, "Line#r8").is_none()), (true, true), "the command before ran and the one after did not: {listed}");
+}
+
+#[test]
+fn proc_submit_a_failed_list_gives_back_the_holds_it_took() {
+    let kernel = proc_kernel(proc_all_granted());
+    submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }]));
+    let got = submit(&kernel, json!([{ "hold": { "id": "Line#r9" } }, { "drop": { "id": "Line#nobody" } }]));
+    assert_eq!(got["value"]["failed"], 1, "{got}");
+    assert_eq!(entry(&table(&kernel), "Line#r9").unwrap()["held"], false, "the failed list's hold was given back");
+}
+
+// EXEC-CONC (P-092 Phase 6): a monitored process's end or crash reaches each monitor as `$PROC_DOWN`, heard by `listens`.
+fn monitor_program() -> OrbitalSchema {
+    monitor_program_of(json!([{ "event": "$PROC_DOWN", "triggers": "DOWN", "key": "@payload.id" }]), None)
+}
+
+fn monitor_program_of(watch_listens: Json, sentinel: Option<Json>) -> OrbitalSchema {
+    let sm = |transitions: Json| json!({ "states": [{ "name": "idle", "isInitial": true }], "transitions": transitions });
+    let sentinel = sentinel.unwrap_or_else(|| json!({ "name": "Idle", "linkedEntity": "Cart", "stateMachine": sm(json!([])) }));
+    from_json_value(&json!({ "name": "proc-monitor", "typeContractVersion": 1, "osGrants": proc_all_granted(), "orbitals": [{
+        "name": "Shop",
+        "entity": { "name": "Cart", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+        "traits": [
+            sentinel,
+            { "name": "Desk", "linkedEntity": "Cart",
+              "stateMachine": sm(json!([
+                  { "from": "idle", "to": "idle", "event": "SUBMIT", "effects": [["proc/submit", "@payload.cmds", { "emit": { "success": "DONE", "failure": "FAILED" } }]] },
+                  { "from": "idle", "to": "idle", "event": "DONE", "effects": [["set", "@entity.got", "@payload"]] },
+                  { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.got", "@payload"]] }])) },
+            { "name": "Watch", "linkedEntity": "Cart",
+              "listens": watch_listens,
+              "stateMachine": sm(json!([
+                  { "from": "idle", "to": "idle", "event": "MON", "effects": [["proc/submit", [{ "monitor": { "id": "Line#r9" } }], { "emit": { "success": "MONITORED", "failure": "MONITORED" } }]] },
+                  { "from": "idle", "to": "idle", "event": "MONITORED" },
+                  { "from": "idle", "to": "idle", "event": "DOWN", "effects": [["set", "@entity.down", "@payload"]] }])) },
+            { "name": "Line", "linkedEntity": "Cart",
+              "emits": [{ "event": "TALLY", "scope": "external", "payloadSchema": [{ "name": "n", "type": "number" }] }],
+              "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
+              "stateMachine": sm(json!([
+                  { "from": "idle", "to": "idle", "event": "WORK" },
+                  { "from": "idle", "to": "idle", "event": "BOOM", "effects": [["emit", "TALLY", { "n": "not a number" }]] }])) }
+        ],
+        "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Watch" }, { "ref": "Line" }, { "ref": "Sentinel" }] }] }] }))
+    .unwrap()
+}
+
+fn monitored() -> Arc<RuntimeKernel> {
+    let kernel = monitored_of(monitor_program());
+    submit(&kernel, json!([{ "hold": { "id": "Watch#w1" } }]));
+    kernel
+}
+
+fn monitored_of(program: OrbitalSchema) -> Arc<RuntimeKernel> {
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+    kernel.register_schema(program).expect("the program registers");
+    kernel.attach_self();
+    kernel.serve_here();
+    submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }, { "create": { "kind": "row", "key": "Watch#w1" } }]));
+    kernel.program_turn().dispatch("Watch", Some("w1"), "MON", Value::Null).expect("the watcher monitors the line");
+    kernel
+}
+
+fn taken(kernel: &RuntimeKernel, id: &str) -> Json {
+    answers(&submit(kernel, json!([{ "take": { "id": id } }])))[0].clone()
+}
+
+#[test]
+fn proc_down_a_monitored_row_that_ends_is_heard_by_its_monitors_listens_as_ended() {
+    let kernel = monitored();
+    submit(&kernel, json!([{ "drop": { "id": "Line#r9" } }]));
+    let heard = taken(&kernel, "Watch#w1");
+    assert_eq!((heard["event"].clone(), heard["payload"]["id"].clone(), heard["payload"]["reason"].clone()), (json!("DOWN"), json!("Line#r9"), json!("ended")), "{heard}");
+}
+
+#[test]
+fn proc_down_a_monitored_rows_failed_turn_is_heard_as_crashed_with_its_error() {
+    let kernel = monitored();
+    submit(&kernel, json!([{ "post": { "id": "Line#r9", "message": { "event": "BOOM", "payload": {} } } }]));
+    let heard = taken(&kernel, "Watch#w1");
+    assert_eq!((heard["event"].clone(), heard["payload"]["reason"].clone()), (json!("DOWN"), json!("crashed")), "{heard}");
+    assert!(heard["payload"]["error"].as_str().is_some_and(|error| !error.is_empty()), "{heard}");
+}
+
+#[test]
+fn control_proc_down_an_unmonitored_crash_tells_no_listener_and_a_live_row_is_not_down() {
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+    kernel.register_schema(monitor_program()).expect("the program registers");
+    kernel.attach_self();
+    kernel.serve_here();
+    submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }, { "create": { "kind": "row", "key": "Watch#w1" } }]));
+    submit(&kernel, json!([{ "post": { "id": "Line#r9", "message": { "event": "BOOM", "payload": {} } } }]));
+    submit(&kernel, json!([{ "drop": { "id": "Line#r9" } }]));
+    assert_eq!(taken(&kernel, "Watch#w1"), Json::Null, "no $PROC_DOWN reached a row that monitored nothing");
+}
+
+fn guarded_watch(when: Json) -> Arc<RuntimeKernel> {
+    monitored_of(monitor_program_of(json!([{ "event": "$PROC_DOWN", "triggers": "DOWN", "key": "@payload.id", "guard": when, "payloadMapping": { "who": "@payload.id" } }]), None))
+}
+
+#[test]
+fn proc_down_a_listens_when_that_rejects_the_payload_does_not_fire() {
+    let kernel = guarded_watch(json!(["=", "@payload.reason", "crashed"]));
+    submit(&kernel, json!([{ "drop": { "id": "Line#r9" } }]));
+    submit(&kernel, json!([{ "release": { "id": "Watch#w1" } }]));
+    settle(&kernel);
+    assert_eq!(held(&kernel, "Watch", Some("w1"), "down"), Json::Null, "the guard saw reason ended and blocked the delivery");
+}
+
+#[test]
+fn control_proc_down_a_matching_when_fires_and_its_with_mapping_is_applied() {
+    let kernel = guarded_watch(json!(["=", "@payload.reason", "ended"]));
+    submit(&kernel, json!([{ "drop": { "id": "Line#r9" } }]));
+    submit(&kernel, json!([{ "release": { "id": "Watch#w1" } }]));
+    settle(&kernel);
+    assert_eq!(held(&kernel, "Watch", Some("w1"), "down"), json!({ "who": "Line#r9" }));
+}
+
+fn sentinel_program() -> OrbitalSchema {
+    let sentinel = json!({ "name": "Sentinel", "linkedEntity": "Cart",
+        "listens": [{ "event": "$PROC_DOWN", "triggers": "DOWN" }],
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+            { "from": "idle", "to": "idle", "event": "MON", "effects": [["proc/submit", "@payload.cmds", { "emit": { "success": "MONITORED", "failure": "MONITORED" } }]] },
+            { "from": "idle", "to": "idle", "event": "MONITORED" },
+            { "from": "idle", "to": "idle", "event": "DOWN", "effects": [["set", "@entity.down", "@payload"]] }] } });
+    monitor_program_of(json!([]), Some(sentinel))
+}
+
+fn sentinel_monitoring(id: &str) -> Arc<RuntimeKernel> {
+    let kernel = monitored_of(sentinel_program());
+    let cmds = from_json_value::<Value>(&json!({ "cmds": [{ "monitor": { "id": id } }] })).unwrap();
+    kernel.program_turn().dispatch("Sentinel", None, "MON", cmds).expect("the sentinel monitors");
+    kernel
+}
+
+#[test]
+fn proc_down_a_program_trait_monitor_hears_it() {
+    let kernel = sentinel_monitoring("Line#r9");
+    submit(&kernel, json!([{ "drop": { "id": "Line#r9" } }]));
+    settle(&kernel);
+    let down = held(&kernel, "Sentinel", None, "down");
+    assert_eq!((down["id"].clone(), down["reason"].clone()), (json!("Line#r9"), json!("ended")), "{down}");
+}
+
+#[test]
+fn proc_down_a_monitored_session_that_ends_notifies_with_ended() {
+    let kernel = monitored_of(sentinel_program());
+    submit(&kernel, json!([{ "create": { "kind": "session", "key": "tab-a" } }]));
+    let cmds = from_json_value::<Value>(&json!({ "cmds": [{ "monitor": { "id": "session:tab-a" } }] })).unwrap();
+    kernel.program_turn().dispatch("Sentinel", None, "MON", cmds).expect("the sentinel monitors the session");
+    kernel.free_session("tab-a");
+    settle(&kernel);
+    let down = held(&kernel, "Sentinel", None, "down");
+    assert_eq!(down["reason"], json!("ended"), "{down}");
+}

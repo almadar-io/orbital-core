@@ -25,6 +25,8 @@ pub enum OsFamily {
     Dev,
     Mem,
     Kernel,
+    Proc,
+    Sched,
     Ffi,
     Gpu,
 }
@@ -51,6 +53,8 @@ pub fn family_of(op: OsOp) -> OsFamily {
         MmioRead | MmioWrite | IrqWait | IrqAck => OsFamily::Dev,
         MemSubmit | AudioDecode => OsFamily::Mem,
         KernelSubmit => OsFamily::Kernel,
+        ProcSubmit => OsFamily::Proc,
+        SchedSubmit => OsFamily::Sched,
         FfiCall => OsFamily::Ffi,
         GpuDeviceOpen | GpuDeviceClose | GpuBufferCreate | GpuTextureCreate | GpuSamplerCreate | GpuQueryCreate
         | GpuShaderCreate | GpuPipelineCreate | GpuBindGroupCreate | GpuSubmit | GpuRelease => OsFamily::Gpu,
@@ -195,6 +199,8 @@ os_ops! {
     MemSubmit => ("mem/submit", Single),
     AudioDecode => ("audio/decode", Single),
     KernelSubmit => ("kernel/submit", Single),
+    ProcSubmit => ("proc/submit", Single),
+    SchedSubmit => ("sched/submit", Single),
     FfiCall => ("ffi/call", Single),
     GpuDeviceOpen => ("gpu/device-open", Single),
     GpuDeviceClose => ("gpu/device-close", Single),
@@ -239,7 +245,7 @@ impl OsOp {
     /// `mem/` and `kernel/` families are the kernel's own, so every kernel runs them; the `gpu/` family is answered by a
     /// host of any kind.
     pub fn runs_on_any_host(self) -> bool {
-        matches!(self, OsOp::Fetch | OsOp::Recv | OsOp::Close) || matches!(family_of(self), OsFamily::Mem | OsFamily::Kernel | OsFamily::Gpu)
+        matches!(self, OsOp::Fetch | OsOp::Recv | OsOp::Close) || matches!(family_of(self), OsFamily::Mem | OsFamily::Kernel | OsFamily::Proc | OsFamily::Sched | OsFamily::Gpu)
     }
 
     /// Whether the operation is one of the `kv/` row-store asks (the host picks the medium; runs on every host).
@@ -252,7 +258,7 @@ impl OsOp {
 
     /// Whether the kernel owns the operation: it answers it itself and a host implements no part of it.
     pub fn is_kernel_owned(self) -> bool {
-        self == OsOp::TlsUpgrade || matches!(family_of(self), OsFamily::Mem | OsFamily::Kernel)
+        self == OsOp::TlsUpgrade || matches!(family_of(self), OsFamily::Mem | OsFamily::Kernel | OsFamily::Proc | OsFamily::Sched)
     }
 
     /// Whether the operation streams events to its call site's route.
@@ -599,12 +605,16 @@ mod tests {
             assert_eq!(op.name().starts_with("kv/"), op.is_kv());
             assert_eq!(op.name().starts_with("mem/") || *op == OsOp::AudioDecode, family_of(*op) == OsFamily::Mem);
             assert_eq!(op.name().starts_with("kernel/"), family_of(*op) == OsFamily::Kernel);
+            assert_eq!(op.name().starts_with("proc/"), family_of(*op) == OsFamily::Proc);
+            assert_eq!(op.name().starts_with("sched/"), family_of(*op) == OsFamily::Sched);
             assert_eq!(op.name().starts_with("ffi/"), family_of(*op) == OsFamily::Ffi);
             assert_eq!(op.name().starts_with("gpu/"), family_of(*op) == OsFamily::Gpu);
             assert!(
                 op.name().starts_with("os/")
                     || op.name().starts_with("mem/")
                     || op.name().starts_with("kernel/")
+                    || op.name().starts_with("proc/")
+                    || op.name().starts_with("sched/")
                     || op.name().starts_with("ffi/")
                     || op.name().starts_with("gpu/")
                     || *op == OsOp::AudioDecode
@@ -612,7 +622,7 @@ mod tests {
             );
             assert!(op.min_args().expect("table") <= op.max_args().expect("table"));
         }
-        assert_eq!(OsOp::ALL.len(), 118);
+        assert_eq!(OsOp::ALL.len(), 120);
         assert_eq!(OsOp::from_name("http"), None);
     }
 
@@ -715,7 +725,7 @@ mod tests {
         let mem: Vec<&str> = OsOp::ALL.iter().filter(|op| family_of(**op) == OsFamily::Mem).map(|op| op.name()).collect();
         assert_eq!(mem, vec!["mem/submit", "audio/decode"]);
         assert!(OsOp::ALL.iter().filter(|op| op.is_kernel_owned()).all(|op| {
-            op == &OsOp::TlsUpgrade || op == &OsOp::AudioDecode || op.name().starts_with("mem/") || op.name().starts_with("kernel/")
+            op == &OsOp::TlsUpgrade || op == &OsOp::AudioDecode || op.name().starts_with("mem/") || op.name().starts_with("kernel/") || op.name().starts_with("proc/") || op.name().starts_with("sched/")
         }));
         assert!(!OsOp::ReadFile.is_kernel_owned(), "control: a host-answered op");
         assert!(OsOp::MemSubmit.runs_on_any_host() && !OsOp::ReadFile.runs_on_any_host());
@@ -728,6 +738,22 @@ mod tests {
         assert_eq!(kernel, vec!["kernel/submit"]);
         assert!(OsOp::KernelSubmit.is_kernel_owned() && OsOp::KernelSubmit.runs_on_any_host(), "kernel/submit steps the kernel it names wherever it runs");
         assert!(!OsOp::Stat.runs_on_any_host(), "control: a host-answered op");
+    }
+
+    #[test]
+    fn the_sched_family_is_exactly_the_submit_and_the_kernel_answers_it() {
+        let sched: Vec<&str> = OsOp::ALL.iter().filter(|op| family_of(**op) == OsFamily::Sched).map(|op| op.name()).collect();
+        assert_eq!(sched, vec!["sched/submit"]);
+        assert!(OsOp::SchedSubmit.is_kernel_owned() && OsOp::SchedSubmit.runs_on_any_host(), "sched/submit acts on the kernel it runs in");
+        assert!(!OsOp::Stat.is_kernel_owned(), "control: a host-answered op");
+    }
+
+    #[test]
+    fn the_proc_family_is_exactly_the_submit_and_the_kernel_answers_it() {
+        let proc: Vec<&str> = OsOp::ALL.iter().filter(|op| family_of(**op) == OsFamily::Proc).map(|op| op.name()).collect();
+        assert_eq!(proc, vec!["proc/submit"]);
+        assert!(OsOp::ProcSubmit.is_kernel_owned() && OsOp::ProcSubmit.runs_on_any_host(), "proc/submit acts on the kernel it runs in");
+        assert!(!OsOp::Stat.is_kernel_owned(), "control: a host-answered op");
     }
 
     #[test]

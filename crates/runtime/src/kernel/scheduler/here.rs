@@ -22,6 +22,8 @@ struct Queue {
     running: Vec<ThreadId>,
     /// The host threads holding a raw run of a process now, one entry per run: its release makes that process runnable.
     holding: Vec<ThreadId>,
+    /// Runnables a program took off a queue (`sched/submit` `take`): on no queue until `run` runs them.
+    taken: Vec<Queued<Ready>>,
 }
 
 /// One program's run queue and wake.
@@ -50,6 +52,56 @@ impl HereQueue {
         let rank = run.rank();
         self.lock().ready.push(Queued::new(run, rank));
         self.turn_ended.notify_all();
+    }
+
+    /// The runnables waiting here as `(process, rank, arrival)`, in the order the pick rule takes them.
+    pub(crate) fn rows(&self) -> Vec<(String, u8, u64)> {
+        self.lock().ready.rows(|run| run.process())
+    }
+
+    /// The runnable of `process` removed from the ready queue, handed back.
+    pub(crate) fn remove_process(&self, process: &str) -> Option<Queued<Ready>> {
+        self.lock().ready.take_where(|run| run.process() == process)
+    }
+
+    /// Keep a taken runnable aside until [`Self::run_taken`] runs it.
+    pub(crate) fn keep(&self, entry: Queued<Ready>) {
+        self.lock().taken.push(entry);
+    }
+
+    /// Put a runnable on the ready queue under the rank and arrival it holds.
+    pub(crate) fn place(&self, entry: Queued<Ready>) {
+        self.lock().ready.push(entry);
+        self.turn_ended.notify_all();
+    }
+
+    /// The runnable of `process` that was taken out: its mailbox runs one turn on this thread, and goes back on the queue
+    /// when it still holds mail. `None` when no such runnable is kept aside.
+    pub(crate) fn run_taken(&self, process: &str) -> Option<TurnEnd> {
+        let mut state = self.lock();
+        let at = state.taken.iter().position(|entry| entry.item.process() == process)?;
+        let Queued { item: run, .. } = state.taken.remove(at);
+        let (state, end) = self.run_locked(state, run);
+        drop(state);
+        Some(end)
+    }
+
+    /// Run one turn of `run` on this thread: it counts as running, and goes to the back of the queue while it holds mail.
+    fn run_locked<'a>(&'a self, mut state: MutexGuard<'a, Queue>, run: Ready) -> (MutexGuard<'a, Queue>, TurnEnd) {
+        let me = std::thread::current().id();
+        state.running.push(me);
+        drop(state);
+        let end = run.turn();
+        let mut state = self.lock();
+        if let Some(at) = state.running.iter().position(|thread| *thread == me) {
+            state.running.swap_remove(at);
+        }
+        if end == TurnEnd::More {
+            let rank = run.rank();
+            state.ready.push(Queued::new(run, rank));
+        }
+        self.turn_ended.notify_all();
+        (state, end)
     }
 
     /// A host thread that mailed work and waits on no reply runs what is runnable until nothing is; a thread inside a
@@ -87,18 +139,7 @@ impl HereQueue {
                 return Drained::Ready;
             }
             if let Some(Queued { item: run, .. }) = state.ready.take() {
-                state.running.push(me);
-                drop(state);
-                let end = run.turn();
-                state = self.lock();
-                if let Some(at) = state.running.iter().position(|thread| *thread == me) {
-                    state.running.swap_remove(at);
-                }
-                if end == TurnEnd::More {
-                    let rank = run.rank();
-                    state.ready.push(Queued::new(run, rank));
-                }
-                self.turn_ended.notify_all();
+                state = self.run_locked(state, run).0;
                 continue;
             }
             if state.running.iter().chain(&state.holding).all(|thread| *thread == me) {

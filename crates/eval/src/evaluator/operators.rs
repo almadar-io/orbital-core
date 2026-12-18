@@ -166,6 +166,8 @@ pub mod bytes;
 pub mod mem;
 pub mod signal;
 pub mod kernel;
+pub mod proc;
+pub mod sched;
 pub mod cast;
 pub mod csv;
 pub mod digest;
@@ -201,6 +203,8 @@ pub use bytes::*;
 pub use mem::*;
 pub use signal::*;
 pub use kernel::*;
+pub use proc::*;
+pub use sched::*;
 pub use cast::*;
 pub use csv::*;
 pub use digest::*;
@@ -538,6 +542,12 @@ operator_dispatch! {
         "kernel/step" => K::KernelStepOp,
         "kernel/guards" => K::KernelGuardsOp,
         "kernel/index" => K::KernelIndexOp,
+        "proc/table" => K::ProcTableOp,
+        "proc/self" => K::ProcSelfOp,
+        "sched/slots" => K::SchedSlotsOp,
+        "sched/queues" => K::SchedQueuesOp,
+        "sched/recorded" => K::SchedRecordedOp,
+        "sched/units" => K::SchedUnitsOp,
         "base64/encode" => K::Base64EncodeOp,
         "base64/decode" => K::Base64DecodeOp,
         "base64/valid" => K::Base64ValidOp,

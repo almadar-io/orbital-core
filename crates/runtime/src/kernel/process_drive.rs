@@ -154,6 +154,9 @@ impl Held {
             ReplyTo::Owned { waiter: Some(waiter), .. } => waiter.reply.send(result),
             ReplyTo::Owned { site, event, waiter: None, due_tick, .. } => {
                 let program = self.program.upgrade();
+                if let (Err(error), false, Some(on)) = (&result, due_tick || site.entity_id == crate::process_result::RUNTIME_SINGLETON, program.as_deref().or(kernel)) {
+                    on.notify_proc_down(&super::process::ProcessId::Row(on.row_owner(&site.trait_name), site.entity_id.clone()), "crashed", Some(&error.to_string()));
+                }
                 // A guest's due tick's cascade goes to its outbox, the one path its viewer's pass reads.
                 if let (true, Some(sink), Ok(outcomes)) = (due_tick, program.as_deref().or(kernel).and_then(RuntimeKernel::due_sink), &result) {
                     sink(outcomes);

@@ -3242,6 +3242,82 @@ mod kernel_step {
         assert!(failure.contains("`want` names `nope`"), "{failure}");
     }
 
+    fn facts_guest() -> serde_json::Value {
+        let states = json!([{ "name": "idle", "isInitial": true }, { "name": "done" }]);
+        let arm = |from: serde_json::Value, event: &str, to: &str| json!({ "from": from, "event": event, "to": to });
+        let mut guarded = arm(json!("done"), "GO", "idle");
+        guarded["guard"] = json!(["=", 1, 1]);
+        let mut first = arm(json!("idle"), "GO", "done");
+        first["effects"] = json!([["render-ui", "main", { "type": "@trait.T2" }]]);
+        let events = json!([{ "key": "GO", "payloadSchema": [{ "name": "n", "type": "number", "required": true }, { "name": "tag", "type": "string", "values": ["a", "b"] }] }]);
+        json!({
+            "name": "Facts",
+            "typeContractVersion": 1,
+            "orbitals": [
+                {
+                    "name": "A",
+                    "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                    "traits": [
+                        { "name": "T1", "linkedEntity": "Cell",
+                          "listens": [
+                              { "event": "PING", "triggers": "GO", "source": { "kind": "orbital", "orbital": "B", "trait": "T3" } },
+                              { "event": "X", "source": { "kind": "trait", "trait": "T2" } }
+                          ],
+                          "stateMachine": { "states": states, "events": events, "transitions": [first, arm(json!(["idle", "done"]), "RESET", "idle"), guarded, arm(json!("done"), "GO", "done")] } },
+                        { "name": "T2", "linkedEntity": "Cell", "listens": [{ "event": "BELL" }],
+                          "stateMachine": { "states": [{ "name": "s", "isInitial": true }], "transitions": [] } }
+                    ],
+                    "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "T1" }] }]
+                },
+                {
+                    "name": "B",
+                    "entity": { "name": "Plain", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                    "traits": [{ "name": "T3", "linkedEntity": "Plain", "stateMachine": { "states": [{ "name": "go", "isInitial": true }], "transitions": [] } }],
+                    "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "T3" }] }]
+                }
+            ]
+        })
+    }
+
+    fn facts(requests: &[serde_json::Value]) -> Arc<RuntimeKernel> {
+        stepping_reading("kernel/index", facts_guest(), step_grant(), requests, KernelConfig::default())
+    }
+
+    #[test]
+    fn index_answers_transitions_routes_mounts_and_hosts_of_a_two_orbital_program() {
+        let got = step(&facts(&[json!({ "want": ["transitions", "routes", "mounts", "hosts"] })]), 0);
+        let slots = json!([{ "name": "n", "type": "number", "required": true }, { "name": "tag", "type": "string", "required": false, "values": ["a", "b"] }]);
+        let row = |from: &str, event: &str, to: &str, guarded: bool, payload: serde_json::Value| json!({ "orbital": "A", "trait": "T1", "from": from, "event": event, "to": to, "guarded": guarded, "payload": payload });
+        assert_eq!(
+            got["transitions"],
+            json!([row("idle", "GO", "done", false, slots.clone()), row("idle", "RESET", "idle", false, json!([])), row("done", "RESET", "idle", false, json!([])), row("done", "GO", "idle", true, slots.clone()), row("done", "GO", "done", false, slots)]),
+            "{got}"
+        );
+        let route = |orbital: &str, tr: &str, at: i64, trigger: &str, event: &str, kind: &str, from_orbital: &str, from_trait: &str| {
+            json!({ "orbital": orbital, "trait": tr, "at": at, "trigger": trigger, "event": event, "sourceKind": kind, "sourceOrbital": from_orbital, "sourceTrait": from_trait, "keyed": false, "guarded": false, "mapped": false })
+        };
+        assert_eq!(got["routes"], json!([route("A", "T1", 0, "GO", "PING", "orbital", "B", "T3"), route("A", "T1", 1, "X", "X", "trait", "A", "T2"), route("A", "T2", 0, "BELL", "BELL", "any", "", "")]), "{got}");
+        assert_eq!(
+            got["mounts"],
+            json!([
+                { "orbital": "A", "page": "Home", "path": "/", "protocol": "", "listed": ["T1"], "embedded": ["T2"] },
+                { "orbital": "B", "page": "Boot", "path": "", "protocol": "boot", "listed": ["T3"], "embedded": [] }
+            ]),
+            "{got}"
+        );
+        assert_eq!(got["hosts"], json!([{ "trait": "T2", "chain": ["T1"] }]), "{got}");
+    }
+
+    #[test]
+    fn control_index_with_one_new_field_answers_only_it_and_the_default_leaves_the_new_fields_out() {
+        let kernel = facts(&[json!({ "want": ["hosts"] }), json!({})]);
+        assert_eq!(step(&kernel, 0), json!({ "hosts": [{ "trait": "T2", "chain": ["T1"] }] }));
+        let all = step(&kernel, 1);
+        let mut keys: Vec<&str> = all.as_object().map(|fields| fields.keys().map(String::as_str).collect()).unwrap_or_default();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["initial", "orbitals", "shares"], "{all}");
+    }
+
     fn delivery(payload: serde_json::Value) -> serde_json::Value {
         json!({ "trait": "Keyed", "from": "waiting", "delivery": { "at": 0 }, "payload": payload, "entity": {} })
     }

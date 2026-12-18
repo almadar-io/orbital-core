@@ -62,12 +62,24 @@ impl<T> RunQueue<T> {
         pick(self.entries.iter().map(Queued::key)).map(|at| self.entries[at].key())
     }
 
+    /// Every entry's `(name, rank, arrival)` in the order [`pick`] takes them, none taken out.
+    pub(crate) fn rows(&self, name: impl Fn(&T) -> String) -> Vec<(String, u8, u64)> {
+        let mut rows: Vec<(String, u8, u64)> = self.entries.iter().map(|entry| (name(&entry.item), entry.rank, entry.arrival)).collect();
+        rows.sort_by_key(|(_, rank, arrival)| (*rank, *arrival));
+        rows
+    }
+
     /// The entry [`pick`] names, taken out.
     pub(crate) fn take(&mut self) -> Option<Queued<T>> {
         let at = pick(self.entries.iter().map(Queued::key))?;
         self.entries.remove(at)
     }
 
+    /// The first entry [`pick`] would take among those `named` accepts, taken out.
+    pub(crate) fn take_where(&mut self, named: impl Fn(&T) -> bool) -> Option<Queued<T>> {
+        let at = self.entries.iter().enumerate().filter(|(_, entry)| named(&entry.item)).min_by_key(|(_, entry)| entry.key()).map(|(at, _)| at)?;
+        self.entries.remove(at)
+    }
 }
 
 /// The queue among `queues` whose best entry [`pick`] takes first, by the same rule across queues as within one.
@@ -100,6 +112,19 @@ mod tests {
     }
 
     // Control: a lower rank wins across queues whatever its arrival.
+    #[test]
+    fn take_where_removes_the_named_entry_by_the_pick_rule_and_keeps_the_rest() {
+        let mut queue = RunQueue::default();
+        queue.push(Queued::new("a", 1));
+        queue.push(Queued::new("b", 1));
+        queue.push(Queued::new("b", 0));
+        let taken = queue.take_where(|name| *name == "b").expect("b is queued");
+        assert_eq!(taken.rank, 0, "the pick rule orders the named entries too");
+        assert_eq!(queue.len(), 2);
+        assert!(queue.take_where(|name| *name == "zzz").is_none(), "control: an absent name takes nothing");
+        assert_eq!(queue.len(), 2);
+    }
+
     #[test]
     fn control_across_queues_the_lower_rank_runs_first() {
         let (mut a, mut b) = (RunQueue::default(), RunQueue::default());

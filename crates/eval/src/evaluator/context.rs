@@ -108,6 +108,39 @@ pub trait KernelIntrospect: Send + Sync + std::fmt::Debug {
         let _ = (guest, options);
         Err("kernel/index: no kernel here answers it".to_string())
     }
+    /// Whether the grant covers the `proc/*` reads (`proc: { "introspect": [read] }`).
+    fn may_proc_read(&self) -> bool {
+        false
+    }
+    /// `proc/self`: the running step's own process, `{ id, kind, mailbox, held, asking }`.
+    fn proc_self(&self) -> Result<Value, String> {
+        Err("proc/self: no kernel here answers it".to_string())
+    }
+    /// `proc/table`: every process the kernel (or the open guest `guest`) holds, sorted by id; `kinds` narrows it (empty: all).
+    fn proc_table(&self, guest: Option<&str>, kinds: &[String]) -> Result<Value, String> {
+        let _ = (guest, kinds);
+        Err("proc/table: no kernel here answers it".to_string())
+    }
+    /// Whether the grant covers the `sched/*` reads (`sched: { "introspect": [read] }`).
+    fn may_sched_read(&self) -> bool {
+        false
+    }
+    /// `sched/slots`: the scheduler's slots, `[{ slot, queued, sleeping }]`.
+    fn sched_slots(&self) -> Result<Value, String> {
+        Err("sched/slots: no kernel here answers it".to_string())
+    }
+    /// `sched/queues`: the run queues the kernel sees, each with its entries in pick order.
+    fn sched_queues(&self) -> Result<Value, String> {
+        Err("sched/queues: no kernel here answers it".to_string())
+    }
+    /// `sched/recorded`: the schedule the kernel followed, as the records of `twin.schema.json`.
+    fn sched_recorded(&self) -> Result<Value, String> {
+        Err("sched/recorded: no kernel here answers it".to_string())
+    }
+    /// `sched/units`: the running turn's unit counter, `{ perTurn, left }`.
+    fn sched_units(&self) -> Result<Value, String> {
+        Err("sched/units: no kernel here answers it".to_string())
+    }
 }
 
 /// The `prob/*` stream of one evaluation: Mulberry32, the generator `@almadar/evaluator` ran, and the rejection flag

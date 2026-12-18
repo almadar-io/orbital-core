@@ -424,6 +424,51 @@ fn mem_submit_needs_what_its_literal_commands_name() {
     assert!(os_possible_uses(OsOp::MemSubmit, &exprs(json!([[{ "freeze": { "block": { "ref": 0 } } }]]))).is_empty(), "control: a literal list");
 }
 
+#[test]
+fn proc_submit_needs_what_its_literal_commands_name() {
+    let list = json!([[
+        { "create": { "kind": "row", "key": "Line#r1" } },
+        { "post": { "id": "Line#r1", "message": { "event": "WORK" } } },
+        { "post": { "id": "Line#r1", "message": { "event": "WORK" } } },
+        { "take": { "id": "Line#r1" } }
+    ]]);
+    assert_eq!(
+        call(OsOp::ProcSubmit, list),
+        Ok(vec![
+            OsRequirement::Proc { kind: ProcKind::Create },
+            OsRequirement::Proc { kind: ProcKind::Post },
+            OsRequirement::Proc { kind: ProcKind::Take },
+        ])
+    );
+    assert_eq!(call(OsOp::ProcSubmit, json!([[{ "frobnicate": {} }]])), Ok(Vec::new()), "control: an unknown key needs nothing");
+    assert_eq!(
+        os_possible_uses(OsOp::ProcSubmit, &exprs(json!(["@entity.commands"]))).len(),
+        7,
+        "a computed list may use every command"
+    );
+    assert!(os_possible_uses(OsOp::ProcSubmit, &exprs(json!([[{ "hold": { "id": "program" } }]]))).is_empty(), "control: a literal list");
+}
+
+#[test]
+fn sched_submit_needs_what_its_literal_commands_name() {
+    let list = json!([[
+        { "push": { "id": "Line#r1" } },
+        { "push": { "id": "Line#r2" } },
+        { "steal": {} }
+    ]]);
+    assert_eq!(
+        call(OsOp::SchedSubmit, list),
+        Ok(vec![OsRequirement::Sched { kind: SchedKind::Push }, OsRequirement::Sched { kind: SchedKind::Steal }])
+    );
+    assert_eq!(call(OsOp::SchedSubmit, json!([[{ "frobnicate": {} }]])), Ok(Vec::new()), "control: an unknown key needs nothing");
+    assert_eq!(
+        os_possible_uses(OsOp::SchedSubmit, &exprs(json!(["@entity.commands"]))).len(),
+       6,
+        "a computed list may use every command"
+    );
+    assert!(os_possible_uses(OsOp::SchedSubmit, &exprs(json!([[{ "park": { "id": "program" } }]]))).is_empty(), "control: a literal list");
+}
+
 fn exprs(args: serde_json::Value) -> Vec<SExpression> {
     from_json_value(&args).expect("args")
 }
@@ -2230,6 +2275,8 @@ fn every_os_operation_reads_its_needs_from_the_operator_table_at_arguments_that_
                 OsGrantNeed::Gpu { commands, .. } => commands.iter().copied().collect(),
                 OsGrantNeed::Stdio { .. }
                 | OsGrantNeed::Sys { .. }
+                | OsGrantNeed::Proc { .. }
+                | OsGrantNeed::Sched { .. }
                 | OsGrantNeed::Desktop { .. } => Vec::new(),
             };
             for at in positions {

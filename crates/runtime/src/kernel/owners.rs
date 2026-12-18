@@ -7,6 +7,11 @@
 use super::*;
 use super::scheduler::{Runnable, TurnEnd};
 use super::process::ProcessId;
+
+mod proc_submit;
+mod sched_submit;
+pub(super) use proc_submit::{ProcCommand, ProcFailure};
+pub(super) use sched_submit::SchedCommand;
 use std::collections::BTreeMap;
 
 /// The class of owner a trait's state belongs to.
@@ -228,6 +233,29 @@ impl SentUnit {
 
     pub(crate) fn row(&self) -> &str {
         self.item.row.as_deref().unwrap_or_default()
+    }
+
+    /// A delivery of `event` to `trait_name`'s `row` that no run sent: what a `proc/submit` post puts in a mailbox.
+    pub(crate) fn posted(trait_name: &str, row: &str, event: &str, payload: Value, delivery: Value) -> Self {
+        let shared = Arc::new(payload);
+        let item = CascadeItem {
+            trait_name: trait_name.to_string(),
+            event: event.to_string(),
+            payload: Arc::clone(&shared),
+            payload_digest: None,
+            delivery: Arc::new(delivery),
+            source_payload: shared,
+            listen_guard: None,
+            fans_out: false,
+            repaint: None,
+            completion: false,
+            listen_key: None,
+            row: Some(row.to_string()),
+            asker: None,
+            asker_row: None,
+            own: false,
+        };
+        SentUnit { item, at: Some(Box::new((trait_name.to_string(), row.to_string()))), visited: Default::default(), steps: 0, memory: Default::default(), context: Arc::new(super::viewer_dispatch::RunContext::detached()), ticket: None }
     }
 
     /// A delivery of `trait_name` held at `row`, sent by no run, for a test of what a mailbox lets run.
@@ -1064,6 +1092,12 @@ struct Proc {
     asking: usize,
     /// Host starts that found the process free and have not yet parked their dispatch on it: a start arriving meanwhile waits.
     starting: usize,
+    /// Made by a `proc/submit` create: the process stays until a drop, though nothing is queued.
+    created: bool,
+    /// The processes a `proc/submit` monitor registered to hear of this one ending.
+    monitors: Vec<ProcessId>,
+    /// The holds of `held` that a `proc/submit` hold took and its release has not given back.
+    holds_made: usize,
 }
 
 /// A host start's hold on a free process from the instant it was found free until its dispatch holds the process itself.
@@ -1107,7 +1141,7 @@ struct Slot {
 
 impl Proc {
     fn new() -> Self {
-        Proc { queue: VecDeque::new(), queued: false, pass_sent_ns: None, rank: Arc::new(std::sync::atomic::AtomicU8::new(RANK_LAST)), completions: false, held: 0, held_seen: Arc::new(std::sync::atomic::AtomicUsize::new(0)), dead: false, instances: Vec::new(), seq: 0, answering: Vec::new(), asking: 0, starting: 0 }
+        Proc { queue: VecDeque::new(), queued: false, pass_sent_ns: None, rank: Arc::new(std::sync::atomic::AtomicU8::new(RANK_LAST)), completions: false, held: 0, held_seen: Arc::new(std::sync::atomic::AtomicUsize::new(0)), dead: false, instances: Vec::new(), seq: 0, answering: Vec::new(), asking: 0, starting: 0, created: false, monitors: Vec::new(), holds_made: 0 }
     }
 
     /// Put `message` last in the mailbox, or first.
@@ -1170,7 +1204,7 @@ impl Proc {
     }
 
     fn idle(&self) -> bool {
-        self.queue.is_empty() && !self.queued && self.held == 0 && self.asking == 0 && self.starting == 0 && self.instances.is_empty()
+        self.queue.is_empty() && !self.queued && self.held == 0 && self.asking == 0 && self.starting == 0 && self.instances.is_empty() && !self.created
     }
 }
 
@@ -1269,6 +1303,10 @@ impl Runnable for ProcRun {
 
     fn rank(&self) -> u8 {
         self.rank.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn process(&self) -> String {
+        self.id.spelled()
     }
 }
 
@@ -1625,6 +1663,17 @@ impl OwnerPool {
         })
     }
 
+    /// Take the first event delivery out of `id`'s mailbox: its event and payload. Calls, resumes and the rest stay.
+    pub(crate) fn take_event(&self, id: &ProcessId) -> Option<(String, Value)> {
+        self.procs.with(id, |proc| {
+            let at = proc.queue.iter().position(|message| matches!(message, OwnerMessage::Deliver(_)))?;
+            match proc.take(at)? {
+                OwnerMessage::Deliver(sent) => Some((sent.item.event, (*sent.item.payload).clone())),
+                _ => None,
+            }
+        })?
+    }
+
     /// [`Self::send`] past the bound: an end is never refused.
     fn send_past_bound(self: &Arc<Self>, to: Option<usize>, message: OwnerMessage) {
         let id = self.process_of(to, &message);
@@ -1804,11 +1853,12 @@ impl OwnerPool {
     }
 
     /// Start a drain of `id`'s mailbox when it is idle and holds messages.
-    pub(crate) fn wake_process(self: &Arc<Self>, id: &ProcessId) {
+    pub(crate) fn wake_process(self: &Arc<Self>, id: &ProcessId) -> bool {
         let start = self.procs.with(id, |proc| proc.wakeable().then(|| proc.queued = true)).flatten();
         if start.is_some() {
             self.start(id.clone());
         }
+        start.is_some()
     }
 
     /// A process's turn came back: wake its own mailbox, whose messages waited on it, and each mailbox whose last scan met
@@ -3206,6 +3256,14 @@ impl RuntimeKernel {
     /// whether one serves them.
     pub fn start_owners(&self) -> bool {
         true
+    }
+
+    /// Every process of this kernel's pool with a mailbox: its id, the mail waiting, whether a turn of it is parked on a
+    /// call and whether one waits on a host ask.
+    pub(crate) fn mailboxes(&self) -> Vec<(ProcessId, usize, bool, bool)> {
+        let mut out = Vec::new();
+        self.owner_pool().procs.each(|id, proc| out.push((id.clone(), proc.queue.len(), proc.held > 0, proc.asking > 0)));
+        out
     }
 
     /// The kernel that owns `site`'s row: a scheduler for a program-wide row once a pool serves the program, else this one.

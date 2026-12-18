@@ -381,7 +381,7 @@ impl KernelIndexOptions {
         }
         let want = match fields.get("want") {
             None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_array().and_then(|items| items.iter().map(|item| item.as_str().filter(|word| ["orbitals", "initial", "shares"].contains(word)).map(|word| word.to_string())).collect::<Option<Vec<String>>>()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "want", expected: "a list of \"orbitals\", \"initial\" and \"shares\"" })?),
+            Some(v) => Some(v.as_array().and_then(|items| items.iter().map(|item| item.as_str().filter(|word| ["orbitals", "initial", "shares", "transitions", "routes", "mounts", "hosts"].contains(word)).map(|word| word.to_string())).collect::<Option<Vec<String>>>()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "want", expected: "a list of \"orbitals\", \"initial\", \"shares\", \"transitions\", \"routes\", \"mounts\" and \"hosts\"" })?),
         };
         Ok(Self { want })
     }
@@ -671,6 +671,287 @@ impl KernelSubmitDropSnapshot {
     /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
     pub fn field_names(&self) -> &'static [&'static str] {
         let Self { snapshot: _ } = self;
+        Self::FIELDS
+    }
+}
+
+/// The `create` command of `proc/submit`'s list (operand 1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcSubmitCreate {
+    pub kind: String,
+    pub key: String,
+    pub guest: Option<String>,
+}
+
+impl ProcSubmitCreate {
+    pub const OPERATOR: &'static str = "proc/submit";
+    pub const FIELDS: &'static [&'static str] = &["kind", "key", "guest"];
+
+    pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
+        let empty = ValueMap::default();
+        let fields = match value {
+            None | Some(Value::Null) => &empty,
+            Some(value) => value.as_object().ok_or(OptionError::NotRecord { operator: Self::OPERATOR, param: "create" })?,
+        };
+        if let Some(key) = fields.keys().find(|key| !Self::FIELDS.contains(&key.as_str())) {
+            return Err(OptionError::Unknown { operator: Self::OPERATOR, field: key.as_str().to_string() });
+        }
+        let kind = match fields.get("kind") {
+            None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "kind", expected: "\"row\", \"session\" or \"store-call\"" }),
+            Some(v) => v.as_str().filter(|word| ["row", "session", "store-call"].contains(word)).map(|word| word.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "kind", expected: "\"row\", \"session\" or \"store-call\"" })?,
+        };
+        let key = match fields.get("key") {
+            None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "key", expected: "text" }),
+            Some(v) => v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "key", expected: "text" })?,
+        };
+        let guest = match fields.get("guest") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "guest", expected: "text" })?),
+        };
+        Ok(Self { kind, key, guest })
+    }
+
+    /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
+    pub fn field_names(&self) -> &'static [&'static str] {
+        let Self { kind: _, key: _, guest: _ } = self;
+        Self::FIELDS
+    }
+}
+
+/// The `drop` command of `proc/submit`'s list (operand 1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcSubmitDrop {
+    pub id: String,
+    pub guest: Option<String>,
+}
+
+impl ProcSubmitDrop {
+    pub const OPERATOR: &'static str = "proc/submit";
+    pub const FIELDS: &'static [&'static str] = &["id", "guest"];
+
+    pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
+        let empty = ValueMap::default();
+        let fields = match value {
+            None | Some(Value::Null) => &empty,
+            Some(value) => value.as_object().ok_or(OptionError::NotRecord { operator: Self::OPERATOR, param: "drop" })?,
+        };
+        if let Some(key) = fields.keys().find(|key| !Self::FIELDS.contains(&key.as_str())) {
+            return Err(OptionError::Unknown { operator: Self::OPERATOR, field: key.as_str().to_string() });
+        }
+        let id = match fields.get("id") {
+            None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "id", expected: "text" }),
+            Some(v) => v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "id", expected: "text" })?,
+        };
+        let guest = match fields.get("guest") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "guest", expected: "text" })?),
+        };
+        Ok(Self { id, guest })
+    }
+
+    /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
+    pub fn field_names(&self) -> &'static [&'static str] {
+        let Self { id: _, guest: _ } = self;
+        Self::FIELDS
+    }
+}
+
+/// The `post` command of `proc/submit`'s list (operand 1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcSubmitPost {
+    pub id: String,
+    pub message: Value,
+    pub guest: Option<String>,
+}
+
+impl ProcSubmitPost {
+    pub const OPERATOR: &'static str = "proc/submit";
+    pub const FIELDS: &'static [&'static str] = &["id", "message", "guest"];
+
+    pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
+        let empty = ValueMap::default();
+        let fields = match value {
+            None | Some(Value::Null) => &empty,
+            Some(value) => value.as_object().ok_or(OptionError::NotRecord { operator: Self::OPERATOR, param: "post" })?,
+        };
+        if let Some(key) = fields.keys().find(|key| !Self::FIELDS.contains(&key.as_str())) {
+            return Err(OptionError::Unknown { operator: Self::OPERATOR, field: key.as_str().to_string() });
+        }
+        let id = match fields.get("id") {
+            None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "id", expected: "text" }),
+            Some(v) => v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "id", expected: "text" })?,
+        };
+        let message = match fields.get("message") {
+            None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "message", expected: "a record" }),
+            Some(v) => bool::then(v.as_object().is_some(), || v.clone()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "message", expected: "a record" })?,
+        };
+        let guest = match fields.get("guest") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "guest", expected: "text" })?),
+        };
+        Ok(Self { id, message, guest })
+    }
+
+    /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
+    pub fn field_names(&self) -> &'static [&'static str] {
+        let Self { id: _, message: _, guest: _ } = self;
+        Self::FIELDS
+    }
+}
+
+/// The `take` command of `proc/submit`'s list (operand 1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcSubmitTake {
+    pub id: String,
+    pub kind: Option<String>,
+    pub guest: Option<String>,
+}
+
+impl ProcSubmitTake {
+    pub const OPERATOR: &'static str = "proc/submit";
+    pub const FIELDS: &'static [&'static str] = &["id", "kind", "guest"];
+
+    pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
+        let empty = ValueMap::default();
+        let fields = match value {
+            None | Some(Value::Null) => &empty,
+            Some(value) => value.as_object().ok_or(OptionError::NotRecord { operator: Self::OPERATOR, param: "take" })?,
+        };
+        if let Some(key) = fields.keys().find(|key| !Self::FIELDS.contains(&key.as_str())) {
+            return Err(OptionError::Unknown { operator: Self::OPERATOR, field: key.as_str().to_string() });
+        }
+        let id = match fields.get("id") {
+            None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "id", expected: "text" }),
+            Some(v) => v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "id", expected: "text" })?,
+        };
+        let kind = match fields.get("kind") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().filter(|word| ["call", "resume"].contains(word)).map(|word| word.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "kind", expected: "\"call\" or \"resume\"" })?),
+        };
+        let guest = match fields.get("guest") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "guest", expected: "text" })?),
+        };
+        Ok(Self { id, kind, guest })
+    }
+
+    /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
+    pub fn field_names(&self) -> &'static [&'static str] {
+        let Self { id: _, kind: _, guest: _ } = self;
+        Self::FIELDS
+    }
+}
+
+/// The `hold` command of `proc/submit`'s list (operand 1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcSubmitHold {
+    pub id: String,
+    pub guest: Option<String>,
+}
+
+impl ProcSubmitHold {
+    pub const OPERATOR: &'static str = "proc/submit";
+    pub const FIELDS: &'static [&'static str] = &["id", "guest"];
+
+    pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
+        let empty = ValueMap::default();
+        let fields = match value {
+            None | Some(Value::Null) => &empty,
+            Some(value) => value.as_object().ok_or(OptionError::NotRecord { operator: Self::OPERATOR, param: "hold" })?,
+        };
+        if let Some(key) = fields.keys().find(|key| !Self::FIELDS.contains(&key.as_str())) {
+            return Err(OptionError::Unknown { operator: Self::OPERATOR, field: key.as_str().to_string() });
+        }
+        let id = match fields.get("id") {
+            None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "id", expected: "text" }),
+            Some(v) => v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "id", expected: "text" })?,
+        };
+        let guest = match fields.get("guest") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "guest", expected: "text" })?),
+        };
+        Ok(Self { id, guest })
+    }
+
+    /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
+    pub fn field_names(&self) -> &'static [&'static str] {
+        let Self { id: _, guest: _ } = self;
+        Self::FIELDS
+    }
+}
+
+/// The `release` command of `proc/submit`'s list (operand 1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcSubmitRelease {
+    pub id: String,
+    pub guest: Option<String>,
+}
+
+impl ProcSubmitRelease {
+    pub const OPERATOR: &'static str = "proc/submit";
+    pub const FIELDS: &'static [&'static str] = &["id", "guest"];
+
+    pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
+        let empty = ValueMap::default();
+        let fields = match value {
+            None | Some(Value::Null) => &empty,
+            Some(value) => value.as_object().ok_or(OptionError::NotRecord { operator: Self::OPERATOR, param: "release" })?,
+        };
+        if let Some(key) = fields.keys().find(|key| !Self::FIELDS.contains(&key.as_str())) {
+            return Err(OptionError::Unknown { operator: Self::OPERATOR, field: key.as_str().to_string() });
+        }
+        let id = match fields.get("id") {
+            None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "id", expected: "text" }),
+            Some(v) => v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "id", expected: "text" })?,
+        };
+        let guest = match fields.get("guest") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "guest", expected: "text" })?),
+        };
+        Ok(Self { id, guest })
+    }
+
+    /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
+    pub fn field_names(&self) -> &'static [&'static str] {
+        let Self { id: _, guest: _ } = self;
+        Self::FIELDS
+    }
+}
+
+/// The `monitor` command of `proc/submit`'s list (operand 1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcSubmitMonitor {
+    pub id: String,
+    pub guest: Option<String>,
+}
+
+impl ProcSubmitMonitor {
+    pub const OPERATOR: &'static str = "proc/submit";
+    pub const FIELDS: &'static [&'static str] = &["id", "guest"];
+
+    pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
+        let empty = ValueMap::default();
+        let fields = match value {
+            None | Some(Value::Null) => &empty,
+            Some(value) => value.as_object().ok_or(OptionError::NotRecord { operator: Self::OPERATOR, param: "monitor" })?,
+        };
+        if let Some(key) = fields.keys().find(|key| !Self::FIELDS.contains(&key.as_str())) {
+            return Err(OptionError::Unknown { operator: Self::OPERATOR, field: key.as_str().to_string() });
+        }
+        let id = match fields.get("id") {
+            None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "id", expected: "text" }),
+            Some(v) => v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "id", expected: "text" })?,
+        };
+        let guest = match fields.get("guest") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "guest", expected: "text" })?),
+        };
+        Ok(Self { id, guest })
+    }
+
+    /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
+    pub fn field_names(&self) -> &'static [&'static str] {
+        let Self { id: _, guest: _ } = self;
         Self::FIELDS
     }
 }
@@ -1968,6 +2249,249 @@ impl ProgramValidateOptions {
     /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
     pub fn field_names(&self) -> &'static [&'static str] {
         let Self { prior: _, r#final: _, report: _, path: _, deny_warnings: _, catalogs: _, prepare: _, patterns: _, services: _, findings: _ } = self;
+        Self::FIELDS
+    }
+}
+
+/// The `push` command of `sched/submit`'s list (operand 1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SchedSubmitPush {
+    pub id: String,
+    pub guest: Option<String>,
+}
+
+impl SchedSubmitPush {
+    pub const OPERATOR: &'static str = "sched/submit";
+    pub const FIELDS: &'static [&'static str] = &["id", "guest"];
+
+    pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
+        let empty = ValueMap::default();
+        let fields = match value {
+            None | Some(Value::Null) => &empty,
+            Some(value) => value.as_object().ok_or(OptionError::NotRecord { operator: Self::OPERATOR, param: "push" })?,
+        };
+        if let Some(key) = fields.keys().find(|key| !Self::FIELDS.contains(&key.as_str())) {
+            return Err(OptionError::Unknown { operator: Self::OPERATOR, field: key.as_str().to_string() });
+        }
+        let id = match fields.get("id") {
+            None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "id", expected: "text" }),
+            Some(v) => v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "id", expected: "text" })?,
+        };
+        let guest = match fields.get("guest") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "guest", expected: "text" })?),
+        };
+        Ok(Self { id, guest })
+    }
+
+    /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
+    pub fn field_names(&self) -> &'static [&'static str] {
+        let Self { id: _, guest: _ } = self;
+        Self::FIELDS
+    }
+}
+
+/// The `take` command of `sched/submit`'s list (operand 1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SchedSubmitTake {
+    pub queue: String,
+    pub process: String,
+    pub guest: Option<String>,
+}
+
+impl SchedSubmitTake {
+    pub const OPERATOR: &'static str = "sched/submit";
+    pub const FIELDS: &'static [&'static str] = &["queue", "process", "guest"];
+
+    pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
+        let empty = ValueMap::default();
+        let fields = match value {
+            None | Some(Value::Null) => &empty,
+            Some(value) => value.as_object().ok_or(OptionError::NotRecord { operator: Self::OPERATOR, param: "take" })?,
+        };
+        if let Some(key) = fields.keys().find(|key| !Self::FIELDS.contains(&key.as_str())) {
+            return Err(OptionError::Unknown { operator: Self::OPERATOR, field: key.as_str().to_string() });
+        }
+        let queue = match fields.get("queue") {
+            None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "queue", expected: "text" }),
+            Some(v) => v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "queue", expected: "text" })?,
+        };
+        let process = match fields.get("process") {
+            None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "process", expected: "text" }),
+            Some(v) => v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "process", expected: "text" })?,
+        };
+        let guest = match fields.get("guest") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "guest", expected: "text" })?),
+        };
+        Ok(Self { queue, process, guest })
+    }
+
+    /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
+    pub fn field_names(&self) -> &'static [&'static str] {
+        let Self { queue: _, process: _, guest: _ } = self;
+        Self::FIELDS
+    }
+}
+
+/// The `run` command of `sched/submit`'s list (operand 1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SchedSubmitRun {
+    pub process: String,
+    pub guest: Option<String>,
+}
+
+impl SchedSubmitRun {
+    pub const OPERATOR: &'static str = "sched/submit";
+    pub const FIELDS: &'static [&'static str] = &["process", "guest"];
+
+    pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
+        let empty = ValueMap::default();
+        let fields = match value {
+            None | Some(Value::Null) => &empty,
+            Some(value) => value.as_object().ok_or(OptionError::NotRecord { operator: Self::OPERATOR, param: "run" })?,
+        };
+        if let Some(key) = fields.keys().find(|key| !Self::FIELDS.contains(&key.as_str())) {
+            return Err(OptionError::Unknown { operator: Self::OPERATOR, field: key.as_str().to_string() });
+        }
+        let process = match fields.get("process") {
+            None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "process", expected: "text" }),
+            Some(v) => v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "process", expected: "text" })?,
+        };
+        let guest = match fields.get("guest") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "guest", expected: "text" })?),
+        };
+        Ok(Self { process, guest })
+    }
+
+    /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
+    pub fn field_names(&self) -> &'static [&'static str] {
+        let Self { process: _, guest: _ } = self;
+        Self::FIELDS
+    }
+}
+
+/// The `steal` command of `sched/submit`'s list (operand 1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SchedSubmitSteal {
+    pub from: String,
+    pub to: String,
+    pub process: String,
+    pub guest: Option<String>,
+}
+
+impl SchedSubmitSteal {
+    pub const OPERATOR: &'static str = "sched/submit";
+    pub const FIELDS: &'static [&'static str] = &["from", "to", "process", "guest"];
+
+    pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
+        let empty = ValueMap::default();
+        let fields = match value {
+            None | Some(Value::Null) => &empty,
+            Some(value) => value.as_object().ok_or(OptionError::NotRecord { operator: Self::OPERATOR, param: "steal" })?,
+        };
+        if let Some(key) = fields.keys().find(|key| !Self::FIELDS.contains(&key.as_str())) {
+            return Err(OptionError::Unknown { operator: Self::OPERATOR, field: key.as_str().to_string() });
+        }
+        let from = match fields.get("from") {
+            None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "from", expected: "text" }),
+            Some(v) => v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "from", expected: "text" })?,
+        };
+        let to = match fields.get("to") {
+            None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "to", expected: "text" }),
+            Some(v) => v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "to", expected: "text" })?,
+        };
+        let process = match fields.get("process") {
+            None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "process", expected: "text" }),
+            Some(v) => v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "process", expected: "text" })?,
+        };
+        let guest = match fields.get("guest") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "guest", expected: "text" })?),
+        };
+        Ok(Self { from, to, process, guest })
+    }
+
+    /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
+    pub fn field_names(&self) -> &'static [&'static str] {
+        let Self { from: _, to: _, process: _, guest: _ } = self;
+        Self::FIELDS
+    }
+}
+
+/// The `park` command of `sched/submit`'s list (operand 1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SchedSubmitPark {
+    pub process: String,
+    pub guest: Option<String>,
+}
+
+impl SchedSubmitPark {
+    pub const OPERATOR: &'static str = "sched/submit";
+    pub const FIELDS: &'static [&'static str] = &["process", "guest"];
+
+    pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
+        let empty = ValueMap::default();
+        let fields = match value {
+            None | Some(Value::Null) => &empty,
+            Some(value) => value.as_object().ok_or(OptionError::NotRecord { operator: Self::OPERATOR, param: "park" })?,
+        };
+        if let Some(key) = fields.keys().find(|key| !Self::FIELDS.contains(&key.as_str())) {
+            return Err(OptionError::Unknown { operator: Self::OPERATOR, field: key.as_str().to_string() });
+        }
+        let process = match fields.get("process") {
+            None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "process", expected: "text" }),
+            Some(v) => v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "process", expected: "text" })?,
+        };
+        let guest = match fields.get("guest") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "guest", expected: "text" })?),
+        };
+        Ok(Self { process, guest })
+    }
+
+    /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
+    pub fn field_names(&self) -> &'static [&'static str] {
+        let Self { process: _, guest: _ } = self;
+        Self::FIELDS
+    }
+}
+
+/// The `unpark` command of `sched/submit`'s list (operand 1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SchedSubmitUnpark {
+    pub process: String,
+    pub guest: Option<String>,
+}
+
+impl SchedSubmitUnpark {
+    pub const OPERATOR: &'static str = "sched/submit";
+    pub const FIELDS: &'static [&'static str] = &["process", "guest"];
+
+    pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
+        let empty = ValueMap::default();
+        let fields = match value {
+            None | Some(Value::Null) => &empty,
+            Some(value) => value.as_object().ok_or(OptionError::NotRecord { operator: Self::OPERATOR, param: "unpark" })?,
+        };
+        if let Some(key) = fields.keys().find(|key| !Self::FIELDS.contains(&key.as_str())) {
+            return Err(OptionError::Unknown { operator: Self::OPERATOR, field: key.as_str().to_string() });
+        }
+        let process = match fields.get("process") {
+            None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "process", expected: "text" }),
+            Some(v) => v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "process", expected: "text" })?,
+        };
+        let guest = match fields.get("guest") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "guest", expected: "text" })?),
+        };
+        Ok(Self { process, guest })
+    }
+
+    /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
+    pub fn field_names(&self) -> &'static [&'static str] {
+        let Self { process: _, guest: _ } = self;
         Self::FIELDS
     }
 }

@@ -194,7 +194,7 @@ impl RuntimeKernel {
             }
         }
         Arc::make_mut(&mut next.os_grants).register(&schema);
-        let declares_kernel = |grants: &Option<OsGrants>| grants.as_ref().is_some_and(|grants| !grants.kernel.is_empty());
+        let declares_kernel = |grants: &Option<OsGrants>| grants.as_ref().is_some_and(|grants| !grants.kernel.is_empty() || !grants.proc.is_empty() || !grants.sched.is_empty());
         next.kernel_grants |= declares_kernel(&schema.os_grants) || schema.orbitals.iter().any(|orbital| declares_kernel(&orbital.os_grants));
         Self::install_messages(next, &schema);
         Self::register_placement(next, &schema);

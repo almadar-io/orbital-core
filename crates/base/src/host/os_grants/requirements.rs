@@ -42,6 +42,10 @@ pub enum OsRequirement {
     Ffi { library: String, symbol: String },
     /// A gpu call: a device opened, work of `kind` submitted, or a buffer read back.
     Gpu { kind: GpuKind },
+    /// A process read: the table or the step's own process.
+    Proc { kind: ProcKind },
+    /// A scheduler read or queue act.
+    Sched { kind: SchedKind },
 }
 
 impl serde::Serialize for OsRequirement {
@@ -115,6 +119,8 @@ impl OsGrants {
             OsRequirement::Kernel { kind, operator } => self.kernel_allows(*kind, operator.as_deref()),
             OsRequirement::Ffi { library, symbol } => self.ffi_allows(library, symbol),
             OsRequirement::Gpu { kind } => self.gpu_allows(*kind),
+            OsRequirement::Proc { kind } => self.proc_allows(*kind),
+            OsRequirement::Sched { kind } => self.sched_allows(*kind),
         }
     }
 }
@@ -306,6 +312,16 @@ pub(super) fn kernel_commands_need(args: &[SExpression], commands: usize) -> Vec
         "commit" | "snapshot" | "restore" | "drop-snapshot" => Some(OsRequirement::Kernel { kind: KernelKind::Step, operator: None }),
         _ => None,
     })
+}
+
+/// `proc/submit`: each command needs the proc kind its key names.
+pub(super) fn proc_commands_need(args: &[SExpression], commands: usize) -> Vec<OsRequirement> {
+    commands_need(args, commands, |key| ProcKind::ALL.iter().find(|kind| kind.name() == key && **kind != ProcKind::Read).map(|kind| OsRequirement::Proc { kind: *kind }))
+}
+
+/// `sched/submit`: each command needs the sched kind its key names.
+pub(super) fn sched_commands_need(args: &[SExpression], commands: usize) -> Vec<OsRequirement> {
+    commands_need(args, commands, |key| SchedKind::ALL.iter().find(|kind| kind.name() == key && **kind != SchedKind::Read).map(|kind| OsRequirement::Sched { kind: *kind }))
 }
 
 /// The leading pieces of a `str/concat` target that are known before the call runs, cut after the last
@@ -691,6 +707,8 @@ pub fn requirement_target_positions(op: OsOp) -> Vec<usize> {
             OsGrantNeed::Kernel { operator, commands, .. } => at.extend(operator.iter().chain(commands)),
             OsGrantNeed::Ffi { library, symbol } => at.extend([*library, *symbol]),
             OsGrantNeed::Gpu { commands, .. } => at.extend(*commands),
+            OsGrantNeed::Proc { commands, .. } => at.extend(*commands),
+            OsGrantNeed::Sched { commands, .. } => at.extend(*commands),
             OsGrantNeed::Stdio { .. }
             | OsGrantNeed::Sys { .. }
             | OsGrantNeed::SelfSignal { .. }
@@ -826,6 +844,12 @@ pub fn os_possible_uses(op: OsOp, args: &[SExpression]) -> Vec<OsRequirement> {
             OsGrantNeed::Mem { commands: Some(at), .. } if arena_new_capacity_unstated(args.get(*at)) => {
                 vec![OsRequirement::Mem { kind: MemKind::Create, capacity: None }]
             }
+            OsGrantNeed::Proc { commands: Some(at), .. } if !literal_commands(args.get(*at)) => {
+                ProcKind::ALL.iter().filter(|kind| **kind != ProcKind::Read).map(|kind| OsRequirement::Proc { kind: *kind }).collect()
+            }
+            OsGrantNeed::Sched { commands: Some(at), .. } if !literal_commands(args.get(*at)) => {
+                SchedKind::ALL.iter().filter(|kind| **kind != SchedKind::Read).map(|kind| OsRequirement::Sched { kind: *kind }).collect()
+            }
             OsGrantNeed::Kernel { commands: Some(at), .. } if !literal_commands(args.get(*at)) => vec![
                 OsRequirement::Kernel { kind: KernelKind::Reorder, operator: None },
                 OsRequirement::Kernel { kind: KernelKind::Step, operator: None },
@@ -939,5 +963,9 @@ pub(super) fn need_of(need: &OsGrantNeed, args: &[SExpression], deferred: Deferr
         OsGrantNeed::Kernel { access, operator, .. } => kernel_need(args, *access, *operator, deferred),
         OsGrantNeed::Ffi { library, symbol } => ffi_need(args, *library, *symbol, deferred),
         OsGrantNeed::Gpu { access, commands } => Ok(gpu_need(args, *access, *commands)),
+        OsGrantNeed::Proc { commands: Some(commands), .. } => Ok(proc_commands_need(args, *commands)),
+        OsGrantNeed::Proc { access, .. } => Ok(vec![OsRequirement::Proc { kind: *access }]),
+        OsGrantNeed::Sched { commands: Some(commands), .. } => Ok(sched_commands_need(args, *commands)),
+        OsGrantNeed::Sched { access, .. } => Ok(vec![OsRequirement::Sched { kind: *access }]),
     }
 }

@@ -253,6 +253,18 @@ impl OsGrants {
                 None => self.gpu.push(grant.clone()),
             }
         }
+        for grant in &other.proc {
+            match self.proc.iter_mut().find(|g| g.target == grant.target) {
+                Some(held) => extend_missing(&mut held.kinds, &grant.kinds),
+                None => self.proc.push(grant.clone()),
+            }
+        }
+        for grant in &other.sched {
+            match self.sched.iter_mut().find(|g| g.target == grant.target) {
+                Some(held) => extend_missing(&mut held.kinds, &grant.kinds),
+                None => self.sched.push(grant.clone()),
+            }
+        }
         for grant in &other.anchored.fs {
             match self
                 .anchored
@@ -644,6 +656,18 @@ pub fn covers(asker: &OsGrants, guest: &OsGrants) -> Result<(), Vec<String>> {
             missing.push(format!("gpu {:?} [{kind}]", grant.target));
         }
     }
+    for grant in &guest.proc {
+        let held: Vec<ProcKind> = asker.proc.iter().filter(|g| g.target == grant.target).flat_map(|g| g.kinds.iter().copied()).collect();
+        for kind in missing_kinds(&held, &grant.kinds, ProcKind::name) {
+            missing.push(format!("proc {:?} [{kind}]", grant.target));
+        }
+    }
+    for grant in &guest.sched {
+        let held: Vec<SchedKind> = asker.sched.iter().filter(|g| g.target == grant.target).flat_map(|g| g.kinds.iter().copied()).collect();
+        for kind in missing_kinds(&held, &grant.kinds, SchedKind::name) {
+            missing.push(format!("sched {:?} [{kind}]", grant.target));
+        }
+    }
     for grant in guest.ffi.iter().filter(|grant| !asker.ffi.contains(grant)) {
         missing.push(format!("ffi {:?} {}", grant.library, grant.symbol));
     }
@@ -735,6 +759,18 @@ pub fn narrow(asker: &OsGrants, guest: &OsGrants) -> OsGrants {
             out.gpu.push(GpuGrant { target: grant.target.clone(), kinds });
         }
     }
+    for grant in &guest.proc {
+        let kinds = held_kinds(asker.proc.iter().filter(|g| g.target == grant.target).flat_map(|g| g.kinds.iter().copied()), &grant.kinds);
+        if !kinds.is_empty() {
+            out.proc.push(ProcGrant { target: grant.target.clone(), kinds });
+        }
+    }
+    for grant in &guest.sched {
+        let kinds = held_kinds(asker.sched.iter().filter(|g| g.target == grant.target).flat_map(|g| g.kinds.iter().copied()), &grant.kinds);
+        if !kinds.is_empty() {
+            out.sched.push(SchedGrant { target: grant.target.clone(), kinds });
+        }
+    }
     out.ffi = guest.ffi.iter().filter(|grant| asker.ffi.contains(grant)).cloned().collect();
     for (store, modes) in &guest.kv {
         let literal = !store.contains(['*', '?']);
@@ -779,6 +815,8 @@ pub fn union(a: &OsGrants, b: &OsGrants) -> OsGrants {
     out.mem.extend(b.mem.iter().cloned());
     out.kernel.extend(b.kernel.iter().cloned());
     out.gpu.extend(b.gpu.iter().cloned());
+    out.proc.extend(b.proc.iter().cloned());
+    out.sched.extend(b.sched.iter().cloned());
     out.ffi.extend(b.ffi.iter().filter(|g| !a.ffi.contains(g)).cloned());
     for (store, modes) in &b.kv {
         let held = out.kv.entry(store.clone()).or_default();

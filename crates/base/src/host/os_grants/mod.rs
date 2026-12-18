@@ -218,6 +218,20 @@ pub enum OsGrantNeed {
         #[serde(default)]
         commands: Option<usize>,
     },
+    /// A proc call: a read of the process table or the step's own process, or a lifecycle or mailbox act. `commands`
+    /// (`proc/submit`) is the argument holding a literal command list: each entry's key names what it needs.
+    Proc {
+        access: ProcKind,
+        #[serde(default)]
+        commands: Option<usize>,
+    },
+    /// A sched call: a read of the slots, queues or recorded schedule, or a queue act. `commands` (`sched/submit`) is
+    /// the argument holding a literal command list: each entry's key names what it needs.
+    Sched {
+        access: SchedKind,
+        #[serde(default)]
+        commands: Option<usize>,
+    },
 }
 
 /// The needs the installed operator table declares for `op`; empty for a call on a handle, whose grant was checked
@@ -538,6 +552,12 @@ pub struct OsGrants {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "ts-export", ts(as = "Option<Vec<GpuGrant>>"))]
     pub gpu: Vec<GpuGrant>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "ts-export", ts(as = "Option<Vec<ProcGrant>>"))]
+    pub proc: Vec<ProcGrant>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "ts-export", ts(as = "Option<Vec<SchedGrant>>"))]
+    pub sched: Vec<SchedGrant>,
     /// `credentials: [admin]`: the raw credential-store operators, closed unless declared.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "ts-export", ts(as = "Option<Vec<CredentialKind>>"))]
@@ -570,6 +590,8 @@ mod config_env;
 mod entries;
 mod ffi;
 mod gpu;
+mod proc_grant;
+mod sched_grant;
 mod requirements;
 mod static_check;
 #[cfg(feature = "wgsl")]
@@ -577,6 +599,8 @@ mod gpu_bindings;
 mod table;
 pub use table::OsGrantTable;
 pub use gpu::{gpu_target, GpuGrant, GpuKind, GpuTarget};
+pub use proc_grant::{proc_target, ProcGrant, ProcKind, ProcTarget};
+pub use sched_grant::{sched_target, SchedGrant, SchedKind, SchedTarget};
 pub use ffi::{parse_ffi_signature, FfiGrant, FfiRet, FfiSignature, FfiType, FFI_MAX_PARAMS};
 pub use static_check::{config_gated_uses, config_guard_knobs, config_guarded_transitions, os_grant_findings, prune_composed_unused_grants, OsGrantFinding, OsGrantFindingCode, OsGrantPass, OsGrantVia, OsGrantsReport};
 use matching::*;

@@ -108,6 +108,30 @@ impl OsGrants {
                 });
             }
         }
+        for (i, g) in self.proc.iter().enumerate() {
+            for kind in &g.kinds {
+                out.push(GrantAtom {
+                    path: format!("proc[{i}]"),
+                    label: format!("proc {:?} {}", g.target, kind.name()),
+                    grants: OsGrants {
+                        proc: vec![ProcGrant { target: g.target.clone(), kinds: vec![*kind] }],
+                        ..OsGrants::default()
+                    },
+                });
+            }
+        }
+        for (i, g) in self.sched.iter().enumerate() {
+            for kind in &g.kinds {
+                out.push(GrantAtom {
+                    path: format!("sched[{i}]"),
+                    label: format!("sched {:?} {}", g.target, kind.name()),
+                    grants: OsGrants {
+                        sched: vec![SchedGrant { target: g.target.clone(), kinds: vec![*kind] }],
+                        ..OsGrants::default()
+                    },
+                });
+            }
+        }
         for (i, g) in self.ffi.iter().enumerate() {
             out.push(GrantAtom {
                 path: format!("ffi[{i}]"),
@@ -274,6 +298,32 @@ impl OsGrants {
             }
             if g.kinds.is_empty() {
                 problem(format!("kernel[{i}]"), format!("{:?} grants no kind", g.target));
+            }
+        }
+        for (i, g) in self.proc.iter().enumerate() {
+            match proc_target(&g.target) {
+                None => problem(format!("proc[{i}]"), format!("{:?} is not `introspect`, `lifecycle` or `mailbox`", g.target)),
+                Some(target) => {
+                    for kind in g.kinds.iter().filter(|kind| kind.target() != target) {
+                        problem(format!("proc[{i}]"), format!("{:?} does not grant `{}`; `{}` is a `{}` kind", g.target, kind.name(), kind.name(), kind.target().name()));
+                    }
+                }
+            }
+            if g.kinds.is_empty() {
+                problem(format!("proc[{i}]"), format!("{:?} grants no kind", g.target));
+            }
+        }
+        for (i, g) in self.sched.iter().enumerate() {
+            match sched_target(&g.target) {
+                None => problem(format!("sched[{i}]"), format!("{:?} is not `introspect` or `queue`", g.target)),
+                Some(target) => {
+                    for kind in g.kinds.iter().filter(|kind| kind.target() != target) {
+                        problem(format!("sched[{i}]"), format!("{:?} does not grant `{}`; `{}` is a `{}` kind", g.target, kind.name(), kind.name(), kind.target().name()));
+                    }
+                }
+            }
+            if g.kinds.is_empty() {
+                problem(format!("sched[{i}]"), format!("{:?} grants no kind", g.target));
             }
         }
         for (i, g) in self.ffi.iter().enumerate() {

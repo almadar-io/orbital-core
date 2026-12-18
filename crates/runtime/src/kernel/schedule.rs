@@ -76,6 +76,10 @@ impl Runnable for Picked {
     fn rank(&self) -> u8 {
         self.ready.rank()
     }
+
+    fn process(&self) -> String {
+        self.ready.process()
+    }
 }
 
 impl Schedule {
@@ -176,6 +180,21 @@ impl Schedule {
         };
         self.moved.notify_all();
         self.requeue(released);
+    }
+
+    /// Let the points of `entries`, a recorded schedule as `sched/recorded` answers it, pass in their recorded order for the
+    /// kernel labelled `label`; answers the points it allowed. A completion's kind is not recorded as data, so its point
+    /// is spelled without it.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub fn allow_recorded(&self, label: &str, entries: &[RecordedEntry]) -> Vec<String> {
+        entries
+            .iter()
+            .map(|entry| {
+                let point = format!("{label}:{}", entry.point());
+                self.allow(&point);
+                point
+            })
+            .collect()
     }
 
     /// Offer `held` at the pick `point`: `true` when it passes now; else the schedule holds it until `point` is allowed.

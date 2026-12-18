@@ -40,6 +40,33 @@ impl ProcessId {
     }
 }
 
+impl ProcessId {
+    /// The process a spelling names: the inverse of [`Self::spelled`]. `None` for a spelling that names none.
+    pub(crate) fn parse(spelled: &str) -> Option<ProcessId> {
+        if spelled == "program" {
+            return Some(ProcessId::Program);
+        }
+        if let Some(viewer) = spelled.strip_prefix("session:") {
+            return (!viewer.is_empty()).then(|| ProcessId::Session(viewer.to_string()));
+        }
+        if let Some(key) = spelled.strip_prefix("store-call:") {
+            return (!key.is_empty()).then(|| ProcessId::StoreCall(key.to_string()));
+        }
+        let (owner, row) = spelled.split_once('#')?;
+        (!owner.is_empty() && !row.is_empty()).then(|| ProcessId::Row(owner.to_string(), row.to_string()))
+    }
+
+    /// The record table's borrowed key for this process.
+    pub(super) fn key_ref(&self) -> KeyRef<'_> {
+        match self {
+            ProcessId::Program => KeyRef::Program,
+            ProcessId::Session(viewer) => KeyRef::Session(viewer),
+            ProcessId::Row(owner, row) => KeyRef::Row(owner, row),
+            ProcessId::StoreCall(key) => KeyRef::Frame(key),
+        }
+    }
+}
+
 /// One message a process started, as the `.lolo` kernel replays it (G-CROSS-993): the recorded-schedule format of the
 /// host twins (`twin.schema.json`, `recordedEntry`). The message's schedule point is spelled from it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -70,6 +97,40 @@ pub struct RecordedEntry {
 impl RecordedEntry {
     pub(crate) fn of(process: String, message: &'static str) -> Self {
         RecordedEntry { process, message, trait_name: None, event: None, tick: None, key: None, route: None, completion: None, units: None, parked: None }
+    }
+
+    /// The message kinds a record names.
+    const MESSAGES: [&'static str; 10] = ["deliver", "tick", "completion", "call", "due-tick", "continue", "end-session", "dispatch", "pass", "host-run"];
+
+    /// A record of the recorded-schedule format (`sched/recorded`, `twin.schema.json`'s `recordedEntry`) as an entry: the
+    /// reverse of its serialization, refusing a field the format does not name. A completion's kind is not in the format.
+    pub fn read(value: &orbital_core_base::value::Value) -> Result<Self, String> {
+        use orbital_core_base::value::Value;
+        let fields = value.as_object().ok_or_else(|| "a recorded entry is a record".to_string())?;
+        if let Some(key) = fields.keys().find(|key| !["process", "message", "trait", "event", "tick", "key", "route", "units", "parked"].contains(&key.as_str())) {
+            return Err(format!("a recorded entry has no field `{}`", key.as_str()));
+        }
+        let text = |name: &str| -> Result<Option<String>, String> {
+            match fields.get(name) {
+                None | Some(Value::Null) => Ok(None),
+                Some(value) => value.as_str().map(|text| Some(text.to_string())).ok_or_else(|| format!("`{name}` is text")),
+            }
+        };
+        let process = text("process")?.ok_or_else(|| "`process` is missing".to_string())?;
+        let message = text("message")?.ok_or_else(|| "`message` is missing".to_string())?;
+        let message = Self::MESSAGES.iter().copied().find(|known| *known == message).ok_or_else(|| format!("`{message}` is not a message kind"))?;
+        let units = match fields.get("units") {
+            None | Some(Value::Null) => None,
+            Some(Value::Int(units)) => Some(usize::try_from(*units).map_err(|_| "`units` is a count".to_string())?),
+            Some(Value::Number(units)) if units.fract() == 0.0 && *units >= 0.0 => Some(*units as usize),
+            Some(_) => return Err("`units` is a count".to_string()),
+        };
+        let parked = match fields.get("parked") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(parked)) => Some(*parked),
+            Some(_) => return Err("`parked` is true or false".to_string()),
+        };
+        Ok(RecordedEntry { trait_name: text("trait")?, event: text("event")?, tick: text("tick")?, key: text("key")?, route: text("route")?, units, parked, ..RecordedEntry::of(process, message) })
     }
 
     /// The schedule point that records this message's start on its process.

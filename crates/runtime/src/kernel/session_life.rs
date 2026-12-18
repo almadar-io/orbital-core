@@ -250,6 +250,11 @@ impl SessionLives {
                 }
             }
         });
+        contain_end_step(session, "monitors", || {
+            if let Some(kernel) = self.program.read().as_ref().and_then(std::sync::Weak::upgrade) {
+                kernel.notify_proc_down(&super::process::ProcessId::Session(session.to_string()), "ended", None);
+            }
+        });
         self.request_locales.lock().remove(session);
         contain_end_step(session, "view record", || self.views.drop_process(&key));
         let now = self.program.read().as_ref().and_then(std::sync::Weak::upgrade).map_or_else(orbital_core_base::time_util::now_millis_f64, |kernel| kernel.clock_now());

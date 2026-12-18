@@ -514,6 +514,7 @@ impl crate::kernel::Turn<'_> {
         if self.thread_session().is_none() {
             self.forget_row_asker(trait_name, row);
         }
+        self.notify_proc_down(&super::process::ProcessId::Row(self.row_owner(trait_name), row.to_string()), "ended", None);
         deleted.map_err(KernelError::Internal)?;
         Ok(())
     }

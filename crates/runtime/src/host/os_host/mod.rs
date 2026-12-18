@@ -175,7 +175,7 @@ fn dispatch(
         OsFamily::Gpu => Some(gpu::answer(op, args, host)),
         OsFamily::Kv => Some(crate::kv_host::answer(op, args, host)),
         OsFamily::Dev => Some(Err(OsError::new(OsErrorKind::Unsupported, format!("{}: this host has no devices", op.name())))),
-        OsFamily::Mem | OsFamily::Kernel => {
+        OsFamily::Mem | OsFamily::Kernel | OsFamily::Proc | OsFamily::Sched => {
             Some(Err(OsError::new(OsErrorKind::Unsupported, format!("{}: answered by the kernel, never a host", op.name()))))
         }
     };
@@ -332,6 +332,8 @@ mod tests {
         ("mem/submit", "kernel-owned: answered by the kernel, never a host (EXEC-METAL-1)"),
         ("audio/decode", "kernel-owned: answered by the kernel, never a host (EXEC-METAL-1)"),
         ("kernel/submit", "kernel-owned: answered by the kernel, never a host (EXEC-METAL-1)"),
+        ("proc/submit", "kernel-owned: answered by the kernel, never a host (EXEC-METAL-1)"),
+        ("sched/submit", "kernel-owned: answered by the kernel, never a host (EXEC-METAL-1)"),
         ("ffi/call", "needs a foreign library; answered by the native host's ffi feature, exercised in its own tests"),
         ("gpu/device-open", "needs a GPU; answered by the installed answerer (orbital-canvas), its payloads exercised in canvas's own tests"),
         ("gpu/device-close", "needs a GPU; answered by the installed answerer (orbital-canvas), its payloads exercised in canvas's own tests"),
@@ -874,7 +876,7 @@ mod tests {
 
     #[test]
     fn every_op_belongs_to_exactly_one_family_in_contract_order() {
-        let mut counts = [0usize; 10];
+        let mut counts = [0usize; 12];
         for op in OsOp::ALL {
             let slot = match family_of(*op) {
                 OsFamily::Fs => 0,
@@ -887,11 +889,13 @@ mod tests {
                 OsFamily::Kernel => 7,
                 OsFamily::Ffi => 8,
                 OsFamily::Gpu => 9,
+                OsFamily::Proc => 10,
+                OsFamily::Sched => 11,
             };
             counts[slot] += 1;
         }
         assert_eq!(counts.iter().sum::<usize>(), OsOp::ALL.len());
-        assert_eq!(counts, [32, 18, 12, 32, 5, 4, 2, 1, 1, 11]);
+        assert_eq!(counts, [32, 18, 12, 32, 5, 4, 2, 1, 1, 11, 1, 1]);
     }
 
     #[test]

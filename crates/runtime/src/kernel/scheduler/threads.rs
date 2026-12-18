@@ -73,6 +73,19 @@ impl Slot {
         self.queue.lock().best()
     }
 
+    /// The runnable of `process` taken out of this queue by the pick rule among its own.
+    fn remove_process(&self, process: &str) -> Option<Queued> {
+        let mut queue = self.queue.lock();
+        let entry = queue.take_where(|run| run.process() == process);
+        self.len.store(queue.len(), Ordering::Release);
+        entry
+    }
+
+    fn rows(&self) -> super::SlotRow {
+        let queue = self.queue.lock();
+        super::SlotRow { slot: 0, queued: queue.len(), sleeping: self.sleeping.load(Ordering::SeqCst), entries: queue.rows(|run| run.process()) }
+    }
+
     fn signal(&self) {
         *self.park.lock() = true;
         self.wake.notify_one();
@@ -625,6 +638,30 @@ impl Schedulers {
 }
 
 
+/// The runnable of `process` taken out of slot `at`'s queue; `None` when no such slot or runnable exists.
+pub(crate) fn remove_from_slot(at: usize, process: &str) -> Option<super::pick::Queued<Ready>> {
+    let schedulers = SHARED.get()?;
+    let entry = schedulers.table.get(at)?.remove_process(process)?;
+    schedulers.queued.fetch_sub(1, Ordering::AcqRel);
+    Some(entry)
+}
+
+/// Put `entry` on slot `at`'s queue under the rank and arrival it holds; answered back when the slot does not exist.
+pub(crate) fn place_on_slot(at: usize, entry: super::pick::Queued<Ready>) -> Result<(), super::pick::Queued<Ready>> {
+    match SHARED.get() {
+        Some(schedulers) if at < schedulers.table.len() => {
+            schedulers.place(at, entry);
+            Ok(())
+        }
+        _ => Err(entry),
+    }
+}
+
+/// The process's scheduler slots, none before a mailbox first had mail.
+pub(crate) fn slot_rows() -> Vec<super::SlotRow> {
+    SHARED.get().map_or_else(Vec::new, |schedulers| schedulers.table.iter().enumerate().map(|(at, slot)| super::SlotRow { slot: at, ..slot.rows() }).collect())
+}
+
 /// The scheduler's rows of the kernel's table report: the process's scheduler threads (all zero before a mailbox
 /// first had mail).
 pub(crate) fn scheduler_tables() -> Vec<(&'static str, usize)> {
@@ -1145,5 +1182,36 @@ mod tests {
         let woken = schedulers.woken() - before;
         schedulers.stop();
         assert_eq!(woken, 1, "one queued runnable woke {woken} threads");
+    }
+
+    struct Named(&'static str);
+
+    impl Runnable for Named {
+        fn turn(&self) -> TurnEnd {
+            TurnEnd::Empty
+        }
+        fn label(&self) -> String {
+            self.0.to_string()
+        }
+        fn abandoned(&self) {}
+        fn process(&self) -> String {
+            self.0.to_string()
+        }
+    }
+
+    // `sched/submit` take and steal: a named runnable leaves its slot's queue with its rank and arrival, and joins another's.
+    #[test]
+    fn a_named_runnable_leaves_one_slot_queue_and_joins_another_keeping_its_rank_and_arrival() {
+        let (from, to) = (Slot::new(), Slot::new());
+        from.push(Queued::new(Arc::new(Named("a")) as Ready, 1));
+        from.push(Queued::new(Arc::new(Named("b")) as Ready, 1));
+        let taken = from.remove_process("b").expect("b is queued");
+        assert_eq!((from.len.load(Ordering::Acquire), taken.rank), (1, 1));
+        let arrival = taken.arrival;
+        to.push(taken);
+        assert_eq!(to.best(), Some((1, arrival)), "the entry kept its arrival");
+        assert!(from.remove_process("b").is_none(), "control: b is no longer on the first queue");
+        assert!(from.remove_process("zzz").is_none(), "control: an unnamed process takes nothing");
+        assert_eq!(from.len.load(Ordering::Acquire), 1);
     }
 }

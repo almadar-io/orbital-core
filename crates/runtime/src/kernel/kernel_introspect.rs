@@ -3,8 +3,9 @@
 
 use super::*;
 use orbital_core_base::os::OsOp;
-use orbital_core_base::os_grants::{KernelKind, OsRequirement};
+use orbital_core_base::os_grants::{KernelKind, OsRequirement, ProcKind, SchedKind};
 use orbital_core_eval::evaluator::context::KernelIntrospect;
+use super::owners::{ProcCommand, ProcFailure, SchedCommand};
 
 #[derive(Debug, Clone)]
 struct WorklistEntry {
@@ -131,6 +132,30 @@ impl KernelState {
 }
 
 impl StepKernel {
+    /// The kernel a proc read or command names: the asking kernel (no guest, or "self") or the guest's own (EXEC-CONC-7).
+    fn proc_kernel_of(&self, op: &str, guest: Option<&str>) -> Result<Arc<RuntimeKernel>, String> {
+        match guest {
+            None | Some("self") => self.owner.get().and_then(std::sync::Weak::upgrade).ok_or_else(|| format!("{op}: this kernel is not shared")),
+            Some(handle) => {
+                let session = self
+                    .guests
+                    .upgrade()
+                    .and_then(|open| open.read().get(handle).cloned())
+                    .ok_or_else(|| format!("{op}: no open guest '{handle}' (it was never opened or is closed)"))?;
+                Ok(Arc::clone(&session.kernel))
+            }
+        }
+    }
+
+    /// The asking kernel and the process the running step belongs to.
+    fn proc_actor(&self, op: &str) -> Result<(Arc<RuntimeKernel>, super::process::ProcessId), String> {
+        let kernel = self.proc_kernel_of(op, None)?;
+        let (trait_name, row) = self.position(|position| (position.trait_name.clone(), position.entity_id.clone()));
+        let row = if row.is_empty() { crate::process_result::RUNTIME_SINGLETON } else { row.as_str() };
+        let id = kernel.acting().unwrap_or_else(|| kernel.owner_of_site(&trait_name, row));
+        Ok((kernel, id))
+    }
+
     fn position<R>(&self, read: impl FnOnce(&Position) -> R) -> R {
         let position = self.scratch.position.read();
         read(&position)
@@ -199,6 +224,48 @@ impl KernelIntrospect for StepKernel {
         })
     }
 
+    fn may_proc_read(&self) -> bool {
+        let need = OsRequirement::Proc { kind: ProcKind::Read };
+        self.enabled() && self.position(|position| self.grants().allows(position.orbital.as_deref(), &need))
+    }
+
+    fn proc_self(&self) -> Result<Value, String> {
+        let (kernel, id) = self.proc_actor("proc/self")?;
+        kernel.process_rows().into_iter().find(|entry| entry.id == id.spelled()).map(ProcRow::value).ok_or_else(|| format!("proc/self: no process {}", id.spelled()))
+    }
+
+    fn proc_table(&self, guest: Option<&str>, kinds: &[String]) -> Result<Value, String> {
+        let kernel = self.proc_kernel_of("proc/table", guest)?;
+        let rows = kernel.process_rows().into_iter().filter(|entry| kinds.is_empty() || kinds.iter().any(|kind| kind == entry.kind));
+        Ok(Value::Array(rows.map(ProcRow::value).collect::<Vec<Value>>().into()))
+    }
+
+    fn may_sched_read(&self) -> bool {
+        let need = OsRequirement::Sched { kind: SchedKind::Read };
+        self.enabled() && self.position(|position| self.grants().allows(position.orbital.as_deref(), &need))
+    }
+
+    fn sched_slots(&self) -> Result<Value, String> {
+        let rows = super::scheduler::slot_rows().into_iter().map(|slot| {
+            record([("slot", count(slot.slot as u64)), ("queued", count(slot.queued as u64)), ("sleeping", Value::Bool(slot.sleeping))])
+        });
+        Ok(Value::Array(rows.collect::<Vec<Value>>().into()))
+    }
+
+    fn sched_queues(&self) -> Result<Value, String> {
+        Ok(self.proc_kernel_of("sched/queues", None)?.sched_queue_rows())
+    }
+
+    fn sched_recorded(&self) -> Result<Value, String> {
+        let kernel = self.proc_kernel_of("sched/recorded", None)?;
+        let json = serde_json::to_value(kernel.recorded_schedule()).map_err(|error| format!("sched/recorded: {error}"))?;
+        orbital_core_base::json_value::from_json_value::<Value>(&json).map_err(|_| "sched/recorded: the recorded schedule is not a value".to_string())
+    }
+
+    fn sched_units(&self) -> Result<Value, String> {
+        Ok(record([("perTurn", count(super::scheduler::UNITS_PER_TURN as u64)), ("left", super::scheduler::units_left().map_or(Value::Null, |left| count(left as u64)))]))
+    }
+
     fn may_apply(&self, operator: &str) -> bool {
         let need = OsRequirement::Kernel { kind: KernelKind::Call, operator: Some(operator.to_string()) };
         self.position(|position| self.grants().allows(position.orbital.as_deref(), &need))
@@ -246,12 +313,72 @@ impl KernelIntrospect for StepKernel {
     }
 }
 
+/// One process of a kernel's table as `proc/table` and `proc/self` answer it.
+pub(super) struct ProcRow {
+    id: String,
+    kind: &'static str,
+    mailbox: usize,
+    held: bool,
+    asking: bool,
+}
+
+impl ProcRow {
+    fn of(id: &super::process::ProcessId, mailbox: usize, held: bool, asking: bool) -> Self {
+        let kind = match id {
+            super::process::ProcessId::Program => "program",
+            super::process::ProcessId::Session(_) => "session",
+            super::process::ProcessId::Row(..) => "row",
+            super::process::ProcessId::StoreCall(_) => "store-call",
+        };
+        ProcRow { id: id.spelled(), kind, mailbox, held, asking }
+    }
+
+    fn value(self) -> Value {
+        record([
+            ("id", Value::string(self.id.as_str())),
+            ("kind", Value::string(self.kind)),
+            ("mailbox", count(self.mailbox as u64)),
+            ("held", Value::Bool(self.held)),
+            ("asking", Value::Bool(self.asking)),
+        ])
+    }
+}
+
+impl RuntimeKernel {
+    /// Every process this kernel holds, sorted by id: the program, each process with state, and each with a mailbox.
+    pub(super) fn process_rows(&self) -> Vec<ProcRow> {
+        use super::process::{ProcessId, ProcessKey};
+        let mut rows = std::collections::BTreeMap::new();
+        let mut add = |id: ProcessId, mailbox: usize, held: bool, asking: bool| {
+            let row = ProcRow::of(&id, mailbox, held, asking);
+            rows.insert(row.id.clone(), row);
+        };
+        add(ProcessId::Program, 0, false, false);
+        self.records.each(|key, _| {
+            let id = match key {
+                ProcessKey::Program => ProcessId::Program,
+                ProcessKey::Session(viewer) => ProcessId::Session(viewer.as_str().to_string()),
+                ProcessKey::Row(owner, row) => ProcessId::Row(owner.to_string(), row.to_string()),
+                ProcessKey::Frame(key) => ProcessId::StoreCall(key.to_string()),
+            };
+            add(id, 0, false, false);
+        });
+        for (id, mailbox, held, asking) in self.mailboxes() {
+            add(id, mailbox, held, asking);
+        }
+        rows.into_values().collect()
+    }
+}
+
 /// The fields `kernel/index` answers.
-const INDEX_FIELDS: &[&str] = &["orbitals", "initial", "shares"];
+const INDEX_FIELDS: &[&str] = &["orbitals", "initial", "shares", "transitions", "routes", "mounts", "hosts"];
+
+/// The fields a `kernel/index` read answers when it names none: the per-trait lookups, as before.
+const INDEX_DEFAULT: &[&str] = &["orbitals", "initial", "shares"];
 
 /// The `want` of a `kernel/index` read: the fields asked for, every field when it names none.
 fn index_want(options: &Value) -> Result<Vec<String>, String> {
-    let all = || INDEX_FIELDS.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+    let all = || INDEX_DEFAULT.iter().map(|name| name.to_string()).collect::<Vec<_>>();
     let fields = match options {
         Value::Null => return Ok(all()),
         other => other.as_object().ok_or_else(|| "kernel/index: the options are a record { want? }".to_string())?,
@@ -296,8 +423,21 @@ impl RuntimeKernel {
                 }
             }
         }
-        let mut tables = [("orbitals", Value::object(orbitals)), ("initial", Value::object(initial)), ("shares", Value::object(shares))].into_iter().collect::<Vec<_>>();
-        Value::object(want.iter().filter_map(|name| tables.iter_mut().find(|(field, _)| *field == name.as_str()).map(|(field, value)| ((*field).into(), value.clone()))).collect::<ValueMap>())
+        let mut answer = ValueMap::default();
+        for name in want {
+            let value = match name.as_str() {
+                "orbitals" => Value::object(orbitals.clone()),
+                "initial" => Value::object(initial.clone()),
+                "shares" => Value::object(shares.clone()),
+                "transitions" => self.index_transitions(),
+                "routes" => self.index_routes(),
+                "mounts" => self.index_mounts(),
+                "hosts" => self.index_hosts(),
+                _ => continue,
+            };
+            answer.insert(name.as_str().into(), value);
+        }
+        Value::object(answer)
     }
 }
 
@@ -1819,6 +1959,8 @@ impl crate::kernel::Turn<'_> {
     pub(super) fn kernel_os(&self, op: OsOp, args: &[Value], orbital: Option<&str>, key: Option<&str>) -> Option<Result<Value, OsError>> {
         match op {
             OsOp::KernelSubmit => Some(self.submit_kernel(args, orbital, key)),
+            OsOp::ProcSubmit => Some(self.submit_proc(args, orbital)),
+            OsOp::SchedSubmit => Some(self.submit_sched(args, orbital)),
             _ => None,
         }
     }
@@ -1833,6 +1975,92 @@ impl crate::kernel::Turn<'_> {
             Some(Value::String(event)) => Ok(event.to_string()),
             _ => Err(OsError::new(OsErrorKind::Invalid, "the event must be text")),
         }
+    }
+
+    /// `sched/submit` (EXEC-METAL-8): the commands run in list order as one ask on the asking kernel's scheduler or a guest's.
+    /// A failing command stops the list and is answered as data with every later command `skipped`.
+    fn submit_sched(&self, args: &[Value], orbital: Option<&str>) -> Result<Value, OsError> {
+        let invalid = |message: &str| OsError::new(OsErrorKind::Invalid, format!("sched/submit: {message}"));
+        let Some(list) = args.first().and_then(Value::as_array) else {
+            return Err(invalid("commands must be a list"));
+        };
+        let commands = list.iter().map(SchedCommand::read).collect::<Result<Vec<_>, String>>().map_err(|message| invalid(&message))?;
+        let step = self.step_kernel();
+        let mut answers = Vec::with_capacity(commands.len());
+        let mut failed: Option<usize> = None;
+        for (at, (command, guest)) in commands.iter().enumerate() {
+            if failed.is_some() {
+                answers.push(Value::string("skipped"));
+                continue;
+            }
+            let need = OsRequirement::Sched { kind: command.kind() };
+            let outcome = if !self.program().os_grants.allows(orbital, &need) {
+                Err(ProcFailure::new("denied", format!("no sched grant covers {}", command.kind().name())))
+            } else {
+                step.proc_kernel_of("sched/submit", guest.as_deref()).map_err(|message| ProcFailure::new("not-found", message)).and_then(|kernel| kernel.sched_command(command))
+            };
+            match outcome {
+                Ok(answer) => answers.push(answer),
+                Err(failure) => {
+                    failed = Some(at);
+                    answers.push(record([("failure", failure.value())]));
+                }
+            }
+        }
+        Ok(record([("answers", Value::array(answers)), ("failed", failed.map_or(Value::Null, |at| count(at as u64)))]))
+    }
+
+    /// `proc/submit` (EXEC-METAL-8): the commands run in list order as one ask, each on the asking kernel's processes or on its
+    /// guest's. A failing command stops the list and is answered as data with every later command `skipped`; the holds the
+    /// list took are given back when it failed.
+    fn submit_proc(&self, args: &[Value], orbital: Option<&str>) -> Result<Value, OsError> {
+        let invalid = |message: &str| OsError::new(OsErrorKind::Invalid, format!("proc/submit: {message}"));
+        let Some(list) = args.first().and_then(Value::as_array) else {
+            return Err(invalid("commands must be a list"));
+        };
+        let commands = list.iter().map(ProcCommand::read).collect::<Result<Vec<_>, String>>().map_err(|message| invalid(&message))?;
+        let step = self.step_kernel();
+        let (_, asker) = step.proc_actor("proc/submit").map_err(|message| OsError::new(OsErrorKind::Invalid, message))?;
+        let mut answers = Vec::with_capacity(commands.len());
+        let mut held: Vec<(Arc<RuntimeKernel>, super::process::ProcessId)> = Vec::new();
+        let mut failed: Option<usize> = None;
+        for (at, (command, guest)) in commands.iter().enumerate() {
+            if failed.is_some() {
+                answers.push(Value::string("skipped"));
+                continue;
+            }
+            let need = OsRequirement::Proc { kind: command.kind() };
+            let outcome = if !self.program().os_grants.allows(orbital, &need) {
+                Err(ProcFailure::new("denied", format!("no proc grant covers {}", command.kind().name())))
+            } else {
+                step.proc_kernel_of("proc/submit", guest.as_deref()).map_err(|message| ProcFailure::new("not-found", message)).and_then(|kernel| {
+                    let answered = kernel.proc_command(command, &asker)?;
+                    match command {
+                        ProcCommand::Hold { id } => held.push((Arc::clone(&kernel), id.clone())),
+                        ProcCommand::Release { id } => {
+                            if let Some(took) = held.iter().position(|(owner, taken)| Arc::ptr_eq(owner, &kernel) && taken == id) {
+                                held.swap_remove(took);
+                            }
+                        }
+                        _ => {}
+                    }
+                    Ok(answered)
+                })
+            };
+            match outcome {
+                Ok(answer) => answers.push(answer),
+                Err(failure) => {
+                    failed = Some(at);
+                    answers.push(record([("failure", failure.value())]));
+                }
+            }
+        }
+        if failed.is_some() {
+            for (kernel, id) in held {
+                kernel.proc_command(&ProcCommand::Release { id }, &asker).ok();
+            }
+        }
+        Ok(record([("answers", Value::array(answers)), ("failed", failed.map_or(Value::Null, |at| count(at as u64)))]))
     }
 
     /// `kernel/submit`: the commands run in list order as one ask. A failing command stops the list and is answered as data

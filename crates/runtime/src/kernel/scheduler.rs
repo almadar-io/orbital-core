@@ -137,6 +137,24 @@ pub(crate) trait Runnable: Send + Sync {
     fn rank(&self) -> u8 {
         1
     }
+    /// The process this runnable runs the mail of, spelled as `proc/table` names it; empty when it names none.
+    fn process(&self) -> String {
+        String::new()
+    }
+}
+
+/// One scheduler slot as `sched/slots` and `sched/queues` read it: its index, its run queue's length, whether its thread
+/// sleeps, and its queued runnables as `(process, rank, arrival)` in pick order.
+pub(crate) struct SlotRow {
+    pub(crate) slot: usize,
+    pub(crate) queued: usize,
+    pub(crate) sleeping: bool,
+    pub(crate) entries: Vec<(String, u8, u64)>,
+}
+
+/// The units this thread's turn may still run before its cascade yields; none when no turn is armed.
+pub(crate) fn units_left() -> Option<usize> {
+    BUDGET.with(|budget| budget.get().map(|(left, _)| left))
 }
 
 pub(crate) type Ready = std::sync::Arc<dyn Runnable>;
@@ -170,6 +188,26 @@ static MESSAGES: AtomicU64 = AtomicU64::new(0);
 /// Count one mailbox message run.
 pub(crate) fn note_message() {
     MESSAGES.fetch_add(1, Ordering::Relaxed);
+}
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+pub(crate) use threads::{place_on_slot, remove_from_slot, slot_rows};
+
+/// No scheduler thread runs here: no slot holds a runnable.
+#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+pub(crate) fn remove_from_slot(_at: usize, _process: &str) -> Option<pick::Queued<Ready>> {
+    None
+}
+
+#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+pub(crate) fn place_on_slot(_at: usize, entry: pick::Queued<Ready>) -> Result<(), pick::Queued<Ready>> {
+    Err(entry)
+}
+
+/// The process's scheduler slots; none where no scheduler thread runs.
+#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+pub(crate) fn slot_rows() -> Vec<SlotRow> {
+    Vec::new()
 }
 
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
