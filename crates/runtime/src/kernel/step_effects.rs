@@ -4,9 +4,23 @@ use super::*;
 
 #[derive(Default)]
 struct ParsedEffectCache {
-    owner: usize,
     epoch: u64,
-    entries: orbital_core_base::value::ByAllocation<Vec<SExpression>, Option<Effect>>,
+    entries: orbital_core_base::value::ByAllocation<Vec<SExpression>, Option<Arc<Effect>>>,
+}
+
+#[derive(Default)]
+struct CredentialOperandCache {
+    epoch: u64,
+    entries: orbital_core_base::value::ByAllocation<Vec<SExpression>, Vec<SExpression>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static CREDENTIAL_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+orbital_core_base::kernel_local! {
+    static CREDENTIAL_OPERANDS: std::cell::RefCell<CredentialOperandCache> = std::cell::RefCell::new(CredentialOperandCache::default());
 }
 
 orbital_core_base::kernel_local! {
@@ -44,7 +58,7 @@ impl crate::kernel::Turn<'_> {
         effects: &[SExpression],
         ctx: &BindingContext,
     ) -> Result<(Vec<EffectResult>, Value, Vec<(usize, orbital_core_eval::evaluator::context::LocalScope)>), KernelError> {
-        let (effect_results, entity_data, _, _, scopes) = self.execute_effects_traced(effects, ctx, None)?;
+        let (effect_results, entity_data, _, _, scopes) = self.execute_effects_traced(effects, ctx, None, false)?;
         Ok((effect_results, entity_data, scopes))
     }
 
@@ -54,6 +68,7 @@ impl crate::kernel::Turn<'_> {
         effects: &[SExpression],
         ctx: &BindingContext,
         trait_name: Option<&str>,
+        keep_runs: bool,
     ) -> Result<StepRun, KernelError> {
         let stepped = self.step_effects_context(ctx);
         let ctx: &BindingContext = &stepped;
@@ -61,7 +76,7 @@ impl crate::kernel::Turn<'_> {
         let evaluator = Evaluator::new();
         let mut effect_results = Vec::new();
         let mut entity_data = PendingSets::new(ctx);
-        let mut runs = Vec::with_capacity(effects.len());
+        let mut runs = Vec::with_capacity(if keep_runs { effects.len() } else { 0 });
         let mut failure = None;
 
         let mut run_results: HashMap<usize, EffectResult> = HashMap::new();
@@ -69,15 +84,9 @@ impl crate::kernel::Turn<'_> {
             let _effect = tracing::trace_span!(target: orbital_core_base::logging::ns::RUNTIME_EFFECTS, "effect", op = ?effect_expr.operator()).entered();
             let _peak = EffectPeak::open(effect_expr, || self.scratch().step_site.read().clone().unwrap_or_default().0);
             if failure.is_some() {
-                runs.push(EffectRun {
-                    cost: None,
-                    effect: effect_expr.clone(),
-                    status: EffectRunStatus::Skipped,
-                    error: None,
-                    code: None,
-                    routed: false,
-                    nested: is_compound(effect_expr).then(Vec::new),
-                });
+                if keep_runs {
+                    runs.push(skipped_run(effect_expr));
+                }
                 continue;
             }
             let io = self.step_io();
@@ -134,15 +143,18 @@ impl crate::kernel::Turn<'_> {
                     &mut effect_results,
                     &mut entity_data,
                     &mut nested,
+                    keep_runs,
                 ) {
                     *self.scratch().render_scopes.write() = outer_scopes;
                     return Err(fault.into());
                 }
             }
             let ran = &effect_results[before..];
-            let mut run = effect_run(effect_expr, ran, is_compound(effect_expr).then_some(nested));
-            run.cost = started.map(orbital_core_base::cost::CostStart::finish);
-            runs.push(run);
+            if keep_runs {
+                let mut run = effect_run(effect_expr, ran, is_compound(effect_expr).then_some(nested));
+                run.cost = started.map(orbital_core_base::cost::CostStart::finish);
+                runs.push(run);
+            }
             if failure.is_none() {
                 failure = ran
                     .iter()
@@ -190,6 +202,7 @@ impl crate::kernel::Turn<'_> {
         effect_results: &mut Vec<EffectResult>,
         entity_data: &mut PendingSets,
         nested: &mut Vec<EffectRun>,
+        keep_runs: bool,
     ) -> Result<(), orbital_core_base::language_data::LanguageDataError> {
         let secreted = self.with_operator_credentials(effect_expr, ctx, evaluator);
         let ctx = secreted.as_ref().unwrap_or(ctx);
@@ -227,7 +240,7 @@ impl crate::kernel::Turn<'_> {
                                 }
                             }
                             for body in items.iter().skip(2) {
-                                self.trace_child(body, &child_ctx, evaluator, effect_results, entity_data, nested)?;
+                                self.trace_child(body, &child_ctx, evaluator, effect_results, entity_data, nested, keep_runs)?;
                                 if effect_results.iter().any(is_thrown_failure) {
                                     break;
                                 }
@@ -235,7 +248,7 @@ impl crate::kernel::Turn<'_> {
                         }
                         "do" => {
                             for body in items.iter().skip(1) {
-                                self.trace_child(body, ctx, evaluator, effect_results, entity_data, nested)?;
+                                self.trace_child(body, ctx, evaluator, effect_results, entity_data, nested, keep_runs)?;
                                 if effect_results.iter().any(is_thrown_failure) {
                                     break;
                                 }
@@ -251,7 +264,7 @@ impl crate::kernel::Turn<'_> {
                                 };
                                 let branch = if holds { items.get(2) } else { items.get(3) };
                                 if let Some(branch) = branch {
-                                    self.trace_child(branch, ctx, evaluator, effect_results, entity_data, nested)?;
+                                    self.trace_child(branch, ctx, evaluator, effect_results, entity_data, nested, keep_runs)?;
                                 }
                             }
                         }
@@ -265,7 +278,7 @@ impl crate::kernel::Turn<'_> {
                                 };
                                 if holds {
                                     for body in items.iter().skip(2) {
-                                        self.trace_child(body, ctx, evaluator, effect_results, entity_data, nested)?;
+                                        self.trace_child(body, ctx, evaluator, effect_results, entity_data, nested, keep_runs)?;
                                         if effect_results.iter().any(is_thrown_failure) {
                                             break;
                                         }
@@ -293,11 +306,14 @@ impl crate::kernel::Turn<'_> {
         effect_results: &mut Vec<EffectResult>,
         entity_data: &mut PendingSets,
         nested: &mut Vec<EffectRun>,
+        keep_runs: bool,
     ) -> Result<(), orbital_core_base::language_data::LanguageDataError> {
         let before = effect_results.len();
         let mut inner = Vec::new();
-        self.exec_effect_expr(body, ctx, evaluator, effect_results, entity_data, &mut inner)?;
-        nested.push(effect_run(body, &effect_results[before..], is_compound(body).then_some(inner)));
+        self.exec_effect_expr(body, ctx, evaluator, effect_results, entity_data, &mut inner, keep_runs)?;
+        if keep_runs {
+            nested.push(effect_run(body, &effect_results[before..], is_compound(body).then_some(inner)));
+        }
         Ok(())
     }
 
@@ -310,29 +326,12 @@ impl crate::kernel::Turn<'_> {
         ctx: &BindingContext,
         evaluator: &Evaluator,
     ) -> Option<BindingContext> {
-        fn collect<'a>(expr: &'a SExpression, out: &mut Vec<&'a SExpression>) {
-            if let SExpression::Array(items) = expr {
-                if let Some(SExpression::String(head)) = items.first() {
-                    let literal_at = |index: usize| match items.get(index) {
-                        Some(SExpression::String(text)) => Some(text.as_str()),
-                        _ => None,
-                    };
-                    let entry = orbital_core_base::secrets::CREDENTIAL_OPERATORS
-                        .iter()
-                        .find(|entry| entry.operator == head && entry.applies(literal_at));
-                    if let Some(entry) = entry {
-                        out.extend(items.get(entry.operand));
-                    }
-                }
-                for item in items {
-                    collect(item, out);
-                }
-            }
-        }
-        let mut operands = Vec::new();
-        collect(expr, &mut operands);
+        let operands = match expr {
+            SExpression::Array(list) => self.credential_operands(list),
+            _ => Vec::new(),
+        };
         let mut held: Option<BindingContext> = None;
-        for operand in operands {
+        for operand in &operands {
             let current = held.as_ref().unwrap_or(ctx);
             let Ok(Value::String(name)) = evaluator.evaluate(operand, current) else {
                 continue;
@@ -347,6 +346,50 @@ impl crate::kernel::Turn<'_> {
             }
         }
         held
+    }
+
+    /// The credential operands every call form in `list` and its nested lists names, walked once per call list the program holds.
+    fn credential_operands(&self, list: &orbital_core_base::value::Shared<Vec<SExpression>>) -> Vec<SExpression> {
+        let epoch = self.parsed_epoch.load(std::sync::atomic::Ordering::Acquire);
+        let cached = CREDENTIAL_OPERANDS.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.epoch != epoch {
+                cache.epoch = epoch;
+                cache.entries.clear();
+            }
+            cache.entries.get(list).cloned()
+        });
+        if let Some(found) = cached {
+            return found;
+        }
+        #[cfg(test)]
+        CREDENTIAL_WALKS.with(|walks| walks.set(walks.get() + 1));
+        let mut found = Vec::new();
+        if let Some(SExpression::String(head)) = list.first() {
+            let literal_at = |index: usize| match list.get(index) {
+                Some(SExpression::String(text)) => Some(text.as_str()),
+                _ => None,
+            };
+            let entry = orbital_core_base::secrets::CREDENTIAL_OPERATORS
+                .iter()
+                .find(|entry| entry.operator == head && entry.applies(literal_at));
+            if let Some(entry) = entry {
+                found.extend(list.get(entry.operand).cloned());
+            }
+        
+        }
+        for item in list.iter() {
+            if let SExpression::Array(child) = item {
+                found.extend(self.credential_operands(child));
+            }
+        }
+        CREDENTIAL_OPERANDS.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.epoch == epoch {
+                cache.entries.insert(list, found.clone());
+            }
+        });
+        found
     }
 
     fn step_is_seed_writer(&self) -> bool {
@@ -379,8 +422,8 @@ impl crate::kernel::Turn<'_> {
     /// A fetch that carries `entityName:` becomes a fetch of the entity the expression names at this step; the name must
     /// be a declared entity, else the fetch fails with the reason and reads nothing (EXEC-FETCH-7). Any other effect
     /// passes through. Policies, row predicates and limits then apply to the resolved entity as to a static one.
-    fn resolve_fetch_entity(&self, effect: Effect, ctx: &BindingContext) -> Result<Effect, (Effect, String)> {
-        let Effect::Fetch { entity_name: Some(name), .. } = &effect else {
+    fn resolve_fetch_entity(&self, effect: Arc<Effect>, ctx: &BindingContext) -> Result<Arc<Effect>, (Arc<Effect>, String)> {
+        let Effect::Fetch { entity_name: Some(name), .. } = &*effect else {
             return Ok(effect);
         };
         let resolved = match ctx.resolve_data_checked(name).map(std::borrow::Cow::into_owned) {
@@ -399,7 +442,7 @@ impl crate::kernel::Turn<'_> {
             return Err((effect, message));
         }
         let mut effect = effect;
-        if let Effect::Fetch { entity_type, entity_name, .. } = &mut effect {
+        if let Effect::Fetch { entity_type, entity_name, .. } = Arc::make_mut(&mut effect) {
             *entity_type = resolved;
             *entity_name = None;
         }
@@ -407,16 +450,14 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// The effect a leaf expression parses to, parsed once per call list the program holds.
-    fn parsed_leaf_effect(&self, expr: &SExpression) -> Result<Option<Effect>, orbital_core_base::language_data::LanguageDataError> {
+    fn parsed_leaf_effect(&self, expr: &SExpression) -> Result<Option<Arc<Effect>>, orbital_core_base::language_data::LanguageDataError> {
         let SExpression::Array(list) = expr else {
-            return orbital_core_base::effect_types::parse_effect(expr);
+            return Ok(orbital_core_base::effect_types::parse_effect(expr)?.map(Arc::new));
         };
         let epoch = self.parsed_epoch.load(std::sync::atomic::Ordering::Acquire);
-        let owner = std::ptr::from_ref(self) as usize;
         let cached = PARSED_EFFECTS.with(|cache| {
             let mut cache = cache.borrow_mut();
-            if cache.owner != owner || cache.epoch != epoch {
-                cache.owner = owner;
+            if cache.epoch != epoch {
                 cache.epoch = epoch;
                 cache.entries.clear();
             }
@@ -425,10 +466,10 @@ impl crate::kernel::Turn<'_> {
         if let Some(parsed) = cached {
             return Ok(parsed);
         }
-        let parsed = orbital_core_base::effect_types::parse_effect(expr)?;
+        let parsed = orbital_core_base::effect_types::parse_effect(expr)?.map(Arc::new);
         PARSED_EFFECTS.with(|cache| {
             let mut cache = cache.borrow_mut();
-            if cache.owner == owner && cache.epoch == epoch {
+            if cache.epoch == epoch {
                 cache.entries.insert(list, parsed.clone());
             }
         });
@@ -468,9 +509,10 @@ impl crate::kernel::Turn<'_> {
         let effect = match self.resolve_fetch_entity(effect, ctx) {
             Ok(effect) => effect,
             Err((effect, message)) => {
+                let effect: &Effect = &effect;
                 tracing::error!(site = %self.effect_site(), effect = "fetch", error = %message, "kernel: fetch entityName refused");
                 let failed = EffectResult::failed(effect.clone(), &message);
-                match &effect {
+                match effect {
                     Effect::Fetch { emit: Some(routes), key, .. } if !routes.is_empty() => {
                         let key = key.as_ref().and_then(|k| resolve_call_key(k, ctx).ok());
                         let failed = failed.with_declared_routes(routes);
@@ -482,7 +524,8 @@ impl crate::kernel::Turn<'_> {
                 return Ok(());
             }
         };
-        match &effect {
+        let effect: &Effect = &effect;
+        match effect {
             Effect::Set { path, value } => {
                 let source = effect_expr.arguments().and_then(|args| args.get(1));
                 let Some(evaluated_value) =
@@ -515,7 +558,8 @@ impl crate::kernel::Turn<'_> {
                     }
                 }
                 drop(mirrored);
-                entity_data.insert(orbital_core_base::value::Shared::new(field_name.to_string()), evaluated_value.clone());
+                let field = if field_name.len() == path.len() { path.clone() } else { orbital_core_base::value::Shared::new(field_name.to_string()) };
+                entity_data.insert(field, evaluated_value.clone());
                 effect_results.push(EffectResult::executed(Effect::Set {
                     path: path.clone(),
                     value: evaluated_value,
@@ -1023,9 +1067,28 @@ fn is_compound(expr: &SExpression) -> bool {
         if matches!(items.first(), Some(SExpression::String(head)) if matches!(head.as_str(), "let" | "do" | "if" | "when")))
 }
 
+#[cfg(test)]
+thread_local! { pub(super) static BUILT_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+fn skipped_run(effect: &SExpression) -> EffectRun {
+    #[cfg(test)]
+    BUILT_RUNS.with(|n| n.set(n.get() + 1));
+    EffectRun {
+        cost: None,
+        effect: effect.clone(),
+        status: EffectRunStatus::Skipped,
+        error: None,
+        code: None,
+        routed: false,
+        nested: is_compound(effect).then(Vec::new),
+    }
+}
+
 /// How one authored effect ran, from the results it produced. A compound ran when its body produced any result
 /// (EXEC-STEP-2: effects run in written order); it is skipped only when no branch ran.
 fn effect_run(effect: &SExpression, ran: &[EffectResult], nested: Option<Vec<EffectRun>>) -> EffectRun {
+    #[cfg(test)]
+    BUILT_RUNS.with(|n| n.set(n.get() + 1));
     let failed = ran.iter().find(|r| r.is_failed());
     let status = if failed.is_some() {
         EffectRunStatus::Failed
@@ -1217,7 +1280,7 @@ struct EffectPeak(Option<(orbital_core_base::alloc_meter::PeakWindow, String, St
 
 impl EffectPeak {
     fn open(effect: &orbital_core_base::schema::sexpr::SExpression, trait_name: impl FnOnce() -> String) -> Self {
-        let read = orbital_core_base::alloc_meter::installed() && tracing::enabled!(target: "almadar:runtime:mem", tracing::Level::DEBUG);
+        let read = orbital_core_base::alloc_meter::metering() && tracing::enabled!(target: "almadar:runtime:mem", tracing::Level::DEBUG);
         Self(read.then(|| {
             (orbital_core_base::alloc_meter::PeakWindow::open(), effect.operator().unwrap_or_default().to_string(), trait_name())
         }))
@@ -1265,6 +1328,19 @@ mod parsed_effect_cache_tests {
         orbital_core_base::json_value::from_json_value(&serde_json::json!(["emit", "DONE", { "n": n }])).expect("an effect")
     }
 
+    #[test]
+    fn the_credential_walk_visits_each_nested_list_once_and_a_repeat_walks_none() {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let turn = kernel.program_turn();
+        let effect = orbital_core_base::json_value::from_json_value(&serde_json::json!(["if", true, ["do", ["set", "@entity.n", 1], ["set", "@entity.n", 2]]])).expect("an effect");
+        let SExpression::Array(list) = &effect else { panic!("a call") };
+        CREDENTIAL_WALKS.with(|walks| walks.set(0));
+        assert!(turn.credential_operands(list).is_empty());
+        assert_eq!(CREDENTIAL_WALKS.with(std::cell::Cell::get), 4, "if, do and the two sets are each walked once");
+        assert!(turn.credential_operands(list).is_empty());
+        assert_eq!(CREDENTIAL_WALKS.with(std::cell::Cell::get), 4, "a repeat reads the memo");
+    }
+
     // G-CROSS-1219: an effect list built for one request and dropped after it is not kept alive by the parse cache
     // (it held a strong handle on every list, so a scheduler thread kept every per-request effect for the process).
     #[test]
@@ -1286,6 +1362,18 @@ mod parsed_effect_cache_tests {
         assert!(kept <= 1 + orbital_core_base::value::BY_ALLOCATION_DEAD_SLACK + 1, "the cache holds {kept} entries");
         let SExpression::Array(items) = &held else { unreachable!() };
         assert!(PARSED_EFFECTS.with(|cache| cache.borrow().entries.get(items).is_some()), "control: a list still held stays cached");
+    }
+
+    #[test]
+    fn a_list_parses_once_across_turns_of_one_kernel_and_again_after_a_new_epoch() {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let list = effect_list(0);
+        let first = kernel.program_turn().parsed_leaf_effect(&list).expect("parses").expect("an effect");
+        let second = kernel.program_turn().parsed_leaf_effect(&list).expect("parses").expect("an effect");
+        assert!(Arc::ptr_eq(&first, &second), "a second turn re-parsed the list");
+        kernel.parsed_epoch.store(crate::kernel::fresh_parsed_epoch(), std::sync::atomic::Ordering::Release);
+        let third = kernel.program_turn().parsed_leaf_effect(&list).expect("parses").expect("an effect");
+        assert!(!Arc::ptr_eq(&first, &third), "control: a new epoch parses again");
     }
 }
 

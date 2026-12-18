@@ -25,6 +25,7 @@ fn run(expr: &Json, ctx: &BindingContext) -> (Value, usize) {
     let sexpr = from_json_value(expr).unwrap();
     let evaluator = Evaluator::new();
     evaluator.evaluate(&sexpr, ctx).unwrap();
+    alloc_meter::set_metering(true);
     let before = alloc_meter::thread_counts();
     let got = evaluator.evaluate(&sexpr, ctx).unwrap();
     (got, alloc_meter::thread_counts().since(before).bytes)

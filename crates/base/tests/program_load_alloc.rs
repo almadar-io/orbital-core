@@ -51,6 +51,7 @@ fn text(k: usize, shared: bool) -> String {
 }
 
 fn allocs(text: &str) -> usize {
+    alloc_meter::set_metering(true);
     let before = alloc_meter::totals().allocs;
     let schema: OrbitalSchema = program_from_json(text.as_bytes()).expect("program reads");
     let used = alloc_meter::totals().allocs - before;

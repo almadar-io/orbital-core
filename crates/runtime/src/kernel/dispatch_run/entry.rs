@@ -7,9 +7,9 @@ use super::*;
 static DISPATCH_PEAKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(usize, u64), (orbital_core_base::alloc_meter::PeakWindow, std::thread::ThreadId)>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// Whether runs open a peak window: under a counting allocator, and in this crate's own tests.
+/// Whether runs open a peak window: while allocation metering is on.
 fn peaks_tracked() -> bool {
-    cfg!(test) || orbital_core_base::alloc_meter::installed()
+    orbital_core_base::alloc_meter::metering()
 }
 
 /// A run's open peak window in [`DISPATCH_PEAKS`], keyed by the kernel that built the run: removed when the run is
@@ -445,10 +445,10 @@ impl crate::kernel::Turn<'_> {
         delivery: Option<&DeliveryRecord>,
         log: Option<&DispatchLog>,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
+        let target = entity_id.map(|row| (trait_name, row));
         let (trait_name, entity_id, event_name) = (trait_name.to_string(), entity_id.map(str::to_string), event_name.to_string());
         let (delivery, log) = (delivery.cloned(), log.cloned());
-        let target = entity_id.clone().map(|row| (trait_name.clone(), row));
-        self.run_here_to(target.as_ref().map(|(t, r)| (t.as_str(), r.as_str())), move |kernel| kernel.start_dispatch(&trait_name, entity_id.as_deref(), &event_name, payload, delivery.as_ref(), log.as_ref()))
+        self.run_here_to(target, move |kernel| kernel.start_dispatch(&trait_name, entity_id.as_deref(), &event_name, payload, delivery.as_ref(), log.as_ref()))
     }
 
     /// A dispatch the program answers for and no viewer asked: an inbound hook's delivery. Its steps are program-session

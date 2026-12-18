@@ -130,7 +130,7 @@ pub(super) struct ProcessState {
     pub(super) frames: super::frame_table::FrameTable,
     /// Frame slot -> the id of the row a carried row named: that trait reads that row under its frame, not the
     /// dispatch's address (G-CROSS-256).
-    pub(super) carried_rows: HashMap<super::frame_table::FrameSlot, String>,
+    pub(super) carried_rows: orbital_core_base::collections::HashMap<super::frame_table::FrameSlot, String>,
     /// The theme key `theme/set` bound (G-CROSS-395).
     pub(super) theme: Option<Arc<str>>,
     /// The locale `locale/set` bound (G-CROSS-941).
@@ -175,7 +175,7 @@ type Slot = Arc<RwLock<ProcessState>>;
 /// at a time, so two processes' commits never wait on each other.
 #[derive(Default)]
 pub(super) struct ProcessRecords {
-    records: RwLock<HashMap<ProcessKey, Slot>>,
+    records: RwLock<orbital_core_base::collections::HashMap<ProcessKey, Slot>>,
     /// The live frames of an ended session that were not yet sent, by client, with the kernel clock (ms) at its end: kept
     /// for the declared reconnect window, then dropped (EXEC-DIST-9, `KernelConfig::live_reconnect_window_ms`).
     ended_live: RwLock<HashMap<String, (super::LiveFrames, f64)>>,

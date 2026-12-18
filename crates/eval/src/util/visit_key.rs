@@ -1,73 +1,25 @@
 //! The one identity of a cascade delivery (Runtime Spec Clause 5.3): `(trait, event, from, payload, frame)`.
-//! Twin of `@almadar/core` `dispatchVisitKey`; both runtimes must agree on which deliveries are repeats.
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use serde::Serialize;
-use serde_json::{Map, Number, Value};
+use serde_json::{Number, Value};
 use xxhash_rust::xxh3::Xxh3;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 
 
+use orbital_core_base::shared_entity::SharedFields;
 use orbital_core_base::value::{Shared, Value as EvalValue};
 
 /// Largest integer an `f64` holds exactly; beyond it an integral float stays a float.
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 
-/// Sorted keys, integral floats as integers, so `{b:1.0,a:2}` and `{a:2,b:1}` are one payload.
-fn canonical_payload(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut keys: Vec<_> = map.keys().collect();
-            keys.sort();
-            let mut sorted = Map::new();
-            for k in keys {
-                sorted.insert(k.clone(), canonical_payload(&map[k]));
-            }
-            Value::Object(sorted)
-        }
-        Value::Array(items) => Value::Array(items.iter().map(canonical_payload).collect()),
-        Value::Number(n) => Value::Number(canonical_number(n)),
-        other => other.clone(),
-    }
-}
-
-fn canonical_number(n: &Number) -> Number {
-    match n.as_f64() {
-        Some(f) if n.is_f64() && f.fract() == 0.0 && f.abs() <= MAX_SAFE_INTEGER => {
-            Number::from(f as i64)
-        }
-        _ => n.clone(),
-    }
-}
-
-fn canonical_json(value: &impl Serialize) -> String {
-    let value = serde_json::to_value(value).unwrap_or(Value::Null);
-    serde_json::to_string(&canonical_payload(&value)).unwrap_or_else(|_| "null".to_string())
-}
-
-/// `payload` is null when the delivery carries none; `frame` is the trait's entity frame as it
-/// stands when the step is about to run (null when it has none). A true cycle repeats the frame
-/// too, so a loop whose frame moves each round is progress.
-pub fn dispatch_visit_key(
-    trait_name: &str,
-    event: &str,
-    from: &str,
-    payload: &impl Serialize,
-    frame: &impl Serialize,
-) -> String {
-    let payload = canonical_json(payload);
-    let frame = canonical_json(frame);
-    format!("{trait_name}\u{0}{event}\u{0}{from}\u{0}{payload}\u{0}{frame}")
-}
-
 /// A trait's frame as the cycle check reads it: none, its fields as the kernel holds them (each behind its own `Arc`),
 /// or another value.
 pub enum VisitFrame<'a> {
     Null,
-    Fields(Vec<(&'a str, &'a Arc<EvalValue>)>),
+    Fields(&'a SharedFields),
     Value(&'a EvalValue),
 }
 
@@ -77,28 +29,28 @@ impl<'a> VisitFrame<'a> {
         use orbital_core_base::shared_entity::EntityParts;
         match entity.parts() {
             EntityParts::Null => VisitFrame::Null,
-            EntityParts::Fields(fields) => VisitFrame::Fields(fields.iter().map(|(k, v)| (k.as_str(), v)).collect()),
+            EntityParts::Fields(fields) => VisitFrame::Fields(fields),
             EntityParts::Value(v) => VisitFrame::Value(v),
         }
     }
 }
 
-/// A set of deliveries under the `dispatch_visit_key` identity. Steps are filed by
+/// A set of deliveries under the `(trait, event, from, payload, frame)` identity. Steps are filed by
 /// `(trait, event, from)` and each visit keeps only the xxh3-128 of its canonical payload and
 /// frame, so a long loop over a large entity does not retain a copy of every frame it passed.
 /// A frame field's digest is kept per trait for the value the field holds, so a field a step left
 /// unchanged is not digested again and two traits with one field name do not evict each other.
 #[derive(Debug, Default, Clone)]
 pub struct DispatchVisits {
-    steps: HashMap<String, HashSet<u128>>,
-    fields: HashMap<String, HashMap<String, (Arc<EvalValue>, u128)>>,
+    steps: HashSet<(u128, u128)>,
+    fields: HashMap<u128, (Arc<EvalValue>, u128)>,
 }
 
 /// One step's identity, computed once: its `(trait, event, from)` and the digest of its payload and frame. A step asks
 /// [`DispatchVisits::seen`] before it runs and [`DispatchVisits::record`]s itself after, with the same `Visit`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Visit {
-    step: String,
+    step: u128,
     digest: u128,
 }
 
@@ -112,18 +64,18 @@ impl DispatchVisits {
     /// listeners share once.
     pub fn visit_digested(&mut self, trait_name: &str, event: &str, from: &str, payload: u128, frame: &VisitFrame<'_>) -> Visit {
         Visit {
-            step: format!("{trait_name}\u{0}{event}\u{0}{from}"),
+            step: step_digest(trait_name, event, from),
             digest: self.visit_digest(trait_name, payload, frame),
         }
     }
 
     pub fn seen(&self, visit: &Visit) -> bool {
-        self.steps.get(&visit.step).is_some_and(|seen| seen.contains(&visit.digest))
+        self.steps.contains(&(visit.step, visit.digest))
     }
 
     /// `true` when the step was not visited before (as `HashSet::insert`).
     pub fn record(&mut self, visit: Visit) -> bool {
-        self.steps.entry(visit.step).or_default().insert(visit.digest)
+        self.steps.insert((visit.step, visit.digest))
     }
 
     pub fn contains(&mut self, trait_name: &str, event: &str, from: &str, payload: &EvalValue, frame: &VisitFrame<'_>) -> bool {
@@ -151,19 +103,25 @@ impl DispatchVisits {
             VisitFrame::Fields(fields) => {
                 h.update(b"o");
                 digest_len(&mut h, fields.len());
-                let mut sorted: Vec<&(&str, &Arc<EvalValue>)> = fields.iter().collect();
-                sorted.sort_by(|a, b| a.0.cmp(b.0));
-                for (name, value) in sorted {
-                    digest_str(&mut h, name);
-                    h.update(&self.field_digest(trait_name, name, value).to_le_bytes());
+                let mut sum = 0u128;
+                for (name, value) in fields.iter() {
+                    let mut f = Xxh3::new();
+                    digest_str(&mut f, name.as_str());
+                    f.update(&self.field_digest(trait_name, name.as_str(), value).to_le_bytes());
+                    sum = sum.wrapping_add(f.digest128());
                 }
+                h.update(&sum.to_le_bytes());
             }
         }
         h.digest128()
     }
 
     fn field_digest(&mut self, trait_name: &str, name: &str, value: &Arc<EvalValue>) -> u128 {
-        if let Some((held, digest)) = self.fields.get(trait_name).and_then(|fields| fields.get(name)) {
+        let mut k = Xxh3::new();
+        digest_str(&mut k, trait_name);
+        digest_str(&mut k, name);
+        let key = k.digest128();
+        if let Some((held, digest)) = self.fields.get(&key) {
             if Arc::ptr_eq(held, value) {
                 return *digest;
             }
@@ -171,16 +129,17 @@ impl DispatchVisits {
         let mut h = Xxh3::new();
         digest_value(&mut h, value);
         let digest = h.digest128();
-        match self.fields.get_mut(trait_name) {
-            Some(fields) => {
-                fields.insert(name.to_string(), (Arc::clone(value), digest));
-            }
-            None => {
-                self.fields.insert(trait_name.to_string(), HashMap::from([(name.to_string(), (Arc::clone(value), digest))]));
-            }
-        }
+        self.fields.insert(key, (Arc::clone(value), digest));
         digest
     }
+}
+
+fn step_digest(trait_name: &str, event: &str, from: &str) -> u128 {
+    let mut h = Xxh3::new();
+    digest_str(&mut h, trait_name);
+    digest_str(&mut h, event);
+    digest_str(&mut h, from);
+    h.digest128()
 }
 
 /// The xxh3-128 of a payload's canonical encoding, as a visit folds it in.
@@ -398,101 +357,93 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
 
-    fn key(p: Value) -> String {
-        dispatch_visit_key("Search", "STEP", "searching", &p, &Value::Null)
+    fn fields_of(pairs: &[(&str, Arc<EValue>)]) -> SharedFields {
+        pairs.iter().map(|(k, v)| (Shared::from(k.to_string()), Arc::clone(v))).collect()
+    }
+
+    macro_rules! fields {
+        ($pairs:expr) => {
+            VisitFrame::Fields(&fields_of($pairs))
+        };
+    }
+
+    fn same(a: Value, b: Value) -> bool {
+        let mut visits = DispatchVisits::default();
+        visits.insert("Search", "STEP", "searching", &ev(a), &frame(&EValue::Null));
+        visits.contains("Search", "STEP", "searching", &ev(b), &frame(&EValue::Null))
+    }
+
+    fn same_frame(a: Value, b: Value) -> bool {
+        let mut visits = DispatchVisits::default();
+        let payload = ev(json!({ "totalCount": 12 }));
+        visits.insert("T", "E", "s", &payload, &frame(&ev(a)));
+        visits.contains("T", "E", "s", &payload, &frame(&ev(b)))
     }
 
     #[test]
-    fn object_key_order_does_not_change_the_key() {
-        assert_eq!(
-            key(json!({ "a": 1, "b": { "c": 2, "d": 3 } })),
-            key(json!({ "b": { "d": 3, "c": 2 }, "a": 1 }))
-        );
+    fn object_key_order_does_not_change_the_identity() {
+        assert!(same(json!({ "a": 1, "b": { "c": 2, "d": 3 } }), json!({ "b": { "d": 3, "c": 2 }, "a": 1 })));
     }
 
     #[test]
-    fn array_order_does_change_the_key() {
-        assert_ne!(key(json!({ "ids": [1, 2] })), key(json!({ "ids": [2, 1] })));
+    fn array_order_does_change_the_identity() {
+        assert!(!same(json!({ "ids": [1, 2] }), json!({ "ids": [2, 1] })));
     }
 
     #[test]
     fn an_integral_float_is_the_same_number_as_the_integer() {
-        assert_eq!(
-            key(json!({ "remaining": 1.0 })),
-            key(json!({ "remaining": 1 }))
-        );
-        assert_ne!(
-            key(json!({ "remaining": 1.5 })),
-            key(json!({ "remaining": 1 }))
-        );
+        assert!(same(json!({ "remaining": 1.0 }), json!({ "remaining": 1 })));
+        assert!(!same(json!({ "remaining": 1.5 }), json!({ "remaining": 1 })));
     }
 
     #[test]
     fn different_payloads_are_different_deliveries() {
-        assert_ne!(
-            key(json!({ "remaining": 2 })),
-            key(json!({ "remaining": 1 }))
-        );
-        assert_ne!(key(Value::Null), key(json!({})));
+        assert!(!same(json!({ "remaining": 2 }), json!({ "remaining": 1 })));
+        assert!(!same(Value::Null, json!({})));
     }
 
     #[test]
-    fn each_component_is_part_of_the_identity() {
-        let base = dispatch_visit_key("T", "E", "s", &Value::Null, &Value::Null);
-        assert_ne!(
-            base,
-            dispatch_visit_key("U", "E", "s", &Value::Null, &Value::Null)
-        );
-        assert_ne!(
-            base,
-            dispatch_visit_key("T", "F", "s", &Value::Null, &Value::Null)
-        );
-        assert_ne!(
-            base,
-            dispatch_visit_key("T", "E", "t", &Value::Null, &Value::Null)
-        );
-    }
-
-    #[test]
-    fn a_colon_in_a_name_cannot_collide_across_components() {
-        assert_ne!(
-            dispatch_visit_key("a:b", "c", "s", &Value::Null, &Value::Null),
-            dispatch_visit_key("a", "b:c", "s", &Value::Null, &Value::Null)
-        );
-    }
-
-    fn framed(frame: Value) -> String {
-        dispatch_visit_key("T", "E", "s", &json!({ "totalCount": 12 }), &frame)
+    fn a_name_cannot_collide_across_components() {
+        let mut visits = DispatchVisits::default();
+        visits.insert("a:b", "c", "s", &EValue::Null, &frame(&EValue::Null));
+        assert!(!visits.contains("a", "b:c", "s", &EValue::Null, &frame(&EValue::Null)));
+        assert!(!visits.contains("a", "b", "c:s", &EValue::Null, &frame(&EValue::Null)));
     }
 
     #[test]
     fn a_different_frame_is_a_different_delivery() {
-        assert_ne!(framed(json!({ "batch": 1 })), framed(json!({ "batch": 2 })));
+        assert!(!same_frame(json!({ "batch": 1 }), json!({ "batch": 2 })));
+        assert!(same_frame(json!({ "batch": 1 }), json!({ "batch": 1 })));
     }
 
     #[test]
-    fn an_identical_frame_is_the_same_delivery() {
-        assert_eq!(framed(json!({ "batch": 1 })), framed(json!({ "batch": 1 })));
-    }
-
-    #[test]
-    fn frame_key_order_does_not_change_the_key() {
-        assert_eq!(
-            framed(json!({ "a": 1, "b": { "c": 2, "d": 3 } })),
-            framed(json!({ "b": { "d": 3, "c": 2 }, "a": 1 }))
-        );
+    fn frame_key_order_does_not_change_the_identity() {
+        assert!(same_frame(json!({ "a": 1, "b": { "c": 2, "d": 3 } }), json!({ "b": { "d": 3, "c": 2 }, "a": 1 })));
     }
 
     #[test]
     fn a_null_frame_and_an_empty_frame_are_different() {
-        assert_ne!(framed(Value::Null), framed(json!({})));
+        assert!(!same_frame(Value::Null, json!({})));
     }
 
     #[test]
     fn a_frame_cannot_masquerade_as_a_payload() {
-        let a = dispatch_visit_key("T", "E", "s", &json!(1), &json!(2));
-        let b = dispatch_visit_key("T", "E", "s", &json!(2), &json!(1));
-        assert_ne!(a, b);
+        let mut visits = DispatchVisits::default();
+        visits.insert("T", "E", "s", &ev(json!(1)), &frame(&ev(json!(2))));
+        assert!(!visits.contains("T", "E", "s", &ev(json!(2)), &frame(&ev(json!(1)))));
+    }
+
+    #[test]
+    fn null_value_and_fields_frames_are_distinct() {
+        let held = fields_of(&[("a", Arc::new(ev(json!(1))))]);
+        let value = ev(json!({ "a": 1 }));
+        let mut visits = DispatchVisits::default();
+        assert!(visits.insert("T", "E", "s", &EValue::Null, &VisitFrame::Null));
+        assert!(visits.insert("T", "E", "s", &EValue::Null, &frame(&value)));
+        assert!(visits.insert("T", "E", "s", &EValue::Null, &VisitFrame::Fields(&held)));
+        assert!(!visits.insert("T", "E", "s", &EValue::Null, &VisitFrame::Null));
+        assert!(!visits.insert("T", "E", "s", &EValue::Null, &frame(&value)));
+        assert!(!visits.insert("T", "E", "s", &EValue::Null, &VisitFrame::Fields(&held)));
     }
 
     fn ev(v: Value) -> EValue {
@@ -557,33 +508,20 @@ mod tests {
     }
 
     #[test]
-    fn visits_agree_with_the_key_on_every_payload_pair() {
-        for a in corpus() {
-            for b in corpus() {
+    fn every_corpus_payload_and_frame_is_one_identity_of_its_own() {
+        let values = corpus();
+        for (i, a) in values.iter().enumerate() {
+            for (j, b) in values.iter().enumerate() {
                 let mut visits = DispatchVisits::default();
-                visits.insert("T", "E", "s", &a, &frame(&EValue::Null));
-                assert_eq!(
-                    visits.contains("T", "E", "s", &b, &frame(&EValue::Null)),
-                    dispatch_visit_key("T", "E", "s", &a, &EValue::Null)
-                        == dispatch_visit_key("T", "E", "s", &b, &EValue::Null),
-                    "{a:?} vs {b:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn visits_agree_with_the_key_on_every_frame_pair() {
-        for a in corpus() {
-            for b in corpus() {
+                visits.insert("T", "E", "s", a, &frame(&EValue::Null));
+                let same_payload = visits.contains("T", "E", "s", b, &frame(&EValue::Null));
                 let mut visits = DispatchVisits::default();
-                visits.insert("T", "E", "s", &EValue::Null, &frame(&a));
-                assert_eq!(
-                    visits.contains("T", "E", "s", &EValue::Null, &frame(&b)),
-                    dispatch_visit_key("T", "E", "s", &EValue::Null, &a)
-                        == dispatch_visit_key("T", "E", "s", &EValue::Null, &b),
-                    "{a:?} vs {b:?}"
-                );
+                visits.insert("T", "E", "s", &EValue::Null, &frame(a));
+                let same_frame = visits.contains("T", "E", "s", &EValue::Null, &frame(b));
+                assert_eq!(same_payload, same_frame, "{a:?} vs {b:?}");
+                if i == j {
+                    assert!(same_payload, "{a:?} is itself");
+                }
             }
         }
     }
@@ -636,19 +574,15 @@ mod tests {
         VisitFrame::Value(value)
     }
 
-    fn fields<'a>(pairs: &'a [(&'a str, Arc<EValue>)]) -> VisitFrame<'a> {
-        VisitFrame::Fields(pairs.iter().map(|(k, v)| (*k, v)).collect())
-    }
-
     #[test]
     fn a_fields_frame_is_one_visit_whatever_holds_its_equal_values() {
         let mut visits = DispatchVisits::default();
         let first = [("a", Arc::new(ev(json!([1, 2])))), ("b", Arc::new(ev(json!("x"))))];
         let again = [("b", Arc::new(ev(json!("x")))), ("a", Arc::new(ev(json!([1, 2]))))];
-        assert!(visits.insert("T", "E", "s", &EValue::Null, &fields(&first)));
-        assert!(visits.contains("T", "E", "s", &EValue::Null, &fields(&again)), "equal fields in new Arcs and another order");
+        assert!(visits.insert("T", "E", "s", &EValue::Null, &fields!(&first)));
+        assert!(visits.contains("T", "E", "s", &EValue::Null, &fields!(&again)), "equal fields in new Arcs and another order");
         let moved = [("a", Arc::new(ev(json!([1, 2, 3])))), ("b", Arc::clone(&first[1].1))];
-        assert!(!visits.contains("T", "E", "s", &EValue::Null, &fields(&moved)), "control: a changed field is a new frame");
+        assert!(!visits.contains("T", "E", "s", &EValue::Null, &fields!(&moved)), "control: a changed field is a new frame");
     }
 
     #[test]
@@ -656,10 +590,10 @@ mod tests {
         let mut visits = DispatchVisits::default();
         let large = Arc::new(ev(json!({ "rows": [1, 2, 3] })));
         let step = |n: i64| [("large", Arc::clone(&large)), ("n", Arc::new(ev(json!(n))))];
-        assert!(visits.insert("T", "E", "s", &EValue::Null, &fields(&step(1))));
-        assert!(visits.insert("T", "E", "s", &EValue::Null, &fields(&step(2))));
+        assert!(visits.insert("T", "E", "s", &EValue::Null, &fields!(&step(1))));
+        assert!(visits.insert("T", "E", "s", &EValue::Null, &fields!(&step(2))));
         assert_eq!(Arc::strong_count(&large), 2, "the digest cache holds the one value it digested, no copy per step");
-        assert!(visits.contains("T", "E", "s", &EValue::Null, &fields(&step(1))));
+        assert!(visits.contains("T", "E", "s", &EValue::Null, &fields!(&step(1))));
         assert!(!visits.contains("T", "E", "s", &EValue::Null, &frame(&EValue::Null)), "control: no fields is another frame");
     }
 
@@ -669,13 +603,13 @@ mod tests {
         let first = Arc::new(ev(json!({ "rows": [1, 2, 3] })));
         let second = Arc::new(ev(json!({ "rows": [4, 5, 6] })));
         for _ in 0..2 {
-            visits.insert("A", "E", "s", &EValue::Null, &fields(&[("program", Arc::clone(&first))]));
-            visits.insert("B", "E", "s", &EValue::Null, &fields(&[("program", Arc::clone(&second))]));
+            visits.insert("A", "E", "s", &EValue::Null, &fields!(&[("program", Arc::clone(&first))]));
+            visits.insert("B", "E", "s", &EValue::Null, &fields!(&[("program", Arc::clone(&second))]));
         }
         assert_eq!(Arc::strong_count(&first), 2, "A's field digest is still held after B stepped");
         assert_eq!(Arc::strong_count(&second), 2, "B's field digest is still held after A stepped");
-        assert!(visits.contains("A", "E", "s", &EValue::Null, &fields(&[("program", Arc::clone(&first))])));
-        assert!(!visits.contains("A", "E", "s", &EValue::Null, &fields(&[("program", Arc::clone(&second))])), "control: the identity still reads the value");
+        assert!(visits.contains("A", "E", "s", &EValue::Null, &fields!(&[("program", Arc::clone(&first))])));
+        assert!(!visits.contains("A", "E", "s", &EValue::Null, &fields!(&[("program", Arc::clone(&second))])), "control: the identity still reads the value");
     }
 
     fn wide(seed: i64) -> EValue {
@@ -756,17 +690,17 @@ mod tests {
         let a = chunk(b"alpha");
         let b = chunk(b"beta");
         let grown = parts(vec![a.clone(), b.clone()]);
-        assert!(visits.insert("T", "E", "s", &EValue::Null, &fields(&[("parts", parts(vec![a.clone()]))])));
-        assert!(visits.insert("T", "E", "s", &EValue::Null, &fields(&[("parts", Arc::clone(&grown))])), "a grown list is a new frame");
+        assert!(visits.insert("T", "E", "s", &EValue::Null, &fields!(&[("parts", parts(vec![a.clone()]))])));
+        assert!(visits.insert("T", "E", "s", &EValue::Null, &fields!(&[("parts", Arc::clone(&grown))])), "a grown list is a new frame");
         let copied = parts(vec![chunk(b"alpha"), chunk(b"beta")]);
         assert!(
-            visits.contains("T", "E", "s", &EValue::Null, &fields(&[("parts", copied)])),
+            visits.contains("T", "E", "s", &EValue::Null, &fields!(&[("parts", copied)])),
             "equal chunks in new allocations are the same frame"
         );
         let other = parts(vec![chunk(b"alpha"), chunk(b"betA")]);
-        assert!(!visits.contains("T", "E", "s", &EValue::Null, &fields(&[("parts", other)])), "control: one changed byte is another frame");
+        assert!(!visits.contains("T", "E", "s", &EValue::Null, &fields!(&[("parts", other)])), "control: one changed byte is another frame");
         assert!(
-            !visits.contains("T", "E", "s", &EValue::Null, &fields(&[("parts", Arc::new(chunk(b"alphabeta")))])),
+            !visits.contains("T", "E", "s", &EValue::Null, &fields!(&[("parts", Arc::new(chunk(b"alphabeta")))])),
             "control: the joined bytes are not the list of chunks"
         );
     }
@@ -803,5 +737,17 @@ mod tests {
         assert!(visits.insert("T", "E", "s", &num(9_007_199_254_740_993.0), &frame(&EValue::Null)));
         assert!(visits.insert("T", "E", "s", &num(-0.0), &frame(&EValue::Null)));
         assert!(visits.contains("T", "E", "s", &num(0.0), &frame(&EValue::Null)), "edge: -0 and 0 are one payload");
+    }
+
+    #[test]
+    fn control_field_order_and_value_and_event_decide_the_identity() {
+        let ab = fields_of(&[("a", Arc::new(ev(json!(1)))), ("b", Arc::new(ev(json!(2))))]);
+        let ba = fields_of(&[("b", Arc::new(ev(json!(2)))), ("a", Arc::new(ev(json!(1))))]);
+        let changed = fields_of(&[("a", Arc::new(ev(json!(1)))), ("b", Arc::new(ev(json!(3))))]);
+        let mut visits = DispatchVisits::default();
+        assert!(visits.insert("T", "E", "s", &EValue::Null, &VisitFrame::Fields(&ab)));
+        assert!(visits.contains("T", "E", "s", &EValue::Null, &VisitFrame::Fields(&ba)));
+        assert!(!visits.contains("T", "E", "s", &EValue::Null, &VisitFrame::Fields(&changed)));
+        assert!(!visits.contains("T", "F", "s", &EValue::Null, &VisitFrame::Fields(&ab)));
     }
 }

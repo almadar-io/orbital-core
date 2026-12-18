@@ -39,17 +39,17 @@ mod tests {
     };
 
     fn create_test_theme() -> ThemeDefinition {
-        let mut colors = crate::schema::ThemeMap::new();
+        let mut colors = crate::schema::ThemeMap::default();
         colors.insert("primary".to_string(), "#0ea5e9".to_string());
         colors.insert("background".to_string(), "#ffffff".to_string());
 
-        let mut radii = crate::schema::ThemeMap::new();
+        let mut radii = crate::schema::ThemeMap::default();
         radii.insert("md".to_string(), "8px".to_string());
 
-        let mut dark_colors = crate::schema::ThemeMap::new();
+        let mut dark_colors = crate::schema::ThemeMap::default();
         dark_colors.insert("background".to_string(), "#0c4a6e".to_string());
 
-        let mut variants = crate::collections::IndexMap::new();
+        let mut variants = crate::collections::IndexMap::default();
         variants.insert(
             "dark".to_string(),
             ThemeVariant {

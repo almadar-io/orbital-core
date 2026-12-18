@@ -161,6 +161,8 @@ pub struct ClientKernel {
     ported: bool,
     /// The host declared there is no host (a preview, an offline page): planned legs are dropped.
     no_host: std::sync::atomic::AtomicBool,
+    /// The host declared it observes transitions: a local answer carries `transitions[]` only then.
+    observes_transitions: AtomicBool,
 }
 
 /// A dispatch whose local cascade ran ([`ClientKernel::begin`]) and whose server legs, if any,
@@ -377,6 +379,7 @@ impl ClientKernel {
             topology: Mutex::new(None),
             ported: false,
             no_host: std::sync::atomic::AtomicBool::new(false),
+            observes_transitions: AtomicBool::new(false),
         })
     }
 
@@ -398,6 +401,11 @@ impl ClientKernel {
     /// Whether a planned leg has a host to go to: a bridge, or a host behind the port.
     fn online(&self) -> bool {
         (self.bridge.is_some() || self.ported) && !self.no_host.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The host declares at boot whether it observes transitions; off by default.
+    pub fn set_observes_transitions(&self, on: bool) {
+        self.observes_transitions.store(on, Ordering::Release);
     }
 
     /// Keep what the host declared in answer to the program.
@@ -1138,8 +1146,12 @@ impl ClientKernel {
     fn local_of(&self, dispatch: &ClientDispatch) -> EventResponse {
         let mut local = dispatch.response.clone();
         local.emitted_events.clear();
-        let hops = self.embedded.kernel().hops_of(&dispatch.outcomes, self.embedded.kernel().hop_effects());
-        local.transitions = (!hops.is_empty()).then_some(hops);
+        if self.observes_transitions.load(Ordering::Acquire) {
+            let hops = self.embedded.kernel().hops_of(&dispatch.outcomes, self.embedded.kernel().hop_effects());
+            local.transitions = (!hops.is_empty()).then_some(hops);
+        } else {
+            local.transitions = None;
+        }
         local
     }
 

@@ -99,6 +99,7 @@ fn deep_copy(value: &Value) -> Value {
 }
 
 fn count<R>(f: impl FnOnce() -> R) -> (usize, R) {
+    alloc_meter::set_metering(true);
     let before = alloc_meter::totals().allocs;
     let r = f();
     (alloc_meter::totals().allocs - before, r)
@@ -146,7 +147,8 @@ fn search_dispatch_allocation_count_is_pinned() {
 // 697 -> 588 measured 2026-12-14 (erlang pillar batch, G-ORBITAL-CORE-085, -373): one step scope per step, per-thread caches,
 // `@entity` beside the scope so a row read copies no scope, and the program's mailbox kept rather than re-made per dispatch.
 // 588 -> 600 after the 2026-12-14 main merge, not attributed (G-ORBITAL-CORE-225).
-const PINNED_SEARCH: usize = 600;
+// 474: P-086 hot path 2026-12-18 (merge short-cut, foldhash maps, epoch-keyed parse cache, visit digest).
+const PINNED_SEARCH: usize = 474;
 
 fn fetch_schema() -> OrbitalSchema {
     from_json_value(&json!({
@@ -212,10 +214,12 @@ fn fetch_dispatch_allocation_count_is_pinned() {
 // 185 -> 183 (estimate, not yet measured): the one read of `@entity` builds no slot (2 `String`s).
 // 183 -> 214: +31 across the 2026-12-10 main merge on erlang, re-pinned on the owner ruling, not attributed (G-ORBITAL-CORE-225).
 // 214 -> 207 measured 2026-12-14, same changes (G-ORBITAL-CORE-085).
-const PINNED_FETCH: usize = 207;
+// 183: P-086 hot path 2026-12-18 (merge short-cut, foldhash maps, epoch-keyed parse cache, visit digest).
+const PINNED_FETCH: usize = 183;
 
 /// Allocations and bytes `f` allocates, freed or not.
 fn count_bytes<R>(f: impl FnOnce() -> R) -> (usize, usize, R) {
+    alloc_meter::set_metering(true);
     let before = alloc_meter::totals();
     let r = f();
     let after = alloc_meter::totals();
@@ -375,7 +379,8 @@ fn read_access_allocation_count_is_pinned() {
 // 683: copy-on-write `Value` and `SExpression` strings, lists and maps (P-014, 2026-10-26).
 // 183: measured on main before and after R3 (interned `ValueMap` keys), 2026-10-29.
 // 183: P-086 R5, a declared policy is converted to its expression once, not per call.
-const PINNED_READ_ACCESS: usize = 183;
+// 3: P-086 hot path 2026-12-18 (merge short-cut, foldhash maps, epoch-keyed parse cache, visit digest).
+const PINNED_READ_ACCESS: usize = 3;
 
 const REPLAY_ROWS: usize = 1000;
 const REPLAY_WRITES: usize = 6;
@@ -480,7 +485,8 @@ fn resumable_replay_of_a_list_answer_allocation_count_is_pinned() {
 // 7315 -> 7667 (2026-12-16, P-084 P9): since EXEC-FIELD-6 (P2) the fixture's waivers refused every viewer, so the list was
 // never asked and the pin went red; its read and create are now admitted by `true` predicates, each evaluated where a waiver
 // was not. Measured 7667 on two runs.
-const PINNED_REPLAY: usize = 7667;
+// 7591: P-086 hot path 2026-12-18 (merge short-cut, foldhash maps, epoch-keyed parse cache, visit digest).
+const PINNED_REPLAY: usize = 7591;
 
 fn rows_answer(n: usize) -> orbital_core_runtime::resumable::IoAnswer {
     let rows: Vec<Arc<Value>> = (0..n)
@@ -532,6 +538,7 @@ fn retained_by_loop(blob: &str, steps: usize) -> isize {
     k.register_schema(scanner_schema(blob)).unwrap();
     let payload = from_json_value::<Value>(&json!({ "left": steps })).unwrap();
     let turn = k.program_turn();
+    alloc_meter::set_metering(true);
     let before = alloc_meter::totals().live;
     let out = turn.dispatch("Scanner", None, "SCAN", payload).unwrap();
     let held = alloc_meter::totals().live - before;
@@ -595,6 +602,7 @@ fn retained_by_counter(steps: usize) -> isize {
     k.register_schema(counter_schema()).unwrap();
     let payload = from_json_value::<Value>(&json!({ "left": steps })).unwrap();
     let turn = k.program_turn();
+    alloc_meter::set_metering(true);
     let before = alloc_meter::totals().live;
     let out = turn.dispatch("Counter", None, "TICK", payload).unwrap();
     let held = alloc_meter::totals().live - before;
@@ -627,6 +635,7 @@ fn allocated_by_loop(blob: &str, steps: usize) -> usize {
     k.register_schema(scanner_schema(blob)).unwrap();
     let payload = from_json_value::<Value>(&json!({ "left": steps })).unwrap();
     let turn = k.program_turn();
+    alloc_meter::set_metering(true);
     let before = alloc_meter::totals().bytes;
     let out = turn.dispatch("Scanner", None, "SCAN", payload).unwrap();
     let spent = alloc_meter::totals().bytes - before;
@@ -688,6 +697,7 @@ fn control_a_large_field_read_each_step_is_still_paid_for() {
     k.register_schema(rewriter_schema(&"x".repeat(BLOB))).unwrap();
     let payload = from_json_value::<Value>(&json!({ "left": 10 })).unwrap();
     let turn = k.program_turn();
+    alloc_meter::set_metering(true);
     let before = alloc_meter::totals().bytes;
     let out = turn.dispatch("Rewriter", None, "REWRITE", payload).unwrap();
     let spent = alloc_meter::totals().bytes - before;
@@ -747,6 +757,7 @@ fn retained_by_rewrites(blob: &str, steps: usize) -> isize {
     k.register_schema(rewriter_schema(blob)).unwrap();
     let payload = from_json_value::<Value>(&json!({ "left": steps })).unwrap();
     let turn = k.program_turn();
+    alloc_meter::set_metering(true);
     let before = alloc_meter::totals().live;
     let out = turn.dispatch("Rewriter", None, "REWRITE", payload).unwrap();
     let held = alloc_meter::totals().live - before;
@@ -807,6 +818,7 @@ fn allocated_by_reads(big: &serde_json::Value, through_let: bool) -> usize {
     );
     k.register_schema(reader_schema(big, through_let)).unwrap();
     let turn = k.program_turn();
+    alloc_meter::set_metering(true);
     let before = alloc_meter::totals().bytes;
     let out = turn.dispatch("Read", None, "READ", Value::Null).unwrap();
     let spent = alloc_meter::totals().bytes - before;
@@ -826,6 +838,7 @@ fn reading_one_key_of_a_bound_map_does_not_copy_the_map() {
     let large = map_of(1024, 64);
     let small = map_of(2, 4);
     let as_value = from_json_value::<Value>(&large).unwrap();
+    alloc_meter::set_metering(true);
     let before = alloc_meter::totals().bytes;
     let copy = deep_copy(&as_value);
     let one_copy = alloc_meter::totals().bytes - before;
@@ -875,6 +888,7 @@ fn allocated_by_part_reads(list: &serde_json::Value, big: &serde_json::Value, re
     );
     k.register_schema(part_reader_schema(list, big, read.clone())).unwrap();
     let turn = k.program_turn();
+    alloc_meter::set_metering(true);
     let before = alloc_meter::totals().bytes;
     let out = turn.dispatch("Read", None, "READ", Value::Null).unwrap();
     let spent = alloc_meter::totals().bytes - before;
@@ -892,6 +906,7 @@ fn reading_part_of_a_bound_list_or_map_does_not_copy_it() {
     let (large_map, small_map) = (map_of(1024, 64), map_of(2, 4));
     let one_copy = |value: &serde_json::Value| {
         let as_value = from_json_value::<Value>(&value).unwrap();
+        alloc_meter::set_metering(true);
         let before = alloc_meter::totals().bytes;
         let copy = deep_copy(&as_value);
         let spent = alloc_meter::totals().bytes - before;
@@ -952,6 +967,7 @@ fn a_reduce_binds_its_accumulator_without_copying_it() {
         );
         k.register_schema(schema(big)).unwrap();
         let turn = k.program_turn();
+        alloc_meter::set_metering(true);
         let before = alloc_meter::totals().bytes;
         let out = turn.dispatch("Fold", None, "FOLD", Value::Null).unwrap();
         let spent = alloc_meter::totals().bytes - before;
@@ -1001,6 +1017,7 @@ fn allocated_by_map(list: &serde_json::Value, read: &serde_json::Value) -> usize
     );
     k.register_schema(mapper_schema(list, read.clone(), "number")).unwrap();
     let turn = k.program_turn();
+    alloc_meter::set_metering(true);
     let before = alloc_meter::totals().bytes;
     let out = turn.dispatch("Map", None, "MAP", Value::Null).unwrap();
     let spent = alloc_meter::totals().bytes - before;
@@ -1017,6 +1034,7 @@ fn a_callback_binds_each_element_once() {
     let list = |width: usize| serde_json::Value::Array((0..256).map(|i| json!(format!("{i}{}", "v".repeat(width)))).collect());
     let one_copy = |value: &serde_json::Value| {
         let as_value = from_json_value::<Value>(&value).unwrap();
+        alloc_meter::set_metering(true);
         let before = alloc_meter::totals().bytes;
         let copy = deep_copy(&as_value);
         let spent = alloc_meter::totals().bytes - before;
@@ -1111,6 +1129,7 @@ fn fanout_peak_ratio(listeners: usize) -> f64 {
     );
     k.register_schema(fanout_schema(listeners)).unwrap();
     let rows: Vec<serde_json::Value> = (0..2000).map(|i| json!({ "label": "x".repeat(64), "n": i })).collect();
+    alloc_meter::set_metering(true);
     let before = alloc_meter::totals().live;
     let payload = from_json_value::<Value>(&json!({ "rows": rows })).unwrap();
     let size = (alloc_meter::totals().live - before) as f64;
@@ -1163,6 +1182,7 @@ fn reduce_append_bytes(n: usize) -> usize {
     ))
     .unwrap();
     let ctx = BindingContextBuilder::new().build();
+    alloc_meter::set_metering(true);
     let before = alloc_meter::totals().bytes;
     let out = orbital_core_eval::evaluator::operators::eval_expr(&expr, &ctx).unwrap();
     let bytes = alloc_meter::totals().bytes - before;
@@ -1185,6 +1205,7 @@ fn retained_per_dispatch(k: &RuntimeKernel, trait_name: &str, event: &str, runs:
     for _ in 0..50 {
         dispatch();
     }
+    alloc_meter::set_metering(true);
     let before = alloc_meter::totals().live;
     for _ in 0..runs {
         dispatch();
@@ -1212,6 +1233,7 @@ fn a_dispatch_retains_only_the_rows_it_persists() {
     let save = retained_per_dispatch(&k, "ContactForm", "SAVE", 500);
     let rows = cache.list("AuditEntry").unwrap();
     assert_eq!(rows.len() - rows_before, 550, "each SAVE persists one audit row");
+    alloc_meter::set_metering(true);
     let before = alloc_meter::totals().bytes;
     let copy = deep_copy(&rows[rows.len() - 1]);
     let row_bytes = (alloc_meter::totals().bytes - before) as f64;
@@ -1264,6 +1286,7 @@ fn an_ended_session_retains_only_its_tombstone() {
     for i in 0..50 {
         cycle(i);
     }
+    alloc_meter::set_metering(true);
     let before = alloc_meter::totals().live;
     for i in 50..550 {
         cycle(i);
@@ -1325,6 +1348,7 @@ fn fold_peak(program: serde_json::Value) -> (usize, isize, isize, usize) {
     drop(answer);
     let kernel = guest_stage();
     let _flight = kernel.dispatch("GuestSession", None, "LOAD", Value::Null).unwrap().flight.expect("LOAD owes a leg");
+    alloc_meter::set_metering(true);
     let base = alloc_meter::totals().live;
     alloc_meter::reset_peak(base);
     let mark = |stage: &str| {
@@ -1473,6 +1497,7 @@ fn fork_cost_of_a_program() {
     let k = RuntimeKernel::new(RuntimeEnvironment::Server, source.clone(), KernelConfig::default());
     k.register_schema(schema).unwrap();
     let mut forks = Vec::new();
+    alloc_meter::set_metering(true);
     let before = alloc_meter::totals().live;
     let started = std::time::Instant::now();
     for _ in 0..20 {
@@ -1494,6 +1519,7 @@ fn fork_holds(traits: usize) -> isize {
     let source = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let k = RuntimeKernel::new(RuntimeEnvironment::Server, source.clone(), KernelConfig::default());
     k.register_schema(projection_schema(traits, true)).unwrap();
+    alloc_meter::set_metering(true);
     let before = alloc_meter::totals().live;
     let fork = k.fork_session(source, KernelConfig::default()).unwrap();
     let held = alloc_meter::totals().live - before;
@@ -1625,6 +1651,7 @@ fn payload_bytes(expr: serde_json::Value, text: &str) -> (usize, Value) {
     let expr: SExpression = from_json_value(&expr).unwrap();
     let mut ctx = BindingContextBuilder::new().build();
     ctx.set_payload(from_json_value(&json!({ "text": text })).unwrap());
+    alloc_meter::set_metering(true);
     let before = alloc_meter::totals().bytes;
     let out = orbital_core_eval::evaluator::operators::eval_expr(&expr, &ctx).unwrap();
     (alloc_meter::totals().bytes - before, out)
@@ -1712,6 +1739,7 @@ fn profile_frame_100_ticking_traits() {
     }
     let (mut times, mut allocs) = (Vec::new(), Vec::new());
     for _ in 0..FRAMES {
+        alloc_meter::set_metering(true);
         let before = alloc_meter::totals().allocs;
         let t = Instant::now();
         let f = k.frame(now as u64).unwrap();
@@ -1770,6 +1798,7 @@ fn record_bytes(fields: usize) -> isize {
     let expr: SExpression = from_json_value(&json!(["array/map", ["array/range", 0, 1000], ["fn", "i", body]])).unwrap();
     let evaluator = Evaluator::new();
     let ctx = BindingContext::new();
+    alloc_meter::set_metering(true);
     let before = alloc_meter::totals().live;
     let out = evaluator.evaluate(&expr, &ctx).unwrap();
     let held = alloc_meter::totals().live - before;
@@ -1795,6 +1824,7 @@ fn expression_object_bytes(fields: usize) -> isize {
         .map(|n| serde_json::Value::Object((0..fields).map(|i| (format!("f{i}"), json!(n * 100 + i))).collect()))
         .collect();
     let text = serde_json::to_string(&objects).unwrap();
+    alloc_meter::set_metering(true);
     let before = alloc_meter::totals().live;
     let read: SExpression = orbital_core_base::json_value::from_json_str(&text).unwrap();
     let held = alloc_meter::totals().live - before;
@@ -1984,6 +2014,7 @@ fn program_sharing_one_trait(holders: usize, shared: bool) -> OrbitalSchema {
 fn register_holders(holders: usize, shared: bool) -> usize {
     let schema = program_sharing_one_trait(holders, shared);
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+    alloc_meter::set_metering(true);
     let before = alloc_meter::thread_counts();
     kernel.register_schema(schema).expect("registered");
     alloc_meter::thread_counts().since(before).allocs

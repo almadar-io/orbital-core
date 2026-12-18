@@ -906,7 +906,7 @@ fn a_config_bound_target_is_resolved_and_an_unknown_one_is_unproved() {
             let field: ConfigField =
                 from_json_value(&json!({ "type": "entity", "default": default }))
                     .unwrap();
-            td.config = Some(orbital_core_base::collections::IndexMap::from([(
+            td.config = Some(<orbital_core_base::collections::IndexMap<_, _>>::from_iter([(
                 "target".to_string(),
                 field,
             )]));

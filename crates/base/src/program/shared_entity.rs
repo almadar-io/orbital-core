@@ -256,6 +256,9 @@ impl SharedEntity {
         };
         match self.object_fields() {
             Some(base) => {
+                if set_fields.iter().all(|(k, v)| base.get(k.as_str()).is_some_and(|held| Arc::ptr_eq(held, v) || **held == **v)) {
+                    return self.clone();
+                }
                 let added = set_fields.keys().filter(|k| !base.contains_key(k.as_str())).count();
                 let mut merged = SharedFields::with_capacity_and_hasher(base.len() + added, Default::default());
                 merged.extend(base.iter().map(|(k, v)| (k.clone(), Arc::clone(v))));
@@ -350,6 +353,17 @@ mod tests {
         assert_eq!(keys, ["a", "b", "c", "d"]);
         assert_eq!(merged.to_value(), val(json!({ "a": 10, "b": 2, "c": 30, "d": 4 })));
         assert_eq!(base.to_value(), val(json!({ "a": 1, "b": 2, "c": 3 })), "control: the base is untouched");
+    }
+
+    #[test]
+    fn a_merge_that_changes_nothing_is_the_same_allocation() {
+        let base = SharedEntity::from_value(val(json!({ "a": 1, "b": 2 })));
+        let merged = base.merged(&base);
+        assert!(std::ptr::eq(merged.fields().unwrap(), base.fields().unwrap()));
+        let equal = SharedEntity::from_value(val(json!({ "b": 2 })));
+        assert!(std::ptr::eq(base.merged(&equal).fields().unwrap(), base.fields().unwrap()));
+        let changed = SharedEntity::from_value(val(json!({ "b": 3 })));
+        assert!(!std::ptr::eq(base.merged(&changed).fields().unwrap(), base.fields().unwrap()), "control: a change builds a new map");
     }
 
     #[test]

@@ -48,6 +48,9 @@ impl HeldWeak {
     }
 }
 
+/// The table size below which a sweep is never due.
+const SWEEP_FLOOR: usize = 64;
+
 /// What one host has been handed: each held allocation's id, and the ids freed since the host last asked.
 #[derive(Default)]
 pub struct HeldValues {
@@ -55,6 +58,9 @@ pub struct HeldValues {
     next: u64,
     released: Vec<u64>,
     keep: Vec<KeepScenes>,
+    swept_live: usize,
+    #[cfg(test)]
+    sweeps: usize,
 }
 
 impl HeldValues {
@@ -77,7 +83,21 @@ impl HeldValues {
         self.sent.len()
     }
 
+    /// Whether the table has doubled (and holds at least 64) since the last sweep.
+    fn sweep_due(&self) -> bool {
+        self.sent.len() >= SWEEP_FLOOR.max(2 * self.swept_live)
+    }
+
+    /// Sweeps now, whatever the table size; the ids freed are then read with `take_released`.
+    pub fn sweep_now(&mut self) {
+        self.sweep();
+    }
+
     fn sweep(&mut self) {
+        #[cfg(test)]
+        {
+            self.sweeps += 1;
+        }
         let released = &mut self.released;
         self.sent.retain(|_, (id, w)| {
             let alive = w.alive();
@@ -86,6 +106,7 @@ impl HeldValues {
             }
             alive
         });
+        self.swept_live = self.sent.len();
     }
 }
 
@@ -130,6 +151,7 @@ struct Kept {
     by_id: BTreeMap<u64, KeptList>,
     by_at: BTreeMap<usize, u64>,
     next: u64,
+    swept_live: usize,
 }
 
 /// A kept list: a counted one is held weakly, a frozen one lives forever.
@@ -159,6 +181,10 @@ impl KeptList {
 }
 
 impl Kept {
+    fn sweep_due(&self) -> bool {
+        self.by_id.len() >= SWEEP_FLOOR.max(2 * self.swept_live)
+    }
+
     fn sweep(&mut self) {
         let before = self.by_id.len();
         self.by_id.retain(|_, held| held.alive());
@@ -166,6 +192,7 @@ impl Kept {
             let by_id = &self.by_id;
             self.by_at.retain(|_, held| by_id.contains_key(held));
         }
+        self.swept_live = self.by_id.len();
     }
 
     fn id_of(&mut self, list: &Shared<Vec<Value>>) -> u64 {
@@ -231,8 +258,15 @@ pub fn to_js_readable_json_held<T: serde::Serialize + ?Sized>(
     value: &T,
     held: &mut HeldValues,
 ) -> Result<String, String> {
-    held.sweep();
-    KEPT.with(|k| k.borrow_mut().sweep());
+    if held.sweep_due() {
+        held.sweep();
+    }
+    KEPT.with(|k| {
+        let mut kept = k.borrow_mut();
+        if kept.sweep_due() {
+            kept.sweep();
+        }
+    });
     let next = held.next;
     let open = Scope {
         held: core::mem::take(held),
@@ -710,12 +744,52 @@ mod tests {
     }
 
     #[test]
+    fn the_sweep_runs_a_logarithmic_number_of_times_not_once_per_take() {
+        let mut held = HeldValues::new();
+        let rows: Vec<Value> = (0..100).map(|_| program()).collect();
+        for row in &rows {
+            to_js_readable_json_held(&render(row.clone()), &mut held).expect("hand over");
+        }
+        for _ in 0..1000 {
+            to_js_readable_json_held(&serde_json::json!([]), &mut held).expect("empty");
+        }
+        assert_eq!(held.held(), 100);
+        assert!(held.sweeps <= 4, "swept {} times", held.sweeps);
+    }
+
+    #[test]
+    fn control_freed_values_are_reported_once_the_table_reaches_the_due_size() {
+        let mut held = HeldValues::new();
+        let rows: Vec<Value> = (0..64).map(|_| program()).collect();
+        for row in &rows {
+            to_js_readable_json_held(&render(row.clone()), &mut held).expect("hand over");
+        }
+        drop(rows);
+        assert!(held.sweep_due());
+        to_js_readable_json_held(&serde_json::json!([]), &mut held).expect("due");
+        assert_eq!(held.take_released().len(), 64);
+    }
+
+    #[test]
+    fn control_a_dead_value_is_never_written_by_id() {
+        let mut held = HeldValues::new();
+        let row = program();
+        to_js_readable_json_held(&render(row.clone()), &mut held).expect("first");
+        drop(row);
+        let again = program();
+        let out = to_js_readable_json_held(&render(again.clone()), &mut held).expect("again");
+        assert!(text(&out)[2]["program"].get("value").is_some());
+        assert_ne!(text(&out)[2]["program"]["$held"], serde_json::json!(0));
+    }
+
+    #[test]
     fn a_value_the_kernel_frees_is_released_and_never_referenced_again() {
         let mut held = HeldValues::new();
         let row = program();
         to_js_readable_json_held(&render(row.clone()), &mut held).expect("first");
         drop(row);
         let other = program();
+        held.sweep_now();
         let out = to_js_readable_json_held(&render(other.clone()), &mut held).expect("after free");
         assert_eq!(held.take_released(), vec![0]);
         assert_eq!(text(&out)[2]["program"]["$held"], json!(1));
@@ -777,6 +851,7 @@ mod tests {
         let mut held = HeldValues::new();
         to_js_readable_json_held(&render_text(&shader), &mut held).expect("first");
         drop(shader);
+        held.sweep_now();
         to_js_readable_json_held(&render_text(&Shared::new("y".repeat(HELD_TEXT_MIN))), &mut held).expect("after");
         assert_eq!(held.take_released(), vec![0]);
     }

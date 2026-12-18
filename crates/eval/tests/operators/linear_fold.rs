@@ -77,6 +77,7 @@ fn edge_a_whole_read_after_the_field_still_sees_the_field() {
 fn bytes_for(n: i64) -> usize {
     let expr = from_json_value(&queue_fold(n, growing_step())).unwrap();
     let ctx = BindingContextBuilder::new().build();
+    alloc_meter::set_metering(true);
     let before = alloc_meter::thread_counts();
     Evaluator::new().evaluate(&expr, &ctx).unwrap();
     alloc_meter::thread_counts().since(before).bytes
@@ -99,6 +100,7 @@ fn branching_step() -> Json {
 fn branching_bytes_for(n: i64) -> usize {
     let expr = from_json_value(&queue_fold(n, branching_step())).unwrap();
     let ctx = BindingContextBuilder::new().build();
+    alloc_meter::set_metering(true);
     let before = alloc_meter::thread_counts();
     Evaluator::new().evaluate(&expr, &ctx).unwrap();
     alloc_meter::thread_counts().since(before).bytes
@@ -120,6 +122,7 @@ fn control_a_fold_with_a_branch_in_each_step_answers_what_a_copying_fold_does() 
 fn allocs_of(body: Json) -> usize {
     let expr = from_json_value(&json!(["array/reduce", ["array/range", 500], { "a": 0 }, ["fn", ["acc", "i"], body]])).unwrap();
     let ctx = BindingContextBuilder::new().build();
+    alloc_meter::set_metering(true);
     let before = alloc_meter::thread_counts();
     Evaluator::new().evaluate(&expr, &ctx).unwrap();
     alloc_meter::thread_counts().since(before).allocs

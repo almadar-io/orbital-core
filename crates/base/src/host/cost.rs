@@ -11,6 +11,10 @@ pub trait CostMeter: Send + Sync {
     fn now_ns(&self) -> u64;
     /// This thread's allocation count and bytes requested since it started.
     fn allocations(&self) -> (u64, u64);
+    /// Whether [`Self::allocations`] is being counted; a step reports no allocation numbers when it is not.
+    fn counts_allocations(&self) -> bool {
+        true
+    }
     /// This thread's bytes held and its peak since the last [`Self::restart_peak`], where the allocator tracks them.
     fn held(&self) -> Option<(i64, i64)> {
         None
@@ -28,10 +32,12 @@ pub struct StepCost {
     pub start_ns: u64,
     #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub ns: u64,
-    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
-    pub allocs: u64,
-    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
-    pub alloc_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number", optional))]
+    pub allocs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number", optional))]
+    pub alloc_bytes: Option<u64>,
     /// The most the step held above what its thread held when it started (P-049); 0 where the host reads no peak.
     #[serde(default, skip_serializing_if = "is_zero")]
     #[cfg_attr(feature = "ts-export", ts(type = "number", optional))]
@@ -48,6 +54,7 @@ pub struct CostStart {
     start_ns: u64,
     allocs: u64,
     bytes: u64,
+    counted: bool,
     /// The thread's bytes held at the start and the peak mark it had before this step restarted it.
     held: Option<(i64, i64)>,
 }
@@ -60,7 +67,8 @@ impl CostStart {
             meter.restart_peak(live);
         }
         let start_ns = meter.now_ns();
-        Self { meter, start_ns, allocs, bytes, held }
+        let counted = meter.counts_allocations();
+        Self { meter, start_ns, allocs, bytes, counted, held }
     }
 
     pub fn finish(self) -> StepCost {
@@ -77,8 +85,8 @@ impl CostStart {
         StepCost {
             start_ns: self.start_ns,
             ns: end_ns - self.start_ns,
-            allocs: allocs - self.allocs,
-            alloc_bytes: bytes - self.bytes,
+            allocs: self.counted.then(|| allocs - self.allocs),
+            alloc_bytes: self.counted.then(|| bytes - self.bytes),
             peak_bytes,
         }
     }
@@ -108,7 +116,7 @@ mod tests {
     fn cost_start_answers_the_difference_between_its_two_readings() {
         let meter = Arc::new(Scripted { clock: AtomicU64::new(1_000), allocs: AtomicU64::new(10) });
         let cost = CostStart::begin(meter).finish();
-        assert_eq!(cost, StepCost { start_ns: 1_000, ns: 250, allocs: 3, alloc_bytes: 24, peak_bytes: 0 });
+        assert_eq!(cost, StepCost { start_ns: 1_000, ns: 250, allocs: Some(3), alloc_bytes: Some(24), peak_bytes: 0 });
     }
 
     /// A meter whose live bytes the test moves and whose peak follows them, as a counting allocator's does.
@@ -170,7 +178,7 @@ mod tests {
 
     #[test]
     fn step_cost_serializes_in_the_wire_names() {
-        let cost = StepCost { start_ns: 5, ns: 7, allocs: 2, alloc_bytes: 64, peak_bytes: 0 };
+        let cost = StepCost { start_ns: 5, ns: 7, allocs: Some(2), alloc_bytes: Some(64), peak_bytes: 0 };
         assert_eq!(
             serde_json::to_value(cost).unwrap(),
             serde_json::json!({ "startNs": 5, "ns": 7, "allocs": 2, "allocBytes": 64 })

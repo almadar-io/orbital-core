@@ -31,6 +31,7 @@ impl<A> CountingAlloc<A> {
 }
 
 static INSTALLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static METERING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 static BYTES: AtomicUsize = AtomicUsize::new(0);
 static LIVE: AtomicIsize = AtomicIsize::new(0);
@@ -84,6 +85,15 @@ impl PeakWindow {
 /// Whether this binary declared its counting allocator ([`declare_installed`]), so its readings are real.
 pub fn installed() -> bool {
     INSTALLED.load(Ordering::SeqCst)
+}
+
+/// Switch the per-thread counting on or off; off (the default) makes an allocation do no counting work.
+pub fn set_metering(on: bool) {
+    METERING.store(on, Ordering::Relaxed);
+}
+
+pub fn metering() -> bool {
+    METERING.load(Ordering::Relaxed)
 }
 
 fn thread_grow(grow: isize) {
@@ -174,11 +184,17 @@ impl crate::cost::CostMeter for NativeMeter {
     fn now_ns(&self) -> u64 {
         crate::time_util::monotonic_ns()
     }
+    fn counts_allocations(&self) -> bool {
+        metering()
+    }
     fn allocations(&self) -> (u64, u64) {
         let counts = thread_counts();
         (counts.allocs as u64, counts.bytes as u64)
     }
     fn held(&self) -> Option<(i64, i64)> {
+        if !metering() {
+            return None;
+        }
         let held = thread_held();
         Some((held.live as i64, held.peak as i64))
     }
@@ -189,6 +205,9 @@ impl crate::cost::CostMeter for NativeMeter {
 
 #[inline(always)]
 fn count(totals: bool, requested: usize, grow: isize) {
+    if !metering() {
+        return;
+    }
     if totals {
         ALLOCS.fetch_add(1, Ordering::Relaxed);
         BYTES.fetch_add(requested, Ordering::Relaxed);
@@ -214,9 +233,11 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for CountingAlloc<A> {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        thread_grow(-(layout.size() as isize));
-        if self.totals {
-            LIVE.fetch_sub(layout.size() as isize, Ordering::Relaxed);
+        if metering() {
+            thread_grow(-(layout.size() as isize));
+            if self.totals {
+                LIVE.fetch_sub(layout.size() as isize, Ordering::Relaxed);
+            }
         }
         unsafe { self.inner.dealloc(ptr, layout) }
     }
@@ -238,9 +259,40 @@ mod tests {
 
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        let guard = SERIAL.lock().unwrap();
+        set_metering(true);
+        guard
+    }
+
+    #[test]
+    fn metering_off_an_allocation_leaves_the_thread_count_alone() {
+        let _serial = SERIAL.lock().unwrap();
+        set_metering(false);
+        let meter = CountingAlloc::with_totals(System);
+        let (mine, held, all) = (thread_counts(), thread_held(), totals());
+        let layout = Layout::from_size_align(64, 8).unwrap();
+        unsafe { meter.dealloc(meter.alloc(layout), layout) };
+        assert_eq!(thread_counts(), mine);
+        assert_eq!(thread_held(), held);
+        assert_eq!(totals(), all);
+        assert!(!metering());
+    }
+
+    #[test]
+    fn control_metering_on_an_allocation_moves_the_thread_count() {
+        let _serial = serial();
+        let meter = CountingAlloc::thread_only(System);
+        let mine = thread_counts();
+        let layout = Layout::from_size_align(64, 8).unwrap();
+        unsafe { meter.dealloc(meter.alloc(layout), layout) };
+        assert_eq!(thread_counts().since(mine), AllocCounts { allocs: 1, bytes: 64 });
+        set_metering(false);
+    }
+
     #[test]
     fn alloc_meter_counts_allocations_bytes_live_and_peak_and_a_realloc_as_one() {
-        let _serial = SERIAL.lock().unwrap();
+        let _serial = serial();
         let meter = CountingAlloc::with_totals(System);
         let before = totals();
         let thread_before = thread_counts();
@@ -271,7 +323,7 @@ mod tests {
 
     #[test]
     fn a_threads_peak_sees_a_block_freed_inside_the_window() {
-        let _serial = SERIAL.lock().unwrap();
+        let _serial = serial();
         let meter = CountingAlloc::thread_only(System);
         let start = thread_held().live;
         restart_thread_peak(start);
@@ -284,7 +336,7 @@ mod tests {
 
     #[test]
     fn a_peak_window_reports_a_block_freed_inside_it_and_an_inner_window_keeps_the_outer_peak() {
-        let _serial = SERIAL.lock().unwrap();
+        let _serial = serial();
         let meter = CountingAlloc::thread_only(System);
         let outer = PeakWindow::open();
         unsafe {
@@ -303,7 +355,7 @@ mod tests {
 
     #[test]
     fn control_another_threads_block_does_not_move_my_peak() {
-        let _serial = SERIAL.lock().unwrap();
+        let _serial = serial();
         let start = thread_held().live;
         restart_thread_peak(start);
         std::thread::spawn(|| {
@@ -318,7 +370,7 @@ mod tests {
 
     #[test]
     fn alloc_meter_thread_counts_see_only_their_own_thread() {
-        let _serial = SERIAL.lock().unwrap();
+        let _serial = serial();
         let mine = thread_counts();
         let other = std::thread::spawn(|| {
             let meter = CountingAlloc::with_totals(System);
@@ -344,7 +396,7 @@ mod tests {
 
     #[test]
     fn alloc_meter_thread_only_counts_the_thread_and_leaves_the_totals_alone() {
-        let _serial = SERIAL.lock().unwrap();
+        let _serial = serial();
         let meter = CountingAlloc::thread_only(System);
         let before = totals();
         let mine = thread_counts();
@@ -362,7 +414,7 @@ mod tests {
 
     #[test]
     fn alloc_meter_reset_peak_restarts_the_mark() {
-        let _serial = SERIAL.lock().unwrap();
+        let _serial = serial();
         let meter = CountingAlloc::with_totals(System);
         let base = totals().live;
         reset_peak(base);

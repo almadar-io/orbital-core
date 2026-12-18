@@ -2,6 +2,17 @@
 
 use super::*;
 
+const ROW_MERGE_SWEEP: usize = 64;
+const ROW_MERGE_CAP: usize = 512;
+
+type RowMerges = std::collections::HashMap<usize, (std::sync::Weak<Value>, SharedEntity, SharedEntity)>;
+
+orbital_core_base::kernel_local! {
+    /// `defaults + row` per row allocation. A `Weak` keeps the address reserved, so a hit is the same allocation, and a
+    /// row write lands in a new one.
+    static ROW_MERGES: std::cell::RefCell<RowMerges> = std::cell::RefCell::new(RowMerges::default());
+}
+
 impl RuntimeKernel {
     /// The key of the frame `trait_name` reads: its own name, or the shared entity's group key.
     pub fn trait_frame_key(&self, trait_name: &str) -> String {
@@ -244,13 +255,36 @@ impl crate::kernel::Turn<'_> {
             .cloned()
             .unwrap_or_default();
         let row_id = self.carried_row(key, entity_id);
-        let row = self
+        let Some(row) = self
             .step_io()
             .read(entity_type, row_id.as_deref().unwrap_or(store_row_id(entity_id)))
             .ok()
-            .map(|row| SharedEntity::from_value_ref(&row))
-            .unwrap_or_default();
-        defaults.merged(&row)
+        else {
+            return defaults;
+        };
+        let defaults_id = defaults.fields().map(|f| f as *const _ as usize);
+        let row_id = Arc::as_ptr(&row) as usize;
+        let hit = ROW_MERGES.with(|cache| {
+            cache.borrow().get(&row_id).and_then(|(held, held_defaults, merged)| {
+                (held.strong_count() > 0 && held_defaults.fields().map(|f| f as *const _ as usize) == defaults_id)
+                    .then(|| merged.clone())
+            })
+        });
+        if let Some(merged) = hit {
+            return merged;
+        }
+        let merged = defaults.merged(&SharedEntity::from_value_ref(&row));
+        ROW_MERGES.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.len() >= ROW_MERGE_SWEEP {
+                cache.retain(|_, (held, _, _)| held.strong_count() > 0);
+                if cache.len() >= ROW_MERGE_CAP {
+                    cache.clear();
+                }
+            }
+            cache.insert(row_id, (Arc::downgrade(&row), defaults, merged.clone()));
+        });
+        merged
     }
 
     /// A `[runtime]` instance's `@now` defaults its row does not hold, resolved once on the step's clock when its frame

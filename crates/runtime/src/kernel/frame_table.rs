@@ -3,7 +3,7 @@
 
 use crate::shared_entity::SharedEntity;
 use std::borrow::Borrow;
-use std::collections::HashMap;
+use orbital_core_base::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 

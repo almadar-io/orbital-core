@@ -45,7 +45,7 @@ fn generic_substitution_composes_nullable_without_changing_field_presence() {
             "type":"string", "nullable":bound, "required":false, "values":["ready"]
         }))
         .unwrap();
-        let bindings = crate::collections::IndexMap::from([("v".to_string(), binding)]);
+        let bindings = <crate::collections::IndexMap<_, _>>::from_iter([("v".to_string(), binding)]);
         field.substitute_type_vars(&bindings);
         assert_eq!(
             field.nullable, expected,
@@ -63,7 +63,7 @@ fn generic_substitution_composes_nullable_without_changing_field_presence() {
     }))
     .unwrap();
     let binding = from_json_value(&json!({"type":"string","nullable":true})).unwrap();
-    container.substitute_type_vars(&crate::collections::IndexMap::from([(
+    container.substitute_type_vars(&<crate::collections::IndexMap<_, _>>::from_iter([(
         "v".to_string(),
         binding,
     )]));
@@ -114,7 +114,7 @@ fn a_type_variable_is_dollar_named_on_the_wire_and_binds_by_substitution() {
             .unwrap();
     let other: super::FieldDefinition =
         from_json_value(&json!({ "type": "number" })).unwrap();
-    let bindings = crate::collections::IndexMap::from([("u".to_string(), other)]);
+    let bindings = <crate::collections::IndexMap<_, _>>::from_iter([("u".to_string(), other)]);
     def.substitute_type_vars(&bindings);
     let unbound = &def.properties.as_ref().unwrap()["items"];
     assert_eq!(
@@ -122,7 +122,7 @@ fn a_type_variable_is_dollar_named_on_the_wire_and_binds_by_substitution() {
         super::FieldType::type_var("t"),
         "control: another binding leaves `t`"
     );
-    def.substitute_type_vars(&crate::collections::IndexMap::from([(
+    def.substitute_type_vars(&<crate::collections::IndexMap<_, _>>::from_iter([(
         "t".to_string(),
         order,
     )]));
@@ -921,13 +921,13 @@ fn test_entity_identity_round_trips_when_set() {
 
 #[test]
 fn orbital_ref_object_roundtrips_through_serde() {
-    let mut fields = crate::collections::IndexMap::new();
+    let mut fields = crate::collections::IndexMap::default();
     fields.insert("dueDate".to_string(), "deadline".to_string());
 
-    let mut pages = crate::collections::IndexMap::new();
+    let mut pages = crate::collections::IndexMap::default();
     pages.insert("/notes".to_string(), "/scratch-notes".to_string());
 
-    let mut config = crate::collections::IndexMap::new();
+    let mut config = crate::collections::IndexMap::default();
     config.insert(
         "pageSize".to_string(),
         ConfigField {
@@ -955,7 +955,7 @@ fn orbital_ref_object_roundtrips_through_serde() {
         },
     );
 
-    let mut events = crate::collections::IndexMap::new();
+    let mut events = crate::collections::IndexMap::default();
     events.insert("NOTE_SAVED".to_string(), "SCRATCH_NOTE_SAVED".to_string());
 
     let obj = OrbitalRefObject {

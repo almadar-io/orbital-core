@@ -147,16 +147,91 @@ impl EntityFieldStamps {
         Ok(Self { fields })
     }
 
-    /// Stamp every fields-contract node of a `render-ui` tree.
+    /// Stamp every fields-contract node of a `render-ui` tree. Only a node a stamp would change is borrowed
+    /// mutably, so an already-stamped tree keeps its shared allocations.
     pub fn stamp_tree(&self, node: &mut Value) {
-        walk_fields_nodes(node, &mut |contract, map| match contract {
+        if !self.tree_changes(node) {
+            return;
+        }
+        match node {
+            Value::Array(items) => {
+                for item in items.iter_mut().filter(|item| self.tree_changes(item)) {
+                    self.stamp_tree(item);
+                }
+            }
+            Value::Object(map) => {
+                let contract = map.get("type").and_then(Value::as_str).and_then(get_fields_contract);
+                if let Some(contract) = contract.filter(|contract| self.node_changes(contract, map)) {
+                    self.stamp_node(contract, map);
+                }
+                if map.get("children").is_some_and(|children| self.tree_changes(children)) {
+                    if let Some(children) = map.get_mut("children") {
+                        self.stamp_tree(children);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn stamp_node(&self, contract: &str, map: &mut ValueMap) {
+        match contract {
             "form" => self.stamp_prop(map, "fields", &["name", "field"], Self::form_entry),
             "display" => {
                 self.stamp_prop(map, "fields", &["key", "name"], Self::display_entry);
                 self.stamp_prop(map, "columns", &["key", "name"], Self::display_entry);
             }
             _ => {}
-        });
+        }
+    }
+
+    fn tree_changes(&self, node: &Value) -> bool {
+        match node {
+            Value::Array(items) => items.iter().any(|item| self.tree_changes(item)),
+            Value::Object(map) => {
+                let own = map
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .and_then(get_fields_contract)
+                    .is_some_and(|contract| self.node_changes(contract, map));
+                own || map.get("children").is_some_and(|children| self.tree_changes(children))
+            }
+            _ => false,
+        }
+    }
+
+    fn node_changes(&self, contract: &str, map: &ValueMap) -> bool {
+        match contract {
+            "form" => self.prop_changes(map, "fields", &["name", "field"], Self::form_entry_changes),
+            "display" => {
+                self.prop_changes(map, "fields", &["key", "name"], Self::display_entry_changes)
+                    || self.prop_changes(map, "columns", &["key", "name"], Self::display_entry_changes)
+            }
+            _ => false,
+        }
+    }
+
+    fn prop_changes(&self, map: &ValueMap, prop: &str, name_keys: &[&str], entry: fn(&Self, &Value, &[&str]) -> bool) -> bool {
+        let Some(Value::Array(entries)) = map.get(prop) else {
+            return false;
+        };
+        entries.first().and_then(Value::as_str) != Some("fn") && entries.iter().any(|item| entry(self, item, name_keys))
+    }
+
+    fn form_entry_changes(&self, entry: &Value, name_keys: &[&str]) -> bool {
+        match entry {
+            Value::String(name) => self.fields.contains_key(&***name),
+            Value::Object(map) => !map.contains_key("type") && !map.contains_key("inputType") && self.meta_named(map, name_keys).is_some(),
+            _ => false,
+        }
+    }
+
+    fn display_entry_changes(&self, entry: &Value, name_keys: &[&str]) -> bool {
+        match entry {
+            Value::String(name) => self.fields.contains_key(&***name),
+            Value::Object(map) => !map.contains_key("type") && self.meta_named(map, name_keys).is_some(),
+            _ => false,
+        }
     }
 
     /// Stamp a resolved `render-ui` pattern in place.
@@ -494,5 +569,30 @@ mod tests {
         }));
         assert_eq!(out["fields"], serde_json::json!(["title"]));
         assert_eq!(out["children"][0]["fields"][0]["type"], "string");
+    }
+
+    #[test]
+    fn stamping_an_already_stamped_shared_tree_keeps_every_allocation() {
+        let stamps = EntityFieldStamps::of(&entity()).expect("stamps");
+        let mut node = tree(serde_json::json!({ "type": "stack", "children": [{ "type": "form", "fields": ["title"] }] }));
+        stamps.stamp_tree(&mut node);
+        let held = node.clone();
+        stamps.stamp_tree(&mut node);
+        assert!(node.shares_allocation(&held), "the root allocation stays shared");
+        let (before, after) = (held.get("children").unwrap(), node.get("children").unwrap());
+        assert!(after.shares_allocation(before), "the children list stays shared");
+        let (before, after) = (&before.as_array().unwrap()[0], &after.as_array().unwrap()[0]);
+        assert!(after.shares_allocation(before), "the form node stays shared");
+        assert!(after.get("fields").unwrap().shares_allocation(before.get("fields").unwrap()), "the stamped fields stay shared");
+    }
+
+    #[test]
+    fn stamping_an_unstamped_tree_leaves_the_other_holder_untouched() {
+        let mut node = tree(serde_json::json!({ "type": "stack", "children": [{ "type": "form", "fields": ["title"] }] }));
+        let held = node.clone();
+        EntityFieldStamps::of(&entity()).expect("stamps").stamp_tree(&mut node);
+        let form = |v: &Value| v.get("children").unwrap().as_array().unwrap()[0].clone();
+        assert!(form(&node).get("fields").unwrap().as_array().unwrap()[0].is_object(), "control: the bare name is stamped");
+        assert_eq!(form(&held).get("fields").unwrap().as_array().unwrap()[0].as_str(), Some("title"));
     }
 }

@@ -385,8 +385,8 @@ impl ProcessRenders {
             let source = share_source_with_previous(Some(&*self), shared, trait_name, entity_id, &slot, source);
             self.host_paints.remove(&(trait_name.to_string(), slot.clone()));
             let slots = self.instances.entry(instance.clone()).or_default();
-            let kept = slots.iter().find(|s| s.slot == slot).and_then(|p| markers_kept(&resolved, p));
-            slots.retain(|s| s.slot != slot);
+            let previous = slots.iter().position(|s| s.slot == slot).map(|at| slots.remove(at));
+            let kept = previous.as_ref().and_then(|p| markers_kept(&resolved, p));
             if source.is_null() {
                 self.maps.remove(&((trait_name.to_string(), entity_id.to_string()), slot));
                 continue;
@@ -396,13 +396,20 @@ impl ProcessRenders {
                 None => flushed.clone(),
             };
             shared.note(trait_name, &slot, &source, &resolved);
-            if let Some(memo) = self.maps.get(&((trait_name.to_string(), entity_id.to_string()), slot.clone())) {
-                memo.lock().repoint(&source, &resolved);
+            let unchanged = previous.as_ref().is_some_and(|p| same_allocation(&source, &p.source) && same_allocation(&resolved, &p.resolved));
+            if !unchanged {
+                if let Some(memo) = self.maps.get(&((trait_name.to_string(), entity_id.to_string()), slot.clone())) {
+                    memo.lock().repoint(&source, &resolved);
+                }
             }
+            let reads = match &previous {
+                Some(p) if same_allocation(&source, &p.source) && (Arc::ptr_eq(&flushed.config, &p.flushed.config) || flushed.config == p.flushed.config) => p.reads.clone(),
+                _ => entity_reads(&source, &flushed, 0),
+            };
             let (row_sets, guest_view) = kept.unwrap_or_else(|| (row_sets_in(&resolved), holds_guest_view(&resolved)));
             slots.push(RenderedSlot {
                 slot,
-                reads: entity_reads(&source, &flushed, 0),
+                reads,
                 source,
                 entity: flushed.entity.clone(),
                 flushed,
@@ -1402,5 +1409,40 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["B"]
         );
+    }
+    #[test]
+    fn an_unchanged_repaint_scans_nothing_and_a_changed_config_or_source_rescans() {
+        let scans = || SCANS.with(|scans| scans.get());
+        let source = val(json!("@entity.title"));
+        let mut flushed = ctx(json!({ "title": "t" }), json!({}));
+        flushed.set_config(val(json!({ "k": 1 })));
+        let mut store = RenderStore::default();
+        let paint = |store: &mut RenderStore, source: &Value, flushed: &BindingContext| {
+            store.record(&program(), "App", "e", vec![("main".into(), source.clone(), source.clone(), None)], flushed);
+        };
+        paint(&mut store, &source, &flushed);
+        let first = scans();
+        assert!(first > 0);
+        paint(&mut store, &source, &flushed);
+        assert_eq!(scans(), first, "an unchanged repaint scanned the source");
+        flushed.set_config(val(json!({ "k": 2 })));
+        paint(&mut store, &source, &flushed);
+        assert!(scans() > first, "a changed config did not rescan");
+        let after_config = scans();
+        paint(&mut store, &val(json!("@entity.other")), &flushed);
+        assert!(scans() > after_config, "a changed source did not rescan");
+    }
+
+    #[test]
+    fn replacing_a_slot_moves_it_to_the_end_as_before() {
+        let mut flushed = ctx(json!({}), json!({}));
+        flushed.set_config(val(json!({})));
+        let mut store = RenderStore::default();
+        let a = val(json!({ "type": "a" }));
+        let b = val(json!({ "type": "b" }));
+        store.record(&program(), "App", "e", vec![("one".into(), a.clone(), a.clone(), None), ("two".into(), b.clone(), b.clone(), None)], &flushed);
+        store.record(&program(), "App", "e", vec![("one".into(), a.clone(), a.clone(), None)], &flushed);
+        let order: Vec<_> = store.part.instances[&("App".to_string(), "e".to_string())].iter().map(|s| s.slot.as_str()).collect();
+        assert_eq!(order, vec!["two", "one"]);
     }
 }

@@ -59,7 +59,8 @@ impl RuntimeKernel {
         payload: &Value,
     ) -> Option<String> {
         let mut failures = Vec::new();
-        let definitions = self.program().trait_definitions.clone();
+        let program = self.program();
+        let definitions = &program.trait_definitions;
         for (trait_name, event) in targets {
             let Some(schema) = definitions
                 .get(trait_name)
@@ -72,12 +73,12 @@ impl RuntimeKernel {
             failures.extend(self.payload_failures(trait_name, event, schema, payload));
             if failures.is_empty() {
                 if let Some(broken) = self.row_invariant_rejection(trait_name, event, schema, payload) {
-                    drop(definitions);
+                    drop(program);
                     return Some(broken);
                 }
             }
         }
-        drop(definitions);
+        drop(program);
         (!failures.is_empty())
             .then(|| crate::payload_validation::format_payload_failures(&failures))
     }
@@ -630,7 +631,7 @@ impl crate::kernel::Turn<'_> {
             ctx.set_state(Value::string(new_state.clone()));
             ctx.from_state = Some(std::sync::Arc::from(current_state.current_state.as_str()));
             ctx.to_state = Some(std::sync::Arc::from(new_state.as_str()));
-            let traced = self.execute_effects_traced(result.effects(), &ctx, Some(trait_name));
+            let traced = self.execute_effects_traced(result.effects(), &ctx, Some(trait_name), true);
             drop(site);
             let (effect_results, captured_entity_data, effect_runs, failure, scopes) = traced?;
             drop(unit_steps);

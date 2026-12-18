@@ -656,10 +656,9 @@ impl crate::kernel::Turn<'_> {
         event: &str,
         payload: &Value,
     ) {
-        let key = payload
-            .get_path("key")
-            .and_then(|k| k.as_str().map(str::to_string));
-        let settled = self.with_row_process(trait_name, row, |process| (self.records.settle_deferred(process, trait_name, row, event, key.as_deref()) == Some(true)).then(|| process.owned()).flatten());
+        let key = payload.get_path("key");
+        let key = key.and_then(|k| k.as_str());
+        let settled = self.with_row_process(trait_name, row, |process| (self.records.settle_deferred(process, trait_name, row, event, key) == Some(true)).then(|| process.owned()).flatten());
         if let Some(Some(process)) = settled.filter(|_| self.records.frame_retired(row)) {
             self.queue_quiet_checks(vec![(process, trait_name.to_string(), row.to_string())]);
         }

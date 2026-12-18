@@ -313,19 +313,45 @@ pub fn get_prop_enum_values(
         .copied()
 }
 
-/// Remove, from every pattern node of a finalized `render-ui` tree, each key that holds null and that the
-/// registry marks optional: null on an optional prop means "absent" (G-ORBITAL-CORE-210). Objects whose `type`
-/// does not name a registry pattern are data and keep their nulls.
-pub fn strip_null_optional_props(node: &mut crate::value::Value) {
+fn is_ui_prop(prop: &super::registry::EmbeddedPatternProp) -> bool {
+    prop.types.iter().any(|t| t == "node" || t == "function")
+}
+
+/// Whether `strip_null_optional_props` would change `node`: the read-only twin that lets the mutator leave a
+/// clean tree's shared allocations alone.
+fn needs_strip(node: &crate::value::Value) -> bool {
     use crate::value::Value;
     match node {
-        Value::Array(items) => items.iter_mut().for_each(strip_null_optional_props),
+        Value::Array(items) => items.iter().any(needs_strip),
+        Value::Object(map) => {
+            let Some(def) = map.get("type").and_then(Value::as_str).and_then(|t| patterns_map().get(t)) else { return false };
+            map.iter().any(|(key, value)| match def.props_schema.get(&**key) {
+                Some(prop) if matches!(value, Value::Null) && !prop.required.required_on_parent() => true,
+                Some(prop) => is_ui_prop(prop) && needs_strip(value),
+                None => false,
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Remove, from every pattern node of a finalized `render-ui` tree, each key that holds null and that the
+/// registry marks optional: null on an optional prop means "absent" (G-ORBITAL-CORE-210). Objects whose `type`
+/// does not name a registry pattern are data and keep their nulls. A tree with nothing to strip is not borrowed
+/// mutably, so a shared allocation stays shared.
+pub fn strip_null_optional_props(node: &mut crate::value::Value) {
+    use crate::value::Value;
+    if !needs_strip(node) {
+        return;
+    }
+    match node {
+        Value::Array(items) => items.iter_mut().filter(|item| needs_strip(item)).for_each(strip_null_optional_props),
         Value::Object(map) => {
             let Some(def) = map.get("type").and_then(Value::as_str).and_then(|t| patterns_map().get(t)) else { return };
             map.retain(|key, value| !(matches!(value, Value::Null) && def.props_schema.get(&**key).is_some_and(|prop| !prop.required.required_on_parent())));
             // Only a prop the registry types as a node or a render function holds UI nodes; every other prop is data.
             for (key, value) in map.iter_mut() {
-                if def.props_schema.get(&**key).is_some_and(|prop| prop.types.iter().any(|t| t == "node" || t == "function")) {
+                if def.props_schema.get(&**key).is_some_and(is_ui_prop) {
                     strip_null_optional_props(value);
                 }
             }
@@ -381,5 +407,43 @@ mod tests {
                 pattern
             );
         }
+    }
+
+    fn strip_fixture() -> (&'static str, &'static str, &'static str) {
+        patterns_map()
+            .iter()
+            .filter_map(|(name, def)| {
+                let ui = def.props_schema.iter().find(|(_, p)| is_ui_prop(p)).map(|(k, _)| k.as_str())?;
+                let optional = def.props_schema.iter().find(|(_, p)| !is_ui_prop(p) && !p.required.required_on_parent()).map(|(k, _)| k.as_str())?;
+                Some((name.as_str(), optional, ui))
+            })
+            .min()
+            .expect("a pattern with an optional data prop and a node prop")
+    }
+
+    fn strip_tree(json: serde_json::Value) -> crate::value::Value {
+        crate::json_value::from_json_value(&json).expect("tree parses")
+    }
+
+    #[test]
+    fn stripping_a_clean_shared_tree_keeps_every_allocation() {
+        let (pattern, _, ui) = strip_fixture();
+        let clean = strip_tree(serde_json::json!({ "type": pattern, ui: { "type": pattern } }));
+        let held = clean.clone();
+        let mut stripped = clean;
+        strip_null_optional_props(&mut stripped);
+        assert!(stripped.shares_allocation(&held), "the root allocation stays shared");
+        assert!(stripped.get(ui).unwrap().shares_allocation(held.get(ui).unwrap()), "the nested node stays shared");
+    }
+
+    #[test]
+    fn stripping_a_null_optional_prop_leaves_the_other_holder_untouched() {
+        let (pattern, optional, ui) = strip_fixture();
+        let dirty = strip_tree(serde_json::json!({ "type": pattern, optional: null, ui: { "type": pattern, optional: null } }));
+        let held = dirty.clone();
+        let mut stripped = dirty;
+        strip_null_optional_props(&mut stripped);
+        assert!(stripped.get(optional).is_none() && stripped.get(ui).unwrap().get(optional).is_none());
+        assert!(held.get(optional).is_some() && held.get(ui).unwrap().get(optional).is_some(), "control: the other holder keeps its nulls");
     }
 }

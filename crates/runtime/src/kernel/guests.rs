@@ -3833,8 +3833,12 @@ fn cost_record(cost: &orbital_core_base::cost::StepCost, notices: &[String]) -> 
     let mut fields = ValueMap::default();
     fields.insert("startNs".into(), Value::Number(cost.start_ns as f64));
     fields.insert("ns".into(), Value::Number(cost.ns as f64));
-    fields.insert("allocs".into(), Value::Number(cost.allocs as f64));
-    fields.insert("allocBytes".into(), Value::Number(cost.alloc_bytes as f64));
+    if let Some(allocs) = cost.allocs {
+        fields.insert("allocs".into(), Value::Number(allocs as f64));
+    }
+    if let Some(bytes) = cost.alloc_bytes {
+        fields.insert("allocBytes".into(), Value::Number(bytes as f64));
+    }
     if !notices.is_empty() {
         fields.insert("notices".into(), Value::array(notices.iter().cloned().map(Value::string).collect::<Vec<Value>>()));
     }

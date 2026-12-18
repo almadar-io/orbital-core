@@ -1,8 +1,6 @@
-//! The insertion-ordered map every record type uses: `indexmap`'s default hasher on a hosted build, foldhash on a
-//! bare-metal one (the standard library's random state is not there). Order, not hashing, is the contract.
+//! The insertion-ordered map every record type uses, on foldhash: order, not hashing, is the contract.
+
+pub type IndexMap<K, V> = indexmap::IndexMap<K, V, foldhash::fast::RandomState>;
 
 #[cfg(feature = "std")]
-pub type IndexMap<K, V> = indexmap::IndexMap<K, V>;
-
-#[cfg(not(feature = "std"))]
-pub type IndexMap<K, V> = indexmap::IndexMap<K, V, foldhash::fast::RandomState>;
+pub type HashMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::RandomState>;

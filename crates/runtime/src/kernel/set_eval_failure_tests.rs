@@ -350,3 +350,34 @@ fn a_nested_set_through_a_null_parent_is_refused() {
     assert!(matches!(refused.outcome, EffectOutcome::Failed), "{:?}", refused.outcome);
     assert!(refused.error.as_deref().unwrap_or_default().contains("not a record"), "{:?}", refused.error);
 }
+
+mod untraced_runs {
+    use super::*;
+    use crate::kernel::step_effects::BUILT_RUNS;
+
+    fn effects() -> Vec<SExpression> {
+        let broken = serde_json::json!(["set", "@entity.app", ["behavior/ref", "Indigo Pioneer"]]);
+        let list = serde_json::json!([["set", "@entity.before", true], ["do", ["set", "@entity.x", 1]], broken, ["set", "@entity.ok", true]]);
+        from_json_value(&list).unwrap()
+    }
+
+    fn built(keep: bool) -> (usize, Vec<EffectRun>, Option<String>) {
+        let kernel = kernel();
+        let turn = kernel.program_turn();
+        let before = BUILT_RUNS.with(std::cell::Cell::get);
+        let (_, _, runs, failure, _) = turn.execute_effects_traced(&effects(), &BindingContext::new(), None, keep).unwrap();
+        (BUILT_RUNS.with(std::cell::Cell::get) - before, runs, failure)
+    }
+
+    #[test]
+    fn an_untraced_step_builds_no_effect_run_and_reads_the_same_failure() {
+        let (untraced_built, untraced_runs, untraced_failure) = built(false);
+        let (traced_built, traced_runs, traced_failure) = built(true);
+        assert_eq!(untraced_built, 0);
+        assert!(untraced_runs.is_empty());
+        assert!(traced_built > 0);
+        assert_eq!(traced_runs.len(), 4);
+        assert!(untraced_failure.is_some());
+        assert_eq!(untraced_failure, traced_failure);
+    }
+}

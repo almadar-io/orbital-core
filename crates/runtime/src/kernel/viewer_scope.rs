@@ -830,9 +830,10 @@ impl crate::kernel::Turn<'_> {
             return bound;
         }
         let mode = *self.presentation.theme_mode.read();
-        match self.program().schemas.values().next() {
-            Some(schema) => resolve_theme(schema, None, &self.program().theme_presets, mode),
-            None => resolve_theme_default(&self.program().theme_presets, mode.unwrap_or_default()),
+        let registered = self.program();
+        match registered.schemas.values().next() {
+            Some(schema) => resolve_theme(schema, None, &registered.theme_presets, mode),
+            None => resolve_theme_default(&registered.theme_presets, mode.unwrap_or_default()),
         }
     }
 
@@ -853,7 +854,7 @@ impl crate::kernel::Turn<'_> {
                     return orbital_core_base::theme::resolve_theme_key(
                         schema,
                         Some(&orbital.name),
-                        &self.program().theme_presets,
+                        &registered.theme_presets,
                         mode,
                     );
                 }

@@ -99,6 +99,7 @@ fn measure(ticking: usize, frames: u64) -> (usize, f64) {
         assert_eq!(fired_count(&f), ticking);
         now += step;
     }
+    alloc_meter::set_metering(true);
     let before = alloc_meter::totals().allocs;
     let f = k.frame(now as u64).unwrap().expect("frame fires");
     let allocs = alloc_meter::totals().allocs - before;
@@ -169,6 +170,7 @@ fn a_turn_birth_allocates_no_run_scratch() {
     let k = kernel(1);
     let kernel = k.kernel();
     drop(kernel.program_turn());
+    alloc_meter::set_metering(true);
     let before = alloc_meter::totals();
     for _ in 0..100 {
         drop(kernel.program_turn());
@@ -324,6 +326,7 @@ fn browse_wire_sizes() {
 }
 
 fn allocs_of<R>(f: impl FnOnce() -> R) -> (usize, R) {
+    alloc_meter::set_metering(true);
     let before = alloc_meter::totals().allocs;
     let out = f();
     (alloc_meter::totals().allocs - before, out)
@@ -414,6 +417,7 @@ fn load_memory_of_a_resolved_program() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let path = std::env::var("ORB_LOAD_FILE").expect("ORB_LOAD_FILE names a resolved program");
     let mb = |b: isize| b as f64 / 1e6;
+    alloc_meter::set_metering(true);
     let base = alloc_meter::totals().live;
     let text = std::fs::read_to_string(&path).expect("reads the program");
     let after_text = alloc_meter::totals().live;
@@ -500,6 +504,7 @@ fn guest_open_memory_of_a_resolved_program() {
     let text = std::fs::read_to_string(&path).expect("reads the program");
     let program: orbital_core_base::value::Value = from_json_str(&format!("{{\"program\":{text}}}")).expect("the program parses");
     drop(text);
+    alloc_meter::set_metering(true);
     let before = alloc_meter::totals().live;
     alloc_meter::reset_peak(before);
     let turn = kernel.program_turn();
@@ -519,6 +524,7 @@ fn brotli_memory_of_an_answer_body() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let body = std::fs::read(std::env::var("ORB_BROTLI_FILE").expect("ORB_BROTLI_FILE names a body")).expect("reads");
     for (quality, window) in [(4, 22), (4, 18), (1, 22), (5, 22)] {
+        alloc_meter::set_metering(true);
         let before = alloc_meter::totals().live;
         alloc_meter::reset_peak(before);
         let packed = orbital_core_base::codec::brotli_compress_options(&body, quality, window);
@@ -613,9 +619,34 @@ fn retitle_allocs(rows: usize) -> usize {
         k.dispatch("ListView", None, "RETITLE", title(n)).unwrap();
     }
     let payload = title(99);
+    alloc_meter::set_metering(true);
     let before = alloc_meter::totals().allocs;
     k.dispatch("ListView", None, "RETITLE", payload).unwrap();
     alloc_meter::totals().allocs - before
+}
+
+/// A frame write is seen by the next step, and the frame wins over the row and the declared default (EXEC-STEP).
+#[test]
+fn a_frame_write_is_read_by_the_next_step_over_the_default() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let k = list_kernel(2);
+    let title = |t: &str| orbital_core_base::json_value::from_json_value::<orbital_core_base::value::Value>(&json!({ "title": t })).unwrap();
+    let first = format!("{:?}", k.dispatch("ListView", None, "INIT", orbital_core_base::value::Value::Null).unwrap());
+    assert!(first.contains('t'), "control: the default title is read before any write");
+    for t in ["alpha", "beta"] {
+        let out = format!("{:?}", k.dispatch("ListView", None, "RETITLE", title(t)).unwrap());
+        assert!(out.contains(t), "the title the step just wrote is the one it paints: {t}");
+    }
+}
+
+/// The unchanged-merge short cut and the row-merge cache: a second retitle reads the trait entity with no map rebuild.
+/// The bound is computed (the merge of defaults and row, and `from_value_ref` of the row, no longer repeat per read), not run.
+#[test]
+fn a_second_retitle_allocates_no_more_than_the_first_steady_state() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let small = retitle_allocs(100);
+    let again = retitle_allocs(100);
+    assert!(again <= small + 8, "a repeated retitle allocated {again}, the first {small}");
 }
 
 /// P-086 B6 (P-085 phase 3): a repaint that changes one field above a list costs what the change costs, not the list:

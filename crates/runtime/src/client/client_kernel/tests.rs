@@ -4323,3 +4323,28 @@ fn control_a_push_at_the_version_held_folds_while_a_leg_is_open() {
     let outs = taken(&port);
     assert!(outs.iter().any(|out| matches!(out, ClientOut::Post { .. })), "the push ran and posted what it owes: {outs:#?}");
 }
+
+fn one_hop_schema() -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "Hop", "typeContractVersion": 1, "orbitals": [{
+            "name": "Solo",
+            "entity": { "name": "Thing", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Mover", "dispatch": "client", "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }, { "name": "moved" }],
+                "transitions": [{ "from": "idle", "to": "moved", "event": "GO" }] } }]
+        }]
+    }))
+    .unwrap()
+}
+
+#[test]
+fn local_answer_carries_transitions_only_when_the_host_observes() {
+    let silent = ClientKernel::new(one_hop_schema(), None).unwrap();
+    let begun = silent.begin("Mover", None, "GO", Value::Null).unwrap();
+    assert!(begun.local.transitions.is_none(), "undeclared: {:?}", begun.local.transitions);
+
+    let watching = ClientKernel::new(one_hop_schema(), None).unwrap();
+    watching.set_observes_transitions(true);
+    let begun = watching.begin("Mover", None, "GO", Value::Null).unwrap();
+    assert!(begun.local.transitions.as_ref().is_some_and(|hops| !hops.is_empty()), "declared: {:?}", begun.local.transitions);
+}

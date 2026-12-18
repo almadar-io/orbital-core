@@ -12,6 +12,7 @@ fn allocs(expr: &serde_json::Value, ctx: &BindingContext) -> (Value, usize) {
     let sexpr = from_json_value(expr).unwrap();
     let evaluator = Evaluator::new();
     evaluator.evaluate(&sexpr, ctx).unwrap();
+    alloc_meter::set_metering(true);
     let before = alloc_meter::thread_counts();
     let got = evaluator.evaluate(&sexpr, ctx).unwrap();
     (got, alloc_meter::thread_counts().since(before).allocs)
@@ -75,6 +76,7 @@ fn control_a_nested_callback_reads_the_outer_element_it_runs_inside() {
 fn bytes(expr: &serde_json::Value, ctx: &BindingContext) -> usize {
     let sexpr = from_json_value(expr).unwrap();
     let evaluator = Evaluator::new();
+    alloc_meter::set_metering(true);
     let before = alloc_meter::thread_counts();
     evaluator.evaluate(&sexpr, ctx).unwrap();
     alloc_meter::thread_counts().since(before).bytes
