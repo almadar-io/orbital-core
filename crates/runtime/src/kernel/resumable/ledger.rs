@@ -15,6 +15,11 @@ impl Exchange {
     pub(crate) fn new(request: IoRequest, answer: IoAnswer) -> Self {
         Self { request, answer, ahead: false }
     }
+
+    /// This exchange, marked as answered in a round of several asks when `ahead` (EXEC-QUEUE-8a).
+    pub(crate) fn answered_ahead(self, ahead: bool) -> Self {
+        Self { ahead, ..self }
+    }
 }
 
 /// The rows a dispatch has read from the host, by (entity type, id); `None` is a row the host answered as absent. A

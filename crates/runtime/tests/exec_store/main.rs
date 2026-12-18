@@ -3,6 +3,7 @@
 
 mod collection_policy_inheritance;
 mod driver_list_limit;
+mod fetch_group_drivers;
 mod pushdown_compile_cases;
 mod resolve_parks;
 mod row_intake;

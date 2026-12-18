@@ -161,8 +161,8 @@ impl RuntimeKernel {
         // A driver's pass is the program's own work, whoever asked (P-058 L5): it never carries its asker's detachment.
         driver.run.context.carry_detached();
         match self.send_driver_pass(crate::kernel::store_park::DriverPass { driver, call: call.clone(), context }) {
-            Ok(()) => StoreLeg { ask, driver: None, seed, call },
-            Err(pass) => StoreLeg { ask, driver: Some(pass.driver), seed, call },
+            Ok(()) => StoreLeg { ask, driver: None, seed, call, round: None },
+            Err(pass) => StoreLeg { ask, driver: Some(pass.driver), seed, call, round: None },
         }
     }
 
@@ -464,7 +464,7 @@ impl crate::kernel::Turn<'_> {
                 }
             }
             if let Some(leg) = c.store.take() {
-                let StoreLeg { ask, driver, seed, call } = *leg;
+                let StoreLeg { ask, driver, seed, call, round } = *leg;
                 let reply = match driver {
                     None => match call.reply() {
                         Some(reply) => {
@@ -476,7 +476,7 @@ impl crate::kernel::Turn<'_> {
                             reply
                         }
                         None => {
-                            c.store = Some(Box::new(StoreLeg { ask, driver: None, seed, call }));
+                            c.store = Some(Box::new(StoreLeg { ask, driver: None, seed, call, round }));
                             return Ok(Progress::Await { continuation: c, requests: Vec::new() });
                         }
                     },
@@ -489,7 +489,7 @@ impl crate::kernel::Turn<'_> {
                         }
                         Ok(Progress::Await { continuation, requests }) => {
                             c.pending = requests.clone();
-                            c.store = Some(Box::new(StoreLeg { ask, driver: Some(continuation), seed, call }));
+                            c.store = Some(Box::new(StoreLeg { ask, driver: Some(continuation), seed, call, round }));
                             return Ok(Progress::Await { continuation: c, requests });
                         }
                         Ok(Progress::Done(outcomes)) => {
@@ -503,7 +503,7 @@ impl crate::kernel::Turn<'_> {
                                 match call.reply() {
                                     Some(reply) => reply,
                                     None => {
-                                        c.store = Some(Box::new(StoreLeg { ask, driver: None, seed, call }));
+                                        c.store = Some(Box::new(StoreLeg { ask, driver: None, seed, call, round }));
                                         return Ok(Progress::Await { continuation: c, requests: Vec::new() });
                                     }
                                 }
@@ -520,7 +520,14 @@ impl crate::kernel::Turn<'_> {
                     self.seed_landed(&ask, &answer, &origin);
                     continue;
                 }
-                c.journal.push(Exchange::new(ask.request, answer));
+                c.journal.push(Exchange::new(ask.request, answer).answered_ahead(round.is_some()));
+                if let Some(mut rest) = round {
+                    if let Some(mut next) = rest.pop_front() {
+                        next.round = Some(rest);
+                        c.store = Some(Box::new(next));
+                        continue;
+                    }
+                }
             }
             // The step committed its transition when it suspended: the replay takes the state it left from this slot
             // while the table keeps the state it entered (EXEC-QUEUE-11, G-ORBITAL-CORE-256).
@@ -558,20 +565,28 @@ impl crate::kernel::Turn<'_> {
                     return Err(error);
                 }
                 c.journal = end.journal;
-                if let Some(ask) = end.store_asks.into_iter().next() {
-                    let call = self.store_calls.call_for(&ask);
-                    if call.follows() {
-                        c.store = Some(Box::new(StoreLeg { ask, driver: None, seed: None, call }));
-                        continue;
-                    }
-                    match self.store_driver_run(&ask) {
-                        Ok(driver) => c.store = Some(Box::new(self.store_leg(ask, driver, None, call, self.envelope()))),
-                        Err(message) => {
-                            self.store_calls.land(call.key(), &DispatchOutcomes::default());
-                            let answer = RuntimeKernel::store_failed(&ask, message);
-                            c.journal.push(Exchange::new(ask.request, answer));
+                if !end.store_asks.is_empty() {
+                    let several = end.store_asks.len() > 1;
+                    let mut legs = std::collections::VecDeque::with_capacity(end.store_asks.len());
+                    for ask in end.store_asks {
+                        let call = self.store_calls.call_for(&ask);
+                        if call.follows() {
+                            legs.push_back(StoreLeg { ask, driver: None, seed: None, call, round: None });
+                            continue;
+                        }
+                        match self.store_driver_run(&ask) {
+                            Ok(driver) => legs.push_back(self.store_leg(ask, driver, None, call, self.envelope())),
+                            Err(message) => {
+                                self.store_calls.land(call.key(), &DispatchOutcomes::default());
+                                let answer = RuntimeKernel::store_failed(&ask, message);
+                                c.journal.push(Exchange::new(ask.request, answer).answered_ahead(several));
+                            }
                         }
                     }
+                    c.store = legs.pop_front().map(|mut head| {
+                        head.round = several.then_some(std::mem::take(&mut legs));
+                        Box::new(head)
+                    });
                     continue;
                 }
                 #[allow(unused_mut)]

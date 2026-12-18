@@ -172,7 +172,7 @@ impl DispatchContinuation {
     }
 
     fn collect_store_calls(&self, calls: &mut Vec<(crate::kernel::store_park::StoreCall, bool)>) {
-        if let Some(leg) = &self.store {
+        for leg in self.store.as_deref().into_iter().chain(self.store.iter().flat_map(|leg| leg.round.iter().flatten())) {
             calls.push((leg.call.clone(), leg.driver.is_some()));
             if let Some(driver) = &leg.driver {
                 driver.collect_store_calls(calls);
@@ -206,6 +206,9 @@ pub(crate) struct StoreLeg {
     /// A boot ensure of a driver's declared indexes and fields (its registered key): no step asked it, so its answer is checked,
     /// never journaled.
     pub(crate) seed: Option<String>,
+    /// Set on a leg of a round of several asks (EXEC-QUEUE-8a): the round's later legs, their drivers already sent,
+    /// journaled in order after this one.
+    pub(crate) round: Option<std::collections::VecDeque<StoreLeg>>,
 }
 
 /// Accept `replies` into `c`, or into the driver dispatch it is parked on.

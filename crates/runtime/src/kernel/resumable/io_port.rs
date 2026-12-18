@@ -998,8 +998,13 @@ impl IoPort {
                     None => !recorded.ahead || recorded.request == request,
                 }
         });
-        let joins = in_group && store_driver.is_none() && is_row_read(&request) && self.local_entity(&request).is_none();
-        if let Some(driver) = store_driver.filter(|_| at.is_none() && !ledger.blocked) {
+        let joins = in_group && is_row_read(&request) && self.local_entity(&request).is_none();
+        let joins_host = joins && store_driver.is_none() && ledger.store_asks.is_empty();
+        let joins_store = joins && ledger.pending.is_empty();
+        if let Some(driver) = store_driver.filter(|_| at.is_none() && (!ledger.blocked || joins_store)) {
+            if !ledger.blocked {
+                ledger.group = group;
+            }
             ledger.store_asks.push(StoreAsk { driver, key: self.next_store_key(), request, ensure: None });
             ledger.blocked = true;
             return Asked::Withheld;
@@ -1057,7 +1062,7 @@ impl IoPort {
                 if ledger.pending.is_empty() && !ledger.blocked {
                     ledger.pending.push(request);
                     ledger.group = group;
-                } else if joins {
+                } else if joins_host {
                     ledger.pending.push(request);
                 }
                 ledger.blocked = true;

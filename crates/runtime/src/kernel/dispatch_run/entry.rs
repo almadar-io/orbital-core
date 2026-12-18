@@ -1005,7 +1005,8 @@ impl crate::kernel::Turn<'_> {
     /// A dispatch that gives up its wait on a store call never reads the driver's answer: the ask's frame ends here as an
     /// answered ask's does ([`Self::store_reply`]), what the driver deferred going when that settles (EXEC-STORE-4).
     fn end_asking_frame(&self, parked: &DispatchContinuation) {
-        if let Some(leg) = RuntimeKernel::asking_run(parked).store.as_ref() {
+        let asking = RuntimeKernel::asking_run(parked);
+        for leg in asking.store.as_deref().into_iter().chain(asking.store.iter().flat_map(|leg| leg.round.iter().flatten())) {
             self.end_store_call(&leg.ask.key);
         }
     }
