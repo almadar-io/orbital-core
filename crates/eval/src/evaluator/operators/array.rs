@@ -113,6 +113,11 @@ impl<'a> Callback<'a> {
         }
     }
 
+    /// This callback run element after element in one scope: each element's values are bound over the last's.
+    pub fn each<'s>(&'s self, ctx: &BindingContext) -> Each<'s, 'a> {
+        Each { callback: self, child: ctx.child() }
+    }
+
     /// The body and the scope it runs in for one element: `values` bound to the declared parameters, in order.
     /// `None` for a call-site callable, which binds its own.
     pub fn bound(&self, values: Vec<Value>, ctx: &BindingContext) -> Option<(&SExpression, BindingContext)> {
@@ -131,6 +136,33 @@ impl<'a> Callback<'a> {
                 Some((&**body, child))
             }
             Callback::Site { .. } => None,
+        }
+    }
+}
+
+/// A [`Callback`] applied to the elements of one walk, reusing one scope.
+pub struct Each<'s, 'a> {
+    callback: &'s Callback<'a>,
+    child: BindingContext,
+}
+
+impl Each<'_, '_> {
+    /// [`Callback::apply`] on one element: its declared parameters are bound to `values`, in order.
+    pub fn apply<const N: usize>(&mut self, values: [Value; N]) -> EvalResult {
+        match self.callback {
+            Callback::Site { site, index } => site.invoke(*index, values.into()),
+            Callback::Literal { params, body } => {
+                for (param, value) in params.iter().zip(values) {
+                    self.child.set_local(crate::evaluator::LocalName::Shared((*param).clone()), value);
+                }
+                eval_expr(body, &self.child)
+            }
+            Callback::Lambda { params, body } => {
+                for (param, value) in params.iter().zip(values) {
+                    self.child.set_local_again(param, value);
+                }
+                eval_expr(body, &self.child)
+            }
         }
     }
 }
@@ -209,8 +241,9 @@ impl Operator for CountOp {
 /// How many elements of `arr` the callback accepts.
 fn counted(arr: &[Value], callback: &Callback, ctx: &BindingContext) -> EvalResult {
     let mut count = 0usize;
+    let mut each = callback.each(ctx);
     for (i, item) in arr.iter().enumerate() {
-        if callback.apply(vec![item.clone(), super::util::int_of(i)], ctx)?.boolean()? {
+        if each.apply([item.clone(), super::util::int_of(i)])?.boolean()? {
             count += 1;
         }
     }
@@ -320,10 +353,11 @@ fn map_each(array: Shared<Vec<Value>>, callback: &Callback, ctx: &BindingContext
         let results: Result<Vec<Value>, _> = array.iter().enumerate().map(|(i, item)| kept.answer(i, item, callback, ctx)).collect();
         return Ok(Value::array(results?));
     }
+    let mut each = callback.each(ctx);
     let results: Result<Vec<Value>, _> = array
         .into_iter()
         .enumerate()
-        .map(|(i, item)| callback.apply(vec![item, super::util::int_of(i)], ctx))
+        .map(|(i, item)| each.apply([item, super::util::int_of(i)]))
         .collect();
     Ok(Value::array(results?))
 }
@@ -332,10 +366,11 @@ fn map_each(array: Shared<Vec<Value>>, callback: &Callback, ctx: &BindingContext
 fn accepted(array: Shared<Vec<Value>>, callback: &Callback, ctx: &BindingContext, all: bool) -> Result<Vec<Value>, OrbitalError> {
     let mut kept = Vec::new();
     let mut held = self::kept(callback, ctx);
+    let mut each = callback.each(ctx);
     for (i, item) in array.into_iter().enumerate() {
         let answer = match &mut held {
             Some(held) => held.answer(i, &item, callback, ctx)?,
-            None => callback.apply(vec![item.clone(), super::util::int_of(i)], ctx)?,
+            None => each.apply([item.clone(), super::util::int_of(i)])?,
         };
         if answer.boolean()? {
             kept.push(item);
@@ -350,10 +385,11 @@ fn accepted(array: Shared<Vec<Value>>, callback: &Callback, ctx: &BindingContext
 /// Whether the predicate answers `wanted` for some element: `some` looks for a `true`, `every` for a `false`.
 fn any_answers(array: Shared<Vec<Value>>, callback: &Callback, ctx: &BindingContext, wanted: bool) -> Result<bool, OrbitalError> {
     let mut held = kept(callback, ctx);
+    let mut each = callback.each(ctx);
     for (i, item) in array.into_iter().enumerate() {
         let answer = match &mut held {
             Some(held) => held.answer(i, &item, callback, ctx)?,
-            None => callback.apply(vec![item, super::util::int_of(i)], ctx)?,
+            None => each.apply([item, super::util::int_of(i)])?,
         };
         if answer.boolean()? == wanted {
             return Ok(true);
@@ -1511,12 +1547,12 @@ fn fold_step_in(child: &mut BindingContext, params: &[String], body: &SExpressio
             AccBinding::Once => child.rebind_linear(name, acc, None),
             AccBinding::Moves(moves) => child.rebind_linear(name, acc, Some(moves)),
             AccBinding::Copied => {
-                child.set_local(name, acc);
+                child.set_local_again(name, acc);
             }
         }
     }
     if let Some(name) = params.get(1) {
-        child.set_local(name, item);
+        child.set_local_again(name, item);
     }
     eval_expr(body, child)
 }

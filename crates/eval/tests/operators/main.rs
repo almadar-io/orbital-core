@@ -7,6 +7,7 @@ static ALLOC: orbital_core_base::alloc_meter::CountingAlloc<std::alloc::System> 
 mod array_sum_avg_key;
 mod behavior_apply;
 mod behavior_ref_value;
+mod binding_read_allocs;
 mod bytes_reads_borrow;
 mod literal_list_built_once;
 mod binding_token_contract;

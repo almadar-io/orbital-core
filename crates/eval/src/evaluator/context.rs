@@ -464,6 +464,25 @@ impl LocalFrame {
         }
     }
 
+    /// [`Self::put`] of an owned value: a slot that already holds the name, and holds it alone, is written in place.
+    fn put_value(&mut self, name: LocalName, value: Value) {
+        if let Err(value) = self.refill(name.as_str(), value) {
+            self.vars.push((name, Some(Arc::new(value))));
+        }
+    }
+
+    /// Write `value` to the slot this frame already has for `name`; `Err` gives it back when there is none.
+    fn refill(&mut self, name: &str, value: Value) -> Result<(), Value> {
+        let Some(slot) = self.vars.iter_mut().find(|(key, _)| key.as_str() == name) else {
+            return Err(value);
+        };
+        match slot.1.as_mut().and_then(Arc::get_mut) {
+            Some(held) => *held = value,
+            None => slot.1 = Some(Arc::new(value)),
+        }
+        Ok(())
+    }
+
     fn put(&mut self, name: LocalName, value: Option<Arc<Value>>) {
         match self.vars.iter_mut().find(|(key, _)| key.as_str() == name.as_str()) {
             Some(slot) => slot.1 = value,
@@ -686,8 +705,22 @@ impl BindingContext {
     pub fn set_local(&mut self, name: impl Into<LocalName>, value: Value) -> &mut Self {
         let name = name.into();
         self.drop_linear(name.as_str());
-        self.own_frame().put(name, Some(Arc::new(value)));
+        self.own_frame().put_value(name, value);
         self
+    }
+
+    /// [`Self::set_local`] for a loop that binds the same name step after step: a slot this context alone holds is
+    /// refilled with no new name or frame.
+    pub fn set_local_again(&mut self, name: &str, value: Value) -> &mut Self {
+        self.drop_linear(name);
+        let value = match Arc::get_mut(&mut self.locals) {
+            Some(frame) => match frame.refill(name, value) {
+                Ok(()) => return self,
+                Err(value) => value,
+            },
+            None => value,
+        };
+        self.set_local(name, value)
     }
 
     /// Bind a local to a value another binding already holds, without copying it.

@@ -1,0 +1,73 @@
+// P-086 E1: a binding read walks its path in place. Reading `@payload.a.b.c` or `@entity.a.b.c` to a number
+// allocates nothing: no split of the path into a list, no copy of what it passes through.
+
+use orbital_core_base::alloc_meter;
+use orbital_core_base::json_value::from_json_value;
+use orbital_core_base::value::Value;
+use orbital_core_eval::evaluator::context::{BindingContext, BindingContextBuilder};
+use orbital_core_eval::evaluator::Evaluator;
+use serde_json::json;
+
+fn allocs(expr: &serde_json::Value, ctx: &BindingContext) -> (Value, usize) {
+    let sexpr = from_json_value(expr).unwrap();
+    let evaluator = Evaluator::new();
+    evaluator.evaluate(&sexpr, ctx).unwrap();
+    let before = alloc_meter::thread_counts();
+    let got = evaluator.evaluate(&sexpr, ctx).unwrap();
+    (got, alloc_meter::thread_counts().since(before).allocs)
+}
+
+fn nested() -> Value {
+    from_json_value(&json!({ "a": { "b": { "c": 7 } } })).unwrap()
+}
+
+#[test]
+fn a_nested_payload_read_allocates_nothing() {
+    let ctx = BindingContextBuilder::new().payload(nested()).build();
+    let (got, allocs) = allocs(&json!("@payload.a.b.c"), &ctx);
+    assert_eq!(got, Value::Int(7));
+    assert_eq!(allocs, 0, "reading a number three levels down allocated {allocs} times");
+}
+
+#[test]
+fn a_nested_entity_read_allocates_nothing() {
+    let ctx = BindingContextBuilder::new().entity(nested()).build();
+    let (got, allocs) = allocs(&json!("@entity.a.b.c"), &ctx);
+    assert_eq!(got, Value::Int(7));
+    assert_eq!(allocs, 0, "reading a number three levels down allocated {allocs} times");
+}
+
+#[test]
+fn control_an_escaped_dot_still_names_one_key() {
+    let ctx = BindingContextBuilder::new().payload(from_json_value(&json!({ "http.method": { "x": 1 } })).unwrap()).build();
+    let (got, _) = allocs(&json!("@payload.http\\.method.x"), &ctx);
+    assert_eq!(got, Value::Int(1));
+}
+
+fn numbers(n: i64) -> BindingContext {
+    BindingContextBuilder::new().local("xs", Value::array((0..n).map(Value::Int).collect::<Vec<_>>())).build()
+}
+
+#[test]
+fn a_map_callback_binds_each_element_without_allocating_a_scope_for_it() {
+    let n = 1000;
+    let (got, allocs) = allocs(&json!(["array/map", "@xs", ["fn", "x", ["+", "@x", 1]]]), &numbers(n));
+    assert_eq!(got.as_array().map(|items| items.len()), Some(n as usize));
+    assert!(allocs < 50, "mapping {n} numbers allocated {allocs} times");
+}
+
+#[test]
+fn a_reduce_callback_binds_each_step_without_allocating_a_scope_for_it() {
+    let n = 1000;
+    let (got, allocs) = allocs(&json!(["array/reduce", "@xs", 0, ["fn", ["acc", "x"], ["+", "@acc", "@x"]]]), &numbers(n));
+    assert_eq!(got, Value::Int((0..n).sum::<i64>()));
+    assert!(allocs < 50, "summing {n} numbers allocated {allocs} times");
+}
+
+#[test]
+fn control_a_nested_callback_reads_the_outer_element_it_runs_inside() {
+    let expr = json!(["array/map", "@xs", ["fn", "x", ["array/map", ["list", 1, 2], ["fn", "y", ["+", "@x", "@y"]]]]]);
+    let (got, _) = allocs(&expr, &numbers(3));
+    assert_eq!(got, from_json_value(&json!([[1, 2], [2, 3], [3, 4]])).unwrap());
+}
+

@@ -1142,7 +1142,7 @@ impl Value {
     /// (length is terminal). Numeric segments still index; object segments still
     /// look up keys.
     pub fn get_path_owned(&self, path: &str) -> Option<Value> {
-        self.walk_path_owned(&split_path(path), false)
+        self.walk_path_segments(&mut path_segments(path), false)
     }
 
     /// [`Value::get_path_owned`] over a path already split into its segments.
@@ -1154,14 +1154,20 @@ impl Value {
     /// continues inside the decoded `x`, so a quoted config value answers `machine.transitions` as it answers
     /// `machine` (G-CROSS-076). Only an authored value is walked this way; runtime data keeps its shape.
     pub fn get_path_owned_through_quotes(&self, path: &str) -> Option<Value> {
-        self.walk_path_owned(&split_path(path), true)
+        self.walk_path_segments(&mut path_segments(path), true)
     }
 
     fn walk_path_owned(&self, segments: &[std::borrow::Cow<'_, str>], through_quotes: bool) -> Option<Value> {
-        let mut current: &Value = self;
+        self.walk_path_segments(&mut segments.iter().cloned(), through_quotes)
+    }
 
-        for (i, part) in segments.iter().enumerate() {
-            let last = i + 1 == segments.len();
+    fn walk_path_segments<'p>(&self, segments: &mut dyn Iterator<Item = std::borrow::Cow<'p, str>>, through_quotes: bool) -> Option<Value> {
+        let mut current: &Value = self;
+        let mut next = segments.next();
+
+        while let Some(part) = next.take() {
+            next = segments.next();
+            let last = next.is_none();
             let seg: &str = part.as_ref();
             match current {
                 Value::Object(obj) => {
@@ -1175,7 +1181,7 @@ impl Value {
                         if let [Value::String(head), Value::String(body)] = arr.as_slice() {
                             if head.as_str() == crate::schema::quote::QUOTE_HEAD {
                                 let decoded = Value::from(crate::schema::quote::decode_quote_body(body)?);
-                                return decoded.walk_path_owned(&segments[i..], true);
+                                return decoded.walk_path_segments(&mut std::iter::once(part).chain(next).chain(segments), true);
                             }
                         }
                     }
