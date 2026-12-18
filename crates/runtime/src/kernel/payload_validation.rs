@@ -8,6 +8,9 @@ use orbital_core_base::value::Value;
 use orbital_core_eval::evaluator::operators::arg_types::misfit_detail_of_shape;
 use std::collections::BTreeMap;
 
+/// A payload field's declared shape, or why it has none.
+pub(crate) type FieldShape = Result<std::sync::Arc<DeclaredShape>, String>;
+
 /// One violation of an event's declared payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PayloadFailure {
@@ -70,6 +73,11 @@ pub(crate) fn validate_event_payload_with_context(
     resolve: &dyn Fn(&str) -> Result<Option<OirType>, ShapeError>,
     entity_row: &dyn Fn(&str) -> Option<Result<OirType, ShapeError>>,
 ) -> Vec<PayloadFailure> {
+    validate_with_shapes(event, payload, schema, &|field| field_shape(field, resolve, entity_row))
+}
+
+/// [`validate_event_payload_with_context`] with each field's shape from `shape`.
+pub(crate) fn validate_with_shapes(event: &str, payload: &Value, schema: &[PayloadField], shape: &dyn Fn(&PayloadField) -> FieldShape) -> Vec<PayloadFailure> {
     let mut failures = Vec::new();
     for field in schema {
         let fail = |reason| PayloadFailure {
@@ -89,11 +97,11 @@ pub(crate) fn validate_event_payload_with_context(
             }
             Some(Value::Null) if field.required != Some(true) => {}
             Some(value) => {
-                let declared = match declared_field(field, resolve, entity_row) {
+                let declared = match shape(field) {
                     Ok(declared) => declared,
                     Err(error) => {
                         let mut failure = fail(PayloadFailureReason::NoShape);
-                        failure.expected_type = error.to_string();
+                        failure.expected_type = error;
                         failures.push(failure);
                         continue;
                     }
@@ -116,15 +124,18 @@ pub(crate) fn validate_event_payload_with_context(
     failures
 }
 
-fn declared_field(
+/// `field`'s declared shape, closed over the types `resolve` and `entity_row` answer.
+pub(crate) fn field_shape(
     field: &PayloadField,
     resolve: &dyn Fn(&str) -> Result<Option<OirType>, ShapeError>,
     entity_row: &dyn Fn(&str) -> Option<Result<OirType, ShapeError>>,
-) -> Result<DeclaredShape, ShapeError> {
+) -> FieldShape {
     payload_field_shape_with_entity(field, &|name| entity_row(name).is_some())
         .map(payload_view)
         .and_then(|shape| rows_inlined(shape, entity_row))
         .and_then(|shape| DeclaredShape::with_resolver(None, shape, &|name: &str| Ok(resolve(name)?.map(payload_view))))
+        .map(std::sync::Arc::new)
+        .map_err(|error| error.to_string())
 }
 
 /// `payload` with the instants its `schema` declares in the rendered form, or `None` when nothing changes. A field with
@@ -135,6 +146,11 @@ pub(crate) fn canonical_event_payload(
     resolve: &dyn Fn(&str) -> Result<Option<OirType>, ShapeError>,
     entity_row: &dyn Fn(&str) -> Option<Result<OirType, ShapeError>>,
 ) -> Option<Value> {
+    canonical_with_shapes(payload, schema, &|field| field_shape(field, resolve, entity_row))
+}
+
+/// [`canonical_event_payload`] with each field's shape from `shape`.
+pub(crate) fn canonical_with_shapes(payload: &Value, schema: &[PayloadField], shape: &dyn Fn(&PayloadField) -> FieldShape) -> Option<Value> {
     if !crate::kernel::row_intake::holds_uncanonical_instant(payload) {
         return None;
     }
@@ -142,7 +158,7 @@ pub(crate) fn canonical_event_payload(
     let mut changed = None;
     for field in schema {
         let Some(value) = fields.get(&field.name) else { continue };
-        let Ok(declared) = declared_field(field, resolve, entity_row) else { continue };
+        let Ok(declared) = shape(field) else { continue };
         if let Some(canonical) = crate::kernel::row_intake::canonical_instants(value, &declared.ty, &declared.named) {
             changed.get_or_insert_with(|| fields.clone()).insert(field.name.as_str().into(), canonical);
         }

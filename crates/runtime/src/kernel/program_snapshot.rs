@@ -71,6 +71,8 @@ pub(crate) struct ProgramSnapshot {
     pub(crate) program_values: RwLock<HashMap<String, (Arc<OrbitalSchema>, Value)>>,
     /// Each entity's declared row shape, built on its first row check.
     pub(crate) row_shapes: RwLock<HashMap<String, Option<Arc<DeclaredShape>>>>,
+    /// Each declared payload field's shape by trait, then by the field's place in this program, built on its first check.
+    pub(crate) payload_shapes: RwLock<HashMap<String, HashMap<usize, (orbital_core_base::schema::types::PayloadField, crate::payload_validation::FieldShape)>>>,
     /// What makes a stored row of each entity whole, built on its first row check (G-ORBITAL-CORE-376).
     pub(crate) whole_rows: RwLock<HashMap<String, Option<Arc<super::row_intake::WholeRow>>>>,
     /// Each entity's field stamps (its fields' meta), built on its first rendering step.

@@ -158,9 +158,20 @@ impl RuntimeKernel {
         schema: &[orbital_core_base::schema::types::PayloadField],
         payload: &Value,
     ) -> Vec<crate::payload_validation::PayloadFailure> {
-        self.with_payload_types(trait_name, |resolve, entity_row| {
-            crate::payload_validation::validate_event_payload_with_context(event, payload, schema, resolve, entity_row)
-        })
+        crate::payload_validation::validate_with_shapes(event, payload, schema, &|field| self.payload_shape(trait_name, field))
+    }
+
+    /// `field`'s declared shape in `trait_name`'s declaration, built once per registered program and found by the
+    /// field's place, kept only while the field there is the one it was built from.
+    fn payload_shape(&self, trait_name: &str, field: &orbital_core_base::schema::types::PayloadField) -> crate::payload_validation::FieldShape {
+        let program = self.program();
+        let place = field as *const orbital_core_base::schema::types::PayloadField as usize;
+        if let Some((_, found)) = program.payload_shapes.read().get(trait_name).and_then(|fields| fields.get(&place)).filter(|(built_from, _)| built_from == field) {
+            return found.clone();
+        }
+        let built = self.with_payload_types(trait_name, |resolve, entity_row| crate::payload_validation::field_shape(field, resolve, entity_row));
+        program.payload_shapes.write().entry(trait_name.to_string()).or_default().insert(place, (field.clone(), built.clone()));
+        built
     }
 
     /// The declared instants of each emit `result` made, in the rendered form, by its emitter's declaration.
@@ -176,10 +187,7 @@ impl RuntimeKernel {
             let Some(schema) = declared.iter().find(|emit| &emit.event == event).and_then(|emit| emit.payload_schema.as_deref()) else {
                 continue;
             };
-            let canonical = self.with_payload_types(trait_name, |resolve, entity_row| {
-                crate::payload_validation::canonical_event_payload(payload, schema, resolve, entity_row)
-            });
-            if let Some(canonical) = canonical {
+            if let Some(canonical) = crate::payload_validation::canonical_with_shapes(payload, schema, &|field| self.payload_shape(trait_name, field)) {
                 *payload = canonical;
             }
         }
@@ -249,10 +257,7 @@ impl RuntimeKernel {
                     else {
                         continue;
                     };
-                    let canonical = self.with_payload_types(trait_name, |resolve, entity_row| {
-                        crate::payload_validation::canonical_event_payload(payload, schema, resolve, entity_row)
-                    });
-                    if let Some(canonical) = canonical {
+                    if let Some(canonical) = crate::payload_validation::canonical_with_shapes(payload, schema, &|field| self.payload_shape(trait_name, field)) {
                         *payload = canonical;
                     }
                 }
@@ -877,6 +882,37 @@ mod step_site_tests {
 
     fn site_of(turn: &crate::kernel::Turn<'_>) -> (Option<(String, bool)>, Option<String>) {
         (turn.scratch().step_site.read().clone(), turn.scratch().step_frame.read().clone())
+    }
+
+    // P-086 R5: an event's declared payload field is shaped once per registered program, not on every check.
+    #[test]
+    fn a_declared_payload_fields_shape_is_built_once_per_program() {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+        let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({
+            "name": "App", "typeContractVersion": 1, "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Card", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Board", "linkedEntity": "Card", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "events": [{ "key": "MOVE", "name": "Move", "payloadSchema": [{ "name": "x", "type": "number", "required": true }, { "name": "label", "type": "string" }] }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "MOVE" }] } }] }] }))
+        .unwrap();
+        kernel.register_schema(schema).unwrap();
+        let turn = kernel.program_turn();
+        let program = turn.program();
+        let copied = program.trait_definitions["Board"].state_machine.events.as_ref().unwrap()[0].payload_schema.as_ref().unwrap()[0].clone();
+        drop(program);
+        let payload = orbital_core_base::json_value::from_json_value(&serde_json::json!({ "x": 1, "label": "a" })).unwrap();
+        assert_eq!(turn.payload_rejection([("Board", "MOVE")], &payload), None);
+        let first = turn.payload_shape("Board", &turn.program().trait_definitions["Board"].state_machine.events.as_ref().unwrap()[0].payload_schema.as_ref().unwrap()[0]).unwrap();
+        assert_eq!(turn.payload_rejection([("Board", "MOVE")], &payload), None);
+        let again = turn.payload_shape("Board", &turn.program().trait_definitions["Board"].state_machine.events.as_ref().unwrap()[0].payload_schema.as_ref().unwrap()[0]).unwrap();
+        assert!(Arc::ptr_eq(&first, &again), "the field's shape was built again");
+        let wrong = orbital_core_base::json_value::from_json_value(&serde_json::json!({ "x": "one" })).unwrap();
+        assert!(turn.payload_rejection([("Board", "MOVE")], &wrong).is_some(), "control: a cached shape still refuses a wrong payload");
+        let copy = turn.payload_shape("Board", &copied).unwrap();
+        assert!(!Arc::ptr_eq(&first, &copy), "control: a field held elsewhere is shaped for itself");
+        assert_eq!(copy.ty, first.ty);
     }
 
     #[test]
