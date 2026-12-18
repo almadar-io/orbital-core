@@ -40,14 +40,41 @@ where
     D: Deserializer<'de>,
 {
     let interval = Option::<StringOrNumber>::deserialize(d)?;
-    if let Some(StringOrNumber::Number(n)) = &interval {
-        if !n.is_finite() || *n <= 0.0 || *n > u64::MAX as f64 {
-            return Err(D::Error::custom(format!(
-                "a numeric tick interval is a positive number of milliseconds, found {n}"
-            )));
-        }
+    match &interval {
+        Some(StringOrNumber::Number(n)) if !n.is_finite() || *n <= 0.0 || *n > u64::MAX as f64 => Err(D::Error::custom(
+            format!("a numeric tick interval is a positive number of milliseconds, found {n}"),
+        )),
+        Some(StringOrNumber::String(s)) => check_tick_interval_text(s).map(|()| interval.clone()).map_err(D::Error::custom),
+        _ => Ok(interval),
     }
-    Ok(interval)
+}
+
+/// The one check of a tick's text interval, for the `.orb` parse and the `.lolo` parser: `"frame"` (every pass), a
+/// positive duration `<digits>[ms|s|m|h]`, or a cron expression.
+pub fn check_tick_interval_text(text: &str) -> Result<(), String> {
+    match duration_text_ms(text) {
+        Some(0) => Err(format!("a tick interval is a positive duration, found \"{text}\"")),
+        Some(_) => Ok(()),
+        None if text == "frame" || crate::cron::parse_cron(text).is_ok() => Ok(()),
+        None => Err(format!(
+            "a tick interval is \"frame\", a duration such as \"5s\", or a cron expression, found \"{text}\""
+        )),
+    }
+}
+
+/// A duration text `<digits>[ms|s|m|h]` as milliseconds (a bare digit string is milliseconds); `None` for any other text.
+fn duration_text_ms(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let split = text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len());
+    let (digits, unit) = text.split_at(split);
+    let value: u64 = digits.parse().ok()?;
+    match unit {
+        "ms" | "" => Some(value),
+        "s" => Some(value * 1000),
+        "m" => Some(value * 60 * 1000),
+        "h" => Some(value * 60 * 60 * 1000),
+        _ => None,
+    }
 }
 
 // =============================================================================
@@ -357,19 +384,7 @@ impl TickDefinition {
     pub fn duration_ms(&self) -> Option<u64> {
         match self.interval.as_ref()? {
             StringOrNumber::Number(n) => Some(n.max(0.0) as u64),
-            StringOrNumber::String(s) => {
-                let s = s.trim();
-                let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
-                let (digits, unit) = s.split_at(split);
-                let value: u64 = digits.parse().ok()?;
-                match unit {
-                    "ms" | "" => Some(value),
-                    "s" => Some(value * 1000),
-                    "m" => Some(value * 60 * 1000),
-                    "h" => Some(value * 60 * 60 * 1000),
-                    _ => None,
-                }
-            }
+            StringOrNumber::String(s) => duration_text_ms(s),
         }
     }
 
@@ -379,17 +394,13 @@ impl TickDefinition {
         self.at.is_some() || self.after_entry_ms.is_some()
     }
 
-    /// Resolve this tick's interval to milliseconds. `None` = per-frame
-    /// (`"frame"`/`"every-frame"`), fired on every client frame. A string that is
-    /// neither a duration nor a frame keyword (a cron expression is scheduled by
-    /// its caller before this is asked) falls back to 1000ms. Shared by
-    /// the runtime kernel's tick path and the client tick scheduler.
+    /// Resolve this tick's interval to milliseconds. `None` = `"frame"`, fired on every pass. A text interval is
+    /// checked at the parse (`check_tick_interval_text`), and a cron expression is scheduled by its caller before
+    /// this is asked. A tick with no interval runs every 1000ms (G-ORBITAL-CORE-398). Shared by the runtime kernel's
+    /// tick path and the client tick scheduler.
     pub fn interval_ms(&self) -> Option<u64> {
-        if let Some(StringOrNumber::String(s)) = &self.interval {
-            let s = s.trim();
-            if s.eq_ignore_ascii_case("frame") || s.eq_ignore_ascii_case("every-frame") {
-                return None;
-            }
+        if matches!(&self.interval, Some(StringOrNumber::String(s)) if s == "frame") {
+            return None;
         }
         Some(self.duration_ms().unwrap_or(1000))
     }

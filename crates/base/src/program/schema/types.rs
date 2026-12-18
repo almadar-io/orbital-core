@@ -409,7 +409,7 @@ pub use services::{
 };
 pub use state_machine::{
     EventDefinition, InboundDeclaration, InboundVerification, StateDefinition, StateMachine,
-    StringOrArray, StringOrNumber, TickDefinition, TransitionDefinition,
+    StringOrArray, StringOrNumber, TickDefinition, TransitionDefinition, check_tick_interval_text,
 };
 pub use theme::{
     css_time_ms, ColorTokens, DensityTokens, DiagramFillStyle, DiagramLabelCase, DiagramLabelFont,

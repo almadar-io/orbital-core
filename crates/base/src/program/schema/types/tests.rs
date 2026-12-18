@@ -263,6 +263,21 @@ fn control_declarations_without_propositions_serialize_no_proposition_keys() {
 }
 
 #[test]
+fn a_text_tick_interval_that_is_not_frame_a_duration_or_cron_is_refused_naming_it() {
+    let parse = |interval: &str| {
+        from_json_value::<TickDefinition>(&serde_json::json!({ "name": "t", "interval": interval, "effects": [["log", "t"]] }))
+    };
+    for bad in ["every-frame", "FRAME", "every 5", "1d", "5 s", "0s", ""] {
+        let refused = parse(bad).expect_err(bad).to_string();
+        assert!(refused.contains(&format!("\"{bad}\"")), "{bad:?}: {refused}");
+    }
+    for good in ["frame", "5s", "40ms", "40", "2m", "1h", "0 9 * * *", "*/5 * * * *"] {
+        assert!(parse(good).is_ok(), "{good:?}");
+    }
+    assert_eq!(super::check_tick_interval_text("frame"), Ok(()));
+}
+
+#[test]
 fn a_tick_interval_is_a_duration_only_when_it_is_a_number_or_digits_with_a_known_unit() {
     let tick = |interval: StringOrNumber| TickDefinition {
         interval: Some(interval),
@@ -283,7 +298,6 @@ fn a_tick_interval_is_a_duration_only_when_it_is_a_number_or_digits_with_a_known
         assert_eq!(text(not).duration_ms(), None, "{not:?}");
     }
     assert_eq!(text("frame").interval_ms(), None);
-    assert_eq!(text("every-frame").interval_ms(), None);
     assert_eq!(
         text("0 9 * * *").interval_ms(),
         Some(1000),
