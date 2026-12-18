@@ -624,6 +624,34 @@ fn post_start(
     turn.post_answered(dispatch, answer)
 }
 
+/// What a step fires: a dispatched event, or a trait's tick as the tick driver runs it.
+#[derive(Clone, Copy)]
+pub enum StepFire<'a> {
+    Event(&'a str),
+    Tick(&'a str),
+}
+
+/// The step's firing posted as its process's message: an event as [`post_start`] posts it, a tick over the trait's rows as
+/// the tick driver's [`RuntimeKernel`] entry runs it.
+fn post_fire(
+    turn: &crate::kernel::Turn<'_>,
+    session: Option<&str>,
+    trait_name: &str,
+    fire: StepFire<'_>,
+    payload: Value,
+    answer: &dyn Fn(&IoRequest) -> IoAnswer,
+) -> Result<DispatchOutcomes, crate::resumable::DispatchError> {
+    match fire {
+        StepFire::Event(event) => post_start(turn, session, trait_name, None, event, payload, answer),
+        StepFire::Tick(tick) => {
+            let (start_trait, start_tick) = (trait_name.to_string(), tick.to_string());
+            let start: crate::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch_tick(&start_trait, None, &start_tick));
+            let dispatch = crate::kernel::viewer_dispatch::ViewerDispatch::new(session.map(str::to_string), None, start).naming(trait_name, &orbital_core_base::bus_event::tick_event_key(tick));
+            turn.post_answered(dispatch, answer)
+        }
+    }
+}
+
 /// The dispatch of a replay with no live host: asks answered by [`step_answer`], then each scripted deferring answer and
 /// each scripted client host answer delivered as its completion, in the order the asks were made, until none is left.
 pub fn replay_dispatch(
@@ -631,7 +659,7 @@ pub fn replay_dispatch(
     credentials: &StepCredentials,
     answers: &StepAnswers,
     trait_name: &str,
-    event: &str,
+    fire: StepFire<'_>,
     payload: Value,
     session: Option<&str>,
 ) -> Result<DispatchOutcomes, String> {
@@ -640,7 +668,7 @@ pub fn replay_dispatch(
         None => kernel.program_turn(),
     };
     let answer = |request: &IoRequest| step_answer(kernel, credentials, answers, request);
-    let dispatched = post_start(&turn, session, trait_name, None, event, payload, &answer).map_err(|e| e.to_string())?;
+    let dispatched = post_fire(&turn, session, trait_name, fire, payload, &answer).map_err(|e| e.to_string())?;
     let mut completions = Vec::new();
     let mut asks = host_asks(&dispatched);
     loop {
@@ -824,7 +852,7 @@ fn play_step(
     step: &serde_json::Value,
     live: bool,
     keep_states: bool,
-    dispatch: &mut dyn FnMut(&str, &str, Value, Option<f64>, Option<&str>) -> Result<DispatchOutcomes, String>,
+    dispatch: &mut dyn FnMut(&str, StepFire<'_>, Value, Option<f64>, Option<&str>) -> Result<DispatchOutcomes, String>,
     partial: &mut Vec<StepOutcome>,
 ) -> Result<StepResult, String> {
     let field = |key: &str| {
@@ -832,7 +860,25 @@ fn play_step(
             .as_str()
             .ok_or_else(|| format!("step {i}: `{key}` must be a string"))
     };
-    let (trait_name, event) = (field("trait")?, field("event")?);
+    let trait_name = field("trait")?;
+    let tick_key;
+    let (fire, event) = match (&step["event"], &step["tick"]) {
+        (serde_json::Value::Null, serde_json::Value::Null) => return Err(format!("step {i}: a step names an `event` or a `tick`, and this one names neither")),
+        (serde_json::Value::Null, _) => {
+            let tick = field("tick")?;
+            let declared = trait_defs.get(trait_name).is_some_and(|def| def.ticks.iter().flatten().any(|t| t.name.as_str() == tick));
+            if !declared {
+                return Err(format!("step {i}: the trait \"{trait_name}\" declares no tick \"{tick}\""));
+            }
+            tick_key = orbital_core_base::bus_event::tick_event_key(tick);
+            (StepFire::Tick(tick), tick_key.as_str())
+        }
+        (_, serde_json::Value::Null) => {
+            let event = field("event")?;
+            (StepFire::Event(event), event)
+        }
+        _ => return Err(format!("step {i}: a step names an `event` or a `tick`, not both")),
+    };
     if !known.contains_key(trait_name) && kernel.lazy_trait_mode(trait_name).is_none() {
         return Err(format!(
             "step {i}: the program has no trait \"{trait_name}\""
@@ -938,7 +984,7 @@ fn play_step(
     let refused = as_client.then(|| kernel.client_refusal(trait_name, event)).flatten().map(client_refusal_text);
     let outcomes = match refused {
         Some(refusal) => Err(refusal),
-        None => dispatch(trait_name, event, payload, settle_ms, step["session"].as_str()),
+        None => dispatch(trait_name, fire, payload, settle_ms, step["session"].as_str()),
     };
     let unused = answers.unused();
     answers.hold(ScriptedAnswers::default());
@@ -1064,7 +1110,7 @@ pub fn play_steps(
     live: bool,
     keep_states: bool,
     record_entity_after: bool,
-    dispatch: &mut dyn FnMut(&str, &str, Value, Option<f64>, Option<&str>) -> Result<DispatchOutcomes, String>,
+    dispatch: &mut dyn FnMut(&str, StepFire<'_>, Value, Option<f64>, Option<&str>) -> Result<DispatchOutcomes, String>,
 ) -> Result<StepReport, StepRefusal> {
     kernel.set_record_entity_after(record_entity_after);
     let known = kernel.program_turn().trait_snapshot(None);
@@ -1775,7 +1821,7 @@ mod tests {
             refusal(serde_json::json!({ "trait": "Nope", "event": "KEY" })).contains("\"Nope\"")
         );
         assert!(
-            refusal(serde_json::json!({ "trait": "Modes" })).contains("`event` must be a string")
+            refusal(serde_json::json!({ "trait": "Modes" })).contains("names neither")
         );
         assert!(
             refusal(serde_json::json!({ "trait": "Modes", "event": "KEY", "entity": 3 }))
@@ -1889,6 +1935,34 @@ mod tests {
         };
         assert!(!recorded(false), "a live run records no entity_after snapshot");
         assert!(recorded(true), "control: a verifier's run records it");
+    }
+
+    const TICKED: &str = r#"{"name":"TickApp","typeContractVersion":1,"orbitals":[{"name":"Beat","entity":{"name":"Counter","persistence":"runtime","fields":[{"name":"id","type":"string"},{"name":"n","type":"number","default":0}]},"pages":[],"traits":[{"name":"Beater","linkedEntity":"Counter","stateMachine":{"states":[{"name":"on","isInitial":true},{"name":"off"}],"transitions":[{"from":"on","to":"off","event":"STOP"}]},"ticks":[{"name":"bump","interval":1000,"appliesTo":["on"],"effects":[["set","@entity.n",["+","@entity.n",1]]]}]}]}]}"#;
+
+    #[test]
+    fn a_tick_step_runs_the_trait_tick_as_the_driver_does() {
+        let report = play_on(TICKED, serde_json::json!([{"trait":"Beater","tick":"bump"}])).expect("the tick step plays");
+        assert_eq!(report["steps"][0]["outcomes"][0]["trait"], "Beater");
+        assert_eq!(report["steps"][0]["outcomes"][0]["executed"], true);
+        assert_eq!(report["steps"][0]["entityAfter"]["n"], 1);
+    }
+
+    #[test]
+    fn control_a_tick_whose_applies_to_excludes_the_state_does_nothing() {
+        let report = play_on(TICKED, serde_json::json!([{"trait":"Beater","from":"off","tick":"bump"}])).expect("the tick step plays");
+        let outcomes = report["steps"][0]["outcomes"].as_array().cloned().unwrap_or_default();
+        assert!(outcomes.iter().all(|o| o["executed"] == false), "{outcomes:?}");
+        assert_eq!(report["steps"][0]["entityAfter"]["n"], 0);
+    }
+
+    #[test]
+    fn a_step_naming_both_event_and_tick_or_an_unknown_tick_is_refused() {
+        let both = play_on(TICKED, serde_json::json!([{"trait":"Beater","event":"STOP","tick":"bump"}])).unwrap_err();
+        assert!(both.contains("an `event` or a `tick`, not both"), "{both}");
+        let neither = play_on(TICKED, serde_json::json!([{"trait":"Beater"}])).unwrap_err();
+        assert!(neither.contains("neither"), "{neither}");
+        let unknown = play_on(TICKED, serde_json::json!([{"trait":"Beater","tick":"nope"}]));
+        assert!(unknown.is_err_and(|e| e.contains("declares no tick \"nope\"")), "an unknown tick is refused");
     }
 
     #[test]
