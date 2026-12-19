@@ -568,6 +568,45 @@ impl StepKernel {
         }
     }
 
+    /// A `mount` command of `kernel/submit`: records the page `route` resolves to as the guest's session page, in the
+    /// named `session` or the guest's program session, as a route mount does, with no deliveries (the .lolo kernel steps the seeds).
+    fn mounting(&self, guest: &Value, body: &Value) -> Result<Box<dyn FnOnce() -> Result<Value, String> + Send>, String> {
+        let op = "kernel/submit: mount";
+        let need = OsRequirement::Kernel { kind: KernelKind::Step, operator: None };
+        if !(self.enabled() && self.position(|position| self.grants().allows(position.orbital.as_deref(), &need))) {
+            return Err(format!("{op}: denied: no `kernel: {{ \"guest\": [step] }}` grant covers it"));
+        }
+        let Value::String(handle) = guest else {
+            return Err(format!("{op}: guest must be the handle program/open answered"));
+        };
+        if handle.as_str() == "self" {
+            return Err(format!("{op}: invalid: a kernel's own page is its host's; name an opened guest"));
+        }
+        let route = match body.get("route") {
+            Some(Value::String(route)) => route.to_string(),
+            _ => return Err(format!("{op}: takes {{ route: <the route text>, session?: <client session> }}")),
+        };
+        let session = match body.get("session") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(name)) if !name.is_empty() => Some(name.to_string()),
+            Some(_) => return Err(format!("{op}: `session` names a client session, as non-empty text")),
+        };
+        let opened = self
+            .guests
+            .upgrade()
+            .and_then(|open| open.read().get(handle.as_str()).cloned())
+            .ok_or_else(|| format!("{op}: no open guest '{}' (it was never opened or is closed)", handle.as_str()))?;
+        let kernel = Arc::clone(&opened.kernel);
+        Ok(Box::new(move || {
+            let turn = match session.as_deref() {
+                Some(name) => kernel.host_turn(Some(name)),
+                None => kernel.program_turn(),
+            };
+            turn.record_route_page(&route).map_err(|error| format!("{op}: {error}"))?;
+            Ok(Value::object(ValueMap::default()))
+        }))
+    }
+
     fn prepared(&self, guest: &Value, request: &Value, committing: bool) -> Result<PreparedStep, String> {
         self.prepared_as(guest, request, committing, false)
     }
@@ -2188,7 +2227,8 @@ impl crate::kernel::Turn<'_> {
                     }).map_err(|error| format!("{}: {}", if front { "kernel/queue-front" } else { "kernel/queue-back" }, error.message)))
                 }
                 "snapshot" | "restore" | "drop-snapshot" => SubmitItem::Seal(self.step_kernel().sealing(name, guest, body)),
-                other => return Err(invalid(&format!("`{other}` is not a command; commit, snapshot, restore, drop-snapshot, queue-front and queue-back are"))),
+                "mount" => SubmitItem::Seal(self.step_kernel().mounting(guest, body)),
+                other => return Err(invalid(&format!("`{other}` is not a command; commit, mount, snapshot, restore, drop-snapshot, queue-front and queue-back are"))),
             });
         }
         let total = rest.len();

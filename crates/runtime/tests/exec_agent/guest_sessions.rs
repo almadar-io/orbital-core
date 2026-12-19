@@ -3935,6 +3935,48 @@ mod kernel_step {
         let got = committed(&kernel, 1);
         assert_eq!(got["before"]["n"], 9.0, "only an entry starts the trait from the top: {got}");
     }
+
+    /// An opener holding the stepped guest opened with `mount: false` (no route mount, so no page recorded), whose `MOUNT`
+    /// runs `kernel/submit` `mount` of `/home` and whose `TREE` reads `program/self mounted` of the guest.
+    fn unmounted_guest_kernel() -> Arc<RuntimeKernel> {
+        let kernel = opener_granted(
+            json!([
+                { "from": "idle", "to": "idle", "event": "GO", "effects": [
+                    ["program/open", "@payload.program", { "mount": false }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+                ] },
+                { "from": "idle", "to": "idle", "event": "MOUNT", "effects": [
+                    ["kernel/submit", "@entity.guest", [{ "mount": { "route": "/home" } }], { "emit": { "success": "ANSWERED", "failure": "REFUSED" } }]
+                ] },
+                { "from": "idle", "to": "idle", "event": "TREE", "effects": [
+                    ["program/self", { "mounted": true, "guest": "@entity.guest", "emit": { "success": "TREED", "failure": "TREE_REFUSED" } }]
+                ] },
+                { "from": "idle", "to": "idle", "event": "TREED", "effects": [["set", "@entity.tree", "@payload.value"]] },
+                { "from": "idle", "to": "idle", "event": "TREE_REFUSED", "effects": [["set", "@entity.tree_refused", "@payload"]] }
+            ]),
+            step_grant(),
+        );
+        let program: Value = from_json_value(&json!({ "program": stepped_guest() })).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
+        assert!(entity(&kernel)["guest"].is_string(), "the guest opened: {}", entity(&kernel));
+        kernel
+    }
+
+    #[test]
+    fn kernel_submit_mount_records_the_route_page_for_program_self_mounted() {
+        let kernel = unmounted_guest_kernel();
+        let minted = run(&kernel, "MOUNT");
+        assert!(minted["refused"].is_null(), "{minted}");
+        let after = run(&kernel, "TREE");
+        assert!(after["tree_refused"].is_null(), "{after}");
+        assert_eq!(after["tree"]["page"], "HomePage", "{after}");
+    }
+
+    #[test]
+    fn control_without_a_mount_program_self_mounted_still_fails() {
+        let kernel = unmounted_guest_kernel();
+        let after = run(&kernel, "TREE");
+        assert!(after["tree_refused"].to_string().contains("opened no page"), "{after}");
+    }
 }
 
 // program/tick { guest } (owner ruling 2026-11-20): one tick pass of a guest with no host of its own, on the asking
