@@ -28,6 +28,7 @@ pub mod lower;
 pub mod proof;
 pub mod state_machine;
 pub mod type_infer;
+pub mod type_scope;
 #[cfg(test)]
 #[path = "tests/type_compat_tests.rs"]
 pub mod type_compat_tests;
