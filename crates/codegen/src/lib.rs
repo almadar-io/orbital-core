@@ -2055,7 +2055,18 @@ impl FnGen<'_, '_, '_> {
                 let loaded = self.body.load(address, 0, of)?;
                 self.body.assign(&element, &loaded);
                 self.body.i(Instruction::End);
-                Ok(Loc::O(present, Box::new(element)))
+                match element {
+                    Loc::O(inner_present, inner) => {
+                        let both = self.body.local(ValType::I32);
+                        self.body
+                            .i(Instruction::LocalGet(present))
+                            .i(Instruction::LocalGet(inner_present))
+                            .i(Instruction::I32And)
+                            .i(Instruction::LocalSet(both));
+                        Ok(Loc::O(both, inner))
+                    }
+                    element => Ok(Loc::O(present, Box::new(element))),
+                }
             }
             "array/range" => {
                 let (start, end) = (self.number(args[0].value)?, self.number(args[1].value)?);

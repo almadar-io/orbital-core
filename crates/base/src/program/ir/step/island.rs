@@ -6,6 +6,7 @@
 use std::prelude::v1::*;
 
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 use crate::language::registry::{get_operator, OperatorTypeRef, OperatorTypeRefKind};
 use crate::value::{value_map_with_capacity, Value};
@@ -183,12 +184,60 @@ fn write(memory: &mut Vec<u8>, origin: u32, at: u32, value: &Value, machine: &Ma
     Some(())
 }
 
-fn word(memory: &[u8], at: u32) -> Option<[u8; 8]> {
-    memory.get(at as usize..at as usize + 8)?.try_into().ok()
+/// Island memory a decoder reads from: a range at a time, so a host whose memory lives elsewhere copies only what is asked.
+pub trait IslandMemory {
+    fn read(&self, at: u32, len: u32) -> Option<Cow<'_, [u8]>>;
+}
+
+impl IslandMemory for [u8] {
+    fn read(&self, at: u32, len: u32) -> Option<Cow<'_, [u8]>> {
+        let start = at as usize;
+        self.get(start..start.checked_add(len as usize)?).map(Cow::Borrowed)
+    }
+}
+
+impl IslandMemory for Vec<u8> {
+    fn read(&self, at: u32, len: u32) -> Option<Cow<'_, [u8]>> {
+        self.as_slice().read(at, len)
+    }
+}
+
+struct Outer<'a, M: IslandMemory + ?Sized>(&'a M);
+
+impl<M: IslandMemory + ?Sized> IslandMemory for Outer<'_, M> {
+    fn read(&self, at: u32, len: u32) -> Option<Cow<'_, [u8]>> {
+        self.0.read(at, len)
+    }
+}
+
+struct Block<'a> {
+    base: u32,
+    bytes: &'a [u8],
+    outer: &'a dyn IslandMemory,
+}
+
+impl IslandMemory for Block<'_> {
+    fn read(&self, at: u32, len: u32) -> Option<Cow<'_, [u8]>> {
+        if at >= self.base {
+            let from = (at - self.base) as usize;
+            if let Some(bytes) = self.bytes.get(from..from.checked_add(len as usize)?) {
+                return Some(Cow::Borrowed(bytes));
+            }
+        }
+        self.outer.read(at, len)
+    }
+}
+
+fn word(memory: &dyn IslandMemory, at: u32) -> Option<[u8; 8]> {
+    memory.read(at, 8)?.as_ref().try_into().ok()
 }
 
 /// The value an island left at `at` in its memory.
-pub fn decode(memory: &[u8], at: u32, machine: &Machine) -> Option<Value> {
+pub fn decode(memory: &(impl IslandMemory + ?Sized), at: u32, machine: &Machine) -> Option<Value> {
+    decode_in(&Outer(memory), at, machine)
+}
+
+fn decode_in(memory: &dyn IslandMemory, at: u32, machine: &Machine) -> Option<Value> {
     Some(match machine {
         Machine::Float => Value::Number(f64::from_le_bytes(word(memory, at)?)),
         Machine::Num => match u64::from_le_bytes(word(memory, at)?) {
@@ -201,7 +250,7 @@ pub fn decode(memory: &[u8], at: u32, machine: &Machine) -> Option<Value> {
             let mut map = value_map_with_capacity(fields.len());
             let mut field_at = at;
             for (name, field) in fields {
-                map.insert(name.as_str().into(), decode(memory, field_at, field)?);
+                map.insert(name.as_str().into(), decode_in(memory, field_at, field)?);
                 field_at += field.size();
             }
             Value::object(map)
@@ -210,21 +259,27 @@ pub fn decode(memory: &[u8], at: u32, machine: &Machine) -> Option<Value> {
             let pair = word(memory, at)?;
             let start = u32::from_le_bytes(pair[..4].try_into().ok()?);
             let length = u32::from_le_bytes(pair[4..].try_into().ok()?);
+            if length == 0 {
+                return Some(Value::array(Vec::new()));
+            }
+            let size = of.size();
+            let bytes = memory.read(start, length.checked_mul(size)?)?;
+            let block = Block { base: start, bytes: &bytes, outer: memory };
             let items = (0..length)
-                .map(|i| decode(memory, start + i * of.size(), of))
+                .map(|i| decode_in(&block, start + i * size, of))
                 .collect::<Option<Vec<_>>>()?;
             Value::array(items)
         }
         Machine::Optional { inner } => match u64::from_le_bytes(word(memory, at)?) {
             0 => Value::Null,
-            _ => decode(memory, at + 8, inner)?,
+            _ => decode_in(memory, at + 8, inner)?,
         },
         Machine::Text => {
             let pair = word(memory, at)?;
-            let start = u32::from_le_bytes(pair[..4].try_into().ok()?) as usize;
-            let length = u32::from_le_bytes(pair[4..].try_into().ok()?) as usize;
-            let bytes = memory.get(start..start.checked_add(length)?)?;
-            Value::string(core::str::from_utf8(bytes).ok()?)
+            let start = u32::from_le_bytes(pair[..4].try_into().ok()?);
+            let length = u32::from_le_bytes(pair[4..].try_into().ok()?);
+            let bytes = memory.read(start, length)?;
+            Value::string(core::str::from_utf8(&bytes).ok()?)
         }
     })
 }
@@ -480,6 +535,39 @@ mod tests {
         let mut memory = vec![0u8; origin as usize + bytes.len()];
         memory[origin as usize..].copy_from_slice(&bytes);
         assert_eq!(decode(&memory, origin, &machine), Some(value));
+    }
+
+    #[test]
+    fn decoding_a_long_list_reads_memory_a_constant_number_of_times() {
+        use core::cell::Cell;
+        struct Counting<'a>(&'a [u8], Cell<usize>);
+        impl IslandMemory for Counting<'_> {
+            fn read(&self, at: u32, len: u32) -> Option<Cow<'_, [u8]>> {
+                self.1.set(self.1.get() + 1);
+                self.0.read(at, len)
+            }
+        }
+        let list = Machine::List { of: Box::new(Machine::Num) };
+        let numbers = Value::array((0..1000).map(|n| Value::Number(n as f64)).collect::<Vec<_>>());
+        let memory = encode(&[(&numbers, &list)]).expect("fits");
+        let counting = Counting(&memory, Cell::new(0));
+        assert_eq!(decode(&counting, INPUTS, &list), Some(numbers));
+        assert!(counting.1.get() <= 4, "{} reads", counting.1.get());
+    }
+
+    #[test]
+    fn a_list_of_text_decodes_through_a_range_memory_as_through_the_slice() {
+        struct Ranged<'a>(&'a [u8]);
+        impl IslandMemory for Ranged<'_> {
+            fn read(&self, at: u32, len: u32) -> Option<Cow<'_, [u8]>> {
+                self.0.read(at, len).map(|bytes| Cow::Owned(bytes.into_owned()))
+            }
+        }
+        let list = Machine::List { of: Box::new(Machine::Text) };
+        let words = Value::array(vec![Value::string("a"), Value::string("bcdefghij")]);
+        let memory = encode(&[(&words, &list)]).expect("fits");
+        assert_eq!(decode(&Ranged(&memory), INPUTS, &list), decode(memory.as_slice(), INPUTS, &list));
+        assert_eq!(decode(&Ranged(&memory), INPUTS, &list), Some(words));
     }
 
     #[test]

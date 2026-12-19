@@ -1,6 +1,6 @@
 use orbital_core_base::ir::step::island::{IslandCall, IslandSpec};
 use orbital_core_base::schema::OrbitalSchema;
-use orbital_core_eval::evaluator::islands::{answer_call, pow, publish_more, IslandRunner, IslandRunnerFactory, TraitCompiler};
+use orbital_core_eval::evaluator::islands::{answer_bytes, call_value, pow, publish_more, IslandRunner, IslandRunnerFactory, TraitCompiler};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -43,7 +43,7 @@ fn compile(compiled: &mut Compiled, specs: &[IslandSpec]) -> Result<(), String> 
             continue;
         }
         let module = Module::new(&compiled.engine, &spec.wasm[..])
-            .map_err(|e| format!("island {}: {e}", spec.key))?;
+            .map_err(|e| format!("island {}: {e:?}", spec.key))?;
         compiled
             .islands
             .insert(spec.key.clone(), (module, spec.calls.clone()));
@@ -128,11 +128,10 @@ impl WasmtimeRunner {
                             .into_func()?
                             .typed::<i32, i32>(&caller)
                             .ok()?;
-                        let snapshot = memory.data(&caller).to_vec();
-                        let (origin, bytes) =
-                            answer_call(&snapshot, call, args as u32, &mut |size| {
-                                alloc.call(&mut caller, size as i32).ok().map(|at| at as u32)
-                            })?;
+                        let value = call_value(memory.data(&caller), call, args as u32)?;
+                        let (origin, bytes) = answer_bytes(&value, call, &mut |size| {
+                            alloc.call(&mut caller, size as i32).ok().map(|at| at as u32)
+                        })?;
                         memory.write(&mut caller, origin as usize, &bytes).ok()?;
                         Some(origin as i32)
                     })();

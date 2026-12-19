@@ -51,14 +51,15 @@ fn an_unknown_id_answers_none() {
 #[test]
 fn a_list_answer_lands_where_the_island_allocates_and_decodes_there() {
     use orbital_core_base::ir::step::island::{call_machines, decode, encode, INPUTS};
-    use orbital_core_eval::evaluator::islands::answer_call;
+    use orbital_core_eval::evaluator::islands::{answer_bytes, call_value};
     let machines = call_machines("str/split").expect("str/split has a call layout");
     let args = [Value::String("a,b,c".into()), Value::String(",".into())];
     let pairs: Vec<_> = args.iter().zip(&machines.args).collect();
     let memory = encode(&pairs).expect("fits");
     let mut asked = None;
     let call = orbital_core_base::ir::step::island::IslandCall { op_id: id("str/split"), args: machines.args.clone(), result: machines.result.clone() };
-    let (origin, bytes) = answer_call(&memory, &call, INPUTS, &mut |size| {
+    let value = call_value(memory.as_slice(), &call, INPUTS).expect("decodes and applies");
+    let (origin, bytes) = answer_bytes(&value, &call, &mut |size| {
         asked = Some(size);
         Some(4096)
     })

@@ -8,7 +8,7 @@ use super::context::BindingContext;
 use orbital_core_base::ir::expr::OirBinding;
 use orbital_core_base::ir::layout::PathStep;
 use orbital_core_base::error::{EvalError, OrbitalError};
-use orbital_core_base::ir::step::island::{decode, encode, encode_at, IslandCall, IslandSpec, Machine, ANSWER};
+use orbital_core_base::ir::step::island::{decode, encode, encode_at, IslandCall, IslandMemory, IslandSpec, Machine, ANSWER};
 use orbital_core_base::language::registry::{operator_by_id, operators};
 use super::operators::{get_operator, CallSite, EvalResult, OperatorKind};
 use orbital_core_base::schema::expression_fingerprint;
@@ -136,20 +136,23 @@ pub fn call_operator(op_id: u32, args: Vec<Value>) -> Option<Result<Value, Orbit
     Some(answer)
 }
 
-/// The host side of `kernel.call` (EXEC-EVAL-14) for the island's `call` entry: decodes the arguments from `memory` at
-/// `args_ptr`, applies, takes
-/// room through the island's `alloc` and answers that address with the result's bytes to copy there.
-pub fn answer_call(memory: &[u8], call: &IslandCall, args_ptr: u32, alloc: &mut dyn FnMut(u32) -> Option<u32>) -> Option<(u32, Vec<u8>)> {
+/// The host side of `kernel.call` (EXEC-EVAL-14), first half: decodes the arguments of `call` from `memory` at
+/// `args_ptr` and applies the operator; the borrow of `memory` ends with the answer.
+pub fn call_value(memory: &(impl IslandMemory + ?Sized), call: &IslandCall, args_ptr: u32) -> Option<Value> {
     let mut at = args_ptr;
     let mut args = Vec::with_capacity(call.args.len());
     for machine in &call.args {
         args.push(decode(memory, at, machine)?);
         at += machine.size();
     }
-    let value = call_operator(call.op_id, args)?.ok()?;
-    let size = encode_at(0, &value, &call.result)?.len();
+    call_operator(call.op_id, args)?.ok()
+}
+
+/// Second half: takes room for `value` through the island's `alloc` and answers that address with the bytes to copy there.
+pub fn answer_bytes(value: &Value, call: &IslandCall, alloc: &mut dyn FnMut(u32) -> Option<u32>) -> Option<(u32, Vec<u8>)> {
+    let size = encode_at(0, value, &call.result)?.len();
     let origin = alloc(u32::try_from(size).ok()?)?;
-    Some((origin, encode_at(origin, &value, &call.result)?))
+    Some((origin, encode_at(origin, value, &call.result)?))
 }
 
 fn reached(stage: usize) {
