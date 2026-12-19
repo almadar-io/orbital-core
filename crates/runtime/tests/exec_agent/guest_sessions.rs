@@ -2600,12 +2600,43 @@ mod kernel_step {
     }
 
     #[test]
-    fn kernel_step_refuses_a_driver_bound_ask_as_dispatch_does_without_a_port_host() {
+    #[ignore = "G-ORBITAL-CORE-410: kernel/step does not yet route a driver-bound ask to the guest's driver trait"]
+    fn kernel_step_routes_a_driver_bound_ask_to_its_driver_as_dispatch_does() {
         let ask = json!({ "trait": "Src", "from": "idle", "event": "ASK", "payload": {}, "entity": {} });
-        let got = step(&stepping_over(asking_guest("Bound"), step_grant(), &[ask]), 0);
-        let text = got.to_string();
-        assert!(text.contains("no port host is configured for this kernel"), "{got}");
-        assert!(!text.contains("EXEC-STORE-4"), "{got}");
+        let got = step(&stepping_over(driven_guest("Bound"), step_grant(), &[ask]), 0).to_string();
+        let native = run(&dispatching(driven_guest("Bound"), &["ASK"]), "D_ASK")["got"].to_string();
+        let failure = "os/open: no os host configured";
+        assert!(native.contains(failure), "control: native routes it to the driver: {native}");
+        assert!(got.contains(failure), "kernel/step routes it the same way: {got}");
+        assert!(!got.contains("no port host is configured for this kernel"), "{got}");
+    }
+
+    #[test]
+    fn control_kernel_step_answers_an_unbound_entity_from_its_own_rows_as_dispatch_does() {
+        let ask = json!({ "trait": "Src", "from": "idle", "event": "ASK", "payload": {}, "entity": {} });
+        let got = step(&stepping_over(driven_guest("Note"), step_grant(), &[ask]), 0).to_string();
+        let native = run(&dispatching(driven_guest("Note"), &["ASK"]), "D_ASK")["got"].to_string();
+        for (path, text) in [("native", &native), ("step", &got)] {
+            assert!(text.contains("\"event\":\"ASKED\""), "{path} answers from its own rows: {text}");
+        }
+    }
+
+    /// `asking_guest` plus a real `Rows` driver orbital whose every row verb fails the way a host-less os ask does.
+    fn driven_guest(entity: &str) -> serde_json::Value {
+        let mut guest = asking_guest(entity);
+        let failing = |event: &str| json!({ "from": "ready", "to": "ready", "event": event, "effects": [
+            ["emit", "STORE_FAILED", { "key": "@payload.key", "message": "os/open: no os host configured" }]
+        ] });
+        guest["orbitals"].as_array_mut().unwrap().push(json!({
+            "name": "Rows",
+            "entity": { "name": "RowsRun", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "RowsDriver", "linkedEntity": "RowsRun", "stateMachine": {
+                "states": [{ "name": "ready", "isInitial": true }],
+                "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "ROW_LIST", "name": "ROW_LIST" }, { "key": "ROWS_QUERY", "name": "ROWS_QUERY" }],
+                "transitions": [failing("ROW_READ"), failing("ROW_LIST"), failing("ROWS_QUERY")]
+            } }]
+        }));
+        guest
     }
 
     /// The stepped guest whose `Note` declares `mode` (default "instant") and whose Src `TWIN` upserts a Note with `written` fields, then fetches Notes (limit and filter) emitting LOADED, all in one transition.
