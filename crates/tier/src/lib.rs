@@ -3,7 +3,7 @@ use orbital_core_eval::evaluator::islands::{answer_call, pow, IslandRunner};
 use std::collections::HashMap;
 use wasmtime::{Caller, Engine, Linker, Module, Store, Val};
 
-/// E5.2 replaces this with the walker's step budget.
+/// A hard safety net only: a non-terminating island is bounded by its `steps_left` global; fuel guards a defect.
 const FUEL_PER_RUN: u64 = 1_000_000_000;
 
 struct Compiled {
@@ -71,7 +71,7 @@ impl WasmtimeRunner {
 }
 
 impl IslandRunner for WasmtimeRunner {
-    fn run(&self, key: &str, input: &[u8]) -> Option<Vec<u8>> {
+    fn run(&self, key: &str, input: &[u8], steps_left: u64) -> Option<(Vec<u8>, u64)> {
         let island = self.islands.get(key)?;
         let mut store = Store::new(&self.engine, ());
         store.set_fuel(FUEL_PER_RUN).ok()?;
@@ -84,6 +84,8 @@ impl IslandRunner for WasmtimeRunner {
             memory.grow(&mut store, pages - have).ok()?;
         }
         memory.write(&mut store, 0, input).ok()?;
+        let steps = instance.get_global(&mut store, "steps_left")?;
+        steps.set(&mut store, Val::I64(steps_left as i64)).ok()?;
         let run = instance.get_typed_func::<i32, i32>(&mut store, "run").ok()?;
         run.call(&mut store, input.len().next_multiple_of(8) as i32)
             .ok()?;
@@ -91,6 +93,10 @@ impl IslandRunner for WasmtimeRunner {
             Val::I32(top) => top as usize,
             _ => return None,
         };
-        Some(memory.data(&store).get(..top)?.to_vec())
+        let after = match steps.get(&mut store) {
+            Val::I64(after) => after as u64,
+            _ => return None,
+        };
+        Some((memory.data(&store).get(..top)?.to_vec(), steps_left.checked_sub(after)?))
     }
 }

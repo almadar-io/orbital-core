@@ -17,7 +17,7 @@ use crate::lower::lower_sexpr;
 
 pub fn step_of(expr: &SExpression) -> Result<StepModule, String> {
     let lowered = lower_sexpr(expr).map_err(|error| format!("lowering: {error}"))?;
-    lower_step(&lowered, &RootLayouts::default(), &table_mode).map_err(|refusal| refusal_name(&refusal))
+    lower_step(&lowered, &RootLayouts::default(), &table_mode, &super::operators::operand_read).map_err(|refusal| refusal_name(&refusal))
 }
 
 pub fn refusal_name(refusal: &StepRefusal) -> String {

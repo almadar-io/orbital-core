@@ -822,6 +822,7 @@ const NUM_CLAMP: u32 = 10;
 const NUM_NEG: u32 = 11;
 const STEPS: u32 = 12;
 const HEAP: u32 = 0;
+const STEPS_LEFT: u32 = 1;
 
 fn mem(offset: u32, align: u32) -> MemArg {
     MemArg {
@@ -928,6 +929,21 @@ impl Body {
     fn assign(&mut self, to: &Loc, from: &Loc) {
         self.push(from);
         self.pop_into(to);
+    }
+
+    /// `steps_left -= n`, trapping once it goes below zero.
+    fn charge(&mut self, n: u32) {
+        if n == 0 {
+            return;
+        }
+        self.i(Instruction::GlobalGet(STEPS_LEFT))
+            .i(Instruction::I64Const(i64::from(n)))
+            .i(Instruction::I64Sub)
+            .i(Instruction::GlobalSet(STEPS_LEFT))
+            .i(Instruction::GlobalGet(STEPS_LEFT))
+            .i(Instruction::I64Const(0))
+            .i(Instruction::I64LtS);
+        self.trap_if();
     }
 
     fn trap_if(&mut self) {
@@ -1217,9 +1233,18 @@ impl<'s, 'm> Gen<'s, 'm> {
             },
             &ConstExpr::i32_const(0),
         );
+        globals.global(
+            GlobalType {
+                val_type: ValType::I64,
+                mutable: true,
+                shared: false,
+            },
+            &ConstExpr::i64_const(i64::MAX),
+        );
         let mut exports = ExportSection::new();
         exports.export("memory", ExportKind::Memory, 0);
         exports.export("heap", ExportKind::Global, HEAP);
+        exports.export("steps_left", ExportKind::Global, STEPS_LEFT);
         exports.export("alloc", ExportKind::Func, gen.types.imports + ALLOC);
         exports.export("run", ExportKind::Func, gen.types.imports + bodies.len() as u32 - 1);
         let mut module = Module::new();
@@ -1300,6 +1325,16 @@ impl<'s, 'm> Gen<'s, 'm> {
 
 /// Copies a literal string into the heap at run time, so it sits clear of the inputs the host writes and of the heap
 /// the island grows; answers where it is held.
+fn entries(block: &orbital_core_base::ir::step::Block) -> u32 {
+    block.steps
+}
+
+/// The steps each block charges on entry, function by function, in block order.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn block_charges(module: &StepModule) -> Vec<u32> {
+    module.functions.iter().flat_map(|function| function.blocks.iter().map(entries)).collect()
+}
+
 fn literal(body: &mut Body, alloc: u32, text: &str) -> Loc {
     let (ptr, len) = (body.local(ValType::I32), body.local(ValType::I32));
     body.i(Instruction::I32Const(text.len() as i32))
@@ -1404,6 +1439,7 @@ impl FnGen<'_, '_, '_> {
                 self.values.insert(id.0, loc);
             }
         }
+        self.body.charge(entries(current));
         for inst in &current.insts {
             let loc = self.inst(inst.result, &inst.op)?;
             self.values.insert(inst.result.0, loc);
@@ -2038,7 +2074,9 @@ impl FnGen<'_, '_, '_> {
                     .i(Instruction::LocalGet(end))
                     .i(Instruction::F64Lt)
                     .i(Instruction::I32Eqz)
-                    .i(Instruction::BrIf(1))
+                    .i(Instruction::BrIf(1));
+                self.body.charge(1);
+                self.body
                     .i(Instruction::I32Const(16))
                     .i(Instruction::Call(self.gen.types.imports + ALLOC))
                     .i(Instruction::LocalSet(slot));
@@ -2783,10 +2821,22 @@ mod tests {
                     terminator: Terminator::Return {
                         value: Arg::of(ValueId(last)),
                     },
+                    steps: last + 1,
                 }],
                 types: Default::default(),
             }],
         }
+    }
+
+    #[test]
+    fn a_blocks_charge_is_its_entry_count_and_steps_left_is_exported() {
+        let module = module(vec![
+            (Op::Number { value: 1.0 }, Repr::Number),
+            (Op::Number { value: 2.0 }, Repr::Number),
+        ]);
+        assert_eq!(block_charges(&module), vec![2]);
+        let wasm = compile_island(&module, &|_| None).expect("compiles").wasm;
+        assert!(has(&wasm, "steps_left"));
     }
 
     fn has(wasm: &[u8], name: &str) -> bool {

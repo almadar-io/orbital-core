@@ -105,11 +105,24 @@ pub enum Terminator {
     Return { value: Arg },
 }
 
+/// How the walker reads an operator's operand, which decides the step it charges for it (EXEC-EVAL-13): evaluated
+/// (one step per node), a binding read in place (an `@` operand charges none), or never evaluated (a type name).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperandRead {
+    Evaluated,
+    InPlace,
+    Unevaluated,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Block {
     pub params: Vec<(ValueId, Repr)>,
     pub insts: Vec<Inst>,
     pub terminator: Terminator,
+    /// The steps the walker charges for the nodes it enters while this block runs (EXEC-EVAL-13, EXEC-EVAL-14): one
+    /// per `eval_expr`; a literal lambda operand, a binding (`@...`) operand its operator reads in place, and a node inside a literal list charge none.
+    #[serde(default)]
+    pub steps: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

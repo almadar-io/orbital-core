@@ -32,6 +32,11 @@ pub trait Operator {
         OperatorEvaluation::Form
     }
 
+    /// How the operator reads operand `operand`, which decides the step charged for it (EXEC-EVAL-13).
+    fn operand_read(&self, _operand: usize) -> orbital_core_base::ir::step::OperandRead {
+        orbital_core_base::ir::step::OperandRead::Evaluated
+    }
+
     /// The operator on operands already evaluated: the entry compiled code calls. `site` answers what only the call
     /// site knows. `None` for an operator that evaluates its own operands.
     fn apply_values(&self, _args: &mut [Value], _site: &dyn CallSite, _ctx: &BindingContext) -> Option<EvalResult> {
@@ -60,6 +65,10 @@ impl<T: StrictOperator> Operator for T {
 
     fn evaluation(&self) -> OperatorEvaluation {
         OperatorEvaluation::Strict
+    }
+
+    fn operand_read(&self, _operand: usize) -> orbital_core_base::ir::step::OperandRead {
+        orbital_core_base::ir::step::OperandRead::InPlace
     }
 
     fn apply_values(&self, args: &mut [Value], _site: &dyn CallSite, ctx: &BindingContext) -> Option<EvalResult> {
@@ -115,6 +124,11 @@ macro_rules! owning_operator {
 
 const INLINE_OPERANDS: usize = 4;
 
+/// How `operator` reads operand `operand`, the one source the step lowering asks (EXEC-EVAL-13, EXEC-EVAL-14).
+pub fn operand_read(operator: &str, operand: usize) -> orbital_core_base::ir::step::OperandRead {
+    get_operator(operator).map_or(orbital_core_base::ir::step::OperandRead::Evaluated, |kind| kind.operand_read(operand))
+}
+
 /// The operands of a strict operator, in order: a plain binding is read where it is bound (as [`with_operand`] reads
 /// it) unless a trace is recording, every other operand is evaluated by [`eval_expr`].
 fn apply_strict<O: StrictOperator + ?Sized>(operator: &O, args: &[SExpression], ctx: &BindingContext) -> EvalResult {
@@ -135,7 +149,7 @@ fn apply_strict<O: StrictOperator + ?Sized>(operator: &O, args: &[SExpression], 
         for (i, expr) in args.iter().enumerate() {
             held[i] = bound(expr);
             if held[i].is_none() {
-                owned[i] = eval_expr(expr, ctx)?;
+                owned[i] = eval_binding_or_expr(expr, ctx)?;
             }
         }
         let mut operands: [&Value; INLINE_OPERANDS] = [&null; INLINE_OPERANDS];
@@ -148,7 +162,7 @@ fn apply_strict<O: StrictOperator + ?Sized>(operator: &O, args: &[SExpression], 
     let mut owned: Vec<Value> = Vec::with_capacity(args.len());
     for expr in args {
         let value = bound(expr);
-        owned.push(if value.is_none() { eval_expr(expr, ctx)? } else { Value::Null });
+        owned.push(if value.is_none() { eval_binding_or_expr(expr, ctx)? } else { Value::Null });
         held.push(value);
     }
     let operands: Vec<&Value> = held.iter().zip(&owned).map(|(bound, value)| bound.as_deref().unwrap_or(value)).collect();
@@ -770,6 +784,32 @@ pub fn eval_expr(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
     eval_node(expr, ctx)
 }
 
+/// Evaluates `expr` without charging a step; a recording trace still enters it through [`eval_expr`].
+pub(crate) fn eval_operand_uncharged(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
+    if super::trace::is_active() {
+        return eval_expr(expr, ctx);
+    }
+    eval_node(expr, ctx)
+}
+
+/// An operand an operator reads in place: a binding (`@...`) charges no step, anything else is entered by [`eval_expr`].
+fn eval_binding_or_expr(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
+    match expr {
+        SExpression::String(s) if s.starts_with('@') => eval_operand_uncharged(expr, ctx),
+        _ => lambda_operand(expr, ctx),
+    }
+}
+
+/// A lambda operand: a literal `["fn", params, body]` charges no step, any other expression is entered by [`eval_expr`].
+pub(crate) fn lambda_operand(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
+    let literal = matches!(expr, SExpression::Array(items) if matches!(items.first(), Some(SExpression::String(head)) if head.as_str() == "fn"));
+    if literal {
+        eval_operand_uncharged(expr, ctx)
+    } else {
+        eval_expr(expr, ctx)
+    }
+}
+
 /// `f` over an operand's value: a plain binding (`@entity.x`, a `let` name) is read where it is bound, so a reader
 /// that needs part of it copies only that part; any other operand, or a binding [`BindingContext::resolve_borrowed`]
 /// cannot read in place, is evaluated as [`eval_expr`] would.
@@ -783,7 +823,7 @@ pub(crate) fn with_operand<R>(
             return f(&value);
         }
     }
-    let value = eval_expr(expr, ctx)?;
+    let value = eval_binding_or_expr(expr, ctx)?;
     f(&value)
 }
 

@@ -10,6 +10,10 @@ use super::*;
 /// non-empty string at rest, so the cast is the identity once that holds.
 pub struct AsOp;
 impl Operator for AsOp {
+    fn operand_read(&self, operand: usize) -> orbital_core_base::ir::step::OperandRead {
+        if operand == 1 { orbital_core_base::ir::step::OperandRead::Unevaluated } else { orbital_core_base::ir::step::OperandRead::Evaluated }
+    }
+
     fn evaluate(&self, args: &[SExpression], ctx: &BindingContext) -> EvalResult {
         require_arity!(args, "as", == 2);
         super::json::shape_operand(&args[1])?;

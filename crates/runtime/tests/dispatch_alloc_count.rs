@@ -1663,6 +1663,8 @@ fn payload_bytes(expr: serde_json::Value, text: &str) -> (usize, Value) {
     let expr: SExpression = from_json_value(&expr).unwrap();
     let mut ctx = BindingContextBuilder::new().build();
     ctx.set_payload(from_json_value(&json!({ "text": text })).unwrap());
+    // Uncounted warm-up: the first evaluation in a process loads the operator table.
+    let _ = orbital_core_eval::evaluator::operators::eval_expr(&from_json_value(&json!(["+", 1, 2])).unwrap(), &ctx);
     alloc_meter::set_metering(true);
     let before = alloc_meter::totals().bytes;
     let out = orbital_core_eval::evaluator::operators::eval_expr(&expr, &ctx).unwrap();

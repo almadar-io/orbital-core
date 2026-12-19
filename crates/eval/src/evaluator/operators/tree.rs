@@ -364,7 +364,7 @@ impl Operator for TreeFoldOp {
         require_arity!(args, "tree/fold", >= 3);
         let (shape, def) = declared(args[2].as_str(), args.get(3).and_then(SExpression::as_str), ctx)?;
         let value = eval_expr(&args[0], ctx)?;
-        let Value::Lambda(lambda) = eval_expr(&args[1], ctx)? else {
+        let Value::Lambda(lambda) = lambda_operand(&args[1], ctx)? else {
             return Err(bad("the step is a (fn (node childResults) …)"));
         };
         let (params, body) = (&lambda.params, &lambda.body);

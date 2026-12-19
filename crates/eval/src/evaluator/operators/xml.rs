@@ -414,6 +414,10 @@ impl StrictOperator for XmlValidOp {
 
 pub struct XmlParseOp;
 impl Operator for XmlParseOp {
+    fn operand_read(&self, operand: usize) -> orbital_core_base::ir::step::OperandRead {
+        if operand == 1 { orbital_core_base::ir::step::OperandRead::Unevaluated } else { orbital_core_base::ir::step::OperandRead::Evaluated }
+    }
+
     fn evaluate(&self, args: &[SExpression], ctx: &BindingContext) -> EvalResult {
         require_arity!(args, "xml/parse", >= 2);
         let paths = match args.get(2) {

@@ -74,6 +74,18 @@ fn unit_names(depth: usize) -> (String, String) {
     NAMES.with(|names| names.borrow().get(depth).cloned().unwrap_or_default())
 }
 
+/// The steps the current unit has left; `u64::MAX` outside a unit.
+#[inline]
+pub fn left() -> u64 {
+    LEFT.with(Cell::get)
+}
+
+/// Sets the steps the current unit has left back to `left`, undoing charges made since `left` was read.
+#[inline]
+pub fn restore(left: u64) {
+    LEFT.with(|held| held.set(left));
+}
+
 /// One evaluated node.
 #[inline]
 pub fn step() -> Result<(), OrbitalError> {

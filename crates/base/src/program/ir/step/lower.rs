@@ -7,7 +7,7 @@ use std::prelude::v1::*;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Arg, Block, BlockId, Inst, Op, SiteOperand, StepFunction, StepModule, Terminator, ValueId};
+use super::{Arg, Block, BlockId, Inst, Op, OperandRead, SiteOperand, StepFunction, StepModule, Terminator, ValueId};
 use crate::ir::expr::{OirBinaryOp, OirBinding, OirBindingRoot, OirExpr, OirUnaryOp};
 use crate::ir::layout::{resolve_path, Repr};
 use crate::ir::types::OirType;
@@ -94,6 +94,7 @@ struct Pending {
     params: Vec<(ValueId, Repr)>,
     insts: Vec<Inst>,
     terminator: Option<Terminator>,
+    steps: u32,
 }
 
 struct Builder {
@@ -113,7 +114,7 @@ impl Builder {
             params: Vec::new(),
             own_params: params.len(),
             captured: Vec::new(),
-            blocks: vec![Pending { params: Vec::new(), insts: Vec::new(), terminator: None }],
+            blocks: vec![Pending { params: Vec::new(), insts: Vec::new(), terminator: None, steps: 0 }],
             current: 0,
             next_value: 0,
             scopes: vec![Vec::new()],
@@ -134,7 +135,7 @@ impl Builder {
     }
 
     fn block(&mut self, params: Vec<(ValueId, Repr)>) -> BlockId {
-        self.blocks.push(Pending { params, insts: Vec::new(), terminator: None });
+        self.blocks.push(Pending { params, insts: Vec::new(), terminator: None, steps: 0 });
         BlockId((self.blocks.len() - 1) as u32)
     }
 
@@ -166,6 +167,7 @@ impl Builder {
                     params: pending.params,
                     insts: pending.insts,
                     terminator: pending.terminator.expect("every block is ended"),
+                    steps: pending.steps,
                 })
                 .collect(),
             types: self.types,
@@ -276,9 +278,30 @@ struct Lowerer<'a> {
     roots: &'a RootLayouts,
     types: &'a dyn StepTypes,
     mode: &'a dyn Fn(&str) -> Option<CallHead>,
+    operand_read: &'a dyn Fn(&str, usize) -> OperandRead,
     stack: Vec<Builder>,
     functions: Vec<Option<StepFunction>>,
     source: u32,
+    /// The next node is read in place by its operator, not entered through `eval_expr`.
+    skip_entry: bool,
+    /// Inside a literal list, whose nodes the walker never enters one by one.
+    quiet: u32,
+}
+
+/// Whether this operand is a plain binding, which an operator may read where it is bound.
+fn plain_operand(expr: &OirExpr) -> bool {
+    matches!(expr, OirExpr::Binding { .. })
+}
+
+/// A list the walker plans as a literal: one entry charges the whole of it.
+fn literal_list_item(expr: &OirExpr) -> bool {
+    match expr {
+        OirExpr::Null | OirExpr::Bool { .. } | OirExpr::Number { .. } => true,
+        OirExpr::String { value } => !value.starts_with('@'),
+        OirExpr::Array { items } => items.iter().all(literal_list_item),
+        OirExpr::Object { fields } => fields.iter().all(|(_, field)| literal_list_item(field)),
+        _ => false,
+    }
 }
 
 type Lowered = Result<ValueId, StepRefusal>;
@@ -398,7 +421,8 @@ impl Lowerer<'_> {
         };
         let Some(lazy) = lazy else {
             let mut args = Vec::with_capacity(operands.len());
-            for operand in operands {
+            for (index, operand) in operands.iter().enumerate() {
+                self.skip_entry = matches!(operand, OirExpr::Lambda { .. }) || self.uncharged(operator, index, operand);
                 args.push(Arg::of(self.expr(operand)?));
             }
             return Ok(self.boxed(Op::Call { operator: operator.to_string(), args }, source));
@@ -415,13 +439,25 @@ impl Lowerer<'_> {
                     let (function, captures) = self.lift(&[], operand)?;
                     SiteOperand::Callable { function, captures }
                 }
-                operand => SiteOperand::Value {
-                    literal: matches!(operand, OirExpr::String { value } if !value.starts_with('@')),
-                    arg: Arg::of(self.expr(operand)?),
-                },
+                operand => {
+                    self.skip_entry = self.uncharged(operator, index, operand);
+                    SiteOperand::Value {
+                        literal: matches!(operand, OirExpr::String { value } if !value.starts_with('@')),
+                        arg: Arg::of(self.expr(operand)?),
+                    }
+                }
             });
         }
         Ok(self.boxed(Op::SiteCall { operator: operator.to_string(), operands: site }, source))
+    }
+
+    /// An operand the walker charges no step for: one it never evaluates, or a binding its operator reads in place.
+    fn uncharged(&self, operator: &str, index: usize, operand: &OirExpr) -> bool {
+        match (self.operand_read)(operator, index) {
+            OperandRead::Unevaluated => true,
+            OperandRead::InPlace => plain_operand(operand),
+            OperandRead::Evaluated => false,
+        }
     }
 
     fn form(&mut self, name: &str, args: &[OirExpr], source: u32) -> Option<Lowered> {
@@ -485,16 +521,34 @@ impl Lowerer<'_> {
     fn node(&mut self, expr: &OirExpr) -> Lowered {
         let source = self.source;
         self.source += 1;
+        if !std::mem::take(&mut self.skip_entry) && self.quiet == 0 {
+            let top = self.top();
+            top.blocks[top.current].steps += 1;
+        }
+        self.lower_node(expr, source)
+    }
+
+    fn lower_node(&mut self, expr: &OirExpr, source: u32) -> Lowered {
         match expr {
             OirExpr::Null => Ok(self.boxed(Op::Null, source)),
             OirExpr::Bool { value } => Ok(self.boxed(Op::Bool { value: *value }, source)),
             OirExpr::Number { value } => Ok(self.boxed(Op::Number { value: *value }, source)),
             OirExpr::String { value } => Ok(self.boxed(Op::Text { value: value.clone() }, source)),
             OirExpr::Array { items } => {
+                let literal = items.iter().all(literal_list_item);
+                self.quiet += u32::from(literal);
                 let mut values = Vec::with_capacity(items.len());
                 for item in items {
-                    values.push(Arg::of(self.expr(item)?));
+                    let lowered = self.expr(item);
+                    match lowered {
+                        Ok(value) => values.push(Arg::of(value)),
+                        Err(refusal) => {
+                            self.quiet -= u32::from(literal);
+                            return Err(refusal);
+                        }
+                    }
                 }
+                self.quiet -= u32::from(literal);
                 Ok(self.boxed(Op::List { items: values }, source))
             }
             OirExpr::Object { fields } => {
@@ -579,8 +633,9 @@ pub fn lower_step(
     expr: &OirExpr,
     roots: &RootLayouts,
     mode: &dyn Fn(&str) -> Option<CallHead>,
+    operand_read: &dyn Fn(&str, usize) -> OperandRead,
 ) -> Result<StepModule, StepRefusal> {
-    lower_step_typed(expr, roots, mode, &())
+    lower_step_typed(expr, roots, mode, operand_read, &())
 }
 
 /// [`lower_step`] with the check's types stamped on the values the typed nodes compute.
@@ -588,9 +643,10 @@ pub fn lower_step_typed(
     expr: &OirExpr,
     roots: &RootLayouts,
     mode: &dyn Fn(&str) -> Option<CallHead>,
+    operand_read: &dyn Fn(&str, usize) -> OperandRead,
     types: &dyn StepTypes,
 ) -> Result<StepModule, StepRefusal> {
-    let mut lowerer = Lowerer { roots, types, mode, stack: vec![Builder::new(&[])], functions: vec![None], source: 0 };
+    let mut lowerer = Lowerer { roots, types, mode, operand_read, stack: vec![Builder::new(&[])], functions: vec![None], source: 0, skip_entry: false, quiet: 0 };
     let value = lowerer.expr(expr)?;
     let mut entry = lowerer.stack.pop().expect("the expression being built");
     entry.end(Terminator::Return { value: Arg::of(value) });
@@ -615,6 +671,14 @@ mod tests {
         Some(CallHead::Operator(CallMode { evaluation, lazy }))
     }
 
+    fn in_place(operator: &str, operand: usize) -> OperandRead {
+        if operand == 0 && matches!(operator, "object/get" | "object/has" | "count") {
+            OperandRead::InPlace
+        } else {
+            OperandRead::Evaluated
+        }
+    }
+
     fn at(path: &str) -> OirExpr {
         OirExpr::binding(OirBinding::parse(path).expect("a binding"))
     }
@@ -624,7 +688,7 @@ mod tests {
     }
 
     fn text(expr: &OirExpr) -> String {
-        lower_step(expr, &RootLayouts::default(), &mode).expect("lowers").to_string()
+        lower_step(expr, &RootLayouts::default(), &mode, &in_place).expect("lowers").to_string()
     }
 
     struct Traced {
@@ -642,7 +706,7 @@ mod tests {
     }
 
     fn typed(expr: &OirExpr, traced: &Traced) -> StepModule {
-        lower_step_typed(expr, &RootLayouts::default(), &mode, traced).expect("lowers")
+        lower_step_typed(expr, &RootLayouts::default(), &mode, &in_place, traced).expect("lowers")
     }
 
     #[test]
@@ -660,7 +724,7 @@ mod tests {
     #[test]
     fn control_without_types_only_a_literal_carries_its_type_and_the_text_is_unchanged() {
         let expr = OirExpr::add(at("@payload.a"), OirExpr::number(1.0));
-        let module = lower_step(&expr, &RootLayouts::default(), &mode).expect("lowers");
+        let module = lower_step(&expr, &RootLayouts::default(), &mode, &in_place).expect("lowers");
         assert_eq!(module.functions[0].types, [(1, OirType::Number)].into_iter().collect());
         assert_eq!(module.to_string(), text(&expr));
     }
@@ -743,7 +807,7 @@ mod tests {
         };
         let roots = RootLayouts { payload: Some(payload), ..Default::default() };
         let expr = OirExpr::add(at("@payload.n"), OirExpr::number(1.0));
-        let module = lower_step(&expr, &roots, &mode).expect("lowers");
+        let module = lower_step(&expr, &roots, &mode, &in_place).expect("lowers");
         assert_eq!(
             module.to_string(),
             "fn0() {\nb0:\n  %0: int = read @payload.#1  ; 1\n  %1: boxed = box %0  ; 1\n  %2: boxed = 1  ; 2\n  %3: boxed = call +(move %1, move %2) !  ; 0\n  return move %3\n}\n"
@@ -817,7 +881,7 @@ mod tests {
     #[test]
     fn what_has_no_value_entry_is_refused_by_name() {
         let roots = RootLayouts::default();
-        let refused = |expr: OirExpr| lower_step(&expr, &roots, &mode).expect_err("refused");
+        let refused = |expr: OirExpr| lower_step(&expr, &roots, &mode, &in_place).expect_err("refused");
         assert_eq!(refused(call("tree/fold", vec![at("@payload.o")])), StepRefusal::FormOperator("tree/fold".to_string()));
         assert_eq!(refused(call("unquote", vec![OirExpr::number(1.0)])), StepRefusal::Quoted("unquote".to_string()));
         assert_eq!(refused(call("agent/generate", vec![])), StepRefusal::NoMode("agent/generate".to_string()));
@@ -826,6 +890,6 @@ mod tests {
 
     #[test]
     fn control_a_strict_operator_of_the_same_shape_lowers() {
-        assert!(lower_step(&call("array/len", vec![at("@payload.o")]), &RootLayouts::default(), &mode).is_ok());
+        assert!(lower_step(&call("array/len", vec![at("@payload.o")]), &RootLayouts::default(), &mode, &in_place).is_ok());
     }
 }

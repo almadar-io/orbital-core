@@ -104,6 +104,14 @@ macro_rules! operator_kind {
                 }
             }
 
+            /// Whether the operator reads operand `operand` in place when it is a plain binding.
+            pub fn operand_read(&self, operand: usize) -> orbital_core_base::ir::step::OperandRead {
+                match self {
+                    $( OperatorKind::$variant => $struct_path.operand_read(operand), )+
+                    OperatorKind::BehaviorCompositionStubOp(name) => BehaviorCompositionStubOp(name).operand_read(operand),
+                }
+            }
+
             /// How the operator takes its operands (EXEC-EVAL-3b).
             pub fn evaluation(&self) -> orbital_core_base::language::registry::OperatorEvaluation {
                 match self {

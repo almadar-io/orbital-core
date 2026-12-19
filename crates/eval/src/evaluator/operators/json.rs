@@ -19,6 +19,10 @@ fn parse_json<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, orbital_c
 
 pub struct JsonParseOp;
 impl Operator for JsonParseOp {
+    fn operand_read(&self, operand: usize) -> orbital_core_base::ir::step::OperandRead {
+        if operand == 1 { orbital_core_base::ir::step::OperandRead::Unevaluated } else { orbital_core_base::ir::step::OperandRead::Evaluated }
+    }
+
     fn evaluate(&self, args: &[SExpression], ctx: &BindingContext) -> EvalResult {
         require_arity!(args, "json/parse", >= 2);
         parse_as(&eval_expr(&args[0], ctx)?, &args[1])

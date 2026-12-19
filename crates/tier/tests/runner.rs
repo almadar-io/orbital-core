@@ -5,7 +5,7 @@ use orbital_core_tier::WasmtimeRunner;
 #[test]
 fn empty_specs_answer_none() {
     let runner = WasmtimeRunner::new(&[]).expect("an engine");
-    assert!(runner.run("missing", &[]).is_none());
+    assert!(runner.run("missing", &[], 1_000).is_none());
 }
 
 #[test]

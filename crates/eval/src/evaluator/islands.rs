@@ -20,9 +20,10 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub trait IslandRunner {
-    /// Runs the island of `key` with `input` written from address 0; answers its memory up to the top of its heap, or
-    /// `None` when it trapped.
-    fn run(&self, key: &str, input: &[u8]) -> Option<Vec<u8>>;
+    /// Runs the island of `key` with `input` written from address 0, its `steps_left` global set to `steps_left`;
+    /// answers its memory up to the top of its heap and the steps it used, or `None` when it trapped (running out of
+    /// steps included).
+    fn run(&self, key: &str, input: &[u8], steps_left: u64) -> Option<(Vec<u8>, u64)>;
 }
 
 struct Entry {
@@ -235,7 +236,16 @@ pub(crate) fn answer(expr: &SExpression, ctx: &BindingContext) -> Option<Value> 
         .collect();
     let input = encode(&pairs)?;
     reached(3);
-    let memory = installed.runner.run(&entry.key, &input)?;
+    let held = super::steps::left();
+    let left = held.min(i64::MAX as u64);
+    let Some((memory, used)) = installed.runner.run(&entry.key, &input, left) else {
+        super::steps::restore(held);
+        return None;
+    };
+    if super::steps::charge(used).is_err() {
+        super::steps::restore(held);
+        return None;
+    }
     reached(4);
     let at = u32::from_le_bytes(
         memory

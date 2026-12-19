@@ -319,6 +319,10 @@ pub(super) fn whole_count(
 
 pub struct CountOp;
 impl Operator for CountOp {
+    fn operand_read(&self, operand: usize) -> orbital_core_base::ir::step::OperandRead {
+        if operand == 0 { orbital_core_base::ir::step::OperandRead::InPlace } else { orbital_core_base::ir::step::OperandRead::Evaluated }
+    }
+
     fn evaluate(&self, args: &[SExpression], ctx: &BindingContext) -> EvalResult {
         if args.is_empty() {
             return Err(OrbitalError::Eval(EvalError::ArityMismatch {
@@ -1242,7 +1246,7 @@ impl Operator for ArrayFindIndexOp {
     fn evaluate(&self, args: &[SExpression], ctx: &BindingContext) -> EvalResult {
         require_arity!(args, "findIndex", >= 2);
         let arr = eval_expr(&args[0], ctx)?;
-        let predicate = eval_expr(&args[1], ctx)?;
+        let predicate = lambda_operand(&args[1], ctx)?;
 
         let array = require_array!(arr);
 
@@ -1308,7 +1312,7 @@ impl Operator for ArrayGroupByOp {
     fn evaluate(&self, args: &[SExpression], ctx: &BindingContext) -> EvalResult {
         require_arity!(args, "groupBy", >= 2);
         let arr = eval_expr(&args[0], ctx)?;
-        let key_fn = eval_expr(&args[1], ctx)?;
+        let key_fn = lambda_operand(&args[1], ctx)?;
 
         let array = require_array!(arr);
         if let Value::String(field) = &key_fn {
@@ -1529,7 +1533,7 @@ impl Operator for ArrayRejectOp {
     fn evaluate(&self, args: &[SExpression], ctx: &BindingContext) -> EvalResult {
         require_arity!(args, "reject", >= 2);
         let arr = eval_expr(&args[0], ctx)?;
-        let predicate = eval_expr(&args[1], ctx)?;
+        let predicate = lambda_operand(&args[1], ctx)?;
 
         let array = require_array!(arr);
         let wants_index = require_lambda!(predicate).0.len() >= 2;
@@ -1571,7 +1575,7 @@ impl Operator for ArrayPartitionOp {
     fn evaluate(&self, args: &[SExpression], ctx: &BindingContext) -> EvalResult {
         require_arity!(args, "partition", >= 2);
         let arr = eval_expr(&args[0], ctx)?;
-        let predicate = eval_expr(&args[1], ctx)?;
+        let predicate = lambda_operand(&args[1], ctx)?;
 
         let array = require_array!(arr);
         let wants_index = require_lambda!(predicate).0.len() >= 2;
@@ -1687,7 +1691,7 @@ impl Operator for ReduceOp {
 
         let array = require_array!(arr);
 
-        let (params, body) = require_lambda!(eval_expr(&args[2], ctx)?);
+        let (params, body) = require_lambda!(lambda_operand(&args[2], ctx)?);
         let binding = params.first().map_or(AccBinding::Copied, |acc| acc_binding(&body, acc));
         let mut child = ctx.child();
         folded(array, initial, |acc, item| fold_step_in(&mut child, &params, &body, &binding, acc, item))
@@ -2000,7 +2004,7 @@ impl Operator for ArrayPreduceOp {
         let arr = eval_expr(&args[0], ctx)?;
         let initial = eval_expr(&args[1], ctx)?;
         let array = require_array!(arr);
-        let (params, body) = require_lambda!(eval_expr(&args[2], ctx)?);
+        let (params, body) = require_lambda!(lambda_operand(&args[2], ctx)?);
         let binding = params.first().map_or(AccBinding::Copied, |acc| acc_binding(&body, acc));
         folded_in_chunks(array.view(), initial, || ctx.child(), |child, acc, item| fold_step_in(child, &params, &body, &binding, acc, item))
     }

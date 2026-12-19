@@ -162,6 +162,10 @@ fn parse_yaml(text: &str) -> Option<Value> {
 
 pub struct YamlParseOp;
 impl Operator for YamlParseOp {
+    fn operand_read(&self, operand: usize) -> orbital_core_base::ir::step::OperandRead {
+        if operand == 1 { orbital_core_base::ir::step::OperandRead::Unevaluated } else { orbital_core_base::ir::step::OperandRead::Evaluated }
+    }
+
     fn evaluate(&self, args: &[SExpression], ctx: &BindingContext) -> EvalResult {
         require_arity!(args, "yaml/parse", >= 2);
         parse_as(&eval_expr(&args[0], ctx)?, &args[1])

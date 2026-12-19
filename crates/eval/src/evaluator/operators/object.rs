@@ -139,6 +139,10 @@ fn gettable(obj: &Value) -> Result<(), OrbitalError> {
 /// object/has - Check if property exists
 pub struct ObjectHasOp;
 impl Operator for ObjectHasOp {
+    fn operand_read(&self, operand: usize) -> orbital_core_base::ir::step::OperandRead {
+        if operand == 0 { orbital_core_base::ir::step::OperandRead::InPlace } else { orbital_core_base::ir::step::OperandRead::Evaluated }
+    }
+
     fn evaluate(&self, args: &[SExpression], ctx: &BindingContext) -> EvalResult {
         require_arity!(args, "object/has", >= 2);
 
@@ -405,7 +409,7 @@ impl Operator for ObjectMapValuesOp {
         require_arity!(args, "mapValues", >= 2);
 
         let obj = eval_expr(&args[0], ctx)?;
-        let mapper = eval_expr(&args[1], ctx)?;
+        let mapper = lambda_operand(&args[1], ctx)?;
         let source = record_of(obj)?;
         let mapped = super::array::bound_lambda(&mapper, ctx)?;
         values_mapped(source, mapped)
@@ -478,7 +482,7 @@ impl Operator for ObjectMapKeysOp {
         require_arity!(args, "mapKeys", >= 2);
 
         let obj = eval_expr(&args[0], ctx)?;
-        let mapper = eval_expr(&args[1], ctx)?;
+        let mapper = lambda_operand(&args[1], ctx)?;
         let source = record_of(obj)?;
         let mapped = super::array::bound_lambda(&mapper, ctx)?;
         keys_mapped(source, mapped)
@@ -610,6 +614,10 @@ impl OwningOperator for ObjectValuesOp {
 
 pub struct ObjectGetOp;
 impl Operator for ObjectGetOp {
+    fn operand_read(&self, operand: usize) -> orbital_core_base::ir::step::OperandRead {
+        if operand == 0 { orbital_core_base::ir::step::OperandRead::InPlace } else { orbital_core_base::ir::step::OperandRead::Evaluated }
+    }
+
     fn evaluate(&self, args: &[SExpression], ctx: &BindingContext) -> EvalResult {
         // ["object/get", obj, "path.to.key", default?]
         require_arity!(args, "object/get", >= 2);
