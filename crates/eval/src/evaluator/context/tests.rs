@@ -861,3 +861,14 @@ fn a_child_context_shares_the_locale_catalog_instead_of_copying_it() {
     assert!(Arc::ptr_eq(&child.messages, &messages));
     assert_eq!(child.message("greet"), Some("hi"));
 }
+
+#[test]
+fn a_binding_texts_parse_never_keeps_the_text_alive() {
+    let mut ctx = BindingContext::new();
+    ctx.set_payload(sample_payload());
+    let binding = orbital_core_base::value::Shared::new("@payload.data.name".to_string());
+    let first = ctx.resolve_binding_shared(&binding);
+    assert_eq!(first, Some(Value::string("Test User")));
+    assert_eq!(ctx.resolve_binding_shared(&binding), first, "control: the kept parse answers the same");
+    assert!(!orbital_core_base::value::Shared::is_shared(&binding), "the parse table holds the binding text");
+}

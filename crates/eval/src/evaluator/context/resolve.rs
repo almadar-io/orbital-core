@@ -2,7 +2,6 @@
 
 use super::*;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 /// The fixed roots of a binding; every other root names a local.
@@ -138,19 +137,17 @@ fn split_root(path: &str) -> (&str, Option<&str>) {
 }
 
 orbital_core_base::kernel_local! {
-    /// The parsed paths by the address of the binding text they were read from, which each entry keeps alive so the
-    /// address is never reused.
-    static PARSED: RefCell<HashMap<usize, (Shared<String>, Rc<BindingPath>), std::hash::BuildHasherDefault<orbital_core_base::value::WordHasher>>> = RefCell::new(HashMap::default());
+    /// The parsed paths by the allocation of the binding text they were read from; an entry never keeps its text alive.
+    static PARSED: RefCell<orbital_core_base::value::ByAllocation<String, Rc<BindingPath>>> = RefCell::new(orbital_core_base::value::ByAllocation::default());
 }
 
 /// The parse of the binding text `binding` (`@payload.a.b`), made once per allocation of that text.
 fn parsed(binding: &Shared<String>) -> Rc<BindingPath> {
-    let at = binding.as_str().as_ptr() as usize;
-    if let Some(known) = PARSED.with(|table| table.borrow().get(&at).map(|(_, path)| Rc::clone(path))) {
+    if let Some(known) = PARSED.with(|table| table.borrow().get(binding).map(Rc::clone)) {
         return known;
     }
     let path = Rc::new(BindingPath::parse(binding.strip_prefix('@').unwrap_or(binding.as_str())));
-    PARSED.with(|table| table.borrow_mut().insert(at, (binding.clone(), Rc::clone(&path))));
+    PARSED.with(|table| table.borrow_mut().insert(binding, Rc::clone(&path)));
     path
 }
 
