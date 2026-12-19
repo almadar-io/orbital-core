@@ -81,6 +81,7 @@ pub struct FiredEvents {
 
 impl FiredEvents {
     /// Produced by THIS trait, either way.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn contains_for_trait(&self, trait_name: &str, event: &str) -> bool {
         let key = (trait_name.to_string(), event.to_string());
         self.by_control.contains(&key) || self.by_effect.contains(&key)

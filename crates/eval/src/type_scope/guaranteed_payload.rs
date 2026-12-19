@@ -12,6 +12,7 @@ use orbital_core_base::schema::{ListenSource, OrbitalSchema, SExpression, TraitR
 use super::fired_events::collect_schema_fired_events;
 use super::produced_shape::produced_failure_payload;
 
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     pub static RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -43,6 +44,7 @@ impl Producers {
 pub fn guaranteed_payload_fields(
     schema: &OrbitalSchema,
 ) -> HashMap<String, HashSet<String>> {
+    #[cfg(any(test, feature = "test-hooks"))]
     RUNS.with(|r| r.set(r.get() + 1));
     if schema
         .orbitals
