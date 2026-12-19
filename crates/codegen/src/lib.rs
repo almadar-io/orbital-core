@@ -8,7 +8,8 @@
 use std::collections::HashMap;
 
 use orbital_core_base::ir::layout::PathStep;
-use orbital_core_base::ir::step::island::{IslandInput, Machine, ANSWER, INPUTS};
+use orbital_core_base::ir::step::island::{call_machines, IslandInput, Machine, ANSWER, INPUTS};
+use orbital_core_base::language::registry::operator_id;
 use orbital_core_base::ir::step::{Arg, Op, SiteOperand, StepFunction, StepModule, Terminator, ValueId};
 use orbital_core_base::ir::OirType;
 use wasm_encoder::{
@@ -42,6 +43,7 @@ pub fn compile_island(
         reads: HashMap::new(),
         inferred: vec![false; module.functions.len()],
         narrows: vec![Vec::new(); module.functions.len()],
+        host_calls: false,
     };
     let result = shapes.function(0, Vec::new())?;
     let output = memory(&result)?;
@@ -156,20 +158,21 @@ fn holds_list(shape: &Shape) -> bool {
     }
 }
 
-fn shape_of(machine: &Machine) -> Shape {
-    match machine {
+fn shape_of(machine: &Machine) -> Result<Shape, Refused> {
+    Ok(match machine {
         Machine::Float => Shape::Float,
         Machine::Num => Shape::Num,
         Machine::Bool => Shape::Bool,
         Machine::Record { fields } => Shape::Record(
             fields
                 .iter()
-                .map(|(n, m)| (n.clone(), shape_of(m)))
-                .collect(),
+                .map(|(n, m)| Ok((n.clone(), shape_of(m)?)))
+                .collect::<Result<_, Refused>>()?,
         ),
-        Machine::List { of } => Shape::List(Box::new(shape_of(of))),
-        Machine::Optional { inner } => optional(shape_of(inner)),
-    }
+        Machine::List { of } => Shape::List(Box::new(shape_of(of)?)),
+        Machine::Optional { inner } => optional(shape_of(inner)?),
+        Machine::Text => return Err("a string has no compiled form".to_string()),
+    })
 }
 
 /// A record's fields in the order every host holds a record literal: the shipped program is written with its keys
@@ -286,6 +289,8 @@ struct Shapes<'m> {
     inferred: Vec<bool>,
     /// Per function and block: the values a dominating `IsNull` branch proved present there.
     narrows: Vec<Vec<Vec<(u32, Shape)>>>,
+    /// Whether any call goes to the kernel (`kernel.call`); only then is it imported.
+    host_calls: bool,
 }
 
 impl Shapes<'_> {
@@ -432,7 +437,7 @@ impl Shapes<'_> {
                     }
                 };
                 self.reads.insert((f, result.0), at);
-                shape_of(&self.inputs[at].machine)
+                shape_of(&self.inputs[at].machine)?
             }
             Op::Path { base, steps } => {
                 let mut at = v(*base)?;
@@ -465,7 +470,13 @@ impl Shapes<'_> {
                     .iter()
                     .map(|arg| v(arg.value))
                     .collect::<Result<Vec<_>, _>>()?;
-                call_shape(operator, &args)?
+                match lowered_shape(operator, &args)? {
+                    Some(shape) => shape,
+                    None => {
+                        self.host_calls = true;
+                        host_call(operator, &args)?.2
+                    }
+                }
             }
             Op::SiteCall { operator, operands } => {
                 self.site(f, values, result, operator, operands)?
@@ -612,10 +623,11 @@ fn value(values: &HashMap<u32, Shape>, id: ValueId) -> Result<Shape, Refused> {
         .ok_or_else(|| format!("%{} is not yet known", id.0))
 }
 
-fn call_shape(operator: &str, args: &[Shape]) -> Result<Shape, Refused> {
+/// The shape of an operator the emitter lowers itself; `None` for one called through the kernel.
+fn lowered_shape(operator: &str, args: &[Shape]) -> Result<Option<Shape>, Refused> {
     let numbers = || args.iter().map(numeric).collect::<Result<Vec<_>, _>>();
     let any_float = |ns: &[Shape]| ns.contains(&Shape::Float);
-    Ok(match (operator, args.len()) {
+    Ok(Some(match (operator, args.len()) {
         ("+" | "*", 1..) | ("-", 1..) => {
             let ns = numbers()?;
             if any_float(&ns) {
@@ -692,8 +704,29 @@ fn call_shape(operator: &str, args: &[Shape]) -> Result<Shape, Refused> {
             }
             Shape::List(Box::new(Shape::Float))
         }
-        _ => return Err(format!("no compiled form: {operator}/{}", args.len())),
-    })
+        _ => return Ok(None),
+    }))
+}
+
+/// An operator the emitter does not lower, called through the kernel: its id, the machines of its arguments and the
+/// shape of its answer.
+fn host_call(operator: &str, args: &[Shape]) -> Result<(u32, Vec<Machine>, Shape), Refused> {
+    let (Some(machines), Some(id)) = (call_machines(operator), operator_id(operator)) else {
+        return Err(format!("no compiled form: {operator}/{}", args.len()));
+    };
+    if machines.args.len() != args.len() {
+        return Err(format!(
+            "{operator} takes {} arguments here, given {}",
+            machines.args.len(),
+            args.len()
+        ));
+    }
+    for (k, (arg, machine)) in args.iter().zip(&machines.args).enumerate() {
+        if memory(arg).as_ref() != Ok(machine) {
+            return Err(format!("{operator}: argument {k} is {arg:?}, not held as {machine:?}"));
+        }
+    }
+    Ok((id, machines.args, shape_of(&machines.result)?))
 }
 
 /// Where a value is held in a wasm function: its locals, mirroring its shape.
@@ -747,19 +780,21 @@ fn val_types(shape: &Shape) -> Vec<ValType> {
 }
 
 const POW: u32 = 0;
-const ALLOC: u32 = 1;
-const NUM_F64: u32 = 2;
-const NUM_ADD: u32 = 3;
-const NUM_SUB: u32 = 4;
-const NUM_MUL: u32 = 5;
-const NUM_CMP: u32 = 6;
-const INT_FLOAT_CMP: u32 = 7;
-const WHOLE_INDEX: u32 = 8;
-const FLOAT_MAX: u32 = 9;
-const FLOAT_MIN: u32 = 10;
-const NUM_CLAMP: u32 = 11;
-const NUM_NEG: u32 = 12;
-const STEPS: u32 = 13;
+const CALL: u32 = 1;
+// Helpers and steps count from the first defined function, after the imports (`Types::imports`).
+const ALLOC: u32 = 0;
+const NUM_F64: u32 = 1;
+const NUM_ADD: u32 = 2;
+const NUM_SUB: u32 = 3;
+const NUM_MUL: u32 = 4;
+const NUM_CMP: u32 = 5;
+const INT_FLOAT_CMP: u32 = 6;
+const WHOLE_INDEX: u32 = 7;
+const FLOAT_MAX: u32 = 8;
+const FLOAT_MIN: u32 = 9;
+const NUM_CLAMP: u32 = 10;
+const NUM_NEG: u32 = 11;
+const STEPS: u32 = 12;
 const HEAP: u32 = 0;
 
 fn mem(offset: u32, align: u32) -> MemArg {
@@ -773,6 +808,7 @@ fn mem(offset: u32, align: u32) -> MemArg {
 struct Types {
     section: TypeSection,
     known: HashMap<(Vec<ValType>, Vec<ValType>), u32>,
+    imports: u32,
 }
 
 impl Types {
@@ -1113,6 +1149,7 @@ impl<'s, 'm> Gen<'s, 'm> {
             types: Types {
                 section: TypeSection::new(),
                 known: HashMap::new(),
+                imports: if shapes.host_calls { 2 } else { 1 },
             },
         };
         let mut imports = ImportSection::new();
@@ -1120,6 +1157,10 @@ impl<'s, 'm> Gen<'s, 'm> {
             .types
             .of(vec![ValType::F64, ValType::F64], vec![ValType::F64]);
         imports.import("kernel", "pow", EntityType::Function(pow));
+        if shapes.host_calls {
+            let call = gen.types.of(vec![ValType::I32, ValType::I32], vec![ValType::I32]);
+            imports.import("kernel", "call", EntityType::Function(call));
+        }
         let mut bodies: Vec<(u32, Function)> = helpers(&mut gen.types);
         for f in 0..shapes.module.functions.len() {
             bodies.push(gen.function(f)?);
@@ -1151,7 +1192,8 @@ impl<'s, 'm> Gen<'s, 'm> {
         let mut exports = ExportSection::new();
         exports.export("memory", ExportKind::Memory, 0);
         exports.export("heap", ExportKind::Global, HEAP);
-        exports.export("run", ExportKind::Func, 1 + bodies.len() as u32 - 1);
+        exports.export("alloc", ExportKind::Func, gen.types.imports + ALLOC);
+        exports.export("run", ExportKind::Func, gen.types.imports + bodies.len() as u32 - 1);
         let mut module = Module::new();
         module
             .section(&gen.types.section)
@@ -1206,12 +1248,12 @@ impl<'s, 'm> Gen<'s, 'm> {
         let mut body = Body::new(1);
         body.i(Instruction::LocalGet(0))
             .i(Instruction::GlobalSet(HEAP));
-        body.i(Instruction::Call(STEPS));
+        body.i(Instruction::Call(self.types.imports + STEPS));
         let answer = body.fresh(result);
         body.pop_into(&answer);
         let at = body.local(ValType::I32);
         body.i(Instruction::I32Const(memory(result)?.size() as i32))
-            .i(Instruction::Call(ALLOC))
+            .i(Instruction::Call(self.types.imports + ALLOC))
             .i(Instruction::LocalSet(at));
         body.store(at, 0, &answer, result)?;
         body.i(Instruction::I32Const(ANSWER as i32))
@@ -1525,7 +1567,7 @@ impl FnGen<'_, '_, '_> {
                 let len = self.body.local(ValType::I32);
                 self.body
                     .i(Instruction::I32Const((size * items.len() as u32) as i32))
-                    .i(Instruction::Call(ALLOC))
+                    .i(Instruction::Call(self.gen.types.imports + ALLOC))
                     .i(Instruction::LocalSet(ptr))
                     .i(Instruction::I32Const(items.len() as i32))
                     .i(Instruction::LocalSet(len));
@@ -1570,7 +1612,7 @@ impl FnGen<'_, '_, '_> {
                         }
                         n => {
                             self.body.tagged(n)?;
-                            self.body.i(Instruction::Call(NUM_NEG));
+                            self.body.i(Instruction::Call(self.gen.types.imports + NUM_NEG));
                             let out = self.body.fresh(&Shape::Num);
                             self.body.pop_into(&out);
                             out
@@ -1596,7 +1638,7 @@ impl FnGen<'_, '_, '_> {
                         (Loc::N(..), Loc::N(..)) => {
                             self.body.tagged(&acc)?;
                             self.body.tagged(operand)?;
-                            self.body.i(Instruction::Call(helper));
+                            self.body.i(Instruction::Call(self.gen.types.imports + helper));
                             let out = self.body.fresh(&Shape::Num);
                             self.body.pop_into(&out);
                             out
@@ -1665,7 +1707,7 @@ impl FnGen<'_, '_, '_> {
                         self.body.tagged(&a)?;
                         self.body.tagged(&b)?;
                         self.body
-                            .i(Instruction::Call(NUM_CMP))
+                            .i(Instruction::Call(self.gen.types.imports + NUM_CMP))
                             .i(Instruction::I32Const(0))
                             .i(match operator {
                                 ">=" => Instruction::I32GeS,
@@ -1751,16 +1793,16 @@ impl FnGen<'_, '_, '_> {
                 if ns.iter().any(|n| matches!(n, Loc::F(_))) {
                     self.body.float(&ns[0])?;
                     self.body.float(&ns[1])?;
-                    self.body.i(Instruction::Call(FLOAT_MAX));
+                    self.body.i(Instruction::Call(self.gen.types.imports + FLOAT_MAX));
                     self.body.float(&ns[2])?;
-                    self.body.i(Instruction::Call(FLOAT_MIN));
+                    self.body.i(Instruction::Call(self.gen.types.imports + FLOAT_MIN));
                     let out = self.set_float();
                     self.body.coerce(&Loc::F(out), &Shape::Float, shape)
                 } else {
                     for n in &ns {
                         self.body.tagged(n)?;
                     }
-                    self.body.i(Instruction::Call(NUM_CLAMP));
+                    self.body.i(Instruction::Call(self.gen.types.imports + NUM_CLAMP));
                     let out = self.body.fresh(&Shape::Num);
                     self.body.pop_into(&out);
                     Ok(out)
@@ -1895,7 +1937,7 @@ impl FnGen<'_, '_, '_> {
                 };
                 let index = self.number(args[1].value)?;
                 self.body.tagged(&index)?;
-                self.body.i(Instruction::Call(WHOLE_INDEX));
+                self.body.i(Instruction::Call(self.gen.types.imports + WHOLE_INDEX));
                 let at = self.body.local(ValType::I32);
                 self.body.i(Instruction::LocalSet(at));
                 let present = self.body.local(ValType::I32);
@@ -1939,7 +1981,7 @@ impl FnGen<'_, '_, '_> {
                     .i(Instruction::I32Eqz)
                     .i(Instruction::BrIf(1))
                     .i(Instruction::I32Const(16))
-                    .i(Instruction::Call(ALLOC))
+                    .i(Instruction::Call(self.gen.types.imports + ALLOC))
                     .i(Instruction::LocalSet(slot));
                 self.body.store(slot, 0, &Loc::F(current), &Shape::Float)?;
                 self.body
@@ -1956,8 +1998,37 @@ impl FnGen<'_, '_, '_> {
                     .i(Instruction::End);
                 Ok(Loc::L(ptr, len))
             }
-            _ => Err(format!("no compiled form: {operator}")),
+            _ => self.host_call(operator, args, shape),
         }
+    }
+
+    fn host_call(&mut self, operator: &str, args: &[Arg], shape: &Shape) -> Result<Loc, Refused> {
+        let shapes = args
+            .iter()
+            .map(|arg| self.shape(arg.value))
+            .collect::<Result<Vec<_>, _>>()?;
+        let (id, machines, _) = host_call(operator, &shapes)?;
+        let size: u32 = machines.iter().map(Machine::size).sum();
+        let base = self.body.local(ValType::I32);
+        self.body
+            .i(Instruction::I32Const(size as i32))
+            .i(Instruction::Call(self.gen.types.imports + ALLOC))
+            .i(Instruction::LocalSet(base));
+        let mut at = 0;
+        for ((arg, arg_shape), machine) in args.iter().zip(&shapes).zip(&machines) {
+            let loc = self.loc(arg.value)?;
+            self.body.store(base, at, &loc, arg_shape)?;
+            at += machine.size();
+        }
+        let answer = self.body.local(ValType::I32);
+        self.body
+            .i(Instruction::I32Const(id as i32))
+            .i(Instruction::LocalGet(base))
+            .i(Instruction::Call(CALL))
+            .i(Instruction::LocalTee(answer))
+            .i(Instruction::I32Eqz);
+        self.body.trap_if();
+        self.body.load(answer, 0, shape)
     }
 
     /// Calls step function `callee` on `args` (each with its shape), then the captures; answers its result.
@@ -1983,7 +2054,7 @@ impl FnGen<'_, '_, '_> {
             let moved = self.body.coerce(loc, from, to)?;
             self.body.push(&moved);
         }
-        self.body.i(Instruction::Call(STEPS + callee as u32));
+        self.body.i(Instruction::Call(self.gen.types.imports + STEPS + callee as u32));
         let answer = self.body.fresh(&self.gen.shapes.results[callee].clone());
         self.body.pop_into(&answer);
         if reclaim {
@@ -2027,7 +2098,7 @@ impl FnGen<'_, '_, '_> {
                     .i(Instruction::LocalGet(*len))
                     .i(Instruction::I32Const(out_size as i32))
                     .i(Instruction::I32Mul)
-                    .i(Instruction::Call(ALLOC))
+                    .i(Instruction::Call(self.gen.types.imports + ALLOC))
                     .i(Instruction::LocalSet(out))
                     .i(Instruction::I32Const(0))
                     .i(Instruction::LocalSet(index))
@@ -2343,10 +2414,10 @@ fn helpers(types: &mut Types) -> Vec<(u32, Function)> {
         body.i(I::I32Const(0))
             .i(I::LocalGet(0))
             .i(I::LocalGet(1))
-            .i(I::Call(NUM_F64))
+            .i(I::Call(types.imports + NUM_F64))
             .i(I::LocalGet(2))
             .i(I::LocalGet(3))
-            .i(I::Call(NUM_F64))
+            .i(I::Call(types.imports + NUM_F64))
             .i(float_op)
             .i(I::I64ReinterpretF64);
         out.push((tagged, body.finish()));
@@ -2399,14 +2470,14 @@ fn helpers(types: &mut Types) -> Vec<(u32, Function)> {
     cmp.i(I::LocalGet(1))
         .i(I::LocalGet(3))
         .i(I::F64ReinterpretI64)
-        .i(I::Call(INT_FLOAT_CMP))
+        .i(I::Call(types.imports + INT_FLOAT_CMP))
         .i(I::Return)
         .i(I::End);
     cmp.i(I::I32Const(0))
         .i(I::LocalGet(3))
         .i(I::LocalGet(1))
         .i(I::F64ReinterpretI64)
-        .i(I::Call(INT_FLOAT_CMP))
+        .i(I::Call(types.imports + INT_FLOAT_CMP))
         .i(I::I32Sub);
     out.push((
         types.of(vec![i32_, i64_, i32_, i64_], vec![i32_]),
@@ -2575,15 +2646,15 @@ fn helpers(types: &mut Types) -> Vec<(u32, Function)> {
         .i(I::I32Const(0))
         .i(I::LocalGet(0))
         .i(I::LocalGet(1))
-        .i(I::Call(NUM_F64))
+        .i(I::Call(types.imports + NUM_F64))
         .i(I::LocalGet(2))
         .i(I::LocalGet(3))
-        .i(I::Call(NUM_F64))
-        .i(I::Call(FLOAT_MAX))
+        .i(I::Call(types.imports + NUM_F64))
+        .i(I::Call(types.imports + FLOAT_MAX))
         .i(I::LocalGet(4))
         .i(I::LocalGet(5))
-        .i(I::Call(NUM_F64))
-        .i(I::Call(FLOAT_MIN))
+        .i(I::Call(types.imports + NUM_F64))
+        .i(I::Call(types.imports + FLOAT_MIN))
         .i(I::I64ReinterpretF64);
     out.push((
         types.of(vec![i32_, i64_, i32_, i64_, i32_, i64_], vec![i32_, i64_]),
@@ -2608,4 +2679,90 @@ fn helpers(types: &mut Types) -> Vec<(u32, Function)> {
     out.push((types.of(vec![i32_, i64_], vec![i32_, i64_]), neg.finish()));
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orbital_core_base::ir::layout::Repr;
+    use orbital_core_base::ir::step::{Block, Inst};
+
+    fn module(insts: Vec<(Op, Repr)>) -> StepModule {
+        let last = insts.len() as u32 - 1;
+        StepModule {
+            functions: vec![StepFunction {
+                params: Vec::new(),
+                captures: 0,
+                blocks: vec![Block {
+                    params: Vec::new(),
+                    insts: insts
+                        .into_iter()
+                        .enumerate()
+                        .map(|(k, (op, repr))| Inst {
+                            result: ValueId(k as u32),
+                            repr,
+                            op,
+                            source: k as u32,
+                        })
+                        .collect(),
+                    terminator: Terminator::Return {
+                        value: Arg::of(ValueId(last)),
+                    },
+                }],
+                types: Default::default(),
+            }],
+        }
+    }
+
+    fn has(wasm: &[u8], name: &str) -> bool {
+        wasm.windows(name.len()).any(|w| w == name.as_bytes())
+    }
+
+    #[test]
+    fn an_operator_not_lowered_is_imported() {
+        let module = module(vec![
+            (Op::Number { value: -4.0 }, Repr::Number),
+            (
+                Op::Call {
+                    operator: "math/abs".to_string(),
+                    args: vec![Arg::of(ValueId(0))],
+                },
+                Repr::Number,
+            ),
+        ]);
+        let island = compile_island(&module, &|_| None).expect("math/abs compiles");
+        for name in ["kernel", "pow", "call", "alloc", "run"] {
+            assert!(has(&island.wasm, name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_lambda_operator_not_lowered_is_refused() {
+        let module = module(vec![
+            (Op::Number { value: 1.0 }, Repr::Number),
+            (
+                Op::List {
+                    items: vec![Arg::of(ValueId(0))],
+                },
+                Repr::Number,
+            ),
+            (
+                Op::SiteCall {
+                    operator: "array/filter".to_string(),
+                    operands: vec![
+                        SiteOperand::Value {
+                            arg: Arg::of(ValueId(1)),
+                            literal: false,
+                        },
+                        SiteOperand::Callable {
+                            function: 0,
+                            captures: Vec::new(),
+                        },
+                    ],
+                },
+                Repr::Number,
+            ),
+        ]);
+        assert!(compile_island(&module, &|_| None).is_err());
+    }
 }

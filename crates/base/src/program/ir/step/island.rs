@@ -7,6 +7,7 @@ use std::prelude::v1::*;
 
 use serde::{Deserialize, Serialize};
 
+use crate::language::registry::{get_operator, OperatorTypeRef, OperatorTypeRefKind};
 use crate::value::{value_map_with_capacity, Value};
 
 pub const ANSWER: u32 = 8;
@@ -68,12 +69,14 @@ pub enum Machine {
     Optional {
         inner: Box<Machine>,
     },
+    /// UTF-8 text: its address and byte length in the slot, the bytes after the fixed slots, padded to 8.
+    Text,
 }
 
 impl Machine {
     pub fn size(&self) -> u32 {
         match self {
-            Machine::Float | Machine::Bool | Machine::List { .. } => 8,
+            Machine::Float | Machine::Bool | Machine::List { .. } | Machine::Text => 8,
             Machine::Num => 16,
             Machine::Record { fields } => fields.iter().map(|(_, field)| field.size()).sum(),
             Machine::Optional { inner } => 8 + inner.size(),
@@ -88,9 +91,17 @@ pub fn encode(inputs: &[(&Value, &Machine)]) -> Option<Vec<u8>> {
     let mut memory = vec![0u8; (INPUTS + slots) as usize];
     let mut at = INPUTS;
     for (value, machine) in inputs {
-        write(&mut memory, at, value, machine)?;
+        write(&mut memory, 0, at, value, machine)?;
         at += machine.size();
     }
+    Some(memory)
+}
+
+/// One value in its slot with its lists and text after it, for bytes copied to address `origin` of island memory:
+/// every pointer written is `origin` plus its offset in the answer.
+pub fn encode_at(origin: u32, value: &Value, machine: &Machine) -> Option<Vec<u8>> {
+    let mut memory = vec![0u8; machine.size() as usize];
+    write(&mut memory, origin, 0, value, machine)?;
     Some(memory)
 }
 
@@ -98,7 +109,7 @@ fn put(memory: &mut [u8], at: u32, bytes: [u8; 8]) {
     memory[at as usize..at as usize + 8].copy_from_slice(&bytes);
 }
 
-fn write(memory: &mut Vec<u8>, at: u32, value: &Value, machine: &Machine) -> Option<()> {
+fn write(memory: &mut Vec<u8>, origin: u32, at: u32, value: &Value, machine: &Machine) -> Option<()> {
     match (machine, value) {
         (Machine::Float, Value::Number(n)) => put(memory, at, n.to_le_bytes()),
         (Machine::Num, Value::Number(n)) => {
@@ -116,7 +127,7 @@ fn write(memory: &mut Vec<u8>, at: u32, value: &Value, machine: &Machine) -> Opt
             }
             let mut field_at = at;
             for (name, machine) in fields {
-                write(memory, field_at, map.get(name.as_str())?, machine)?;
+                write(memory, origin, field_at, map.get(name.as_str())?, machine)?;
                 field_at += machine.size();
             }
         }
@@ -126,18 +137,29 @@ fn write(memory: &mut Vec<u8>, at: u32, value: &Value, machine: &Machine) -> Opt
             memory.resize(memory.len() + (of.size() * length) as usize, 0);
             let mut item_at = start;
             for item in items.view().iter() {
-                write(memory, item_at, &item, of)?;
+                write(memory, origin, item_at, &item, of)?;
                 item_at += of.size();
             }
             let mut word = [0u8; 8];
-            word[..4].copy_from_slice(&start.to_le_bytes());
+            word[..4].copy_from_slice(&origin.checked_add(start)?.to_le_bytes());
+            word[4..].copy_from_slice(&length.to_le_bytes());
+            put(memory, at, word);
+        }
+        (Machine::Text, Value::String(text)) => {
+            let bytes = text.as_bytes();
+            let start = u32::try_from(memory.len()).ok()?;
+            let length = u32::try_from(bytes.len()).ok()?;
+            memory.extend_from_slice(bytes);
+            memory.resize(memory.len().next_multiple_of(8), 0);
+            let mut word = [0u8; 8];
+            word[..4].copy_from_slice(&origin.checked_add(start)?.to_le_bytes());
             word[4..].copy_from_slice(&length.to_le_bytes());
             put(memory, at, word);
         }
         (Machine::Optional { .. }, Value::Null) => put(memory, at, 0u64.to_le_bytes()),
         (Machine::Optional { inner }, value) => {
             put(memory, at, 1u64.to_le_bytes());
-            write(memory, at + 8, value, inner)?;
+            write(memory, origin, at + 8, value, inner)?;
         }
         _ => return None,
     }
@@ -180,6 +202,80 @@ pub fn decode(memory: &[u8], at: u32, machine: &Machine) -> Option<Value> {
             0 => Value::Null,
             _ => decode(memory, at + 8, inner)?,
         },
+        Machine::Text => {
+            let pair = word(memory, at)?;
+            let start = u32::from_le_bytes(pair[..4].try_into().ok()?) as usize;
+            let length = u32::from_le_bytes(pair[4..].try_into().ok()?) as usize;
+            let bytes = memory.get(start..start.checked_add(length)?)?;
+            Value::string(core::str::from_utf8(bytes).ok()?)
+        }
+    })
+}
+
+/// The layouts an operator's call is held in: one machine per argument and one for its answer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallMachines {
+    pub args: Vec<Machine>,
+    pub result: Machine,
+}
+
+fn machine_of(ty: &OperatorTypeRef) -> Option<Machine> {
+    match ty {
+        OperatorTypeRef::Primitive(name) => match name.as_str() {
+            "number" | "int" => Some(Machine::Num),
+            "boolean" => Some(Machine::Bool),
+            "string" => Some(Machine::Text),
+            _ => None,
+        },
+        OperatorTypeRef::Tagged(OperatorTypeRefKind::Array { of }) => Some(Machine::List {
+            of: Box::new(machine_of(of)?),
+        }),
+        OperatorTypeRef::Tagged(OperatorTypeRefKind::Union { of }) => {
+            let [one, other] = of.as_slice() else {
+                return None;
+            };
+            let (null, kept) = if is_null(one) { (one, other) } else { (other, one) };
+            if !is_null(null) || is_null(kept) {
+                return None;
+            }
+            Some(Machine::Optional {
+                inner: Box::new(machine_of(kept)?),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn is_null(ty: &OperatorTypeRef) -> bool {
+    match ty {
+        OperatorTypeRef::Primitive(name) => name == "null",
+        OperatorTypeRef::Tagged(OperatorTypeRefKind::Literal { value }) => value.is_null(),
+        _ => false,
+    }
+}
+
+/// The machines of a pure, fixed-arity operator whose every type has one layout. A call is made with exactly the
+/// required parameters (`minArity`); a trailing optional parameter is left out. Anything else answers `None`.
+pub fn call_machines(operator: &str) -> Option<CallMachines> {
+    let operator = get_operator(operator)?;
+    let variadic = operator.max_arity.is_none()
+        || operator.params.iter().any(|param| param.name.starts_with("..."));
+    if !operator.pure
+        || operator.has_side_effects
+        || operator.reads_locale
+        || operator.draws_entropy
+        || variadic
+        || operator.params.len() < operator.min_arity as usize
+    {
+        return None;
+    }
+    let args = operator.params[..operator.min_arity as usize]
+        .iter()
+        .map(|param| machine_of(&param.ty))
+        .collect::<Option<Vec<_>>>()?;
+    Some(CallMachines {
+        args,
+        result: machine_of(&operator.return_type)?,
     })
 }
 
@@ -269,6 +365,73 @@ mod tests {
             matches!(decode(&memory, INPUTS + maybe.size(), &maybe), Some(Value::Number(n)) if n == 4.0)
         );
         assert!(encode(&[(&Value::Int(4), &Machine::Float)]).is_none());
+    }
+
+    #[test]
+    fn a_value_encoded_at_an_address_decodes_there_with_its_lists_and_text() {
+        let machine = Machine::Record { fields: vec![("xs".into(), Machine::List { of: Box::new(Machine::Num) }), ("name".into(), Machine::Text)] };
+        let mut fields = crate::value::ValueMap::default();
+        fields.insert("xs".to_string().into(), Value::array(vec![Value::Int(3), Value::Number(0.5)]));
+        fields.insert("name".to_string().into(), Value::String("héllo".into()));
+        let value = Value::object(fields);
+        let origin = 1000;
+        let bytes = encode_at(origin, &value, &machine).expect("fits");
+        let mut memory = vec![0u8; origin as usize + bytes.len()];
+        memory[origin as usize..].copy_from_slice(&bytes);
+        assert_eq!(decode(&memory, origin, &machine), Some(value));
+    }
+
+    #[test]
+    fn a_text_value_round_trips_through_island_memory() {
+        let text = Machine::Text;
+        for sample in ["hello", "", "héllo مرحبا"] {
+            let given = Value::string(sample);
+            let memory = encode(&[(&given, &text)]).expect("fits");
+            assert_eq!(memory.len() % 8, 0);
+            assert_eq!(decode(&memory, INPUTS, &text), Some(given), "{sample:?}");
+        }
+        let list = Machine::List {
+            of: Box::new(Machine::Text),
+        };
+        let words = Value::array(vec![Value::string("a"), Value::string("bcdefghij")]);
+        let memory = encode(&[(&words, &list)]).expect("fits");
+        assert_eq!(decode(&memory, INPUTS, &list), Some(words));
+    }
+
+    #[test]
+    fn control_text_refuses_a_non_string_and_unreadable_memory() {
+        for other in [Value::Int(1), Value::Number(1.0), Value::Bool(true), Value::Null] {
+            assert!(encode(&[(&other, &Machine::Text)]).is_none());
+        }
+        let mut memory = encode(&[(&Value::string("ab"), &Machine::Text)]).expect("fits");
+        let start = memory.len() - 8;
+        memory[start] = 0xff;
+        assert!(decode(&memory, INPUTS, &Machine::Text).is_none());
+        memory[INPUTS as usize + 4..INPUTS as usize + 8].copy_from_slice(&900u32.to_le_bytes());
+        assert!(decode(&memory, INPUTS, &Machine::Text).is_none());
+    }
+
+    #[test]
+    fn call_machines_follow_the_declared_signature() {
+        let sqrt = call_machines("math/sqrt").expect("sqrt");
+        assert_eq!(sqrt.args, [Machine::Num]);
+        assert_eq!(
+            sqrt.result,
+            Machine::Optional {
+                inner: Box::new(Machine::Num)
+            }
+        );
+        let length = call_machines("str/len").expect("str/len");
+        assert_eq!((length.args, length.result), (vec![Machine::Text], Machine::Num));
+        let abs = call_machines("math/abs").expect("abs");
+        assert_eq!((abs.args, abs.result), (vec![Machine::Num], Machine::Num));
+    }
+
+    #[test]
+    fn control_call_machines_refuse_generic_lambda_and_unknown_operators() {
+        for name in ["array/map", "array/sum", "no/such-operator"] {
+            assert!(call_machines(name).is_none(), "{name}");
+        }
     }
 
     #[test]

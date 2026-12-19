@@ -7,14 +7,17 @@ use std::prelude::v1::*;
 use super::context::BindingContext;
 use orbital_core_base::ir::expr::OirBinding;
 use orbital_core_base::ir::layout::PathStep;
-use orbital_core_base::ir::step::island::{decode, encode, IslandSpec, Machine, ANSWER};
+use orbital_core_base::error::{EvalError, OrbitalError};
+use orbital_core_base::ir::step::island::{call_machines, decode, encode, encode_at, IslandSpec, Machine, ANSWER, INPUTS};
+use orbital_core_base::language::registry::{operator_by_id, operators};
+use super::operators::{get_operator, CallSite, EvalResult, OperatorKind};
 use orbital_core_base::schema::expression_fingerprint;
 use orbital_core_base::schema::sexpr::SExpression;
 use orbital_core_base::value::Value;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub trait IslandRunner {
     /// Runs the island of `key` with `input` written from address 0; answers its memory up to the top of its heap, or
@@ -50,6 +53,74 @@ pub fn stage(stage: usize) -> usize {
 /// The power an island imports as `kernel.pow`: `math/pow`'s, so an island answers what evaluation answers.
 pub fn pow(base: f64, exp: f64) -> f64 {
     super::operators::math::pow(base, exp)
+}
+
+struct Refuse(AtomicBool);
+
+impl CallSite for Refuse {
+    fn literal(&self, _index: usize) -> bool {
+        false
+    }
+
+    fn invoke(&self, _index: usize, _values: Vec<Value>) -> EvalResult {
+        self.0.store(true, Ordering::Relaxed);
+        Err(EvalError::UnknownOperator("callable".into()).into())
+    }
+}
+
+orbital_core_base::kernel_local! {
+    static KINDS: RefCell<Vec<Option<(OperatorKind, &'static str)>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn kind_of(op_id: u32) -> Option<(OperatorKind, &'static str)> {
+    KINDS.with(|cell| {
+        let mut kinds = cell.borrow_mut();
+        if kinds.is_empty() {
+            for (name, operator) in operators() {
+                let at = operator.op_id as usize;
+                if kinds.len() <= at {
+                    kinds.resize_with(at + 1, || None);
+                }
+                if kinds[at].is_none() {
+                    kinds[at] = get_operator(name).map(|kind| (kind, name.as_str()));
+                }
+            }
+        }
+        kinds.get(op_id as usize)?.clone()
+    })
+}
+
+/// Applies operator `op_id` to `args` exactly as the walker does; None when the operator needs a call site or does not answer from values.
+pub fn call_operator(op_id: u32, args: Vec<Value>) -> Option<Result<Value, OrbitalError>> {
+    let (kind, _) = kind_of(op_id)?;
+    let declared = operator_by_id(op_id)?;
+    if args.len() < declared.min_arity as usize || declared.max_arity.is_some_and(|max| args.len() > max as usize) {
+        return None;
+    }
+    let mut args = args;
+    let ctx = BindingContext::new();
+    let site = Refuse(AtomicBool::new(false));
+    let answer = kind.apply_values(&mut args, &site, &ctx)?;
+    if site.0.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some(answer)
+}
+
+/// The host side of `kernel.call` (EXEC-EVAL-14): decodes the arguments from `memory` at `args_ptr`, applies, takes
+/// room through the island's `alloc` and answers that address with the result's bytes to copy there.
+pub fn answer_call(memory: &[u8], op_id: u32, args_ptr: u32, alloc: &mut dyn FnMut(u32) -> Option<u32>) -> Option<(u32, Vec<u8>)> {
+    let machines = call_machines(kind_of(op_id)?.1)?;
+    let mut at = args_ptr;
+    let mut args = Vec::with_capacity(machines.args.len());
+    for machine in &machines.args {
+        args.push(decode(memory, at, machine)?);
+        at += machine.size();
+    }
+    let value = call_operator(op_id, args)?.ok()?;
+    let size = encode_at(0, &value, &machines.result)?.len();
+    let origin = alloc(u32::try_from(size).ok()?)?;
+    Some((origin, encode_at(origin, &value, &machines.result)?))
 }
 
 fn reached(stage: usize) {
