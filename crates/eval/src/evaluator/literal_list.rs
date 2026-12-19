@@ -35,6 +35,8 @@ struct ExprPlan {
     list: OnceCell<Plan>,
     effect: OnceCell<Option<Arc<Effect>>>,
     credential_operands: OnceCell<Vec<SExpression>>,
+    fingerprint: OnceCell<Option<String>>,
+    reads: RefCell<Vec<(Vec<Shared<String>>, Option<Arc<super::map_memo::Reads>>)>>,
 }
 
 #[derive(Default)]
@@ -104,6 +106,26 @@ pub fn try_effect_of<E>(items: &Shared<Vec<SExpression>>, compute: impl FnOnce()
 /// The credential operands the list `items` names, computed once per list allocation.
 pub fn credential_operands_of(items: &Shared<Vec<SExpression>>, compute: impl FnOnce() -> Vec<SExpression>) -> Vec<SExpression> {
     plan_for(items).credential_operands.get_or_init(compute).clone()
+}
+
+/// The fingerprint of the list `items`, computed once per list allocation; `None` when it cannot be computed.
+pub fn fingerprint_of(items: &Shared<Vec<SExpression>>, compute: impl FnOnce() -> Option<String>) -> Option<String> {
+    plan_for(items).fingerprint.get_or_init(compute).clone()
+}
+
+/// What the callback body `items` reads under `params`, computed once per list allocation and parameter list.
+pub(crate) fn reads_of(
+    items: &Shared<Vec<SExpression>>,
+    params: &[Shared<String>],
+    compute: impl FnOnce() -> Option<Arc<super::map_memo::Reads>>,
+) -> Option<Arc<super::map_memo::Reads>> {
+    let kept = plan_for(items);
+    if let Some((_, found)) = kept.reads.borrow().iter().find(|(key, _)| key.as_slice() == params) {
+        return found.clone();
+    }
+    let made = compute();
+    kept.reads.borrow_mut().push((params.to_vec(), made.clone()));
+    made
 }
 
 /// How many lists hold a plan.

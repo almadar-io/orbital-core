@@ -79,7 +79,7 @@ struct Site {
 
 /// What a reusable callback reads besides its parameters.
 #[derive(Debug)]
-struct Reads {
+pub(crate) struct Reads {
     tokens: Vec<Shared<String>>,
     locale: bool,
 }
@@ -355,7 +355,13 @@ impl<'a> Kept<'a> {
             let render = memo.render;
             let site = memo.sites.entry(key.clone()).or_insert_with(|| Site {
                 _body: (*body).clone(),
-                reads: reads(params, body).map(Arc::new),
+                reads: match body {
+                    SExpression::Array(items) => {
+                        let owned: Vec<Shared<String>> = params.iter().map(|param| (*param).clone()).collect();
+                        super::literal_list::reads_of(items, &owned, || reads(params, body).map(Arc::new))
+                    }
+                    _ => reads(params, body).map(Arc::new),
+                },
                 seen: Vec::new(),
                 locale: None,
                 version: 0,

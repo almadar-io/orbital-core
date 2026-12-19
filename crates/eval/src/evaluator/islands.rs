@@ -140,7 +140,10 @@ pub(crate) fn answer(expr: &SExpression, ctx: &BindingContext) -> Option<Value> 
     reached(0);
     let candidates = installed.heads.get(&head(expr)?)?;
     reached(1);
-    let key = expression_fingerprint(expr).ok()?;
+    let key = match expr {
+        SExpression::Array(items) => super::literal_list::fingerprint_of(items, || expression_fingerprint(expr).ok())?,
+        _ => expression_fingerprint(expr).ok()?,
+    };
     let index = *candidates
         .iter()
         .find(|index| installed.entries[**index].key == key)?;

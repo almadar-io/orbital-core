@@ -201,3 +201,19 @@ fn a_data_list_evaluates_its_elements_every_call() {
     assert_eq!(at(1), Value::array(vec![Value::Int(1)]));
     assert_eq!(at(2), Value::array(vec![Value::Int(2)]));
 }
+
+#[test]
+fn the_island_fingerprint_is_computed_once_per_list() {
+    use orbital_core_eval::evaluator::literal_list::fingerprint_of;
+    use std::cell::Cell;
+    let items = list_of(json!(["list", "fingerprint-once", 3]));
+    let runs = Cell::new(0);
+    for _ in 0..2 {
+        let got = fingerprint_of(&items, || {
+            runs.set(runs.get() + 1);
+            Some("k".to_string())
+        });
+        assert_eq!(got.as_deref(), Some("k"));
+    }
+    assert_eq!(runs.get(), 1, "the fingerprint was computed twice");
+}
