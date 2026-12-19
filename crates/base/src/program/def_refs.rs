@@ -578,7 +578,7 @@ mod tests {
     #[test]
     fn g_orbital_core_376_a_shared_value_is_hashed_once_however_many_places_hold_it() {
         let one = record("a config default many traits hold");
-        let held = crate::value::Value::Array(crate::value::Shared::new(vec![one.clone(); 64]));
+        let held = crate::value::Value::Array(crate::value::Shared::from(vec![one.clone(); 64]));
         let (digest, memo) = digest_scope(|| {
             let digest = sha256_of(&held).unwrap();
             (digest, DIGESTING.with(|d| d.borrow().as_ref().map_or(0, |scope| scope.shared.len())))
@@ -586,6 +586,6 @@ mod tests {
         assert_eq!(memo, 1, "the one shared value is hashed once and kept");
         let apart = crate::value::Value::Array(crate::value::Shared::new((0..64).map(|_| record("a config default many traits hold")).collect()));
         assert_eq!(digest_scope(|| sha256_of(&apart).unwrap()), digest, "control: equal values held apart hash the same");
-        assert_ne!(digest_scope(|| sha256_of(&crate::value::Value::Array(crate::value::Shared::new(vec![record("another"); 64]))).unwrap()), digest);
+        assert_ne!(digest_scope(|| sha256_of(&crate::value::Value::Array(crate::value::Shared::from(vec![record("another"); 64]))).unwrap()), digest);
     }
 }

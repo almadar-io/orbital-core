@@ -93,7 +93,7 @@ fn membership_operators_compare_structurally_never_across_kinds() {
     assert_eq!(ok(r#"["array/indexOf", [true], 1]"#), num(-1.0));
     assert_eq!(
         ok(r#"["array/unique", [1, "1", true, 1]]"#)
-            .as_array()
+            .as_list()
             .map(|items| items.len()),
         Some(3)
     );

@@ -89,6 +89,52 @@ fn json_integer(n: f64) -> Option<i64> {
     (n.fract() == 0.0 && n.abs() < i64::MAX as f64).then_some(n as i64)
 }
 
+fn visit_number<'de, V: Visitor<'de>>(n: f64, visitor: V) -> Result<V::Value, Error> {
+    if n.is_finite() && EXACT_NUMBERS.with(std::cell::Cell::get) {
+        return visitor.visit_f64(n);
+    }
+    match json_integer(n) {
+        Some(i) => visit_integer(i, visitor),
+        None if n.is_finite() => visitor.visit_f64(n),
+        None => visitor.visit_unit(),
+    }
+}
+
+/// A number held in a packed list, read as the `Number` or `Int` it stands for.
+struct Scalar(Value);
+
+impl<'de> de::Deserializer<'de> for Scalar {
+    type Error = Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self.0 {
+            Value::Number(n) => visit_number(n, visitor),
+            Value::Int(i) => visit_integer(i, visitor),
+            _ => visitor.visit_unit(),
+        }
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self.0 {
+            Value::Number(n) if !n.is_finite() => visitor.visit_none(),
+            _ => visitor.visit_some(self),
+        }
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(self, _name: &'static str, visitor: V) -> Result<V::Value, Error> {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        visitor.visit_unit()
+    }
+
+    forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf unit unit_struct seq tuple
+        tuple_struct map struct identifier enum
+    }
+}
+
 fn visit_integer<'de, V: Visitor<'de>>(i: i64, visitor: V) -> Result<V::Value, Error> {
     match u64::try_from(i) {
         Ok(u) => visitor.visit_u64(u),
@@ -129,17 +175,12 @@ impl<'de> de::Deserializer<'de> for Reader<'de> {
         match self.0 {
             Value::Null | Value::Lambda(_) => visitor.visit_unit(),
             Value::Bool(b) => visitor.visit_bool(*b),
-            Value::Number(n) if n.is_finite() && EXACT_NUMBERS.with(std::cell::Cell::get) => visitor.visit_f64(*n),
-            Value::Number(n) => match json_integer(*n) {
-                Some(i) => visit_integer(i, visitor),
-                None if n.is_finite() => visitor.visit_f64(*n),
-                None => visitor.visit_unit(),
-            },
+            Value::Number(n) => visit_number(*n, visitor),
             Value::Int(i) => visit_integer(*i, visitor),
             Value::Bytes(b) => visitor.visit_string(crate::codec::base64_encode(b)),
             Value::String(s) => visitor.visit_borrowed_str(s.as_str()),
             Value::Array(items) => {
-                let mut seq = Seq(items.iter());
+                let mut seq = Seq(items.view().into_iter());
                 let read = visitor.visit_seq(&mut seq)?;
                 match seq.0.len() {
                     0 => Ok(read),
@@ -216,13 +257,17 @@ fn unexpected(value: &Value) -> de::Unexpected<'_> {
     }
 }
 
-struct Seq<'de>(std::slice::Iter<'de, Value>);
+struct Seq<'de>(crate::array_data::ListIter<'de>);
 
 impl<'de> de::SeqAccess<'de> for Seq<'de> {
     type Error = Error;
 
     fn next_element_seed<T: de::DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, Error> {
-        self.0.next().map(|item| seed.deserialize(Reader(item))).transpose()
+        match self.0.next() {
+            None => Ok(None),
+            Some(std::borrow::Cow::Borrowed(item)) => seed.deserialize(Reader(item)).map(Some),
+            Some(std::borrow::Cow::Owned(item)) => seed.deserialize(Scalar(item)).map(Some),
+        }
     }
 
     fn size_hint(&self) -> Option<usize> {

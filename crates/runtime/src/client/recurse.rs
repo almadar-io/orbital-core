@@ -30,7 +30,7 @@ pub fn child_patterns(
     let Some(arr) = props
         .as_object()
         .and_then(|o| o.get("children"))
-        .and_then(|c| c.as_array())
+        .and_then(|c| c.as_boxed_list())
     else {
         return Vec::new();
     };

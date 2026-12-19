@@ -201,6 +201,14 @@ impl Fold<'_> {
         })
     }
 
+    /// The elements of a list of nodes: a packed list holds numbers, never nodes, so it is a mismatch.
+    fn nodes<'v>(&self, items: &'v orbital_core_base::array_data::ArrayData) -> Result<&'v [Value], OrbitalError> {
+        items.as_boxed_or_empty().ok_or_else(|| match items.view().get(0) {
+            Some(first) => self.mismatch(self.shape.to_string(), first.as_ref()),
+            None => bad("a list of nodes holds no nodes"),
+        })
+    }
+
     /// The node's plan and its children, read from its declaration, never from its shape or names.
     fn expand<'v>(&self, value: &'v Value) -> Result<Option<Frame<'v>>, OrbitalError> {
         let chosen = match (value, &self.def.field_type) {
@@ -225,7 +233,7 @@ impl Fold<'_> {
                     .and_then(|i| i.by_name_reference())
                     == Some(self.root)
                 {
-                    children.extend(items.iter());
+                    children.extend(self.nodes(items)?);
                     TreePlan::List
                 } else {
                     TreePlan::Leaf
@@ -262,7 +270,7 @@ impl Fold<'_> {
                             Slot::Field
                         }
                         (ChildPosition::List, Value::Array(items)) => {
-                            children.extend(items.iter());
+                            children.extend(self.nodes(items)?);
                             Slot::List(items.len())
                         }
                         (ChildPosition::Map, Value::Object(entries)) => {
@@ -294,7 +302,7 @@ impl Fold<'_> {
         let mut results = frame.results.into_iter();
         let child_results = match frame.plan {
             TreePlan::Leaf => Value::object(ValueMap::default()),
-            TreePlan::List => Value::Array(results.collect()),
+            TreePlan::List => Value::array(results.collect::<Vec<_>>()),
             TreePlan::Map(keys) => Value::Object(keys.into_iter().zip(results).collect()),
             TreePlan::Fields(slots) => {
                 let mut out = ValueMap::default();
@@ -303,7 +311,7 @@ impl Fold<'_> {
                         Slot::Field => results
                             .next()
                             .ok_or_else(|| bad("a field child has no folded result"))?,
-                        Slot::List(n) => Value::Array(results.by_ref().take(n).collect()),
+                        Slot::List(n) => Value::array(results.by_ref().take(n).collect::<Vec<_>>()),
                         Slot::Map(keys) => {
                             Value::Object(keys.into_iter().zip(results.by_ref()).collect())
                         }

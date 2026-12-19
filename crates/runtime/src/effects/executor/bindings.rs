@@ -94,6 +94,7 @@ impl EffectExecutor {
             return Err("nearest `vector` must be a [number]".to_string());
         };
         let vector = items
+            .view()
             .iter()
             .map(|item| item.as_number().ok_or_else(|| "nearest `vector` must be a [number]".to_string()))
             .collect::<Result<Vec<f64>, String>>()?;

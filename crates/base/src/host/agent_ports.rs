@@ -172,7 +172,9 @@ pub fn inputs_reads(args: &[Value]) -> Result<InputsReads, String> {
     let ended = match options.get("ended") {
         None => None,
         Some(Value::Array(ids)) => Some(
-            ids.iter()
+            ids.as_boxed_or_empty()
+                .ok_or_else(|| "program/inputs: ended lists session ids (strings)".to_string())?
+                .iter()
                 .map(|id| match id {
                     Value::String(id) => Ok(id.to_string()),
                     _ => Err("program/inputs: ended lists session ids (strings)".to_string()),
@@ -211,6 +213,9 @@ fn select_option(raw: Option<&Value>) -> Result<Vec<Selection>, String> {
         return Ok(Vec::new());
     };
     let Value::Array(entries) = select else {
+        return Err(SELECT_SHAPE.to_string());
+    };
+    let Some(entries) = entries.as_boxed_or_empty() else {
         return Err(SELECT_SHAPE.to_string());
     };
     let mut chosen = Vec::with_capacity(entries.len());
@@ -355,7 +360,7 @@ fn value_at<'v>(root: &'v Value, path: &str) -> Option<&'v Value> {
             let Value::Array(items) = current else {
                 return None;
             };
-            current = items.get(index)?;
+            current = items.as_boxed()?.get(index)?;
         }
     }
     Some(current)
@@ -531,13 +536,13 @@ pub fn calling_trait_event<'a, 'k>(address: &'a str, mut option_keys: impl Itera
 
 fn list_of_records(value: &Value, required: &[&str], optional: &[&str]) -> bool {
     let Value::Array(items) = value else { return false };
-    items.iter().all(|item| {
+    items.as_boxed_or_empty().is_some_and(|items| items.iter().all(|item| {
         let Value::Object(fields) = item else { return false };
         required.iter().all(|key| fields.get(*key).and_then(Value::as_str).is_some())
             && fields.iter().all(|(key, v)| {
                 required.contains(&key.as_str()) || (optional.contains(&key.as_str()) && v.as_str().is_some())
             })
-    })
+    }))
 }
 
 fn request_option_error(key: &str, value: &Value) -> Option<String> {
@@ -550,7 +555,7 @@ fn request_option_error(key: &str, value: &Value) -> Option<String> {
         "delivery" | "dispatchLog" | "viewer" | "entityByTrait" => matches!(value, Value::Object(_) | Value::Null),
         "framesSince" | "framesProtocol" => value.is_null() || value.as_int().is_some_and(|n| n >= 0),
         "tick" | "crumb" => value.is_null() || value.as_str().is_some(),
-        "unmount" => value.is_null() || value.as_array().is_some_and(|items| items.iter().all(|item| item.as_str().is_some())),
+        "unmount" => value.is_null() || value.as_list().is_some_and(|items| items.iter().all(|item| item.as_str().is_some())),
         _ => return Some(format!("program/dispatch: unsupported option \"{key}\"")),
     };
     (!ok).then(|| format!("program/dispatch: option \"{key}\" has the wrong shape"))
@@ -568,7 +573,7 @@ fn reply_shape_error(reply: &ValueMap) -> Option<String> {
     }
     match reply.get("events") {
         None | Some(Value::Null) => None,
-        Some(Value::Array(events)) if !events.is_empty() && events.iter().all(|e| e.as_str().is_some()) => None,
+        Some(Value::Array(events)) if !events.is_empty() && events.view().iter().all(|e| e.as_str().is_some()) => None,
         Some(_) => Some("program/dispatch: reply.events, when given, names the events that answer the call".to_string()),
     }
 }
@@ -758,6 +763,9 @@ pub fn store_sample_target(args: &[Value], readable: &[String]) -> Result<StoreS
         });
     }
     let Some(Value::Array(listed)) = options.get("fields") else {
+        return Err(AgentPortFailure::plain("store/sample: fields must be a list of field names"));
+    };
+    let Some(listed) = listed.as_boxed_or_empty() else {
         return Err(AgentPortFailure::plain("store/sample: fields must be a list of field names"));
     };
     let mut fields = Vec::new();

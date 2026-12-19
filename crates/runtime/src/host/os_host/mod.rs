@@ -703,7 +703,7 @@ mod tests {
         let paths = |answer: Value| -> Vec<String> {
             let Value::Object(map) = answer else { panic!("{answer:?}") };
             let Some(Value::Array(items)) = map.get("paths") else { panic!("{map:?}") };
-            items.iter().map(|v| match v { Value::String(s) => s.to_string(), other => panic!("{other:?}") }).collect()
+            items.as_boxed().expect("paths are boxed").iter().map(|v| match v { Value::String(s) => s.to_string(), other => panic!("{other:?}") }).collect()
         };
         assert_eq!(paths(glob("*/package.json").expect("depth 1")), ["a/package.json"]);
         assert_eq!(paths(glob("**/*").expect("deep")), ["a/package.json", "b/c/package.json", "package.json"], "control: matches the grant does not cover are dropped");

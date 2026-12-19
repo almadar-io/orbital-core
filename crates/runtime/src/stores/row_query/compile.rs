@@ -94,9 +94,12 @@ pub(super) fn as_field_in(
             None => Ok(None),
         },
         Value::Array(items)
-            if items.first().and_then(Value::as_str) == Some("object/get")
-                && items.get(1).and_then(Value::as_str) == Some("@entity") =>
+            if items.as_boxed().is_some_and(|items| {
+                items.first().and_then(Value::as_str) == Some("object/get")
+                    && items.get(1).and_then(Value::as_str) == Some("@entity")
+            }) =>
         {
+            let items = items.as_boxed().unwrap_or_default();
             match (items.len(), items.get(2).and_then(Value::as_str)) {
                 (3, Some(field)) => match (field.starts_with('@'), ctx) {
                     (true, Some(ctx)) => match ctx.resolve_binding(field) {
@@ -118,6 +121,9 @@ pub(super) fn as_field_in(
 /// `(object/get @entity <field> [])` is not this: it replaces only a missing key, and a null list still fails.
 fn empty_list_defaulted_field(value: &Value, ctx: &BindingContext) -> Result<Option<String>, Fail> {
     let Value::Array(items) = value else {
+        return Ok(None);
+    };
+    let Some(items) = items.as_boxed() else {
         return Ok(None);
     };
     let empty_default = matches!(items.get(2), Some(Value::Array(default)) if default.is_empty());
@@ -169,7 +175,8 @@ pub(super) fn term(value: &Value, ctx: &BindingContext) -> Result<Term, Fail> {
             }
             Err(Fail::Not(NotExpressible::Operator(
                 items
-                    .first()
+                    .as_boxed()
+                    .and_then(|items| items.first())
                     .and_then(Value::as_str)
                     .unwrap_or("[…]")
                     .to_string(),
@@ -196,7 +203,7 @@ fn root_held(value: &Value, ctx: &BindingContext) -> bool {
 fn reads_row(value: &Value) -> bool {
     match value {
         Value::String(s) => s == "@entity" || s.starts_with("@entity."),
-        Value::Array(items) => items.iter().any(reads_row),
+        Value::Array(items) => items.view().iter().any(|item| reads_row(&item)),
         Value::Object(fields) => fields.values().any(reads_row),
         _ => false,
     }
@@ -233,7 +240,7 @@ fn row_free_predicate(expr: &Value, ctx: &BindingContext) -> Option<Result<RowPr
 fn list_items(value: &Value, ctx: &BindingContext) -> Result<Vec<Value>, Fail> {
     if let Some(evaluated) = row_free_value(value, ctx) {
         return match evaluated? {
-            Value::Array(items) => Ok(items.iter().cloned().collect()),
+            Value::Array(items) => Ok(items.view().to_vec()),
             _ => Err(shape("the list expression is not a list")),
         };
     }
@@ -250,12 +257,13 @@ fn list_items(value: &Value, ctx: &BindingContext) -> Result<Vec<Value>, Fail> {
         _ => return Err(shape("the list is not a list")),
     };
     resolved
+        .view()
         .iter()
-        .map(|item| match item {
+        .map(|item| match &*item {
             Value::String(s) if s.starts_with('@') => ctx
                 .resolve_binding(s)
                 .ok_or_else(|| Fail::Unresolved(s.clone().into_inner())),
-            Value::String(s) if s.contains('@') => embedded_text(item, s, ctx),
+            Value::String(s) if s.contains('@') => embedded_text(&item, s, ctx),
             other => Ok(other.clone()),
         })
         .collect()
@@ -324,6 +332,7 @@ pub(super) fn numeric_ordered(
     let mut fields = std::collections::HashSet::new();
     for arg in args {
         let Value::Array(items) = arg else { continue };
+        let Some(items) = items.as_boxed() else { continue };
         let head = items.first().and_then(Value::as_str).unwrap_or("");
         if items.len() != 3 || !matches!(head, "<" | "<=" | ">" | ">=") {
             continue;
@@ -348,6 +357,7 @@ pub(super) fn text_ordered(
     let mut fields = std::collections::HashSet::new();
     for arg in args {
         let Value::Array(items) = arg else { continue };
+        let Some(items) = items.as_boxed() else { continue };
         let head = items.first().and_then(Value::as_str).unwrap_or("");
         if items.len() != 3 || !matches!(head, "<" | "<=" | ">" | ">=") {
             continue;
@@ -368,6 +378,7 @@ pub(super) fn null_compared_field(expr: &Value, op: &str) -> Option<String> {
     let Value::Array(items) = expr else {
         return None;
     };
+    let items = items.as_boxed()?;
     if items.len() != 3 || items[0].as_str() != Some(op) {
         return None;
     }
@@ -389,15 +400,16 @@ pub(super) fn present_fields(
     let mut fields = std::collections::HashSet::new();
     for arg in args {
         let not_null = null_compared_field(arg, "!=").or_else(|| match arg {
-            Value::Array(items) if items.len() == 2 && items[0].as_str() == Some("not") => {
-                null_compared_field(&items[1], "=")
-            }
+            Value::Array(items) => match items.as_boxed() {
+                Some([head, inner]) if head.as_str() == Some("not") => null_compared_field(inner, "="),
+                _ => None,
+            },
             _ => None,
         });
         fields.extend(not_null);
-        if let Value::Array(items) = arg {
-            if items.len() == 2 && items[0].as_str() == Some("validate/required") {
-                if let Ok(Some(field)) = as_field(&items[1]) {
+        if let Some([head, operand]) = arg.as_boxed_list() {
+            if head.as_str() == Some("validate/required") {
+                if let Ok(Some(field)) = as_field(operand) {
                     if numeric.contains(&field) || text.contains(&field) {
                         fields.insert(field);
                     }
@@ -445,6 +457,7 @@ fn defaulted_equality(
     scope: &Scope,
 ) -> Option<Result<RowPredicate, Fail>> {
     let Value::Array(items) = defaulted else { return None };
+    let items = items.as_boxed()?;
     if items.len() != 3 || items[0].as_str() != Some("default") {
         return None;
     }
@@ -488,6 +501,8 @@ pub(super) fn compile_expr(
     match expr {
         Value::Bool(value) => Ok(RowPredicate::Const { value: *value }),
         Value::Array(items) => {
+            // A packed list holds numbers only: it has no call head, as any list whose first item is not text.
+            let items = items.as_boxed().unwrap_or(&[]);
             let head = items.first().and_then(Value::as_str).unwrap_or("");
             let args = items.get(1..).unwrap_or(&[]);
             match head {
@@ -625,9 +640,9 @@ pub(super) fn compile_expr(
                             case_sensitive: true,
                         });
                     }
-                    if let Value::Array(lower) = &args[0] {
-                        if lower.len() == 2 && lower[0].as_str() == Some("str/lower") {
-                            if let Some(field) = as_field_in(&lower[1], Some(ctx))? {
+                    if let Some([lower_head, lower_arg]) = args[0].as_boxed_list() {
+                        if lower_head.as_str() == Some("str/lower") {
+                            if let Some(field) = as_field_in(lower_arg, Some(ctx))? {
                                 erroring_leaf(&field, required, exact)?;
                                 if text.to_lowercase() != text {
                                     return Err(shape(

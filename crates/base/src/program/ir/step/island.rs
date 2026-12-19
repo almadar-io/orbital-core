@@ -125,8 +125,8 @@ fn write(memory: &mut Vec<u8>, at: u32, value: &Value, machine: &Machine) -> Opt
             let length = u32::try_from(items.len()).ok()?;
             memory.resize(memory.len() + (of.size() * length) as usize, 0);
             let mut item_at = start;
-            for item in items.iter() {
-                write(memory, item_at, item, of)?;
+            for item in items.view().iter() {
+                write(memory, item_at, &item, of)?;
                 item_at += of.size();
             }
             let mut word = [0u8; 8];
@@ -209,7 +209,7 @@ mod tests {
         };
         let memory = encode(&[(&motions, &list)]).expect("fits");
         let back = decode(&memory, INPUTS, &list).expect("reads");
-        let fields = back.as_array().expect("a list")[0]
+        let fields = back.as_boxed_list().expect("a list")[0]
             .as_object()
             .expect("a record")
             .clone();

@@ -280,7 +280,7 @@ impl StrictOperator for ValidateOneOfOp {
             }
         };
 
-        for opt in array.iter() {
+        for opt in array.view().iter() {
             if *opt == *val {
                 return Ok(Value::Bool(true));
             }
@@ -377,7 +377,7 @@ impl StrictOperator for ValidateNoneOfOp {
             }
         };
 
-        for opt in array.iter() {
+        for opt in array.view().iter() {
             if *opt == *val {
                 return Ok(Value::Bool(false));
             }
@@ -390,7 +390,7 @@ impl StrictOperator for ValidateNoneOfOp {
 pub(super) type FieldRules = Vec<(String, Vec<Value>)>;
 
 /// The rules of one field: each a record `{ rule, args? }`, `rule` the rule's name and `args` its arguments.
-pub(super) fn rule_list(field: &str, list: &[Value]) -> Result<FieldRules, OrbitalError> {
+pub(super) fn rule_list(field: &str, list: orbital_core_base::array_data::ListView<'_>) -> Result<FieldRules, OrbitalError> {
     let broken = |actual: &str| {
         OrbitalError::Eval(EvalError::TypeMismatch {
             expected: format!("a rule `{{ rule, args? }}` for field `{field}`"),
@@ -406,7 +406,7 @@ pub(super) fn rule_list(field: &str, list: &[Value]) -> Result<FieldRules, Orbit
             };
             let args = match record.get("args") {
                 None | Some(Value::Null) => Vec::new(),
-                Some(Value::Array(args)) => args.to_vec(),
+                Some(Value::Array(args)) => args.view().to_vec(),
                 Some(other) => return Err(broken(&format!("args that are {}", other.type_name()))),
             };
             Ok((name, args))
@@ -426,7 +426,7 @@ pub(super) fn rules_by_field(rules: &Value) -> Result<Vec<(String, FieldRules)>,
         Value::Object(fields) => fields
             .iter()
             .map(|(field, list)| match list {
-                Value::Array(rules) => Ok((field.to_string(), rule_list(field, rules)?)),
+                Value::Array(rules) => Ok((field.to_string(), rule_list(field, rules.view())?)),
                 other => Err(mismatch(other.type_name())),
             })
             .collect(),
@@ -480,10 +480,10 @@ pub(super) fn rule_holds(
         "oneOf" => {
             let options = arg(0)?;
             options
-                .as_array()
+                .as_list()
                 .ok_or_else(|| options.kind_error("array"))?
                 .iter()
-                .any(|opt| opt == value)
+                .any(|opt| *opt == *value)
         }
         _ => return Ok(None),
     };

@@ -155,7 +155,7 @@ impl OwningOperator for JsonNodesOp {
         let mut stack = vec![std::mem::take(&mut args[0])];
         while let Some(value) = stack.pop() {
             match &value {
-                Value::Array(items) => stack.extend(items.iter().rev().cloned()),
+                Value::Array(items) => stack.extend(items.view().iter().rev().map(std::borrow::Cow::into_owned)),
                 Value::Object(map) => stack.extend(map.values().rev().cloned()),
                 _ => {}
             }
@@ -191,7 +191,9 @@ impl StrictOperator for ValueDepthOp {
             match node {
                 Value::Array(items) => {
                     deepest = deepest.max(depth + 1);
-                    stack.extend(items.iter().map(|item| (item, depth + 1)));
+                    if let Some(boxed) = items.as_boxed() {
+                        stack.extend(boxed.iter().map(|item| (item, depth + 1)));
+                    }
                 }
                 Value::Object(map) => {
                     deepest = deepest.max(depth + 1);
@@ -236,8 +238,8 @@ impl OwningOperator for TreeIndexOp {
             return Err(invalid());
         };
         let mut found: Vec<(String, Vec<Value>)> = Vec::with_capacity(listed.len());
-        for head in listed.iter() {
-            let Value::String(head) = head else {
+        for head in listed.view().iter() {
+            let Value::String(head) = &*head else {
                 return Err(invalid());
             };
             if !found.iter().any(|(listed, _)| listed == head.as_str()) {
@@ -260,8 +262,8 @@ impl OwningOperator for TreeIndexOp {
             match map.get("objects") {
                 None | Some(Value::Null) => {}
                 Some(Value::Array(items)) => {
-                    for item in items.iter() {
-                        let Value::String(key) = item else {
+                    for item in items.view().iter() {
+                        let Value::String(key) = &*item else {
                             return Err(option_error(format!(
                                 "options.objects must be a list of strings, found {}",
                                 item.type_name()
@@ -285,8 +287,8 @@ impl OwningOperator for TreeIndexOp {
             match map.get("prefixes") {
                 None | Some(Value::Null) => {}
                 Some(Value::Array(items)) => {
-                    for item in items.iter() {
-                        let Value::String(prefix) = item else {
+                    for item in items.view().iter() {
+                        let Value::String(prefix) = &*item else {
                             return Err(option_error(format!(
                                 "options.prefixes must be a list of strings, found {}",
                                 item.type_name()
@@ -322,7 +324,7 @@ impl OwningOperator for TreeIndexOp {
             visited += 1;
             match &node {
                 Value::Array(items) => {
-                    if let Some(Value::String(head)) = items.first() {
+                    if let Some(Value::String(head)) = items.as_boxed().and_then(|call| call.first()) {
                         if let Some((_, list)) = found[..head_count]
                             .iter_mut()
                             .find(|(listed, _)| listed == head.as_str())
@@ -330,8 +332,8 @@ impl OwningOperator for TreeIndexOp {
                             list.push(hit(&path, &node, at));
                         }
                     }
-                    for (i, item) in items.iter().enumerate().rev() {
-                        stack.push((item.clone(), format!("{path}[{i}]")));
+                    for (i, item) in items.view().iter().enumerate().rev() {
+                        stack.push((item.into_owned(), format!("{path}[{i}]")));
                     }
                 }
                 Value::Object(map) => {

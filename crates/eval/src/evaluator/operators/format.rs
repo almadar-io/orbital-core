@@ -490,10 +490,10 @@ impl StrictOperator for FormatListOp {
             None => "and".to_string(),
         };
         let items: Vec<String> = value
-            .as_array()
+            .as_list()
             .ok_or_else(|| value.kind_error("array"))?
             .iter()
-            .map(|item| super::string::joinable_text(item).map_err(OrbitalError::Eval))
+            .map(|item| super::string::joinable_text(item.as_ref()).map_err(OrbitalError::Eval))
             .collect::<Result<_, _>>()?;
         Ok(Value::string(match items.len() {
             0 => String::new(),

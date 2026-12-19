@@ -524,6 +524,9 @@ pub fn resolve_credential_segments(
     };
     let invalid = |at: usize, what: &str| OsError::new(OsErrorKind::Invalid, format!("{}: segment {} {what}", op.name(), at + 1));
     let denied = |what: &str| OsError::new(OsErrorKind::Denied, format!("{}: {what}", op.name()));
+    let Some(segments) = segments.as_boxed_or_empty() else {
+        return Err(invalid(0, "is not a { bytes, credential } object"));
+    };
     let mut bytes = Vec::new();
     for (at, segment) in segments.iter().enumerate() {
         let Value::Object(fields) = segment else {

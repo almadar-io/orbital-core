@@ -330,7 +330,7 @@ impl RuntimeKernel {
     fn runtime_identity_row(&self, decl: &IdentityDecl, subject: &str, verified: &Value) -> Value {
         let mut row = ValueMap::default();
         if let Some(Value::Array(claims)) = verified.get("claims") {
-            for claim in claims.iter() {
+            for claim in claims.view().iter() {
                 let (Some(Value::String(claim_name)), Some(value)) = (claim.get("name"), claim.get("value")) else {
                     continue;
                 };

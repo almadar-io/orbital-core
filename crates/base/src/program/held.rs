@@ -42,10 +42,12 @@ impl HeldBytes {
             Value::Array(items) => {
                 if self.first(Shared::as_ptr(items)) {
                     self.bytes += ARC_HEADER
-                        + core::mem::size_of::<Vec<Value>>() as u64
-                        + (items.capacity() * core::mem::size_of::<Value>()) as u64;
-                    for item in items.iter() {
-                        self.value(item);
+                        + core::mem::size_of::<crate::array_data::ArrayData>() as u64
+                        + items.capacity_bytes() as u64;
+                    if let Some(boxed) = items.as_boxed() {
+                        for item in boxed {
+                            self.value(item);
+                        }
                     }
                 }
             }
@@ -138,8 +140,8 @@ mod tests {
         let mut once = HeldBytes::default();
         once.value(&shared);
         let mut twice = HeldBytes::default();
-        twice.value(&Value::Array(Shared::new(vec![shared.clone(), shared.clone()])));
-        let list_overhead = ARC_HEADER + core::mem::size_of::<Vec<Value>>() as u64 + 2 * core::mem::size_of::<Value>() as u64;
+        twice.value(&Value::Array(Shared::from(vec![shared.clone(), shared.clone()])));
+        let list_overhead = ARC_HEADER + core::mem::size_of::<crate::array_data::ArrayData>() as u64 + 2 * core::mem::size_of::<Value>() as u64;
         assert_eq!(twice.bytes(), list_overhead + once.bytes(), "the string is counted once");
     }
 

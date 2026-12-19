@@ -136,7 +136,7 @@ pub fn installed_patterns() -> Vec<String> {
 pub fn program_patterns<'a>(orbitals: &'a Value, patterns: &[String]) -> BTreeSet<&'a str> {
     fn tree<'a>(value: &'a Value, patterns: &[String], out: &mut BTreeSet<&'a str>) {
         match value {
-            Value::Array(items) => items.iter().for_each(|item| tree(item, patterns, out)),
+            Value::Array(list) => list.as_boxed().unwrap_or(&[]).iter().for_each(|item| tree(item, patterns, out)),
             Value::Object(map) => {
                 if let Some(Value::String(name)) = map.get("type") {
                     if patterns.iter().any(|pattern| pattern == name) {
@@ -150,7 +150,8 @@ pub fn program_patterns<'a>(orbitals: &'a Value, patterns: &[String]) -> BTreeSe
     }
     fn walk<'a>(value: &'a Value, patterns: &[String], out: &mut BTreeSet<&'a str>) {
         match value {
-            Value::Array(items) => {
+            Value::Array(list) => {
+                let items = list.as_boxed().unwrap_or(&[]);
                 if items.first().and_then(Value::as_str) == Some("render-ui") {
                     items.iter().skip(2).for_each(|item| tree(item, patterns, out));
                 } else {
@@ -177,11 +178,11 @@ pub fn program_patterns<'a>(orbitals: &'a Value, patterns: &[String]) -> BTreeSe
 /// The names of the pages, in program order, of the orbitals whose trees paint `pattern`.
 fn pattern_pages(orbitals: &Value, pattern: &str, patterns: &[String]) -> Vec<String> {
     let mut pages: Vec<String> = Vec::new();
-    for orbital in orbitals.as_array().into_iter().flatten() {
+    for orbital in orbitals.as_boxed_list().into_iter().flatten() {
         if !program_patterns(orbital, patterns).contains(pattern) {
             continue;
         }
-        for page in orbital.get("pages").and_then(Value::as_array).into_iter().flatten() {
+        for page in orbital.get("pages").and_then(Value::as_boxed_list).into_iter().flatten() {
             if let Some(name) = page.get("name").and_then(Value::as_str) {
                 if !pages.iter().any(|seen| seen == name) {
                     pages.push(name.to_string());

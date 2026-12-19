@@ -373,7 +373,7 @@ pub(crate) fn canonical_instants(value: &Value, ty: &OirType, named: &BTreeMap<S
 pub(crate) fn holds_uncanonical_instant(value: &Value) -> bool {
     match value {
         Value::String(text) => parse_iso(text).is_some_and(|(ms, shape)| shape == IsoShape::DateTime && !crate::mock_random::renders_as_iso(ms as f64, text)),
-        Value::Array(items) => items.iter().any(holds_uncanonical_instant),
+        Value::Array(items) => items.as_boxed().unwrap_or(&[]).iter().any(holds_uncanonical_instant),
         Value::Object(fields) => fields.values().any(holds_uncanonical_instant),
         _ => false,
     }
@@ -398,8 +398,12 @@ fn canonical_instants_at(value: &Value, ty: &OirType, named: &BTreeMap<String, O
             changes.then(|| Value::string(crate::mock_random::iso_from_ms(ms as f64)))
         }
         (OirType::Optional { inner }, _) => at(value, inner),
-        (OirType::Array { inner }, Value::Array(items)) => canonical_items(items, items.iter().map(|item| at(item, inner))),
+        (OirType::Array { inner }, Value::Array(items)) => {
+            let items = items.as_boxed()?;
+            canonical_items(items, items.iter().map(|item| at(item, inner)))
+        }
         (OirType::Tuple { items: slots }, Value::Array(items)) => {
+            let items = items.as_boxed()?;
             canonical_items(items, items.iter().zip(slots).map(|(item, slot)| at(item, slot)))
         }
         (OirType::Map { value: inner, .. }, Value::Object(fields)) => {

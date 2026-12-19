@@ -437,8 +437,8 @@ pub fn dispatch_reply(reply: &orbital_core_base::value::ValueMap, payload: &Valu
     };
     let events: Vec<String> = match reply.get("events") {
         None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(events)) if !events.is_empty() && events.iter().all(|e| matches!(e, Value::String(s) if !s.is_empty())) => {
-            events.iter().filter_map(|e| e.as_str().map(str::to_string)).collect()
+        Some(Value::Array(events)) if !events.is_empty() && events.view().iter().all(|e| matches!(e.as_ref(), Value::String(s) if !s.is_empty())) => {
+            events.view().iter().filter_map(|e| e.as_str().map(str::to_string)).collect()
         }
         Some(_) => return Err("program/dispatch: reply.events, when given, names the events that answer the call".to_string()),
     };

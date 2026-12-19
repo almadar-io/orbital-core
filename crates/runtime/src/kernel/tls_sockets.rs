@@ -461,8 +461,9 @@ fn parse_spec(op: OsOp, value: &Value, grants: &OsGrants) -> Result<TlsSpec, OsE
     let alpn = match map.get("alpn") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(names)) => names
+            .view()
             .iter()
-            .map(|name| match name {
+            .map(|name| match name.as_ref() {
                 Value::String(text) if !text.as_str().is_empty() => {
                     Ok(text.as_str().as_bytes().to_vec())
                 }

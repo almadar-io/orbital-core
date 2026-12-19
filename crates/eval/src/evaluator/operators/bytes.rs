@@ -165,8 +165,8 @@ impl StrictOperator for BytesConcatOp {
         require_arity!(args, "bytes/concat", == 1);
         let parts = require_array!(args[0]);
         let mut held = Vec::with_capacity(parts.len());
-        for part in parts.iter() {
-            held.push(match part {
+        for part in parts.view().iter() {
+            held.push(match part.as_ref() {
                 Value::Bytes(b) => b.clone(),
                 other => orbital_core_base::value::Shared::new(decode_value(other, "bytes/concat")?.into_owned()),
             });

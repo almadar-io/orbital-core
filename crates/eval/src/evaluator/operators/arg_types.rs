@@ -19,6 +19,7 @@ use orbital_core_base::error::{EvalError, OrbitalError};
 use orbital_core_base::ir::types::{DeclaredShape, OirType};
 use orbital_core_base::schema::sexpr::SExpression;
 use orbital_core_base::signature::Signature;
+use orbital_core_base::array_data::ListView;
 use orbital_core_base::value::Value;
 use std::collections::BTreeMap;
 
@@ -229,11 +230,11 @@ fn json_fits(value: &Value, list_null: bool, map_null: bool) -> bool {
     match value {
         Value::Null => false,
         Value::Bool(_) | Value::Number(_) | Value::Int(_) | Value::String(_) | Value::Bytes(_) => true,
-        Value::Array(items) => items.iter().all(|item| {
+        Value::Array(items) => items.view().iter().all(|item| {
             if item.is_null() {
                 list_null
             } else {
-                json_fits(item, list_null, map_null)
+                json_fits(&item, list_null, map_null)
             }
         }),
         Value::Object(fields) => fields.values().all(|item| {
@@ -310,9 +311,9 @@ fn first_misfit(
         found.path = format!("{prefix}{}", found.path);
         found
     };
-    let items = |items: &[Value], inner: &OirType| {
+    let items = |items: ListView<'_>, inner: &OirType| {
         items.iter().enumerate().find_map(|(i, item)| {
-            first_misfit(item, inner, named).map(|misfit| at(format_args!("[{i}]"), misfit))
+            first_misfit(&item, inner, named).map(|misfit| at(format_args!("[{i}]"), misfit))
         })
     };
     match ty {
@@ -335,16 +336,17 @@ fn first_misfit(
             }
         }
         OirType::Array { inner } => match value {
-            Value::Array(list) => items(list, inner),
+            Value::Array(list) => items(list.view(), inner),
             _ => misfit(),
         },
         OirType::Tuple { items: slots } => match value {
             Value::Array(list) if list.len() == slots.len() => list
+                .view()
                 .iter()
                 .zip(slots)
                 .enumerate()
                 .find_map(|(i, (item, slot))| {
-                    first_misfit(item, slot, named)
+                    first_misfit(&item, slot, named)
                         .map(|misfit| at(format_args!("[{i}]"), misfit))
                 }),
             _ => misfit(),

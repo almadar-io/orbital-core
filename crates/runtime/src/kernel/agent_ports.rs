@@ -33,7 +33,7 @@ fn binding_tokens(value: &Value, out: &mut std::collections::HashSet<String>) {
         Value::String(s) if BindingContext::binding_token_end(s, 0) == Some(s.len()) => {
             out.insert(s.clone().into_inner());
         }
-        Value::Array(items) => items.iter().for_each(|item| binding_tokens(item, out)),
+        Value::Array(items) => items.as_boxed().unwrap_or(&[]).iter().for_each(|item| binding_tokens(item, out)),
         Value::Object(map) => map.values().for_each(|item| binding_tokens(item, out)),
         _ => {}
     }
@@ -49,6 +49,8 @@ fn leaves_unresolved(
     match value {
         Value::String(s) => written.contains(s.as_str()) && ctx.resolve_binding(s).is_none(),
         Value::Array(items) => items
+            .as_boxed()
+            .unwrap_or(&[])
             .iter()
             .any(|item| leaves_unresolved(item, written, ctx)),
         Value::Object(map) => map
@@ -230,7 +232,7 @@ impl RuntimeKernel {
             (EffectOutcome::Executed, Some(Value::Array(rows))) => {
                 EffectResult::executed_with_value(
                     effect.clone(),
-                    read_named_result(&entity, rows.into_inner()),
+                    read_named_result(&entity, rows.into_inner().into_vec()),
                 )
             }
             (EffectOutcome::Executed, _) => EffectResult::failed(

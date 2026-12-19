@@ -677,8 +677,9 @@ fn list_dir_is_sorted_with_kinds() {
         panic!()
     };
     let pairs: Vec<(String, String)> = entries
+        .view()
         .iter()
-        .map(|e| (str_of(get(e, "name")), str_of(get(e, "kind"))))
+        .map(|e| (str_of(get(e.as_ref(), "name")), str_of(get(e.as_ref(), "kind"))))
         .collect();
     let want = [("a", "file"), ("b", "file"), ("c", "dir"), ("d", "symlink")];
     assert_eq!(pairs, want.map(|(a, b)| (a.to_string(), b.to_string())));
@@ -696,7 +697,7 @@ fn paths_of(value: &Value) -> Vec<String> {
     let Value::Array(items) = get(value, "paths") else {
         panic!()
     };
-    items.iter().map(str_of).collect()
+    items.view().iter().map(|v| str_of(v.as_ref())).collect()
 }
 
 #[test]

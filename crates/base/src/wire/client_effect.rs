@@ -393,7 +393,7 @@ impl<'de> Visitor<'de> for ClientEffectVisitor {
                     .ok_or_else(|| DeError::custom("host-ask tuple: op must be a string"))?
                     .to_string();
                 let args = items[2]
-                    .as_array()
+                    .as_list()
                     .ok_or_else(|| DeError::custom("host-ask tuple: args must be an array"))?
                     .to_vec();
                 let completion = items

@@ -192,8 +192,8 @@ mod tests {
         assert_eq!(
             run(serde_json::json!("a\n1"))
                 .unwrap()
-                .as_array()
-                .map(Vec::len),
+                .as_list()
+                .map(|rows| rows.len()),
             Some(1)
         );
     }

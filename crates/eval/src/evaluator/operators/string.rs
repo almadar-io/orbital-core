@@ -175,8 +175,9 @@ impl StrictOperator for JoinOp {
         let array = require_array!(arr);
 
         let parts = array
+            .view()
             .iter()
-            .map(joinable_text)
+            .map(|item| joinable_text(item.as_ref()))
             .collect::<Result<Vec<String>, EvalError>>()?;
         Ok(Value::string(parts.join(&delimiter)))
     }

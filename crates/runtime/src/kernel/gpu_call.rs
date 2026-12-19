@@ -519,7 +519,7 @@ fn optional_text<'a>(
 fn text_list(map: &ValueMap, key: &str) -> Result<(), OsError> {
     match map.get(key) {
         None => Ok(()),
-        Some(value) => match value.as_array() {
+        Some(value) => match value.as_list() {
             Some(items) if items.iter().all(|item| item.as_str().is_some()) => Ok(()),
             _ => Err(invalid(format!("`{key}` must be a list of text"))),
         },
@@ -625,11 +625,11 @@ impl Scope<'_, '_> {
 
     fn ids(&self, value: Option<&Value>, what: &str, kind: &'static str) -> Result<Value, OsError> {
         let items = value
-            .and_then(Value::as_array)
+            .and_then(Value::as_list)
             .ok_or_else(|| invalid(format!("`{what}` must be a list")))?;
         items
             .iter()
-            .map(|item| self.id(Some(item), &[kind]))
+            .map(|item| self.id(Some(&item), &[kind]))
             .collect::<Result<Vec<_>, _>>()
             .map(Value::array)
     }
@@ -708,12 +708,10 @@ impl Scope<'_, '_> {
                     )?;
                     let dispatch = body
                         .get("dispatch")
-                        .and_then(Value::as_array)
-                        .filter(|groups| groups.len() == 3);
-                    let dispatch =
-                        dispatch.ok_or_else(|| invalid("`dispatch` must be three counts"))?;
-                    for count in dispatch {
-                        non_negative(Some(count), "a dispatch count")?;
+                        .filter(|groups| groups.as_list().is_some_and(|groups| groups.len() == 3))
+                        .ok_or_else(|| invalid("`dispatch` must be three counts"))?;
+                    for count in dispatch.as_list().into_iter().flat_map(|groups| groups.iter()) {
+                        non_negative(Some(&count), "a dispatch count")?;
                     }
                     let fields: ValueMap = [
                         (
@@ -724,7 +722,7 @@ impl Scope<'_, '_> {
                             "bindGroups".into(),
                             self.ids(body.get("bindGroups"), "bindGroups", GPU_BIND_GROUP)?,
                         ),
-                        ("dispatch".into(), Value::array(dispatch.clone())),
+                        ("dispatch".into(), dispatch.clone()),
                     ]
                     .into_iter()
                     .collect();
@@ -762,7 +760,7 @@ impl Scope<'_, '_> {
                         fields.insert("instances".into(), Value::Int(as_int64(instances)?));
                     }
                     if let Some(clear) = body.get("clear") {
-                        let channels = clear.as_array().filter(|channels| {
+                        let channels = clear.as_list().filter(|channels| {
                             channels.len() == 4
                                 && channels.iter().all(|channel| channel.as_number().is_some())
                         });
@@ -1200,12 +1198,12 @@ impl crate::kernel::Turn<'_> {
                 let group = natural_value(args.get(1), "the group")?;
                 let scope = Scope { kernel: self, table, device };
                 let entries = args[2]
-                    .as_array()
+                    .as_list()
                     .ok_or_else(|| invalid("the entries must be a list"))?;
                 let mut bound = Vec::with_capacity(entries.len());
                 for entry in entries {
                     let map = record(
-                        Some(entry),
+                        Some(&entry),
                         "a binding",
                         &["binding"],
                         &["buffer", "texture", "sampler", "offset", "size"],
@@ -1252,13 +1250,13 @@ impl crate::kernel::Turn<'_> {
             OsOp::GpuSubmit => {
                 let (device, _) = table.device_handle(args.first())?;
                 let commands = args[1]
-                    .as_array()
+                    .as_list()
                     .ok_or_else(|| invalid("the commands must be a list"))?;
                 let scope = Scope { kernel: self, table, device };
                 let mut resolved = Vec::with_capacity(commands.len());
                 let mut needs: Vec<GpuKind> = Vec::new();
                 for command in commands {
-                    let (command, need) = scope.command(command)?;
+                    let (command, need) = scope.command(&command)?;
                     if let Some(need) = need.filter(|need| !needs.contains(need)) {
                         needs.push(need);
                     }

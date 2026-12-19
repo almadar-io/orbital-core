@@ -70,7 +70,7 @@ pub fn row_sets_in(value: &Value) -> Vec<RowSetRef> {
         return vec![reference];
     }
     match value {
-        Value::Array(items) => items.iter().flat_map(row_sets_in).collect(),
+        Value::Array(items) => items.view().iter().flat_map(|item| row_sets_in(&item)).collect(),
         Value::Object(map) => map.values().flat_map(row_sets_in).collect(),
         _ => Vec::new(),
     }

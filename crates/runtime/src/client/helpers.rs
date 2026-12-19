@@ -290,7 +290,7 @@ pub fn get_string_array(props: &Value, key: &str) -> Vec<String> {
     props
         .as_object()
         .and_then(|o| o.get(key))
-        .and_then(|v| v.as_array())
+        .and_then(|v| v.as_list())
         .map(|arr| {
             arr.iter()
                 .filter_map(|v| v.as_str().map(|s| s.to_string()))
@@ -304,8 +304,8 @@ pub fn get_array(props: &Value, key: &str) -> Vec<Value> {
     props
         .as_object()
         .and_then(|o| o.get(key))
-        .and_then(|v| v.as_array())
-        .cloned()
+        .and_then(|v| v.as_list())
+        .map(|list| list.to_vec())
         .unwrap_or_default()
 }
 
@@ -346,14 +346,15 @@ fn resolved_markers(
     match props {
         Value::Array(items) => {
             let changed: Vec<(usize, Value)> = items
+                .view()
                 .iter()
                 .enumerate()
-                .filter_map(|(i, item)| resolved_markers(item, resolve).map(|v| (i, v)))
+                .filter_map(|(i, item)| resolved_markers(&item, resolve).map(|v| (i, v)))
                 .collect();
             if changed.is_empty() {
                 return None;
             }
-            let mut out: Vec<Value> = items.iter().cloned().collect();
+            let mut out: Vec<Value> = items.view().to_vec();
             for (i, v) in changed {
                 out[i] = v;
             }
@@ -382,7 +383,7 @@ fn resolved_markers(
 
 fn inline_entity_rows(entity: &Value) -> Option<Vec<Value>> {
     match entity {
-        Value::Array(rows) => Some(rows.clone().into_inner()),
+        Value::Array(rows) => Some(rows.view().to_vec()),
         Value::Object(_) => Some(vec![entity.clone()]),
         _ => None,
     }
@@ -444,7 +445,9 @@ pub fn get_entity_rows(props: &Value, ctx: &RenderContext<'_>) -> Vec<Value> {
 /// row binding renders as the field's empty state rather than the raw token.
 fn get_path(v: &Value, path: &str) -> Option<Value> {
     let mut cur = v;
-    for seg in orbital_core_base::value::split_path(path) {
+    let segments: Vec<_> = orbital_core_base::value::split_path(path);
+    let last = segments.len().saturating_sub(1);
+    for (position, seg) in segments.iter().enumerate() {
         let seg = seg.as_ref();
         let (name, idx) = match seg.find('[') {
             Some(i) if seg.ends_with(']') => {
@@ -454,7 +457,11 @@ fn get_path(v: &Value, path: &str) -> Option<Value> {
         };
         cur = cur.as_object().and_then(|o| o.get(name))?;
         if let Some(i) = idx {
-            cur = cur.as_array().and_then(|a| a.get(i))?;
+            let list = cur.as_list()?;
+            match list.as_boxed() {
+                Some(items) => cur = items.get(i)?,
+                None => return (position == last).then(|| list.get(i).map(|item| item.into_owned())).flatten(),
+            }
         }
     }
     Some(cur.clone())
@@ -484,10 +491,11 @@ pub fn substitute_row_bindings(spec: &Value, param: &str, row: &Value) -> Value 
             }
             Value::string(s.to_string())
         }
-        Value::Array(arr) => Value::Array(
-            arr.iter()
-                .map(|v| substitute_row_bindings(v, param, row))
-                .collect(),
+        Value::Array(arr) => Value::array(
+            arr.view()
+                .iter()
+                .map(|v| substitute_row_bindings(&v, param, row))
+                .collect::<Vec<_>>(),
         ),
         Value::Object(obj) => {
             let mut out = ValueMap::with_capacity_and_hasher(obj.len(), Default::default());
@@ -540,13 +548,14 @@ pub struct RenderItemLambda<'a> {
 /// Parse a renderItem lambda carried by the render-ui spec. `None` for any other shape
 /// (the caller then falls back to its field-dump rendering). Shared by every backend.
 pub fn render_item_lambda(ri: &Value) -> Option<RenderItemLambda<'_>> {
-    let arr = ri.as_array()?;
+    let arr = ri.as_boxed_list()?;
     if arr.len() < 3 || arr.first().and_then(|v| v.as_str()) != Some("fn") {
         return None;
     }
     let params: Vec<String> = match &arr[1] {
         Value::String(s) => vec![s.to_string()],
         Value::Array(list) => list
+            .view()
             .iter()
             .map(|p| p.as_str().map(str::to_string))
             .collect::<Option<Vec<_>>>()?,
@@ -602,11 +611,12 @@ impl RenderItemLambda<'_> {
                 if is_call {
                     self.eval_expr(node, ctx, item, index)
                 } else {
-                    Value::Array(
+                    Value::array(
                         items
+                            .view()
                             .iter()
-                            .map(|v| self.eval_node(v, ctx, item, index))
-                            .collect(),
+                            .map(|v| self.eval_node(&v, ctx, item, index))
+                            .collect::<Vec<_>>(),
                     )
                 }
             }
@@ -872,8 +882,8 @@ pub fn get_actions(props: &Value, key: &str) -> Vec<ActionButton> {
     props
         .as_object()
         .and_then(|o| o.get(key))
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(ActionButton::from_value).collect())
+        .and_then(|v| v.as_list())
+        .map(|arr| arr.iter().filter_map(|v| ActionButton::from_value(&v)).collect())
         .unwrap_or_default()
 }
 
@@ -938,7 +948,7 @@ impl FormField {
             options: obj
                 .get("options")
                 .or_else(|| obj.get("values"))
-                .and_then(|v| v.as_array())
+                .and_then(|v| v.as_list())
                 .map(|arr| {
                     arr.iter()
                         .filter_map(|v| v.as_str().map(|s| s.to_string()))
@@ -955,8 +965,8 @@ pub fn get_fields(props: &Value, key: &str) -> Vec<FormField> {
     props
         .as_object()
         .and_then(|o| o.get(key))
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(FormField::from_value).collect())
+        .and_then(|v| v.as_list())
+        .map(|arr| arr.iter().filter_map(|v| FormField::from_value(&v)).collect())
         .unwrap_or_default()
 }
 
@@ -1120,7 +1130,7 @@ pub fn to_json(value: &Value) -> serde_json::Value {
         Value::Int(i) => serde_json::json!(*i),
         Value::Bytes(_) | Value::Blob(_) => orbital_core_base::json_value::value_to_json(value),
         Value::String(s) => serde_json::Value::String(s.clone().into_inner()),
-        Value::Array(arr) => serde_json::Value::Array(arr.iter().map(to_json).collect()),
+        Value::Array(arr) => serde_json::Value::Array(arr.view().iter().map(|item| to_json(&item)).collect()),
         Value::Object(obj) => serde_json::Value::Object(
             obj.iter()
                 .map(|(k, v)| (k.to_string(), to_json(v)))
@@ -1431,7 +1441,7 @@ mod tests {
         inject_entity_data(&mut pattern, "User", &data);
 
         let injected = pattern.as_object().unwrap().get("data").unwrap();
-        assert_eq!(injected.as_array().unwrap().len(), 2);
+        assert_eq!(injected.as_list().unwrap().len(), 2);
     }
 
     #[test]

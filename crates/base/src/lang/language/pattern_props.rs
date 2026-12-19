@@ -322,7 +322,7 @@ fn is_ui_prop(prop: &super::registry::EmbeddedPatternProp) -> bool {
 fn needs_strip(node: &crate::value::Value) -> bool {
     use crate::value::Value;
     match node {
-        Value::Array(items) => items.iter().any(needs_strip),
+        Value::Array(items) => items.view().iter().any(|item| needs_strip(&item)),
         Value::Object(map) => {
             let Some(def) = map.get("type").and_then(Value::as_str).and_then(|t| patterns_map().get(t)) else { return false };
             map.iter().any(|(key, value)| match def.props_schema.get(&**key) {
@@ -345,7 +345,7 @@ pub fn strip_null_optional_props(node: &mut crate::value::Value) {
         return;
     }
     match node {
-        Value::Array(items) => items.iter_mut().filter(|item| needs_strip(item)).for_each(strip_null_optional_props),
+        Value::Array(items) => items.as_boxed_mut().into_iter().flatten().filter(|item| needs_strip(item)).for_each(strip_null_optional_props),
         Value::Object(map) => {
             let Some(def) = map.get("type").and_then(Value::as_str).and_then(|t| patterns_map().get(t)) else { return };
             map.retain(|key, value| !(matches!(value, Value::Null) && def.props_schema.get(&**key).is_some_and(|prop| !prop.required.required_on_parent())));

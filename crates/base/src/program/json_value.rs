@@ -23,7 +23,7 @@ pub fn value_to_json(value: &Value) -> serde_json::Value {
         Value::Int(i) => serde_json::Value::Number((*i).into()),
         Value::Bytes(b) => serde_json::Value::String(crate::codec::base64_encode(b)),
         Value::String(s) => serde_json::Value::String(s.clone().into_inner()),
-        Value::Array(items) => serde_json::Value::Array(items.iter().map(value_to_json).collect()),
+        Value::Array(items) => serde_json::Value::Array(items.view().iter().map(|item| value_to_json(&item)).collect()),
         Value::Object(map) => serde_json::Value::Object(
             map.iter()
                 .map(|(k, v)| (k.to_string(), value_to_json(v)))
@@ -152,7 +152,7 @@ fn count_nodes(value: &Value, seen: &mut std::collections::HashMap<usize, (u32, 
         }
     }
     let size = match value {
-        Value::Array(items) => 2 + items.len().saturating_sub(1) + items.iter().map(|item| count_nodes(item, seen)).sum::<usize>(),
+        Value::Array(items) => 2 + items.len().saturating_sub(1) + items.view().iter().map(|item| count_nodes(&item, seen)).sum::<usize>(),
         Value::Object(map) => 2 + map.len().saturating_sub(1) + map.iter().map(|(key, item)| key.len() + 3 + count_nodes(item, seen)).sum::<usize>(),
         Value::String(text) => text.len() + 2,
         Value::Bool(_) | Value::Null | Value::Lambda(_) => 5,
@@ -220,12 +220,12 @@ fn write_node_json(value: &Value, indent: Option<&str>, depth: usize, defs: &mut
         Value::String(text) => out.push_str(&serde_json::to_string(text.as_str()).expect("a string always writes")),
         Value::Array(items) => {
             out.push('[');
-            for (i, item) in items.iter().enumerate() {
+            for (i, item) in items.view().iter().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
                 newline(out, depth + 1);
-                write_value_json(item, indent, depth + 1, defs, out);
+                write_value_json(&item, indent, depth + 1, defs, out);
             }
             if !items.is_empty() {
                 newline(out, depth);
@@ -758,7 +758,7 @@ mod json_entry_tests {
         let value = with_a_repeated_part();
         let outside = value.clone();
         let Value::Array(items) = &value else { unreachable!() };
-        let once = items[1].clone();
+        let once = items.as_boxed().unwrap()[1].clone();
         assert_eq!(value_json_string_with_defs(&once), value_json_string(&once, false));
         drop(outside);
     }

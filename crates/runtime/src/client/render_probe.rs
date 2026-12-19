@@ -637,7 +637,7 @@ fn node_facts(
     // drawable child is not independently rendered and is not walked; a non-drawable child is
     // (mirrors the validator's ORB_RUI_CHILD_NOT_DRAWABLE).
     let host_paints = pattern.is_some_and(is_draw_host);
-    let Some(children) = obj.get("children").and_then(|v| v.as_array()) else {
+    let Some(children) = obj.get("children").and_then(|v| v.as_boxed_list()) else {
         return;
     };
     for child in children {

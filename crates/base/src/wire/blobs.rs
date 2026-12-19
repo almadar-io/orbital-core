@@ -306,6 +306,7 @@ mod tests {
         let Value::Array(items) = &value else {
             panic!()
         };
+        let items = items.as_boxed().unwrap();
         assert!(
             matches!((&items[0], &items[1]), (Value::Blob(a), Value::Blob(b)) if Arc::ptr_eq(a, b)),
             "one handle per id"

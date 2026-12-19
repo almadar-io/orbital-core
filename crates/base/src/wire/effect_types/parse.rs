@@ -273,7 +273,7 @@ pub(super) fn parse_fetch(args: &[SExpression]) -> Option<Effect> {
                 let offset = option("offset");
                 let order_by = option("orderBy");
                 let include = obj.get("include").and_then(|v| {
-                    v.as_array().map(|arr| {
+                    v.as_list().map(|arr| {
                         arr.iter()
                             .filter_map(|item| item.as_str().map(|s| s.to_string()))
                             .collect()

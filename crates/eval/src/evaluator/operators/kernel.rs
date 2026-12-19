@@ -81,8 +81,8 @@ impl StrictOperator for KernelApplyOp {
 
         let mut call = Vec::with_capacity(operands.len() + 1);
         call.push(SExpression::string(name));
-        for operand in operands.iter() {
-            let literal = SExpression::try_from(operand.clone()).map_err(OrbitalError::Eval)?;
+        for operand in operands.view().iter() {
+            let literal = SExpression::try_from(operand.into_owned()).map_err(OrbitalError::Eval)?;
             call.push(quote_expr(&literal));
         }
         eval_node(&SExpression::Array(call.into()), ctx)

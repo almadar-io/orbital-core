@@ -214,6 +214,8 @@ fn spawn(args: &[Value], host: &OsHost<'_>) -> Result<Value, OsError> {
     let command = arg_str(args, 0, op)?;
     let argv: Vec<&str> = match args.get(1) {
         Some(Value::Array(items)) => items
+            .as_boxed_or_empty()
+            .ok_or_else(|| invalid(op, "argument 2 must be a list of strings"))?
             .iter()
             .map(|v| match v {
                 Value::String(s) => Ok(s.as_str()),

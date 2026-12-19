@@ -3,6 +3,7 @@
 //! bytes; the bytes a `mutptr` comes back with are written into its block here, staged with the step like `mem/write`.
 
 use super::*;
+use orbital_core_base::array_data::ListView;
 use orbital_core_base::os::OsOp;
 use orbital_core_base::os_grants::{FfiRet, FfiSignature, FfiType};
 
@@ -31,17 +32,17 @@ fn buffer_bytes(value: &Value) -> Option<Vec<u8>> {
 
 impl crate::kernel::Turn<'_> {
     /// The arguments as the host receives them, and the borrows of the `mutptr` parameters in order.
-    fn ffi_marshal(&self, signature: &FfiSignature, values: &[Value]) -> Result<(Vec<Value>, Vec<Value>), OsError> {
+    fn ffi_marshal(&self, signature: &FfiSignature, values: ListView<'_>) -> Result<(Vec<Value>, Vec<Value>), OsError> {
         if values.len() != signature.params.len() {
             return Err(invalid(format!("the signature takes {} arguments, got {}", signature.params.len(), values.len())));
         }
         let mut marshalled = Vec::with_capacity(values.len());
         let mut mutptrs = Vec::new();
-        for (index, (ty, value)) in signature.params.iter().zip(values).enumerate() {
+        for (index, (ty, value)) in signature.params.iter().zip(values.iter()).enumerate() {
             let place = index + 1;
             match ty {
                 FfiType::Num(width) => {
-                    if !width.fits(value) {
+                    if !width.fits(&value) {
                         return Err(invalid(format!("argument {place} does not fit {width}")));
                     }
                     marshalled.push(match (width.is_float(), value.as_int()) {
@@ -51,9 +52,9 @@ impl crate::kernel::Turn<'_> {
                 }
                 FfiType::Ptr | FfiType::MutPtr => {
                     let exclusive = matches!(ty, FfiType::MutPtr);
-                    let bytes = self.borrow_bytes(value, exclusive).map_err(|error| invalid(format!("argument {place}: {}", error.message)))?;
+                    let bytes = self.borrow_bytes(&value, exclusive).map_err(|error| invalid(format!("argument {place}: {}", error.message)))?;
                     if exclusive {
-                        mutptrs.push(value.clone());
+                        mutptrs.push(value.into_owned());
                     }
                     marshalled.push(Value::bytes(bytes));
                 }
@@ -83,7 +84,7 @@ impl crate::kernel::Turn<'_> {
             let Some(Value::Array(values)) = args.get(2) else {
                 return Err(invalid("the arguments must be a list"));
             };
-            let (marshalled, mutptrs) = self.ffi_marshal(&signature, values)?;
+            let (marshalled, mutptrs) = self.ffi_marshal(&signature, values.view())?;
             let ask = [
                 Value::string(library.to_string()),
                 Value::string(symbol.to_string()),
@@ -100,8 +101,8 @@ impl crate::kernel::Turn<'_> {
             if buffers.len() != mutptrs.len() {
                 return Err(OsError::new(OsErrorKind::Io, "the host returned the wrong number of buffers"));
             }
-            for (borrow, buffer) in mutptrs.iter().zip(buffers.iter()) {
-                let bytes = buffer_bytes(buffer).ok_or_else(|| OsError::new(OsErrorKind::Io, "a returned buffer is not bytes"))?;
+            for (borrow, buffer) in mutptrs.iter().zip(buffers.view().iter()) {
+                let bytes = buffer_bytes(&buffer).ok_or_else(|| OsError::new(OsErrorKind::Io, "a returned buffer is not bytes"))?;
                 self.ffi_write_back(borrow, &bytes)?;
             }
             Ok(answer)

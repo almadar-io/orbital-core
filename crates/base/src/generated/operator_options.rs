@@ -111,11 +111,11 @@ impl BehaviorCatalogScope {
         }
         let paths = match fields.get("paths") {
             None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "paths", expected: "a list of text" }),
-            Some(v) => v.as_array().and_then(|items| items.iter().map(|item| item.as_str().map(|text| text.to_string())).collect::<Option<Vec<String>>>()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "paths", expected: "a list of text" })?,
+            Some(v) => v.as_list().and_then(|items| items.iter().map(|item| item.as_str().map(|text| text.to_string())).collect::<Option<Vec<String>>>()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "paths", expected: "a list of text" })?,
         };
         let exposure = match fields.get("exposure") {
             None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_array().and_then(|items| items.iter().map(|item| item.as_str().map(|text| text.to_string())).collect::<Option<Vec<String>>>()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "exposure", expected: "a list of text" })?),
+            Some(v) => Some(v.as_list().and_then(|items| items.iter().map(|item| item.as_str().map(|text| text.to_string())).collect::<Option<Vec<String>>>()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "exposure", expected: "a list of text" })?),
         };
         Ok(Self { paths, exposure })
     }
@@ -444,7 +444,7 @@ impl KernelGuardsRequest {
         };
         let want = match fields.get("want") {
             None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_array().and_then(|items| items.iter().map(|item| item.as_str().filter(|word| ["fired", "from", "to", "arm", "before", "entity", "emits", "effects", "guards", "failure", "refused", "asks", "delivered", "key", "keyRefused", "keyRequired", "rejected", "deliveryRejected", "quiet", "rendered", "navigations", "queue", "repaints", "owesHost", "entryBefore", "payload", "trait", "event", "emitter", "viewerGuarded", "refusal"].contains(word)).map(|word| word.to_string())).collect::<Option<Vec<String>>>()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "want", expected: "a list of \"fired\", \"from\", \"to\", \"arm\", \"before\", \"entity\", \"emits\", \"effects\", \"guards\", \"failure\", \"refused\", \"asks\", \"delivered\", \"key\", \"keyRefused\", \"keyRequired\", \"rejected\", \"deliveryRejected\", \"quiet\", \"rendered\", \"navigations\", \"queue\", \"repaints\", \"owesHost\", \"entryBefore\", \"payload\", \"trait\", \"event\", \"emitter\", \"viewerGuarded\" and \"refusal\"" })?),
+            Some(v) => Some(v.as_list().and_then(|items| items.iter().map(|item| item.as_str().filter(|word| ["fired", "from", "to", "arm", "before", "entity", "emits", "effects", "guards", "failure", "refused", "asks", "delivered", "key", "keyRefused", "keyRequired", "rejected", "deliveryRejected", "quiet", "rendered", "navigations", "queue", "repaints", "owesHost", "entryBefore", "payload", "trait", "event", "emitter", "viewerGuarded", "refusal"].contains(word)).map(|word| word.to_string())).collect::<Option<Vec<String>>>()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "want", expected: "a list of \"fired\", \"from\", \"to\", \"arm\", \"before\", \"entity\", \"emits\", \"effects\", \"guards\", \"failure\", \"refused\", \"asks\", \"delivered\", \"key\", \"keyRefused\", \"keyRequired\", \"rejected\", \"deliveryRejected\", \"quiet\", \"rendered\", \"navigations\", \"queue\", \"repaints\", \"owesHost\", \"entryBefore\", \"payload\", \"trait\", \"event\", \"emitter\", \"viewerGuarded\" and \"refusal\"" })?),
         };
         Ok(Self { r#trait: trait_, from, event, payload, entity, entity_id, now, entry, delivery, mount, emitter, tick, facts, want })
     }
@@ -477,7 +477,7 @@ impl KernelIndexOptions {
         }
         let want = match fields.get("want") {
             None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_array().and_then(|items| items.iter().map(|item| item.as_str().filter(|word| ["orbitals", "initial", "shares", "transitions", "routes", "mounts", "hosts", "owners", "browser"].contains(word)).map(|word| word.to_string())).collect::<Option<Vec<String>>>()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "want", expected: "a list of \"orbitals\", \"initial\", \"shares\", \"transitions\", \"routes\", \"mounts\", \"hosts\", \"owners\" and \"browser\"" })?),
+            Some(v) => Some(v.as_list().and_then(|items| items.iter().map(|item| item.as_str().filter(|word| ["orbitals", "initial", "shares", "transitions", "routes", "mounts", "hosts", "owners", "browser"].contains(word)).map(|word| word.to_string())).collect::<Option<Vec<String>>>()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "want", expected: "a list of \"orbitals\", \"initial\", \"shares\", \"transitions\", \"routes\", \"mounts\", \"hosts\", \"owners\" and \"browser\"" })?),
         };
         Ok(Self { want })
     }
@@ -575,7 +575,7 @@ impl KernelStepRequest {
         };
         let want = match fields.get("want") {
             None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_array().and_then(|items| items.iter().map(|item| item.as_str().filter(|word| ["fired", "from", "to", "arm", "before", "entity", "emits", "effects", "guards", "failure", "refused", "asks", "delivered", "key", "keyRefused", "keyRequired", "rejected", "deliveryRejected", "quiet", "rendered", "navigations", "queue", "repaints", "owesHost", "entryBefore", "payload", "trait", "event", "emitter", "viewerGuarded", "refusal"].contains(word)).map(|word| word.to_string())).collect::<Option<Vec<String>>>()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "want", expected: "a list of \"fired\", \"from\", \"to\", \"arm\", \"before\", \"entity\", \"emits\", \"effects\", \"guards\", \"failure\", \"refused\", \"asks\", \"delivered\", \"key\", \"keyRefused\", \"keyRequired\", \"rejected\", \"deliveryRejected\", \"quiet\", \"rendered\", \"navigations\", \"queue\", \"repaints\", \"owesHost\", \"entryBefore\", \"payload\", \"trait\", \"event\", \"emitter\", \"viewerGuarded\" and \"refusal\"" })?),
+            Some(v) => Some(v.as_list().and_then(|items| items.iter().map(|item| item.as_str().filter(|word| ["fired", "from", "to", "arm", "before", "entity", "emits", "effects", "guards", "failure", "refused", "asks", "delivered", "key", "keyRefused", "keyRequired", "rejected", "deliveryRejected", "quiet", "rendered", "navigations", "queue", "repaints", "owesHost", "entryBefore", "payload", "trait", "event", "emitter", "viewerGuarded", "refusal"].contains(word)).map(|word| word.to_string())).collect::<Option<Vec<String>>>()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "want", expected: "a list of \"fired\", \"from\", \"to\", \"arm\", \"before\", \"entity\", \"emits\", \"effects\", \"guards\", \"failure\", \"refused\", \"asks\", \"delivered\", \"key\", \"keyRefused\", \"keyRequired\", \"rejected\", \"deliveryRejected\", \"quiet\", \"rendered\", \"navigations\", \"queue\", \"repaints\", \"owesHost\", \"entryBefore\", \"payload\", \"trait\", \"event\", \"emitter\", \"viewerGuarded\" and \"refusal\"" })?),
         };
         Ok(Self { r#trait: trait_, from, event, payload, entity, entity_id, now, entry, delivery, mount, emitter, tick, facts, want })
     }
@@ -1188,7 +1188,7 @@ impl ProgramDispatchOptions {
         };
         let schema = match fields.get("schema") {
             None | Some(Value::Null) => None,
-            Some(v) => Some(bool::then(v.as_array().is_some_and(|items| items.iter().all(|item0| item0.as_object().is_some())), || v.clone()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "schema", expected: "a list of records" })?),
+            Some(v) => Some(bool::then(v.as_list().is_some_and(|items| items.iter().all(|item0| item0.as_object().is_some())), || v.clone()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "schema", expected: "a list of records" })?),
         };
         let wire = match fields.get("wire") {
             None | Some(Value::Null) => None,
@@ -1224,11 +1224,11 @@ impl ProgramDispatchOptions {
         };
         let traits = match fields.get("traits") {
             None | Some(Value::Null) => None,
-            Some(v) => Some(bool::then(v.as_array().is_some_and(|items| items.iter().all(|item0| item0.as_object().is_some())), || v.clone()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "traits", expected: "a list of records or null" })?),
+            Some(v) => Some(bool::then(v.as_list().is_some_and(|items| items.iter().all(|item0| item0.as_object().is_some())), || v.clone()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "traits", expected: "a list of records or null" })?),
         };
         let mount = match fields.get("mount") {
             None | Some(Value::Null) => None,
-            Some(v) => Some(bool::then(v.as_array().is_some_and(|items| items.iter().all(|item0| item0.as_object().is_some())), || v.clone()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "mount", expected: "a list of records" })?),
+            Some(v) => Some(bool::then(v.as_list().is_some_and(|items| items.iter().all(|item0| item0.as_object().is_some())), || v.clone()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "mount", expected: "a list of records" })?),
         };
         let route = match fields.get("route") {
             None | Some(Value::Null) => None,
@@ -1312,7 +1312,7 @@ impl ProgramDispatchOptions {
         };
         let unmount = match fields.get("unmount") {
             None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_array().and_then(|items| items.iter().map(|item| item.as_str().map(|text| text.to_string())).collect::<Option<Vec<String>>>()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "unmount", expected: "a list of text" })?),
+            Some(v) => Some(v.as_list().and_then(|items| items.iter().map(|item| item.as_str().map(|text| text.to_string())).collect::<Option<Vec<String>>>()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "unmount", expected: "a list of text" })?),
         };
         let crumb = match fields.get("crumb") {
             None | Some(Value::Null) => None,
@@ -1412,7 +1412,7 @@ impl ProgramInputsOptions {
         }
         let select = match fields.get("select") {
             None | Some(Value::Null) => None,
-            Some(v) => Some(bool::then(v.as_array().is_some_and(|items| items.iter().all(|item0| item0.as_object().is_some())), || v.clone()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "select", expected: "a list of records" })?),
+            Some(v) => Some(bool::then(v.as_list().is_some_and(|items| items.iter().all(|item0| item0.as_object().is_some())), || v.clone()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "select", expected: "a list of records" })?),
         };
         let state = match fields.get("state") {
             None | Some(Value::Null) => None,
@@ -1432,7 +1432,7 @@ impl ProgramInputsOptions {
         };
         let ended = match fields.get("ended") {
             None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_array().and_then(|items| items.iter().map(|item| item.as_str().map(|text| text.to_string())).collect::<Option<Vec<String>>>()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "ended", expected: "a list of text" })?),
+            Some(v) => Some(v.as_list().and_then(|items| items.iter().map(|item| item.as_str().map(|text| text.to_string())).collect::<Option<Vec<String>>>()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "ended", expected: "a list of text" })?),
         };
         let trace = match fields.get("trace") {
             None | Some(Value::Null) => None,
@@ -1562,7 +1562,7 @@ impl ProgramLiveSubscription {
         };
         let traits = match fields.get("traits") {
             None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_array().and_then(|items| items.iter().map(|item| item.as_str().map(|text| text.to_string())).collect::<Option<Vec<String>>>()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "traits", expected: "a list of text" })?),
+            Some(v) => Some(v.as_list().and_then(|items| items.iter().map(|item| item.as_str().map(|text| text.to_string())).collect::<Option<Vec<String>>>()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "traits", expected: "a list of text" })?),
         };
         Ok(Self { client_id, kind, guest, cost, since, traits })
     }
@@ -1609,7 +1609,7 @@ impl ProgramNavigateOptions {
         };
         let rows = match fields.get("rows") {
             None | Some(Value::Null) => None,
-            Some(v) => Some(bool::then(v.as_array().is_some_and(|items| items.iter().all(|item0| item0.as_object().is_some())), || v.clone()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "rows", expected: "a list of records" })?),
+            Some(v) => Some(bool::then(v.as_list().is_some_and(|items| items.iter().all(|item0| item0.as_object().is_some())), || v.clone()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "rows", expected: "a list of records" })?),
         };
         let remount = match fields.get("remount") {
             None | Some(Value::Null) => None,
@@ -1694,7 +1694,7 @@ impl ProgramOpenOptions {
         };
         let rows = match fields.get("rows") {
             None | Some(Value::Null) => None,
-            Some(v) => Some(bool::then(v.as_array().is_some_and(|items| items.iter().all(|item0| item0.as_object().is_some())), || v.clone()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "rows", expected: "a list of records" })?),
+            Some(v) => Some(bool::then(v.as_list().is_some_and(|items| items.iter().all(|item0| item0.as_object().is_some())), || v.clone()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "rows", expected: "a list of records" })?),
         };
         let env = match fields.get("env") {
             None | Some(Value::Null) => None,
@@ -1754,7 +1754,7 @@ impl ProgramOpenOptions {
         };
         let withhold = match fields.get("withhold") {
             None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_array().and_then(|items| items.iter().map(|item| item.as_str().filter(|word| ["listen", "self-signal"].contains(word)).map(|word| word.to_string())).collect::<Option<Vec<String>>>()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "withhold", expected: "a list of \"listen\" and \"self-signal\"" })?),
+            Some(v) => Some(v.as_list().and_then(|items| items.iter().map(|item| item.as_str().filter(|word| ["listen", "self-signal"].contains(word)).map(|word| word.to_string())).collect::<Option<Vec<String>>>()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "withhold", expected: "a list of \"listen\" and \"self-signal\"" })?),
         };
         let integrations = match fields.get("integrations") {
             None | Some(Value::Null) => None,
@@ -2088,7 +2088,7 @@ impl ProgramReadInspection {
         };
         let guest_paths = match fields.get("guestPaths") {
             None | Some(Value::Null) => None,
-            Some(v) => Some(bool::then(v.as_array().is_some_and(|items| items.iter().all(|item0| item0.as_object().is_some())), || v.clone()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "guestPaths", expected: "a list of records" })?),
+            Some(v) => Some(bool::then(v.as_list().is_some_and(|items| items.iter().all(|item0| item0.as_object().is_some())), || v.clone()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "guestPaths", expected: "a list of records" })?),
         };
         let client_dropped = match fields.get("clientDropped") {
             None | Some(Value::Null) => None,
@@ -2128,7 +2128,7 @@ impl ProgramResolveRowsReference {
         };
         let ids = match fields.get("ids") {
             None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_array().and_then(|items| items.iter().map(|item| item.as_str().map(|text| text.to_string())).collect::<Option<Vec<String>>>()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "ids", expected: "a list of text" })?),
+            Some(v) => Some(v.as_list().and_then(|items| items.iter().map(|item| item.as_str().map(|text| text.to_string())).collect::<Option<Vec<String>>>()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "ids", expected: "a list of text" })?),
         };
         let total = match fields.get("total") {
             None | Some(Value::Null) => None,
@@ -2375,7 +2375,7 @@ impl ProgramValidateOptions {
         };
         let findings = match fields.get("findings") {
             None | Some(Value::Null) => None,
-            Some(v) => Some(bool::then(v.as_array().is_some_and(|items| items.iter().all(|item0| item0.as_object().is_some())), || v.clone()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "findings", expected: "a list of records" })?),
+            Some(v) => Some(bool::then(v.as_list().is_some_and(|items| items.iter().all(|item0| item0.as_object().is_some())), || v.clone()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "findings", expected: "a list of records" })?),
         };
         Ok(Self { prior, r#final: final_, report, path, deny_warnings, catalogs, prepare, patterns, services, findings })
     }

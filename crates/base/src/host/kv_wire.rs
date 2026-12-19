@@ -80,9 +80,10 @@ fn check_json(op: OsOp, value: &Value, path: &str) -> Result<(), OsError> {
             format!("kv value at {path} is bytes, which a kv store keeps only as text; store (bytes/to-base64 …)"),
         )),
         Value::Array(items) => items
+            .view()
             .iter()
             .enumerate()
-            .try_for_each(|(i, v)| check_json(op, v, &format!("{path}[{i}]"))),
+            .try_for_each(|(i, v)| check_json(op, &v, &format!("{path}[{i}]"))),
         Value::Object(fields) => fields
             .iter()
             .try_for_each(|(k, v)| check_json(op, v, &format!("{path}.{k}"))),
@@ -97,6 +98,9 @@ fn check_json(op: OsOp, value: &Value, path: &str) -> Result<(), OsError> {
 fn batch_ops(op: OsOp, args: &[Value]) -> Result<Vec<BatchOp>, OsError> {
     let Some(Value::Array(items)) = args.get(1) else {
         return Err(fail(op, OsErrorKind::Invalid, "kv batch ops must be a list"));
+    };
+    let Some(items) = items.as_boxed_or_empty() else {
+        return Err(fail(op, OsErrorKind::Invalid, "kv batch op 0 is not an object"));
     };
     items
         .iter()

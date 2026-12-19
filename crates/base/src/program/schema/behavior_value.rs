@@ -630,7 +630,7 @@ fn is_value_orbital_literal(value: &Value) -> bool {
 
 /// [`program_with_orbital_imports`] for a program the caller hands over: converted in place, so no orbital is copied.
 pub fn into_program_with_orbital_imports(mut program: Value) -> Result<Value, String> {
-    let at: Vec<usize> = match program.get("orbitals").and_then(Value::as_array) {
+    let at: Vec<usize> = match program.get("orbitals").and_then(Value::as_boxed_list) {
         Some(orbitals) => orbitals
             .iter()
             .enumerate()
@@ -640,7 +640,10 @@ pub fn into_program_with_orbital_imports(mut program: Value) -> Result<Value, St
         None => return Ok(program),
     };
     for i in at {
-        program["orbitals"][i] = orbital_import_from_value(&program["orbitals"][i])?;
+        let slot = program["orbitals"].as_list_mut().map(crate::array_data::ArrayData::boxed_mut).and_then(|items| items.get_mut(i));
+        if let Some(slot) = slot {
+            *slot = orbital_import_from_value(slot)?;
+        }
     }
     Ok(program)
 }
@@ -687,6 +690,10 @@ mod tests {
         from_json_value(&json).expect("literal")
     }
 
+    fn orbital_at(program: &Value, at: usize) -> Value {
+        program["orbitals"].as_list().expect("orbitals list").get(at).expect("orbital").into_owned()
+    }
+
     #[test]
     fn an_orbital_value_in_a_program_is_the_import_orbital_it_stands_for() {
         let program = val(serde_json::json!({ "name": "App", "orbitals": [
@@ -699,7 +706,7 @@ mod tests {
         ] }));
         let out = program_with_orbital_imports(&program).unwrap();
         assert_eq!(
-            out["orbitals"][0],
+            orbital_at(&out, 0),
             val(serde_json::json!({
                 "name": "Contacts",
                 "uses": [{ "from": "almadar-behaviors/std-crm", "as": "Source", "config": { "appName": { "type": "unknown", "default": "Crm" } } }],
@@ -715,7 +722,7 @@ mod tests {
             }))
         );
         assert_eq!(
-            out["orbitals"][1], program["orbitals"][1],
+            orbital_at(&out, 1), orbital_at(&program, 1),
             "control: an IR orbital is untouched"
         );
     }
@@ -728,7 +735,7 @@ mod tests {
         ] }));
         let borrowed = program_with_orbital_imports(&program).unwrap();
         assert_eq!(into_program_with_orbital_imports(program.clone()).unwrap(), borrowed);
-        assert_ne!(borrowed["orbitals"][0], program["orbitals"][0], "the value became its import orbital");
+        assert_ne!(orbital_at(&borrowed, 0), orbital_at(&program, 0), "the value became its import orbital");
         let no_orbitals = val(serde_json::json!({ "name": "App" }));
         assert_eq!(into_program_with_orbital_imports(no_orbitals.clone()).unwrap(), no_orbitals, "control: no orbitals list, nothing to convert");
     }

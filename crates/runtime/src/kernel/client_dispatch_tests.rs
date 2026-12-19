@@ -502,7 +502,7 @@ fn pages_binding_lists_entries_in_orbital_order_without_duplicates_params_or_unl
     ])));
     let hrefs: Vec<String> = items
         .as_ref()
-        .and_then(Value::as_array)
+        .and_then(Value::as_boxed_list)
         .map(|a| {
             a.iter()
                 .filter_map(|e| {
@@ -545,7 +545,7 @@ fn a_second_registered_program_adds_its_entries_after_the_first_and_skips_a_list
                 .as_ref()
                 .and_then(Value::as_object)
                 .and_then(|o| o.get("items"))
-                .and_then(Value::as_array)
+                .and_then(Value::as_boxed_list)
                 .map(|a| {
                     a.iter()
                         .filter_map(|i| {

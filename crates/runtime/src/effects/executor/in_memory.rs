@@ -187,15 +187,16 @@ pub(super) fn interpolate_filter_trait_refs(value: &Value, ctx: &BindingContext)
             }
         }
         Value::Array(arr) => {
+            let arr = arr.view();
             if arr.len() >= 2
-                && arr[0] == Value::string("object/get")
-                && arr[1] == Value::string("@entity")
+                && arr.get(0).is_some_and(|v| *v == Value::string("object/get"))
+                && arr.get(1).is_some_and(|v| *v == Value::string("@entity"))
             {
                 return value.clone();
             }
             Value::Array(
                 arr.iter()
-                    .map(|v| interpolate_filter_trait_refs(v, ctx))
+                    .map(|v| interpolate_filter_trait_refs(&v, ctx))
                     .collect(),
             )
         }

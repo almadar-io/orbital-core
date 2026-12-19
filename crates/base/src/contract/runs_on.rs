@@ -243,7 +243,8 @@ pub fn effect_placements(
     let mut stack = vec![program];
     while let Some(node) = stack.pop() {
         match node {
-            Value::Array(items) => {
+            Value::Array(list) => {
+                let items = list.as_boxed().unwrap_or(&[]);
                 if let Some(Value::String(head)) = items.first() {
                     if runs_on(head.as_str()) == RunsOn::Server {
                         let args = items[1..]
@@ -509,11 +510,11 @@ pub fn operator_sites<'a>(operators: impl IntoIterator<Item = &'a str>) -> std::
 pub fn serves_only_protocol_pages(orbital: &Value) -> bool {
     orbital
         .get("pages")
-        .and_then(Value::as_array)
+        .and_then(Value::as_boxed_list)
         .is_some_and(|pages| !pages.is_empty() && pages.iter().all(|page| page.get("protocol").is_some()))
         && !orbital
             .get("traits")
-            .and_then(Value::as_array)
+            .and_then(Value::as_boxed_list)
             .is_some_and(|traits| traits.iter().any(|t| t.get("dispatch").and_then(Value::as_str) == Some("client")))
 }
 
@@ -547,7 +548,7 @@ fn orbital_entity_name(orbital: &Value) -> Option<&str> {
 fn mentions_name(value: &Value, name: &str) -> bool {
     match value {
         Value::String(text) => text.as_str() == name,
-        Value::Array(items) => items.iter().any(|item| mentions_name(item, name)),
+        Value::Array(list) => list.as_boxed().unwrap_or(&[]).iter().any(|item| mentions_name(item, name)),
         Value::Object(map) => map.iter().any(|(key, item)| key.as_str() != "listens" && mentions_name(item, name)),
         _ => false,
     }
@@ -565,9 +566,9 @@ struct ListedTraits {
 fn listed_page_traits(orbitals: &[Value]) -> ListedTraits {
     let mut listed = ListedTraits::default();
     for orbital in orbitals.iter().filter(|orbital| !serves_only_protocol_pages(orbital)) {
-        let pages = orbital.get("pages").and_then(Value::as_array).into_iter().flatten();
+        let pages = orbital.get("pages").and_then(Value::as_boxed_list).into_iter().flatten();
         for page in pages.filter(|page| page.get("protocol").is_none()) {
-            for entry in page.get("traits").and_then(Value::as_array).into_iter().flatten() {
+            for entry in page.get("traits").and_then(Value::as_boxed_list).into_iter().flatten() {
                 if let Value::String(text) = entry {
                     listed.names.insert(text.to_string());
                 } else if let Some(id) = entry.get("refId").and_then(Value::as_str) {
@@ -615,19 +616,19 @@ pub fn client_program(mut program: Value) -> Value {
     let mut server_listens = Vec::new();
     let mut server_inputs = Vec::new();
     let server_origin = root.get("orbitals").and_then(declared_server_origin);
-    if let Some(orbitals) = root.get_mut("orbitals").and_then(Value::as_array_mut) {
+    if let Some(orbitals) = root.get_mut("orbitals").and_then(Value::as_boxed_list_mut) {
         let listed = listed_page_traits(orbitals);
         for orbital in orbitals.iter().filter(|orbital| serves_only_protocol_pages(orbital)) {
             let name = orbital.get("name").cloned().unwrap_or(Value::Null);
-            let traits = orbital.get("traits").and_then(Value::as_array).into_iter().flatten().filter(|t| !is_listed_trait(orbital_name(orbital), t, &listed));
-            for listen in traits.clone().filter_map(|t| t.get("listens").and_then(Value::as_array)).flatten() {
+            let traits = orbital.get("traits").and_then(Value::as_boxed_list).into_iter().flatten().filter(|t| !is_listed_trait(orbital_name(orbital), t, &listed));
+            for listen in traits.clone().filter_map(|t| t.get("listens").and_then(Value::as_boxed_list)).flatten() {
                 server_listens.push(Value::object(ValueMap::from_iter([
                     ("orbital".into(), name.clone()),
                     ("listen".into(), listen.clone()),
                 ])));
             }
             for trait_def in traits {
-                let events = trait_def.get("stateMachine").and_then(|sm| sm.get("events")).and_then(Value::as_array);
+                let events = trait_def.get("stateMachine").and_then(|sm| sm.get("events")).and_then(Value::as_boxed_list);
                 for event in events.into_iter().flatten().filter(|e| e.get("input").and_then(Value::as_bool) == Some(true)) {
                     server_inputs.push(Value::object(ValueMap::from_iter([
                         ("orbital".into(), name.clone()),
@@ -641,7 +642,7 @@ pub fn client_program(mut program: Value) -> Value {
             .iter()
             .map(|orbital| {
                 serves_only_protocol_pages(orbital)
-                    && (orbital.get("traits").and_then(Value::as_array).is_some_and(|traits| traits.iter().any(|t| is_listed_trait(orbital_name(orbital), t, &listed)))
+                    && (orbital.get("traits").and_then(Value::as_boxed_list).is_some_and(|traits| traits.iter().any(|t| is_listed_trait(orbital_name(orbital), t, &listed)))
                         || orbital_entity_name(orbital).is_some_and(|entity| {
                         orbitals.iter().filter(|other| !serves_only_protocol_pages(other)).any(|other| other.get("traits").is_some_and(|traits| mentions_name(traits, entity)))
                         }))
@@ -659,7 +660,7 @@ pub fn client_program(mut program: Value) -> Value {
                     fields.shift_remove("pages");
                     let kept: Vec<Value> = fields
                         .get("traits")
-                        .and_then(Value::as_array)
+                        .and_then(Value::as_boxed_list)
                         .into_iter()
                         .flatten()
                         .filter(|t| is_listed_trait(&owner, t, &listed))
@@ -677,14 +678,14 @@ pub fn client_program(mut program: Value) -> Value {
                 }
                 continue;
             }
-            if orbital.get("pages").and_then(Value::as_array).is_some_and(|pages| pages.iter().any(|page| page.get("protocol").is_some())) {
-                if let Some(pages) = orbital.get_mut("pages").and_then(Value::as_array_mut) {
+            if orbital.get("pages").and_then(Value::as_boxed_list).is_some_and(|pages| pages.iter().any(|page| page.get("protocol").is_some())) {
+                if let Some(pages) = orbital.get_mut("pages").and_then(Value::as_boxed_list_mut) {
                     pages.retain(|page| page.get("protocol").is_none());
                 }
             }
             let reads_unread = |t: &Value| CLIENT_UNREAD_TRAIT_KEYS.iter().any(|key| t.get(key).is_some());
-            if orbital.get("traits").and_then(Value::as_array).is_some_and(|traits| traits.iter().any(reads_unread)) {
-                let traits = orbital.get_mut("traits").and_then(Value::as_array_mut);
+            if orbital.get("traits").and_then(Value::as_boxed_list).is_some_and(|traits| traits.iter().any(reads_unread)) {
+                let traits = orbital.get_mut("traits").and_then(Value::as_boxed_list_mut);
                 for trait_def in traits.into_iter().flatten().filter(|t| reads_unread(t)) {
                     if let Some(trait_def) = trait_def.as_object_mut() {
                         for key in CLIENT_UNREAD_TRAIT_KEYS {
@@ -716,7 +717,7 @@ pub fn client_program(mut program: Value) -> Value {
 /// declares, when the program declares exactly one. A server that names none is reached on the page's own origin.
 pub fn declared_server_origin(orbitals: &Value) -> Option<String> {
     let mut origins = std::collections::BTreeSet::new();
-    for page in orbitals.as_array().into_iter().flatten().filter_map(|o| o.get("pages").and_then(Value::as_array)).flatten() {
+    for page in orbitals.as_boxed_list().into_iter().flatten().filter_map(|o| o.get("pages").and_then(Value::as_boxed_list)).flatten() {
         if page.get("protocol").and_then(Value::as_str) == Some("http") {
             if let Some(origin) = page.get("address").and_then(|a| a.get("origin")).and_then(Value::as_str).filter(|o| !o.is_empty()) {
                 origins.insert(origin.trim_end_matches('/').to_string());
@@ -730,7 +731,7 @@ pub fn declared_server_origin(orbitals: &Value) -> Option<String> {
 /// `page http { … }` declares, when the program declares exactly one (a URL that differs per deployment target).
 pub fn declared_server_origin_env(orbitals: &Value) -> Option<String> {
     let mut names = std::collections::BTreeSet::new();
-    for page in orbitals.as_array().into_iter().flatten().filter_map(|o| o.get("pages").and_then(Value::as_array)).flatten() {
+    for page in orbitals.as_boxed_list().into_iter().flatten().filter_map(|o| o.get("pages").and_then(Value::as_boxed_list)).flatten() {
         if page.get("protocol").and_then(Value::as_str) == Some("http") {
             if let Some(name) = page.get("address").and_then(|a| a.get("originFromEnv")).and_then(Value::as_str).filter(|n| !n.is_empty()) {
                 names.insert(name.to_string());
@@ -763,7 +764,8 @@ pub fn client_program_metadata(orbitals: &Value) -> ValueMap {
 /// Every string at the head of an array under `value`: the operator of each call the program spells.
 pub(crate) fn collect_call_heads<'a>(value: &'a Value, heads: &mut std::collections::BTreeSet<&'a str>) {
     match value {
-        Value::Array(items) => {
+        Value::Array(list) => {
+            let items = list.as_boxed().unwrap_or(&[]);
             if let Some(Value::String(head)) = items.first() {
                 heads.insert(head.as_str());
             }
@@ -1054,7 +1056,7 @@ mod tests {
         let metadata = client_program_metadata(&v(program));
         assert_eq!(metadata.get("operatorSites"), Some(&v(serde_json::json!({ "behavior/resolve": "server" }))));
         assert!(metadata.contains_key("dispatchFacts"));
-        assert!(metadata.get("protocols").and_then(Value::as_array).is_some_and(|rows| !rows.is_empty()));
+        assert!(metadata.get("protocols").and_then(Value::as_boxed_list).is_some_and(|rows| !rows.is_empty()));
     }
 
     #[test]
@@ -1066,7 +1068,7 @@ mod tests {
             { "name": "Jobs", "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "Runner", "listens": [listen.clone()] }] }
         ] });
         let client = client_program(v(program));
-        assert_eq!(client.get("orbitals").and_then(Value::as_array).map(Vec::len), Some(1));
+        assert_eq!(client.get("orbitals").and_then(Value::as_boxed_list).map(<[Value]>::len), Some(1));
         assert_eq!(client.get("_metadata").and_then(|m| m.get("serverListens")), Some(&v(json!([{ "orbital": "Jobs", "listen": listen }]))));
     }
 
@@ -1078,12 +1080,12 @@ mod tests {
             { "name": "Leave", "entity": { "name": "LeaveBusyDay", "fields": [] }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "Loader" }] }
         ] });
         let client = client_program(v(program));
-        let orbitals = client.get("orbitals").and_then(Value::as_array).expect("orbitals");
+        let orbitals = client.get("orbitals").and_then(Value::as_boxed_list).expect("orbitals");
         assert_eq!(orbitals.len(), 2);
         assert_eq!(client.get("_metadata").and_then(|m| m.get("projection")).and_then(Value::as_str), Some("client"));
         assert_eq!(orbitals[1].get("entity").and_then(|e| e.get("name")).and_then(Value::as_str), Some("LeaveBusyDay"));
         assert!(orbitals[1].get("pages").is_none());
-        assert_eq!(orbitals[1].get("traits").and_then(Value::as_array).map(Vec::len), Some(0), "the schema requires traits, so the kept orbital carries none rather than no key");
+        assert_eq!(orbitals[1].get("traits").and_then(Value::as_boxed_list).map(<[Value]>::len), Some(0), "the schema requires traits, so the kept orbital carries none rather than no key");
         let _: crate::schema::Orbital = from_json_value(&serde_json::to_value(&orbitals[1]).expect("json")).expect("the kept orbital reads back as a schema orbital");
     }
 
@@ -1095,7 +1097,7 @@ mod tests {
             { "name": "Window", "entity": { "name": "Window", "fields": [] }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "Window" }] }
         ] });
         let client = client_program(v(program));
-        assert_eq!(client.get("orbitals").and_then(Value::as_array).map(Vec::len), Some(1), "a listen names the orbital it hears, not an entity the trait reads");
+        assert_eq!(client.get("orbitals").and_then(Value::as_boxed_list).map(<[Value]>::len), Some(1), "a listen names the orbital it hears, not an entity the trait reads");
     }
 
     #[test]
@@ -1107,14 +1109,14 @@ mod tests {
               "traits": [{ "name": "UserBrowseListModel", "id": "t-browse" }, { "name": "Other", "id": "t-other", "listens": [{ "event": "X" }] }] }
         ] });
         let client = client_program(v(program));
-        let orbitals = client.get("orbitals").and_then(Value::as_array).expect("orbitals");
+        let orbitals = client.get("orbitals").and_then(Value::as_boxed_list).expect("orbitals");
         assert_eq!(orbitals.len(), 2);
         assert_eq!(orbitals[1].get("entity").and_then(|e| e.get("name")).and_then(Value::as_str), Some("UserRow"));
         assert!(orbitals[1].get("pages").is_none(), "the boot page stays the server's");
-        let traits = orbitals[1].get("traits").and_then(Value::as_array).expect("traits");
+        let traits = orbitals[1].get("traits").and_then(Value::as_boxed_list).expect("traits");
         assert_eq!(traits.len(), 1);
         assert_eq!(traits[0].get("name").and_then(Value::as_str), Some("UserBrowseListModel"));
-        assert_eq!(client.get("_metadata").and_then(|m| m.get("serverListens")).and_then(Value::as_array).map(Vec::len), Some(1), "the unlisted trait's listen stays the server's");
+        assert_eq!(client.get("_metadata").and_then(|m| m.get("serverListens")).and_then(Value::as_boxed_list).map(<[Value]>::len), Some(1), "the unlisted trait's listen stays the server's");
     }
 
     #[test]
@@ -1126,11 +1128,11 @@ mod tests {
             { "name": "Team", "entity": { "name": "TeamRow" }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "TeamRows" }] }
         ] });
         let client = client_program(v(program));
-        let orbitals = client.get("orbitals").and_then(Value::as_array).expect("orbitals");
+        let orbitals = client.get("orbitals").and_then(Value::as_boxed_list).expect("orbitals");
         let kept: Vec<(String, Vec<String>)> = orbitals
             .iter()
             .map(|o| {
-                let traits = o.get("traits").and_then(Value::as_array).into_iter().flatten().filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string)).collect();
+                let traits = o.get("traits").and_then(Value::as_boxed_list).into_iter().flatten().filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string)).collect();
                 (o.get("name").and_then(Value::as_str).unwrap_or_default().to_string(), traits)
             })
             .collect();
@@ -1146,7 +1148,7 @@ mod tests {
             { "name": "B", "entity": { "name": "RowB" }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "Shared", "id": "id-b" }] }
         ] });
         let client = client_program(v(program));
-        let orbitals = client.get("orbitals").and_then(Value::as_array).expect("orbitals");
+        let orbitals = client.get("orbitals").and_then(Value::as_boxed_list).expect("orbitals");
         let names: Vec<_> = orbitals.iter().filter_map(|o| o.get("name").and_then(Value::as_str)).collect();
         assert_eq!(names, ["Ui", "B"]);
     }
@@ -1159,7 +1161,7 @@ mod tests {
             { "name": "User", "entity": { "name": "UserRow" }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "UserBrowseListModel" }] }
         ] });
         let client = client_program(v(program));
-        assert_eq!(client.get("orbitals").and_then(Value::as_array).map(Vec::len), Some(1));
+        assert_eq!(client.get("orbitals").and_then(Value::as_boxed_list).map(<[Value]>::len), Some(1));
     }
 
     #[test]
@@ -1170,7 +1172,7 @@ mod tests {
             { "name": "Leave", "entity": { "name": "LeaveBusyDay" }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "Loader" }] }
         ] });
         let client = client_program(v(program));
-        assert_eq!(client.get("orbitals").and_then(Value::as_array).map(Vec::len), Some(1));
+        assert_eq!(client.get("orbitals").and_then(Value::as_boxed_list).map(<[Value]>::len), Some(1));
     }
 
     #[test]
@@ -1181,10 +1183,10 @@ mod tests {
             { "name": "Graph", "entity": { "name": "GraphNode" }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "Store", "dispatch": "client" }] }
         ] });
         let client = client_program(v(program));
-        let orbitals = client.get("orbitals").and_then(Value::as_array).expect("orbitals");
+        let orbitals = client.get("orbitals").and_then(Value::as_boxed_list).expect("orbitals");
         assert_eq!(orbitals.len(), 2);
-        assert_eq!(orbitals[1].get("traits").and_then(Value::as_array).map(Vec::len), Some(1), "the client trait runs in the client");
-        assert_eq!(orbitals[1].get("pages").and_then(Value::as_array).map(Vec::len), Some(0), "the boot page stays the server's");
+        assert_eq!(orbitals[1].get("traits").and_then(Value::as_boxed_list).map(<[Value]>::len), Some(1), "the client trait runs in the client");
+        assert_eq!(orbitals[1].get("pages").and_then(Value::as_boxed_list).map(<[Value]>::len), Some(0), "the boot page stays the server's");
     }
 
     #[test]
@@ -1255,7 +1257,7 @@ mod tests {
             { "name": "Ui", "pages": [{ "name": "Home", "path": "/" }], "traits": [{ "name": "Page", "listens": [{ "event": "DONE" }] }] },
             { "name": "Mixed", "pages": [{ "name": "Home", "path": "/m" }, { "name": "Api", "protocol": "http" }], "traits": [{ "name": "T", "effectRow": [] }] }
         ] }));
-        let orbital = |p: &Value, i: usize| match p.get("orbitals").and_then(Value::as_array).map(|o| &o[i]) {
+        let orbital = |p: &Value, i: usize| match p.get("orbitals").and_then(Value::as_boxed_list).map(|o| &o[i]) {
             Some(Value::Object(fields)) => fields.clone(),
             other => panic!("an orbital record, got {other:?}"),
         };
@@ -1263,8 +1265,8 @@ mod tests {
         let client = client_program(program);
         assert!(crate::value::Shared::ptr_eq(&orbital(&client, 0), &untouched), "an orbital with nothing to drop is the program's own");
         assert!(!crate::value::Shared::ptr_eq(&orbital(&client, 1), &mixed), "control: an orbital that loses a protocol page and a trait key is a new one");
-        assert_eq!(client.get("orbitals").and_then(Value::as_array).map(|o| o[1].get("pages").and_then(Value::as_array).map(Vec::len)), Some(Some(1)));
-        assert!(client.get("orbitals").and_then(Value::as_array).is_some_and(|o| o[1].get("traits").and_then(Value::as_array).is_some_and(|t| t[0].get("effectRow").is_none())));
+        assert_eq!(client.get("orbitals").and_then(Value::as_boxed_list).map(|o| o[1].get("pages").and_then(Value::as_boxed_list).map(<[Value]>::len)), Some(Some(1)));
+        assert!(client.get("orbitals").and_then(Value::as_boxed_list).is_some_and(|o| o[1].get("traits").and_then(Value::as_boxed_list).is_some_and(|t| t[0].get("effectRow").is_none())));
     }
 
     #[test]

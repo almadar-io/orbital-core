@@ -583,7 +583,7 @@ fn read_view(reader_dispatch: &str, view_entity: &str) -> EventResponse {
 }
 
 fn fetch_rows_sent(view: &EventResponse) -> usize {
-    view.effect_results.iter().flatten().filter_map(|r| r.data.as_ref()).filter_map(Value::as_array).map(Vec::len).sum()
+    view.effect_results.iter().flatten().filter_map(|r| r.data.as_ref()).filter_map(Value::as_list).map(|rows| rows.len()).sum()
 }
 
 #[test]

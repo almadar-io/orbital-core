@@ -55,12 +55,12 @@ impl EffectExecutor {
         let Effect::Persist { guard: Some(guard), .. } = effect else {
             return Ok(None);
         };
-        let lambda = guard.as_array().filter(|items| items.len() == 3 && items[0].as_str() == Some("fn"));
+        let lambda = guard.as_boxed_list().filter(|items| items.len() == 3 && items[0].as_str() == Some("fn"));
         let (param, body) = match lambda {
             Some(items) => match (&items[1], &items[2]) {
                 (Value::String(param), body) => (param.to_string(), body),
-                (Value::Array(params), body) if params.len() == 1 && params[0].as_str().is_some() => {
-                    (params[0].as_str().unwrap_or_default().to_string(), body)
+                (Value::Array(params), body) if params.as_boxed().is_some_and(|p| p.len() == 1 && p[0].as_str().is_some()) => {
+                    (params.as_boxed_or_empty().and_then(|p| p[0].as_str()).unwrap_or_default().to_string(), body)
                 }
                 _ => return Err("persist `where:` must be a one-parameter (fn row …)".to_string()),
             },

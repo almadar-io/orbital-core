@@ -46,10 +46,10 @@ fn key(c: Cell) -> String {
 }
 
 fn read_blocked(op: &str, v: &Value) -> Result<HashSet<String>, EvalError> {
-    let items = v.as_array().ok_or_else(|| v.kind_error("array"))?;
+    let items = v.as_list().ok_or_else(|| v.kind_error("array"))?;
     items
         .iter()
-        .map(|item| read_cell(op, "blocked", item).map(key))
+        .map(|item| read_cell(op, "blocked", item.as_ref()).map(key))
         .collect()
 }
 
@@ -250,11 +250,11 @@ mod tests {
     #[test]
     fn declared_arity_and_strict_cells() {
         let open = eval(r#"["path/reachable", {"x":1,"y":1}, 1, [], 3, 3, false]"#).unwrap();
-        assert_eq!(open.as_array().unwrap().len(), 5);
+        assert_eq!(open.as_list().unwrap().len(), 5);
         assert_eq!(
             eval(r#"["path/astar", {"x":0,"y":0}, {"x":2,"y":0}, [], 3, 1]"#)
                 .unwrap()
-                .as_array()
+                .as_list()
                 .unwrap()
                 .len(),
             3

@@ -7,6 +7,7 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
+use crate::array_data::ArrayData;
 use crate::value::{Shared, Value, ValueMap};
 use core::cell::RefCell;
 use serde::ser::{SerializeMap, Serializer};
@@ -33,7 +34,7 @@ pub const HELD_TEXT_MIN: usize = 1024;
 
 #[derive(Clone)]
 enum HeldWeak {
-    Array(Weak<Vec<Value>>),
+    Array(Weak<ArrayData>),
     Object(Weak<ValueMap>),
     Text(Weak<String>),
 }
@@ -164,12 +165,12 @@ struct Kept {
 
 /// A kept list: a counted one is held weakly, a frozen one lives forever.
 enum KeptList {
-    Live(Weak<Vec<Value>>),
-    Forever(Shared<Vec<Value>>),
+    Live(Weak<ArrayData>),
+    Forever(Shared<ArrayData>),
 }
 
 impl KeptList {
-    fn of(list: &Shared<Vec<Value>>) -> Self {
+    fn of(list: &Shared<ArrayData>) -> Self {
         Shared::downgrade(list).map_or_else(|| KeptList::Forever(Shared::clone(list)), KeptList::Live)
     }
 
@@ -180,7 +181,7 @@ impl KeptList {
         }
     }
 
-    fn list(&self) -> Option<Shared<Vec<Value>>> {
+    fn list(&self) -> Option<Shared<ArrayData>> {
         match self {
             KeptList::Live(weak) => Shared::upgrade(weak),
             KeptList::Forever(list) => Some(Shared::clone(list)),
@@ -203,7 +204,7 @@ impl Kept {
         self.swept_live = self.by_id.len();
     }
 
-    fn id_of(&mut self, list: &Shared<Vec<Value>>) -> u64 {
+    fn id_of(&mut self, list: &Shared<ArrayData>) -> u64 {
         let at = Shared::as_ptr(list) as usize;
         if let Some(id) = self.by_at.get(&at).filter(|id| self.by_id.get(id).is_some_and(KeptList::alive)) {
             return *id;
@@ -528,7 +529,7 @@ mod tests {
         m.insert("name".into(), Value::String(Shared::new("crm".to_string())));
         m.insert(
             "traits".into(),
-            Value::Array(Shared::new(vec![Value::Int(1), Value::Int(2)])),
+            Value::Array(Shared::from(vec![Value::Int(1), Value::Int(2)])),
         );
         Value::Object(Shared::new(m))
     }
@@ -544,7 +545,7 @@ mod tests {
     fn drawables_list() -> Value {
         let mut shape = ValueMap::default();
         shape.insert("type".into(), Value::String(Shared::new("draw-shape".to_string())));
-        Value::Array(Shared::new(vec![Value::Object(Shared::new(shape))]))
+        Value::Array(Shared::from(vec![Value::Object(Shared::new(shape))]))
     }
 
     fn keep_orbital_canvas(held: &mut HeldValues) {
@@ -568,16 +569,16 @@ mod tests {
     #[test]
     fn p_086_an_identified_node_is_held_on_first_paint_and_named_by_reference_in_a_changed_list() {
         let mut held = HeldValues::new();
-        let first = Value::Array(Shared::new(vec![node(Some("rasm:in:top")), node(Some("a"))]));
+        let first = Value::Array(Shared::from(vec![node(Some("rasm:in:top")), node(Some("a"))]));
         let text = to_js_readable_json_held(&canvas_render("react", &first), &mut held).expect("written");
         let out: serde_json::Value = serde_json::from_str(&text).unwrap();
         let id = out[2]["drawables"]["value"][0][HELD_MARKER].as_u64().expect("the identified node is held on first paint");
         let group = match &first {
-            Value::Array(items) => items[0].clone(),
+            Value::Array(items) => items.as_boxed().unwrap()[0].clone(),
             _ => unreachable!(),
         };
         drop(first);
-        let changed = Value::Array(Shared::new(vec![group, node(Some("b"))]));
+        let changed = Value::Array(Shared::from(vec![group, node(Some("b"))]));
         let text = to_js_readable_json_held(&canvas_render("react", &changed), &mut held).expect("again");
         let out: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(out[2]["drawables"]["value"][0], json!({ HELD_MARKER: id }), "the kept node is named, not re-sent: {out}");
@@ -585,7 +586,7 @@ mod tests {
 
     #[test]
     fn control_a_node_without_an_id_nothing_else_holds_is_written_out() {
-        let list = Value::Array(Shared::new(vec![node(None)]));
+        let list = Value::Array(Shared::from(vec![node(None)]));
         let mut held = HeldValues::new();
         let text = to_js_readable_json_held(&canvas_render("react", &list), &mut held).expect("written");
         let out: serde_json::Value = serde_json::from_str(&text).unwrap();

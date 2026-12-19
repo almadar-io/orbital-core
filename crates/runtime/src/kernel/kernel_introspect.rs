@@ -434,7 +434,7 @@ fn index_want(options: &Value) -> Result<Vec<String>, String> {
         None | Some(Value::Null) => Ok(all()),
         Some(want) => {
             let names = want
-                .as_array()
+                .as_list()
                 .and_then(|items| items.iter().map(|item| item.as_str().map(str::to_string)).collect::<Option<Vec<String>>>())
                 .ok_or_else(|| "kernel/index: `want` must be a list of text".to_string())?;
             match names.iter().find(|name| !INDEX_FIELDS.contains(&name.as_str())) {
@@ -1509,7 +1509,7 @@ impl crate::kernel::Turn<'_> {
                 Value::object(emit)
             };
             if let Some(Value::Array(emits)) = fields.get("emits") {
-                let emits = emits.iter().map(seen).collect::<Vec<Value>>();
+                let emits = emits.view().iter().map(|emit| seen(&emit)).collect::<Vec<Value>>();
                 fields.insert("emits".into(), Value::array(emits));
             }
             let queue = directed.into_iter().map(|(event, front)| record([("event", Value::string(event)), ("front", Value::Bool(front))]));
@@ -1600,7 +1600,7 @@ fn wanted(request: &Value) -> Result<Option<Vec<String>>, String> {
     let names = match request.get("want") {
         None | Some(Value::Null) => return Ok(None),
         Some(want) => want
-            .as_array()
+            .as_list()
             .and_then(|items| items.iter().map(|item| item.as_str().map(str::to_string)).collect::<Option<Vec<String>>>())
             .ok_or_else(|| "kernel/step: `want` must be a list of text".to_string())?,
     };
@@ -2077,10 +2077,10 @@ impl crate::kernel::Turn<'_> {
     /// A failing command stops the list and is answered as data with every later command `skipped`.
     fn submit_sched(&self, args: &[Value], orbital: Option<&str>) -> Result<Value, OsError> {
         let invalid = |message: &str| OsError::new(OsErrorKind::Invalid, format!("sched/submit: {message}"));
-        let Some(list) = args.first().and_then(Value::as_array) else {
+        let Some(list) = args.first().and_then(Value::as_list) else {
             return Err(invalid("commands must be a list"));
         };
-        let commands = list.iter().map(SchedCommand::read).collect::<Result<Vec<_>, String>>().map_err(|message| invalid(&message))?;
+        let commands = list.iter().map(|command| SchedCommand::read(&command)).collect::<Result<Vec<_>, String>>().map_err(|message| invalid(&message))?;
         let step = self.step_kernel();
         let mut held: Vec<(Arc<RuntimeKernel>, super::process::ProcessId)> = Vec::new();
         let mut answers = Vec::with_capacity(commands.len());
@@ -2122,10 +2122,10 @@ impl crate::kernel::Turn<'_> {
     /// guest's. A failing command stops the list and is answered as data with every later command `skipped`.
     fn submit_clock(&self, args: &[Value], orbital: Option<&str>) -> Result<Value, OsError> {
         let invalid = |message: &str| OsError::new(OsErrorKind::Invalid, format!("clock/submit: {message}"));
-        let Some(list) = args.first().and_then(Value::as_array) else {
+        let Some(list) = args.first().and_then(Value::as_list) else {
             return Err(invalid("commands must be a list"));
         };
-        let commands = list.iter().map(ClockCommand::read).collect::<Result<Vec<_>, String>>().map_err(|message| invalid(&message))?;
+        let commands = list.iter().map(|command| ClockCommand::read(&command)).collect::<Result<Vec<_>, String>>().map_err(|message| invalid(&message))?;
         let step = self.step_kernel();
         let session = match step.proc_actor("clock/submit") {
             Ok((_, super::process::ProcessId::Session(viewer))) => Some(viewer.to_string()),
@@ -2160,10 +2160,10 @@ impl crate::kernel::Turn<'_> {
     /// list took are given back when it failed.
     fn submit_proc(&self, args: &[Value], orbital: Option<&str>) -> Result<Value, OsError> {
         let invalid = |message: &str| OsError::new(OsErrorKind::Invalid, format!("proc/submit: {message}"));
-        let Some(list) = args.first().and_then(Value::as_array) else {
+        let Some(list) = args.first().and_then(Value::as_list) else {
             return Err(invalid("commands must be a list"));
         };
-        let commands = list.iter().map(ProcCommand::read).collect::<Result<Vec<_>, String>>().map_err(|message| invalid(&message))?;
+        let commands = list.iter().map(|command| ProcCommand::read(&command)).collect::<Result<Vec<_>, String>>().map_err(|message| invalid(&message))?;
         let step = self.step_kernel();
         let (asking, asker) = step.proc_actor("proc/submit").map_err(|message| OsError::new(OsErrorKind::Invalid, message))?;
         let unkeyed_row = asker == super::process::ProcessId::Program && step.position(|position| !position.entity_id.is_empty() && !asking.program_wide(&position.trait_name));
@@ -2209,7 +2209,7 @@ impl crate::kernel::Turn<'_> {
         let (Some(guest), Some(list)) = (args.first(), args.get(1)) else {
             return Err(invalid("takes the guest handle and the command list"));
         };
-        let Some(list) = list.as_array() else {
+        let Some(list) = list.as_list() else {
             return Err(invalid("commands must be a list"));
         };
         let mut rest = std::collections::VecDeque::with_capacity(list.len());

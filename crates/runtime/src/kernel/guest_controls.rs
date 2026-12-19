@@ -20,9 +20,9 @@ fn guest_view_painting(value: &Value, painter: &str) -> Option<(String, String)>
                     Some(Value::String(s)) if !s.as_str().is_empty() => Some(s.as_str().to_string()),
                     _ => None,
                 };
-                let paints_painter = matches!(node.get("paints"), Some(Value::Array(paints)) if paints.iter().any(|paint| {
+                let paints_painter = matches!(node.get("paints"), Some(Value::Array(paints)) if paints.as_boxed().is_some_and(|paints| paints.iter().any(|paint| {
                     matches!(paint.get("trait"), Some(Value::String(t)) if t.as_str() == painter)
-                }));
+                })));
                 return match (text("guest"), text("deliver"), paints_painter) {
                     (Some(guest), Some(deliver), true) => Some((guest, deliver)),
                     _ => None,
@@ -30,7 +30,7 @@ fn guest_view_painting(value: &Value, painter: &str) -> Option<(String, String)>
             }
             node.values().find_map(|child| guest_view_painting(child, painter))
         }
-        Value::Array(items) => items.iter().find_map(|item| guest_view_painting(item, painter)),
+        Value::Array(items) => items.as_boxed().and_then(|items| items.iter().find_map(|item| guest_view_painting(item, painter))),
         _ => None,
     }
 }

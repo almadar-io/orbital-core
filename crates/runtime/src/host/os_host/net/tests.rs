@@ -684,12 +684,14 @@ fn dns_resolve_needs_a_name_grant_and_filters_by_family() {
                 panic!("array")
             };
             assert!(!list.is_empty());
-            assert!(list.iter().all(|v| matches!(v, Value::String(_))));
+            assert!(list.as_boxed().expect("addresses are boxed").iter().all(|v| matches!(v, Value::String(_))));
             let four = ask(host, OsOp::DnsResolve, &[s("localhost"), n(4)]).expect("v4");
             let Value::Array(list) = field(&four, "addresses") else {
                 panic!("array")
             };
             assert!(list
+                .as_boxed()
+                .expect("addresses are boxed")
                 .iter()
                 .all(|v| matches!(v, Value::String(t) if !t.contains(':'))));
             assert_eq!(

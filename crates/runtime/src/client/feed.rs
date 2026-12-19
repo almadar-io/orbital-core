@@ -100,7 +100,7 @@ mod tests {
         let text = value.get("text").and_then(Value::as_str).unwrap();
         assert!(text.contains("$def"), "{text}");
         let Some(FeedItem::Dispatch(pushed)) = item_of_frame(text).unwrap() else { panic!("a dispatch") };
-        let program = pushed.response.emitted_events[0].payload.as_ref().and_then(|p| p.get("program")).and_then(Value::as_array).unwrap();
+        let program = pushed.response.emitted_events[0].payload.as_ref().and_then(|p| p.get("program")).and_then(Value::as_boxed_list).unwrap();
         assert_eq!(program.len(), 3);
         assert!(program.iter().all(|r| r.get("name").and_then(Value::as_str) == Some("Ledger")));
     }

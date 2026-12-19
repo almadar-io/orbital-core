@@ -41,7 +41,7 @@ fn run_rows(entity_extra: serde_json::Value, fetch_cfg: serde_json::Value) -> Ve
     let out = k.program_turn().dispatch("T", None, "LIST", Value::Null).unwrap();
     out.iter()
         .flat_map(|(_, r)| r.effect_results.iter())
-        .filter_map(|er| er.return_value.as_ref()?.as_array().cloned())
+        .filter_map(|er| er.return_value.as_ref()?.as_boxed_list().map(|l| l.to_vec()))
         .flatten()
         .collect()
 }
@@ -153,7 +153,7 @@ fn fetched_ids(rows: serde_json::Value, filter: serde_json::Value, payload: serd
     let out = k.program_turn().dispatch("T", None, "LIST", payload).unwrap();
     out.iter()
         .flat_map(|(_, r)| r.effect_results.iter())
-        .filter_map(|er| er.return_value.as_ref()?.as_array().cloned())
+        .filter_map(|er| er.return_value.as_ref()?.as_boxed_list().map(|l| l.to_vec()))
         .flatten()
         .map(|row| row.get_path("id").and_then(|v| v.as_str().map(str::to_string)).unwrap())
         .collect()
@@ -240,7 +240,7 @@ fn persisted_then_fetched(persistence: &str, row: serde_json::Value) -> Vec<Stri
     let out = k.program_turn().dispatch("T", None, "LIST", Value::Null).unwrap();
     out.iter()
         .flat_map(|(_, r)| r.effect_results.iter())
-        .filter_map(|er| er.return_value.as_ref()?.as_array().cloned())
+        .filter_map(|er| er.return_value.as_ref()?.as_boxed_list().map(|l| l.to_vec()))
         .flatten()
         .map(|row| row.get_path("id").and_then(|v| v.as_str().map(str::to_string)).unwrap())
         .collect()
@@ -378,7 +378,7 @@ fn an_unsigned_session_fetches_and_resolves_as_the_anonymous_viewer() {
         let mut ids: Vec<String> = out
             .iter()
             .flat_map(|(_, r)| r.effect_results.iter())
-            .filter_map(|er| er.return_value.as_ref()?.as_array().cloned())
+            .filter_map(|er| er.return_value.as_ref()?.as_boxed_list().map(|l| l.to_vec()))
             .flatten()
             .map(|row| row.get_path("id").and_then(|v| v.as_str().map(str::to_string)).unwrap())
             .collect();

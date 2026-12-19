@@ -124,8 +124,10 @@ fn json_nodes_keeps_operator_shaped_lists_as_data() {
     let nodes = nodes_of(form).unwrap();
     let Value::Array(items) = nodes else { panic!("json/nodes did not return a list") };
     let calls: Vec<&Value> = items
+        .as_boxed()
+        .expect("json/nodes holds boxed nodes")
         .iter()
-        .filter(|item| matches!(item, Value::Array(parts) if parts.first() == Some(&Value::string("call-service"))))
+        .filter(|item| matches!(item, Value::Array(parts) if parts.as_boxed().and_then(|p| p.first()) == Some(&Value::string("call-service"))))
         .collect();
     assert_eq!(calls.len(), 1);
     assert_eq!(items.len(), 9);

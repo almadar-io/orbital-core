@@ -394,7 +394,7 @@ fn a_released_zero_row_batch_stays_a_batch_with_no_rows() {
     let Effect::PersistBatch { ops, .. } = &released.effect_results[0].effect else {
         panic!("the batch stays in the results");
     };
-    assert!(ops.is_null() || ops.as_array().is_some_and(|rows| rows.is_empty()));
+    assert!(ops.is_null() || ops.as_list().is_some_and(|rows| rows.is_empty()));
     assert_eq!(released.effect_results.len(), 1);
 }
 

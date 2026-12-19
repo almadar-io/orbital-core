@@ -154,16 +154,17 @@ fn sample_rate_of(spec: &Value, op: &str) -> Result<f64, OrbitalError> {
 fn bands_of(spec: &Value, op: &str) -> Result<Vec<(f64, f64)>, OrbitalError> {
     let list = spec
         .get("bands")
-        .and_then(Value::as_array)
+        .and_then(Value::as_list)
         .ok_or_else(|| invalid(op, "the spec needs bands, a list of [lowHz, highHz]"))?;
     list.iter()
         .map(|pair| {
             let edges = pair
-                .as_array()
+                .as_list()
                 .filter(|edges| edges.len() == 2)
                 .ok_or_else(|| invalid(op, "a band is a [lowHz, highHz] pair"))?;
-            let low = edges[0].number().map_err(OrbitalError::Eval)?;
-            let high = edges[1].number().map_err(OrbitalError::Eval)?;
+            let low = edges.iter().next().map(|edge| edge.number()).transpose().map_err(OrbitalError::Eval)?;
+            let high = edges.get(1).map(|edge| edge.number()).transpose().map_err(OrbitalError::Eval)?;
+            let (Some(low), Some(high)) = (low, high) else { return Err(invalid(op, "a band is a [lowHz, highHz] pair")) };
             if low < 0.0 || high < 0.0 || low >= high {
                 return Err(invalid(op, "a band needs 0 <= lowHz < highHz"));
             }
@@ -289,7 +290,7 @@ impl StrictOperator for SignalAutocorrelateOp {
         require_arity!(args, OP, == 3);
         let list = args[0];
         let xs = list
-            .as_array()
+            .as_list()
             .ok_or_else(|| OrbitalError::from(list.kind_error("array")))?
             .iter()
             .map(|x| x.number().map_err(OrbitalError::Eval))
@@ -399,11 +400,11 @@ mod tests {
 
     fn rows(value: Value) -> Vec<Vec<f64>> {
         value
-            .as_array()
+            .as_list()
             .expect("list")
             .iter()
             .map(|row| {
-                row.as_array()
+                row.as_list()
                     .expect("row")
                     .iter()
                     .map(|n| n.as_number().expect("number"))
@@ -414,7 +415,7 @@ mod tests {
 
     fn numbers(value: Value) -> Vec<f64> {
         value
-            .as_array()
+            .as_list()
             .expect("list")
             .iter()
             .map(|n| n.as_number().expect("number"))

@@ -183,11 +183,11 @@ pub enum PayloadKind {
 
 /// A value a declared payload can be checked against: JSON on the wire, the kernel's own value in the evaluator. The
 /// one walker below reads either, so the two cannot drift.
-pub trait PayloadValue: Sized {
+pub trait PayloadValue: Sized + Clone {
     fn kind(&self) -> PayloadKind;
     fn member(&self, key: &str) -> Option<&Self>;
     fn member_names(&self) -> Vec<&str>;
-    fn items(&self) -> &[Self];
+    fn items(&self) -> Vec<std::borrow::Cow<'_, Self>>;
     fn text(&self) -> Option<&str>;
 }
 
@@ -208,8 +208,8 @@ impl PayloadValue for Value {
     fn member_names(&self) -> Vec<&str> {
         self.as_object().map(|m| m.keys().map(String::as_str).collect()).unwrap_or_default()
     }
-    fn items(&self) -> &[Self] {
-        self.as_array().map(Vec::as_slice).unwrap_or(&[])
+    fn items(&self) -> Vec<std::borrow::Cow<'_, Self>> {
+        self.as_array().map(|items| items.iter().map(std::borrow::Cow::Borrowed).collect()).unwrap_or_default()
     }
     fn text(&self) -> Option<&str> {
         self.as_str()
@@ -236,8 +236,8 @@ impl PayloadValue for crate::value::Value {
     fn member_names(&self) -> Vec<&str> {
         self.as_object().map(|m| m.keys().map(|k| k.as_str()).collect()).unwrap_or_default()
     }
-    fn items(&self) -> &[Self] {
-        self.as_array().map(Vec::as_slice).unwrap_or(&[])
+    fn items(&self) -> Vec<std::borrow::Cow<'_, Self>> {
+        self.as_list().map(|items| items.iter().collect()).unwrap_or_default()
     }
     fn text(&self) -> Option<&str> {
         self.as_str()
@@ -341,7 +341,7 @@ fn field_issues<V: PayloadValue>(field: &PayloadField, value: &V, at: &str) -> V
         .items()
         .iter()
         .enumerate()
-        .flat_map(|(i, item)| element_issues(field, element, item, &format!("{at}[{i}]")))
+        .flat_map(|(i, item)| element_issues(field, element, item.as_ref(), &format!("{at}[{i}]")))
         .collect()
 }
 

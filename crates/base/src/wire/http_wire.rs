@@ -539,7 +539,7 @@ impl RetryOperand {
     pub fn list(&self, inners: &[OirType], message: &str) -> Result<Option<Vec<Self>>, HttpRefusal> {
         match self {
             Self::Literal(Value::Array(values)) => {
-                Ok(Some(values.iter().cloned().map(Self::Literal).collect()))
+                Ok(Some(values.view().iter().map(|v| Self::Literal(v.into_owned())).collect()))
             }
             Self::Items(values) => Ok(Some(values.clone())),
             Self::Typed(OirType::Tuple { items }) => {

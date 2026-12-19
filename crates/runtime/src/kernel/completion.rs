@@ -186,7 +186,7 @@ pub(super) fn substrate_completion_emit(
 fn substrate_failure_payload(result: &EffectResult) -> Value {
     let mut payload = error_payload(result, result.return_value.clone());
     if let (Value::Object(fields), Some(Value::Array(issues))) = (&mut payload, &result.return_value) {
-        if let Some(kind) = crate::agent_ports::guest_failure_kind(issues) {
+        if let Some(kind) = crate::agent_ports::guest_failure_kind(issues.as_boxed().unwrap_or_default()) {
             fields.insert("kind".into(), kind);
         }
     }
@@ -225,7 +225,7 @@ pub(super) fn fetch_completion_emit(emit: &FetchEmit, result: &EffectResult, key
             // The TS wire (`EffectExecutor.ts`): a by-id hit's `data` is the row itself.
             let by_id = matches!(&result.effect, Effect::Fetch { id: Some(_), .. });
             let data = match rows {
-                Value::Array(mut r) if by_id && r.len() == 1 => r.remove(0),
+                Value::Array(r) if by_id && r.len() == 1 => r.view().get(0).map(|row| row.into_owned()).unwrap_or(Value::Null),
                 other => other,
             };
             let mut payload = ValueMap::default();
@@ -317,7 +317,7 @@ mod absent_not_null_tests {
             Value::Object(fields) => fields
                 .iter()
                 .for_each(|(name, v)| assert_no_null(v, &format!("{what}.{name}"))),
-            Value::Array(items) => items.iter().for_each(|v| assert_no_null(v, what)),
+            Value::Array(items) => items.view().iter().for_each(|v| assert_no_null(&v, what)),
             _ => {}
         }
     }

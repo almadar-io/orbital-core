@@ -123,8 +123,8 @@ fn data_array_contract_unregistered_head_is_data() {
     match v {
         Value::Array(items) => {
             assert_eq!(items.len(), 2, "data array keeps its shape");
-            assert_eq!(items[0], Value::string("static"));
-            assert_eq!(items[1], Value::string("walk"));
+            assert_eq!(items.view().get(0).unwrap().into_owned(), Value::string("static"));
+            assert_eq!(items.view().get(1).unwrap().into_owned(), Value::string("walk"));
         }
         other => panic!("unregistered head must yield a data array, got {other:?}"),
     }
@@ -136,8 +136,8 @@ fn data_array_contract_nested_calls_still_evaluate() {
     let v = eval(r#"["frames", ["+", 1, 2]]"#);
     match v {
         Value::Array(items) => {
-            assert_eq!(items[0], Value::string("frames"));
-            assert_eq!(items[1], Value::Number(3.0));
+            assert_eq!(items.view().get(0).unwrap().into_owned(), Value::string("frames"));
+            assert_eq!(items.view().get(1).unwrap().into_owned(), Value::Number(3.0));
         }
         other => panic!("expected data array with evaluated element, got {other:?}"),
     }
@@ -1278,7 +1278,7 @@ fn test_object_keys() {
     let result = eval(r#"["object/keys", {"a": 1, "b": 2}]"#);
     if let Value::Array(keys) = result {
         assert_eq!(keys.len(), 2);
-        let key_strings: Vec<String> = keys.iter().map(|v| v.to_string_value()).collect();
+        let key_strings: Vec<String> = keys.view().iter().map(|v| v.to_string_value()).collect();
         assert!(key_strings.contains(&"a".to_string()));
         assert!(key_strings.contains(&"b".to_string()));
     } else {
@@ -1291,7 +1291,7 @@ fn test_object_values() {
     let result = eval(r#"["object/values", {"a": 1, "b": 2}]"#);
     if let Value::Array(values) = result {
         assert_eq!(values.len(), 2);
-        let nums: Vec<f64> = values.iter().map(|v| v.number().unwrap()).collect();
+        let nums: Vec<f64> = values.view().iter().map(|v| v.number().unwrap()).collect();
         assert!(nums.contains(&1.0));
         assert!(nums.contains(&2.0));
     } else {
@@ -2061,9 +2061,9 @@ fn test_array_zip() {
     let result = eval(r#"["array/zip", [1, 2], ["a", "b"]]"#);
     if let Value::Array(arr) = result {
         assert_eq!(arr.len(), 2);
-        if let Value::Array(ref first) = arr[0] {
-            assert_eq!(first[0], Value::Number(1.0));
-            assert_eq!(first[1], Value::string("a"));
+        if let Value::Array(first) = arr.view().get(0).unwrap().into_owned() {
+            assert_eq!(first.view().get(0).unwrap().into_owned(), Value::Number(1.0));
+            assert_eq!(first.view().get(1).unwrap().into_owned(), Value::string("a"));
         }
     }
 }
@@ -2537,11 +2537,11 @@ fn test_array_partition() {
     if let Value::Array(arr) = result {
         assert_eq!(arr.len(), 2);
         // First array: matches (> 3)
-        if let Value::Array(ref matches) = arr[0] {
+        if let Value::Array(matches) = arr.view().get(0).unwrap().into_owned() {
             assert_eq!(matches.len(), 2); // 4, 5
         }
         // Second array: non-matches (<= 3)
-        if let Value::Array(ref non_matches) = arr[1] {
+        if let Value::Array(non_matches) = arr.view().get(1).unwrap().into_owned() {
             assert_eq!(non_matches.len(), 3); // 1, 2, 3
         }
     }
@@ -2912,17 +2912,17 @@ fn nums(values: &[f64]) -> Value {
 #[test]
 fn a_map_lambda_reads_the_index_only_when_it_declares_it() {
     let undeclared = eval(r#"["array/map", [10, 20], ["fn", "m", {"v": "@m", "position": "@index"}]]"#);
-    for row in undeclared.as_array().expect("array") {
+    for row in undeclared.as_list().expect("array") {
         assert_eq!(row.as_object().and_then(|o| o.get("position")), Some(&Value::Null), "an undeclared `@index` is unbound");
     }
     let out = eval(r#"["array/map", [10, 20], ["fn", ["m", "index"], {"v": "@m", "position": "@index"}]]"#);
-    let rows = out.as_array().expect("array");
+    let rows = out.as_list().expect("array");
     assert_eq!(
-        rows[0].as_object().and_then(|o| o.get("position")),
+        rows.get(0).unwrap().as_object().and_then(|o| o.get("position")),
         Some(&Value::Number(0.0))
     );
     assert_eq!(
-        rows[1].as_object().and_then(|o| o.get("position")),
+        rows.get(1).unwrap().as_object().and_then(|o| o.get("position")),
         Some(&Value::Number(1.0))
     );
     // Control: a named index param binds it too; the raw-body form is retired.
@@ -2939,8 +2939,8 @@ fn group_by_a_field_name() {
     // std-graphs groups rows by a declared field (`["array/groupBy", @rows, "stage"]`).
     let out = eval(r#"["array/groupBy", [{"stage": "a"}, {"stage": "b"}, {"stage": "a"}], "stage"]"#);
     let groups = out.as_object().expect("object");
-    assert_eq!(groups.get("a").and_then(|v| v.as_array()).map(|v| v.len()), Some(2));
-    assert_eq!(groups.get("b").and_then(|v| v.as_array()).map(|v| v.len()), Some(1));
+    assert_eq!(groups.get("a").and_then(|v| v.as_list()).map(|v| v.len()), Some(2));
+    assert_eq!(groups.get("b").and_then(|v| v.as_list()).map(|v| v.len()), Some(1));
     assert!(
         eval_err(r#"["array/groupBy", [{"stage": "a"}, {"x": 1}], "stage"]"#).contains("no `stage` key"),
         "an item without the key is refused, never grouped under \"undefined\""
@@ -3157,7 +3157,7 @@ fn names(v: Value) -> Vec<String> {
     let Value::Array(rows) = v else {
         panic!("expected a list")
     };
-    rows.iter()
+    rows.view().iter()
         .map(|r| {
             r.as_object()
                 .and_then(|o| o.get("name"))
@@ -4654,12 +4654,12 @@ fn empty_list_and_record_literals_share_one_allocation() {
     let value = eval(r#"[["list", [], []], ["list", {}, {}]]"#);
     let Value::Array(rows) = &value else { panic!("a list, not {value:?}") };
     let pair = |row: &Value| match row {
-        Value::Array(items) => (items[0].clone(), items[1].clone()),
+        Value::Array(items) => (items.view().get(0).unwrap().into_owned(), items.view().get(1).unwrap().into_owned()),
         other => panic!("a list, not {other:?}"),
     };
-    let (Value::Array(a), Value::Array(b)) = pair(&rows[0]) else { panic!("lists") };
+    let (Value::Array(a), Value::Array(b)) = pair(&rows.view().get(0).unwrap().into_owned()) else { panic!("lists") };
     assert!(orbital_core_base::value::Shared::ptr_eq(&a, &b), "two [] literals are one allocation");
-    let (Value::Object(c), Value::Object(d)) = pair(&rows[1]) else { panic!("records") };
+    let (Value::Object(c), Value::Object(d)) = pair(&rows.view().get(1).unwrap().into_owned()) else { panic!("records") };
     assert!(orbital_core_base::value::Shared::ptr_eq(&c, &d), "two {{}} literals are one allocation");
 }
 

@@ -187,7 +187,7 @@ impl EffectExecutor {
             .as_ref()
             .ok_or("program/live trace: this kernel has no trait table to place it by")?;
         let names: Vec<&str> = match args.first().and_then(|o| o.get_path("traits")) {
-            Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).collect(),
+            Some(Value::Array(items)) => items.as_boxed().unwrap_or(&[]).iter().filter_map(Value::as_str).collect(),
             _ => Vec::new(),
         };
         if names.is_empty() {
@@ -218,7 +218,7 @@ impl EffectExecutor {
     fn host_held_streams(&self, key: &Value) -> Option<EffectResult> {
         let keys: Vec<&str> = match key {
             Value::String(only) => vec![only.as_str()],
-            Value::Array(named) => named.iter().filter_map(Value::as_str).collect(),
+            Value::Array(named) => named.as_boxed().unwrap_or(&[]).iter().filter_map(Value::as_str).collect(),
             _ => return None,
         };
         let mut held = self.host_streams.lock();
@@ -378,8 +378,12 @@ impl EffectExecutor {
         let keys: Vec<&str> = match key {
             Value::String(only) => vec![only.as_str()],
             Value::Array(named) => {
-                let mut keys = Vec::with_capacity(named.len());
-                for each in named {
+                let Some(named_keys) = named.as_boxed_or_empty() else {
+                    let first = named.view().get(0).map(|item| item.to_string_value()).unwrap_or_default();
+                    return EffectResult::failed(effect, &format!("cancel-call: key resolved to {first}"));
+                };
+                let mut keys = Vec::with_capacity(named_keys.len());
+                for each in named_keys {
                     match each {
                         Value::String(text) => keys.push(text.as_str()),
                         other => {

@@ -89,7 +89,7 @@ fn fetched(kernel: &RuntimeKernel, session: &str, event: &str) -> Vec<String> {
     let fetch = results(kernel, session, event, json!({})).into_iter().find(|r| matches!(r.effect, Effect::Fetch { .. })).expect("the fetch is reported");
     assert!(matches!(fetch.outcome, EffectOutcome::Executed), "{fetch:?}");
     let Some(Value::Array(rows)) = fetch.return_value else { panic!("the fetch returns rows: {fetch:?}") };
-    let mut ids: Vec<String> = rows.iter().filter_map(|row| row.get_path("id").and_then(|id| id.as_str().map(str::to_string))).collect();
+    let mut ids: Vec<String> = rows.as_boxed().expect("the fetch returns record rows").iter().filter_map(|row| row.get_path("id").and_then(|id| id.as_str().map(str::to_string))).collect();
     ids.sort();
     ids
 }
@@ -157,7 +157,7 @@ fn fetched_named(kernel: &RuntimeKernel, session: &str, entity: serde_json::Valu
 
 fn row_ids(fetch: &EffectResult) -> Vec<String> {
     let Some(Value::Array(rows)) = &fetch.return_value else { panic!("the fetch returns rows: {fetch:?}") };
-    let mut ids: Vec<String> = rows.iter().filter_map(|row| row.get_path("id").and_then(|id| id.as_str().map(str::to_string))).collect();
+    let mut ids: Vec<String> = rows.as_boxed().expect("the fetch returns record rows").iter().filter_map(|row| row.get_path("id").and_then(|id| id.as_str().map(str::to_string))).collect();
     ids.sort();
     ids
 }

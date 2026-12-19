@@ -41,8 +41,8 @@ fn write_key(value: &Value, out: &mut String) -> Result<(), String> {
         }
         Value::Array(items) => {
             out.push('[');
-            for item in items.iter() {
-                write_key(item, out)?;
+            for item in items.view().iter() {
+                write_key(&item, out)?;
             }
             out.push(']');
         }

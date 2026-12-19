@@ -274,7 +274,7 @@ impl BindingContext {
     /// when a map memo is held, so a callback in it is the same allocation from one render to the next.
     fn call_expression(
         &self,
-        source: &orbital_core_base::value::Shared<Vec<Value>>,
+        source: &orbital_core_base::value::Shared<orbital_core_base::array_data::ArrayData>,
         value: &Value,
     ) -> Result<Arc<orbital_core_base::schema::sexpr::SExpression>, EvalError> {
         if let Some(kept) = self
@@ -456,8 +456,9 @@ impl BindingContext {
                 }
             }
             Value::Array(arr) => Value::Array(
-                arr.iter()
-                    .map(|v| Self::resolve_config_leaves_in_lambda_body(v, ctx))
+                arr.view()
+                    .iter()
+                    .map(|v| Self::resolve_config_leaves_in_lambda_body(&v, ctx))
                     .collect(),
             ),
             Value::Object(map) => Value::Object(
@@ -566,13 +567,13 @@ impl BindingContext {
             Value::Object(map) => {
                 let mut resolved_map: Option<ValueMap> = None;
                 for (key, val) in map {
-                    if !walk.data && self.is_unset_config_binding(val) {
+                    if !walk.data && self.is_unset_config_binding(&val) {
                         resolved_map
                             .get_or_insert_with(|| map.clone().into_inner())
                             .shift_remove(key);
                         continue;
                     }
-                    if let Cow::Owned(new_val) = self.resolve_value_guarded(val, walk) {
+                    if let Cow::Owned(new_val) = self.resolve_value_guarded(&val, walk) {
                         resolved_map
                             .get_or_insert_with(|| map.clone().into_inner())
                             .insert(key.clone(), new_val);
@@ -597,8 +598,8 @@ impl BindingContext {
                 // (`BindingResolver.ts` ~445-462); mirrored here by excluding both
                 // spellings from evaluation so the body passes through unevaluated (still
                 // walked recursively below for its own `@`-token substitutions).
-                if let Some(Value::String(op)) = arr.first() {
-                    if op == "fn" {
+                if let Some(Value::String(op)) = arr.as_boxed().and_then(|call| call.first()) {
+                    if op.as_str() == "fn" {
                         // Render-time lambda: stays raw for the renderer to beta-reduce
                         // per row. Only `@config.*` leaves resolve here, the same
                         // asymmetry the JS side documents (`resolveConfigLeavesInLambdaBody`,
@@ -610,7 +611,7 @@ impl BindingContext {
                             Cow::Owned(resolved)
                         };
                     }
-                    if super::operators::get_operator(op).is_some() {
+                    if super::operators::get_operator(op.as_str()).is_some() {
                         // An operator-headed array is a call: its failure is a fault the checked
                         // resolution reports (G-ORBITAL-CORE-033); the unchecked one keeps the value.
                         let call = self.call_expression(arr, value).map_err(OrbitalError::Eval).and_then(|sexpr| {
@@ -644,14 +645,14 @@ impl BindingContext {
                     }
                 }
                 let mut resolved_arr: Option<Vec<Value>> = None;
-                for (i, val) in arr.iter().enumerate() {
-                    if !walk.data && self.is_unset_config_binding(val) {
-                        resolved_arr.get_or_insert_with(|| arr.clone().into_inner())[i] =
+                for (i, val) in arr.view().iter().enumerate() {
+                    if !walk.data && self.is_unset_config_binding(&val) {
+                        resolved_arr.get_or_insert_with(|| arr.view().to_vec())[i] =
                             Value::Null;
                         continue;
                     }
-                    if let Cow::Owned(new_val) = self.resolve_value_guarded(val, walk) {
-                        resolved_arr.get_or_insert_with(|| arr.clone().into_inner())[i] = new_val;
+                    if let Cow::Owned(new_val) = self.resolve_value_guarded(&val, walk) {
+                        resolved_arr.get_or_insert_with(|| arr.view().to_vec())[i] = new_val;
                     }
                 }
                 match resolved_arr {

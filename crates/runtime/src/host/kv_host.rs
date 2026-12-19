@@ -155,11 +155,11 @@ fn write_json(value: &Value, out: &mut String) {
         Value::String(s) => write_string(s, out),
         Value::Array(items) => {
             out.push('[');
-            for (i, item) in items.iter().enumerate() {
+            for (i, item) in items.view().iter().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
-                write_json(item, out);
+                write_json(&item, out);
             }
             out.push(']');
         }
@@ -236,9 +236,10 @@ fn replay_log(table: &mut KvTable, text: &str) -> Result<(), String> {
         let corrupt = || format!("line {} is not a list of ops", number + 1);
         let parsed: Result<Value, _> = from_json_str(line.trim_end());
         let Ok(Value::Array(ops)) = parsed else { return Err(corrupt()) };
-        for item in ops.iter() {
-            let Value::Array(parts) = item else { return Err(corrupt()) };
-            match (parts.first(), parts.get(1), parts.get(2)) {
+        for item in ops.view().iter() {
+            let Value::Array(parts) = item.as_ref() else { return Err(corrupt()) };
+            let parts = parts.view();
+            match (parts.get(0).as_deref(), parts.get(1).as_deref(), parts.get(2).as_deref()) {
                 (Some(Value::String(kind)), Some(Value::String(key)), Some(value)) if kind.as_str() == "p" => {
                     table.insert(key.as_str().to_string(), value.clone());
                 }

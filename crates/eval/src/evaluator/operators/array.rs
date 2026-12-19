@@ -4,7 +4,9 @@ use std::prelude::v1::*;
 
 use super::macros::*;
 use super::*;
+use orbital_core_base::array_data::{ArrayData, ListView};
 use orbital_core_base::value::{Shared, ValueMap};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// The numbers `array/sum` / `max` / `min` / `avg` fold: each element (or its `args[1]` field), which must be a
@@ -17,7 +19,7 @@ fn numbers_of(args: &[&Value], _ctx: &BindingContext) -> Result<Vec<Value>, Orbi
         None => None,
     };
     let mut numbers = Vec::with_capacity(array.len());
-    for item in array.iter() {
+    for item in array.view().iter() {
         let value = match &key {
             Some(k) => match item
                 .as_object()
@@ -27,7 +29,7 @@ fn numbers_of(args: &[&Value], _ctx: &BindingContext) -> Result<Vec<Value>, Orbi
                 None | Some(Value::Null) => continue,
                 Some(field) => field,
             },
-            None => item,
+            None => item.as_ref(),
         };
         if !value.is_numeric() {
             return Err(value.kind_error("number").into());
@@ -231,7 +233,7 @@ impl Operator for CountOp {
         }
 
         super::with_operand(&args[0], ctx, |val| {
-            let arr = val.as_array().ok_or_else(|| val.kind_error("array"))?;
+            let arr = val.as_list().ok_or_else(|| val.kind_error("array"))?;
             let Some(predicate) = args.get(1) else {
                 return Ok(super::util::int_of(arr.len()));
             };
@@ -245,7 +247,7 @@ impl Operator for CountOp {
 
     fn apply_values(&self, args: &mut [Value], site: &dyn CallSite, ctx: &BindingContext) -> Option<EvalResult> {
         require_arity_some!(args, "count", 1);
-        let Some(arr) = args[0].as_array() else {
+        let Some(arr) = args[0].as_list() else {
             return Some(Err(args[0].kind_error("array").into()));
         };
         Some(if args.len() < 2 {
@@ -257,11 +259,11 @@ impl Operator for CountOp {
 }
 
 /// How many elements of `arr` the callback accepts.
-fn counted(arr: &[Value], callback: &Callback, ctx: &BindingContext) -> EvalResult {
+fn counted(arr: ListView<'_>, callback: &Callback, ctx: &BindingContext) -> EvalResult {
     let mut count = 0usize;
     let mut each = callback.each(ctx);
     for (i, item) in arr.iter().enumerate() {
-        if each.apply_indexed(item.clone(), i)?.boolean()? {
+        if each.apply_indexed(item.into_owned(), i)?.boolean()? {
             count += 1;
         }
     }
@@ -286,7 +288,7 @@ impl StrictOperator for FirstOp {
         require_arity!(args, "first", 1);
         let val = args[0];
         match val {
-            Value::Array(arr) => Ok(arr.first().cloned().unwrap_or(Value::Null)),
+            Value::Array(arr) => Ok(arr.view().get(0).map_or(Value::Null, Cow::into_owned)),
             _ => Err(OrbitalError::Eval(EvalError::TypeMismatch {
                 expected: "array".to_string(),
                 actual: val.type_name().to_string(),
@@ -301,7 +303,7 @@ impl StrictOperator for LastOp {
         require_arity!(args, "last", 1);
         let val = args[0];
         match val {
-            Value::Array(arr) => Ok(arr.last().cloned().unwrap_or(Value::Null)),
+            Value::Array(arr) => Ok(arr.view().len().checked_sub(1).and_then(|last| arr.view().get(last)).map_or(Value::Null, Cow::into_owned)),
             _ => Err(OrbitalError::Eval(EvalError::TypeMismatch {
                 expected: "array".to_string(),
                 actual: val.type_name().to_string(),
@@ -323,7 +325,7 @@ impl StrictOperator for NthOp {
             }));
         };
         let position = whole_count(idx, "nth", "index")?;
-        Ok(array.get(position).cloned().unwrap_or(Value::Null))
+        Ok(array.view().get(position).map_or(Value::Null, Cow::into_owned))
     }
 }
 
@@ -333,8 +335,8 @@ impl StrictOperator for IncludesOp {
         require_arity!(args, "includes", >= 2);
         let arr = args[0];
         let item = args[1];
-        let items = arr.as_array().ok_or_else(|| arr.kind_error("array"))?;
-        Ok(Value::Bool(items.contains(item)))
+        let items = arr.as_list().ok_or_else(|| arr.kind_error("array"))?;
+        Ok(Value::Bool(items.iter().any(|candidate| candidate.as_ref() == item)))
     }
 }
 
@@ -357,7 +359,7 @@ impl Operator for MapOp {
     }
 }
 
-fn listed(value: Value) -> Result<Shared<Vec<Value>>, OrbitalError> {
+fn listed(value: Value) -> Result<Shared<ArrayData>, OrbitalError> {
     Ok(require_array!(value))
 }
 
@@ -366,13 +368,14 @@ fn kept<'a>(callback: &Callback, ctx: &'a BindingContext) -> Option<crate::evalu
     crate::evaluator::map_memo::Kept::open(ctx.map_memo()?, callback, ctx)
 }
 
-fn map_each(array: Shared<Vec<Value>>, callback: &Callback, ctx: &BindingContext) -> EvalResult {
+fn map_each(array: Shared<ArrayData>, callback: &Callback, ctx: &BindingContext) -> EvalResult {
     if let Some(mut kept) = kept(callback, ctx) {
-        let results: Result<Vec<Value>, _> = array.iter().enumerate().map(|(i, item)| kept.answer(i, item, callback, ctx)).collect();
+        let results: Result<Vec<Value>, _> = array.view().iter().enumerate().map(|(i, item)| kept.answer(i, item.as_ref(), callback, ctx)).collect();
         return Ok(Value::array(results?));
     }
     let mut each = callback.each(ctx);
     let results: Result<Vec<Value>, _> = array
+        .into_inner()
         .into_iter()
         .enumerate()
         .map(|(i, item)| each.apply_indexed(item, i))
@@ -381,17 +384,17 @@ fn map_each(array: Shared<Vec<Value>>, callback: &Callback, ctx: &BindingContext
 }
 
 /// The first element the predicate accepts with its position, or every element it accepts.
-fn accepted(array: Shared<Vec<Value>>, callback: &Callback, ctx: &BindingContext, all: bool) -> Result<Vec<Value>, OrbitalError> {
+fn accepted(array: Shared<ArrayData>, callback: &Callback, ctx: &BindingContext, all: bool) -> Result<Vec<Value>, OrbitalError> {
     let mut kept = Vec::new();
     let mut held = self::kept(callback, ctx);
     let mut each = callback.each(ctx);
-    for (i, item) in array.into_iter().enumerate() {
+    for (i, item) in array.view().iter().enumerate() {
         let answer = match &mut held {
             Some(held) => held.answer(i, &item, callback, ctx)?,
-            None => each.apply_indexed(item.clone(), i)?,
+            None => each.apply_indexed(item.clone().into_owned(), i)?,
         };
         if answer.boolean()? {
-            kept.push(item);
+            kept.push(item.into_owned());
             if !all {
                 break;
             }
@@ -401,13 +404,13 @@ fn accepted(array: Shared<Vec<Value>>, callback: &Callback, ctx: &BindingContext
 }
 
 /// Whether the predicate answers `wanted` for some element: `some` looks for a `true`, `every` for a `false`.
-fn any_answers(array: Shared<Vec<Value>>, callback: &Callback, ctx: &BindingContext, wanted: bool) -> Result<bool, OrbitalError> {
+fn any_answers(array: Shared<ArrayData>, callback: &Callback, ctx: &BindingContext, wanted: bool) -> Result<bool, OrbitalError> {
     let mut held = kept(callback, ctx);
     let mut each = callback.each(ctx);
-    for (i, item) in array.into_iter().enumerate() {
+    for (i, item) in array.view().iter().enumerate() {
         let answer = match &mut held {
             Some(held) => held.answer(i, &item, callback, ctx)?,
-            None => each.apply_indexed(item, i)?,
+            None => each.apply_indexed(item.into_owned(), i)?,
         };
         if answer.boolean()? == wanted {
             return Ok(true);
@@ -489,7 +492,7 @@ impl StrictOperator for ArraySliceOp {
             return Ok(Value::array(vec![]));
         }
 
-        Ok(Value::array(array[start_idx..end_idx].to_vec()))
+        Ok(Value::array(array.view().iter().skip(start_idx).take(end_idx - start_idx).map(Cow::into_owned).collect::<Vec<Value>>()))
     }
 }
 
@@ -503,7 +506,8 @@ impl OwningOperator for ArrayConcatOp {
         };
         let mut result = require_array!(std::mem::take(first));
         for arg in rest.iter_mut() {
-            result.extend(require_array!(std::mem::take(arg)));
+            let more = require_array!(std::mem::take(arg));
+            result.boxed_mut().extend(more.into_inner());
         }
         Ok(Value::Array(result))
     }
@@ -520,7 +524,7 @@ impl OwningOperator for ArrayAppendOp {
 
         let mut array = require_array!(arr);
 
-        array.push(item);
+        array.boxed_mut().push(item);
         Ok(Value::Array(array))
     }
 }
@@ -614,8 +618,8 @@ impl OwningOperator for ArraySortOp {
             }
         };
         let mut anchor: Option<Value> = None;
-        for item in &array {
-            let sort_key = field(item);
+        for item in array.view().iter() {
+            let sort_key = field(&item);
             if sort_key.is_null() {
                 continue;
             }
@@ -630,7 +634,7 @@ impl OwningOperator for ArraySortOp {
                 Some(_) => {}
             }
         }
-        array.sort_by(|a, b| {
+        array.boxed_mut().sort_by(|a, b| {
             let (x, y) = (field(a), field(b));
             match (x.is_null(), y.is_null()) {
                 (true, true) => return std::cmp::Ordering::Equal,
@@ -663,7 +667,7 @@ impl OwningOperator for ArrayUniqueOp {
         // Remove duplicates while preserving order
         let mut seen: Vec<Value> = Vec::new();
         let mut result = Vec::new();
-        for item in array {
+        for item in array.into_inner() {
             let mut is_dup = false;
             for v in seen.iter() {
                 if *v == item {
@@ -691,7 +695,7 @@ impl StrictOperator for ArrayIndexOfOp {
 
         let array = require_array!(arr);
 
-        for (i, item) in array.iter().enumerate() {
+        for (i, item) in array.view().iter().enumerate() {
             if *item == *needle {
                 return Ok(super::util::int_of(i));
             }
@@ -789,7 +793,7 @@ impl OwningOperator for ArrayPrependOp {
 
         let mut array = require_array!(arr);
 
-        array.insert(0, item);
+        array.boxed_mut().insert(0, item);
         Ok(Value::Array(array))
     }
 }
@@ -813,7 +817,7 @@ impl OwningOperator for ArrayInsertOp {
             ))
             .into());
         }
-        array.insert(idx, item);
+        array.boxed_mut().insert(idx, item);
         Ok(Value::Array(array))
     }
 }
@@ -836,7 +840,7 @@ impl OwningOperator for ArrayRemoveOp {
             ))
             .into());
         }
-        array.remove(idx);
+        array.boxed_mut().remove(idx);
         Ok(Value::Array(array))
     }
 }
@@ -851,7 +855,7 @@ impl OwningOperator for ArrayReverseOp {
 
         let mut array = require_array!(arr);
 
-        array.reverse();
+        array.boxed_mut().reverse();
         Ok(Value::Array(array))
     }
 }
@@ -867,9 +871,9 @@ impl OwningOperator for ArrayFlattenOp {
         let array = require_array!(arr);
 
         let mut result = Vec::new();
-        for item in array {
+        for item in array.into_inner() {
             match item {
-                Value::Array(inner) => result.extend(inner),
+                Value::Array(inner) => result.extend(inner.into_inner()),
                 other => return Err(other.kind_error("array").into()),
             }
         }
@@ -907,8 +911,9 @@ impl OwningOperator for ArrayZipOp {
         };
 
         let result: Vec<Value> = array1
+            .into_inner()
             .into_iter()
-            .zip(array2)
+            .zip(array2.into_inner())
             .map(|(a, b)| Value::array(vec![a, b]))
             .collect();
 
@@ -951,8 +956,8 @@ impl Operator for ArrayFindIndexOp {
 }
 
 /// The position of the first element `test` accepts, -1 when it accepts none.
-fn first_index(array: Shared<Vec<Value>>, wants_index: bool, mut test: impl FnMut(Value, Value) -> EvalResult) -> EvalResult {
-    for (i, item) in array.into_iter().enumerate() {
+fn first_index(array: Shared<ArrayData>, wants_index: bool, mut test: impl FnMut(Value, Value) -> EvalResult) -> EvalResult {
+    for (i, item) in array.into_inner().into_iter().enumerate() {
         let position = if wants_index { super::util::int_of(i) } else { Value::Null };
         if test(item, position)?.boolean()? {
             return Ok(super::util::int_of(i));
@@ -1044,9 +1049,9 @@ fn field_group(item: &Value, field: &str) -> Result<String, OrbitalError> {
 }
 
 /// The items of `array` by the group `key_of` gives each, groups in first-seen order.
-fn grouped(array: Shared<Vec<Value>>, mut key_of: impl FnMut(&Value, usize) -> Result<String, OrbitalError>) -> EvalResult {
+fn grouped(array: Shared<ArrayData>, mut key_of: impl FnMut(&Value, usize) -> Result<String, OrbitalError>) -> EvalResult {
     let mut groups: orbital_core_base::collections::IndexMap<String, Vec<Value>> = Default::default();
-    for (i, item) in array.into_iter().enumerate() {
+    for (i, item) in array.into_inner().into_iter().enumerate() {
         let key = key_of(&item, i)?;
         groups.entry(key).or_default().push(item);
     }
@@ -1064,7 +1069,7 @@ impl OwningOperator for ArrayTakeOp {
 
         let array = require_array!(arr);
 
-        let result: Vec<Value> = array.into_iter().take(n).collect();
+        let result: Vec<Value> = array.into_inner().into_iter().take(n).collect();
         Ok(Value::array(result))
     }
 }
@@ -1080,7 +1085,7 @@ impl OwningOperator for ArrayDropOp {
 
         let array = require_array!(arr);
 
-        let result: Vec<Value> = array.into_iter().skip(n).collect();
+        let result: Vec<Value> = array.into_inner().into_iter().skip(n).collect();
         Ok(Value::array(result))
     }
 }
@@ -1173,9 +1178,10 @@ impl OwningOperator for ArrayShuffleOp {
         let journaled = [Value::Array(array.clone())];
         super::math::drawn(ctx, "array/shuffle", &journaled, |rng| {
             let mut shuffled = array.clone();
-            for i in (1..shuffled.len()).rev() {
+            let items = shuffled.boxed_mut();
+            for i in (1..items.len()).rev() {
                 let j = super::math::below(rng, i as u64 + 1) as usize;
-                shuffled.swap(i, j);
+                items.swap(i, j);
             }
             Value::Array(shuffled)
         })
@@ -1207,9 +1213,9 @@ impl Operator for ArrayRejectOp {
 }
 
 /// The items of `array` the test accepts, then the ones it does not; the test is given the item and its index.
-fn parted(array: Shared<Vec<Value>>, wants_index: bool, mut test: impl FnMut(Vec<Value>) -> EvalResult) -> Result<(Vec<Value>, Vec<Value>), OrbitalError> {
+fn parted(array: Shared<ArrayData>, wants_index: bool, mut test: impl FnMut(Vec<Value>) -> EvalResult) -> Result<(Vec<Value>, Vec<Value>), OrbitalError> {
     let (mut matches, mut non_matches) = (Vec::new(), Vec::new());
-    for (i, item) in array.into_iter().enumerate() {
+    for (i, item) in array.into_inner().into_iter().enumerate() {
         let mut values = vec![item.clone()];
         if wants_index {
             values.push(super::util::int_of(i));
@@ -1264,7 +1270,7 @@ impl OwningOperator for ArrayTakeLastOp {
 
         let len = array.len();
         let skip = len.saturating_sub(n);
-        let result: Vec<Value> = array.into_iter().skip(skip).collect();
+        let result: Vec<Value> = array.into_inner().into_iter().skip(skip).collect();
         Ok(Value::array(result))
     }
 }
@@ -1282,7 +1288,7 @@ impl OwningOperator for ArrayDropLastOp {
 
         let len = array.len();
         let take = len.saturating_sub(n);
-        let result: Vec<Value> = array.into_iter().take(take).collect();
+        let result: Vec<Value> = array.into_inner().into_iter().take(take).collect();
         Ok(Value::array(result))
     }
 }
@@ -1357,9 +1363,9 @@ impl Operator for ReduceOp {
 }
 
 /// `array` folded left to right from `initial`: each step is given the accumulator and the element, both owned.
-fn folded(array: Shared<Vec<Value>>, initial: Value, mut step: impl FnMut(Value, Value) -> EvalResult) -> EvalResult {
+fn folded(array: Shared<ArrayData>, initial: Value, mut step: impl FnMut(Value, Value) -> EvalResult) -> EvalResult {
     let mut accumulator = initial;
-    for item in array {
+    for item in array.into_inner() {
         accumulator = step(accumulator, item)?;
     }
     Ok(accumulator)
@@ -1425,7 +1431,7 @@ impl Operator for ArrayPmapOp {
     fn evaluate(&self, args: &[SExpression], ctx: &BindingContext) -> EvalResult {
         require_arity!(args, "array/pmap", >= 2);
         let arr = eval_expr(&args[0], ctx)?;
-        let items: Vec<Value> = require_array!(arr).into_iter().collect();
+        let items: Vec<Value> = require_array!(arr).into_inner().into_vec();
         each_in_parallel(items, &Callback::of(&args[1], ctx)?, ctx)
     }
 
@@ -1437,7 +1443,7 @@ impl Operator for ArrayPmapOp {
         require_arity_some!(args, "array/pmap", 2);
         Some(
             listed(std::mem::take(&mut args[0]))
-                .and_then(|array| each_in_parallel(array.into_iter().collect(), &Callback::Site { site, index: 1 }, ctx)),
+                .and_then(|array| each_in_parallel(array.into_inner().into_iter().collect(), &Callback::Site { site, index: 1 }, ctx)),
         )
     }
 }
@@ -1663,7 +1669,7 @@ impl Operator for ArrayPreduceOp {
         require_arity!(args, "array/preduce", >= 3);
         let arr = eval_expr(&args[0], ctx)?;
         let initial = eval_expr(&args[1], ctx)?;
-        let items: Vec<Value> = require_array!(arr).into_iter().collect();
+        let items: Vec<Value> = require_array!(arr).into_inner().into_vec();
         let (params, body) = require_lambda!(eval_expr(&args[2], ctx)?);
         let binding = params.first().map_or(AccBinding::Copied, |acc| acc_binding(&body, acc));
         folded_in_chunks(&items, initial, |acc, item| fold_step(&params, &body, &binding, acc, item, ctx))
@@ -1677,7 +1683,7 @@ impl Operator for ArrayPreduceOp {
         require_arity_some!(args, "array/preduce", 3);
         let initial = std::mem::take(&mut args[1]);
         Some(listed(std::mem::take(&mut args[0])).and_then(|array| {
-            let items: Vec<Value> = array.into_iter().collect();
+            let items: Vec<Value> = array.into_inner().into_iter().collect();
             folded_in_chunks(&items, initial, |acc, item| site.invoke(2, vec![acc, item]))
         }))
     }
@@ -1754,14 +1760,14 @@ impl OwningOperator for ArrayRemoveItemOp {
         let item = std::mem::take(&mut args[1]);
         let mut array = require_array!(std::mem::take(&mut args[0]));
         let mut found = None;
-        for (pos, v) in array.iter().enumerate() {
+        for (pos, v) in array.view().iter().enumerate() {
             if *v == item {
                 found = Some(pos);
                 break;
             }
         }
         if let Some(pos) = found {
-            array.remove(pos);
+            array.boxed_mut().remove(pos);
         }
         Ok(Value::Array(array))
     }
@@ -1770,7 +1776,7 @@ impl OwningOperator for ArrayRemoveItemOp {
 /// Shared cosine core for array/cosine and array/nearest — the exact twin of
 /// `@almadar/evaluator`'s `cosineSimilarity` (std/array.ts), including its
 /// error conditions; a length mismatch, an empty vector or a zero-magnitude vector has no similarity (`None`).
-fn cosine_similarity(a: &[Value], b: &[Value]) -> Result<Option<f64>, OrbitalError> {
+fn cosine_similarity(a: ListView<'_>, b: ListView<'_>) -> Result<Option<f64>, OrbitalError> {
     if a.len() != b.len() || a.is_empty() {
         return Ok(None);
     }
@@ -1798,7 +1804,7 @@ impl OwningOperator for ArrayCosineOp {
         require_arity!(args, "array/cosine", >= 2);
         let a = require_array!(std::mem::take(&mut args[0]));
         let b = require_array!(std::mem::take(&mut args[1]));
-        Ok(cosine_similarity(&a, &b)?.map_or(Value::Null, Value::Number))
+        Ok(cosine_similarity(a.view(), b.view())?.map_or(Value::Null, Value::Number))
     }
 }
 
@@ -1817,8 +1823,8 @@ impl OwningOperator for ArrayNearestOp {
             return Ok(Value::Null);
         }
         let mut scores = Vec::with_capacity(candidates.len());
-        for candidate in &candidates {
-            let c = match candidate {
+        for candidate in candidates.view().iter() {
+            let c = match candidate.as_ref() {
                 Value::Array(c) => c,
                 other => {
                     return Err(OrbitalError::Eval(EvalError::TypeMismatch {
@@ -1827,7 +1833,7 @@ impl OwningOperator for ArrayNearestOp {
                     }))
                 }
             };
-            match cosine_similarity(&query, c)? {
+            match cosine_similarity(query.view(), c.view())? {
                 Some(score) => scores.push(score),
                 None => return Ok(Value::Null),
             }

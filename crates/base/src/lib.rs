@@ -10,6 +10,8 @@ extern crate orbital_core_std as std;
 // program — what a program IS: value model + IR + structure
 #[path = "program/value.rs"]
 pub mod value;
+#[path = "program/array_data.rs"]
+pub mod array_data;
 #[path = "program/value_map.rs"]
 pub mod value_map;
 #[path = "program/value_key.rs"]

@@ -408,6 +408,7 @@ impl crate::kernel::Turn<'_> {
                     return refuse("browser/embed: the texts must be a list of text".to_string());
                 };
                 let Some(texts) = items
+                    .view()
                     .iter()
                     .map(|t| t.as_str().map(str::to_string))
                     .collect::<Option<Vec<String>>>()

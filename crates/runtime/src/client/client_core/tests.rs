@@ -1040,7 +1040,7 @@ fn a_client_hosts_answer_fires_the_success_route_with_the_ops_fields_and_the_key
     assert_eq!(event, "PICKED");
     let fields = payload.as_object().expect("an object payload");
     assert_eq!(fields.get("key"), Some(&Value::string("pick")));
-    assert!(fields.get("files").and_then(Value::as_array).is_some_and(|files| files.len() == 1));
+    assert!(fields.get("files").and_then(|v| v.as_list()).is_some_and(|files| files.len() == 1));
 }
 
 #[test]

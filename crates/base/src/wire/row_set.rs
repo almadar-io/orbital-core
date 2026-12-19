@@ -244,7 +244,7 @@ impl RowPredicate {
                 _ => false,
             },
             Self::HasElement { field, value } => match row_field(row, field) {
-                Some(Value::Array(items)) => items.iter().any(|v| same_value(v, value)),
+                Some(Value::Array(items)) => items.view().iter().any(|v| same_value(&v, value)),
                 _ => false,
             },
             Self::Contains {
@@ -289,7 +289,7 @@ pub fn nearest_rows(
     for row in rows {
         let stored = match row_field(&row, &nearest.field) {
             None | Some(Value::Null) => continue,
-            Some(Value::Array(items)) => items,
+            Some(Value::Array(items)) => items.view(),
             Some(_) => {
                 return Err(format!(
                     "nearest: field `{}` of row `{}` is not a [number]",

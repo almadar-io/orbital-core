@@ -53,7 +53,7 @@ fn numbers(n: i64) -> BindingContext {
 fn a_map_callback_binds_each_element_without_allocating_a_scope_for_it() {
     let n = 1000;
     let (got, allocs) = allocs(&json!(["array/map", "@xs", ["fn", "x", ["+", "@x", 1]]]), &numbers(n));
-    assert_eq!(got.as_array().map(|items| items.len()), Some(n as usize));
+    assert_eq!(got.as_list().map(|items| items.len()), Some(n as usize));
     assert!(allocs < 50, "mapping {n} numbers allocated {allocs} times");
 }
 

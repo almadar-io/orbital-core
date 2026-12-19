@@ -104,7 +104,7 @@ impl RuntimeKernel {
                 continue;
             };
             let Some(value) = fields.get(&field.name) else { continue };
-            let rows: Vec<(String, &Value)> = match (listed, value.as_array()) {
+            let rows: Vec<(String, &Value)> = match (listed, value.as_boxed_list()) {
                 (true, Some(items)) => items.iter().enumerate().map(|(i, item)| (format!("{}[{i}]", field.name), item)).collect(),
                 (true, None) => continue,
                 (false, _) => vec![(field.name.clone(), value)],

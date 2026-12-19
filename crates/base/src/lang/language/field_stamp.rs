@@ -32,7 +32,7 @@ pub enum FieldStampError {
 pub fn walk_fields_nodes(node: &mut Value, visit: &mut impl FnMut(&'static str, &mut ValueMap)) {
     match node {
         Value::Array(items) => {
-            for item in items {
+            for item in items.as_boxed_mut().into_iter().flatten() {
                 walk_fields_nodes(item, visit);
             }
         }
@@ -155,7 +155,7 @@ impl EntityFieldStamps {
         }
         match node {
             Value::Array(items) => {
-                for item in items.iter_mut().filter(|item| self.tree_changes(item)) {
+                for item in items.as_boxed_mut().into_iter().flatten().filter(|item| self.tree_changes(item)) {
                     self.stamp_tree(item);
                 }
             }
@@ -187,7 +187,7 @@ impl EntityFieldStamps {
 
     fn tree_changes(&self, node: &Value) -> bool {
         match node {
-            Value::Array(items) => items.iter().any(|item| self.tree_changes(item)),
+            Value::Array(items) => items.view().iter().any(|item| self.tree_changes(&item)),
             Value::Object(map) => {
                 let own = map
                     .get("type")
@@ -213,6 +213,9 @@ impl EntityFieldStamps {
 
     fn prop_changes(&self, map: &ValueMap, prop: &str, name_keys: &[&str], entry: fn(&Self, &Value, &[&str]) -> bool) -> bool {
         let Some(Value::Array(entries)) = map.get(prop) else {
+            return false;
+        };
+        let Some(entries) = entries.as_boxed() else {
             return false;
         };
         entries.first().and_then(Value::as_str) != Some("fn") && entries.iter().any(|item| entry(self, item, name_keys))
@@ -264,6 +267,9 @@ impl EntityFieldStamps {
         entry: fn(&Self, &mut Value, &[&str]),
     ) {
         let Some(Value::Array(entries)) = map.get_mut(prop) else {
+            return;
+        };
+        let Some(entries) = entries.as_boxed_mut() else {
             return;
         };
         if entries.first().and_then(Value::as_str) == Some("fn") {
@@ -410,7 +416,7 @@ fn oir_of(value: &Value) -> Result<OirValue, FieldStampError> {
         Value::Int(i) => OirValue::Number(crate::value::exact_float(*i).ok_or(FieldStampError::IntBeyondExact(*i))?),
         Value::Bytes(b) => OirValue::String(crate::codec::base64_encode(b)),
         Value::String(s) => OirValue::String(s.to_string()),
-        Value::Array(items) => OirValue::Array(items.iter().map(oir_of).collect::<Result<_, _>>()?),
+        Value::Array(items) => OirValue::Array(items.view().iter().map(|item| oir_of(&item)).collect::<Result<_, _>>()?),
         Value::Object(map) => {
             let mut out = OirObject::default();
             for (key, value) in map.iter() {
@@ -581,7 +587,7 @@ mod tests {
         assert!(node.shares_allocation(&held), "the root allocation stays shared");
         let (before, after) = (held.get("children").unwrap(), node.get("children").unwrap());
         assert!(after.shares_allocation(before), "the children list stays shared");
-        let (before, after) = (&before.as_array().unwrap()[0], &after.as_array().unwrap()[0]);
+        let (before, after) = (&before.as_boxed_list().unwrap()[0], &after.as_boxed_list().unwrap()[0]);
         assert!(after.shares_allocation(before), "the form node stays shared");
         assert!(after.get("fields").unwrap().shares_allocation(before.get("fields").unwrap()), "the stamped fields stay shared");
     }
@@ -591,8 +597,8 @@ mod tests {
         let mut node = tree(serde_json::json!({ "type": "stack", "children": [{ "type": "form", "fields": ["title"] }] }));
         let held = node.clone();
         EntityFieldStamps::of(&entity()).expect("stamps").stamp_tree(&mut node);
-        let form = |v: &Value| v.get("children").unwrap().as_array().unwrap()[0].clone();
-        assert!(form(&node).get("fields").unwrap().as_array().unwrap()[0].is_object(), "control: the bare name is stamped");
-        assert_eq!(form(&held).get("fields").unwrap().as_array().unwrap()[0].as_str(), Some("title"));
+        let form = |v: &Value| v.get("children").unwrap().as_boxed_list().unwrap()[0].clone();
+        assert!(form(&node).get("fields").unwrap().as_boxed_list().unwrap()[0].is_object(), "control: the bare name is stamped");
+        assert_eq!(form(&held).get("fields").unwrap().as_boxed_list().unwrap()[0].as_str(), Some("title"));
     }
 }

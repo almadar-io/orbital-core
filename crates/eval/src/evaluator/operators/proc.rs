@@ -55,7 +55,7 @@ impl StrictOperator for ProcTableOp {
                 match fields.get("kinds") {
                     None | Some(Value::Null) => {}
                     Some(list) => {
-                        let items = list.as_array().ok_or_else(|| refuse(format!("{OP}: `kinds` is a list")))?;
+                        let items = list.as_list().ok_or_else(|| refuse(format!("{OP}: `kinds` is a list")))?;
                         for item in items.iter() {
                             match item.as_str().filter(|word| KINDS.contains(word)) {
                                 Some(word) => kinds.push(word.to_string()),

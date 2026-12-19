@@ -484,19 +484,19 @@ fn client_program_of(program: &OrbitalSchema) -> Value {
 fn with_client_kernel(client: &mut Value, program: &Value) -> Result<(), String> {
     let taken: std::collections::HashSet<String> = client
         .get("orbitals")
-        .and_then(Value::as_array)
+        .and_then(Value::as_boxed_list)
         .into_iter()
         .flatten()
-        .flat_map(|orbital| orbital.get("traits").and_then(Value::as_array).cloned().unwrap_or_default())
+        .flat_map(|orbital| orbital.get("traits").and_then(Value::as_boxed_list).map(<[Value]>::to_vec).unwrap_or_default())
         .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
         .collect();
     let app_grants = program.get("osGrants").filter(|g| !matches!(g, Value::Null)).cloned();
     let mut joined = Vec::new();
-    for orbital in program.get("orbitals").and_then(Value::as_array).cloned().unwrap_or_default() {
+    for orbital in program.get("orbitals").and_then(Value::as_boxed_list).map(<[Value]>::to_vec).unwrap_or_default() {
         let Value::Object(mut fields) = orbital else {
             return Err("an orbital is not a record".to_string());
         };
-        for t in fields.get("traits").and_then(Value::as_array).cloned().unwrap_or_default() {
+        for t in fields.get("traits").and_then(Value::as_boxed_list).map(<[Value]>::to_vec).unwrap_or_default() {
             if let Some(name) = t.get("name").and_then(Value::as_str) {
                 if taken.contains(name) {
                     return Err(format!("trait {name} is already the program's"));
@@ -512,8 +512,10 @@ fn with_client_kernel(client: &mut Value, program: &Value) -> Result<(), String>
             fields.insert("osGrants".into(), orbital_core_base::value_serialize::to_canonical_value(&grants).map_err(|e| e.to_string())?);
         }
         if let Some(Value::Array(pages)) = fields.get("pages").cloned() {
-            let kept: Vec<Value> = pages.iter().filter(|page| page.get("protocol").is_none()).cloned().collect();
-            fields.insert("pages".into(), Value::array(kept));
+            if let Some(items) = pages.as_boxed_or_empty() {
+                let kept: Vec<Value> = items.iter().filter(|page| page.get("protocol").is_none()).cloned().collect();
+                fields.insert("pages".into(), Value::array(kept));
+            }
         }
         joined.push(Value::object(fields));
     }
@@ -536,7 +538,7 @@ fn with_client_kernel(client: &mut Value, program: &Value) -> Result<(), String>
         root.insert("types".into(), Value::object(held));
     }
     let mut orbitals = match root.get("orbitals") {
-        Some(Value::Array(orbitals)) => orbitals.to_vec(),
+        Some(Value::Array(orbitals)) => orbitals.as_boxed_or_empty().map(<[Value]>::to_vec).unwrap_or_default(),
         _ => Vec::new(),
     };
     orbitals.extend(joined);
@@ -799,7 +801,7 @@ fn ran_row(trait_name: String, tick: String, rows: Vec<Value>, session: Option<&
 /// crossing, and with `named` the session it stepped in and its owner id.
 fn stamp_owners(answer: &mut Value, owners: &[super::owners::OutcomeOwner], sessions: &[Option<Arc<str>>], named: bool) {
     let Value::Object(fields) = answer else { return };
-    let Some(Value::Array(moved)) = fields.get_mut("outcomes") else { return };
+    let Some(moved) = fields.get_mut("outcomes").and_then(Value::as_list_mut).and_then(|list| list.as_boxed_mut()) else { return };
     for ((record, owner), session) in moved.iter_mut().zip(owners).zip(sessions) {
         let Value::Object(record) = record else { continue };
         record.insert("crossing".into(), Value::Bool(owner.crossing));
@@ -863,6 +865,7 @@ fn guest_ask(options: Option<&Value>, viewer: Option<&str>) -> Result<GuestAsk, 
         None | Some(Value::Null) => None,
         Some(Value::Array(seeds)) => Some(
             seeds
+                .view()
                 .iter()
                 .map(|seed| {
                     let named = |field: &str| seed.get(field).and_then(Value::as_str);
@@ -1095,7 +1098,7 @@ fn seed_guest_rows(guest: &RuntimeKernel, rows: &Value, op: &str) -> Result<(), 
             "{op}: `rows` is a list of {{ entity, rows }}"
         )));
     };
-    for set in sets.iter() {
+    for set in sets.view().iter() {
         let entity = set
             .get("entity")
             .and_then(Value::as_str)
@@ -1114,7 +1117,7 @@ fn seed_guest_rows(guest: &RuntimeKernel, rows: &Value, op: &str) -> Result<(), 
                 "{op}: `rows` names {entity}, which the program does not declare"
             )));
         }
-        let list = guest.new_rows(entity, &list.iter().cloned().collect::<Vec<_>>());
+        let list = guest.new_rows(entity, &list.view().to_vec());
         if let Some(misfit) = guest.rows_misfit(entity, list.iter()) {
             return Err(failure(format!(
                 "{op}: a seeded row does not fit: {misfit}"
@@ -1858,8 +1861,9 @@ impl GuestSpec {
         let withhold = match get("withhold") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(kinds)) => kinds
+                .view()
                 .iter()
-                .map(|kind| match kind {
+                .map(|kind| match kind.as_ref() {
                     Value::String(word) if word.as_str() == "listen" => Ok(GuestWithhold::Listen),
                     Value::String(word) if word.as_str() == "self-signal" => Ok(GuestWithhold::SelfSignal),
                     _ => Err(invalid(withhold_refusal)),
@@ -1945,11 +1949,14 @@ impl RuntimeKernel {
                 orbital_core_base::os::OsErrorKind::Invalid,
                 format!("program/dispatch: a {} cannot cross to a guest; only data and handed-over arenas can", value.type_name()),
             )),
-            Value::Array(items) => items
-                .iter()
-                .map(|item| self.copy_into(session, item))
-                .collect::<Result<Vec<_>, _>>()
-                .map(Value::array),
+            Value::Array(items) => match items.as_boxed_or_empty() {
+                Some(boxed) => boxed
+                    .iter()
+                    .map(|item| self.copy_into(session, item))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(Value::array),
+                None => Ok(value.clone()),
+                },
             Value::Object(fields) => fields
                 .iter()
                 .map(|(key, item)| Ok((key.clone(), self.copy_into(session, item)?)))
@@ -2261,9 +2268,9 @@ impl crate::kernel::Turn<'_> {
         match &asked_arenas {
             None => {}
             Some(Value::Array(arenas)) => {
-                for arena in arenas.iter() {
+                for arena in arenas.view().iter() {
                     let id = arena.get("id").and_then(Value::as_int);
-                    match (arena.is_sealed_as("Arena"), id, self.shared_arena_for(arena)) {
+                    match (arena.is_sealed_as("Arena"), id, self.shared_arena_for(&arena)) {
                         (true, Some(id), Some(shared)) => handed.push((id, shared)),
                         _ => {
                             return Err(guest_refusal(
@@ -3024,7 +3031,7 @@ impl crate::kernel::Turn<'_> {
         let empty = |field: &str| {
             answer
                 .get(field)
-                .and_then(Value::as_array)
+                .and_then(Value::as_list)
                 .is_none_or(|items| items.is_empty())
         };
         if empty("rendered") && empty("emitted") && empty("hostAsks") && empty("dispatches") && empty("runs") {

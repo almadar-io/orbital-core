@@ -114,7 +114,7 @@ fn config_reads(default: &SExpression) -> Vec<String> {
     fn walk(v: &Value, visit: &mut dyn FnMut(&Value)) {
         visit(v);
         match v {
-            Value::Array(items) => items.iter().for_each(|i| walk(i, visit)),
+            Value::Array(items) => items.as_boxed().unwrap_or(&[]).iter().for_each(|i| walk(i, visit)),
             Value::Object(map) => map.values().for_each(|i| walk(i, visit)),
             _ => {}
         }

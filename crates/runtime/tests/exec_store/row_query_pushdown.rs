@@ -869,7 +869,7 @@ fn listed(out: &[(String, orbital_core_runtime::process_result::ProcessEventResu
     out.iter()
         .flat_map(|(_, r)| r.effect_results.iter())
         .filter_map(|er| er.return_value.as_ref())
-        .filter_map(|rv| rv.as_array())
+        .filter_map(|rv| rv.as_boxed_list())
         .flat_map(|rows| rows.iter().map(orbital_core_runtime::row_query::row_id))
         .collect()
 }

@@ -496,7 +496,7 @@ pub fn check_anonymous_write(
 pub type EntityAccessTable = HashMap<String, EntityAccessPolicies>;
 
 orbital_core_base::kernel_local! {
-    static POLICY_EXPRESSIONS: std::cell::RefCell<orbital_core_base::value::ByAllocation<Vec<Value>, Result<SExpression, String>>> =
+    static POLICY_EXPRESSIONS: std::cell::RefCell<orbital_core_base::value::ByAllocation<orbital_core_base::array_data::ArrayData, Result<SExpression, String>>> =
         std::cell::RefCell::new(orbital_core_base::value::ByAllocation::default());
 }
 
@@ -1251,7 +1251,7 @@ fn held_references(policy: &Value, out: &mut Vec<(String, String)>) {
                 }
             }
         }
-        Value::Array(items) => items.iter().for_each(|item| held_references(item, out)),
+        Value::Array(items) => items.view().iter().for_each(|item| held_references(&item, out)),
         Value::Object(map) => map.values().for_each(|item| held_references(item, out)),
         _ => {}
     }

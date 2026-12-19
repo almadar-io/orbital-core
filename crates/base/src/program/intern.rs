@@ -325,7 +325,7 @@ fn hash_value(node: &Value, state: &mut impl Hasher) {
         Value::Bool(b) => (1u8, *b).hash(state),
         Value::Number(n) => (2u8, n.to_bits()).hash(state),
         Value::String(text) => (3u8, &**text as *const String as usize).hash(state),
-        Value::Array(items) => (4u8, &**items as *const Vec<Value> as usize).hash(state),
+        Value::Array(items) => (4u8, &**items as *const crate::array_data::ArrayData as usize).hash(state),
         Value::Object(fields) => (5u8, &**fields as *const ValueMap as usize).hash(state),
         Value::Lambda(l) => (6u8, std::sync::Arc::as_ptr(&l.body) as usize).hash(state),
         Value::Sealed(sealed) => (7u8, std::sync::Arc::as_ptr(sealed) as usize).hash(state),
@@ -373,7 +373,7 @@ pub fn value_list(items: Vec<Value>) -> Value {
             items.iter().for_each(|item| hash_value(item, &mut state));
             held_node(table, state.finish(), items, |held, items| {
                 matches!(held, Value::Array(known)
-                    if known.len() == items.len() && known.iter().zip(items.iter()).all(|(a, b)| same_value(a, b)))
+                    if known.as_boxed().is_some_and(|known| known.len() == items.len() && known.iter().zip(items.iter()).all(|(a, b)| same_value(a, b))))
             }, Value::array)
         }
         _ => Value::array(items),

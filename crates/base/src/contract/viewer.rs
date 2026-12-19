@@ -75,7 +75,7 @@ fn json_of(value: &Value, at: &str) -> Result<serde_json::Value, String> {
         Value::Bytes(_) => return Err(format!("viewer claim {at}: bytes are not a claim")),
         Value::Blob(_) => return Err(format!("viewer claim {at}: a blob is not a claim")),
         Value::Array(items) => serde_json::Value::Array(
-            items.iter().map(|item| json_of(item, at)).collect::<Result<_, _>>()?,
+            items.view().iter().map(|item| json_of(&item, at)).collect::<Result<_, _>>()?,
         ),
         Value::Object(map) => serde_json::Value::Object(
             map.iter()
@@ -161,7 +161,10 @@ impl Viewer {
             .ok_or("viewer: @user carries no id")?;
         let permissions = match map.get("permissions") {
             None | Some(Value::Null) => None,
-            Some(Value::Array(items)) => Some(texts_of(items, "permissions")?),
+            Some(Value::Array(items)) => Some(texts_of(
+                items.as_boxed().ok_or("viewer claim permissions: a list claim holds only text")?,
+                "permissions",
+            )?),
             Some(_) => return Err("viewer: @user.permissions is not a list of text".to_string()),
         };
         let roster = match map.get("roster") {

@@ -2929,7 +2929,7 @@ fn one_command(payload: &Value) -> Result<Value, String> {
     let result = payload
         .get("value")
         .and_then(|value| value.get("results"))
-        .and_then(Value::as_array)
+        .and_then(Value::as_boxed_list)
         .and_then(|results| results.get(0))
         .expect("a one-command submit answers one result");
     if let Some(kind) = result.get("error").and_then(|error| error.get("kind")).and_then(Value::as_str) {
@@ -3227,7 +3227,7 @@ mod mem_effects {
         assert_eq!(seen.len(), 1);
         let oks: Vec<_> = response.emitted_events.iter().filter(|e| e.event == "OK").collect();
         assert_eq!(oks.len(), 1);
-        let arena = oks[0].payload.as_ref().and_then(|p| p.get("value")).and_then(|v| v.get("results")).and_then(Value::as_array).and_then(|r| r.get(0)).and_then(|r| r.get("ok")).and_then(|o| o.get("arena")).and_then(|a| a.get("id")).and_then(Value::as_int);
+        let arena = oks[0].payload.as_ref().and_then(|p| p.get("value")).and_then(|v| v.get("results")).and_then(Value::as_boxed_list).and_then(|r| r.get(0)).and_then(|r| r.get("ok")).and_then(|o| o.get("arena")).and_then(|a| a.get("id")).and_then(Value::as_int);
         assert_eq!(arena, Some(1));
         let Answer::Ok(next) = session.call("NEW_BUMP", None) else { panic!("a second arena") };
         let id = next.get("value").and_then(|v| v.get("arena")).and_then(|a| a.get("id")).and_then(Value::as_int);
@@ -3238,7 +3238,7 @@ mod mem_effects {
         session
             .held
             .get("results")
-            .and_then(Value::as_array)
+            .and_then(Value::as_boxed_list)
             .and_then(|results| results.get(index))
             .and_then(|result| result.get("ok"))
             .and_then(|ok| ok.get(key))
@@ -3285,7 +3285,7 @@ mod mem_effects {
         session.held.insert("offset".into(), Value::Int(100));
         session.ok("SUBMIT_HOLD_RELEASE", None);
         assert_eq!(session.held.get("failed"), Some(&Value::Int(3)));
-        let results = session.held.get("results").and_then(Value::as_array).cloned().unwrap();
+        let results = session.held.get("results").and_then(Value::as_boxed_list).map(<[Value]>::to_vec).unwrap();
         assert_eq!(results.len(), 5);
         assert_eq!(results[3].get("error").and_then(|e| e.get("kind")).and_then(Value::as_str), Some("invalid"));
         assert_eq!(results[4].get("skipped").and_then(Value::as_int), Some(3), "the command after the failure is skipped, naming it");
@@ -3317,7 +3317,7 @@ mod mem_effects {
         let oks: Vec<_> = response.emitted_events.iter().filter(|e| e.event == "OK").collect();
         assert_eq!(oks.len(), 1);
         let value = oks[0].payload.as_ref().and_then(|p| p.get("value")).unwrap();
-        let results = value.get("results").and_then(Value::as_array).unwrap();
+        let results = value.get("results").and_then(Value::as_boxed_list).unwrap();
         let id = |index: usize, key: &str| results[index].get("ok").and_then(|ok| ok.get(key)).and_then(|h| h.get("id")).and_then(Value::as_int);
         assert_eq!((id(0, "arena"), id(1, "block")), (Some(1), Some(2)), "the replay mints the ids the first run minted");
         let Answer::Ok(next) = session.call("NEW_BUMP", None) else { panic!("a second arena") };
@@ -3605,7 +3605,7 @@ mod kernel_effects {
         let work = payload.get("work").expect("work");
         let Value::Array(items) = work else { panic!("work is a list: {work:?}") };
         assert_eq!(items.len(), 1);
-        let pending = &items[0];
+        let pending = &items.view().get(0).expect("one pending").into_owned();
         assert_eq!(pending.get("event"), Some(&Value::string("T2")));
         assert_eq!(pending.get("trait"), Some(&Value::string("L2")));
         assert_eq!(pending.get("orbital"), Some(&Value::string("Main")));
@@ -3813,7 +3813,7 @@ mod kernel_effects {
             let (_, _, outcome, _) = settled.recv_timeout(Duration::from_secs(10)).expect("the guest settles");
             let payload = outcome.expect("the guest dispatch ran");
             match payload.get("emitted") {
-                Some(Value::Array(emitted)) => emitted.iter().cloned().collect(),
+                Some(Value::Array(emitted)) => emitted.view().to_vec(),
                 other => panic!("the guest reports what it emitted: {other:?}"),
             }
         }
@@ -3822,7 +3822,7 @@ mod kernel_effects {
         fn a_guest_borrows_a_frozen_shared_block_but_not_a_live_one() {
             let live = opened(parent_grants(), atomic_grants());
             let emitted = guest_emitted(&live, "G.Work.BORROW");
-            let result = |emitted: &Value| emitted.get("payload").and_then(|p| p.get("value")).and_then(|v| v.get("results")).and_then(Value::as_array).and_then(|r| r.get(0)).cloned();
+            let result = |emitted: &Value| emitted.get("payload").and_then(|p| p.get("value")).and_then(|v| v.get("results")).and_then(Value::as_boxed_list).and_then(|r| r.get(0)).cloned();
             let refused = result(&emitted[0]).expect("a result");
             assert_eq!(refused.get("error").and_then(|e| e.get("kind")), Some(&Value::string("invalid")), "{emitted:?}");
             let mut frozen = Session::new(parent_grants());
@@ -4097,7 +4097,7 @@ mod gpu_effects {
                 OsOp::GpuPipelineCreate => vec![("pipeline", id)],
                 OsOp::GpuBindGroupCreate => vec![("bindGroup", id)],
                 OsOp::GpuSubmit => {
-                    let reads = args[1].as_array().map_or(0, |commands| commands.iter().filter(|c| c.get("read").is_some()).count());
+                    let reads = args[1].as_boxed_list().map_or(0, |commands| commands.iter().filter(|c| c.get("read").is_some()).count());
                     vec![("reads", Value::array(vec![Value::bytes(vec![1, 2, 3]); reads]))]
                 }
                 _ => vec![],
@@ -4362,15 +4362,15 @@ mod gpu_effects {
         assert_eq!(pipe[1].get("shader").and_then(Value::as_int), Some(3), "a nested shader went as its id");
         let bind = &asked.iter().find(|(op, _)| *op == OsOp::GpuBindGroupCreate).unwrap().1;
         assert_eq!(bind[0].as_int(), Some(4));
-        let entries = bind[2].as_array().unwrap();
+        let entries = bind[2].as_boxed_list().unwrap();
         assert_eq!(entries[0].get("buffer").and_then(Value::as_int), Some(2));
         let compute = session.compute_command();
         assert!(matches!(session.command(compute), Answer::Ok(_)));
         let (op, args) = session.fake.asked.last().unwrap();
         assert_eq!(*op, OsOp::GpuSubmit);
-        let command = args[1].as_array().unwrap()[0].get("compute").unwrap().clone();
+        let command = args[1].as_boxed_list().unwrap()[0].get("compute").unwrap().clone();
         assert_eq!(command.get("pipeline").and_then(Value::as_int), Some(4));
-        assert_eq!(command.get("bindGroups").and_then(Value::as_array).unwrap()[0].as_int(), Some(5));
+        assert_eq!(command.get("bindGroups").and_then(Value::as_boxed_list).unwrap()[0].as_int(), Some(5));
     }
 
     #[test]
@@ -4535,10 +4535,10 @@ mod gpu_effects {
         granted.put("offset", Value::Int(0));
         granted.put("length", Value::Int(8));
         granted.ok("READ");
-        assert_eq!(granted.held("reads").as_array().map(|r| r[0].as_bytes()), Some(Some(&[1u8, 2, 3][..])));
+        assert_eq!(granted.held("reads").as_boxed_list().map(|r| r[0].as_bytes()), Some(Some(&[1u8, 2, 3][..])));
         let (op, args) = granted.fake.asked.last().unwrap();
         assert_eq!(*op, OsOp::GpuSubmit);
-        assert_eq!(args[1].as_array().unwrap()[0].get("read").and_then(|r| r.get("buffer")).and_then(Value::as_int), Some(2), "the host gets the plain buffer id");
+        assert_eq!(args[1].as_boxed_list().unwrap()[0].get("read").and_then(|r| r.get("buffer")).and_then(Value::as_int), Some(2), "the host gets the plain buffer id");
         granted.put("length", Value::Int(9));
         granted.fails_with("READ", "invalid");
         granted.put("offset", Value::Int(4));
@@ -4554,7 +4554,7 @@ mod gpu_effects {
         let read = record(vec![("read", record(vec![("buffer", session.held("buffer"))]))]);
         assert!(matches!(session.command(read), Answer::Ok(_)));
         let (_, args) = session.fake.asked.last().unwrap();
-        let sent = args[1].as_array().unwrap()[0].get("read").cloned().unwrap();
+        let sent = args[1].as_boxed_list().unwrap()[0].get("read").cloned().unwrap();
         assert_eq!(sent.get("offset").and_then(Value::as_int), Some(0), "the host picks no default");
         assert_eq!(sent.get("length").and_then(Value::as_int), Some(16));
         let past = record(vec![("read", record(vec![("buffer", session.held("buffer")), ("offset", Value::Int(17))]))]);
@@ -4581,7 +4581,7 @@ mod gpu_effects {
         let buffer = write(vec![("buffer", session.held("buffer")), ("data", data)]);
         assert!(matches!(session.command(buffer), Answer::Ok(_)), "control: a buffer write at the default offset");
         let (_, args) = session.fake.asked.last().unwrap();
-        assert_eq!(args[1].as_array().unwrap()[0].get("write").and_then(|w| w.get("offset")).and_then(Value::as_int), Some(0));
+        assert_eq!(args[1].as_boxed_list().unwrap()[0].get("write").and_then(|w| w.get("offset")).and_then(Value::as_int), Some(0));
     }
 
     // EXEC-GPU-5: commands run in the order the list gives them.
@@ -4606,9 +4606,9 @@ mod gpu_effects {
         let read = record(vec![("read", record(vec![("buffer", granted.held("buffer"))]))]);
         granted.put("commands", Value::array(vec![write, granted.compute_command(), read.clone(), read]));
         let Answer::Ok(payload) = granted.call("SUBMIT") else { panic!("the job runs") };
-        assert_eq!(payload.get("reads").and_then(Value::as_array).map(Vec::len), Some(2), "one bytes per read, in order");
+        assert_eq!(payload.get("reads").and_then(Value::as_boxed_list).map(<[Value]>::len), Some(2), "one bytes per read, in order");
         let (_, args) = granted.fake.asked.last().unwrap();
-        let kinds: Vec<String> = args[1].as_array().unwrap().iter().map(|c| c.as_object().unwrap().keys().next().unwrap().to_string()).collect();
+        let kinds: Vec<String> = args[1].as_boxed_list().unwrap().iter().map(|c| c.as_object().unwrap().keys().next().unwrap().to_string()).collect();
         assert_eq!(kinds, ["write", "compute", "read", "read"], "the host gets the list in the order written");
     }
 
@@ -4624,7 +4624,7 @@ mod gpu_effects {
         session.fails_with("WRITE", "invalid");
         session.put("data", Value::bytes(vec![7]));
         session.ok("WRITE");
-        let data_of = |args: &Vec<Value>| args[1].as_array().unwrap()[0].get("write").and_then(|w| w.get("data")).cloned().unwrap();
+        let data_of = |args: &Vec<Value>| args[1].as_boxed_list().unwrap()[0].get("write").and_then(|w| w.get("data")).cloned().unwrap();
         let (op, args) = session.fake.asked.last().unwrap();
         assert_eq!(*op, OsOp::GpuSubmit);
         assert_eq!(data_of(args).as_bytes(), Some(&[7u8][..]));

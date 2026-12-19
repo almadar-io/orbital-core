@@ -203,9 +203,9 @@ impl OwningOperator for ObjectFromEntriesOp {
         };
 
         let mut result = value_map_with_capacity(array.len());
-        for entry in array {
-            let pair = entry.as_array().ok_or_else(|| entry.kind_error("array"))?;
-            let [key, value] = pair.as_slice() else {
+        for entry in array.view().iter() {
+            let pair = entry.as_list().ok_or_else(|| entry.kind_error("array"))?;
+            let (Some(key), Some(value), 2) = (pair.get(0), pair.get(1), pair.len()) else {
                 return Err(EvalError::InvalidArgument(format!(
                     "object/fromEntries: an entry is a [key, value] pair, got {} items",
                     pair.len()
@@ -213,7 +213,7 @@ impl OwningOperator for ObjectFromEntriesOp {
                 .into());
             };
             let key = key.text()?.to_string();
-            result.insert(key.into(), value.clone());
+            result.insert(key.into(), value.into_owned());
         }
 
         Ok(Value::object(result))
@@ -282,6 +282,7 @@ impl OwningOperator for ObjectPickOp {
 
         let keys = match keys_val {
             Value::Array(a) => a
+                .view()
                 .iter()
                 .map(|v| v.text().map(str::to_string))
                 .collect::<Result<Vec<_>, _>>()?,
@@ -365,6 +366,7 @@ impl OwningOperator for ObjectOmitOp {
 
         let omit_keys: std::collections::HashSet<String> = match keys_val {
             Value::Array(a) => a
+                .view()
                 .iter()
                 .map(|v| v.text().map(str::to_string))
                 .collect::<Result<_, _>>()?,
@@ -552,7 +554,10 @@ impl StrictOperator for ObjectDeepCloneOp {
                 Value::Int(i) => Value::Int(*i),
                 Value::Bytes(b) => Value::Bytes(b.clone()),
                 Value::String(s) => Value::String(s.clone()),
-                Value::Array(a) => Value::Array(a.iter().map(deep_clone).collect()),
+                Value::Array(a) => Value::Array(match a.as_boxed() {
+                    Some(items) => items.iter().map(deep_clone).collect(),
+                    None => a.clone(),
+                }),
                 Value::Object(o) => {
                     Value::Object(o.iter().map(|(k, v)| (k.clone(), deep_clone(v))).collect())
                 }

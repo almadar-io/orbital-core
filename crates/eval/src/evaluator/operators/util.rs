@@ -14,7 +14,7 @@ pub fn deep_equals(a: &Value, b: &Value) -> bool {
         (Value::Bytes(a), Value::Bytes(b)) => a == b,
         (Value::String(a), Value::String(b)) => a == b,
         (Value::Array(a), Value::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| deep_equals(x, y))
+            a.len() == b.len() && a.view().iter().zip(b.view().iter()).all(|(x, y)| deep_equals(x.as_ref(), y.as_ref()))
         }
         (Value::Object(a), Value::Object(b)) => {
             a.len() == b.len()

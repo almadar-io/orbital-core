@@ -376,7 +376,7 @@ pub(crate) fn take_awaiting_sidecar(payload: Value) -> (Value, Option<HashSet<St
         return (payload, None);
     };
     let awaiting = map.shift_remove("_awaitingInit").map(|v| {
-        v.as_array()
+        v.as_list()
             .map(|a| {
                 a.iter()
                     .filter_map(|t| t.as_str().map(str::to_string))
@@ -1325,7 +1325,7 @@ fn typed_default(field: &orbital_core_base::schema::types::FieldDefinition, decl
             Value::object(out)
         }
         (_, Value::Array(items)) if field.items.is_some() => match field.items.as_deref() {
-            Some(item) => Value::array(items.iter().cloned().map(|value| typed_default(item, value)).collect::<Vec<_>>()),
+            Some(item) => Value::array(items.view().iter().map(|value| typed_default(item, value.into_owned())).collect::<Vec<_>>()),
             None => Value::Array(items),
         },
         (_, value) => value,
@@ -1378,7 +1378,7 @@ fn app_nav_items(schema: &OrbitalSchema) -> Vec<Value> {
 /// The app-wide `@pages` after registering another program: earlier entries first, a later entry whose
 /// path is already listed dropped. The empty list while no program declares one.
 fn merge_nav_items(current: &Value, added: Vec<Value>) -> Value {
-    let mut items = current.as_array().cloned().unwrap_or_default();
+    let mut items = current.as_list().map(|list| list.to_vec()).unwrap_or_default();
     let href = |item: &Value| {
         item.get_path("href")
             .and_then(Value::as_str)

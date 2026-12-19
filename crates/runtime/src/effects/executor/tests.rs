@@ -664,7 +664,7 @@ fn test_fetch_effect_server() {
     assert_eq!(result.entity_type, Some("User".to_string()));
 
     let value = result.return_value.unwrap();
-    let arr = value.as_array().unwrap();
+    let arr = value.as_boxed_list().unwrap();
     assert_eq!(arr.len(), 2);
 }
 
@@ -708,7 +708,7 @@ fn test_fetch_effect_by_id() {
     let result = executor.execute(&effect, &BindingContext::new());
     assert!(result.is_executed());
     let value = result.return_value.unwrap();
-    let arr = value.as_array().unwrap();
+    let arr = value.as_boxed_list().unwrap();
     assert_eq!(arr.len(), 1);
     assert_eq!(
         arr[0].as_object().unwrap().get("name").unwrap(),
@@ -827,7 +827,7 @@ fn test_fetch_filter_resolves_frame_ref_against_issuing_context() {
 
     let result = executor.execute(&effect, &ctx);
     assert!(result.is_executed());
-    let arr = result.return_value.unwrap().as_array().unwrap().clone();
+    let arr = result.return_value.unwrap().as_boxed_list().unwrap().to_vec();
     assert_eq!(arr.len(), 1);
     assert_eq!(
         arr[0].get_path("id"),
@@ -916,7 +916,7 @@ fn test_fetch_policy_predicate_stays_row_scoped() {
 
     let result = executor.execute(&effect, &ctx);
     assert!(result.is_executed());
-    let arr = result.return_value.unwrap().as_array().unwrap().clone();
+    let arr = result.return_value.unwrap().as_boxed_list().unwrap().to_vec();
     assert_eq!(arr.len(), 1);
     assert_eq!(
         arr[0].get_path("id"),
@@ -1710,7 +1710,7 @@ mod fetch_option_evaluation {
         result
             .return_value
             .as_ref()
-            .and_then(|r| r.as_array())
+            .and_then(|r| r.as_list())
             .map(|a| a.len())
             .unwrap_or(0)
     }
@@ -1765,7 +1765,7 @@ mod fetch_option_evaluation {
         result
             .return_value
             .as_ref()
-            .and_then(|r| r.as_array())
+            .and_then(|r| r.as_boxed_list())
             .map(|rows| {
                 rows.iter()
                     .filter_map(|row| match row.get_path("id") {
@@ -1867,7 +1867,7 @@ mod fetch_option_evaluation {
             json!({}),
         );
         assert_eq!(count(&r), 1);
-        let row = r.return_value.unwrap().as_array().unwrap()[0].clone();
+        let row = r.return_value.unwrap().as_boxed_list().unwrap()[0].clone();
         assert_eq!(row.get_path("id"), Some(&Value::string("r3")));
     }
 

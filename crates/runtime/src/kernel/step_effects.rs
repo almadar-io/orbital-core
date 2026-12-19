@@ -698,7 +698,7 @@ impl crate::kernel::Turn<'_> {
                     let result = self.effect_executor.execute(&resolved, ctx);
                     if let (Effect::CancelCall { key }, EffectOutcome::Executed) = (&resolved, &result.outcome) {
                         let keys: Vec<&str> = match key {
-                            Value::Array(named) => named.iter().filter_map(|k| k.as_str()).collect(),
+                            Value::Array(named) => named.as_boxed().unwrap_or(&[]).iter().filter_map(|k| k.as_str()).collect(),
                             single => single.as_str().into_iter().collect(),
                         };
                         #[cfg(feature = "wire-drivers")]
@@ -1182,7 +1182,7 @@ fn set_value(
     effect_results: &mut Vec<EffectResult>,
     site: impl FnOnce() -> EffectSite,
 ) -> Option<Value> {
-    if value.as_array().is_some() || value.as_object().is_some() {
+    if value.as_list().is_some() || value.as_object().is_some() {
         // The effect's own expression when the caller has it: turning the parsed value back into an expression cost
         // a layout event more than evaluating it.
         let evaluated = match source {

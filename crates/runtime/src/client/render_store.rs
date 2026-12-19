@@ -15,6 +15,7 @@ use orbital_core_base::error::EvalError;
 use orbital_core_base::row_set::RowSetRef;
 use orbital_core_base::session_key::{split_held_key, SessionKey};
 use orbital_core_base::shared_entity::SharedEntity;
+use orbital_core_base::array_data::ArrayData;
 use orbital_core_base::value::Value;
 use orbital_core_eval::evaluator::context::BindingContext;
 use orbital_core_eval::evaluator::map_memo::{MapMemo, SharedMapMemo};
@@ -102,7 +103,7 @@ fn entity_reads(source: &Value, flushed: &BindingContext, hops: u8) -> Reads {
             Reads::none()
         }
         Value::Array(items) => {
-            let operator = items.first().and_then(|head| match head {
+            let operator = items.as_boxed().and_then(<[Value]>::first).and_then(|head| match head {
                 Value::String(op) => Some(op.as_str()),
                 _ => None,
             });
@@ -115,7 +116,7 @@ fn entity_reads(source: &Value, flushed: &BindingContext, hops: u8) -> Reads {
                         Reads::none()
                     }
                 }
-                _ => items.iter().fold(Reads::none(), |acc, item| acc.union(entity_reads(item, flushed, hops))),
+                _ => items.as_boxed().unwrap_or(&[]).iter().fold(Reads::none(), |acc, item| acc.union(entity_reads(item, flushed, hops))),
             }
         }
         Value::Object(map) => map.values().fold(Reads::none(), |acc, v| acc.union(entity_reads(v, flushed, hops))),
@@ -131,7 +132,7 @@ thread_local! {
 orbital_core_base::kernel_local! {
     /// A render source's marker verdict and the entity fields it names, per array allocation: the source does not change
     /// while it is held, and a repaint asks of every node in it.
-    static SOURCE_FACTS: std::cell::RefCell<orbital_core_base::value::ByAllocation<Vec<Value>, (Option<bool>, Option<Reads>)>> =
+    static SOURCE_FACTS: std::cell::RefCell<orbital_core_base::value::ByAllocation<ArrayData, (Option<bool>, Option<Reads>)>> =
         std::cell::RefCell::new(Default::default());
 }
 
@@ -173,7 +174,7 @@ fn fields_named_scanned(value: &Value) -> Reads {
             }
             Reads::Fields(fields)
         }
-        Value::Array(items) => items.iter().fold(Reads::none(), |acc, v| acc.union(fields_named(v))),
+        Value::Array(items) => items.as_boxed().unwrap_or(&[]).iter().fold(Reads::none(), |acc, v| acc.union(fields_named(v))),
         Value::Object(map) => map.values().fold(Reads::none(), |acc, v| acc.union(fields_named(v))),
         _ => Reads::none(),
     }
@@ -290,7 +291,7 @@ fn holds_guest_view(value: &Value) -> bool {
             matches!(node.get("type"), Some(Value::String(t)) if t.as_str() == "guest-view")
                 || node.values().any(holds_guest_view)
         }
-        Value::Array(items) => items.iter().any(holds_guest_view),
+        Value::Array(items) => items.as_boxed().unwrap_or(&[]).iter().any(holds_guest_view),
         _ => false,
     }
 }
@@ -355,9 +356,9 @@ fn holds_marker_beside(value: &Value, beside: &Value) -> bool {
                     holds_marker_beside(child, other)
                 })
         }
-        Value::Array(items) => items.iter().enumerate().any(|(at, item)| {
+        Value::Array(items) => items.as_boxed().unwrap_or(&[]).iter().enumerate().any(|(at, item)| {
             let other = match beside {
-                Value::Array(was) => was.get(at).unwrap_or(&Value::Null),
+                Value::Array(was) => was.as_boxed().and_then(|was| was.get(at)).unwrap_or(&Value::Null),
                 _ => &Value::Null,
             };
             holds_marker_beside(item, other)
@@ -717,7 +718,7 @@ fn holds_token(s: &str, name: &str) -> bool {
 fn holds_binding(value: &Value, names: &[&str]) -> bool {
     match value {
         Value::String(s) => names.iter().any(|n| holds_token(s, n)),
-        Value::Array(items) => items.iter().any(|v| holds_binding(v, names)),
+        Value::Array(items) => items.as_boxed().unwrap_or(&[]).iter().any(|v| holds_binding(v, names)),
         Value::Object(map) => map.values().any(|v| holds_binding(v, names)),
         _ => false,
     }
@@ -769,7 +770,8 @@ pub(crate) fn resolve_deferred(
             flushed.resolve_value_checked(source)?.into_owned()
         }
         Value::Array(items) => {
-            let operator = items.first().and_then(|head| match head {
+            let Some(boxed) = items.as_boxed() else { return Ok(source.clone()) };
+            let operator = boxed.first().and_then(|head| match head {
                 Value::String(op) => Some(op.as_str()),
                 _ => None,
             });
@@ -779,8 +781,8 @@ pub(crate) fn resolve_deferred(
                     let ctx = if is_marker(source) { live } else { flushed };
                     ctx.resolve_value_checked(source)?.into_owned()
                 }
-                _ => Value::Array(
-                    items
+                _ => Value::array(
+                    boxed
                         .iter()
                         .map(|item| {
                             if flushed.is_unset_config_binding(item) {
@@ -789,7 +791,7 @@ pub(crate) fn resolve_deferred(
                                 resolve_deferred(item, flushed, live, hops)
                             }
                         })
-                        .collect::<Result<_, _>>()?,
+                        .collect::<Result<Vec<Value>, _>>()?,
                 ),
             }
         }
@@ -831,7 +833,7 @@ mod tests {
         assert_eq!(is_marker(&payloaded), is_marker_scanned(&payloaded), "control: a payload-reading leaf is no marker");
         assert!(!is_marker(&payloaded));
         let mut changed = source.clone();
-        changed.as_array_mut().unwrap()[1] = Value::string("@entity.other".to_string());
+        changed.as_boxed_list_mut().unwrap()[1] = Value::string("@entity.other".to_string());
         assert_eq!(fields_named(&changed), Reads::Fields(["count".to_string(), "other".to_string()].into_iter().collect()), "control: a changed copy answers for itself");
     }
 
@@ -1083,7 +1085,7 @@ mod tests {
         let out = store.stale(|held: &str| Some(held.to_string()), |_| true, |_, _| Some(now.clone()), None, None, |_, c, _| c.clone(), |c, _| c.clone());
         let content = &out[0].2[0].content;
         let kids = |v: &Value| match v.get("children") {
-            Some(Value::Array(items)) => items.clone(),
+            Some(Value::Array(items)) => items.as_boxed().unwrap().to_vec(),
             other => panic!("children, not {other:?}"),
         };
         assert!(same_allocation(&kids(content)[1], &kids(&first)[1]), "the untouched sibling is the previous allocation");
@@ -1190,7 +1192,7 @@ mod tests {
         let source = val(json!({ "items": ["array/map", "@entity.rows", ["fn", "r", { "label": ["str/concat", "@r.name", "!"] }]] }));
         let mut flushed = BindingContext::new();
         let first = rows(kept.clone());
-        let a = first.as_object().unwrap().get("rows").unwrap().as_array().unwrap()[0].clone();
+        let a = first.as_object().unwrap().get("rows").unwrap().as_boxed_list().unwrap()[0].clone();
         flushed.set_entity(first);
         let mut store = RenderStore::default();
         let memo = store.map_memo("List", "e", "main");
@@ -1209,7 +1211,7 @@ mod tests {
 
         let read = || val(json!({ "items": ["array/map", "@entity.rows", ["fn", "r", { "label": ["str/concat", "@r.name", "!"] }]] }));
         let mut fields = orbital_core_base::value::value_map_with_capacity(1);
-        let a = now.as_object().unwrap().get("rows").unwrap().as_array().unwrap()[0].clone();
+        let a = now.as_object().unwrap().get("rows").unwrap().as_boxed_list().unwrap()[0].clone();
         fields.insert("rows".to_string().into(), Value::array(vec![a, val(json!({ "name": "e" }))]));
         let mut live = flushed.clone();
         live.set_entity(Value::object(fields));

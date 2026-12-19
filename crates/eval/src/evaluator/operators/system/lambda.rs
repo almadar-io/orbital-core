@@ -93,8 +93,8 @@ pub struct QuasiquoteOp;
 
 pub(super) fn unquote_marker(value: &Value) -> Option<usize> {
     match value {
-        Value::Array(items) if items.len() == 2 => match (&items[0], &items[1]) {
-            (Value::String(h), n @ (Value::Number(_) | Value::Int(_)))
+        Value::Array(items) => match items.as_boxed() {
+            Some([Value::String(h), n @ (Value::Number(_) | Value::Int(_))])
                 if h == orbital_core_base::schema::quote::UNQUOTE_HEAD =>
             {
                 n.as_int().and_then(|n| usize::try_from(n).ok())
@@ -109,7 +109,7 @@ pub(super) fn unquote_marker(value: &Value) -> Option<usize> {
 /// (a lambda), matching `@almadar/evaluator`'s `toProgramData` refusal.
 pub(super) fn non_data_kind(value: &Value) -> Option<&'static str> {
     match value {
-        Value::Array(items) => items.iter().find_map(non_data_kind),
+        Value::Array(items) => items.view().iter().find_map(|item| non_data_kind(&item)),
         Value::Object(map) => map.values().find_map(non_data_kind),
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::Int(_) | Value::String(_) | Value::Bytes(_) => None,
         Value::Lambda(_) => Some("function"),
@@ -123,7 +123,7 @@ pub(super) fn count_markers(value: &Value) -> usize {
         return 1;
     }
     match value {
-        Value::Array(items) => items.iter().map(count_markers).sum(),
+        Value::Array(items) => items.view().iter().map(|item| count_markers(&item)).sum(),
         Value::Object(map) => map.values().map(count_markers).sum(),
         _ => 0,
     }

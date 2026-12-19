@@ -1103,10 +1103,10 @@ impl EventResponse {
                 }
                 if let Effect::Fetch { entity_type, .. } = &er.effect {
                     if matches!(er.outcome, EffectOutcome::Executed) {
-                        if let Some(rows) = er.return_value.as_ref().and_then(Value::as_array) {
+                        if let Some(rows) = er.return_value.as_ref().and_then(Value::as_list) {
                             data.entry(entity_type.clone())
                                 .or_default()
-                                .extend(rows.iter().cloned());
+                                .extend(rows.iter().map(std::borrow::Cow::into_owned));
                             let fetchers = merged.fetched_by.entry(entity_type.clone()).or_default();
                             if !fetchers.iter().any(|t| t == trait_name) {
                                 fetchers.push(trait_name.to_string());

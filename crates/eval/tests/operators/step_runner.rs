@@ -277,7 +277,7 @@ fn the_force_layout_of_std_force_sim_runs_alike_on_the_engine() {
     let (expr, ctx) = force_sim(include_str!("fixtures/force_sim_payload_small.json"));
     let prepared = Prepared::of(&expr).unwrap_or_else(|what| panic!("the layout is not runnable: {what}"));
     let ran = prepared.run(&ctx).map_err(|error| error.to_string());
-    assert!(ran.as_ref().is_ok_and(|value| value.as_array().is_some_and(|bodies| bodies.len() == 12)), "{ran:?}");
+    assert!(ran.as_ref().is_ok_and(|value| value.as_list().is_some_and(|bodies| bodies.len() == 12)), "{ran:?}");
     assert_eq!(ran, evaluated(&expr, &ctx));
 }
 

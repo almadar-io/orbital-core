@@ -58,8 +58,8 @@ fn field<'a>(payload: &'a Option<Value>, key: &str) -> Option<&'a Value> {
 
 fn rows(payload: &Option<Value>) -> usize {
     field(payload, "data")
-        .and_then(Value::as_array)
-        .map_or(usize::MAX, Vec::len)
+        .and_then(|v| v.as_list())
+        .map_or(usize::MAX, |l| l.len())
 }
 
 #[test]

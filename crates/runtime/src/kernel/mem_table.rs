@@ -1225,7 +1225,7 @@ impl crate::kernel::Turn<'_> {
     fn submit_mem(&self, args: &[Value], orbital: Option<&str>) -> Result<Value, OsError> {
         let commands = args
             .first()
-            .and_then(Value::as_array)
+            .and_then(Value::as_list)
             .ok_or_else(|| refuse(OsErrorKind::Invalid, "the commands must be a list"))?;
         let mut answers: Vec<Option<Value>> = Vec::with_capacity(commands.len());
         let mut results: Vec<Value> = Vec::with_capacity(commands.len());
@@ -1237,7 +1237,7 @@ impl crate::kernel::Turn<'_> {
                 results.push(record([("skipped", Value::Int(at as i64))]));
                 continue;
             }
-            match self.submit_command(command, &answers, orbital) {
+            match self.submit_command(&command, &answers, orbital) {
                 Ok((op, call, answer)) => {
                     match op {
                         MemCmd::Borrow => held_borrows.extend(answer.get("borrow").and_then(|taken| handle(Some(taken), BORROW).ok())),

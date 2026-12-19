@@ -330,7 +330,7 @@ fn same_but_for_unset(evaluated: &orbital_core_base::value::Value, kernel: &orbi
     use orbital_core_eval::evaluator::context::BindingContext;
     match (evaluated, kernel) {
         (V::Null, V::String(s)) => BindingContext::binding_token_end(s, 0) == Some(s.len()),
-        (V::Array(a), V::Array(b)) => a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| same_but_for_unset(x, y)),
+        (V::Array(a), V::Array(b)) => a.len() == b.len() && a.view().iter().zip(b.view().iter()).all(|(x, y)| same_but_for_unset(&x, &y)),
         (V::Object(a), V::Object(b)) => {
             b.keys().all(|key| a.contains_key(key))
                 && a.iter().all(|(key, x)| match b.get(key) {

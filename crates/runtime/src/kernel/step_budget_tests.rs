@@ -64,7 +64,7 @@ fn state(kernel: &RuntimeKernel) -> String {
 
 fn peak(kernel: &RuntimeKernel) -> f64 {
     let tables = kernel.tables_fact();
-    let rows = tables.as_array().expect("the tables");
+    let rows = tables.as_boxed_list().expect("the tables");
     let row = rows
         .iter()
         .find(|row| row.get_path("table").and_then(|t| t.as_str().map(str::to_string)).as_deref() == Some("unitStepsPeak"))

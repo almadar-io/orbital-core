@@ -261,9 +261,10 @@ impl StrictOperator for JwsVerifyOp {
         let Value::Array(keys) = keys else {
             return Err(OrbitalError::Eval(keys.kind_error("array")));
         };
-        if let Some(bad) = keys.iter().find(|key| !matches!(key, Value::Object(_))) {
+        if let Some(bad) = keys.view().iter().find(|key| !matches!(key.as_ref(), Value::Object(_))) {
             return Err(OrbitalError::Eval(bad.kind_error("object")));
         }
+        let keys = keys.as_boxed_or_empty().ok_or_else(|| OrbitalError::Eval(args[1].kind_error("object")))?;
         verify(token.text()?, keys, &options, ctx.now_millis())
     }
 }
@@ -313,7 +314,7 @@ mod tests {
             assert_eq!(answer.get_path("issuer").and_then(Value::as_str), Some("https://issuer.test"));
             assert_eq!(answer.get_path("audience").and_then(Value::as_str), Some("app-1"));
             assert_eq!(answer.get_path("expiresAt"), Some(&Value::Number(2_000_000_000_000.0)));
-            let claims = answer.get_path("claims").and_then(Value::as_array).expect("claims");
+            let claims = answer.get_path("claims").and_then(Value::as_boxed_list).expect("claims");
             let roles = claims.iter().find(|c| c.get("name").and_then(Value::as_str) == Some("roles")).expect("roles claim");
             assert_eq!(roles.get("value"), Some(&Value::array(vec![Value::string("a"), Value::string("b")])));
         }
@@ -429,7 +430,7 @@ mod tests {
     }
 
     fn claim<'a>(answer: &'a Value, name: &str) -> Option<&'a Value> {
-        let claims = answer.get_path("claims").and_then(Value::as_array).expect("claims");
+        let claims = answer.get_path("claims").and_then(Value::as_boxed_list).expect("claims");
         claims.iter().find(|c| c.get("name").and_then(Value::as_str) == Some(name)).and_then(|c| c.get("value"))
     }
 

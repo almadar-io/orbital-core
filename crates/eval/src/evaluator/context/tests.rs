@@ -490,7 +490,7 @@ fn resolve_value_self_referential_structure_terminates() {
     };
     assert_eq!(items.len(), 2);
     assert_eq!(
-        items[0],
+        items.view().get(0).unwrap().into_owned(),
         Value::string("@entity.audit"),
         "the self-token must stay literal, not re-expand"
     );
@@ -634,7 +634,7 @@ fn a_nested_callback_does_not_copy_an_enclosing_big_binding() {
         panic!("map returns an array")
     };
     assert_eq!(rows.len(), 2000);
-    assert_eq!(rows[1999], Value::Number(1999.0 + 1225.0));
+    assert_eq!(rows.view().get(1999).unwrap().into_owned(), Value::Number(1999.0 + 1225.0));
     assert!(
         elapsed < std::time::Duration::from_secs(2),
         "nested callbacks took {elapsed:?}"

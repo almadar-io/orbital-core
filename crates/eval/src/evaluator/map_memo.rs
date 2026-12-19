@@ -11,6 +11,7 @@ use super::context::{BindingContext, LocaleStamp};
 use super::operators::array::Callback;
 use super::operators::{get_operator, EvalResult};
 use orbital_core_base::schema::sexpr::SExpression;
+use orbital_core_base::array_data::ArrayData;
 use orbital_core_base::sync::Mutex;
 use orbital_core_base::value::{Shared, Value};
 use std::collections::HashMap;
@@ -40,7 +41,7 @@ pub struct MapMemo {
 #[derive(Debug)]
 struct Subtree {
     /// Held so the allocation the call is keyed by stays this one.
-    _source: Shared<Vec<Value>>,
+    _source: Shared<ArrayData>,
     /// `None` when the call reads an operator the table does not declare `pure` or `readsLocale`: never kept.
     reads: Option<Arc<Reads>>,
     kept: Option<KeptSubtree>,
@@ -61,7 +62,7 @@ type SiteKey = (usize, Vec<Shared<String>>);
 #[derive(Debug)]
 struct Call {
     /// Held so the allocation the call is keyed by stays this one.
-    _source: Shared<Vec<Value>>,
+    _source: Shared<ArrayData>,
     expression: Arc<SExpression>,
 }
 
@@ -114,12 +115,12 @@ impl MapMemo {
     }
 
     /// The expression the operator call `source` was read into, when this slot has read it before.
-    pub(crate) fn expression(&mut self, source: &Shared<Vec<Value>>) -> Option<Arc<SExpression>> {
+    pub(crate) fn expression(&mut self, source: &Shared<ArrayData>) -> Option<Arc<SExpression>> {
         let calls = self.calls.lock();
         Some(Arc::clone(&calls.get(&(Shared::as_ptr(source) as usize))?.expression))
     }
 
-    pub(crate) fn keep_expression(&mut self, source: &Shared<Vec<Value>>, expression: Arc<SExpression>) {
+    pub(crate) fn keep_expression(&mut self, source: &Shared<ArrayData>, expression: Arc<SExpression>) {
         let call = Call { _source: source.clone(), expression };
         self.calls.lock().insert(Shared::as_ptr(source) as usize, call);
     }
@@ -143,8 +144,9 @@ impl MapMemo {
         }
         match source {
             Value::Array(items) => {
-                if let Some(Value::String(op)) = items.first() {
-                    if op.as_str() != "fn" && get_operator(op).is_some() {
+                let Some(boxed) = items.as_boxed() else { return };
+                if let Some(Value::String(op)) = boxed.first() {
+                    if op.as_str() != "fn" && get_operator(op.as_str()).is_some() {
                         if let Some(kept) = self.subtrees.lock().get_mut(&(Shared::as_ptr(items) as usize)).and_then(|subtree| subtree.kept.as_mut()) {
                             if kept.result.equals_sharing(resolved) {
                                 kept.result = resolved.clone();
@@ -154,8 +156,8 @@ impl MapMemo {
                     }
                 }
                 if let Value::Array(held) = resolved {
-                    for (item, held) in items.iter().zip(held.iter()) {
-                        self.repoint(item, held);
+                    for (item, held) in boxed.iter().zip(held.view().iter()) {
+                        self.repoint(item, &held);
                     }
                 }
             }
@@ -184,14 +186,14 @@ pub(crate) enum KeptCall {
 
 /// What a call that has to run reads now, to keep its answer under.
 pub(crate) struct CallToRun {
-    source: Shared<Vec<Value>>,
+    source: Shared<ArrayData>,
     seen: Vec<Option<Value>>,
     locale: Option<LocaleStamp>,
     opaque: u64,
 }
 
 impl KeptCall {
-    pub(crate) fn open(memo: &SharedMapMemo, source: &Shared<Vec<Value>>, expression: &SExpression, ctx: &BindingContext) -> Self {
+    pub(crate) fn open(memo: &SharedMapMemo, source: &Shared<ArrayData>, expression: &SExpression, ctx: &BindingContext) -> Self {
         if ctx.holds_linear_local() {
             return Self::Unkept;
         }

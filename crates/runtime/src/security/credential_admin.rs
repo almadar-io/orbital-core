@@ -240,9 +240,8 @@ impl CredentialGrant {
         let scopes = match fields.get("scopes") {
             None => Vec::new(),
             Some(Value::Array(items)) => items
-                .iter()
-                .map(|item| item.as_str().map(str::to_string))
-                .collect::<Option<Vec<_>>>()
+                .as_boxed_or_empty()
+                .and_then(|items| items.iter().map(|item| item.as_str().map(str::to_string)).collect::<Option<Vec<_>>>())
                 .ok_or_else(|| refused("scopes must be a list of text".to_string()))?,
             Some(_) => return Err(refused("scopes must be a list of text".to_string())),
         };
@@ -290,7 +289,8 @@ impl CredentialGrant {
             let params = match fields.get("params") {
                 None => Vec::new(),
                 Some(Value::Array(items)) => items
-                    .iter()
+                    .as_boxed_or_empty()
+                    .and_then(|items| items.iter()
                     .map(|item| match item {
                         Value::Object(pair) if pair.len() == 2 => match (pair.get("name").and_then(Value::as_str), pair.get("value").and_then(Value::as_str)) {
                             (Some(name), Some(value)) => Some(TokenParam { name: name.to_string(), value: value.to_string() }),
@@ -298,7 +298,7 @@ impl CredentialGrant {
                         },
                         _ => None,
                     })
-                    .collect::<Option<Vec<_>>>()
+                    .collect::<Option<Vec<_>>>())
                     .ok_or_else(|| refused("params must be a list of { name, value } text pairs".to_string()))?,
                 Some(_) => return Err(refused("params must be a list of { name, value } text pairs".to_string())),
             };

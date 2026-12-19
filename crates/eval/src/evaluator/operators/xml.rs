@@ -199,7 +199,7 @@ fn to_value(node: Node) -> Value {
     for (name, child) in node.children {
         let value = to_value(child);
         match object.get_mut(&name) {
-            Some(Value::Array(items)) => items.push(value),
+            Some(Value::Array(items)) => items.boxed_mut().push(value),
             Some(existing) => {
                 let first = std::mem::replace(existing, Value::Null);
                 *existing = Value::array(vec![first, value]);
@@ -223,9 +223,11 @@ pub fn parse_xml(text: &str) -> Result<Value, OrbitalError> {
 /// absent, and the rest of a path descends into each element of a list.
 fn apply_list_paths(value: &mut Value, paths: &[Vec<String>]) {
     match value {
-        Value::Array(items) => items
-            .iter_mut()
-            .for_each(|item| apply_list_paths(item, paths)),
+        Value::Array(items) => {
+            if let Some(boxed) = items.as_boxed_mut() {
+                boxed.iter_mut().for_each(|item| apply_list_paths(item, paths));
+            }
+        }
         Value::Object(map) => {
             let mut heads: Vec<&str> = paths
                 .iter()
@@ -262,9 +264,13 @@ fn list_paths_of(value: Value) -> Result<Vec<Vec<String>>, OrbitalError> {
         return Err(malformed());
     };
     paths
+        .into_inner()
+        .into_vec()
         .into_iter()
         .map(|path| match path {
             Value::Array(segments) => segments
+                .into_inner()
+                .into_vec()
                 .into_iter()
                 .map(|s| match s {
                     Value::String(name) => Ok(name.into_inner()),

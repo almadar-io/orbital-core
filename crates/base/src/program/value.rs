@@ -5,6 +5,7 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
+use crate::array_data::{ArrayData, ListView};
 use crate::schema::sexpr::SExpression;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
@@ -444,7 +445,7 @@ impl<'de, T: Deserialize<'de> + 'static> serde::de::Visitor<'de> for SharedRead<
 }
 
 crate::kernel_local! {
-    static EMPTY_LIST: Shared<Vec<Value>> = Shared::new(Vec::new());
+    static EMPTY_LIST: Shared<ArrayData> = Shared::new(ArrayData::default());
     static EMPTY_RECORD: Shared<ValueMap> = Shared::new(ValueMap::default());
     static SHARED_NULL: Arc<Value> = Arc::new(Value::Null);
 }
@@ -466,7 +467,7 @@ pub enum Value {
     /// String value
     String(Shared<String>),
     /// Array of values
-    Array(Shared<Vec<Value>>),
+    Array(Shared<ArrayData>),
     /// Object/map of values
     Object(Shared<ValueMap>),
     /// Lambda function (params, body)
@@ -530,19 +531,29 @@ fn share_unchanged(new: Value, old: &Value) -> (Value, bool) {
             if Shared::is_shared(&items) {
                 return keep_held(Value::Array(items), old);
             }
+            let (Some(was_items), true) = (before.as_boxed(), items.as_boxed().is_some()) else {
+                let (new_view, old_view) = (items.view(), before.view());
+                let same = new_view.len() == old_view.len()
+                    && match (new_view.as_f64().zip(old_view.as_f64()), new_view.as_i64().zip(old_view.as_i64())) {
+                        (Some((a, b)), _) => a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits()),
+                        (_, Some((a, b))) => a == b,
+                        _ => new_view.iter().zip(old_view.iter()).all(|(a, b)| share_unchanged(a.into_owned(), &b).1),
+                    };
+                return if same { (old.clone(), true) } else { (Value::Array(items), false) };
+            };
             let mut by_id: Option<crate::collections::IndexMap<&str, &Value>> = None;
-            let mut items = items.into_inner();
-            let mut whole = items.len() == before.len();
+            let mut items = items.into_inner().into_vec();
+            let mut whole = items.len() == was_items.len();
             for (index, item) in items.iter_mut().enumerate() {
                 // An element that is the allocation held at its place needs no id index.
-                let held = before.get(index).filter(|at| at.shares_allocation(item));
+                let held = was_items.get(index).filter(|at| at.shares_allocation(item));
                 let was = match (held, element_id(item)) {
                     (Some(at), _) => Some(at),
                     (None, Some(id)) => by_id
-                        .get_or_insert_with(|| before.iter().filter_map(|item| Some((element_id(item)?, item))).collect())
+                        .get_or_insert_with(|| was_items.iter().filter_map(|item| Some((element_id(item)?, item))).collect())
                         .get(id)
                         .copied(),
-                    (None, None) => before.get(index),
+                    (None, None) => was_items.get(index),
                 };
                 let Some(was) = was else {
                     whole = false;
@@ -550,12 +561,12 @@ fn share_unchanged(new: Value, old: &Value) -> (Value, bool) {
                 };
                 let (shared, same) = share_unchanged(std::mem::take(item), was);
                 *item = shared;
-                whole &= same && before.get(index).is_some_and(|at| std::ptr::eq(at, was));
+                whole &= same && was_items.get(index).is_some_and(|at| std::ptr::eq(at, was));
             }
             if whole {
                 (old.clone(), true)
             } else {
-                (Value::Array(Shared::new(items)), false)
+                (Value::Array(Shared::from(items)), false)
             }
         }
         (Value::String(text), Value::String(before)) => {
@@ -952,7 +963,12 @@ impl Value {
             Value::Bytes(b) => Value::Bytes(b.clone().freeze()),
             Value::String(s) => Value::String(s.clone().freeze()),
             Value::Array(items) => {
-                Value::Array(Shared::new(items.iter().map(Value::frozen).collect::<Vec<Value>>()).freeze())
+                {
+                    match items.as_boxed() {
+                        Some(boxed) => Value::Array(Shared::new(boxed.iter().map(Value::frozen).collect::<ArrayData>()).freeze()),
+                        None => Value::Array(Shared::new(ArrayData::clone(items)).freeze()),
+                    }
+                }
             }
             Value::Object(map) => {
                 let mut out = value_map_with_capacity(map.len());
@@ -971,7 +987,7 @@ impl Value {
     }
 
     /// A list; every empty one shares one allocation, which a write copies first.
-    pub fn array(items: impl Into<Shared<Vec<Value>>>) -> Value {
+    pub fn array(items: impl Into<Shared<ArrayData>>) -> Value {
         let items = items.into();
         if items.is_empty() {
             return Value::Array(EMPTY_LIST.with(Shared::clone));
@@ -1019,7 +1035,12 @@ impl Value {
             return true;
         }
         match (self, other) {
-            (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| a.equals_sharing(b)),
+            (Value::Array(a), Value::Array(b)) => match (a.as_boxed().zip(b.as_boxed()), a.as_f64().zip(b.as_f64()), a.as_i64().zip(b.as_i64())) {
+                (Some((a, b)), _, _) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.equals_sharing(b)),
+                (_, Some((a, b)), _) => a == b,
+                (_, _, Some((a, b))) => a == b,
+                _ => a.len() == b.len() && a.view().iter().zip(b.view().iter()).all(|(a, b)| a.equals_sharing(&b)),
+            },
             (Value::Object(a), Value::Object(b)) => {
                 a.len() == b.len()
                     && a.iter().enumerate().all(|(index, (key, value))| {
@@ -1108,16 +1129,30 @@ impl Value {
         }
     }
 
-    /// Try to get as array reference
-    pub fn as_array(&self) -> Option<&Vec<Value>> {
+    /// A borrowed read of this list, whatever its representation.
+    pub fn as_list(&self) -> Option<ListView<'_>> {
         match self {
-            Value::Array(a) => Some(a),
+            Value::Array(a) => Some(a.view()),
             _ => None,
         }
     }
 
-    /// Try to get as mutable array reference
-    pub fn as_array_mut(&mut self) -> Option<&mut Vec<Value>> {
+    /// This list's elements as a slice, when they are boxed. A reader of record trees (a program, a config, a payload
+    /// shape) uses it: a packed list holds only numbers, so it has no record or text to find and reads as no list.
+    pub fn as_boxed_list(&self) -> Option<&[Value]> {
+        match self {
+            Value::Array(a) => a.as_boxed(),
+            _ => None,
+        }
+    }
+
+    /// [`Value::as_boxed_list`] to write; a packed list is converted to boxed first.
+    pub fn as_boxed_list_mut(&mut self) -> Option<&mut Vec<Value>> {
+        self.as_list_mut().map(ArrayData::boxed_mut)
+    }
+
+    /// This list to write; a packed one is converted only by a call that says so (`boxed_mut`).
+    pub fn as_list_mut(&mut self) -> Option<&mut ArrayData> {
         match self {
             Value::Array(a) => Some(a),
             _ => None,
@@ -1192,7 +1227,7 @@ impl Value {
                 }
                 Value::Array(arr) => {
                     let index: usize = part.parse().ok()?;
-                    current = arr.get(index)?;
+                    current = arr.as_boxed()?.get(index)?;
                 }
                 _ => return None,
             }
@@ -1250,7 +1285,7 @@ impl Value {
                 }
                 Value::Array(arr) => {
                     if through_quotes {
-                        if let [Value::String(head), Value::String(body)] = arr.as_slice() {
+                        if let Some([Value::String(head), Value::String(body)]) = arr.as_boxed() {
                             if head.as_str() == crate::schema::quote::QUOTE_HEAD {
                                 let decoded = Value::from(crate::schema::quote::decode_quote_body(body)?);
                                 return decoded.walk_path_segments(&mut std::iter::once(part).chain(next).chain(segments), true);
@@ -1265,7 +1300,11 @@ impl Value {
                         };
                     }
                     let index: usize = seg.parse().ok()?;
-                    current = arr.get(index)?;
+                    if !last {
+                        current = arr.as_boxed()?.get(index)?;
+                    } else {
+                        return Some(arr.view().get(index)?.into_owned());
+                    }
                 }
                 _ => return None,
             }
@@ -1294,7 +1333,7 @@ impl Value {
                     Value::Array(arr) => {
                         if let Ok(index) = part.parse::<usize>() {
                             if index < arr.len() {
-                                arr[index] = value;
+                                arr.boxed_mut()[index] = value;
                                 return true;
                             }
                         }
@@ -1319,7 +1358,7 @@ impl Value {
                             Ok(i) => i,
                             Err(_) => return false,
                         };
-                        match arr.get_mut(index) {
+                        match arr.boxed_mut().get_mut(index) {
                             Some(v) => current = v,
                             None => return false,
                         }
@@ -1444,7 +1483,7 @@ impl fmt::Display for Value {
             Value::String(s) => write!(f, "{}", s),
             Value::Array(arr) => {
                 write!(f, "[")?;
-                for (i, v) in arr.iter().enumerate() {
+                for (i, v) in arr.view().iter().enumerate() {
                     if i > 0 {
                         write!(f, ", ")?;
                     }
@@ -1552,23 +1591,6 @@ impl std::ops::IndexMut<&str> for Value {
         match self {
             Value::Object(fields) => fields.entry(key.to_string().into()).or_insert(Value::Null),
             other => panic!("cannot index a {} value by field name `{key}`", other.type_name()),
-        }
-    }
-}
-
-/// `value[i]`: the element of an array, `Null` when out of range or when the value is not an array.
-impl std::ops::Index<usize> for Value {
-    type Output = Value;
-    fn index(&self, at: usize) -> &Value {
-        self.as_array().and_then(|items| items.get(at)).unwrap_or(&NULL)
-    }
-}
-
-impl std::ops::IndexMut<usize> for Value {
-    fn index_mut(&mut self, at: usize) -> &mut Value {
-        match self {
-            Value::Array(items) => items.get_mut(at).unwrap_or_else(|| panic!("array index {at} is out of range")),
-            other => panic!("cannot index a {} value by position {at}", other.type_name()),
         }
     }
 }
@@ -1699,7 +1721,7 @@ mod tests {
 
     fn items(value: &Value) -> &[Value] {
         match value {
-            Value::Array(items) => items,
+            Value::Array(items) => items.as_boxed().expect("a boxed list"),
             other => panic!("a list, not {other:?}"),
         }
     }
@@ -1954,12 +1976,11 @@ mod tests {
     }
 
     #[test]
-    fn index_by_position_reads_null_out_of_range_and_writes_in_range() {
+    fn index_by_position_writes_in_range() {
         let mut v = Value::array(vec![Value::Number(1.0), Value::Number(2.0)]);
-        v[1] = Value::Number(3.0);
-        assert_eq!(v[1], Value::Number(3.0));
-        assert_eq!(v[5], Value::Null);
-        assert_eq!(Value::Null[0], Value::Null, "control: a non-array has no elements");
+        v.as_boxed_list_mut().unwrap()[1] = Value::Number(3.0);
+        assert_eq!(v.as_list().unwrap().get(1).unwrap().into_owned(), Value::Number(3.0));
+        assert!(v.as_list().unwrap().get(5).is_none());
     }
 
     #[test]
@@ -2199,6 +2220,7 @@ mod tests {
         assert_eq!(keys, ["zeta", "alpha", "by_key", "raw", "unit", "hole"]);
         let twice = crate::value_serialize::to_value(&vec!["same".to_string(), "same".to_string()]).unwrap();
         let Value::Array(items) = twice else { panic!() };
+        let items = items.as_boxed().unwrap();
         let (Value::String(a), Value::String(b)) = (&items[0], &items[1]) else { panic!() };
         assert!(Shared::ptr_eq(a, b));
     }

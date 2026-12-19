@@ -89,7 +89,7 @@ fn schema() -> OrbitalSchema {
 /// A value rebuilt list by list and record by record: what one copy of it costs, now that a clone shares.
 fn deep_copy(value: &Value) -> Value {
     match value {
-        Value::Array(items) => Value::array(items.iter().map(deep_copy).collect::<Vec<_>>()),
+        Value::Array(items) => Value::array(items.view().iter().map(|item| deep_copy(&item)).collect::<Vec<_>>()),
         Value::Object(fields) => Value::object(
             fields.iter().map(|(k, v)| (k.clone(), deep_copy(v))).collect::<orbital_core_base::value::ValueMap>(),
         ),
@@ -199,7 +199,7 @@ fn fetch_dispatch_allocation_count_is_pinned() {
     let rows: usize = out
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())
-        .filter_map(|er| er.return_value.as_ref()?.as_array().map(|a| a.len()))
+        .filter_map(|er| er.return_value.as_ref()?.as_list().map(|a| a.len()))
         .sum();
     assert_eq!(rows, 25);
     println!("ALLOC_FETCH {n}");
@@ -1194,7 +1194,7 @@ fn reduce_append_bytes(n: usize) -> usize {
     let before = alloc_meter::totals().bytes;
     let out = orbital_core_eval::evaluator::operators::eval_expr(&expr, &ctx).unwrap();
     let bytes = alloc_meter::totals().bytes - before;
-    assert_eq!(out.as_array().map(|a| a.len()), Some(n));
+    assert_eq!(out.as_list().map(|a| a.len()), Some(n));
     bytes
 }
 

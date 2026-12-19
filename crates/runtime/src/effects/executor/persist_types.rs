@@ -97,7 +97,10 @@ pub(super) fn bind_row_param(body: &Value, param: &str) -> Value {
             Some(path) => Value::string(format!("@entity.{path}")),
             None => body.clone(),
         },
-        Value::Array(items) => Value::Array(items.iter().map(|item| bind_row_param(item, param)).collect()),
+        Value::Array(items) => match items.as_boxed() {
+            Some(items) => Value::array(items.iter().map(|item| bind_row_param(item, param)).collect::<Vec<_>>()),
+            None => body.clone(),
+        },
         other => other.clone(),
     }
 }
@@ -105,7 +108,7 @@ pub(super) fn bind_row_param(body: &Value, param: &str) -> Value {
 pub(super) fn reads_entity(body: &Value) -> bool {
     match body {
         Value::String(s) => s == "@entity" || s.starts_with("@entity."),
-        Value::Array(items) => items.iter().any(reads_entity),
+        Value::Array(items) => items.as_boxed().is_some_and(|items| items.iter().any(reads_entity)),
         _ => false,
     }
 }

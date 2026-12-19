@@ -231,7 +231,7 @@ fn bytes_digest(bytes: &Shared<Vec<u8>>) -> u128 {
 const CONTAINER_MEMO_MIN: usize = 8;
 
 struct ContainerDigests {
-    arrays: orbital_core_base::value::ByAllocation<Vec<EvalValue>, u128>,
+    arrays: orbital_core_base::value::ByAllocation<orbital_core_base::array_data::ArrayData, u128>,
     objects: orbital_core_base::value::ByAllocation<orbital_core_base::value::ValueMap, u128>,
 }
 
@@ -253,13 +253,13 @@ fn container_digests_computed() -> usize {
 /// The xxh3-128 of a wide array's canonical encoding, digested once per allocation: a value is written only through
 /// `Shared`'s copy-on-write, which moves it to a new allocation while this memo's weak handle exists, so a held
 /// address always names the content that was digested. A table that grows by one row digests the new row only.
-fn array_digest(items: &Shared<Vec<EvalValue>>) -> u128 {
+fn array_digest(items: &Shared<orbital_core_base::array_data::ArrayData>) -> u128 {
     let cached = CONTAINER_DIGESTS.with(|memo| memo.borrow().arrays.get(items).copied());
     if let Some(digest) = cached {
         return digest;
     }
     let mut h = Xxh3::new();
-    items.iter().for_each(|v| digest_value(&mut h, v));
+    items.view().iter().for_each(|v| digest_value(&mut h, v.as_ref()));
     let digest = h.digest128();
     #[cfg(test)]
     CONTAINER_DIGESTS_COMPUTED.with(|count| count.set(count.get() + 1));
@@ -316,7 +316,7 @@ fn digest_value(h: &mut Xxh3, value: &EvalValue) {
         EvalValue::Array(items) => {
             h.update(b"a");
             digest_len(h, items.len());
-            items.iter().for_each(|v| digest_value(h, v));
+            items.view().iter().for_each(|v| digest_value(h, v.as_ref()));
         }
         EvalValue::Object(map) if map.len() >= CONTAINER_MEMO_MIN => {
             h.update(b"O");
@@ -649,19 +649,19 @@ mod tests {
 
     #[test]
     fn a_wide_container_written_in_place_is_digested_again() {
-        let mut items: Shared<Vec<EValue>> = (0..CONTAINER_MEMO_MIN as i64).map(EValue::Int).collect::<Vec<_>>().into();
+        let mut items: Shared<orbital_core_base::array_data::ArrayData> = (0..CONTAINER_MEMO_MIN as i64).map(EValue::Int).collect::<Vec<_>>().into();
         let before = payload_digest(&EValue::Array(items.clone()));
-        items.push(EValue::Int(-1));
+        items.boxed_mut().push(EValue::Int(-1));
         let after = payload_digest(&EValue::Array(items.clone()));
         assert_ne!(before, after, "the only handle wrote through copy-on-write: the memo does not answer for the old content");
-        items.pop();
+        items.boxed_mut().pop();
         assert_eq!(payload_digest(&EValue::Array(items)), before, "control: back to the first content is the first digest");
     }
 
     #[test]
     fn the_container_memo_does_not_grow_with_freed_allocations() {
         for i in 0..20_000i64 {
-            let items: Shared<Vec<EValue>> = (0..CONTAINER_MEMO_MIN as i64).map(|k| EValue::Int(i * 100 + k)).collect::<Vec<_>>().into();
+            let items: Shared<orbital_core_base::array_data::ArrayData> = (0..CONTAINER_MEMO_MIN as i64).map(|k| EValue::Int(i * 100 + k)).collect::<Vec<_>>().into();
             payload_digest(&EValue::Array(items));
         }
         let held = CONTAINER_DIGESTS.with(|memo| memo.borrow().arrays.len());
@@ -670,10 +670,10 @@ mod tests {
 
     #[test]
     fn control_a_held_container_keeps_its_digest_across_memo_pruning() {
-        let held: Shared<Vec<EValue>> = (0..CONTAINER_MEMO_MIN as i64).map(EValue::Int).collect::<Vec<_>>().into();
+        let held: Shared<orbital_core_base::array_data::ArrayData> = (0..CONTAINER_MEMO_MIN as i64).map(EValue::Int).collect::<Vec<_>>().into();
         payload_digest(&EValue::Array(held.clone()));
         for i in 0..5_000i64 {
-            let items: Shared<Vec<EValue>> = (0..CONTAINER_MEMO_MIN as i64).map(|k| EValue::Int(i * 100 + k + 1_000_000)).collect::<Vec<_>>().into();
+            let items: Shared<orbital_core_base::array_data::ArrayData> = (0..CONTAINER_MEMO_MIN as i64).map(|k| EValue::Int(i * 100 + k + 1_000_000)).collect::<Vec<_>>().into();
             payload_digest(&EValue::Array(items));
         }
         let before = container_digests_computed();

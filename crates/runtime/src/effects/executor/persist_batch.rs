@@ -318,9 +318,12 @@ impl EffectExecutor {
         }
         let total = items.len();
         let mut parsed: Vec<BatchOp> = Vec::with_capacity(total);
-        for item in &items {
-            let tuple = match item {
-                Value::Array(t) => t.as_slice(),
+        for item in items.view() {
+            let tuple = match item.as_ref() {
+                Value::Array(t) => match t.as_boxed() {
+                    Some(boxed) => boxed,
+                    None => return EffectResult::failed(effect, &format!("Invalid batch operation format: {item:?}")),
+                },
                 other => {
                     return EffectResult::failed(
                         effect,

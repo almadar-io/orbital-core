@@ -348,7 +348,7 @@ pub(super) fn page_fact_fields(
         return Err("browser/page-facts: the fields must name at least one fact".to_string());
     }
     let mut fields = Vec::with_capacity(words.len());
-    for word in words {
+    for word in words.view().iter() {
         let text = word.to_string_value();
         let field = PageFactField::parse(&text).ok_or_else(|| {
             format!("browser/page-facts: {text} is not one of hostname, referrer, screenWidth, href")

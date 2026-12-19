@@ -126,7 +126,7 @@ mod imp {
         if values.len() != granted.params.len() {
             return Err(invalid(format!("the signature takes {} arguments, got {}", granted.params.len(), values.len())));
         }
-        Ok(Call { library: library.to_string(), symbol: symbol.to_string(), signature: granted, args: values.to_vec() })
+        Ok(Call { library: library.to_string(), symbol: symbol.to_string(), signature: granted, args: values.view().to_vec() })
     }
 
     enum Cell {

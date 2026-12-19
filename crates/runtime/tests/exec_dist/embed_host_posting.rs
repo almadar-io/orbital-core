@@ -1203,7 +1203,7 @@ fn control_a_server_trait_awaiting_its_init_is_posted_the_announces_emit_named_a
     let data: Vec<&orbital_core_runtime::effects::response::EventRequest> =
         announced.server_legs.iter().map(|r| &r.leg).filter(|l| l.target_trait.as_deref() == Some("Data")).collect();
     assert_eq!(data.len(), 1, "{:?}", announced.server_legs.iter().map(|r| &r.leg.target_trait).collect::<Vec<_>>());
-    let awaiting = data[0].payload.as_ref().and_then(|p| p.get("_awaitingInit")).and_then(|a| a.as_array().map(|a| a.iter().filter_map(|t| t.as_str().map(str::to_string)).collect::<Vec<_>>()));
+    let awaiting = data[0].payload.as_ref().and_then(|p| p.get("_awaitingInit")).and_then(|a| a.as_list().map(|a| a.iter().filter_map(|t| t.as_str().map(str::to_string)).collect::<Vec<_>>()));
     assert!(awaiting.is_some_and(|a| a.contains(&"Data".to_string())), "{:?}", data[0].payload);
 }
 

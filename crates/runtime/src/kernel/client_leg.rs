@@ -1160,9 +1160,9 @@ impl crate::kernel::Turn<'_> {
                             .data
                             .as_ref()
                             .and_then(|summary| summary.get_path("operations"))
-                            .and_then(Value::as_array)
+                            .and_then(Value::as_list)
                             .into_iter()
-                            .flatten()
+                            .flat_map(|operations| operations.iter())
                             .filter_map(|op| {
                                 op.get_path("entityType")?.as_str().map(str::to_string)
                             })

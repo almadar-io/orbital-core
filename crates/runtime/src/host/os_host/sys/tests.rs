@@ -93,12 +93,13 @@ fn conforms(value: &Value, shape: &Shape) -> bool {
         (Shape::NumOrNull, Value::Number(_) | Value::Null) => true,
         (Shape::StrOrNull, Value::String(_) | Value::Null) => true,
         (Shape::StrList, Value::Array(items)) => {
-            items.iter().all(|v| matches!(v, Value::String(_)))
+            items.view().iter().all(|v| matches!(v.as_ref(), Value::String(_)))
         }
         (Shape::Obj(fields), Value::Object(map)) => closed(map, fields),
         (Shape::List(fields), Value::Array(items)) => items
+            .view()
             .iter()
-            .all(|v| matches!(v, Value::Object(m) if closed(m, fields))),
+            .all(|v| matches!(v.as_ref(), Value::Object(m) if closed(m, fields))),
         (Shape::Map(fields), Value::Object(map)) => map
             .values()
             .all(|v| matches!(v, Value::Object(m) if closed(m, fields))),
@@ -637,12 +638,14 @@ fn the_process_list_holds_this_process_with_its_parent_memory_and_start() {
         panic!("processes")
     };
     let me = f64::from(std::process::id());
-    let own: Vec<&Value> = processes
+    let own: Vec<Value> = processes
+        .view()
         .iter()
+        .map(std::borrow::Cow::into_owned)
         .filter(|p| field(p, "pid") == Value::Number(me))
         .collect();
     assert_eq!(own.len(), 1, "this process is listed once");
-    let own = own[0];
+    let own = &own[0];
     let (Value::Number(ppid), Value::Number(rss), Value::Number(cpu), Value::Number(started)) = (
         field(own, "ppid"),
         field(own, "rssBytes"),
@@ -672,8 +675,9 @@ fn control_every_listed_process_has_a_distinct_pid() {
         panic!("processes")
     };
     let pids: std::collections::BTreeSet<u64> = processes
+        .view()
         .iter()
-        .map(|p| match field(p, "pid") {
+        .map(|p| match field(p.as_ref(), "pid") {
             Value::Number(n) => n as u64,
             _ => panic!("pid"),
         })
@@ -723,15 +727,17 @@ fn the_process_list_holds_the_processes_of_other_users_too() {
     let Value::Array(processes) = field(&listed, "processes") else {
         panic!("processes")
     };
-    let first: Vec<&Value> = processes
+    let first: Vec<Value> = processes
+        .view()
         .iter()
+        .map(std::borrow::Cow::into_owned)
         .filter(|p| field(p, "pid") == Value::Number(1.0))
         .collect();
     assert_eq!(first.len(), 1, "process 1 is listed whoever asks");
-    assert_eq!(field(first[0], "user"), Value::string("0".to_string()));
+    assert_eq!(field(&first[0], "user"), Value::string("0".to_string()));
     #[cfg(unix)]
-    assert_eq!(field(first[0], "own"), Value::Bool(unsafe { libc::getuid() } == 0), "process 1 is root's");
-    let Value::String(name) = field(first[0], "name") else { panic!("name") };
+    assert_eq!(field(&first[0], "own"), Value::Bool(unsafe { libc::getuid() } == 0), "process 1 is root's");
+    let Value::String(name) = field(&first[0], "name") else { panic!("name") };
     assert!(!name.is_empty());
 }
 

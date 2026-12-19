@@ -583,7 +583,7 @@ pub(crate) mod tests {
 
     fn moved_to(answer: &Value) -> Option<Value> {
         let Some(Value::Array(outcomes)) = answer.get("outcomes") else { return None };
-        outcomes.first().and_then(|o| o.get("to")).cloned()
+        outcomes.as_boxed().and_then(<[Value]>::first).and_then(|o| o.get("to")).cloned()
     }
 
     #[test]
@@ -686,8 +686,8 @@ pub(crate) mod tests {
         let (_, outcome) = settled.recv_timeout(std::time::Duration::from_secs(10)).expect("the guest settles");
         let failure = outcome.expect_err("an ended session refuses the leg");
         let Some(Value::Array(errors)) = failure.get("errors") else { panic!("the settled failure carries no errors: {failure:?}") };
-        assert_eq!(first_code(errors), Some(Value::string("SESSION_ENDED")), "{failure:?}");
-        assert_eq!(errors.first().and_then(|e| e.get("status")).cloned(), Some(Value::Int(409)), "{failure:?}");
+        assert_eq!(first_code(errors.as_boxed().expect("boxed errors")), Some(Value::string("SESSION_ENDED")), "{failure:?}");
+        assert_eq!(errors.as_boxed().and_then(<[Value]>::first).and_then(|e| e.get("status")).cloned(), Some(Value::Int(409)), "{failure:?}");
     }
 
     #[test]

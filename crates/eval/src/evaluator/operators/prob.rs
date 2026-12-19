@@ -22,7 +22,7 @@ fn numbers(value: &Value) -> Result<Vec<f64>, OrbitalError> {
             actual: value.type_name().to_string(),
         }));
     };
-    items.iter().map(|item| Ok(require_number!(item))).collect()
+    items.view().iter().map(|item| Ok(require_number!(item.as_ref()))).collect()
 }
 
 fn standard_normal(ctx: &BindingContext) -> Result<f64, OrbitalError> {
@@ -117,7 +117,8 @@ prob_strict_op!(ProbBetaOp, "prob/beta", 2, |args, ctx| {
 });
 
 prob_strict_op!(ProbCategoricalOp, "prob/categorical", 2, |args, ctx| {
-    let items = require_array!(args[0].clone());
+    let items = require_array!(args[0]);
+    let items = items.view();
     let weights = numbers(args[1])?;
     if items.len() != weights.len() {
         return Err(EvalError::InvalidArgument(format!(
@@ -139,10 +140,10 @@ prob_strict_op!(ProbCategoricalOp, "prob/categorical", 2, |args, ctx| {
     for (item, weight) in items.iter().zip(&weights) {
         r -= weight;
         if r <= 0.0 {
-            return Ok(item.clone());
+            return Ok(item.into_owned());
         }
     }
-    Ok(items[items.len() - 1].clone())
+    items.iter().next_back().map(|item| item.into_owned()).ok_or_else(|| EvalError::InvalidArgument("prob/categorical: needs at least one item".to_string()).into())
 });
 
 prob_strict_op!(ProbPoissonOp, "prob/poisson", 1, |args, ctx| {
