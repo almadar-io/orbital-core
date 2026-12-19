@@ -31,7 +31,7 @@
 
 pub mod context;
 pub mod map_memo;
-mod literal_list;
+pub mod literal_list;
 pub mod operators;
 pub mod islands;
 pub mod step_engine;

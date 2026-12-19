@@ -7,7 +7,10 @@ use super::operators::get_operator;
 use super::operators::kind::OperatorKind;
 use orbital_core_base::schema::sexpr::SExpression;
 use orbital_core_base::value::{value_map_with_capacity, ByAllocation, Shared, Value};
-use std::cell::RefCell;
+use orbital_core_base::effect_types::Effect;
+use std::cell::{OnceCell, RefCell};
+use std::rc::Rc;
+use std::sync::Arc;
 
 /// What a list evaluates as.
 #[derive(Clone, Debug)]
@@ -20,30 +23,106 @@ pub(crate) enum Plan {
     Evaluate,
 }
 
-std::thread_local! {
-    static LISTS: RefCell<ByAllocation<Vec<SExpression>, Plan>> = RefCell::new(ByAllocation::default());
+/// Everything kept for one expression list: how it evaluates, the effect it parses to, the credential operands it names.
+#[derive(Default)]
+struct ExprPlan {
+    list: OnceCell<Plan>,
+    effect: OnceCell<Option<Arc<Effect>>>,
+    credential_operands: OnceCell<Vec<SExpression>>,
+}
+
+#[derive(Default)]
+struct PlanTable {
+    epoch: u64,
+    entries: ByAllocation<Vec<SExpression>, Rc<ExprPlan>>,
+}
+
+orbital_core_base::kernel_local! {
+    static PLANS: RefCell<PlanTable> = RefCell::new(PlanTable::default());
+}
+
+fn plan_for(items: &Shared<Vec<SExpression>>) -> Rc<ExprPlan> {
+    PLANS.with(|table| {
+        let mut table = table.borrow_mut();
+        if let Some(kept) = table.entries.get(items) {
+            return kept.clone();
+        }
+        let made = Rc::new(ExprPlan::default());
+        table.entries.insert(items, made.clone());
+        made
+    })
+}
+
+/// Drops every kept plan when the program epoch is not `epoch`.
+pub fn sync_epoch(epoch: u64) {
+    PLANS.with(|table| {
+        let mut table = table.borrow_mut();
+        if table.epoch != epoch {
+            table.epoch = epoch;
+            table.entries.clear();
+        }
+    });
 }
 
 /// What the list `items` evaluates as.
 pub(crate) fn plan(items: &Shared<Vec<SExpression>>) -> Plan {
-    if let Some(kept) = LISTS.with(|lists| lists.borrow().get(items).cloned()) {
-        return kept;
+    let kept = plan_for(items);
+    if let Some(found) = kept.list.get() {
+        return found.clone();
     }
-    let plan = plan_of(items);
-    LISTS.with(|lists| lists.borrow_mut().insert(items, plan.clone()));
-    plan
+    let (made, final_verdict) = plan_of(items);
+    if final_verdict {
+        let _ = kept.list.set(made.clone());
+    }
+    made
 }
 
-fn plan_of(items: &[SExpression]) -> Plan {
+/// The effect the list `items` parses to, computed once per list allocation.
+pub fn effect_of(items: &Shared<Vec<SExpression>>, compute: impl FnOnce() -> Option<Arc<Effect>>) -> Option<Arc<Effect>> {
+    match try_effect_of(items, || Ok::<_, std::convert::Infallible>(compute())) {
+        Ok(effect) => effect,
+        Err(never) => match never {},
+    }
+}
+
+/// As `effect_of`, when computing may fail; a failure keeps nothing.
+pub fn try_effect_of<E>(items: &Shared<Vec<SExpression>>, compute: impl FnOnce() -> Result<Option<Arc<Effect>>, E>) -> Result<Option<Arc<Effect>>, E> {
+    let kept = plan_for(items);
+    if let Some(found) = kept.effect.get() {
+        return Ok(found.clone());
+    }
+    let made = compute()?;
+    Ok(kept.effect.get_or_init(|| made).clone())
+}
+
+/// The credential operands the list `items` names, computed once per list allocation.
+pub fn credential_operands_of(items: &Shared<Vec<SExpression>>, compute: impl FnOnce() -> Vec<SExpression>) -> Vec<SExpression> {
+    plan_for(items).credential_operands.get_or_init(compute).clone()
+}
+
+/// How many lists hold a plan.
+pub fn held_plans() -> usize {
+    PLANS.with(|table| table.borrow().entries.len())
+}
+
+/// Whether the list `items` holds a plan.
+pub fn holds_plan(items: &Shared<Vec<SExpression>>) -> bool {
+    PLANS.with(|table| table.borrow().entries.get(items).is_some())
+}
+
+/// The plan, and whether it is final: a call seen before the operator table loads is planned again later.
+fn plan_of(items: &[SExpression]) -> (Plan, bool) {
     if let Some(value) = may_be_literal(items).then(|| list_value(items)).flatten() {
-        return Plan::Literal(value);
+        return (Plan::Literal(value), true);
     }
     let Some(operator) = items.first().and_then(SExpression::as_str).and_then(get_operator) else {
-        return Plan::Evaluate;
+        return (Plan::Evaluate, true);
     };
-    let checked = orbital_core_base::language_data::operator_data_if_loaded().is_some()
-        && declared_signature(&operator).is_none_or(|signature| signature.arity_breach(&items[1..]).is_none());
-    if checked { Plan::Call(operator) } else { Plan::Evaluate }
+    if orbital_core_base::language_data::operator_data_if_loaded().is_none() {
+        return (Plan::Evaluate, false);
+    }
+    let checked = declared_signature(&operator).is_none_or(|signature| signature.arity_breach(&items[1..]).is_none());
+    (if checked { Plan::Call(operator) } else { Plan::Evaluate }, true)
 }
 
 /// The value of the list `items` when nothing in it reads a binding or calls an operator other than `list`.
@@ -112,6 +191,10 @@ fn literal_value(expr: &SExpression) -> Option<Value> {
 mod tests {
     use super::*;
 
+    fn kept_list(items: &Shared<Vec<SExpression>>) -> Option<Plan> {
+        plan_for(items).list.get().cloned()
+    }
+
     fn literal(n: usize) -> Shared<Vec<SExpression>> {
         match orbital_core_base::json_value::from_json_value(&serde_json::json!(["list", { "n": n }])).expect("a list") {
             SExpression::Array(items) => items,
@@ -127,7 +210,11 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert_eq!(shared(&items), None);
-        assert!(matches!(LISTS.with(|lists| lists.borrow().get(&items).cloned()), Some(Plan::Evaluate)), "the verdict is kept with the list");
+        if orbital_core_base::language_data::operator_data_if_loaded().is_some() {
+            assert!(kept_list(&items).is_some(), "the verdict is kept with the list");
+        } else {
+            assert!(kept_list(&items).is_none(), "a call planned before the operator table loads is not kept");
+        }
         assert_eq!(shared(&items), None, "control: it still answers no value");
     }
 
@@ -139,7 +226,7 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert!(matches!(plan(&items), Plan::Call(OperatorKind::AddOp)));
-        assert!(matches!(LISTS.with(|lists| lists.borrow().get(&items).cloned()), Some(Plan::Call(_))), "the operator is kept with the call");
+        assert!(matches!(kept_list(&items), Some(Plan::Call(_))), "the operator is kept with the call");
         let wrong = match orbital_core_base::json_value::from_json_value(&serde_json::json!(["not", 1, 2, 3])).expect("a call") {
             SExpression::Array(items) => items,
             other => panic!("{other:?}"),
@@ -154,9 +241,9 @@ mod tests {
         for n in 0..3000 {
             assert!(shared(&literal(10_000 + n)).is_some());
         }
-        let held = LISTS.with(|lists| lists.borrow().len());
+        let held = held_plans();
         assert!(held <= live.len() + orbital_core_base::value::BY_ALLOCATION_DEAD_SLACK + 1, "held {held} for {} live lists", live.len());
         assert_eq!(shared(&live[7]), list_value(&live[7]), "control: a live list keeps its value");
-        assert!(LISTS.with(|lists| lists.borrow().get(&live[7]).is_some()), "control: a live list stays cached");
+        assert!(holds_plan(&live[7]), "control: a live list stays cached");
     }
 }

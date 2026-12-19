@@ -2,29 +2,9 @@
 
 use super::*;
 
-#[derive(Default)]
-struct ParsedEffectCache {
-    epoch: u64,
-    entries: orbital_core_base::value::ByAllocation<Vec<SExpression>, Option<Arc<Effect>>>,
-}
-
-#[derive(Default)]
-struct CredentialOperandCache {
-    epoch: u64,
-    entries: orbital_core_base::value::ByAllocation<Vec<SExpression>, Vec<SExpression>>,
-}
-
 #[cfg(test)]
 thread_local! {
     pub(super) static CREDENTIAL_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-orbital_core_base::kernel_local! {
-    static CREDENTIAL_OPERANDS: std::cell::RefCell<CredentialOperandCache> = std::cell::RefCell::new(CredentialOperandCache::default());
-}
-
-orbital_core_base::kernel_local! {
-    static PARSED_EFFECTS: std::cell::RefCell<ParsedEffectCache> = std::cell::RefCell::new(ParsedEffectCache::default());
 }
 
 /// A step's effects as they ran: the results, the `set` fields, how each authored effect ran, the thrown failure and the
@@ -350,18 +330,11 @@ impl crate::kernel::Turn<'_> {
 
     /// The credential operands every call form in `list` and its nested lists names, walked once per call list the program holds.
     fn credential_operands(&self, list: &orbital_core_base::value::Shared<Vec<SExpression>>) -> Vec<SExpression> {
-        let epoch = self.parsed_epoch.load(std::sync::atomic::Ordering::Acquire);
-        let cached = CREDENTIAL_OPERANDS.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            if cache.epoch != epoch {
-                cache.epoch = epoch;
-                cache.entries.clear();
-            }
-            cache.entries.get(list).cloned()
-        });
-        if let Some(found) = cached {
-            return found;
-        }
+        orbital_core_eval::evaluator::literal_list::sync_epoch(self.parsed_epoch.load(std::sync::atomic::Ordering::Acquire));
+        orbital_core_eval::evaluator::literal_list::credential_operands_of(list, || self.walk_credential_operands(list))
+    }
+
+    fn walk_credential_operands(&self, list: &orbital_core_base::value::Shared<Vec<SExpression>>) -> Vec<SExpression> {
         #[cfg(test)]
         CREDENTIAL_WALKS.with(|walks| walks.set(walks.get() + 1));
         let mut found = Vec::new();
@@ -383,12 +356,6 @@ impl crate::kernel::Turn<'_> {
                 found.extend(self.credential_operands(child));
             }
         }
-        CREDENTIAL_OPERANDS.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            if cache.epoch == epoch {
-                cache.entries.insert(list, found.clone());
-            }
-        });
         found
     }
 
@@ -454,26 +421,8 @@ impl crate::kernel::Turn<'_> {
         let SExpression::Array(list) = expr else {
             return Ok(orbital_core_base::effect_types::parse_effect(expr)?.map(Arc::new));
         };
-        let epoch = self.parsed_epoch.load(std::sync::atomic::Ordering::Acquire);
-        let cached = PARSED_EFFECTS.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            if cache.epoch != epoch {
-                cache.epoch = epoch;
-                cache.entries.clear();
-            }
-            cache.entries.get(list).cloned()
-        });
-        if let Some(parsed) = cached {
-            return Ok(parsed);
-        }
-        let parsed = orbital_core_base::effect_types::parse_effect(expr)?.map(Arc::new);
-        PARSED_EFFECTS.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            if cache.epoch == epoch {
-                cache.entries.insert(list, parsed.clone());
-            }
-        });
-        Ok(parsed)
+        orbital_core_eval::evaluator::literal_list::sync_epoch(self.parsed_epoch.load(std::sync::atomic::Ordering::Acquire));
+        orbital_core_eval::evaluator::literal_list::try_effect_of(list, || Ok(orbital_core_base::effect_types::parse_effect(expr)?.map(Arc::new)))
     }
 
     /// Execute a single leaf effect (`set`/`render-ui`/`emit`/`fetch`/…) via the
@@ -1358,10 +1307,10 @@ mod parsed_effect_cache_tests {
             }
         }
         assert!(dropped.iter().all(|weak| weak.strong_count() == 0), "the cache kept a dropped effect list alive");
-        let kept = PARSED_EFFECTS.with(|cache| cache.borrow().entries.len());
+        let kept = orbital_core_eval::evaluator::literal_list::held_plans();
         assert!(kept <= 1 + orbital_core_base::value::BY_ALLOCATION_DEAD_SLACK + 1, "the cache holds {kept} entries");
         let SExpression::Array(items) = &held else { unreachable!() };
-        assert!(PARSED_EFFECTS.with(|cache| cache.borrow().entries.get(items).is_some()), "control: a list still held stays cached");
+        assert!(orbital_core_eval::evaluator::literal_list::holds_plan(items), "control: a list still held stays cached");
     }
 
     #[test]

@@ -100,3 +100,73 @@ fn edge_a_dropped_list_never_answers_for_a_new_one() {
         assert_eq!(got, from_json_value::<Value>(&json!(["first", n])).unwrap());
     }
 }
+
+fn list_of(json: Json) -> orbital_core_base::value::Shared<Vec<orbital_core_base::schema::sexpr::SExpression>> {
+    match from_json_value(&json).unwrap() {
+        orbital_core_base::schema::sexpr::SExpression::Array(items) => items,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn one_plan_holds_the_list_plan_and_the_parsed_effect_for_one_list() {
+    use orbital_core_eval::evaluator::literal_list::{credential_operands_of, effect_of};
+    use std::cell::Cell;
+    let items = list_of(json!(["list", "plan-once", 1]));
+    let runs = Cell::new(0);
+    let first = effect_of(&items, || {
+        runs.set(runs.get() + 1);
+        None
+    });
+    let second = effect_of(&items, || {
+        runs.set(runs.get() + 1);
+        None
+    });
+    assert_eq!((first.is_none(), second.is_none(), runs.get()), (true, true, 1), "the second read ran the closure");
+    let walks = Cell::new(0);
+    for _ in 0..2 {
+        credential_operands_of(&items, || {
+            walks.set(walks.get() + 1);
+            Vec::new()
+        });
+    }
+    assert_eq!(walks.get(), 1, "the credential operands were walked twice");
+}
+
+#[test]
+fn a_new_epoch_drops_every_kept_plan() {
+    use orbital_core_eval::evaluator::literal_list::{effect_of, sync_epoch};
+    use std::cell::Cell;
+    let items = list_of(json!(["list", "epoch-drop", 2]));
+    let runs = Cell::new(0);
+    let read = || {
+        effect_of(&items, || {
+            runs.set(runs.get() + 1);
+            None
+        })
+    };
+    sync_epoch(41);
+    read();
+    sync_epoch(41);
+    read();
+    assert_eq!(runs.get(), 1, "control: the same epoch keeps the plan");
+    sync_epoch(42);
+    read();
+    assert_eq!(runs.get(), 2, "a new epoch kept the old plan");
+}
+
+#[test]
+fn an_equal_but_distinct_list_gets_its_own_plan() {
+    use orbital_core_eval::evaluator::literal_list::effect_of;
+    use std::cell::Cell;
+    let one = list_of(json!(["list", "twin", 3]));
+    let other = list_of(json!(["list", "twin", 3]));
+    let runs = Cell::new(0);
+    for items in [&one, &other] {
+        effect_of(items, || {
+            runs.set(runs.get() + 1);
+            None
+        });
+    }
+    assert_eq!(runs.get(), 2, "an equal list shared the plan of another allocation");
+}
