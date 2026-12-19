@@ -1,0 +1,2611 @@
+//! The browser's compiled tier (P-039 phase 2, G-CROSS-1212): a typed step module whose values are numbers, booleans,
+//! records and lists of those, compiled to a WebAssembly module of the island contract
+//! (`orbital_core_base::ir::step::island`). A shape pass gives every value its machine shape, tracking the run-time
+//! int or float tag of each number; the code pass then writes each step function as a wasm function. The island
+//! answers what the step engine answers or traps, and the kernel then evaluates the expression itself; what this
+//! pass cannot prove exact is refused, never approximated.
+
+use std::collections::HashMap;
+
+use orbital_core_base::ir::layout::PathStep;
+use orbital_core_base::ir::step::island::{IslandInput, Machine, ANSWER, INPUTS};
+use orbital_core_base::ir::step::{Arg, Op, SiteOperand, StepFunction, StepModule, Terminator, ValueId};
+use orbital_core_base::ir::OirType;
+use wasm_encoder::{
+    BlockType, CodeSection, ConstExpr, EntityType, ExportKind, ExportSection, Function,
+    FunctionSection, GlobalSection, GlobalType, ImportSection, Instruction, MemArg, MemorySection,
+    MemoryType, Module, TypeSection, ValType,
+};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Island {
+    pub wasm: Vec<u8>,
+    pub inputs: Vec<IslandInput>,
+    pub output: Machine,
+}
+
+pub type Refused = String;
+
+
+/// The island of `module`, whose values carry the check's types; `named` resolves a declared type name.
+pub fn compile_island(
+    module: &StepModule,
+    named: &dyn Fn(&str) -> Option<OirType>,
+) -> Result<Island, Refused> {
+    let mut shapes = Shapes {
+        module,
+        named,
+        values: vec![HashMap::new(); module.functions.len()],
+        params: vec![Vec::new(); module.functions.len()],
+        results: vec![Shape::Bottom; module.functions.len()],
+        inputs: Vec::new(),
+        reads: HashMap::new(),
+        inferred: vec![false; module.functions.len()],
+        narrows: vec![Vec::new(); module.functions.len()],
+    };
+    let result = shapes.function(0, Vec::new())?;
+    let output = memory(&result)?;
+    let wasm = Gen::module(&shapes, &result)?;
+    Ok(Island {
+        wasm,
+        inputs: shapes.inputs,
+        output,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Shape {
+    /// No value reaches here yet.
+    Bottom,
+    Null,
+    /// A number that is a float on every run.
+    Float,
+    /// A number whose tag is known only at run time.
+    Num,
+    Bool,
+    /// A literal string, read only by the operator it is written for.
+    Text(String),
+    Record(Vec<(String, Shape)>),
+    /// Records of different fields met here; only the fields all of them have are read, and it never leaves.
+    View(Vec<(String, Shape)>),
+    List(Box<Shape>),
+    Opt(Box<Shape>),
+}
+
+fn optional(shape: Shape) -> Shape {
+    match shape {
+        Shape::Null | Shape::Opt(_) => shape,
+        other => Shape::Opt(Box::new(other)),
+    }
+}
+
+fn join(a: &Shape, b: &Shape) -> Result<Shape, Refused> {
+    Ok(match (a, b) {
+        _ if a == b => a.clone(),
+        (Shape::Bottom, other) | (other, Shape::Bottom) => other.clone(),
+        (Shape::Null, other) | (other, Shape::Null) => optional(other.clone()),
+        (Shape::Opt(x), Shape::Opt(y)) => optional(join(x, y)?),
+        (Shape::Opt(x), y) | (y, Shape::Opt(x)) => optional(join(x, y)?),
+        (Shape::Float | Shape::Num, Shape::Float | Shape::Num) => Shape::Num,
+        (Shape::Record(x), Shape::Record(y))
+            if x.len() == y.len() && x.iter().zip(y).all(|((m, _), (n, _))| m == n) =>
+        {
+            Shape::Record(
+                x.iter()
+                    .zip(y)
+                    .map(|((name, s), (_, t))| Ok((name.clone(), join(s, t)?)))
+                    .collect::<Result<_, Refused>>()?,
+            )
+        }
+        (Shape::Record(x) | Shape::View(x), Shape::Record(y) | Shape::View(y)) => Shape::View(
+            x.iter()
+                .filter_map(|(name, s)| {
+                    y.iter()
+                        .find(|(n, _)| n == name)
+                        .map(|(_, t)| Ok((name.clone(), join(s, t)?)))
+                })
+                .collect::<Result<_, Refused>>()?,
+        ),
+        (Shape::List(x), Shape::List(y)) => {
+            let joined = join(x, y)?;
+            let held =
+                |s: &Shape| matches!(s, Shape::Bottom) || memory(s).ok() == memory(&joined).ok();
+            if !(held(x) && held(y)) {
+                return Err(format!("lists of {x:?} and {y:?} are held differently"));
+            }
+            Shape::List(Box::new(joined))
+        }
+        _ => return Err(format!("no common shape for {a:?} and {b:?}")),
+    })
+}
+
+/// How a value of `shape` sits in memory: every number is tagged there.
+fn memory(shape: &Shape) -> Result<Machine, Refused> {
+    Ok(match shape {
+        Shape::Float | Shape::Num | Shape::Bottom => Machine::Num,
+        Shape::Bool => Machine::Bool,
+        Shape::Null => Machine::Optional {
+            inner: Box::new(Machine::Num),
+        },
+        Shape::Record(fields) => Machine::Record {
+            fields: fields
+                .iter()
+                .map(|(name, s)| Ok((name.clone(), memory(s)?)))
+                .collect::<Result<_, Refused>>()?,
+        },
+        Shape::List(of) => Machine::List {
+            of: Box::new(memory(of)?),
+        },
+        Shape::Opt(inner) => Machine::Optional {
+            inner: Box::new(memory(inner)?),
+        },
+        Shape::Text(_) => return Err("a string has no compiled form".to_string()),
+        Shape::View(_) => {
+            return Err("records of different fields would leave the island".to_string())
+        }
+    })
+}
+
+/// Whether a value of `shape` can point into the heap; one that cannot lets everything allocated to make it go.
+fn holds_list(shape: &Shape) -> bool {
+    match shape {
+        Shape::List(_) => true,
+        Shape::Record(fields) | Shape::View(fields) => fields.iter().any(|(_, s)| holds_list(s)),
+        Shape::Opt(inner) => holds_list(inner),
+        _ => false,
+    }
+}
+
+fn shape_of(machine: &Machine) -> Shape {
+    match machine {
+        Machine::Float => Shape::Float,
+        Machine::Num => Shape::Num,
+        Machine::Bool => Shape::Bool,
+        Machine::Record { fields } => Shape::Record(
+            fields
+                .iter()
+                .map(|(n, m)| (n.clone(), shape_of(m)))
+                .collect(),
+        ),
+        Machine::List { of } => Shape::List(Box::new(shape_of(of))),
+        Machine::Optional { inner } => optional(shape_of(inner)),
+    }
+}
+
+/// A record's fields in the order every host holds a record literal: the shipped program is written with its keys
+/// sorted, so an island takes and answers its records that way.
+fn by_name<T>(mut fields: Vec<(String, T)>) -> Vec<(String, T)> {
+    fields.sort_by(|a, b| a.0.cmp(&b.0));
+    fields
+}
+
+fn machine_of(
+    ty: &OirType,
+    named: &dyn Fn(&str) -> Option<OirType>,
+    depth: u32,
+) -> Result<Machine, Refused> {
+    if depth > 32 {
+        return Err("a type nests too deep".to_string());
+    }
+    Ok(match ty {
+        OirType::Number
+        | OirType::Integer
+        | OirType::Money
+        | OirType::Instant
+        | OirType::Sized { .. } => Machine::Num,
+        OirType::Boolean => Machine::Bool,
+        OirType::Array { inner } => Machine::List {
+            of: Box::new(machine_of(inner, named, depth + 1)?),
+        },
+        OirType::Optional { inner } => Machine::Optional {
+            inner: Box::new(machine_of(inner, named, depth + 1)?),
+        },
+        OirType::Struct {
+            fields,
+            additional: None,
+        } => Machine::Record {
+            fields: by_name(
+                fields
+                    .iter()
+                    .map(|field| {
+                        if !field.required {
+                            return Err(format!("field {} may be absent", field.name));
+                        }
+                        Ok((
+                            field.name.clone(),
+                            machine_of(&field.field_type, named, depth + 1)?,
+                        ))
+                    })
+                    .collect::<Result<_, Refused>>()?,
+            ),
+        },
+        OirType::TypeRef { name } | OirType::Reference { entity: name } => machine_of(
+            &named(name).ok_or_else(|| format!("no type {name}"))?,
+            named,
+            depth + 1,
+        )?,
+        other => return Err(format!("it reads a {other:?} value; only numbers, booleans and lists or records of them compile")),
+    })
+}
+
+/// A number operand, after a value that may be null is required present.
+fn numeric(shape: &Shape) -> Result<Shape, Refused> {
+    match shape {
+        Shape::Float | Shape::Num => Ok(shape.clone()),
+        Shape::Opt(inner) if matches!(**inner, Shape::Float | Shape::Num) => Ok((**inner).clone()),
+        other => Err(format!("{other:?} is not a number")),
+    }
+}
+
+fn present(shape: &Shape) -> &Shape {
+    match shape {
+        Shape::Opt(inner) => inner,
+        other => other,
+    }
+}
+
+fn field<'s>(shape: &'s Shape, name: &str) -> Option<&'s Shape> {
+    match present(shape) {
+        Shape::Record(fields) | Shape::View(fields) => {
+            fields.iter().find(|(n, _)| n == name).map(|(_, s)| s)
+        }
+        _ => None,
+    }
+}
+
+fn view_lacks(shape: &Shape, name: &str) -> bool {
+    matches!(present(shape), Shape::View(_)) && field(shape, name).is_none()
+}
+
+/// An operand read for its number fields `names`; a vector operand reads `z` only when it has one.
+fn number_fields(shape: &Shape, names: &[&str]) -> Result<(), Refused> {
+    for name in names {
+        if view_lacks(shape, name) {
+            return Err(format!("{name} is read where only some records have it"));
+        }
+        numeric(field(shape, name).ok_or_else(|| format!("no field {name} in {shape:?}"))?)?;
+    }
+    Ok(())
+}
+
+fn flat_vector() -> Shape {
+    Shape::Record(vec![
+        ("x".to_string(), Shape::Float),
+        ("y".to_string(), Shape::Float),
+    ])
+}
+
+struct Shapes<'m> {
+    module: &'m StepModule,
+    named: &'m dyn Fn(&str) -> Option<OirType>,
+    values: Vec<HashMap<u32, Shape>>,
+    params: Vec<Vec<Shape>>,
+    results: Vec<Shape>,
+    inputs: Vec<IslandInput>,
+    reads: HashMap<(usize, u32), usize>,
+    inferred: Vec<bool>,
+    /// Per function and block: the values a dominating `IsNull` branch proved present there.
+    narrows: Vec<Vec<Vec<(u32, Shape)>>>,
+}
+
+impl Shapes<'_> {
+    fn function(&mut self, f: usize, params: Vec<Shape>) -> Result<Shape, Refused> {
+        let module = self.module;
+        let function = &module.functions[f];
+        if params.len() != function.params.len() {
+            return Err(format!(
+                "fn{f} takes {} values, given {}",
+                function.params.len(),
+                params.len()
+            ));
+        }
+        let mut values = HashMap::new();
+        for ((_, id), shape) in function.params.iter().zip(&params) {
+            values.insert(id.0, shape.clone());
+        }
+        let mut block_params: Vec<Vec<Shape>> = function
+            .blocks
+            .iter()
+            .map(|block| vec![Shape::Bottom; block.params.len()])
+            .collect();
+        let mut reached = vec![false; function.blocks.len()];
+        reached[0] = true;
+        let mut narrows: Vec<Vec<(u32, Shape)>> = vec![Vec::new(); function.blocks.len()];
+        let mut result = Shape::Bottom;
+        for _ in 0..=function.blocks.len() + 1 {
+            let mut changed = false;
+            result = Shape::Bottom;
+            for (index, block) in function.blocks.iter().enumerate() {
+                if !reached[index] {
+                    continue;
+                }
+                for ((id, _), shape) in block.params.iter().zip(&block_params[index]) {
+                    values.insert(id.0, shape.clone());
+                }
+                let saved: Vec<(u32, Option<Shape>)> = narrows[index]
+                    .iter()
+                    .map(|(id, shape)| (*id, values.insert(*id, shape.clone())))
+                    .collect();
+                for inst in &block.insts {
+                    let shape = self
+                        .inst(f, &values, inst.result, &inst.op)
+                        .map_err(|e| format!("fn{f} %{}: {e}", inst.result.0))?;
+                    values.insert(inst.result.0, shape);
+                }
+                match &block.terminator {
+                    Terminator::Jump { to, args } => {
+                        let to = to.0 as usize;
+                        for (k, arg) in args.iter().enumerate() {
+                            let joined = join(&block_params[to][k], &value(&values, arg.value)?)
+                                .map_err(|e| format!("fn{f} block {to} param {k}: {e}"))?;
+                            if joined != block_params[to][k] {
+                                block_params[to][k] = joined;
+                                changed = true;
+                            }
+                        }
+                        changed |= !std::mem::replace(&mut reached[to], true);
+                    }
+                    Terminator::Branch {
+                        condition,
+                        then,
+                        otherwise,
+                    } => {
+                        let mut proved = narrows[index].clone();
+                        narrows[then.0 as usize] = proved.clone();
+                        let tested = block
+                            .insts
+                            .iter()
+                            .find(|inst| inst.result == *condition)
+                            .and_then(|inst| match &inst.op {
+                                Op::IsNull { value: tested } => Some(*tested),
+                                _ => None,
+                            });
+                        if let Some(tested) = tested {
+                            if let Some(Shape::Opt(inner)) = values.get(&tested.0) {
+                                proved.retain(|(id, _)| *id != tested.0);
+                                proved.push((tested.0, (**inner).clone()));
+                            }
+                        }
+                        if narrows[otherwise.0 as usize] != proved {
+                            narrows[otherwise.0 as usize] = proved;
+                            changed = true;
+                        }
+                        changed |= !std::mem::replace(&mut reached[then.0 as usize], true);
+                        changed |= !std::mem::replace(&mut reached[otherwise.0 as usize], true);
+                    }
+                    Terminator::Return { value: arg } => {
+                        result = join(&result, &value(&values, arg.value)?)
+                            .map_err(|e| format!("fn{f} return: {e}"))?
+                    }
+                }
+                for (id, old) in saved.into_iter().rev() {
+                    match old {
+                        Some(shape) => values.insert(id, shape),
+                        None => values.remove(&id),
+                    };
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        self.values[f] = values;
+        self.narrows[f] = narrows;
+        self.inferred[f] = true;
+        self.params[f] = params;
+        self.results[f] = result.clone();
+        Ok(result)
+    }
+
+    fn inst(
+        &mut self,
+        f: usize,
+        values: &HashMap<u32, Shape>,
+        result: ValueId,
+        op: &Op,
+    ) -> Result<Shape, Refused> {
+        let v = |id: ValueId| value(values, id);
+        Ok(match op {
+            Op::Null => Shape::Null,
+            Op::Bool { .. } => Shape::Bool,
+            Op::Number { .. } => Shape::Float,
+            Op::Text { value } => Shape::Text(value.clone()),
+            Op::Read { root, steps } => {
+                let at = match self
+                    .inputs
+                    .iter()
+                    .position(|input| input.root == *root && input.steps == *steps)
+                {
+                    Some(at) => at,
+                    None => {
+                        let ty = self.module.functions[f]
+                            .types
+                            .get(&result.0)
+                            .ok_or_else(|| format!("the read of {root:?} {steps:?} has no type"))?;
+                        let machine = machine_of(ty, self.named, 0)?;
+                        self.inputs.push(IslandInput {
+                            root: root.clone(),
+                            steps: steps.clone(),
+                            machine,
+                        });
+                        self.inputs.len() - 1
+                    }
+                };
+                self.reads.insert((f, result.0), at);
+                shape_of(&self.inputs[at].machine)
+            }
+            Op::Path { base, steps } => {
+                let mut at = v(*base)?;
+                for step in steps {
+                    let PathStep::Key { key } = step else {
+                        return Err(format!("a path step {step:?}"));
+                    };
+                    if view_lacks(&at, key) {
+                        return Err(format!("{key} is read where only some records have it"));
+                    }
+                    at = match &at {
+                        Shape::Null => Shape::Null,
+                        Shape::Record(_) | Shape::View(_) => {
+                            field(&at, key).cloned().unwrap_or(Shape::Null)
+                        }
+                        Shape::Opt(inner)
+                            if matches!(**inner, Shape::Record(_) | Shape::View(_)) =>
+                        {
+                            optional(field(&at, key).cloned().unwrap_or(Shape::Null))
+                        }
+                        other => return Err(format!("a path into {other:?}")),
+                    };
+                }
+                at
+            }
+            Op::Box { value } => v(*value)?,
+            Op::Truth { .. } | Op::IsNull { .. } => Shape::Bool,
+            Op::Call { operator, args } => {
+                let args = args
+                    .iter()
+                    .map(|arg| v(arg.value))
+                    .collect::<Result<Vec<_>, _>>()?;
+                call_shape(operator, &args)?
+            }
+            Op::SiteCall { operator, operands } => {
+                self.site(f, values, result, operator, operands)?
+            }
+            Op::List { items } => {
+                let mut of = Shape::Bottom;
+                for item in items {
+                    of = join(&of, &v(item.value)?)?;
+                }
+                memory(&of)?;
+                Shape::List(Box::new(of))
+            }
+            Op::Record { fields } => Shape::Record(by_name(
+                fields
+                    .iter()
+                    .map(|(name, arg)| Ok((name.clone(), v(arg.value)?)))
+                    .collect::<Result<_, Refused>>()?,
+            )),
+            Op::Effect { .. } | Op::HostEffect { .. } | Op::Closure { .. } => {
+                return Err("an effect or a function value has no compiled form".to_string())
+            }
+        })
+    }
+
+    fn callee(
+        &self,
+        values: &HashMap<u32, Shape>,
+        operand: &SiteOperand,
+    ) -> Result<(usize, usize, Vec<Shape>), Refused> {
+        let SiteOperand::Callable { function, captures } = operand else {
+            return Err("a site operand that is not a function".to_string());
+        };
+        let f = *function as usize;
+        let callee = &self.module.functions[f];
+        let own = callee.params.len() - callee.captures as usize;
+        let captured = captures
+            .iter()
+            .map(|arg| value(values, arg.value))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((f, own, captured))
+    }
+
+    fn site(
+        &mut self,
+        f: usize,
+        values: &HashMap<u32, Shape>,
+        result: ValueId,
+        operator: &str,
+        operands: &[SiteOperand],
+    ) -> Result<Shape, Refused> {
+        let operand = |k: usize| match operands.get(k) {
+            Some(SiteOperand::Value { arg, .. }) => value(values, arg.value),
+            _ => Err(format!("{operator}: operand {k} is not a value")),
+        };
+        let element = |shape: &Shape| match present(shape) {
+            Shape::List(of) if **of != Shape::Bottom => Ok((**of).clone()),
+            other => Err(format!("{operator}: {other:?} is not a list of values")),
+        };
+        match operator {
+            "array/map" | "array/pmap" if operands.len() == 2 => {
+                let item = element(&operand(0)?)?;
+                let (callee, own, captured) = self.callee(values, &operands[1])?;
+                let mut params = match own {
+                    1 => vec![item],
+                    2 => vec![item, Shape::Num],
+                    _ => return Err(format!("{operator}: a function of {own} parameters")),
+                };
+                params.extend(captured);
+                let answer = self.function(callee, params)?;
+                memory(&answer)?;
+                Ok(Shape::List(Box::new(answer)))
+            }
+            "array/reduce" | "array/preduce" if operands.len() == 3 => {
+                let item = element(&operand(0)?)?;
+                let (callee, own, captured) = self.callee(values, &operands[2])?;
+                if own != 2 {
+                    return Err(format!("{operator}: a function of {own} parameters"));
+                }
+                let chunked = operator == "array/preduce";
+                let mut acc = if chunked {
+                    join(&operand(1)?, &item)?
+                } else {
+                    operand(1)?
+                };
+                for _ in 0..16 {
+                    let second = if chunked { acc.clone() } else { item.clone() };
+                    let mut params = vec![acc.clone(), second];
+                    params.extend(captured.iter().cloned());
+                    let answer = self.function(callee, params)?;
+                    let next = join(&acc, &answer)?;
+                    if next == acc {
+                        memory(&acc)?;
+                        return Ok(acc);
+                    }
+                    acc = next;
+                }
+                Err(format!("{operator}: the accumulator has no settled shape"))
+            }
+            "object/get" if operands.len() == 2 => {
+                let (Shape::Record(_) | Shape::Opt(_), Shape::Text(key)) =
+                    (operand(0)?, operand(1)?)
+                else {
+                    return Err("object/get: a record and a written key".to_string());
+                };
+                Ok(field(&operand(0)?, &key).cloned().unwrap_or(Shape::Null))
+            }
+            "as" if operands.len() == 2 => {
+                let cast = operand(0)?;
+                let target = self.module.functions[f]
+                    .types
+                    .get(&result.0)
+                    .ok_or("as: no target type")?;
+                let target = match target {
+                    OirType::Optional { inner } => &**inner,
+                    other => other,
+                };
+                let Machine::Record { fields } = machine_of(target, self.named, 0)? else {
+                    return Err("as: a target that is not a record".to_string());
+                };
+                let Shape::Record(have) = &cast else {
+                    return Err("as: a value that is not a record".to_string());
+                };
+                let fits = have.len() == fields.len()
+                    && have.iter().zip(&fields).all(|((n, s), (m, machine))| {
+                        n == m
+                            && *machine == Machine::Num
+                            && numeric(s).is_ok()
+                            && !matches!(s, Shape::Opt(_))
+                    });
+                if !fits {
+                    return Err("as: the value's shape is not the target's".to_string());
+                }
+                Ok(cast)
+            }
+            _ => Err(format!("no compiled form: {operator}")),
+        }
+    }
+}
+
+fn value(values: &HashMap<u32, Shape>, id: ValueId) -> Result<Shape, Refused> {
+    values
+        .get(&id.0)
+        .cloned()
+        .ok_or_else(|| format!("%{} is not yet known", id.0))
+}
+
+fn call_shape(operator: &str, args: &[Shape]) -> Result<Shape, Refused> {
+    let numbers = || args.iter().map(numeric).collect::<Result<Vec<_>, _>>();
+    let any_float = |ns: &[Shape]| ns.contains(&Shape::Float);
+    Ok(match (operator, args.len()) {
+        ("+" | "*", 1..) | ("-", 1..) => {
+            let ns = numbers()?;
+            if any_float(&ns) {
+                Shape::Float
+            } else {
+                Shape::Num
+            }
+        }
+        ("/", 2) => {
+            numbers()?;
+            Shape::Opt(Box::new(Shape::Float))
+        }
+        (">=" | ">" | "<=" | "<", 2) => {
+            numbers()?;
+            Shape::Bool
+        }
+        ("math/max" | "math/min", 1..) => {
+            if numbers()?.iter().any(|s| *s != Shape::Float) {
+                return Err(format!("{operator} of a number that may be an int"));
+            }
+            Shape::Opt(Box::new(Shape::Float))
+        }
+        ("math/sqrt", 1) | ("math/pow", 2) => {
+            numbers()?;
+            Shape::Opt(Box::new(Shape::Float))
+        }
+        ("math/clamp", 3) => {
+            if any_float(&numbers()?) {
+                Shape::Float
+            } else {
+                Shape::Num
+            }
+        }
+        ("vec/add" | "vec/sub", 2) | ("vec/scale", 2) => {
+            if field(&args[0], "z").is_some() || matches!(present(&args[0]), Shape::View(_)) {
+                return Err(format!("{operator} of a vector that may have z"));
+            }
+            number_fields(&args[0], &["x", "y"])?;
+            if operator == "vec/scale" {
+                numeric(&args[1])?;
+            } else {
+                number_fields(&args[1], &["x", "y"])?;
+            }
+            flat_vector()
+        }
+        ("vec/length" | "vec/length-sq", 1) => {
+            if field(&args[0], "z").is_some() || matches!(present(&args[0]), Shape::View(_)) {
+                return Err(format!("{operator} of a vector that may have z"));
+            }
+            number_fields(&args[0], &["x", "y"])?;
+            Shape::Float
+        }
+        ("geo/circle-overlap", 2) => {
+            number_fields(&args[0], &["x", "y", "r"])?;
+            number_fields(&args[1], &["x", "y", "r"])?;
+            Shape::Bool
+        }
+        ("geo/point-in-rect", 2) => {
+            number_fields(&args[0], &["x", "y"])?;
+            number_fields(&args[1], &["x", "y", "w", "h"])?;
+            Shape::Bool
+        }
+        ("array/nth", 2) => {
+            numeric(&args[1])?;
+            match present(&args[0]) {
+                Shape::List(of) => optional((**of).clone()),
+                other => return Err(format!("array/nth of {other:?}")),
+            }
+        }
+        ("array/range", 2) => {
+            let ns = numbers()?;
+            if !any_float(&ns) {
+                return Err("array/range whose ends may both be ints".to_string());
+            }
+            Shape::List(Box::new(Shape::Float))
+        }
+        _ => return Err(format!("no compiled form: {operator}/{}", args.len())),
+    })
+}
+
+/// Where a value is held in a wasm function: its locals, mirroring its shape.
+#[derive(Debug, Clone)]
+enum Loc {
+    Unit,
+    F(u32),
+    /// A tag (i32, 1 for an int) and the float's bits or the int (i64).
+    N(u32, u32),
+    B(u32),
+    R(Vec<(String, Loc)>),
+    L(u32, u32),
+    O(u32, Box<Loc>),
+}
+
+fn leaves(loc: &Loc, out: &mut Vec<(u32, ValType)>) {
+    match loc {
+        Loc::Unit => {}
+        Loc::F(l) => out.push((*l, ValType::F64)),
+        Loc::N(t, b) => {
+            out.push((*t, ValType::I32));
+            out.push((*b, ValType::I64));
+        }
+        Loc::B(l) => out.push((*l, ValType::I32)),
+        Loc::R(fields) => fields.iter().for_each(|(_, f)| leaves(f, out)),
+        Loc::L(p, n) => {
+            out.push((*p, ValType::I32));
+            out.push((*n, ValType::I32));
+        }
+        Loc::O(p, inner) => {
+            out.push((*p, ValType::I32));
+            leaves(inner, out);
+        }
+    }
+}
+
+fn val_types(shape: &Shape) -> Vec<ValType> {
+    match shape {
+        Shape::Bottom | Shape::Null | Shape::Text(_) => vec![],
+        Shape::Float => vec![ValType::F64],
+        Shape::Num => vec![ValType::I32, ValType::I64],
+        Shape::Bool => vec![ValType::I32],
+        Shape::Record(fields) | Shape::View(fields) => {
+            fields.iter().flat_map(|(_, s)| val_types(s)).collect()
+        }
+        Shape::List(_) => vec![ValType::I32, ValType::I32],
+        Shape::Opt(inner) => std::iter::once(ValType::I32)
+            .chain(val_types(inner))
+            .collect(),
+    }
+}
+
+const POW: u32 = 0;
+const ALLOC: u32 = 1;
+const NUM_F64: u32 = 2;
+const NUM_ADD: u32 = 3;
+const NUM_SUB: u32 = 4;
+const NUM_MUL: u32 = 5;
+const NUM_CMP: u32 = 6;
+const INT_FLOAT_CMP: u32 = 7;
+const WHOLE_INDEX: u32 = 8;
+const FLOAT_MAX: u32 = 9;
+const FLOAT_MIN: u32 = 10;
+const NUM_CLAMP: u32 = 11;
+const NUM_NEG: u32 = 12;
+const STEPS: u32 = 13;
+const HEAP: u32 = 0;
+
+fn mem(offset: u32, align: u32) -> MemArg {
+    MemArg {
+        offset: u64::from(offset),
+        align,
+        memory_index: 0,
+    }
+}
+
+struct Types {
+    section: TypeSection,
+    known: HashMap<(Vec<ValType>, Vec<ValType>), u32>,
+}
+
+impl Types {
+    fn of(&mut self, params: Vec<ValType>, results: Vec<ValType>) -> u32 {
+        if let Some(index) = self.known.get(&(params.clone(), results.clone())) {
+            return *index;
+        }
+        let index = self.known.len() as u32;
+        self.section.ty().function(params.clone(), results.clone());
+        self.known.insert((params, results), index);
+        index
+    }
+}
+
+struct Body {
+    params: u32,
+    locals: Vec<ValType>,
+    code: Vec<Instruction<'static>>,
+}
+
+impl Body {
+    fn new(params: u32) -> Body {
+        Body {
+            params,
+            locals: Vec::new(),
+            code: Vec::new(),
+        }
+    }
+
+    fn local(&mut self, ty: ValType) -> u32 {
+        self.locals.push(ty);
+        self.params + self.locals.len() as u32 - 1
+    }
+
+    fn i(&mut self, instruction: Instruction<'static>) -> &mut Self {
+        self.code.push(instruction);
+        self
+    }
+
+    fn finish(self) -> Function {
+        let mut function = Function::new(self.locals.into_iter().map(|ty| (1, ty)));
+        for instruction in &self.code {
+            function.instruction(instruction);
+        }
+        function.instruction(&Instruction::End);
+        function
+    }
+
+    fn fresh(&mut self, shape: &Shape) -> Loc {
+        match shape {
+            Shape::Bottom | Shape::Null | Shape::Text(_) => Loc::Unit,
+            Shape::Float => Loc::F(self.local(ValType::F64)),
+            Shape::Num => {
+                let tag = self.local(ValType::I32);
+                Loc::N(tag, self.local(ValType::I64))
+            }
+            Shape::Bool => Loc::B(self.local(ValType::I32)),
+            Shape::Record(fields) | Shape::View(fields) => Loc::R(
+                fields
+                    .iter()
+                    .map(|(n, s)| (n.clone(), self.fresh(s)))
+                    .collect(),
+            ),
+            Shape::List(_) => {
+                let ptr = self.local(ValType::I32);
+                Loc::L(ptr, self.local(ValType::I32))
+            }
+            Shape::Opt(inner) => {
+                let present = self.local(ValType::I32);
+                Loc::O(present, Box::new(self.fresh(inner)))
+            }
+        }
+    }
+
+    fn push(&mut self, loc: &Loc) {
+        let mut all = Vec::new();
+        leaves(loc, &mut all);
+        for (local, _) in all {
+            self.i(Instruction::LocalGet(local));
+        }
+    }
+
+    fn pop_into(&mut self, loc: &Loc) {
+        let mut all = Vec::new();
+        leaves(loc, &mut all);
+        for (local, _) in all.into_iter().rev() {
+            self.i(Instruction::LocalSet(local));
+        }
+    }
+
+    fn assign(&mut self, to: &Loc, from: &Loc) {
+        self.push(from);
+        self.pop_into(to);
+    }
+
+    fn trap_if(&mut self) {
+        self.i(Instruction::If(BlockType::Empty))
+            .i(Instruction::Unreachable)
+            .i(Instruction::End);
+    }
+
+    /// `loc` as `to` (its shape `from`), widening a float to a tagged number and a value to an optional one.
+    fn coerce(&mut self, loc: &Loc, from: &Shape, to: &Shape) -> Result<Loc, Refused> {
+        if from == to {
+            return Ok(loc.clone());
+        }
+        Ok(match (from, to, loc) {
+            (Shape::Bottom, _, _) | (Shape::Null, Shape::Opt(_), _) => {
+                let fresh = self.fresh(to);
+                if let Loc::O(present, _) = &fresh {
+                    self.i(Instruction::I32Const(0))
+                        .i(Instruction::LocalSet(*present));
+                }
+                fresh
+            }
+            (Shape::Float, Shape::Num, Loc::F(f)) => {
+                let (tag, bits) = (self.local(ValType::I32), self.local(ValType::I64));
+                self.i(Instruction::I32Const(0))
+                    .i(Instruction::LocalSet(tag));
+                self.i(Instruction::LocalGet(*f))
+                    .i(Instruction::I64ReinterpretF64)
+                    .i(Instruction::LocalSet(bits));
+                Loc::N(tag, bits)
+            }
+            (Shape::Opt(x), Shape::Opt(y), Loc::O(present, inner)) => {
+                Loc::O(*present, Box::new(self.coerce(inner, x, y)?))
+            }
+            (x, Shape::Opt(y), _) => {
+                let present = self.local(ValType::I32);
+                self.i(Instruction::I32Const(1))
+                    .i(Instruction::LocalSet(present));
+                Loc::O(present, Box::new(self.coerce(loc, x, y)?))
+            }
+            (Shape::Record(xs), Shape::Record(ys), Loc::R(locs)) => Loc::R(
+                xs.iter()
+                    .zip(ys)
+                    .zip(locs)
+                    .map(|(((name, x), (_, y)), (_, l))| Ok((name.clone(), self.coerce(l, x, y)?)))
+                    .collect::<Result<_, Refused>>()?,
+            ),
+            (Shape::Record(xs) | Shape::View(xs), Shape::View(ys), Loc::R(locs)) => Loc::R(
+                ys.iter()
+                    .map(|(name, y)| {
+                        let k = xs
+                            .iter()
+                            .position(|(n, _)| n == name)
+                            .ok_or_else(|| format!("no field {name}"))?;
+                        Ok((name.clone(), self.coerce(&locs[k].1, &xs[k].1, y)?))
+                    })
+                    .collect::<Result<_, Refused>>()?,
+            ),
+            (Shape::List(_), Shape::List(_), Loc::L(..)) => loc.clone(),
+            _ => return Err(format!("no conversion from {from:?} to {to:?}")),
+        })
+    }
+
+    /// The value inside an optional, trapping when it is null (the engine fails there).
+    fn required<'l>(&mut self, loc: &'l Loc, shape: &'l Shape) -> (&'l Loc, &'l Shape) {
+        match (loc, shape) {
+            (Loc::O(present, inner), Shape::Opt(inner_shape)) => {
+                self.i(Instruction::LocalGet(*present))
+                    .i(Instruction::I32Eqz);
+                self.trap_if();
+                (inner, inner_shape)
+            }
+            other => other,
+        }
+    }
+
+    /// Pushes the number held at `loc` as a float, an int promoted as the engine promotes it.
+    fn float(&mut self, loc: &Loc) -> Result<(), Refused> {
+        match loc {
+            Loc::F(f) => {
+                self.i(Instruction::LocalGet(*f));
+            }
+            Loc::N(t, b) => {
+                self.i(Instruction::LocalGet(*b))
+                    .i(Instruction::F64ConvertI64S)
+                    .i(Instruction::LocalGet(*b))
+                    .i(Instruction::F64ReinterpretI64)
+                    .i(Instruction::LocalGet(*t))
+                    .i(Instruction::Select);
+            }
+            other => return Err(format!("{other:?} is not a number")),
+        }
+        Ok(())
+    }
+
+    /// Pushes the tag and the bits of the number at `loc`.
+    fn tagged(&mut self, loc: &Loc) -> Result<(), Refused> {
+        match loc {
+            Loc::F(f) => {
+                self.i(Instruction::I32Const(0))
+                    .i(Instruction::LocalGet(*f))
+                    .i(Instruction::I64ReinterpretF64);
+            }
+            Loc::N(t, b) => {
+                self.i(Instruction::LocalGet(*t))
+                    .i(Instruction::LocalGet(*b));
+            }
+            other => return Err(format!("{other:?} is not a number")),
+        }
+        Ok(())
+    }
+
+    fn store(&mut self, base: u32, offset: u32, loc: &Loc, shape: &Shape) -> Result<(), Refused> {
+        match (loc, shape) {
+            (_, Shape::Null) => {
+                self.i(Instruction::LocalGet(base))
+                    .i(Instruction::I64Const(0))
+                    .i(Instruction::I64Store(mem(offset, 3)));
+            }
+            (Loc::F(f), _) => {
+                self.i(Instruction::LocalGet(base))
+                    .i(Instruction::I64Const(0))
+                    .i(Instruction::I64Store(mem(offset, 3)));
+                self.i(Instruction::LocalGet(base))
+                    .i(Instruction::LocalGet(*f))
+                    .i(Instruction::F64Store(mem(offset + 8, 3)));
+            }
+            (Loc::N(t, b), _) => {
+                self.i(Instruction::LocalGet(base))
+                    .i(Instruction::LocalGet(*t))
+                    .i(Instruction::I64ExtendI32U)
+                    .i(Instruction::I64Store(mem(offset, 3)));
+                self.i(Instruction::LocalGet(base))
+                    .i(Instruction::LocalGet(*b))
+                    .i(Instruction::I64Store(mem(offset + 8, 3)));
+            }
+            (Loc::B(l), _) => {
+                self.i(Instruction::LocalGet(base))
+                    .i(Instruction::LocalGet(*l))
+                    .i(Instruction::I64ExtendI32U)
+                    .i(Instruction::I64Store(mem(offset, 3)));
+            }
+            (Loc::R(locs), Shape::Record(fields)) => {
+                let mut at = offset;
+                for ((_, l), (_, s)) in locs.iter().zip(fields) {
+                    self.store(base, at, l, s)?;
+                    at += memory(s)?.size();
+                }
+            }
+            (Loc::L(p, n), _) => {
+                self.i(Instruction::LocalGet(base))
+                    .i(Instruction::LocalGet(*p))
+                    .i(Instruction::I32Store(mem(offset, 2)));
+                self.i(Instruction::LocalGet(base))
+                    .i(Instruction::LocalGet(*n))
+                    .i(Instruction::I32Store(mem(offset + 4, 2)));
+            }
+            (Loc::O(present, inner), Shape::Opt(inner_shape)) => {
+                self.i(Instruction::LocalGet(base))
+                    .i(Instruction::LocalGet(*present))
+                    .i(Instruction::I64ExtendI32U)
+                    .i(Instruction::I64Store(mem(offset, 3)));
+                self.store(base, offset + 8, inner, inner_shape)?;
+            }
+            (loc, shape) => return Err(format!("no store of {loc:?} as {shape:?}")),
+        }
+        Ok(())
+    }
+
+    fn load(&mut self, base: u32, offset: u32, shape: &Shape) -> Result<Loc, Refused> {
+        let loc = self.fresh(shape);
+        match (&loc, shape) {
+            (Loc::Unit, _) => {}
+            (Loc::F(f), _) => {
+                self.i(Instruction::LocalGet(base))
+                    .i(Instruction::F64Load(mem(offset + 8, 3)))
+                    .i(Instruction::LocalSet(*f));
+            }
+            (Loc::N(t, b), _) => {
+                self.i(Instruction::LocalGet(base))
+                    .i(Instruction::I64Load(mem(offset, 3)))
+                    .i(Instruction::I32WrapI64)
+                    .i(Instruction::LocalSet(*t));
+                self.i(Instruction::LocalGet(base))
+                    .i(Instruction::I64Load(mem(offset + 8, 3)))
+                    .i(Instruction::LocalSet(*b));
+            }
+            (Loc::B(l), _) => {
+                self.i(Instruction::LocalGet(base))
+                    .i(Instruction::I64Load(mem(offset, 3)))
+                    .i(Instruction::I32WrapI64)
+                    .i(Instruction::LocalSet(*l));
+            }
+            (Loc::R(locs), Shape::Record(fields)) => {
+                let mut at = offset;
+                for ((_, l), (_, s)) in locs.iter().zip(fields) {
+                    let loaded = self.load(base, at, s)?;
+                    self.assign(l, &loaded);
+                    at += memory(s)?.size();
+                }
+            }
+            (Loc::L(p, n), _) => {
+                self.i(Instruction::LocalGet(base))
+                    .i(Instruction::I32Load(mem(offset, 2)))
+                    .i(Instruction::LocalSet(*p));
+                self.i(Instruction::LocalGet(base))
+                    .i(Instruction::I32Load(mem(offset + 4, 2)))
+                    .i(Instruction::LocalSet(*n));
+            }
+            (Loc::O(present, inner), Shape::Opt(inner_shape)) => {
+                self.i(Instruction::LocalGet(base))
+                    .i(Instruction::I64Load(mem(offset, 3)))
+                    .i(Instruction::I32WrapI64)
+                    .i(Instruction::LocalSet(*present));
+                let loaded = self.load(base, offset + 8, inner_shape)?;
+                self.assign(inner, &loaded);
+            }
+            (loc, shape) => return Err(format!("no load of {shape:?} into {loc:?}")),
+        }
+        Ok(loc)
+    }
+
+    /// The address of element `index` (an i32 local) of the list at `ptr`, in a fresh local.
+    fn element_at(&mut self, ptr: u32, index: u32, size: u32) -> u32 {
+        let at = self.local(ValType::I32);
+        self.i(Instruction::LocalGet(ptr))
+            .i(Instruction::LocalGet(index))
+            .i(Instruction::I32Const(size as i32))
+            .i(Instruction::I32Mul)
+            .i(Instruction::I32Add)
+            .i(Instruction::LocalSet(at));
+        at
+    }
+}
+
+struct Gen<'s, 'm> {
+    shapes: &'s Shapes<'m>,
+    types: Types,
+}
+
+impl<'s, 'm> Gen<'s, 'm> {
+    fn module(shapes: &Shapes<'_>, result: &Shape) -> Result<Vec<u8>, Refused> {
+        let mut gen = Gen {
+            shapes,
+            types: Types {
+                section: TypeSection::new(),
+                known: HashMap::new(),
+            },
+        };
+        let mut imports = ImportSection::new();
+        let pow = gen
+            .types
+            .of(vec![ValType::F64, ValType::F64], vec![ValType::F64]);
+        imports.import("kernel", "pow", EntityType::Function(pow));
+        let mut bodies: Vec<(u32, Function)> = helpers(&mut gen.types);
+        for f in 0..shapes.module.functions.len() {
+            bodies.push(gen.function(f)?);
+        }
+        bodies.push(gen.run(result)?);
+        let mut functions = FunctionSection::new();
+        let mut code = CodeSection::new();
+        for (ty, body) in &bodies {
+            functions.function(*ty);
+            code.function(body);
+        }
+        let mut memories = MemorySection::new();
+        memories.memory(MemoryType {
+            minimum: 1,
+            maximum: None,
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        let mut globals = GlobalSection::new();
+        globals.global(
+            GlobalType {
+                val_type: ValType::I32,
+                mutable: true,
+                shared: false,
+            },
+            &ConstExpr::i32_const(0),
+        );
+        let mut exports = ExportSection::new();
+        exports.export("memory", ExportKind::Memory, 0);
+        exports.export("heap", ExportKind::Global, HEAP);
+        exports.export("run", ExportKind::Func, 1 + bodies.len() as u32 - 1);
+        let mut module = Module::new();
+        module
+            .section(&gen.types.section)
+            .section(&imports)
+            .section(&functions)
+            .section(&memories)
+            .section(&globals)
+            .section(&exports)
+            .section(&code);
+        Ok(module.finish())
+    }
+
+    fn signature(&mut self, f: usize) -> (Vec<ValType>, Vec<ValType>) {
+        let params = self.shapes.params[f].iter().flat_map(val_types).collect();
+        let results = val_types(&self.shapes.results[f]);
+        (params, results)
+    }
+
+    fn function(&mut self, f: usize) -> Result<(u32, Function), Refused> {
+        let (params, results) = self.signature(f);
+        let ty = self.types.of(params.clone(), results);
+        let mut body = Body::new(params.len() as u32);
+        let module: &'m StepModule = self.shapes.module;
+        let function = &module.functions[f];
+        if !self.shapes.inferred[f] {
+            body.i(Instruction::Unreachable);
+            return Ok((ty, body.finish()));
+        }
+        let mut next = 0u32;
+        let mut values: HashMap<u32, Loc> = HashMap::new();
+        for ((_, id), shape) in function.params.iter().zip(&self.shapes.params[f]) {
+            let loc = param_loc(shape, &mut next);
+            values.insert(id.0, loc);
+        }
+        let mut code = FnGen {
+            gen: self,
+            f,
+            function,
+            body,
+            values,
+            joins: HashMap::new(),
+            narrowed: HashMap::new(),
+        };
+        code.from(0)?;
+        code.body.i(Instruction::Unreachable);
+        body = code.body;
+        Ok((ty, body.finish()))
+    }
+
+    fn run(&mut self, result: &Shape) -> Result<(u32, Function), Refused> {
+        let ty = self.types.of(vec![ValType::I32], vec![ValType::I32]);
+        let mut body = Body::new(1);
+        body.i(Instruction::LocalGet(0))
+            .i(Instruction::GlobalSet(HEAP));
+        body.i(Instruction::Call(STEPS));
+        let answer = body.fresh(result);
+        body.pop_into(&answer);
+        let at = body.local(ValType::I32);
+        body.i(Instruction::I32Const(memory(result)?.size() as i32))
+            .i(Instruction::Call(ALLOC))
+            .i(Instruction::LocalSet(at));
+        body.store(at, 0, &answer, result)?;
+        body.i(Instruction::I32Const(ANSWER as i32))
+            .i(Instruction::LocalGet(at))
+            .i(Instruction::I32Store(mem(0, 2)));
+        body.i(Instruction::I32Const(0));
+        Ok((ty, body.finish()))
+    }
+}
+
+fn param_loc(shape: &Shape, next: &mut u32) -> Loc {
+    let mut take = || {
+        *next += 1;
+        *next - 1
+    };
+    match shape {
+        Shape::Bottom | Shape::Null | Shape::Text(_) => Loc::Unit,
+        Shape::Float => Loc::F(take()),
+        Shape::Num => {
+            let tag = take();
+            Loc::N(tag, take())
+        }
+        Shape::Bool => Loc::B(take()),
+        Shape::Record(fields) | Shape::View(fields) => Loc::R(
+            fields
+                .iter()
+                .map(|(n, s)| (n.clone(), param_loc(s, next)))
+                .collect(),
+        ),
+        Shape::List(_) => {
+            let ptr = take();
+            Loc::L(ptr, take())
+        }
+        Shape::Opt(inner) => {
+            let present = take();
+            Loc::O(present, Box::new(param_loc(inner, next)))
+        }
+    }
+}
+
+struct FnGen<'g, 's, 'm> {
+    gen: &'g mut Gen<'s, 'm>,
+    f: usize,
+    function: &'m StepFunction,
+    body: Body,
+    values: HashMap<u32, Loc>,
+    joins: HashMap<usize, Vec<Loc>>,
+    narrowed: HashMap<u32, (Shape, Loc)>,
+}
+
+impl FnGen<'_, '_, '_> {
+    fn shape(&self, id: ValueId) -> Result<Shape, Refused> {
+        if let Some((shape, _)) = self.narrowed.get(&id.0) {
+            return Ok(shape.clone());
+        }
+        value(&self.gen.shapes.values[self.f], id)
+    }
+
+    fn loc(&self, id: ValueId) -> Result<Loc, Refused> {
+        if let Some((_, loc)) = self.narrowed.get(&id.0) {
+            return Ok(loc.clone());
+        }
+        self.values
+            .get(&id.0)
+            .cloned()
+            .ok_or_else(|| format!("%{} is not held", id.0))
+    }
+
+    fn from(&mut self, block: usize) -> Result<Option<usize>, Refused> {
+        let mut proved = HashMap::new();
+        for (id, shape) in &self.gen.shapes.narrows[self.f][block] {
+            let Loc::O(_, inner) = self
+                .values
+                .get(id)
+                .cloned()
+                .ok_or_else(|| format!("%{id} is not held"))?
+            else {
+                return Err(format!(
+                    "%{id} is proved present but is not held as optional"
+                ));
+            };
+            proved.insert(*id, (shape.clone(), *inner));
+        }
+        let outer = std::mem::replace(&mut self.narrowed, proved);
+        let answer = self.region(block);
+        self.narrowed = outer;
+        answer
+    }
+
+    /// Emits from `block` on; answers the block control continues at after its region, or `None` once it returned.
+    fn region(&mut self, block: usize) -> Result<Option<usize>, Refused> {
+        let function = self.function;
+        let current = &function.blocks[block];
+        if let Some(locs) = self.joins.get(&block).cloned() {
+            for ((id, _), loc) in current.params.iter().zip(locs) {
+                self.values.insert(id.0, loc);
+            }
+        }
+        for inst in &current.insts {
+            let loc = self.inst(inst.result, &inst.op)?;
+            self.values.insert(inst.result.0, loc);
+        }
+        match &current.terminator {
+            Terminator::Return { value: arg } => {
+                let (loc, from) = (self.loc(arg.value)?, self.shape(arg.value)?);
+                let to = self.gen.shapes.results[self.f].clone();
+                let answer = self.body.coerce(&loc, &from, &to)?;
+                self.body.push(&answer);
+                self.body.i(Instruction::Return);
+                Ok(None)
+            }
+            Terminator::Jump { to, args } => {
+                let to = to.0 as usize;
+                let targets: Vec<Shape> = function.blocks[to]
+                    .params
+                    .iter()
+                    .map(|(id, _)| self.shape(*id))
+                    .collect::<Result<_, _>>()?;
+                if !self.joins.contains_key(&to) {
+                    let fresh = targets.iter().map(|s| self.body.fresh(s)).collect();
+                    self.joins.insert(to, fresh);
+                }
+                let dests = self.joins[&to].clone();
+                for ((arg, target), dest) in args.iter().zip(&targets).zip(&dests) {
+                    let (loc, from) = (self.loc(arg.value)?, self.shape(arg.value)?);
+                    let moved = self.body.coerce(&loc, &from, target)?;
+                    self.body.assign(dest, &moved);
+                }
+                Ok(Some(to))
+            }
+            Terminator::Branch {
+                condition,
+                then,
+                otherwise,
+            } => {
+                let Loc::B(cond) = self.loc(*condition)? else {
+                    return Err("a branch on a value that is not a boolean".to_string());
+                };
+                self.body
+                    .i(Instruction::LocalGet(cond))
+                    .i(Instruction::If(BlockType::Empty));
+                let first = self.from(then.0 as usize)?;
+                self.body.i(Instruction::Else);
+                let second = self.from(otherwise.0 as usize)?;
+                self.body.i(Instruction::End);
+                match (first, second) {
+                    (Some(a), Some(b)) if a != b => {
+                        Err("a branch whose arms meet in two places".to_string())
+                    }
+                    (Some(join), _) | (None, Some(join)) => self.from(join),
+                    (None, None) => Ok(None),
+                }
+            }
+        }
+    }
+
+    fn number(&mut self, id: ValueId) -> Result<Loc, Refused> {
+        let (loc, shape) = (self.loc(id)?, self.shape(id)?);
+        let (inner, _) = self.body.required(&loc, &shape);
+        Ok(inner.clone())
+    }
+
+    fn record(&mut self, id: ValueId) -> Result<(Loc, Shape), Refused> {
+        let (loc, shape) = (self.loc(id)?, self.shape(id)?);
+        let (inner, inner_shape) = self.body.required(&loc, &shape);
+        Ok((inner.clone(), inner_shape.clone()))
+    }
+
+    fn field_float(&mut self, record: &(Loc, Shape), name: &str) -> Result<u32, Refused> {
+        let (Loc::R(locs), Shape::Record(shapes) | Shape::View(shapes)) = record else {
+            return Err(format!("{name} of a value that is not a record"));
+        };
+        let at = shapes
+            .iter()
+            .position(|(n, _)| n == name)
+            .ok_or_else(|| format!("no field {name}"))?;
+        let (loc, shape) = (&locs[at].1, &shapes[at].1);
+        let (inner, _) = self.body.required(loc, shape);
+        let inner = inner.clone();
+        let out = self.body.local(ValType::F64);
+        self.body.float(&inner)?;
+        self.body.i(Instruction::LocalSet(out));
+        Ok(out)
+    }
+
+    fn set_float(&mut self) -> u32 {
+        let out = self.body.local(ValType::F64);
+        self.body.i(Instruction::LocalSet(out));
+        out
+    }
+
+    fn inst(&mut self, result: ValueId, op: &Op) -> Result<Loc, Refused> {
+        let shape = self.shape(result)?;
+        Ok(match op {
+            Op::Null | Op::Text { .. } => Loc::Unit,
+            Op::Bool { value } => {
+                let l = self.body.local(ValType::I32);
+                self.body
+                    .i(Instruction::I32Const(i32::from(*value)))
+                    .i(Instruction::LocalSet(l));
+                Loc::B(l)
+            }
+            Op::Number { value } => {
+                let l = self.body.local(ValType::F64);
+                self.body
+                    .i(Instruction::F64Const(*value))
+                    .i(Instruction::LocalSet(l));
+                Loc::F(l)
+            }
+            Op::Read { .. } => {
+                let at = self.gen.shapes.reads[&(self.f, result.0)];
+                let offset = INPUTS
+                    + self.gen.shapes.inputs[..at]
+                        .iter()
+                        .map(|input| input.machine.size())
+                        .sum::<u32>();
+                let zero = self.body.local(ValType::I32);
+                self.body.load(zero, offset, &shape)?
+            }
+            Op::Path { base, steps } => {
+                let (mut loc, mut at) = (self.loc(*base)?, self.shape(*base)?);
+                for step in steps {
+                    let PathStep::Key { key } = step else {
+                        return Err("a path step".to_string());
+                    };
+                    let next_shape = match &at {
+                        Shape::Null => Shape::Null,
+                        Shape::Record(_) | Shape::View(_) => {
+                            field(&at, key).cloned().unwrap_or(Shape::Null)
+                        }
+                        _ => optional(field(&at, key).cloned().unwrap_or(Shape::Null)),
+                    };
+                    loc = match (&loc, &at) {
+                        (Loc::R(locs), Shape::Record(shapes) | Shape::View(shapes)) => {
+                            match shapes.iter().position(|(n, _)| n == key) {
+                                Some(k) => locs[k].1.clone(),
+                                None => Loc::Unit,
+                            }
+                        }
+                        (Loc::O(present, inner), Shape::Opt(inner_shape)) => {
+                            let (Loc::R(locs), Shape::Record(shapes) | Shape::View(shapes)) =
+                                (&**inner, &**inner_shape)
+                            else {
+                                return Err(
+                                    "a path into an optional that is not a record".to_string()
+                                );
+                            };
+                            match shapes.iter().position(|(n, _)| n == key) {
+                                None => Loc::Unit,
+                                Some(k) => match (&locs[k].1, &shapes[k].1) {
+                                    (Loc::O(field_present, field_inner), Shape::Opt(_)) => {
+                                        let both = self.body.local(ValType::I32);
+                                        self.body
+                                            .i(Instruction::LocalGet(*present))
+                                            .i(Instruction::LocalGet(*field_present))
+                                            .i(Instruction::I32And)
+                                            .i(Instruction::LocalSet(both));
+                                        Loc::O(both, field_inner.clone())
+                                    }
+                                    (Loc::Unit, _) => Loc::Unit,
+                                    (field_loc, _) => Loc::O(*present, Box::new(field_loc.clone())),
+                                },
+                            }
+                        }
+                        (Loc::Unit, Shape::Null) => Loc::Unit,
+                        _ => return Err("a path into a value that is not a record".to_string()),
+                    };
+                    at = next_shape;
+                }
+                loc
+            }
+            Op::Box { value } => self.loc(*value)?,
+            Op::Truth { value } => {
+                let (loc, from) = (self.loc(*value)?, self.shape(*value)?);
+                let (inner, inner_shape) = self.body.required(&loc, &from);
+                match (inner, inner_shape) {
+                    (Loc::B(l), Shape::Bool) => Loc::B(*l),
+                    _ => {
+                        self.body.i(Instruction::Unreachable);
+                        let l = self.body.local(ValType::I32);
+                        Loc::B(l)
+                    }
+                }
+            }
+            Op::IsNull { value } => {
+                let l = self.body.local(ValType::I32);
+                match (self.loc(*value)?, self.shape(*value)?) {
+                    (_, Shape::Null) => {
+                        self.body.i(Instruction::I32Const(1));
+                    }
+                    (Loc::O(present, _), _) => {
+                        self.body
+                            .i(Instruction::LocalGet(present))
+                            .i(Instruction::I32Eqz);
+                    }
+                    _ => {
+                        self.body.i(Instruction::I32Const(0));
+                    }
+                }
+                self.body.i(Instruction::LocalSet(l));
+                Loc::B(l)
+            }
+            Op::Call { operator, args } => self.call(operator, args, &shape)?,
+            Op::SiteCall { operator, operands } => self.site(operator, operands, &shape)?,
+            Op::List { items } => {
+                let Shape::List(of) = &shape else {
+                    return Err("a list literal".to_string());
+                };
+                let size = memory(of)?.size();
+                let ptr = self.body.local(ValType::I32);
+                let len = self.body.local(ValType::I32);
+                self.body
+                    .i(Instruction::I32Const((size * items.len() as u32) as i32))
+                    .i(Instruction::Call(ALLOC))
+                    .i(Instruction::LocalSet(ptr))
+                    .i(Instruction::I32Const(items.len() as i32))
+                    .i(Instruction::LocalSet(len));
+                for (k, item) in items.iter().enumerate() {
+                    let (loc, from) = (self.loc(item.value)?, self.shape(item.value)?);
+                    let moved = self.body.coerce(&loc, &from, of)?;
+                    self.body.store(ptr, size * k as u32, &moved, of)?;
+                }
+                Loc::L(ptr, len)
+            }
+            Op::Record { fields } => Loc::R(by_name(
+                fields
+                    .iter()
+                    .map(|(name, arg)| Ok((name.clone(), self.loc(arg.value)?)))
+                    .collect::<Result<_, Refused>>()?,
+            )),
+            Op::Effect { .. } | Op::HostEffect { .. } | Op::Closure { .. } => {
+                return Err("an effect or a function value".to_string())
+            }
+        })
+    }
+
+    fn call(&mut self, operator: &str, args: &[Arg], shape: &Shape) -> Result<Loc, Refused> {
+        match operator {
+            "+" | "*" | "-" => {
+                let numbers = args
+                    .iter()
+                    .map(|arg| self.number(arg.value))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let (float_op, helper) = match operator {
+                    "+" => (Instruction::F64Add, NUM_ADD),
+                    "*" => (Instruction::F64Mul, NUM_MUL),
+                    _ => (Instruction::F64Sub, NUM_SUB),
+                };
+                if operator == "-" && numbers.len() == 1 {
+                    return Ok(match &numbers[0] {
+                        Loc::F(f) => {
+                            self.body
+                                .i(Instruction::LocalGet(*f))
+                                .i(Instruction::F64Neg);
+                            Loc::F(self.set_float())
+                        }
+                        n => {
+                            self.body.tagged(n)?;
+                            self.body.i(Instruction::Call(NUM_NEG));
+                            let out = self.body.fresh(&Shape::Num);
+                            self.body.pop_into(&out);
+                            out
+                        }
+                    });
+                }
+                let (mut acc, rest) = if operator == "-" {
+                    (numbers[0].clone(), &numbers[1..])
+                } else {
+                    let (tag, bits) =
+                        (self.body.local(ValType::I32), self.body.local(ValType::I64));
+                    let start = i64::from(operator == "*");
+                    self.body
+                        .i(Instruction::I32Const(1))
+                        .i(Instruction::LocalSet(tag));
+                    self.body
+                        .i(Instruction::I64Const(start))
+                        .i(Instruction::LocalSet(bits));
+                    (Loc::N(tag, bits), &numbers[..])
+                };
+                for operand in rest {
+                    acc = match (&acc, operand) {
+                        (Loc::N(..), Loc::N(..)) => {
+                            self.body.tagged(&acc)?;
+                            self.body.tagged(operand)?;
+                            self.body.i(Instruction::Call(helper));
+                            let out = self.body.fresh(&Shape::Num);
+                            self.body.pop_into(&out);
+                            out
+                        }
+                        _ => {
+                            self.body.float(&acc)?;
+                            self.body.float(operand)?;
+                            self.body.i(float_op.clone());
+                            Loc::F(self.set_float())
+                        }
+                    };
+                }
+                self.body.coerce(
+                    &acc,
+                    &if matches!(acc, Loc::F(_)) {
+                        Shape::Float
+                    } else {
+                        Shape::Num
+                    },
+                    shape,
+                )
+            }
+            "/" => {
+                let (a, b) = (self.number(args[0].value)?, self.number(args[1].value)?);
+                self.body.float(&a)?;
+                let numerator = self.set_float();
+                self.body.float(&b)?;
+                let denominator = self.set_float();
+                let present = self.body.local(ValType::I32);
+                self.body
+                    .i(Instruction::LocalGet(denominator))
+                    .i(Instruction::F64Const(0.0))
+                    .i(Instruction::F64Ne)
+                    .i(Instruction::LocalSet(present));
+                self.body
+                    .i(Instruction::LocalGet(numerator))
+                    .i(Instruction::LocalGet(denominator))
+                    .i(Instruction::F64Div);
+                Ok(Loc::O(present, Box::new(Loc::F(self.set_float()))))
+            }
+            ">=" | ">" | "<=" | "<" => {
+                let (a, b) = (self.number(args[0].value)?, self.number(args[1].value)?);
+                let out = self.body.local(ValType::I32);
+                match (&a, &b) {
+                    (Loc::F(x), Loc::F(y)) => {
+                        self.body
+                            .i(Instruction::LocalGet(*x))
+                            .i(Instruction::LocalGet(*x))
+                            .i(Instruction::F64Ne)
+                            .i(Instruction::LocalGet(*y))
+                            .i(Instruction::LocalGet(*y))
+                            .i(Instruction::F64Ne)
+                            .i(Instruction::I32Or);
+                        self.body.trap_if();
+                        self.body
+                            .i(Instruction::LocalGet(*x))
+                            .i(Instruction::LocalGet(*y))
+                            .i(match operator {
+                                ">=" => Instruction::F64Ge,
+                                ">" => Instruction::F64Gt,
+                                "<=" => Instruction::F64Le,
+                                _ => Instruction::F64Lt,
+                            });
+                    }
+                    _ => {
+                        self.body.tagged(&a)?;
+                        self.body.tagged(&b)?;
+                        self.body
+                            .i(Instruction::Call(NUM_CMP))
+                            .i(Instruction::I32Const(0))
+                            .i(match operator {
+                                ">=" => Instruction::I32GeS,
+                                ">" => Instruction::I32GtS,
+                                "<=" => Instruction::I32LeS,
+                                _ => Instruction::I32LtS,
+                            });
+                    }
+                }
+                self.body.i(Instruction::LocalSet(out));
+                Ok(Loc::B(out))
+            }
+            "math/max" | "math/min" => {
+                let present = self.body.local(ValType::I32);
+                let best = self.body.local(ValType::F64);
+                self.body
+                    .i(Instruction::I32Const(0))
+                    .i(Instruction::LocalSet(present));
+                for arg in args {
+                    let Loc::F(x) = self.number(arg.value)? else {
+                        return Err("math/max of a tagged number".to_string());
+                    };
+                    self.body
+                        .i(Instruction::LocalGet(x))
+                        .i(Instruction::LocalGet(x))
+                        .i(Instruction::F64Eq);
+                    self.body.i(Instruction::If(BlockType::Empty));
+                    self.body
+                        .i(Instruction::LocalGet(present))
+                        .i(Instruction::I32Eqz)
+                        .i(Instruction::LocalGet(x))
+                        .i(Instruction::LocalGet(best))
+                        .i(if operator == "math/max" {
+                            Instruction::F64Gt
+                        } else {
+                            Instruction::F64Lt
+                        })
+                        .i(Instruction::I32Or);
+                    self.body
+                        .i(Instruction::If(BlockType::Empty))
+                        .i(Instruction::LocalGet(x))
+                        .i(Instruction::LocalSet(best))
+                        .i(Instruction::I32Const(1))
+                        .i(Instruction::LocalSet(present))
+                        .i(Instruction::End);
+                    self.body.i(Instruction::End);
+                }
+                let finite = self.body.local(ValType::I32);
+                self.body
+                    .i(Instruction::LocalGet(present))
+                    .i(Instruction::LocalGet(best))
+                    .i(Instruction::F64Abs)
+                    .i(Instruction::F64Const(f64::INFINITY))
+                    .i(Instruction::F64Ne)
+                    .i(Instruction::I32And)
+                    .i(Instruction::LocalSet(finite));
+                Ok(Loc::O(finite, Box::new(Loc::F(best))))
+            }
+            "math/sqrt" | "math/pow" => {
+                for arg in args {
+                    let n = self.number(arg.value)?;
+                    self.body.float(&n)?;
+                }
+                self.body.i(if operator == "math/sqrt" {
+                    Instruction::F64Sqrt
+                } else {
+                    Instruction::Call(POW)
+                });
+                let out = self.set_float();
+                let present = self.body.local(ValType::I32);
+                self.body
+                    .i(Instruction::LocalGet(out))
+                    .i(Instruction::LocalGet(out))
+                    .i(Instruction::F64Eq)
+                    .i(Instruction::LocalSet(present));
+                Ok(Loc::O(present, Box::new(Loc::F(out))))
+            }
+            "math/clamp" => {
+                let ns = args
+                    .iter()
+                    .map(|arg| self.number(arg.value))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if ns.iter().any(|n| matches!(n, Loc::F(_))) {
+                    self.body.float(&ns[0])?;
+                    self.body.float(&ns[1])?;
+                    self.body.i(Instruction::Call(FLOAT_MAX));
+                    self.body.float(&ns[2])?;
+                    self.body.i(Instruction::Call(FLOAT_MIN));
+                    let out = self.set_float();
+                    self.body.coerce(&Loc::F(out), &Shape::Float, shape)
+                } else {
+                    for n in &ns {
+                        self.body.tagged(n)?;
+                    }
+                    self.body.i(Instruction::Call(NUM_CLAMP));
+                    let out = self.body.fresh(&Shape::Num);
+                    self.body.pop_into(&out);
+                    Ok(out)
+                }
+            }
+            "vec/add" | "vec/sub" | "vec/scale" => {
+                let a = self.record(args[0].value)?;
+                let (ax, ay) = (self.field_float(&a, "x")?, self.field_float(&a, "y")?);
+                let (bx, by) = if operator == "vec/scale" {
+                    let k = self.number(args[1].value)?;
+                    self.body.float(&k)?;
+                    let k = self.set_float();
+                    (k, k)
+                } else {
+                    let b = self.record(args[1].value)?;
+                    (self.field_float(&b, "x")?, self.field_float(&b, "y")?)
+                };
+                let op = match operator {
+                    "vec/add" => Instruction::F64Add,
+                    "vec/sub" => Instruction::F64Sub,
+                    _ => Instruction::F64Mul,
+                };
+                self.body
+                    .i(Instruction::LocalGet(ax))
+                    .i(Instruction::LocalGet(bx))
+                    .i(op.clone());
+                let x = self.set_float();
+                self.body
+                    .i(Instruction::LocalGet(ay))
+                    .i(Instruction::LocalGet(by))
+                    .i(op);
+                let y = self.set_float();
+                Ok(Loc::R(vec![
+                    ("x".to_string(), Loc::F(x)),
+                    ("y".to_string(), Loc::F(y)),
+                ]))
+            }
+            "vec/length" | "vec/length-sq" => {
+                let a = self.record(args[0].value)?;
+                let (x, y) = (self.field_float(&a, "x")?, self.field_float(&a, "y")?);
+                self.body
+                    .i(Instruction::LocalGet(x))
+                    .i(Instruction::LocalGet(x))
+                    .i(Instruction::F64Mul)
+                    .i(Instruction::LocalGet(y))
+                    .i(Instruction::LocalGet(y))
+                    .i(Instruction::F64Mul)
+                    .i(Instruction::F64Add)
+                    .i(Instruction::F64Const(0.0))
+                    .i(Instruction::F64Const(0.0))
+                    .i(Instruction::F64Mul)
+                    .i(Instruction::F64Add);
+                if operator == "vec/length" {
+                    self.body.i(Instruction::F64Sqrt);
+                }
+                Ok(Loc::F(self.set_float()))
+            }
+            "geo/circle-overlap" => {
+                let a = self.record(args[0].value)?;
+                let (ax, ay, ar) = (
+                    self.field_float(&a, "x")?,
+                    self.field_float(&a, "y")?,
+                    self.field_float(&a, "r")?,
+                );
+                let b = self.record(args[1].value)?;
+                let (bx, by, br) = (
+                    self.field_float(&b, "x")?,
+                    self.field_float(&b, "y")?,
+                    self.field_float(&b, "r")?,
+                );
+                self.body
+                    .i(Instruction::LocalGet(ax))
+                    .i(Instruction::LocalGet(bx))
+                    .i(Instruction::F64Sub);
+                let dx = self.set_float();
+                self.body
+                    .i(Instruction::LocalGet(ay))
+                    .i(Instruction::LocalGet(by))
+                    .i(Instruction::F64Sub);
+                let dy = self.set_float();
+                let out = self.body.local(ValType::I32);
+                self.body
+                    .i(Instruction::LocalGet(dx))
+                    .i(Instruction::LocalGet(dx))
+                    .i(Instruction::F64Mul)
+                    .i(Instruction::LocalGet(dy))
+                    .i(Instruction::LocalGet(dy))
+                    .i(Instruction::F64Mul)
+                    .i(Instruction::F64Add)
+                    .i(Instruction::F64Sqrt)
+                    .i(Instruction::LocalGet(ar))
+                    .i(Instruction::LocalGet(br))
+                    .i(Instruction::F64Add)
+                    .i(Instruction::F64Le)
+                    .i(Instruction::LocalSet(out));
+                Ok(Loc::B(out))
+            }
+            "geo/point-in-rect" => {
+                let p = self.record(args[0].value)?;
+                let (px, py) = (self.field_float(&p, "x")?, self.field_float(&p, "y")?);
+                let r = self.record(args[1].value)?;
+                let (rx, ry) = (self.field_float(&r, "x")?, self.field_float(&r, "y")?);
+                let (rw, rh) = (self.field_float(&r, "w")?, self.field_float(&r, "h")?);
+                let out = self.body.local(ValType::I32);
+                self.body
+                    .i(Instruction::LocalGet(px))
+                    .i(Instruction::LocalGet(rx))
+                    .i(Instruction::F64Ge)
+                    .i(Instruction::LocalGet(px))
+                    .i(Instruction::LocalGet(rx))
+                    .i(Instruction::LocalGet(rw))
+                    .i(Instruction::F64Add)
+                    .i(Instruction::F64Le)
+                    .i(Instruction::I32And)
+                    .i(Instruction::LocalGet(py))
+                    .i(Instruction::LocalGet(ry))
+                    .i(Instruction::F64Ge)
+                    .i(Instruction::I32And)
+                    .i(Instruction::LocalGet(py))
+                    .i(Instruction::LocalGet(ry))
+                    .i(Instruction::LocalGet(rh))
+                    .i(Instruction::F64Add)
+                    .i(Instruction::F64Le)
+                    .i(Instruction::I32And)
+                    .i(Instruction::LocalSet(out));
+                Ok(Loc::B(out))
+            }
+            "array/nth" => {
+                let (list, list_shape) = self.record(args[0].value)?;
+                let (Loc::L(ptr, len), Shape::List(of)) = (&list, &list_shape) else {
+                    return Err("nth of a value that is not a list".to_string());
+                };
+                let index = self.number(args[1].value)?;
+                self.body.tagged(&index)?;
+                self.body.i(Instruction::Call(WHOLE_INDEX));
+                let at = self.body.local(ValType::I32);
+                self.body.i(Instruction::LocalSet(at));
+                let present = self.body.local(ValType::I32);
+                self.body
+                    .i(Instruction::LocalGet(at))
+                    .i(Instruction::LocalGet(*len))
+                    .i(Instruction::I32LtU)
+                    .i(Instruction::LocalSet(present));
+                let element = self.body.fresh(of);
+                self.body
+                    .i(Instruction::LocalGet(present))
+                    .i(Instruction::If(BlockType::Empty));
+                let size = memory(of)?.size();
+                let address = self.body.element_at(*ptr, at, size);
+                let loaded = self.body.load(address, 0, of)?;
+                self.body.assign(&element, &loaded);
+                self.body.i(Instruction::End);
+                Ok(Loc::O(present, Box::new(element)))
+            }
+            "array/range" => {
+                let (start, end) = (self.number(args[0].value)?, self.number(args[1].value)?);
+                self.body.float(&start)?;
+                let current = self.set_float();
+                self.body.float(&end)?;
+                let end = self.set_float();
+                let (ptr, len, slot) = (
+                    self.body.local(ValType::I32),
+                    self.body.local(ValType::I32),
+                    self.body.local(ValType::I32),
+                );
+                self.body
+                    .i(Instruction::GlobalGet(HEAP))
+                    .i(Instruction::LocalSet(ptr))
+                    .i(Instruction::I32Const(0))
+                    .i(Instruction::LocalSet(len))
+                    .i(Instruction::Block(BlockType::Empty))
+                    .i(Instruction::Loop(BlockType::Empty))
+                    .i(Instruction::LocalGet(current))
+                    .i(Instruction::LocalGet(end))
+                    .i(Instruction::F64Lt)
+                    .i(Instruction::I32Eqz)
+                    .i(Instruction::BrIf(1))
+                    .i(Instruction::I32Const(16))
+                    .i(Instruction::Call(ALLOC))
+                    .i(Instruction::LocalSet(slot));
+                self.body.store(slot, 0, &Loc::F(current), &Shape::Float)?;
+                self.body
+                    .i(Instruction::LocalGet(len))
+                    .i(Instruction::I32Const(1))
+                    .i(Instruction::I32Add)
+                    .i(Instruction::LocalSet(len))
+                    .i(Instruction::LocalGet(current))
+                    .i(Instruction::F64Const(1.0))
+                    .i(Instruction::F64Add)
+                    .i(Instruction::LocalSet(current))
+                    .i(Instruction::Br(0))
+                    .i(Instruction::End)
+                    .i(Instruction::End);
+                Ok(Loc::L(ptr, len))
+            }
+            _ => Err(format!("no compiled form: {operator}")),
+        }
+    }
+
+    /// Calls step function `callee` on `args` (each with its shape), then the captures; answers its result.
+    fn invoke(
+        &mut self,
+        callee: usize,
+        args: Vec<(Loc, Shape)>,
+        captures: &[Arg],
+    ) -> Result<Loc, Refused> {
+        let params = self.gen.shapes.params[callee].clone();
+        let reclaim = !holds_list(&self.gen.shapes.results[callee]);
+        let mark = self.body.local(ValType::I32);
+        if reclaim {
+            self.body
+                .i(Instruction::GlobalGet(HEAP))
+                .i(Instruction::LocalSet(mark));
+        }
+        let mut all = args;
+        for capture in captures {
+            all.push((self.loc(capture.value)?, self.shape(capture.value)?));
+        }
+        for ((loc, from), to) in all.iter().zip(&params) {
+            let moved = self.body.coerce(loc, from, to)?;
+            self.body.push(&moved);
+        }
+        self.body.i(Instruction::Call(STEPS + callee as u32));
+        let answer = self.body.fresh(&self.gen.shapes.results[callee].clone());
+        self.body.pop_into(&answer);
+        if reclaim {
+            self.body
+                .i(Instruction::LocalGet(mark))
+                .i(Instruction::GlobalSet(HEAP));
+        }
+        Ok(answer)
+    }
+
+    fn site(
+        &mut self,
+        operator: &str,
+        operands: &[SiteOperand],
+        shape: &Shape,
+    ) -> Result<Loc, Refused> {
+        let value = |k: usize| match &operands[k] {
+            SiteOperand::Value { arg, .. } => Ok(arg.value),
+            SiteOperand::Callable { .. } => Err(format!("{operator}: operand {k} is a function")),
+        };
+        let callable = |k: usize| match &operands[k] {
+            SiteOperand::Callable { function, captures } => {
+                Ok((*function as usize, captures.clone()))
+            }
+            SiteOperand::Value { .. } => Err(format!("{operator}: operand {k} is not a function")),
+        };
+        match operator {
+            "array/map" | "array/pmap" => {
+                let (list, list_shape) = self.record(value(0)?)?;
+                let (Loc::L(ptr, len), Shape::List(of)) = (&list, &list_shape) else {
+                    return Err("map of a value that is not a list".to_string());
+                };
+                let (callee, captures) = callable(1)?;
+                let Shape::List(out_of) = shape else {
+                    return Err("map answers a list".to_string());
+                };
+                let (in_size, out_size) = (memory(of)?.size(), memory(out_of)?.size());
+                let own = self.gen.shapes.module.functions[callee].params.len() - captures.len();
+                let (out, index) = (self.body.local(ValType::I32), self.body.local(ValType::I32));
+                self.body
+                    .i(Instruction::LocalGet(*len))
+                    .i(Instruction::I32Const(out_size as i32))
+                    .i(Instruction::I32Mul)
+                    .i(Instruction::Call(ALLOC))
+                    .i(Instruction::LocalSet(out))
+                    .i(Instruction::I32Const(0))
+                    .i(Instruction::LocalSet(index))
+                    .i(Instruction::Block(BlockType::Empty))
+                    .i(Instruction::Loop(BlockType::Empty))
+                    .i(Instruction::LocalGet(index))
+                    .i(Instruction::LocalGet(*len))
+                    .i(Instruction::I32GeU)
+                    .i(Instruction::BrIf(1));
+                let from = self.body.element_at(*ptr, index, in_size);
+                let item = self.body.load(from, 0, of)?;
+                let mut args = vec![(item, (**of).clone())];
+                if own == 2 {
+                    let (tag, bits) =
+                        (self.body.local(ValType::I32), self.body.local(ValType::I64));
+                    self.body
+                        .i(Instruction::I32Const(1))
+                        .i(Instruction::LocalSet(tag));
+                    self.body
+                        .i(Instruction::LocalGet(index))
+                        .i(Instruction::I64ExtendI32U)
+                        .i(Instruction::LocalSet(bits));
+                    args.push((Loc::N(tag, bits), Shape::Num));
+                }
+                let answer = self.invoke(callee, args, &captures)?;
+                let answer =
+                    self.body
+                        .coerce(&answer, &self.gen.shapes.results[callee].clone(), out_of)?;
+                let to = self.body.element_at(out, index, out_size);
+                self.body.store(to, 0, &answer, out_of)?;
+                self.body
+                    .i(Instruction::LocalGet(index))
+                    .i(Instruction::I32Const(1))
+                    .i(Instruction::I32Add)
+                    .i(Instruction::LocalSet(index))
+                    .i(Instruction::Br(0))
+                    .i(Instruction::End)
+                    .i(Instruction::End);
+                Ok(Loc::L(out, *len))
+            }
+            "array/reduce" | "array/preduce" => {
+                let (list, list_shape) = self.record(value(0)?)?;
+                let (Loc::L(ptr, len), Shape::List(of)) = (&list, &list_shape) else {
+                    return Err("a fold of a value that is not a list".to_string());
+                };
+                let (callee, captures) = callable(2)?;
+                let result = self.gen.shapes.results[callee].clone();
+                let size = memory(of)?.size();
+                let (init, init_shape) = (self.loc(value(1)?)?, self.shape(value(1)?)?);
+                let acc = self.body.fresh(shape);
+                let start = self.body.coerce(&init, &init_shape, shape)?;
+                self.body.assign(&acc, &start);
+                let index = self.body.local(ValType::I32);
+                if operator == "array/reduce" {
+                    self.body
+                        .i(Instruction::I32Const(0))
+                        .i(Instruction::LocalSet(index))
+                        .i(Instruction::Block(BlockType::Empty))
+                        .i(Instruction::Loop(BlockType::Empty))
+                        .i(Instruction::LocalGet(index))
+                        .i(Instruction::LocalGet(*len))
+                        .i(Instruction::I32GeU)
+                        .i(Instruction::BrIf(1));
+                    let from = self.body.element_at(*ptr, index, size);
+                    let item = self.body.load(from, 0, of)?;
+                    let answer = self.invoke(
+                        callee,
+                        vec![(acc.clone(), shape.clone()), (item, (**of).clone())],
+                        &captures,
+                    )?;
+                    let next = self.body.coerce(&answer, &result, shape)?;
+                    self.body.assign(&acc, &next);
+                    self.body
+                        .i(Instruction::LocalGet(index))
+                        .i(Instruction::I32Const(1))
+                        .i(Instruction::I32Add)
+                        .i(Instruction::LocalSet(index))
+                        .i(Instruction::Br(0))
+                        .i(Instruction::End)
+                        .i(Instruction::End);
+                    return Ok(acc);
+                }
+                let (chunk_end, chunk) = (self.body.local(ValType::I32), self.body.fresh(shape));
+                self.body
+                    .i(Instruction::I32Const(0))
+                    .i(Instruction::LocalSet(index))
+                    .i(Instruction::Block(BlockType::Empty))
+                    .i(Instruction::Loop(BlockType::Empty))
+                    .i(Instruction::LocalGet(index))
+                    .i(Instruction::LocalGet(*len))
+                    .i(Instruction::I32GeU)
+                    .i(Instruction::BrIf(1))
+                    .i(Instruction::LocalGet(index))
+                    .i(Instruction::I32Const(1024))
+                    .i(Instruction::I32Add)
+                    .i(Instruction::LocalTee(chunk_end))
+                    .i(Instruction::LocalGet(*len))
+                    .i(Instruction::LocalGet(chunk_end))
+                    .i(Instruction::LocalGet(*len))
+                    .i(Instruction::I32LtU)
+                    .i(Instruction::Select)
+                    .i(Instruction::LocalSet(chunk_end));
+                let from = self.body.element_at(*ptr, index, size);
+                let first = self.body.load(from, 0, of)?;
+                let first = self.body.coerce(&first, of, shape)?;
+                self.body.assign(&chunk, &first);
+                self.body
+                    .i(Instruction::LocalGet(index))
+                    .i(Instruction::I32Const(1))
+                    .i(Instruction::I32Add)
+                    .i(Instruction::LocalSet(index))
+                    .i(Instruction::Block(BlockType::Empty))
+                    .i(Instruction::Loop(BlockType::Empty))
+                    .i(Instruction::LocalGet(index))
+                    .i(Instruction::LocalGet(chunk_end))
+                    .i(Instruction::I32GeU)
+                    .i(Instruction::BrIf(1));
+                let from = self.body.element_at(*ptr, index, size);
+                let item = self.body.load(from, 0, of)?;
+                let answer = self.invoke(
+                    callee,
+                    vec![(chunk.clone(), shape.clone()), (item, (**of).clone())],
+                    &captures,
+                )?;
+                let next = self.body.coerce(&answer, &result, shape)?;
+                self.body.assign(&chunk, &next);
+                self.body
+                    .i(Instruction::LocalGet(index))
+                    .i(Instruction::I32Const(1))
+                    .i(Instruction::I32Add)
+                    .i(Instruction::LocalSet(index))
+                    .i(Instruction::Br(0))
+                    .i(Instruction::End)
+                    .i(Instruction::End);
+                let answer = self.invoke(
+                    callee,
+                    vec![(acc.clone(), shape.clone()), (chunk.clone(), shape.clone())],
+                    &captures,
+                )?;
+                let next = self.body.coerce(&answer, &result, shape)?;
+                self.body.assign(&acc, &next);
+                self.body
+                    .i(Instruction::Br(0))
+                    .i(Instruction::End)
+                    .i(Instruction::End);
+                Ok(acc)
+            }
+            "object/get" => {
+                let (record, record_shape) = self.record(value(0)?)?;
+                let Shape::Text(key) = self.shape(value(1)?)? else {
+                    return Err("object/get of a key not written".to_string());
+                };
+                let (Loc::R(locs), Shape::Record(shapes)) = (&record, &record_shape) else {
+                    return Err("object/get of a value that is not a record".to_string());
+                };
+                Ok(shapes
+                    .iter()
+                    .position(|(n, _)| *n == key)
+                    .map(|k| locs[k].1.clone())
+                    .unwrap_or(Loc::Unit))
+            }
+            "as" => self.loc(value(0)?),
+            _ => Err(format!("no compiled form: {operator}")),
+        }
+    }
+}
+
+/// The module's own functions, in the order of their indices from [`ALLOC`] on.
+fn helpers(types: &mut Types) -> Vec<(u32, Function)> {
+    use Instruction as I;
+    let (i32_, i64_, f64_) = (ValType::I32, ValType::I64, ValType::F64);
+    let mut out = Vec::new();
+
+    let mut alloc = Body::new(1);
+    let (ptr, need) = (alloc.local(i32_), alloc.local(i32_));
+    alloc
+        .i(I::GlobalGet(HEAP))
+        .i(I::LocalSet(ptr))
+        .i(I::GlobalGet(HEAP))
+        .i(I::LocalGet(0))
+        .i(I::I32Add)
+        .i(I::I32Const(7))
+        .i(I::I32Add)
+        .i(I::I32Const(-8))
+        .i(I::I32And)
+        .i(I::GlobalSet(HEAP))
+        .i(I::GlobalGet(HEAP))
+        .i(I::MemorySize(0))
+        .i(I::I32Const(16))
+        .i(I::I32Shl)
+        .i(I::I32GtU)
+        .i(I::If(BlockType::Empty))
+        .i(I::GlobalGet(HEAP))
+        .i(I::MemorySize(0))
+        .i(I::I32Const(16))
+        .i(I::I32Shl)
+        .i(I::I32Sub)
+        .i(I::I32Const(65535))
+        .i(I::I32Add)
+        .i(I::I32Const(16))
+        .i(I::I32ShrU)
+        .i(I::LocalTee(need))
+        .i(I::MemorySize(0))
+        .i(I::LocalGet(need))
+        .i(I::MemorySize(0))
+        .i(I::I32GtU)
+        .i(I::Select)
+        .i(I::MemoryGrow(0))
+        .i(I::I32Const(-1))
+        .i(I::I32Eq)
+        .i(I::If(BlockType::Empty))
+        .i(I::Unreachable)
+        .i(I::End)
+        .i(I::End)
+        .i(I::LocalGet(ptr));
+    out.push((types.of(vec![i32_], vec![i32_]), alloc.finish()));
+
+    let mut to_float = Body::new(2);
+    to_float
+        .i(I::LocalGet(0))
+        .i(I::If(BlockType::Result(f64_)))
+        .i(I::LocalGet(1))
+        .i(I::F64ConvertI64S)
+        .i(I::Else)
+        .i(I::LocalGet(1))
+        .i(I::F64ReinterpretI64)
+        .i(I::End);
+    out.push((types.of(vec![i32_, i64_], vec![f64_]), to_float.finish()));
+
+    let tagged = types.of(vec![i32_, i64_, i32_, i64_], vec![i32_, i64_]);
+    for (int_op, float_op) in [
+        (I::I64Add, I::F64Add),
+        (I::I64Sub, I::F64Sub),
+        (I::I64Mul, I::F64Mul),
+    ] {
+        let mut body = Body::new(4);
+        let r = body.local(i64_);
+        body.i(I::LocalGet(0))
+            .i(I::LocalGet(2))
+            .i(I::I32And)
+            .i(I::If(BlockType::Empty));
+        match int_op {
+            I::I64Mul => {
+                body.i(I::LocalGet(1))
+                    .i(I::I64Const(-1))
+                    .i(I::I64Eq)
+                    .i(I::LocalGet(3))
+                    .i(I::I64Const(i64::MIN))
+                    .i(I::I64Eq)
+                    .i(I::I32And)
+                    .i(I::LocalGet(3))
+                    .i(I::I64Const(-1))
+                    .i(I::I64Eq)
+                    .i(I::LocalGet(1))
+                    .i(I::I64Const(i64::MIN))
+                    .i(I::I64Eq)
+                    .i(I::I32And)
+                    .i(I::I32Or);
+                body.trap_if();
+                body.i(I::LocalGet(1))
+                    .i(I::LocalGet(3))
+                    .i(I::I64Mul)
+                    .i(I::LocalSet(r));
+                body.i(I::LocalGet(1))
+                    .i(I::I64Const(0))
+                    .i(I::I64Ne)
+                    .i(I::If(BlockType::Empty))
+                    .i(I::LocalGet(r))
+                    .i(I::LocalGet(1))
+                    .i(I::I64DivS)
+                    .i(I::LocalGet(3))
+                    .i(I::I64Ne);
+                body.trap_if();
+                body.i(I::End);
+            }
+            I::I64Sub => {
+                body.i(I::LocalGet(1))
+                    .i(I::LocalGet(3))
+                    .i(I::I64Sub)
+                    .i(I::LocalSet(r));
+                body.i(I::LocalGet(1))
+                    .i(I::LocalGet(3))
+                    .i(I::I64Xor)
+                    .i(I::LocalGet(1))
+                    .i(I::LocalGet(r))
+                    .i(I::I64Xor)
+                    .i(I::I64And)
+                    .i(I::I64Const(0))
+                    .i(I::I64LtS);
+                body.trap_if();
+            }
+            _ => {
+                body.i(I::LocalGet(1))
+                    .i(I::LocalGet(3))
+                    .i(I::I64Add)
+                    .i(I::LocalSet(r));
+                body.i(I::LocalGet(1))
+                    .i(I::LocalGet(r))
+                    .i(I::I64Xor)
+                    .i(I::LocalGet(3))
+                    .i(I::LocalGet(r))
+                    .i(I::I64Xor)
+                    .i(I::I64And)
+                    .i(I::I64Const(0))
+                    .i(I::I64LtS);
+                body.trap_if();
+            }
+        }
+        body.i(I::I32Const(1))
+            .i(I::LocalGet(r))
+            .i(I::Return)
+            .i(I::End);
+        body.i(I::I32Const(0))
+            .i(I::LocalGet(0))
+            .i(I::LocalGet(1))
+            .i(I::Call(NUM_F64))
+            .i(I::LocalGet(2))
+            .i(I::LocalGet(3))
+            .i(I::Call(NUM_F64))
+            .i(float_op)
+            .i(I::I64ReinterpretF64);
+        out.push((tagged, body.finish()));
+    }
+
+    let mut cmp = Body::new(4);
+    let (fa, fb) = (cmp.local(f64_), cmp.local(f64_));
+    cmp.i(I::LocalGet(0))
+        .i(I::LocalGet(2))
+        .i(I::I32And)
+        .i(I::If(BlockType::Empty));
+    cmp.i(I::LocalGet(1))
+        .i(I::LocalGet(3))
+        .i(I::I64GtS)
+        .i(I::LocalGet(1))
+        .i(I::LocalGet(3))
+        .i(I::I64LtS)
+        .i(I::I32Sub)
+        .i(I::Return)
+        .i(I::End);
+    cmp.i(I::LocalGet(0))
+        .i(I::LocalGet(2))
+        .i(I::I32Or)
+        .i(I::I32Eqz)
+        .i(I::If(BlockType::Empty));
+    cmp.i(I::LocalGet(1))
+        .i(I::F64ReinterpretI64)
+        .i(I::LocalSet(fa))
+        .i(I::LocalGet(3))
+        .i(I::F64ReinterpretI64)
+        .i(I::LocalSet(fb));
+    cmp.i(I::LocalGet(fa))
+        .i(I::LocalGet(fa))
+        .i(I::F64Ne)
+        .i(I::LocalGet(fb))
+        .i(I::LocalGet(fb))
+        .i(I::F64Ne)
+        .i(I::I32Or);
+    cmp.trap_if();
+    cmp.i(I::LocalGet(fa))
+        .i(I::LocalGet(fb))
+        .i(I::F64Gt)
+        .i(I::LocalGet(fa))
+        .i(I::LocalGet(fb))
+        .i(I::F64Lt)
+        .i(I::I32Sub)
+        .i(I::Return)
+        .i(I::End);
+    cmp.i(I::LocalGet(0)).i(I::If(BlockType::Empty));
+    cmp.i(I::LocalGet(1))
+        .i(I::LocalGet(3))
+        .i(I::F64ReinterpretI64)
+        .i(I::Call(INT_FLOAT_CMP))
+        .i(I::Return)
+        .i(I::End);
+    cmp.i(I::I32Const(0))
+        .i(I::LocalGet(3))
+        .i(I::LocalGet(1))
+        .i(I::F64ReinterpretI64)
+        .i(I::Call(INT_FLOAT_CMP))
+        .i(I::I32Sub);
+    out.push((
+        types.of(vec![i32_, i64_, i32_, i64_], vec![i32_]),
+        cmp.finish(),
+    ));
+
+    let mut int_float = Body::new(2);
+    let (whole, rest) = (int_float.local(f64_), int_float.local(i64_));
+    int_float.i(I::LocalGet(1)).i(I::LocalGet(1)).i(I::F64Ne);
+    int_float.trap_if();
+    int_float
+        .i(I::LocalGet(1))
+        .i(I::F64Const(9_223_372_036_854_775_808.0))
+        .i(I::F64Ge)
+        .i(I::If(BlockType::Empty))
+        .i(I::I32Const(-1))
+        .i(I::Return)
+        .i(I::End);
+    int_float
+        .i(I::LocalGet(1))
+        .i(I::F64Const(-9_223_372_036_854_775_808.0))
+        .i(I::F64Lt)
+        .i(I::If(BlockType::Empty))
+        .i(I::I32Const(1))
+        .i(I::Return)
+        .i(I::End);
+    int_float
+        .i(I::LocalGet(1))
+        .i(I::F64Trunc)
+        .i(I::LocalTee(whole))
+        .i(I::I64TruncF64S)
+        .i(I::LocalSet(rest));
+    int_float
+        .i(I::LocalGet(0))
+        .i(I::LocalGet(rest))
+        .i(I::I64LtS)
+        .i(I::If(BlockType::Empty))
+        .i(I::I32Const(-1))
+        .i(I::Return)
+        .i(I::End);
+    int_float
+        .i(I::LocalGet(0))
+        .i(I::LocalGet(rest))
+        .i(I::I64GtS)
+        .i(I::If(BlockType::Empty))
+        .i(I::I32Const(1))
+        .i(I::Return)
+        .i(I::End);
+    int_float
+        .i(I::LocalGet(1))
+        .i(I::LocalGet(whole))
+        .i(I::F64Sub)
+        .i(I::LocalSet(whole))
+        .i(I::LocalGet(whole))
+        .i(I::F64Const(0.0))
+        .i(I::F64Lt)
+        .i(I::LocalGet(whole))
+        .i(I::F64Const(0.0))
+        .i(I::F64Gt)
+        .i(I::I32Sub);
+    out.push((types.of(vec![i64_, f64_], vec![i32_]), int_float.finish()));
+
+    let mut index = Body::new(2);
+    let (f, i) = (index.local(f64_), index.local(i64_));
+    index
+        .i(I::LocalGet(0))
+        .i(I::If(BlockType::Empty))
+        .i(I::LocalGet(1))
+        .i(I::LocalSet(i))
+        .i(I::Else);
+    index
+        .i(I::LocalGet(1))
+        .i(I::F64ReinterpretI64)
+        .i(I::LocalSet(f));
+    index
+        .i(I::LocalGet(f))
+        .i(I::LocalGet(f))
+        .i(I::F64Trunc)
+        .i(I::F64Sub)
+        .i(I::F64Const(0.0))
+        .i(I::F64Ne);
+    index.trap_if();
+    index
+        .i(I::LocalGet(f))
+        .i(I::F64Abs)
+        .i(I::F64Const(9_007_199_254_740_992.0))
+        .i(I::F64Gt);
+    index.trap_if();
+    index
+        .i(I::LocalGet(f))
+        .i(I::I64TruncF64S)
+        .i(I::LocalSet(i))
+        .i(I::End);
+    index
+        .i(I::LocalGet(i))
+        .i(I::I64Const(0))
+        .i(I::I64LtS)
+        .i(I::LocalGet(i))
+        .i(I::I64Const(4_294_967_295))
+        .i(I::I64GtS)
+        .i(I::I32Or);
+    index.trap_if();
+    index.i(I::LocalGet(i)).i(I::I32WrapI64);
+    out.push((types.of(vec![i32_, i64_], vec![i32_]), index.finish()));
+
+    for wanted_greater in [true, false] {
+        let mut body = Body::new(2);
+        body.i(I::LocalGet(0))
+            .i(I::LocalGet(0))
+            .i(I::F64Ne)
+            .i(I::If(BlockType::Empty))
+            .i(I::LocalGet(1))
+            .i(I::Return)
+            .i(I::End);
+        body.i(I::LocalGet(1))
+            .i(I::LocalGet(1))
+            .i(I::F64Ne)
+            .i(I::If(BlockType::Empty))
+            .i(I::LocalGet(0))
+            .i(I::Return)
+            .i(I::End);
+        body.i(I::LocalGet(0))
+            .i(I::LocalGet(1))
+            .i(I::F64Eq)
+            .i(I::LocalGet(0))
+            .i(I::I64ReinterpretF64)
+            .i(I::LocalGet(1))
+            .i(I::I64ReinterpretF64)
+            .i(I::I64Ne)
+            .i(I::I32And);
+        body.trap_if();
+        body.i(I::LocalGet(0))
+            .i(I::LocalGet(1))
+            .i(I::LocalGet(0))
+            .i(I::LocalGet(1))
+            .i(if wanted_greater { I::F64Ge } else { I::F64Le })
+            .i(I::Select);
+        out.push((types.of(vec![f64_, f64_], vec![f64_]), body.finish()));
+    }
+
+    let mut clamp = Body::new(6);
+    clamp
+        .i(I::LocalGet(0))
+        .i(I::LocalGet(2))
+        .i(I::I32And)
+        .i(I::LocalGet(4))
+        .i(I::I32And)
+        .i(I::If(BlockType::Empty));
+    clamp
+        .i(I::I32Const(1))
+        .i(I::LocalGet(1))
+        .i(I::LocalGet(3))
+        .i(I::LocalGet(1))
+        .i(I::LocalGet(3))
+        .i(I::I64GtS)
+        .i(I::Select)
+        .i(I::LocalTee(1))
+        .i(I::LocalGet(5))
+        .i(I::LocalGet(1))
+        .i(I::LocalGet(5))
+        .i(I::I64LtS)
+        .i(I::Select)
+        .i(I::Return)
+        .i(I::End);
+    clamp
+        .i(I::I32Const(0))
+        .i(I::LocalGet(0))
+        .i(I::LocalGet(1))
+        .i(I::Call(NUM_F64))
+        .i(I::LocalGet(2))
+        .i(I::LocalGet(3))
+        .i(I::Call(NUM_F64))
+        .i(I::Call(FLOAT_MAX))
+        .i(I::LocalGet(4))
+        .i(I::LocalGet(5))
+        .i(I::Call(NUM_F64))
+        .i(I::Call(FLOAT_MIN))
+        .i(I::I64ReinterpretF64);
+    out.push((
+        types.of(vec![i32_, i64_, i32_, i64_, i32_, i64_], vec![i32_, i64_]),
+        clamp.finish(),
+    ));
+
+    let mut neg = Body::new(2);
+    neg.i(I::LocalGet(0)).i(I::If(BlockType::Empty));
+    neg.i(I::LocalGet(1)).i(I::I64Const(i64::MIN)).i(I::I64Eq);
+    neg.trap_if();
+    neg.i(I::I32Const(1))
+        .i(I::I64Const(0))
+        .i(I::LocalGet(1))
+        .i(I::I64Sub)
+        .i(I::Return)
+        .i(I::End);
+    neg.i(I::I32Const(0))
+        .i(I::LocalGet(1))
+        .i(I::F64ReinterpretI64)
+        .i(I::F64Neg)
+        .i(I::I64ReinterpretF64);
+    out.push((types.of(vec![i32_, i64_], vec![i32_, i64_]), neg.finish()));
+
+    out
+}
