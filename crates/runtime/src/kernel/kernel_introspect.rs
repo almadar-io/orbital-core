@@ -1269,8 +1269,13 @@ impl crate::kernel::Turn<'_> {
         }
         let event = trigger.as_str();
         if input.entry {
-            if let Some(message) = self.payload_rejection([(input.trait_name, event)], &input.payload) {
-                return Ok(rejected(&input, message));
+            let mut payload = std::mem::take(&mut input.payload);
+            let checked = self.require_payload([(input.trait_name, event)], &mut payload);
+            input.payload = payload;
+            match checked {
+                Ok(()) => {}
+                Err(KernelError::PayloadInvalid(message)) => return Ok(rejected(&input, message)),
+                Err(other) => return Err(other.to_string()),
             }
         }
         let entity_id = keyed.as_deref().or(input.entity_id);

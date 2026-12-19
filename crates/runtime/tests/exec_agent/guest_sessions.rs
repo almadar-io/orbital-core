@@ -2567,6 +2567,29 @@ mod kernel_step {
         assert_eq!(got["entity"]["label"], json!("2026-01-01T00:00:00Z"), "a non-instant string is untouched: {got}");
     }
 
+    fn stamping_guest() -> serde_json::Value {
+        let mut guest = stepped_guest();
+        guest["orbitals"][0]["entity"]["fields"].as_array_mut().unwrap().push(json!({ "name": "at", "type": "instant" }));
+        let src = &mut guest["orbitals"][0]["traits"][0]["stateMachine"];
+        src["events"].as_array_mut().unwrap().push(json!({ "key": "STAMP", "name": "STAMP", "payloadSchema": [{ "name": "at", "type": "instant" }] }));
+        src["transitions"].as_array_mut().unwrap().push(json!({ "from": "idle", "to": "idle", "event": "STAMP", "effects": [["set", "@entity.at", "@payload.at"]] }));
+        guest
+    }
+
+    #[test]
+    fn kernel_step_entry_payload_canonicalises_a_declared_instant_as_dispatch_does() {
+        let stamp = json!({ "trait": "Src", "from": "idle", "event": "STAMP", "payload": { "at": "2026-01-01T00:00:00Z" }, "entity": {}, "entry": true });
+        let got = step(&stepping_over(stamping_guest(), step_grant(), &[stamp]), 0);
+        assert_eq!(got["entity"]["at"], json!("2026-01-01T00:00:00.000Z"), "{got}");
+    }
+
+    #[test]
+    fn control_kernel_step_entry_still_refuses_a_payload_its_event_does_not_declare() {
+        let stamp = json!({ "trait": "Src", "from": "idle", "event": "STAMP", "payload": { "at": 7 }, "entity": {}, "entry": true });
+        let got = step(&stepping_over(stamping_guest(), step_grant(), &[stamp]), 0);
+        assert!(got["entity"]["at"].is_null(), "a refused payload writes nothing: {got}");
+    }
+
     /// A kernel with the guest open, whose `STEP_<n>` runs `kernel/step` with `requests[n]` and keeps the answer in `got`.
     fn stepping(grants: serde_json::Value, requests: &[serde_json::Value]) -> Arc<RuntimeKernel> {
         stepping_over(stepped_guest(), grants, requests)
