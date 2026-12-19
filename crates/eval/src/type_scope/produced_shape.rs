@@ -343,7 +343,7 @@ fn literal_members(type_ref: &OperatorTypeRef) -> Option<Vec<String>> {
 
 /// The table's object fields as payload fields: a field the table does not list as `optional` is always produced.
 fn object_payload_fields(
-    fields: &HashMap<String, OperatorTypeRef>,
+    fields: &orbital_core_base::collections::IndexMap<String, OperatorTypeRef>,
     optional: &[String],
     entity: Option<&EntityDefinition>,
 ) -> Vec<PayloadField> {
@@ -743,7 +743,7 @@ fn with_declared_names(
             let fields = fields
                 .iter()
                 .map(|(name, ty)| Some((name.clone(), with_declared_names(ty, named_type)?)))
-                .collect::<Option<HashMap<_, _>>>()?;
+                .collect::<Option<orbital_core_base::collections::IndexMap<_, _>>>()?;
             Some(OperatorTypeRef::Tagged(OperatorTypeRefKind::Object {
                 fields,
                 open: *open,

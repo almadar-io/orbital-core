@@ -31,7 +31,6 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use std::collections::HashMap;
 
 use crate::language::registry::{get_operator, OperatorTypeRef, OperatorTypeRefKind};
 use crate::os::OsOp;
@@ -408,7 +407,7 @@ fn table_payload(op: &str, declared: Option<&OperatorTypeRef>) -> ProducedPayloa
 }
 
 /// The table's object fields as a shape: a field the table does not list as `optional` is always produced.
-fn shape_of_fields(fields: &HashMap<String, OperatorTypeRef>, optional: &[String]) -> &'static [ShapeField] {
+fn shape_of_fields(fields: &crate::collections::IndexMap<String, OperatorTypeRef>, optional: &[String]) -> &'static [ShapeField] {
     let mut names: Vec<&String> = fields.keys().collect();
     names.sort_unstable();
     let shape: Vec<ShapeField> = names

@@ -251,6 +251,16 @@ fn machine_of(ty: &OperatorTypeRef, bound: &Bindings) -> Option<Machine> {
         OperatorTypeRef::Tagged(OperatorTypeRefKind::Union { of }) => Some(Machine::Optional {
             inner: Box::new(machine_of(optional_kept(of)?, bound)?),
         }),
+        OperatorTypeRef::Tagged(OperatorTypeRefKind::Object { fields, open, optional }) => {
+            if *open == Some(true) || !optional.is_empty() || fields.is_empty() {
+                return None;
+            }
+            let fields = fields
+                .iter()
+                .map(|(name, ty)| Some((name.clone(), machine_of(ty, bound)?)))
+                .collect::<Option<Vec<_>>>()?;
+            Some(Machine::Record { fields })
+        }
         _ => None,
     }
 }
@@ -365,6 +375,16 @@ mod tests {
         Machine::Record {
             fields: vec![num("x"), num("y"), num("vx"), num("vy")],
         }
+    }
+
+    #[test]
+    fn a_closed_record_type_maps_to_a_record_in_declared_order() {
+        let declared = &crate::language::registry::get_operator("anim/sheet-rect").expect("table entry").return_type;
+        assert_eq!(machine_of(declared, &Bindings::new()), Some(motion_of(&["sx", "sy", "sw", "sh"])));
+    }
+
+    fn motion_of(names: &[&str]) -> Machine {
+        Machine::Record { fields: names.iter().map(|name| (name.to_string(), Machine::Num)).collect() }
     }
 
     fn value(json: serde_json::Value) -> Value {

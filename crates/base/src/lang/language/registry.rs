@@ -145,7 +145,7 @@ pub enum OperatorTypeRefKind {
     },
     Object {
         #[serde(default)]
-        fields: HashMap<String, OperatorTypeRef>,
+        fields: crate::collections::IndexMap<String, OperatorTypeRef>,
         #[serde(default)]
         open: Option<bool>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
