@@ -480,7 +480,7 @@ impl Shapes<'_> {
                     .collect::<Result<Vec<_>, _>>()?;
                 match route(operator, &args)? {
                     Route::Lowered(shape) => shape,
-                    Route::Called(_, _, shape) => {
+                    Route::Called(shape) => {
                         self.host_calls = true;
                         shape
                     }
@@ -719,7 +719,7 @@ fn lowered_shape(operator: &str, args: &[Shape]) -> Result<Option<Shape>, Refuse
 /// Where an operator goes for the given argument shapes: lowered here, or called through the kernel.
 enum Route {
     Lowered(Shape),
-    Called(u32, Vec<Machine>, Shape),
+    Called(Shape),
 }
 
 /// The one decision inference and emission share; an operator lowered here but refused for these shapes goes to the
@@ -727,9 +727,9 @@ enum Route {
 fn route(operator: &str, args: &[Shape]) -> Result<Route, Refused> {
     match lowered_shape(operator, args) {
         Ok(Some(shape)) => Ok(Route::Lowered(shape)),
-        Ok(None) => host_call(operator, args).map(|(id, machines, shape)| Route::Called(id, machines, shape)),
+        Ok(None) => host_call(operator, args).map(|(_, _, shape)| Route::Called(shape)),
         Err(why) => host_call(operator, args)
-            .map(|(id, machines, shape)| Route::Called(id, machines, shape))
+            .map(|(_, _, shape)| Route::Called(shape))
             .map_err(|_| why),
     }
 }

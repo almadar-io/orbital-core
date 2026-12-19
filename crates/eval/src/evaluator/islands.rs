@@ -8,7 +8,7 @@ use super::context::BindingContext;
 use orbital_core_base::ir::expr::OirBinding;
 use orbital_core_base::ir::layout::PathStep;
 use orbital_core_base::error::{EvalError, OrbitalError};
-use orbital_core_base::ir::step::island::{decode, encode, encode_at, IslandCall, IslandSpec, Machine, ANSWER, INPUTS};
+use orbital_core_base::ir::step::island::{decode, encode, encode_at, IslandCall, IslandSpec, Machine, ANSWER};
 use orbital_core_base::language::registry::{operator_by_id, operators};
 use super::operators::{get_operator, CallSite, EvalResult, OperatorKind};
 use orbital_core_base::schema::expression_fingerprint;

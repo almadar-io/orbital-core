@@ -1,0 +1,12 @@
+[package]
+name = "orbital-core-tier"
+version = "18.0.0"
+edition = "2021"
+license = "FSL-1.1-ALv2"
+repository = "https://github.com/almadar-io/orbital-core"
+description = "orbital-core layer: native island runner"
+
+[dependencies]
+orbital-core-base = { path = "../base" }
+orbital-core-eval = { path = "../eval" }
+wasmtime = { version = "44", default-features = false, features = ["cranelift", "runtime", "std"] }
