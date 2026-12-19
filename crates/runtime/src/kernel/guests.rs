@@ -748,10 +748,10 @@ fn post_guest_start(
     }
 }
 
-/// A guest with no host of its own answers each ask its steps park on as a host that provides nothing: the step takes the
-/// ask's failure route, as on every kernel with no host.
-fn no_host(_: &crate::resumable::IoRequest) -> crate::resumable::IoAnswer {
-    crate::resumable::IoAnswer::Unprovided
+/// A guest with no host of its own answers the asks its steps park on as `kernel/step` does: its own rows answer its row
+/// asks, and every other ask is unprovided so the step takes its failure route.
+fn no_host(kernel: &RuntimeKernel) -> impl Fn(&crate::resumable::IoRequest) -> crate::resumable::IoAnswer + Sync + '_ {
+    move |request| kernel.answer_hostless(request)
 }
 
 /// One dispatch into the guest `kernel` with no host of its own, for the tab `viewer` (the program when none), posted to
@@ -769,7 +769,7 @@ fn post_guest_dispatch(
     let (start_trait, start_row, start_event) = (trait_name.to_string(), row.map(str::to_string), event.to_string());
     let start: super::viewer_dispatch::DispatchStart =
         Box::new(move |turn| turn.start_dispatch(&start_trait, start_row.as_deref(), &start_event, payload, None, None));
-    post_guest_start(kernel, by, viewer, Some((trait_name, event)), row, start, &no_host, locale)
+    post_guest_start(kernel, by, viewer, Some((trait_name, event)), row, start, &no_host(kernel), locale)
 }
 
 /// The outcomes of one tick firing on a guest with no host, its asks answered by [`no_host`].
@@ -3472,7 +3472,7 @@ impl crate::kernel::Turn<'_> {
             let (start_trait, start_tick) = (trait_name.clone(), tick.clone());
             let start: super::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch_tick(&start_trait, None, &start_tick));
             let event = orbital_core_base::bus_event::tick_event_key(&tick);
-            let done = ticked(post_guest_start(guest, &guest.host_turn(viewer.as_deref()), viewer.as_deref(), Some((trait_name.as_str(), event.as_str())), None, start, &no_host, None), &trait_name, &tick)?;
+            let done = ticked(post_guest_start(guest, &guest.host_turn(viewer.as_deref()), viewer.as_deref(), Some((trait_name.as_str(), event.as_str())), None, start, &no_host(guest), None), &trait_name, &tick)?;
             starts.push(outcomes.len());
             stepped_in.extend(std::iter::repeat_n(viewer.clone(), done.len()));
             outcomes.extend(done);
@@ -3487,7 +3487,7 @@ impl crate::kernel::Turn<'_> {
                 let (start_trait, start_tick) = (trait_name.clone(), tick.clone());
                 let start: super::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch_tick(&start_trait, None, &start_tick));
                 let event = orbital_core_base::bus_event::tick_event_key(&tick);
-                let done = ticked(post_guest_start(guest, &guest.host_turn(None), None, Some((trait_name.as_str(), event.as_str())), None, start, &no_host, None), &trait_name, &tick)?;
+                let done = ticked(post_guest_start(guest, &guest.host_turn(None), None, Some((trait_name.as_str(), event.as_str())), None, start, &no_host(guest), None), &trait_name, &tick)?;
                 starts.push(outcomes.len());
                 stepped_in.extend(std::iter::repeat_n(None, done.len()));
                 outcomes.extend(done);
@@ -3506,7 +3506,7 @@ impl crate::kernel::Turn<'_> {
                     let (start_trait, start_tick, start_rows) = (trait_name.clone(), tick.clone(), rows.clone());
                     let start: super::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_tick_rows(&start_trait, &start_tick, &start_rows));
                     let event = orbital_core_base::bus_event::tick_event_key(&tick);
-                    ticked(post_guest_start(guest, &guest.host_turn(armed.as_deref()), armed.as_deref(), Some((trait_name.as_str(), event.as_str())), None, start, &no_host, None), &trait_name, &tick)?
+                    ticked(post_guest_start(guest, &guest.host_turn(armed.as_deref()), armed.as_deref(), Some((trait_name.as_str(), event.as_str())), None, start, &no_host(guest), None), &trait_name, &tick)?
                 };
                 starts.push(outcomes.len());
                 stepped_in.extend(std::iter::repeat_n(armed.clone(), done.len()));

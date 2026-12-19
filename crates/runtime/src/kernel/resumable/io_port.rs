@@ -804,6 +804,27 @@ impl IoPort {
         answered.filter(|answer| answer.answers(request))
     }
 
+    /// The answer of a guest with no host to a parked ask: a row ask of an entity no store driver binds is answered from
+    /// the guest's own rows, checked as `kernel/step`'s contained answerer checks it; every other ask is unprovided.
+    pub(crate) fn answer_hostless(&self, request: &IoRequest, checks: &KernelRowChecks) -> IoAnswer {
+        let row_ask = matches!(
+            request,
+            IoRequest::ReadRow { .. }
+                | IoRequest::ListRows { .. }
+                | IoRequest::QueryRows { .. }
+                | IoRequest::CreateRow { .. }
+                | IoRequest::WriteRow { .. }
+                | IoRequest::DeleteRow { .. }
+                | IoRequest::WriteRows { .. }
+                | IoRequest::CommitRows { .. }
+        );
+        if !row_ask || self.store_driver_for(request).is_some() {
+            return super::hosts::unprovided_answer(request);
+        }
+        let program = Arc::clone(&checks.program.read());
+        crate::kernel::row_intake::RowCheck { program: &program }.checked_answer(request, self.answer_here(request))
+    }
+
     /// Whether `request` starts a guest kernel while the installed answerer is a host-less guest's own: no host starts one, so it ends unprovided instead of parking.
     fn contained_guest_ask(&self, request: &IoRequest) -> bool {
         matches!(request, IoRequest::Guest { .. } | IoRequest::GuestWork { .. }) && self.contained()

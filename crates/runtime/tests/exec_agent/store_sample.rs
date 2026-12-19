@@ -105,3 +105,63 @@ fn edge_a_limit_below_one_is_refused() {
     let error = state["refused"]["error"].as_str().unwrap_or_default();
     assert!(error.contains("limit"), "{state}");
 }
+
+// EXEC-DIST-9 (owner 2026-12-19): a session's own direct dispatch of a boot-only trait stays a viewer step.
+fn paged_sampler(boot: bool) -> Arc<RuntimeKernel> {
+    let sampler = json!({ "name": "Sampler", "linkedEntity": "Run",
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+            { "from": "idle", "to": "idle", "event": "SAMPLE", "effects": [
+                ["store/sample", { "entity": "Note", "fields": ["due"], "limit": 3 }, { "emit": { "success": "SAMPLED", "failure": "REFUSED" } }]] },
+            { "from": "idle", "to": "idle", "event": "SAMPLED", "effects": [["set", "@entity.got", "@payload.value"]] },
+            { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] }
+        ] } });
+    let page = if boot {
+        json!({ "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Sampler" }] })
+    } else {
+        json!({ "name": "Home", "path": "/", "traits": [{ "ref": "Sampler" }] })
+    };
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "Sample", "typeContractVersion": 1,
+        "orbitals": [
+            { "name": "Notes",
+              "entity": { "name": "Note", "persistence": "persistent", "read_policy": ["!=", "@user.id", ""],
+                  "fields": [{ "name": "id", "type": "string" }, { "name": "due", "type": "string" }] },
+              "traits": [{ "name": "NoteList", "linkedEntity": "Note",
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }] },
+            { "name": "Probe", "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
+              "traits": [sampler], "pages": [page] }
+        ]
+    }))
+    .unwrap();
+    let cache = Arc::new(InMemoryEntityCache::new());
+    cache.write("Note", "n1", &as_value(&json!({ "id": "n1", "due": "2026-12-01" }))).unwrap();
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache as Arc<dyn EntitySource>, KernelConfig::default());
+    kernel.register_schema(schema).unwrap();
+    kernel
+}
+
+fn sampled_from_s1(kernel: &Arc<RuntimeKernel>) -> serde_json::Value {
+    let turn = kernel.host_turn(Some("s1"));
+    turn.dispatch("Sampler", None, "SAMPLE", Value::Null).unwrap();
+    let program = kernel.program_turn();
+    let mut state = serde_json::to_value(&program.snapshot_trait("Sampler", None).entity).unwrap();
+    let viewer = serde_json::to_value(&turn.snapshot_trait("Sampler", None).entity).unwrap();
+    for key in ["got", "refused"] {
+        if state.get(key).is_none_or(serde_json::Value::is_null) {
+            state[key] = viewer.get(key).cloned().unwrap_or(serde_json::Value::Null);
+        }
+    }
+    state
+}
+
+#[test]
+fn a_session_dispatch_of_a_boot_only_trait_stays_a_viewer_step() {
+    let state = sampled_from_s1(&paged_sampler(true));
+    assert!(state["refused"]["error"].as_str().unwrap_or_default().contains("not-program-session"), "{state}");
+}
+
+#[test]
+fn control_a_session_dispatch_of_a_route_trait_stays_a_viewer_step() {
+    let state = sampled_from_s1(&paged_sampler(false));
+    assert!(state["refused"]["error"].as_str().unwrap_or_default().contains("not-program-session"), "{state}");
+}

@@ -532,6 +532,11 @@ impl super::RuntimeKernel {
         self.io.answer_kernel_in(run, super::resumable::KernelRowChecks { program: Arc::clone(&self.registry.program), contained: true })
     }
 
+    /// The answer of a guest with no host to an ask a native dispatch into it parks: [`Self::answer_contained_now_in`]'s rule.
+    pub(crate) fn answer_hostless(&self, request: &crate::resumable::IoRequest) -> crate::resumable::IoAnswer {
+        self.io.answer_hostless(request, &super::resumable::KernelRowChecks { program: Arc::clone(&self.registry.program), contained: true })
+    }
+
     /// Hold the rows of `[runtime]` entities in the kernel's own memory, never a host ask: what a host that answers this
     /// kernel's I/O through a completion sink serves, whichever order its schema was registered in.
     pub fn serve_runtime_rows(&self) {

@@ -990,7 +990,7 @@ fn play_step(
     let refused = as_client.then(|| kernel.client_refusal(trait_name, event)).flatten().map(client_refusal_text);
     let outcomes = match refused {
         Some(refusal) => Err(refusal),
-        None => dispatch(trait_name, fire, payload, settle_ms, step["session"].as_str().filter(|_| !kernel.program_wide(trait_name))),
+        None => dispatch(trait_name, fire, payload, settle_ms, step["session"].as_str()),
     };
     let unused = answers.unused();
     answers.hold(ScriptedAnswers::default());
@@ -1399,8 +1399,8 @@ mod tests {
     }
 
     #[test]
-    fn replay_runs_a_program_wide_trait_step_in_the_program_session() {
-        assert_eq!(session_the_step_is_posted_in("Claimer", "s1"), None);
+    fn replay_runs_a_program_wide_trait_steps_own_scripted_dispatch_in_its_session() {
+        assert_eq!(session_the_step_is_posted_in("Claimer", "s1").as_deref(), Some("s1"));
     }
 
     #[test]

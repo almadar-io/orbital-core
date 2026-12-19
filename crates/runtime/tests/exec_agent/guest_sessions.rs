@@ -3219,6 +3219,43 @@ mod kernel_step {
         assert_eq!(answered["got"]["states"]["Sink"], "got", "{answered}");
     }
 
+    /// An opener whose events dispatch `names` (`G.Src.<name>`) natively into the opened stepped guest `guest`.
+    fn dispatching(guest: serde_json::Value, names: &[&str]) -> Arc<RuntimeKernel> {
+        let mut transitions = vec![open_transition()];
+        for name in names {
+            transitions.push(json!({ "from": "idle", "to": "idle", "event": format!("D_{name}"), "effects": [
+                ["program/dispatch", format!("G.Src.{name}"), {}, { "guest": "@entity.guest", "emit": emit() }]
+            ] }));
+        }
+        let kernel = opener_granted(serde_json::Value::Array(transitions), step_grant());
+        let program: Value = from_json_value(&json!({ "program": guest })).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
+        kernel
+    }
+
+    #[test]
+    fn a_hostless_guest_dispatch_persists_and_fetches_its_own_rows() {
+        let kernel = dispatching(stepped_guest(), &["SAVE", "LOAD"]);
+        let saved = run(&kernel, "D_SAVE")["got"].to_string();
+        assert!(saved.contains("\"SAVED\"") && !saved.contains("\"UNSAVED\"") && !saved.contains("no port host"), "{saved}");
+        let loaded = run(&kernel, "D_LOAD")["got"].to_string();
+        assert!(loaded.contains("\"LOADED\"") && loaded.contains("\"hi\""), "the fetch reads the row the persist wrote: {loaded}");
+    }
+
+    #[test]
+    fn control_a_hostless_guest_dispatch_still_refuses_an_os_ask() {
+        let kernel = dispatching(stepped_guest(), &["CALL"]);
+        let got = run(&kernel, "D_CALL")["got"].to_string();
+        assert!(got.contains("\"UNREAD\"") && !got.contains("\"READ\""), "{got}");
+    }
+
+    #[test]
+    fn control_a_hostless_guest_dispatch_refuses_a_store_bound_entity() {
+        let kernel = dispatching(asking_guest("Bound"), &["ASK"]);
+        let got = run(&kernel, "D_ASK")["got"].to_string();
+        assert!(got.contains("ASK_FAILED") && !got.contains("\"ASKED\""), "a store-bound entity's rows are never the guest's own: {got}");
+    }
+
     #[test]
     fn the_same_request_twice_answers_the_same() {
         let req = request("GO", json!({ "v": 4 }));
