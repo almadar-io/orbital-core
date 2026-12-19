@@ -292,7 +292,7 @@ mod tests {
         let text = serde_json::to_string(&spec).expect("writes");
         assert!(text.contains("\"wasm\":\"AGFzbQEAAAD/\""), "{text}");
         assert_eq!(
-            serde_json::from_str::<IslandSpec>(&text).expect("reads"),
+            crate::json_value::from_json_str::<IslandSpec>(&text).expect("reads"),
             spec
         );
     }

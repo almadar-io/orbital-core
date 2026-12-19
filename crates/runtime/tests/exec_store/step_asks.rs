@@ -92,7 +92,7 @@ fn kind(request: &IoRequest) -> String {
 }
 
 #[test]
-#[ignore = "P-086 E3 measuring stick: prints the host rounds of one five-entity step"]
+#[ignore = "tool: P-086 E3 measuring stick: prints the host rounds of one five-entity step"]
 fn p_086_a_step_reading_five_entities_counts_its_host_rounds() {
     let rounds = rounds();
     println!("P086 rounds={} asks={} {rounds:?}", rounds.len(), rounds.iter().map(Vec::len).sum::<usize>());

@@ -38,7 +38,7 @@ impl From<HostRefusal> for RefusalWire {
 /// [`SessionRefusal::Ended`] and nothing else (the reserved-id refusal names no client, so it is no session end).
 pub fn refusal_of_answer(status: u16, body: &str) -> HostRefusal {
     let ended = SessionRefusal::Ended.refusal();
-    let Ok(answer) = serde_json::from_str::<serde_json::Value>(body) else { return HostRefusal::Other };
+    let Ok(answer) = orbital_core_base::json_value::from_json_str::<serde_json::Value>(body) else { return HostRefusal::Other };
     if status != ended.status || answer.get("code").and_then(serde_json::Value::as_str) != Some(ended.code) {
         return HostRefusal::Other;
     }
@@ -72,7 +72,7 @@ pub fn topology_of_register(status: u16, body: &str) -> Result<crate::client::br
     if status >= 400 {
         return Err(BridgeError::Refused { status, body: body.to_string() });
     }
-    let answer: serde_json::Value = serde_json::from_str(body).map_err(|e| BridgeError::Parse(e.to_string()))?;
+    let answer: serde_json::Value = orbital_core_base::json_value::from_json_str(body).map_err(|e| BridgeError::Parse(e.to_string()))?;
     if answer.get("success").and_then(serde_json::Value::as_bool) == Some(false) {
         return Err(BridgeError::Server(format!("register refused: {answer}")));
     }

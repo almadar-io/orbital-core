@@ -133,7 +133,7 @@ fn palette_assign_allocation_pin() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "tool: times palette_assign"]
 fn e0_bench_palette_assign_time() {
     let (expr, ctx) = palette_assign(20000, 8);
     let start = std::time::Instant::now();
@@ -156,7 +156,7 @@ fn lab_pixels_allocation_pin() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "tool: times lab_pixels"]
 fn e0_bench_lab_pixels_time() {
     let (expr, ctx) = lab_pixels(20000);
     let start = std::time::Instant::now();

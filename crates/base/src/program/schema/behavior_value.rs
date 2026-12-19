@@ -672,7 +672,7 @@ pub fn behavior_ref(specifier: &str) -> Option<Value> {
 
 /// Structural guard for a behavior value: exactly its specifier.
 pub fn is_behavior_ref_value(value: &Value) -> bool {
-    serde_json::from_value::<BehaviorRef>(crate::json_value::value_to_json(value))
+    crate::json_value::from_json_value::<BehaviorRef>(&crate::json_value::value_to_json(value))
         .is_ok_and(|r| is_behavior_specifier(&r.behavior))
 }
 
@@ -774,7 +774,7 @@ mod tests {
     }
 
     fn roundtrips<T: serde::Serialize + serde::de::DeserializeOwned>(json: serde_json::Value) {
-        let typed: T = serde_json::from_value(json.clone()).expect("deserialize");
+        let typed: T = crate::json_value::from_json_value(&json).expect("deserialize");
         assert_eq!(serde_json::to_value(&typed).expect("serialize"), json);
     }
 
@@ -790,9 +790,9 @@ mod tests {
         roundtrips::<TraitValue>(json.clone());
         let mut extra = json;
         extra["bogus"] = serde_json::json!(1);
-        assert!(serde_json::from_value::<TraitValue>(extra).is_err());
-        assert!(serde_json::from_value::<TraitValue>(serde_json::json!({ "behavior": "std/std-kanban" })).is_err());
-        assert!(serde_json::from_value::<TraitOverrides>(serde_json::json!({ "dispatch": "client" })).is_err());
+        assert!(crate::json_value::from_json_value::<TraitValue>(&extra).is_err());
+        assert!(crate::json_value::from_json_value::<TraitValue>(&serde_json::json!({ "behavior": "std/std-kanban" })).is_err());
+        assert!(crate::json_value::from_json_value::<TraitOverrides>(&serde_json::json!({ "dispatch": "client" })).is_err());
     }
 
     #[test]
@@ -814,8 +814,8 @@ mod tests {
         roundtrips::<OrbitalValue>(json.clone());
         let mut extra = json;
         extra["bogus"] = serde_json::json!(1);
-        assert!(serde_json::from_value::<OrbitalValue>(extra).is_err());
-        assert!(serde_json::from_value::<OrbitalValue>(serde_json::json!({ "behavior": "std/std-y", "orbital": "X", "uses": [{ "from": "a", "as": "B", "x": 1 }] })).is_err());
+        assert!(crate::json_value::from_json_value::<OrbitalValue>(&extra).is_err());
+        assert!(crate::json_value::from_json_value::<OrbitalValue>(&serde_json::json!({ "behavior": "std/std-y", "orbital": "X", "uses": [{ "from": "a", "as": "B", "x": 1 }] })).is_err());
     }
 
     #[test]
@@ -842,7 +842,7 @@ mod tests {
     #[test]
     fn a_behavior_ref_roundtrips_and_refuses_an_unknown_key() {
         roundtrips::<BehaviorRef>(serde_json::json!({ "behavior": "std/std-kanban" }));
-        assert!(serde_json::from_value::<BehaviorRef>(serde_json::json!({ "behavior": "std/std-kanban", "trait": "X" })).is_err());
+        assert!(crate::json_value::from_json_value::<BehaviorRef>(&serde_json::json!({ "behavior": "std/std-kanban", "trait": "X" })).is_err());
     }
 
     #[test]

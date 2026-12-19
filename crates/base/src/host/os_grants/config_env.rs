@@ -96,11 +96,11 @@ pub fn resolve_config_env(schema: &mut OrbitalSchema, env: &EnvSnapshot) -> Resu
                 continue;
             }
             let unresolved = |error: serde_json::Error| ConfigEnvFinding { code: CONFIG_ENV_UNRESOLVED, orbital: orbital.name.clone(), trait_name: trait_def.name.clone(), knob: String::new(), variable: error.to_string() };
-            let body: SExpression = serde_json::to_value(&**trait_def).and_then(serde_json::from_value).map_err(unresolved)?;
+            let body: SExpression = serde_json::to_value(&**trait_def).and_then(|v| crate::json_value::from_json_value(&v)).map_err(unresolved)?;
             match resolve_body(&body, env) {
                 Ok(None) => {}
                 Ok(Some(resolved)) => {
-                    let rebuilt = serde_json::to_value(&resolved).and_then(serde_json::from_value).map_err(unresolved)?;
+                    let rebuilt = serde_json::to_value(&resolved).and_then(|v| crate::json_value::from_json_value(&v)).map_err(unresolved)?;
                     *std::sync::Arc::make_mut(trait_def) = rebuilt;
                 }
                 Err(variable) => {

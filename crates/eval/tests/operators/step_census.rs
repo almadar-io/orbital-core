@@ -73,7 +73,7 @@ fn walk_effect(expr: &SExpression, census: &mut Census) {
 }
 
 #[test]
-#[ignore]
+#[ignore = "tool: counts steps in resolved programs"]
 fn step_census() {
     let programs = std::env::var("P086_PROGRAMS").expect("P086_PROGRAMS names resolved programs, comma-separated");
     for path in programs.split(',') {

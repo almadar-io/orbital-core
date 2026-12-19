@@ -186,14 +186,14 @@ mod tests {
 
     #[test]
     fn an_empty_string_is_refused_naming_the_value() {
-        let err = serde_json::from_str::<Text>(r#"{"v":""}"#).unwrap_err().to_string();
+        let err = crate::json_value::from_json_str::<Text>(r#"{"v":""}"#).unwrap_err().to_string();
         assert!(err.contains(r#"invalid value: string "", expected a non-empty string"#), "{err}");
         assert!(NonEmptyText::new(String::new()).is_err());
     }
 
     #[test]
     fn a_non_empty_value_round_trips_as_a_plain_string() {
-        let text: NonEmptyText = serde_json::from_str("\"abc\"").unwrap();
+        let text: NonEmptyText = crate::json_value::from_json_str("\"abc\"").unwrap();
         assert_eq!(serde_json::to_string(&text).unwrap(), "\"abc\"");
         assert_eq!(text, "abc");
         assert_eq!(&*text, "abc");
@@ -204,17 +204,17 @@ mod tests {
 
     #[test]
     fn the_roles_list_refuses_an_empty_list_and_empty_items() {
-        assert!(serde_json::from_str::<Validated>(r#"{"roles":[]}"#).is_err());
-        assert!(serde_json::from_str::<Validated>(r#"{"roles":["a",""]}"#).is_err());
-        assert!(serde_json::from_str::<Validated>(r#"{"roles":["a"]}"#).is_ok());
-        assert!(serde_json::from_str::<Validated>("{}").is_ok());
+        assert!(crate::json_value::from_json_str::<Validated>(r#"{"roles":[]}"#).is_err());
+        assert!(crate::json_value::from_json_str::<Validated>(r#"{"roles":["a",""]}"#).is_err());
+        assert!(crate::json_value::from_json_str::<Validated>(r#"{"roles":["a"]}"#).is_ok());
+        assert!(crate::json_value::from_json_str::<Validated>("{}").is_ok());
     }
 
     #[test]
     fn a_pascal_name_is_required() {
-        assert!(serde_json::from_str::<Named>(r#"{"alias":"Todo"}"#).is_ok());
-        assert!(serde_json::from_str::<Named>(r#"{"alias":"todo"}"#).is_err());
-        let err = serde_json::from_str::<Named>(r#"{"alias":""}"#).unwrap_err().to_string();
+        assert!(crate::json_value::from_json_str::<Named>(r#"{"alias":"Todo"}"#).is_ok());
+        assert!(crate::json_value::from_json_str::<Named>(r#"{"alias":"todo"}"#).is_err());
+        let err = crate::json_value::from_json_str::<Named>(r#"{"alias":""}"#).unwrap_err().to_string();
         assert!(err.contains("expected a non-empty string"), "{err}");
     }
 }

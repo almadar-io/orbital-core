@@ -571,7 +571,7 @@ mod tests {
         let mut held = HeldValues::new();
         let first = Value::Array(Shared::from(vec![node(Some("rasm:in:top")), node(Some("a"))]));
         let text = to_js_readable_json_held(&canvas_render("react", &first), &mut held).expect("written");
-        let out: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let out: serde_json::Value = crate::json_value::from_json_str(&text).unwrap();
         let id = out[2]["drawables"]["value"][0][HELD_MARKER].as_u64().expect("the identified node is held on first paint");
         let group = match &first {
             Value::Array(items) => items.as_boxed().unwrap()[0].clone(),
@@ -580,7 +580,7 @@ mod tests {
         drop(first);
         let changed = Value::Array(Shared::from(vec![group, node(Some("b"))]));
         let text = to_js_readable_json_held(&canvas_render("react", &changed), &mut held).expect("again");
-        let out: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let out: serde_json::Value = crate::json_value::from_json_str(&text).unwrap();
         assert_eq!(out[2]["drawables"]["value"][0], json!({ HELD_MARKER: id }), "the kept node is named, not re-sent: {out}");
     }
 
@@ -589,7 +589,7 @@ mod tests {
         let list = Value::Array(Shared::from(vec![node(None)]));
         let mut held = HeldValues::new();
         let text = to_js_readable_json_held(&canvas_render("react", &list), &mut held).expect("written");
-        let out: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let out: serde_json::Value = crate::json_value::from_json_str(&text).unwrap();
         assert_eq!(out[2]["drawables"]["value"][0], json!({ "type": "draw-group" }), "{out}");
     }
 
@@ -599,13 +599,13 @@ mod tests {
         let mut held = HeldValues::new();
         keep_orbital_canvas(&mut held);
         let text = to_js_readable_json_held(&canvas_render("orbital", &list), &mut held).expect("written");
-        let out: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let out: serde_json::Value = crate::json_value::from_json_str(&text).unwrap();
         let id = out[2]["drawables"][KEPT_MARKER].as_u64().expect("kept marker");
         assert_eq!(out[2]["drawables"].as_object().unwrap().len(), 1, "only the marker crosses: {out}");
         assert_eq!(out[2]["painter"], json!("orbital"));
         assert_eq!(kept(id), Some(list.clone()), "the canvas reads the kernel's own list");
         let again = to_js_readable_json_held(&canvas_render("orbital", &list), &mut held).expect("again");
-        let again: serde_json::Value = serde_json::from_str(&again).unwrap();
+        let again: serde_json::Value = crate::json_value::from_json_str(&again).unwrap();
         assert_eq!(again[2]["drawables"][KEPT_MARKER].as_u64(), Some(id), "edge: the same list keeps its id");
         drop(list);
         let _ = to_js_readable_json_held(&Value::Null, &mut held);
@@ -617,13 +617,13 @@ mod tests {
         let list = drawables_list();
         let mut plain = HeldValues::new();
         let text = to_js_readable_json_held(&canvas_render("orbital", &list), &mut plain).expect("written");
-        let out: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let out: serde_json::Value = crate::json_value::from_json_str(&text).unwrap();
         assert!(out[2]["drawables"].get(KEPT_MARKER).is_none(), "no declaration: not kept: {out}");
         assert_eq!(out[2]["drawables"]["value"], json!([{ "type": "draw-shape" }]), "no declaration: written as today");
         let mut held = HeldValues::new();
         keep_orbital_canvas(&mut held);
         let text = to_js_readable_json_held(&canvas_render("react", &list), &mut held).expect("written");
-        let out: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let out: serde_json::Value = crate::json_value::from_json_str(&text).unwrap();
         assert!(out[2]["drawables"].get(KEPT_MARKER).is_none(), "edge: a prop the rule names differs: {out}");
     }
 

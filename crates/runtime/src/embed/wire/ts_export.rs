@@ -1355,7 +1355,7 @@ fn the_generated_program_types_parse_through_the_language_reader() {
 
 #[test]
 fn program_data_is_held_as_sexpr_and_a_nullable_option_is_told_from_an_optional_one() {
-    let table: serde_json::Value = serde_json::from_str(&program_types_json()).unwrap();
+    let table: serde_json::Value = orbital_core_base::json_value::from_json_str(&program_types_json()).unwrap();
     let step = &table["PlayedStep"]["properties"];
     assert_eq!(step["payload"], serde_json::json!({ "type": "SExpr", "required": true }));
     assert_eq!(step["result"]["properties"]["state"]["properties"]["before"], serde_json::json!({ "type": "string", "nullable": true, "required": true }));
