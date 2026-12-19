@@ -29,6 +29,7 @@ mod number_operators;
 mod parallel_operators;
 mod object_get_default;
 mod operator_types;
+mod palette_bench;
 mod quasiquote;
 mod quote_eval;
 mod render_map_memo;

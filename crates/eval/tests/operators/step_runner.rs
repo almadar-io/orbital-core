@@ -298,3 +298,78 @@ fn force_layout_time_on_the_evaluator_and_the_engine() {
     println!("FORCE lower={lowered:?} engine={engine_time:?} evaluator={evaluator_time:?} alike={}", engine == evaluator);
     assert_eq!(engine, evaluator);
 }
+
+// G-ORBITAL-CORE-383: the walker answered Null for trait-wars' theme fold after the engine ran the same expression.
+
+fn theme_fold() -> SExpression {
+    from_json_value(&serde_json::json!([
+        "array/reduce", ["object/keys", "@layer"], "@acc",
+        ["fn", ["a", "k"],
+            ["object/set", "@a", "@k",
+                ["object/merge", ["object/get", "@a", "@k", {}], ["object/get", "@layer", "@k", {}]]]]
+    ]))
+    .expect("the theme fold")
+}
+
+fn theme_ctx() -> BindingContext {
+    let layer: Value = from_json_value(&serde_json::json!({ "a": { "x": 1 }, "b": { "y": 2 } })).expect("layer");
+    let acc: Value = from_json_value(&serde_json::json!({ "a": { "z": 3 } })).expect("acc");
+    BindingContextBuilder::new().local("layer", layer).local("acc", acc).build()
+}
+
+fn theme_expected() -> Value {
+    from_json_value(&serde_json::json!({ "a": { "z": 3, "x": 1 }, "b": { "y": 2 } })).expect("expected")
+}
+
+fn walk(expr: &SExpression, ctx: &BindingContext) -> Value {
+    orbital_core_eval::evaluator::Evaluator::new().evaluate(expr, ctx).expect("the walker evaluates")
+}
+
+fn engine(expr: &SExpression, ctx: &BindingContext) -> Value {
+    Prepared::of(expr).expect("runnable").run(ctx).expect("the engine runs")
+}
+
+fn assert_inputs_unchanged(ctx: &BindingContext) {
+    let at = |name: &str| walk(&from_json_value(&serde_json::json!(format!("@{name}"))).expect("a read"), ctx);
+    let layer: Value = from_json_value(&serde_json::json!({ "a": { "x": 1 }, "b": { "y": 2 } })).expect("layer");
+    let acc: Value = from_json_value(&serde_json::json!({ "a": { "z": 3 } })).expect("acc");
+    assert_eq!(at("layer"), layer, "the fold changed the layer local");
+    assert_eq!(at("acc"), acc, "the fold changed the acc local");
+}
+
+#[test]
+fn g_orbital_core_383_the_walker_answers_the_same_after_the_engine_ran_the_theme_fold() {
+    preflight().expect("the installed language data must load");
+    let expr = theme_fold();
+    let expected = walk(&expr, &theme_ctx());
+    assert_eq!(expected, theme_expected(), "the walker on a fresh context");
+    let ctx = theme_ctx();
+    let ran = engine(&expr, &ctx);
+    assert_eq!(ran, expected, "the engine");
+    let after = walk(&expr, &ctx);
+    assert_eq!(after, expected, "the walker after the engine ran on the same context");
+    assert_inputs_unchanged(&ctx);
+}
+
+#[test]
+fn g_orbital_core_383_control_the_walker_twice_on_one_context_answers_the_same() {
+    preflight().expect("the installed language data must load");
+    let expr = theme_fold();
+    let expected = walk(&expr, &theme_ctx());
+    let ctx = theme_ctx();
+    assert_eq!(walk(&expr, &ctx), expected, "the first walk");
+    assert_eq!(walk(&expr, &ctx), expected, "the second walk");
+    assert_inputs_unchanged(&ctx);
+}
+
+#[test]
+fn g_orbital_core_383_one_parsed_expression_alternating_engine_and_walker_answers_alike() {
+    preflight().expect("the installed language data must load");
+    let expr = theme_fold();
+    let expected = walk(&expr, &theme_ctx());
+    let ctx = theme_ctx();
+    assert_eq!(engine(&expr, &ctx), expected, "engine, run 1");
+    assert_eq!(walk(&expr, &ctx), expected, "walker, run 2");
+    assert_eq!(engine(&expr, &ctx), expected, "engine, run 3");
+    assert_inputs_unchanged(&ctx);
+}
