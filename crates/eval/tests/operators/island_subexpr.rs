@@ -36,6 +36,7 @@ fn used_by(expr: &SExpression) -> (Value, u64) {
     (value, unit.used())
 }
 
+// EXEC-EVAL-14: a compiled run answers and charges exactly what the walker does.
 #[test]
 fn an_island_of_a_sub_expression_answers_inside_the_larger_expression_at_the_walkers_steps() {
     std::thread::spawn(|| {

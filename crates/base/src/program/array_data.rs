@@ -345,7 +345,7 @@ mod tests {
         for (packed, boxed) in cases {
             let text = json(&packed);
             assert_eq!(text, json(&boxed));
-            let back: Value = serde_json::from_str(&text).unwrap();
+            let back: Value = crate::json_value::from_json_str(&text).unwrap();
             assert_eq!(back, packed);
             assert_eq!(back, boxed);
         }

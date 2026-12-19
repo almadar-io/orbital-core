@@ -319,7 +319,7 @@ impl Shared {
         let cached = path
             .as_ref()
             .and_then(|path| std::fs::read(path).ok())
-            .and_then(|bytes| serde_json::from_slice::<Vec<IslandSpec>>(&bytes).ok());
+            .and_then(|bytes| orbital_core_base::json_value::from_json_slice::<Vec<IslandSpec>>(&bytes).ok());
         let specs = match cached {
             Some(specs) => specs,
             None => {
