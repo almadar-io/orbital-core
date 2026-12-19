@@ -123,7 +123,7 @@ fn the_leg_replays_the_row_the_client_dispatched_against() {
     let (_, created) = run(send(Some(json!({ "content": "typed" }))));
     assert_eq!(created.len(), 1);
     assert_eq!(
-        created[0].get_path("content").and_then(Value::as_str),
+        created[0].get_path("content").as_deref().and_then(Value::as_str),
         Some("typed")
     );
 }

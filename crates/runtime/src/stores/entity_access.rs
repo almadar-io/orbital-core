@@ -1279,7 +1279,7 @@ fn memberships_of(source: &dyn crate::entity_source::EntitySource, entity: &str,
         QueryAnswer::Declined(_) => {
             let mut held = Vec::new();
             source.scan(entity, &mut |row| {
-                if row_field(row, identity_field).is_some_and(|value| same_value(value, viewer)) {
+                if row_field(row, identity_field).as_deref().is_some_and(|value| same_value(value, viewer)) {
                     held.push((**row).clone());
                 }
                 crate::row_query::ScanControl::Continue
@@ -1343,8 +1343,8 @@ pub fn resolve_held(
             let mut values: Vec<Value> = Vec::new();
             for row in rows {
                 if let Some(value) = orbital_core_base::row_set::row_field(row, field).filter(|v| !v.is_null()) {
-                    if !values.contains(value) {
-                        values.push(value.clone());
+                    if !values.contains(&*value) {
+                        values.push(value.into_owned());
                     }
                 }
             }
@@ -1681,7 +1681,7 @@ mod tests {
         );
         assert_eq!(rows.len(), 1);
         assert_eq!(
-            rows[0].get_path("id"),
+            rows[0].get_path("id").as_deref(),
             Some(&Value::string("r1"))
         );
     }

@@ -77,7 +77,7 @@ fn thread_loads(initial_filter_value: &str, active_channel: &str) -> Vec<String>
             _ => Vec::new().into(),
         })
         .filter_map(|row| {
-            row.get_path("id")
+            row.get_path("id").as_deref()
                 .and_then(|id| id.as_str().map(str::to_string))
         })
         .collect()
@@ -152,7 +152,7 @@ fn scoped_loads_with(config: serde_json::Value) -> Vec<String> {
             Value::Array(rows) => rows,
             _ => Vec::new().into(),
         })
-        .filter_map(|row| row.get_path("id").and_then(|id| id.as_str().map(str::to_string)))
+        .filter_map(|row| row.get_path("id").as_deref().and_then(|id| id.as_str().map(str::to_string)))
         .collect();
     ids.sort();
     ids

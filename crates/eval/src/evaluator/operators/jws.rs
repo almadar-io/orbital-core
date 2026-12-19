@@ -310,11 +310,12 @@ mod tests {
         for name in ["rs256_valid", "es256_valid", "rs256_no_kid"] {
             let answer = call(&token(name), opts());
             assert!(answer.is_sealed_as("Verified"), "{name}: {answer:?}");
-            assert_eq!(answer.get_path("subject").and_then(Value::as_str), Some("user-1"));
-            assert_eq!(answer.get_path("issuer").and_then(Value::as_str), Some("https://issuer.test"));
-            assert_eq!(answer.get_path("audience").and_then(Value::as_str), Some("app-1"));
-            assert_eq!(answer.get_path("expiresAt"), Some(&Value::Number(2_000_000_000_000.0)));
-            let claims = answer.get_path("claims").and_then(Value::as_boxed_list).expect("claims");
+            assert_eq!(answer.get_path("subject").as_deref().and_then(Value::as_str), Some("user-1"));
+            assert_eq!(answer.get_path("issuer").as_deref().and_then(Value::as_str), Some("https://issuer.test"));
+            assert_eq!(answer.get_path("audience").as_deref().and_then(Value::as_str), Some("app-1"));
+            assert_eq!(answer.get_path("expiresAt").as_deref(), Some(&Value::Number(2_000_000_000_000.0)));
+            let claims = answer.get_path("claims");
+            let claims = claims.as_deref().and_then(Value::as_boxed_list).expect("claims");
             let roles = claims.iter().find(|c| c.get("name").and_then(Value::as_str) == Some("roles")).expect("roles claim");
             assert_eq!(roles.get("value"), Some(&Value::array(vec![Value::string("a"), Value::string("b")])));
         }
@@ -429,9 +430,10 @@ mod tests {
         (format!("{header}.{}.", codec::base64url_encode(claims.as_bytes())), options)
     }
 
-    fn claim<'a>(answer: &'a Value, name: &str) -> Option<&'a Value> {
-        let claims = answer.get_path("claims").and_then(Value::as_boxed_list).expect("claims");
-        claims.iter().find(|c| c.get("name").and_then(Value::as_str) == Some(name)).and_then(|c| c.get("value"))
+    fn claim(answer: &Value, name: &str) -> Option<Value> {
+        let claims = answer.get_path("claims");
+        let claims = claims.as_deref().and_then(Value::as_boxed_list).expect("claims");
+        claims.iter().find(|c| c.get("name").and_then(Value::as_str) == Some(name)).and_then(|c| c.get("value")).cloned()
     }
 
     #[test]
@@ -441,13 +443,13 @@ mod tests {
         );
         let answer = call(&t, options);
         assert!(answer.is_sealed_as("Verified"), "{answer:?}");
-        assert_eq!(claim(&answer, "identity.tenant"), Some(&Value::string("t1")));
-        assert_eq!(claim(&answer, "identity.sign_in_provider"), Some(&Value::string("password")));
-        assert_eq!(claim(&answer, "identity.identities.email"), Some(&Value::array(vec![Value::string("a@b.c")])));
-        assert_eq!(claim(&answer, "roles"), Some(&Value::array(vec![Value::string("a")])), "control: a flat list stays");
+        assert_eq!(claim(&answer, "identity.tenant"), Some(Value::string("t1")));
+        assert_eq!(claim(&answer, "identity.sign_in_provider"), Some(Value::string("password")));
+        assert_eq!(claim(&answer, "identity.identities.email"), Some(Value::array(vec![Value::string("a@b.c")])));
+        assert_eq!(claim(&answer, "roles"), Some(Value::array(vec![Value::string("a")])), "control: a flat list stays");
         assert_eq!(claim(&answer, "identity"), None, "the object itself is not a claim");
         assert_eq!(claim(&answer, "identity.inner"), None, "an empty object has no leaves");
-        assert_eq!(claim(&answer, "exp"), Some(&Value::Number(2_000_000_000.0)));
+        assert_eq!(claim(&answer, "exp"), Some(Value::Number(2_000_000_000.0)));
     }
 
     #[test]

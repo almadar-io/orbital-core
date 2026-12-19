@@ -8,6 +8,7 @@
 //! - String: str/concat, upper, lower, trim, substring, split, join
 //! - Math: min, max, clamp, abs, floor, ceil, round
 //! - Control flow: do, when, let
+use std::borrow::Cow;
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
@@ -118,7 +119,7 @@ const INLINE_OPERANDS: usize = 4;
 /// it) unless a trace is recording, every other operand is evaluated by [`eval_expr`].
 fn apply_strict<O: StrictOperator + ?Sized>(operator: &O, args: &[SExpression], ctx: &BindingContext) -> EvalResult {
     let traced = super::trace::is_active();
-    let bound = |expr: &SExpression| -> Option<&Value> {
+    let bound = |expr: &SExpression| -> Option<Cow<'_, Value>> {
         if traced {
             return None;
         }
@@ -129,7 +130,7 @@ fn apply_strict<O: StrictOperator + ?Sized>(operator: &O, args: &[SExpression], 
     };
     let null = Value::Null;
     if args.len() <= INLINE_OPERANDS {
-        let mut held: [Option<&Value>; INLINE_OPERANDS] = [None; INLINE_OPERANDS];
+        let mut held: [Option<Cow<'_, Value>>; INLINE_OPERANDS] = Default::default();
         let mut owned: [Value; INLINE_OPERANDS] = Default::default();
         for (i, expr) in args.iter().enumerate() {
             held[i] = bound(expr);
@@ -139,18 +140,18 @@ fn apply_strict<O: StrictOperator + ?Sized>(operator: &O, args: &[SExpression], 
         }
         let mut operands: [&Value; INLINE_OPERANDS] = [&null; INLINE_OPERANDS];
         for i in 0..args.len() {
-            operands[i] = held[i].unwrap_or(&owned[i]);
+            operands[i] = held[i].as_deref().unwrap_or(&owned[i]);
         }
         return operator.apply(&operands[..args.len()], ctx);
     }
-    let mut held: Vec<Option<&Value>> = Vec::with_capacity(args.len());
+    let mut held: Vec<Option<Cow<'_, Value>>> = Vec::with_capacity(args.len());
     let mut owned: Vec<Value> = Vec::with_capacity(args.len());
     for expr in args {
         let value = bound(expr);
         owned.push(if value.is_none() { eval_expr(expr, ctx)? } else { Value::Null });
         held.push(value);
     }
-    let operands: Vec<&Value> = held.iter().zip(&owned).map(|(bound, value)| bound.unwrap_or(value)).collect();
+    let operands: Vec<&Value> = held.iter().zip(&owned).map(|(bound, value)| bound.as_deref().unwrap_or(value)).collect();
     operator.apply(&operands, ctx)
 }
 
@@ -779,7 +780,7 @@ pub(crate) fn with_operand<R>(
 ) -> Result<R, OrbitalError> {
     if let SExpression::String(s) = expr {
         if let Some(value) = ctx.resolve_borrowed_shared(s) {
-            return f(value);
+            return f(&value);
         }
     }
     let value = eval_expr(expr, ctx)?;

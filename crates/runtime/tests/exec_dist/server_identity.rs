@@ -1011,7 +1011,7 @@ fn sweep_kernel() -> (std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel
 
 fn marked(rows: &orbital_core_runtime::entity_source::InMemoryEntityCache) -> Value {
     use orbital_core_runtime::entity_source::EntitySource;
-    rows.read("Budget", "b1").unwrap().get_path("markedAt").cloned().unwrap_or(Value::Null)
+    rows.read("Budget", "b1").unwrap().get_path("markedAt").map(std::borrow::Cow::into_owned).unwrap_or(Value::Null)
 }
 
 #[test]

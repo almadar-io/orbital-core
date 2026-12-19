@@ -1370,7 +1370,7 @@ fn focus_mount(display_effects: serde_json::Value) -> orbital_core_runtime::embe
 fn carried_focus(rows: &Option<ValueMap>) -> Option<String> {
     rows.as_ref()
         .and_then(|rows| rows.get("Display"))
-        .and_then(|row| row.get_path("focus"))
+        .and_then(|row| row.get_path("focus")).as_deref()
         .and_then(Value::as_str)
         .map(str::to_string)
 }
@@ -1413,7 +1413,7 @@ fn rows(trait_name: &str, focus: &str) -> ValueMap {
 }
 
 fn host_focus(k: &orbital_core_runtime::kernel::RuntimeKernel, trait_name: &str) -> Option<String> {
-    k.program_turn().snapshot_trait(trait_name, None).entity.get_path("focus").and_then(Value::as_str).map(str::to_string)
+    k.program_turn().snapshot_trait(trait_name, None).entity.get_path("focus").as_deref().and_then(Value::as_str).map(str::to_string)
 }
 
 /// EXEC-DIST-10: a mount names the seeds the host runs; a browser-run trait the host's cascade reaches is no seed, so its

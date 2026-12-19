@@ -202,7 +202,7 @@ fn a_completion_whose_cascade_emits_a_refused_payload_is_rerouted_to_its_failure
     let delivered = k.program_turn().dispatch_route(&completing_site(), "k1", "DONE".to_string(), from_json_value::<Value>(&json!({ "n": 1 })).unwrap(), false, &row_asks);
     assert_eq!((delivered.event.as_str(), delivered.failed), ("FAILED", true));
     assert!(delivered.result.is_ok(), "{:?}", delivered.result.as_ref().err());
-    let error = delivered.payload.get_path("error").and_then(Value::as_str).unwrap_or_default().to_string();
+    let error = delivered.payload.get_path("error").as_deref().and_then(Value::as_str).unwrap_or_default().to_string();
     assert!(error.contains("PING"), "the failure names the refused emit: {error}");
 }
 
@@ -246,7 +246,7 @@ fn a_completion_whose_step_effect_fails_is_undone_and_rerouted_to_its_failure_ro
     let k = completing_kernel_running(json!([["set", "@entity.n", ["+", 1, "x"]]]));
     let delivered = k.program_turn().dispatch_route(&completing_site(), "k1", "DONE".to_string(), from_json_value::<Value>(&json!({ "n": 1 })).unwrap(), false, &row_asks);
     assert_eq!((delivered.event.as_str(), delivered.failed), ("FAILED", true));
-    let error = delivered.payload.get_path("error").and_then(Value::as_str).unwrap_or_default().to_string();
+    let error = delivered.payload.get_path("error").as_deref().and_then(Value::as_str).unwrap_or_default().to_string();
     assert!(error.contains("DONE"), "the failure names the failed step: {error}");
     let snapshot = k.program_turn().snapshot_trait("Asker", Some(orbital_core_runtime::process_result::RUNTIME_SINGLETON));
     assert_eq!(snapshot.state, "failed", "the failure route ran from the waiting state");

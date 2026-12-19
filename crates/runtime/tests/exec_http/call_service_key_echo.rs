@@ -78,8 +78,8 @@ fn ok() -> IoAnswer {
 fn a_keyed_success_carries_the_key_beside_the_result_fields() {
     let response = run(routes(true), ok());
     let p = payload(&response, "OK");
-    assert_eq!(p.get_path("key").and_then(Value::as_str), Some("job"));
-    assert_eq!(p.get_path("value.answer").and_then(Value::as_number), Some(42.0));
+    assert_eq!(p.get_path("key").as_deref().and_then(Value::as_str), Some("job"));
+    assert_eq!(p.get_path("value.answer").as_deref().and_then(Value::as_number), Some(42.0));
 }
 
 #[test]
@@ -87,7 +87,7 @@ fn a_call_service_key_expression_is_evaluated_before_dispatch() {
     let mut options = routes(true);
     options["key"] = json!(["str/concat", "j", "ob"]);
     let response = run(options, ok());
-    assert_eq!(payload(&response, "OK").get_path("key").and_then(Value::as_str), Some("job"));
+    assert_eq!(payload(&response, "OK").get_path("key").as_deref().and_then(Value::as_str), Some("job"));
 }
 
 #[test]
@@ -100,8 +100,8 @@ fn an_unkeyed_success_is_unchanged() {
 fn a_keyed_failure_carries_its_error_and_key() {
     let response = run(routes(true), IoAnswer::Service(Err("down".to_string())));
     let p = payload(&response, "BAD");
-    assert_eq!(p.get_path("error").and_then(Value::as_str), Some("down"));
-    assert_eq!(p.get_path("key").and_then(Value::as_str), Some("job"));
+    assert_eq!(p.get_path("error").as_deref().and_then(Value::as_str), Some("down"));
+    assert_eq!(p.get_path("key").as_deref().and_then(Value::as_str), Some("job"));
 }
 
 #[test]
@@ -116,5 +116,5 @@ fn a_keyed_result_that_is_not_a_record_is_the_value_beside_the_key() {
         routes(true),
         IoAnswer::Service(Ok(from_json_value(&json!(7)).unwrap())),
     );
-    assert_eq!(payload(&response, "OK").get_path("value").and_then(Value::as_number), Some(7.0));
+    assert_eq!(payload(&response, "OK").get_path("value").as_deref().and_then(Value::as_number), Some(7.0));
 }

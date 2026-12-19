@@ -1203,20 +1203,22 @@ impl Value {
         std::mem::take(self)
     }
 
-    /// Get a nested value by path (e.g., "address.city")
-    pub fn get_path(&self, path: &str) -> Option<&Value> {
+    /// Get a nested value by path (e.g., "address.city"). An element of a packed numeric list is answered owned: it is
+    /// held as a bare number, not as a `Value`.
+    pub fn get_path(&self, path: &str) -> Option<std::borrow::Cow<'_, Value>> {
         self.walk_borrowed(path_segments(path))
     }
 
     /// [`Value::get_path`] over a path already split into its segments.
-    pub fn get_segments(&self, segments: &[std::borrow::Cow<'_, str>]) -> Option<&Value> {
+    pub fn get_segments(&self, segments: &[std::borrow::Cow<'_, str>]) -> Option<std::borrow::Cow<'_, Value>> {
         self.walk_borrowed(segments.iter())
     }
 
-    fn walk_borrowed<S: AsRef<str>>(&self, segments: impl Iterator<Item = S>) -> Option<&Value> {
+    fn walk_borrowed<S: AsRef<str>>(&self, segments: impl Iterator<Item = S>) -> Option<std::borrow::Cow<'_, Value>> {
         let mut current = self;
+        let mut segments = segments.peekable();
 
-        for part in segments {
+        while let Some(part) = segments.next() {
             let part = part.as_ref();
             match current {
                 Value::Object(obj) => {
@@ -1227,13 +1229,17 @@ impl Value {
                 }
                 Value::Array(arr) => {
                     let index: usize = part.parse().ok()?;
-                    current = arr.as_boxed()?.get(index)?;
+                    match arr.as_boxed() {
+                        Some(items) => current = items.get(index)?,
+                        None if segments.peek().is_none() => return Some(std::borrow::Cow::Owned(arr.view().get(index)?.into_owned())),
+                        None => return None,
+                    }
                 }
                 _ => return None,
             }
         }
 
-        Some(current)
+        Some(std::borrow::Cow::Borrowed(current))
     }
 
     /// Owned variant of [`get_path`] that also resolves the virtual array
@@ -2008,7 +2014,7 @@ mod tests {
     fn get_and_set_path_agree_on_an_escaped_dot() {
         let mut v = Value::object(ValueMap::default());
         assert!(v.set_path(r"a.b\.c", Value::Number(1.0)));
-        assert_eq!(v.get_path(r"a.b\.c"), Some(&Value::Number(1.0)));
+        assert_eq!(v.get_path(r"a.b\.c").as_deref(), Some(&Value::Number(1.0)));
         assert_eq!(v.get_path_owned(r"a.b\.c"), Some(Value::Number(1.0)));
         assert_eq!(v.get_path("a.b.c"), None, "control: a plain path is not the literal key");
     }
@@ -2059,11 +2065,11 @@ mod tests {
         let value = Value::object(obj);
 
         assert_eq!(
-            value.get_path("name"),
+            value.get_path("name").as_deref(),
             Some(&Value::string("John"))
         );
         assert_eq!(
-            value.get_path("address.city"),
+            value.get_path("address.city").as_deref(),
             Some(&Value::string("NYC"))
         );
         assert_eq!(value.get_path("address.country"), None);
@@ -2119,13 +2125,13 @@ mod tests {
 
         assert!(value.set_path("name", Value::string("John")));
         assert_eq!(
-            value.get_path("name"),
+            value.get_path("name").as_deref(),
             Some(&Value::string("John"))
         );
 
         assert!(value.set_path("address.city", Value::string("NYC")));
         assert_eq!(
-            value.get_path("address.city"),
+            value.get_path("address.city").as_deref(),
             Some(&Value::string("NYC"))
         );
     }
@@ -2207,7 +2213,7 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert_eq!(keys, ["alpha", "by_key", "hole", "raw", "unit", "zeta"]);
-        assert_eq!(direct.get_path("hole"), Some(&Value::Null), "a non-finite number is null");
+        assert_eq!(direct.get_path("hole").as_deref(), Some(&Value::Null), "a non-finite number is null");
     }
 
     #[test]
@@ -2237,15 +2243,15 @@ mod tests {
         let other = serde_json::json!({"k": [1, "b"], "z": null});
         let tree = serde_json::json!({"x": leaf, "y": leaf, "w": other});
         let mut value = crate::value_serialize::to_canonical_value(&tree).unwrap();
-        let node = |value: &Value, key: &str| match value.get_path(key) {
+        let node = |value: &Value, key: &str| match value.get_path(key).as_deref() {
             Some(Value::Object(fields)) => fields.clone(),
             other => panic!("{other:?}"),
         };
         assert!(Shared::ptr_eq(&node(&value, "x"), &node(&value, "y")));
         assert!(!Shared::ptr_eq(&node(&value, "x"), &node(&value, "w")), "control: a different leaf is a different node");
         assert!(value.set_path("x.z", Value::Number(1.0)));
-        assert_eq!(value.get_path("x.z"), Some(&Value::Number(1.0)));
-        assert_eq!(value.get_path("y.z"), Some(&Value::Null), "the sibling still reads the shared original");
+        assert_eq!(value.get_path("x.z").as_deref(), Some(&Value::Number(1.0)));
+        assert_eq!(value.get_path("y.z").as_deref(), Some(&Value::Null), "the sibling still reads the shared original");
     }
 
     #[test]
@@ -2254,7 +2260,7 @@ mod tests {
         let sealed = Value::sealed("Verified", fields.clone());
         assert!(sealed.is_sealed_as("Verified"));
         assert!(!sealed.is_sealed_as("Viewer"));
-        assert_eq!(sealed.get_path("subject"), Some(&Value::string("u1")));
+        assert_eq!(sealed.get_path("subject").as_deref(), Some(&Value::string("u1")));
         assert_eq!(sealed.get_path_owned("n"), Some(Value::Number(2.0)));
         assert_eq!(sealed.get("subject"), Some(&Value::string("u1")));
         assert_eq!(sealed.type_name(), "Verified");
@@ -2265,7 +2271,7 @@ mod tests {
         assert_ne!(back, sealed, "control: the plain object with the same fields is a different value");
         let mut copy = sealed.clone();
         assert!(!copy.set_path("subject", Value::string("root")), "a sealed record is not written through a path");
-        assert_eq!(copy.get_path("subject"), Some(&Value::string("u1")));
+        assert_eq!(copy.get_path("subject").as_deref(), Some(&Value::string("u1")));
     }
 
     #[test]

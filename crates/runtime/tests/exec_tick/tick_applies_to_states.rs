@@ -46,7 +46,7 @@ fn beats(kernel: &RuntimeKernel) -> Option<f64> {
         .unwrap()
         .entity_data
         .to_value()
-        .get_path("beats")
+        .get_path("beats").as_deref()
         .and_then(Value::as_number)
 }
 

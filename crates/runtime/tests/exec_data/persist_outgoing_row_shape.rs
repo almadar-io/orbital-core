@@ -122,7 +122,7 @@ fn an_update_that_would_leave_a_misfit_row_is_refused_and_the_stored_row_is_unch
     assert!(matches!(persist.outcome, EffectOutcome::Failed), "{persist:?}");
     assert_eq!(persist.error.as_deref(), Some(MISFIT));
     let stored = cache.find("Message", "m1").unwrap().expect("the row is kept");
-    assert_eq!(stored.get_path("senderName"), Some(&Value::string("Ada")), "the stored row is unchanged");
+    assert_eq!(stored.get_path("senderName").as_deref(), Some(&Value::string("Ada")), "the stored row is unchanged");
 }
 
 #[test]
@@ -133,10 +133,10 @@ fn control_a_valid_write_and_a_default_left_unset_are_accepted() {
     let result = turn.process_event("Composer", None, "SEND", data(json!({ "id": "m1", "body": "hi", "senderName": "Ada" }))).unwrap();
     assert!(matches!(persist_of(&result.effect_results).outcome, EffectOutcome::Executed), "{:?}", result.effect_results);
     let stored = cache.find("Message", "m1").unwrap().expect("the row is written");
-    assert_eq!(stored.get_path("nickname"), Some(&Value::string("guest")), "the declared default fills the unset field");
+    assert_eq!(stored.get_path("nickname").as_deref(), Some(&Value::string("guest")), "the declared default fills the unset field");
     let edited = turn.process_event("Composer", None, "EDIT", data(json!({ "id": "m1", "senderName": "Grace" }))).unwrap();
     assert!(matches!(persist_of(&edited.effect_results).outcome, EffectOutcome::Executed), "{:?}", edited.effect_results);
-    assert_eq!(cache.find("Message", "m1").unwrap().unwrap().get_path("senderName"), Some(&Value::string("Grace")));
+    assert_eq!(cache.find("Message", "m1").unwrap().unwrap().get_path("senderName").as_deref(), Some(&Value::string("Grace")));
 }
 
 #[test]

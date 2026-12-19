@@ -830,7 +830,7 @@ fn test_fetch_filter_resolves_frame_ref_against_issuing_context() {
     let arr = result.return_value.unwrap().as_boxed_list().unwrap().to_vec();
     assert_eq!(arr.len(), 1);
     assert_eq!(
-        arr[0].get_path("id"),
+        arr[0].get_path("id").as_deref(),
         Some(&Value::string("r1"))
     );
 }
@@ -919,7 +919,7 @@ fn test_fetch_policy_predicate_stays_row_scoped() {
     let arr = result.return_value.unwrap().as_boxed_list().unwrap().to_vec();
     assert_eq!(arr.len(), 1);
     assert_eq!(
-        arr[0].get_path("id"),
+        arr[0].get_path("id").as_deref(),
         Some(&Value::string("r1"))
     );
 }
@@ -1768,7 +1768,7 @@ mod fetch_option_evaluation {
             .and_then(|r| r.as_boxed_list())
             .map(|rows| {
                 rows.iter()
-                    .filter_map(|row| match row.get_path("id") {
+                    .filter_map(|row| match row.get_path("id").as_deref() {
                         Some(Value::String(id)) => Some(id.to_string()),
                         _ => None,
                     })
@@ -1868,7 +1868,7 @@ mod fetch_option_evaluation {
         );
         assert_eq!(count(&r), 1);
         let row = r.return_value.unwrap().as_boxed_list().unwrap()[0].clone();
-        assert_eq!(row.get_path("id"), Some(&Value::string("r3")));
+        assert_eq!(row.get_path("id").as_deref(), Some(&Value::string("r3")));
     }
 
     #[test]

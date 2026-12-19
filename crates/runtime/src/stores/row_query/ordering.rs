@@ -28,6 +28,7 @@ pub(super) fn total_order_values(a: &Value, b: &Value) -> Ordering {
 /// Order of two rows by one field: missing and null last in both directions, no tie-break.
 pub(super) fn compare_by_field(a: &Value, b: &Value, field: &str, direction: RowDirection) -> Ordering {
     let (x, y) = (row_field(a, field), row_field(b, field));
+    let (x, y) = (x.as_deref(), y.as_deref());
     match (is_missing(x), is_missing(y)) {
         (true, true) => Ordering::Equal,
         (true, false) => Ordering::Greater,

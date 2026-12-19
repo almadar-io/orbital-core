@@ -181,7 +181,7 @@ fn an_os_ask_is_journaled_and_replayed_without_asking_again() {
     let args = [Value::string("/a")];
     let recorded = vec![Exchange::new(os_ask(OsOp::ReadFile, "/a"), os_ok())];
     let (out, end) = port.run_step(recorded.clone(), |port| port.os(OsOp::ReadFile, &args, None, None, None));
-    assert_eq!(out.map(|v| v.get_path("data").cloned()), Ok(Some(Value::bytes(b"hi".to_vec()))));
+    assert_eq!(out.map(|v| v.get_path("data").map(std::borrow::Cow::into_owned)), Ok(Some(Value::bytes(b"hi".to_vec()))));
     assert!(end.pending.is_empty() && end.diverged.is_none());
 }
 

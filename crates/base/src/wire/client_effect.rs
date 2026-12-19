@@ -116,7 +116,7 @@ impl HostAskCompletion {
 
     fn from_value(value: &Value) -> Result<Self, String> {
         let text = |field: &str| -> Result<Option<String>, String> {
-            match value.get_path(field) {
+            match value.get_path(field).as_deref() {
                 None => Ok(None),
                 Some(v) => v
                     .as_str()
@@ -368,10 +368,11 @@ impl<'de> Visitor<'de> for ClientEffectVisitor {
                     Some(v) if !v.is_null() => Some(NavigateOptions {
                         crumb: v
                             .get_path("crumb")
+                            .as_deref()
                             .and_then(Value::as_str)
                             .map(str::to_string),
-                        replace: v.get_path("replace").and_then(Value::as_bool),
-                        external: v.get_path("external").and_then(Value::as_bool),
+                        replace: v.get_path("replace").as_deref().and_then(Value::as_bool),
+                        external: v.get_path("external").as_deref().and_then(Value::as_bool),
                     }),
                     _ => None,
                 };
@@ -798,6 +799,7 @@ mod tests {
                 .render_ui_value()
                 .unwrap()
                 .get_path("type")
+                .as_deref()
                 .and_then(Value::as_str),
             Some("form")
         );

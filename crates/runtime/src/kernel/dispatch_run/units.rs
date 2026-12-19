@@ -85,7 +85,7 @@ impl RuntimeKernel {
 
     /// The trait whose emit made `item`, named by its delivery record's source: who hears its refusal.
     fn delivery_emitter(item: &CascadeItem) -> Option<String> {
-        item.delivery.get_path("source.trait").and_then(Value::as_str).map(str::to_string)
+        item.delivery.get_path("source.trait").as_deref().and_then(Value::as_str).map(str::to_string)
     }
 
     /// What a call's reply gives the unit that popped the delivery: the sender's visits come back with it.

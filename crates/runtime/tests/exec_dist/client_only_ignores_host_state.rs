@@ -976,7 +976,7 @@ fn twin_both_scenes_one_server_answer_carries_reach_the_browsers_client_view_in_
 #[test]
 fn control_one_loaded_scene_shows_the_browsers_client_view() {
     let mut answer = twice_scene_answer();
-    answer.emitted_events.retain(|e| e.event != "SCENE" || e.payload.as_ref().and_then(|p| p.get_path("phase")).and_then(Value::as_str) == Some("loaded"));
+    answer.emitted_events.retain(|e| e.event != "SCENE" || e.payload.as_ref().and_then(|p| p.get_path("phase")).as_deref().and_then(Value::as_str) == Some("loaded"));
     let browser = orbital_core_runtime::embed::EmbeddedKernel::new(twice_scene_schema(), "c1").unwrap();
     browser.apply_server_response(&answer, &std::collections::HashSet::new()).unwrap();
     assert_eq!(browser.get_state("View", None), "shown", "one loaded scene shows the view");

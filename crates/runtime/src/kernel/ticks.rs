@@ -49,7 +49,7 @@ impl RuntimeKernel {
     pub fn tick_rows(&self, trait_name: &str, held: &str, rows: &[Arc<Value>]) -> Vec<TickRow> {
         let ids = rows
             .iter()
-            .filter_map(|row| row.get_path("id").and_then(|id| id.as_str().map(str::to_string)));
+            .filter_map(|row| row.get_path("id").as_deref().and_then(|id| id.as_str().map(str::to_string)));
         let keyed = self.program().listeners.is_keyed(trait_name);
         let mut covered: Vec<TickRow> = ids
             .map(|id| TickRow {

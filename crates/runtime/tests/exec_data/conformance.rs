@@ -29,8 +29,8 @@ fn exec_data_4_a_create_never_re_addresses_the_trait_that_ran_it() {
     assert!(outcomes.iter().any(|(t, r)| t == "Composer" && r.executed), "control: the create ran");
 
     let frame = kernel.program_turn().snapshot_trait("Composer", None).entity;
-    assert_eq!(frame.get_path("scratch"), Some(&Value::from("kept")), "the frame's scratch field survives the create");
-    assert_ne!(frame.get_path("title"), Some(&Value::from("created")), "the created row is not adopted into the frame");
+    assert_eq!(frame.get_path("scratch").as_deref(), Some(&Value::from("kept")), "the frame's scratch field survives the create");
+    assert_ne!(frame.get_path("title").as_deref(), Some(&Value::from("created")), "the created row is not adopted into the frame");
 }
 
 fn carried_kernel(shared: bool) -> std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel> {
@@ -64,7 +64,7 @@ fn read_with_carried(kernel: &orbital_core_runtime::kernel::RuntimeKernel, carri
     let outcomes = kernel.program_turn().dispatch("Reader", Some("a"), "READ", Value::Null).unwrap();
     assert!(outcomes.iter().any(|(t, r)| t == "Reader" && r.executed), "the read ran");
     let frame = kernel.program_turn().snapshot_trait("Reader", Some("a")).entity;
-    let seen = |field: &str| frame.get_path(field).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+    let seen = |field: &str| frame.get_path(field).as_deref().and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
     (seen("seenA"), seen("seenB"))
 }
 
@@ -203,12 +203,12 @@ fn exec_data_a_now_default_is_the_creating_steps_instant_for_any_field_name() {
     assert!(outcomes.iter().any(|(t, r)| t == "Writer" && r.executed), "control: the creates ran");
     let a = cache.read("Note", "a").expect("row a created");
     let b = cache.read("Note", "b").expect("row b created");
-    let at = a.get_path("at").cloned().expect("the step's @now, written explicitly");
+    let at = a.get_path("at").map(std::borrow::Cow::into_owned).expect("the step's @now, written explicitly");
     assert!(at.as_str().is_some_and(|text| text != "@now" && text.contains('T')), "an instant, not the text: {at:?}");
-    assert_eq!(a.get_path("seenAt"), Some(&at), "a non-stamp field's @now default is the step's instant");
-    assert_eq!(b.get_path("seenAt"), Some(&at), "two rows created in one step share the instant");
-    assert_eq!(a.get_path("createdAt"), Some(&at), "createdAt = @now still stores the step's instant");
-    assert_eq!(a.get_path("status"), Some(&Value::from("open")), "control: a literal default is unchanged");
+    assert_eq!(a.get_path("seenAt").as_deref(), Some(&at), "a non-stamp field's @now default is the step's instant");
+    assert_eq!(b.get_path("seenAt").as_deref(), Some(&at), "two rows created in one step share the instant");
+    assert_eq!(a.get_path("createdAt").as_deref(), Some(&at), "createdAt = @now still stores the step's instant");
+    assert_eq!(a.get_path("status").as_deref(), Some(&Value::from("open")), "control: a literal default is unchanged");
 }
 
 fn seeded_note_kernel() -> orbital_core_runtime::embed::EmbeddedKernel {
@@ -239,11 +239,11 @@ fn exec_data_1_a_host_seed_stamps_the_row_and_applies_its_literal_defaults() {
         .seed("Note", vec![row(json!({ "id": "a", "title": "fresh" })), row(json!({ "id": "b", "title": "set", "createdAt": "2020-01-01T00:00:00Z", "status": "closed" }))])
         .unwrap();
     let stored = |id: &str| kernel.entities().read("Note", id).expect("seeded");
-    let stamp = stored("a").get_path("createdAt").and_then(Value::as_str).map(str::to_string).expect("a declared createdAt is stamped");
+    let stamp = stored("a").get_path("createdAt").as_deref().and_then(Value::as_str).map(str::to_string).expect("a declared createdAt is stamped");
     assert!(stamp.starts_with("20") && stamp.ends_with('Z') && stamp.contains('T'), "the kernel clock's instant as ISO text: {stamp}");
-    assert_eq!(stored("a").get_path("status"), Some(&Value::from("open")), "the literal default");
-    assert_eq!(stored("b").get_path("createdAt"), Some(&Value::from("2020-01-01T00:00:00.000Z")), "control: an authored stamp is kept, in the rendered form");
-    assert_eq!(stored("b").get_path("status"), Some(&Value::from("closed")), "control: an authored value is kept");
+    assert_eq!(stored("a").get_path("status").as_deref(), Some(&Value::from("open")), "the literal default");
+    assert_eq!(stored("b").get_path("createdAt").as_deref(), Some(&Value::from("2020-01-01T00:00:00.000Z")), "control: an authored stamp is kept, in the rendered form");
+    assert_eq!(stored("b").get_path("status").as_deref(), Some(&Value::from("closed")), "control: an authored value is kept");
 }
 
 fn pulse_kernel(persistence: &str, clock: std::sync::Arc<std::sync::atomic::AtomicU64>) -> std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel> {
@@ -296,24 +296,24 @@ fn exec_data_a_runtime_instances_now_default_is_the_instant_of_the_step_that_fir
     let first = "2026-10-26T00:00:00.000Z";
 
     let a = pulse_step(&kernel, "a", "LOOK");
-    assert_eq!(a.get_path("seenAt"), Some(&Value::from(first)), "a read before any write holds the step's instant");
-    assert_eq!(a.get_path("tick"), Some(&Value::from(1_792_972_800_000.0)), "in the shape the field's type holds it");
+    assert_eq!(a.get_path("seenAt").as_deref(), Some(&Value::from(first)), "a read before any write holds the step's instant");
+    assert_eq!(a.get_path("tick").as_deref(), Some(&Value::from(1_792_972_800_000.0)), "in the shape the field's type holds it");
 
     clock.store(1_792_972_801_000, std::sync::atomic::Ordering::SeqCst);
     let a = pulse_step(&kernel, "a", "BUMP");
-    assert_eq!(a.get_path("seenAt"), Some(&Value::from(first)), "the first write keeps the instant the read showed");
-    assert_eq!(a.get_path("copy"), Some(&Value::from(first)), "the step reads the instant it keeps");
-    assert_eq!(a.get_path("n"), Some(&Value::from(1)), "control: the write landed");
+    assert_eq!(a.get_path("seenAt").as_deref(), Some(&Value::from(first)), "the first write keeps the instant the read showed");
+    assert_eq!(a.get_path("copy").as_deref(), Some(&Value::from(first)), "the step reads the instant it keeps");
+    assert_eq!(a.get_path("n").as_deref(), Some(&Value::from(1)), "control: the write landed");
 
     clock.store(1_792_972_802_000, std::sync::atomic::Ordering::SeqCst);
     let b = pulse_step(&kernel, "b", "BUMP");
-    assert_eq!(b.get_path("seenAt"), Some(&Value::from("2026-10-26T00:00:02.000Z")), "another instance holds its own dispatch's instant");
+    assert_eq!(b.get_path("seenAt").as_deref(), Some(&Value::from("2026-10-26T00:00:02.000Z")), "another instance holds its own dispatch's instant");
     assert_eq!(b.get_path("copy"), b.get_path("seenAt"), "a write before any read stores what the step read");
 
     clock.store(1_792_972_803_000, std::sync::atomic::Ordering::SeqCst);
     let a = pulse_step(&kernel, "a", "LOOK");
-    assert_eq!(a.get_path("seenAt"), Some(&Value::from(first)), "a later read shows the same instant");
-    assert_eq!(a.get_path("status"), None, "control: a literal default stays a default, never stamped into the frame");
+    assert_eq!(a.get_path("seenAt").as_deref(), Some(&Value::from(first)), "a later read shows the same instant");
+    assert_eq!(a.get_path("status").as_deref(), None, "control: a literal default stays a default, never stamped into the frame");
 }
 
 /// The pre-create view of a persisted entity shows no `@now` default: the row takes the creating step's instant.
@@ -322,9 +322,9 @@ fn exec_data_control_a_persisted_entitys_view_before_a_row_holds_no_now_default(
     let clock = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1_792_972_800_000));
     let kernel = pulse_kernel("persistent", clock);
     let a = pulse_step(&kernel, "a", "BUMP");
-    assert_eq!(a.get_path("seenAt"), None, "no instant is invented before the create");
-    assert!(a.get_path("copy").is_none_or(Value::is_null), "the step read no instant: {a:?}");
-    assert_eq!(a.get_path("n"), Some(&Value::from(1)), "control: the write landed");
+    assert_eq!(a.get_path("seenAt").as_deref(), None, "no instant is invented before the create");
+    assert!(a.get_path("copy").as_deref().is_none_or(Value::is_null), "the step read no instant: {a:?}");
+    assert_eq!(a.get_path("n").as_deref(), Some(&Value::from(1)), "control: the write landed");
 }
 
 fn now_default_program(shared: bool) -> serde_json::Value {
@@ -351,7 +351,7 @@ fn a_now_default_on_an_intrinsic_field_of_a_shared_runtime_entity_resolves_on_th
     let kernel = TestKernel::server().build(now_default_program(true));
     kernel.program_turn().dispatch("Reader", None, "READ", Value::Null).unwrap();
     let frame = kernel.program_turn().snapshot_trait("Reader", None).entity;
-    let copy = frame.get_path("copy").cloned().unwrap_or(Value::Null);
+    let copy = frame.get_path("copy").map(std::borrow::Cow::into_owned).unwrap_or(Value::Null);
     assert!(matches!(&copy, Value::String(text) if !text.is_empty() && text.as_str() != "@now"), "the default is an instant, not the unresolved `@now`: {copy:?}");
 }
 

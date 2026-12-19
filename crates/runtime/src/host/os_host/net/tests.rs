@@ -238,9 +238,9 @@ fn a_keyed_tcp_listen_streams_each_accepted_connection_to_the_message_route_unti
         assert_eq!(key, "l1");
         let (event, payload) = completion_event(&at, &key, outcome).expect("routed");
         assert_eq!(event, "ACCEPTED", "each connection fires the message route, never success");
-        assert_eq!(payload.get_path("key"), Some(&s("l1")));
-        assert!(matches!(payload.get_path("value.peer"), Some(Value::String(p)) if p.starts_with("127.0.0.1:")));
-        let conn = payload.get_path("value.sock").cloned().expect("the accepted socket");
+        assert_eq!(payload.get_path("key").as_deref(), Some(&s("l1")));
+        assert!(matches!(payload.get_path("value.peer").as_deref(), Some(Value::String(p)) if p.starts_with("127.0.0.1:")));
+        let conn = payload.get_path("value.sock").map(std::borrow::Cow::into_owned).expect("the accepted socket");
         assert_ne!(id_of(&conn), listener);
         accepted.push((sock, conn));
     }
@@ -983,7 +983,7 @@ fn an_accepted_stream_reads_with_no_host_chosen_timeout() {
     let (_, payload) = completion_event(&at, &key, outcome).expect("routed");
     let conn = payload
         .get_path("value.sock")
-        .cloned()
+        .map(std::borrow::Cow::into_owned)
         .expect("the accepted socket");
     let (read, write) = stream_timeouts(&handles, &conn);
     assert_eq!(

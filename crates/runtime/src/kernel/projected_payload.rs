@@ -28,7 +28,7 @@ pub fn projected_payload<'a>(
         };
         let value = row
             .get_path(source_field)
-            .cloned()
+            .map(std::borrow::Cow::into_owned)
             .unwrap_or(Value::Null);
         let value = if field.field_type.starts_with('[') {
             Value::array(vec![value])

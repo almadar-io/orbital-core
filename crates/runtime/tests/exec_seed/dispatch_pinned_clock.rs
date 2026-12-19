@@ -83,7 +83,7 @@ fn field(
     result
         .entity_data
         .to_value()
-        .get_path(key)
+        .get_path(key).as_deref()
         .and_then(|value| value.as_str().map(str::to_string))
         .unwrap_or_else(|| {
             panic!(

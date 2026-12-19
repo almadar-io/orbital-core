@@ -120,7 +120,7 @@ fn control_a_fetch_without_include_leaves_ids() {
     };
     let response = drive(&server, "NotesOrbital", request, &store);
     let data = response.emitted_events[0].payload.clone().unwrap();
-    let rows = serde_json::to_value(data.get_path("data").unwrap()).unwrap();
+    let rows = serde_json::to_value(data.get_path("data").as_deref().unwrap()).unwrap();
     let t = rows
         .as_array()
         .unwrap()

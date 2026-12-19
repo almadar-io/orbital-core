@@ -146,7 +146,7 @@ fn rows(cache: &InMemoryEntityCache) -> Vec<String> {
         .unwrap()
         .iter()
         .filter_map(|r| {
-            r.get_path("id")
+            r.get_path("id").as_deref()
                 .and_then(|v| v.as_str().map(str::to_string))
         })
         .collect();
@@ -646,7 +646,7 @@ mod keyed_completion {
                     .filter_map(|e| {
                         e.payload
                             .as_ref()
-                            .and_then(|p| p.get_path("key"))
+                            .and_then(|p| p.get_path("key")).as_deref()
                             .and_then(|k| k.as_str().map(str::to_string))
                     }),
             );
@@ -741,7 +741,7 @@ mod keyed_completion {
             .unwrap()
             .iter()
             .filter_map(|r| {
-                r.get_path("id")
+                r.get_path("id").as_deref()
                     .and_then(|v| v.as_str().map(str::to_string))
             })
             .collect();

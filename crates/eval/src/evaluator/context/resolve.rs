@@ -1,6 +1,7 @@
 //! Resolving bindings and values against a `BindingContext`.
 
 use super::*;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -76,7 +77,7 @@ impl<'a> Rest<'a> {
         }
     }
 
-    fn walk_borrowed(self, from: &Value) -> Option<&Value> {
+    fn walk_borrowed(self, from: &Value) -> Option<Cow<'_, Value>> {
         match self {
             Rest::Text(text) => from.get_path(text),
             Rest::Split(_, segments) => from.get_segments(segments),
@@ -90,7 +91,7 @@ impl<'a> Rest<'a> {
         }
     }
 
-    fn entity_borrowed(self, entity: &SharedEntity) -> Option<&Value> {
+    fn entity_borrowed(self, entity: &SharedEntity) -> Option<Cow<'_, Value>> {
         match self {
             Rest::Text(text) => entity.get_path(text),
             Rest::Split(_, segments) => entity.get_segments(segments),
@@ -170,7 +171,7 @@ impl BindingContext {
     }
 
     /// [`Self::resolve_borrowed`] of the binding text `binding` (with its `@`), split once per allocation of the text.
-    pub fn resolve_borrowed_shared(&self, binding: &Shared<String>) -> Option<&Value> {
+    pub fn resolve_borrowed_shared(&self, binding: &Shared<String>) -> Option<Cow<'_, Value>> {
         if !binding.starts_with('@') {
             return None;
         }
@@ -181,7 +182,7 @@ impl BindingContext {
     /// [`Self::resolve`] by reference, for a reader that needs part of the bound value: `None` for `@now`, the
     /// dispatch logs and states (computed, not held), and for a path the borrowed walk cannot finish (a virtual
     /// `length`/`count`), where the caller reads the owned value as [`Self::resolve`] gives it.
-    pub fn resolve_borrowed(&self, path: &str) -> Option<&Value> {
+    pub fn resolve_borrowed(&self, path: &str) -> Option<Cow<'_, Value>> {
         let (name, rest) = split_root(path);
         self.resolve_rooted_borrowed(Root::of(name), name, rest.map(Rest::Text))
     }
@@ -233,13 +234,13 @@ impl BindingContext {
         }
     }
 
-    fn resolve_rooted_borrowed(&self, root: Root, name: &str, rest: Option<Rest<'_>>) -> Option<&Value> {
+    fn resolve_rooted_borrowed(&self, root: Root, name: &str, rest: Option<Rest<'_>>) -> Option<Cow<'_, Value>> {
         let root_value: &Value = match root {
             Root::Now | Root::PrevEvents | Root::PrevStates | Root::FromState | Root::ToState => return None,
             Root::Entity => {
                 return match rest {
                     Some(rest) => rest.entity_borrowed(&self.entity),
-                    None => Some(self.entity.as_value()),
+                    None => Some(Cow::Borrowed(self.entity.as_value())),
                 }
             }
             Root::Payload => &self.payload,
@@ -256,7 +257,7 @@ impl BindingContext {
         };
         match rest {
             Some(rest) => rest.walk_borrowed(root_value),
-            None => Some(root_value),
+            None => Some(Cow::Borrowed(root_value)),
         }
     }
 

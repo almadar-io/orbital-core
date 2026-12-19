@@ -70,7 +70,7 @@ fn field(
     result
         .entity_data
         .to_value()
-        .get_path(key)
+        .get_path(key).as_deref()
         .and_then(|value| value.as_str().map(str::to_string))
         .unwrap_or_else(|| {
             panic!(
@@ -117,7 +117,7 @@ fn each_tick_firing_is_stamped_on_its_own() {
     let at = |r: &orbital_core_runtime::process_result::ProcessEventResult| {
         r.entity_data
             .to_value()
-            .get_path("tickedAt")
+            .get_path("tickedAt").as_deref()
             .and_then(|value| value.as_str().map(str::to_string))
     };
     assert!(

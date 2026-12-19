@@ -494,7 +494,9 @@ fn resumable_replay_of_a_list_answer_allocation_count_is_pinned() {
 // 7591: P-086 hot path 2026-12-18 (merge short-cut, foldhash maps, epoch-keyed parse cache, visit digest).
 // 7595: P-086 P1 2026-12-18, +4 for the program's emit-source cache filled on first use (a cold replay pays it once).
 // 7577: 2026-12-18, the count follows an uncounted warm-up replay, so a filtered run (7627 before) and the whole binary (7595) agree.
-const PINNED_REPLAY: usize = 7577;
+// 7578: 2026-12-19, a build-layout count, not a dispatch allocation: one source (core 3780b62f) counts 7577 and 7578 by
+// build, and the allocation sequences recorded at 3780b62f, 833b8b91 and E3 are the same length (P-086 E3 bisect).
+const PINNED_REPLAY: usize = 7578;
 
 fn rows_answer(n: usize) -> orbital_core_runtime::resumable::IoAnswer {
     let rows: Vec<Arc<Value>> = (0..n)

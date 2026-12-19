@@ -259,7 +259,7 @@ mod tests {
     fn a_handed_blob_marker_reads_as_a_handle_and_writes_back_as_its_marker() {
         let mut blobs = Blobs::new();
         let value = read(&mut blobs, &[7], r#"{"guest":"g","program":{"$blob":7}}"#).unwrap();
-        let program = value.get_path("program").cloned().unwrap();
+        let program = value.get_path("program").map(std::borrow::Cow::into_owned).unwrap();
         assert!(
             matches!(&program, Value::Blob(b) if b.id() == 7),
             "{program:?}"

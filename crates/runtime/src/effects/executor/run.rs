@@ -186,7 +186,8 @@ impl EffectExecutor {
             .trait_modes
             .as_ref()
             .ok_or("program/live trace: this kernel has no trait table to place it by")?;
-        let names: Vec<&str> = match args.first().and_then(|o| o.get_path("traits")) {
+        let traits = args.first().and_then(|o| o.get_path("traits"));
+        let names: Vec<&str> = match traits.as_deref() {
             Some(Value::Array(items)) => items.as_boxed().unwrap_or(&[]).iter().filter_map(Value::as_str).collect(),
             _ => Vec::new(),
         };

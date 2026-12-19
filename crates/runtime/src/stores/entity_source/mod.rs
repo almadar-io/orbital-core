@@ -286,7 +286,7 @@ impl StoreIndexes {
         let mut key: Vec<IndexKey> = Vec::new();
         let mut out = Vec::new();
         for field in path {
-            match row_field(row, field).and_then(index_key) {
+            match row_field(row, field).as_deref().and_then(index_key) {
                 Some(k) => key.push(k),
                 None => break,
             }
@@ -589,7 +589,7 @@ impl InMemoryEntityCache {
         }
         for (key, outcome) in op_keys.iter().zip(&outcomes) {
             if let RowWriteOutcome::Created { row } = outcome {
-                if let Some(id) = row.get_path("id").and_then(|v| v.as_str()) {
+                if let Some(id) = row.get_path("id").as_deref().and_then(|v| v.as_str()) {
                     if !before.iter().any(|(k, i, _)| k == key && i.as_str() == id) {
                         before.push((key.clone(), id.to_string(), None));
                     }

@@ -560,7 +560,8 @@ const GAME_CANVAS_PATTERNS: &[&str] = &["game-canvas-2d", "mini-map"];
 /// stamped on it — the only attribution available once an `entity` prop has
 /// resolved to an inline row array.
 fn owner_entity<'a>(props: &Value, linked_entity: &'a HashMap<String, String>) -> Option<&'a str> {
-    let source = props.get_path("sourceTrait")?.as_str()?;
+    let source = props.get_path("sourceTrait")?;
+    let source = source.as_str()?;
     linked_entity.get(source).map(String::as_str)
 }
 

@@ -485,7 +485,7 @@ mod tests {
         };
         let items = LiveBroadcastItem::persisted(&response, Some("tab-1"));
         let back: LiveBroadcastItem = from_json_str(&serde_json::to_string(&items[0]).unwrap()).unwrap();
-        let assignees: Vec<String> = back.judged_rows().iter().map(|row| row.get_path("assignee").and_then(|v| v.as_str()).unwrap_or_default().to_string()).collect();
+        let assignees: Vec<String> = back.judged_rows().iter().map(|row| row.get_path("assignee").as_deref().and_then(|v| v.as_str()).unwrap_or_default().to_string()).collect();
         assert_eq!(assignees, ["bob", "amy"]);
         assert_eq!(back.source.persist_success, None, "the persist mark is not carried to peers");
     }
@@ -495,7 +495,7 @@ mod tests {
         let mut item = item(LiveTarget::Peers, None);
         item.payload = Some(from_json_str::<Value>(r#"{"id":"n1","assignee":"bob"}"#).unwrap());
         assert_eq!(item.judged_rows().len(), 1);
-        assert_eq!(item.judged_rows()[0].get_path("assignee").and_then(|v| v.as_str()), Some("bob"));
+        assert_eq!(item.judged_rows()[0].get_path("assignee").as_deref().and_then(|v| v.as_str()), Some("bob"));
     }
 
     #[test]

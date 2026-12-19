@@ -506,7 +506,7 @@ fn pages_binding_lists_entries_in_orbital_order_without_duplicates_params_or_unl
         .map(|a| {
             a.iter()
                 .filter_map(|e| {
-                    e.get_path("href")
+                    e.get_path("href").as_deref()
                         .and_then(Value::as_str)
                         .map(str::to_string)
                 })
@@ -549,7 +549,7 @@ fn a_second_registered_program_adds_its_entries_after_the_first_and_skips_a_list
                 .map(|a| {
                     a.iter()
                         .filter_map(|i| {
-                            i.get_path("href")
+                            i.get_path("href").as_deref()
                                 .and_then(Value::as_str)
                                 .map(str::to_string)
                         })
@@ -1378,7 +1378,7 @@ fn client_env_leg_carries_the_row_the_event_was_dispatched_against() {
         .as_ref()
         .and_then(|m| m.get("Composer"))
         .expect("seed row carried");
-    assert_eq!(row.get_path("content").and_then(Value::as_str), Some("hi"));
+    assert_eq!(row.get_path("content").as_deref().and_then(Value::as_str), Some("hi"));
 }
 
 fn counted_note_schema() -> OrbitalSchema {
@@ -2261,7 +2261,7 @@ fn server_field_schema() -> OrbitalSchema {
 }
 
 fn member_team(cache: &InMemoryEntityCache) -> Value {
-    cache.read("Member", "u1").unwrap().get_path("teamId").cloned().unwrap_or(Value::Null)
+    cache.read("Member", "u1").unwrap().get_path("teamId").map(std::borrow::Cow::into_owned).unwrap_or(Value::Null)
 }
 
 // EXEC-FIELD-1: a `server` field changes only in a program-session step.
@@ -2333,7 +2333,7 @@ fn a_boot_steps_batch_update_passes_an_update_rule_that_admits_the_program() {
             "program" => kernel.program_turn().dispatch("Claimer", None, "CLAIMED", Value::Null).map(drop).unwrap(),
             _ => kernel.host_turn(Some("s1")).dispatch("Claimer", None, "CLAIMED", Value::Null).map(drop).unwrap(),
         }
-        cache.find("Invite", "i-old").unwrap().unwrap().get_path("name").and_then(Value::as_str).map(str::to_string)
+        cache.find("Invite", "i-old").unwrap().unwrap().get_path("name").as_deref().and_then(Value::as_str).map(str::to_string)
     };
     assert_eq!(run("program").as_deref(), Some("Grace"));
     assert_eq!(run("viewer").as_deref(), Some("Ada"), "control: a viewer's step carries no program fact");

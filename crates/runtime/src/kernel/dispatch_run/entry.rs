@@ -1679,7 +1679,7 @@ mod dispatch_context_tests {
     fn beat_in(kernel: &RuntimeKernel, session: &str) -> (Option<String>, Option<f64>) {
         let turn = kernel.host_turn(Some(session));
         let state = turn.get_state("Beat", None).map(|state| state.current_state);
-        let n = turn.step_entity_view("Beat", crate::process_result::RUNTIME_SINGLETON).get_path("n").and_then(Value::as_number);
+        let n = turn.step_entity_view("Beat", crate::process_result::RUNTIME_SINGLETON).get_path("n").as_deref().and_then(Value::as_number);
         (state, n)
     }
 
@@ -1735,7 +1735,7 @@ mod dispatch_context_tests {
     }
 
     fn program_beat_n(kernel: &RuntimeKernel) -> Option<f64> {
-        kernel.program_turn().step_entity_view("Beat", crate::process_result::RUNTIME_SINGLETON).get_path("n").and_then(Value::as_number)
+        kernel.program_turn().step_entity_view("Beat", crate::process_result::RUNTIME_SINGLETON).get_path("n").as_deref().and_then(Value::as_number)
     }
 
     /// A viewerless tick and the seed it begins step the unit's own context, whichever session the thread that drives

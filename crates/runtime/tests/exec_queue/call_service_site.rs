@@ -202,7 +202,7 @@ fn a_cancelled_call_fires_the_cancelled_route_with_its_key() {
     assert_eq!(
         events[0]
             .1
-            .and_then(|p| p.get_path("key"))
+            .and_then(|p| p.get_path("key")).as_deref()
             .and_then(Value::as_str),
         Some("job")
     );

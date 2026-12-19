@@ -2188,9 +2188,9 @@ mod tests {
             completion_event(&site(Some("OK"), Some("BAD")), "k1", Ok(exited(3.0)))
                 .expect("routed");
         assert_eq!(event, "OK");
-        assert_eq!(payload.get_path("value.code"), Some(&Value::Number(3.0)));
+        assert_eq!(payload.get_path("value.code").as_deref(), Some(&Value::Number(3.0)));
         assert_eq!(
-            payload.get_path("key"),
+            payload.get_path("key").as_deref(),
             Some(&Value::string("k1"))
         );
     }
@@ -2202,11 +2202,11 @@ mod tests {
             completion_event(&site(Some("OK"), Some("BAD")), "k1", Err(error)).expect("routed");
         assert_eq!(event, "BAD");
         assert_eq!(
-            payload.get_path("kind"),
+            payload.get_path("kind").as_deref(),
             Some(&Value::string("closed"))
         );
         assert_eq!(
-            payload.get_path("key"),
+            payload.get_path("key").as_deref(),
             Some(&Value::string("k1"))
         );
         assert!(payload.get_path("error").is_some());
@@ -3361,7 +3361,7 @@ mod tests {
         let got = fired.0.into_inner();
         let (event, payload) = got[0].clone().expect("routed");
         assert_eq!(event, "MSG");
-        assert_eq!(payload.get_path("key"), Some(&Value::string("s")));
+        assert_eq!(payload.get_path("key").as_deref(), Some(&Value::string("s")));
         assert!(got[1].is_none(), "control: a stream with no onMessage route fires nothing");
     }
 

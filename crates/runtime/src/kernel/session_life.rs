@@ -1048,7 +1048,7 @@ mod tests {
     fn beat_in(kernel: &RuntimeKernel, session: &str) -> (Option<String>, Option<f64>) {
         let turn = kernel.host_turn(Some(session));
         let state = turn.get_state("Beat", None).map(|state| state.current_state);
-        let n = turn.step_entity_view("Beat", crate::process_result::RUNTIME_SINGLETON).get_path("n").and_then(Value::as_number);
+        let n = turn.step_entity_view("Beat", crate::process_result::RUNTIME_SINGLETON).get_path("n").as_deref().and_then(Value::as_number);
         (state, n)
     }
 

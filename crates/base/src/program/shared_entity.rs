@@ -180,14 +180,14 @@ impl SharedEntity {
     }
 
     /// [`Value::get_path`] over the entity, reading the named field where it is held.
-    pub fn get_path(&self, path: &str) -> Option<&Value> {
+    pub fn get_path(&self, path: &str) -> Option<Cow<'_, Value>> {
         match &self.0 {
             Repr::Object(fields, _) => {
                 let (field, rest) = split_first_segment(path);
                 let value = fields.get(field.as_ref())?;
                 match rest {
                     Some(rest) => value.get_path(rest),
-                    None => Some(value),
+                    None => Some(Cow::Borrowed(&**value)),
                 }
             }
             _ => self.as_value().get_path(path),
@@ -210,7 +210,7 @@ impl SharedEntity {
     }
 
     /// [`Self::get_path`] over a path already split into its segments.
-    pub fn get_segments(&self, segments: &[Cow<'_, str>]) -> Option<&Value> {
+    pub fn get_segments(&self, segments: &[Cow<'_, str>]) -> Option<Cow<'_, Value>> {
         match &self.0 {
             Repr::Object(fields, _) => {
                 let (field, rest) = segments.split_first()?;

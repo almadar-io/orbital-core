@@ -113,11 +113,8 @@ fn an_emit_only_seed_whose_listener_persists_yields_a_leg_to_the_listener() {
     assert_eq!(leg.target_trait.as_deref(), Some("NoteEdit"));
     assert_eq!(leg.event, "NOTE_EDIT");
     assert_eq!(leg.source_trait.as_deref(), Some("Browse"));
-    let mapped = leg
-        .payload
-        .as_ref()
-        .and_then(|p| p.get_path("noteId"))
-        .and_then(Value::as_str);
+    let mapped = leg.payload.as_ref().and_then(|p| p.get_path("noteId"));
+    let mapped = mapped.as_deref().and_then(Value::as_str);
     assert_eq!(
         mapped,
         Some("n1"),
@@ -413,7 +410,7 @@ fn a_self_loop_listen_delivery_is_among_the_dispatch_outcomes() {
         ("ready", "ready")
     );
     assert_eq!(
-        delivery.payload.get_path("noteId").and_then(Value::as_str),
+        delivery.payload.get_path("noteId").as_deref().and_then(Value::as_str),
         Some("n1")
     );
 }
@@ -558,7 +555,7 @@ fn carried_title(d: &ClientDispatch, name: &str) -> Option<String> {
         .entity_by_trait
         .as_ref()
         .and_then(|rows| rows.get(name))
-        .and_then(|row| row.get_path("title"))
+        .and_then(|row| row.get_path("title")).as_deref()
         .and_then(Value::as_str)
         .map(str::to_string)
 }

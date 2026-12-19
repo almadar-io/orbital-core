@@ -58,7 +58,7 @@ fn list_one(row: serde_json::Value) -> (Option<String>, Option<Value>) {
     let results: Vec<_> = outcomes.iter().flat_map(|(_, r)| r.effect_results.iter()).collect();
     let error = results.iter().find(|r| matches!(r.effect, Effect::Fetch { .. })).and_then(|r| r.error.clone());
     let listed = results.iter().find_map(|r| match &r.effect {
-        Effect::Emit { event, payload } if event == "LISTED" => payload.get_path("data").cloned(),
+        Effect::Emit { event, payload } if event == "LISTED" => payload.get_path("data").map(std::borrow::Cow::into_owned),
         _ => None,
     });
     (error, listed)
@@ -70,7 +70,7 @@ fn a_stored_row_lacking_a_defaulted_field_reads_with_its_declared_default() {
     assert_eq!(error, None);
     let row = listed.expect("LISTED delivers the rows");
     assert_eq!(
-        row.get_path("0.priority"),
+        row.get_path("0.priority").as_deref(),
         Some(&Value::string("normal")),
         "a reader typed by Task is promised `priority`: {row:?}"
     );
@@ -90,8 +90,8 @@ fn control_a_whole_row_reads_as_stored() {
     let (error, listed) = list_one(json!({ "id": "t1", "title": "Write", "priority": "high" }));
     assert_eq!(error, None);
     let row = listed.expect("LISTED delivers the rows");
-    assert_eq!(row.get_path("0.priority"), Some(&Value::string("high")));
-    assert_eq!(row.get_path("0.note"), None, "an optional field the row lacks stays absent");
+    assert_eq!(row.get_path("0.priority").as_deref(), Some(&Value::string("high")));
+    assert_eq!(row.get_path("0.note").as_deref(), None, "an optional field the row lacks stays absent");
 }
 
 #[test]
@@ -99,7 +99,7 @@ fn a_stored_null_under_a_declared_default_reads_as_the_default() {
     let (error, listed) = list_one(json!({ "id": "t1", "title": "Write", "priority": null }));
     assert_eq!(error, None);
     let row = listed.expect("LISTED delivers the rows");
-    assert_eq!(row.get_path("0.priority"), Some(&Value::string("normal")));
+    assert_eq!(row.get_path("0.priority").as_deref(), Some(&Value::string("normal")));
 }
 
 #[test]
@@ -107,7 +107,7 @@ fn control_a_stored_null_in_a_nullable_field_stays_null() {
     let (error, listed) = list_one(json!({ "id": "t1", "title": "Write", "priority": "high", "note": null }));
     assert_eq!(error, None);
     let row = listed.expect("LISTED delivers the rows");
-    assert_eq!(row.get_path("0.note"), Some(&Value::Null));
+    assert_eq!(row.get_path("0.note").as_deref(), Some(&Value::Null));
 }
 
 #[test]

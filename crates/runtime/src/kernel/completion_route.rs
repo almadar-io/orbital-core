@@ -375,6 +375,6 @@ mod tests {
         let delivered = kernel.program_turn().dispatch_route(&site(Some("FAILED")), "k1", "DONE".to_string(), refused_payload(), false, &row_asks);
         assert_eq!((delivered.event.as_str(), delivered.failed), ("FAILED", true));
         assert!(delivered.result.is_ok(), "{:?}", delivered.result.as_ref().err());
-        assert_eq!(delivered.payload.get_path("kind").and_then(Value::as_str), Some("invalid"));
+        assert_eq!(delivered.payload.get_path("kind").as_deref().and_then(Value::as_str), Some("invalid"));
     }
 }

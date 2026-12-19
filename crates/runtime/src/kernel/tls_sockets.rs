@@ -1781,7 +1781,7 @@ mod tests {
             panic!("the raw bytes hold the whole reply: {done:?}")
         };
         assert_eq!(
-            answer.get_path("data"),
+            answer.get_path("data").as_deref(),
             Some(&Value::bytes(b"pong".to_vec()))
         );
         assert!(!server.kernel().tls_pending(&host_key("r1")));
@@ -1870,7 +1870,7 @@ mod tests {
             panic!("{second:?}")
         };
         assert_eq!(
-            answer.get_path("data"),
+            answer.get_path("data").as_deref(),
             Some(&Value::bytes(b"pong".to_vec()))
         );
     }
@@ -1947,7 +1947,7 @@ mod tests {
             panic!("done")
         };
         assert_eq!(
-            answer.get_path("data"),
+            answer.get_path("data").as_deref(),
             Some(&Value::bytes(b"pong".to_vec()))
         );
         assert_eq!(
@@ -2018,7 +2018,7 @@ mod tests {
             panic!("done")
         };
         assert_eq!(
-            answer.get_path("data"),
+            answer.get_path("data").as_deref(),
             Some(&Value::bytes(b"pong".to_vec()))
         );
     }
@@ -2643,7 +2643,7 @@ mod tests {
         assert_eq!(wire.sent, vec![b"ping".to_vec()], "no second request reached the host");
         let done = server.kernel().tls_complete(&host_key("r1"), piece(b"pong")).expect("parked");
         let TlsCompletion::Done(Ok(answer)) = done else { panic!("{done:?}") };
-        assert_eq!(answer.get_path("data"), Some(&Value::bytes(b"pong".to_vec())), "the host's outcome is the program's as it stands");
+        assert_eq!(answer.get_path("data").as_deref(), Some(&Value::bytes(b"pong".to_vec())), "the host's outcome is the program's as it stands");
         assert_eq!(tables(&server), (0, 0, 0, 0, 0));
         let reused = run_on(&server, &mut wire, "Other", "POKE");
         assert_eq!(answer_value(&reused, "PEER_SENT"), Some(json!({ "bytes": 4.0 })), "control: once Host's receive ended, the next owner uses the socket");

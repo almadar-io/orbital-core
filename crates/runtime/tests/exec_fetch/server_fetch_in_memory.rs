@@ -71,7 +71,7 @@ fn ordered_fetch_returns_the_seeded_rows() {
 fn control_g_orbital_shell_typescript_108_an_ordered_fetch_answers_rows_in_the_declared_order() {
     let ids: Vec<String> = run_rows(json!({}), json!({ "orderBy": "score:desc", "emit": { "success": "L" } }))
         .iter()
-        .map(|row| row.get_path("id").and_then(Value::as_str).unwrap_or_default().to_string())
+        .map(|row| row.get_path("id").as_deref().and_then(Value::as_str).unwrap_or_default().to_string())
         .collect();
     assert_eq!(ids, ["t2", "t1", "t0"]);
 }
@@ -155,7 +155,7 @@ fn fetched_ids(rows: serde_json::Value, filter: serde_json::Value, payload: serd
         .flat_map(|(_, r)| r.effect_results.iter())
         .filter_map(|er| er.return_value.as_ref()?.as_boxed_list().map(|l| l.to_vec()))
         .flatten()
-        .map(|row| row.get_path("id").and_then(|v| v.as_str().map(str::to_string)).unwrap())
+        .map(|row| row.get_path("id").as_deref().and_then(|v| v.as_str().map(str::to_string)).unwrap())
         .collect()
 }
 
@@ -242,7 +242,7 @@ fn persisted_then_fetched(persistence: &str, row: serde_json::Value) -> Vec<Stri
         .flat_map(|(_, r)| r.effect_results.iter())
         .filter_map(|er| er.return_value.as_ref()?.as_boxed_list().map(|l| l.to_vec()))
         .flatten()
-        .map(|row| row.get_path("id").and_then(|v| v.as_str().map(str::to_string)).unwrap())
+        .map(|row| row.get_path("id").as_deref().and_then(|v| v.as_str().map(str::to_string)).unwrap())
         .collect()
 }
 
@@ -380,7 +380,7 @@ fn an_unsigned_session_fetches_and_resolves_as_the_anonymous_viewer() {
             .flat_map(|(_, r)| r.effect_results.iter())
             .filter_map(|er| er.return_value.as_ref()?.as_boxed_list().map(|l| l.to_vec()))
             .flatten()
-            .map(|row| row.get_path("id").and_then(|v| v.as_str().map(str::to_string)).unwrap())
+            .map(|row| row.get_path("id").as_deref().and_then(|v| v.as_str().map(str::to_string)).unwrap())
             .collect();
         ids.sort();
         ids

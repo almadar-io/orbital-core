@@ -19,7 +19,7 @@ fn ids(port: &IoPort, entity: &str) -> Vec<String> {
         .list(entity)
         .unwrap()
         .iter()
-        .map(|r| r.get_path("id").and_then(|v| v.as_str().map(str::to_string)).unwrap())
+        .map(|r| r.get_path("id").as_deref().and_then(|v| v.as_str().map(str::to_string)).unwrap())
         .collect();
     ids.sort();
     ids

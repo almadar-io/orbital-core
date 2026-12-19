@@ -294,14 +294,15 @@ pub fn answer_of<'a>(route: &InboundRoute, emits: impl IntoIterator<Item = (&'a 
     let Some((_, payload)) = emits.into_iter().find(|(event, _)| *event == route.answer) else {
         return inbound_unanswered_after(&route.trait_name, &route.event, &[]);
     };
-    let status = payload.get_path("status").and_then(Value::as_number);
-    let body = payload.get_path("body").and_then(Value::as_str);
-    let stderr = match payload.get_path("stderr") {
+    let status = payload.get_path("status").as_deref().and_then(Value::as_number);
+    let body = payload.get_path("body");
+    let body = body.as_deref().and_then(Value::as_str);
+    let stderr = match payload.get_path("stderr").as_deref() {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) => Ok(Some(text.clone())),
         Some(_) => Err(()),
     };
-    let headers = match payload.get_path("headers") {
+    let headers = match payload.get_path("headers").as_deref() {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Object(map)) => map
             .iter()
@@ -310,7 +311,7 @@ pub fn answer_of<'a>(route: &InboundRoute, emits: impl IntoIterator<Item = (&'a 
             .map(Some),
         Some(_) => Err(()),
     };
-    let exit = match payload.get_path("exit") {
+    let exit = match payload.get_path("exit").as_deref() {
         None | Some(Value::Null) => Ok(None),
         Some(v) => match v.as_number() {
             Some(n) if n.fract() == 0.0 && (0.0..=255.0).contains(&n) => Ok(Some(n as i32)),
@@ -447,20 +448,20 @@ mod tests {
             None,
         );
         assert_eq!(
-            payload.get_path("headers.x-goog-channel-id"),
+            payload.get_path("headers.x-goog-channel-id").as_deref(),
             Some(&Value::string("c1"))
         );
-        assert_eq!(payload.get_path("headers.accept"), Some(&Value::string("a, b")));
-        assert_eq!(payload.get_path("body.k"), Some(&Value::Number(1.0)));
-        assert_eq!(payload.get_path("rawBody"), Some(&Value::string(r#"{"k":1}"#)));
+        assert_eq!(payload.get_path("headers.accept").as_deref(), Some(&Value::string("a, b")));
+        assert_eq!(payload.get_path("body.k").as_deref(), Some(&Value::Number(1.0)));
+        assert_eq!(payload.get_path("rawBody").as_deref(), Some(&Value::string(r#"{"k":1}"#)));
     }
 
     #[test]
     fn an_empty_or_non_json_body_is_null_and_the_raw_text_is_kept() {
         for raw in ["", "not json"] {
             let payload = inbound_payload(&route(), [], raw, None);
-            assert_eq!(payload.get_path("body"), Some(&Value::Null), "{raw}");
-            assert_eq!(payload.get_path("rawBody"), Some(&Value::string(raw)), "{raw}");
+            assert_eq!(payload.get_path("body").as_deref(), Some(&Value::Null), "{raw}");
+            assert_eq!(payload.get_path("rawBody").as_deref(), Some(&Value::string(raw)), "{raw}");
         }
     }
 
@@ -478,6 +479,7 @@ mod tests {
         let headers: Vec<(&str, &str)> = token.map(|t| ("X-Goog-Channel-Token", t)).into_iter().collect();
         inbound_payload(route, headers, "", credential)
             .get_path("verified")
+            .as_deref()
             .and_then(Value::as_bool)
     }
 

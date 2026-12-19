@@ -1380,7 +1380,7 @@ fn app_nav_items(schema: &OrbitalSchema) -> Vec<Value> {
 fn merge_nav_items(current: &Value, added: Vec<Value>) -> Value {
     let mut items = current.as_list().map(|list| list.to_vec()).unwrap_or_default();
     let href = |item: &Value| {
-        item.get_path("href")
+        item.get_path("href").as_deref()
             .and_then(Value::as_str)
             .map(str::to_string)
     };

@@ -114,7 +114,7 @@ impl RowCheck<'_> {
         definition.fields.iter().find_map(|field| {
             let name = field.name.as_ref()?;
             let to_one = field.intrinsic != Some(true) && field.relation.as_ref().is_some_and(|r| !r.is_to_many());
-            (to_one && matches!(row.get_path(name), Some(Value::String(text)) if text.is_empty())).then(|| name.clone())
+            (to_one && matches!(row.get_path(name).as_deref(), Some(Value::String(text)) if text.is_empty())).then(|| name.clone())
         })
     }
 
@@ -452,7 +452,10 @@ fn canonical_items(items: &[Value], canonical: impl Iterator<Item = Option<Value
 
 /// The `id` a row names, `""` when it names none.
 pub(super) fn row_id(row: &Value) -> &str {
-    row.get_path("id").and_then(Value::as_str).unwrap_or("")
+    match row.get_path("id") {
+        Some(std::borrow::Cow::Borrowed(id)) => id.as_str().unwrap_or(""),
+        _ => "",
+    }
 }
 
 fn row_misfit_against(entity_type: &str, id: &str, shape: &DeclaredShape, row: &Value) -> Option<String> {

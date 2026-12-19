@@ -187,7 +187,7 @@ fn kept_for(key: &str, outcomes: &DispatchOutcomes) -> Option<f64> {
         .flat_map(|(_, r)| r.effect_results.iter())
         .find_map(|er| match &er.effect {
             Effect::Emit { event, payload } if KEPT.contains(&event.as_str()) && reply_key(payload) == Some(key) => {
-                payload.get_path("maxAgeMs").and_then(|v| v.as_number())
+                payload.get_path("maxAgeMs").as_deref().and_then(|v| v.as_number())
             }
             _ => None,
         })

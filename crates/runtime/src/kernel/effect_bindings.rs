@@ -326,6 +326,7 @@ pub(super) fn os_failure(effect: &Effect, error: &OsError) -> EffectResult {
 pub(super) fn http_failure(effect: &Effect, payload: Value) -> EffectResult {
     let message = payload
         .get_path("error")
+        .as_deref()
         .map(Value::to_string_value)
         .unwrap_or_default();
     let mut result = EffectResult::failed(effect.clone(), &message);

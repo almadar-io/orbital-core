@@ -578,7 +578,7 @@ impl crate::kernel::Turn<'_> {
                         Effect::Os { args, .. } => args.clone(),
                         _ => Vec::new(),
                     };
-                    let streamed = args.get(2).and_then(|request| request.get_path("stream")).is_some_and(|s| matches!(s, Value::Bool(true)));
+                    let streamed = args.get(2).and_then(|request| request.get_path("stream")).is_some_and(|s| matches!(*s, Value::Bool(true)));
                     let refusal = if streamed {
                         Some("os/fetch: a browser kernel's host answers a fetch once, so a streamed fetch read with os/recv is not available here".to_string())
                     } else {

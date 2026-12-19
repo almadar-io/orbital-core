@@ -1465,7 +1465,7 @@ mod os_deferred {
         let IoRequest::Os { key: Some(key), site: Some(site), .. } = &seen[0] else { panic!("a keyed, routed os ask") };
         let (event, payload) = completion_event(site, key, Ok(from_json_value(&json!({ "code": 0 })).unwrap())).expect("a routed outcome");
         assert_eq!(event, "OK");
-        assert_eq!(payload.get_path("key").and_then(|k| k.as_str().map(str::to_string)).as_deref(), Some("k"));
+        assert_eq!(payload.get_path("key").as_deref().and_then(|k| k.as_str().map(str::to_string)).as_deref(), Some("k"));
     }
 
     #[test]
@@ -1842,7 +1842,7 @@ mod os_completion {
             site: None, principal: None, orbital: None
         };
         let IoAnswer::Os(Ok(spawned)) = answer_os(Some(&host), &spawn) else { panic!("spawn") };
-        let fd = spawned.expose().get_path("stdout").cloned().expect("a stdout fd");
+        let fd = spawned.expose().get_path("stdout").map(std::borrow::Cow::into_owned).expect("a stdout fd");
         let read = IoRequest::Os { op: OsOp::Read, args: vec![fd, Value::Number(16.0)], key: None, site: None, principal: None, orbital: None };
         assert!(matches!(answer_os(Some(&host), &read), IoAnswer::Os(Ok(_))));
     }
@@ -1924,9 +1924,9 @@ mod os_completion {
         assert!(summary.is_ok(), "{summary:?}");
         let held = wired.kernel.program_turn().snapshot_trait("Sup", None);
         assert_eq!(held.state, "read");
-        assert_eq!(held.entity.get_path("data"), Some(&Value::bytes(b"hello".to_vec())));
-        assert_eq!(held.entity.get_path("eof"), Some(&Value::Bool(false)));
-        assert_eq!(held.entity.get_path("key"), Some(&Value::string("f1")));
+        assert_eq!(held.entity.get_path("data").as_deref(), Some(&Value::bytes(b"hello".to_vec())));
+        assert_eq!(held.entity.get_path("eof").as_deref(), Some(&Value::Bool(false)));
+        assert_eq!(held.entity.get_path("key").as_deref(), Some(&Value::string("f1")));
         assert!(wired.done.recv_timeout(Duration::from_millis(300)).is_err(), "exactly one completion");
     }
 
@@ -1938,7 +1938,7 @@ mod os_completion {
         wired.sink.drive(progress).unwrap();
         let held = wired.kernel.program_turn().snapshot_trait("Sup", None);
         assert_eq!(held.state, "slurped", "answered within the SLURP_NOW dispatch");
-        assert_eq!(held.entity.get_path("data"), Some(&Value::bytes(b"hello".to_vec())));
+        assert_eq!(held.entity.get_path("data").as_deref(), Some(&Value::bytes(b"hello".to_vec())));
         assert!(wired.done.recv_timeout(Duration::from_millis(300)).is_err(), "no completion dispatch without a key");
     }
 
@@ -1956,8 +1956,8 @@ mod os_completion {
         assert!(summary.is_ok(), "{summary:?}");
         let held = wired.kernel.program_turn().snapshot_trait("Sup", None);
         assert_eq!(held.state, "slurped");
-        assert_eq!(held.entity.get_path("data"), Some(&Value::bytes(b"hello".to_vec())));
-        assert_eq!(held.entity.get_path("key"), Some(&Value::string("f2")));
+        assert_eq!(held.entity.get_path("data").as_deref(), Some(&Value::bytes(b"hello".to_vec())));
+        assert_eq!(held.entity.get_path("key").as_deref(), Some(&Value::string("f2")));
         assert!(wired.done.recv_timeout(Duration::from_millis(300)).is_err(), "exactly one completion");
     }
 
@@ -1970,8 +1970,8 @@ mod os_completion {
         assert!(summary.is_ok(), "{summary:?}");
         let held = wired.kernel.program_turn().snapshot_trait("Sup", None);
         assert_eq!(held.state, "recorded");
-        assert_eq!(held.entity.get_path("code"), Some(&Value::Number(3.0)));
-        assert_eq!(held.entity.get_path("key"), Some(&Value::string("child")));
+        assert_eq!(held.entity.get_path("code").as_deref(), Some(&Value::Number(3.0)));
+        assert_eq!(held.entity.get_path("key").as_deref(), Some(&Value::string("child")));
         assert!(wired.done.recv_timeout(Duration::from_millis(300)).is_err(), "exactly one completion");
     }
 
@@ -2039,7 +2039,7 @@ mod os_completion {
     }
 
     fn number_of(wired: &Wired, field: &str) -> f64 {
-        match wired.kernel.program_turn().snapshot_trait("Sup", None).entity.get_path(field) {
+        match wired.kernel.program_turn().snapshot_trait("Sup", None).entity.get_path(field).as_deref() {
             Some(read) if read.is_numeric() => read.as_number().expect("an exact number"),
             other => panic!("{field}: {other:?}"),
         }

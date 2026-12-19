@@ -4824,7 +4824,7 @@ mod store_call_tests {
 
     fn beat_n(kernel: &RuntimeKernel, session: &str) -> Option<f64> {
         let turn = kernel.host_turn(Some(session));
-        turn.step_entity_view("Beat", crate::process_result::RUNTIME_SINGLETON).get_path("n").and_then(Value::as_number)
+        turn.step_entity_view("Beat", crate::process_result::RUNTIME_SINGLETON).get_path("n").as_deref().and_then(Value::as_number)
     }
 
     /// `session`'s `Beat` asked, then its `pulse` sent to its session kernel as a tick message, parked on its store call.

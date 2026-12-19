@@ -175,7 +175,7 @@ pub fn row_set_marker(reference: &RowSetRef) -> Value {
 
 // ----- predicate evaluation -------------------------------------------------------------------
 
-pub fn row_field<'a>(row: &'a Value, field: &str) -> Option<&'a Value> {
+pub fn row_field<'a>(row: &'a Value, field: &str) -> Option<std::borrow::Cow<'a, Value>> {
     row.get_path(field)
 }
 
@@ -237,13 +237,13 @@ impl RowPredicate {
             Self::All { of } => of.iter().all(|p| p.matches(row)),
             Self::Any { of } => of.iter().any(|p| p.matches(row)),
             Self::Not { of } => !of.matches(row),
-            Self::Compare { field, op, value } => compare_leaf(row_field(row, field), *op, value),
-            Self::IsNull { field, is_null } => is_missing(row_field(row, field)) == *is_null,
-            Self::Member { field, values } => match row_field(row, field) {
+            Self::Compare { field, op, value } => compare_leaf(row_field(row, field).as_deref(), *op, value),
+            Self::IsNull { field, is_null } => is_missing(row_field(row, field).as_deref()) == *is_null,
+            Self::Member { field, values } => match row_field(row, field).as_deref() {
                 Some(v) if !v.is_null() => values.iter().any(|t| same_value(t, v)),
                 _ => false,
             },
-            Self::HasElement { field, value } => match row_field(row, field) {
+            Self::HasElement { field, value } => match row_field(row, field).as_deref() {
                 Some(Value::Array(items)) => items.view().iter().any(|v| same_value(&v, value)),
                 _ => false,
             },
@@ -251,7 +251,7 @@ impl RowPredicate {
                 field,
                 text,
                 case_sensitive,
-            } => match row_field(row, field) {
+            } => match row_field(row, field).as_deref() {
                 Some(Value::String(s)) => {
                     if *case_sensitive {
                         s.contains(text.as_str())
@@ -266,7 +266,7 @@ impl RowPredicate {
 }
 /// The row's `id` as text; empty when it has none.
 pub fn row_id(row: &Value) -> String {
-    match row_field(row, "id") {
+    match row_field(row, "id").as_deref() {
         Some(Value::String(s)) => s.clone().into_inner(),
         Some(other) if !other.is_null() => other.to_string(),
         _ => String::new(),
@@ -287,7 +287,8 @@ pub fn nearest_rows(
     }
     let mut scored: Vec<(f64, String, Arc<Value>)> = Vec::new();
     for row in rows {
-        let stored = match row_field(&row, &nearest.field) {
+        let field = row_field(&row, &nearest.field);
+        let stored = match field.as_deref() {
             None | Some(Value::Null) => continue,
             Some(Value::Array(items)) => items.view(),
             Some(_) => {

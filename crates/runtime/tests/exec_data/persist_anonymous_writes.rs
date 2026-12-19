@@ -133,7 +133,7 @@ fn the_anonymous_viewers_update_and_delete_are_refused_and_the_row_is_kept() {
     refused(&step(&kernel, Some("s1"), "EDIT_Message", json!({ "data": { "id": "m1", "body": "changed" } })), "`@update anyone`");
     refused(&step(&kernel, Some("s1"), "DROP_Message", json!({ "id": "m1" })), "`@delete anyone`");
     let kept = cache.find("Message", "m1").unwrap().expect("the row is kept");
-    assert_eq!(kept.get_path("body"), Some(&Value::string("hi")));
+    assert_eq!(kept.get_path("body").as_deref(), Some(&Value::string("hi")));
 }
 
 #[test]
@@ -190,7 +190,7 @@ fn a_persist_read_of_another_viewers_row_is_refused_and_returns_no_row() {
         step(&kernel, Some("s1"), "READ_Message", json!({ "id": "m1" }))
     };
     executed(&owner);
-    assert_eq!(owner.return_value.as_ref().and_then(|row| row.get_path("sender")), Some(&Value::string("u1")), "control: the owner reads its own row");
+    assert_eq!(owner.return_value.as_ref().and_then(|row| row.get_path("sender")).as_deref(), Some(&Value::string("u1")), "control: the owner reads its own row");
 }
 
 #[test]

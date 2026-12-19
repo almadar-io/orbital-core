@@ -224,7 +224,7 @@ fn parse_host_effects_read_their_argument_and_emit() {
     .unwrap();
     match parsed_effect(&check).unwrap() {
         Effect::AccessCheck { request, emit } => {
-            assert_eq!(request.get_path("entity"), Some(&Value::string("Note")));
+            assert_eq!(request.get_path("entity").as_deref(), Some(&Value::string("Note")));
             assert_eq!(emit.and_then(|e| e.failure).as_deref(), Some("F"));
         }
         other => panic!("expected AccessCheck, got {other:?}"),
@@ -243,7 +243,7 @@ fn credential_connect_parses_its_request_and_emit() {
     assert_eq!(parsed.operator(), "credential-connect");
     match parsed {
         Effect::CredentialConnect { request, emit } => {
-            assert_eq!(request.get_path("credential"), Some(&Value::string("tok")));
+            assert_eq!(request.get_path("credential").as_deref(), Some(&Value::string("tok")));
             assert_eq!(emit.and_then(|e| e.failure).as_deref(), Some("F"));
         }
         other => panic!("expected CredentialConnect, got {other:?}"),

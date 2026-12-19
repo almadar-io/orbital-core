@@ -1239,7 +1239,7 @@ fn claims_served() -> Served {
 
 /// Who created the `Claim` `id`, when one was created.
 fn claimed_by(served: &Served, id: &str) -> Option<Value> {
-    served.store.find("Claim", id).expect("the store answers").and_then(|row| row.get_path("by").cloned())
+    served.store.find("Claim", id).expect("the store answers").and_then(|row| row.get_path("by").map(std::borrow::Cow::into_owned))
 }
 
 /// Every failed effect's error in `outcomes`.
@@ -1351,7 +1351,7 @@ fn a_called_unit_and_a_completion_and_a_sent_unit_step_with_one_identical_contex
     assert!(sent);
     let outcomes = outcomes.unwrap_or_else(|error| panic!("the chain failed: {error}"));
     for hop in ["c-call", "c-done", "c-sent"] {
-        let by = served.store.find("Claim", hop).expect("the store answers").and_then(|row| row.get_path("by").cloned());
+        let by = served.store.find("Claim", hop).expect("the store answers").and_then(|row| row.get_path("by").map(std::borrow::Cow::into_owned));
         assert_eq!(by, Some(Value::string("u1")), "the {hop} hop did not step as u1: {:?}", refusals(&outcomes));
     }
 }

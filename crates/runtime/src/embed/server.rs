@@ -784,8 +784,9 @@ impl EmbeddedServer {
             return Err(format!("seed_rows: {misfit}"));
         }
         for row in &rows {
-            let id = row
-                .get_path("id")
+            let id = row.get_path("id");
+            let id = id
+                .as_deref()
                 .and_then(Value::as_str)
                 .ok_or_else(|| format!("seed_rows: a {entity_type} row has no string id"))?;
             self.kernel.entity_source().write(entity_type, id, row)?;

@@ -190,7 +190,7 @@ impl RuntimeKernel {
                 let misfits: Vec<SampleMisfit> = rows
                     .iter()
                     .flat_map(|row| {
-                        let id = row.get_path("id").and_then(Value::as_str).unwrap_or_default().to_string();
+                        let id = row.get_path("id").as_deref().and_then(Value::as_str).unwrap_or_default().to_string();
                         self.row_field_misfits(&sample.entity, row)
                             .into_iter()
                             .map(move |(field, reason)| SampleMisfit { id: id.clone(), field, reason })

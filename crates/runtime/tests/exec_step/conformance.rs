@@ -26,8 +26,8 @@ fn exec_step_3_set_merges_into_the_frame_and_keeps_untouched_fields() {
     kernel.program_turn().dispatch("Writer", None, "WRITE_B", Value::Null).unwrap();
 
     let frame = kernel.program_turn().snapshot_trait("Writer", None).entity;
-    assert_eq!(frame.get_path("b"), Some(&Value::from("second")));
-    assert_eq!(frame.get_path("a"), Some(&Value::from("first")), "the earlier write survives a later set of another field");
+    assert_eq!(frame.get_path("b").as_deref(), Some(&Value::from("second")));
+    assert_eq!(frame.get_path("a").as_deref(), Some(&Value::from("first")), "the earlier write survives a later set of another field");
 }
 
 fn empty_object() -> Value {
@@ -48,7 +48,7 @@ fn exec_step_6_an_absent_payload_reads_as_an_empty_object() {
         }]
     }));
     kernel.program_turn().dispatch("Reader", None, "LOOK", Value::Null).unwrap();
-    assert_eq!(kernel.program_turn().snapshot_trait("Reader", None).entity.get_path("seen"), Some(&empty_object()));
+    assert_eq!(kernel.program_turn().snapshot_trait("Reader", None).entity.get_path("seen").as_deref(), Some(&empty_object()));
 }
 
 #[test]
@@ -66,7 +66,7 @@ fn exec_step_6_a_tick_reads_its_payload_as_an_empty_object() {
     }));
     kernel.program_turn().dispatch_with_server_leg("App", "Ticker", None, "INIT", Value::Null, None).unwrap();
     kernel.program_turn().dispatch_tick("Main", "Ticker", None, "beat", None).unwrap();
-    assert_eq!(kernel.program_turn().snapshot_trait("Ticker", None).entity.get_path("seen"), Some(&empty_object()));
+    assert_eq!(kernel.program_turn().snapshot_trait("Ticker", None).entity.get_path("seen").as_deref(), Some(&empty_object()));
 }
 
 /// The settled response's effect results for one `persist` followed by `emit AFTER`, as `(effect, target)` pairs.

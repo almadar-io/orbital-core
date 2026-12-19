@@ -1156,10 +1156,9 @@ impl crate::kernel::Turn<'_> {
                         self.rows.note_write(entity_type)
                     }
                     None => {
-                        for entity_type in written
-                            .data
-                            .as_ref()
-                            .and_then(|summary| summary.get_path("operations"))
+                        let operations = written.data.as_ref().and_then(|summary| summary.get_path("operations"));
+                        for entity_type in operations
+                            .as_deref()
                             .and_then(Value::as_list)
                             .into_iter()
                             .flat_map(|operations| operations.iter())
@@ -1594,7 +1593,7 @@ impl crate::kernel::Turn<'_> {
                 continue;
             }
             let carried_id = row
-                .get_path("id")
+                .get_path("id").as_deref()
                 .and_then(Value::as_str)
                 .filter(|id| !id.is_empty())
                 .map(str::to_string);

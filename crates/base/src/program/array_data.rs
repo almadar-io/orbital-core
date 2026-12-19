@@ -325,6 +325,18 @@ mod tests {
     }
 
     #[test]
+    fn a_path_into_a_packed_list_reads_its_element() {
+        let mut fields = crate::value::ValueMap::default();
+        fields.insert("xs".to_string().into(), Value::array(Shared::new(ArrayData::f64(vec![1.5, 2.5]))));
+        let v = Value::object(fields);
+        assert_eq!(v.get_path("xs.1").as_deref(), Some(&Value::Number(2.5)));
+        assert_eq!(v.get_path_owned("xs.1"), Some(Value::Number(2.5)));
+        assert_eq!(v.get_path("xs.2").as_deref(), None, "control: past the end");
+        assert_eq!(v.get_path("xs.1.k").as_deref(), None, "control: a number has no fields");
+        assert!(matches!(v.get_path("xs"), Some(std::borrow::Cow::Borrowed(_))), "control: a held value is borrowed");
+    }
+
+    #[test]
     fn value_stays_sixteen_bytes() {
         assert_eq!(std::mem::size_of::<Value>(), 16);
     }

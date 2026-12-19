@@ -42,7 +42,7 @@ fn stamped(outcomes: &Outcomes, trait_name: &str, key: &str) -> String {
     result
         .entity_data
         .to_value()
-        .get_path(key)
+        .get_path(key).as_deref()
         .and_then(|value| value.as_str().map(str::to_string))
         .unwrap_or_else(|| panic!("{trait_name}.{key} must be an ISO instant, got {:?}", result.entity_data))
 }
@@ -214,7 +214,7 @@ fn figures_count(outcomes: &Outcomes) -> Option<f64> {
         .iter()
         .rev()
         .find(|(t, r)| t == "Figures" && r.executed)
-        .and_then(|(_, r)| r.entity_data.to_value().get_path("count").and_then(|v| v.as_number()))
+        .and_then(|(_, r)| r.entity_data.to_value().get_path("count").as_deref().and_then(|v| v.as_number()))
 }
 
 /// EXEC-SEED-2 (G-CROSS-438): a `[client]` trait whose INIT zeroes a field never has the loaded count overwritten, whichever seed the

@@ -279,7 +279,7 @@ pub fn is_trace_subscription_sexpr(operator: &str, args: &[crate::schema::sexpr:
 /// [`is_trace_subscription_sexpr`] for an effect whose arguments are evaluated.
 pub fn is_trace_subscription(operator: &str, args: &[crate::value::Value]) -> bool {
     operator == "program/live"
-        && args.first().and_then(|o| o.get_path("kind")).and_then(crate::value::Value::as_str) == Some("trace")
+        && args.first().and_then(|o| o.get_path("kind")).as_deref().and_then(crate::value::Value::as_str) == Some("trace")
 }
 
 /// A `program/self` whose options name `mounted: true` and no `guest`: the kernel the step runs on answers it from its
@@ -322,14 +322,14 @@ pub fn is_owners_reflection(operator: &str, args: &[crate::value::Value]) -> boo
 /// [`is_loaded_reflection_sexpr`] for an effect whose arguments are evaluated.
 pub fn is_loaded_reflection(operator: &str, args: &[crate::value::Value]) -> bool {
     operator == "program/self"
-        && args.first().and_then(|o| o.get_path("loaded")).and_then(crate::value::Value::as_bool) == Some(true)
+        && args.first().and_then(|o| o.get_path("loaded")).as_deref().and_then(crate::value::Value::as_bool) == Some(true)
         && args.first().and_then(|o| o.get_path("guest")).is_none()
 }
 
 /// A `program/self` whose evaluated options name `mounted: true`, a guest's included.
 pub fn is_mounted_reflection(operator: &str, args: &[crate::value::Value]) -> bool {
     operator == "program/self"
-        && args.first().and_then(|o| o.get_path("mounted")).and_then(crate::value::Value::as_bool) == Some(true)
+        && args.first().and_then(|o| o.get_path("mounted")).as_deref().and_then(crate::value::Value::as_bool) == Some(true)
 }
 
 /// Where a guest operator carries its options record.
@@ -355,7 +355,7 @@ pub fn is_local_guest_sexpr(operator: &str, args: &[crate::schema::sexpr::SExpre
 /// [`is_local_guest_sexpr`] for an effect whose arguments are evaluated.
 pub fn is_local_guest(operator: &str, args: &[crate::value::Value]) -> bool {
     guest_options_index(operator).is_some_and(|at| {
-        args.get(at).and_then(|o| o.get_path("local")).and_then(crate::value::Value::as_bool) == Some(true)
+        args.get(at).and_then(|o| o.get_path("local")).as_deref().and_then(crate::value::Value::as_bool) == Some(true)
     })
 }
 

@@ -241,10 +241,10 @@ fn instants_are_written_and_delivered_in_the_rendered_form() {
         kernel.program_turn().dispatch("Writer", None, "SAVE", payload(json!({ "id": id, "seen": text, "text": text }))).unwrap();
         let row = cache.read("Mark", id).expect("written");
         let rendered = Value::from("2026-01-01T00:00:00.000Z");
-        assert_eq!(row.get_path("at"), Some(&rendered), "{id}: a datetime field");
-        assert_eq!(row.get_path("seen"), Some(&rendered), "{id}: an instant payload field");
-        assert_eq!(row.get_path("echo"), Some(&rendered), "{id}: the instant payload field is delivered rendered");
-        assert_eq!(row.get_path("label"), Some(&Value::from(text)), "control: a string is untouched");
+        assert_eq!(row.get_path("at").as_deref(), Some(&rendered), "{id}: a datetime field");
+        assert_eq!(row.get_path("seen").as_deref(), Some(&rendered), "{id}: an instant payload field");
+        assert_eq!(row.get_path("echo").as_deref(), Some(&rendered), "{id}: the instant payload field is delivered rendered");
+        assert_eq!(row.get_path("label").as_deref(), Some(&Value::from(text)), "control: a string is untouched");
     }
 }
 

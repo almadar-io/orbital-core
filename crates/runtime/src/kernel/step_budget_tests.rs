@@ -67,7 +67,7 @@ fn peak(kernel: &RuntimeKernel) -> f64 {
     let rows = tables.as_boxed_list().expect("the tables");
     let row = rows
         .iter()
-        .find(|row| row.get_path("table").and_then(|t| t.as_str().map(str::to_string)).as_deref() == Some("unitStepsPeak"))
+        .find(|row| row.get_path("table").as_deref().and_then(|t| t.as_str().map(str::to_string)).as_deref() == Some("unitStepsPeak"))
         .expect("the unitStepsPeak row");
     row.get_path("entries").expect("its entries").number().unwrap()
 }

@@ -1,4 +1,5 @@
 //! Object operators (and the `path` builder).
+use std::borrow::Cow;
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
@@ -125,7 +126,7 @@ fn found_at(obj: &Value, key: &Value, literal: bool) -> Result<Option<Value>, Or
         (Value::Number(_) | Value::Int(_), Value::Array(_)) => super::array::whole_count(key, "object/get", "index")?.to_string(),
         _ => key_path(literal, key.text()?.to_string()),
     };
-    Ok(obj.get_path(&path).cloned())
+    Ok(obj.get_path(&path).map(std::borrow::Cow::into_owned))
 }
 
 fn gettable(obj: &Value) -> Result<(), OrbitalError> {
