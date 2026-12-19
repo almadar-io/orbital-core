@@ -39,6 +39,90 @@ fn numbers_of(args: &[&Value], _ctx: &BindingContext) -> Result<Vec<Value>, Orbi
     Ok(numbers)
 }
 
+enum Packed<'a> {
+    Ints(&'a [i64]),
+    Floats(&'a [f64]),
+}
+
+/// The packed run a no-key numeric fold reads directly: a non-empty packed list with no field argument.
+fn packed_numbers<'a>(args: &[&'a Value]) -> Option<Packed<'a>> {
+    if args.get(1).is_some() {
+        return None;
+    }
+    let view = args[0].as_list()?;
+    if view.is_empty() {
+        return None;
+    }
+    view.as_i64().map(Packed::Ints).or_else(|| view.as_f64().map(Packed::Floats))
+}
+
+fn int_sum(items: &[i64]) -> EvalResult {
+    let mut sum = 0i64;
+    for n in items {
+        sum = sum.checked_add(*n).ok_or_else(|| EvalError::InvalidArgument("array/sum: int overflow".to_string()))?;
+    }
+    Ok(Value::Int(sum))
+}
+
+/// The representation a list's elements are held in; a result built from some of its elements keeps it.
+#[derive(Clone, Copy)]
+enum Kind {
+    Boxed,
+    Ints,
+    Floats,
+}
+
+impl Kind {
+    fn of(view: &ListView<'_>) -> Kind {
+        if view.as_i64().is_some() {
+            Kind::Ints
+        } else if view.as_f64().is_some() {
+            Kind::Floats
+        } else {
+            Kind::Boxed
+        }
+    }
+
+    /// A list of `items` (taken from a list of this kind) held in this kind.
+    fn rebuild(self, items: Vec<Value>) -> Value {
+        match self {
+            Kind::Boxed => Value::array(items),
+            Kind::Ints => packed_ints(items.iter().filter_map(Value::as_int).collect()),
+            Kind::Floats => packed_floats(
+                items
+                    .iter()
+                    .filter_map(|v| match v {
+                        Value::Number(n) => Some(*n),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+        }
+    }
+}
+
+fn packed_ints(items: Vec<i64>) -> Value {
+    if items.is_empty() {
+        return Value::array(Vec::new());
+    }
+    Value::Array(Shared::new(ArrayData::i64(items)))
+}
+
+fn packed_floats(items: Vec<f64>) -> Value {
+    if items.is_empty() {
+        return Value::array(Vec::new());
+    }
+    Value::Array(Shared::new(ArrayData::f64(items)))
+}
+
+/// The elements `start..end` of a packed list as a packed list; `None` for a boxed one.
+fn packed_window(array: &ArrayData, start: usize, end: usize) -> Option<Value> {
+    if let Some(items) = array.as_i64() {
+        return Some(packed_ints(items[start..end].to_vec()));
+    }
+    array.as_f64().map(|items| packed_floats(items[start..end].to_vec()))
+}
+
 fn all_ints(numbers: &[Value]) -> bool {
     numbers.iter().all(|n| matches!(n, Value::Int(_)))
 }
@@ -374,6 +458,13 @@ fn map_each(array: Shared<ArrayData>, callback: &Callback, ctx: &BindingContext)
         return Ok(Value::array(results?));
     }
     let mut each = callback.each(ctx);
+    if array.as_boxed().is_none() {
+        let mut results = Vec::with_capacity(array.len());
+        for (i, item) in array.view().iter().enumerate() {
+            results.push(each.apply_indexed(item.into_owned(), i)?);
+        }
+        return Ok(Value::array(results));
+    }
     let results: Result<Vec<Value>, _> = array
         .into_inner()
         .into_iter()
@@ -419,13 +510,18 @@ fn any_answers(array: Shared<ArrayData>, callback: &Callback, ctx: &BindingConte
     Ok(false)
 }
 
+fn accepted_list(array: Shared<ArrayData>, callback: &Callback, ctx: &BindingContext) -> EvalResult {
+    let kind = Kind::of(&array.view());
+    Ok(kind.rebuild(accepted(array, callback, ctx, true)?))
+}
+
 pub struct FilterOp;
 impl Operator for FilterOp {
     fn evaluate(&self, args: &[SExpression], ctx: &BindingContext) -> EvalResult {
         require_arity!(args, "filter", >= 2);
         let arr = eval_expr(&args[0], ctx)?;
         let array = require_array!(arr);
-        Ok(Value::array(accepted(array, &Callback::of(&args[1], ctx)?, ctx, true)?))
+        accepted_list(array, &Callback::of(&args[1], ctx)?, ctx)
     }
 
     fn evaluation(&self) -> OperatorEvaluation {
@@ -436,8 +532,7 @@ impl Operator for FilterOp {
         require_arity_some!(args, "filter", 2);
         Some(
             listed(std::mem::take(&mut args[0]))
-                .and_then(|array| accepted(array, &Callback::Site { site, index: 1 }, ctx, true))
-                .map(Value::array),
+                .and_then(|array| accepted_list(array, &Callback::Site { site, index: 1 }, ctx)),
         )
     }
 }
@@ -492,6 +587,9 @@ impl StrictOperator for ArraySliceOp {
             return Ok(Value::array(vec![]));
         }
 
+        if let Some(window) = packed_window(&array, start_idx, end_idx) {
+            return Ok(window);
+        }
         Ok(Value::array(array.view().iter().skip(start_idx).take(end_idx - start_idx).map(Cow::into_owned).collect::<Vec<Value>>()))
     }
 }
@@ -504,9 +602,22 @@ impl OwningOperator for ArrayConcatOp {
         let Some((first, rest)) = args.split_first_mut() else {
             return Ok(Value::array(Vec::new()));
         };
-        let mut result = require_array!(std::mem::take(first));
+        let mut parts = vec![require_array!(std::mem::take(first))];
         for arg in rest.iter_mut() {
-            let more = require_array!(std::mem::take(arg));
+            parts.push(require_array!(std::mem::take(arg)));
+        }
+        let kinds: Vec<Kind> = parts.iter().filter(|p| !p.is_empty()).map(|p| Kind::of(&p.view())).collect();
+        if let Some(first_kind) = kinds.first() {
+            if matches!(first_kind, Kind::Ints) && kinds.iter().all(|k| matches!(k, Kind::Ints)) {
+                return Ok(packed_ints(parts.iter().filter_map(|p| p.as_i64()).flatten().copied().collect()));
+            }
+            if matches!(first_kind, Kind::Floats) && kinds.iter().all(|k| matches!(k, Kind::Floats)) {
+                return Ok(packed_floats(parts.iter().filter_map(|p| p.as_f64()).flatten().copied().collect()));
+            }
+        }
+        let mut parts = parts.into_iter();
+        let mut result = parts.next().unwrap_or_default();
+        for more in parts {
             result.boxed_mut().extend(more.into_inner());
         }
         Ok(Value::Array(result))
@@ -634,6 +745,30 @@ impl OwningOperator for ArraySortOp {
                 Some(_) => {}
             }
         }
+        if key.is_none() {
+            if let Some(items) = array.i64_mut() {
+                if ascending {
+                    items.sort();
+                } else {
+                    items.sort_by(|a, b| b.cmp(a));
+                }
+                return Ok(Value::Array(array));
+            }
+            if let Some(items) = array.f64_mut() {
+                let order = |x: &f64, y: &f64| match (x.is_nan(), y.is_nan()) {
+                    (true, true) => std::cmp::Ordering::Equal,
+                    (true, false) => std::cmp::Ordering::Greater,
+                    (false, true) => std::cmp::Ordering::Less,
+                    _ => x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal),
+                };
+                if ascending {
+                    items.sort_by(order);
+                } else {
+                    items.sort_by(|a, b| order(a, b).reverse());
+                }
+                return Ok(Value::Array(array));
+            }
+        }
         array.boxed_mut().sort_by(|a, b| {
             let (x, y) = (field(a), field(b));
             match (x.is_null(), y.is_null()) {
@@ -664,6 +799,19 @@ impl OwningOperator for ArrayUniqueOp {
 
         let array = require_array!(arr);
 
+        if let Some(items) = array.as_i64() {
+            let mut seen = std::collections::HashSet::new();
+            return Ok(packed_ints(items.iter().copied().filter(|n| seen.insert(*n)).collect()));
+        }
+        if let Some(items) = array.as_f64() {
+            let mut kept: Vec<f64> = Vec::new();
+            for n in items {
+                if !kept.contains(n) {
+                    kept.push(*n);
+                }
+            }
+            return Ok(packed_floats(kept));
+        }
         // Remove duplicates while preserving order
         let mut seen: Vec<Value> = Vec::new();
         let mut result = Vec::new();
@@ -762,6 +910,11 @@ pub struct ArraySumOp;
 impl StrictOperator for ArraySumOp {
     fn apply(&self, args: &[&Value], ctx: &BindingContext) -> EvalResult {
         require_arity!(args, "sum", 1);
+        match packed_numbers(args) {
+            Some(Packed::Ints(items)) => return int_sum(items),
+            Some(Packed::Floats(items)) => return Ok(Value::Number(items.iter().sum())),
+            None => {}
+        }
         let numbers = numbers_of(args, ctx)?;
         if all_ints(&numbers) {
             let mut sum = 0i64;
@@ -840,7 +993,13 @@ impl OwningOperator for ArrayRemoveOp {
             ))
             .into());
         }
-        array.boxed_mut().remove(idx);
+        if let Some(items) = array.i64_mut() {
+            items.remove(idx);
+        } else if let Some(items) = array.f64_mut() {
+            items.remove(idx);
+        } else {
+            array.boxed_mut().remove(idx);
+        }
         Ok(Value::Array(array))
     }
 }
@@ -855,7 +1014,13 @@ impl OwningOperator for ArrayReverseOp {
 
         let mut array = require_array!(arr);
 
-        array.boxed_mut().reverse();
+        if let Some(items) = array.i64_mut() {
+            items.reverse();
+        } else if let Some(items) = array.f64_mut() {
+            items.reverse();
+        } else {
+            array.boxed_mut().reverse();
+        }
         Ok(Value::Array(array))
     }
 }
@@ -971,6 +1136,11 @@ pub struct ArrayAvgOp;
 impl StrictOperator for ArrayAvgOp {
     fn apply(&self, args: &[&Value], ctx: &BindingContext) -> EvalResult {
         require_arity!(args, "avg", 1);
+        match packed_numbers(args) {
+            Some(Packed::Ints(items)) => return Ok(Value::Number(items.iter().map(|n| *n as f64).sum::<f64>() / items.len() as f64)),
+            Some(Packed::Floats(items)) => return Ok(Value::Number(items.iter().sum::<f64>() / items.len() as f64)),
+            None => {}
+        }
         let nums = floats_of(&numbers_of(args, ctx)?)?;
         if nums.is_empty() {
             return Ok(Value::Null);
@@ -1069,6 +1239,9 @@ impl OwningOperator for ArrayTakeOp {
 
         let array = require_array!(arr);
 
+        if let Some(window) = packed_window(&array, 0, n.min(array.len())) {
+            return Ok(window);
+        }
         let result: Vec<Value> = array.into_inner().into_iter().take(n).collect();
         Ok(Value::array(result))
     }
@@ -1085,6 +1258,9 @@ impl OwningOperator for ArrayDropOp {
 
         let array = require_array!(arr);
 
+        if let Some(window) = packed_window(&array, n.min(array.len()), array.len()) {
+            return Ok(window);
+        }
         let result: Vec<Value> = array.into_inner().into_iter().skip(n).collect();
         Ok(Value::array(result))
     }
@@ -1117,17 +1293,17 @@ impl StrictOperator for ArrayRangeOp {
             if *step == 0 {
                 return Err(EvalError::InvalidArgument("range: step 0 must be a non-zero finite number".to_string()).into());
             }
-            let mut result = Vec::new();
+            let mut result: Vec<i64> = Vec::new();
             let mut current = *start;
             while if *step > 0 { current < *end } else { current > *end } {
                 crate::evaluator::steps::step()?;
-                result.push(Value::Int(current));
+                result.push(current);
                 match current.checked_add(*step) {
                     Some(next) => current = next,
                     None => break,
                 }
             }
-            return Ok(Value::array(result));
+            return Ok(packed_ints(result));
         }
 
         let (start, end, step) = (require_number!(start), require_number!(end), require_number!(step));
@@ -1139,24 +1315,24 @@ impl StrictOperator for ArrayRangeOp {
             .into());
         }
 
-        let mut result = Vec::new();
+        let mut result: Vec<f64> = Vec::new();
         let mut current = start;
 
         if step > 0.0 {
             while current < end {
                 crate::evaluator::steps::step()?;
-                result.push(Value::Number(current));
+                result.push(current);
                 current += step;
             }
         } else {
             while current > end {
                 crate::evaluator::steps::step()?;
-                result.push(Value::Number(current));
+                result.push(current);
                 current += step;
             }
         }
 
-        Ok(Value::array(result))
+        Ok(packed_floats(result))
     }
 }
 
@@ -1178,10 +1354,18 @@ impl OwningOperator for ArrayShuffleOp {
         let journaled = [Value::Array(array.clone())];
         super::math::drawn(ctx, "array/shuffle", &journaled, |rng| {
             let mut shuffled = array.clone();
-            let items = shuffled.boxed_mut();
-            for i in (1..items.len()).rev() {
-                let j = super::math::below(rng, i as u64 + 1) as usize;
-                items.swap(i, j);
+            fn deal<T>(items: &mut Vec<T>, rng: &mut rand_chacha::ChaCha20Rng) {
+                for i in (1..items.len()).rev() {
+                    let j = super::math::below(rng, i as u64 + 1) as usize;
+                    items.swap(i, j);
+                }
+            }
+            if let Some(items) = shuffled.i64_mut() {
+                deal(items, rng);
+            } else if let Some(items) = shuffled.f64_mut() {
+                deal(items, rng);
+            } else {
+                deal(shuffled.boxed_mut(), rng);
             }
             Value::Array(shuffled)
         })
@@ -1199,7 +1383,7 @@ impl Operator for ArrayRejectOp {
         let array = require_array!(arr);
         let wants_index = require_lambda!(predicate).0.len() >= 2;
         let test = bound_lambda(&predicate, ctx)?;
-        Ok(Value::array(parted(array, wants_index, test)?.1))
+        Ok(parted(array, wants_index, test)?.1)
     }
 
     fn evaluation(&self) -> OperatorEvaluation {
@@ -1208,12 +1392,13 @@ impl Operator for ArrayRejectOp {
 
     fn apply_values(&self, args: &mut [Value], site: &dyn CallSite, _ctx: &BindingContext) -> Option<EvalResult> {
         require_arity_some!(args, "reject", 2);
-        Some(listed(std::mem::take(&mut args[0])).and_then(|array| Ok(Value::array(parted(array, true, |values| site.invoke(1, values))?.1))))
+        Some(listed(std::mem::take(&mut args[0])).and_then(|array| Ok(parted(array, true, |values| site.invoke(1, values))?.1)))
     }
 }
 
 /// The items of `array` the test accepts, then the ones it does not; the test is given the item and its index.
-fn parted(array: Shared<ArrayData>, wants_index: bool, mut test: impl FnMut(Vec<Value>) -> EvalResult) -> Result<(Vec<Value>, Vec<Value>), OrbitalError> {
+fn parted(array: Shared<ArrayData>, wants_index: bool, mut test: impl FnMut(Vec<Value>) -> EvalResult) -> Result<(Value, Value), OrbitalError> {
+    let kind = Kind::of(&array.view());
     let (mut matches, mut non_matches) = (Vec::new(), Vec::new());
     for (i, item) in array.into_inner().into_iter().enumerate() {
         let mut values = vec![item.clone()];
@@ -1226,7 +1411,7 @@ fn parted(array: Shared<ArrayData>, wants_index: bool, mut test: impl FnMut(Vec<
             non_matches.push(item);
         }
     }
-    Ok((matches, non_matches))
+    Ok((kind.rebuild(matches), kind.rebuild(non_matches)))
 }
 
 /// array/partition - Split by predicate
@@ -1253,8 +1438,8 @@ impl Operator for ArrayPartitionOp {
     }
 }
 
-fn halves((matches, non_matches): (Vec<Value>, Vec<Value>)) -> Value {
-    Value::array(vec![Value::array(matches), Value::array(non_matches)])
+fn halves((matches, non_matches): (Value, Value)) -> Value {
+    Value::array(vec![matches, non_matches])
 }
 
 /// array/takeLast - Take last n elements
@@ -1270,6 +1455,9 @@ impl OwningOperator for ArrayTakeLastOp {
 
         let len = array.len();
         let skip = len.saturating_sub(n);
+        if let Some(window) = packed_window(&array, skip, len) {
+            return Ok(window);
+        }
         let result: Vec<Value> = array.into_inner().into_iter().skip(skip).collect();
         Ok(Value::array(result))
     }
@@ -1288,6 +1476,9 @@ impl OwningOperator for ArrayDropLastOp {
 
         let len = array.len();
         let take = len.saturating_sub(n);
+        if let Some(window) = packed_window(&array, 0, take) {
+            return Ok(window);
+        }
         let result: Vec<Value> = array.into_inner().into_iter().take(take).collect();
         Ok(Value::array(result))
     }
@@ -1715,6 +1906,11 @@ pub struct ArrayMaxOp;
 impl StrictOperator for ArrayMaxOp {
     fn apply(&self, args: &[&Value], ctx: &BindingContext) -> EvalResult {
         require_arity!(args, "array/max", 1);
+        match packed_numbers(args) {
+            Some(Packed::Ints(items)) => return Ok(items.iter().copied().reduce(i64::max).map_or(Value::Null, Value::Int)),
+            Some(Packed::Floats(items)) => return Ok(items.iter().copied().reduce(f64::max).map_or(Value::Null, Value::Number)),
+            None => {}
+        }
         let numbers = numbers_of(args, ctx)?;
         if all_ints(&numbers) {
             return Ok(numbers
@@ -1735,6 +1931,11 @@ pub struct ArrayMinOp;
 impl StrictOperator for ArrayMinOp {
     fn apply(&self, args: &[&Value], ctx: &BindingContext) -> EvalResult {
         require_arity!(args, "array/min", 1);
+        match packed_numbers(args) {
+            Some(Packed::Ints(items)) => return Ok(items.iter().copied().reduce(i64::min).map_or(Value::Null, Value::Int)),
+            Some(Packed::Floats(items)) => return Ok(items.iter().copied().reduce(f64::min).map_or(Value::Null, Value::Number)),
+            None => {}
+        }
         let numbers = numbers_of(args, ctx)?;
         if all_ints(&numbers) {
             return Ok(numbers
@@ -1767,7 +1968,13 @@ impl OwningOperator for ArrayRemoveItemOp {
             }
         }
         if let Some(pos) = found {
-            array.boxed_mut().remove(pos);
+            if let Some(items) = array.i64_mut() {
+                items.remove(pos);
+            } else if let Some(items) = array.f64_mut() {
+                items.remove(pos);
+            } else {
+                array.boxed_mut().remove(pos);
+            }
         }
         Ok(Value::Array(array))
     }
@@ -1779,6 +1986,18 @@ impl OwningOperator for ArrayRemoveItemOp {
 fn cosine_similarity(a: ListView<'_>, b: ListView<'_>) -> Result<Option<f64>, OrbitalError> {
     if a.len() != b.len() || a.is_empty() {
         return Ok(None);
+    }
+    if let (Some(a), Some(b)) = (a.as_f64(), b.as_f64()) {
+        let (mut dot, mut norm_a, mut norm_b) = (0.0, 0.0, 0.0);
+        for (av, bv) in a.iter().zip(b) {
+            dot += av * bv;
+            norm_a += av * av;
+            norm_b += bv * bv;
+        }
+        if norm_a == 0.0 || norm_b == 0.0 {
+            return Ok(None);
+        }
+        return Ok(Some(dot / (norm_a.sqrt() * norm_b.sqrt())));
     }
     let mut dot = 0.0;
     let mut norm_a = 0.0;

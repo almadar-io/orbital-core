@@ -6,10 +6,11 @@ use orbital_core_eval::evaluator::context::{BindingContext, BindingContextBuilde
 use orbital_core_eval::evaluator::Evaluator;
 use serde_json::{json, Value as Json};
 
-// E0 pin, measured 12-19
-const ASSIGN_PIN: usize = 10;
-// E0 pin, measured 12-19
-const LAB_PIN: usize = 788;
+// E0 pin 10; 11 at E3 wave 3: `array/range` is packed and `array/map` over it fills a new Value buffer where it reused the
+// boxed range's in place (wave 4 reuses a same-width packed buffer when the map's result is typed numeric).
+const ASSIGN_PIN: usize = 11;
+// E0 pin 788; 789 at E3 wave 3, the same range-into-map buffer.
+const LAB_PIN: usize = 789;
 
 fn series(n: usize, mul: usize, modulus: usize, div: f64) -> Vec<f64> {
     (0..n).map(|i| ((i * mul) % modulus) as f64 / div).collect()

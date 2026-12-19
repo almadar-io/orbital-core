@@ -4,6 +4,7 @@ use std::prelude::v1::*;
 
 use super::macros::*;
 use super::*;
+use orbital_core_base::array_data::ArrayData;
 
 fn invalid(op: &str, detail: impl std::fmt::Display) -> OrbitalError {
     OrbitalError::Eval(EvalError::InvalidArgument(format!("{op}: {detail}")))
@@ -246,16 +247,16 @@ impl StrictOperator for SignalFramesOp {
                 .iter()
                 .map(|bins| {
                     if bins.is_empty() {
-                        return Value::Number(0.0);
+                        return 0.0;
                     }
                     let sum: f64 = bins
                         .iter()
                         .map(|k| re[*k].hypot(im[*k]) / window as f64)
                         .sum();
-                    Value::Number(sum / bins.len() as f64)
+                    sum / bins.len() as f64
                 })
-                .collect::<Vec<Value>>();
-            rows.push(Value::array(row));
+                .collect::<Vec<f64>>();
+            rows.push(Value::array(ArrayData::f64(row)));
         }
         Ok(Value::array(rows))
     }
@@ -275,10 +276,10 @@ impl StrictOperator for SignalEnvelopeOp {
                 let energy: f64 = (0..framing.window)
                     .map(|n| pcm.mono(origin + n).powi(2))
                     .sum();
-                Value::Number((energy / framing.window as f64).sqrt())
+                (energy / framing.window as f64).sqrt()
             })
-            .collect::<Vec<Value>>();
-        Ok(Value::array(values))
+            .collect::<Vec<f64>>();
+        Ok(Value::array(ArrayData::f64(values)))
     }
 }
 
@@ -289,12 +290,18 @@ impl StrictOperator for SignalAutocorrelateOp {
         const OP: &str = "signal/autocorrelate";
         require_arity!(args, OP, == 3);
         let list = args[0];
-        let xs = list
+        let view = list
             .as_list()
-            .ok_or_else(|| OrbitalError::from(list.kind_error("array")))?
-            .iter()
-            .map(|x| x.number().map_err(OrbitalError::Eval))
-            .collect::<Result<Vec<f64>, OrbitalError>>()?;
+            .ok_or_else(|| OrbitalError::from(list.kind_error("array")))?;
+        let xs = if let Some(packed) = view.as_f64() {
+            packed.to_vec()
+        } else if let Some(ints) = view.as_i64() {
+            ints.iter().map(|n| *n as f64).collect()
+        } else {
+            view.iter()
+                .map(|x| x.number().map_err(OrbitalError::Eval))
+                .collect::<Result<Vec<f64>, OrbitalError>>()?
+        };
         let min_lag = args[1].int()?;
         let max_lag = args[2].int()?;
         if min_lag < 0 || max_lag < min_lag {
@@ -306,13 +313,13 @@ impl StrictOperator for SignalAutocorrelateOp {
             .map(|lag| {
                 let lag = usize::try_from(lag).unwrap_or(usize::MAX);
                 if lag >= n {
-                    return Value::Number(0.0);
+                    return 0.0;
                 }
                 let sum: f64 = (0..n - lag).map(|i| xs[i] * xs[i + lag]).sum();
-                Value::Number(sum / (n - lag) as f64)
+                sum / (n - lag) as f64
             })
-            .collect::<Vec<Value>>();
-        Ok(Value::array(values))
+            .collect::<Vec<f64>>();
+        Ok(Value::array(ArrayData::f64(values)))
     }
 }
 
@@ -448,6 +455,17 @@ mod tests {
                 .all(|v| *v == 0.0),
             "control: silence"
         );
+    }
+
+    #[test]
+    fn frames_rows_and_the_envelope_are_packed_numbers() {
+        let ctx = ctx_with(pcm_bytes(&[1.0; 300]), spec(128, 100, 0, vec![band(0.0, 1.0)]));
+        let frames = run("signal/frames", &ctx).unwrap();
+        let outer = frames.as_list().unwrap();
+        assert!(outer.as_boxed().is_some(), "control: the outer list of rows stays boxed");
+        assert!(outer.iter().all(|row| row.as_list().is_some_and(|r| r.as_f64().is_some())), "each row is packed f64");
+        let envelope = run("signal/envelope", &ctx).unwrap();
+        assert!(envelope.as_list().unwrap().as_f64().is_some(), "the envelope is packed f64");
     }
 
     #[test]

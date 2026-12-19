@@ -30,6 +30,8 @@ mod parallel_operators;
 mod object_get_default;
 mod operator_types;
 mod palette_bench;
+mod packed_array;
+mod packed_prob_signal;
 mod quasiquote;
 mod quote_eval;
 mod render_map_memo;

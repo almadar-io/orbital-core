@@ -22,7 +22,14 @@ fn numbers(value: &Value) -> Result<Vec<f64>, OrbitalError> {
             actual: value.type_name().to_string(),
         }));
     };
-    items.view().iter().map(|item| Ok(require_number!(item.as_ref()))).collect()
+    let view = items.view();
+    if let Some(packed) = view.as_f64() {
+        return Ok(packed.to_vec());
+    }
+    if let Some(ints) = view.as_i64() {
+        return Ok(ints.iter().map(|n| *n as f64).collect());
+    }
+    view.iter().map(|item| Ok(require_number!(item.as_ref()))).collect()
 }
 
 fn standard_normal(ctx: &BindingContext) -> Result<f64, OrbitalError> {
@@ -418,10 +425,7 @@ prob_strict_op!(
         let last = (samples.len() - 1) as f64;
         let lo = ((alpha / 2.0) * last).floor() as usize;
         let hi = ((1.0 - alpha / 2.0) * last).ceil() as usize;
-        Ok(Value::array(vec![
-            Value::Number(samples[lo]),
-            Value::Number(samples[hi]),
-        ]))
+        Ok(Value::array(orbital_core_base::array_data::ArrayData::f64(vec![samples[lo], samples[hi]])))
     }
 );
 
