@@ -1788,8 +1788,7 @@ fn step_answer(
             ])),
             other => serde_json::to_value(other)
                 .ok()
-                .and_then(|json| orbital_core_base::json_value::from_json_value::<Value>(&json).ok())
-                .map(|entry| with_defers(entry, other)),
+                .and_then(|json| orbital_core_base::json_value::from_json_value::<Value>(&json).ok()),
         }
         .map(|entry| with_outcome(entry, ran, facts)))
         .collect::<Vec<Value>>();
@@ -1821,16 +1820,6 @@ fn step_answer(
 
 /// An effect's entry with what became of it (`facts: true`): ran, skipped, delegated, asked or failed; a delegated one
 /// also says where its leg runs and whether it touches browser-stored rows (`LegTouch::of_effect`, EXEC-DIST-6).
-/// An `os/` effect whose completion may come in a later dispatch (EXEC-QUEUE-10) says so: `defers: true`.
-fn with_defers(mut entry: Value, effect: &Effect) -> Value {
-    if let (Effect::Os { op, .. }, Value::Object(fields)) = (effect, &mut entry) {
-        if op.defers_completion() {
-            fields.insert("defers".into(), Value::Bool(true));
-        }
-    }
-    entry
-}
-
 fn with_outcome(mut entry: Value, ran: &EffectResult, facts: Option<&orbital_core_base::runs_on::Residence>) -> Value {
     let Some(residence) = facts else { return entry };
     if let Value::Object(fields) = &mut entry {

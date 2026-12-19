@@ -3827,9 +3827,9 @@ mod kernel_step {
     }
 
     #[test]
-    fn kernel_step_marks_a_deferring_os_effect_as_deferring() {
+    fn kernel_step_leaves_a_deferring_os_effect_unmarked_since_the_dot_lolo_kernel_defers_nothing_itself() {
         let got = os_effect_step(json!(["os/read-file", "/etc/hosts", { "emit": { "success": "READ", "failure": "UNREAD" } }]));
-        assert_eq!(got["effects"][0]["defers"], true, "{got}");
+        assert!(got["effects"][0].is_object() && got["effects"][0].get("defers").is_none(), "{got}");
     }
 
     #[test]
