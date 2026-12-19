@@ -1,5 +1,4 @@
 //! Object operators (and the `path` builder).
-use std::borrow::Cow;
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 

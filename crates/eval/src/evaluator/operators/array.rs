@@ -6,6 +6,7 @@ use super::macros::*;
 use super::*;
 use orbital_core_base::array_data::{ArrayData, ListView};
 use orbital_core_base::value::{Shared, ValueMap};
+use crate::evaluator::literal_list::{callback_kind, ListKind};
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -139,6 +140,7 @@ pub enum Callback<'a> {
     Literal {
         params: Vec<&'a Shared<String>>,
         body: &'a SExpression,
+        list: &'a Shared<Vec<SExpression>>,
     },
     Lambda {
         params: Vec<String>,
@@ -169,7 +171,16 @@ impl<'a> Callback<'a> {
                 .collect::<Option<Vec<_>>>()?,
             _ => return None,
         };
-        Some(Callback::Literal { params, body: &items[2] })
+        Some(Callback::Literal { params, body: &items[2], list: items })
+    }
+
+    /// The result kind a `(fn …)` literal is declared to produce; read only when a map asks, so reading a callback's
+    /// shape (the trait typer does) never types its trait.
+    fn kind(&self) -> Option<ListKind> {
+        match self {
+            Callback::Literal { list, .. } => callback_kind(list),
+            _ => None,
+        }
     }
 
     pub fn of(callable: &'a SExpression, ctx: &BindingContext) -> Result<Self, OrbitalError> {
@@ -218,7 +229,7 @@ impl<'a> Callback<'a> {
     pub fn bound(&self, values: Vec<Value>, ctx: &BindingContext) -> Option<(&SExpression, BindingContext)> {
         let mut child = ctx.child();
         match self {
-            Callback::Literal { params, body } => {
+            Callback::Literal { params, body, .. } => {
                 for (param, value) in params.iter().zip(values) {
                     child.set_local(crate::evaluator::LocalName::Shared((*param).clone()), value);
                 }
@@ -255,7 +266,7 @@ impl Each<'_, '_> {
     pub fn apply<const N: usize>(&mut self, values: [Value; N]) -> EvalResult {
         match self.callback {
             Callback::Site { site, index } => site.invoke(*index, values.into()),
-            Callback::Literal { params, body } => {
+            Callback::Literal { params, body, .. } => {
                 for (param, value) in params.iter().zip(values) {
                     self.child.set_local_again(param.as_str(), value);
                 }
@@ -452,26 +463,134 @@ fn kept<'a>(callback: &Callback, ctx: &'a BindingContext) -> Option<crate::evalu
     crate::evaluator::map_memo::Kept::open(ctx.map_memo()?, callback, ctx)
 }
 
+/// A map's results as one list: packed when the callback's declared kind is Int or Number and every result is exactly
+/// that, boxed otherwise (an Int is never read as a Number or the reverse).
+fn mapped(kind: Option<ListKind>, results: impl Iterator<Item = Result<Value, OrbitalError>>, capacity: usize) -> EvalResult {
+    enum Built {
+        Floats(Vec<f64>),
+        Ints(Vec<i64>),
+        Boxed(Vec<Value>),
+    }
+    let mut built: Option<Built> = None;
+    for result in results {
+        let value = result?;
+        built = Some(match (built, value, kind) {
+            (None, Value::Number(n), Some(ListKind::Number)) => {
+                let mut v = Vec::with_capacity(capacity);
+                v.push(n);
+                Built::Floats(v)
+            }
+            (None, Value::Int(n), Some(ListKind::Int)) => {
+                let mut v = Vec::with_capacity(capacity);
+                v.push(n);
+                Built::Ints(v)
+            }
+            (None, value, _) => {
+                let mut v = Vec::with_capacity(capacity);
+                v.push(value);
+                Built::Boxed(v)
+            }
+            (Some(Built::Floats(mut v)), Value::Number(n), _) => {
+                v.push(n);
+                Built::Floats(v)
+            }
+            (Some(Built::Ints(mut v)), Value::Int(n), _) => {
+                v.push(n);
+                Built::Ints(v)
+            }
+            (Some(Built::Floats(v)), value, _) => {
+                let mut boxed: Vec<Value> = v.into_iter().map(Value::Number).collect();
+                boxed.push(value);
+                Built::Boxed(boxed)
+            }
+            (Some(Built::Ints(v)), value, _) => {
+                let mut boxed: Vec<Value> = v.into_iter().map(Value::Int).collect();
+                boxed.push(value);
+                Built::Boxed(boxed)
+            }
+            (Some(Built::Boxed(mut v)), value, _) => {
+                v.push(value);
+                Built::Boxed(v)
+            }
+        });
+    }
+    Ok(match built {
+        None => Value::array(Vec::new()),
+        Some(Built::Floats(v)) => packed_floats(v),
+        Some(Built::Ints(v)) => packed_ints(v),
+        Some(Built::Boxed(v)) => Value::array(v),
+    })
+}
+
 fn map_each(array: Shared<ArrayData>, callback: &Callback, ctx: &BindingContext) -> EvalResult {
     if let Some(mut kept) = kept(callback, ctx) {
         let results: Result<Vec<Value>, _> = array.view().iter().enumerate().map(|(i, item)| kept.answer(i, item.as_ref(), callback, ctx)).collect();
         return Ok(Value::array(results?));
     }
+    let kind = callback.kind();
     let mut each = callback.each(ctx);
-    if array.as_boxed().is_none() {
-        let mut results = Vec::with_capacity(array.len());
-        for (i, item) in array.view().iter().enumerate() {
-            results.push(each.apply_indexed(item.into_owned(), i)?);
+    let mut array = array;
+    if let Some(kind) = kind {
+        if let Some(answer) = map_in_place(&mut array, kind, &mut each) {
+            return answer.map(|missed| missed.map_or(Value::Array(array), Value::array));
         }
-        return Ok(Value::array(results));
     }
-    let results: Result<Vec<Value>, _> = array
-        .into_inner()
-        .into_iter()
-        .enumerate()
-        .map(|(i, item)| each.apply_indexed(item, i))
-        .collect();
-    Ok(Value::array(results?))
+    let len = array.len();
+    if array.as_boxed().is_none() {
+        return mapped(kind, array.view().iter().enumerate().map(|(i, item)| each.apply_indexed(item.into_owned(), i)), len);
+    }
+    if kind.is_none() {
+        let results: Result<Vec<Value>, _> = array.into_inner().into_iter().enumerate().map(|(i, item)| each.apply_indexed(item, i)).collect();
+        return Ok(Value::array(results?));
+    }
+    mapped(kind, array.into_inner().into_iter().enumerate().map(|(i, item)| each.apply_indexed(item, i)), len)
+}
+
+/// Maps a packed list this call alone holds into its own 8-byte slots when every result has the callback's declared
+/// kind; `Some(Ok(None))` is done in place, `Some(Ok(Some(list)))` the boxed answer after a result of another shape.
+fn map_in_place(array: &mut Shared<ArrayData>, kind: ListKind, each: &mut Each<'_, '_>) -> Option<Result<Option<Vec<Value>>, OrbitalError>> {
+    if Shared::is_shared(array) || Shared::is_frozen(array) || array.is_empty() || array.as_boxed().is_some() {
+        return None;
+    }
+    let mut answer = None;
+    array.edit(|data| answer = Some(rewrite_slots(data, kind, each)));
+    answer
+}
+
+fn rewrite_slots(data: &mut ArrayData, kind: ListKind, each: &mut Each<'_, '_>) -> Result<Option<Vec<Value>>, OrbitalError> {
+    let floats = data.as_f64().is_some();
+    let mut slots: Vec<u64> = match (data.f64_mut(), floats) {
+        (Some(xs), _) => std::mem::take(xs).into_iter().map(f64::to_bits).collect(),
+        (None, _) => match data.i64_mut() {
+            Some(xs) => std::mem::take(xs).into_iter().map(|n| n as u64).collect(),
+            None => unreachable!("map_in_place admits only packed lists"),
+        },
+    };
+    let input = |slot: u64| if floats { Value::Number(f64::from_bits(slot)) } else { Value::Int(slot as i64) };
+    let output = |slot: u64| match kind {
+        ListKind::Number => Value::Number(f64::from_bits(slot)),
+        ListKind::Int => Value::Int(slot as i64),
+    };
+    for i in 0..slots.len() {
+        match (each.apply_indexed(input(slots[i]), i)?, kind) {
+            (Value::Number(n), ListKind::Number) => slots[i] = n.to_bits(),
+            (Value::Int(n), ListKind::Int) => slots[i] = n as u64,
+            (other, _) => {
+                let mut boxed: Vec<Value> = Vec::with_capacity(slots.len());
+                boxed.extend(slots[..i].iter().map(|&slot| output(slot)));
+                boxed.push(other);
+                for (j, &slot) in slots.iter().enumerate().skip(i + 1) {
+                    boxed.push(each.apply_indexed(input(slot), j)?);
+                }
+                return Ok(Some(boxed));
+            }
+        }
+    }
+    *data = match kind {
+        ListKind::Number => ArrayData::f64(slots.into_iter().map(f64::from_bits).collect()),
+        ListKind::Int => ArrayData::i64(slots.into_iter().map(|slot| slot as i64).collect()),
+    };
+    Ok(None)
 }
 
 /// The first element the predicate accepts with its position, or every element it accepts.
@@ -1622,8 +1741,8 @@ impl Operator for ArrayPmapOp {
     fn evaluate(&self, args: &[SExpression], ctx: &BindingContext) -> EvalResult {
         require_arity!(args, "array/pmap", >= 2);
         let arr = eval_expr(&args[0], ctx)?;
-        let items: Vec<Value> = require_array!(arr).into_inner().into_vec();
-        each_in_parallel(items, &Callback::of(&args[1], ctx)?, ctx)
+        let items = require_array!(arr);
+        each_in_parallel(&items, &Callback::of(&args[1], ctx)?, ctx)
     }
 
     fn evaluation(&self) -> OperatorEvaluation {
@@ -1634,13 +1753,22 @@ impl Operator for ArrayPmapOp {
         require_arity_some!(args, "array/pmap", 2);
         Some(
             listed(std::mem::take(&mut args[0]))
-                .and_then(|array| each_in_parallel(array.into_inner().into_iter().collect(), &Callback::Site { site, index: 1 }, ctx)),
+                .and_then(|array| each_in_parallel(&array, &Callback::Site { site, index: 1 }, ctx)),
         )
     }
 }
 
-fn each_in_parallel(items: Vec<Value>, callback: &Callback, ctx: &BindingContext) -> EvalResult {
-    indexed_with(items.len(), || callback.each(ctx), |each, i| each.apply_indexed(items[i].clone(), i)).map(Value::array)
+fn each_in_parallel(items: &ArrayData, callback: &Callback, ctx: &BindingContext) -> EvalResult {
+    let view = items.view();
+    let results = indexed_with(view.len(), || callback.each(ctx), |each, i| match view.get(i) {
+        Some(item) => each.apply_indexed(item.into_owned(), i),
+        None => unreachable!("an index under the list's length"),
+    })?;
+    let Some(kind) = callback.kind() else {
+        return Ok(Value::array(results));
+    };
+    let len = results.len();
+    mapped(Some(kind), results.into_iter().map(Ok), len)
 }
 
 /// How a fold binds its accumulator: moved on its one read, its fields moved on their last reads, or copied.

@@ -267,6 +267,18 @@ impl SExpression {
         StringsAndCalls { visit, head, width, found }.node(self);
     }
 
+    /// Visits every list this expression holds, outermost first, the values of its objects included.
+    pub fn walk_lists(&self, visit: &mut dyn FnMut(&crate::value::Shared<Vec<SExpression>>)) {
+        match self {
+            SExpression::Array(items) => {
+                visit(items);
+                items.iter().for_each(|item| item.walk_lists(visit));
+            }
+            SExpression::Object(map) => map.iter().for_each(|(_, value)| value.walk_lists(visit)),
+            _ => {}
+        }
+    }
+
     /// [`Self::walk_strings_and_calls`] of a list of expressions, as the list a `Vec<SExpression>` field writes.
     pub fn walk_list_strings_and_calls(items: &[SExpression], visit: &mut dyn FnMut(&str), head: &str, width: usize, found: &mut dyn FnMut(&[Option<&str>])) {
         StringsAndCalls { visit, head, width, found }.list(items);

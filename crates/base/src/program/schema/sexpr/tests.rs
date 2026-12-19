@@ -1128,3 +1128,11 @@ fn walk_strings_and_calls_equals_the_serde_walk_with_and_without_a_once_pass() {
     }
     assert!(!typed(&expr).1.is_empty());
 }
+
+#[test]
+fn walk_lists_visits_every_list_outermost_first_through_objects() {
+    let expr = rewrite_input(serde_json::json!(["a", ["b", ["c"]], {"k": ["d"]}]));
+    let mut heads = Vec::new();
+    expr.walk_lists(&mut |items| heads.push(items.first().and_then(SExpression::as_str).map(str::to_string)));
+    assert_eq!(heads, vec![Some("a".into()), Some("b".into()), Some("c".into()), Some("d".into())]);
+}

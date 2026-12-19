@@ -1,0 +1,108 @@
+// P-086 E3: a map whose callback list declares its result kind builds a packed list when every result matches.
+
+use orbital_core_base::alloc_meter;
+use orbital_core_base::json_value::from_json_value;
+use orbital_core_base::schema::sexpr::SExpression;
+use orbital_core_base::value::Value;
+use orbital_core_eval::evaluator::context::BindingContextBuilder;
+use orbital_core_eval::evaluator::literal_list::{declare_callback_kinds, ListKind};
+use orbital_core_eval::evaluator::Evaluator;
+use serde_json::{json, Value as Json};
+
+fn parse(callback: Json) -> SExpression {
+    from_json_value(&json!(["array/map", ["array/range", 0, 4], callback])).unwrap()
+}
+
+fn run(expr: &SExpression) -> Value {
+    Evaluator::new().evaluate(expr, &BindingContextBuilder::new().build()).unwrap()
+}
+
+fn declare(expr: &SExpression, kind: ListKind) {
+    let SExpression::Array(items) = expr else { panic!("a call") };
+    let SExpression::Array(callback) = &items[2] else { panic!("a fn list") };
+    declare_callback_kinds([(callback.clone(), kind)]);
+}
+
+#[test]
+fn a_number_callback_builds_packed_floats() {
+    let expr = parse(json!(["fn", "x", ["*", "@x", 2.5]]));
+    declare(&expr, ListKind::Number);
+    let got = run(&expr);
+    assert!(got.as_list().unwrap().as_f64().is_some());
+    assert_eq!(serde_json::to_value(&got).unwrap(), json!([0.0, 2.5, 5.0, 7.5]));
+}
+
+#[test]
+fn an_int_callback_builds_packed_ints() {
+    let expr = parse(json!(["fn", "x", ["+", "@x", 1]]));
+    declare(&expr, ListKind::Int);
+    let got = run(&expr);
+    assert!(got.as_list().unwrap().as_i64().is_some());
+    assert_eq!(serde_json::to_value(&got).unwrap(), json!([1, 2, 3, 4]));
+}
+
+#[test]
+fn a_kind_the_values_break_stays_boxed() {
+    let expr = parse(json!(["fn", "x", ["+", "@x", 1]]));
+    declare(&expr, ListKind::Number);
+    let got = run(&expr);
+    assert!(got.as_list().unwrap().as_boxed().is_some());
+    assert_eq!(serde_json::to_value(&got).unwrap(), json!([1, 2, 3, 4]));
+}
+
+#[test]
+fn an_undeclared_callback_stays_boxed() {
+    let expr = parse(json!(["fn", "x", ["*", "@x", 2.5]]));
+    let got = run(&expr);
+    assert!(got.as_list().unwrap().as_boxed().is_some());
+}
+
+fn first_fn(expr: &SExpression) -> Option<orbital_core_base::value::Shared<Vec<SExpression>>> {
+    let SExpression::Array(items) = expr else { return None };
+    if matches!(items.first(), Some(SExpression::String(head)) if head.as_str() == "fn") {
+        return Some(items.clone());
+    }
+    items.iter().find_map(first_fn)
+}
+
+fn declared(source: Json, kind: ListKind) -> SExpression {
+    let expr: SExpression = from_json_value(&source).unwrap();
+    declare_callback_kinds([(first_fn(&expr).expect("a fn list"), kind)]);
+    expr
+}
+
+fn allocations(expr: &SExpression) -> usize {
+    let ctx = BindingContextBuilder::new().build();
+    let evaluator = Evaluator::new();
+    evaluator.evaluate(expr, &ctx).unwrap();
+    alloc_meter::set_metering(true);
+    let before = alloc_meter::thread_counts();
+    evaluator.evaluate(expr, &ctx).unwrap();
+    alloc_meter::thread_counts().since(before).allocs
+}
+
+#[test]
+fn a_result_of_another_kind_midway_answers_the_boxed_list_in_order() {
+    let expr = declared(json!(["array/map", ["array/range", 0, 4], ["fn", "x", ["if", [">", "@x", 1], ["*", "@x", 1.5], "@x"]]]), ListKind::Int);
+    let got = run(&expr);
+    assert!(got.as_list().unwrap().as_boxed().is_some());
+    assert_eq!(serde_json::to_value(&got).unwrap(), json!([0, 1, 3.0, 4.5]));
+}
+
+#[test]
+fn a_declared_map_over_a_packed_range_reuses_the_ranges_buffer() {
+    let source = |n| json!(["array/map", ["array/range", 0, n], ["fn", "x", ["*", "@x", 2.5]]]);
+    let declared_map = declared(source(64), ListKind::Number);
+    let undeclared_map: SExpression = from_json_value(&source(64)).unwrap();
+    let (reused, copied) = (allocations(&declared_map), allocations(&undeclared_map));
+    assert!(reused < copied, "declared {reused} vs undeclared {copied}");
+}
+
+#[test]
+fn a_list_another_binding_holds_is_never_rewritten_in_place() {
+    let expr = declared(
+        json!(["let", [["xs", ["array/range", 0, 4]]], ["array/concat", ["array/map", "@xs", ["fn", "x", ["*", "@x", 2.5]]], "@xs"]]),
+        ListKind::Number,
+    );
+    assert_eq!(serde_json::to_value(run(&expr)).unwrap(), json!([0.0, 2.5, 5.0, 7.5, 0, 1, 2, 3]));
+}

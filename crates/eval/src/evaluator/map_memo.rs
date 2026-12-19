@@ -345,7 +345,7 @@ impl<'a> Kept<'a> {
     /// What `memo` kept for `callback` under the bindings it reads now; `None` when this callback's results are
     /// not kept, so the caller applies it as it does without a memo.
     pub(crate) fn open(memo: &'a SharedMapMemo, callback: &Callback, ctx: &BindingContext) -> Option<Self> {
-        let Callback::Literal { params, body } = callback else {
+        let Callback::Literal { params, body, .. } = callback else {
             return None;
         };
         if ctx.holds_linear_local() {

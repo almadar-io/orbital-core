@@ -8,6 +8,8 @@ use super::binding_ctx::ExprReturnCtx;
 use super::trait_scopes::{GuaranteedPayloads, TraitScopes};
 use crate::type_infer::{trace_narrowed_under, trace_step_types_under, trace_types_under, StepTrace};
 use orbital_core_base::ir::{OirEffect, OirExpr, OirType};
+use crate::evaluator::operators::array::Callback;
+use orbital_core_base::value::Shared;
 use orbital_core_base::schema::{EntityDefinition, OrbitalSchema, SExpression, TraitReference};
 use crate::lower::{lower_sexpr, recognized_call_head};
 use std::collections::{BTreeMap, HashMap};
@@ -26,9 +28,60 @@ pub fn expression_narrowings(schema: &OrbitalSchema) -> Vec<String> {
 }
 
 fn traced(schema: &OrbitalSchema, narrowings: bool) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
+    let mut out = Out::default();
     each_unit(schema, &mut |at, guard, effects, ctx| unit(guard, effects.iter().copied(), at, ctx, narrowings, &mut out));
-    out
+    out.types
+}
+
+/// What a walk of the program's expressions collects: each node's type by path and, when asked, the literal
+/// callbacks of the `array/map` and `array/pmap` calls whose result list holds numbers.
+#[derive(Default)]
+pub(super) struct Out {
+    types: BTreeMap<String, String>,
+    pub(super) callbacks: Option<Vec<(Shared<Vec<SExpression>>, OirType)>>,
+}
+
+impl Out {
+    fn insert(&mut self, path: String, ty: String) {
+        self.types.insert(path, ty);
+    }
+
+    fn entry(&mut self, path: String) -> std::collections::btree_map::Entry<'_, String, String> {
+        self.types.entry(path)
+    }
+
+    fn saw(&mut self, source: &SExpression, ty: &OirType) {
+        let (Some(found), SExpression::Array(items)) = (self.callbacks.as_mut(), source) else {
+            return;
+        };
+        if !matches!(recognized_call_head(source), Some("array/map" | "array/pmap")) {
+            return;
+        }
+        if let Some(SExpression::Array(callback)) = items.get(2) {
+            if Callback::literal(&items[2]).is_some() {
+                found.push((callback.clone(), ty.clone()));
+            }
+        }
+    }
+}
+
+/// Each literal `(fn …)` callback of an `array/map` or `array/pmap` call, with the type the check gives the call.
+pub(super) fn map_callbacks(schema: &OrbitalSchema) -> Vec<(Shared<Vec<SExpression>>, OirType)> {
+    let mut out = Out { callbacks: Some(Vec::new()), ..Out::default() };
+    each_unit(schema, &mut |at, guard, effects, ctx| unit(guard, effects.iter().copied(), at, ctx, false, &mut out));
+    out.callbacks.unwrap_or_default()
+}
+
+/// [`map_callbacks`] of the one inline trait `orbital_index`/`trait_index` of `schema`.
+pub(super) fn map_callbacks_of_trait(schema: &OrbitalSchema, orbital_index: usize, trait_index: usize) -> Vec<(Shared<Vec<SExpression>>, OirType)> {
+    let base = format!("orbitals[{orbital_index}].traits[{trait_index}].");
+    let mut out = Out { callbacks: Some(Vec::new()), ..Out::default() };
+    each_unit(schema, &mut |at, guard, effects, ctx| {
+        if at.starts_with(&base) {
+            unit(guard, effects.iter().copied(), at, ctx, false, &mut out);
+        }
+    });
+    out.callbacks.unwrap_or_default()
 }
 
 /// Each guard and effect of the program's inline traits lowered, with the check's step types for it (an effect
@@ -118,7 +171,7 @@ fn unit<'a>(
     at: &str,
     ctx: &ExprReturnCtx<'_>,
     narrowings: bool,
-    out: &mut BTreeMap<String, String>,
+    out: &mut Out,
 ) {
     let trace_of = |expr: &OirExpr, condition: Option<&OirExpr>| -> Trace {
         if narrowings {
@@ -159,9 +212,10 @@ fn walk(
     lowered: &OirExpr,
     path: &str,
     trace: &Trace,
-    out: &mut BTreeMap<String, String>,
+    out: &mut Out,
 ) {
     if let Some(ty) = trace.get(&(lowered as *const OirExpr)) {
+        out.saw(source, ty);
         out.insert(
             path.to_string(),
             orbital_core_base::signature::describe_type(ty),
@@ -204,10 +258,10 @@ fn call(
     lowered: &OirExpr,
     path: &str,
     trace: &Trace,
-    out: &mut BTreeMap<String, String>,
+    out: &mut Out,
 ) {
     let args = &items[1..];
-    let arg = |i: usize, l: &OirExpr, out: &mut BTreeMap<String, String>| {
+    let arg = |i: usize, l: &OirExpr, out: &mut Out| {
         walk(
             &items[i],
             l,

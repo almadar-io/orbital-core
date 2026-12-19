@@ -149,14 +149,40 @@ impl RuntimeKernel {
             landed
         };
         let registered = self.program();
+        let mut pending: HashMap<*const TraitDefinition, Arc<orbital_core_eval::evaluator::literal_list::PendingTraitTypes>> = HashMap::new();
         for name in &landed.schemas {
             if let Some(schema) = registered.schemas.get(name) {
+                Self::mark_trait_callbacks_pending(schema, &mut pending);
                 self.bind_program_rows(schema);
             }
         }
         self.records.mark_all_frames();
         self.lazy_landed(landed.lazy);
         Ok(())
+    }
+
+    /// Marks each numeric-callback list of the schema's inline traits to be typed with its trait on first use; a trait
+    /// body shared by several holders gets one typing, keyed by its allocation.
+    fn mark_trait_callbacks_pending(
+        schema: &Arc<OrbitalSchema>,
+        pending: &mut HashMap<*const TraitDefinition, Arc<orbital_core_eval::evaluator::literal_list::PendingTraitTypes>>,
+    ) {
+        use orbital_core_eval::evaluator::literal_list::{mark_pending_callbacks, PendingTraitTypes};
+        use orbital_core_eval::type_scope::callback_kinds::{callback_result_kinds_of_trait, map_callback_lists};
+        for (oi, orbital) in schema.orbitals.iter().enumerate() {
+            for (ti, trait_ref) in orbital.traits.iter().enumerate() {
+                let TraitReference::Inline(trait_def) = trait_ref else { continue };
+                let lists = map_callback_lists(trait_def);
+                if lists.is_empty() {
+                    continue;
+                }
+                let entry = pending.entry(Arc::as_ptr(trait_def)).or_insert_with(|| {
+                    let schema = Arc::clone(schema);
+                    PendingTraitTypes::new(move || callback_result_kinds_of_trait(&schema, oi, ti))
+                });
+                mark_pending_callbacks(lists, Arc::clone(entry));
+            }
+        }
     }
 
     pub(super) fn register_schema_body(
