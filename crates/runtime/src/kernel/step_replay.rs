@@ -990,7 +990,7 @@ fn play_step(
     let refused = as_client.then(|| kernel.client_refusal(trait_name, event)).flatten().map(client_refusal_text);
     let outcomes = match refused {
         Some(refusal) => Err(refusal),
-        None => dispatch(trait_name, fire, payload, settle_ms, step["session"].as_str()),
+        None => dispatch(trait_name, fire, payload, settle_ms, step["session"].as_str().filter(|_| !kernel.program_wide(trait_name))),
     };
     let unused = answers.unused();
     answers.hold(ScriptedAnswers::default());
@@ -1376,6 +1376,36 @@ mod tests {
         let outcomes = report["steps"][0]["outcomes"].as_array().cloned().unwrap_or_default();
         let claimer = outcomes.iter().find(|o| o["trait"] == "Claimer").cloned().unwrap_or(serde_json::Value::Null);
         claimer["effects"][0].clone()
+    }
+
+    fn session_the_step_is_posted_in(trait_name: &str, session: &str) -> Option<String> {
+        let schema: OrbitalSchema = from_json_str(SERVED).unwrap();
+        let clock = StepClock::new();
+        let kernel = RuntimeKernel::new(
+            RuntimeEnvironment::Server,
+            Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+            KernelConfig { clock: Some(clock.dispatch_clock()), ..Default::default() },
+        );
+        let defs = trait_definitions(&schema);
+        kernel.register_schema(schema).unwrap();
+        let (credentials, answers) = (StepCredentials::new(), StepAnswers::new());
+        let posted = std::cell::RefCell::new(None);
+        let steps = vec![serde_json::json!({ "trait": trait_name, "event": "ASK", "session": session })];
+        let _ = play_steps(&kernel, &clock, &credentials, &answers, &defs, &steps, false, true, true, &mut |t, e, p, _, s| {
+            *posted.borrow_mut() = Some(s.map(str::to_string));
+            replay_dispatch(&kernel, &credentials, &answers, t, e, p, s)
+        });
+        posted.into_inner().flatten()
+    }
+
+    #[test]
+    fn replay_runs_a_program_wide_trait_step_in_the_program_session() {
+        assert_eq!(session_the_step_is_posted_in("Claimer", "s1"), None);
+    }
+
+    #[test]
+    fn control_replay_runs_a_session_trait_step_in_its_session() {
+        assert_eq!(session_the_step_is_posted_in("Viewer", "s1").as_deref(), Some("s1"));
     }
 
     #[test]
