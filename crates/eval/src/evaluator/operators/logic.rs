@@ -181,7 +181,7 @@ impl Operator for LetOp {
             )));
         };
 
-        let mut child_ctx = ctx.child();
+        let mut child_ctx = ctx.child_with_capacity(scope.bindings.len());
 
         for (name, initializer, _) in scope.bindings {
             let value = eval_expr(initializer, &child_ctx)?;

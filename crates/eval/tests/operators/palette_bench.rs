@@ -9,7 +9,7 @@ use serde_json::{json, Value as Json};
 // E0 pin, measured 12-19
 const ASSIGN_PIN: usize = 10;
 // E0 pin, measured 12-19
-const LAB_PIN: usize = 1045;
+const LAB_PIN: usize = 788;
 
 fn series(n: usize, mul: usize, modulus: usize, div: f64) -> Vec<f64> {
     (0..n).map(|i| ((i * mul) % modulus) as f64 / div).collect()

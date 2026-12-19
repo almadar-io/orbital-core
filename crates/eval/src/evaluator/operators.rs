@@ -123,7 +123,7 @@ fn apply_strict<O: StrictOperator + ?Sized>(operator: &O, args: &[SExpression], 
             return None;
         }
         match expr {
-            SExpression::String(s) => s.strip_prefix('@').and_then(|path| ctx.resolve_borrowed(path)),
+            SExpression::String(s) => ctx.resolve_borrowed_shared(s),
             _ => None,
         }
     };
@@ -778,10 +778,7 @@ pub(crate) fn with_operand<R>(
     f: impl FnOnce(&Value) -> Result<R, OrbitalError>,
 ) -> Result<R, OrbitalError> {
     if let SExpression::String(s) = expr {
-        if let Some(value) = s
-            .strip_prefix('@')
-            .and_then(|path| ctx.resolve_borrowed(path))
-        {
+        if let Some(value) = ctx.resolve_borrowed_shared(s) {
             return f(value);
         }
     }
@@ -801,7 +798,7 @@ fn eval_node(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
             if s.starts_with('@') {
                 // Return Null for missing bindings (similar to JavaScript undefined)
                 // This allows guards to check for existence with != null
-                match ctx.resolve_binding(s) {
+                match ctx.resolve_binding_shared(s) {
                     Some(value) => Ok(value),
                     // A client-only frame reference stays for the client to embed, as the value resolver keeps it.
                     None if s.starts_with("@trait.") => Ok(Value::string(s.clone())),
@@ -826,43 +823,30 @@ fn eval_node(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
             if arr.is_empty() {
                 return Ok(Value::array(vec![]));
             }
-            match super::literal_list::plan(arr) {
+            let plan = super::literal_list::plan(arr);
+            match plan {
                 super::literal_list::Plan::Literal(value) if !super::trace::is_active() => return Ok(value),
                 super::literal_list::Plan::Call(operator) => {
                     return operator.evaluate(&arr[1..], ctx).inspect_err(|error| {
                         tracing::debug!(target: orbital_core_base::logging::ns::EVAL_RAISE, operator = %arr[0].as_str().unwrap_or_default(), %error, call = %serde_json::to_string(expr).unwrap_or_default(), "operator raised");
                     });
                 }
-                _ => {}
-            }
-
-            // Check if this is a function call (first element is a string operator)
-            if let SExpression::String(op) = &arr[0] {
-                // Bare "concat" is ambiguous between string and array concat
-                // and has no dispatch entry (R-EVAL-CONCAT-PATH-DIVERGENCE) —
-                // reject it explicitly rather than silently falling through
-                // to the literal-array path below.
-                if op == "concat" {
-                    return Err(EvalError::UnknownOperator(
-                        "concat (ambiguous — use 'str/concat' or 'array/concat')".to_string(),
-                    )
-                    .into());
+                super::literal_list::Plan::ArityBreach(_, expected) => {
+                    let op = arr[0].as_str().unwrap_or_default();
+                    return Err(EvalError::ArityMismatch { operator: op.to_string(), expected, actual: arr.len() - 1 }.into());
                 }
-                if let Some(operator) = get_operator(op) {
-                    if let Some(expected) = arg_types::declared_signature(&operator).and_then(|signature| signature.arity_breach(&arr[1..])) {
-                        return Err(EvalError::ArityMismatch { operator: op.clone().into_inner(), expected, actual: arr.len() - 1 }.into());
+                super::literal_list::Plan::Unknown => {
+                    if let SExpression::String(op) = &arr[0] {
+                        refuse_unknown_head(op)?;
                     }
-                    return operator.evaluate(&arr[1..], ctx).inspect_err(|error| {
-                        tracing::debug!(target: orbital_core_base::logging::ns::EVAL_RAISE, operator = %op, %error, call = %serde_json::to_string(expr).unwrap_or_default(), "operator raised");
-                    });
                 }
-                // A namespaced head is an operator by the language's naming rule: one the installed table does not
-                // know is refused, never read as data (owner ruling 2026-10-24; data lists like it are quoted).
-                if crate::lower::is_namespaced_head(op)
-                    && orbital_core_base::language_data::operator_data().is_ok()
-                    && !orbital_core_base::effect_types::is_known_head(op)
-                {
-                    return Err(EvalError::UnknownOperator(op.clone().into_inner()).into());
+                super::literal_list::Plan::Evaluate => {}
+                super::literal_list::Plan::Literal(_) | super::literal_list::Plan::Unloaded => {
+                    if let SExpression::String(op) = &arr[0] {
+                        if let Some(done) = call_by_lookup(op, arr, expr, ctx) {
+                            return done;
+                        }
+                    }
                 }
             }
 
@@ -871,4 +855,38 @@ fn eval_node(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
             Ok(Value::array(values?))
         }
     }
+}
+
+/// The refusals of a string head that names no operator.
+fn refuse_unknown_head(op: &orbital_core_base::value::Shared<String>) -> Result<(), OrbitalError> {
+    // Bare "concat" is ambiguous between string and array concat and has no dispatch entry
+    // (R-EVAL-CONCAT-PATH-DIVERGENCE): rejected explicitly, never read as a literal array.
+    if op == "concat" {
+        return Err(EvalError::UnknownOperator("concat (ambiguous — use 'str/concat' or 'array/concat')".to_string()).into());
+    }
+    // A namespaced head is an operator by the language's naming rule: one the installed table does not know is
+    // refused, never read as data (owner ruling 2026-10-24; data lists like it are quoted).
+    if crate::lower::is_namespaced_head(op)
+        && orbital_core_base::language_data::operator_data().is_ok()
+        && !orbital_core_base::effect_types::is_known_head(op)
+    {
+        return Err(EvalError::UnknownOperator(op.clone().into_inner()).into());
+    }
+    Ok(())
+}
+
+/// The full lookup, for a list whose plan is not final or is read under a trace: `None` when the head is data.
+fn call_by_lookup(op: &orbital_core_base::value::Shared<String>, arr: &[SExpression], expr: &SExpression, ctx: &BindingContext) -> Option<EvalResult> {
+    if op == "concat" {
+        return Some(refuse_unknown_head(op).map(|()| Value::Null));
+    }
+    if let Some(operator) = get_operator(op) {
+        if let Some(expected) = arg_types::declared_signature(&operator).and_then(|signature| signature.arity_breach(&arr[1..])) {
+            return Some(Err(EvalError::ArityMismatch { operator: op.clone().into_inner(), expected, actual: arr.len() - 1 }.into()));
+        }
+        return Some(operator.evaluate(&arr[1..], ctx).inspect_err(|error| {
+            tracing::debug!(target: orbital_core_base::logging::ns::EVAL_RAISE, operator = %op, %error, call = %serde_json::to_string(expr).unwrap_or_default(), "operator raised");
+        }));
+    }
+    refuse_unknown_head(op).err().map(Err)
 }

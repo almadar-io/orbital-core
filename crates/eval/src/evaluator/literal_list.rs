@@ -19,8 +19,14 @@ pub(crate) enum Plan {
     Literal(Value),
     /// A call of this operator, its operand count already checked against the operator's declared signature.
     Call(OperatorKind),
-    /// Anything else, which the evaluator reads as before.
+    /// A list the evaluator reads as data: its elements evaluated one by one.
     Evaluate,
+    /// The operator exists and the operand count breaks its declared arity; `expected` is the count it needs.
+    ArityBreach(OperatorKind, usize),
+    /// A string head that names no operator: bare `concat` and namespaced heads are refused, anything else is data.
+    Unknown,
+    /// Planned before the operator table loaded: read by the evaluator's full lookup, and planned again later.
+    Unloaded,
 }
 
 /// Everything kept for one expression list: how it evaluates, the effect it parses to, the credential operands it names.
@@ -116,13 +122,16 @@ fn plan_of(items: &[SExpression]) -> (Plan, bool) {
         return (Plan::Literal(value), true);
     }
     let Some(operator) = items.first().and_then(SExpression::as_str).and_then(get_operator) else {
-        return (Plan::Evaluate, true);
+        let named = matches!(items.first(), Some(SExpression::String(_)));
+        return (if named { Plan::Unknown } else { Plan::Evaluate }, true);
     };
     if orbital_core_base::language_data::operator_data_if_loaded().is_none() {
-        return (Plan::Evaluate, false);
+        return (Plan::Unloaded, false);
     }
-    let checked = declared_signature(&operator).is_none_or(|signature| signature.arity_breach(&items[1..]).is_none());
-    (if checked { Plan::Call(operator) } else { Plan::Evaluate }, true)
+    match declared_signature(&operator).and_then(|signature| signature.arity_breach(&items[1..])) {
+        Some(expected) => (Plan::ArityBreach(operator, expected), true),
+        None => (Plan::Call(operator), true),
+    }
 }
 
 /// The value of the list `items` when nothing in it reads a binding or calls an operator other than `list`.
@@ -231,7 +240,7 @@ mod tests {
             SExpression::Array(items) => items,
             other => panic!("{other:?}"),
         };
-        assert!(matches!(plan(&wrong), Plan::Evaluate), "control: a call breaking its arity is left to the evaluator to refuse");
+        assert!(matches!(plan(&wrong), Plan::ArityBreach(..)), "control: a call breaking its arity is refused by the plan");
     }
 
     #[test]

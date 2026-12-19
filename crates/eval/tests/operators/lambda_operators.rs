@@ -120,3 +120,59 @@ fn every_lambda_operator_applies_its_fn() {
         .collect();
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+#[test]
+fn a_map_with_one_param_answers_the_same_as_with_two() {
+    let one = eval(json!(["array/map", ["list", 1, 2, 3], ["fn", "x", ["*", "@x", 2]]]));
+    let two = eval(json!(["array/map", ["list", 1, 2, 3], ["fn", ["x", "i"], ["*", "@x", 2]]]));
+    assert_eq!(normalize(one), json!([2, 4, 6]));
+    assert_eq!(normalize(two), json!([2, 4, 6]));
+}
+
+#[test]
+fn a_filter_keeps_the_same_elements() {
+    let one = eval(json!(["array/filter", ["list", 1, 5, 2, 7], gt(1)]));
+    let two = eval(json!(["array/filter", ["list", 1, 5, 2, 7], ["fn", ["x", "i"], [">", "@x", 1]]]));
+    assert_eq!(normalize(one), json!([5, 2, 7]));
+    assert_eq!(normalize(two), json!([5, 2, 7]));
+}
+
+#[test]
+fn a_pmap_answers_like_a_map() {
+    let items: Vec<Json> = (0..100).map(Json::from).collect();
+    let mut list = vec![json!("list")];
+    list.extend(items);
+    let list = Json::Array(list);
+    let f = json!(["fn", "x", ["+", "@x", 1]]);
+    let p = eval(json!(["array/pmap", list.clone(), f.clone()]));
+    let m = eval(json!(["array/map", list, f]));
+    assert_eq!(normalize(p), normalize(m));
+}
+
+#[test]
+fn a_callback_param_rebinding_does_not_leak_between_elements() {
+    let got = eval(json!([
+        "let", [["i", 100]],
+        ["array/map", ["list", 1, 2, 3], ["fn", "x", ["+", "@x", "@i"]]]
+    ]));
+    assert_eq!(normalize(got), json!([101, 102, 103]));
+}
+
+#[test]
+fn a_pmap_over_100_items_answers_in_order() {
+    let mut list = vec![json!("list")];
+    list.extend((0..100).map(Json::from));
+    let got = eval(json!(["array/pmap", Json::Array(list), ["fn", ["x", "i"], ["+", ["*", "@x", 2], "@i"]]]));
+    let want: Vec<Json> = (0..100).map(|n| json!(n * 3)).collect();
+    assert_eq!(normalize(got), Json::Array(want));
+}
+
+#[test]
+fn a_pmap_with_one_param_answers_like_with_two() {
+    let mut list = vec![json!("list")];
+    list.extend((0..100).map(Json::from));
+    let list = Json::Array(list);
+    let one = eval(json!(["array/pmap", list.clone(), ["fn", "x", ["*", "@x", 2]]]));
+    let two = eval(json!(["array/pmap", list, ["fn", ["x", "i"], ["*", "@x", 2]]]));
+    assert_eq!(normalize(one), normalize(two));
+}

@@ -82,6 +82,7 @@ orbital_core_base::kernel_local! {
     static DECLARED: RefCell<HashMap<String, std::rc::Rc<DeclaredShape>>> = RefCell::new(HashMap::new());
     /// The shapes by the address of the shared text they were read from, which each entry keeps alive so the address
     /// is never reused: a program's declared-shape text is one allocation read on every call, and hashing it whole was the cost.
+    // Keyed by the shape text's allocation; the list plan cannot hold it (P-086 E2).
     static DECLARED_AT: RefCell<HashMap<usize, (orbital_core_base::value::Shared<String>, std::rc::Rc<DeclaredShape>), std::hash::BuildHasherDefault<WordHasher>>> = RefCell::new(HashMap::default());
 }
 

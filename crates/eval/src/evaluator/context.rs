@@ -518,7 +518,7 @@ impl From<&String> for LocalName {
 /// One scope's local bindings over its parent's. `None` marks a binding removed in this scope.
 #[derive(Debug, Clone, Default)]
 struct LocalFrame {
-    vars: Vec<(LocalName, Option<Arc<Value>>)>,
+    vars: Vec<(LocalName, Option<Value>)>,
     parent: Option<Arc<LocalFrame>>,
 }
 
@@ -526,17 +526,18 @@ impl LocalFrame {
     fn get(&self, name: &str) -> Option<&Value> {
         let mut frame = self;
         loop {
-            if let Some((_, value)) = frame.vars.iter().find(|(key, _)| key.as_str() == name) {
-                return value.as_deref();
+            let same = |key: &str| key.len() == name.len() && (std::ptr::eq(key.as_ptr(), name.as_ptr()) || key == name);
+            if let Some((_, value)) = frame.vars.iter().find(|(key, _)| same(key.as_str())) {
+                return value.as_ref();
             }
             frame = frame.parent.as_deref()?;
         }
     }
 
-    /// [`Self::put`] of an owned value: a slot that already holds the name, and holds it alone, is written in place.
+    /// [`Self::put`] of an owned value: a slot that already holds the name is written in place.
     fn put_value(&mut self, name: LocalName, value: Value) {
         if let Err(value) = self.refill(name.as_str(), value) {
-            self.vars.push((name, Some(Arc::new(value))));
+            self.vars.push((name, Some(value)));
         }
     }
 
@@ -545,14 +546,11 @@ impl LocalFrame {
         let Some(slot) = self.vars.iter_mut().find(|(key, _)| key.as_str() == name) else {
             return Err(value);
         };
-        match slot.1.as_mut().and_then(Arc::get_mut) {
-            Some(held) => *held = value,
-            None => slot.1 = Some(Arc::new(value)),
-        }
+        slot.1 = Some(value);
         Ok(())
     }
 
-    fn put(&mut self, name: LocalName, value: Option<Arc<Value>>) {
+    fn put(&mut self, name: LocalName, value: Option<Value>) {
         match self.vars.iter_mut().find(|(key, _)| key.as_str() == name.as_str()) {
             Some(slot) => slot.1 = value,
             None => self.vars.push((name, value)),
@@ -796,7 +794,7 @@ impl BindingContext {
     pub fn set_local_shared(&mut self, name: impl Into<LocalName>, value: Arc<Value>) -> &mut Self {
         let name = name.into();
         self.drop_linear(name.as_str());
-        self.own_frame().put(name, Some(value));
+        self.own_frame().put(name, Some(Arc::unwrap_or_clone(value)));
         self
     }
 
@@ -836,6 +834,13 @@ impl BindingContext {
     pub fn with_local_scope(&self, scope: &LocalScope) -> Self {
         let mut ctx = self.child();
         ctx.locals = Arc::clone(&scope.0);
+        ctx
+    }
+
+    /// [`Self::child`] whose own frame is ready for `bindings` locals, so binding them allocates the slot list once.
+    pub fn child_with_capacity(&self, bindings: usize) -> Self {
+        let mut ctx = self.child();
+        ctx.locals = Arc::new(LocalFrame { vars: Vec::with_capacity(bindings), parent: Some(Arc::clone(&self.locals)) });
         ctx
     }
 

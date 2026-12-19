@@ -170,3 +170,34 @@ fn an_equal_but_distinct_list_gets_its_own_plan() {
     }
     assert_eq!(runs.get(), 2, "an equal list shared the plan of another allocation");
 }
+
+fn error_text(expr: &Json, ctx: &BindingContext) -> String {
+    let sexpr = from_json_value(expr).unwrap();
+    Evaluator::new().evaluate(&sexpr, ctx).unwrap_err().to_string()
+}
+
+#[test]
+fn an_unknown_operator_errors_the_same_on_every_call() {
+    let expr = json!(["no/such-op", 1]);
+    let ctx = BindingContext::default();
+    let first = error_text(&expr, &ctx);
+    assert!(first.contains("no/such-op"), "{first}");
+    assert_eq!(first, error_text(&expr, &ctx));
+}
+
+#[test]
+fn an_arity_breach_errors_the_same_on_every_call() {
+    let expr = json!(["base64/encode", "a", "b"]);
+    let ctx = BindingContext::default();
+    let first = error_text(&expr, &ctx);
+    assert!(first.contains("base64/encode"), "{first}");
+    assert_eq!(first, error_text(&expr, &ctx));
+}
+
+#[test]
+fn a_data_list_evaluates_its_elements_every_call() {
+    let expr = json!(["list", "@x"]);
+    let at = |n: i64| run(&expr, &BindingContextBuilder::new().local("x", Value::Int(n)).build()).0;
+    assert_eq!(at(1), Value::array(vec![Value::Int(1)]));
+    assert_eq!(at(2), Value::array(vec![Value::Int(2)]));
+}

@@ -113,6 +113,15 @@ impl<'a> Callback<'a> {
         }
     }
 
+    /// Whether the callback takes a second parameter (the position); a call-site callable always does.
+    pub fn wants_index(&self) -> bool {
+        match self {
+            Callback::Literal { params, .. } => params.len() >= 2,
+            Callback::Lambda { params, .. } => params.len() >= 2,
+            Callback::Site { .. } => true,
+        }
+    }
+
     /// This callback run element after element in one scope: each element's values are bound over the last's.
     pub fn each<'s>(&'s self, ctx: &BindingContext) -> Each<'s, 'a> {
         Each { callback: self, child: ctx.child() }
@@ -147,13 +156,22 @@ pub struct Each<'s, 'a> {
 }
 
 impl Each<'_, '_> {
+    /// [`Each::apply`] on an element and its position; the position is built only when the callback declares a second parameter.
+    pub fn apply_indexed(&mut self, item: Value, i: usize) -> EvalResult {
+        if self.callback.wants_index() {
+            self.apply([item, super::util::int_of(i)])
+        } else {
+            self.apply([item])
+        }
+    }
+
     /// [`Callback::apply`] on one element: its declared parameters are bound to `values`, in order.
     pub fn apply<const N: usize>(&mut self, values: [Value; N]) -> EvalResult {
         match self.callback {
             Callback::Site { site, index } => site.invoke(*index, values.into()),
             Callback::Literal { params, body } => {
                 for (param, value) in params.iter().zip(values) {
-                    self.child.set_local(crate::evaluator::LocalName::Shared((*param).clone()), value);
+                    self.child.set_local_again(param.as_str(), value);
                 }
                 eval_expr(body, &self.child)
             }
@@ -243,7 +261,7 @@ fn counted(arr: &[Value], callback: &Callback, ctx: &BindingContext) -> EvalResu
     let mut count = 0usize;
     let mut each = callback.each(ctx);
     for (i, item) in arr.iter().enumerate() {
-        if each.apply([item.clone(), super::util::int_of(i)])?.boolean()? {
+        if each.apply_indexed(item.clone(), i)?.boolean()? {
             count += 1;
         }
     }
@@ -357,7 +375,7 @@ fn map_each(array: Shared<Vec<Value>>, callback: &Callback, ctx: &BindingContext
     let results: Result<Vec<Value>, _> = array
         .into_iter()
         .enumerate()
-        .map(|(i, item)| each.apply([item, super::util::int_of(i)]))
+        .map(|(i, item)| each.apply_indexed(item, i))
         .collect();
     Ok(Value::array(results?))
 }
@@ -370,7 +388,7 @@ fn accepted(array: Shared<Vec<Value>>, callback: &Callback, ctx: &BindingContext
     for (i, item) in array.into_iter().enumerate() {
         let answer = match &mut held {
             Some(held) => held.answer(i, &item, callback, ctx)?,
-            None => each.apply([item.clone(), super::util::int_of(i)])?,
+            None => each.apply_indexed(item.clone(), i)?,
         };
         if answer.boolean()? {
             kept.push(item);
@@ -389,7 +407,7 @@ fn any_answers(array: Shared<Vec<Value>>, callback: &Callback, ctx: &BindingCont
     for (i, item) in array.into_iter().enumerate() {
         let answer = match &mut held {
             Some(held) => held.answer(i, &item, callback, ctx)?,
-            None => each.apply([item, super::util::int_of(i)])?,
+            None => each.apply_indexed(item, i)?,
         };
         if answer.boolean()? == wanted {
             return Ok(true);
@@ -910,7 +928,7 @@ impl Operator for ArrayFindIndexOp {
 
         // Handle lambda predicate
         let (params, body) = require_lambda!(predicate);
-        first_index(array, |item, index| {
+        first_index(array, params.len() >= 2, |item, index| {
             let mut child_ctx = ctx.child();
             if !params.is_empty() {
                 child_ctx.set_local(&params[0], item);
@@ -928,14 +946,15 @@ impl Operator for ArrayFindIndexOp {
 
     fn apply_values(&self, args: &mut [Value], site: &dyn CallSite, _ctx: &BindingContext) -> Option<EvalResult> {
         require_arity_some!(args, "findIndex", 2);
-        Some(listed(std::mem::take(&mut args[0])).and_then(|array| first_index(array, |item, index| site.invoke(1, vec![item, index]))))
+        Some(listed(std::mem::take(&mut args[0])).and_then(|array| first_index(array, true, |item, index| site.invoke(1, vec![item, index]))))
     }
 }
 
 /// The position of the first element `test` accepts, -1 when it accepts none.
-fn first_index(array: Shared<Vec<Value>>, mut test: impl FnMut(Value, Value) -> EvalResult) -> EvalResult {
+fn first_index(array: Shared<Vec<Value>>, wants_index: bool, mut test: impl FnMut(Value, Value) -> EvalResult) -> EvalResult {
     for (i, item) in array.into_iter().enumerate() {
-        if test(item, super::util::int_of(i))?.boolean()? {
+        let position = if wants_index { super::util::int_of(i) } else { Value::Null };
+        if test(item, position)?.boolean()? {
             return Ok(super::util::int_of(i));
         }
     }
@@ -969,8 +988,15 @@ impl Operator for ArrayGroupByOp {
         if let Value::String(field) = &key_fn {
             return grouped(array, |item, _| field_group(item, field));
         }
+        let wants_index = require_lambda!(key_fn).0.len() >= 2;
         let key = bound_lambda(&key_fn, ctx)?;
-        grouped(array, |item, i| Ok(key(vec![item.clone(), super::util::int_of(i)])?.text()?.to_string()))
+        grouped(array, |item, i| {
+            let mut values = vec![item.clone()];
+            if wants_index {
+                values.push(super::util::int_of(i));
+            }
+            Ok(key(values)?.text()?.to_string())
+        })
     }
 
     fn evaluation(&self) -> OperatorEvaluation {
@@ -1165,8 +1191,9 @@ impl Operator for ArrayRejectOp {
         let predicate = eval_expr(&args[1], ctx)?;
 
         let array = require_array!(arr);
+        let wants_index = require_lambda!(predicate).0.len() >= 2;
         let test = bound_lambda(&predicate, ctx)?;
-        Ok(Value::array(parted(array, test)?.1))
+        Ok(Value::array(parted(array, wants_index, test)?.1))
     }
 
     fn evaluation(&self) -> OperatorEvaluation {
@@ -1175,15 +1202,19 @@ impl Operator for ArrayRejectOp {
 
     fn apply_values(&self, args: &mut [Value], site: &dyn CallSite, _ctx: &BindingContext) -> Option<EvalResult> {
         require_arity_some!(args, "reject", 2);
-        Some(listed(std::mem::take(&mut args[0])).and_then(|array| Ok(Value::array(parted(array, |values| site.invoke(1, values))?.1))))
+        Some(listed(std::mem::take(&mut args[0])).and_then(|array| Ok(Value::array(parted(array, true, |values| site.invoke(1, values))?.1))))
     }
 }
 
 /// The items of `array` the test accepts, then the ones it does not; the test is given the item and its index.
-fn parted(array: Shared<Vec<Value>>, mut test: impl FnMut(Vec<Value>) -> EvalResult) -> Result<(Vec<Value>, Vec<Value>), OrbitalError> {
+fn parted(array: Shared<Vec<Value>>, wants_index: bool, mut test: impl FnMut(Vec<Value>) -> EvalResult) -> Result<(Vec<Value>, Vec<Value>), OrbitalError> {
     let (mut matches, mut non_matches) = (Vec::new(), Vec::new());
     for (i, item) in array.into_iter().enumerate() {
-        if test(vec![item.clone(), super::util::int_of(i)])?.boolean()? {
+        let mut values = vec![item.clone()];
+        if wants_index {
+            values.push(super::util::int_of(i));
+        }
+        if test(values)?.boolean()? {
             matches.push(item);
         } else {
             non_matches.push(item);
@@ -1201,8 +1232,9 @@ impl Operator for ArrayPartitionOp {
         let predicate = eval_expr(&args[1], ctx)?;
 
         let array = require_array!(arr);
+        let wants_index = require_lambda!(predicate).0.len() >= 2;
         let test = bound_lambda(&predicate, ctx)?;
-        parted(array, test).map(halves)
+        parted(array, wants_index, test).map(halves)
     }
 
     fn evaluation(&self) -> OperatorEvaluation {
@@ -1211,7 +1243,7 @@ impl Operator for ArrayPartitionOp {
 
     fn apply_values(&self, args: &mut [Value], site: &dyn CallSite, _ctx: &BindingContext) -> Option<EvalResult> {
         require_arity_some!(args, "partition", 2);
-        Some(listed(std::mem::take(&mut args[0])).and_then(|array| parted(array, |values| site.invoke(1, values)).map(halves)))
+        Some(listed(std::mem::take(&mut args[0])).and_then(|array| parted(array, true, |values| site.invoke(1, values)).map(halves)))
     }
 }
 
@@ -1360,6 +1392,33 @@ fn indexed<T: Send>(count: usize, f: impl Fn(usize) -> Result<T, OrbitalError> +
     }
 }
 
+/// [`indexed`] with one state per worker, built by `init` and reused for every index that worker runs.
+fn indexed_with<S, T: Send>(
+    count: usize,
+    init: impl Fn() -> S + Sync + Send,
+    f: impl Fn(&mut S, usize) -> Result<T, OrbitalError> + Sync + Send,
+) -> Result<Vec<T>, OrbitalError> {
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    {
+        use rayon::prelude::*;
+        let shared = crate::evaluator::steps::share();
+        let results: Vec<Result<T, OrbitalError>> = (0..count)
+            .into_par_iter()
+            .map_init(&init, |state, i| {
+                let _steps = crate::evaluator::steps::work(&shared);
+                f(state, i)
+            })
+            .collect();
+        crate::evaluator::steps::rejoin(shared);
+        results.into_iter().collect()
+    }
+    #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+    {
+        let mut state = init();
+        (0..count).map(|i| f(&mut state, i)).collect()
+    }
+}
+
 /// array/pmap (array, fn) - `array/map` with the elements evaluated in parallel; the result is in input order
 pub struct ArrayPmapOp;
 impl Operator for ArrayPmapOp {
@@ -1384,7 +1443,7 @@ impl Operator for ArrayPmapOp {
 }
 
 fn each_in_parallel(items: Vec<Value>, callback: &Callback, ctx: &BindingContext) -> EvalResult {
-    indexed(items.len(), |i| callback.apply(vec![items[i].clone(), super::util::int_of(i)], ctx)).map(Value::array)
+    indexed_with(items.len(), || callback.each(ctx), |each, i| each.apply_indexed(items[i].clone(), i)).map(Value::array)
 }
 
 /// How a fold binds its accumulator: moved on its one read, its fields moved on their last reads, or copied.

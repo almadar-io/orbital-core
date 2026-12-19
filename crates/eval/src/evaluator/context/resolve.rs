@@ -1,121 +1,264 @@
 //! Resolving bindings and values against a `BindingContext`.
 
 use super::*;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// The fixed roots of a binding; every other root names a local.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Root {
+    Now,
+    Entity,
+    Payload,
+    State,
+    Config,
+    User,
+    CurrentTheme,
+    Pages,
+    Locale,
+    Event,
+    CallsitePayload,
+    PrevEvents,
+    PrevStates,
+    FromState,
+    ToState,
+    Local,
+}
+
+impl Root {
+    fn of(name: &str) -> Self {
+        match name {
+            "now" => Root::Now,
+            "entity" => Root::Entity,
+            "payload" => Root::Payload,
+            "state" => Root::State,
+            "config" => Root::Config,
+            "user" => Root::User,
+            "currentTheme" => Root::CurrentTheme,
+            "pages" => Root::Pages,
+            "locale" => Root::Locale,
+            "event" => Root::Event,
+            "callsitePayload" => Root::CallsitePayload,
+            "prevEvents" => Root::PrevEvents,
+            "prevStates" => Root::PrevStates,
+            "fromState" => Root::FromState,
+            "toState" => Root::ToState,
+            _ => Root::Local,
+        }
+    }
+}
+
+/// The text of a binding path after its root, as written or with its segments already split.
+#[derive(Clone, Copy)]
+enum Rest<'a> {
+    Text(&'a str),
+    Split(&'a str, &'a [std::borrow::Cow<'static, str>]),
+}
+
+impl<'a> Rest<'a> {
+    fn text(self) -> &'a str {
+        match self {
+            Rest::Text(text) | Rest::Split(text, _) => text,
+        }
+    }
+
+    fn walk_owned(self, from: &Value) -> Option<Value> {
+        match self {
+            Rest::Text(text) => from.get_path_owned(text),
+            Rest::Split(_, segments) => from.get_segments_owned(segments),
+        }
+    }
+
+    fn walk_owned_through_quotes(self, from: &Value) -> Option<Value> {
+        match self {
+            Rest::Text(text) => from.get_path_owned_through_quotes(text),
+            Rest::Split(_, segments) => from.get_segments_owned_through_quotes(segments),
+        }
+    }
+
+    fn walk_borrowed(self, from: &Value) -> Option<&Value> {
+        match self {
+            Rest::Text(text) => from.get_path(text),
+            Rest::Split(_, segments) => from.get_segments(segments),
+        }
+    }
+
+    fn entity_owned(self, entity: &SharedEntity) -> Option<Value> {
+        match self {
+            Rest::Text(text) => entity.get_path_owned(text),
+            Rest::Split(_, segments) => entity.get_segments_owned(segments),
+        }
+    }
+
+    fn entity_borrowed(self, entity: &SharedEntity) -> Option<&Value> {
+        match self {
+            Rest::Text(text) => entity.get_path(text),
+            Rest::Split(_, segments) => entity.get_segments(segments),
+        }
+    }
+}
+
+/// A binding path (`payload.a.b`, no `@`) split once: its root, the text after the root, and that text's segments.
+struct BindingPath {
+    root: Root,
+    name: String,
+    rest: Option<String>,
+    segments: Vec<std::borrow::Cow<'static, str>>,
+}
+
+impl BindingPath {
+    fn parse(path: &str) -> Self {
+        let (name, rest) = split_root(path);
+        let segments = rest
+            .map(|rest| {
+                orbital_core_base::value::path_segments(rest)
+                    .map(|part| std::borrow::Cow::Owned(part.into_owned()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            root: Root::of(name),
+            name: name.to_owned(),
+            rest: rest.map(str::to_owned),
+            segments,
+        }
+    }
+
+    fn rest(&self) -> Option<Rest<'_>> {
+        self.rest.as_deref().map(|text| Rest::Split(text, &self.segments))
+    }
+}
+
+fn split_root(path: &str) -> (&str, Option<&str>) {
+    match path.find('.') {
+        Some(idx) => (&path[..idx], Some(&path[idx + 1..])),
+        None => (path, None),
+    }
+}
+
+orbital_core_base::kernel_local! {
+    /// The parsed paths by the address of the binding text they were read from, which each entry keeps alive so the
+    /// address is never reused.
+    static PARSED: RefCell<HashMap<usize, (Shared<String>, Rc<BindingPath>), std::hash::BuildHasherDefault<orbital_core_base::value::WordHasher>>> = RefCell::new(HashMap::default());
+}
+
+/// The parse of the binding text `binding` (`@payload.a.b`), made once per allocation of that text.
+fn parsed(binding: &Shared<String>) -> Rc<BindingPath> {
+    let at = binding.as_str().as_ptr() as usize;
+    if let Some(known) = PARSED.with(|table| table.borrow().get(&at).map(|(_, path)| Rc::clone(path))) {
+        return known;
+    }
+    let path = Rc::new(BindingPath::parse(binding.strip_prefix('@').unwrap_or(binding.as_str())));
+    PARSED.with(|table| table.borrow_mut().insert(at, (binding.clone(), Rc::clone(&path))));
+    path
+}
 
 impl BindingContext {
     /// Resolve a binding path (e.g., "payload.data.email")
     ///
     /// Returns the value at the specified path, or None if not found.
     pub fn resolve(&self, path: &str) -> Option<Value> {
-        // @now is an ISO-8601 instant, the same text `time/now` answers.
-        if path == "now" {
-            return crate::evaluator::operators::system::instant_value(self.now_millis()).ok();
+        let (name, rest) = split_root(path);
+        self.resolve_rooted(Root::of(name), name, rest.map(Rest::Text))
+    }
+
+    /// [`Self::resolve_binding`] of the binding text `binding`, whose path is split once per allocation of the text.
+    pub fn resolve_binding_shared(&self, binding: &Shared<String>) -> Option<Value> {
+        if !binding.starts_with('@') {
+            return None;
         }
+        let path = parsed(binding);
+        self.resolve_rooted(path.root, &path.name, path.rest())
+    }
 
-        // Split the path into root and rest
-        let (root, rest) = if let Some(idx) = path.find('.') {
-            (&path[..idx], Some(&path[idx + 1..]))
-        } else {
-            (path, None)
-        };
-
-        if root == "entity" {
-            return match rest {
-                Some(rest_path) => self.entity.get_path_owned(rest_path),
-                None => Some(self.entity.to_value()),
-            };
+    /// [`Self::resolve_borrowed`] of the binding text `binding` (with its `@`), split once per allocation of the text.
+    pub fn resolve_borrowed_shared(&self, binding: &Shared<String>) -> Option<&Value> {
+        if !binding.starts_with('@') {
+            return None;
         }
-
-        // Get the root value
-        let root_value = match root {
-            "payload" => &self.payload,
-            "state" => &self.state,
-            "config" => &self.config,
-            "user" => &self.user,
-            "currentTheme" => &self.current_theme,
-            "pages" if self.pages.is_null() => return None,
-            "pages" => &self.pages,
-            "locale" => &self.locale,
-            "event" => &self.event,
-            "callsitePayload" => &self.callsite_payload,
-            "prevEvents" if rest.is_none() => {
-                return Some(Value::Array(
-                    self.prev_events.iter().map(|d| Value::clone(d)).collect(),
-                ))
-            }
-            "prevStates" if rest.is_none() => {
-                return Some(Value::Array(
-                    self.prev_states
-                        .iter()
-                        .cloned()
-                        .map(Value::string)
-                        .collect(),
-                ))
-            }
-            "fromState" if rest.is_none() => {
-                return Some(
-                    self.from_state
-                        .as_deref()
-                        .map_or(Value::Null, |state| Value::string(state.to_owned())),
-                )
-            }
-            "toState" if rest.is_none() => {
-                return Some(
-                    self.to_state
-                        .as_deref()
-                        .map_or(Value::Null, |state| Value::string(state.to_owned())),
-                )
-            }
-            // Check locals, then the scope's read-once local
-            _ => match self.locals.get(root) {
-                Some(local) => local,
-                None => return self.read_linear(root, rest),
-            },
-        };
-
-        // If there's a rest path, traverse it (owned walk so array `length`/
-        // `count` resolve — `@payload.data.length`).
-        if let Some(rest_path) = rest {
-            if root == "config" {
-                root_value.get_path_owned_through_quotes(rest_path)
-            } else {
-                root_value.get_path_owned(rest_path)
-            }
-        } else {
-            Some(root_value.clone())
-        }
+        let path = parsed(binding);
+        self.resolve_rooted_borrowed(path.root, &path.name, path.rest())
     }
 
     /// [`Self::resolve`] by reference, for a reader that needs part of the bound value: `None` for `@now`, the
     /// dispatch logs and states (computed, not held), and for a path the borrowed walk cannot finish (a virtual
     /// `length`/`count`), where the caller reads the owned value as [`Self::resolve`] gives it.
     pub fn resolve_borrowed(&self, path: &str) -> Option<&Value> {
-        let (root, rest) = match path.find('.') {
-            Some(idx) => (&path[..idx], Some(&path[idx + 1..])),
-            None => (path, None),
-        };
-        let root_value: &Value = match root {
-            "now" | "prevEvents" | "prevStates" | "fromState" | "toState" => return None,
-            "entity" => {
+        let (name, rest) = split_root(path);
+        self.resolve_rooted_borrowed(Root::of(name), name, rest.map(Rest::Text))
+    }
+
+    fn resolve_rooted(&self, root: Root, name: &str, rest: Option<Rest<'_>>) -> Option<Value> {
+        let held = |state: Option<&str>| Some(state.map_or(Value::Null, |state| Value::string(state.to_owned())));
+        let root_value = match root {
+            // @now is an ISO-8601 instant, the same text `time/now` answers.
+            Root::Now if rest.is_none() => {
+                return crate::evaluator::operators::system::instant_value(self.now_millis()).ok()
+            }
+            Root::Entity => {
                 return match rest {
-                    Some(rest_path) => self.entity.get_path(rest_path),
+                    Some(rest) => rest.entity_owned(&self.entity),
+                    None => Some(self.entity.to_value()),
+                }
+            }
+            Root::Payload => &self.payload,
+            Root::State => &self.state,
+            Root::Config => &self.config,
+            Root::User => &self.user,
+            Root::CurrentTheme => &self.current_theme,
+            Root::Pages if self.pages.is_null() => return None,
+            Root::Pages => &self.pages,
+            Root::Locale => &self.locale,
+            Root::Event => &self.event,
+            Root::CallsitePayload => &self.callsite_payload,
+            Root::PrevEvents if rest.is_none() => {
+                return Some(Value::Array(self.prev_events.iter().map(|d| Value::clone(d)).collect()))
+            }
+            Root::PrevStates if rest.is_none() => {
+                return Some(Value::Array(self.prev_states.iter().cloned().map(Value::string).collect()))
+            }
+            Root::FromState if rest.is_none() => return held(self.from_state.as_deref()),
+            Root::ToState if rest.is_none() => return held(self.to_state.as_deref()),
+            // Check locals, then the scope's read-once local
+            _ => match self.locals.get(name) {
+                Some(local) => local,
+                None => return self.read_linear(name, rest.map(Rest::text)),
+            },
+        };
+
+        // If there's a rest path, traverse it (owned walk so array `length`/
+        // `count` resolve — `@payload.data.length`).
+        match rest {
+            Some(rest) if root == Root::Config => rest.walk_owned_through_quotes(root_value),
+            Some(rest) => rest.walk_owned(root_value),
+            None => Some(root_value.clone()),
+        }
+    }
+
+    fn resolve_rooted_borrowed(&self, root: Root, name: &str, rest: Option<Rest<'_>>) -> Option<&Value> {
+        let root_value: &Value = match root {
+            Root::Now | Root::PrevEvents | Root::PrevStates | Root::FromState | Root::ToState => return None,
+            Root::Entity => {
+                return match rest {
+                    Some(rest) => rest.entity_borrowed(&self.entity),
                     None => Some(self.entity.as_value()),
                 }
             }
-            "payload" => &self.payload,
-            "state" => &self.state,
-            "config" => &self.config,
-            "user" => &self.user,
-            "currentTheme" => &self.current_theme,
-            "pages" if self.pages.is_null() => return None,
-            "pages" => &self.pages,
-            "locale" => &self.locale,
-            "event" => &self.event,
-            "callsitePayload" => &self.callsite_payload,
-            _ => self.locals.get(root)?,
+            Root::Payload => &self.payload,
+            Root::State => &self.state,
+            Root::Config => &self.config,
+            Root::User => &self.user,
+            Root::CurrentTheme => &self.current_theme,
+            Root::Pages if self.pages.is_null() => return None,
+            Root::Pages => &self.pages,
+            Root::Locale => &self.locale,
+            Root::Event => &self.event,
+            Root::CallsitePayload => &self.callsite_payload,
+            Root::Local => self.locals.get(name)?,
         };
         match rest {
-            Some(rest_path) => root_value.get_path(rest_path),
+            Some(rest) => rest.walk_borrowed(root_value),
             None => Some(root_value),
         }
     }

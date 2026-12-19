@@ -209,6 +209,33 @@ impl SharedEntity {
         }
     }
 
+    /// [`Self::get_path`] over a path already split into its segments.
+    pub fn get_segments(&self, segments: &[Cow<'_, str>]) -> Option<&Value> {
+        match &self.0 {
+            Repr::Object(fields, _) => {
+                let (field, rest) = segments.split_first()?;
+                let value = fields.get(field.as_ref())?;
+                value.get_segments(rest)
+            }
+            _ => self.as_value().get_segments(segments),
+        }
+    }
+
+    /// [`Self::get_path_owned`] over a path already split into its segments.
+    pub fn get_segments_owned(&self, segments: &[Cow<'_, str>]) -> Option<Value> {
+        match &self.0 {
+            Repr::Object(fields, _) => {
+                let (field, rest) = segments.split_first()?;
+                let value = fields.get(field.as_ref())?;
+                match rest {
+                    [] => Some((**value).clone()),
+                    rest => value.get_segments_owned(rest),
+                }
+            }
+            _ => self.as_value().get_segments_owned(segments),
+        }
+    }
+
     pub fn is_null(&self) -> bool {
         matches!(self.0, Repr::Null)
     }

@@ -1170,15 +1170,25 @@ impl Value {
 
     /// Get a nested value by path (e.g., "address.city")
     pub fn get_path(&self, path: &str) -> Option<&Value> {
+        self.walk_borrowed(path_segments(path))
+    }
+
+    /// [`Value::get_path`] over a path already split into its segments.
+    pub fn get_segments(&self, segments: &[std::borrow::Cow<'_, str>]) -> Option<&Value> {
+        self.walk_borrowed(segments.iter())
+    }
+
+    fn walk_borrowed<S: AsRef<str>>(&self, segments: impl Iterator<Item = S>) -> Option<&Value> {
         let mut current = self;
 
-        for part in path_segments(path) {
+        for part in segments {
+            let part = part.as_ref();
             match current {
                 Value::Object(obj) => {
-                    current = obj.get(part.as_ref())?;
+                    current = obj.get(part)?;
                 }
                 Value::Sealed(sealed) => {
-                    current = sealed.fields.get(part.as_ref())?;
+                    current = sealed.fields.get(part)?;
                 }
                 Value::Array(arr) => {
                     let index: usize = part.parse().ok()?;
@@ -1214,8 +1224,13 @@ impl Value {
         self.walk_path_segments(&mut path_segments(path), true)
     }
 
+    /// [`Value::get_path_owned_through_quotes`] over a path already split into its segments.
+    pub fn get_segments_owned_through_quotes(&self, segments: &[std::borrow::Cow<'_, str>]) -> Option<Value> {
+        self.walk_path_owned(segments, true)
+    }
+
     fn walk_path_owned(&self, segments: &[std::borrow::Cow<'_, str>], through_quotes: bool) -> Option<Value> {
-        self.walk_path_segments(&mut segments.iter().cloned(), through_quotes)
+        self.walk_path_segments(&mut segments.iter().map(|segment| std::borrow::Cow::Borrowed(segment.as_ref())), through_quotes)
     }
 
     fn walk_path_segments<'p>(&self, segments: &mut dyn Iterator<Item = std::borrow::Cow<'p, str>>, through_quotes: bool) -> Option<Value> {

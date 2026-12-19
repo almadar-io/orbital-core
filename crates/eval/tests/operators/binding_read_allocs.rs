@@ -106,3 +106,37 @@ fn control_a_lazy_operand_reading_the_accumulator_keeps_it_copied() {
     let (got, _) = allocs(&expr, &numbers(3));
     assert_eq!(got, from_json_value(&json!([0, 1, 2])).unwrap());
 }
+
+#[test]
+fn an_escaped_dot_root_reads_the_same_on_a_second_read() {
+    let ctx = BindingContextBuilder::new().payload(from_json_value(&json!({ "http.method": { "x": 1 } })).unwrap()).build();
+    let sexpr = from_json_value(&json!("@payload.http\\.method.x")).unwrap();
+    let evaluator = Evaluator::new();
+    let first = evaluator.evaluate(&sexpr, &ctx).unwrap();
+    let second = evaluator.evaluate(&sexpr, &ctx).unwrap();
+    assert_eq!(first, Value::Int(1));
+    assert_eq!(second, first);
+}
+
+#[test]
+fn a_local_shadowed_in_a_child_frame_reads_the_child_value() {
+    let parent = BindingContextBuilder::new().local("x", Value::Int(1)).build();
+    let mut child = parent.child();
+    child.set_local("x", Value::Int(2));
+    let sexpr = from_json_value(&json!("@x")).unwrap();
+    let evaluator = Evaluator::new();
+    for _ in 0..2 {
+        assert_eq!(evaluator.evaluate(&sexpr, &child).unwrap(), Value::Int(2));
+        assert_eq!(evaluator.evaluate(&sexpr, &parent).unwrap(), Value::Int(1));
+    }
+}
+
+#[test]
+fn a_missing_local_answers_the_same_as_before() {
+    let ctx = BindingContextBuilder::new().build();
+    let sexpr = from_json_value(&json!("@nope.deeper")).unwrap();
+    let evaluator = Evaluator::new();
+    for _ in 0..2 {
+        assert_eq!(evaluator.evaluate(&sexpr, &ctx).unwrap(), Value::Null);
+    }
+}

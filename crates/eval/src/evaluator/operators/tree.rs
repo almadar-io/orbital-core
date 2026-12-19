@@ -161,7 +161,7 @@ fn kind_variant<'d>(
 }
 
 /// How a node's children are laid out, in the order they are folded.
-enum Plan {
+enum TreePlan {
     /// One entry per child field: the key and where it sits (`Map` carries the map's keys in order).
     Fields(Vec<(Shared<String>, Slot)>),
     /// A list node whose elements are all children.
@@ -180,7 +180,7 @@ enum Slot {
 /// A node being folded: its value, its plan, the children still to fold, and the results so far.
 struct Frame<'v> {
     value: &'v Value,
-    plan: Plan,
+    plan: TreePlan,
     children: Vec<&'v Value>,
     results: Vec<Value>,
 }
@@ -226,9 +226,9 @@ impl Fold<'_> {
                     == Some(self.root)
                 {
                     children.extend(items.iter());
-                    Plan::List
+                    TreePlan::List
                 } else {
-                    Plan::Leaf
+                    TreePlan::Leaf
                 }
             }
             Value::Object(node) if is_map(declared) => {
@@ -239,9 +239,9 @@ impl Fold<'_> {
                     == Some(self.root)
                 {
                     children.extend(node.values());
-                    Plan::Map(node.keys().cloned().collect())
+                    TreePlan::Map(node.keys().cloned().collect())
                 } else {
-                    Plan::Leaf
+                    TreePlan::Leaf
                 }
             }
             Value::Object(node) => {
@@ -278,9 +278,9 @@ impl Fold<'_> {
                     };
                     slots.push((key.clone(), slot));
                 }
-                Plan::Fields(slots)
+                TreePlan::Fields(slots)
             }
-            _ => Plan::Leaf,
+            _ => TreePlan::Leaf,
         };
         Ok(Some(Frame {
             value,
@@ -293,10 +293,10 @@ impl Fold<'_> {
     fn step(&self, frame: Frame<'_>) -> EvalResult {
         let mut results = frame.results.into_iter();
         let child_results = match frame.plan {
-            Plan::Leaf => Value::object(ValueMap::default()),
-            Plan::List => Value::Array(results.collect()),
-            Plan::Map(keys) => Value::Object(keys.into_iter().zip(results).collect()),
-            Plan::Fields(slots) => {
+            TreePlan::Leaf => Value::object(ValueMap::default()),
+            TreePlan::List => Value::Array(results.collect()),
+            TreePlan::Map(keys) => Value::Object(keys.into_iter().zip(results).collect()),
+            TreePlan::Fields(slots) => {
                 let mut out = ValueMap::default();
                 for (key, slot) in slots {
                     let result = match slot {
