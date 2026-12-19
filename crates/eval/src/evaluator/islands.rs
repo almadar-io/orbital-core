@@ -56,9 +56,11 @@ struct Installed {
     heads: HashMap<(String, usize), Vec<usize>>,
     runner: Box<dyn IslandRunner>,
     origin: Origin,
+    table: u64,
 }
 
 static INSTALLED: AtomicUsize = AtomicUsize::new(0);
+static TABLES: AtomicU64 = AtomicU64::new(0);
 static PUBLISHED_GENERATION: AtomicU64 = AtomicU64::new(0);
 static PUBLISHED: Mutex<Option<Published>> = Mutex::new(None);
 
@@ -152,6 +154,16 @@ fn reached(stage: usize) {
 
 orbital_core_base::kernel_local! {
     static ISLANDS: RefCell<Option<Rc<Installed>>> = const { RefCell::new(None) };
+    static WALKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f` evaluated on the walker alone on this thread: no island answers inside it (the reference a compiled run is held
+/// to, EXEC-EVAL-14).
+pub fn walking<R>(f: impl FnOnce() -> R) -> R {
+    let was = WALKING.with(|walking| walking.replace(true));
+    let out = f();
+    WALKING.with(|walking| walking.set(was));
+    out
 }
 
 fn head(expr: &SExpression) -> Option<(String, usize)> {
@@ -221,6 +233,7 @@ pub fn install(specs: &[IslandSpec], runner: Box<dyn IslandRunner>) -> Result<()
         heads,
         runner,
         origin: Origin::Own,
+        table: TABLES.fetch_add(1, Ordering::Relaxed) + 1,
     });
     ISLANDS.with(|cell| *cell.borrow_mut() = Some(installed));
     INSTALLED.fetch_add(1, Ordering::Relaxed);
@@ -265,6 +278,7 @@ fn current() -> Option<Rc<Installed>> {
         heads,
         runner: factory.runner(),
         origin: Origin::Published(generation),
+        table: TABLES.fetch_add(1, Ordering::Relaxed) + 1,
     });
     ISLANDS.with(|cell| *cell.borrow_mut() = Some(installed.clone()));
     Some(installed)
@@ -286,24 +300,26 @@ pub fn uninstall() {
     }
 }
 
-/// The answer of `expr`'s island in `ctx`, or `None` when it has none or the island could not answer it.
-pub(crate) fn answer(expr: &SExpression, ctx: &BindingContext) -> Option<Value> {
-    if (INSTALLED.load(Ordering::Relaxed) == 0 && PUBLISHED_GENERATION.load(Ordering::Acquire) == 0)
-        || super::trace::is_active()
-    {
-        return None;
-    }
+/// Whether any island may answer on this thread.
+pub(crate) fn present() -> bool {
+    (INSTALLED.load(Ordering::Relaxed) != 0 || PUBLISHED_GENERATION.load(Ordering::Acquire) != 0) && !WALKING.with(|walking| walking.get())
+}
+
+/// The answer of the island of the call list `expr` in `ctx`, or `None` when it has none or
+/// the island could not answer it.
+pub(crate) fn answer(
+    expr: &SExpression,
+    kept: &super::literal_list::Kept,
+    ctx: &BindingContext,
+) -> Option<Value> {
     let installed = current()?;
     reached(0);
-    let candidates = installed.heads.get(&head(expr)?)?;
+    let index = kept.island(installed.table, || {
+        let candidates = installed.heads.get(&head(expr)?)?;
+        let key = kept.fingerprint(|| expression_fingerprint(expr).ok())?;
+        candidates.iter().copied().find(|index| installed.entries[*index].key == key)
+    })?;
     reached(1);
-    let key = match expr {
-        SExpression::Array(items) => super::literal_list::fingerprint_of(items, || expression_fingerprint(expr).ok())?,
-        _ => expression_fingerprint(expr).ok()?,
-    };
-    let index = *candidates
-        .iter()
-        .find(|index| installed.entries[**index].key == key)?;
     reached(2);
     let entry = &installed.entries[index];
     let values: Vec<Value> = entry

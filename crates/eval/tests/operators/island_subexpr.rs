@@ -1,0 +1,68 @@
+//! An island of a sub-expression answers where the walker reaches it, inside a larger expression, at the walker's steps.
+
+use orbital_core_base::ir::step::island::{IslandSpec, Machine, ANSWER};
+use orbital_core_base::schema::{expression_fingerprint, SExpression};
+use orbital_core_base::value::Value;
+use orbital_core_eval::evaluator::context::BindingContextBuilder;
+use orbital_core_eval::evaluator::islands::{install, uninstall, IslandRunner};
+use orbital_core_eval::evaluator::steps;
+use orbital_core_eval::evaluator::Evaluator;
+use std::cell::Cell;
+use std::rc::Rc;
+
+struct Answering {
+    used: u64,
+    runs: Rc<Cell<usize>>,
+}
+
+impl IslandRunner for Answering {
+    fn run(&self, _key: &str, _input: &[u8], _steps_left: u64) -> Option<(Vec<u8>, u64)> {
+        self.runs.set(self.runs.get() + 1);
+        let mut memory = vec![0u8; 64];
+        memory[ANSWER as usize..ANSWER as usize + 4].copy_from_slice(&32u32.to_le_bytes());
+        memory[32..40].copy_from_slice(&3.0f64.to_le_bytes());
+        Some((memory, self.used))
+    }
+}
+
+fn parse(json: serde_json::Value) -> SExpression {
+    serde_json::from_value(json).expect("expression")
+}
+
+fn used_by(expr: &SExpression) -> (Value, u64) {
+    let ctx = BindingContextBuilder::new().build();
+    let unit = steps::enter(1000, "t", "e");
+    let value = Evaluator::new().evaluate(expr, &ctx).expect("evaluates");
+    (value, unit.used())
+}
+
+#[test]
+fn an_island_of_a_sub_expression_answers_inside_the_larger_expression_at_the_walkers_steps() {
+    std::thread::spawn(|| {
+        let inner = parse(serde_json::json!(["+", 1, 2]));
+        let outer = parse(serde_json::json!(["*", ["+", 1, 2], 2]));
+        uninstall();
+        let (walked, walker_steps) = used_by(&outer);
+        let (_, inner_steps) = used_by(&inner);
+        assert_eq!(walked, Value::from(6.0));
+
+        let runs = Rc::new(Cell::new(0));
+        let spec = IslandSpec {
+            key: expression_fingerprint(&inner).expect("fingerprint"),
+            head: "+".to_string(),
+            arity: 3,
+            inputs: Vec::new(),
+            output: Machine::Float,
+            wasm: Vec::new(),
+            calls: Vec::new(),
+        };
+        install(&[spec], Box::new(Answering { used: inner_steps, runs: runs.clone() })).expect("install");
+        let (answered, island_steps) = used_by(&outer);
+        uninstall();
+        assert_eq!(runs.get(), 1, "the island of the inner call ran");
+        assert_eq!(answered, walked);
+        assert_eq!(island_steps, walker_steps);
+    })
+    .join()
+    .expect("thread");
+}

@@ -11,3 +11,6 @@ orbital-core-base = { path = "../base" }
 orbital-core-eval = { path = "../eval" }
 orbital-core-codegen = { path = "../codegen" }
 wasmtime = { version = "44", default-features = false, features = ["cranelift", "runtime", "std"] }
+
+[dev-dependencies]
+serde_json = { version = "1.0.154", default-features = false, features = ["alloc", "preserve_order"] }

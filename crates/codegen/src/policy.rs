@@ -9,20 +9,71 @@ use orbital_core_eval::type_infer::StepTrace;
 use orbital_core_eval::type_scope::declared_types::declared_struct_type;
 use orbital_core_eval::type_scope::expr_types::{step_units, step_units_where};
 
-/// The islands of `schema`: each value an effect's `let` binds that iterates and compiles, keyed by its source.
+/// The islands of `schema`: each call of a guard or effect that compiles, outermost first, keyed by its source; a call
+/// that does not compile is searched for the calls inside it, and a literal list is never one.
 pub fn islands_of(schema: &OrbitalSchema) -> Vec<IslandSpec> {
     let mut out: Vec<IslandSpec> = Vec::new();
     for (_, source, lowered, trace) in step_units(schema) {
-        for (_, compiled) in loops_of(schema, &source, &lowered, &trace) {
-            if let Ok(spec) = compiled {
-                if out.iter().all(|kept| kept.key != spec.key) {
-                    out.push(spec);
-                }
-            }
-        }
+        select(schema, &source, &lowered, &trace, &mut out);
     }
     out
 }
+
+fn select(schema: &OrbitalSchema, source: &SExpression, lowered: &OirExpr, trace: &StepTrace, out: &mut Vec<IslandSpec>) {
+    match (source, lowered) {
+        (SExpression::Array(items), OirExpr::Call { function, args }) => {
+            if !matches!(items.first(), Some(SExpression::String(head)) if head.as_str() == function.as_str())
+                || items.len() != args.len() + 1
+            {
+                return;
+            }
+            if let Ok(spec) = spec_of(schema, source, lowered, trace) {
+                if out.iter().all(|kept| kept.key != spec.key) {
+                    out.push(spec);
+                }
+                return;
+            }
+            if function.as_str() == "let" {
+                if let (Some(SExpression::Array(pairs)), Some(OirExpr::Array { items: lowered_pairs })) = (items.get(1), args.first()) {
+                    for (pair, lowered_pair) in pairs.iter().zip(lowered_pairs.iter()) {
+                        if let (SExpression::Array(pair), OirExpr::Array { items: lowered_pair }) = (pair, lowered_pair) {
+                            if let (Some(value), Some(lowered_value)) = (pair.get(1), lowered_pair.get(1)) {
+                                select(schema, value, lowered_value, trace, out);
+                            }
+                        }
+                    }
+                }
+                for (body, lowered_body) in items[2..].iter().zip(args[1..].iter()) {
+                    select(schema, body, lowered_body, trace, out);
+                }
+                return;
+            }
+            for (child, lowered_child) in items[1..].iter().zip(args.iter()) {
+                select(schema, child, lowered_child, trace, out);
+            }
+        }
+        (SExpression::Array(items), OirExpr::Array { items: lowered_items }) => {
+            let elements = match items.first() {
+                Some(SExpression::String(head)) if head.as_str() == "list" => &items[1..],
+                _ => &items[..],
+            };
+            if elements.len() == lowered_items.len() {
+                for (child, lowered_child) in elements.iter().zip(lowered_items.iter()) {
+                    select(schema, child, lowered_child, trace, out);
+                }
+            }
+        }
+        (SExpression::Object(fields), OirExpr::Object { fields: lowered_fields }) => {
+            for (key, child) in fields.iter() {
+                if let Some(lowered_child) = lowered_fields.get(key.as_str()) {
+                    select(schema, child, lowered_child, trace, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// One loop under a `[hot]` tick or transition: the guard or effect it is in (`effects[0]`, `guard`), its operator,
 /// and why it does not compile to an island (empty when it does).
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]

@@ -777,6 +777,16 @@ operator_dispatch! {
 /// Core expression evaluator - used by operators. The kernel trusts validated types: an operator raises where it
 /// reads an argument of the wrong kind, and no per-argument signature check runs here.
 pub fn eval_expr(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
+    if let SExpression::Array(arr) = expr {
+        if !arr.is_empty() && super::islands::present() && !super::trace::is_active() {
+            let kept = super::literal_list::Kept::of(arr);
+            if let Some(value) = super::islands::answer(expr, &kept, ctx) {
+                return Ok(value);
+            }
+            super::steps::step()?;
+            return eval_list(expr, arr, kept.plan(arr), ctx);
+        }
+    }
     super::steps::step()?;
     if super::trace::is_active() {
         return super::trace::step(expr, ctx, eval_node);
@@ -864,38 +874,41 @@ fn eval_node(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
             if arr.is_empty() {
                 return Ok(Value::array(vec![]));
             }
-            let plan = super::literal_list::plan(arr);
-            match plan {
-                super::literal_list::Plan::Literal(value) if !super::trace::is_active() => return Ok(value),
-                super::literal_list::Plan::Call(operator) => {
-                    return operator.evaluate(&arr[1..], ctx).inspect_err(|error| {
-                        tracing::debug!(target: orbital_core_base::logging::ns::EVAL_RAISE, operator = %arr[0].as_str().unwrap_or_default(), %error, call = %serde_json::to_string(expr).unwrap_or_default(), "operator raised");
-                    });
-                }
-                super::literal_list::Plan::ArityBreach(expected) => {
-                    let op = arr[0].as_str().unwrap_or_default();
-                    return Err(EvalError::ArityMismatch { operator: op.to_string(), expected, actual: arr.len() - 1 }.into());
-                }
-                super::literal_list::Plan::Unknown => {
-                    if let SExpression::String(op) = &arr[0] {
-                        refuse_unknown_head(op)?;
-                    }
-                }
-                super::literal_list::Plan::Evaluate => {}
-                super::literal_list::Plan::Literal(_) | super::literal_list::Plan::Unloaded => {
-                    if let SExpression::String(op) = &arr[0] {
-                        if let Some(done) = call_by_lookup(op, arr, expr, ctx) {
-                            return done;
-                        }
-                    }
-                }
-            }
-
-            // Literal array - evaluate all elements
-            let values: Result<Vec<Value>, _> = arr.iter().map(|e| eval_expr(e, ctx)).collect();
-            Ok(Value::array(values?))
+            return eval_list(expr, arr, super::literal_list::plan(arr), ctx);
         }
     }
+}
+
+fn eval_list(expr: &SExpression, arr: &[SExpression], plan: super::literal_list::Plan, ctx: &BindingContext) -> EvalResult {
+    match plan {
+        super::literal_list::Plan::Literal(value) if !super::trace::is_active() => return Ok(value),
+        super::literal_list::Plan::Call(operator) => {
+            return operator.evaluate(&arr[1..], ctx).inspect_err(|error| {
+                tracing::debug!(target: orbital_core_base::logging::ns::EVAL_RAISE, operator = %arr[0].as_str().unwrap_or_default(), %error, call = %serde_json::to_string(expr).unwrap_or_default(), "operator raised");
+            });
+        }
+        super::literal_list::Plan::ArityBreach(expected) => {
+            let op = arr[0].as_str().unwrap_or_default();
+            return Err(EvalError::ArityMismatch { operator: op.to_string(), expected, actual: arr.len() - 1 }.into());
+        }
+        super::literal_list::Plan::Unknown => {
+            if let SExpression::String(op) = &arr[0] {
+                refuse_unknown_head(op)?;
+            }
+        }
+        super::literal_list::Plan::Evaluate => {}
+        super::literal_list::Plan::Literal(_) | super::literal_list::Plan::Unloaded => {
+            if let SExpression::String(op) = &arr[0] {
+                if let Some(done) = call_by_lookup(op, arr, expr, ctx) {
+                    return done;
+                }
+            }
+        }
+    }
+
+    // Literal array - evaluate all elements
+    let values: Result<Vec<Value>, _> = arr.iter().map(|e| eval_expr(e, ctx)).collect();
+    Ok(Value::array(values?))
 }
 
 /// The refusals of a string head that names no operator.

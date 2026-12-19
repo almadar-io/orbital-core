@@ -8,7 +8,7 @@ use super::operators::kind::OperatorKind;
 use orbital_core_base::schema::sexpr::SExpression;
 use orbital_core_base::value::{value_map_with_capacity, ByAllocation, Shared, Value};
 use orbital_core_base::effect_types::Effect;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 
@@ -106,6 +106,15 @@ pub(crate) enum Plan {
     Unloaded,
 }
 
+/// Which island answers a list under the island table of one generation.
+#[derive(Clone, Copy, Default)]
+enum IslandSlot {
+    #[default]
+    Unresolved,
+    NoIsland,
+    Island(usize),
+}
+
 /// Everything kept for one expression list: how it evaluates, the effect it parses to, the credential operands it names.
 #[derive(Default)]
 struct ExprPlan {
@@ -113,6 +122,7 @@ struct ExprPlan {
     effect: OnceCell<Option<Arc<Effect>>>,
     credential_operands: OnceCell<Vec<SExpression>>,
     fingerprint: OnceCell<Option<String>>,
+    island: Cell<(u64, IslandSlot)>,
     reads: RefCell<Vec<(Vec<Shared<String>>, Option<Arc<super::map_memo::Reads>>)>>,
 }
 
@@ -149,9 +159,49 @@ pub fn sync_epoch(epoch: u64) {
     });
 }
 
+/// The kept plan of one list, held across the island consult and the evaluation that follows it.
+pub(crate) struct Kept(Rc<ExprPlan>);
+
+impl Kept {
+    pub(crate) fn of(items: &Shared<Vec<SExpression>>) -> Self {
+        Self(plan_for(items))
+    }
+
+    pub(crate) fn plan(&self, items: &[SExpression]) -> Plan {
+        plan_in(&self.0, items)
+    }
+
+    pub(crate) fn fingerprint(&self, compute: impl FnOnce() -> Option<String>) -> Option<String> {
+        self.0.fingerprint.get_or_init(compute).clone()
+    }
+
+    /// The island index of this list under island table `table`, resolved once per table.
+    pub(crate) fn island(&self, table: u64, resolve: impl FnOnce() -> Option<usize>) -> Option<usize> {
+        let (held, slot) = self.0.island.get();
+        if held == table {
+            match slot {
+                IslandSlot::Island(index) => return Some(index),
+                IslandSlot::NoIsland => return None,
+                IslandSlot::Unresolved => {}
+            }
+        }
+        let found = resolve();
+        self.0.island.set((table, found.map_or(IslandSlot::NoIsland, IslandSlot::Island)));
+        found
+    }
+}
+
+/// The island fingerprint of the list `items`, computed once per list allocation.
+pub fn fingerprint_of(items: &Shared<Vec<SExpression>>, compute: impl FnOnce() -> Option<String>) -> Option<String> {
+    Kept::of(items).fingerprint(compute)
+}
+
 /// What the list `items` evaluates as.
 pub(crate) fn plan(items: &Shared<Vec<SExpression>>) -> Plan {
-    let kept = plan_for(items);
+    plan_in(&plan_for(items), items)
+}
+
+fn plan_in(kept: &ExprPlan, items: &[SExpression]) -> Plan {
     if let Some(found) = kept.list.get() {
         return found.clone();
     }
@@ -183,11 +233,6 @@ pub fn try_effect_of<E>(items: &Shared<Vec<SExpression>>, compute: impl FnOnce()
 /// The credential operands the list `items` names, computed once per list allocation.
 pub fn credential_operands_of(items: &Shared<Vec<SExpression>>, compute: impl FnOnce() -> Vec<SExpression>) -> Vec<SExpression> {
     plan_for(items).credential_operands.get_or_init(compute).clone()
-}
-
-/// The fingerprint of the list `items`, computed once per list allocation; `None` when it cannot be computed.
-pub fn fingerprint_of(items: &Shared<Vec<SExpression>>, compute: impl FnOnce() -> Option<String>) -> Option<String> {
-    plan_for(items).fingerprint.get_or_init(compute).clone()
 }
 
 /// What the callback body `items` reads under `params`, computed once per list allocation and parameter list.

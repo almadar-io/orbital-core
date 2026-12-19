@@ -101,9 +101,6 @@ impl Evaluator {
         expr: &SExpression,
         ctx: &BindingContext,
     ) -> Result<Value, OrbitalError> {
-        if let Some(value) = islands::answer(expr, ctx) {
-            return Ok(value);
-        }
         eval_expr(expr, ctx)
     }
 
