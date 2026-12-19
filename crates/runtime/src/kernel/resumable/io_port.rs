@@ -60,6 +60,8 @@ pub(crate) struct PortShared {
     /// No host drives the kernel ([`Self::set_rows_in_kernel`]); with a source that holds rows, the kernel answers its row
     /// asks itself. A fact of the kernel, never of the drive a step runs in, so a step and its replay make the same asks.
     pub(super) rows_in_kernel: std::sync::atomic::AtomicBool,
+    /// The kernel is a guest opened with no port host; set once at its creation, constant for its life.
+    pub(super) no_port_host: std::sync::atomic::AtomicBool,
     /// Entity -> why its driver could not ensure its declared indexes (EXEC-STORE-6).
     pub(super) index_failures: Arc<RwLock<HashMap<String, String>>>,
     pub(super) runtime_types: Arc<RwLock<HashSet<String>>>,
@@ -178,6 +180,7 @@ impl IoPort {
             draws: Arc::default(),
             runtime_in_kernel: std::sync::atomic::AtomicBool::new(false),
             rows_in_kernel: std::sync::atomic::AtomicBool::new(false),
+            no_port_host: std::sync::atomic::AtomicBool::new(false),
             index_failures: Arc::default(),
             runtime_types: Arc::default(),
             memory: Arc::new(crate::entity_source::InMemoryEntityCache::new()),
@@ -491,7 +494,11 @@ impl IoPort {
     }
 
     /// A store-bound entity's rows exist only in its driver, reached on the resumable path.
+    /// In a host-less guest's step no host provides the driver, so it fails as a dispatch's unprovided ask does.
     pub(super) fn store_off_path(&self, entity_type: &str) -> String {
+        if self.no_port_host.load(std::sync::atomic::Ordering::Relaxed) {
+            return super::io_port_calls::NO_PORT_HOST.to_string();
+        }
         let driver = self.store_drivers.read().get(entity_type).cloned().unwrap_or_default();
         format!("entity {entity_type} is bound to store driver {driver}: its rows are answered only on the resumable path (EXEC-STORE-4)")
     }
@@ -751,6 +758,10 @@ impl IoPort {
         self.rows_in_kernel.load(std::sync::atomic::Ordering::Relaxed) && self.source.holds_rows()
     }
 
+    pub(crate) fn set_no_port_host(&self) {
+        self.no_port_host.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub(crate) fn set_rows_in_kernel(&self, in_kernel: bool) {
         self.rows_in_kernel.store(in_kernel, std::sync::atomic::Ordering::Relaxed);
     }
@@ -795,8 +806,12 @@ impl IoPort {
 
     /// Whether `request` starts a guest kernel while the installed answerer is a host-less guest's own: no host starts one, so it ends unprovided instead of parking.
     fn contained_guest_ask(&self, request: &IoRequest) -> bool {
-        matches!(request, IoRequest::Guest { .. } | IoRequest::GuestWork { .. })
-            && self.with_now(&self.now_slot(), |now| matches!(now, Some(NowCall::Kernel(checks)) if checks.contained))
+        matches!(request, IoRequest::Guest { .. } | IoRequest::GuestWork { .. }) && self.contained()
+    }
+
+    /// The installed answerer is a host-less guest's own.
+    fn contained(&self) -> bool {
+        self.with_now(&self.now_slot(), |now| matches!(now, Some(NowCall::Kernel(checks)) if checks.contained))
     }
 
     /// Whether a row ask is the port's own to answer from its source: this view asks for no step and no answerer is

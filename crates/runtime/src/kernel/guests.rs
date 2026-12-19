@@ -2383,6 +2383,7 @@ impl crate::kernel::Turn<'_> {
                         },
                     );
                     guest.set_cost_meter(cost_meter);
+                    guest.io.set_no_port_host();
                     if local && !env.is_empty() {
                         guest.set_direct_os(Some(Arc::new(LocalGuestEnv::of(&env))));
                     }

@@ -2590,6 +2590,31 @@ mod kernel_step {
         assert!(got["entity"]["at"].is_null(), "a refused payload writes nothing: {got}");
     }
 
+    fn asking_guest(entity: &str) -> serde_json::Value {
+        let mut guest = stepped_guest();
+        guest["orbitals"][0]["auxiliaryEntities"].as_array_mut().unwrap().push(json!({ "name": "Bound", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "collection": "bound", "store": "Rows", "fields": [{ "name": "id", "type": "string" }] }));
+        let src = &mut guest["orbitals"][0]["traits"][0]["stateMachine"];
+        src["events"].as_array_mut().unwrap().push(json!({ "key": "ASK", "name": "ASK" }));
+        src["transitions"].as_array_mut().unwrap().push(json!({ "from": "idle", "to": "idle", "event": "ASK", "effects": [["fetch", entity, { "emit": { "success": "ASKED", "failure": "ASK_FAILED" } }]] }));
+        guest
+    }
+
+    #[test]
+    fn kernel_step_refuses_a_driver_bound_ask_as_dispatch_does_without_a_port_host() {
+        let ask = json!({ "trait": "Src", "from": "idle", "event": "ASK", "payload": {}, "entity": {} });
+        let got = step(&stepping_over(asking_guest("Bound"), step_grant(), &[ask]), 0);
+        let text = got.to_string();
+        assert!(text.contains("no port host is configured for this kernel"), "{got}");
+        assert!(!text.contains("EXEC-STORE-4"), "{got}");
+    }
+
+    #[test]
+    fn control_kernel_step_still_answers_an_ask_on_a_plain_in_memory_entity() {
+        let ask = json!({ "trait": "Src", "from": "idle", "event": "ASK", "payload": {}, "entity": {} });
+        let got = step(&stepping_over(asking_guest("Cell"), step_grant(), &[ask]), 0);
+        assert_eq!(got["emits"][0]["event"], json!("ASKED"), "{got}");
+    }
+
     /// A kernel with the guest open, whose `STEP_<n>` runs `kernel/step` with `requests[n]` and keeps the answer in `got`.
     fn stepping(grants: serde_json::Value, requests: &[serde_json::Value]) -> Arc<RuntimeKernel> {
         stepping_over(stepped_guest(), grants, requests)
