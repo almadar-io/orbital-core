@@ -2709,6 +2709,19 @@ mod kernel_step {
     }
 
     #[test]
+    fn kernel_step_checks_a_create_policy_on_the_user_as_dispatch_does() {
+        let guarded = || {
+            let mut guest = stepped_guest();
+            guest["orbitals"][0]["auxiliaryEntities"][0]["create_policy"] = json!(["!=", "@user.role", "anonymous"]);
+            guest["orbitals"][0]["traits"][0]["config"] = json!({ "stepOwner": { "type": "string", "default": "program", "values": ["viewer", "program", "row"] } });
+            guest
+        };
+        let native = run(&dispatching(guarded(), &["SAVE"]), "D_SAVE")["got"].to_string();
+        let stepped = step(&stepping_over(guarded(), step_grant(), &[request("SAVE", json!({}))]), 0)["emits"].to_string();
+        assert_eq!(native.contains("\"SAVED\""), stepped.contains("\"SAVED\""), "the same verdict: native {native} step {stepped}");
+    }
+
+    #[test]
     fn control_kernel_step_still_answers_an_ask_on_a_plain_in_memory_entity() {
         let ask = json!({ "trait": "Src", "from": "idle", "event": "ASK", "payload": {}, "entity": {} });
         let got = step(&stepping_over(asking_guest("Cell"), step_grant(), &[ask]), 0);
