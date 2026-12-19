@@ -3781,6 +3781,27 @@ mod kernel_step {
         assert!(got["emits"].as_array().unwrap().iter().any(|e| e["event"] == "UNREAD"), "the failure route fired: {got}");
     }
 
+    fn os_effect_step(os_effect: serde_json::Value) -> serde_json::Value {
+        let mut guest = stepped_guest();
+        guest["orbitals"][0]["traits"][0]["stateMachine"]["transitions"].as_array_mut().unwrap().push(json!({
+            "from": "idle", "to": "idle", "event": "OSCALL", "effects": [os_effect]
+        }));
+        let kernel = stepping_over(guest, step_grant(), &[request("OSCALL", json!({}))]);
+        step(&kernel, 0)
+    }
+
+    #[test]
+    fn kernel_step_marks_a_deferring_os_effect_as_deferring() {
+        let got = os_effect_step(json!(["os/read-file", "/etc/hosts", { "emit": { "success": "READ", "failure": "UNREAD" } }]));
+        assert_eq!(got["effects"][0]["defers"], true, "{got}");
+    }
+
+    #[test]
+    fn control_kernel_step_leaves_an_inline_os_effect_unmarked() {
+        let got = os_effect_step(json!(["os/cwd", { "emit": { "success": "READ", "failure": "UNREAD" } }]));
+        assert!(got["effects"][0].is_object() && got["effects"][0].get("defers").is_none(), "{got}");
+    }
+
     #[test]
     fn without_the_kernel_guest_step_grant_a_step_is_refused() {
         let kernel = stepping(json!({ "kernel": [{ "target": "guest", "kinds": ["spawn"] }] }), &[request("GO", json!({ "v": 4 }))]);
