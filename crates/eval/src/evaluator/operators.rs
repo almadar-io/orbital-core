@@ -831,7 +831,7 @@ fn eval_node(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
                         tracing::debug!(target: orbital_core_base::logging::ns::EVAL_RAISE, operator = %arr[0].as_str().unwrap_or_default(), %error, call = %serde_json::to_string(expr).unwrap_or_default(), "operator raised");
                     });
                 }
-                super::literal_list::Plan::ArityBreach(_, expected) => {
+                super::literal_list::Plan::ArityBreach(expected) => {
                     let op = arr[0].as_str().unwrap_or_default();
                     return Err(EvalError::ArityMismatch { operator: op.to_string(), expected, actual: arr.len() - 1 }.into());
                 }

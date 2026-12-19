@@ -4,6 +4,10 @@ use orbital_core_base::ir::OirType;
 use orbital_core_base::schema::{EntityRef, OrbitalSchema};
 use orbital_core_base::ir::types::ShapeError;
 use orbital_core_base::ir::OirField;
+use orbital_core_base::ir::types::ShapeGap;
+use orbital_core_base::ir::{OirCardinality, OirConstraint, OirRelation};
+use orbital_core_base::schema::{Cardinality, FieldDefinition, FieldType};
+use crate::lower::ExprLowerer;
 use core::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 
@@ -263,3 +267,455 @@ pub fn type_string_to_oir(type_str: &str) -> Result<OirType, ShapeError> {
     })
 }
 
+/// A declared field's type could not be resolved.
+#[derive(Debug, thiserror::Error)]
+pub enum FieldTypeError {
+    #[error("Failed to resolve type: {0}")]
+    InvalidType(String),
+    #[error("Relation field '{field}' declares `@display {display}`, but entity '{target}' has no field '{display}'")]
+    RelationDisplayUnknown { field: String, target: String, display: String },
+    #[error("Failed to resolve type: {0}")]
+    NoShape(#[from] ShapeError),
+}
+
+/// Types declared fields (entity fields and config knobs) against one program's named-type registry.
+pub struct FieldTyper<'a>(pub &'a NamedTypeCtx<'a>);
+
+impl<'a> FieldTyper<'a> {
+    pub fn check_relation_display(
+        &self,
+        field_name: &str,
+        relation: &orbital_core_base::schema::RelationDefinition,
+    ) -> Result<(), FieldTypeError> {
+        let Some(display) = &relation.display else {
+            return Ok(());
+        };
+        let target = self.0.schema.orbitals.iter().find_map(|orbital| {
+            std::iter::once(&orbital.entity)
+                .chain(orbital.auxiliary_entities.iter().flatten())
+                .filter_map(|entity| match entity {
+                    EntityRef::Inline(entity) => Some(entity),
+                    _ => None,
+                })
+                .find(|entity| entity.name == relation.entity)
+        });
+        match target {
+            Some(entity)
+                if !entity
+                    .fields
+                    .iter()
+                    .any(|f| f.name.as_deref() == Some(display.as_str())) =>
+            {
+                Err(FieldTypeError::RelationDisplayUnknown {
+                    field: field_name.to_string(),
+                    target: relation.entity.clone(),
+                    display: display.clone(),
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub fn resolve_field(&self, field: &FieldDefinition) -> Result<OirField, FieldTypeError> {
+        let field_type = self.resolve_field_shape(field)?;
+        let field_name = field.name.clone().unwrap_or_default();
+
+        // `None` means the `.lolo` field carried no `!` — lowering
+        // (`orbital-lolo/src/lower/entity.rs`) already documents the
+        // contract for the object-type-field sibling of this same lowering:
+        // "`name : T!` lowers to `required: Some(true)`, unmarked stays
+        // `Some(false)` so codegen emits optional-by-default TS fields
+        // matching lolo authoring semantics." The entity-field lowering
+        // (same file, entity body) instead leaves unmarked fields `None`,
+        // and this `unwrap_or` was defaulting that `None` to REQUIRED —
+        // the opposite of the documented contract, and inconsistent with
+        // this crate's own `resolve_emit` (payload fields: `unwrap_or(false)`).
+        // Net effect measured on the corpus: an unmarked (non-`!`) entity
+        // field NEVER emitted as TS-optional (`field?:`) — 0 of 203 fields
+        // across std-iot-dashboard's 20 entities, verified before this fix —
+        // so an honest `(set @entity.X @config.Y)` with no resolvable value
+        // (ORB_X_SET_REQUIRED_FIELD_FROM_OPTIONAL_KNOB's target class) hit a
+        // bogus TS2352 on every field the author never marked required.
+        let required = field.required.unwrap_or(false);
+        let mut oir_field = if required {
+            OirField::new(&field_name, field_type)
+        } else {
+            OirField::optional(&field_name, field_type)
+        };
+
+        oir_field.intrinsic = field.intrinsic.unwrap_or(false);
+        oir_field.merged_from = field.merged_from.clone();
+        oir_field.declared = serde_json::to_value(field).ok();
+
+        // A type union carries its arm names in `values` beside their types; they are not literal values.
+        if !matches!(oir_field.effective_type().0, OirType::Union { .. }) {
+            oir_field.enum_values = field.values.clone();
+        }
+
+        // Carry the field's @description into the OIR — codegen turns it
+        // into the form input's help text (`hint`), the compiled twin of
+        // the runtime path's enrichFormFields injection.
+        oir_field.description = field.description.clone();
+
+        // Attach the constraint the declared domain implies. `OirConstraint::{Email,
+        // Url,Uuid}` and the zod `.email()`/`.url()`/`.uuid()` emitter were both
+        // already built and never fed — nothing ever populated `constraints`, and a
+        // dead `let _ = OirConstraint::Email` keepalive existed to prove it. This is
+        // the line that lights the pipeline up.
+        match field.field_type {
+            FieldType::Email => oir_field.constraints.push(OirConstraint::Email),
+            FieldType::Url | FieldType::Image => oir_field.constraints.push(OirConstraint::Url),
+            FieldType::Uuid => oir_field.constraints.push(OirConstraint::Uuid),
+            FieldType::Phone => oir_field.constraints.push(OirConstraint::Phone),
+            _ => {}
+        }
+
+        // Add relation
+        if let Some(relation) = &field.relation {
+            self.check_relation_display(&field_name, relation)?;
+            oir_field.relation = Some(OirRelation {
+                target_entity: relation.entity.clone(),
+                target_entity_id: relation.entity_id.clone(),
+                cardinality: relation
+                    .cardinality
+                    .as_ref()
+                    .map(|c| match c {
+                        Cardinality::One => OirCardinality::ManyToOne,
+                        Cardinality::Many => OirCardinality::OneToMany,
+                        Cardinality::OneToMany => OirCardinality::OneToMany,
+                        Cardinality::ManyToOne => OirCardinality::ManyToOne,
+                        Cardinality::ManyToMany => OirCardinality::ManyToMany,
+                    })
+                    .unwrap_or(OirCardinality::ManyToOne),
+                foreign_key: None,
+                display: relation.display.clone(),
+            });
+        }
+
+        // Resolve default value
+        if let Some(default) = &field.default {
+            oir_field.default = Some(ExprLowerer.sexpr_to_value(default));
+        }
+
+        Ok(oir_field)
+    }
+
+    /// Reads `field.items`/`field.properties` so arrays-of-structs and inline
+    /// objects keep their shape in OIR (`OirType::Struct { fields }`).
+    pub fn resolve_field_shape(&self, field: &FieldDefinition) -> Result<OirType, FieldTypeError> {
+        let shape = self.resolve_field_shape_inner(field)?;
+        Ok(if field.nullable == Some(true) {
+            OirType::optional(shape)
+        } else {
+            shape
+        })
+    }
+
+    pub fn resolve_field_shape_inner(&self, field: &FieldDefinition) -> Result<OirType, FieldTypeError> {
+        if field.field_type == FieldType::Tuple {
+            let items = field
+                .tuple_slots()
+                .into_iter()
+                .map(|slot| self.resolve_field_shape(slot))
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(OirType::Tuple { items });
+        }
+        match &field.field_type {
+            // Tagged union: `values` holds the variant names in DECLARATION
+            // order, `properties` their shapes. Iterating `values` (not the
+            // HashMap) is what keeps variant order stable across runs, which
+            // codegen output depends on. A by-name reference
+            // (`FieldDefinition::by_name_reference`: the recursive
+            // back-reference `lower/entity.rs`'s RESOLVING cycle guard leaves
+            // where a self-referential alias would expand forever) resolves
+            // to a `TypeRef` naming the type, so a backend with a named-type
+            // facility (the TS shell) emits a real recursive reference.
+            FieldType::Union => {
+                if let Some(name) = field.by_name_reference() {
+                    return Ok(OirType::TypeRef {
+                        name: name.to_string(),
+                    });
+                }
+                let (Some(names), Some(props)) = (&field.values, &field.properties) else {
+                    return Err(FieldTypeError::InvalidType(
+                        "a union type declares its variants (values + properties) or names one type".to_string(),
+                    ));
+                };
+                let mut variants: Vec<OirField> = Vec::new();
+                for name in names {
+                    let Some(def) = props.get(name) else { continue };
+                    let mut v = self.resolve_field(def)?;
+                    if v.name.is_empty() {
+                        v.name = name.clone();
+                    }
+                    // A member is never optional: the value IS one member or another.
+                    if def.nullable != Some(true) || !v.required {
+                        if let OirType::Optional { inner } = &v.field_type {
+                            v.field_type = (**inner).clone();
+                        }
+                    }
+                    v.required = true;
+                    variants.push(v);
+                }
+                if variants.is_empty() {
+                    return Err(FieldTypeError::InvalidType(
+                        "a union type names no variant that has a shape".to_string(),
+                    ));
+                }
+                Ok(OirType::Union { variants: variants.into() })
+            }
+            // Recurses via `self` (not the free `field_shape`): an item that
+            // is Object-with-`properties` or a Union back-reference needs
+            // `&self` to fully expand.
+            FieldType::Array => {
+                let Some(items) = &field.items else {
+                    return Err(ShapeError::at(ShapeGap::ArrayWithoutItems).into());
+                };
+                Ok(OirType::array(self.resolve_field_shape(items)?))
+            }
+            FieldType::Object => {
+                if field.properties.is_some() || field.additional_properties.is_some() {
+                    let mut struct_fields: Vec<OirField> = Vec::new();
+                    for (name, def) in field.properties.iter().flatten() {
+                        let mut nested = self.resolve_field(def)?;
+                        if nested.name.is_empty() {
+                            nested.name = name.clone();
+                        }
+                        struct_fields.push(nested);
+                    }
+                    struct_fields.sort_by(|a, b| a.name.cmp(&b.name));
+                    // Named-type registration — see `register_named_type_children`'s doc.
+                    register_named_type_children(&struct_fields, &self.0)?;
+                    Ok(OirType::Struct {
+                        fields: struct_fields.into(),
+                        additional: field.additional_properties.as_deref()
+                            .map(|value| self.resolve_field_shape(value).map(Box::new))
+                            .transpose()?,
+                    })
+                } else if let Some(items) = &field.items {
+                    // A `Map K V` field nested inside a struct/alias lowers to
+                    // `FieldType::Object` with the VALUE shape carried in `items`
+                    // (no `properties`) — the same carrier the entity lowerer
+                    // uses for maps. Emit `Record<string, V>`.
+                    // (Top-level config-field maps are handled string-side in
+                    // `resolve_config_field_shape`; this covers maps reached via
+                    // a struct property / array element / map value.)
+                    Ok(OirType::map(
+                        OirType::String,
+                        self.resolve_field_shape(items)?,
+                    ))
+                } else {
+                    Err(ShapeError::at(ShapeGap::ObjectWithoutShape).into())
+                }
+            }
+            FieldType::Relation => match &field.relation {
+                Some(_) => Ok(orbital_core_base::ir::types::field_shape(field)?),
+                None => Err(FieldTypeError::InvalidType(
+                    "Relation type requires relation definition".to_string(),
+                )),
+            },
+            _ => Ok(orbital_core_base::ir::types::field_shape(field)?),
+        }
+    }
+
+    /// A knob declared without `!` and without a default is `T?` (G-ORBITAL-CORE-210, the entity and payload field
+    /// convention): a composition may omit it and the atom guards its absence.
+    ///
+    /// Resolve a `ConfigField` (trait config slot) into a structurally-rich
+    /// `OirType`. Prefers the new `items` / `properties` carriers populated
+    /// by the lolo lowerer for named-type slots (e.g. `metrics : [MetricSpec]`
+    /// — `items` carries the MetricSpec field-by-field shape). Falls back to
+    /// the string-based `type_string_to_oir` only when neither carrier is
+    /// present (legacy primitives like `"string"`, `"number"`, `"boolean"`,
+    /// closed-string enums where `values` already encodes the union).
+    ///
+    /// Mirrors `resolve_field_shape` on `FieldDefinition` — same recursion
+    /// rules so a typed config slot's TS shape parallels what entity fields
+    /// emit.
+    pub fn resolve_config_field_shape(
+        &self,
+        field: &orbital_core_base::schema::ConfigField,
+    ) -> Result<OirType, FieldTypeError> {
+        let shape = self.resolve_config_field_shape_inner(field)?;
+        let unset_allowed = field.default.is_none() && field.required != Some(true);
+        Ok(if field.nullable == Some(true) || unset_allowed {
+            OirType::optional(shape)
+        } else {
+            shape
+        })
+    }
+
+    pub fn resolve_config_field_shape_inner(
+        &self,
+        field: &orbital_core_base::schema::ConfigField,
+    ) -> Result<OirType, FieldTypeError> {
+        // Tuple slot: `[T1, T2, …]` with each slot's shape riding `properties` by index.
+        if orbital_core_base::type_compat::tuple_type_slots(&field.field_type).is_some() {
+            let slots = orbital_core_base::schema::tuple_slots_of(field.properties.as_deref());
+            if !slots.is_empty() {
+                return Ok(OirType::Tuple {
+                    items: slots
+                        .into_iter()
+                        .map(|slot| self.resolve_field_shape(slot))
+                        .collect::<Result<_, _>>()?,
+                });
+            }
+            return Ok(type_string_to_oir(&field.field_type)?);
+        }
+        // Map slot: `params : Map string SimParam` lowers to
+        // `field_type: "Map<string,SimParam>"` plus `items: FieldDefinition`
+        // carrying the VALUE's resolved shape (reusing the array `items`
+        // carrier; the `Map<…>` field-type string disambiguates from arrays).
+        // Inline the value struct so the emitted `Record<string, …>` is
+        // self-contained (no undefined alias name). Key is always `string`.
+        if let Some(inner) = field
+            .field_type
+            .trim_start()
+            .strip_prefix("Map<")
+            .and_then(|s| s.strip_suffix('>'))
+        {
+            // The `items` FieldDefinition carrier holds the fully-resolved,
+            // inlined value shape (named structs inlined, arrays preserved) and
+            // is authoritative for every value type EXCEPT the `SExpr` brand:
+            // entity.rs lowers `SExpr` lossily to `FieldType::Object`, so the
+            // carrier would degrade it. For a bare `SExpr` value, the
+            // field-type string is authoritative — emit the real `SExpr` brand.
+            let value_str = inner.splitn(2, ',').nth(1).map(str::trim).unwrap_or("");
+            let value = if value_str.eq_ignore_ascii_case("SExpr") {
+                OirType::SExpr
+            } else {
+                let Some(items) = field.items.as_ref() else {
+                    return Err(ShapeError::at(ShapeGap::ObjectWithoutShape).within("[]").into());
+                };
+                self.resolve_field_shape(items)?
+            };
+            return Ok(OirType::map(OirType::String, value));
+        }
+        // A field reference: `record` is the record `R` and `items` the type of the field it names, not a list element.
+        if field.field_type == "field" {
+            return Ok(OirType::FieldRef {
+                record: Box::new(orbital_core_base::ir::types::record_shape(
+                    field.record.as_deref(),
+                    field.properties.as_deref(),
+                )?),
+                value: field
+                    .items
+                    .as_ref()
+                    .map(|it| self.resolve_field_shape(it).map(Box::new))
+                    .transpose()?,
+            });
+        }
+        // Array slot with a typed element shape: `metrics : [MetricSpec]`
+        // lowers to `field_type: "[MetricSpec]"` plus `items: FieldDefinition`
+        // carrying MetricSpec's fields. Walk items via the existing
+        // FieldDefinition-shaped resolver.
+        if let Some(items) = &field.items {
+            return Ok(OirType::array(self.resolve_field_shape(items)?));
+        }
+        // Union slot: lowering tags `host : string | Env` `union`, with `values` (the variant names, in
+        // declaration order) beside `properties` (their shapes).
+        if field.union == Some(true) {
+            let (Some(names), Some(props)) = (&field.values, &field.properties) else {
+                return Err(FieldTypeError::InvalidType("a union knob carries no variant names or shapes".to_string()));
+            };
+            let mut variants: Vec<OirField> = Vec::new();
+            for name in names {
+                let Some(def) = props.get(name) else { continue };
+                let mut v = self.resolve_field(def)?;
+                if v.name.is_empty() {
+                    v.name = name.clone();
+                }
+                if let OirType::Optional { inner } = &v.field_type {
+                    v.field_type = (**inner).clone();
+                }
+                v.required = true;
+                variants.push(v);
+            }
+            if variants.is_empty() {
+                return Err(FieldTypeError::InvalidType("a union type names no variant that has a shape".to_string()));
+            }
+            return Ok(OirType::Union { variants: variants.into() });
+        }
+        // Object slot with inline / named struct: `prefs : { theme: string }`
+        // lowers to `field_type: "object"` plus `properties: {...}`. Walk each
+        // property via the existing resolver.
+        if field.properties.is_some() || field.additional_properties.is_some() {
+            let mut struct_fields: Vec<OirField> = Vec::new();
+            for (name, def) in field.properties.iter().flatten() {
+                let mut nested = self.resolve_field(def)?;
+                if nested.name.is_empty() {
+                    nested.name = name.clone();
+                }
+                struct_fields.push(nested);
+            }
+            struct_fields.sort_by(|a, b| a.name.cmp(&b.name));
+            return Ok(OirType::Struct {
+                fields: struct_fields.into(),
+                additional: field.additional_properties.as_deref()
+                    .map(|extra| orbital_core_base::ir::types::field_shape(extra).map(Box::new))
+                    .transpose()?,
+            });
+        }
+        // No structural carrier — primitives / closed-string enums.
+        Ok(type_string_to_oir(&field.field_type)?)
+    }
+}
+
+/// The `OirType` a declared trait config knob has.
+pub fn config_field_oir_type(
+    field: &orbital_core_base::schema::ConfigField,
+    schema: &OrbitalSchema,
+) -> Result<OirType, FieldTypeError> {
+    DeclaredTypes::new(schema).config_field(field)
+}
+
+/// The declared types of one program's config knobs and payload fields, read through one registry: the program's
+/// entity names and named types are worked out once for every field typed through it, not once per field.
+pub struct DeclaredTypes<'a> {
+    schema: &'a OrbitalSchema,
+    named_types: RefCell<BTreeMap<String, OirType>>,
+    in_progress: RefCell<HashSet<String>>,
+    entity_names: HashSet<String>,
+}
+
+impl<'a> DeclaredTypes<'a> {
+    pub fn new(schema: &'a OrbitalSchema) -> Self {
+        Self {
+            schema,
+            named_types: RefCell::new(BTreeMap::new()),
+            in_progress: RefCell::new(HashSet::new()),
+            entity_names: declared_entity_names(schema),
+        }
+    }
+
+    fn ctx(&self) -> NamedTypeCtx<'_> {
+        NamedTypeCtx {
+            schema: self.schema,
+            named_types: &self.named_types,
+            in_progress: &self.in_progress,
+            entity_names: &self.entity_names,
+        }
+    }
+
+    /// [`config_field_oir_type`] through this program's registry.
+    pub fn config_field(&self, field: &orbital_core_base::schema::ConfigField) -> Result<OirType, FieldTypeError> {
+        FieldTyper(&self.ctx()).resolve_config_field_shape(field)
+    }
+
+    /// [`payload_field_oir_type`] through this program's registry.
+    pub fn payload_field(&self, field: &orbital_core_base::schema::PayloadField) -> Result<OirType, ShapeError> {
+        payload_field_to_oir_type(field, &self.ctx())
+    }
+}
+
+/// The `OirType` of a config knob whose shape its own `items` / `properties` carriers spell out, read where no program
+/// is in hand (the inline pass): every named type in a carrier is already inlined.
+pub fn config_field_carried_type(field: &orbital_core_base::schema::ConfigField) -> Result<OirType, FieldTypeError> {
+    thread_local! {
+        static NO_PROGRAM: OrbitalSchema = orbital_core_base::json_value::from_json_value(
+            &serde_json::json!({ "name": "", "orbitals": [] }),
+        )
+        .expect("the empty program");
+    }
+    NO_PROGRAM.with(|schema| config_field_oir_type(field, schema))
+}

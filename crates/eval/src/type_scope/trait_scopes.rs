@@ -2,6 +2,7 @@
 //! config knobs, and the fetch `include` reading.
 
 use orbital_core_base::schema::{EntityDefinition, ExpectDeclaration, FieldType, OrbitalSchema, SExpression, TraitDefinition};
+use super::binding_ctx::{entity_field_type_map, field_type_map, BindingTypes, EntityFieldMeta};
 use std::collections::{HashMap, HashSet};
 
 /// The program's guaranteed payload fields, computed at most once per pass and shared by every trait's scopes.
@@ -363,5 +364,239 @@ pub fn expected_entity_shape<'a>(
         }
         _ => None,
     })
+}
+
+/// The binding types one trait's effects are checked against: the linked entity's fields, and the payload of each
+/// triggering event (a tick has none). One construction shared by the per-effect checks and the `--final` key facts.
+pub struct TraitScopes<'g> {
+    pub entity_field_types: HashMap<String, EntityFieldMeta>,
+    pub per_event_payloads: HashMap<String, HashMap<String, String>>,
+    pub payload_field_types: HashMap<String, String>,
+    pub per_event_shapes: HashMap<String, HashMap<String, orbital_core_base::ir::OirType>>,
+    pub tick_types: BindingTypes,
+    /// The trait's types no event changes (config, user, type parameters, the earlier delivery's payload), worked out
+    /// once: a transition's types are these with its event's payload.
+    pub base: BindingTypes,
+    pub guaranteed: &'g GuaranteedPayloads,
+}
+
+impl<'g> TraitScopes<'g> {
+    pub fn new(
+        schema: &OrbitalSchema,
+        trait_def: &TraitDefinition,
+        entity_definitions: &HashMap<String, impl std::borrow::Borrow<EntityDefinition>>,
+        guaranteed: &'g GuaranteedPayloads,
+    ) -> Self {
+        let entity_field_types = trait_def
+            .linked_entity
+            .as_ref()
+            .and_then(|e| match entity_definitions.get(e) {
+                Some(entity) => Some(entity_field_type_map(entity.borrow())),
+                None => expected_entity_shape(schema, e).map(field_type_map),
+            })
+            .unwrap_or_default();
+        let per_event_payloads = collect_per_event_payload_field_types(trait_def);
+        let payload_field_types = collect_payload_field_types(trait_def);
+        let declared = crate::type_scope::declared_types::DeclaredTypes::new(schema);
+        let per_event_shapes = collect_per_event_payload_shapes_with(trait_def, &declared);
+        let base = binding_base(trait_def, schema, &per_event_shapes, &declared);
+        let mut tick_types = base.clone();
+        tick_types.payload = collect_payload_shapes(trait_def, &declared);
+        tick_types.optional_payload = optional_payload_fields(trait_def, None);
+        tick_types.type_optional_payload();
+        Self {
+            entity_field_types,
+            per_event_payloads,
+            payload_field_types,
+            per_event_shapes,
+            tick_types,
+            base,
+            guaranteed,
+        }
+    }
+
+    /// The payload field kinds `?field` resolves against for a transition on `event`.
+    pub fn payload_for(&self, event: &str) -> HashMap<String, String> {
+        self.per_event_payloads
+            .get(event)
+            .cloned()
+            .unwrap_or_else(|| self.payload_field_types.clone())
+    }
+
+    /// The full binding types for a transition on `event`.
+    pub fn types_for(
+        &self,
+        schema: &OrbitalSchema,
+        trait_def: &TraitDefinition,
+        event: &str,
+    ) -> BindingTypes {
+        match self.per_event_shapes.get(event) {
+            Some(shapes) => {
+                let mut types = self.base.clone();
+                types.payload = hydrate_included_relations(schema, trait_def, event, shapes.clone());
+                types.optional_payload = optional_payload_fields(trait_def, Some(event));
+                if !types.optional_payload.is_empty() {
+                    let guaranteed = self.guaranteed.get_or_init(|| {
+                        crate::type_scope::guaranteed_payload::guaranteed_payload_fields(
+                            schema,
+                        )
+                    });
+                    if let Some(fields) = guaranteed.get(event) {
+                        types.optional_payload.retain(|f| !fields.contains(f));
+                    }
+                }
+                types.type_optional_payload();
+                types
+            }
+            None => self.tick_types.clone(),
+        }
+    }
+}
+
+/// The `{ event -> { field -> OirType } }` payload shapes of a trait: the full declared type of every payload
+/// field (lists, maps, structs, named types resolved), not the bare kind string. The same precedence as
+/// [`collect_per_event_payload_field_types`]: an inbound event's declared payload wins over an emit's.
+pub fn collect_per_event_payload_shapes(
+    trait_def: &orbital_core_base::schema::TraitDefinition,
+    schema: &OrbitalSchema,
+) -> HashMap<String, HashMap<String, orbital_core_base::ir::OirType>> {
+    collect_per_event_payload_shapes_with(trait_def, &crate::type_scope::declared_types::DeclaredTypes::new(schema))
+}
+
+/// [`collect_per_event_payload_shapes`] typing every field through `declared`.
+pub fn collect_per_event_payload_shapes_with(
+    trait_def: &orbital_core_base::schema::TraitDefinition,
+    declared: &crate::type_scope::declared_types::DeclaredTypes<'_>,
+) -> HashMap<String, HashMap<String, orbital_core_base::ir::OirType>> {
+    let shapes = |fields: &[orbital_core_base::schema::PayloadField]| -> HashMap<String, orbital_core_base::ir::OirType> {
+        fields
+            .iter()
+            .map(|f| (f.name.clone(), declared.payload_field(f).unwrap_or_else(|_| orbital_core_base::ir::OirType::erased())))
+            .collect()
+    };
+    let mut map = HashMap::new();
+    if let Some(emits) = &trait_def.emits {
+        for emit in emits {
+            if let Some(fields) = &emit.payload_schema {
+                map.insert(emit.event.clone(), shapes(fields));
+            }
+        }
+    }
+    if let Some(events) = &trait_def.state_machine.events {
+        for event in events {
+            if let Some(fields) = &event.payload_schema {
+                map.insert(event.key.clone(), shapes(fields));
+            }
+        }
+    }
+    map
+}
+
+/// The full declared types of the bindings one transition (or tick) of `trait_def` reads.
+pub fn binding_types(
+    trait_def: &orbital_core_base::schema::TraitDefinition,
+    schema: &OrbitalSchema,
+    payload: HashMap<String, orbital_core_base::ir::OirType>,
+    per_event: &HashMap<String, HashMap<String, orbital_core_base::ir::OirType>>,
+) -> BindingTypes {
+    let mut types = binding_base(trait_def, schema, per_event, &crate::type_scope::declared_types::DeclaredTypes::new(schema));
+    types.payload = payload;
+    types
+}
+
+/// The declared types of the bindings every transition and tick of `trait_def` shares: everything but the payload.
+pub fn binding_base(
+    trait_def: &orbital_core_base::schema::TraitDefinition,
+    schema: &OrbitalSchema,
+    per_event: &HashMap<String, HashMap<String, orbital_core_base::ir::OirType>>,
+    declared: &crate::type_scope::declared_types::DeclaredTypes<'_>,
+) -> BindingTypes {
+    // The events the trait receives: an earlier delivery in the dispatch is one of them, so its payload is the record
+    // carrying every field any of them declares, a field optional when not all declare it. A field the events
+    // declare with different types has no one type and is left out.
+    let mut merged: HashMap<String, (orbital_core_base::ir::OirType, usize)> = HashMap::new();
+    let mut conflicting: HashSet<String> = HashSet::new();
+    let mut deliveries = 0usize;
+    let received: std::collections::BTreeSet<&str> = trait_def
+        .state_machine
+        .transitions
+        .iter()
+        .map(|t| t.event.as_str())
+        .collect();
+    for event in received {
+        let Some(shape) = per_event.get(event) else {
+            continue;
+        };
+        deliveries += 1;
+        for (name, ty) in shape {
+            match merged.get_mut(name) {
+                Some((prior, seen)) if prior == ty => *seen += 1,
+                Some(_) => {
+                    conflicting.insert(name.clone());
+                }
+                None => {
+                    merged.insert(name.clone(), (ty.clone(), 1));
+                }
+            }
+        }
+    }
+    let prev_payload = (deliveries > 0).then(|| {
+        BindingTypes::record_of(
+            &merged
+                .into_iter()
+                .filter(|(name, _)| !conflicting.contains(name))
+                .map(|(name, (ty, seen))| {
+                    (
+                        name,
+                        if seen == deliveries {
+                            ty
+                        } else {
+                            orbital_core_base::ir::OirType::optional(ty)
+                        },
+                    )
+                })
+                .collect(),
+        )
+    });
+    BindingTypes {
+        payload: HashMap::new(),
+        prev_payload,
+        optional_payload: Default::default(),
+        locals: Default::default(),
+        type_params: trait_def
+            .type_params
+            .iter()
+            .flatten()
+            .map(|param| param.name.to_string())
+            .collect(),
+        user: crate::type_scope::identity::identity_type(schema, &trait_def.name),
+        config: orbital_config_of(schema, trait_def)
+            .into_iter()
+            .flatten()
+            .chain(trait_def.config.iter().flatten())
+            .map(|(name, field)| {
+                let declared = declared.config_field(field).unwrap_or_else(|_| orbital_core_base::ir::OirType::erased());
+                (name.clone(), declared)
+            })
+            .collect(),
+    }
+}
+
+/// The payload shapes of a trait with no triggering event (ticks): the first declared emit's type of each field.
+pub fn collect_payload_shapes(
+    trait_def: &orbital_core_base::schema::TraitDefinition,
+    declared: &crate::type_scope::declared_types::DeclaredTypes<'_>,
+) -> HashMap<String, orbital_core_base::ir::OirType> {
+    let mut map = HashMap::new();
+    if let Some(emits) = &trait_def.emits {
+        for emit in emits {
+            for field in emit.payload_schema.iter().flatten() {
+                map.entry(field.name.clone()).or_insert_with(|| {
+                    declared.payload_field(field).unwrap_or_else(|_| orbital_core_base::ir::OirType::erased())
+                });
+            }
+        }
+    }
+    map
 }
 

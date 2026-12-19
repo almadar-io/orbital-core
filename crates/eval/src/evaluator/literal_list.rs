@@ -22,7 +22,7 @@ pub(crate) enum Plan {
     /// A list the evaluator reads as data: its elements evaluated one by one.
     Evaluate,
     /// The operator exists and the operand count breaks its declared arity; `expected` is the count it needs.
-    ArityBreach(OperatorKind, usize),
+    ArityBreach(usize),
     /// A string head that names no operator: bare `concat` and namespaced heads are refused, anything else is data.
     Unknown,
     /// Planned before the operator table loaded: read by the evaluator's full lookup, and planned again later.
@@ -151,7 +151,7 @@ fn plan_of(items: &[SExpression]) -> (Plan, bool) {
         return (Plan::Unloaded, false);
     }
     match declared_signature(&operator).and_then(|signature| signature.arity_breach(&items[1..])) {
-        Some(expected) => (Plan::ArityBreach(operator, expected), true),
+        Some(expected) => (Plan::ArityBreach(expected), true),
         None => (Plan::Call(operator), true),
     }
 }
