@@ -594,6 +594,10 @@ pub struct RuntimeKernel {
     step_costs: Box<[orbital_core_base::sync::Mutex<StepCostShard>]>,
     /// The most evaluation steps one unit took, over the program's kernels, for `program/inputs { turns }`.
     unit_steps_peak: Arc<std::sync::atomic::AtomicU64>,
+    /// The traits registered while an island compiler was installed that have not stepped yet, by name; the count is
+    /// what a step reads first.
+    first_runs: orbital_core_base::sync::Mutex<HashMap<String, Arc<orbital_core_eval::evaluator::islands::TraitFirstRun>>>,
+    first_runs_left: std::sync::atomic::AtomicUsize,
     /// The refusals the program's kernels made at a declared boundary, by kind (`kernel/refusals.rs`).
     refusals: Arc<refusals::Refusals>,
     /// The trait and event of the unit that took `unit_steps_peak` steps, with that count.
@@ -906,6 +910,8 @@ impl RuntimeKernel {
             schedule: RwLock::new(None),
             step_costs: (0..STEP_COST_SHARDS).map(|_| orbital_core_base::sync::Mutex::default()).collect(),
             unit_steps_peak: Arc::default(),
+            first_runs: Default::default(),
+            first_runs_left: std::sync::atomic::AtomicUsize::new(0),
             refusals: Arc::default(),
             heaviest_unit: Arc::default(),
             id,
@@ -1553,6 +1559,21 @@ impl RuntimeKernel {
             trait_name,
             event,
             entity_id,
+        }
+    }
+
+    /// Hands `trait_name` to the island compiler on its first step; one atomic read once every trait has stepped, or
+    /// when no compiler was installed at registration.
+    pub(crate) fn trait_first_step(&self, trait_name: &str) {
+        if self.first_runs_left.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return;
+        }
+        let mut held = self.first_runs.lock();
+        let run = held.remove(trait_name);
+        self.first_runs_left.store(held.len(), std::sync::atomic::Ordering::Relaxed);
+        drop(held);
+        if let Some(run) = run {
+            run.fire();
         }
     }
 

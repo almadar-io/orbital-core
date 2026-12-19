@@ -572,6 +572,7 @@ impl crate::kernel::Turn<'_> {
         // turn keeps every other step off this instance meanwhile (EXEC-CONC-13), and its effects run with no state
         // lock, so one that reads states or dispatches in place never waits on its own dispatch (EXEC-QUEUE-11).
         let unit_steps = self.enter_unit_steps(trait_name, event_name, entity_id);
+        self.trait_first_step(trait_name);
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         self.schedule_point("guard-begin");
         let (machine, definition) = self.evaluator_for(trait_name).map_err(|e| KernelError::Internal(e.to_string()))?;

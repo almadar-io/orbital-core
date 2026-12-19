@@ -29,6 +29,62 @@ fn publication_reaches_fresh_threads_own_installs_win_and_an_empty_program_publi
     let schema = orbital_core_base::schema::parse_schema(r#"{"name":"empty","orbitals":[]}"#)
         .expect("a schema");
     assert_eq!(orbital_core_tier::publish_program(&schema), Ok(0));
+    background_compiler_publishes_a_run_trait_once_caches_it_and_skips_the_rest();
+}
+
+fn two_trait_schema() -> Arc<orbital_core_base::schema::OrbitalSchema> {
+    let trait_of = |name: &str| {
+        serde_json::json!({
+            "name": name,
+            "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "GO",
+                    "effects": [["set", "@entity.n", ["let", [["x", 2]], ["+", "@x", 1]]]] }]
+            }
+        })
+    };
+    let schema = serde_json::json!({
+        "name": "BackgroundCompiled",
+        "typeContractVersion": 1,
+        "orbitals": [{
+            "name": "Counting",
+            "entity": { "name": "Tally", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] },
+            "traits": [trait_of("Runs"), trait_of("Sleeps")]
+        }]
+    });
+    Arc::new(orbital_core_base::schema::parse_schema(&schema.to_string()).expect("a schema"))
+}
+
+fn background_compiler_publishes_a_run_trait_once_caches_it_and_skips_the_rest() {
+    use orbital_core_eval::evaluator::islands::TraitCompiler;
+    let dir = std::env::temp_dir().join(format!("islands-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let schema = two_trait_schema();
+
+    let first = orbital_core_tier::BackgroundCompiler::new(Some(dir.clone()));
+    first.idle();
+    assert_eq!(first.typings(), 0, "a trait that never runs compiles nothing");
+    first.first_run(&schema, 0, 0);
+    first.first_run(&schema, 0, 0);
+    first.idle();
+    assert_eq!(first.typings(), 1, "one typing for a trait body, however many first runs");
+    let files = std::fs::read_dir(&dir).expect("cache dir").count();
+    assert_eq!(files, 1);
+    let answered = orbital_core_eval::evaluator::islands::stage(5);
+    let value = std::thread::spawn(|| {
+        let expr: SExpression = serde_json::from_value(serde_json::json!(["let", [["x", 2]], ["+", "@x", 1]])).expect("expression");
+        Evaluator::new().evaluate(&expr, &BindingContextBuilder::new().build()).expect("evaluates")
+    })
+    .join()
+    .expect("thread");
+    assert_eq!(value, Value::Int(3));
+    assert!(orbital_core_eval::evaluator::islands::stage(5) > answered, "the run trait's island answered on a fresh thread");
+
+    let second = orbital_core_tier::BackgroundCompiler::new(Some(dir.clone()));
+    second.first_run(&schema, 0, 0);
+    second.idle();
+    assert_eq!(second.typings(), 0, "a second compiler on the same cache types nothing");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 use orbital_core_base::schema::{expression_fingerprint, SExpression};

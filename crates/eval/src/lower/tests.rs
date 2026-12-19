@@ -708,3 +708,153 @@ fn control_a_write_to_one_lowered_use_leaves_the_other() {
     assert_eq!(object_fields(&else_branch).get("label"), Some(&OirExpr::binding(OirBinding::parse("@entity.title").expect("binding"))));
     assert_eq!(object_fields(&then_branch).get("label"), Some(&OirExpr::string("changed")));
 }
+
+fn text(value: &str) -> SExpression {
+    SExpression::string(value.to_string())
+}
+
+fn calls_in(source: &SExpression) -> usize {
+    match source {
+        SExpression::Array(items) => {
+            let own = usize::from(recognized_call_head(source).is_some());
+            let skipped = usize::from(matches!(items.first(), Some(SExpression::String(head)) if head.as_str() == "let"));
+            own + items
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !(skipped == 1 && *index == 1))
+                .map(|(_, item)| calls_in(item))
+                .sum::<usize>()
+                + if skipped == 1 {
+                    match &items[1] {
+                        SExpression::Array(pairs) => pairs
+                            .iter()
+                            .map(|pair| match pair {
+                                SExpression::Array(kv) => kv.iter().skip(1).map(calls_in).sum::<usize>(),
+                                _ => 0,
+                            })
+                            .sum(),
+                        _ => 0,
+                    }
+                } else {
+                    0
+                }
+        }
+        SExpression::Object(fields) => fields.iter().map(|(_, value)| calls_in(value)).sum(),
+        _ => 0,
+    }
+}
+
+fn reached(source: &SExpression, lowered: &OirExpr) -> usize {
+    let own = usize::from(matches!(source, SExpression::Array(_)) && recognized_call_head(source).is_some());
+    own + paired_children(source, lowered)
+        .into_iter()
+        .map(|(child, lowered_child)| reached(child, lowered_child))
+        .sum::<usize>()
+}
+
+#[test]
+fn paired_children_reach_every_call_list() {
+    let mut record = SObject::default();
+    record.insert("a".into(), call("+", vec![SExpression::Number(1.0), SExpression::Number(2.0)]));
+    let sum = |a: SExpression| call("+", vec![a, SExpression::Number(1.0)]);
+    let cases = vec![
+        call("set", vec![text("@entity.n"), call("let", vec![SExpression::Array(vec![SExpression::Array(vec![text("x"), SExpression::Number(2.0)].into())].into()), sum(text("@x"))])]),
+        call("if", vec![call("==", vec![sum(text("@entity.n")), SExpression::Number(1.0)]), sum(text("@entity.n")), sum(text("@entity.m"))]),
+        call("and", vec![call("<", vec![sum(text("@a")), text("@b")]), call("or", vec![text("@c"), call("not", vec![sum(text("@d"))]), sum(text("@e"))]), text("@f")]),
+        call("-", vec![sum(text("@a"))]),
+        call("emit", vec![text("E"), SExpression::object(record)]),
+        call("array/length", vec![call("list", vec![SExpression::Number(1.0), sum(text("@a"))])]),
+        call("array/map", vec![call("list", vec![SExpression::Number(1.0)]), call("fn", vec![text("x"), sum(text("@x"))])]),
+        call("array/map", vec![call("list", vec![SExpression::Number(1.0)]), sum(text("@item"))]),
+        call("if", vec![SExpression::Bool(true), call("set", vec![text("@entity.n"), sum(text("@entity.n"))]), call("emit", vec![text("E"), sum(text("@entity.n"))])]),
+        call("*", vec![sum(text("@a")), sum(text("@b")), sum(text("@c"))]),
+        call("set", vec![call("path", vec![text("form"), text("@payload.f")]), sum(text("@a"))]),
+    ];
+    let sum_json = serde_json::json!(["+", "@x", 1]);
+    let effect_cases: Vec<serde_json::Value> = vec![
+        serde_json::json!(["emit", "E"]),
+        serde_json::json!(["persist", "create", "Task", { "n": sum_json }]),
+        serde_json::json!(["persist", "update", "Task", { "n": sum_json }, { "emit": { "success": "OK" } }]),
+        serde_json::json!(["persist", "batch", [["create", "Task", { "n": sum_json }]]]),
+        serde_json::json!(["fetch", "Task", { "filter": sum_json, "orderBy": sum_json, "offset": sum_json, "limit": sum_json, "nearest": { "k": sum_json } }]),
+        serde_json::json!(["fetch", "Task", { "id": sum_json }]),
+        serde_json::json!(["navigate", sum_json, { "a": sum_json }, { "crumb": sum_json, "replace": sum_json }]),
+        serde_json::json!(["navigate-back"]),
+        serde_json::json!(["call-service", "svc", "act", { "n": sum_json }, { "key": sum_json, "emit": { "success": "OK" } }]),
+        serde_json::json!(["cancel-call", sum_json]),
+        serde_json::json!(["random-bytes", sum_json, { "key": sum_json }]),
+        serde_json::json!(["os/read-file", sum_json, { "key": sum_json }]),
+        serde_json::json!(["credential-status", sum_json]),
+        serde_json::json!(["credential-forget", sum_json]),
+        serde_json::json!(["credential-connect", { "credential": sum_json }]),
+        serde_json::json!(["access-check", { "entity": sum_json }]),
+        serde_json::json!(["log", sum_json, "warn"]),
+        serde_json::json!(["llm/generate", sum_json, { "p": sum_json }]),
+        serde_json::json!(["os/watch-files", sum_json, { "o": sum_json }, { "emit": { "success": "OK" } }]),
+        serde_json::json!(["os/watch-process", sum_json, sum_json]),
+        serde_json::json!(["os/watch-port", sum_json, sum_json]),
+        serde_json::json!(["os/watch-cron", sum_json]),
+        serde_json::json!(["os/watch-signal", sum_json]),
+        serde_json::json!(["os/watch-env", sum_json]),
+        serde_json::json!(["browser/open-file-picker", { "o": sum_json }]),
+        serde_json::json!(["browser/clipboard-read"]),
+        serde_json::json!(["browser/clipboard-write", sum_json]),
+        serde_json::json!(["browser/geolocation-current", sum_json]),
+        serde_json::json!(["browser/page-facts", ["href"], { "key": sum_json }]),
+        serde_json::json!(["browser/prompt", sum_json, sum_json, { "key": sum_json }]),
+        serde_json::json!(["browser/embed", sum_json, { "key": sum_json }]),
+        serde_json::json!(["browser/tab-open", { "url": sum_json }, { "key": sum_json }]),
+        serde_json::json!(["browser/push-subscribe"]),
+        serde_json::json!(["browser/camera-capture", { "facing": sum_json }]),
+        serde_json::json!(["browser/scan-code", { "facing": sum_json, "formats": ["list", sum_json] }]),
+    ];
+    let cases = cases
+        .into_iter()
+        .chain(effect_cases.iter().map(|case| from_json_value::<SExpression>(case).expect("case parses")));
+    let mut wrong = Vec::new();
+    for case in cases {
+        match lower_sexpr(&case) {
+            Ok(lowered) if reached(&case, &lowered) == calls_in(&case) => {}
+            Ok(lowered) => wrong.push(format!("{case:?}: reached {} of {}", reached(&case, &lowered), calls_in(&case))),
+            Err(error) => wrong.push(format!("{case:?}: does not lower: {error:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn paired_children_answer_nothing_for_the_unpaired_variants() {
+    let source = call("+", vec![SExpression::Number(1.0), SExpression::Number(2.0)]);
+    let body = OirExpr::number(1.0);
+    for lowered in [
+        OirExpr::map(body.clone(), "x", body.clone()),
+        OirExpr::filter(body.clone(), "x", body.clone()),
+        OirExpr::Reduce {
+            source: orbital_core_base::value::Shared::new(body.clone()),
+            variable: "x".to_string(),
+            accumulator: "acc".to_string(),
+            initial: orbital_core_base::value::Shared::new(body.clone()),
+            body: orbital_core_base::value::Shared::new(body.clone()),
+        },
+    ] {
+        assert!(paired_children(&source, &lowered).is_empty());
+    }
+    for source in [
+        serde_json::json!(["navigate-back"]),
+        serde_json::json!(["render-ui", "main", { "type": "stack" }]),
+        serde_json::json!(["browser/clipboard-read"]),
+        serde_json::json!(["browser/push-subscribe"]),
+        serde_json::json!(["emit", "E"]),
+    ] {
+        let source: SExpression = from_json_value(&source).expect("source parses");
+        let lowered = lower_sexpr(&source).expect("lowers");
+        assert!(paired_children(&source, &lowered).is_empty(), "{source:?}");
+    }
+    for effect in [
+        OirEffect::spawn("Unit", OirExpr::number(1.0)),
+        OirEffect::despawn(OirExpr::number(1.0)),
+    ] {
+        let lowered = OirExpr::effect(effect);
+        assert!(paired_children(&call("spawn", vec![text("Unit"), text("@x")]), &lowered).is_empty());
+    }
+}

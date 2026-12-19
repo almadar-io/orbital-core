@@ -331,3 +331,45 @@ fn control_a_repaint_within_the_budget_paints() {
     assert_eq!(rerenders[0].effects.len(), 1);
     assert_ne!(painted(&kernel), before);
 }
+
+struct CountingCompiler(std::sync::atomic::AtomicUsize);
+
+impl orbital_core_eval::evaluator::islands::TraitCompiler for CountingCompiler {
+    fn first_run(&self, schema: &Arc<OrbitalSchema>, _orbital: usize, _trait_index: usize) {
+        if schema.name == "FirstStep" {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+#[test]
+fn a_trait_is_handed_to_the_island_compiler_once_on_its_first_step_and_registration_hands_it_nothing() {
+    let compiler = Arc::new(CountingCompiler(std::sync::atomic::AtomicUsize::new(0)));
+    orbital_core_eval::evaluator::islands::install_compiler(compiler.clone());
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "FirstStep",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Stepping",
+            "entity": { "name": "Beat", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{
+                "name": "Stepper",
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [["set", "@entity.n", 1]] }]
+                }
+            }]
+        }]
+    }))
+    .unwrap();
+    let kernel = RuntimeKernel::new(
+        RuntimeEnvironment::Server,
+        Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+        KernelConfig::default(),
+    );
+    kernel.register_schema(schema).unwrap();
+    assert_eq!(compiler.0.load(std::sync::atomic::Ordering::SeqCst), 0, "registration compiles nothing");
+    for _ in 0..2 {
+        kernel.program_turn().dispatch("Stepper", None, "GO", from_json_value(&json!({})).unwrap()).unwrap();
+    }
+    assert_eq!(compiler.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+}

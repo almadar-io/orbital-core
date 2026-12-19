@@ -29,7 +29,7 @@ pub fn expression_narrowings(schema: &OrbitalSchema) -> Vec<String> {
 
 fn traced(schema: &OrbitalSchema, narrowings: bool) -> BTreeMap<String, String> {
     let mut out = Out::default();
-    each_unit(schema, &mut |at, guard, effects, ctx| unit(guard, effects.iter().copied(), at, ctx, narrowings, &mut out));
+    each_unit(schema, None, &mut |at, guard, effects, ctx| unit(guard, effects.iter().copied(), at, ctx, narrowings, &mut out));
     out.types
 }
 
@@ -68,7 +68,7 @@ impl Out {
 /// Each literal `(fn …)` callback of an `array/map` or `array/pmap` call, with the type the check gives the call.
 pub(super) fn map_callbacks(schema: &OrbitalSchema) -> Vec<(Shared<Vec<SExpression>>, OirType)> {
     let mut out = Out { callbacks: Some(Vec::new()), ..Out::default() };
-    each_unit(schema, &mut |at, guard, effects, ctx| unit(guard, effects.iter().copied(), at, ctx, false, &mut out));
+    each_unit(schema, None, &mut |at, guard, effects, ctx| unit(guard, effects.iter().copied(), at, ctx, false, &mut out));
     out.callbacks.unwrap_or_default()
 }
 
@@ -76,7 +76,7 @@ pub(super) fn map_callbacks(schema: &OrbitalSchema) -> Vec<(Shared<Vec<SExpressi
 pub(super) fn map_callbacks_of_trait(schema: &OrbitalSchema, orbital_index: usize, trait_index: usize) -> Vec<(Shared<Vec<SExpression>>, OirType)> {
     let base = format!("orbitals[{orbital_index}].traits[{trait_index}].");
     let mut out = Out { callbacks: Some(Vec::new()), ..Out::default() };
-    each_unit(schema, &mut |at, guard, effects, ctx| {
+    each_unit(schema, None, &mut |at, guard, effects, ctx| {
         if at.starts_with(&base) {
             unit(guard, effects.iter().copied(), at, ctx, false, &mut out);
         }
@@ -101,8 +101,21 @@ pub fn step_units_where(
     schema: &OrbitalSchema,
     keep: &dyn Fn(&str) -> bool,
 ) -> Vec<(String, SExpression, OirExpr, StepTrace)> {
+    units_of(schema, None, keep)
+}
+
+/// [`step_units`] of the one trait at `orbital`/`trait_index`; no other trait is scoped or traced.
+pub fn step_units_of_trait(schema: &OrbitalSchema, orbital: usize, trait_index: usize) -> Vec<(String, SExpression, OirExpr, StepTrace)> {
+    units_of(schema, Some((orbital, trait_index)), &|_| true)
+}
+
+fn units_of(
+    schema: &OrbitalSchema,
+    only: Option<(usize, usize)>,
+    keep: &dyn Fn(&str) -> bool,
+) -> Vec<(String, SExpression, OirExpr, StepTrace)> {
     let mut out = Vec::new();
-    each_unit(schema, &mut |at, guard, effects, ctx| {
+    each_unit(schema, only, &mut |at, guard, effects, ctx| {
         if !keep(at) {
             return;
         }
@@ -124,7 +137,7 @@ pub fn step_units_where(
 
 type Unit<'f> = dyn FnMut(&str, Option<&SExpression>, &[&SExpression], &ExprReturnCtx<'_>) + 'f;
 
-fn each_unit(schema: &OrbitalSchema, visit: &mut Unit<'_>) {
+fn each_unit(schema: &OrbitalSchema, only: Option<(usize, usize)>, visit: &mut Unit<'_>) {
     let entity_definitions: HashMap<String, EntityDefinition> = schema
         .orbitals
         .iter()
@@ -137,6 +150,9 @@ fn each_unit(schema: &OrbitalSchema, visit: &mut Unit<'_>) {
             let TraitReference::Inline(trait_def) = trait_ref else {
                 continue;
             };
+            if only.is_some_and(|only| only != (oi, ti)) {
+                continue;
+            }
             let base = format!("orbitals[{oi}].traits[{ti}]");
             let scopes = TraitScopes::new(schema, trait_def, &entity_definitions, &guaranteed);
             for (k, transition) in trait_def.state_machine.transitions.iter().enumerate() {

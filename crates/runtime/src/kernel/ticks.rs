@@ -292,6 +292,7 @@ impl crate::kernel::Turn<'_> {
         let not_due = tick.at.as_ref().is_some_and(|at| !self.instant_reached(trait_name, tick_name, at, &ctx, stamp.now));
 
         let unit_steps = self.enter_unit_steps(trait_name, tick_name, entity_id);
+        self.trait_first_step(trait_name);
         // Guard gates the tick exactly like the JS runtime — evaluated through the one
         // canonical evaluator, never a re-implemented predicate.
         let guard_fails = |guard: &SExpression| !matches!(Evaluator::new().evaluate_guard(guard, &ctx), Ok(true));

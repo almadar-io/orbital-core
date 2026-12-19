@@ -13,6 +13,7 @@ use orbital_core_base::language::registry::{operator_by_id, operators};
 use super::operators::{get_operator, CallSite, EvalResult, OperatorKind};
 use orbital_core_base::schema::expression_fingerprint;
 use orbital_core_base::schema::sexpr::SExpression;
+use orbital_core_base::schema::OrbitalSchema;
 use orbital_core_base::value::Value;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -253,6 +254,67 @@ pub fn publish(specs: &[IslandSpec], factory: Arc<dyn IslandRunnerFactory>) -> R
     });
     PUBLISHED_GENERATION.store(generation, Ordering::Release);
     Ok(())
+}
+
+/// Adds the islands of `specs` not yet published to what the process holds, under `factory` (which must run every
+/// island published so far and these); threads rebuild their tables on their next consultation.
+pub fn publish_more(specs: &[IslandSpec], factory: Arc<dyn IslandRunnerFactory>) -> Result<(), String> {
+    let mut held = PUBLISHED.lock();
+    let mut all: Vec<IslandSpec> = held.as_ref().map(|published| published.specs.as_ref().clone()).unwrap_or_default();
+    let fresh: Vec<IslandSpec> = specs.iter().filter(|spec| all.iter().all(|kept| kept.key != spec.key)).cloned().collect();
+    if fresh.is_empty() {
+        return Ok(());
+    }
+    all.extend(fresh);
+    tabulate(&all, Vec::new(), HashMap::new())?;
+    let generation = PUBLISHED_GENERATION.load(Ordering::Acquire) + 1;
+    *held = Some(Published { generation, specs: Arc::new(all), factory });
+    PUBLISHED_GENERATION.store(generation, Ordering::Release);
+    Ok(())
+}
+
+/// Compiles the islands of one trait of a program; a host that wants islands installs one, and none is installed by
+/// default, so a run that should not compile never does.
+pub trait TraitCompiler: Send + Sync {
+    fn first_run(&self, schema: &Arc<OrbitalSchema>, orbital: usize, trait_index: usize);
+}
+
+static COMPILER: Mutex<Option<Arc<dyn TraitCompiler>>> = Mutex::new(None);
+static COMPILER_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+pub fn install_compiler(compiler: Arc<dyn TraitCompiler>) {
+    *COMPILER.lock() = Some(compiler);
+    COMPILER_INSTALLED.store(true, Ordering::Release);
+}
+
+pub fn compiler_installed() -> bool {
+    COMPILER_INSTALLED.load(Ordering::Acquire)
+}
+
+/// Hands the trait at `orbital`/`trait_index` of `schema` to the installed compiler; nothing when none is installed.
+pub fn trait_first_run(schema: &Arc<OrbitalSchema>, orbital: usize, trait_index: usize) {
+    let compiler = COMPILER.lock().clone();
+    if let Some(compiler) = compiler {
+        compiler.first_run(schema, orbital, trait_index);
+    }
+}
+
+/// One trait body's first step, noted once however many holders share the body.
+pub struct TraitFirstRun {
+    schema: Arc<OrbitalSchema>,
+    orbital: usize,
+    trait_index: usize,
+    once: std::sync::OnceLock<()>,
+}
+
+impl TraitFirstRun {
+    pub fn new(schema: Arc<OrbitalSchema>, orbital: usize, trait_index: usize) -> Arc<Self> {
+        Arc::new(Self { schema, orbital, trait_index, once: std::sync::OnceLock::new() })
+    }
+
+    pub fn fire(&self) {
+        self.once.get_or_init(|| trait_first_run(&self.schema, self.orbital, self.trait_index));
+    }
 }
 
 fn current() -> Option<Rc<Installed>> {

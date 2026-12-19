@@ -1,9 +1,12 @@
 use orbital_core_base::ir::step::island::{IslandCall, IslandSpec};
 use orbital_core_base::schema::OrbitalSchema;
-use orbital_core_eval::evaluator::islands::{answer_call, pow, publish, IslandRunner, IslandRunnerFactory};
+use orbital_core_eval::evaluator::islands::{answer_call, pow, publish_more, IslandRunner, IslandRunnerFactory, TraitCompiler};
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use wasmtime::{Caller, Engine, Global, Instance, Linker, Memory, Module, Store, TypedFunc, Val};
 
 /// A hard safety net only: a non-terminating island is bounded by its `steps_left` global; fuel guards a defect.
@@ -162,38 +165,178 @@ impl IslandRunnerFactory for Factory {
     }
 }
 
-static PUBLISHED: Mutex<Option<(Vec<IslandSpec>, Arc<Compiled>)>> = Mutex::new(None);
+static PUBLISHED: Mutex<Option<Arc<Compiled>>> = Mutex::new(None);
 
-/// Publishes the islands of `schema` to every thread of the process, those of earlier publications kept; answers how
-/// many islands are published.
-pub fn publish_program(schema: &OrbitalSchema) -> Result<usize, String> {
-    let specs = orbital_core_codegen::policy::islands_of(schema);
+/// Publishes `specs` to every thread of the process, the islands published before kept; answers how many islands are
+/// compiled in all.
+fn publish_new(specs: &[IslandSpec]) -> Result<usize, String> {
     let mut held = PUBLISHED.lock().map_err(|e| e.to_string())?;
-    let (mut all, mut compiled) = match held.as_ref() {
-        Some((all, old)) => (
-            all.clone(),
-            Compiled {
-                engine: old.engine.clone(),
-                islands: old.islands.clone(),
-            },
-        ),
-        None => (
-            Vec::new(),
-            Compiled {
-                engine: engine()?,
-                islands: HashMap::new(),
-            },
-        ),
+    let mut compiled = match held.as_ref() {
+        Some(old) => Compiled {
+            engine: old.engine.clone(),
+            islands: old.islands.clone(),
+        },
+        None => Compiled {
+            engine: engine()?,
+            islands: HashMap::new(),
+        },
     };
-    let fresh: Vec<IslandSpec> = specs
-        .into_iter()
-        .filter(|spec| all.iter().all(|kept| kept.key != spec.key))
-        .collect();
-    compile(&mut compiled, &fresh)?;
-    all.extend(fresh);
+    compile(&mut compiled, specs)?;
+    let count = compiled.islands.len();
     let compiled = Arc::new(compiled);
-    publish(&all, Arc::new(Factory(compiled.clone())))?;
-    let count = all.len();
-    *held = Some((all, compiled));
+    publish_more(specs, Arc::new(Factory(compiled.clone())))?;
+    *held = Some(compiled);
     Ok(count)
+}
+
+/// Publishes the islands of the whole of `schema`, those of earlier publications kept; answers how many islands are
+/// published.
+pub fn publish_program(schema: &OrbitalSchema) -> Result<usize, String> {
+    publish_new(&orbital_core_codegen::policy::islands_of(schema))
+}
+
+struct Job {
+    schema: Arc<OrbitalSchema>,
+    orbital: usize,
+    trait_index: usize,
+}
+
+struct Shared {
+    cache: Option<PathBuf>,
+    open: Mutex<usize>,
+    drained: Condvar,
+    seen: Mutex<HashSet<String>>,
+    typings: AtomicUsize,
+}
+
+/// Compiles the islands of each trait that runs, off the thread that runs it: one worker, one job per trait body, the
+/// typed islands of a body kept in `cache` so the same program installs them without typing again.
+pub struct BackgroundCompiler {
+    jobs: Mutex<Sender<Job>>,
+    shared: Arc<Shared>,
+}
+
+impl BackgroundCompiler {
+    pub fn new(cache: Option<PathBuf>) -> Self {
+        let (jobs, queue) = channel::<Job>();
+        let shared = Arc::new(Shared {
+            cache,
+            open: Mutex::new(0),
+            drained: Condvar::new(),
+            seen: Mutex::new(HashSet::new()),
+            typings: AtomicUsize::new(0),
+        });
+        let worker = shared.clone();
+        std::thread::spawn(move || {
+            for job in queue {
+                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.run(&job)));
+                if ran.is_err() {
+                    tracing::error!(target: "orbital_core_tier", program = %job.schema.name, "islands of a trait not compiled: the compiler panicked");
+                }
+                let mut open = worker.open.lock().unwrap_or_else(|e| e.into_inner());
+                *open -= 1;
+                worker.drained.notify_all();
+            }
+        });
+        Self { jobs: Mutex::new(jobs), shared }
+    }
+
+    /// Blocks until every job handed so far is done.
+    pub fn idle(&self) {
+        let mut open = self.shared.open.lock().unwrap_or_else(|e| e.into_inner());
+        while *open > 0 {
+            open = self.shared.drained.wait(open).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// How many traits this compiler typed (a cache hit types none).
+    pub fn typings(&self) -> usize {
+        self.shared.typings.load(Ordering::Relaxed)
+    }
+}
+
+impl TraitCompiler for BackgroundCompiler {
+    fn first_run(&self, schema: &Arc<OrbitalSchema>, orbital: usize, trait_index: usize) {
+        *self.shared.open.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        let job = Job { schema: schema.clone(), orbital, trait_index };
+        if self.jobs.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_err() {
+            *self.shared.open.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        }
+    }
+}
+
+fn operator_table_identity() -> Option<&'static str> {
+    static IDENTITY: OnceLock<Option<String>> = OnceLock::new();
+    IDENTITY
+        .get_or_init(|| {
+            let table = orbital_core_base::language::registry::try_operators_json().ok()?;
+            Some(orbital_core_base::codec::hex(&orbital_core_base::codec::sha256(table.as_bytes())))
+        })
+        .as_deref()
+}
+
+impl Shared {
+    /// What the islands of the trait follow from: the trait, what its typing reads of the program (entities, named
+    /// types, expectations), the codegen version and the operator table.
+    fn key_of(&self, job: &Job) -> Result<String, String> {
+        let schema = &job.schema;
+        let orbital = schema.orbitals.get(job.orbital).ok_or("no such orbital")?;
+        let held = orbital.traits.get(job.trait_index).ok_or("no such trait")?;
+        let table = operator_table_identity().ok_or("no operator table installed")?;
+        let program: Vec<_> = schema
+            .orbitals
+            .iter()
+            .map(|o| (&o.entity, &o.auxiliary_entities, &o.types, &o.expects))
+            .collect();
+        let bytes = serde_json::to_vec(&(held, program, &schema.types, orbital_core_codegen::VERSION, table))
+            .map_err(|e| e.to_string())?;
+        Ok(orbital_core_base::codec::hex(&orbital_core_base::codec::sha256(&bytes)))
+    }
+
+    fn run(&self, job: &Job) {
+        let key = match self.key_of(job) {
+            Ok(key) => key,
+            Err(error) => {
+                tracing::warn!(target: "orbital_core_tier", program = %job.schema.name, %error, "islands of a trait not compiled");
+                return;
+            }
+        };
+        if !self.seen.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()) {
+            return;
+        }
+        let path = self.cache.as_ref().map(|dir| dir.join(format!("{key}.islands")));
+        let cached = path
+            .as_ref()
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice::<Vec<IslandSpec>>(&bytes).ok());
+        let specs = match cached {
+            Some(specs) => specs,
+            None => {
+                self.typings.fetch_add(1, Ordering::Relaxed);
+                let units = orbital_core_eval::type_scope::expr_types::step_units_of_trait(&job.schema, job.orbital, job.trait_index);
+                let specs = orbital_core_codegen::policy::islands_of_units(&job.schema, &units);
+                if let Some(path) = &path {
+                    if let Err(error) = store(path, &specs) {
+                        tracing::warn!(target: "orbital_core_tier", %error, "islands not cached");
+                    }
+                }
+                specs
+            }
+        };
+        if specs.is_empty() {
+            return;
+        }
+        match publish_new(&specs) {
+            Ok(count) => tracing::debug!(target: "orbital_core_tier", program = %job.schema.name, islands = count, "published islands"),
+            Err(error) => tracing::error!(target: "orbital_core_tier", program = %job.schema.name, %error, "islands not published"),
+        }
+    }
+}
+
+fn store(path: &std::path::Path, specs: &[IslandSpec]) -> Result<(), String> {
+    let dir = path.parent().ok_or("no cache directory")?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let temp = path.with_extension(format!("islands.{}.tmp", std::process::id()));
+    std::fs::write(&temp, serde_json::to_vec(specs).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    std::fs::rename(&temp, path).map_err(|e| e.to_string())
 }

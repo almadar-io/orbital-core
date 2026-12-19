@@ -949,7 +949,10 @@ impl ExprLowerer {
 mod data_effects;
 mod io_effects;
 mod options;
+mod pairs;
 mod ui_effects;
+
+pub use pairs::paired_children;
 
 #[cfg(test)]
 mod tests;

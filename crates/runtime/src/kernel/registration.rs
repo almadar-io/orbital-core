@@ -156,9 +156,38 @@ impl RuntimeKernel {
                 self.bind_program_rows(schema);
             }
         }
+        if orbital_core_eval::evaluator::islands::compiler_installed() {
+            let mut runs: HashMap<*const TraitDefinition, Arc<orbital_core_eval::evaluator::islands::TraitFirstRun>> = HashMap::new();
+            let mut held = self.first_runs.lock();
+            for name in &landed.schemas {
+                if let Some(schema) = registered.schemas.get(name) {
+                    Self::mark_trait_first_runs(schema, &mut runs, &mut held);
+                }
+            }
+            self.first_runs_left.store(held.len(), std::sync::atomic::Ordering::Relaxed);
+        }
         self.records.mark_all_frames();
         self.lazy_landed(landed.lazy);
         Ok(())
+    }
+
+    /// Notes each inline trait of the schema to be handed to the island compiler on its first step; a body shared by
+    /// several holders is one run, keyed by its allocation.
+    fn mark_trait_first_runs(
+        schema: &Arc<OrbitalSchema>,
+        runs: &mut HashMap<*const TraitDefinition, Arc<orbital_core_eval::evaluator::islands::TraitFirstRun>>,
+        held: &mut HashMap<String, Arc<orbital_core_eval::evaluator::islands::TraitFirstRun>>,
+    ) {
+        use orbital_core_eval::evaluator::islands::TraitFirstRun;
+        for (oi, orbital) in schema.orbitals.iter().enumerate() {
+            for (ti, trait_ref) in orbital.traits.iter().enumerate() {
+                let TraitReference::Inline(trait_def) = trait_ref else { continue };
+                let run = runs
+                    .entry(Arc::as_ptr(trait_def))
+                    .or_insert_with(|| TraitFirstRun::new(Arc::clone(schema), oi, ti));
+                held.insert(trait_def.name.to_string(), Arc::clone(run));
+            }
+        }
     }
 
     /// Marks each numeric-callback list of the schema's inline traits to be typed with its trait on first use; a trait

@@ -22,7 +22,6 @@ fn a_repeat_visit_of_a_seen_frame_allocates_nothing() {
     let seen = visits.seen(&again);
     let fresh = visits.record(again);
     let allocs = alloc_meter::thread_counts().since(before).allocs;
-    alloc_meter::set_metering(false);
     assert!(seen && !fresh);
     assert_eq!(allocs, 0, "a repeat step allocated {allocs} times");
 }

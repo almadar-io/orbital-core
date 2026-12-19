@@ -7,6 +7,9 @@
 
 pub mod policy;
 
+/// The version of this crate: an island written by another version is not trusted.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 use std::collections::HashMap;
 
 use orbital_core_base::ir::layout::PathStep;
