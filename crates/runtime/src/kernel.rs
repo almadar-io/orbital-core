@@ -777,6 +777,7 @@ impl RuntimeKernel {
             kernel.owners = owners::OwnerPool::new(own.clone());
             kernel
         });
+        kernel.introspect.set_owner(Arc::downgrade(&kernel));
         kernel.serve_here();
         kernel
     }
@@ -1113,10 +1114,6 @@ impl RuntimeKernel {
 
     /// Answer the `os/` asks this kernel makes with no journal in flight (a client role's) through `direct`
     /// ([`super::resumable::DirectOs`]); `None` leaves them unanswered.
-    /// Share this kernel with its own step reader, so a `.lolo` kernel running in it can step it (`kernel/step "self"`).
-    pub fn attach_self(self: &Arc<Self>) {
-        self.introspect.set_owner(Arc::downgrade(self));
-    }
 
     /// The traits a client kernel mounts when it loads its program (`dispatchKernel.mount`).
     pub fn dispatch_kernel_mounts(&self) -> Vec<String> {

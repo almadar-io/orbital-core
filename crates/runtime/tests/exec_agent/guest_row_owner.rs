@@ -69,7 +69,6 @@ fn host() -> Arc<RuntimeKernel> {
     .unwrap();
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
     kernel.register_schema(schema).expect("the program registers");
-    kernel.attach_self();
     kernel.serve_here();
     kernel
 }

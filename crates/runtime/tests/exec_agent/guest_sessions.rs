@@ -3700,7 +3700,6 @@ mod kernel_step {
         }
         let grants = json!({ "sched": [{ "target": "introspect", "kinds": ["read"] }] });
         let kernel = opener_configured(serde_json::Value::Array(transitions), grants, KernelConfig::default());
-        kernel.attach_self();
         let program: Value = from_json_value(&json!({ "program": owners_guest() })).unwrap();
         kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
         kernel

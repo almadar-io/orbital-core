@@ -237,7 +237,6 @@ impl EmbeddedKernel {
             Arc::clone(&entities) as Arc<dyn EntitySource>,
             config,
         );
-        kernel.attach_self();
         if let Some(lazy) = lazy {
             kernel.set_lazy_source(lazy);
         }

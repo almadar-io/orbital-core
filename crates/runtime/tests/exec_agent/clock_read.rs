@@ -48,7 +48,6 @@ fn clock_kernel(grants: Json) -> (Arc<RuntimeKernel>, Arc<AtomicU64>) {
     let config = KernelConfig { clock: Some(Arc::new(move || seen.load(Ordering::SeqCst) as f64)), ..KernelConfig::default() };
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, config);
     kernel.register_schema(clock_program(grants)).expect("the program registers");
-    kernel.attach_self();
     kernel.serve_here();
     (kernel, now)
 }
@@ -234,7 +233,6 @@ mod guest_armed {
         let config = KernelConfig { clock: Some(Arc::new(move || seen.load(Ordering::SeqCst) as f64)), ..KernelConfig::default() };
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, config);
         kernel.register_schema(program).expect("the opener registers");
-        kernel.attach_self();
         kernel.serve_here();
         let open: Value = from_json_value(&json!({ "program": guest_program() })).unwrap();
         kernel.program_turn().dispatch("Opener", None, "GO", open).expect("the guest opens");

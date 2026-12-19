@@ -125,7 +125,6 @@ fn proc_program(grants: Json) -> OrbitalSchema {
 fn proc_kernel(grants: Json) -> Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
     kernel.register_schema(proc_program(grants)).expect("the program registers");
-    kernel.attach_self();
     kernel.serve_here();
     kernel
 }
@@ -454,7 +453,6 @@ fn monitored() -> Arc<RuntimeKernel> {
 fn monitored_of(program: OrbitalSchema) -> Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
     kernel.register_schema(program).expect("the program registers");
-    kernel.attach_self();
     kernel.serve_here();
     submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }, { "create": { "kind": "row", "key": "Watch#w1" } }]));
     kernel.program_turn().dispatch("Watch", Some("w1"), "MON", Value::Null).expect("the watcher monitors the line");
@@ -486,7 +484,6 @@ fn proc_down_a_monitored_rows_failed_turn_is_heard_as_crashed_with_its_error() {
 fn control_proc_down_an_unmonitored_crash_tells_no_listener_and_a_live_row_is_not_down() {
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
     kernel.register_schema(monitor_program()).expect("the program registers");
-    kernel.attach_self();
     kernel.serve_here();
     submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }, { "create": { "kind": "row", "key": "Watch#w1" } }]));
     submit(&kernel, json!([{ "post": { "id": "Line#r9", "message": { "event": "BOOM", "payload": {} } } }]));
@@ -566,7 +563,6 @@ fn unkeyed_probe_program() -> OrbitalSchema {
 fn unkeyed_probe_kernel() -> Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
     kernel.register_schema(unkeyed_probe_program()).expect("the program registers");
-    kernel.attach_self();
     kernel.serve_here();
     submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }]));
     kernel
