@@ -3333,6 +3333,33 @@ mod kernel_step {
         stepping_reading("kernel/index", indexed_guest(), step_grant(), requests, KernelConfig::default())
     }
 
+    /// The pages `kernel/index` `mounts` marks `initial`, for an `indexed_guest` whose orbital B declares `pages`.
+    fn initial_pages(pages: serde_json::Value) -> Vec<String> {
+        let mut guest = indexed_guest();
+        guest["orbitals"][1]["pages"] = pages;
+        let got = step(&stepping_reading("kernel/index", guest, step_grant(), &[json!({ "want": ["mounts"] })], KernelConfig::default()), 0);
+        got["mounts"].as_array().unwrap_or_else(|| panic!("mounts: {got}")).iter().filter(|m| m["initial"] == json!(true)).map(|m| m["page"].as_str().unwrap_or_default().to_string()).collect()
+    }
+
+    #[test]
+    fn index_mounts_marks_the_declared_initial_route_page() {
+        let pages = json!([
+            { "name": "First", "path": "/a", "traits": [{ "ref": "T3" }] },
+            { "name": "Start", "path": "/b", "isInitial": true, "traits": [{ "ref": "T3" }] }
+        ]);
+        assert_eq!(initial_pages(pages), vec!["Start".to_string()]);
+    }
+
+    #[test]
+    fn control_index_mounts_marks_the_first_route_page_when_none_is_declared_initial() {
+        let pages = json!([
+            { "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "T3" }] },
+            { "name": "First", "path": "/a", "traits": [{ "ref": "T3" }] },
+            { "name": "Second", "path": "/b", "traits": [{ "ref": "T3" }] }
+        ]);
+        assert_eq!(initial_pages(pages), vec!["First".to_string()]);
+    }
+
     #[test]
     fn index_answers_orbitals_initial_and_shares_of_a_two_orbital_program() {
         let got = step(&indexed(&[json!({})]), 0);
@@ -3411,8 +3438,8 @@ mod kernel_step {
         assert_eq!(
             got["mounts"],
             json!([
-                { "orbital": "A", "page": "Home", "path": "/", "protocol": "", "listed": ["T1"], "embedded": ["T2"] },
-                { "orbital": "B", "page": "Boot", "path": "", "protocol": "boot", "listed": ["T3"], "embedded": [] }
+                { "orbital": "A", "page": "Home", "path": "/", "protocol": "", "listed": ["T1"], "embedded": ["T2"], "initial": true },
+                { "orbital": "B", "page": "Boot", "path": "", "protocol": "boot", "listed": ["T3"], "embedded": [], "initial": false }
             ]),
             "{got}"
         );

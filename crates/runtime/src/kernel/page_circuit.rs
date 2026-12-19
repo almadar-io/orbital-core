@@ -101,6 +101,12 @@ impl RuntimeKernel {
         self.route_pages().into_iter().map(|p| p.path).collect()
     }
 
+    /// The orbital and name of the page a mount that names no page and no route opens: the `[initial]` route page, else the first.
+    pub(super) fn initial_route_page(&self) -> Option<(String, String)> {
+        let pages = self.route_pages();
+        orbital_core_base::ir::types::initial_of(&pages, |p| p.is_initial).map(|p| (p.orbital.clone(), p.name.clone()))
+    }
+
     fn route_pages(&self) -> Vec<RoutePage> {
         let mut pages = Vec::new();
         self.each_inline_page_of(|orbital, page| {

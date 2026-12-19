@@ -152,6 +152,7 @@ impl RuntimeKernel {
         let program = self.program();
         let mut seen: HashSet<&str> = HashSet::new();
         let mut mounts: Vec<Value> = Vec::new();
+        let initial = self.initial_route_page();
         for schema in program.schemas.values() {
             for orbital in &schema.orbitals {
                 if !seen.insert(orbital.name.as_str()) {
@@ -171,6 +172,7 @@ impl RuntimeKernel {
                         ("protocol", Value::string(page.protocol.as_ref().map_or("", |protocol| protocol.as_ref()))),
                         ("listed", texts(listed)),
                         ("embedded", texts(embedded)),
+                        ("initial", Value::Bool(initial.as_ref().is_some_and(|(o, p)| *o == orbital.name && *p == page.name))),
                     ]));
                 }
             }
