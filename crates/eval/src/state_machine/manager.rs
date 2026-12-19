@@ -222,7 +222,6 @@ mod tests {
                         ]),
                         ensures: None,
                         await_render: None,
-                        hot: false,
                     },
                     TransitionDefinition {
                         from: StringOrArray::Single("registering".to_string()),
@@ -238,7 +237,6 @@ mod tests {
                         ]),
                         ensures: None,
                         await_render: None,
-                        hot: false,
                     },
                     TransitionDefinition {
                         from: StringOrArray::Single("registering".to_string()),
@@ -249,7 +247,6 @@ mod tests {
                         effects: None,
                         ensures: None,
                         await_render: None,
-                        hot: false,
                     },
                     TransitionDefinition {
                         from: StringOrArray::Single("browsing".to_string()),
@@ -262,7 +259,6 @@ mod tests {
                         ]),
                         ensures: None,
                         await_render: None,
-                        hot: false,
                     },
                     TransitionDefinition {
                         from: StringOrArray::Single("viewing".to_string()),
@@ -275,7 +271,6 @@ mod tests {
                         ]),
                         ensures: None,
                         await_render: None,
-                        hot: false,
                     },
                     TransitionDefinition {
                         from: StringOrArray::Single("editing".to_string()),
@@ -290,7 +285,6 @@ mod tests {
                         ]),
                         ensures: None,
                         await_render: None,
-                        hot: false,
                     },
                     TransitionDefinition {
                         from: StringOrArray::Single("editing".to_string()),
@@ -301,7 +295,6 @@ mod tests {
                         effects: None,
                         ensures: None,
                         await_render: None,
-                        hot: false,
                     },
                     TransitionDefinition {
                         from: StringOrArray::Single("viewing".to_string()),
@@ -312,7 +305,6 @@ mod tests {
                         effects: None,
                         ensures: None,
                         await_render: None,
-                        hot: false,
                     },
                 ],
             }.into(),
@@ -435,7 +427,6 @@ mod tests {
                     .unwrap()]),
                     ensures: None,
                     await_render: None,
-                    hot: false,
                 }],
             }.into(),
             ticks: None,

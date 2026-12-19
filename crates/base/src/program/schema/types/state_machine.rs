@@ -272,10 +272,6 @@ pub struct TransitionDefinition {
     /// orbital-compiler from the resolved schema; never authored.
     #[serde(rename = "awaitRender", default, skip_serializing_if = "Option::is_none")]
     pub await_render: Option<Vec<crate::ir::types::AwaitRender>>,
-
-    /// `[hot]`: the author requires every loop under this transition to compile to an island (P-039).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub hot: bool,
 }
 
 /// String or array of strings (for `from` field)
@@ -367,10 +363,6 @@ pub struct TickDefinition {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub while_visible: bool,
-
-    /// `[hot]`: the author requires every loop under this tick to compile to an island (P-039).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub hot: bool,
 
     /// Runs only once its row has been in its current state this many milliseconds (a state's `for Ns`, EXEC-TICK-8).
     #[serde(rename = "afterEntryMs", default, skip_serializing_if = "Option::is_none")]

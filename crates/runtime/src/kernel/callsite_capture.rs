@@ -153,7 +153,7 @@ impl Typed<'_, '_, '_> {
         }
         self.untyped(events);
         for transition in transitions {
-            let TransitionDefinition { from, to, event, event_id, guard, effects, ensures, await_render, hot: _ } = transition;
+            let TransitionDefinition { from, to, event, event_id, guard, effects, ensures, await_render } = transition;
             self.untyped(from);
             self.text(to);
             self.text(event);
