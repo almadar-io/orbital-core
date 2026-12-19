@@ -789,7 +789,10 @@ impl crate::kernel::Turn<'_> {
         let builder = builder.step_role(StepRole {
             program_step: self.program_step(),
             run: self.run_identity().map(|run| run as Arc<dyn StepRun>),
-            ledger: self.step_handle().map(|step| Arc::new(step) as Arc<dyn orbital_core_eval::evaluator::context::StepLedgerRef>),
+            ledger: self
+                .step_handle()
+                .map(|step| Arc::new(step) as Arc<dyn orbital_core_eval::evaluator::context::StepLedgerRef>)
+                .or_else(|| self.kernel().io.run_ledger(&self.scratch())),
             ..StepRole::default()
         });
         let locale = self.effective_locale();

@@ -2608,6 +2608,42 @@ mod kernel_step {
         assert!(!text.contains("EXEC-STORE-4"), "{got}");
     }
 
+    /// The stepped guest whose `Note` declares `mode` (default "instant") and whose Src `TWIN` upserts a Note with `written` fields, then fetches Notes (limit and filter) emitting LOADED, all in one transition.
+    fn twin_guest(written: serde_json::Value) -> serde_json::Value {
+        let mut guest = stepped_guest();
+        guest["orbitals"][0]["auxiliaryEntities"][0]["fields"].as_array_mut().unwrap().push(json!({ "name": "mode", "type": "string", "default": "instant" }));
+        let src = &mut guest["orbitals"][0]["traits"][0]["stateMachine"];
+        src["events"].as_array_mut().unwrap().push(json!({ "key": "TWIN", "name": "TWIN" }));
+        src["transitions"].as_array_mut().unwrap().push(json!({ "from": "idle", "to": "idle", "event": "TWIN", "effects": [
+            ["persist", "batch", [["upsert", "Note", written]], { "emit": { "success": "SAVED", "failure": "UNSAVED" } }],
+            ["fetch", "Note", { "limit": 200, "filter": ["=", ["object/get", "@entity", "text"], "hi"], "emit": { "success": "LOADED", "failure": "UNLOADED" } }]
+        ] }));
+        guest
+    }
+
+    /// `(native, stepped)`: what a native `program/dispatch` of TWIN into a host-less guest emitted, and what `kernel/step` of it emitted, each on its own fresh guest.
+    fn twin_emits(written: serde_json::Value) -> (String, String) {
+        let native = dispatching(twin_guest(written.clone()), &["TWIN"]);
+        let native = run(&native, "D_TWIN")["got"].to_string();
+        let stepped = step(&stepping_over(twin_guest(written), step_grant(), &[request("TWIN", json!({}))]), 0)["emits"].to_string();
+        (native, stepped)
+    }
+
+    #[test]
+    fn kernel_step_reads_a_row_it_just_upserted_with_its_declared_defaults_as_dispatch_does() {
+        let (native, stepped) = twin_emits(json!({ "id": "n1", "text": "hi" }));
+        assert!(native.contains("\"LOADED\"") && native.contains("\"mode\":\"instant\""), "native dispatch fills the default: {native}");
+        assert!(stepped.contains("\"LOADED\"") && stepped.contains("\"mode\":\"instant\""), "kernel/step answers the same row: {stepped}");
+    }
+
+    #[test]
+    fn control_kernel_step_keeps_an_upserted_rows_set_field_over_its_default() {
+        let (native, stepped) = twin_emits(json!({ "id": "n1", "text": "hi", "mode": "digest" }));
+        for (path, got) in [("native", &native), ("step", &stepped)] {
+            assert!(got.contains("\"mode\":\"digest\"") && !got.contains("\"instant\""), "{path} keeps the stored value: {got}");
+        }
+    }
+
     #[test]
     fn control_kernel_step_still_answers_an_ask_on_a_plain_in_memory_entity() {
         let ask = json!({ "trait": "Src", "from": "idle", "event": "ASK", "payload": {}, "entity": {} });

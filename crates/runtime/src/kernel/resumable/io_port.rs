@@ -102,6 +102,21 @@ pub(crate) struct KernelRowChecks {
     pub(crate) contained: bool,
 }
 
+/// The ledger of a context that steps outside any journal: it names the run whose answerer its row asks reach.
+pub(crate) struct RunLedger(pub(crate) Arc<crate::kernel::run_scratch::RunScratch>);
+
+impl std::fmt::Debug for RunLedger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RunLedger")
+    }
+}
+
+impl StepLedgerRef for RunLedger {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 /// An answerer installed on a port: a step gives it the asks no journal entry answers, at the ask point, and journals
 /// its answers. It is removed, and the one it replaced restored, when dropped.
 pub struct AnswerNow<'a> {
@@ -224,6 +239,11 @@ impl IoPort {
     /// [`Self::view`] for a turn: the asks made outside a step, and the answerer, are the scratch of the run `run`.
     pub(crate) fn view_in(&self, step: Option<StepHandle>, run: Arc<crate::kernel::run_scratch::RunScratch>) -> IoPort {
         IoPort { shared: Arc::clone(&self.shared), step, run: Some(run) }
+    }
+
+    /// The run a step-less context names as its ledger ([`RunLedger`]): the handlers ask through this port's view of it.
+    pub(crate) fn run_ledger_of(step: &dyn StepLedgerRef) -> Option<Arc<crate::kernel::run_scratch::RunScratch>> {
+        step.as_any().downcast_ref::<RunLedger>().map(|ledger| Arc::clone(&ledger.0))
     }
 
     /// The step this view asks for.
@@ -764,6 +784,12 @@ impl IoPort {
 
     pub(crate) fn set_rows_in_kernel(&self, in_kernel: bool) {
         self.rows_in_kernel.store(in_kernel, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The ledger a step-less context of the run `run` names, when a host-less guest's own answerer stands on that run
+    /// (`kernel/step`): its row reads then reach that answerer, as a native dispatch's parked asks do.
+    pub(crate) fn run_ledger(&self, run: &Arc<crate::kernel::run_scratch::RunScratch>) -> Option<Arc<dyn StepLedgerRef>> {
+        self.view_in(None, Arc::clone(run)).contained().then(|| Arc::new(RunLedger(Arc::clone(run))) as Arc<dyn StepLedgerRef>)
     }
 
     fn now_installed(&self) -> bool {

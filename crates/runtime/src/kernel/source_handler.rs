@@ -31,7 +31,10 @@ impl EntitySourceHandler {
 
     /// This handler asking the host for the step `step` names; `None` when `step` is not a step of this kernel.
     pub(super) fn stepped(&self, step: &dyn orbital_core_eval::evaluator::context::StepLedgerRef) -> Option<Arc<Self>> {
-        let io = Arc::new(self.io.view(Some(IoPort::step_of(step)?)));
+        let io = Arc::new(match IoPort::run_ledger_of(step) {
+            Some(run) => self.io.view_in(None, run),
+            None => self.io.view(Some(IoPort::step_of(step)?)),
+        });
         Some(Arc::new(Self { source: io.clone(), io, ..self.clone() }))
     }
 

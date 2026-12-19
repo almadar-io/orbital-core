@@ -188,7 +188,7 @@ impl EntitySource for IoPort {
     }
 
     fn query_page(&self, entity_type: &str, query: &RowQuery) -> QueryAnswer<RowPage> {
-        if !self.in_step() {
+        if self.at_hand() {
             if self.store_bound(entity_type) {
                 return QueryAnswer::Failed(self.store_off_path(entity_type));
             }
