@@ -771,6 +771,44 @@ impl KernelSubmitDropSnapshot {
     }
 }
 
+/// The `mount` command of `kernel/submit`'s list (operand 2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct KernelSubmitMount {
+    pub route: String,
+    pub session: Option<String>,
+}
+
+impl KernelSubmitMount {
+    pub const OPERATOR: &'static str = "kernel/submit";
+    pub const FIELDS: &'static [&'static str] = &["route", "session"];
+
+    pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
+        let empty = ValueMap::default();
+        let fields = match value {
+            None | Some(Value::Null) => &empty,
+            Some(value) => value.as_object().ok_or(OptionError::NotRecord { operator: Self::OPERATOR, param: "mount" })?,
+        };
+        if let Some(key) = fields.keys().find(|key| !Self::FIELDS.contains(&key.as_str())) {
+            return Err(OptionError::Unknown { operator: Self::OPERATOR, field: key.as_str().to_string() });
+        }
+        let route = match fields.get("route") {
+            None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "route", expected: "text" }),
+            Some(v) => v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "route", expected: "text" })?,
+        };
+        let session = match fields.get("session") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "session", expected: "text" })?),
+        };
+        Ok(Self { route, session })
+    }
+
+    /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
+    pub fn field_names(&self) -> &'static [&'static str] {
+        let Self { route: _, session: _ } = self;
+        Self::FIELDS
+    }
+}
+
 /// The `create` command of `proc/submit`'s list (operand 1).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProcSubmitCreate {
