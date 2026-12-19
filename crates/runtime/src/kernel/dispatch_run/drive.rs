@@ -512,10 +512,7 @@ impl crate::kernel::Turn<'_> {
                     },
                 };
                 let answered = StoreAsk { key: call.key().to_string(), ..ask.clone() };
-                let answer = match reply {
-                    Ok(outcomes) => self.store_reply(&answered, &outcomes),
-                    Err(ended) => self.store_ended(&answered, ended.to_string()),
-                };
+                let answer = self.store_answered(&answered, reply);
                 if let Some(origin) = seed {
                     self.seed_landed(&ask, &answer, &origin);
                     continue;
@@ -1021,6 +1018,42 @@ impl crate::kernel::Turn<'_> {
                 "store driver {} sent no reply for ask {}",
                 ask.driver, ask.key
             )),
+        }
+    }
+
+    /// The answer to `ask` from its driver's landed `reply`: the keyed reply, or the failure of a driver that ended first.
+    pub(crate) fn store_answered(&self, ask: &StoreAsk, reply: Result<DispatchOutcomes, impl std::fmt::Display>) -> IoAnswer {
+        match reply {
+            Ok(outcomes) => self.store_reply(ask, &outcomes),
+            Err(ended) => self.store_ended(ask, ended.to_string()),
+        }
+    }
+
+    /// `ask` answered in place for a step that holds no frame mailbox (`kernel/step` on a host-less guest): its driver's
+    /// one run is driven to its reply here, as the drive loop drives a leg [`Self::store_leg`] ran in place.
+    pub(in crate::kernel) fn answer_store_ask_here(&self, ask: &StoreAsk) -> IoAnswer {
+        let call = self.store_calls.call_for(ask);
+        let answered = StoreAsk { key: call.key().to_string(), ..ask.clone() };
+        let driver = match self.store_driver_run(&answered) {
+            Ok(driver) => driver,
+            Err(message) => {
+                self.store_calls.land(call.key(), &DispatchOutcomes::default());
+                return RuntimeKernel::store_failed(&answered, message);
+            }
+        };
+        match self.drive_resumable(driver) {
+            Ok(Progress::Done(outcomes)) => {
+                self.store_calls.land(call.key(), &outcomes);
+                self.store_answered(&answered, Ok::<_, String>(outcomes))
+            }
+            Ok(Progress::Await { .. }) => {
+                self.store_calls.land(call.key(), &DispatchOutcomes::default());
+                self.store_ended(&answered, "the store driver parked on a host ask inside a step".to_string())
+            }
+            Err(error) => {
+                self.store_calls.land(call.key(), &DispatchOutcomes::default());
+                self.store_ended(&answered, error.to_string())
+            }
         }
     }
 

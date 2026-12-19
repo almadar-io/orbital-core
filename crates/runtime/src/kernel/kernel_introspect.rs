@@ -1441,12 +1441,95 @@ impl crate::kernel::Turn<'_> {
                 let _host_answers = self.answer_now_in(self.scratch(), Arc::new(|_: &crate::resumable::IoRequest| None));
                 hosted_step_of(host.step(input.trait_name, stepped_row, event, input.payload, tick, input.leg, input.held, hosted_frame), input.trait_name)
             }
-            (None, Some(tick)) => self.process_tick_in_dispatch(input.trait_name, row, row, tick),
-            (None, None) => self.process_event_in_dispatch(input.trait_name, entity_id, event, Arc::new(input.payload), delivery_view.as_ref(), false),
+            (None, tick) => {
+                let payload = Arc::new(input.payload);
+                self.replay_hostless(input.trait_name, entity_id, commit, || match tick {
+                    Some(tick) => self.process_tick_in_dispatch(input.trait_name, row, row, tick),
+                    None => self.process_event_in_dispatch(input.trait_name, entity_id, event, Arc::clone(&payload), delivery_view.as_ref(), false),
+                })
+            }
         };
         drop(_kernel_answers);
         *self.scratch().guards_only.write() = false;
         self.finish_isolated(tail, ran, restore)
+    }
+
+    /// The step of a guest with no host, run as a resumable step: a row ask bound to a store driver parks, the guest's own
+    /// driver answers it in place ([`RuntimeKernel::answer_store_ask_here`]), and the step replays from its frame with the
+    /// answer journaled (EXEC-STORE-4). A dry step (`commit` false) leaves the driver's traits as it found them.
+    fn replay_hostless(
+        &self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        commit: bool,
+        mut run: impl FnMut() -> Result<ProcessEventResult, Fault>,
+    ) -> Result<ProcessEventResult, Fault> {
+        let base = self.snapshot_trait(trait_name, entity_id);
+        let mut journal = Vec::new();
+        let mut reads = Default::default();
+        let mut held: Vec<StepRestore> = Vec::new();
+        let ran = loop {
+            let asker = crate::resumable::Asker::new(self.asking_session()).in_context(self.thread_context());
+            let (result, mut end) = self.kernel().io.run_step_as(journal, reads, asker, |io| {
+                let _step = self.enter_in_step(io.step_handle().cloned());
+                run()
+            });
+            let leftover = self.scratch().suspended_commit.write().take();
+            let suspended = !end.pending.is_empty() || !end.store_asks.is_empty();
+            if let (Some(unreached), false) = (&leftover, suspended) {
+                self.return_unmoved(unreached);
+            }
+            if let Some(diverged) = end.diverged.take() {
+                break Err(Fault::Kernel(KernelError::Internal(diverged.to_string())));
+            }
+            if !suspended {
+                break result;
+            }
+            if result.is_ok() {
+                break Err(Fault::Kernel(KernelError::Internal("a step committed while it awaited an ask".to_string())));
+            }
+            journal = std::mem::take(&mut end.journal);
+            reads = end.reads;
+            let several = end.store_asks.len() > 1;
+            for ask in end.store_asks {
+                if !commit {
+                    held.extend(self.hold_driver_traits(&ask.driver));
+                }
+                let answer = self.answer_store_ask_here(&ask);
+                journal.push(crate::resumable::Exchange::new(ask.request, answer).answered_ahead(several));
+            }
+            for request in end.pending {
+                let answer = self.kernel().answer_hostless(&request);
+                journal.push(crate::resumable::Exchange::new(request, answer));
+            }
+            self.restore_trait(trait_name, entity_id, base.clone());
+        };
+        for restore in held.into_iter().rev() {
+            self.restore_isolated_step(restore);
+        }
+        ran
+    }
+
+    /// The traits of the store driver orbital `driver` as they stand, to be put back when a dry step ends.
+    fn hold_driver_traits(&self, driver: &str) -> Vec<StepRestore> {
+        let names: Vec<String> = {
+            let program = self.program();
+            program
+                .trait_homes
+                .iter()
+                .filter(|(_, (schema, at))| program.schemas.get(schema).and_then(|s| s.orbitals.get(*at)).is_some_and(|o| o.name == driver))
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        names
+            .into_iter()
+            .map(|trait_name| {
+                let held = self.snapshot_trait(&trait_name, None);
+                let unmounted = held.state.is_empty();
+                let held = if unmounted { TraitSnapshot { state: self.get_initial_state(&trait_name).unwrap_or_default(), entity: held.entity } } else { held };
+                StepRestore { trait_name, row: None, held, unmounted }
+            })
+            .collect()
     }
 
     /// A step's answer, built from its run once it has landed: framed, settled, its emits, repaints and paints.

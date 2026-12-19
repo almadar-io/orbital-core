@@ -2600,7 +2600,6 @@ mod kernel_step {
     }
 
     #[test]
-    #[ignore = "G-ORBITAL-CORE-410: kernel/step does not yet route a driver-bound ask to the guest's driver trait"]
     fn kernel_step_routes_a_driver_bound_ask_to_its_driver_as_dispatch_does() {
         let ask = json!({ "trait": "Src", "from": "idle", "event": "ASK", "payload": {}, "entity": {} });
         let got = step(&stepping_over(driven_guest("Bound"), step_grant(), &[ask]), 0).to_string();
@@ -2609,6 +2608,16 @@ mod kernel_step {
         assert!(native.contains(failure), "control: native routes it to the driver: {native}");
         assert!(got.contains(failure), "kernel/step routes it the same way: {got}");
         assert!(!got.contains("no port host is configured for this kernel"), "{got}");
+    }
+
+    #[test]
+    fn control_kernel_step_without_commit_still_leaves_the_guest_unchanged_after_a_driver_ask() {
+        let ask = json!({ "trait": "Src", "from": "idle", "event": "ASK", "payload": {}, "entity": {} });
+        let kernel = stepping_over(driven_guest("Bound"), step_grant(), &[ask]);
+        let before = guest_states(&kernel);
+        let got = step(&kernel, 0).to_string();
+        assert!(got.contains("os/open: no os host configured"), "the ask reached its driver: {got}");
+        assert_eq!(guest_states(&kernel), before, "a dry step leaves every trait of the guest, its driver's too, as it was");
     }
 
     #[test]
