@@ -828,6 +828,7 @@ impl std::fmt::Display for OirBinding {
 }
 
 /// Binding root type
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum OirBindingRoot {

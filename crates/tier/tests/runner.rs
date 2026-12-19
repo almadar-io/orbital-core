@@ -63,11 +63,14 @@ fn background_compiler_publishes_a_run_trait_once_caches_it_and_skips_the_rest()
 
     let first = orbital_core_tier::BackgroundCompiler::new(Some(dir.clone()));
     first.idle();
+    assert!(first.compiled_of(&schema, 0, 0).is_empty(), "nothing is compiled before the trait runs");
     assert_eq!(first.typings(), 0, "a trait that never runs compiles nothing");
     first.first_run(&schema, 0, 0);
     first.first_run(&schema, 0, 0);
     first.idle();
     assert_eq!(first.typings(), 1, "one typing for a trait body, however many first runs");
+    assert!(!first.compiled_of(&schema, 0, 0).is_empty(), "the compiled islands of the trait are answered");
+    assert!(first.compiled_of(&schema, 0, 1).is_empty(), "a trait that never ran has none");
     let files = std::fs::read_dir(&dir).expect("cache dir").count();
     assert_eq!(files, 1);
     let answered = orbital_core_eval::evaluator::islands::stage(5);
@@ -84,6 +87,7 @@ fn background_compiler_publishes_a_run_trait_once_caches_it_and_skips_the_rest()
     second.first_run(&schema, 0, 0);
     second.idle();
     assert_eq!(second.typings(), 0, "a second compiler on the same cache types nothing");
+    assert!(!second.compiled_of(&schema, 0, 0).is_empty(), "a cache hit answers its islands too");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -156,5 +160,18 @@ fn published_islands_reach_fresh_threads_and_own_installs_win() {
     .expect("thread");
     assert_eq!(own.load(Ordering::Relaxed), 1);
     assert_eq!(published.load(Ordering::Relaxed), 1);
+
+    let kept = own.clone();
+    std::thread::spawn(move || {
+        let mut more = spec();
+        more.key = "more".into();
+        orbital_core_eval::evaluator::islands::install_more(&[more.clone()]).expect("no own install: nothing happens");
+        install(&[spec()], Box::new(Counting(kept))).expect("install");
+        orbital_core_eval::evaluator::islands::install_more(&[more]).expect("adds to the own install");
+        evaluate();
+    })
+    .join()
+    .expect("thread");
+    assert_eq!(own.load(Ordering::Relaxed), 2, "the own install keeps its runner after an addition");
 }
 

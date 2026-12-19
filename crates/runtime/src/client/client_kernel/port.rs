@@ -44,7 +44,13 @@ pub enum LegAnswer {
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum LazyAnswer {
     /// The file's text: a resolved program.
-    Read { text: String },
+    Read {
+        text: String,
+        /// The compiled islands of the traits the program carries, installed additively.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[cfg_attr(all(test, feature = "ts-export"), ts(optional, as = "Option<Vec<orbital_core_base::ir::step::island::IslandSpec>>"))]
+        islands: Vec<orbital_core_base::ir::step::island::IslandSpec>,
+    },
     /// The file could not be read.
     Unreadable { message: String },
 }
@@ -857,9 +863,10 @@ impl ClientPort {
         let pending = self.kernel.embedded.kernel().lazy_orbital_pending(&orbital);
         let loaded = match answer {
             _ if !pending => Ok(()),
-            LazyAnswer::Read { text } => orbital_core_base::schema::parse_schema(&text)
+            LazyAnswer::Read { text, islands } => orbital_core_base::schema::parse_schema(&text)
                 .map_err(|e| e.to_string())
-                .and_then(|schema| self.kernel.embedded.load_lazy_orbital(&orbital, schema)),
+                .and_then(|schema| self.kernel.embedded.load_lazy_orbital(&orbital, schema))
+                .and_then(|()| orbital_core_eval::evaluator::islands::install_more(&islands)),
             LazyAnswer::Unreadable { message } => Err(message),
         };
         let Some(open) = open else {

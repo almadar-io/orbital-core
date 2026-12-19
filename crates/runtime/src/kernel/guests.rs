@@ -478,6 +478,36 @@ fn client_program_of(program: &OrbitalSchema) -> Value {
     )
 }
 
+/// The compiled islands of the traits of `schema` the client program `client` carries (matched by trait name), each
+/// island once; `Value::Null` when none is compiled yet.
+pub(super) fn client_islands(schema: &OrbitalSchema, client: &Value) -> Value {
+    let carried: std::collections::HashSet<&str> = client
+        .get("orbitals")
+        .and_then(Value::as_boxed_list)
+        .into_iter()
+        .flatten()
+        .flat_map(|orbital| orbital.get("traits").and_then(Value::as_boxed_list).unwrap_or_default())
+        .filter_map(|t| t.get("name").and_then(Value::as_str))
+        .collect();
+    let mut islands: Vec<orbital_core_base::ir::step::island::IslandSpec> = Vec::new();
+    for (orbital, held) in schema.orbitals.iter().enumerate() {
+        for (index, reference) in held.traits.iter().enumerate() {
+            if !reference.trait_name().is_some_and(|name| carried.contains(name)) {
+                continue;
+            }
+            for spec in orbital_core_eval::evaluator::islands::compiled_islands_of(schema, orbital, index) {
+                if islands.iter().all(|kept| kept.key != spec.key) {
+                    islands.push(spec);
+                }
+            }
+        }
+    }
+    match islands.is_empty() {
+        true => Value::Null,
+        false => orbital_core_base::value_serialize::to_canonical_value(&islands).unwrap_or(Value::Null),
+    }
+}
+
 /// `client` with the orbitals of the resolved client-kernel `program` added (EXEC-ENDPOINT-3a): each keeps its program's
 /// app-level grants as its own, its protocol pages stay behind (the browser mounts its traits from `dispatchKernel`), and
 /// its named types join `client`'s. A trait or type name `client` already holds otherwise is refused.
@@ -2417,6 +2447,7 @@ impl crate::kernel::Turn<'_> {
                     Some(client)
                 }
             };
+            let client_islands = client.as_ref().map(|client| client_islands(&schema, client));
             if has_lazy {
                 guest.set_lazy_source(Arc::new(GuestLazySource(Arc::clone(&lazy))));
             }
@@ -2534,6 +2565,9 @@ impl crate::kernel::Turn<'_> {
                     .map_err(|e| failure(format!("program/open: the client program: {e}")))?;
                 let digest = orbital_core_base::program_ref::ProgramDigest::of(&document).map_err(|e| failure(format!("program/open: {e}")))?;
                 fields.insert("clientDigest".into(), Value::string(digest.to_hex()));
+                if let Some(islands) = client_islands.filter(|islands| !matches!(islands, Value::Null)) {
+                    fields.insert("islands".into(), islands);
+                }
                 fields.insert("client".into(), client);
             }
             if let (true, Value::Object(fields)) = (split, &mut answer) {
@@ -2784,12 +2818,16 @@ impl crate::kernel::Turn<'_> {
                 error: format!("program/lazy: {}", refused.message),
                 errors: refused.errors,
             })?;
-        Ok(Value::object(
-            orbital_core_base::value::ValueMap::from_iter([
-                ("file".into(), Value::String(file.as_str().into())),
-                ("program".into(), client_program_of(&child)),
-            ]),
-        ))
+        let program = client_program_of(&child);
+        let islands = client_islands(&child, &program);
+        let mut answer = orbital_core_base::value::ValueMap::from_iter([
+            ("file".into(), Value::String(file.as_str().into())),
+            ("program".into(), program),
+        ]);
+        if !matches!(islands, Value::Null) {
+            answer.insert("islands".into(), islands);
+        }
+        Ok(Value::object(answer))
     }
 
     /// `program/navigate { guest, route, rows?, remount?, crumb? }` (`crumb`: the navigate's crumb, delivered in `$MOUNT`): load the lazy page `route` names, seed its `rows`, mount the

@@ -27,6 +27,9 @@ pub trait IslandRunner {
     /// answers its memory up to the top of its heap and the steps it used, or `None` when it trapped (running out of
     /// steps included).
     fn run(&self, key: &str, input: &[u8], steps_left: u64) -> Option<(Vec<u8>, u64)>;
+
+    /// Told the specs `install_more` added, so a runner that holds its own modules can take them in; native runners built from a full `Compiled` need nothing.
+    fn learn(&self, _specs: &[IslandSpec]) {}
 }
 
 struct Entry {
@@ -241,6 +244,32 @@ pub fn install(specs: &[IslandSpec], runner: Box<dyn IslandRunner>) -> Result<()
     Ok(())
 }
 
+/// Adds `specs` to this thread's own install, its runner kept; nothing changes when the thread has no own install.
+pub fn install_more(specs: &[IslandSpec]) -> Result<(), String> {
+    let had = ISLANDS.with(|cell| cell.borrow_mut().take());
+    let Some(installed) = had else { return Ok(()) };
+    if !matches!(installed.origin, Origin::Own) {
+        ISLANDS.with(|cell| *cell.borrow_mut() = Some(installed));
+        return Ok(());
+    }
+    INSTALLED.fetch_sub(1, Ordering::Relaxed);
+    let installed = Rc::try_unwrap(installed).map_err(|_| "the islands are in use".to_string())?;
+    let known: Vec<String> = installed.entries.iter().map(|entry| entry.key.clone()).collect();
+    let (entries, heads) = tabulate(specs, installed.entries, installed.heads)?;
+    let added: Vec<IslandSpec> = specs.iter().filter(|spec| !known.contains(&spec.key)).cloned().collect();
+    installed.runner.learn(&added);
+    let installed = Rc::new(Installed {
+        entries,
+        heads,
+        runner: installed.runner,
+        origin: Origin::Own,
+        table: TABLES.fetch_add(1, Ordering::Relaxed) + 1,
+    });
+    ISLANDS.with(|cell| *cell.borrow_mut() = Some(installed));
+    INSTALLED.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
 /// Publishes `specs` (every island, the union of what was published before) to the whole process: each thread without
 /// its own install builds its table from them, with a runner of `factory`, on its next consultation.
 pub fn publish(specs: &[IslandSpec], factory: Arc<dyn IslandRunnerFactory>) -> Result<(), String> {
@@ -277,6 +306,9 @@ pub fn publish_more(specs: &[IslandSpec], factory: Arc<dyn IslandRunnerFactory>)
 /// default, so a run that should not compile never does.
 pub trait TraitCompiler: Send + Sync {
     fn first_run(&self, schema: &Arc<OrbitalSchema>, orbital: usize, trait_index: usize);
+
+    /// The islands of the trait compiled so far: none while it is not compiled; never compiles, never waits.
+    fn compiled_of(&self, schema: &OrbitalSchema, orbital: usize, trait_index: usize) -> Vec<IslandSpec>;
 }
 
 static COMPILER: Mutex<Option<Arc<dyn TraitCompiler>>> = Mutex::new(None);
@@ -289,6 +321,12 @@ pub fn install_compiler(compiler: Arc<dyn TraitCompiler>) {
 
 pub fn compiler_installed() -> bool {
     COMPILER_INSTALLED.load(Ordering::Acquire)
+}
+
+/// The islands compiled so far for the trait at `orbital`/`trait_index` of `schema`; none when no compiler is installed.
+pub fn compiled_islands_of(schema: &OrbitalSchema, orbital: usize, trait_index: usize) -> Vec<IslandSpec> {
+    let compiler = COMPILER.lock().clone();
+    compiler.map(|compiler| compiler.compiled_of(schema, orbital, trait_index)).unwrap_or_default()
 }
 
 /// Hands the trait at `orbital`/`trait_index` of `schema` to the installed compiler; nothing when none is installed.

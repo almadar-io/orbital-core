@@ -206,6 +206,7 @@ struct Shared {
     open: Mutex<usize>,
     drained: Condvar,
     seen: Mutex<HashSet<String>>,
+    compiled: Mutex<HashMap<String, Arc<Vec<IslandSpec>>>>,
     typings: AtomicUsize,
 }
 
@@ -224,6 +225,7 @@ impl BackgroundCompiler {
             open: Mutex::new(0),
             drained: Condvar::new(),
             seen: Mutex::new(HashSet::new()),
+            compiled: Mutex::new(HashMap::new()),
             typings: AtomicUsize::new(0),
         });
         let worker = shared.clone();
@@ -256,6 +258,12 @@ impl BackgroundCompiler {
 }
 
 impl TraitCompiler for BackgroundCompiler {
+    fn compiled_of(&self, schema: &OrbitalSchema, orbital: usize, trait_index: usize) -> Vec<IslandSpec> {
+        let Ok(key) = self.shared.key_in(schema, orbital, trait_index) else { return Vec::new() };
+        let held = self.shared.compiled.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+        held.map(|specs| specs.as_ref().clone()).unwrap_or_default()
+    }
+
     fn first_run(&self, schema: &Arc<OrbitalSchema>, orbital: usize, trait_index: usize) {
         *self.shared.open.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         let job = Job { schema: schema.clone(), orbital, trait_index };
@@ -279,9 +287,12 @@ impl Shared {
     /// What the islands of the trait follow from: the trait, what its typing reads of the program (entities, named
     /// types, expectations), the codegen version and the operator table.
     fn key_of(&self, job: &Job) -> Result<String, String> {
-        let schema = &job.schema;
-        let orbital = schema.orbitals.get(job.orbital).ok_or("no such orbital")?;
-        let held = orbital.traits.get(job.trait_index).ok_or("no such trait")?;
+        self.key_in(&job.schema, job.orbital, job.trait_index)
+    }
+
+    fn key_in(&self, schema: &OrbitalSchema, orbital: usize, trait_index: usize) -> Result<String, String> {
+        let orbital = schema.orbitals.get(orbital).ok_or("no such orbital")?;
+        let held = orbital.traits.get(trait_index).ok_or("no such trait")?;
         let table = operator_table_identity().ok_or("no operator table installed")?;
         let program: Vec<_> = schema
             .orbitals
@@ -323,6 +334,7 @@ impl Shared {
                 specs
             }
         };
+        self.compiled.lock().unwrap_or_else(|e| e.into_inner()).insert(key, Arc::new(specs.clone()));
         if specs.is_empty() {
             return;
         }

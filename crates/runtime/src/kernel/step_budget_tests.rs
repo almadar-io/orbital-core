@@ -332,6 +332,8 @@ fn control_a_repaint_within_the_budget_paints() {
     assert_ne!(painted(&kernel), before);
 }
 
+static COMPILER_SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct CountingCompiler(std::sync::atomic::AtomicUsize);
 
 impl orbital_core_eval::evaluator::islands::TraitCompiler for CountingCompiler {
@@ -340,10 +342,18 @@ impl orbital_core_eval::evaluator::islands::TraitCompiler for CountingCompiler {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
+
+    fn compiled_of(&self, schema: &OrbitalSchema, _orbital: usize, _trait_index: usize) -> Vec<orbital_core_base::ir::step::island::IslandSpec> {
+        match schema.name.as_str() {
+            "IslandsServed" => vec![served_spec()],
+            _ => Vec::new(),
+        }
+    }
 }
 
 #[test]
 fn a_trait_is_handed_to_the_island_compiler_once_on_its_first_step_and_registration_hands_it_nothing() {
+    let _slot = COMPILER_SLOT.lock().unwrap_or_else(|e| e.into_inner());
     let compiler = Arc::new(CountingCompiler(std::sync::atomic::AtomicUsize::new(0)));
     orbital_core_eval::evaluator::islands::install_compiler(compiler.clone());
     let schema: OrbitalSchema = from_json_value(&json!({
@@ -372,4 +382,37 @@ fn a_trait_is_handed_to_the_island_compiler_once_on_its_first_step_and_registrat
         kernel.program_turn().dispatch("Stepper", None, "GO", from_json_value(&json!({})).unwrap()).unwrap();
     }
     assert_eq!(compiler.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+fn served_spec() -> orbital_core_base::ir::step::island::IslandSpec {
+    orbital_core_base::ir::step::island::IslandSpec {
+        key: "served".into(),
+        head: "+".into(),
+        arity: 3,
+        inputs: Vec::new(),
+        output: orbital_core_base::ir::step::island::Machine::Float,
+        wasm: vec![0, 97, 115, 109],
+        calls: Vec::new(),
+    }
+}
+
+#[test]
+fn a_client_program_is_served_the_compiled_islands_of_its_traits_once_and_none_when_nothing_is_compiled() {
+    let _slot = COMPILER_SLOT.lock().unwrap_or_else(|e| e.into_inner());
+    orbital_core_eval::evaluator::islands::install_compiler(Arc::new(CountingCompiler(std::sync::atomic::AtomicUsize::new(0))));
+    let trait_of = |name: &str| json!({ "name": name, "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } });
+    let program = |name: &str| -> OrbitalSchema {
+        from_json_value(&json!({
+            "name": name,
+            "typeContractVersion": 1,
+            "orbitals": [{ "name": "Page", "entity": { "name": "Beat", "fields": [{ "name": "id", "type": "string" }] }, "traits": [trait_of("Stepper"), trait_of("Other")] }]
+        }))
+        .unwrap()
+    };
+    let client: Value = from_json_value(&json!({ "orbitals": [{ "traits": [{ "name": "Stepper" }, { "name": "Other" }] }] })).unwrap();
+    let served = super::guests::client_islands(&program("IslandsServed"), &client);
+    let listed = served.as_boxed_list().expect("a list of islands");
+    assert_eq!(listed.len(), 1, "one island, however many carried traits hold it");
+    assert_eq!(listed[0].get("key").and_then(Value::as_str), Some("served"));
+    assert_eq!(super::guests::client_islands(&program("Uncompiled"), &client), Value::Null);
 }

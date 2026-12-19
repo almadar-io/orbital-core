@@ -14,6 +14,7 @@ pub const ANSWER: u32 = 8;
 pub const INPUTS: u32 = 16;
 
 /// A value an island reads from outside its expression: a binding root along its path, in its slot's shape.
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IslandInput {
     pub root: crate::ir::expr::OirBindingRoot,
@@ -24,6 +25,7 @@ pub struct IslandInput {
 /// One compiled island as a program carries it beside its `.orb`: the fingerprint of the expression it answers
 /// (`expression_fingerprint`) with that expression's operator and length, what it reads, how its answer is held and
 /// its WebAssembly module.
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IslandSpec {
     pub key: String,
@@ -32,6 +34,7 @@ pub struct IslandSpec {
     pub inputs: Vec<IslandInput>,
     pub output: Machine,
     #[serde(with = "wasm_text")]
+    #[cfg_attr(feature = "ts-export", ts(type = "string"))]
     pub wasm: Vec<u8>,
     /// The operators the island calls through `kernel.call`, by the index it passes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -40,6 +43,7 @@ pub struct IslandSpec {
 
 /// One operator call an island makes through `kernel.call`: the operator and how its arguments and answer are laid
 /// out, fixed at compile time (a generic operator's type variables bound by the call's arguments).
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IslandCall {
     pub op_id: u32,
@@ -63,6 +67,7 @@ mod wasm_text {
 
 /// How an island holds a value. Every scalar takes 8 bytes; a list is its address and length; an optional is a
 /// presence word before its value.
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "machine", rename_all = "kebab-case")]
 pub enum Machine {

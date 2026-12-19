@@ -3542,7 +3542,7 @@ fn a_ported_navigate_to_a_lazy_page_asks_the_host_to_read_it_then_opens_it() {
     let (ask, file) = ask.unwrap_or_else(|| panic!("the port asks for the lazy file: {outs:?} pending {:?}", port.kernel().embedded.kernel().lazy_pending()));
     assert_eq!(file, "lazy/Late.orb");
     assert!(pages_opened(&outs).is_empty(), "nothing opens before the program is read: {outs:?}");
-    port.post(ClientIn::LazyRead { ask, answer: LazyAnswer::Read { text: late_program_text() } });
+    port.post(ClientIn::LazyRead { ask, answer: LazyAnswer::Read { text: late_program_text(), islands: Vec::new() } });
     port.run(0);
     let outs = taken(&port);
     assert_eq!(pages_opened(&outs), [(Some("LatePage".to_string()), HistoryStep::Replace, Value::object(ValueMap::default()))], "{outs:?}");
@@ -3845,7 +3845,7 @@ fn a_ported_prefetch_reads_a_lazy_page_once_and_the_navigation_reads_nothing_and
     let asks: Vec<u64> = outs.iter().filter_map(|out| if let ClientOut::ReadLazy { ask, .. } = out { Some(*ask) } else { None }).collect();
     assert_eq!(asks.len(), 1, "{outs:?}");
     assert!(pages_opened(&outs).is_empty(), "a prefetch opens nothing: {outs:?}");
-    port.post(ClientIn::LazyRead { ask: asks[0], answer: LazyAnswer::Read { text: late_program_text() } });
+    port.post(ClientIn::LazyRead { ask: asks[0], answer: LazyAnswer::Read { text: late_program_text(), islands: Vec::new() } });
     port.run(0);
     taken(&port);
     port.post(navigate("/late"));

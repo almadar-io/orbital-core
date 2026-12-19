@@ -125,6 +125,7 @@ impl Repr {
 }
 
 /// One step of a binding path, resolved against a layout.
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "step", rename_all = "kebab-case")]
 pub enum PathStep {
