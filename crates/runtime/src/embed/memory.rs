@@ -179,23 +179,23 @@ mod tests {
         assert_eq!(decoded(store.list("Note")), json!([]));
         assert_eq!(
             decoded(store.create("Note", r#"{"body":"first"}"#)),
-            json!({"id":"Note-1","body":"first"})
+            json!({"id":"notes-1","body":"first"})
         );
         assert_eq!(
-            decoded(store.update("SharedNote", "Note-1", r#"{"title":"kept","id":"wrong"}"#))
+            decoded(store.update("SharedNote", "notes-1", r#"{"title":"kept","id":"wrong"}"#))
                 ["kind"],
             "updated"
         );
         assert_eq!(
-            decoded(store.get_by_id("Note", "Note-1")),
-            json!({"id":"Note-1","body":"first","title":"kept"})
+            decoded(store.get_by_id("Note", "notes-1")),
+            json!({"id":"notes-1","body":"first","title":"kept"})
         );
         assert_eq!(
             decoded(store.snapshot())["notes"].as_array().unwrap().len(),
             1
         );
-        store.delete("SharedNote", "Note-1").unwrap();
-        assert_eq!(decoded(store.get_by_id("Note", "Note-1")), Json::Null);
+        store.delete("SharedNote", "notes-1").unwrap();
+        assert_eq!(decoded(store.get_by_id("Note", "notes-1")), Json::Null);
         store.delete("Note", "absent").unwrap();
     }
 
@@ -269,7 +269,7 @@ mod tests {
         store.create("Note", "{}").unwrap();
         store.clear();
         assert_eq!(decoded(store.snapshot()), json!({}));
-        assert_eq!(decoded(store.create("Note", "{}"))["id"], "Note-2");
+        assert_eq!(decoded(store.create("Note", "{}"))["id"], "notes-2");
         assert_eq!(
             decoded(store.snapshot())["notes"].as_array().unwrap().len(),
             1
