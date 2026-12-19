@@ -2611,6 +2611,30 @@ mod kernel_step {
     }
 
     #[test]
+    fn kernel_step_answers_a_driver_s_own_host_ask_as_dispatch_does() {
+        let ask = json!({ "trait": "Src", "from": "idle", "event": "ASK", "payload": {}, "entity": {} });
+        let got = step(&stepping_over(host_asking_guest(), step_grant(), &[ask]), 0).to_string();
+        let native = run(&dispatching(host_asking_guest(), &["ASK"]), "D_ASK")["got"].to_string();
+        for (path, text) in [("native", &native), ("step", &got)] {
+            assert!(text.contains("the driver asked its host"), "{path}: the driver's os ask is answered and it replies: {text}");
+            assert!(!text.contains("parked on a host ask"), "{path}: {text}");
+        }
+    }
+
+    /// `driven_guest("Bound")` whose driver reads a file from its host before it replies.
+    fn host_asking_guest() -> serde_json::Value {
+        let mut guest = driven_guest("Bound");
+        let driver = guest["orbitals"].as_array_mut().unwrap().last_mut().unwrap();
+        for transition in driver["traits"][0]["stateMachine"]["transitions"].as_array_mut().unwrap() {
+            transition["effects"] = json!([
+                ["os/read-file", "/data/rows.json", { "emit": { "success": "READ_OK", "failure": "READ_BAD" } }],
+                ["emit", "STORE_FAILED", { "key": "@payload.key", "message": "the driver asked its host" }]
+            ]);
+        }
+        guest
+    }
+
+    #[test]
     fn control_kernel_step_without_commit_still_leaves_the_guest_unchanged_after_a_driver_ask() {
         let ask = json!({ "trait": "Src", "from": "idle", "event": "ASK", "payload": {}, "entity": {} });
         let kernel = stepping_over(driven_guest("Bound"), step_grant(), &[ask]);

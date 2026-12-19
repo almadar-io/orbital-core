@@ -1041,14 +1041,15 @@ impl crate::kernel::Turn<'_> {
                 return RuntimeKernel::store_failed(&answered, message);
             }
         };
-        match self.drive_resumable(driver) {
-            Ok(Progress::Done(outcomes)) => {
+        let kernel = self.kernel();
+        let driven = self.drive_resumable(driver).and_then(|progress| match progress {
+            Progress::Done(outcomes) => Ok(outcomes),
+            parked => crate::resumable::drive_concurrent(kernel, parked, &|request| kernel.answer_hostless(request)),
+        });
+        match driven {
+            Ok(outcomes) => {
                 self.store_calls.land(call.key(), &outcomes);
                 self.store_answered(&answered, Ok::<_, String>(outcomes))
-            }
-            Ok(Progress::Await { .. }) => {
-                self.store_calls.land(call.key(), &DispatchOutcomes::default());
-                self.store_ended(&answered, "the store driver parked on a host ask inside a step".to_string())
             }
             Err(error) => {
                 self.store_calls.land(call.key(), &DispatchOutcomes::default());
