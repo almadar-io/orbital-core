@@ -75,6 +75,7 @@ pin-zerovec-0-11 = { package = "zerovec", version = "0.11.8", optional = true, d
 # END kernel feature pins
 
 [dev-dependencies]
+orbital-core-runtime = { path = "crates/runtime", default-features = false, features = ["std", "test-support"] }
 tempfile = "3.10"
 pretty_assertions = "1.4"
 tokio = { version = "1.0", features = ["full", "rt", "macros"] }
