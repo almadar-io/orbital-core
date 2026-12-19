@@ -8,7 +8,7 @@ use super::context::BindingContext;
 use orbital_core_base::ir::expr::OirBinding;
 use orbital_core_base::ir::layout::PathStep;
 use orbital_core_base::error::{EvalError, OrbitalError};
-use orbital_core_base::ir::step::island::{call_machines, decode, encode, encode_at, IslandSpec, Machine, ANSWER, INPUTS};
+use orbital_core_base::ir::step::island::{decode, encode, encode_at, IslandCall, IslandSpec, Machine, ANSWER, INPUTS};
 use orbital_core_base::language::registry::{operator_by_id, operators};
 use super::operators::{get_operator, CallSite, EvalResult, OperatorKind};
 use orbital_core_base::schema::expression_fingerprint;
@@ -107,20 +107,20 @@ pub fn call_operator(op_id: u32, args: Vec<Value>) -> Option<Result<Value, Orbit
     Some(answer)
 }
 
-/// The host side of `kernel.call` (EXEC-EVAL-14): decodes the arguments from `memory` at `args_ptr`, applies, takes
+/// The host side of `kernel.call` (EXEC-EVAL-14) for the island's `call` entry: decodes the arguments from `memory` at
+/// `args_ptr`, applies, takes
 /// room through the island's `alloc` and answers that address with the result's bytes to copy there.
-pub fn answer_call(memory: &[u8], op_id: u32, args_ptr: u32, alloc: &mut dyn FnMut(u32) -> Option<u32>) -> Option<(u32, Vec<u8>)> {
-    let machines = call_machines(kind_of(op_id)?.1)?;
+pub fn answer_call(memory: &[u8], call: &IslandCall, args_ptr: u32, alloc: &mut dyn FnMut(u32) -> Option<u32>) -> Option<(u32, Vec<u8>)> {
     let mut at = args_ptr;
-    let mut args = Vec::with_capacity(machines.args.len());
-    for machine in &machines.args {
+    let mut args = Vec::with_capacity(call.args.len());
+    for machine in &call.args {
         args.push(decode(memory, at, machine)?);
         at += machine.size();
     }
-    let value = call_operator(op_id, args)?.ok()?;
-    let size = encode_at(0, &value, &machines.result)?.len();
+    let value = call_operator(call.op_id, args)?.ok()?;
+    let size = encode_at(0, &value, &call.result)?.len();
     let origin = alloc(u32::try_from(size).ok()?)?;
-    Some((origin, encode_at(origin, &value, &machines.result)?))
+    Some((origin, encode_at(origin, &value, &call.result)?))
 }
 
 fn reached(stage: usize) {

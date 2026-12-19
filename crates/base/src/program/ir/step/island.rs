@@ -33,6 +33,18 @@ pub struct IslandSpec {
     pub output: Machine,
     #[serde(with = "wasm_text")]
     pub wasm: Vec<u8>,
+    /// The operators the island calls through `kernel.call`, by the index it passes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<IslandCall>,
+}
+
+/// One operator call an island makes through `kernel.call`: the operator and how its arguments and answer are laid
+/// out, fixed at compile time (a generic operator's type variables bound by the call's arguments).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IslandCall {
+    pub op_id: u32,
+    pub args: Vec<Machine>,
+    pub result: Machine,
 }
 
 mod wasm_text {
@@ -219,7 +231,9 @@ pub struct CallMachines {
     pub result: Machine,
 }
 
-fn machine_of(ty: &OperatorTypeRef) -> Option<Machine> {
+type Bindings = Vec<(String, Machine)>;
+
+fn machine_of(ty: &OperatorTypeRef, bound: &Bindings) -> Option<Machine> {
     match ty {
         OperatorTypeRef::Primitive(name) => match name.as_str() {
             "number" | "int" => Some(Machine::Num),
@@ -227,22 +241,59 @@ fn machine_of(ty: &OperatorTypeRef) -> Option<Machine> {
             "string" => Some(Machine::Text),
             _ => None,
         },
+        OperatorTypeRef::Tagged(OperatorTypeRefKind::Var { name, .. }) => bound
+            .iter()
+            .find(|(var, _)| var == name)
+            .map(|(_, machine)| machine.clone()),
         OperatorTypeRef::Tagged(OperatorTypeRefKind::Array { of }) => Some(Machine::List {
-            of: Box::new(machine_of(of)?),
+            of: Box::new(machine_of(of, bound)?),
         }),
-        OperatorTypeRef::Tagged(OperatorTypeRefKind::Union { of }) => {
-            let [one, other] = of.as_slice() else {
-                return None;
-            };
-            let (null, kept) = if is_null(one) { (one, other) } else { (other, one) };
-            if !is_null(null) || is_null(kept) {
-                return None;
-            }
-            Some(Machine::Optional {
-                inner: Box::new(machine_of(kept)?),
-            })
-        }
+        OperatorTypeRef::Tagged(OperatorTypeRefKind::Union { of }) => Some(Machine::Optional {
+            inner: Box::new(machine_of(optional_kept(of)?, bound)?),
+        }),
         _ => None,
+    }
+}
+
+fn optional_kept(of: &[OperatorTypeRef]) -> Option<&OperatorTypeRef> {
+    let [one, other] = of else {
+        return None;
+    };
+    let (null, kept) = if is_null(one) { (one, other) } else { (other, one) };
+    (is_null(null) && !is_null(kept)).then_some(kept)
+}
+
+fn bind(ty: &OperatorTypeRef, arg: &Machine, bound: &mut Bindings) -> bool {
+    match ty {
+        OperatorTypeRef::Tagged(OperatorTypeRefKind::Var { name, bound: limit, .. }) => {
+            if let Some(limit) = limit {
+                let fits = match limit.as_ref() {
+                    OperatorTypeRef::Tagged(OperatorTypeRefKind::Record) => {
+                        matches!(arg, Machine::Record { .. })
+                    }
+                    other => bind(other, arg, &mut Bindings::new()),
+                };
+                if !fits {
+                    return false;
+                }
+            }
+            match bound.iter().find(|(var, _)| var == name) {
+                Some((_, held)) => held == arg,
+                None => {
+                    bound.push((name.clone(), arg.clone()));
+                    true
+                }
+            }
+        }
+        OperatorTypeRef::Tagged(OperatorTypeRefKind::Array { of }) => match arg {
+            Machine::List { of: item } => bind(of, item, bound),
+            _ => false,
+        },
+        OperatorTypeRef::Tagged(OperatorTypeRefKind::Union { of }) => match (optional_kept(of), arg) {
+            (Some(kept), Machine::Optional { inner }) => bind(kept, inner, bound),
+            _ => false,
+        },
+        _ => machine_of(ty, bound).as_ref() == Some(arg),
     }
 }
 
@@ -257,6 +308,16 @@ fn is_null(ty: &OperatorTypeRef) -> bool {
 /// The machines of a pure, fixed-arity operator whose every type has one layout. A call is made with exactly the
 /// required parameters (`minArity`); a trailing optional parameter is left out. Anything else answers `None`.
 pub fn call_machines(operator: &str) -> Option<CallMachines> {
+    machines(operator, None)
+}
+
+/// The layouts of a call of `operator` with arguments laid out as `args`: the declared signature with each type
+/// variable bound by the argument it appears in (the first binding wins; a later conflicting one refuses).
+pub fn call_machines_for(operator: &str, args: &[Machine]) -> Option<CallMachines> {
+    machines(operator, Some(args))
+}
+
+fn machines(operator: &str, given: Option<&[Machine]>) -> Option<CallMachines> {
     let operator = get_operator(operator)?;
     let variadic = operator.max_arity.is_none()
         || operator.params.iter().any(|param| param.name.starts_with("..."));
@@ -269,13 +330,28 @@ pub fn call_machines(operator: &str) -> Option<CallMachines> {
     {
         return None;
     }
-    let args = operator.params[..operator.min_arity as usize]
-        .iter()
-        .map(|param| machine_of(&param.ty))
-        .collect::<Option<Vec<_>>>()?;
+    let params = &operator.params[..operator.min_arity as usize];
+    let mut bound = Bindings::new();
+    let args = match given {
+        None => params
+            .iter()
+            .map(|param| machine_of(&param.ty, &bound))
+            .collect::<Option<Vec<_>>>()?,
+        Some(args) => {
+            if args.len() != params.len()
+                || !params
+                    .iter()
+                    .zip(args)
+                    .all(|(param, arg)| bind(&param.ty, arg, &mut bound))
+            {
+                return None;
+            }
+            args.to_vec()
+        }
+    };
     Some(CallMachines {
         args,
-        result: machine_of(&operator.return_type)?,
+        result: machine_of(&operator.return_type, &bound)?,
     })
 }
 
@@ -428,6 +504,30 @@ mod tests {
     }
 
     #[test]
+    fn a_generic_call_binds_its_type_variables_from_the_arguments() {
+        let list = |of: Machine| Machine::List { of: Box::new(of) };
+        let sum = call_machines_for("array/sum", &[list(Machine::Num)]).expect("sum");
+        assert_eq!((sum.args, sum.result), (vec![list(Machine::Num)], Machine::Num));
+        let len = call_machines_for("array/len", &[list(Machine::Bool)]).expect("len");
+        assert_eq!(len.result, Machine::Num);
+        let first = call_machines_for("array/first", &[list(Machine::Text)]).expect("first");
+        assert!(matches!(first.result, Machine::Text | Machine::Optional { .. }), "{:?}", first.result);
+        assert_eq!(
+            call_machines_for("math/abs", &[Machine::Num]),
+            call_machines("math/abs")
+        );
+    }
+
+    #[test]
+    fn control_a_conflicting_or_misfit_binding_is_refused() {
+        let list = |of: Machine| Machine::List { of: Box::new(of) };
+        assert!(call_machines_for("array/concat", &[list(Machine::Num), list(Machine::Bool)]).is_none());
+        assert!(call_machines_for("array/sum", &[Machine::Num]).is_none());
+        assert!(call_machines_for("math/abs", &[Machine::Text]).is_none());
+        assert!(call_machines_for("array/map", &[list(Machine::Num), Machine::Num]).is_none());
+    }
+
+    #[test]
     fn control_call_machines_refuse_generic_lambda_and_unknown_operators() {
         for name in ["array/map", "array/sum", "no/such-operator"] {
             assert!(call_machines(name).is_none(), "{name}");
@@ -451,6 +551,7 @@ mod tests {
                 of: Box::new(motion()),
             },
             wasm: vec![0, 97, 115, 109, 1, 0, 0, 0, 255],
+            calls: Vec::new(),
         };
         let text = serde_json::to_string(&spec).expect("writes");
         assert!(text.contains("\"wasm\":\"AGFzbQEAAAD/\""), "{text}");

@@ -57,7 +57,8 @@ fn a_list_answer_lands_where_the_island_allocates_and_decodes_there() {
     let pairs: Vec<_> = args.iter().zip(&machines.args).collect();
     let memory = encode(&pairs).expect("fits");
     let mut asked = None;
-    let (origin, bytes) = answer_call(&memory, id("str/split"), INPUTS, &mut |size| {
+    let call = orbital_core_base::ir::step::island::IslandCall { op_id: id("str/split"), args: machines.args.clone(), result: machines.result.clone() };
+    let (origin, bytes) = answer_call(&memory, &call, INPUTS, &mut |size| {
         asked = Some(size);
         Some(4096)
     })

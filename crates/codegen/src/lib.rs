@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use orbital_core_base::ir::layout::PathStep;
-use orbital_core_base::ir::step::island::{call_machines, IslandInput, Machine, ANSWER, INPUTS};
+use orbital_core_base::ir::step::island::{call_machines_for, IslandCall, IslandInput, Machine, ANSWER, INPUTS};
 use orbital_core_base::language::registry::operator_id;
 use orbital_core_base::ir::step::{Arg, Op, SiteOperand, StepFunction, StepModule, Terminator, ValueId};
 use orbital_core_base::ir::OirType;
@@ -23,6 +23,7 @@ pub struct Island {
     pub wasm: Vec<u8>,
     pub inputs: Vec<IslandInput>,
     pub output: Machine,
+    pub calls: Vec<IslandCall>,
 }
 
 pub type Refused = String;
@@ -47,11 +48,12 @@ pub fn compile_island(
     };
     let result = shapes.function(0, Vec::new())?;
     let output = memory(&result)?;
-    let wasm = Gen::module(&shapes, &result)?;
+    let (wasm, calls) = Gen::module(&shapes, &result)?;
     Ok(Island {
         wasm,
         inputs: shapes.inputs,
         output,
+        calls,
     })
 }
 
@@ -67,6 +69,8 @@ enum Shape {
     Bool,
     /// A literal string, read only by the operator it is written for.
     Text(String),
+    /// A string known only at run time: its bytes' address and length.
+    Str,
     Record(Vec<(String, Shape)>),
     /// Records of different fields met here; only the fields all of them have are read, and it never leaves.
     View(Vec<(String, Shape)>),
@@ -141,7 +145,10 @@ fn memory(shape: &Shape) -> Result<Machine, Refused> {
         Shape::Opt(inner) => Machine::Optional {
             inner: Box::new(memory(inner)?),
         },
-        Shape::Text(_) => return Err("a string has no compiled form".to_string()),
+        Shape::Str => Machine::Text,
+        Shape::Text(_) => {
+            return Err("a string literal has no run-time form; only a read string does".to_string())
+        }
         Shape::View(_) => {
             return Err("records of different fields would leave the island".to_string())
         }
@@ -171,7 +178,7 @@ fn shape_of(machine: &Machine) -> Result<Shape, Refused> {
         ),
         Machine::List { of } => Shape::List(Box::new(shape_of(of)?)),
         Machine::Optional { inner } => optional(shape_of(inner)?),
-        Machine::Text => return Err("a string has no compiled form".to_string()),
+        Machine::Text => Shape::Str,
     })
 }
 
@@ -197,6 +204,7 @@ fn machine_of(
         | OirType::Instant
         | OirType::Sized { .. } => Machine::Num,
         OirType::Boolean => Machine::Bool,
+        OirType::String => Machine::Text,
         OirType::Array { inner } => Machine::List {
             of: Box::new(machine_of(inner, named, depth + 1)?),
         },
@@ -711,21 +719,13 @@ fn lowered_shape(operator: &str, args: &[Shape]) -> Result<Option<Shape>, Refuse
 /// An operator the emitter does not lower, called through the kernel: its id, the machines of its arguments and the
 /// shape of its answer.
 fn host_call(operator: &str, args: &[Shape]) -> Result<(u32, Vec<Machine>, Shape), Refused> {
-    let (Some(machines), Some(id)) = (call_machines(operator), operator_id(operator)) else {
+    let held = args
+        .iter()
+        .map(|arg| memory(arg).map_err(|why| format!("{operator}: {why}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (Some(machines), Some(id)) = (call_machines_for(operator, &held), operator_id(operator)) else {
         return Err(format!("no compiled form: {operator}/{}", args.len()));
     };
-    if machines.args.len() != args.len() {
-        return Err(format!(
-            "{operator} takes {} arguments here, given {}",
-            machines.args.len(),
-            args.len()
-        ));
-    }
-    for (k, (arg, machine)) in args.iter().zip(&machines.args).enumerate() {
-        if memory(arg).as_ref() != Ok(machine) {
-            return Err(format!("{operator}: argument {k} is {arg:?}, not held as {machine:?}"));
-        }
-    }
     Ok((id, machines.args, shape_of(&machines.result)?))
 }
 
@@ -772,7 +772,7 @@ fn val_types(shape: &Shape) -> Vec<ValType> {
         Shape::Record(fields) | Shape::View(fields) => {
             fields.iter().flat_map(|(_, s)| val_types(s)).collect()
         }
-        Shape::List(_) => vec![ValType::I32, ValType::I32],
+        Shape::List(_) | Shape::Str => vec![ValType::I32, ValType::I32],
         Shape::Opt(inner) => std::iter::once(ValType::I32)
             .chain(val_types(inner))
             .collect(),
@@ -872,7 +872,7 @@ impl Body {
                     .map(|(n, s)| (n.clone(), self.fresh(s)))
                     .collect(),
             ),
-            Shape::List(_) => {
+            Shape::List(_) | Shape::Str => {
                 let ptr = self.local(ValType::I32);
                 Loc::L(ptr, self.local(ValType::I32))
             }
@@ -1140,11 +1140,13 @@ impl Body {
 struct Gen<'s, 'm> {
     shapes: &'s Shapes<'m>,
     types: Types,
+    calls: Vec<IslandCall>,
 }
 
 impl<'s, 'm> Gen<'s, 'm> {
-    fn module(shapes: &Shapes<'_>, result: &Shape) -> Result<Vec<u8>, Refused> {
+    fn module(shapes: &Shapes<'_>, result: &Shape) -> Result<(Vec<u8>, Vec<IslandCall>), Refused> {
         let mut gen = Gen {
+            calls: Vec::new(),
             shapes,
             types: Types {
                 section: TypeSection::new(),
@@ -1203,7 +1205,7 @@ impl<'s, 'm> Gen<'s, 'm> {
             .section(&globals)
             .section(&exports)
             .section(&code);
-        Ok(module.finish())
+        Ok((module.finish(), gen.calls))
     }
 
     fn signature(&mut self, f: usize) -> (Vec<ValType>, Vec<ValType>) {
@@ -1283,7 +1285,7 @@ fn param_loc(shape: &Shape, next: &mut u32) -> Loc {
                 .map(|(n, s)| (n.clone(), param_loc(s, next)))
                 .collect(),
         ),
-        Shape::List(_) => {
+        Shape::List(_) | Shape::Str => {
             let ptr = take();
             Loc::L(ptr, take())
         }
@@ -2007,7 +2009,15 @@ impl FnGen<'_, '_, '_> {
             .iter()
             .map(|arg| self.shape(arg.value))
             .collect::<Result<Vec<_>, _>>()?;
-        let (id, machines, _) = host_call(operator, &shapes)?;
+        let (op_id, machines, result) = host_call(operator, &shapes)?;
+        let call = IslandCall { op_id, args: machines.clone(), result: memory(&result)? };
+        let index = match self.gen.calls.iter().position(|known| *known == call) {
+            Some(index) => index,
+            None => {
+                self.gen.calls.push(call);
+                self.gen.calls.len() - 1
+            }
+        };
         let size: u32 = machines.iter().map(Machine::size).sum();
         let base = self.body.local(ValType::I32);
         self.body
@@ -2022,7 +2032,7 @@ impl FnGen<'_, '_, '_> {
         }
         let answer = self.body.local(ValType::I32);
         self.body
-            .i(Instruction::I32Const(id as i32))
+            .i(Instruction::I32Const(index as i32))
             .i(Instruction::LocalGet(base))
             .i(Instruction::Call(CALL))
             .i(Instruction::LocalTee(answer))
@@ -2734,6 +2744,53 @@ mod tests {
         for name in ["kernel", "pow", "call", "alloc", "run"] {
             assert!(has(&island.wasm, name), "{name}");
         }
+    }
+
+    #[test]
+    fn a_string_read_is_held_and_its_operator_imported() {
+        let mut module = module(vec![
+            (
+                Op::Read {
+                    root: orbital_core_base::ir::expr::OirBindingRoot::Payload,
+                    steps: Vec::new(),
+                },
+                Repr::Boxed,
+            ),
+            (
+                Op::Call {
+                    operator: "str/len".to_string(),
+                    args: vec![Arg::of(ValueId(0))],
+                },
+                Repr::Number,
+            ),
+        ]);
+        module.functions[0].types.insert(0, OirType::String);
+        let island = compile_island(&module, &|_| None).expect("str/len compiles");
+        for name in ["kernel", "call", "alloc"] {
+            assert!(has(&island.wasm, name), "{name}");
+        }
+    }
+
+    #[test]
+    fn adding_two_strings_is_still_refused() {
+        let read = || Op::Read {
+            root: orbital_core_base::ir::expr::OirBindingRoot::Payload,
+            steps: Vec::new(),
+        };
+        let mut module = module(vec![
+            (read(), Repr::Boxed),
+            (read(), Repr::Boxed),
+            (
+                Op::Call {
+                    operator: "+".to_string(),
+                    args: vec![Arg::of(ValueId(0)), Arg::of(ValueId(1))],
+                },
+                Repr::Number,
+            ),
+        ]);
+        module.functions[0].types.insert(0, OirType::String);
+        module.functions[0].types.insert(1, OirType::String);
+        assert!(compile_island(&module, &|_| None).is_err());
     }
 
     #[test]
