@@ -47,7 +47,7 @@ pub fn compile_island(
         host_calls: false,
     };
     let result = shapes.function(0, Vec::new())?;
-    let output = memory(&result)?;
+    let output = held(&result)?;
     let (wasm, calls) = Gen::module(&shapes, &result)?;
     Ok(Island {
         wasm,
@@ -478,11 +478,11 @@ impl Shapes<'_> {
                     .iter()
                     .map(|arg| v(arg.value))
                     .collect::<Result<Vec<_>, _>>()?;
-                match lowered_shape(operator, &args)? {
-                    Some(shape) => shape,
-                    None => {
+                match route(operator, &args)? {
+                    Route::Lowered(shape) => shape,
+                    Route::Called(_, _, shape) => {
                         self.host_calls = true;
-                        host_call(operator, &args)?.2
+                        shape
                     }
                 }
             }
@@ -716,12 +716,38 @@ fn lowered_shape(operator: &str, args: &[Shape]) -> Result<Option<Shape>, Refuse
     }))
 }
 
+/// Where an operator goes for the given argument shapes: lowered here, or called through the kernel.
+enum Route {
+    Lowered(Shape),
+    Called(u32, Vec<Machine>, Shape),
+}
+
+/// The one decision inference and emission share; an operator lowered here but refused for these shapes goes to the
+/// kernel when it has a form for them, and keeps its own refusal when it has none.
+fn route(operator: &str, args: &[Shape]) -> Result<Route, Refused> {
+    match lowered_shape(operator, args) {
+        Ok(Some(shape)) => Ok(Route::Lowered(shape)),
+        Ok(None) => host_call(operator, args).map(|(id, machines, shape)| Route::Called(id, machines, shape)),
+        Err(why) => host_call(operator, args)
+            .map(|(id, machines, shape)| Route::Called(id, machines, shape))
+            .map_err(|_| why),
+    }
+}
+
+/// How a value is held when it leaves the island or goes to the kernel: a literal string is held as text.
+fn held(shape: &Shape) -> Result<Machine, Refused> {
+    match shape {
+        Shape::Text(_) => Ok(Machine::Text),
+        other => memory(other),
+    }
+}
+
 /// An operator the emitter does not lower, called through the kernel: its id, the machines of its arguments and the
 /// shape of its answer.
 fn host_call(operator: &str, args: &[Shape]) -> Result<(u32, Vec<Machine>, Shape), Refused> {
     let held = args
         .iter()
-        .map(|arg| memory(arg).map_err(|why| format!("{operator}: {why}")))
+        .map(|arg| held(arg).map_err(|why| format!("{operator}: {why}")))
         .collect::<Result<Vec<_>, _>>()?;
     let (Some(machines), Some(id)) = (call_machines_for(operator, &held), operator_id(operator)) else {
         return Err(format!("no compiled form: {operator}/{}", args.len()));
@@ -1251,19 +1277,43 @@ impl<'s, 'm> Gen<'s, 'm> {
         body.i(Instruction::LocalGet(0))
             .i(Instruction::GlobalSet(HEAP));
         body.i(Instruction::Call(self.types.imports + STEPS));
-        let answer = body.fresh(result);
-        body.pop_into(&answer);
+        let (answer, stored) = match result {
+            Shape::Text(text) => (literal(&mut body, self.types.imports + ALLOC, text), Shape::Str),
+            _ => {
+                let answer = body.fresh(result);
+                body.pop_into(&answer);
+                (answer, result.clone())
+            }
+        };
         let at = body.local(ValType::I32);
-        body.i(Instruction::I32Const(memory(result)?.size() as i32))
+        body.i(Instruction::I32Const(memory(&stored)?.size() as i32))
             .i(Instruction::Call(self.types.imports + ALLOC))
             .i(Instruction::LocalSet(at));
-        body.store(at, 0, &answer, result)?;
+        body.store(at, 0, &answer, &stored)?;
         body.i(Instruction::I32Const(ANSWER as i32))
             .i(Instruction::LocalGet(at))
             .i(Instruction::I32Store(mem(0, 2)));
         body.i(Instruction::I32Const(0));
         Ok((ty, body.finish()))
     }
+}
+
+/// Copies a literal string into the heap at run time, so it sits clear of the inputs the host writes and of the heap
+/// the island grows; answers where it is held.
+fn literal(body: &mut Body, alloc: u32, text: &str) -> Loc {
+    let (ptr, len) = (body.local(ValType::I32), body.local(ValType::I32));
+    body.i(Instruction::I32Const(text.len() as i32))
+        .i(Instruction::LocalTee(len))
+        .i(Instruction::Call(alloc))
+        .i(Instruction::LocalSet(ptr));
+    for (k, chunk) in text.as_bytes().chunks(8).enumerate() {
+        let mut word = [0u8; 8];
+        word[..chunk.len()].copy_from_slice(chunk);
+        body.i(Instruction::LocalGet(ptr))
+            .i(Instruction::I64Const(i64::from_le_bytes(word)))
+            .i(Instruction::I64Store(mem(k as u32 * 8, 3)));
+    }
+    Loc::L(ptr, len)
 }
 
 fn param_loc(shape: &Shape, next: &mut u32) -> Loc {
@@ -1593,6 +1643,13 @@ impl FnGen<'_, '_, '_> {
     }
 
     fn call(&mut self, operator: &str, args: &[Arg], shape: &Shape) -> Result<Loc, Refused> {
+        let shapes = args
+            .iter()
+            .map(|arg| self.shape(arg.value))
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Route::Called(..) = route(operator, &shapes)? {
+            return self.host_call(operator, args, shape);
+        }
         match operator {
             "+" | "*" | "-" => {
                 let numbers = args
@@ -2026,8 +2083,16 @@ impl FnGen<'_, '_, '_> {
             .i(Instruction::LocalSet(base));
         let mut at = 0;
         for ((arg, arg_shape), machine) in args.iter().zip(&shapes).zip(&machines) {
-            let loc = self.loc(arg.value)?;
-            self.body.store(base, at, &loc, arg_shape)?;
+            match arg_shape {
+                Shape::Text(text) => {
+                    let loc = literal(&mut self.body, self.gen.types.imports + ALLOC, text);
+                    self.body.store(base, at, &loc, &Shape::Str)?;
+                }
+                _ => {
+                    let loc = self.loc(arg.value)?;
+                    self.body.store(base, at, &loc, arg_shape)?;
+                }
+            }
             at += machine.size();
         }
         let answer = self.body.local(ValType::I32);
@@ -2791,6 +2856,50 @@ mod tests {
         module.functions[0].types.insert(0, OirType::String);
         module.functions[0].types.insert(1, OirType::String);
         assert!(compile_island(&module, &|_| None).is_err());
+    }
+
+    fn string_read() -> Op {
+        Op::Read {
+            root: orbital_core_base::ir::expr::OirBindingRoot::Payload,
+            steps: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn equality_of_strings_goes_to_the_kernel() {
+        let mut module = module(vec![
+            (string_read(), Repr::Boxed),
+            (string_read(), Repr::Boxed),
+            (
+                Op::Call {
+                    operator: "=".to_string(),
+                    args: vec![Arg::of(ValueId(0)), Arg::of(ValueId(1))],
+                },
+                Repr::Boxed,
+            ),
+        ]);
+        module.functions[0].types.insert(0, OirType::String);
+        module.functions[0].types.insert(1, OirType::String);
+        let island = compile_island(&module, &|_| None).expect("= of strings compiles");
+        assert!(has(&island.wasm, "call"));
+    }
+
+    #[test]
+    fn splitting_a_string_on_a_literal_compiles() {
+        let mut module = module(vec![
+            (string_read(), Repr::Boxed),
+            (Op::Text { value: ",".to_string() }, Repr::Boxed),
+            (
+                Op::Call {
+                    operator: "str/split".to_string(),
+                    args: vec![Arg::of(ValueId(0)), Arg::of(ValueId(1))],
+                },
+                Repr::Boxed,
+            ),
+        ]);
+        module.functions[0].types.insert(0, OirType::String);
+        let island = compile_island(&module, &|_| None).expect("str/split compiles");
+        assert!(has(&island.wasm, "call"));
     }
 
     #[test]
