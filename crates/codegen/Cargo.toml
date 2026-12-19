@@ -8,4 +8,6 @@ description = "orbital-core layer: codegen"
 
 [dependencies]
 orbital-core-base = { path = "../base" }
+orbital-core-eval = { path = "../eval" }
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
 wasm-encoder = "0.228"

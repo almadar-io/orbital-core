@@ -5,6 +5,8 @@
 //! answers what the step engine answers or traps, and the kernel then evaluates the expression itself; what this
 //! pass cannot prove exact is refused, never approximated.
 
+pub mod policy;
+
 use std::collections::HashMap;
 
 use orbital_core_base::ir::layout::PathStep;
