@@ -17,6 +17,7 @@ mod codec_operators;
 mod color_operators;
 mod evaluation_mode;
 mod island_calls;
+mod island_publish;
 mod json_valid_operator;
 mod lambda_operators;
 mod linear_fold;

@@ -16,8 +16,10 @@ use orbital_core_base::schema::sexpr::SExpression;
 use orbital_core_base::value::Value;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use orbital_core_base::sync::Mutex;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 pub trait IslandRunner {
     /// Runs the island of `key` with `input` written from address 0, its `steps_left` global set to `steps_left`;
@@ -32,13 +34,33 @@ struct Entry {
     output: Machine,
 }
 
+/// Builds the runner each thread uses for the published islands; one thread, one runner.
+pub trait IslandRunnerFactory: Send + Sync {
+    fn runner(&self) -> Box<dyn IslandRunner>;
+}
+
+struct Published {
+    generation: u64,
+    specs: Arc<Vec<IslandSpec>>,
+    factory: Arc<dyn IslandRunnerFactory>,
+}
+
+#[derive(Clone, Copy)]
+enum Origin {
+    Own,
+    Published(u64),
+}
+
 struct Installed {
     entries: Vec<Entry>,
     heads: HashMap<(String, usize), Vec<usize>>,
     runner: Box<dyn IslandRunner>,
+    origin: Origin,
 }
 
 static INSTALLED: AtomicUsize = AtomicUsize::new(0);
+static PUBLISHED_GENERATION: AtomicU64 = AtomicU64::new(0);
+static PUBLISHED: Mutex<Option<Published>> = Mutex::new(None);
 
 /// How far each consultation got: consulted, its operator matched, its key matched, its inputs fit, the island ran,
 /// its answer read back.
@@ -142,18 +164,9 @@ fn head(expr: &SExpression) -> Option<(String, usize)> {
     }
 }
 
-/// Adds `specs` to this thread's islands, all of them run by `runner` from now on; a spec already installed is kept.
-pub fn install(specs: &[IslandSpec], runner: Box<dyn IslandRunner>) -> Result<(), String> {
-    let had = ISLANDS.with(|cell| cell.borrow_mut().take());
-    let (mut entries, mut heads) = match had {
-        Some(installed) => {
-            INSTALLED.fetch_sub(1, Ordering::Relaxed);
-            let installed =
-                Rc::try_unwrap(installed).map_err(|_| "the islands are in use".to_string())?;
-            (installed.entries, installed.heads)
-        }
-        None => (Vec::new(), HashMap::new()),
-    };
+type Heads = HashMap<(String, usize), Vec<usize>>;
+
+fn tabulate(specs: &[IslandSpec], mut entries: Vec<Entry>, mut heads: Heads) -> Result<(Vec<Entry>, Heads), String> {
     for spec in specs {
         if entries.iter().any(|entry: &Entry| entry.key == spec.key) {
             continue;
@@ -186,18 +199,88 @@ pub fn install(specs: &[IslandSpec], runner: Box<dyn IslandRunner>) -> Result<()
             output: spec.output.clone(),
         });
     }
+    Ok((entries, heads))
+}
+
+/// Adds `specs` to this thread's islands, all of them run by `runner` from now on; a spec already installed is kept.
+/// A thread's own install is never replaced by a publication.
+pub fn install(specs: &[IslandSpec], runner: Box<dyn IslandRunner>) -> Result<(), String> {
+    let had = ISLANDS.with(|cell| cell.borrow_mut().take());
+    let (entries, heads) = match had {
+        Some(installed) if matches!(installed.origin, Origin::Own) => {
+            INSTALLED.fetch_sub(1, Ordering::Relaxed);
+            let installed =
+                Rc::try_unwrap(installed).map_err(|_| "the islands are in use".to_string())?;
+            (installed.entries, installed.heads)
+        }
+        _ => (Vec::new(), HashMap::new()),
+    };
+    let (entries, heads) = tabulate(specs, entries, heads)?;
     let installed = Rc::new(Installed {
         entries,
         heads,
         runner,
+        origin: Origin::Own,
     });
     ISLANDS.with(|cell| *cell.borrow_mut() = Some(installed));
     INSTALLED.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
 
+/// Publishes `specs` (every island, the union of what was published before) to the whole process: each thread without
+/// its own install builds its table from them, with a runner of `factory`, on its next consultation.
+pub fn publish(specs: &[IslandSpec], factory: Arc<dyn IslandRunnerFactory>) -> Result<(), String> {
+    tabulate(specs, Vec::new(), HashMap::new())?;
+    let mut held = PUBLISHED.lock();
+    let generation = PUBLISHED_GENERATION.load(Ordering::Acquire) + 1;
+    *held = Some(Published {
+        generation,
+        specs: Arc::new(specs.to_vec()),
+        factory,
+    });
+    PUBLISHED_GENERATION.store(generation, Ordering::Release);
+    Ok(())
+}
+
+fn current() -> Option<Rc<Installed>> {
+    let held = ISLANDS.with(|cell| cell.borrow().clone());
+    if matches!(held.as_ref().map(|installed| installed.origin), Some(Origin::Own)) {
+        return held;
+    }
+    let generation = PUBLISHED_GENERATION.load(Ordering::Acquire);
+    if generation == 0 {
+        return held;
+    }
+    if matches!(held.as_ref().map(|installed| installed.origin), Some(Origin::Published(at)) if at == generation) {
+        return held;
+    }
+    let (generation, specs, factory) = {
+        let published = PUBLISHED.lock();
+        let published = published.as_ref()?;
+        (published.generation, published.specs.clone(), published.factory.clone())
+    };
+    let (entries, heads) = tabulate(&specs, Vec::new(), HashMap::new()).ok()?;
+    let installed = Rc::new(Installed {
+        entries,
+        heads,
+        runner: factory.runner(),
+        origin: Origin::Published(generation),
+    });
+    ISLANDS.with(|cell| *cell.borrow_mut() = Some(installed.clone()));
+    Some(installed)
+}
+
+/// Clears this thread's own install; a publication still reaches it.
 pub fn uninstall() {
-    let had = ISLANDS.with(|cell| cell.borrow_mut().take()).is_some();
+    let had = ISLANDS.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if matches!(slot.as_ref().map(|installed| installed.origin), Some(Origin::Own)) {
+            slot.take();
+            true
+        } else {
+            false
+        }
+    });
     if had {
         INSTALLED.fetch_sub(1, Ordering::Relaxed);
     }
@@ -205,10 +288,12 @@ pub fn uninstall() {
 
 /// The answer of `expr`'s island in `ctx`, or `None` when it has none or the island could not answer it.
 pub(crate) fn answer(expr: &SExpression, ctx: &BindingContext) -> Option<Value> {
-    if INSTALLED.load(Ordering::Relaxed) == 0 || super::trace::is_active() {
+    if (INSTALLED.load(Ordering::Relaxed) == 0 && PUBLISHED_GENERATION.load(Ordering::Acquire) == 0)
+        || super::trace::is_active()
+    {
         return None;
     }
-    let installed = ISLANDS.with(|cell| cell.borrow().clone())?;
+    let installed = current()?;
     reached(0);
     let candidates = installed.heads.get(&head(expr)?)?;
     reached(1);

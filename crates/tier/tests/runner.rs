@@ -22,3 +22,10 @@ fn invalid_wasm_names_its_key() {
     let error = WasmtimeRunner::new(&[spec]).err().expect("a refusal");
     assert!(error.contains("bad-island"), "{error}");
 }
+
+#[test]
+fn publishing_a_program_without_loops_publishes_none() {
+    let schema = orbital_core_base::schema::parse_schema(r#"{"name":"empty","orbitals":[]}"#)
+        .expect("a schema");
+    assert_eq!(orbital_core_tier::publish_program(&schema), Ok(0));
+}
