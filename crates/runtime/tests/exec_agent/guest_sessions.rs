@@ -3839,6 +3839,12 @@ mod kernel_step {
     }
 
     #[test]
+    fn a_kv_get_on_a_guest_with_no_host_ends_on_its_failure_route_as_a_native_dispatch_into_it_does() {
+        let got = os_effect_step(json!(["kv/get", "s", "k", { "emit": { "success": "READ", "failure": "UNREAD" } }]));
+        assert!(got["emits"].as_array().unwrap().iter().any(|e| e["event"] == "UNREAD"), "{got}");
+    }
+
+    #[test]
     fn without_the_kernel_guest_step_grant_a_step_is_refused() {
         let kernel = stepping(json!({ "kernel": [{ "target": "guest", "kinds": ["spawn"] }] }), &[request("GO", json!({ "v": 4 }))]);
         let failure = refusal(&kernel, "STEP_0");
@@ -4601,6 +4607,26 @@ mod hosted_step {
         assert!(stepped.get("refused").is_none_or(serde_json::Value::is_null), "{stepped}");
         let read = run(&kernel, "READ")["got"]["state"]["traits"].clone();
         (stepped["stepped"].clone(), read)
+    }
+
+    #[test]
+    fn a_committed_kv_get_on_a_guest_with_no_host_ends_on_its_failure_route_as_a_native_dispatch_into_it_does() {
+        let mut guest = bumping_guest();
+        guest["orbitals"][0]["traits"][0]["stateMachine"]["transitions"][0]["effects"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(["kv/get", "s", "k", { "emit": { "success": "READ", "failure": "UNREAD" } }]));
+        let request = json!({ "trait": "Bump", "from": "idle", "event": "BUMP", "payload": {} });
+        let kernel = opener_granted(json!([
+            open_transition(),
+            { "from": "idle", "to": "idle", "event": "STEP", "effects": [["kernel/submit", "@entity.guest", [{ "commit": request }], { "emit": { "success": "KEPT", "failure": "REFUSED" } }]] },
+            { "from": "idle", "to": "idle", "event": "KEPT", "effects": [["set", "@entity.stepped", "@payload.value.answers.0.step"]] }
+        ]), json!({ "kernel": [{ "target": "guest", "kinds": ["step"] }] }));
+        let program: Value = from_json_value(&json!({ "program": guest })).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "STEP", Value::Null).unwrap();
+        let stepped = entity(&kernel)["stepped"].clone();
+        assert!(stepped["emits"].as_array().is_some_and(|e| e.iter().any(|e| e["event"] == "UNREAD")), "{}", entity(&kernel));
     }
 
     // Owner 2026-11-25 (G-CROSS-836): a guest with no host keeps a committed step in its own kernel, so a kernel that

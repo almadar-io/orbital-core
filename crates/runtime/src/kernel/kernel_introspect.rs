@@ -1465,6 +1465,8 @@ impl crate::kernel::Turn<'_> {
         mut run: impl FnMut() -> Result<ProcessEventResult, Fault>,
     ) -> Result<ProcessEventResult, Fault> {
         let base = self.snapshot_trait(trait_name, entity_id);
+        // A trait with no instance yet replays from its initial state, never from where the suspended run moved it.
+        let base = if base.state.is_empty() { TraitSnapshot { state: self.get_initial_state(trait_name).unwrap_or_default(), entity: base.entity } } else { base };
         let mut journal = Vec::new();
         let mut reads = Default::default();
         let mut held: Vec<StepRestore> = Vec::new();
