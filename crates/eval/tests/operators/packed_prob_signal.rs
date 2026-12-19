@@ -1,5 +1,6 @@
 // P-086 E3 wave 3: packed F64 reads and results of the prob and signal operators.
 
+use orbital_core_base::alloc_meter;
 use orbital_core_base::array_data::ArrayData;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::value::Value;
@@ -67,4 +68,31 @@ fn autocorrelate_is_packed_and_unchanged() {
     assert_eq!(text(&got), text(&eval(expr.clone(), "xs", boxed(&xs)).unwrap()));
     let ints = Value::array(ArrayData::i64(vec![1, 2, 3, 4]));
     assert_eq!(text(&got), text(&eval(expr, "xs", ints).unwrap()));
+}
+
+#[test]
+fn prob_stat_over_a_packed_list_does_not_copy_it() {
+    let xs: Vec<f64> = (0..1000).map(|n| n as f64).collect();
+    let list = packed(&xs);
+    let sexpr = from_json_value(&json!(["prob/expected-value", "@xs"])).unwrap();
+    let ctx = BindingContextBuilder::new().local("xs", list).build();
+    let evaluator = Evaluator::new();
+    evaluator.evaluate(&sexpr, &ctx).unwrap();
+    alloc_meter::set_metering(true);
+    let before = alloc_meter::thread_counts();
+    let v = evaluator.evaluate(&sexpr, &ctx).unwrap();
+    let allocs = alloc_meter::thread_counts().since(before).allocs;
+    assert_eq!(json_of(&v), json!(499.5));
+    assert!(allocs <= 8, "{allocs}");
+}
+
+#[test]
+fn prob_infer_answers_the_same_for_a_deterministic_model() {
+    let expr = json!(["prob/infer", ["prob/seed", 7], true, 3, 4]);
+    let got = eval(expr, "xs", packed(&[])).unwrap();
+    let json = json_of(&got);
+    assert_eq!(json["mean"], json!(3.0));
+    assert_eq!(json["variance"], json!(0.0));
+    assert_eq!(json["acceptRate"], json!(1.0));
+    assert_eq!(json["samples"], json!([3.0, 3.0, 3.0, 3.0]));
 }

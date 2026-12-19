@@ -323,6 +323,9 @@ where
 /// Metadata for a single operator parsed from `operators.json`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct EmbeddedOperator {
+    /// Stable, append-only numeric id compiled code names the operator by; 0 only before `check_operator_entries` refuses it.
+    #[serde(rename = "opId", default)]
+    pub op_id: u32,
     pub category: String,
     #[serde(rename = "minArity")]
     pub min_arity: u32,
@@ -622,6 +625,32 @@ pub fn parsed_operators() -> &'static OperatorsSchema {
         from_json_str(operators_json())
             .expect("installed canonical-operators.json was validated at load")
     })
+}
+
+fn index_by_id(
+    operators: &'static HashMap<String, EmbeddedOperator>,
+) -> Vec<Option<&'static EmbeddedOperator>> {
+    let top = operators.values().map(|o| o.op_id as usize).max().unwrap_or(0);
+    let mut by_id = vec![None; top + 1];
+    for operator in operators.values() {
+        by_id[operator.op_id as usize] = Some(operator);
+    }
+    by_id
+}
+
+/// The stable id of the operator named `name`.
+pub fn operator_id(name: &str) -> Option<u32> {
+    operators().get(name).map(|o| o.op_id)
+}
+
+/// The operator with stable id `id`.
+pub fn operator_by_id(id: u32) -> Option<&'static EmbeddedOperator> {
+    static BY_ID: OnceLock<Vec<Option<&'static EmbeddedOperator>>> = OnceLock::new();
+    BY_ID
+        .get_or_init(|| index_by_id(operators()))
+        .get(id as usize)
+        .copied()
+        .flatten()
 }
 
 /// All operators keyed by name (e.g. `"+"`, `"render-ui"`, `"behavior/compose"`).

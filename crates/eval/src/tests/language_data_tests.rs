@@ -353,6 +353,9 @@ mod tests {
         for os in orbital_core_base::os::OsOp::ALL {
             operators.insert(os.name().to_string(), json!({"category": "effect", "minArity": 0, "maxArity": 1, "returnType": "void", "hasSideEffects": true}));
         }
+        for (id, entry) in operators.values_mut().enumerate() {
+            entry["opId"] = json!(id + 1);
+        }
         doc.to_string()
     }
 

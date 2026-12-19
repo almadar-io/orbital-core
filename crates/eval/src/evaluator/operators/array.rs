@@ -45,14 +45,15 @@ enum Packed<'a> {
     Floats(&'a [f64]),
 }
 
-/// The packed run a no-key numeric fold reads directly: a non-empty packed list with no field argument.
+/// The packed run a no-key numeric fold reads directly: a packed list with no field argument; an empty one reads as
+/// the empty boxed list does.
 fn packed_numbers<'a>(args: &[&'a Value]) -> Option<Packed<'a>> {
     if args.get(1).is_some() {
         return None;
     }
     let view = args[0].as_list()?;
     if view.is_empty() {
-        return None;
+        return (view.as_i64().is_some() || view.as_f64().is_some()).then_some(Packed::Ints(&[]));
     }
     view.as_i64().map(Packed::Ints).or_else(|| view.as_f64().map(Packed::Floats))
 }
@@ -754,7 +755,13 @@ impl OwningOperator for ArrayAppendOp {
 
         let mut array = require_array!(arr);
 
-        array.boxed_mut().push(item);
+        if let (Value::Int(n), Some(items)) = (&item, array.i64_mut()) {
+            items.push(*n);
+        } else if let (Value::Number(n), Some(items)) = (&item, array.f64_mut()) {
+            items.push(*n);
+        } else {
+            array.boxed_mut().push(item);
+        }
         Ok(Value::Array(array))
     }
 }
@@ -1065,7 +1072,13 @@ impl OwningOperator for ArrayPrependOp {
 
         let mut array = require_array!(arr);
 
-        array.boxed_mut().insert(0, item);
+        if let (Value::Int(n), Some(items)) = (&item, array.i64_mut()) {
+            items.insert(0, *n);
+        } else if let (Value::Number(n), Some(items)) = (&item, array.f64_mut()) {
+            items.insert(0, *n);
+        } else {
+            array.boxed_mut().insert(0, item);
+        }
         Ok(Value::Array(array))
     }
 }
@@ -1089,7 +1102,13 @@ impl OwningOperator for ArrayInsertOp {
             ))
             .into());
         }
-        array.boxed_mut().insert(idx, item);
+        if let (Value::Int(n), Some(items)) = (&item, array.i64_mut()) {
+            items.insert(idx, *n);
+        } else if let (Value::Number(n), Some(items)) = (&item, array.f64_mut()) {
+            items.insert(idx, *n);
+        } else {
+            array.boxed_mut().insert(idx, item);
+        }
         Ok(Value::Array(array))
     }
 }
@@ -1153,6 +1172,18 @@ impl OwningOperator for ArrayFlattenOp {
         let arr = std::mem::take(&mut args[0]);
 
         let array = require_array!(arr);
+
+        if let Some(outer) = array.as_boxed() {
+            let lists: Vec<&Shared<ArrayData>> = outer.iter().filter_map(|v| if let Value::Array(a) = v { Some(a) } else { None }).collect();
+            if !lists.is_empty() && lists.len() == outer.len() {
+                if lists.iter().all(|a| a.as_i64().is_some()) {
+                    return Ok(packed_ints(lists.iter().flat_map(|a| a.as_i64().unwrap_or_default().iter().copied()).collect()));
+                }
+                if lists.iter().all(|a| a.as_f64().is_some()) {
+                    return Ok(packed_floats(lists.iter().flat_map(|a| a.as_f64().unwrap_or_default().iter().copied()).collect()));
+                }
+            }
+        }
 
         let mut result = Vec::new();
         for item in array.into_inner() {
@@ -1256,6 +1287,7 @@ impl StrictOperator for ArrayAvgOp {
     fn apply(&self, args: &[&Value], ctx: &BindingContext) -> EvalResult {
         require_arity!(args, "avg", 1);
         match packed_numbers(args) {
+            Some(Packed::Ints(items)) if items.is_empty() => return Ok(Value::Null),
             Some(Packed::Ints(items)) => return Ok(Value::Number(items.iter().map(|n| *n as f64).sum::<f64>() / items.len() as f64)),
             Some(Packed::Floats(items)) => return Ok(Value::Number(items.iter().sum::<f64>() / items.len() as f64)),
             None => {}
@@ -1958,27 +1990,6 @@ fn fold_step_in(child: &mut BindingContext, params: &[String], body: &SExpressio
     eval_expr(body, child)
 }
 
-fn fold_step(params: &[String], body: &SExpression, binding: &AccBinding, acc: Value, item: Value, ctx: &BindingContext) -> EvalResult {
-    let mut child = ctx.child();
-    if let Some(name) = params.first() {
-        match binding {
-            AccBinding::Counted(reads) => {
-                child.set_counted_local(name, acc, *reads);
-            }
-            AccBinding::Moves(moves) => {
-                child.set_moving_local(name, acc, moves.clone());
-            }
-            AccBinding::Copied => {
-                child.set_local(name, acc);
-            }
-        }
-    }
-    if let Some(name) = params.get(1) {
-        child.set_local(name, item);
-    }
-    eval_expr(body, &child)
-}
-
 /// array/preduce (array, init, fn) - `array/reduce` with a fixed grouping: the array splits into chunks of 1024, each
 /// chunk folds left to right from its first element (chunks in parallel), then the chunk results fold left to right
 /// from `init`. An empty array answers `init`.
@@ -1988,10 +1999,10 @@ impl Operator for ArrayPreduceOp {
         require_arity!(args, "array/preduce", >= 3);
         let arr = eval_expr(&args[0], ctx)?;
         let initial = eval_expr(&args[1], ctx)?;
-        let items: Vec<Value> = require_array!(arr).into_inner().into_vec();
+        let array = require_array!(arr);
         let (params, body) = require_lambda!(eval_expr(&args[2], ctx)?);
         let binding = params.first().map_or(AccBinding::Copied, |acc| acc_binding(&body, acc));
-        folded_in_chunks(&items, initial, |acc, item| fold_step(&params, &body, &binding, acc, item, ctx))
+        folded_in_chunks(array.view(), initial, || ctx.child(), |child, acc, item| fold_step_in(child, &params, &body, &binding, acc, item))
     }
 
     fn evaluation(&self) -> OperatorEvaluation {
@@ -2002,25 +2013,32 @@ impl Operator for ArrayPreduceOp {
         require_arity_some!(args, "array/preduce", 3);
         let initial = std::mem::take(&mut args[1]);
         Some(listed(std::mem::take(&mut args[0])).and_then(|array| {
-            let items: Vec<Value> = array.into_inner().into_iter().collect();
-            folded_in_chunks(&items, initial, |acc, item| site.invoke(2, vec![acc, item]))
+            folded_in_chunks(array.view(), initial, || (), |_, acc, item| site.invoke(2, vec![acc, item]))
         }))
     }
 }
 
-fn folded_in_chunks(items: &[Value], initial: Value, step: impl Fn(Value, Value) -> EvalResult + Sync + Send) -> EvalResult {
-    let chunks: Vec<&[Value]> = items.chunks(PREDUCE_CHUNK).collect();
-    let folded = indexed(chunks.len(), |c| {
-        let mut rest = chunks[c].iter().cloned();
+/// Folds each chunk in one frame `frame` makes for it, then the chunk results in one more.
+fn folded_in_chunks<F>(
+    items: ListView<'_>,
+    initial: Value,
+    frame: impl Fn() -> F + Sync + Send,
+    step: impl Fn(&mut F, Value, Value) -> EvalResult + Sync + Send,
+) -> EvalResult {
+    let folded = indexed(items.len().div_ceil(PREDUCE_CHUNK), |c| {
+        let mut state = frame();
+        let start = c * PREDUCE_CHUNK;
+        let mut rest = (start..items.len().min(start + PREDUCE_CHUNK)).filter_map(|i| items.get(i).map(Cow::into_owned));
         let mut accumulator = rest.next().unwrap_or(Value::Null);
         for item in rest {
-            accumulator = step(accumulator, item)?;
+            accumulator = step(&mut state, accumulator, item)?;
         }
         Ok(accumulator)
     })?;
+    let mut state = frame();
     let mut accumulator = initial;
     for chunk in folded {
-        accumulator = step(accumulator, chunk)?;
+        accumulator = step(&mut state, accumulator, chunk)?;
     }
     Ok(accumulator)
 }

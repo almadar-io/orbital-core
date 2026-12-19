@@ -648,6 +648,21 @@ mod tests {
     }
 
     #[test]
+    fn a_packed_list_digests_as_its_boxed_twin() {
+        use orbital_core_base::array_data::ArrayData;
+        for n in [3usize, CONTAINER_MEMO_MIN + 5] {
+            let fs: Vec<f64> = (0..n).map(|k| k as f64 + 0.5).collect();
+            let is: Vec<i64> = (0..n as i64).collect();
+            let packed_f = EValue::Array(Shared::new(ArrayData::f64(fs.clone())));
+            let boxed_f = EValue::Array(fs.into_iter().map(EValue::Number).collect::<Vec<_>>().into());
+            assert_eq!(payload_digest(&packed_f), payload_digest(&boxed_f), "f64 list of {n}");
+            let packed_i = EValue::Array(Shared::new(ArrayData::i64(is.clone())));
+            let boxed_i = EValue::Array(is.into_iter().map(EValue::Int).collect::<Vec<_>>().into());
+            assert_eq!(payload_digest(&packed_i), payload_digest(&boxed_i), "i64 list of {n}");
+        }
+    }
+
+    #[test]
     fn a_wide_container_written_in_place_is_digested_again() {
         let mut items: Shared<orbital_core_base::array_data::ArrayData> = (0..CONTAINER_MEMO_MIN as i64).map(EValue::Int).collect::<Vec<_>>().into();
         let before = payload_digest(&EValue::Array(items.clone()));

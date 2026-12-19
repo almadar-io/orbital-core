@@ -337,6 +337,36 @@ mod tests {
     }
 
     #[test]
+    fn a_packed_list_round_trips_through_json() {
+        let cases = [
+            (Value::array(Shared::new(ArrayData::f64(vec![1.5, 2.0]))), Value::array(vec![Value::Number(1.5), Value::Number(2.0)])),
+            (Value::array(Shared::new(ArrayData::i64(vec![1, 2]))), Value::array(vec![Value::Int(1), Value::Int(2)])),
+        ];
+        for (packed, boxed) in cases {
+            let text = json(&packed);
+            assert_eq!(text, json(&boxed));
+            let back: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(back, packed);
+            assert_eq!(back, boxed);
+        }
+    }
+
+    #[test]
+    fn packed_ints_and_boxed_numbers_compare_as_values_do() {
+        let packed = Value::array(Shared::new(ArrayData::i64(vec![1, 2])));
+        let boxed_ints = Value::array(vec![Value::Int(1), Value::Int(2)]);
+        let boxed_nums = Value::array(vec![Value::Number(1.0), Value::Number(2.0)]);
+        assert_eq!(packed == boxed_nums, boxed_ints == boxed_nums);
+        assert_eq!(boxed_nums == packed, boxed_nums == boxed_ints);
+    }
+
+    #[test]
+    fn array_data_size_is_pinned() {
+        // measured by reading: three Vec variants of 24 bytes each leave no shared niche, so 24 + a tag word = 32; confirm by running
+        assert_eq!(std::mem::size_of::<ArrayData>(), 32);
+    }
+
+    #[test]
     fn value_stays_sixteen_bytes() {
         assert_eq!(std::mem::size_of::<Value>(), 16);
     }

@@ -8,6 +8,8 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
+use std::borrow::Cow;
+
 use super::macros::*;
 use super::*;
 
@@ -15,7 +17,7 @@ fn number(value: &Value, _ctx: &BindingContext) -> Result<f64, OrbitalError> {
     Ok(require_number!(value))
 }
 
-fn numbers(value: &Value) -> Result<Vec<f64>, OrbitalError> {
+fn numbers(value: &Value) -> Result<Cow<'_, [f64]>, OrbitalError> {
     let Value::Array(items) = value else {
         return Err(OrbitalError::Eval(EvalError::TypeMismatch {
             expected: "array".to_string(),
@@ -24,12 +26,12 @@ fn numbers(value: &Value) -> Result<Vec<f64>, OrbitalError> {
     };
     let view = items.view();
     if let Some(packed) = view.as_f64() {
-        return Ok(packed.to_vec());
+        return Ok(Cow::Borrowed(packed));
     }
     if let Some(ints) = view.as_i64() {
-        return Ok(ints.iter().map(|n| *n as f64).collect());
+        return Ok(Cow::Owned(ints.iter().map(|n| *n as f64).collect()));
     }
-    view.iter().map(|item| Ok(require_number!(item.as_ref()))).collect()
+    view.iter().map(|item| Ok(require_number!(item.as_ref()))).collect::<Result<Vec<f64>, OrbitalError>>().map(Cow::Owned)
 }
 
 fn standard_normal(ctx: &BindingContext) -> Result<f64, OrbitalError> {
@@ -144,7 +146,7 @@ prob_strict_op!(ProbCategoricalOp, "prob/categorical", 2, |args, ctx| {
         .into());
     }
     let mut r = ctx.prob_next()? * total;
-    for (item, weight) in items.iter().zip(&weights) {
+    for (item, weight) in items.iter().zip(weights.iter()) {
         r -= weight;
         if r <= 0.0 {
             return Ok(item.into_owned());
@@ -293,7 +295,10 @@ prob_op!(ProbPosteriorOp, "prob/posterior", 4, |args, ctx| {
 
 prob_op!(ProbInferOp, "prob/infer", 4, |args, ctx| {
     let (accepted, n) = rejection_samples(args, ctx)?;
-    let samples = numbers(&Value::array(accepted))?;
+    let samples = accepted
+        .iter()
+        .map(|item| Ok(require_number!(item)))
+        .collect::<Result<Vec<f64>, OrbitalError>>()?;
     let count = samples.len() as f64;
     if samples.is_empty() {
         return Err(EvalError::InvalidArgument(
@@ -363,7 +368,7 @@ prob_strict_op!(ProbHistogramOp, "prob/histogram", 2, |args, ctx| {
     let bin_count = bins as usize;
     crate::evaluator::steps::charge(bin_count as u64)?;
     let mut counts = vec![0.0; bin_count];
-    for s in &samples {
+    for s in samples.iter() {
         let idx = (((s - min) / width).floor() as usize).min(bin_count - 1);
         counts[idx] += 1.0;
     }
@@ -396,7 +401,7 @@ prob_strict_op!(ProbPercentileOp, "prob/percentile", 2, |args, ctx| {
     if samples.is_empty() {
         return Ok(Value::Null);
     }
-    let samples = sorted(samples);
+    let samples = sorted(samples.into_owned());
     let idx = (p / 100.0) * (samples.len() - 1) as f64;
     let (lo, hi) = (idx.floor() as usize, idx.ceil() as usize);
     if lo == hi {
@@ -421,7 +426,7 @@ prob_strict_op!(
         if samples.is_empty() {
             return Ok(Value::Null);
         }
-        let samples = sorted(samples);
+        let samples = sorted(samples.into_owned());
         let last = (samples.len() - 1) as f64;
         let lo = ((alpha / 2.0) * last).floor() as usize;
         let hi = ((1.0 - alpha / 2.0) * last).ceil() as usize;

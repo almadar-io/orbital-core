@@ -293,14 +293,16 @@ impl StrictOperator for SignalAutocorrelateOp {
         let view = list
             .as_list()
             .ok_or_else(|| OrbitalError::from(list.kind_error("array")))?;
-        let xs = if let Some(packed) = view.as_f64() {
-            packed.to_vec()
+        let xs: std::borrow::Cow<'_, [f64]> = if let Some(packed) = view.as_f64() {
+            std::borrow::Cow::Borrowed(packed)
         } else if let Some(ints) = view.as_i64() {
-            ints.iter().map(|n| *n as f64).collect()
+            std::borrow::Cow::Owned(ints.iter().map(|n| *n as f64).collect())
         } else {
-            view.iter()
-                .map(|x| x.number().map_err(OrbitalError::Eval))
-                .collect::<Result<Vec<f64>, OrbitalError>>()?
+            std::borrow::Cow::Owned(
+                view.iter()
+                    .map(|x| x.number().map_err(OrbitalError::Eval))
+                    .collect::<Result<Vec<f64>, OrbitalError>>()?,
+            )
         };
         let min_lag = args[1].int()?;
         let max_lag = args[2].int()?;

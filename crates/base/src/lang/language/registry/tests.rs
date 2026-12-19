@@ -189,6 +189,34 @@ fn operators_parse_and_lookup() {
     assert!(!is_known_operator("definitely-not-a-real-op-xyz"));
 }
 
+fn leaked_operators(json: &str) -> &'static HashMap<String, EmbeddedOperator> {
+    Box::leak(Box::new(from_json_str(json).expect("operators")))
+}
+
+#[test]
+fn operators_are_found_by_id_and_by_name() {
+    let ops = leaked_operators(
+        r#"{"a":{"opId":2,"category":"x","minArity":0,"returnType":"void"},"b":{"opId":7,"category":"x","minArity":0,"returnType":"void"}}"#,
+    );
+    let by_id = index_by_id(ops);
+    assert_eq!(by_id.len(), 8);
+    assert_eq!(by_id[7].map(|o| o.op_id), Some(7));
+    assert_eq!(by_id[2].map(|o| o.category.as_str()), Some("x"));
+    assert!(by_id[3].is_none());
+}
+
+#[test]
+fn the_installed_table_round_trips_every_id() {
+    for (name, operator) in operators() {
+        if operator.op_id == 0 {
+            continue;
+        }
+        assert_eq!(operator_id(name), Some(operator.op_id));
+        assert!(std::ptr::eq(operator_by_id(operator.op_id).expect("by id"), operator));
+    }
+    assert!(operator_by_id(u32::MAX).is_none());
+}
+
 #[test]
 fn categories_parse() {
     let cats = categories();

@@ -344,8 +344,21 @@ pub fn check_operator_entries(data: &OperatorData) -> Result<(), LanguageDataErr
         from_json_value::<EmbeddedCategory>(&meta).map_err(|e| unreadable(format!("category `{name}`"), e))?;
     }
     let operators = section("operators")?;
+    let mut ids: std::collections::HashMap<u32, &str> = std::collections::HashMap::new();
     for (name, meta) in operators {
         let operator = from_json_value::<EmbeddedOperator>(&meta).map_err(|e| unreadable(format!("operator `{name}`"), e))?;
+        let refuse_id = |reason: String| LanguageDataError::Unreadable {
+            package: STD_PACKAGE,
+            version: data.std_version.clone(),
+            entry: format!("operator `{name}`"),
+            reason,
+        };
+        if operator.op_id == 0 {
+            return Err(refuse_id("declares no `opId` (ids start at 1) — run `orb update` for a matching orb and std".to_string()));
+        }
+        if let Some(other) = ids.insert(operator.op_id, name.as_str()) {
+            return Err(refuse_id(format!("`opId` {} is also declared by `{other}`", operator.op_id)));
+        }
         check_option_since(data, name, meta, &operator)?;
         if crate::os::OsOp::from_name(name).is_some() {
             for need in meta.get("grant").and_then(Value::as_array).into_iter().flatten() {
@@ -1032,6 +1045,40 @@ mod grant_variant_tests {
         let text = operator_with(r#"[{"kind":"sys","access":"future-kind"},{"kind":"env","name":0}]"#);
         let operator: EmbeddedOperator = crate::json_value::from_json_str(&text).expect("a typed skip");
         assert_eq!(operator.grant.expect("a grant").len(), 1);
+    }
+
+    fn table_with(operators: &str) -> super::OperatorData {
+        let lists = r#""emit":{"opId":900,"category":"effect","minArity":0,"returnType":"void","busExcluded":[],"kernelProduced":[]},"program/dispatch":{"opId":901,"category":"effect","minArity":0,"returnType":"void","targetOptions":[]}"#;
+        super::OperatorData {
+            running: "1.0.0".to_string(),
+            std_version: "1.0.0".to_string(),
+            root: std::path::PathBuf::new(),
+            operators: format!(r#"{{"categories":{{}},"operators":{{{lists},{operators}}}}}"#),
+        }
+    }
+
+    #[test]
+    fn an_operator_without_an_op_id_is_refused() {
+        let data = table_with(r#""a":{"category":"x","minArity":0,"returnType":"void"}"#);
+        let err = super::check_operator_entries(&data).expect_err("refused");
+        assert!(err.to_string().contains("declares no `opId`"), "{err}");
+    }
+
+    #[test]
+    fn two_operators_sharing_an_op_id_are_refused() {
+        let data = table_with(
+            r#""a":{"opId":5,"category":"x","minArity":0,"returnType":"void"},"b":{"opId":5,"category":"x","minArity":0,"returnType":"void"}"#,
+        );
+        let err = super::check_operator_entries(&data).expect_err("refused");
+        assert!(err.to_string().contains("`opId` 5 is also declared by"), "{err}");
+    }
+
+    #[test]
+    fn control_distinct_op_ids_are_admitted() {
+        let data = table_with(
+            r#""a":{"opId":5,"category":"x","minArity":0,"returnType":"void"},"b":{"opId":6,"category":"x","minArity":0,"returnType":"void"}"#,
+        );
+        assert_eq!(super::check_operator_entries(&data), Ok(()));
     }
 
     #[test]

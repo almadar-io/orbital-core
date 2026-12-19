@@ -70,3 +70,61 @@ fn a_trait_is_typed_once_on_first_use_not_at_load() {
     kernel.program_turn().dispatch("LazyRunner", None, "RUN", Value::Null).unwrap();
     assert!(!callback_verdict_is_pending(&lists[0]), "the first dispatch typed the trait");
 }
+
+fn boxed_twin() -> Value {
+    Value::array(vec![Value::Number(0.0), Value::Number(2.5), Value::Number(5.0), Value::Number(7.5)])
+}
+
+#[test]
+fn a_packed_list_crosses_the_wire_as_its_boxed_twin() {
+    use orbital_core_base::json_value::from_json_value;
+    use orbital_core_runtime::embed::wire::IoAnswerWire;
+    use orbital_core_runtime::resumable::IoAnswer;
+    let packed = field_after_run("number", json!(["fn", "x", ["*", "@x", 2.5]]));
+    assert!(packed.as_list().is_some_and(|l| l.as_f64().is_some()), "control: packed");
+    let encode = |value: Value| serde_json::to_vec(&IoAnswerWire::from(&IoAnswer::Service(Ok(value)))).expect("serializes");
+    let (packed_bytes, boxed_bytes) = (encode(packed.clone()), encode(boxed_twin()));
+    assert_eq!(packed_bytes, boxed_bytes);
+    let json: serde_json::Value = serde_json::from_slice(&packed_bytes).expect("json");
+    let back: IoAnswerWire = from_json_value(&json).expect("parses");
+    assert_eq!(IoAnswer::from(back), IoAnswer::Service(Ok(boxed_twin())));
+}
+
+#[test]
+fn a_packed_list_persists_and_reads_back_equal() {
+    use orbital_core_runtime::config::KernelConfig;
+    use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
+    use orbital_core_runtime::kernel::RuntimeKernel;
+    use orbital_core_runtime::resumable::{drive_blocking, BlockingHost, HostAnswered, IoRequest};
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+    use std::sync::Arc;
+    let host = Arc::new(InMemoryEntityCache::new());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(HostAnswered), KernelConfig::default());
+    kernel.register_schema(crate::support::schema(json!({
+        "name": "Saver",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "SaverOrbital",
+            "entity": { "name": "Bag", "persistence": "persistent", "collection": "bags",
+                "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true,
+                "fields": [{ "name": "id", "type": "string" },
+                    { "name": "xs", "type": "array", "items": { "type": "number" }, "default": [] }] },
+            "traits": [{ "name": "Saver", "linkedEntity": "Bag",
+                "stateMachine": { "states": [{ "name": "on", "isInitial": true }],
+                    "transitions": [{ "from": "on", "to": "on", "event": "SAVE", "effects": [
+                        ["persist", "upsert", "Bag", { "id": "b1", "xs": ["array/map", ["array/range", 0, 4], ["fn", "x", ["*", "@x", 2.5]]] }]] }] } }]
+        }]
+    }))).unwrap();
+    let progress = kernel.program_turn().start_dispatch("Saver", None, "SAVE", Value::Null, None, None).unwrap();
+    let outcomes = drive_blocking(&kernel, progress, &|request: &IoRequest| {
+        BlockingHost { source: &*host, service: None, substrate: None }.answer(request)
+    });
+    assert!(outcomes.is_ok(), "{outcomes:?}");
+    let stored = host.read("bags", "b1").expect("row stored");
+    let stored_xs = stored.get_path("xs").map(std::borrow::Cow::into_owned).expect("xs stored");
+    assert_eq!(stored_xs, boxed_twin());
+    let twin_row: Value = orbital_core_base::json_value::from_json_value(&json!({ "id": "b2", "xs": [0, 2.5, 5, 7.5] })).unwrap();
+    host.write("bags", "b2", &twin_row).unwrap();
+    let twin = host.read("bags", "b2").expect("twin stored");
+    let twin_xs = twin.get_path("xs").map(std::borrow::Cow::into_owned).expect("twin xs");
+    assert_eq!(value_to_json(&stored_xs).to_string(), value_to_json(&twin_xs).to_string());
+}

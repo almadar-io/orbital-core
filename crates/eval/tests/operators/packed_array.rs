@@ -154,3 +154,120 @@ fn sum_over_a_packed_range_allocates_no_per_element_value() {
     // The range's own Vec grows by doubling (~log2 n); no allocation per element.
     assert!(allocs <= 12, "{allocs}");
 }
+
+fn packed_of(items: Vec<i64>) -> Value {
+    Value::Array(orbital_core_base::value::Shared::new(orbital_core_base::array_data::ArrayData::i64(items)))
+}
+
+fn with_xs(xs: Value, expr: Json) -> Value {
+    let mut fields = orbital_core_base::value::ValueMap::default();
+    fields.insert("xs".to_string().into(), xs);
+    let ctx = BindingContextBuilder::new().payload(Value::object(fields)).build();
+    Evaluator::new().evaluate(&from_json_value(&expr).unwrap(), &ctx).unwrap()
+}
+
+#[test]
+fn append_prepend_insert_keep_a_packed_list_packed() {
+    let r = json!(["array/range", 0, 3]);
+    let cases = [
+        (json!(["array/append", r, 9]), json!([0, 1, 2, 9])),
+        (json!(["array/prepend", r, 9]), json!([9, 0, 1, 2])),
+        (json!(["array/insert", r, 1, 9]), json!([0, 9, 1, 2])),
+    ];
+    for (expr, want) in cases {
+        let v = run(expr.clone());
+        assert!(ints(&v), "{expr}");
+        assert_eq!(to_json(&v), want, "{expr}");
+    }
+    let f = json!(["array/range", 0.5, 2.0]);
+    let v = run(json!(["array/append", f, 7.5]));
+    assert!(floats(&v));
+    assert_eq!(to_json(&v), json!([0.5, 1.5, 7.5]));
+}
+
+#[test]
+fn control_boxed_append_and_cross_kind_append() {
+    let v = run(json!(["array/append", [1, 2], 3]));
+    assert!(boxed(&v));
+    assert_eq!(to_json(&v), json!([1, 2, 3]));
+    let v = run(json!(["array/append", ["array/range", 0, 2], 2.5]));
+    assert!(boxed(&v));
+    assert_eq!(to_json(&v), json!([0, 1, 2.5]));
+    let v = run(json!(["array/insert", ["array/range", 0, 2], 0, 2.5]));
+    assert!(boxed(&v));
+    assert_eq!(to_json(&v), json!([2.5, 0, 1]));
+}
+
+#[test]
+fn remove_and_remove_item_keep_packed_and_cross_kind_item_matches() {
+    let v = run(json!(["array/remove", ["array/range", 0, 4], 2]));
+    assert!(ints(&v));
+    assert_eq!(to_json(&v), json!([0, 1, 3]));
+    let v = run(json!(["array/removeItem", ["array/range", 0, 4], 2.0]));
+    assert!(ints(&v));
+    assert_eq!(to_json(&v), json!([0, 1, 3]));
+    let v = run(json!(["array/removeItem", [0, 1, 2], 1]));
+    assert!(boxed(&v));
+    assert_eq!(to_json(&v), json!([0, 2]));
+}
+
+#[test]
+fn flatten_of_same_kind_packed_lists_is_packed() {
+    let v = run(json!(["array/flatten", [["array/range", 0, 2], ["array/range", 5, 7]]]));
+    assert!(ints(&v));
+    assert_eq!(to_json(&v), json!([0, 1, 5, 6]));
+    let v = run(json!(["array/flatten", [["array/range", 0.5, 2.0], ["array/range", 0.5, 2.0]]]));
+    assert!(floats(&v));
+    assert_eq!(to_json(&v), json!([0.5, 1.5, 0.5, 1.5]));
+}
+
+#[test]
+fn control_flatten_of_boxed_and_mixed_kinds_is_boxed() {
+    let v = run(json!(["array/flatten", [[1, 2], [3]]]));
+    assert!(boxed(&v));
+    assert_eq!(to_json(&v), json!([1, 2, 3]));
+    let v = run(json!(["array/flatten", [["array/range", 0, 2], ["array/range", 0.5, 2.0]]]));
+    assert!(boxed(&v));
+    assert_eq!(to_json(&v), json!([0, 1, 0.5, 1.5]));
+}
+
+#[test]
+fn preduce_over_a_packed_range_allocates_no_boxed_copy_and_one_frame_per_chunk() {
+    let count = |expr: Json| {
+        let sexpr = from_json_value(&expr).unwrap();
+        let ctx = BindingContextBuilder::new().build();
+        let evaluator = Evaluator::new();
+        evaluator.evaluate(&sexpr, &ctx).unwrap();
+        alloc_meter::set_metering(true);
+        let before = alloc_meter::thread_counts();
+        let v = evaluator.evaluate(&sexpr, &ctx).unwrap();
+        (v, alloc_meter::thread_counts().since(before).allocs)
+    };
+    let lambda = json!(["fn", ["a", "b"], ["+", "@a", "@b"]]);
+    let (parallel, preduce) = count(json!(["array/preduce", ["array/range", 0, 1000], 0, lambda]));
+    let (serial, reduce) = count(json!(["array/reduce", ["array/range", 0, 1000], 0, lambda]));
+    println!("over a packed range of 1000: preduce {preduce}, reduce {reduce} allocations");
+    assert_eq!(parallel, Value::Int(499500));
+    assert_eq!(serial, parallel);
+    assert!(preduce <= reduce + 16, "preduce {preduce} reduce {reduce}");
+}
+
+#[test]
+fn control_boxed_preduce_answers_as_before() {
+    let v = run(json!(["array/preduce", [1, 2, 3, 4], 10, ["fn", ["a", "b"], ["+", "@a", "@b"]]]));
+    assert_eq!(v, Value::Int(20));
+}
+
+#[test]
+fn empty_packed_lists_answer_what_the_empty_boxed_list_answers() {
+    for op in ["array/sum", "array/max", "array/min", "array/avg"] {
+        let boxed_answer = run(json!([op, []]));
+        let packed_ints = with_xs(packed_of(Vec::new()), json!([op, "@payload.xs"]));
+        let packed_floats = with_xs(
+            Value::Array(orbital_core_base::value::Shared::new(orbital_core_base::array_data::ArrayData::f64(Vec::new()))),
+            json!([op, "@payload.xs"]),
+        );
+        assert_eq!(packed_ints, boxed_answer, "{op}");
+        assert_eq!(packed_floats, boxed_answer, "{op}");
+    }
+}
