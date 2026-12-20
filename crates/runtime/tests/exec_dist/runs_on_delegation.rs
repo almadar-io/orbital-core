@@ -266,6 +266,7 @@ fn a_host_ask_that_declares_emit_routes_carries_its_return_address() {
             success: Some("SIGNED_IN".into()),
             failure: Some("SIGN_IN_FAILED".into()),
             on_message: None,
+            cancelled: None,
             reply: None,
         })
     );
@@ -393,6 +394,7 @@ fn an_auth_consent_ask_hands_the_authorize_url_to_the_host_with_its_return_addre
             success: Some("CONSENT_GRANTED".into()),
             failure: Some("CONSENT_FAILED".into()),
             on_message: None,
+            cancelled: None,
             reply: None,
         })
     );

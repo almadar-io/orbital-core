@@ -201,6 +201,9 @@ impl HostContracts {
                 RelayedAnswer::Refused { error: crate::resumable::unprovided_contract_message(&declared.contract), kind: "unavailable".to_string() }
             }
             RelayedAnswer::Refused { .. } => answer,
+            RelayedAnswer::Cancelled { .. } => {
+                RelayedAnswer::Refused { error: format!("host/ask: the {} contract declares no cancelled answer", declared.contract), kind: "invalid".to_string() }
+            }
             RelayedAnswer::Ok { ok } => {
                 let failures = validate_event_payload_with_types(REPLY_EVENT, ok, &declared.fields, &BTreeMap::new());
                 if failures.is_empty() {

@@ -30,6 +30,7 @@ pub enum RelayedAnswer {
     Ok { ok: Value },
     Refused { error: String, kind: String },
     Unprovided { unprovided: String },
+    Cancelled { cancelled: bool },
 }
 
 impl RelayedAnswer {
@@ -90,6 +91,7 @@ pub fn return_route(completion: &HostAskCompletion, outcome: &RelayedAnswer) -> 
             completion.success.clone()?
         }
         RelayedAnswer::Unprovided { .. } => return None,
+        RelayedAnswer::Cancelled { .. } => completion.cancelled.clone()?,
         RelayedAnswer::Refused { error, kind } => {
             payload.insert("error".into(), Value::string(error.clone()));
             payload.insert("kind".into(), Value::string(kind.clone()));
@@ -143,6 +145,22 @@ mod tests {
         assert_eq!(event, "FAILED");
         assert_eq!(field(&payload, "kind"), Some(Value::string("unavailable".to_string())));
         assert_eq!(field(&payload, "key"), None, "edge: no key declared, none added");
+    }
+
+    #[test]
+    fn a_cancelled_answer_fires_the_cancelled_route_with_the_key() {
+        let mut routed = ask(Some("TAKEN"), Some("FAILED"), Some("k1"));
+        routed.completion.as_mut().unwrap().cancelled = Some("DISMISSED".into());
+        let outcome = answer(r#"{"cancelled":true}"#).unwrap();
+        let (event, payload) = route(&routed, &outcome).unwrap();
+        assert_eq!(event, "DISMISSED");
+        assert_eq!(field(&payload, "key"), Some(Value::string("k1".to_string())));
+    }
+
+    #[test]
+    fn control_a_cancelled_answer_with_no_cancelled_route_fires_nothing() {
+        let outcome = answer(r#"{"cancelled":true}"#).unwrap();
+        assert_eq!(route(&ask(Some("TAKEN"), Some("FAILED"), None), &outcome), None);
     }
 
     #[test]

@@ -303,7 +303,12 @@ impl EffectExecutor {
                 };
             }
             let routed = emit.as_ref().is_some_and(|e| e.success.is_some() || e.failure.is_some());
-            let reason = if emit.as_ref().is_some_and(|e| e.cancelled.is_some() || e.on_message.is_some()) {
+            let declares_cancelled = orbital_core_base::language::registry::lookup_operator(name)
+                .ok()
+                .flatten()
+                .and_then(|op| op.effect.as_ref())
+                .is_some_and(|e| e.cancelled);
+            let reason = if emit.as_ref().is_some_and(|e| (e.cancelled.is_some() && !declares_cancelled) || e.on_message.is_some()) {
                 Some(format!("{name} runs on the client host, which answers a host ask once and cannot cancel or stream it: declare only emit.success and emit.failure"))
             } else if key.is_some() && !routed {
                 Some(format!("{name} runs on the client host: a key names a completion, so declare emit.success or emit.failure"))

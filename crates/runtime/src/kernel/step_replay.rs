@@ -154,7 +154,7 @@ fn scripted_answers(i: usize, answers: &serde_json::Value, live: bool) -> Result
     for (n, answer) in list.iter().enumerate() {
         let at = format!("step {i}: answers[{n}]");
         let fields = answer.as_object().ok_or_else(|| format!("{at} must be an object"))?;
-        if let Some(extra) = fields.keys().find(|k| !["operator", "ok", "error", "pending"].contains(&k.as_str())) {
+        if let Some(extra) = fields.keys().find(|k| !["operator", "ok", "error", "pending", "cancelled"].contains(&k.as_str())) {
             return Err(format!("{at}: unknown key `{extra}`"));
         }
         let name = fields.get("operator").and_then(serde_json::Value::as_str).ok_or_else(|| format!("{at}: `operator` must be an os operator or client host ask name"))?;
@@ -169,7 +169,15 @@ fn scripted_answers(i: usize, answers: &serde_json::Value, live: bool) -> Result
             Some(serde_json::Value::Bool(true)) if !fields.contains_key("ok") && !fields.contains_key("error") => true,
             Some(_) => return Err(format!("{at}: `pending` must be true and stand without `ok` or `error`")),
         };
+        let cancelled = match fields.get("cancelled") {
+            None => false,
+            Some(serde_json::Value::Bool(true)) if !pending && !fields.contains_key("ok") && !fields.contains_key("error") => true,
+            Some(_) => return Err(format!("{at}: `cancelled` must be true and stand without `ok`, `error` or `pending`")),
+        };
         if let Some(op) = OsOp::from_name(name) {
+            if cancelled {
+                return Err(format!("{at}: `cancelled` is only for a client host ask"));
+            }
             if pending {
                 return Err(format!("{at}: `pending` is only for a client host ask"));
             }
@@ -188,6 +196,10 @@ fn scripted_answers(i: usize, answers: &serde_json::Value, live: bool) -> Result
         } else if orbital_core_base::runs_on::runs_on_known(name) == Some(orbital_core_base::runs_on::RunsOn::Client) {
             if pending {
                 scripted.pending.push((n, name.to_string()));
+                continue;
+            }
+            if cancelled {
+                scripted.host.push((n, name.to_string(), RelayedAnswer::Cancelled { cancelled: true }));
                 continue;
             }
             let outcome = match (fields.get("ok"), fields.get("error")) {
@@ -1764,6 +1776,40 @@ mod tests {
         assert!(report["steps"][0]["entityAfter"]["seen"].as_str().unwrap_or("").is_empty(), "no route fired: {report}");
     }
 
+    const CAMERA: &str = r#"{"name":"CameraApp","typeContractVersion":1,"orbitals":[{"name":"Cameras","entity":{"name":"Shot","persistence":"runtime","fields":[{"name":"id","type":"string"},{"name":"seen","type":"string","default":""}]},"pages":[],"traits":[{"name":"Camera","linkedEntity":"Shot","stateMachine":{"states":[{"name":"idle","isInitial":true},{"name":"capturing"},{"name":"failed"}],"transitions":[
+        {"from":"idle","to":"capturing","event":"GO","effects":[["browser/camera-capture",{"facing":"user","emit":{"success":"TAKEN","failure":"FAILED","cancelled":"CLOSED"}}]]},
+        {"from":"capturing","to":"idle","event":"TAKEN","effects":[]},
+        {"from":"capturing","to":"idle","event":"CLOSED","effects":[]},
+        {"from":"capturing","to":"failed","event":"FAILED","effects":[["set","@entity.seen",["str/concat","@payload.kind","-","@payload.error"]]]}
+    ]}}]}]}"#;
+
+    fn camera_on_the_client() {
+        let sites = std::collections::BTreeMap::from([("browser/camera-capture".to_string(), "client".to_string())]);
+        orbital_core_base::runs_on::install_operator_sites(&sites).unwrap();
+    }
+
+    #[test]
+    fn a_pending_camera_answer_leaves_the_photo_ask_open_and_the_trait_capturing() {
+        camera_on_the_client();
+        let report = play_on(CAMERA, serde_json::json!([{ "trait": "Camera", "event": "GO", "answers": [{ "operator": "browser/camera-capture", "pending": true }] }])).unwrap();
+        assert_eq!(report["steps"][0]["entityAfter"]["seen"], "", "no failure route fired: {report}");
+        assert_eq!(last_state(&report), "capturing", "{report}");
+    }
+
+    #[test]
+    fn control_a_camera_answer_with_an_error_fires_the_failure_route_with_its_kind() {
+        camera_on_the_client();
+        let report = play_on(CAMERA, serde_json::json!([{ "trait": "Camera", "event": "GO", "answers": [{ "operator": "browser/camera-capture", "error": { "kind": "denied", "message": "no" } }] }])).unwrap();
+        assert_eq!(report["steps"][0]["entityAfter"]["seen"], "denied-no", "{report}");
+    }
+
+    #[test]
+    fn a_cancelled_camera_answer_fires_the_cancelled_route() {
+        camera_on_the_client();
+        let report = play_on(CAMERA, serde_json::json!([{ "trait": "Camera", "event": "GO", "answers": [{ "operator": "browser/camera-capture", "cancelled": true }] }])).unwrap();
+        assert_eq!(last_state(&report), "idle", "{report}");
+    }
+
     #[test]
     fn control_a_pending_answer_no_ask_takes_refuses_the_step() {
         consent_on_the_client();
@@ -1792,6 +1838,7 @@ mod tests {
             (serde_json::json!({ "operator": "gpu/device-open", "pending": false }), "`pending` must be true"),
             (serde_json::json!({ "operator": "gpu/device-open", "pending": true, "ok": {} }), "`pending` must be true"),
             (serde_json::json!({ "operator": "gpu/device-open", "pending": true }), "`pending` is only for a client host ask"),
+            (serde_json::json!({ "operator": "gpu/device-open", "cancelled": true }), "only for a client host ask"),
         ] {
             let error = play_on(GPU, serde_json::json!([{ "trait": "Host", "event": "OPEN", "answers": [answer] }])).unwrap_err();
             assert!(error.contains(says), "{error}");

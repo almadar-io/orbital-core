@@ -271,6 +271,9 @@ pub struct EmbeddedOperatorEffect {
     /// The name of the failure answer this effect's `emit.failure` carries (`emit_contract::failure_shape_named`).
     #[serde(default)]
     pub failure: Option<String>,
+    /// Its one answer may be cancelled, firing `emit.cancelled` with an empty payload.
+    #[serde(default)]
+    pub cancelled: bool,
     #[serde(default)]
     pub config: Option<HashMap<String, OperatorTypeRef>>,
 }

@@ -1027,6 +1027,7 @@ fn picked_completion(key: Option<&str>) -> HostAskCompletion {
         success: Some("PICKED".into()),
         failure: Some("FAILED".into()),
         on_message: None,
+        cancelled: None,
         reply: None,
     }
 }
@@ -1064,6 +1065,7 @@ fn host_asks_preserve_order_args_and_kernel_completion_for_the_client_host() {
         success: Some("PLAYED".into()),
         failure: Some("FAILED".into()),
         on_message: None,
+        cancelled: None,
         reply: None,
     };
     core.execute_client_effect(

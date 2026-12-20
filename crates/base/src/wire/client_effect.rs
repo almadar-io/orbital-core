@@ -76,6 +76,8 @@ pub struct HostAskCompletion {
     pub success: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelled: Option<String>,
     #[serde(default, rename = "onMessage", skip_serializing_if = "Option::is_none")]
     pub on_message: Option<String>,
     /// A generic `host/ask`'s declared reply shape (the `HOST_REPLY` fields, as JSON text), which the kernel checks the
@@ -95,8 +97,9 @@ impl HostAskCompletion {
         let key = key.as_ref().and_then(Value::as_str).map(str::to_string);
         let success = emit.as_ref().and_then(|e| e.success.clone());
         let failure = emit.as_ref().and_then(|e| e.failure.clone());
+        let cancelled = emit.as_ref().and_then(|e| e.cancelled.clone());
         let on_message = emit.as_ref().and_then(|e| e.on_message.clone());
-        if success.is_none() && failure.is_none() && on_message.is_none() {
+        if success.is_none() && failure.is_none() && cancelled.is_none() && on_message.is_none() {
             return None;
         }
         let reply = match effect {
@@ -109,6 +112,7 @@ impl HostAskCompletion {
             key,
             success,
             failure,
+            cancelled,
             on_message,
             reply,
         })
@@ -132,6 +136,7 @@ impl HostAskCompletion {
             key: text("key")?,
             success: text("success")?,
             failure: text("failure")?,
+            cancelled: text("cancelled")?,
             on_message: text("onMessage")?,
             reply: text("reply")?,
         })
@@ -687,6 +692,7 @@ mod tests {
                 success: Some("SIGNED_IN".to_string()),
                 failure: Some("SIGN_IN_FAILED".to_string()),
                 on_message: None,
+                cancelled: None,
                 reply: None,
             }),
         };
@@ -723,6 +729,7 @@ mod tests {
                     success: Some("OK".to_string()),
                     failure: Some("BAD".to_string()),
                     on_message: None,
+                    cancelled: None,
                     reply: None,
                 }),
             })
