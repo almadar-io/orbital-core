@@ -13,7 +13,6 @@
 use std::prelude::v1::*;
 
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 /// An S-expression object: keys in authored order, so lowering and codegen are deterministic.

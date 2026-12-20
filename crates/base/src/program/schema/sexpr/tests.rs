@@ -1090,3 +1090,114 @@ fn walk_lists_visits_every_list_outermost_first_through_objects() {
     expr.walk_lists(&mut |items| heads.push(items.first().and_then(SExpression::as_str).map(str::to_string)));
     assert_eq!(heads, vec![Some("a".into()), Some("b".into()), Some("c".into()), Some("d".into())]);
 }
+
+mod entity_slot_sites_tests {
+    use super::*;
+    use crate::schema::entity_slots::{entity_slot_sites, slot_mut};
+    use crate::schema::TraitUse;
+    use serde_json::json;
+    use std::collections::HashSet;
+
+    fn names_in(expr: &SExpression, out: &mut HashSet<String>) {
+        for site in entity_slot_sites(expr) {
+            out.extend(site.name(expr).map(str::to_string));
+        }
+        match expr {
+            SExpression::Array(items) => items.iter().for_each(|i| names_in(i, out)),
+            SExpression::Object(map) => map.values().for_each(|v| names_in(v, out)),
+            _ => {}
+        }
+    }
+
+    fn names(v: serde_json::Value) -> HashSet<String> {
+        let mut out = HashSet::new();
+        names_in(&rewrite_input(v), &mut out);
+        out
+    }
+
+    fn set(items: &[&str]) -> HashSet<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn entity_slot_sites_read_the_tree_without_changing_it() {
+        let batch = rewrite_input(json!(["let", [["ops", ["list", ["create", "Other", {}]]]], ["persist", "batch", "@ops"]]));
+        let fetch = rewrite_input(json!(["fetch", "Thing", {"where": "@Other.id"}]));
+        let (batch_before, fetch_before) = (batch.clone(), fetch.clone());
+        let mut out = HashSet::new();
+        names_in(&batch, &mut out);
+        names_in(&fetch, &mut out);
+        assert_eq!(out, set(&["Other", "Thing", "ops"]));
+        assert_eq!(batch, batch_before);
+        assert_eq!(fetch, fetch_before);
+        let mut view = TraitUse::empty();
+        view.visit(&batch, "EFFECT");
+        view.visit(&fetch, "EFFECT");
+        assert!(view.entity_slots.contains("Other") && view.entity_slots.contains("Thing"));
+    }
+
+    #[test]
+    fn collects_at_root_fetch_and_persist_positions() {
+        assert!(names(json!("@Other.id")).contains("Other"));
+        assert!(names(json!(["fetch", "Other", {}])).contains("Other"));
+        assert!(names(json!(["persist", "create", "Other", {}])).contains("Other"));
+        assert!(names(json!(["entity/relations", "Other"])).contains("Other"));
+    }
+
+    #[test]
+    fn a_name_that_is_not_at_a_slot_is_never_found() {
+        assert!(!names(json!(["str/concat", "Other", "x"])).contains("Other"));
+        assert!(!names(json!("@OtherThing.id")).contains("Other"));
+    }
+
+    #[test]
+    fn persist_batch_row_array_is_not_a_slot_but_recursion_reaches_nested_tokens() {
+        assert!(names(json!(["persist", "batch", [{"ref": "@Other.id"}]])).contains("Other"));
+    }
+
+    #[test]
+    fn persist_batch_op_tuples_are_slots() {
+        assert!(names(json!(["persist", "batch", [["create", "Other", {}]]])).contains("Other"));
+        assert!(names(json!(["persist", "batch", ["array/map", "@payload.rows", ["fn", "r", ["update", "Other", "@r", {}]]]])).contains("Other"));
+    }
+
+    #[test]
+    fn op_tuples_in_combined_lists_and_wrapped_bodies_are_slots() {
+        let found = names(json!(["persist", "batch", ["array/concat",
+            [["create", "Edge", {}]],
+            ["array/prepend", ["array/map", "@entity.es", ["fn", "e", ["delete", "Edge", "@e"]]], ["delete", "Other", "n"]],
+            ["array/map", "@entity.us", ["fn", "u", ["let", [["k", "@u"]], ["update", "Third", "@k", {}]]]]]]));
+        assert!(found.is_superset(&set(&["Edge", "Other", "Third"])), "{found:?}");
+    }
+
+    #[test]
+    fn op_tuples_built_in_let_bindings_are_slots() {
+        assert!(names(json!(["let", [["xs", [["create", "Other", {}]]]], ["persist", "batch", "@xs"]])).contains("Other"));
+        let chained = names(json!(["let",
+            [["head", ["create", "Edge", {}]],
+             ["mapped", ["array/map", "@entity.rows", ["fn", "r", ["delete", "Other", "@r"]]]],
+             ["all", ["array/prepend", "@mapped", "@head"]]],
+            ["do", ["persist", "batch", "@all"]]]));
+        assert!(chained.is_superset(&set(&["Edge", "Other"])), "{chained:?}");
+    }
+
+    #[test]
+    fn control_a_let_binding_no_batch_reads_is_not_a_slot() {
+        assert!(!names(json!(["let", [["unused", [["create", "Other", {}]]], ["used", [["create", "Used", {}]]]], ["persist", "batch", "@used"]])).contains("Other"));
+        assert!(!names(json!(["let", [["xs", [["create", "Other", {}]]]], ["persist", "batch", "@xs.rows"]])).contains("Other"));
+    }
+
+    #[test]
+    fn a_site_path_reaches_the_string_it_names() {
+        let mut expr = rewrite_input(json!(["let", [["xs", [["create", "Other", {}]]]], ["persist", "batch", "@xs"]]));
+        let site = entity_slot_sites(&expr).into_iter().find(|s| s.name(&expr) == Some("Other")).unwrap();
+        **slot_mut(&mut expr, &site.path).unwrap() = "Renamed".to_string();
+        assert!(!names_of(&expr).contains("Other") && names_of(&expr).contains("Renamed"));
+    }
+
+    fn names_of(expr: &SExpression) -> HashSet<String> {
+        let mut out = HashSet::new();
+        names_in(expr, &mut out);
+        out
+    }
+}

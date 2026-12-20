@@ -12,9 +12,11 @@ pub mod primary_entity;
 pub mod quote;
 pub mod row_route;
 pub mod sexpr;
+pub mod entity_slots;
 pub mod trait_use;
 pub mod types;
 
+pub use entity_slots::{entity_slot_sites, slot_mut, SlotSite};
 pub use trait_use::{trait_ref_name, TraitUse};
 pub use format::format_sexpr;
 pub use behavior_value::is_pascal;

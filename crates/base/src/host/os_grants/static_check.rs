@@ -10,7 +10,6 @@ use super::{
 use crate::collections::IndexMap;
 use crate::os::{split_envelope, OsOp};
 use crate::schema::types::{ListenDefinition, ListenSource, TickDefinition, TransitionDefinition};
-use crate::schema::config_use::KnobUses;
 use crate::schema::{ConfigField, Orbital, OrbitalSchema, SExpression, TraitDefinition, TraitReference};
 use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
@@ -1398,7 +1397,7 @@ fn trait_needs(
     Ok(())
 }
 
-/// What the `os/` calls of the transitions at `guarded` need (the result of [`KnobUses::guarded_transitions`] read before
+/// What the `os/` calls of the transitions at `guarded` need (the result of [`crate::schema::config_use::KnobUses::guarded_transitions`] read before
 /// the fold, `trait_def` read after it so the targets are literals). The inline phase stamps it on the orbital's grants
 /// (`OsGrants::config_gated`) so the unused-entry check counts the entries that cover it as used.
 pub fn config_gated_uses(trait_def: &TraitDefinition, guarded: &[usize], knobs: &[String]) -> Result<Vec<super::ConfigGatedUse>, crate::language_data::LanguageDataError> {

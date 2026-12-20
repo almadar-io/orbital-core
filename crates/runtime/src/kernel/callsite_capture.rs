@@ -14,7 +14,6 @@ use orbital_core_base::serde_walk;
 use orbital_core_base::schema::types::{ConfigField, StateDefinition, StateMachine, TraitDefinition, TransitionDefinition};
 use std::collections::{HashMap, HashSet};
 
-const TRAIT_BINDING_PREFIX: &str = "@trait.";
 const CONFIG_BINDING_PREFIX: &str = "@config.";
 const CALLSITE_PAYLOAD_PREFIX: &str = "@callsitePayload.";
 
@@ -37,11 +36,8 @@ fn as_json<T: serde::Serialize>(value: &T) -> serde_json::Value {
 
 fn trait_refs<T: serde::Serialize + ?Sized>(value: &T, into: &mut Names) {
     serde_walk::strings(value, &mut |s| {
-        if let Some(rest) = s.strip_prefix(TRAIT_BINDING_PREFIX) {
-            let name = rest.split('.').next().unwrap_or_default();
-            if !name.is_empty() {
-                add(into, name);
-            }
+        if let Some(name) = orbital_core_base::schema::trait_ref_name(s) {
+            add(into, name);
         }
     });
 }
@@ -177,11 +173,8 @@ pub(crate) fn scan(def: &TraitDefinition) -> TraitScan {
     let mut callsite_payload = false;
     let mut folds = Vec::new();
     let mut visit = |text: &str| {
-        if let Some(rest) = text.strip_prefix(TRAIT_BINDING_PREFIX) {
-            let name = rest.split('.').next().unwrap_or_default();
-            if !name.is_empty() {
-                add(&mut refs, name);
-            }
+        if let Some(name) = orbital_core_base::schema::trait_ref_name(text) {
+            add(&mut refs, name);
         }
         callsite_payload |= text.starts_with(CALLSITE_PAYLOAD_PREFIX);
     };
@@ -378,11 +371,8 @@ mod tests {
         let mut callsite_payload = false;
         let mut folds = Vec::new();
         let mut visit = |text: &str| {
-            if let Some(rest) = text.strip_prefix(TRAIT_BINDING_PREFIX) {
-                let name = rest.split('.').next().unwrap_or_default();
-                if !name.is_empty() {
-                    add(&mut refs, name);
-                }
+            if let Some(name) = orbital_core_base::schema::trait_ref_name(text) {
+            add(&mut refs, name);
             }
             callsite_payload |= text.starts_with(CALLSITE_PAYLOAD_PREFIX);
         };

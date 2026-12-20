@@ -3,6 +3,7 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
+use crate::schema::entity_slots::entity_slot_sites;
 use crate::schema::sexpr::SExpression;
 use crate::schema::types::TraitDefinition;
 use std::collections::{HashMap, HashSet};
@@ -30,6 +31,9 @@ pub struct TraitUse {
     pub entity_sets: HashSet<String>,
     /// `@trait.<Name>` names in first-met order, deduped; the trait's own name is not removed.
     pub trait_refs: Vec<String>,
+    /// Entity names at an entity slot (`fetch`, `persist`, `@Name.path`, batch op tuples) anywhere in the visited
+    /// expressions, listen guards and payload mappings included.
+    pub entity_slots: HashSet<String>,
 }
 
 impl TraitUse {
@@ -82,6 +86,9 @@ impl TraitUse {
             for expr in listen.guard.iter().chain(listen.key.iter()) {
                 view.visit_trait_refs(expr);
             }
+            for expr in listen.guard.iter().chain(listen.payload_mapping.iter().flat_map(|m| m.values())) {
+                view.visit_entity_slots(expr);
+            }
             for expr in listen.payload_mapping.iter().flat_map(|m| m.values()) {
                 view.visit_trait_refs(expr);
             }
@@ -104,7 +111,21 @@ impl TraitUse {
         );
     }
 
+    fn visit_entity_slots(&mut self, expr: &SExpression) {
+        for site in entity_slot_sites(expr) {
+            if let Some(name) = site.name(expr) {
+                self.entity_slots.insert(name.to_string());
+            }
+        }
+        match expr {
+            SExpression::Array(items) => items.iter().for_each(|item| self.visit_entity_slots(item)),
+            SExpression::Object(map) => map.values().for_each(|v| self.visit_entity_slots(v)),
+            _ => {}
+        }
+    }
+
     pub fn visit(&mut self, expr: &SExpression, site: &str) {
+        self.visit_entity_slots(expr);
         walk(
             expr,
             site,
