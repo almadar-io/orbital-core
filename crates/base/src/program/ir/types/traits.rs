@@ -238,13 +238,7 @@ impl OirTrait {
     /// Where `tick` runs: on the server when it is `[background]` or this trait is
     /// server-awaited (`PersistedAwaited`), in the client otherwise. The one placement rule
     /// the validator (`ORB_X_CLIENT_TICK_SERVER_EFFECT`), the kernel and the shells share.
-    pub fn tick_runs_on_client(
-        &self,
-        tick: &OirTick,
-        entity: Option<&OirEntity>,
-        residence: &crate::runs_on::Residence,
-    ) -> bool {
-        let _ = (entity, residence);
+    pub fn tick_runs_on_client(&self, tick: &OirTick) -> bool {
         crate::dispatch_mode::tick_runs_on_client(tick.background, self.dispatch)
     }
 

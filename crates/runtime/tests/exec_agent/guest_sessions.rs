@@ -5971,6 +5971,39 @@ fn a_step_that_opens_a_route_whose_mount_postpones_a_delivery_answers_and_inits_
     assert!(painted(&after["got"]).contains(&"shelf".to_string()), "Shelf's INIT painted: {after}");
 }
 
+// G-CROSS-1268: EXEC-QUEUE-14: Shelf never leaves `fresh`, so the postponed NOTED is never re-offered to a ready Shelf; the open still answers.
+#[test]
+fn a_route_open_whose_postponed_delivery_never_finds_an_init_still_answers() {
+    let mut guest = serde_json::to_value(mount_postponing_guest()).expect("the guest serializes");
+    let mut removed = 0;
+    let mut strip = |value: &mut serde_json::Value| {
+        if let Some(transitions) = value.as_array_mut() {
+            let before = transitions.len();
+            transitions.retain(|t| !(t["from"] == "fresh" && t["event"] == "INIT" && t["effects"].to_string().contains("shelf")));
+            removed += before - transitions.len();
+        }
+    };
+    fn walk(value: &mut serde_json::Value, strip: &mut dyn FnMut(&mut serde_json::Value)) {
+        match value {
+            serde_json::Value::Object(map) => {
+                if let Some(transitions) = map.get_mut("transitions") {
+                    strip(transitions);
+                }
+                map.values_mut().for_each(|child| walk(child, strip));
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(|child| walk(child, strip)),
+            _ => {}
+        }
+    }
+    walk(&mut guest, &mut strip);
+    assert_eq!(removed, 1, "Shelf's INIT transition was removed");
+    let (_, after) = open_shop(guest, json!({ "route": "/home" }));
+    let refused = after["refused"].to_string();
+    assert!(after.get("refused").is_none_or(serde_json::Value::is_null) && !refused.contains("refused"), "the open must answer: {after}");
+    let fired_noted = after["got"]["outcomes"].as_array().into_iter().flatten().any(|o| o["trait"] == "Shelf" && o["event"] == "NOTED" && o["fired"] == true);
+    assert!(!fired_noted, "no Shelf.NOTED fired without an INIT: {after}");
+}
+
 // G-CROSS-1268: EXEC-SEED-2 / EXEC-QUEUE-14 / EXEC-CONC-9a: control, the same /home mount with no delivery to postpone answers.
 #[test]
 fn control_a_route_open_with_no_postponed_delivery_answers() {

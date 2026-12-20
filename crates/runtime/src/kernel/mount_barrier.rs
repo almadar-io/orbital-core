@@ -31,16 +31,23 @@ impl Lineage {
 }
 
 #[derive(Default)]
+enum Kind {
+    #[default]
+    Request,
+    Announcing { outer: Option<Arc<MountLineage>> },
+}
+
+#[derive(Default)]
 pub struct MountLineage {
     state: Mutex<Lineage>,
-    outer: Option<Option<Arc<MountLineage>>>,
+    kind: Kind,
 }
 
 impl std::fmt::Debug for MountLineage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MountLineage")
             .field("open", &self.state.lock().open)
-            .field("announcing", &self.outer.is_some())
+            .field("announcing", &matches!(self.kind, Kind::Announcing { .. }))
             .finish()
     }
 }
@@ -53,22 +60,19 @@ fn fill_all(slots: Vec<Arc<CallSlot<()>>>) {
 
 impl MountLineage {
     pub fn announcing(outer: Option<Arc<MountLineage>>) -> Self {
-        Self { state: Mutex::default(), outer: Some(outer) }
+        Self { state: Mutex::default(), kind: Kind::Announcing { outer } }
     }
 
     /// A postponed delivery's ticket: on the request that sent it, never on a mount's announce barrier, which only the seeds it waits for could release (EXEC-QUEUE-14, EXEC-SEED-2).
     pub(crate) fn postponed_ticket(self: &Arc<Self>) -> Option<LineageTicket> {
-        match &self.outer {
-            None => Some(self.ticket()),
-            Some(outer) => outer.as_ref().map(|outer| outer.ticket()),
-        }
+        self.request_lineage().map(|lineage| lineage.ticket())
     }
 
     /// The request this lineage's work belongs to: a mount's announce barrier answers to the request that sent the mount.
     pub(crate) fn request_lineage(self: &Arc<Self>) -> Option<Arc<MountLineage>> {
-        match &self.outer {
-            None => Some(Arc::clone(self)),
-            Some(outer) => outer.clone(),
+        match &self.kind {
+            Kind::Request => Some(Arc::clone(self)),
+            Kind::Announcing { outer } => outer.clone(),
         }
     }
 

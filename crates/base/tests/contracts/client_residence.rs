@@ -286,35 +286,22 @@ fn a_batch_of_browser_rows_is_not_server_work() {
     assert!(sexpr_runs_server_effect(&sexpr(json!(["persist", "batch", [["create", "Invoice", {}]]])), &r));
 }
 
-fn oir_entity(name: &str, persistence: orbital_core_base::ir::OirPersistence, browser: bool) -> orbital_core_base::ir::OirEntity {
-    let mut e = orbital_core_base::ir::OirEntity::new(name);
-    e.persistence = persistence;
-    e.browser = browser;
-    e
-}
-
 /// Where a tick runs (drift D-1): on the server when it is `[background]` or its trait is
 /// server-awaited, in the client otherwise. One rule for the validator, the kernel and every shell.
 /// The trait's declared mode decides; the entity it links never does.
 #[test]
 fn a_tick_runs_on_the_server_only_when_background_or_server_awaited() {
-    use orbital_core_base::ir::{OirInterval, OirPersistence, OirTick, OirTrait};
+    use orbital_core_base::ir::{OirInterval, OirTick, OirTrait};
     use orbital_core_base::schema::types::DispatchMode as Declared;
-    let r = residence();
     let undeclared = OirTrait::new("T");
     let mut client = OirTrait::new("T");
     client.dispatch = Some(Declared::Client);
     let tick = OirTick::new("beat", OirInterval::Milliseconds { value: 1000 });
     let mut background = tick.clone();
     background.background = true;
-    let runtime = oir_entity("Scene", OirPersistence::Runtime, false);
-    let browser = oir_entity("LocalInvoice", OirPersistence::Persistent, true);
-    let server = oir_entity("Invoice", OirPersistence::Persistent, false);
-    for entity in [&runtime, &browser, &server] {
-        assert!(client.tick_runs_on_client(&tick, Some(entity), &r), "a [client] trait ticks in the client");
-        assert!(!undeclared.tick_runs_on_client(&tick, Some(entity), &r), "an undeclared trait ticks on the server");
-        assert!(!client.tick_runs_on_client(&background, Some(entity), &r), "[background] runs with no tab open");
-    }
+    assert!(client.tick_runs_on_client(&tick), "a [client] trait ticks in the client");
+    assert!(!undeclared.tick_runs_on_client(&tick), "an undeclared trait ticks on the server");
+    assert!(!client.tick_runs_on_client(&background), "[background] runs with no tab open");
 }
 
 #[test]

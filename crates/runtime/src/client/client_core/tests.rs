@@ -1748,6 +1748,43 @@ fn starting_a_client_posts_no_presence_and_an_unreported_trait_still_ticks() {
     assert_eq!(core.on_screen_reported.get(&name), Some(&true), "the first real report is still posted");
 }
 
+fn shared_pair_core() -> ClientCore {
+    let mut value = serde_json::to_value(ticking_schema(
+        serde_json::json!([{ "name": "f", "interval": "frame", "whileVisible": true, "effects": [["log", "tick"]] }]),
+    ))
+    .unwrap();
+    value["orbitals"][0]["entity"]["shared"] = serde_json::json!(true);
+    value["orbitals"][0]["traits"].as_array_mut().unwrap().push(serde_json::json!({
+        "name": "U", "linkedEntity": "E",
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [], "transitions": [] }
+    }));
+    let mut core = opened(from_json_value(&value).unwrap());
+    core.take_painted();
+    core
+}
+
+#[test]
+fn a_shared_group_with_one_member_reported_off_screen_and_one_unreported_follows_the_kernel_default() {
+    let mut core = shared_pair_core();
+    core.report_presence(&HashMap::from([("T".to_string(), false)]));
+    core.run_blocking();
+    core.take_painted();
+    assert!(
+        !core.drive_ticks_blocking(),
+        "a painted member with nothing visible pauses the group; the unreported member adds no on-screen vote"
+    );
+    let mut control = shared_pair_core();
+    control.report_presence(&HashMap::from([("T".to_string(), false), ("U".to_string(), false)]));
+    control.run_blocking();
+    control.take_painted();
+    assert!(!control.drive_ticks_blocking(), "control: both members off screen pauses the tick");
+    let mut visible = shared_pair_core();
+    visible.report_presence(&HashMap::from([("T".to_string(), false), ("U".to_string(), true)]));
+    visible.run_blocking();
+    visible.take_painted();
+    assert!(visible.drive_ticks_blocking(), "control: any visible member keeps the group on screen");
+}
+
 /// A transition's `navigate {external}` reaches the host's external-open queue and moves no page.
 #[test]
 fn a_transitions_external_navigate_reaches_the_hosts_open_queue() {

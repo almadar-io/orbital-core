@@ -185,7 +185,7 @@ impl RuntimeKernel {
             return post(seeding, lineage, false);
         }
         let announce_lineage = Arc::new(super::mount_barrier::MountLineage::announcing(lineage.clone()));
-        let announcing =Announcing::enter(&self.records, crate::kernel::dispatch_scope::table_key(client_id.as_deref()));
+        let announcing = Announcing::enter(&self.records, crate::kernel::dispatch_scope::table_key(client_id.as_deref()));
         let announcing_start: DispatchStart = {
             let row = entity_id;
             Box::new(move |turn| turn.start_dispatch_announce(announced, row.as_deref()))
