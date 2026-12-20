@@ -5,7 +5,7 @@ use std::prelude::v1::*;
 use crate::schema::sexpr::SExpression;
 use crate::schema::types::{
     ConfigField, EntityDefinition, EntityRef, FieldDefinition, FieldUpdate, ListenDefinition, Orbital, PageRef,
-    PayloadField, TraitDefinition, TraitReference,
+    OrbitalRefObject, PayloadField, TraitDefinition, TraitReference,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -332,6 +332,58 @@ impl OrbitalKnobReads {
     }
 }
 
+/// The reads of every orbital of a file and of every file it imports: whether any of them reads a knob.
+#[derive(Debug, Default, Clone)]
+pub struct ClosureKnobReads {
+    orbitals: Vec<OrbitalKnobReads>,
+    texts: BTreeSet<String>,
+}
+
+impl ClosureKnobReads {
+    pub fn add(&mut self, orbital: &Orbital) {
+        self.orbitals.push(OrbitalKnobReads::of(orbital));
+    }
+
+    /// A file's own app-level `config {}`: a default or type there reads a knob.
+    pub fn add_config<'a>(&mut self, fields: impl Iterator<Item = &'a ConfigField>) {
+        for field in fields {
+            config_field_reads(field, &mut |knob| {
+                self.texts.insert(knob.to_string());
+            });
+        }
+    }
+
+    /// An orbital reference's typed fields: its config, string maps, field lists, trait overrides and listens.
+    pub fn add_reference(&mut self, reference: &OrbitalRefObject) {
+        let mut found = |knob: &str| {
+            self.texts.insert(knob.to_string());
+        };
+        let maps = [&reference.fields, &reference.pages, &reference.events, &reference.entities, &reference.mock];
+        for text in maps.into_iter().flatten().flat_map(|m| m.values()).chain(reference.entity.iter()).chain(reference.collection.iter()) {
+            text_reads(text, &mut found);
+        }
+        for text in reference.roles.iter().chain(reference.mounts.iter()).flat_map(|m| m.values()).flatten() {
+            text_reads(text, &mut found);
+        }
+        reference.config.iter().flat_map(|c| c.values()).for_each(|field| config_field_reads(field, &mut found));
+        reference.extend.iter().chain(reference.retype.iter()).flatten().for_each(|field| field_def_reads(field, &mut found));
+        for over in reference.traits.iter().flat_map(|t| t.values()) {
+            over.config.iter().flat_map(|c| c.values()).for_each(|field| config_field_reads(field, &mut found));
+            for text in over.events.iter().chain(over.fields.iter()).flat_map(|m| m.values()).chain(over.linked_entity.iter()) {
+                text_reads(text, &mut found);
+            }
+            over.listens.iter().flatten().for_each(|listen| listen_reads(listen, &mut found));
+        }
+        reference.listens.iter().flatten().for_each(|entry| listen_reads(&entry.listen, &mut found));
+    }
+
+    /// True when any orbital, declaration or text of the closure reads the knob.
+    pub fn is_read(&self, knob: &str) -> bool {
+        self.texts.contains(knob)
+            || self.orbitals.iter().any(|reads| reads.elsewhere.contains(knob) || reads.declared.iter().any(|(_, _, read)| read == knob))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,5 +524,43 @@ mod tests {
         assert!(!reads.is_read(0, "own"));
         assert!(reads.is_read(0, "src"));
         assert!(!reads.is_read(0, "dst"));
+    }
+
+    fn orbital_reading(extra: serde_json::Value) -> Orbital {
+        from_json_value(&json!({
+            "name": "O",
+            "entity": { "name": "Widget", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [trait_json(extra)]
+        })).expect("orbital parses")
+    }
+
+    #[test]
+    fn a_closure_reads_a_knob_any_orbital_or_declaration_reads() {
+        let mut closure = ClosureKnobReads::default();
+        closure.add(&orbital_reading(json!({ "config": { "mine": { "type": "string", "default": "@config.title" } } })));
+        closure.add(&orbital_reading(json!({ "emits": [{ "event": "OUT", "payloadSchema": [{ "name": "v", "type": "@payload(g)" }] }] })));
+        assert!(closure.is_read("title") && closure.is_read("g"));
+        assert!(!closure.is_read("never_seen"));
+    }
+
+    #[test]
+    fn a_file_config_default_is_a_read() {
+        let field: ConfigField = from_json_value(&json!({ "type": "string", "default": "@config.other" })).expect("field");
+        let mut closure = ClosureKnobReads::default();
+        closure.add_config([&field].into_iter());
+        assert!(closure.is_read("other") && !closure.is_read("k"));
+    }
+
+    #[test]
+    fn a_reference_reads_through_its_trait_override_config_and_its_events_map() {
+        let reference: OrbitalRefObject = from_json_value(&json!({
+            "ref": "Up.orbitals.Doc",
+            "events": { "OPEN": "@config.openEvent" },
+            "traits": { "View": { "config": { "title": { "type": "string", "default": "@config.heading" } } } }
+        })).expect("reference parses");
+        let mut closure = ClosureKnobReads::default();
+        closure.add_reference(&reference);
+        assert!(closure.is_read("openEvent") && closure.is_read("heading"));
+        assert!(!closure.is_read("unrelated"));
     }
 }
