@@ -3870,6 +3870,7 @@ impl GuestSession {
             source: Some(source),
             host: None,
             host_viewer: None,
+            own_stream_only: false,
             grants,
             log_tags: None,
             opener_session: None,
