@@ -710,6 +710,16 @@ fn lowered_shape(operator: &str, args: &[Shape]) -> Result<Option<Shape>, Refuse
                 other => return Err(format!("array/nth of {other:?}")),
             }
         }
+        ("array/sum" | "array/min" | "array/max" | "array/avg", 1) => match present(&args[0]) {
+            Shape::List(of) if matches!(**of, Shape::Num | Shape::Float) => {
+                if operator == "array/sum" {
+                    Shape::Num
+                } else {
+                    Shape::Opt(Box::new(Shape::Num))
+                }
+            }
+            _ => return Ok(None),
+        },
         ("array/range", 2) => {
             let ns = numbers()?;
             if !any_float(&ns) {
@@ -2068,6 +2078,9 @@ impl FnGen<'_, '_, '_> {
                     element => Ok(Loc::O(present, Box::new(element))),
                 }
             }
+            "array/sum" | "array/min" | "array/max" | "array/avg" if args.len() == 1 => {
+                self.list_fold(operator, args[0].value)
+            }
             "array/range" => {
                 let (start, end) = (self.number(args[0].value)?, self.number(args[1].value)?);
                 self.body.float(&start)?;
@@ -2113,6 +2126,202 @@ impl FnGen<'_, '_, '_> {
             }
             _ => self.host_call(operator, args, shape),
         }
+    }
+
+    /// Runs `each` on the element at every index from `from` to the end of the list.
+    fn each_element(
+        &mut self,
+        (ptr, len): (u32, u32),
+        of: &Shape,
+        from: i32,
+        mut each: impl FnMut(&mut Self, &Loc) -> Result<(), Refused>,
+    ) -> Result<(), Refused> {
+        let index = self.body.local(ValType::I32);
+        self.body
+            .i(Instruction::I32Const(from))
+            .i(Instruction::LocalSet(index))
+            .i(Instruction::Block(BlockType::Empty))
+            .i(Instruction::Loop(BlockType::Empty))
+            .i(Instruction::LocalGet(index))
+            .i(Instruction::LocalGet(len))
+            .i(Instruction::I32GeU)
+            .i(Instruction::BrIf(1));
+        let size = memory(of)?.size();
+        let address = self.body.element_at(ptr, index, size);
+        let item = self.body.load(address, 0, of)?;
+        each(self, &item)?;
+        self.body
+            .i(Instruction::LocalGet(index))
+            .i(Instruction::I32Const(1))
+            .i(Instruction::I32Add)
+            .i(Instruction::LocalSet(index))
+            .i(Instruction::Br(0))
+            .i(Instruction::End)
+            .i(Instruction::End);
+        Ok(())
+    }
+
+    /// The first element of a non-empty list.
+    fn first_element(&mut self, (ptr, _): (u32, u32), of: &Shape) -> Result<Loc, Refused> {
+        let zero = self.body.local(ValType::I32);
+        self.body.i(Instruction::I32Const(0)).i(Instruction::LocalSet(zero));
+        let size = memory(of)?.size();
+        let address = self.body.element_at(ptr, zero, size);
+        self.body.load(address, 0, of)
+    }
+
+    /// `array/sum`, `array/min`, `array/max` and `array/avg` of a list of numbers, as the walker answers them: an
+    /// all-int list folds in ints (the sum traps on overflow), any other list folds as floats from the first element
+    /// (the sum from -0.0, as `Iterator::sum`), an empty list sums to the int 0 and has no min, max or average.
+    fn list_fold(&mut self, operator: &str, list: ValueId) -> Result<Loc, Refused> {
+        let imports = self.gen.types.imports;
+        let (loc, shape) = self.record(list)?;
+        let (Loc::L(ptr, len), Shape::List(of)) = (&loc, &shape) else {
+            return Err(format!("{operator} of a value that is not a list"));
+        };
+        let (list, of) = ((*ptr, *len), (**of).clone());
+        let floats = match of {
+            Shape::Float => true,
+            Shape::Num => false,
+            ref other => return Err(format!("{operator} of a list of {other:?}")),
+        };
+        let int_bits = |item: &Loc| match item {
+            Loc::N(_, bits) => Ok(*bits),
+            _ => Err("a list element that is not a tagged number".to_string()),
+        };
+        let (tag, bits) = (self.body.local(ValType::I32), self.body.local(ValType::I64));
+        let present = self.body.local(ValType::I32);
+        self.body
+            .i(Instruction::LocalGet(list.1))
+            .i(Instruction::I32Const(0))
+            .i(Instruction::I32Ne)
+            .i(Instruction::LocalSet(present));
+        let folded = self.body.local(ValType::F64);
+        if operator == "array/avg" {
+            self.body.i(Instruction::F64Const(-0.0)).i(Instruction::LocalSet(folded));
+            self.each_element(list, &of, 0, |this, item| {
+                this.body.i(Instruction::LocalGet(folded));
+                this.body.float(item)?;
+                this.body.i(Instruction::F64Add).i(Instruction::LocalSet(folded));
+                Ok(())
+            })?;
+            self.body
+                .i(Instruction::I32Const(0))
+                .i(Instruction::LocalSet(tag))
+                .i(Instruction::LocalGet(folded))
+                .i(Instruction::LocalGet(list.1))
+                .i(Instruction::F64ConvertI32U)
+                .i(Instruction::F64Div)
+                .i(Instruction::I64ReinterpretF64)
+                .i(Instruction::LocalSet(bits));
+            return Ok(Loc::O(present, Box::new(Loc::N(tag, bits))));
+        }
+        let sum = operator == "array/sum";
+        let helper = if operator == "array/max" { FLOAT_MAX } else { FLOAT_MIN };
+        if !sum {
+            self.body.i(Instruction::LocalGet(present)).i(Instruction::If(BlockType::Empty));
+        }
+        let all_int = self.body.local(ValType::I32);
+        if floats {
+            self.body
+                .i(Instruction::LocalGet(list.1))
+                .i(Instruction::I32Eqz)
+                .i(Instruction::LocalSet(all_int));
+        } else {
+            self.body.i(Instruction::I32Const(1)).i(Instruction::LocalSet(all_int));
+            self.each_element(list, &of, 0, |this, item| {
+                let Loc::N(item_tag, _) = item else {
+                    return Err("a list element that is not a tagged number".to_string());
+                };
+                this.body
+                    .i(Instruction::LocalGet(all_int))
+                    .i(Instruction::LocalGet(*item_tag))
+                    .i(Instruction::I32And)
+                    .i(Instruction::LocalSet(all_int));
+                Ok(())
+            })?;
+        }
+        self.body.i(Instruction::LocalGet(all_int)).i(Instruction::If(BlockType::Empty));
+        let acc = self.body.local(ValType::I64);
+        if sum {
+            self.body.i(Instruction::I64Const(0)).i(Instruction::LocalSet(acc));
+            if !floats {
+                let next = self.body.local(ValType::I64);
+                self.each_element(list, &of, 0, |this, item| {
+                    let item_bits = int_bits(item)?;
+                    this.body
+                        .i(Instruction::LocalGet(acc))
+                        .i(Instruction::LocalGet(item_bits))
+                        .i(Instruction::I64Add)
+                        .i(Instruction::LocalSet(next))
+                        .i(Instruction::LocalGet(acc))
+                        .i(Instruction::LocalGet(next))
+                        .i(Instruction::I64Xor)
+                        .i(Instruction::LocalGet(item_bits))
+                        .i(Instruction::LocalGet(next))
+                        .i(Instruction::I64Xor)
+                        .i(Instruction::I64And)
+                        .i(Instruction::I64Const(0))
+                        .i(Instruction::I64LtS);
+                    this.body.trap_if();
+                    this.body.i(Instruction::LocalGet(next)).i(Instruction::LocalSet(acc));
+                    Ok(())
+                })?;
+            }
+        } else if !floats {
+            let first = self.first_element(list, &of)?;
+            self.body.i(Instruction::LocalGet(int_bits(&first)?)).i(Instruction::LocalSet(acc));
+            let wanted = if operator == "array/max" { Instruction::I64GtS } else { Instruction::I64LtS };
+            self.each_element(list, &of, 1, |this, item| {
+                let item_bits = int_bits(item)?;
+                this.body
+                    .i(Instruction::LocalGet(acc))
+                    .i(Instruction::LocalGet(item_bits))
+                    .i(Instruction::LocalGet(acc))
+                    .i(Instruction::LocalGet(item_bits))
+                    .i(wanted.clone())
+                    .i(Instruction::Select)
+                    .i(Instruction::LocalSet(acc));
+                Ok(())
+            })?;
+        }
+        self.body
+            .i(Instruction::I32Const(1))
+            .i(Instruction::LocalSet(tag))
+            .i(Instruction::LocalGet(acc))
+            .i(Instruction::LocalSet(bits))
+            .i(Instruction::Else);
+        if sum {
+            self.body.i(Instruction::F64Const(-0.0)).i(Instruction::LocalSet(folded));
+            self.each_element(list, &of, 0, |this, item| {
+                this.body.i(Instruction::LocalGet(folded));
+                this.body.float(item)?;
+                this.body.i(Instruction::F64Add).i(Instruction::LocalSet(folded));
+                Ok(())
+            })?;
+        } else {
+            let first = self.first_element(list, &of)?;
+            self.body.float(&first)?;
+            self.body.i(Instruction::LocalSet(folded));
+            self.each_element(list, &of, 1, |this, item| {
+                this.body.i(Instruction::LocalGet(folded));
+                this.body.float(item)?;
+                this.body.i(Instruction::Call(imports + helper)).i(Instruction::LocalSet(folded));
+                Ok(())
+            })?;
+        }
+        self.body
+            .i(Instruction::I32Const(0))
+            .i(Instruction::LocalSet(tag))
+            .i(Instruction::LocalGet(folded))
+            .i(Instruction::I64ReinterpretF64)
+            .i(Instruction::LocalSet(bits))
+            .i(Instruction::End);
+        if sum {
+            return Ok(Loc::N(tag, bits));
+        }
+        self.body.i(Instruction::End);
+        Ok(Loc::O(present, Box::new(Loc::N(tag, bits))))
     }
 
     fn host_call(&mut self, operator: &str, args: &[Arg], shape: &Shape) -> Result<Loc, Refused> {
