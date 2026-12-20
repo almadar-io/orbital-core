@@ -1661,7 +1661,8 @@ fn routed_mounts(
 }
 
 /// Who runs a guest's route mount (EXEC-SEED-7: its `$MOUNT` listeners run first): the guest's host, or, with none, the
-/// guest's own kernel through its mailbox. Neither blocks the opener's thread.
+/// guest's own kernel through its mailbox. The kernel's mount still waits in place on the calling-thread scheduler until a
+/// host's own dispatch parks (G-CROSS-1270): a later answer there has no scheduler to run the guest's mount.
 enum Mounter {
     Host(Arc<dyn super::guest_hosting::GuestHost>),
     Kernel(Arc<RuntimeKernel>),
@@ -1671,16 +1672,6 @@ impl Mounter {
     fn mount_later(&self, route: Option<&str>, crumb: Option<&str>, seeds: &[MountSeed], payload: Value, done: super::guest_hosting::MountDone) {
         match self {
             Mounter::Host(host) => host.mount_later(route, crumb, seeds, payload, done),
-            #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-            Mounter::Kernel(kernel) => {
-                use super::viewer_dispatch::{PostTo, RouteMount};
-                let mount = RouteMount { route: route.map(str::to_string), crumb: crumb.map(str::to_string), seeds: seeds.to_vec(), entity_id: None, payload, locale: None };
-                let to = PostTo::Guest { calls_back: false, program_only: false };
-                kernel
-                    .post_route_mount(&kernel.program_turn(), mount, None, None, to)
-                    .when_ready(move |reply| done(reply.map_err(|e| e.to_string())));
-            }
-            #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
             Mounter::Kernel(kernel) => done(post_guest_mount(kernel, &kernel.program_turn(), None, route, crumb, seeds, payload, None).map_err(|e| e.to_string())),
         }
     }
