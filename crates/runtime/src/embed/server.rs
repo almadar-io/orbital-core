@@ -627,8 +627,7 @@ fn host_answered(rows: Option<Arc<dyn EntitySource>>) -> (Arc<dyn EntitySource>,
         service_handler: Some(host.clone() as Arc<dyn ServiceHandler>),
         substrate_handler: Some(host.clone() as Arc<dyn SubstrateHandler>),
         runtime_rows_in_kernel: true,
-        step_budget: crate::config::SERVED_STEP_BUDGET,
-        ..KernelConfig::default()
+        ..KernelConfig::for_role(crate::config::KernelRole::Served)
     };
     (rows.unwrap_or(host as Arc<dyn EntitySource>), config)
 }

@@ -229,8 +229,7 @@ impl EmbeddedKernel {
         let config = KernelConfig {
             environment: RuntimeEnvironment::Client,
             delegate: Some(collector as Arc<dyn crate::effects::executor::EffectDelegate>),
-            step_budget: crate::config::SERVED_STEP_BUDGET,
-            ..KernelConfig::default()
+            ..KernelConfig::for_role(crate::config::KernelRole::Served)
         };
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Client,

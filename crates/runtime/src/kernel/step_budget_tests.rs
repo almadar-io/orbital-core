@@ -242,7 +242,7 @@ fn spend(config: KernelConfig, n: i64) -> Option<String> {
 }
 
 fn served() -> KernelConfig {
-    KernelConfig { step_budget: crate::config::SERVED_STEP_BUDGET, ..KernelConfig::default() }
+    KernelConfig::for_role(crate::config::KernelRole::Served)
 }
 
 #[test]
@@ -259,6 +259,7 @@ fn control_a_served_kernel_runs_a_unit_under_ten_million_steps() {
 #[test]
 fn control_a_default_kernel_runs_the_unit_a_served_one_fails() {
     assert_eq!(KernelConfig::default().step_budget, crate::config::COMMAND_LINE_STEP_BUDGET);
+    assert_eq!(KernelConfig::for_role(crate::config::KernelRole::CommandLine).step_budget, KernelConfig::default().step_budget);
     assert_eq!(spend(KernelConfig::default(), 10_000_001), None);
 }
 

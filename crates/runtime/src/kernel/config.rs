@@ -134,7 +134,35 @@ impl Default for KernelConfig {
     }
 }
 
+/// What a kernel runs as; the kernel derives its unit budget from it, so no host picks a number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KernelRole {
+    /// A program being served: `SERVED_STEP_BUDGET`.
+    Served,
+    /// Every run that is not serving: `COMMAND_LINE_STEP_BUDGET`.
+    #[default]
+    CommandLine,
+}
+
+impl KernelRole {
+    /// The unit budget this role runs under.
+    pub const fn step_budget(self) -> u64 {
+        match self {
+            KernelRole::Served => SERVED_STEP_BUDGET,
+            KernelRole::CommandLine => COMMAND_LINE_STEP_BUDGET,
+        }
+    }
+}
+
 impl KernelConfig {
+    /// The default config running as `role`.
+    pub fn for_role(role: KernelRole) -> Self {
+        Self {
+            step_budget: role.step_budget(),
+            ..Self::default()
+        }
+    }
+
     /// Create a config for the given environment.
     pub fn for_environment(environment: RuntimeEnvironment) -> Self {
         Self {
