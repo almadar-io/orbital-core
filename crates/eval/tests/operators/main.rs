@@ -18,6 +18,7 @@ mod color_operators;
 mod evaluation_mode;
 mod island_calls;
 mod island_subexpr;
+mod island_tiering;
 mod json_valid_operator;
 mod lambda_operators;
 mod linear_fold;

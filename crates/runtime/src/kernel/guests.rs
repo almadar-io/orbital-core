@@ -1187,6 +1187,13 @@ fn seed_guest_rows(guest: &RuntimeKernel, rows: &Value, op: &str) -> Result<(), 
     Ok(())
 }
 
+impl RuntimeKernel {
+    /// Write `rows`, `[{ entity, rows }]`, into this kernel's store as `program/open { rows }` does a guest's: the one row writer, for a host that boots a program with rows.
+    pub fn seed_rows_as_open(&self, rows: &Value) -> Result<(), String> {
+        seed_guest_rows(self, rows, "seed").map_err(|failure| failure.error)
+    }
+}
+
 /// A local guest's environment (EXEC-CONC-7): it runs with no host and no OS, so `os/getenv` reads the `env` it was opened
 /// with (a name it was not given is unset) and `os/environ` lists those names; every other `os/` ask stays unanswered.
 struct LocalGuestEnv(std::collections::BTreeMap<String, String>);

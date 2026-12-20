@@ -20,7 +20,7 @@ impl IslandRunner for Answering {
         self.runs.set(self.runs.get() + 1);
         let mut memory = vec![0u8; 64];
         memory[ANSWER as usize..ANSWER as usize + 4].copy_from_slice(&32u32.to_le_bytes());
-        memory[32..40].copy_from_slice(&3.0f64.to_le_bytes());
+        memory[32..40].copy_from_slice(&300.0f64.to_le_bytes());
         Some((memory, self.used))
     }
 }
@@ -29,9 +29,13 @@ fn parse(json: serde_json::Value) -> SExpression {
     serde_json::from_value(json).expect("expression")
 }
 
+fn inner_json() -> serde_json::Value {
+    serde_json::json!(["*", 1.5, ["array/len", ["array/map", ["array/range", 0, 200], ["fn", "x", ["+", "@x", 1]]]]])
+}
+
 fn used_by(expr: &SExpression) -> (Value, u64) {
     let ctx = BindingContextBuilder::new().build();
-    let unit = steps::enter(1000, "t", "e");
+    let unit = steps::enter(1_000_000, "t", "e");
     let value = Evaluator::new().evaluate(expr, &ctx).expect("evaluates");
     (value, unit.used())
 }
@@ -40,17 +44,17 @@ fn used_by(expr: &SExpression) -> (Value, u64) {
 #[test]
 fn an_island_of_a_sub_expression_answers_inside_the_larger_expression_at_the_walkers_steps() {
     std::thread::spawn(|| {
-        let inner = parse(serde_json::json!(["+", 1, 2]));
-        let outer = parse(serde_json::json!(["*", ["+", 1, 2], 2]));
+        let inner = parse(inner_json());
+        let outer = parse(serde_json::json!(["*", inner_json(), 2]));
         uninstall();
         let (walked, walker_steps) = used_by(&outer);
         let (_, inner_steps) = used_by(&inner);
-        assert_eq!(walked, Value::from(6.0));
+        assert_eq!(walked, Value::from(600.0));
 
         let runs = Rc::new(Cell::new(0));
         let spec = IslandSpec {
             key: expression_fingerprint(&inner).expect("fingerprint"),
-            head: "+".to_string(),
+            head: "*".to_string(),
             arity: 3,
             inputs: Vec::new(),
             output: Machine::Float,
@@ -58,6 +62,10 @@ fn an_island_of_a_sub_expression_answers_inside_the_larger_expression_at_the_wal
             calls: Vec::new(),
         };
         install(&[spec], Box::new(Answering { used: inner_steps, runs: runs.clone() })).expect("install");
+        while runs.get() == 0 {
+            used_by(&outer);
+        }
+        runs.set(0);
         let (answered, island_steps) = used_by(&outer);
         uninstall();
         assert_eq!(runs.get(), 1, "the island of the inner call ran");

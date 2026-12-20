@@ -113,6 +113,20 @@ enum IslandSlot {
     Island(usize),
 }
 
+/// Where a list stands on its way from the walker to its island: it counts the work of its walked runs, then tiers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Tier {
+    Counting { runs: u32, steps: u64 },
+    Hot,
+    Cold,
+}
+
+impl Default for Tier {
+    fn default() -> Self {
+        Tier::Counting { runs: 0, steps: 0 }
+    }
+}
+
 /// Everything kept for one expression list: how it evaluates, the effect it parses to, the credential operands it names.
 #[derive(Default)]
 struct ExprPlan {
@@ -121,6 +135,7 @@ struct ExprPlan {
     credential_operands: OnceCell<Vec<SExpression>>,
     fingerprint: OnceCell<Option<String>>,
     island: Cell<(u64, IslandSlot)>,
+    tier: Cell<Tier>,
     reads: RefCell<Vec<(Vec<Shared<String>>, Option<Arc<super::map_memo::Reads>>)>>,
 }
 
@@ -171,6 +186,28 @@ impl Kept {
 
     pub(crate) fn fingerprint(&self, compute: impl FnOnce() -> Option<String>) -> Option<String> {
         self.0.fingerprint.get_or_init(compute).clone()
+    }
+
+    pub(crate) fn tier(&self) -> Tier {
+        #[cfg(feature = "test-hooks")]
+        if super::islands::TIER_AT_ONCE.load(std::sync::atomic::Ordering::Relaxed) {
+            return Tier::Hot;
+        }
+        self.0.tier.get()
+    }
+
+    /// Records one walked run that charged `steps`; the list tiers once its counted work reaches the budget.
+    pub(crate) fn record_walk(&self, steps: u64) {
+        let Tier::Counting { runs, steps: total } = self.0.tier.get() else { return };
+        let (runs, total) = (runs.saturating_add(1), total.saturating_add(steps));
+        let next = if total < super::islands::TIER_BUDGET {
+            Tier::Counting { runs, steps: total }
+        } else if total / u64::from(runs) >= super::islands::TIER_BREAK_EVEN {
+            Tier::Hot
+        } else {
+            Tier::Cold
+        };
+        self.0.tier.set(next);
     }
 
     /// The island index of this list under island table `table`, resolved once per table.

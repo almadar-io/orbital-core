@@ -418,6 +418,19 @@ pub fn uninstall() {
     }
 }
 
+/// Steps a list's walked runs must charge before it tiers, and the mean steps per run it needs to go hot. Placeholders until measured at E6 (P-086).
+pub(crate) const TIER_BUDGET: u64 = 10_000;
+pub(crate) const TIER_BREAK_EVEN: u64 = 64;
+
+#[cfg(feature = "test-hooks")]
+pub(crate) static TIER_AT_ONCE: AtomicBool = AtomicBool::new(false);
+
+/// Test hook: every list in this process consults its island from its first run, as if its budget were spent.
+#[cfg(feature = "test-hooks")]
+pub fn tier_every_list_at_once() {
+    TIER_AT_ONCE.store(true, Ordering::Relaxed);
+}
+
 /// Whether any island may answer on this thread.
 pub(crate) fn present() -> bool {
     (INSTALLED.load(Ordering::Relaxed) != 0 || PUBLISHED_GENERATION.load(Ordering::Acquire) != 0) && !WALKING.with(|walking| walking.get())

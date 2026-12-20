@@ -25,6 +25,7 @@ fn invalid_wasm_names_its_key() {
 /// Publication is process-wide, so every publishing case runs in this one test, in order.
 #[test]
 fn publication_reaches_fresh_threads_own_installs_win_and_an_empty_program_publishes_none() {
+    orbital_core_eval::evaluator::islands::tier_every_list_at_once();
     published_islands_reach_fresh_threads_and_own_installs_win();
     let schema = orbital_core_base::schema::parse_schema(r#"{"name":"empty","orbitals":[]}"#)
         .expect("a schema");

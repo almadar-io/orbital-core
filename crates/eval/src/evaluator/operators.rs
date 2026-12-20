@@ -780,11 +780,18 @@ pub fn eval_expr(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
     if let SExpression::Array(arr) = expr {
         if !arr.is_empty() && super::islands::present() && !super::trace::is_active() {
             let kept = super::literal_list::Kept::of(arr);
-            if let Some(value) = super::islands::answer(expr, &kept, ctx) {
-                return Ok(value);
+            let tier = kept.tier();
+            if tier == super::literal_list::Tier::Hot {
+                if let Some(value) = super::islands::answer(expr, &kept, ctx) {
+                    return Ok(value);
+                }
             }
-            super::steps::step()?;
-            return eval_list(expr, arr, kept.plan(arr), ctx);
+            let before = super::steps::left();
+            let walked = super::steps::step().and_then(|()| eval_list(expr, arr, kept.plan(arr), ctx));
+            if matches!(tier, super::literal_list::Tier::Counting { .. }) {
+                kept.record_walk(before.saturating_sub(super::steps::left()));
+            }
+            return walked;
         }
     }
     super::steps::step()?;
