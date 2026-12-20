@@ -61,6 +61,8 @@ pub struct GuestSession {
     pub(crate) owner: super::dispatch_scope::ProcessKey,
     /// The opener's viewer runs the guest's `[client]` traits and mounts its pages; the guest answers its server legs.
     pub(crate) split: bool,
+    /// Opened with `client: false`: its viewers follow the guest's own stream, so no tick pass of the opener reads it.
+    own_stream_only: bool,
     /// The guest's lazy programs: a split guest's viewer asks for one with `program/lazy`.
     lazy: Arc<GuestLazy>,
     arenas: Vec<(i64, Value)>,
@@ -2361,6 +2363,10 @@ impl crate::kernel::Turn<'_> {
             let host = hosting
                 .as_ref()
                 .map(|hosting| hosting.open(integrations, cwd.as_deref(), &env, give_program));
+            let own_stream_only = split && !give_client;
+            if let Some(host) = host.as_ref().filter(|_| !own_stream_only) {
+                host.report_completions();
+            }
             if lolo {
                 if let Some(host) = &host {
                     host.drive_by_lolo().map_err(|refused| guest_refusal(orbital_core_base::os::OsErrorKind::Unsupported, format!("program/open: {refused}")))?;
@@ -2523,6 +2529,7 @@ impl crate::kernel::Turn<'_> {
                 opener_session,
                 owner: owner.clone(),
                 split,
+                own_stream_only,
                 lazy,
                 arenas,
                 route: Arc::new(RwLock::new(GuestRoute {
@@ -2728,6 +2735,7 @@ impl crate::kernel::Turn<'_> {
             opener_session: self.thread_session().map(|session| session.to_string()),
             owner: self.guest_owner(),
             split: false,
+            own_stream_only: false,
             lazy: Arc::new(GuestLazy {
                 from: LazyFrom::None,
                 prepare: GuestPrepare {
@@ -3008,6 +3016,11 @@ impl crate::kernel::Turn<'_> {
         let Some(session) = self.guests.read().get(handle).cloned() else {
             return Ok(GuestTicks::Closed);
         };
+        if session.own_stream_only {
+            return Err(format!(
+                "program/live: guest {handle} was opened with `client: false`, so its viewers follow its own stream (`clientId`) and it keeps nothing for `kind: \"guest\"`"
+            ));
+        }
         let _log_tags = session.log_tags.clone().map(orbital_core_base::logging::log_tags);
         session.viewer_ticked_ms.store(guest_ticks_now_ms(), std::sync::atomic::Ordering::Relaxed);
         // A stream keeps its session alive, so the guest's own must end for a closed tab's session to be freed.

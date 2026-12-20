@@ -186,6 +186,9 @@ pub trait GuestHost: Send + Sync {
         let _ = (leg, error);
         Err("this guest's host opens no .lolo leg".to_string())
     }
+    /// Keep what this guest's completions move from now on, for its opener's [`Self::tick_pass`]. The kernel asks for it
+    /// only when an opener can read the passes: a record nobody reads grows without end (EXEC-CONC-16).
+    fn report_completions(&self) {}
     /// One viewer pass of the guest: what its host's deferred completions moved since the last pass. The due ticks run
     /// in the guest kernel ([`Self::due`]); the kernel adds what they moved while this viewer watched.
     fn tick_pass(&self) -> Result<DispatchOutcomes, String>;
