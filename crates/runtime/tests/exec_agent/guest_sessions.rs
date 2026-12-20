@@ -5939,12 +5939,14 @@ fn mount_postponing_guest() -> serde_json::Value {
                         "states": [{ "name": "fresh", "isInitial": true }, { "name": "ready" }],
                         "events": [
                             { "key": "INIT", "name": "Initialize" },
-                            { "key": "NOTED", "name": "Noted", "payloadSchema": [{ "name": "page", "type": "string", "required": true }] }
+                            { "key": "NOTED", "name": "Noted", "payloadSchema": [{ "name": "page", "type": "string", "required": true }] },
+                            { "key": "REPORT", "name": "Report" }
                         ],
                         "transitions": [
                             { "from": "fresh", "to": "ready", "event": "INIT", "effects": [["render-ui", "main", { "type": "typography", "content": "shelf" }]] },
                             { "from": "ready", "to": "ready", "event": "INIT", "effects": [["render-ui", "main", { "type": "typography", "content": "shelf" }]] },
-                            { "from": "ready", "to": "ready", "event": "NOTED", "effects": [["set", "@entity.seen", ["+", "@entity.seen", 1]]] }
+                            { "from": "ready", "to": "ready", "event": "NOTED", "effects": [["set", "@entity.seen", ["+", "@entity.seen", 1]]] },
+                            { "from": "ready", "to": "ready", "event": "REPORT", "effects": [["render-ui", "main", { "type": "typography", "content": ["str/concat", "seen:", "@entity.seen"] }]] }
                         ]
                     }
                 }
@@ -5980,4 +5982,28 @@ fn control_a_route_open_with_no_postponed_delivery_answers() {
     let (_, after) = open_shop(guest, json!({ "route": "/home" }));
     assert!(after.get("refused").is_none_or(serde_json::Value::is_null), "{after}");
     assert_eq!(after["got"]["states"]["Shelf"], "ready", "Shelf mounted and ran INIT: {after}");
+}
+
+// G-CROSS-1268 follow-on, EXEC-QUEUE-14: the delivery postponed during the mount is re-offered after Shelf's INIT, so Shelf's row moves.
+#[test]
+fn a_postponed_mount_delivery_is_replayed_after_the_page_inits_so_its_row_moves() {
+    let (kernel, after) = open_shop(mount_postponing_guest(), json!({ "route": "/home" }));
+    assert!(after.get("refused").is_none_or(serde_json::Value::is_null), "the open must answer: {after}");
+    // EXEC-INBOUND-1: the replay is open work of the mount that sent it, so the open's own answer carries it, after Shelf's INIT.
+    let moved: Vec<String> = after["got"]["outcomes"].as_array().into_iter().flatten().map(|o| format!("{}.{}", o["trait"].as_str().unwrap_or(""), o["event"].as_str().unwrap_or(""))).collect();
+    let init = moved.iter().position(|m| m == "Shelf.INIT");
+    let noted = moved.iter().rposition(|m| m == "Shelf.NOTED");
+    assert!(matches!((init, noted), (Some(i), Some(n)) if n > i), "Shelf's NOTED is replayed in the open, after its INIT: {moved:?}");
+    let read = shop_event(&kernel, "STEP", json!({ "address": "Shelf.REPORT" }));
+    assert!(painted(&read["got"]).contains(&"seen:1".to_string()), "the replayed NOTED incremented Shelf's seen: {read}");
+}
+
+// G-CROSS-1268 follow-on, EXEC-QUEUE-14: control, with nothing postponed Shelf's row stays at zero.
+#[test]
+fn control_a_route_open_with_no_postponed_delivery_leaves_the_row_unmoved() {
+    let quiet = serde_json::to_string(&mount_postponing_guest()).unwrap_or_default().replace(r#",["emit","NOTED",{"page":"@payload.page"}]"#, "");
+    let guest: serde_json::Value = serde_json::from_str(&quiet).expect("the quiet guest parses");
+    let (kernel, _) = open_shop(guest, json!({ "route": "/home" }));
+    let read = shop_event(&kernel, "STEP", json!({ "address": "Shelf.REPORT" }));
+    assert!(painted(&read["got"]).contains(&"seen:0".to_string()), "no delivery, no increment: {read}");
 }

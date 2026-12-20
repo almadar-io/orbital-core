@@ -1325,9 +1325,10 @@ impl crate::kernel::Turn<'_> {
             return Vec::new();
         }
         let chain = self.thread_lineage();
-        let (here, apart): (Vec<_>, Vec<_>) = released.into_iter().partition(|sent| match (sent.context.lineage(), &chain) {
+        // A delivery a mount's announce postponed belongs to the mount that sent it (EXEC-INBOUND-1), so it replays inline there.
+        let (here, apart): (Vec<_>, Vec<_>) = released.into_iter().partition(|sent| match (sent.context.lineage().and_then(|lineage| lineage.request_lineage()), &chain) {
             (None, None) => true,
-            (Some(of_sender), Some(of_run)) => Arc::ptr_eq(of_sender, of_run),
+            (Some(of_sender), Some(of_run)) => Arc::ptr_eq(&of_sender, of_run),
             _ => false,
         });
         if !apart.is_empty() {

@@ -64,6 +64,14 @@ impl MountLineage {
         }
     }
 
+    /// The request this lineage's work belongs to: a mount's announce barrier answers to the request that sent the mount.
+    pub(crate) fn request_lineage(self: &Arc<Self>) -> Option<Arc<MountLineage>> {
+        match &self.outer {
+            None => Some(Arc::clone(self)),
+            Some(outer) => outer.clone(),
+        }
+    }
+
     /// One deferred ask of the lineage, open until the ticket is dropped.
     pub fn ticket(self: &Arc<Self>) -> LineageTicket {
         self.state.lock().open += 1;
