@@ -104,7 +104,7 @@ impl RuntimeKernel {
 
     /// Whether `request` mounts (EXEC-TICK-6): a mount batch ([`EventRequest::mount_batch`], an empty one included), or a
     /// lone lifecycle event. The one test the mount ledger records by and session admission sets a session up by
-    /// (EXEC-DIST-9).
+    /// (EXEC-DIST-19).
     ///
     /// [`EventRequest::mount_batch`]: crate::effects::response::EventRequest::mount_batch
     pub fn request_mounts(request: &crate::effects::response::EventRequest) -> bool {
