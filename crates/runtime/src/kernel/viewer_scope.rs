@@ -290,6 +290,13 @@ impl RunContext {
         self.scratch = std::sync::OnceLock::from(Arc::new(own));
     }
 
+    /// This context as a postponed delivery's run starts in it: the sender's, at the instant `now` the delivery is released.
+    pub(super) fn released_at(&self, now: f64) -> Self {
+        let context = RunContext { now, ..self.apart() };
+        *context.run_scratch().dispatch_now.write() = None;
+        context
+    }
+
     /// Every field but the run's own peak window and asks, the detachment as it stands.
     fn copied(&self) -> Self {
         let carried = std::sync::OnceLock::new();

@@ -1290,25 +1290,54 @@ impl crate::kernel::Turn<'_> {
         })))
     }
 
-    /// Keep `item` for its instance until its next state change; at the bound the oldest goes, counted.
-    fn postpone_message(&self, item: CascadeItem) {
+    /// Keep `item` for its instance until its next state change, as a message of who sent it: its chain stays open while it
+    /// waits (EXEC-INBOUND-1). At the bound the oldest goes, counted.
+    fn postpone_message(&self, item: CascadeItem, steps: usize, memory: &DispatchMemory) {
         let Some(session) = self.session_key() else { return };
         let instance = (item.trait_name.clone(), item.row.clone().unwrap_or_default());
-        let dropped = self.records.postpone(&session, instance, item);
+        let context = self.carrier_for_item(&self.envelope(), item.asker.as_ref(), item.asker_row.as_ref());
+        let ticket = context.lineage().map(|lineage| lineage.ticket());
+        let sent = super::owners::SentUnit {
+            at: Some(Box::new(instance.clone())),
+            item,
+            visited: DispatchVisits::default(),
+            steps,
+            memory: memory.clone(),
+            context,
+            ticket,
+        };
+        let dropped = self.records.postpone(&session, instance, Box::new(sent));
         let mut mail = self.postponed.write();
         mail.postponed += 1;
-        if dropped {
+        if dropped.is_some() {
             mail.dropped += 1;
         }
+        drop(mail);
     }
 
     /// The deliveries postponed for `trait_name`'s instance `row` in this thread's session, in arrival order, now that it
-    /// changed state.
+    /// changed state. One of another delivery chain is mailed to its process as its sender's own run, so what it answers
+    /// reaches the request that sent it and not the one whose step released it (EXEC-QUEUE-14, EXEC-INBOUND-1).
     fn release_postponed(&self, trait_name: &str, row: &str) -> Vec<CascadeItem> {
-        match self.session_key() {
-            Some(session) => self.records.take_postponed(&session, &(trait_name.to_string(), row.to_string())),
-            None => Vec::new(),
+        let Some(session) = self.session_key() else { return Vec::new() };
+        let released = self.records.take_postponed(&session, &(trait_name.to_string(), row.to_string()));
+        if released.is_empty() {
+            return Vec::new();
         }
+        let chain = self.thread_lineage();
+        let (here, apart): (Vec<_>, Vec<_>) = released.into_iter().partition(|sent| match (sent.context.lineage(), &chain) {
+            (None, None) => true,
+            (Some(of_sender), Some(of_run)) => Arc::ptr_eq(of_sender, of_run),
+            _ => false,
+        });
+        if !apart.is_empty() {
+            let (pool, to, (now, _)) = (self.owner_pool(), self.owner_index(), self.stamp());
+            for mut sent in apart {
+                sent.context = Arc::new(sent.context.released_at(now));
+                pool.send_past_bound(to, super::owners::OwnerMessage::Deliver(sent));
+            }
+        }
+        here.into_iter().map(|sent| sent.item).collect()
     }
 
     /// Whether `trait_name`'s instance `row` in this thread's session holds postponed deliveries: it is no quiet row.
@@ -1398,7 +1427,7 @@ impl crate::kernel::Turn<'_> {
         }
         let mut extends = !own.is_empty() || !fanned.is_empty();
         if let Some(item) = postponed {
-            self.postpone_message(item);
+            self.postpone_message(item, cascade.steps, memory);
         }
         if let Some(result) = result {
             let mut released = self.release_mount_after(&t, &row, &ev);

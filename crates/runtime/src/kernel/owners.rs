@@ -1718,8 +1718,8 @@ impl OwnerPool {
         })?
     }
 
-    /// [`Self::send`] past the bound: an end is never refused.
-    fn send_past_bound(self: &Arc<Self>, to: Option<usize>, message: OwnerMessage) {
+    /// [`Self::send`] past the bound: an end, or a delivery its instance had already taken and postponed, is never refused.
+    pub(in crate::kernel) fn send_past_bound(self: &Arc<Self>, to: Option<usize>, message: OwnerMessage) {
         let id = self.process_of(to, &message);
         if let Ok(true) = self.deposit(&id, message, Deposit::PastBound) {
             self.start(id);
@@ -3185,7 +3185,7 @@ impl RuntimeKernel {
         Some(Arc::clone(self.owner_pool())).filter(|pool| pool.threads())
     }
 
-    fn owner_pool(&self) -> &Arc<OwnerPool> {
+    pub(in crate::kernel) fn owner_pool(&self) -> &Arc<OwnerPool> {
         &self.owners
     }
 

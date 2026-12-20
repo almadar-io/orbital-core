@@ -116,8 +116,9 @@ pub(super) struct Links {
 pub(super) struct ProcessState {
     /// The traits awaiting their lifecycle event and the deliveries held for them.
     pub(super) mount: super::SessionMount,
-    /// Deliveries postponed for an instance, by `(trait, row)` (EXEC-QUEUE, owner ruling 2026-12-01).
-    pub(super) postponed: HashMap<(String, String), VecDeque<CascadeItem>>,
+    /// Deliveries postponed for an instance, by `(trait, row)` (EXEC-QUEUE-14), each as its sender's message: its context,
+    /// and a ticket of its delivery chain, open while it waits (EXEC-INBOUND-1).
+    pub(super) postponed: HashMap<(String, String), VecDeque<Box<super::owners::SentUnit>>>,
     pub(super) deadlines: ArmedDeadlines,
     /// Keyed asks a row's step deferred and the host has not completed, by `(trait, row)`.
     pub(super) deferred_asks: HashMap<(String, String), Vec<super::keyed_rows::DeferredAsk>>,
@@ -878,21 +879,19 @@ impl ProcessRecords {
         counts
     }
 
-    /// Keeps `item` for its instance until its next state change; at the bound the oldest goes. Answers whether one did.
-    pub(super) fn postpone(&self, session: &SessionKey, instance: (String, String), item: CascadeItem) -> bool {
+    /// Keeps `sent` for its instance until its next state change; at the bound the oldest goes, handed back: ending it
+    /// closes its chain's ticket, which must not happen under the record's lock.
+    pub(super) fn postpone(&self, session: &SessionKey, instance: (String, String), sent: Box<super::owners::SentUnit>) -> Option<Box<super::owners::SentUnit>> {
         self.write(session, |record| {
             let held = record.postponed.entry(instance).or_default();
-            let dropped = held.len() >= super::POSTPONED_BOUND;
-            if dropped {
-                held.pop_front();
-            }
-            held.push_back(item);
+            let dropped = if held.len() >= super::POSTPONED_BOUND { held.pop_front() } else { None };
+            held.push_back(sent);
             dropped
         })
     }
 
     /// The deliveries postponed for `instance`, in arrival order.
-    pub(super) fn take_postponed(&self, session: &SessionKey, instance: &(String, String)) -> Vec<CascadeItem> {
+    pub(super) fn take_postponed(&self, session: &SessionKey, instance: &(String, String)) -> Vec<Box<super::owners::SentUnit>> {
         if !self.read(session, |record| !record.postponed.is_empty()).unwrap_or(false) {
             return Vec::new();
         }
@@ -904,9 +903,8 @@ impl ProcessRecords {
     }
 
     pub(super) fn forget_postponed(&self, session: &SessionKey, instance: &(String, String)) {
-        self.write_existing(KeyRef::of(session), |record| {
-            record.postponed.remove(instance);
-        });
+        let ended = self.write_existing(KeyRef::of(session), |record| record.postponed.remove(instance));
+        drop(ended);
     }
 
     /// Forgets the rows `session` armed for `traits` and the instants they fired at.
@@ -1154,12 +1152,12 @@ impl ProcessRecords {
     /// record goes when that leaves it holding nothing.
     pub(super) fn exit_row(&self, process: KeyRef<'_>, trait_name: &str, row: &str) {
         let slot = (trait_name.to_string(), row.to_string());
-        let idle = self.write_existing(process, |record| {
+        let ended = self.write_existing(process, |record| {
             record.deferred_asks.remove(&slot);
-            record.postponed.remove(&slot);
-            record.is_idle()
+            let postponed = record.postponed.remove(&slot);
+            (record.is_idle(), postponed)
         });
-        if idle == Some(true) && matches!(process, KeyRef::Row(..)) {
+        if ended.is_some_and(|(idle, _)| idle) && matches!(process, KeyRef::Row(..)) {
             self.remove_if(process, ProcessState::is_idle);
         }
     }
@@ -1579,33 +1577,13 @@ mod session_end_tests {
         assert_eq!(holds_viewer(&kernel, &key("ana")), [false; 4]);
     }
 
-    fn mail(trait_name: &str) -> CascadeItem {
-        CascadeItem {
-            trait_name: trait_name.to_string(),
-            event: "E".to_string(),
-            payload: null_payload(),
-            payload_digest: None,
-            delivery: null_payload(),
-            source_payload: null_payload(),
-            listen_guard: None,
-            fans_out: false,
-            repaint: None,
-            completion: false,
-            listen_key: None,
-            row: Some("r1".to_string()),
-            asker: None,
-            asker_row: None,
-            own: false,
-        }
-    }
-
     /// Puts one entry in each of the four tables of `session`'s record: its mount, postponed mail, deadlines and deferred asks.
     fn fill_record(kernel: &RuntimeKernel, session: &SessionKey) {
         let row = || ("T".to_string(), "r1".to_string());
         kernel.records.with_mount(session, |mount| {
             mount.awaiting.insert("T".to_string());
         });
-        kernel.records.postpone(session, row(), mail("T"));
+        kernel.records.postpone(session, row(), Box::new(super::super::owners::SentUnit::resting_at("T", "r1")));
         kernel.records.rearm_deadline(session, "T", "tick", row(), Some(1.0));
         let ask = super::super::keyed_rows::DeferredAsk {
             key: "k1".to_string(),
