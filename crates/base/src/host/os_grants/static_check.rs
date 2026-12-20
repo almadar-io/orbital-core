@@ -255,9 +255,11 @@ fn sites_where<'a>(
     sites
 }
 
-fn mentions(expr: &SExpression, out: &mut BTreeSet<String>) {
+type Raised<'a> = BTreeMap<&'a str, BTreeSet<&'a str>>;
+
+fn mentions<'a>(expr: &'a SExpression, out: &mut BTreeSet<&'a str>) {
     match expr {
-        SExpression::String(_) => out.extend(expr.as_str().map(str::to_string)),
+        SExpression::String(_) => out.extend(expr.as_str()),
         SExpression::Array(items) => items.iter().for_each(|item| mentions(item, out)),
         SExpression::Object(fields) => fields.values().for_each(|value| mentions(value, out)),
         _ => {}
@@ -298,7 +300,7 @@ impl Reach {
 /// no state or a reachable one. What a running transition or tick effect names becomes a live event, until nothing
 /// new runs. An event no edge triggers and no effect of the trait names is an entry, as is a lifecycle event. A
 /// machine with no initial state counts every state as reachable.
-fn live_reach(orbital: &Orbital, trait_def: &TraitDefinition) -> Reach {
+fn live_reach<'a>(orbital: &'a Orbital, trait_def: &'a TraitDefinition, raised_cache: &mut Raised<'a>) -> Reach {
     let listens: Vec<&ListenDefinition> = trait_def.listens.iter().flat_map(|l| l.iter()).collect();
     let trait_named = |name: &str| {
         orbital.traits.iter().find_map(|reference| match reference {
@@ -306,10 +308,9 @@ fn live_reach(orbital: &Orbital, trait_def: &TraitDefinition) -> Reach {
             _ => None,
         })
     };
-    let mut raised_cache: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut raised_by = |source: &TraitDefinition| {
+    let mut raised_by = |source: &'a TraitDefinition, event: &str| {
         raised_cache
-            .entry(source.name.clone())
+            .entry(source.name.as_str())
             .or_insert_with(|| {
                 let mut named = BTreeSet::new();
                 for transition in source.state_machine.transitions.iter() {
@@ -323,7 +324,7 @@ fn live_reach(orbital: &Orbital, trait_def: &TraitDefinition) -> Reach {
                 }
                 named
             })
-            .clone()
+            .contains(event)
     };
     let mut live: BTreeSet<String> = BTreeSet::new();
     let mut listened: BTreeSet<&str> = BTreeSet::new();
@@ -332,7 +333,7 @@ fn live_reach(orbital: &Orbital, trait_def: &TraitDefinition) -> Reach {
         listened.insert(trigger);
         let reaches = match &listen.source {
             Some(ListenSource::Trait { trait_name, .. }) => match trait_named(trait_name) {
-                Some(source) => raised_by(source).contains(listen.event.as_str()),
+                Some(source) => raised_by(source, listen.event.as_str()),
                 None => true,
             },
             _ => true,
@@ -341,27 +342,27 @@ fn live_reach(orbital: &Orbital, trait_def: &TraitDefinition) -> Reach {
             live.insert(trigger.to_string());
         }
     }
-    let transition_mentions: Vec<BTreeSet<String>> = trait_def
+    let transition_mentions: Vec<BTreeSet<&str>> = trait_def
         .state_machine
         .transitions
         .iter()
         .map(|transition| {
-            let mut named = BTreeSet::new();
+            let mut named: BTreeSet<&str> = BTreeSet::new();
             transition.effects.iter().flatten().for_each(|effect| mentions(effect, &mut named));
             named
         })
         .collect();
-    let tick_mentions: Vec<BTreeSet<String>> = trait_def
+    let tick_mentions: Vec<BTreeSet<&str>> = trait_def
         .ticks
         .iter()
         .flatten()
         .map(|tick| {
-            let mut named = BTreeSet::new();
+            let mut named: BTreeSet<&str> = BTreeSet::new();
             tick.effects.iter().for_each(|effect| mentions(effect, &mut named));
             named
         })
         .collect();
-    let named_here: BTreeSet<&str> = transition_mentions.iter().chain(&tick_mentions).flatten().map(String::as_str).collect();
+    let named_here: BTreeSet<&str> = transition_mentions.iter().chain(&tick_mentions).flatten().copied().collect();
     for transition in trait_def.state_machine.transitions.iter() {
         let event = transition.event.as_str();
         if is_lifecycle(event) || !(listened.contains(event) || named_here.contains(event)) {
@@ -376,20 +377,24 @@ fn live_reach(orbital: &Orbital, trait_def: &TraitDefinition) -> Reach {
     };
     loop {
         let before = (reach.events.len(), reach.states.len());
-        let mut raised: BTreeSet<String> = BTreeSet::new();
+        let mut raised: BTreeSet<&str> = BTreeSet::new();
         let mut entered = BTreeSet::new();
         for (transition, named) in trait_def.state_machine.transitions.iter().zip(&transition_mentions) {
             if reach.transition_runs(transition) && !transition.guard.as_ref().is_some_and(SExpression::is_statically_false) {
-                raised.extend(named.iter().cloned());
+                raised.extend(named.iter().copied());
                 entered.insert(transition.to.clone());
             }
         }
         for (tick, named) in trait_def.ticks.iter().flatten().zip(&tick_mentions) {
             if reach.tick_runs(tick) {
-                raised.extend(named.iter().cloned());
+                raised.extend(named.iter().copied());
             }
         }
-        reach.events.extend(raised);
+        for event in raised {
+            if !reach.events.contains(event) {
+                reach.events.insert(event.to_string());
+            }
+        }
         reach.states.extend(entered);
         if (reach.events.len(), reach.states.len()) == before {
             return reach;
@@ -397,8 +402,8 @@ fn live_reach(orbital: &Orbital, trait_def: &TraitDefinition) -> Reach {
     }
 }
 
-fn reachable_effect_sites<'a>(orbital: &Orbital, trait_def: &'a TraitDefinition, path: &str) -> Vec<(&'a SExpression, String)> {
-    let reach = live_reach(orbital, trait_def);
+fn reachable_effect_sites<'a>(orbital: &'a Orbital, trait_def: &'a TraitDefinition, path: &str, raised_cache: &mut Raised<'a>) -> Vec<(&'a SExpression, String)> {
+    let reach = live_reach(orbital, trait_def, raised_cache);
     sites_where(trait_def, path, |transition| reach.transition_runs(transition), |tick| reach.tick_runs(tick))
 }
 
@@ -934,12 +939,13 @@ fn written(schema: &OrbitalSchema) -> Result<Vec<OsGrantFinding>, crate::languag
             );
         }
         let grants = schema.orbital_os_grants(orbital);
+        let mut raised_cache = Raised::new();
         for (j, trait_ref) in orbital.traits.iter().enumerate() {
             let TraitReference::Inline(trait_def) = trait_ref else {
                 continue;
             };
             let path = trait_path(i, &orbital.name, j, trait_ref);
-            for (effect, site) in reachable_effect_sites(orbital, trait_def, &path) {
+            for (effect, site) in reachable_effect_sites(orbital, trait_def, &path, &mut raised_cache) {
                 each_os_call(effect, &mut |op, args| {
                     let (positional, _) = split_envelope(op, args)?;
                     #[cfg(feature = "wgsl")]
@@ -1408,7 +1414,7 @@ pub fn config_gated_uses(trait_def: &TraitDefinition, guarded: &[usize], knobs: 
         let mut raised = BTreeSet::new();
         chain.iter().for_each(|i| transitions[*i].effects.iter().flatten().for_each(|effect| mentions(effect, &mut raised)));
         let before = chain.len();
-        chain.extend(transitions.iter().enumerate().filter(|(_, t)| raised.contains(&t.event)).map(|(i, _)| i));
+        chain.extend(transitions.iter().enumerate().filter(|(_, t)| raised.contains(t.event.as_str())).map(|(i, _)| i));
         if chain.len() == before {
             break;
         }
@@ -1456,6 +1462,7 @@ fn needs(schema: &OrbitalSchema, mut out: FindingSink<'_>) -> Result<Needs, crat
         let grants = schema.orbital_os_grants(orbital);
         let mut needs: Vec<OsRequirement> = Vec::new();
         let mut declared_guest = false;
+        let mut raised_cache = Raised::new();
         for (j, trait_ref) in orbital.traits.iter().enumerate() {
             let TraitReference::Inline(trait_def) = trait_ref else {
                 continue;
@@ -1468,7 +1475,7 @@ fn needs(schema: &OrbitalSchema, mut out: FindingSink<'_>) -> Result<Needs, crat
                     needs.push(OsRequirement::Env { name: name.to_string() });
                 }
             }
-            trait_needs(&orbital.name, &grants, trait_def, reachable_effect_sites(orbital, trait_def, &path), &mut needs, &mut declared_guest, FindingSink(out.0.as_deref_mut()))?;
+            trait_needs(&orbital.name, &grants, trait_def, reachable_effect_sites(orbital, trait_def, &path, &mut raised_cache), &mut needs, &mut declared_guest, FindingSink(out.0.as_deref_mut()))?;
         }
         needs.extend(grants.config_gated.iter().map(|gated| gated.need.clone()));
         needs_by_orbital.push(needs);

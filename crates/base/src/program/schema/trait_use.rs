@@ -31,6 +31,10 @@ pub struct TraitUse {
     pub entity_sets: HashSet<String>,
     /// `@trait.<Name>` names in first-met order, deduped; the trait's own name is not removed.
     pub trait_refs: Vec<String>,
+    /// `@trait.<Name>` names in a config field's `forward_source` (the default as written, kept to reopen a
+    /// forward): a call-site override replaced the live default, so these are not embeds the trait makes now.
+    /// Only the stamp, which must follow a reopened forward, reads them.
+    pub forward_trait_refs: Vec<String>,
     /// Entity names at an entity slot (`fetch`, `persist`, `@Name.path`, batch op tuples) anywhere in the visited
     /// expressions, listen guards and payload mappings included.
     pub entity_slots: HashSet<String>,
@@ -42,8 +46,8 @@ impl TraitUse {
     }
 
     /// Entity field facts: transition guards and effects, tick guards and effects, config-field defaults.
-    /// `trait_refs` additionally covers every other expression position: transition `ensures`, tick `at`,
-    /// listen `guard`/`key`/`payloadMapping`, state `holds`, config `forward_source`.
+    /// `trait_refs` additionally covers every other live expression position: transition `ensures`, tick `at`,
+    /// listen `guard`/`key`/`payloadMapping`, state `holds`. A config `forward_source` is kept apart in `forward_trait_refs`.
     pub fn of(td: &TraitDefinition) -> Self {
         let mut view = Self::empty();
         for transition in &td.state_machine.transitions {
@@ -95,10 +99,21 @@ impl TraitUse {
         }
         for field in td.config.iter().flat_map(|c| c.values()) {
             if let Some(source) = &field.forward_source {
-                view.visit_trait_refs(source);
+                walk(source, "", &mut HashMap::new(), &mut HashSet::new(), Some(&mut view.forward_trait_refs));
             }
         }
         view
+    }
+
+    /// Every `@trait.<Name>` the trait could embed: the live positions, then the forward sources.
+    pub fn all_trait_refs(&self) -> Vec<String> {
+        let mut all = self.trait_refs.clone();
+        for name in &self.forward_trait_refs {
+            if !all.contains(name) {
+                all.push(name.clone());
+            }
+        }
+        all
     }
 
     fn visit_trait_refs(&mut self, expr: &SExpression) {

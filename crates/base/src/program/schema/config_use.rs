@@ -145,23 +145,31 @@ impl KnobUses {
     }
 }
 
+/// The knob a `@config.` token at the start of `rest` names: the identifier run after it, non-empty.
+fn config_token_name(rest: &str) -> Option<&str> {
+    let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
+    (end > 0).then(|| &rest[..end])
+}
+
 /// Every knob a text reads: `@config.<k>` anywhere in it, or `@payload(<k>)` / `@entity(<k>)` / `@payload(.<k>)` as a
-/// dependent type.
+/// dependent type. One pass over the bytes finds every `@` token.
 fn text_reads(text: &str, found: &mut dyn FnMut(&str)) {
-    for (at, token) in text.match_indices("@config.") {
-        let rest = &text[at + token.len()..];
-        let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
-        if end > 0 {
-            found(&rest[..end]);
-        }
-    }
-    for root in ["@payload(", "@entity("] {
-        for (at, token) in text.match_indices(root) {
-            let rest = &text[at + token.len()..];
+    const CONFIG: &str = "@config.";
+    let bytes = text.as_bytes();
+    let mut from = 0;
+    while let Some(offset) = bytes[from..].iter().position(|b| *b == b'@') {
+        let at = from + offset;
+        let tail = &text[at..];
+        if let Some(rest) = tail.strip_prefix(CONFIG) {
+            if let Some(name) = config_token_name(rest) {
+                found(name);
+            }
+        } else if let Some(rest) = tail.strip_prefix("@payload(").or_else(|| tail.strip_prefix("@entity(")) {
             if let Some(close) = rest.find(')') {
                 found(rest[..close].strip_prefix('.').unwrap_or(&rest[..close]));
             }
         }
+        from = at + 1;
     }
 }
 
@@ -405,6 +413,13 @@ mod tests {
 
     fn one(effect: serde_json::Value) -> KnobUses {
         uses_of(json!([{ "from": "idle", "to": "idle", "event": "GO", "effects": [effect] }]), json!([]), json!({}))
+    }
+
+    #[test]
+    fn one_string_with_three_knob_tokens_yields_exactly_those_three() {
+        let mut found = Vec::new();
+        text_reads("(+ @config.a (* @config.b_2.x @config.c) @config. @configx.z)", &mut |k| found.push(k.to_string()));
+        assert_eq!(found, ["a", "b_2", "c"]);
     }
 
     #[test]

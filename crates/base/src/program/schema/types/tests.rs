@@ -1602,9 +1602,12 @@ fn trait_use_finds_trait_refs_in_every_expression_position() {
     let mut td = td;
     td.config.as_mut().expect("config").get_mut("src").expect("src").forward_source =
         Some(crate::json_value::from_json_value(&serde_json::json!("@trait.Forward")).expect("sexpr"));
-    let mut refs = crate::schema::TraitUse::of(&td).trait_refs;
+    let view = crate::schema::TraitUse::of(&td);
+    let mut refs = view.trait_refs.clone();
     refs.sort();
-    assert_eq!(refs, ["At", "Ensures", "Forward", "Holds", "LGuard", "LKey", "LPayload"]);
+    assert_eq!(refs, ["At", "Ensures", "Holds", "LGuard", "LKey", "LPayload"]);
+    assert_eq!(view.forward_trait_refs, ["Forward"], "a forward source is kept apart from the live refs");
+    assert!(view.all_trait_refs().contains(&"Forward".to_string()));
 }
 
 #[test]

@@ -80,6 +80,7 @@ struct EpochState {
     depth: usize,
     verified: HashSet<u64>,
     stamps: HashMap<PathBuf, Option<String>>,
+    hashes: HashMap<PathBuf, Option<String>>,
 }
 
 thread_local! {
@@ -105,6 +106,7 @@ impl Drop for Epoch {
             if e.depth == 0 {
                 e.verified.clear();
                 e.stamps.clear();
+                e.hashes.clear();
             }
         });
     }
@@ -174,12 +176,16 @@ fn content_hash(path: &Path) -> Option<String> {
 /// Whether `path` is in the state `seen` records: its stamp is the one recorded, or it differs and the content hash the
 /// record holds equals the file's now. `now` is the stamp the path has now.
 fn state_matches(path: &Path, seen: &Option<String>, now: &Option<String>) -> bool {
+    state_matches_with(seen, now, &mut || content_hash(path))
+}
+
+fn state_matches_with(seen: &Option<String>, now: &Option<String>, hash_now: &mut dyn FnMut() -> Option<String>) -> bool {
     let (Some(seen), Some(now)) = (seen, now) else { return seen.is_none() && now.is_none() };
     let (fast, hash) = seen.split_once('#').unwrap_or((seen.as_str(), ""));
     if fast == now {
         return true;
     }
-    !hash.is_empty() && content_hash(path).is_some_and(|now_hash| now_hash == hash)
+    !hash.is_empty() && hash_now().is_some_and(|now_hash| now_hash == hash)
 }
 
 /// Counts `path` (a file, a directory listed, or a path whose absence decided something) as read, stamped now.
@@ -254,12 +260,14 @@ impl ReadSet {
                 let open = open.borrow();
                 let merged = open.last().map(|o| &o.merged);
                 let mut state = epoch.borrow_mut();
-                let EpochState { depth, verified, stamps } = &mut *state;
+                let EpochState { depth, verified, stamps, hashes } = &mut *state;
                 let tracking = *depth > 0;
                 let mut local = HashMap::new();
+                let mut local_hashes = HashMap::new();
                 let stamps = if tracking { stamps } else { &mut local };
+                let hashes = if tracking { hashes } else { &mut local_hashes };
                 let mut visited = HashSet::new();
-                let ok = self.verify(&mut visited, &|id| merged.is_some_and(|m| m.contains(&id)) || verified.contains(&id), stamps);
+                let ok = self.verify(&mut visited, &|id| merged.is_some_and(|m| m.contains(&id)) || verified.contains(&id), stamps, hashes);
                 if ok && tracking {
                     verified.extend(visited);
                 }
@@ -268,7 +276,7 @@ impl ReadSet {
         })
     }
 
-    fn verify(&self, visited: &mut HashSet<u64>, skip: &dyn Fn(u64) -> bool, stamps: &mut HashMap<PathBuf, Option<String>>) -> bool {
+    fn verify(&self, visited: &mut HashSet<u64>, skip: &dyn Fn(u64) -> bool, stamps: &mut HashMap<PathBuf, Option<String>>, hashes: &mut HashMap<PathBuf, Option<String>>) -> bool {
         if self.id != 0 && (skip(self.id) || !visited.insert(self.id)) {
             return true;
         }
@@ -277,10 +285,10 @@ impl ReadSet {
                 if !stamps.contains_key(path) {
                     stamps.insert(path.clone(), stamp(path));
                 }
-                state_matches(path, seen, &stamps[path])
+                state_matches_with(seen, &stamps[path], &mut || hashes.entry(path.clone()).or_insert_with(|| content_hash(path)).clone())
             }
         });
-        own && self.includes.iter().all(|included| included.verify(visited, skip, stamps))
+        own && self.includes.iter().all(|included| included.verify(visited, skip, stamps, hashes))
     }
 
     /// Whether this set read `path` and it is still in the state it was read in; `false` for a path the set never read.
@@ -572,6 +580,25 @@ mod tests {
         let _e = epoch();
         assert!(a.is_current() && b.is_current() && a.is_current());
         assert_eq!(STAMPS.with(std::cell::Cell::get) - before, 1, "one path, one stat in the epoch");
+    }
+
+    #[test]
+    fn an_epoch_hashes_a_touched_file_once_across_many_sets() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "one").unwrap();
+        let sets: Vec<ReadSet> = (0..5)
+            .map(|_| {
+                begin();
+                read_to_string(&file).unwrap();
+                end()
+            })
+            .collect();
+        std::fs::write(&file, "one").unwrap();
+        let before = STAMPS.with(std::cell::Cell::get);
+        let _e = epoch();
+        assert!(sets.iter().all(ReadSet::is_current), "same content reads current after a rewrite");
+        assert_eq!(STAMPS.with(std::cell::Cell::get) - before, 1, "five loads of one file stat it once in the epoch");
     }
 
     #[test]

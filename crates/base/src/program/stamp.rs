@@ -507,8 +507,8 @@ fn embed_id_map(
     td: &crate::schema::types::TraitDefinition,
     ids: &HashMap<String, String>,
 ) -> Option<crate::collections::IndexMap<String, String>> {
-    let names: std::collections::BTreeSet<&String> = crate::schema::TraitUse::of(td)
-        .trait_refs
+    let refs = crate::schema::TraitUse::of(td).all_trait_refs();
+    let names: std::collections::BTreeSet<&String> = refs
         .iter()
         .filter_map(|n| ids.get_key_value(n).map(|(k, _)| k))
         .collect();

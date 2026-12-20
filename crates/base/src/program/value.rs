@@ -176,6 +176,16 @@ impl<T: Clone + PartialEq> Shared<T> {
     }
 }
 
+impl<T: Clone> Shared<T> {
+    /// `plan` reads the data and names the change, if any; only then is the data made private and `apply` run, so a
+    /// pass that changes nothing neither copies a shared allocation nor compares it.
+    pub fn edit_if<P>(&mut self, plan: impl FnOnce(&T) -> Option<P>, apply: impl FnOnce(&mut T, P)) {
+        if let Some(change) = plan(self.pointee()) {
+            apply(self.own_mut(), change);
+        }
+    }
+}
+
 impl<T> Clone for Shared<T> {
     fn clone(&self) -> Self {
         if !self.frozen_bit() {
@@ -2375,5 +2385,26 @@ mod tests {
         let mut empty: Shared<Vec<u8>> = Shared::new(Vec::new());
         empty.edit(|items| items.clear());
         assert!(empty.is_empty(), "an empty list edited to empty stays empty");
+    }
+
+    #[test]
+    fn edit_if_copies_nothing_when_the_plan_finds_no_change() {
+        use std::cell::Cell;
+        thread_local!(static CLONES: Cell<usize> = const { Cell::new(0) });
+        struct Probe(u8);
+        impl Clone for Probe {
+            fn clone(&self) -> Self {
+                CLONES.with(|n| n.set(n.get() + 1));
+                Probe(self.0)
+            }
+        }
+        let mut a = Shared::new(Probe(1));
+        let b = a.clone();
+        a.edit_if(|_| None::<u8>, |p, v| p.0 = v);
+        assert!(Shared::ptr_eq(&a, &b));
+        assert_eq!(CLONES.with(Cell::get), 0);
+        a.edit_if(|_| Some(7u8), |p, v| p.0 = v);
+        assert!(!Shared::ptr_eq(&a, &b));
+        assert_eq!((a.0, b.0, CLONES.with(Cell::get)), (7, 1, 1));
     }
 }
