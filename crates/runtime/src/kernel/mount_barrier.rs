@@ -33,12 +33,14 @@ impl Lineage {
 #[derive(Default)]
 pub struct MountLineage {
     state: Mutex<Lineage>,
+    outer: Option<Option<Arc<MountLineage>>>,
 }
 
 impl std::fmt::Debug for MountLineage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MountLineage")
             .field("open", &self.state.lock().open)
+            .field("announcing", &self.outer.is_some())
             .finish()
     }
 }
@@ -50,6 +52,18 @@ fn fill_all(slots: Vec<Arc<CallSlot<()>>>) {
 }
 
 impl MountLineage {
+    pub fn announcing(outer: Option<Arc<MountLineage>>) -> Self {
+        Self { state: Mutex::default(), outer: Some(outer) }
+    }
+
+    /// A postponed delivery's ticket: on the request that sent it, never on a mount's announce barrier, which only the seeds it waits for could release (EXEC-QUEUE-14, EXEC-SEED-2).
+    pub(crate) fn postponed_ticket(self: &Arc<Self>) -> Option<LineageTicket> {
+        match &self.outer {
+            None => Some(self.ticket()),
+            Some(outer) => outer.as_ref().map(|outer| outer.ticket()),
+        }
+    }
+
     /// One deferred ask of the lineage, open until the ticket is dropped.
     pub fn ticket(self: &Arc<Self>) -> LineageTicket {
         self.state.lock().open += 1;
@@ -185,6 +199,33 @@ mod tests {
         assert_eq!((fired.load(Ordering::SeqCst), lineage.watching()), (0, 1));
         drop(ticket);
         assert_eq!((fired.load(Ordering::SeqCst), lineage.watching()), (1, 0));
+    }
+
+    #[test]
+    fn a_postponed_ticket_on_an_ordinary_lineage_counts_on_itself() {
+        let lineage = Arc::new(MountLineage::default());
+        let ticket = lineage.postponed_ticket();
+        assert!(ticket.is_some());
+        assert_eq!(lineage.open_tickets(), 1);
+    }
+
+    #[test]
+    fn a_postponed_ticket_on_an_announce_barrier_counts_on_the_request_that_sent_the_mount() {
+        let outer = Arc::new(MountLineage::default());
+        let barrier = Arc::new(MountLineage::announcing(Some(Arc::clone(&outer))));
+        let fired = Arc::new(AtomicUsize::new(0));
+        let ticket = barrier.postponed_ticket();
+        assert!(ticket.is_some());
+        assert_eq!((outer.open_tickets(), barrier.open_tickets()), (1, 0));
+        barrier.when_settled(counting(&fired));
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_postponed_ticket_on_an_announce_barrier_with_no_request_lineage_is_none() {
+        let barrier = Arc::new(MountLineage::announcing(None));
+        assert!(barrier.postponed_ticket().is_none());
+        assert_eq!(barrier.open_tickets(), 0);
     }
 
     // A host's thread waiting on the lineage returns once its ticket closes, through the one call-slot wait.

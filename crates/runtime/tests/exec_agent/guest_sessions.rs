@@ -5897,3 +5897,87 @@ mod navigate_into_a_calling_back_guest {
         assert!(after["got"]["rendered"].as_array().is_some_and(|r| !r.is_empty()), "the navigate's answer carries what its parked mount painted: {after}");
     }
 }
+
+/// The std P-044 mount fixture: Seer (boot and `/other`) hears `$MOUNT` and emits NOTED; Shelf (`/home`) listens to NOTED only after its INIT.
+fn mount_postponing_guest() -> serde_json::Value {
+    let seer_effects = json!([["set", "@entity.page", "@payload.page"], ["emit", "NOTED", { "page": "@payload.page" }]]);
+    json!({
+        "name": "mount",
+        "typeContractVersion": 1,
+        "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Cell", "persistence": "runtime", "fields": [
+                { "name": "id", "type": "string", "required": true },
+                { "name": "page", "type": "string", "default": "" },
+                { "name": "seen", "type": "number", "default": 0 }
+            ] },
+            "traits": [
+                {
+                    "name": "Seer",
+                    "linkedEntity": "Cell",
+                    "emits": [{ "event": "NOTED", "scope": "internal", "payloadSchema": [{ "name": "page", "type": "string", "required": true }] }],
+                    "listens": [{ "event": "$MOUNT", "triggers": "SEEN" }],
+                    "stateMachine": {
+                        "states": [{ "name": "fresh", "isInitial": true }, { "name": "ready" }],
+                        "events": [
+                            { "key": "INIT", "name": "Initialize" },
+                            { "key": "SEEN", "name": "Seen", "payloadSchema": [{ "name": "page", "type": "string", "required": true }] }
+                        ],
+                        "transitions": [
+                            { "from": "fresh", "to": "ready", "event": "INIT" },
+                            { "from": "ready", "to": "ready", "event": "INIT" },
+                            { "from": "fresh", "to": "fresh", "event": "SEEN", "effects": seer_effects },
+                            { "from": "ready", "to": "ready", "event": "SEEN", "effects": seer_effects }
+                        ]
+                    }
+                },
+                {
+                    "name": "Shelf",
+                    "linkedEntity": "Cell",
+                    "listens": [{ "event": "NOTED", "triggers": "NOTED", "source": { "kind": "trait", "trait": "Seer" } }],
+                    "stateMachine": {
+                        "states": [{ "name": "fresh", "isInitial": true }, { "name": "ready" }],
+                        "events": [
+                            { "key": "INIT", "name": "Initialize" },
+                            { "key": "NOTED", "name": "Noted", "payloadSchema": [{ "name": "page", "type": "string", "required": true }] }
+                        ],
+                        "transitions": [
+                            { "from": "fresh", "to": "ready", "event": "INIT", "effects": [["render-ui", "main", { "type": "typography", "content": "shelf" }]] },
+                            { "from": "ready", "to": "ready", "event": "INIT", "effects": [["render-ui", "main", { "type": "typography", "content": "shelf" }]] },
+                            { "from": "ready", "to": "ready", "event": "NOTED", "effects": [["set", "@entity.seen", ["+", "@entity.seen", 1]]] }
+                        ]
+                    }
+                }
+            ],
+            "pages": [
+                { "name": "Start", "path": "", "protocol": "boot", "traits": [{ "ref": "Seer" }] },
+                { "name": "Home", "path": "/home", "traits": [{ "ref": "Shelf" }] },
+                { "name": "Other", "path": "/other", "isInitial": true, "traits": [{ "ref": "Seer" }] }
+            ]
+        }]
+    })
+}
+
+// G-CROSS-1268: EXEC-SEED-2 / EXEC-QUEUE-14 / EXEC-CONC-9a: the open answers, Shelf INITs, and the postponed NOTED is re-offered after that state change.
+#[test]
+fn a_step_that_opens_a_route_whose_mount_postpones_a_delivery_answers_and_inits_the_page() {
+    let (_, after) = open_shop(mount_postponing_guest(), json!({ "route": "/home" }));
+    let refused = after["refused"].to_string();
+    assert!(after.get("refused").is_none_or(serde_json::Value::is_null), "the open must answer: {after}");
+    assert!(!refused.contains("never be answered"), "no SelfWait: {after}");
+    assert_eq!(after["got"]["states"]["Shelf"], "ready", "Shelf's INIT ran and the re-offered NOTED found it ready: {after}");
+    assert!(painted(&after["got"]).contains(&"shelf".to_string()), "Shelf's INIT painted: {after}");
+}
+
+// G-CROSS-1268: EXEC-SEED-2 / EXEC-QUEUE-14 / EXEC-CONC-9a: control, the same /home mount with no delivery to postpone answers.
+#[test]
+fn control_a_route_open_with_no_postponed_delivery_answers() {
+    let mut guest = mount_postponing_guest();
+    // Seer's mount answer emits nothing, so no delivery waits for Shelf.
+    let quiet = serde_json::to_string(&guest).unwrap_or_default().replace(r#",["emit","NOTED",{"page":"@payload.page"}]"#, "");
+    guest = serde_json::from_str(&quiet).unwrap_or(guest);
+    assert!(!quiet.contains(r#"["emit","NOTED""#), "the control's Seer emits nothing");
+    let (_, after) = open_shop(guest, json!({ "route": "/home" }));
+    assert!(after.get("refused").is_none_or(serde_json::Value::is_null), "{after}");
+    assert_eq!(after["got"]["states"]["Shelf"], "ready", "Shelf mounted and ran INIT: {after}");
+}

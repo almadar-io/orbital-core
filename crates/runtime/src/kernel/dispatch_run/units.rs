@@ -1296,7 +1296,7 @@ impl crate::kernel::Turn<'_> {
         let Some(session) = self.session_key() else { return };
         let instance = (item.trait_name.clone(), item.row.clone().unwrap_or_default());
         let context = self.carrier_for_item(&self.envelope(), item.asker.as_ref(), item.asker_row.as_ref());
-        let ticket = context.lineage().map(|lineage| lineage.ticket());
+        let ticket = context.lineage().and_then(|lineage| lineage.postponed_ticket());
         let sent = super::owners::SentUnit {
             at: Some(Box::new(instance.clone())),
             item,
