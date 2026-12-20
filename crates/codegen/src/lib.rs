@@ -7,8 +7,9 @@
 
 pub mod policy;
 
-/// The version of this crate: an island written by another version is not trusted.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The version of this emitter (crate version plus a digest of its source): an island written by another build is not
+/// trusted, so a cache keyed on it never serves a module an older emitter wrote.
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("ORBITAL_CODEGEN_SOURCE"));
 
 use std::collections::HashMap;
 
@@ -1418,10 +1419,15 @@ fn literal(body: &mut Body, gen: &mut Gen, text: &str) -> Loc {
         }
     };
     let (ptr, len) = (body.local(ValType::I32), body.local(ValType::I32));
-    body.i(Instruction::GlobalGet(TEXT))
-        .i(Instruction::I32Const(at as i32))
-        .i(Instruction::I32Add)
-        .i(Instruction::LocalSet(ptr))
+    if text.is_empty() {
+        body.i(Instruction::I32Const(0)).i(Instruction::LocalSet(ptr));
+    } else {
+        body.i(Instruction::GlobalGet(TEXT))
+            .i(Instruction::I32Const(at as i32))
+            .i(Instruction::I32Add)
+            .i(Instruction::LocalSet(ptr));
+    }
+    body
         .i(Instruction::I32Const(text.len() as i32))
         .i(Instruction::LocalSet(len));
     Loc::L(ptr, len)
@@ -3310,6 +3316,14 @@ fn helpers(types: &mut Types) -> Vec<(u32, Function)> {
 mod tests {
     use super::*;
     use orbital_core_base::ir::layout::Repr;
+
+    #[test]
+    fn the_emitter_version_carries_a_digest_of_its_source() {
+        let (crate_version, digest) = VERSION.split_once('+').expect("crate version + source digest");
+        assert_eq!(crate_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(digest.len(), 16);
+        assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
     use orbital_core_base::ir::step::{Block, Inst};
 
     fn module(insts: Vec<(Op, Repr)>) -> StepModule {
