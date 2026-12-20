@@ -23,6 +23,8 @@ pub(crate) struct ProgramSnapshot {
     pub(crate) boot_traits: Arc<HashSet<String>>,
     /// The traits mounted on a server endpoint and on no client page (EXEC-CONC-10).
     pub(crate) server_endpoint_traits: Arc<HashSet<String>>,
+    /// The traits listed on, or embedded by a trait listed on, any protocol endpoint page (EXEC-ENDPOINT-3).
+    pub(crate) endpoint_mounted_traits: Arc<HashSet<String>>,
     pub(crate) trait_definitions: Arc<HashMap<String, Arc<TraitDefinition>>>,
     /// Each trait's embedded children (`@trait.X`), read once when it registers.
     pub(crate) embedded_trait_refs: Arc<HashMap<String, Arc<Vec<String>>>>,
@@ -116,6 +118,7 @@ impl ProgramSnapshot {
             endpoint_traits: Arc::clone(&self.endpoint_traits),
             boot_traits: Arc::clone(&self.boot_traits),
             server_endpoint_traits: Arc::clone(&self.server_endpoint_traits),
+            endpoint_mounted_traits: Arc::clone(&self.endpoint_mounted_traits),
             trait_definitions: Arc::clone(&self.trait_definitions),
             embedded_trait_refs: Arc::clone(&self.embedded_trait_refs),
             entity_definitions: Arc::clone(&self.entity_definitions),
@@ -269,6 +272,19 @@ impl ProgramSnapshot {
     }
 
     /// The traits listed on, or embedded by a trait listed on, a server endpoint page and on no client page.
+    pub(super) fn endpoint_mounted_set(&self) -> HashSet<String> {
+        use orbital_core_base::protocols::{protocol_after_preflight, ProtocolSide};
+        let mut mounted = HashSet::new();
+        self.each_inline_page(|page| {
+            if protocol_after_preflight(page.protocol_name()).is_some_and(|spec| spec.side != ProtocolSide::Client) {
+                let listed: Vec<String> = page.traits.iter().flatten().filter_map(|t| t.trait_name()).map(str::to_string).collect();
+                mounted.extend(self.trait_refs_from(&listed));
+                mounted.extend(listed);
+            }
+        });
+        mounted
+    }
+
     pub(super) fn server_endpoint_only_traits(&self) -> HashSet<String> {
         use orbital_core_base::protocols::{protocol_after_preflight, ProtocolSide};
         self.traits_only_on(|page| protocol_after_preflight(page.protocol_name()).is_some_and(|spec| spec.side != ProtocolSide::Client))

@@ -2138,3 +2138,20 @@ fn control_the_load_check_reads_every_distinct_effect() {
     assert!(findings.is_empty(), "{findings:?}");
     assert!(many > one * 50, "distinct effects are each read: {one} vs {many}");
 }
+
+#[test]
+fn endpoint_mounted_walks_no_page_once_registered() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let k = RuntimeKernel::new(
+        RuntimeEnvironment::Server,
+        Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+        KernelConfig::for_environment(RuntimeEnvironment::Server),
+    );
+    let mut program = serde_json::to_value(schema()).unwrap();
+    program["orbitals"][0]["pages"] = json!([{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Finder" }] }]);
+    k.register_schema(from_json_value(&program).unwrap()).unwrap();
+    assert!(k.endpoint_mounted("Finder"));
+    let (n, hits) = count(|| (0..1000).filter(|_| k.endpoint_mounted("Finder")).count());
+    assert_eq!(hits, 1000);
+    assert_eq!(n, 0, "endpoint_mounted allocated {n} times over 1000 calls");
+}

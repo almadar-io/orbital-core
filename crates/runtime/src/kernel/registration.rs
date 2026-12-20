@@ -456,6 +456,7 @@ impl RuntimeKernel {
         }
         next.boot_traits = Arc::new(next.program_owned_traits());
         next.server_endpoint_traits = Arc::new(next.server_endpoint_only_traits());
+        next.endpoint_mounted_traits = Arc::new(next.endpoint_mounted_set());
         next.nav_pages.0 = merge_nav_items(&next.nav_pages.0, nav_items);
 
         // Additive rebuild over the FULL accumulated trait set, not just this

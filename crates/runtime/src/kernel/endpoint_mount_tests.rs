@@ -966,3 +966,53 @@ fn a_host_never_steps_a_client_child_its_server_composer_draws() {
     assert!(ran(&shown).iter().any(|r| r == "Host:SHOW"), "control: Host ran: {:?}", ran(&shown));
     assert!(ran(&shown).iter().all(|r| !r.starts_with("Child:")), "the host stepped Child: {:?}", ran(&shown));
 }
+
+fn embedding_schema(name: &str, entity: &str, host_protocol: Option<&str>) -> OrbitalSchema {
+    let machine = |embed: serde_json::Value| serde_json::json!({ "states": [{ "name": "idle", "isInitial": true }],
+        "transitions": [{ "from": "idle", "to": "idle", "event": "INIT",
+            "effects": [["render-ui", "main", { "type": "stack", "children": [embed] }]] }] });
+    let mut page = serde_json::json!({ "name": format!("{name}Page"), "path": if host_protocol.is_some() { "" } else { "/" },
+        "traits": [{ "ref": format!("{name}Host") }] });
+    if let Some(protocol) = host_protocol {
+        page["protocol"] = serde_json::json!(protocol);
+    }
+    from_json_value(&serde_json::json!({
+        "name": name,
+        "typeContractVersion": 1, "orbitals": [{
+            "name": name,
+            "entity": { "name": entity, "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": format!("{name}Host"), "stateMachine": machine(serde_json::json!(format!("@trait.{name}Child"))) },
+                { "name": format!("{name}Child"), "stateMachine": machine(serde_json::json!("none")) }
+            ],
+            "pages": [page]
+        }]
+    }))
+    .unwrap()
+}
+
+fn server() -> Arc<RuntimeKernel> {
+    RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default())
+}
+
+#[test]
+fn endpoint_mounted_holds_a_boot_pages_traits_and_the_ones_they_embed_and_not_a_route_pages() {
+    let k = server();
+    k.register_schema(embedding_schema("Boot", "BootRow", Some("boot"))).unwrap();
+    k.register_schema(embedding_schema("Route", "RouteRow", None)).unwrap();
+    assert!(k.endpoint_mounted("BootHost"));
+    assert!(k.endpoint_mounted("BootChild"), "an embedded trait rides its listed host");
+    assert!(!k.endpoint_mounted("RouteHost"));
+    assert!(!k.endpoint_mounted("RouteChild"));
+    assert!(!k.endpoint_mounted("Missing"));
+}
+
+#[test]
+fn endpoint_mounted_reflects_a_part_registered_after_the_first() {
+    let k = server();
+    k.register_schema(embedding_schema("Route", "RouteRow", None)).unwrap();
+    assert!(!k.endpoint_mounted("LateHost"));
+    k.register_schema(embedding_schema("Late", "LateRow", Some("boot"))).unwrap();
+    assert!(k.endpoint_mounted("LateHost") && k.endpoint_mounted("LateChild"));
+    assert!(!k.endpoint_mounted("RouteHost"), "control: the earlier part is unchanged");
+}
