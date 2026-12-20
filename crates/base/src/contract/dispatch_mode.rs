@@ -29,6 +29,11 @@ pub fn compute(declared: Option<Declared>) -> DispatchMode {
     }
 }
 
+/// The one tick placement rule: a tick runs in the browser unless it is `[background]` or its trait is server-awaited.
+pub fn tick_runs_on_client(background: bool, declared: Option<Declared>) -> bool {
+    !background && compute(declared) != DispatchMode::PersistedAwaited
+}
+
 impl DispatchMode {
     /// Whether a trait of this mode runs its steps in the browser: a `[client]` trait does, a server trait never.
     pub fn steps_in_browser(self) -> bool {

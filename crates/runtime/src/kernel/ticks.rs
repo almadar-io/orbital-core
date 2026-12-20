@@ -505,7 +505,7 @@ impl crate::kernel::Turn<'_> {
         let (tick_own, _) = self.drain_server_leg_collector();
         // The tick's own delegated effects, by where their data lives: browser-stored data
         // leaves as one `runTick` leg; server-owned work in a browser-run tick is an
-        // `orb validate` error (ORB_T_CLIENT_TICK_SERVER_EFFECT), so reaching here is a bug.
+        // `orb validate` error (ORB_X_CLIENT_TICK_SERVER_EFFECT), so reaching here is a bug.
         let (browser_own, server_own): (Vec<Effect>, Vec<Effect>) = if tick_own.is_empty() {
             (Vec::new(), Vec::new())
         } else {
@@ -521,7 +521,7 @@ impl crate::kernel::Turn<'_> {
             tracing::error!(
                 target: orbital_core_base::logging::ns::RUNTIME_KERNEL,
                 trait_name = %trait_name, tick = %tick_name, discarded = server_own.len(),
-                "browser-run tick reached the server — orb validate should have rejected it (ORB_T_CLIENT_TICK_SERVER_EFFECT)",
+                "browser-run tick reached the server — orb validate should have rejected it (ORB_X_CLIENT_TICK_SERVER_EFFECT)",
             );
         }
         let browser_leg = (!browser_own.is_empty()).then(|| EventRequest {

@@ -1,7 +1,7 @@
 //! A browser-run tick's data effects on browser-stored entities (`[persistent: x, local]`) leave
 //! as one `runTick` leg to the data authority instead of being discarded — a tick has no event
 //! for an event leg to replay under (owner ruling 2026-10-12, drift D-1). Server-owned data in a
-//! browser-run tick is an `orb validate` error (`ORB_T_CLIENT_TICK_SERVER_EFFECT`).
+//! browser-run tick is an `orb validate` error (`ORB_X_CLIENT_TICK_SERVER_EFFECT`).
 
 use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
