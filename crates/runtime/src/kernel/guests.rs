@@ -1660,22 +1660,30 @@ fn routed_mounts(
     })
 }
 
-/// Mount `seeds` in `guest` as the route mount of `route` (EXEC-SEED-7: its `$MOUNT` listeners run first) and collect what moved.
-fn mount_seeds(
-    kernel: &Arc<RuntimeKernel>,
-    guest: &crate::kernel::Turn<'_>,
-    host: Option<&dyn super::guest_hosting::GuestHost>,
-    route: Option<&str>,
-    crumb: Option<&str>,
-    seeds: &[MountSeed],
-    op: &str,
-) -> Result<Vec<(String, ProcessEventResult)>, AgentPortFailure> {
-    let payload = mount_payload(guest, route, seeds);
-    let mounted = match host {
-        Some(host) => host.mount(route, crumb, seeds, payload),
-        None => post_guest_mount(kernel, guest, None, route, crumb, seeds, payload, None).map_err(|e| e.to_string()),
-    };
-    mounted.map_err(|e| mount_failure(op, route, e))
+/// Who runs a guest's route mount (EXEC-SEED-7: its `$MOUNT` listeners run first): the guest's host, or, with none, the
+/// guest's own kernel through its mailbox. Neither blocks the opener's thread.
+enum Mounter {
+    Host(Arc<dyn super::guest_hosting::GuestHost>),
+    Kernel(Arc<RuntimeKernel>),
+}
+
+impl Mounter {
+    fn mount_later(&self, route: Option<&str>, crumb: Option<&str>, seeds: &[MountSeed], payload: Value, done: super::guest_hosting::MountDone) {
+        match self {
+            Mounter::Host(host) => host.mount_later(route, crumb, seeds, payload, done),
+            #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+            Mounter::Kernel(kernel) => {
+                use super::viewer_dispatch::{PostTo, RouteMount};
+                let mount = RouteMount { route: route.map(str::to_string), crumb: crumb.map(str::to_string), seeds: seeds.to_vec(), entity_id: None, payload, locale: None };
+                let to = PostTo::Guest { calls_back: false, program_only: false };
+                kernel
+                    .post_route_mount(&kernel.program_turn(), mount, None, None, to)
+                    .when_ready(move |reply| done(reply.map_err(|e| e.to_string())));
+            }
+            #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+            Mounter::Kernel(kernel) => done(post_guest_mount(kernel, &kernel.program_turn(), None, route, crumb, seeds, payload, None).map_err(|e| e.to_string())),
+        }
+    }
 }
 
 /// The route mount's payload, with the seeds declared as mounted: the guest declares what it mounts, as a browser kernel
@@ -1693,12 +1701,12 @@ fn mount_failure(op: &str, route: Option<&str>, error: String) -> AgentPortFailu
 /// What opening or navigating a guest answers once its mount has run.
 type AnswerMounted = Box<dyn FnOnce(crate::resumable::DispatchOutcomes) -> Result<Value, AgentPortFailure> + Send>;
 
-/// A guest open or navigation: answered, or a hosted guest's mount still to run and what it answers after
+/// A guest open or navigation: answered, or the guest's mount still to run and what it answers after
 /// (G-ORBITAL-CORE-366).
 enum Opened {
     Answer(Value),
     Mounting {
-        host: Arc<dyn super::guest_hosting::GuestHost>,
+        mounter: Mounter,
         route: Option<String>,
         crumb: Option<String>,
         seeds: Vec<MountSeed>,
@@ -1709,24 +1717,14 @@ enum Opened {
 }
 
 impl Opened {
-    /// The answer, the mount run in place: a guest opened on this kernel's own thread.
-    fn now(self) -> Result<Value, AgentPortFailure> {
-        match self {
-            Opened::Answer(answer) => Ok(answer),
-            Opened::Mounting { host, route, crumb, seeds, payload, op, then } => {
-                then(host.mount(route.as_deref(), crumb.as_deref(), &seeds, payload).map_err(|e| mount_failure(op, route.as_deref(), e))?)
-            }
-        }
-    }
-
-    /// The answer through `done`: a hosted guest's mount lands through the host's later form, and no thread waits on it.
+    /// The answer through `done`: the mount lands through its mounter's later form, and no thread waits on it.
     fn start(self, done: super::guest_hosting::GuestLegDone) {
         let substrate = |refused: AgentPortFailure| crate::effects::executor::SubstrateFailure { message: refused.error, errors: refused.errors };
         match self {
             Opened::Answer(answer) => done(Ok(answer)),
-            Opened::Mounting { host, route, crumb, seeds, payload, op, then } => {
+            Opened::Mounting { mounter, route, crumb, seeds, payload, op, then } => {
                 let named = route.clone();
-                host.mount_later(
+                mounter.mount_later(
                     route.as_deref(),
                     crumb.as_deref(),
                     &seeds,
@@ -2501,20 +2499,24 @@ impl crate::kernel::Turn<'_> {
                 }
             }
             let served = if serve { Some(serve_guest(&guest)?) } else { None };
-            let (_stamp, later, outcomes) = {
+            let (stamp, later, outcomes) = {
                 let opening = guest.program_turn();
                 let stamp = match (host.is_none(), asker_now) {
                     (true, Some(now)) => Some(opening.hold_stamp(now)),
                     _ => None,
                 };
-                match (&host, mount) {
-                    (Some(host), true) => (stamp, Some((Arc::clone(host), mount_payload(&opening, resolved.as_deref(), &seeds))), Vec::new()),
-                    (_, true) => (stamp, None, mount_seeds(&guest, &opening, None, resolved.as_deref(), None, &seeds, "program/open")?),
-                    (_, false) => (stamp, None, Vec::new()),
+                let mounter = match &host {
+                    Some(host) => Mounter::Host(Arc::clone(host)),
+                    None => Mounter::Kernel(Arc::clone(&guest)),
+                };
+                match mount {
+                    true => (stamp, Some((mounter, mount_payload(&opening, resolved.as_deref(), &seeds))), Vec::new()),
+                    false => (stamp, None, Vec::new()),
                 }
             };
             let (later_route, later_seeds) = (resolved.clone(), seeds.clone());
             let answer_mounted = move |outcomes: crate::resumable::DispatchOutcomes| -> Result<Value, AgentPortFailure> {
+            let _stamp = stamp;
             if !split {
                 view_page(&guest, &page, &embedded);
             }
@@ -2601,8 +2603,8 @@ impl crate::kernel::Turn<'_> {
             Ok(answer)
             };
             match later {
-                Some((host, payload)) => Ok(Opened::Mounting {
-                    host,
+                Some((mounter, payload)) => Ok(Opened::Mounting {
+                    mounter,
                     route: later_route,
                     crumb: None,
                     seeds: later_seeds,
@@ -2614,10 +2616,6 @@ impl crate::kernel::Turn<'_> {
             }
         };
         match path {
-            None if self.guest_hosting().is_none() => {
-                let (schema, carried, lazy_behavior) = parse_open_program(program)?;
-                finish(schema, carried, lazy_behavior, None)?.now()
-            }
             None => {
                 let (schema, carried, lazy_behavior) = parse_open_program(program)?;
                 let work = crate::resumable::GuestWorkOnce::later(Box::new(move |done| match finish(schema, carried, lazy_behavior, None) {
@@ -2940,7 +2938,9 @@ impl crate::kernel::Turn<'_> {
         let hosted = session.host.clone();
         let (session, handle, crumb) = (session.clone(), handle.clone(), crumb);
         let (mounting, mount_route, mount_crumb, mount_seeds_of) = (Arc::clone(&session.kernel), resolved.clone(), crumb.clone(), fresh.clone());
+        let stamp = mount.then(|| now.map(|now| mounting.program_turn().hold_stamp(now))).flatten();
         let answer_mounted = move |outcomes: crate::resumable::DispatchOutcomes| -> Result<Value, AgentPortFailure> {
+            let _stamp = stamp;
             let guest = &session.kernel;
             view_page(guest, &page, &embedded);
             let orbitals = painter_orbitals(guest, &outcomes);
@@ -2980,24 +2980,17 @@ impl crate::kernel::Turn<'_> {
             }
             Ok(answer)
         };
-        let Some(host) = hosted.filter(|_| mount) else {
-            let outcomes = match mount {
-                true => {
-                    let navigating = mounting.program_turn();
-                    let _stamp = now.map(|now| navigating.hold_stamp(now));
-                    mount_seeds(&mounting, &navigating, None, mount_route.as_deref(), mount_crumb.as_deref(), &mount_seeds_of, "program/navigate")?
-                }
-                false => Vec::new(),
-            };
-            return answer_mounted(outcomes);
-        };
-        // A hosted guest's mount is guest work the opener's turn parks on (EXEC-CONC-2, EXEC-CONC-14), as program/open's
+        if !mount {
+            return answer_mounted(Vec::new());
+        }
+        let mounter = hosted.map_or_else(|| Mounter::Kernel(Arc::clone(&mounting)), Mounter::Host);
+        // A guest's mount is guest work the opener's turn parks on (EXEC-CONC-2, EXEC-CONC-14), as program/open's
         // is: the whole answer is the work's, so a resumed step reads it from the journal. It answers when the mount lands,
         // and no thread waits on it (G-ORBITAL-CORE-366).
         let work = crate::resumable::GuestWorkOnce::later(Box::new(move |done| {
             let payload = mount_payload(&mounting.program_turn(), mount_route.as_deref(), &mount_seeds_of);
             Opened::Mounting {
-                host,
+                mounter,
                 route: mount_route,
                 crumb: mount_crumb,
                 seeds: mount_seeds_of,
