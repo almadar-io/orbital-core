@@ -425,6 +425,43 @@ fn a_lolo_guests_posted_mail_waits_for_its_opener_to_take_it() {
 }
 
 #[test]
+fn a_held_post_does_not_block_a_kernel_step_of_the_same_process() {
+    let kernel = proc_kernel(proc_all_granted());
+    kernel.hold_mail_for_opener();
+    submit(&kernel, json!([{ "post": { "id": "program", "trait": "Desk", "message": { "event": "ME" } } }]));
+    assert_eq!(entry(&table(&kernel), "program").unwrap()["mailbox"], 1, "the post waits for the opener");
+    kernel.program_turn().dispatch("Desk", None, "ME", Value::Null).expect("the program's own step completes beside the held mail");
+    assert_eq!(held(&kernel, "Desk", None, "me")["id"], json!("program"), "the step ran");
+    let taken = submit(&kernel, json!([{ "take": { "id": "program" } }]));
+    assert_eq!(answers(&taken)[0]["event"], "ME", "{taken}");
+}
+
+#[test]
+fn control_a_take_after_a_kernel_step_answers_the_held_mail_in_order() {
+    let kernel = proc_kernel(proc_all_granted());
+    kernel.hold_mail_for_opener();
+    submit(&kernel, json!([
+        { "post": { "id": "program", "trait": "Desk", "message": { "event": "A" } } },
+        { "post": { "id": "program", "trait": "Desk", "message": { "event": "B" } } }]));
+    kernel.program_turn().dispatch("Desk", None, "ME", Value::Null).expect("the step runs");
+    let taken = submit(&kernel, json!([{ "take": { "id": "program" } }, { "take": { "id": "program" } }]));
+    assert_eq!((answers(&taken)[0]["event"].clone(), answers(&taken)[1]["event"].clone()), (json!("A"), json!("B")), "{taken}");
+}
+
+#[test]
+fn a_full_opener_mailbox_refuses_the_post_as_mailbox_full() {
+    let kernel = proc_kernel(proc_all_granted());
+    kernel.hold_mail_for_opener();
+    submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }]));
+    let post = || json!({ "post": { "id": "Line#r9", "message": { "event": "PING" } } });
+    let bound = 65_536usize;
+    let got = submit(&kernel, Json::Array((0..=bound).map(|_| post()).collect()));
+    assert_eq!(got["value"]["failed"], json!(bound), "the post past the bound is the one that failed");
+    assert_eq!(answers(&got)[bound]["failure"]["kind"], "mailbox-full", "{}", answers(&got)[bound]);
+    assert_eq!(answers(&got)[bound - 1], json!({}), "control: the post at the bound was accepted");
+}
+
+#[test]
 fn control_proc_submit_take_of_a_kernel_message_kind_or_an_unknown_process_is_refused() {
     let kernel = proc_kernel(proc_all_granted());
     submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }]));

@@ -1075,6 +1075,8 @@ const RANK_LAST: u8 = 1;
 /// so one thread runs its messages at a time), what its parked turns hold of it, and the kernel it is placed on.
 struct Proc {
     queue: VecDeque<OwnerMessage>,
+    /// Mail posted in a pool held for its opener: it waits for the opener's take and is never run or started.
+    opener_mail: VecDeque<OwnerMessage>,
     queued: bool,
     /// A store call's driver pass runs on the asker's thread, which holds the mailbox until it ends: no worker drains it.
     /// When a frame's driver pass was sent, until the pass starts.
@@ -1149,7 +1151,7 @@ struct Slot {
 
 impl Proc {
     fn new() -> Self {
-        Proc { queue: VecDeque::new(), queued: false, pass_sent_ns: None, rank: Arc::new(std::sync::atomic::AtomicU8::new(RANK_LAST)), completions: false, held: 0, held_seen: Arc::new(std::sync::atomic::AtomicUsize::new(0)), dead: false, instances: Vec::new(), seq: 0, answering: Vec::new(), asking: 0, starting: 0, created: false, monitors: Vec::new(), holds_made: 0 }
+        Proc { queue: VecDeque::new(), opener_mail: VecDeque::new(), queued: false, pass_sent_ns: None, rank: Arc::new(std::sync::atomic::AtomicU8::new(RANK_LAST)), completions: false, held: 0, held_seen: Arc::new(std::sync::atomic::AtomicUsize::new(0)), dead: false, instances: Vec::new(), seq: 0, answering: Vec::new(), asking: 0, starting: 0, created: false, monitors: Vec::new(), holds_made: 0 }
     }
 
     /// Put `message` last in the mailbox, or first.
@@ -1212,7 +1214,7 @@ impl Proc {
     }
 
     fn idle(&self) -> bool {
-        self.queue.is_empty() && !self.queued && self.held == 0 && self.asking == 0 && self.starting == 0 && self.instances.is_empty() && !self.created
+        self.queue.is_empty() && self.opener_mail.is_empty() && !self.queued && self.held == 0 && self.asking == 0 && self.starting == 0 && self.instances.is_empty() && !self.created
     }
 }
 
@@ -1660,8 +1662,18 @@ impl OwnerPool {
         if !self.held_for_opener.load(std::sync::atomic::Ordering::Acquire) {
             return self.mail(id, message);
         }
-        match self.deposit(&id, message, Deposit::Bounded) {
-            Ok(_) => true,
+        let held = self.procs.with_or_new(&id, |proc| {
+            if proc.opener_mail.len() >= MAILBOX_BOUND {
+                return Err(message);
+            }
+            if proc.queue.is_empty() && proc.opener_mail.is_empty() {
+                proc.seq = self.procs.next_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            proc.opener_mail.push_back(message);
+            Ok(())
+        });
+        match held {
+            Ok(()) => true,
             Err(message) => {
                 self.end_unrun(None, &id, message, Unrun::Refused);
                 false
@@ -1689,7 +1701,15 @@ impl OwnerPool {
 
     /// Take the first event delivery out of `id`'s mailbox: its event and payload. An event named in `except` is skipped and stays. Calls, resumes and the rest stay.
     pub(crate) fn take_event(&self, id: &ProcessId, except: &[String]) -> Option<(String, Value)> {
+        let opener = self.held_for_opener.load(std::sync::atomic::Ordering::Acquire);
         self.procs.with(id, |proc| {
+            if opener {
+                let at = proc.opener_mail.iter().position(|message| matches!(message, OwnerMessage::Deliver(sent) if !except.contains(&sent.item.event)))?;
+                return match proc.opener_mail.remove(at)? {
+                    OwnerMessage::Deliver(sent) => Some((sent.item.event, (*sent.item.payload).clone())),
+                    _ => None,
+                };
+            }
             let at = proc.queue.iter().position(|message| matches!(message, OwnerMessage::Deliver(sent) if !except.contains(&sent.item.event)))?;
             match proc.take(at)? {
                 OwnerMessage::Deliver(sent) => Some((sent.item.event, (*sent.item.payload).clone())),
@@ -2554,7 +2574,7 @@ impl RuntimeKernel {
     pub(crate) fn waiting_messages(&self) -> usize {
         let pool = &self.owners;
         let mut total = 0;
-        pool.procs.each(|_, proc| total += proc.queue.len());
+        pool.procs.each(|_, proc| total += proc.queue.len() + proc.opener_mail.len());
         total
     }
 
@@ -3287,10 +3307,10 @@ impl RuntimeKernel {
     pub(crate) fn mailboxes(&self) -> Vec<(ProcessId, usize, bool, bool, u64, u8)> {
         let mut out = Vec::new();
         self.owner_pool().procs.each(|id, proc| {
-            let mail = !proc.queue.is_empty();
+            let mail = !proc.queue.is_empty() || !proc.opener_mail.is_empty();
             let arrival = if mail { proc.seq } else { 0 };
             let rank = if mail { proc.rank.load(std::sync::atomic::Ordering::Acquire) } else { RANK_LAST };
-            out.push((id.clone(), proc.queue.len(), proc.held > 0, proc.asking > 0, arrival, rank));
+            out.push((id.clone(), proc.queue.len() + proc.opener_mail.len(), proc.held > 0, proc.asking > 0, arrival, rank));
         });
         out
     }
