@@ -35,7 +35,7 @@ pub(crate) enum ProcCommand {
     Create { kind: String, key: String },
     Drop { id: ProcessId },
     Post { id: ProcessId, trait_name: Option<String>, event: String, payload: Value },
-    Take { id: ProcessId, kind: Option<String> },
+    Take { id: ProcessId, kind: Option<String>, except: Vec<String> },
     Hold { id: ProcessId },
     Release { id: ProcessId },
     Monitor { id: ProcessId },
@@ -91,7 +91,7 @@ impl ProcCommand {
             }
             "take" => {
                 let read = ProcSubmitTake::read(body).map_err(refused)?;
-                (ProcCommand::Take { id: process(&read.id)?, kind: read.kind }, read.guest)
+                (ProcCommand::Take { id: process(&read.id)?, kind: read.kind, except: read.except.unwrap_or_default() }, read.guest)
             }
             "hold" => {
                 let read = ProcSubmitHold::read(body).map_err(refused)?;
@@ -249,12 +249,12 @@ impl RuntimeKernel {
                 }
                 Ok(Value::object(ValueMap::default()))
             }
-            ProcCommand::Take { id, kind } => {
+            ProcCommand::Take { id, kind, except } => {
                 if let Some(kind) = kind {
                     return Err(ProcFailure::new("invalid", format!("take: a `{kind}` message is the kernel's own work, and taking it would strand its caller; only an event is taken")));
                 }
                 self.proc_missing(id)?;
-                Ok(match pool.take_event(id) {
+                Ok(match pool.take_event(id, except) {
                     None => Value::Null,
                     Some((event, payload)) => record([("event", Value::string(event.as_str())), ("payload", payload)]),
                 })

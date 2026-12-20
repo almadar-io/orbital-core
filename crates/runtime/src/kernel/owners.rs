@@ -1687,10 +1687,10 @@ impl OwnerPool {
         })
     }
 
-    /// Take the first event delivery out of `id`'s mailbox: its event and payload. Calls, resumes and the rest stay.
-    pub(crate) fn take_event(&self, id: &ProcessId) -> Option<(String, Value)> {
+    /// Take the first event delivery out of `id`'s mailbox: its event and payload. An event named in `except` is skipped and stays. Calls, resumes and the rest stay.
+    pub(crate) fn take_event(&self, id: &ProcessId, except: &[String]) -> Option<(String, Value)> {
         self.procs.with(id, |proc| {
-            let at = proc.queue.iter().position(|message| matches!(message, OwnerMessage::Deliver(_)))?;
+            let at = proc.queue.iter().position(|message| matches!(message, OwnerMessage::Deliver(sent) if !except.contains(&sent.item.event)))?;
             match proc.take(at)? {
                 OwnerMessage::Deliver(sent) => Some((sent.item.event, (*sent.item.payload).clone())),
                 _ => None,

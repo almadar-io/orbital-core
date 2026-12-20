@@ -943,12 +943,13 @@ impl ProcSubmitPost {
 pub struct ProcSubmitTake {
     pub id: String,
     pub kind: Option<String>,
+    pub except: Option<Vec<String>>,
     pub guest: Option<String>,
 }
 
 impl ProcSubmitTake {
     pub const OPERATOR: &'static str = "proc/submit";
-    pub const FIELDS: &'static [&'static str] = &["id", "kind", "guest"];
+    pub const FIELDS: &'static [&'static str] = &["id", "kind", "except", "guest"];
 
     pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
         let empty = ValueMap::default();
@@ -967,16 +968,20 @@ impl ProcSubmitTake {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_str().filter(|word| ["call", "resume"].contains(word)).map(|word| word.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "kind", expected: "\"call\" or \"resume\"" })?),
         };
+        let except = match fields.get("except") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_list().and_then(|items| items.iter().map(|item| item.as_str().map(|text| text.to_string())).collect::<Option<Vec<String>>>()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "except", expected: "a list of text" })?),
+        };
         let guest = match fields.get("guest") {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "guest", expected: "text" })?),
         };
-        Ok(Self { id, kind, guest })
+        Ok(Self { id, kind, except, guest })
     }
 
     /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
     pub fn field_names(&self) -> &'static [&'static str] {
-        let Self { id: _, kind: _, guest: _ } = self;
+        let Self { id: _, kind: _, except: _, guest: _ } = self;
         Self::FIELDS
     }
 }

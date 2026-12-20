@@ -292,6 +292,36 @@ fn proc_submit_post_then_take_hands_the_message_back_in_order() {
     );
 }
 
+#[test]
+fn proc_submit_take_except_skips_the_listed_events_and_keeps_their_order() {
+    let kernel = proc_kernel(proc_all_granted());
+    submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }, { "hold": { "id": "Line#r9" } }]));
+    submit(&kernel, json!([
+        { "post": { "id": "Line#r9", "message": { "event": "A" } } },
+        { "post": { "id": "Line#r9", "message": { "event": "B" } } },
+        { "post": { "id": "Line#r9", "message": { "event": "C" } } }]));
+    let skipped = submit(&kernel, json!([{ "take": { "id": "Line#r9", "except": ["A"] } }]));
+    assert_eq!(answers(&skipped), vec![json!({ "event": "B", "payload": null })], "{skipped}");
+    let rest = submit(&kernel, json!([{ "take": { "id": "Line#r9" } }, { "take": { "id": "Line#r9" } }, { "take": { "id": "Line#r9" } }]));
+    assert_eq!(
+        answers(&rest),
+        vec![json!({ "event": "A", "payload": null }), json!({ "event": "C", "payload": null }), Json::Null],
+        "the skipped message kept its place: {rest}"
+    );
+}
+
+#[test]
+fn control_proc_submit_take_with_every_message_excepted_answers_null_and_keeps_the_mail() {
+    let kernel = proc_kernel(proc_all_granted());
+    submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }, { "hold": { "id": "Line#r9" } }]));
+    submit(&kernel, json!([
+        { "post": { "id": "Line#r9", "message": { "event": "A" } } },
+        { "post": { "id": "Line#r9", "message": { "event": "B" } } }]));
+    let none = submit(&kernel, json!([{ "take": { "id": "Line#r9", "except": ["A", "B"] } }]));
+    assert_eq!(answers(&none), vec![Json::Null], "{none}");
+    assert_eq!(entry(&table(&kernel), "Line#r9").unwrap()["mailbox"], 2, "both are still waiting");
+}
+
 // A post is an ordinary delivery in the process's one mailbox: a message nobody takes is run by the trait as a delivery.
 #[test]
 fn proc_submit_a_posted_message_nobody_takes_is_delivered_to_the_trait() {
