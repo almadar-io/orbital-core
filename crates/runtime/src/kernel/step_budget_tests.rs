@@ -349,6 +349,8 @@ impl orbital_core_eval::evaluator::islands::TraitCompiler for CountingCompiler {
             _ => Vec::new(),
         }
     }
+
+    fn background(&self, _job: Box<dyn FnOnce() + Send>) {}
 }
 
 #[test]

@@ -6,7 +6,39 @@ use orbital_core_runtime::kernel::TurnSteps;
 use serde_json::json;
 use crate::support::TestKernel;
 
+struct Background;
+
+static JOBS: std::sync::Mutex<Vec<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(Vec::new());
+
+impl orbital_core_eval::evaluator::islands::TraitCompiler for Background {
+    fn first_run(&self, _: &std::sync::Arc<orbital_core_base::schema::OrbitalSchema>, _: usize, _: usize) {}
+
+    fn compiled_of(&self, _: &orbital_core_base::schema::OrbitalSchema, _: usize, _: usize) -> Vec<orbital_core_base::ir::step::island::IslandSpec> {
+        Vec::new()
+    }
+
+    fn background(&self, job: Box<dyn FnOnce() + Send>) {
+        JOBS.lock().unwrap().push(job);
+    }
+}
+
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn declare_background() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| orbital_core_eval::evaluator::islands::install_compiler(std::sync::Arc::new(Background)));
+}
+
+fn finish_background() {
+    let jobs: Vec<_> = JOBS.lock().unwrap().drain(..).collect();
+    for job in jobs {
+        job();
+    }
+}
+
 fn field_after_run(item_type: &str, callback: serde_json::Value) -> Value {
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    declare_background();
     let kernel = TestKernel::server().build(json!({
         "name": "Mapper",
         "typeContractVersion": 1, "orbitals": [{
@@ -22,6 +54,8 @@ fn field_after_run(item_type: &str, callback: serde_json::Value) -> Value {
     }));
     let outcomes = kernel.program_turn().dispatch("Runner", None, "RUN", Value::Null).unwrap();
     assert!(outcomes.iter().any(|(t, r)| t == "Runner" && r.executed), "control: RUN ran");
+    finish_background();
+    kernel.program_turn().dispatch("Runner", None, "RUN", Value::Null).unwrap();
     let frame = kernel.program_turn().snapshot_trait("Runner", None).entity;
     frame.get_path("xs").map(std::borrow::Cow::into_owned).expect("xs is set")
 }
@@ -46,9 +80,9 @@ fn the_json_of_a_packed_map_is_unchanged() {
 }
 
 #[test]
-fn a_trait_is_typed_once_on_first_use_not_at_load() {
-    use orbital_core_base::schema::TraitReference;
-    use orbital_core_eval::evaluator::literal_list::callback_verdict_is_pending;
+fn a_trait_is_handed_to_the_background_once_on_first_use_not_at_load() {
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    declare_background();
     let program = crate::support::schema(json!({
         "name": "LazyMapper",
         "typeContractVersion": 1, "orbitals": [{
@@ -62,13 +96,13 @@ fn a_trait_is_typed_once_on_first_use_not_at_load() {
                         ["set", "@entity.xs", ["array/map", ["array/range", 0, 4], ["fn", "x", ["*", "@x", 2.5]]]]] }] } }]
         }]
     }));
-    let TraitReference::Inline(trait_def) = &program.orbitals[0].traits[0] else { panic!("inline") };
-    let lists = orbital_core_eval::type_scope::callback_kinds::map_callback_lists(trait_def);
-    assert_eq!(lists.len(), 1);
     let kernel = TestKernel::server().register(program);
-    assert!(callback_verdict_is_pending(&lists[0]), "loading types nothing");
     kernel.program_turn().dispatch("LazyRunner", None, "RUN", Value::Null).unwrap();
-    assert!(!callback_verdict_is_pending(&lists[0]), "the first dispatch typed the trait");
+    kernel.program_turn().dispatch("LazyRunner", None, "RUN", Value::Null).unwrap();
+    finish_background();
+    kernel.program_turn().dispatch("LazyRunner", None, "RUN", Value::Null).unwrap();
+    let xs = kernel.program_turn().snapshot_trait("LazyRunner", None).entity.get_path("xs").map(std::borrow::Cow::into_owned).expect("xs");
+    assert!(xs.as_list().is_some_and(|l| l.as_f64().is_some()), "typed in the background, the map answers packed");
 }
 
 fn boxed_twin() -> Value {

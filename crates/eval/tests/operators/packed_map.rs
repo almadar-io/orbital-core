@@ -106,3 +106,48 @@ fn a_list_another_binding_holds_is_never_rewritten_in_place() {
     );
     assert_eq!(serde_json::to_value(run(&expr)).unwrap(), json!([0.0, 2.5, 5.0, 7.5, 0, 1, 2, 3]));
 }
+
+struct Recorder(std::sync::Mutex<Vec<Box<dyn FnOnce() + Send>>>);
+
+impl orbital_core_eval::evaluator::islands::TraitCompiler for Recorder {
+    fn first_run(&self, _: &std::sync::Arc<orbital_core_base::schema::OrbitalSchema>, _: usize, _: usize) {}
+
+    fn compiled_of(&self, _: &orbital_core_base::schema::OrbitalSchema, _: usize, _: usize) -> Vec<orbital_core_base::ir::step::island::IslandSpec> {
+        Vec::new()
+    }
+
+    fn background(&self, job: Box<dyn FnOnce() + Send>) {
+        self.0.lock().unwrap().push(job);
+    }
+}
+
+#[test]
+fn a_pending_callback_answers_boxed_at_once_and_is_typed_in_the_background_once() {
+    use orbital_core_eval::evaluator::literal_list::{mark_pending_callbacks, PendingTraitTypes};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let recorder = Arc::new(Recorder(std::sync::Mutex::new(Vec::new())));
+    orbital_core_eval::evaluator::islands::install_compiler(recorder.clone());
+    let expr = parse(json!(["fn", "x", ["*", "@x", 2.5]]));
+    let SExpression::Array(items) = &expr else { panic!("a call") };
+    let SExpression::Array(callback) = &items[2] else { panic!("a fn list") };
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (counter, typed) = (runs.clone(), callback.clone());
+    mark_pending_callbacks([callback.clone()], PendingTraitTypes::new(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+        vec![(typed, ListKind::Number)]
+    }));
+    for _ in 0..3 {
+        let got = run(&expr);
+        assert!(got.as_list().unwrap().as_boxed().is_some());
+        assert_eq!(serde_json::to_value(&got).unwrap(), json!([0.0, 2.5, 5.0, 7.5]));
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 0, "the typer did not run inline");
+    let jobs: Vec<_> = recorder.0.lock().unwrap().drain(..).collect();
+    assert_eq!(jobs.len(), 1, "one job however many maps read the list");
+    for job in jobs {
+        job();
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert!(run(&expr).as_list().unwrap().as_f64().is_some(), "typed, the next map answers packed");
+}

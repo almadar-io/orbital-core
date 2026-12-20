@@ -312,6 +312,9 @@ pub trait TraitCompiler: Send + Sync {
 
     /// The islands of the trait compiled so far: none while it is not compiled; never compiles, never waits.
     fn compiled_of(&self, schema: &OrbitalSchema, orbital: usize, trait_index: usize) -> Vec<IslandSpec>;
+
+    /// Runs `job` off the thread that runs the program, so optimization work never delays an answer.
+    fn background(&self, job: Box<dyn FnOnce() + Send>);
 }
 
 static COMPILER: Mutex<Option<Arc<dyn TraitCompiler>>> = Mutex::new(None);
@@ -337,6 +340,18 @@ pub fn trait_first_run(schema: &Arc<OrbitalSchema>, orbital: usize, trait_index:
     let compiler = COMPILER.lock().clone();
     if let Some(compiler) = compiler {
         compiler.first_run(schema, orbital, trait_index);
+    }
+}
+
+/// Hands `job` to the installed compiler's background worker; answers whether one took it.
+pub fn run_in_background(job: Box<dyn FnOnce() + Send>) -> bool {
+    let compiler = COMPILER.lock().clone();
+    match compiler {
+        Some(compiler) => {
+            compiler.background(job);
+            true
+        }
+        None => false,
     }
 }
 

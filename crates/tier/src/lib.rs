@@ -194,10 +194,9 @@ pub fn publish_program(schema: &OrbitalSchema) -> Result<usize, String> {
     publish_new(&orbital_core_codegen::policy::islands_of(schema))
 }
 
-struct Job {
-    schema: Arc<OrbitalSchema>,
-    orbital: usize,
-    trait_index: usize,
+enum Job {
+    Compile { schema: Arc<OrbitalSchema>, orbital: usize, trait_index: usize },
+    Run(Box<dyn FnOnce() + Send>),
 }
 
 struct Shared {
@@ -230,9 +229,18 @@ impl BackgroundCompiler {
         let worker = shared.clone();
         std::thread::spawn(move || {
             for job in queue {
-                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.run(&job)));
-                if ran.is_err() {
-                    tracing::error!(target: "orbital_core_tier", program = %job.schema.name, "islands of a trait not compiled: the compiler panicked");
+                match job {
+                    Job::Compile { schema, orbital, trait_index } => {
+                        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.run(&schema, orbital, trait_index)));
+                        if ran.is_err() {
+                            tracing::error!(target: "orbital_core_tier", program = %schema.name, "islands of a trait not compiled: the compiler panicked");
+                        }
+                    }
+                    Job::Run(run) => {
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
+                            tracing::error!(target: "orbital_core_tier", "a background job panicked");
+                        }
+                    }
                 }
                 let mut open = worker.open.lock().unwrap_or_else(|e| e.into_inner());
                 *open -= 1;
@@ -256,6 +264,14 @@ impl BackgroundCompiler {
     }
 }
 
+impl BackgroundCompiler {
+    fn send(&self, job: Job) {
+        if self.jobs.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_err() {
+            *self.shared.open.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        }
+    }
+}
+
 impl TraitCompiler for BackgroundCompiler {
     fn compiled_of(&self, schema: &OrbitalSchema, orbital: usize, trait_index: usize) -> Vec<IslandSpec> {
         let Ok(key) = self.shared.key_in(schema, orbital, trait_index) else { return Vec::new() };
@@ -265,10 +281,12 @@ impl TraitCompiler for BackgroundCompiler {
 
     fn first_run(&self, schema: &Arc<OrbitalSchema>, orbital: usize, trait_index: usize) {
         *self.shared.open.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-        let job = Job { schema: schema.clone(), orbital, trait_index };
-        if self.jobs.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_err() {
-            *self.shared.open.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
-        }
+        self.send(Job::Compile { schema: schema.clone(), orbital, trait_index });
+    }
+
+    fn background(&self, job: Box<dyn FnOnce() + Send>) {
+        *self.shared.open.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.send(Job::Run(job));
     }
 }
 
@@ -285,10 +303,6 @@ fn operator_table_identity() -> Option<&'static str> {
 impl Shared {
     /// What the islands of the trait follow from: the trait, what its typing reads of the program (entities, named
     /// types, expectations), the codegen version and the operator table.
-    fn key_of(&self, job: &Job) -> Result<String, String> {
-        self.key_in(&job.schema, job.orbital, job.trait_index)
-    }
-
     fn key_in(&self, schema: &OrbitalSchema, orbital: usize, trait_index: usize) -> Result<String, String> {
         let orbital = schema.orbitals.get(orbital).ok_or("no such orbital")?;
         let held = orbital.traits.get(trait_index).ok_or("no such trait")?;
@@ -303,11 +317,11 @@ impl Shared {
         Ok(orbital_core_base::codec::hex(&orbital_core_base::codec::sha256(&bytes)))
     }
 
-    fn run(&self, job: &Job) {
-        let key = match self.key_of(job) {
+    fn run(&self, schema: &Arc<OrbitalSchema>, orbital: usize, trait_index: usize) {
+        let key = match self.key_in(schema, orbital, trait_index) {
             Ok(key) => key,
             Err(error) => {
-                tracing::warn!(target: "orbital_core_tier", program = %job.schema.name, %error, "islands of a trait not compiled");
+                tracing::warn!(target: "orbital_core_tier", program = %schema.name, %error, "islands of a trait not compiled");
                 return;
             }
         };
@@ -323,8 +337,8 @@ impl Shared {
             Some(specs) => specs,
             None => {
                 self.typings.fetch_add(1, Ordering::Relaxed);
-                let units = orbital_core_eval::type_scope::expr_types::step_units_of_trait(&job.schema, job.orbital, job.trait_index);
-                let specs = orbital_core_codegen::policy::islands_of_units(&job.schema, &units);
+                let units = orbital_core_eval::type_scope::expr_types::step_units_of_trait(schema, orbital, trait_index);
+                let specs = orbital_core_codegen::policy::islands_of_units(schema, &units);
                 if let Some(path) = &path {
                     if let Err(error) = store(path, &specs) {
                         tracing::warn!(target: "orbital_core_tier", %error, "islands not cached");
@@ -338,8 +352,8 @@ impl Shared {
             return;
         }
         match publish_new(&specs) {
-            Ok(count) => tracing::debug!(target: "orbital_core_tier", program = %job.schema.name, islands = count, "published islands"),
-            Err(error) => tracing::error!(target: "orbital_core_tier", program = %job.schema.name, %error, "islands not published"),
+            Ok(count) => tracing::debug!(target: "orbital_core_tier", program = %schema.name, islands = count, "published islands"),
+            Err(error) => tracing::error!(target: "orbital_core_tier", program = %schema.name, %error, "islands not published"),
         }
     }
 }

@@ -10,7 +10,8 @@ use orbital_core_base::value::{value_map_with_capacity, ByAllocation, Shared, Va
 use orbital_core_base::effect_types::Effect;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 /// The element kind a callback list's results are declared to take, so a map over it may be built packed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,16 +27,26 @@ enum Verdict {
     Pending(Arc<PendingTraitTypes>),
 }
 
-/// One trait body's callback typing, run once when a callback of it is first read; a trait shared by several holders is
-/// typed once, not once per holder at load.
+/// One trait body's callback typing, handed once to the host's background worker; a trait shared by several holders is
+/// typed once, not once per holder at load. Without a worker the typing never runs and the maps stay boxed.
 pub struct PendingTraitTypes {
-    once: OnceLock<()>,
+    submitted: AtomicBool,
     typer: Mutex<Option<Box<dyn FnOnce() -> Vec<(Shared<Vec<SExpression>>, ListKind)> + Send + Sync>>>,
 }
 
 impl PendingTraitTypes {
     pub fn new(typer: impl FnOnce() -> Vec<(Shared<Vec<SExpression>>, ListKind)> + Send + Sync + 'static) -> Arc<Self> {
-        Arc::new(Self { once: OnceLock::new(), typer: Mutex::new(Some(Box::new(typer))) })
+        Arc::new(Self { submitted: AtomicBool::new(false), typer: Mutex::new(Some(Box::new(typer))) })
+    }
+
+    fn submit(&self) {
+        if !super::islands::compiler_installed() || self.submitted.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let typer = self.typer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+        if let Some(typer) = typer {
+            super::islands::run_in_background(Box::new(move || declare_callback_kinds(typer())));
+        }
     }
 }
 
@@ -59,32 +70,19 @@ pub fn mark_pending_callbacks(lists: impl IntoIterator<Item = Shared<Vec<SExpres
     }
 }
 
-/// Whether the callback list `items` still waits for its trait to be typed.
-pub fn callback_verdict_is_pending(items: &Shared<Vec<SExpression>>) -> bool {
-    matches!(DECLARED_KINDS.read().unwrap_or_else(|poisoned| poisoned.into_inner()).get(items), Some(Verdict::Pending(p)) if p.once.get().is_none())
-}
-
 fn stored(items: &Shared<Vec<SExpression>>) -> Option<Verdict> {
     DECLARED_KINDS.read().unwrap_or_else(|poisoned| poisoned.into_inner()).get(items).cloned()
 }
 
 /// The declared result kind of the callback list `items`; read straight from the store, since a plan for a callback
-/// list the walker never plans would cost an allocation per list for the same one lookup. The first read of a list
-/// whose trait is not yet typed types the trait.
+/// list the walker never plans would cost an allocation per list for the same one lookup. A list whose trait is not yet
+/// typed answers none (boxed) and hands the typing to the background worker once; the read never waits for it.
 pub(crate) fn callback_kind(items: &Shared<Vec<SExpression>>) -> Option<ListKind> {
     match stored(items)? {
         Verdict::Known(kind) => Some(kind),
         Verdict::Pending(pending) => {
-            pending.once.get_or_init(|| {
-                let typer = pending.typer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
-                if let Some(typer) = typer {
-                    declare_callback_kinds(typer());
-                }
-            });
-            match stored(items) {
-                Some(Verdict::Known(kind)) => Some(kind),
-                _ => None,
-            }
+            pending.submit();
+            None
         }
     }
 }
@@ -356,23 +354,21 @@ mod tests {
     }
 
     #[test]
-    fn a_pending_trait_is_typed_once_across_lists_and_lookups() {
+    fn a_pending_trait_is_never_typed_without_a_background_worker() {
         let (a, b) = (literal(11), literal(12));
         let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = runs.clone();
         let typed = a.clone();
         let pending = PendingTraitTypes::new(move || {
-            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            counter.fetch_add(1, Ordering::SeqCst);
             vec![(typed, ListKind::Number)]
         });
         mark_pending_callbacks([a.clone(), b.clone()], pending);
-        assert!(callback_verdict_is_pending(&a) && callback_verdict_is_pending(&b));
-        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert_eq!(callback_kind(&a), Some(ListKind::Number));
-        assert_eq!(callback_kind(&b), None);
-        assert_eq!(callback_kind(&a), Some(ListKind::Number));
-        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert!(!callback_verdict_is_pending(&b));
+        for _ in 0..3 {
+            assert_eq!(callback_kind(&a), None);
+            assert_eq!(callback_kind(&b), None);
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
     }
 
     // G-CROSS-1219: lists built per request and dropped after it are kept only up to the memo's slack past the live ones.
