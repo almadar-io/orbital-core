@@ -140,7 +140,7 @@ fn a_reseed_mounts_again_the_seeds_the_kernel_mounted_on_the_refused_orbital() {
     assert_eq!(legs[0]["orbital"], "Shop");
     assert_eq!(legs[0]["foldOnlyOnSuccess"], false);
     let mounted: Vec<&str> = legs[0]["leg"]["mount"].as_array().unwrap().iter().filter_map(|s| s["trait"].as_str()).collect();
-    assert_eq!(mounted, ["Loader", "Badge"]);
+    assert_eq!(mounted, ["Loader"], "Badge is the browser's own: its host never mounted it (EXEC-DIST-10)");
     assert_eq!((legs[0]["leg"]["route"].as_str(), legs[0]["leg"]["crumb"].as_str(), legs[0]["leg"]["locale"].as_str()), (Some("/shop"), Some("c-1"), Some("ar")));
     assert_eq!(legs[0]["leg"]["payload"], json!({ "name": "project-friday" }));
 }
@@ -1570,6 +1570,24 @@ fn a_stateful_reseed_leg_carries_only_the_fields_the_browser_holds() {
     assert_eq!(carried["Thread"]["activeChannel"], json!("random"));
     assert!(carried["Thread"].get("scratch").is_none(), "{carried}");
     assert!(leg.traits.as_ref().is_some_and(|t| t.iter().any(|f| f.r#trait == "Thread")));
+}
+
+/// EXEC-DIST-9, EXEC-DIST-10: the host holds no copy of a `[client]` trait, so a reconnect names and carries only what the
+/// host runs. A client part may hold a whole program in its row (169 MB as JSON on the review page): its host refused
+/// every reconnect with 413 and the page never came back.
+#[test]
+fn a_reconnect_mounts_and_carries_nothing_of_a_browser_run_trait() {
+    let k = EmbeddedKernel::new(focus_schema(json!([["set", "@entity.focus", "@payload.person"]])), "c1").unwrap();
+    k.dispatch_mount(&[seed("Display"), seed("Data")], None, from_json_value(&json!({ "person": "Ana" })).unwrap()).unwrap();
+    for stateful in [true, false] {
+        let leg = k.reseed_leg_for(&[seed("Display"), seed("Data")], None, stateful);
+        let mounted: Vec<&str> = leg.mount.iter().flatten().map(|s| s.r#trait.as_str()).collect();
+        assert_eq!(mounted, ["Data"], "stateful={stateful}");
+        assert!(leg.traits.iter().flatten().all(|t| t.r#trait == "Data"), "stateful={stateful}: {:?}", leg.traits);
+        assert_eq!(carried_focus(&leg.entity_by_trait), None, "stateful={stateful}");
+    }
+    let only = k.reseed_leg_for(&[seed("Display")], None, true);
+    assert!(only.mount.as_ref().is_some_and(Vec::is_empty), "edge: it still opens the session, running nothing: {:?}", only.mount);
 }
 
 fn reconnect_leg_for(k: &EmbeddedKernel, topology: orbital_core_runtime::client::bridge::HostTopology) -> serde_json::Value {

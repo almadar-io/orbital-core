@@ -844,12 +844,18 @@ impl EmbeddedKernel {
 
     /// [`Self::reseed_leg`] for a host of one topology: a host that holds the circuit state folds only the fields the
     /// browser holds of a carried row (EXEC-DIST-11, G-CROSS-412), so its leg carries no more; a host that carries the
-    /// state takes every field.
+    /// state takes every field. A seed the browser runs itself is neither named nor carried, as in any mount: the host has no
+    /// copy of it to rebuild (EXEC-DIST-10).
     pub fn reseed_leg_for(&self, seeds: &[MountSeed], entity_id: Option<&str>, stateful: bool) -> EventRequest {
         let turn = self.kernel.program_turn();
         let mut traits: Vec<crate::effects::response::TraitFrom> = Vec::new();
         let mut rows = ValueMap::default();
-        for seed in seeds {
+        let hosted: Vec<MountSeed> = seeds
+            .iter()
+            .filter(|seed| self.kernel.trait_dispatch_mode(&seed.r#trait) != Some(DispatchMode::HybridClientOnly))
+            .cloned()
+            .collect();
+        for seed in &hosted {
             let held = turn.snapshot_trait(&seed.r#trait, entity_id);
             if !held.state.is_empty() {
                 traits.push(crate::effects::response::TraitFrom { r#trait: seed.r#trait.clone(), from: held.state, event: None });
@@ -862,10 +868,10 @@ impl EmbeddedKernel {
             rows = self.narrowed_rows(rows);
         }
         EventRequest {
-            event: seeds.first().map(|seed| seed.event.as_str().to_string()).unwrap_or_default(),
+            event: hosted.first().map(|seed| seed.event.as_str().to_string()).unwrap_or_default(),
             entity_id: entity_id.map(str::to_string),
             client_id: Some(self.client_id.clone()),
-            mount: Some(seeds.to_vec()),
+            mount: Some(hosted),
             traits: (!traits.is_empty()).then_some(traits),
             entity_by_trait: (!rows.is_empty()).then_some(rows),
             frames_protocol: crate::kernel::FRAMES_PROTOCOL_LOG,

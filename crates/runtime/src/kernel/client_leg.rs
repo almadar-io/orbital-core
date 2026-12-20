@@ -287,11 +287,12 @@ impl RuntimeKernel {
             return Some(true);
         };
         let defs = self.program().trait_definitions.clone();
-        let client_run = |name: &str| {
-            defs.get(name)
-                .is_some_and(|d| self.dispatch_mode_of(d) != DispatchMode::PersistedAwaited)
+        let browser_run = |name: &str| {
+            !self.program_wide(name)
+                && defs
+                    .get(name)
+                    .is_some_and(|d| self.dispatch_mode_of(d) != DispatchMode::PersistedAwaited)
         };
-        let browser_listener = |name: &str| client_run(name) && !self.program_wide(name);
         let external = defs
             .get(emitter)
             .and_then(|d| d.emits.as_ref())
@@ -305,9 +306,9 @@ impl RuntimeKernel {
                 })
             });
         let listeners = self.program().listeners.matching(&emitted.event, source);
-        let heard = client_run(emitter)
+        let heard = browser_run(emitter)
             || (external && listeners.is_empty())
-            || listeners.iter().any(|l| browser_listener(&l.trait_name));
+            || listeners.iter().any(|l| browser_run(&l.trait_name));
         heard.then_some(true)
     }
 

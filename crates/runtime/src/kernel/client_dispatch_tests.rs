@@ -1974,6 +1974,24 @@ fn program_wide_emits_are_the_boot_trait_emits_a_browser_listens_to() {
     assert_eq!(events, ["PING"], "NOISE is external and a boot-only Relay listens, but no browser runs Relay");
 }
 
+/// EXEC-DIST-8, EXEC-DIST-9: a trait a `boot` page mounts steps in the program whatever mode it declares, so what it says
+/// to another such trait stays with the host: a browser handed it steps its own copy of that work and posts the outcome.
+#[test]
+fn a_program_wide_client_traits_emit_to_program_wide_work_stays_with_the_host() {
+    let run = |dispatch: Option<&str>| {
+        let mut schema = serde_json::to_value(program_wide_schema()).unwrap();
+        let worker = schema["orbitals"].as_array_mut().unwrap().iter_mut().flat_map(|o| o["traits"].as_array_mut().unwrap()).find(|t| t["name"] == "Worker").unwrap();
+        if let Some(dispatch) = dispatch {
+            worker["dispatch"] = serde_json::json!(dispatch);
+        }
+        let kernel = server_kernel_with(serde_json::from_value(schema).unwrap());
+        let view = kernel.client_view_for(worker_response(&kernel), "tab-a");
+        view.emitted_events.into_iter().map(|e| e.event).collect::<Vec<_>>()
+    };
+    assert_eq!(run(None), ["PING"], "control: the browser hears the one its own trait listens to");
+    assert_eq!(run(Some("client")), ["PING"], "NOISE has only a boot-only listener");
+}
+
 #[test]
 fn control_a_route_trait_s_emits_are_not_program_wide() {
     let kernel = server_kernel_with(program_wide_schema());
