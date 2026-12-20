@@ -474,16 +474,17 @@ fn clock_submit_needs_what_its_literal_commands_name() {
     let list = json!([[
         { "arm": { "key": "a", "at": 1, "trait": "T", "event": "E" } },
         { "arm": { "key": "b", "at": 2, "trait": "T", "event": "E" } },
-        { "cancel": { "key": "a" } }
+        { "cancel": { "key": "a" } },
+        { "take": { "now": 3 } }
     ]]);
     assert_eq!(
         call(OsOp::ClockSubmit, list),
-        Ok(vec![OsRequirement::Clock { kind: ClockKind::Arm }, OsRequirement::Clock { kind: ClockKind::Cancel }])
+        Ok(vec![OsRequirement::Clock { kind: ClockKind::Arm }, OsRequirement::Clock { kind: ClockKind::Cancel }, OsRequirement::Clock { kind: ClockKind::Take }])
     );
     assert_eq!(call(OsOp::ClockSubmit, json!([[{ "frobnicate": {} }]])), Ok(Vec::new()), "control: an unknown key needs nothing");
     assert_eq!(
         os_possible_uses(OsOp::ClockSubmit, &exprs(json!(["@entity.commands"]))).len(),
-        2,
+        3,
         "a computed list may use every command"
     );
     assert!(os_possible_uses(OsOp::ClockSubmit, &exprs(json!([[{ "cancel": { "key": "a" } }]]))).is_empty(), "control: a literal list");

@@ -4,7 +4,8 @@
 
 use super::proc_submit::ProcFailure;
 use super::*;
-use orbital_core_base::operator_options::{ClockSubmitArm, ClockSubmitCancel};
+use crate::kernel::deadlines::DueTick;
+use orbital_core_base::operator_options::{ClockSubmitArm, ClockSubmitCancel, ClockSubmitTake};
 use orbital_core_base::os_grants::ClockKind;
 
 fn record<const N: usize>(fields: [(&str, Value); N]) -> Value {
@@ -16,6 +17,7 @@ fn record<const N: usize>(fields: [(&str, Value); N]) -> Value {
 pub(crate) enum ClockCommand {
     Arm { key: String, at: f64, trait_name: String, event: String },
     Cancel { key: String },
+    Take { now: f64, session: Option<String> },
 }
 
 impl ClockCommand {
@@ -24,6 +26,7 @@ impl ClockCommand {
         match self {
             ClockCommand::Arm { .. } => ClockKind::Arm,
             ClockCommand::Cancel { .. } => ClockKind::Cancel,
+            ClockCommand::Take { .. } => ClockKind::Take,
         }
     }
 
@@ -48,9 +51,20 @@ impl ClockCommand {
                 let read = ClockSubmitCancel::read(body).map_err(refused)?;
                 (ClockCommand::Cancel { key: read.key }, read.guest)
             }
-            other => return Err(format!("`{other}` is not a command; arm and cancel are")),
+            "take" => {
+                let read = ClockSubmitTake::read(body).map_err(refused)?;
+                if !read.now.is_finite() || read.now < 0.0 || read.now.fract() != 0.0 || read.now > 9_007_199_254_740_991.0 {
+                    return Err("take: `now` is the epoch millisecond to take the due ticks at, a whole number".to_string());
+                }
+                (ClockCommand::Take { now: read.now, session: read.session }, read.guest)
+            }
+            other => return Err(format!("`{other}` is not a command; arm, cancel and take are")),
         })
     }
+}
+
+fn tick_answer(trait_name: String, tick: String, rows: Vec<String>, session: Option<&str>) -> Value {
+    super::super::guests::ran_row(trait_name, tick, rows.into_iter().map(Value::string).collect(), session)
 }
 
 impl RuntimeKernel {
@@ -71,6 +85,30 @@ impl RuntimeKernel {
                 } else {
                     Err(ProcFailure::new("not-found", format!("cancel: no deadline armed under {key}")))
                 }
+            }
+            ClockCommand::Take { now, session } => {
+                let due = self.take_due_ticks(*now as u64, *now as i64, session.as_deref()).map_err(|message| ProcFailure::new("invalid", format!("take: {message}")))?;
+                let ticks = due
+                    .into_iter()
+                    .flat_map(|tick| match tick {
+                        DueTick::Interval { trait_name, tick, rows } => vec![tick_answer(trait_name, tick, rows, session.as_deref())],
+                        DueTick::Armed { trait_name, tick, events } => events
+                            .into_iter()
+                            .map(|(armed, event)| {
+                                let mut answer = tick_answer(trait_name.clone(), tick.clone(), Vec::new(), armed.as_deref());
+                                if let Value::Object(fields) = &mut answer {
+                                    fields.insert("event".into(), Value::string(event));
+                                }
+                                answer
+                            })
+                            .collect(),
+                        DueTick::Rows { trait_name, tick, session, rows } => {
+                            let rows = rows.into_iter().map(|(_, row)| if row == RUNTIME_SINGLETON { String::new() } else { row }).collect();
+                            vec![tick_answer(trait_name, tick, rows, session.as_deref())]
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                Ok(record([("ticks", Value::array(ticks))]))
             }
         }
     }

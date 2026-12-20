@@ -42,6 +42,20 @@ pub(crate) struct Deadlines {
 
 /// What a guest's host takes the due `(trait, tick)` pairs with, in place of the kernel sending each to its own mailbox.
 type DueTicks = Vec<(orbital_core_base::value::Shared<String>, orbital_core_base::value::Shared<String>)>;
+/// A tick a pass is due to run, named before any of the pass runs.
+pub(crate) struct DueName {
+    interval: bool,
+    trait_name: orbital_core_base::value::Shared<String>,
+    tick: orbital_core_base::value::Shared<String>,
+}
+
+/// One tick a pass runs, as [`RuntimeKernel::take_due_tick`] took it.
+pub(crate) enum DueTick {
+    Interval { trait_name: String, tick: String, rows: Vec<String> },
+    Armed { trait_name: String, tick: String, events: Vec<(Option<Arc<str>>, String)> },
+    Rows { trait_name: String, tick: String, session: Option<Arc<str>>, rows: Vec<(String, String)> },
+}
+
 type DueHook = Arc<dyn Fn(DueTicks) + Send + Sync>;
 
 /// The program's clock as the kernel keeps it on a host's scheduler threads ([`RuntimeKernel::keep_clock`]): the kernel
@@ -329,9 +343,9 @@ impl RuntimeKernel {
 
     /// Take the armed events of `tick` whose instant has come off the table as it fires, each with the session that holds
     /// it: an event fires once, and its key is free to arm again at the same instant.
-    pub(super) fn take_due_events(&self, trait_name: &str, tick: &str) -> Vec<(Option<Arc<str>>, String)> {
+    pub(super) fn take_due_events(&self, trait_name: &str, tick: &str, now: f64) -> Vec<(Option<Arc<str>>, String)> {
         let mut events = Vec::new();
-        for (session, state_entity, entity_id) in self.take_due_rows(trait_name, tick) {
+        for (session, state_entity, entity_id) in self.take_due_rows(trait_name, tick, now) {
             if let Some(table) = table_key(session.as_deref()) {
                 self.records.rearm_deadline(&table, trait_name, tick, (state_entity, entity_id.clone()), None);
             }
@@ -390,10 +404,10 @@ impl RuntimeKernel {
     /// Take the rows of `tick` whose instant has come off the table as the tick is dispatched: each fires once at its
     /// instant, and a step re-arms it only for another instant.
     /// Answers the rows taken, each with the session that owns it, in row order.
-    pub(super) fn take_due_rows(&self, trait_name: &str, tick_name: &str) -> Vec<ArmedRow> {
+    pub(super) fn take_due_rows(&self, trait_name: &str, tick_name: &str, now: f64) -> Vec<ArmedRow> {
         let mut taken: Vec<ArmedRow> = self
             .records
-            .take_due_deadlines(trait_name, tick_name, self.clock_now())
+            .take_due_deadlines(trait_name, tick_name, now)
             .into_iter()
             .map(|(session, (state_entity, entity_id))| (session.viewer_arc().cloned(), state_entity, entity_id))
             .collect();
@@ -405,6 +419,50 @@ impl RuntimeKernel {
     /// runs an interval tick that is due, and the tick steps only its due rows.
     pub fn due_deadline_ticks(&self) -> DueTicks {
         self.records.due_deadline_ticks(self.clock_now()).into_iter().collect()
+    }
+
+    /// The one decision of which ticks are due at monotonic `now_ms` and, for deadline rows, at epoch `deadline_now`: the
+    /// interval and cron ticks (their phase advanced), then each deadline tick with a due row. Each is taken with
+    /// [`Self::take_due_tick`] as it runs; `viewer` names the session an interval pass runs in, an ended one stepping nothing.
+    pub(super) fn due_tick_names(&self, now_ms: u64, deadline_now: f64, calendar_ms: i64, viewer: Option<&str>) -> Vec<DueName> {
+        let ended = viewer.is_some_and(|name| self.session_ended(name));
+        let interval = self.declared_ticks_due(now_ms, || crate::tick_clock::Calendar::at(calendar_ms));
+        let interval = interval.into_iter().filter(|_| !ended).map(|(trait_name, tick)| DueName { interval: true, trait_name, tick });
+        let deadlines = self.records.due_deadline_ticks(deadline_now).into_iter().map(|(trait_name, tick)| DueName { interval: false, trait_name, tick });
+        interval.chain(deadlines).filter(|due| self.tick_runs(&due.trait_name, &due.tick)).collect()
+    }
+
+    /// Take one tick [`Self::due_tick_names`] named, at the moment it runs: an interval tick's rows as its run lists them, an
+    /// armed tick's events and a deadline tick's due rows off the table, by the session that armed them (EXEC-TICK-9).
+    pub(super) fn take_due_tick(&self, due: &DueName, deadline_now: f64) -> Result<Vec<DueTick>, String> {
+        let (trait_name, tick) = (due.trait_name.to_string(), due.tick.to_string());
+        if due.interval {
+            let listed = self.entity_source.list(&self.tick_entity_type(&trait_name)).map_err(|error| format!("listing the rows tick {tick} of {trait_name} covers: {error}"))?;
+            let rows = self.tick_rows(&trait_name, super::RUNTIME_SINGLETON, &listed).into_iter().map(|row| row.entity_id.unwrap_or_default()).collect();
+            return Ok(vec![DueTick::Interval { trait_name, tick, rows }]);
+        }
+        if self.is_armed_tick(&tick) {
+            let events = self.take_due_events(&trait_name, &tick, deadline_now);
+            return Ok(vec![DueTick::Armed { trait_name, tick, events }]);
+        }
+        let mut by_session: Vec<(Option<Arc<str>>, Vec<(String, String)>)> = Vec::new();
+        for (armed, state_entity, row) in self.take_due_rows(&trait_name, &tick, deadline_now) {
+            match by_session.iter_mut().find(|(held, _)| *held == armed) {
+                Some((_, rows)) => rows.push((state_entity, row)),
+                None => by_session.push((armed, vec![(state_entity, row)])),
+            }
+        }
+        Ok(by_session.into_iter().map(|(session, rows)| DueTick::Rows { trait_name: trait_name.clone(), tick: tick.clone(), session, rows }).collect())
+    }
+
+    /// Every tick due at `now_ms`, each taken: the `clock/submit take` answer, decided as a native pass decides it.
+    pub(crate) fn take_due_ticks(&self, now_ms: u64, calendar_ms: i64, viewer: Option<&str>) -> Result<Vec<DueTick>, String> {
+        let deadline_now = now_ms as f64;
+        let mut due = Vec::new();
+        for name in self.due_tick_names(now_ms, deadline_now, calendar_ms, viewer) {
+            due.extend(self.take_due_tick(&name, deadline_now)?);
+        }
+        Ok(due)
     }
 
     /// The earliest instant an armed row of a tick this kernel runs is due, epoch milliseconds: how long a host's clock

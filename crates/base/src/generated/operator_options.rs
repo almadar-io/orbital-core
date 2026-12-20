@@ -358,6 +358,49 @@ impl ClockSubmitCancel {
     }
 }
 
+/// The `take` command of `clock/submit`'s list (operand 1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClockSubmitTake {
+    pub now: f64,
+    pub guest: Option<String>,
+    pub session: Option<String>,
+}
+
+impl ClockSubmitTake {
+    pub const OPERATOR: &'static str = "clock/submit";
+    pub const FIELDS: &'static [&'static str] = &["now", "guest", "session"];
+
+    pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
+        let empty = ValueMap::default();
+        let fields = match value {
+            None | Some(Value::Null) => &empty,
+            Some(value) => value.as_object().ok_or(OptionError::NotRecord { operator: Self::OPERATOR, param: "take" })?,
+        };
+        if let Some(key) = fields.keys().find(|key| !Self::FIELDS.contains(&key.as_str())) {
+            return Err(OptionError::Unknown { operator: Self::OPERATOR, field: key.as_str().to_string() });
+        }
+        let now = match fields.get("now") {
+            None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "now", expected: "a number" }),
+            Some(v) => v.as_number().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "now", expected: "a number" })?,
+        };
+        let guest = match fields.get("guest") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "guest", expected: "text" })?),
+        };
+        let session = match fields.get("session") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "session", expected: "text" })?),
+        };
+        Ok(Self { now, guest, session })
+    }
+
+    /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
+    pub fn field_names(&self) -> &'static [&'static str] {
+        let Self { now: _, guest: _, session: _ } = self;
+        Self::FIELDS
+    }
+}
+
 /// The `request` record of `kernel/guards` (operand 2).
 #[derive(Debug, Clone, PartialEq)]
 pub struct KernelGuardsRequest {

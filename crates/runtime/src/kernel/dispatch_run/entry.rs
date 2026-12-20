@@ -1110,7 +1110,7 @@ impl crate::kernel::Turn<'_> {
             return Err(DispatchError::Kernel(KernelError::TickNotFound { trait_name: trait_name.to_string(), tick: tick_name.to_string() }));
         };
         drop(defs);
-        let due = self.take_due_rows(trait_name, tick_name);
+        let due = self.take_due_rows(trait_name, tick_name, self.clock_now());
         // EXEC-TICK-9: a deadline tick over the trait's rows steps only the rows whose instant has come, never every row,
         // each in the session that armed it; a row a scheduler owns fires there (EXEC-CONC-10).
         if !(deadline && entity_id.is_none()) {
@@ -1173,9 +1173,19 @@ impl crate::kernel::Turn<'_> {
     /// The armed events (`clock/submit` `arm`) of `tick_name` that are due, each delivered as an ordinary dispatch of its
     /// event to `trait_name` in the session that armed it; they left the table as they were taken, so each fires once.
     fn start_armed_events(&self, trait_name: &str, tick_name: &str) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.run_armed_events(trait_name, self.take_due_events(trait_name, tick_name, self.clock_now()))
+    }
+
+    /// Deliver armed events already taken off the table ([`RuntimeKernel::take_due_ticks`]), each in the session that armed it.
+    pub(crate) fn start_taken_events(&self, trait_name: &str, events: Vec<(Option<Arc<str>>, String)>) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.admit_entry()?;
+        self.contain_dispatch(move || self.run_armed_events(trait_name, events))
+    }
+
+    fn run_armed_events(&self, trait_name: &str, events: Vec<(Option<Arc<str>>, String)>) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         self.ensure_trait_loaded(trait_name)?;
         let mut runs: Vec<DispatchRun> = Vec::new();
-        for (session, event) in self.take_due_events(trait_name, tick_name) {
+        for (session, event) in events {
             let _owner = match &session {
                 Some(session) => self.enter_session(session),
                 None => self.enter_program_session(),

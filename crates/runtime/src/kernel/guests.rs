@@ -815,7 +815,7 @@ fn ticked(
 }
 
 /// One `ran` row of a guest tick pass: the tick, the rows it ran over and the session it ran in, when one.
-fn ran_row(trait_name: String, tick: String, rows: Vec<Value>, session: Option<&str>) -> Value {
+pub(super) fn ran_row(trait_name: String, tick: String, rows: Vec<Value>, session: Option<&str>) -> Value {
     let mut row = ValueMap::from_iter([
         ("trait".to_string().into(), Value::string(trait_name)),
         ("tick".to_string().into(), Value::string(tick)),
@@ -3490,77 +3490,54 @@ impl crate::kernel::Turn<'_> {
         }
         let viewer: Option<Arc<str>> = session_option(args.first(), "program/tick")?.map(Arc::from);
         let now_ms = (*self.scratch().dispatch_now.read()).unwrap_or_else(|| self.clock_now()).max(0.0) as u64;
-        let interval = session.kernel.declared_ticks_due(now_ms, || crate::tick_clock::Calendar::at(self.clock_now() as i64));
-        // A pass named for an ended session steps nothing in it: its instances ended with it (EXEC-DIST-9).
-        let ended = viewer.as_deref().is_some_and(|name| session.kernel.session_ended(name));
-        let interval: Vec<_> = interval.into_iter().filter(|_| !ended).collect();
         let guest = &session.kernel;
-        let deadlines = guest.due_deadline_ticks();
+        let deadline_now = self.clock_now();
+        let names = guest.due_tick_names(now_ms, deadline_now, deadline_now as i64, viewer.as_deref());
         let mut ran = Vec::new();
         let mut outcomes: Vec<(String, ProcessEventResult)> = Vec::new();
         let mut stepped_in: Vec<Option<Arc<str>>> = Vec::new();
         let mut starts: Vec<usize> = Vec::new();
-        for (trait_name, tick) in interval {
-            if !guest.tick_runs(&trait_name, &tick) {
-                continue;
-            }
-            // The rows this firing covers, listed before it runs as its run lists them, so a `.lolo` kernel fans out over the same rows.
-            let listed = guest
-                .entity_source
-                .list(&guest.tick_entity_type(&trait_name))
-                .map_err(|error| failure(format!("program/tick: listing the rows tick {tick} of {trait_name} covers: {error}")))?;
-            let rows = guest
-                .tick_rows(&trait_name, super::RUNTIME_SINGLETON, &listed)
-                .into_iter()
-                .map(|row| Value::string(row.entity_id.unwrap_or_default()))
-                .collect::<Vec<_>>();
-            let (start_trait, start_tick) = (trait_name.clone(), tick.clone());
-            let start: super::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch_tick(&start_trait, None, &start_tick));
-            let event = orbital_core_base::bus_event::tick_event_key(&tick);
-            let done = ticked(post_guest_start(guest, &guest.host_turn(viewer.as_deref()), viewer.as_deref(), Some((trait_name.as_str(), event.as_str())), None, start, &no_host(guest), None), &trait_name, &tick)?;
-            starts.push(outcomes.len());
-            stepped_in.extend(std::iter::repeat_n(viewer.clone(), done.len()));
-            outcomes.extend(done);
-            ran.push(ran_row(trait_name.to_string(), tick.to_string(), rows, viewer.as_deref()));
-        }
-        // A deadline tick's due rows fire each in the session that armed it (EXEC-TICK-9), one run per session.
-        for (trait_name, tick) in deadlines {
-            if !guest.tick_runs(&trait_name, &tick) {
-                continue;
-            }
-            if guest.is_armed_tick(&tick) {
-                let (start_trait, start_tick) = (trait_name.clone(), tick.clone());
-                let start: super::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch_tick(&start_trait, None, &start_tick));
-                let event = orbital_core_base::bus_event::tick_event_key(&tick);
-                let done = ticked(post_guest_start(guest, &guest.host_turn(None), None, Some((trait_name.as_str(), event.as_str())), None, start, &no_host(guest), None), &trait_name, &tick)?;
-                starts.push(outcomes.len());
-                stepped_in.extend(std::iter::repeat_n(None, done.len()));
-                outcomes.extend(done);
-                ran.push(ran_row(trait_name.to_string(), tick.to_string(), Vec::new(), None));
-                continue;
-            }
-            let mut by_session: Vec<(Option<Arc<str>>, Vec<(String, String)>)> = Vec::new();
-            for (armed, state_entity, row) in guest.take_due_rows(&trait_name, &tick) {
-                match by_session.iter_mut().find(|(held, _)| *held == armed) {
-                    Some((_, rows)) => rows.push((state_entity, row)),
-                    None => by_session.push((armed, vec![(state_entity, row)])),
+        // Each due tick is taken as it runs, so an earlier tick's step can still change what a later one finds.
+        for name in names {
+            for tick_due in guest.take_due_tick(&name, deadline_now).map_err(|error| failure(format!("program/tick: {error}")))? {
+            match tick_due {
+                super::deadlines::DueTick::Interval { trait_name, tick, rows } => {
+                    let (start_trait, start_tick) = (trait_name.clone(), tick.clone());
+                    let start: super::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch_tick(&start_trait, None, &start_tick));
+                    let event = orbital_core_base::bus_event::tick_event_key(&tick);
+                    let done = ticked(post_guest_start(guest, &guest.host_turn(viewer.as_deref()), viewer.as_deref(), Some((trait_name.as_str(), event.as_str())), None, start, &no_host(guest), None), &trait_name, &tick)?;
+                    starts.push(outcomes.len());
+                    stepped_in.extend(std::iter::repeat_n(viewer.clone(), done.len()));
+                    outcomes.extend(done);
+                    ran.push(ran_row(trait_name, tick, rows.into_iter().map(Value::string).collect(), viewer.as_deref()));
+                }
+                super::deadlines::DueTick::Armed { trait_name, tick, events } => {
+                    let start_trait = trait_name.clone();
+                    let start: super::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_taken_events(&start_trait, events));
+                    let event = orbital_core_base::bus_event::tick_event_key(&tick);
+                    let done = ticked(post_guest_start(guest, &guest.host_turn(None), None, Some((trait_name.as_str(), event.as_str())), None, start, &no_host(guest), None), &trait_name, &tick)?;
+                    starts.push(outcomes.len());
+                    stepped_in.extend(std::iter::repeat_n(None, done.len()));
+                    outcomes.extend(done);
+                    ran.push(ran_row(trait_name, tick, Vec::new(), None));
+                }
+                super::deadlines::DueTick::Rows { trait_name, tick, session: armed, rows } => {
+                    let done = {
+                        let (start_trait, start_tick, start_rows) = (trait_name.clone(), tick.clone(), rows.clone());
+                        let start: super::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_tick_rows(&start_trait, &start_tick, &start_rows));
+                        let event = orbital_core_base::bus_event::tick_event_key(&tick);
+                        ticked(post_guest_start(guest, &guest.host_turn(armed.as_deref()), armed.as_deref(), Some((trait_name.as_str(), event.as_str())), None, start, &no_host(guest), None), &trait_name, &tick)?
+                    };
+                    starts.push(outcomes.len());
+                    stepped_in.extend(std::iter::repeat_n(armed.clone(), done.len()));
+                    outcomes.extend(done);
+                    let rows = rows
+                        .into_iter()
+                        .map(|(_, row)| Value::string(if row == super::RUNTIME_SINGLETON { String::new() } else { row }))
+                        .collect::<Vec<_>>();
+                    ran.push(ran_row(trait_name, tick, rows, armed.as_deref()));
                 }
             }
-            for (armed, rows) in by_session {
-                let done = {
-                    let (start_trait, start_tick, start_rows) = (trait_name.clone(), tick.clone(), rows.clone());
-                    let start: super::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_tick_rows(&start_trait, &start_tick, &start_rows));
-                    let event = orbital_core_base::bus_event::tick_event_key(&tick);
-                    ticked(post_guest_start(guest, &guest.host_turn(armed.as_deref()), armed.as_deref(), Some((trait_name.as_str(), event.as_str())), None, start, &no_host(guest), None), &trait_name, &tick)?
-                };
-                starts.push(outcomes.len());
-                stepped_in.extend(std::iter::repeat_n(armed.clone(), done.len()));
-                outcomes.extend(done);
-                let rows = rows
-                    .into_iter()
-                    .map(|(_, row)| Value::string(if row == super::RUNTIME_SINGLETON { String::new() } else { row }))
-                    .collect::<Vec<_>>();
-                ran.push(ran_row(trait_name.to_string(), tick.to_string(), rows, armed.as_deref()));
             }
         }
         let embedded = session.route.read().embedded.clone();

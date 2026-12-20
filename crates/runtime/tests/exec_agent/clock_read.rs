@@ -61,7 +61,7 @@ fn read_granted() -> Json {
 }
 
 fn all_granted() -> Json {
-    json!({ "clock": [{ "target": "introspect", "kinds": ["read"] }, { "target": "deadline", "kinds": ["arm", "cancel"] }] })
+    json!({ "clock": [{ "target": "introspect", "kinds": ["read"] }, { "target": "deadline", "kinds": ["arm", "cancel", "take"] }] })
 }
 
 fn held(kernel: &RuntimeKernel) -> Json {
@@ -199,6 +199,38 @@ fn control_clock_acts_without_the_deadline_grant_are_denied_and_reads_without_th
         let failure = format!("{:?}", outcomes.iter().find_map(|(_, hop)| hop.failure.clone()));
         assert!(failure.contains(&format!("{op}: denied")), "{failure}");
     }
+}
+
+fn take(kernel: &RuntimeKernel, now: u64) -> Vec<Json> {
+    let got = submit(kernel, json!([{ "take": { "now": now } }]));
+    assert_eq!(got["value"]["failed"], Json::Null, "{got}");
+    answers(&got)[0]["ticks"].as_array().unwrap_or_else(|| panic!("a take answered its ticks: {got}")).clone()
+}
+
+#[test]
+fn clock_take_answers_a_due_interval_tick_and_advances_its_phase() {
+    let (kernel, _) = clock_kernel(all_granted());
+    assert!(take(&kernel, START).is_empty(), "the first take only captures the clock");
+    let ticks = take(&kernel, START + 1000);
+    assert_eq!(ticks.len(), 1, "{ticks:?}");
+    assert_eq!((ticks[0]["trait"].clone(), ticks[0]["tick"].clone(), ticks[0]["rows"].clone()), (json!("Beat"), json!("pulse"), json!([""])));
+    assert!(take(&kernel, START + 1000).is_empty(), "the phase advanced: nothing is due again at the same instant");
+}
+
+#[test]
+fn clock_take_answers_due_deadline_rows_once() {
+    let (kernel, _) = clock_kernel(all_granted());
+    submit(&kernel, json!([arm("nudge", START + 100)]));
+    let ticks = take(&kernel, START + 100);
+    assert!(ticks.iter().any(|tick| tick["trait"] == "Sink" && tick["tick"].as_str().is_some_and(|t| t.starts_with("$armed:")) && tick["event"] == "WORK"), "{ticks:?}");
+    assert!(take(&kernel, START + 100).is_empty(), "the row left the table");
+}
+
+#[test]
+fn control_clock_take_before_the_instant_answers_nothing() {
+    let (kernel, _) = clock_kernel(all_granted());
+    submit(&kernel, json!([arm("nudge", START + 100)]));
+    assert!(take(&kernel, START + 99).is_empty());
 }
 
 #[test]

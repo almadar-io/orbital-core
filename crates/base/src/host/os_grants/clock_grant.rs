@@ -3,7 +3,7 @@
 
 use super::*;
 
-/// What a clock call does: `read` the armed table and next wake; `arm` a deadline that delivers an event, `cancel` one.
+/// What a clock call does: `read` the armed table and next wake; `arm` a deadline that delivers an event, `cancel` one, `take` the ticks due.
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -11,15 +11,17 @@ pub enum ClockKind {
     Read,
     Arm,
     Cancel,
+    Take,
 }
 
 named_kinds!(ClockKind {
     Read => "read",
     Arm => "arm",
     Cancel => "cancel",
+    Take => "take",
 });
 
-/// A clock capability and the kinds of access it grants: `introspect` (`read`) and `deadline` (`arm`, `cancel`).
+/// A clock capability and the kinds of access it grants: `introspect` (`read`) and `deadline` (`arm`, `cancel`, `take`).
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50,7 +52,7 @@ impl ClockKind {
     pub fn target(self) -> ClockTarget {
         match self {
             ClockKind::Read => ClockTarget::Introspect,
-            ClockKind::Arm | ClockKind::Cancel => ClockTarget::Deadline,
+            ClockKind::Arm | ClockKind::Cancel | ClockKind::Take => ClockTarget::Deadline,
         }
     }
 }

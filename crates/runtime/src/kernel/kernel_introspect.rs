@@ -1586,6 +1586,13 @@ impl crate::kernel::Turn<'_> {
         let framed = (!hosted && ran.is_ok()).then(|| self.step_frame(trait_name, row));
         self.settle_mem(commit && ran.is_ok());
         self.settle_gpu(commit && ran.is_ok());
+        // A committed step ends the dispatch the .lolo kernel runs for that row, so its deadlines are read again here, by the
+        // one function a native dispatch's end uses (EXEC-TICK-9).
+        if let (true, false, Ok(result)) = (commit, hosted, &ran) {
+            if result.executed {
+                self.rearm_deadlines(&vec![(trait_name.to_string(), result.clone())]);
+            }
+        }
         *self.scratch().dispatch_now.write() = None;
         let mut directed = self.take_queue_directives();
         directed.extend(std::mem::take(&mut *self.scratch().isolated_directives.write()));

@@ -1,0 +1,23 @@
+error[E0603]: enum `OwnerMessage` is private
+ --> tests/compile_fail/cases/process_created_outside_the_kernel.rs
+  |
+  | use orbital_core_runtime::kernel::owners::{OwnerMessage, OwnerPool};
+  |                                            ^^^^^^^^^^^^ private enum
+  |
+note: the enum `OwnerMessage` is defined here
+ --> src/kernel/owners.rs
+  |
+  | pub(crate) enum OwnerMessage {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0603]: struct `OwnerPool` is private
+ --> tests/compile_fail/cases/process_created_outside_the_kernel.rs
+  |
+  | use orbital_core_runtime::kernel::owners::{OwnerMessage, OwnerPool};
+  |                                                          ^^^^^^^^^ private struct
+  |
+note: the struct `OwnerPool` is defined here
+ --> src/kernel/owners.rs
+  |
+  | pub(crate) struct OwnerPool {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^

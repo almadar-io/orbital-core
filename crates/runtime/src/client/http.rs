@@ -267,6 +267,7 @@ impl SyncServerBridge {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (base, client_id, halted, bearer) = (self.base_url.clone(), client_id.to_string(), stop.clone(), self.bearer.clone());
         let since = since.map(str::to_string);
+        #[allow(clippy::disallowed_methods)] // the live stream's reader: socket I/O, never a kernel step
         std::thread::spawn(move || {
             // A crash ends the stream like any close; the kernel's port driver reconnects from its own cursor.
             let refused = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stream_once(&base, &client_id, &bearer, since.as_deref(), &halted, &tx))) {
