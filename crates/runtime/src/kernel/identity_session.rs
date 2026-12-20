@@ -171,15 +171,6 @@ impl RunIdentity {
         }
     }
 
-    /// A persistent identity's row, read once for the subject the run holds.
-    fn keep_user(&self, key: &SessionKey, subject: &Arc<str>, user: &Value) {
-        if let Some(Some(IdentityBinding::Subject { subject: held, user: slot @ None })) = self.bindings.lock().slot(key) {
-            if *held == *subject {
-                *slot = Some(user.clone());
-            }
-        }
-    }
-
     /// [`with_roster`] of `user`, built once while `user` (the same allocation) and `roster` stay what this run read.
     fn stamped(&self, user: Value, roster: bool) -> Value {
         let mut held = self.stamped.lock();
@@ -540,16 +531,7 @@ impl crate::kernel::Turn<'_> {
             // A running dispatch steps as who it started as (EXEC-FIELD-3), whatever the session's table says now.
             Some(run) => match &steps_for {
                 None => None,
-                Some(key) => {
-                    let live = || self.records.identity(key);
-                    match run.fixed(key, live) {
-                        Some(IdentityBinding::Subject { subject, user: None }) => match live() {
-                            Some(IdentityBinding::Subject { subject: held, user: Some(user) }) if held == subject => Some(IdentityBinding::Subject { subject, user: Some(user) }),
-                            _ => Some(IdentityBinding::Subject { subject, user: None }),
-                        },
-                        fixed => fixed,
-                    }
-                }
+                Some(key) => run.fixed(key, || self.records.identity(key)),
             },
             None => self.user_key().and_then(|key| self.records.identity(&key)),
         };
@@ -568,7 +550,6 @@ impl crate::kernel::Turn<'_> {
                 let row = found.map_err(KernelError::Internal)?;
                 let user = subject_user(&subject, row.as_deref());
                 if row.is_some() {
-                    let kept_by_run = run.is_some();
                     let key = match &run {
                         Some(_) => steps_for.clone(),
                         None => self.user_key(),
@@ -576,9 +557,9 @@ impl crate::kernel::Turn<'_> {
                     if let Some(key) = key {
                         // A step that suspends replays reading what it read the first time: the row is held once it commits.
                         if io.in_step() {
-                            self.scratch().identity_reads.write().push((key, kept_by_run, Arc::clone(&subject), user.clone()));
+                            self.scratch().identity_reads.write().push((key, Arc::clone(&subject), user.clone()));
                         } else {
-                            self.hold_identity_read(&key, kept_by_run, &subject, &user);
+                            self.hold_identity_read(&key, &subject, &user);
                         }
                     }
                 }
@@ -696,8 +677,8 @@ impl crate::kernel::Turn<'_> {
     pub(super) fn settle_identity(&self, committed: bool) {
         let reads = std::mem::take(&mut *self.scratch().identity_reads.write());
         if committed {
-            for (key, kept_by_run, subject, user) in &reads {
-                self.hold_identity_read(key, *kept_by_run, subject, user);
+            for (key, subject, user) in &reads {
+                self.hold_identity_read(key, subject, user);
             }
         }
         let change = self.scratch().identity_change.write().take();
@@ -712,10 +693,10 @@ impl crate::kernel::Turn<'_> {
         }
     }
 
-    fn hold_identity_read(&self, key: &SessionKey, kept_by_run: bool, subject: &Arc<str>, user: &Value) {
-        if let (true, Some(run)) = (kept_by_run, self.run_identity()) {
-            run.keep_user(key, subject, user);
-        }
+    /// A persistent identity's row, kept by its session for the runs that start after this one. A run that started with
+    /// none held reads the row like any other (its dispatch's read cache answers it after the first ask), so a step
+    /// replays the ask it recorded whatever the session has kept since.
+    fn hold_identity_read(&self, key: &SessionKey, subject: &Arc<str>, user: &Value) {
         self.records.identity_mut(key, |binding| {
             if let IdentityBinding::Subject { subject: held, user: slot } = binding {
                 if held == subject && slot.is_none() {
@@ -841,7 +822,20 @@ mod run_identity_tests {
     /// `Page`'s `GO` reads `@user` before and after an unkeyed ask it parks on, then `Echo` reads it in a later step of
     /// the same dispatch; `LOOK` reads it in a dispatch of its own.
     fn asking_page() -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
-        let schema = from_json_value(&json!({ "name": "who", "typeContractVersion": 1, "orbitals": [{
+        let config = crate::config::KernelConfig {
+            service_handler: Some(Arc::new(HostAnswered) as Arc<dyn crate::effects::ServiceHandler>),
+            ..Default::default()
+        };
+        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
+        kernel.serve_here();
+        kernel.answer_calls_by_host();
+        kernel.register_schema(from_json_value(&asking_program()).unwrap()).unwrap();
+        (kernel, store)
+    }
+
+    fn asking_program() -> serde_json::Value {
+        json!({ "name": "who", "typeContractVersion": 1, "orbitals": [{
             "name": "Home",
             "entity": { "name": "View", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" },
                 { "name": "before", "type": "string" }, { "name": "after", "type": "string" }, { "name": "later", "type": "string" }, { "name": "seen", "type": "string" }] },
@@ -854,18 +848,7 @@ mod run_identity_tests {
                   "listens": [{ "event": "NEXT", "triggers": "NEXT", "source": { "kind": "orbital", "orbital": "Home", "trait": "Page" } }],
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                       { "from": "idle", "to": "idle", "event": "NEXT", "effects": [["set", "@entity.later", "@user.id"]] }] } }],
-            "pages": [{ "name": "HomePage", "path": "/", "traits": [{ "ref": "Page" }, { "ref": "Echo" }] }] }] }))
-        .unwrap();
-        let config = crate::config::KernelConfig {
-            service_handler: Some(Arc::new(HostAnswered) as Arc<dyn crate::effects::ServiceHandler>),
-            ..Default::default()
-        };
-        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
-        kernel.serve_here();
-        kernel.answer_calls_by_host();
-        kernel.register_schema(schema).unwrap();
-        (kernel, store)
+            "pages": [{ "name": "HomePage", "path": "/", "traits": [{ "ref": "Page" }, { "ref": "Echo" }] }] }] })
     }
 
     fn sign_in_as(kernel: &RuntimeKernel, session: &str, id: &str) {
@@ -963,6 +946,52 @@ mod run_identity_tests {
         assert_eq!(field(&outcomes, "Page", "after").as_deref(), Some("u1"), "the step after the ask read the session's new identity");
         assert_eq!(field(&outcomes, "Echo", "later").as_deref(), Some("u1"), "a later step of the dispatch read the session's new identity");
         assert_eq!(look(&kernel).as_deref(), Some("u2"), "a dispatch started after the change does not read the new identity");
+    }
+
+    // EXEC-FIELD-3: a run that started with no held identity row asks the store for it, and asks again when the step
+    // replays, although another dispatch kept the row in the session meanwhile (the first visit of a new person, whose
+    // requests all start before any has read the row: one of them diverged on its replay, 2026-12-20).
+    #[test]
+    fn a_step_that_asked_for_its_viewers_row_replays_though_the_session_has_kept_the_row_since() {
+        use crate::effects::response::EventRequest;
+        use crate::embed::{EmbeddedServer, ServerProgress};
+        let mut program = asking_program();
+        program["orbitals"].as_array_mut().unwrap().push(json!({
+            "name": "People",
+            "entity": { "name": "Person", "persistence": "persistent", "identity": true, "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true,
+                "fields": [{ "name": "id", "type": "string" }, { "name": "role", "type": "string" }] },
+            "traits": [], "pages": [] }));
+        let server = EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap();
+        server.start("Home", EventRequest { client_id: Some("ana".to_string()), mount: Some(Vec::new()), ..Default::default() }).expect("an empty mount sets the session up");
+        let kernel = server.kernel();
+        let session = kernel.host_turn(Some("ana")).session_key().expect("not reserved");
+        kernel.records.set_identity(&session, super::IdentityBinding::Subject { subject: Arc::from("u1"), user: None });
+        let go = EventRequest { event: "GO".to_string(), target_trait: Some("Page".to_string()), client_id: Some("ana".to_string()), ..Default::default() };
+        let mut progress = server.start("Home", go).unwrap();
+        let mut asked = Vec::new();
+        let response = loop {
+            match progress {
+                ServerProgress::Done(response) => break response,
+                ServerProgress::Queued { ticket } => panic!("a lone request is never queued (ticket {ticket})"),
+                ServerProgress::Await { flight, requests } => {
+                    let replies = requests
+                        .iter()
+                        .map(|pending| IoReply {
+                            id: pending.id,
+                            answer: match &pending.request {
+                                IoRequest::ReadRow { .. } => IoAnswer::Row(Ok(from_json_value(&json!({ "id": "u1", "role": "owner" })).unwrap())),
+                                _ => IoAnswer::Service(Ok(Value::Null)),
+                            },
+                        })
+                        .collect();
+                    asked.extend(requests.into_iter().map(|pending| matches!(pending.request, IoRequest::ReadRow { .. })));
+                    sign_in_as(kernel, "ana", "u1");
+                    progress = server.resume(flight, replies).unwrap_or_else(|refused| panic!("the replayed step diverged: {refused:?}"));
+                }
+            }
+        };
+        assert_eq!(asked, [true, false], "GO asked for its viewer's row, then made its call");
+        assert!(response.success, "{:?}", response.error);
     }
 
     // Control: with no change the dispatch steps as the one identity throughout.
