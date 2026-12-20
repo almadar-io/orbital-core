@@ -128,7 +128,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Severity: medium. Root cause: one-off. Evidence: finding. Validate-preventable: no.
 
 
-Next code: `G-ORBITAL-CORE-411`
+Next code: `G-ORBITAL-CORE-412`
 
 - **G-ORBITAL-CORE-384** [mechanical] — `client::client_core::tests::host_feed::a_keyed_completion_pushed_to_the_window_folds_into_its_state_and_paint` fails under a loaded parallel lib run and passes alone: `heard_until` polls the window 50 times 100 ms apart (wall clock), so a busy machine runs out the 5 s before the host's completion lands (seen 2026-12-18 in a filtered `cargo test -p orbital-core-runtime --lib -- callsite fold capture` run, load ~3.5; passed alone 0.22 s). Owner: orbital-core runtime tests (wait on the completion itself, or drive the host feed deterministically, not on a wall-clock budget). Reproduce: run the runtime lib suite while another cargo build loads the machine. Prevention rung: none (a test-harness timing defect).
   Severity: low.
@@ -280,6 +280,12 @@ Next code: `G-ORBITAL-CORE-411`
 - **G-ORBITAL-CORE-277** [mechanical] — `dispatch_alloc_count::an_unchanged_large_field_allocation_per_step_is_pinned` is not steady when the whole target runs under machine load: it read 6280 and 12552 extra bytes (pin 0) in 2 of 6 runs of `cargo test -p orbital-core-runtime --test dispatch_alloc_count` on 2026-12-01 after main was merged into the erlang branch (P-058), and 0 in the other four and whenever the test runs alone. The extra is a multiple of about 6276 bytes and far below the 64 KiB field, so the field is not copied; something allocates on the dispatching thread now and then during the longer loop, cause not found, and whether it predates the merge is not known. orbital-core (runtime, test or kernel). Reproduce: run the target several times while another build loads the machine. Prevention rung: none (a measurement that is not isolated from the process's other work). Severity: low. Root cause: OK7.
 
 ## Open gaps
+
+- **G-ORBITAL-CORE-411** [mechanical] — The type checker lets a field of an optional `array/find` result flow into `str/concat`, which refuses null at run time. std-share-link-review's ReviewLinkGuest compare view (line ~584) binds `q` to `(array/find @entity.requests (fn x (= @x.id @rid)))` and writes `(str/concat (i18n/t "version") " " @q.version)`. `orb validate` passes it 0/0, but when no request has that id the whole render fails with "Type mismatch: expected string, number or boolean, got null", and the guest page paints nothing. Found by the share-link-item golden `the-compare-toggles-between-the-two-versions`, whose fixture had no requests (the fixture is fixed, std 2026-12-20; the atom is unchanged). Owner: orbital-core eval type checker (the field-shape typing P-086 moved into core). Reproduce: validate an atom that reads `@q.field` into `str/concat` where `q` is an `array/find` result. Prevention rung: (1) type system: `array/find` answers `T?`, and reading a field through it into a non-null operand should be refused unless it is defaulted or guarded.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: yes (type system).
 
 - **G-ORBITAL-CORE-387** [mechanical] — The allocation pin `a_file_round_trip_copies_the_payload_a_bounded_number_of_times` (`runtime/tests/dispatch_alloc_count.rs`) passed three times on 2026-12-18 between 03:56 and 04:27, then failed deterministically from 04:30 on the same committed sources (core 61899b4b, also in a fresh target dir): `bytes/to-string ∘ bytes/from-string` over a 206,001-byte `@payload.text` allocates 33,425,439 bytes (32,552,786 in the other target) against a bound of 1.5x the payload. No Rust source on the path changed, no log-level variable is set, and the `bytes/*` operators move a sole-held value. At 04:37 it passed again in the shared target after a rebuild of unrelated runtime files (view_record). So it varies from build to build: the bound depends on whether a build moves or copies on this path (possibly a sole-held check that inlining or drop order changes), and the cause is not yet found. Owner: orbital-core eval/runtime. Reproduce: `cargo test -p orbital-core-runtime --test dispatch_alloc_count a_file_round_trip`. Prevention rung: none; the pin itself is the check, and it caught this.
   Severity: medium.
