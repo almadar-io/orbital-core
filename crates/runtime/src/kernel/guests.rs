@@ -2373,13 +2373,9 @@ impl crate::kernel::Turn<'_> {
                 .as_ref()
                 .map(|hosting| hosting.open(integrations, cwd.as_deref(), &env, give_program));
             if lolo {
-                let Some(host) = &host else {
-                    return Err(guest_refusal(
-                        orbital_core_base::os::OsErrorKind::Unsupported,
-                        "program/open: a guest the .lolo kernel runs needs a host of its own (kernel: \"lolo\")",
-                    ));
-                };
-                host.drive_by_lolo().map_err(|refused| guest_refusal(orbital_core_base::os::OsErrorKind::Unsupported, format!("program/open: {refused}")))?;
+                if let Some(host) = &host {
+                    host.drive_by_lolo().map_err(|refused| guest_refusal(orbital_core_base::os::OsErrorKind::Unsupported, format!("program/open: {refused}")))?;
+                }
             }
             let prepare = GuestPrepare {
                 mock: integrations == GuestIntegrations::Mock,
@@ -2435,6 +2431,9 @@ impl crate::kernel::Turn<'_> {
                 }
             };
             guest.set_runs_client_traits(!split);
+            if lolo {
+                guest.hold_mail_for_opener();
+            }
             guest.set_log_tags(log_tags.clone());
             if let Some(seed) = &draw_seed {
                 guest.seed_draws(seed);

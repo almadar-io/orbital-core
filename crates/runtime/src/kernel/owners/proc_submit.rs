@@ -34,7 +34,7 @@ fn record<const N: usize>(fields: [(&str, Value); N]) -> Value {
 pub(crate) enum ProcCommand {
     Create { kind: String, key: String },
     Drop { id: ProcessId },
-    Post { id: ProcessId, event: String, payload: Value },
+    Post { id: ProcessId, trait_name: Option<String>, event: String, payload: Value },
     Take { id: ProcessId, kind: Option<String> },
     Hold { id: ProcessId },
     Release { id: ProcessId },
@@ -87,7 +87,7 @@ impl ProcCommand {
                 if read.message.as_object().is_some_and(|fields| fields.keys().any(|key| key.as_str() != "event" && key.as_str() != "payload")) {
                     return Err("post: a message has `event` and `payload` only".to_string());
                 }
-                (ProcCommand::Post { id: process(&read.id)?, event, payload }, read.guest)
+                (ProcCommand::Post { id: process(&read.id)?, trait_name: read.r#trait, event, payload }, read.guest)
             }
             "take" => {
                 let read = ProcSubmitTake::read(body).map_err(refused)?;
@@ -214,14 +214,37 @@ impl RuntimeKernel {
                 self.deliver_proc_down(id, monitors, "ended", None);
                 Ok(Value::object(ValueMap::default()))
             }
-            ProcCommand::Post { id, event, payload } => {
+            ProcCommand::Post { id, trait_name, event, payload } => {
                 self.proc_missing(id)?;
-                let ProcessId::Row(owner, row) = id else {
-                    return Err(ProcFailure::new("invalid", format!("post: {} is not a trait's row; only a row takes an event", id.spelled())));
+                let detached = || Arc::new(crate::kernel::viewer_dispatch::RunContext::detached());
+                let need_trait = || trait_name.as_deref().ok_or_else(|| ProcFailure::new("invalid", format!("post: {} needs a `trait` to deliver to", id.spelled())));
+                let declared = |name: &str| if self.program().trait_definitions.contains_key(name) { Ok(()) } else { Err(ProcFailure::new("invalid", format!("post: `{name}` is no trait of this program"))) };
+                let sent = match id {
+                    ProcessId::Row(owner, row) => {
+                        if trait_name.as_ref().is_some_and(|given| given != owner) {
+                            return Err(ProcFailure::new("invalid", format!("post: {} is a row of `{owner}`, not of `{}`", id.spelled(), trait_name.as_deref().unwrap_or_default())));
+                        }
+                        let delivery = crate::effects::response::delivery_record_value(event, payload, &self.emit_source(owner));
+                        SentUnit::posted(owner, row, event, payload.clone(), delivery)
+                    }
+                    ProcessId::Program => {
+                        let name = need_trait()?;
+                        declared(name)?;
+                        let delivery = crate::effects::response::delivery_record_value(event, payload, &self.emit_source(name));
+                        SentUnit::posted_to(name, None, event, payload.clone(), delivery, detached())
+                    }
+                    ProcessId::Session(session) => {
+                        let name = need_trait()?;
+                        declared(name)?;
+                        let delivery = crate::effects::response::delivery_record_value(event, payload, &self.emit_source(name));
+                        let context = crate::kernel::viewer_dispatch::RunContext::detached().resumed_as(Some(Arc::from(session.as_str())), None, false, false, true);
+                        SentUnit::posted_to(name, None, event, payload.clone(), delivery, Arc::new(context))
+                    }
+                    ProcessId::StoreCall(_) => {
+                        return Err(ProcFailure::new("invalid", format!("post: {} is not a trait's process; only a row, the program or a session takes an event", id.spelled())));
+                    }
                 };
-                let delivery = crate::effects::response::delivery_record_value(event, payload, &self.emit_source(owner));
-                let sent = SentUnit::posted(owner, row, event, payload.clone(), delivery);
-                if !pool.mail(id.clone(), OwnerMessage::Deliver(Box::new(sent))) {
+                if !pool.post(id.clone(), OwnerMessage::Deliver(Box::new(sent))) {
                     return Err(ProcFailure::new("mailbox-full", format!("the mailbox of {} is full ({MAILBOX_BOUND} messages waiting): the message was refused", id.spelled())));
                 }
                 Ok(Value::object(ValueMap::default()))

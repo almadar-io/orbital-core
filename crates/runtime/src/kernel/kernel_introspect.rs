@@ -364,17 +364,19 @@ pub(super) struct ProcRow {
     mailbox: usize,
     held: bool,
     asking: bool,
+    arrival: u64,
+    rank: u8,
 }
 
 impl ProcRow {
-    fn of(id: &super::process::ProcessId, mailbox: usize, held: bool, asking: bool) -> Self {
+    fn of(id: &super::process::ProcessId, mailbox: usize, held: bool, asking: bool, arrival: u64, rank: u8) -> Self {
         let kind = match id {
             super::process::ProcessId::Program => "program",
             super::process::ProcessId::Session(_) => "session",
             super::process::ProcessId::Row(..) => "row",
             super::process::ProcessId::StoreCall(_) => "store-call",
         };
-        ProcRow { id: id.spelled(), kind, mailbox, held, asking }
+        ProcRow { id: id.spelled(), kind, mailbox, held, asking, arrival, rank }
     }
 
     fn value(self) -> Value {
@@ -384,6 +386,8 @@ impl ProcRow {
             ("mailbox", count(self.mailbox as u64)),
             ("held", Value::Bool(self.held)),
             ("asking", Value::Bool(self.asking)),
+            ("arrival", count(self.arrival)),
+            ("rank", count(self.rank as u64)),
         ])
     }
 }
@@ -393,11 +397,11 @@ impl RuntimeKernel {
     pub(super) fn process_rows(&self) -> Vec<ProcRow> {
         use super::process::{ProcessId, ProcessKey};
         let mut rows = std::collections::BTreeMap::new();
-        let mut add = |id: ProcessId, mailbox: usize, held: bool, asking: bool| {
-            let row = ProcRow::of(&id, mailbox, held, asking);
+        let mut add = |id: ProcessId, mailbox: usize, held: bool, asking: bool, arrival: u64, rank: u8| {
+            let row = ProcRow::of(&id, mailbox, held, asking, arrival, rank);
             rows.insert(row.id.clone(), row);
         };
-        add(ProcessId::Program, 0, false, false);
+        add(ProcessId::Program, 0, false, false, 0, 1);
         self.records.each(|key, _| {
             let id = match key {
                 ProcessKey::Program => ProcessId::Program,
@@ -405,10 +409,10 @@ impl RuntimeKernel {
                 ProcessKey::Row(owner, row) => ProcessId::Row(owner.to_string(), row.to_string()),
                 ProcessKey::Frame(key) => ProcessId::StoreCall(key.to_string()),
             };
-            add(id, 0, false, false);
+            add(id, 0, false, false, 0, 1);
         });
-        for (id, mailbox, held, asking) in self.mailboxes() {
-            add(id, mailbox, held, asking);
+        for (id, mailbox, held, asking, arrival, rank) in self.mailboxes() {
+            add(id, mailbox, held, asking, arrival, rank);
         }
         rows.into_values().collect()
     }

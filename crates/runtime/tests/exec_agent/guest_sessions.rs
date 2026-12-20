@@ -4777,9 +4777,15 @@ mod unmounted_open {
     }
 
     #[test]
-    fn a_lolo_kernel_guest_with_no_host_of_its_own_is_refused() {
-        let refused = refused(json!({ "kernel": "lolo" }));
-        assert!(refused.contains("needs a host of its own"), "{refused}");
+    fn a_lolo_kernel_guest_with_no_host_of_its_own_opens() {
+        let got = opened(json!({ "kernel": "lolo" }));
+        assert!(got["outcomes"].as_array().is_some(), "{got}: {}", refused(json!({ "kernel": "lolo" })));
+    }
+
+    #[test]
+    fn control_a_client_kernel_without_the_lolo_kernel_is_refused() {
+        let refused = refused(json!({ "clientKernel": { "trait": "Kernel" } }));
+        assert!(refused.contains("it needs kernel:"), "{refused}");
     }
 
     #[test]

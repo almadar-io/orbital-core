@@ -239,6 +239,11 @@ impl SentUnit {
 
     /// A delivery of `event` to `trait_name`'s `row` that no run sent: what a `proc/submit` post puts in a mailbox.
     pub(crate) fn posted(trait_name: &str, row: &str, event: &str, payload: Value, delivery: Value) -> Self {
+        Self::posted_to(trait_name, Some(row), event, payload, delivery, Arc::new(super::viewer_dispatch::RunContext::detached()))
+    }
+
+    /// [`Self::posted`] for a process with or without a row, run in `context`: the program's and a session's get no row.
+    pub(crate) fn posted_to(trait_name: &str, row: Option<&str>, event: &str, payload: Value, delivery: Value, context: Arc<super::viewer_dispatch::RunContext>) -> Self {
         let shared = Arc::new(payload);
         let item = CascadeItem {
             trait_name: trait_name.to_string(),
@@ -252,12 +257,13 @@ impl SentUnit {
             repaint: None,
             completion: false,
             listen_key: None,
-            row: Some(row.to_string()),
+            row: row.map(str::to_string),
             asker: None,
             asker_row: None,
             own: false,
         };
-        SentUnit { item, at: Some(Box::new((trait_name.to_string(), row.to_string()))), visited: Default::default(), steps: 0, memory: Default::default(), context: Arc::new(super::viewer_dispatch::RunContext::detached()), ticket: None }
+        let at = row.map(|row| Box::new((trait_name.to_string(), row.to_string())));
+        SentUnit { item, at, visited: Default::default(), steps: 0, memory: Default::default(), context, ticket: None }
     }
 
     /// A delivery of `trait_name` held at `row`, sent by no run, for a test of what a mailbox lets run.
@@ -1350,6 +1356,8 @@ pub(crate) struct OwnerPool {
     parks: ParkCounts,
     /// The latest parks, numbered in order, each with the call it waits on.
     park_log: orbital_core_base::sync::Mutex<(u64, VecDeque<(u64, String)>)>,
+    /// Whether posted mail waits for the opener to take it instead of starting a turn (a guest the .lolo kernel runs).
+    held_for_opener: std::sync::atomic::AtomicBool,
 }
 
 /// The dispatches parked on calls, by park, each with the process whose mailbox its rest goes back to.
@@ -1481,7 +1489,7 @@ impl OwnerPool {
         let count = 2 * sessions;
         let place_ids = (0..count).map(|_| super::NEXT_KERNEL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).collect();
         let runner: std::sync::Weak<dyn OwnerRunner> = std::sync::Weak::<super::here_runner::HereRunner>::new();
-        Arc::new(OwnerPool { place_ids, sessions, procs: Default::default(), threads: std::sync::atomic::AtomicBool::new(false), program, runner: orbital_core_base::sync::RwLock::new(runner), calls: Default::default(), calls_open: Default::default(), id: NEXT_POOL.fetch_add(1, std::sync::atomic::Ordering::Relaxed), due_ticks: Default::default(), sends_refused: Default::default(), viewer_dispatches: Default::default(), parked: Default::default(), turns: Default::default(), parks: Default::default(), park_log: Default::default() })
+        Arc::new(OwnerPool { place_ids, sessions, procs: Default::default(), threads: std::sync::atomic::AtomicBool::new(false), program, runner: orbital_core_base::sync::RwLock::new(runner), calls: Default::default(), calls_open: Default::default(), id: NEXT_POOL.fetch_add(1, std::sync::atomic::Ordering::Relaxed), due_ticks: Default::default(), sends_refused: Default::default(), viewer_dispatches: Default::default(), parked: Default::default(), turns: Default::default(), parks: Default::default(), park_log: Default::default(), held_for_opener: Default::default() })
     }
 
     /// The program kernel this pool serves.
@@ -1642,6 +1650,20 @@ impl OwnerPool {
             }
             Err(message) => {
                 self.end_unrun(None,&id, message, Unrun::Refused);
+                false
+            }
+        }
+    }
+
+    /// [`Self::mail`] for a `proc/submit` post: in a pool that holds posted mail for its opener it waits to be taken.
+    pub(crate) fn post(self: &Arc<Self>, id: ProcessId, message: OwnerMessage) -> bool {
+        if !self.held_for_opener.load(std::sync::atomic::Ordering::Acquire) {
+            return self.mail(id, message);
+        }
+        match self.deposit(&id, message, Deposit::Bounded) {
+            Ok(_) => true,
+            Err(message) => {
+                self.end_unrun(None, &id, message, Unrun::Refused);
                 false
             }
         }
@@ -3262,10 +3284,20 @@ impl RuntimeKernel {
 
     /// Every process of this kernel's pool with a mailbox: its id, the mail waiting, whether a turn of it is parked on a
     /// call and whether one waits on a host ask.
-    pub(crate) fn mailboxes(&self) -> Vec<(ProcessId, usize, bool, bool)> {
+    pub(crate) fn mailboxes(&self) -> Vec<(ProcessId, usize, bool, bool, u64, u8)> {
         let mut out = Vec::new();
-        self.owner_pool().procs.each(|id, proc| out.push((id.clone(), proc.queue.len(), proc.held > 0, proc.asking > 0)));
+        self.owner_pool().procs.each(|id, proc| {
+            let mail = !proc.queue.is_empty();
+            let arrival = if mail { proc.seq } else { 0 };
+            let rank = if mail { proc.rank.load(std::sync::atomic::Ordering::Acquire) } else { RANK_LAST };
+            out.push((id.clone(), proc.queue.len(), proc.held > 0, proc.asking > 0, arrival, rank));
+        });
         out
+    }
+
+    /// Posted mail in this kernel's pool waits for its opener to take it.
+    pub fn hold_mail_for_opener(&self) {
+        self.owner_pool().held_for_opener.store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// The kernel that owns `site`'s row: a scheduler for a program-wide row once a pool serves the program, else this one.

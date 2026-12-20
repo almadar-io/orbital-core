@@ -894,13 +894,14 @@ impl ProcSubmitDrop {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProcSubmitPost {
     pub id: String,
+    pub r#trait: Option<String>,
     pub message: Value,
     pub guest: Option<String>,
 }
 
 impl ProcSubmitPost {
     pub const OPERATOR: &'static str = "proc/submit";
-    pub const FIELDS: &'static [&'static str] = &["id", "message", "guest"];
+    pub const FIELDS: &'static [&'static str] = &["id", "trait", "message", "guest"];
 
     pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
         let empty = ValueMap::default();
@@ -915,6 +916,10 @@ impl ProcSubmitPost {
             None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "id", expected: "text" }),
             Some(v) => v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "id", expected: "text" })?,
         };
+        let trait_ = match fields.get("trait") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "trait", expected: "text" })?),
+        };
         let message = match fields.get("message") {
             None | Some(Value::Null) => return Err(OptionError::Missing { operator: Self::OPERATOR, field: "message", expected: "a record" }),
             Some(v) => bool::then(v.as_object().is_some(), || v.clone()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "message", expected: "a record" })?,
@@ -923,12 +928,12 @@ impl ProcSubmitPost {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "guest", expected: "text" })?),
         };
-        Ok(Self { id, message, guest })
+        Ok(Self { id, r#trait: trait_, message, guest })
     }
 
     /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
     pub fn field_names(&self) -> &'static [&'static str] {
-        let Self { id: _, message: _, guest: _ } = self;
+        let Self { id: _, r#trait: _, message: _, guest: _ } = self;
         Self::FIELDS
     }
 }

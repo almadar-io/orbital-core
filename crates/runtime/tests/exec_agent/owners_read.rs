@@ -310,10 +310,88 @@ fn control_proc_submit_a_taken_message_is_not_delivered_to_the_trait() {
 }
 
 #[test]
-fn control_proc_submit_post_to_the_program_or_a_session_is_refused() {
+fn control_proc_submit_post_to_the_program_or_a_session_without_a_trait_or_with_an_undeclared_trait_is_refused() {
     let kernel = proc_kernel(proc_all_granted());
-    let got = submit(&kernel, json!([{ "post": { "id": "program", "message": { "event": "PING" } } }]));
+    let bare = submit(&kernel, json!([{ "post": { "id": "program", "message": { "event": "PING" } } }]));
+    assert_eq!(answers(&bare)[0]["failure"]["kind"], "invalid", "{bare}");
+    let undeclared = submit(&kernel, json!([{ "post": { "id": "program", "trait": "Nope", "message": { "event": "PING" } } }]));
+    assert_eq!(answers(&undeclared)[0]["failure"]["kind"], "invalid", "{undeclared}");
+    submit(&kernel, json!([{ "create": { "kind": "session", "key": "me" } }]));
+    let undeclared_session = submit(&kernel, json!([{ "post": { "id": "session:me", "trait": "Nope", "message": { "event": "NOTE" } } }]));
+    assert_eq!(answers(&undeclared_session)[0]["failure"]["kind"], "invalid", "{undeclared_session}");
+    let no_trait = submit(&kernel, json!([{ "post": { "id": "session:me", "message": { "event": "NOTE" } } }]));
+    assert_eq!(answers(&no_trait)[0]["failure"]["kind"], "invalid", "{no_trait}");
+}
+
+#[test]
+fn proc_submit_post_to_the_program_delivers_to_its_program_wide_trait() {
+    let kernel = proc_kernel(proc_all_granted());
+    assert_eq!(held(&kernel, "Desk", None, "me"), Json::Null, "control: Desk has not run ME");
+    let got = submit(&kernel, json!([{ "post": { "id": "program", "trait": "Desk", "message": { "event": "ME" } } }]));
+    assert_eq!(got["value"]["failed"], Json::Null, "{got}");
+    settle(&kernel);
+    assert_eq!(held(&kernel, "Desk", None, "me")["id"], json!("program"), "Desk ran the posted ME");
+}
+
+#[test]
+fn proc_submit_post_to_a_session_delivers_to_its_session_trait() {
+    let kernel = proc_kernel(proc_all_granted());
+    submit(&kernel, json!([{ "create": { "kind": "session", "key": "me" } }, { "hold": { "id": "session:me" } }]));
+    let got = submit(&kernel, json!([{ "post": { "id": "session:me", "trait": "View", "message": { "event": "NOTE" } } }]));
+    assert_eq!(got["value"]["failed"], Json::Null, "{got}");
+    assert_eq!(entry(&table(&kernel), "session:me").unwrap()["mailbox"], 1, "the held session process has the post waiting");
+}
+
+#[test]
+fn proc_submit_post_to_a_session_accepts_a_program_wide_trait() {
+    let kernel = proc_kernel(proc_all_granted());
+    submit(&kernel, json!([{ "create": { "kind": "session", "key": "me" } }, { "hold": { "id": "session:me" } }]));
+    let got = submit(&kernel, json!([{ "post": { "id": "session:me", "trait": "Desk", "message": { "event": "ASK" } } }]));
+    assert_eq!(got["value"]["failed"], Json::Null, "{got}");
+    assert_eq!(entry(&table(&kernel), "session:me").unwrap()["mailbox"], 1, "{got}");
+}
+
+#[test]
+fn control_proc_submit_post_to_a_row_of_another_trait_is_refused() {
+    let kernel = proc_kernel(proc_all_granted());
+    submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }, { "hold": { "id": "Line#r9" } }]));
+    let got = submit(&kernel, json!([{ "post": { "id": "Line#r9", "trait": "Desk", "message": { "event": "WORK" } } }]));
     assert_eq!(answers(&got)[0]["failure"]["kind"], "invalid", "{got}");
+}
+
+#[test]
+fn proc_table_rows_report_arrival_and_rank() {
+    let kernel = proc_kernel(proc_all_granted());
+    submit(&kernel, json!([
+        { "create": { "kind": "row", "key": "Line#r1" } }, { "hold": { "id": "Line#r1" } },
+        { "create": { "kind": "row", "key": "Line#r2" } }, { "hold": { "id": "Line#r2" } },
+        { "post": { "id": "Line#r2", "message": { "event": "WORK" } } },
+        { "post": { "id": "Line#r1", "message": { "event": "WORK" } } }]));
+    let listed = table(&kernel);
+    let (r1, r2) = (entry(&listed, "Line#r1").unwrap(), entry(&listed, "Line#r2").unwrap());
+    assert!(r2["arrival"].as_u64().unwrap() < r1["arrival"].as_u64().unwrap(), "r2 was posted first: {listed}");
+    assert_eq!((r1["rank"].clone(), r2["rank"].clone()), (json!(1), json!(1)), "{listed}");
+}
+
+#[test]
+fn control_proc_table_a_process_without_mail_reports_arrival_zero() {
+    let kernel = proc_kernel(proc_all_granted());
+    submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }]));
+    let listed = entry(&table(&kernel), "Line#r9").unwrap();
+    assert_eq!((listed["arrival"].clone(), listed["rank"].clone()), (json!(0), json!(1)), "{listed}");
+}
+
+// Paired with `proc_submit_a_posted_message_nobody_takes_is_delivered_to_the_trait`, the native guest that runs posted mail.
+#[test]
+fn a_lolo_guests_posted_mail_waits_for_its_opener_to_take_it() {
+    let kernel = proc_kernel(proc_all_granted());
+    kernel.hold_mail_for_opener();
+    submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }, { "post": { "id": "Line#r9", "message": { "event": "WORK" } } }]));
+    settle(&kernel);
+    assert_eq!(held(&kernel, "Line", Some("r9"), "me"), Json::Null, "the row did not run the posted event");
+    assert_eq!(entry(&table(&kernel), "Line#r9").unwrap()["mailbox"], 1, "the post waits");
+    let taken = submit(&kernel, json!([{ "take": { "id": "Line#r9" } }]));
+    assert_eq!(answers(&taken)[0]["event"], "WORK", "{taken}");
 }
 
 #[test]
