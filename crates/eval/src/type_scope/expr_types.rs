@@ -145,6 +145,7 @@ fn each_unit(schema: &OrbitalSchema, only: Option<(usize, usize)>, visit: &mut U
         .filter_map(|e| e.as_inline().map(|def| (def.name.clone(), def.clone())))
         .collect();
     let guaranteed = GuaranteedPayloads::new();
+    let declared = crate::type_scope::declared_types::DeclaredTypes::new(schema);
     for (oi, orbital) in schema.orbitals.iter().enumerate() {
         for (ti, trait_ref) in orbital.traits.iter().enumerate() {
             let TraitReference::Inline(trait_def) = trait_ref else {
@@ -154,7 +155,7 @@ fn each_unit(schema: &OrbitalSchema, only: Option<(usize, usize)>, visit: &mut U
                 continue;
             }
             let base = format!("orbitals[{oi}].traits[{ti}]");
-            let scopes = TraitScopes::new(schema, trait_def, &entity_definitions, &guaranteed);
+            let scopes = TraitScopes::with_declared(schema, trait_def, &entity_definitions, &guaranteed, &declared);
             for (k, transition) in trait_def.state_machine.transitions.iter().enumerate() {
                 let payload = scopes.payload_for(&transition.event);
                 let types = scopes.types_for(schema, trait_def, &transition.event);

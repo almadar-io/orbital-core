@@ -680,6 +680,8 @@ pub struct DeclaredTypes<'a> {
 
 impl<'a> DeclaredTypes<'a> {
     pub fn new(schema: &'a OrbitalSchema) -> Self {
+        #[cfg(test)]
+        DECLARED_BUILDS.with(|n| n.set(n.get() + 1));
         Self {
             schema,
             named_types: RefCell::new(BTreeMap::new()),
@@ -718,4 +720,9 @@ pub fn config_field_carried_type(field: &orbital_core_base::schema::ConfigField)
         .expect("the empty program");
     }
     NO_PROGRAM.with(|schema| config_field_oir_type(field, schema))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub static DECLARED_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

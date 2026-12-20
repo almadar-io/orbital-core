@@ -55,26 +55,27 @@ pub fn collect_per_event_payload_field_types(
     map
 }
 
-/// A relation every fetch answering `event` lists in `include` reads as the related row in that transition's payload;
-/// otherwise it stays the related row's id (G-CROSS-314).
-pub fn hydrate_included_relations(
-    schema: &OrbitalSchema,
-    trait_def: &TraitDefinition,
-    event: &str,
-    mut shapes: HashMap<String, orbital_core_base::ir::OirType>,
-) -> HashMap<String, orbital_core_base::ir::OirType> {
-    use orbital_core_base::schema::SExpression;
-    fn fetches<'a>(
-        expr: &'a SExpression,
-        out: &mut Vec<(&'a str, &'a orbital_core_base::schema::SObject)>,
-    ) {
+/// Each event's answering fetches in source order: the fetched entity and the `include` option.
+pub type FetchIndex = HashMap<String, Vec<(String, Option<SExpression>)>>;
+
+/// One walk of the trait's effects: every `fetch` with an `emit.success` event, keyed by that event.
+pub fn fetch_index(trait_def: &TraitDefinition) -> FetchIndex {
+    #[cfg(test)]
+    FETCH_WALKS.with(|n| n.set(n.get() + 1));
+    fn fetches(expr: &SExpression, out: &mut FetchIndex) {
         match expr {
             SExpression::Array(items) => {
                 if let [SExpression::String(op), SExpression::String(entity), SExpression::Object(options), ..] =
                     items.as_slice()
                 {
                     if op == "fetch" {
-                        out.push((entity.as_str(), options));
+                        if let Some(SExpression::Object(emit)) = options.get("emit") {
+                            if let Some(SExpression::String(success)) = emit.get("success") {
+                                out.entry(success.to_string())
+                                    .or_default()
+                                    .push((entity.to_string(), options.get("include").cloned()));
+                            }
+                        }
                     }
                 }
                 for item in items {
@@ -89,23 +90,33 @@ pub fn hydrate_included_relations(
             _ => {}
         }
     }
-    let mut found = Vec::new();
+    let mut index = FetchIndex::new();
     for transition in &trait_def.state_machine.transitions {
         for effect in transition.effects.iter().flatten() {
-            fetches(effect, &mut found);
+            fetches(effect, &mut index);
         }
     }
-    let answering: Vec<_> = found
-        .into_iter()
-        .filter(|(_, options)| {
-            matches!(options.get("emit"), Some(SExpression::Object(emit))
-                if matches!(emit.get("success"), Some(SExpression::String(success)) if success == event))
-        })
-        .collect();
-    let Some((entity, _)) = answering.first().copied() else {
+    index
+}
+
+#[cfg(test)]
+thread_local! {
+    pub static FETCH_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A relation every fetch answering `event` lists in `include` reads as the related row in that transition's payload;
+/// otherwise it stays the related row's id (G-CROSS-314).
+fn hydrate_with(
+    schema: &OrbitalSchema,
+    trait_def: &TraitDefinition,
+    answering: Option<&[(String, Option<SExpression>)]>,
+    mut shapes: HashMap<String, orbital_core_base::ir::OirType>,
+) -> HashMap<String, orbital_core_base::ir::OirType> {
+    let Some(answering) = answering.filter(|a| !a.is_empty()) else {
         return shapes;
     };
-    if answering.iter().any(|(other, _)| *other != entity) {
+    let entity = answering[0].0.as_str();
+    if answering.iter().any(|(other, _)| other.as_str() != entity) {
         return shapes;
     }
     let Some(def) = schema.orbitals.iter().find_map(|o| {
@@ -120,8 +131,8 @@ pub fn hydrate_included_relations(
     }) else {
         return shapes;
     };
-    let included_by = |options: &orbital_core_base::schema::SObject| -> HashSet<String> {
-        let include = match options.get("include") {
+    let included_by = |include: &Option<SExpression>| -> HashSet<String> {
+        let include = match include.as_ref() {
             Some(SExpression::String(knob)) => knob
                 .strip_prefix("@config.")
                 .and_then(|knob| trait_def.config.as_ref()?.get(knob)?.default.as_ref()),
@@ -134,9 +145,9 @@ pub fn hydrate_included_relations(
             .filter_map(|name| resolve_fetch_include_field(def, &name))
             .collect()
     };
-    let mut included = included_by(answering[0].1);
-    for (_, options) in &answering[1..] {
-        let other = included_by(options);
+    let mut included = included_by(&answering[0].1);
+    for (_, include) in &answering[1..] {
+        let other = included_by(include);
         included.retain(|field| other.contains(field));
     }
     if included.is_empty() {
@@ -378,14 +389,17 @@ pub struct TraitScopes<'g> {
     /// once: a transition's types are these with its event's payload.
     pub base: BindingTypes,
     pub guaranteed: &'g GuaranteedPayloads,
+    fetch_index: FetchIndex,
 }
 
 impl<'g> TraitScopes<'g> {
-    pub fn new(
+    /// The scopes of one trait, typed through the registry the caller built once for the whole program.
+    pub fn with_declared(
         schema: &OrbitalSchema,
         trait_def: &TraitDefinition,
         entity_definitions: &HashMap<String, impl std::borrow::Borrow<EntityDefinition>>,
         guaranteed: &'g GuaranteedPayloads,
+        declared: &crate::type_scope::declared_types::DeclaredTypes<'_>,
     ) -> Self {
         let entity_field_types = trait_def
             .linked_entity
@@ -397,11 +411,10 @@ impl<'g> TraitScopes<'g> {
             .unwrap_or_default();
         let per_event_payloads = collect_per_event_payload_field_types(trait_def);
         let payload_field_types = collect_payload_field_types(trait_def);
-        let declared = crate::type_scope::declared_types::DeclaredTypes::new(schema);
-        let per_event_shapes = collect_per_event_payload_shapes_with(trait_def, &declared);
-        let base = binding_base(trait_def, schema, &per_event_shapes, &declared);
+        let per_event_shapes = collect_per_event_payload_shapes_with(trait_def, declared);
+        let base = binding_base(trait_def, schema, &per_event_shapes, declared);
         let mut tick_types = base.clone();
-        tick_types.payload = collect_payload_shapes(trait_def, &declared);
+        tick_types.payload = collect_payload_shapes(trait_def, declared);
         tick_types.optional_payload = optional_payload_fields(trait_def, None);
         tick_types.type_optional_payload();
         Self {
@@ -412,6 +425,7 @@ impl<'g> TraitScopes<'g> {
             tick_types,
             base,
             guaranteed,
+            fetch_index: fetch_index(trait_def),
         }
     }
 
@@ -433,7 +447,12 @@ impl<'g> TraitScopes<'g> {
         match self.per_event_shapes.get(event) {
             Some(shapes) => {
                 let mut types = self.base.clone();
-                types.payload = hydrate_included_relations(schema, trait_def, event, shapes.clone());
+                types.payload = hydrate_with(
+                    schema,
+                    trait_def,
+                    self.fetch_index.get(event).map(Vec::as_slice),
+                    shapes.clone(),
+                );
                 types.optional_payload = optional_payload_fields(trait_def, Some(event));
                 if !types.optional_payload.is_empty() {
                     let guaranteed = self.guaranteed.get_or_init(|| {
@@ -600,3 +619,78 @@ pub fn collect_payload_shapes(
     map
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::type_scope::declared_types::DECLARED_BUILDS;
+    use orbital_core_base::json_value::from_json_value;
+
+    fn program(transitions: usize) -> OrbitalSchema {
+        let trans: Vec<_> = (0..transitions)
+            .map(|i| {
+                serde_json::json!({ "from": "idle", "to": "idle", "event": format!("E{i}"), "effects": [
+                    ["fetch", "Row", { "emit": { "success": format!("E{i}") } }]
+                ] })
+            })
+            .collect();
+        let events: Vec<_> = (0..transitions)
+            .map(|i| serde_json::json!({ "key": format!("E{i}"), "name": format!("E{i}") }))
+            .collect();
+        let orbitals: Vec<_> = ["A", "B"].iter().map(|n| serde_json::json!({
+                "name": n,
+                "entity": { "name": format!("Row{n}"), "persistence": "runtime", "fields": [
+                    { "name": "id", "type": "string", "required": true }
+                ] },
+                "traits": [{ "name": "T", "linkedEntity": format!("Row{n}"), "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "events": events, "transitions": trans } }],
+                "pages": []
+            })).collect();
+        from_json_value(&serde_json::json!({ "name": "app", "orbitals": orbitals }))
+        .expect("program")
+    }
+
+    fn entities(schema: &OrbitalSchema) -> HashMap<String, EntityDefinition> {
+        schema
+            .orbitals
+            .iter()
+            .filter_map(|o| o.entity.as_inline().map(|d| (d.name.clone(), d.clone())))
+            .collect()
+    }
+
+    #[test]
+    fn declared_types_are_built_once_per_program() {
+        let schema = program(2);
+        let defs = entities(&schema);
+        let guaranteed = GuaranteedPayloads::new();
+        let declared = crate::type_scope::declared_types::DeclaredTypes::new(&schema);
+        DECLARED_BUILDS.with(|n| n.set(0));
+        for orbital in &schema.orbitals {
+            for r in &orbital.traits {
+                if let orbital_core_base::schema::TraitReference::Inline(t) = r {
+                    TraitScopes::with_declared(&schema, t, &defs, &guaranteed, &declared);
+                }
+            }
+        }
+        assert_eq!(DECLARED_BUILDS.with(|n| n.get()), 0);
+    }
+
+    #[test]
+    fn a_trait_with_many_transitions_walks_its_effects_once() {
+        let schema = program(12);
+        let defs = entities(&schema);
+        let guaranteed = GuaranteedPayloads::new();
+        let t = match &schema.orbitals[0].traits[0] {
+            orbital_core_base::schema::TraitReference::Inline(t) => t,
+            _ => panic!("inline trait"),
+        };
+        let declared = crate::type_scope::declared_types::DeclaredTypes::new(&schema);
+        FETCH_WALKS.with(|n| n.set(0));
+        let scopes = TraitScopes::with_declared(&schema, t, &defs, &guaranteed, &declared);
+        for tr in &t.state_machine.transitions {
+            scopes.types_for(&schema, t, &tr.event);
+        }
+        assert_eq!(FETCH_WALKS.with(|n| n.get()), 1);
+    }
+}

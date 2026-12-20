@@ -84,11 +84,46 @@ pub enum OsGrantPass {
     Final,
 }
 
+/// The one list of call heads the grant analysis reads; `each_os_call`, `program_uses`, `guest_needs`,
+/// `opens_declared_guest` and `grant_relevant` all classify through it.
+enum GrantHead {
+    Os(OsOp),
+    ProgramOpen,
+    ProgramDispatch,
+    ProgramInputs,
+    HmacSha,
+    Granted,
+    Plain,
+}
+
+fn registry_grant(head: &str) -> Option<&'static [crate::os_grants::OsGrantNeed]> {
+    crate::language::registry::try_get_operator(head).and_then(|operator| operator.grant.as_deref())
+}
+
+fn grant_head(head: &str) -> GrantHead {
+    if let Some(op) = OsOp::from_name(head) {
+        return GrantHead::Os(op);
+    }
+    match head {
+        "program/open" => GrantHead::ProgramOpen,
+        "program/dispatch" => GrantHead::ProgramDispatch,
+        "program/inputs" => GrantHead::ProgramInputs,
+        "hmac/sha" => GrantHead::HmacSha,
+        _ if registry_grant(head).is_some() => GrantHead::Granted,
+        _ => GrantHead::Plain,
+    }
+}
+
+/// The one list of object keys the grant analysis reads.
+fn grant_trigger_key(key: &str) -> bool {
+    matches!(key, "credential" | "anchor")
+}
+
 fn each_os_call<'a>(expr: &'a SExpression, visit: &mut dyn FnMut(OsOp, &'a [SExpression]) -> Result<(), crate::language_data::LanguageDataError>) -> Result<(), crate::language_data::LanguageDataError> {
     match expr {
         SExpression::Array(arr) => {
             if let Some(SExpression::String(head)) = arr.first() {
-                if let Some(op) = OsOp::from_name(head) {
+                if let GrantHead::Os(op) = grant_head(head) {
                     visit(op, &arr[1..])?;
                 }
             }
@@ -626,7 +661,7 @@ fn guest_needs(expr: &SExpression, out: &mut Vec<(&'static str, OsRequirement)>)
         _ => None,
     };
     match items.first() {
-        Some(SExpression::String(head)) if head == "program/open" => {
+        Some(SExpression::String(head)) if matches!(grant_head(head), GrantHead::ProgramOpen) => {
             if let Some(options) = literal(2) {
                 let held = |key: &str| options.get(key).is_some();
                 if ["grants", "arenas", "declared", "program", "env"].iter().any(|key| held(key)) {
@@ -640,7 +675,7 @@ fn guest_needs(expr: &SExpression, out: &mut Vec<(&'static str, OsRequirement)>)
                 }
             }
         }
-        Some(SExpression::String(head)) if head == "program/dispatch" => {
+        Some(SExpression::String(head)) if matches!(grant_head(head), GrantHead::ProgramDispatch) => {
             if literal(3).is_some_and(|options| options.get("guest").is_some()) {
                 out.push(("program/dispatch", kernel(KernelKind::Spawn)));
             }
@@ -666,7 +701,7 @@ fn declared_ceiling_uses(atom: &OsGrants) -> bool {
 fn opens_declared_guest(expr: &SExpression) -> bool {
     match expr {
         SExpression::Array(items) => {
-            let declared = items.first().and_then(SExpression::as_str) == Some("program/open")
+            let declared = items.first().and_then(SExpression::as_str).is_some_and(|head| matches!(grant_head(head), GrantHead::ProgramOpen))
                 && match items.get(2) {
                     Some(SExpression::Object(options)) => options.get("declared").is_some(),
                     None => false,
@@ -697,8 +732,8 @@ fn program_uses(expr: &SExpression, config: &IndexMap<String, ConfigField>, out:
             if let Some(SExpression::String(head)) = items.first() {
                 let kernel = |kind| OsRequirement::Kernel { kind, operator: None };
                 let option = |at: usize, key: &str| matches!(items.get(at), Some(SExpression::Object(fields)) if fields.get(key).is_some());
-                match head.as_str() {
-                    "program/open" => {
+                match grant_head(head) {
+                    GrantHead::ProgramOpen => {
                         let opaque = !matches!(items.get(2), None | Some(SExpression::Object(_)));
                         let held = |key: &str| opaque || option(2, key);
                         if ["grants", "arenas", "declared", "program", "env"].iter().any(|key| held(key)) {
@@ -716,24 +751,23 @@ fn program_uses(expr: &SExpression, config: &IndexMap<String, ConfigField>, out:
                             }
                         }
                     }
-                    "program/dispatch" if option(3, "guest") || !matches!(items.get(3), None | Some(SExpression::Object(_))) => {
+                    GrantHead::ProgramDispatch if option(3, "guest") || !matches!(items.get(3), None | Some(SExpression::Object(_))) => {
                         out.push(kernel(KernelKind::Spawn));
                     }
-                    "program/inputs" => {
+                    GrantHead::ProgramInputs => {
                         out.push(kernel(KernelKind::Spawn));
                         out.push(kernel(KernelKind::Declared));
                     }
-                    "hmac/sha" if items.get(2).and_then(SExpression::as_str) == Some("credential") => {
+                    GrantHead::HmacSha if items.get(2).and_then(SExpression::as_str) == Some("credential") => {
                         if let Some(name) = items.get(3) {
                             credential_uses(name, config, out);
                         }
                     }
-                    name => {
-                        if OsOp::from_name(name).is_none() {
-                            if let Some(grant) = crate::language::registry::try_get_operator(name).and_then(|operator| operator.grant.as_deref()) {
-                                for need in grant {
-                                    out.extend(super::requirements::need_of(need, &items[1..], &|_| false).unwrap_or_default());
-                                }
+                    GrantHead::Os(_) => {}
+                    _ => {
+                        if let Some(grant) = registry_grant(head) {
+                            for need in grant {
+                                out.extend(super::requirements::need_of(need, &items[1..], &|_| false).unwrap_or_default());
                             }
                         }
                     }
@@ -744,6 +778,7 @@ fn program_uses(expr: &SExpression, config: &IndexMap<String, ConfigField>, out:
         SExpression::Object(fields) => {
             for (key, value) in fields.iter() {
                 match key.as_str() {
+                    _ if !grant_trigger_key(key) => program_uses(value, config, out),
                     "credential" => credential_uses(value, config, out),
                     "anchor" => match value {
                         SExpression::Object(anchor) => match anchor.get("env") {
@@ -1453,11 +1488,35 @@ thread_local! {
     pub(super) static NEEDS_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static TRAIT_BODIES_ANALYSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether `expr` holds a call or key the grant analysis reads: an `os/` operator, a guest-opening or credential
+/// call (`program_uses`, `guest_needs`), an operator whose table entry carries a `grant`, or a `credential`/`anchor` key.
+fn grant_relevant(expr: &SExpression) -> bool {
+    match expr {
+        SExpression::Array(items) => {
+            let head = matches!(items.first(), Some(SExpression::String(head)) if !matches!(grant_head(head), GrantHead::Plain));
+            head || items.iter().any(grant_relevant)
+        }
+        SExpression::Object(fields) => fields.iter().any(|(key, value)| grant_trigger_key(key) || grant_relevant(value)),
+        _ => false,
+    }
+}
+
+fn body_grant_relevant(trait_def: &TraitDefinition) -> bool {
+    trait_def.state_machine.transitions.iter().flat_map(|transition| transition.effects.iter().flatten()).any(grant_relevant)
+        || trait_def.ticks.iter().flatten().flat_map(|tick| tick.effects.iter()).any(grant_relevant)
+}
+
 fn needs(schema: &OrbitalSchema, mut out: FindingSink<'_>) -> Result<Needs, crate::language_data::LanguageDataError> {
     #[cfg(test)]
     NEEDS_RUNS.with(|runs| runs.set(runs.get() + 1));
     let mut needs_by_orbital: Vec<Vec<OsRequirement>> = Vec::new();
     let mut declared_by_orbital: Vec<bool> = Vec::new();
+    let mut relevant: BTreeMap<*const TraitDefinition, bool> = BTreeMap::new();
     for (i, orbital) in schema.orbitals.iter().enumerate() {
         let grants = schema.orbital_os_grants(orbital);
         let mut needs: Vec<OsRequirement> = Vec::new();
@@ -1475,6 +1534,11 @@ fn needs(schema: &OrbitalSchema, mut out: FindingSink<'_>) -> Result<Needs, crat
                     needs.push(OsRequirement::Env { name: name.to_string() });
                 }
             }
+            if !*relevant.entry(std::sync::Arc::as_ptr(trait_def)).or_insert_with(|| body_grant_relevant(trait_def)) {
+                continue;
+            }
+            #[cfg(test)]
+            TRAIT_BODIES_ANALYSED.with(|runs| runs.set(runs.get() + 1));
             trait_needs(&orbital.name, &grants, trait_def, reachable_effect_sites(orbital, trait_def, &path, &mut raised_cache), &mut needs, &mut declared_guest, FindingSink(out.0.as_deref_mut()))?;
         }
         needs.extend(grants.config_gated.iter().map(|gated| gated.need.clone()));

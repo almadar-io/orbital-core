@@ -4168,6 +4168,23 @@ mod static_check {
         assert!(has(&findings(&unused, OsGrantPass::Final), OsGrantFindingCode::Unused), "an unused grant is still reported");
     }
 
+    #[test]
+    fn prune_analyses_no_trait_body_without_a_grant_relevant_call() {
+        use crate::os_grants::static_check::TRAIT_BODIES_ANALYSED;
+        let count = |orbitals: Vec<serde_json::Value>| {
+            let before = TRAIT_BODIES_ANALYSED.with(|runs| runs.get());
+            let schema = pruned(orbitals, &[]);
+            (TRAIT_BODIES_ANALYSED.with(|runs| runs.get()) - before, schema)
+        };
+        let inert: Vec<_> = (0..20).map(|n| orbital(&format!("Idle{n}"), stamped(), None, json!([["set", "@entity.x", 1]]), json!({}))).collect();
+        let (bodies, schema) = count(inert);
+        assert_eq!(bodies, 0, "no os call, no body analysed");
+        assert!(grants_of(&schema, "Idle0").is_none(), "the unused composed grant is still pruned");
+        let (bodies, schema) = count(vec![orbital("Holder", stamped(), None, json!([["os/getenv", "AUTH_ISSUER_HOST"]]), json!({}))]);
+        assert_eq!(bodies, 1, "control: an os call is analysed");
+        assert_eq!(grants_of(&schema, "Holder").expect("kept").env, vec!["AUTH_ISSUER_HOST".to_string()]);
+    }
+
     // EXEC-GRANTS-2: a grant composition copied onto an orbital stays only where a call of that orbital uses it.
     #[test]
     fn a_composed_grant_lands_only_on_the_orbital_whose_call_uses_it() {
