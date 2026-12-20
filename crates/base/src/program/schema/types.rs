@@ -5,7 +5,7 @@
 use std::prelude::v1::*;
 
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::schema::sexpr::SExpression;

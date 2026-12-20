@@ -2,6 +2,7 @@
 
 use crate::value_deserialize::from_value;
 use super::*;
+use crate::schema::trait_use::TraitUse;
 
 fn deserialize_data_entities<'de, D>(d: D) -> Result<Option<Vec<EntityDefinition>>, D::Error>
 where
@@ -746,61 +747,20 @@ impl TraitDefinition {
     /// Every entity field NAME this trait's own body reads or writes — the
     /// union of `@entity.<field>` refs and `set @entity.<field>` writers
     /// across every guard, transition effect, tick guard/effect, and
-    /// config-field default. Reuses the single canonical walker
-    /// `SExpression::collect_entity_field_refs` (the same one
-    /// `phases/validation/entity_mutation.rs`'s `collect_entity_field_reads`
-    /// and `binding.rs` use in the compiler) — no second S-expression
-    /// walker. Entity-agnostic: this says which field NAMES the trait's own
+    /// config-field default, read from [`TraitUse`]. Entity-agnostic: this says which field NAMES the trait's own
     /// logic touches, not which entity they belong to — a caller matches the
     /// result against a specific `EntityDefinition`.
     pub fn referenced_entity_field_names(&self) -> HashSet<String> {
-        let (referenced, set_fields) = self.entity_field_refs();
-        let mut out: HashSet<String> = referenced.into_keys().collect();
-        out.extend(set_fields);
+        let view = TraitUse::of(self);
+        let mut out: HashSet<String> = view.entity_reads.into_keys().collect();
+        out.extend(view.entity_sets);
         out
     }
 
     /// The entity field NAMES this trait's own body writes with `set @entity.<field>`: the setter half of
     /// [`Self::referenced_entity_field_names`]'s one walk.
     pub fn set_entity_field_names(&self) -> HashSet<String> {
-        self.entity_field_refs().1
-    }
-
-    fn entity_field_refs(&self) -> (HashMap<String, String>, HashSet<String>) {
-        let mut referenced: HashMap<String, String> = HashMap::new();
-        let mut set_fields: HashSet<String> = HashSet::new();
-        for transition in &self.state_machine.transitions {
-            if let Some(guard) = &transition.guard {
-                guard.collect_entity_field_refs(&mut referenced, &mut set_fields, "GUARD");
-            }
-            if let Some(effects) = &transition.effects {
-                for effect in effects {
-                    effect.collect_entity_field_refs(&mut referenced, &mut set_fields, "EFFECT");
-                }
-            }
-        }
-        if let Some(ticks) = &self.ticks {
-            for tick in ticks {
-                if let Some(guard) = &tick.guard {
-                    guard.collect_entity_field_refs(&mut referenced, &mut set_fields, "TICK_GUARD");
-                }
-                for effect in &tick.effects {
-                    effect.collect_entity_field_refs(&mut referenced, &mut set_fields, "TICK");
-                }
-            }
-        }
-        if let Some(config) = &self.config {
-            for field in config.values() {
-                if let Some(default) = &field.default {
-                    default.collect_entity_field_refs(
-                        &mut referenced,
-                        &mut set_fields,
-                        "CONFIG_DEFAULT",
-                    );
-                }
-            }
-        }
-        (referenced, set_fields)
+        TraitUse::of(self).entity_sets
     }
 }
 

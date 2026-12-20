@@ -1,0 +1,125 @@
+//! The one typed read of what a trait body uses: `@entity.<field>` reads and writes, and the
+//! `@trait.<Name>` tokens it embeds. One walk per expression feeds every caller.
+#[cfg(not(feature = "std"))]
+use std::prelude::v1::*;
+
+use crate::schema::sexpr::SExpression;
+use crate::schema::types::TraitDefinition;
+use std::collections::{HashMap, HashSet};
+
+/// The `<Name>` of an `@trait.<Name>` token: the text after `@trait.` up to the first `.` or `[`,
+/// non-empty. `@trait.X`, `@trait.X.y` and `@trait.X[0]` all name `X`.
+pub fn trait_ref_name(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("@trait.")?;
+    let end = rest.find(['.', '[']).unwrap_or(rest.len());
+    (end > 0).then(|| &rest[..end])
+}
+
+fn root_field(path: &str) -> &str {
+    let field = path.split('.').next().unwrap_or("");
+    field.split('[').next().unwrap_or(field)
+}
+
+/// What a trait's own body reads, writes and embeds.
+#[derive(Debug, Default, Clone)]
+pub struct TraitUse {
+    /// `@entity.<field>` reads (a `set` target counts) -> first site tag; `id`, `createdAt`,
+    /// `updatedAt` are skipped.
+    pub entity_reads: HashMap<String, String>,
+    /// Fields written by `["set", "@entity.<field>", ..]`.
+    pub entity_sets: HashSet<String>,
+    /// `@trait.<Name>` names in first-met order, deduped; the trait's own name is not removed.
+    pub trait_refs: Vec<String>,
+}
+
+impl TraitUse {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Transition guards and effects, tick guards and effects, config-field defaults.
+    pub fn of(td: &TraitDefinition) -> Self {
+        let mut view = Self::empty();
+        for transition in &td.state_machine.transitions {
+            if let Some(guard) = &transition.guard {
+                view.visit(guard, "GUARD");
+            }
+            for effect in transition.effects.iter().flatten() {
+                view.visit(effect, "EFFECT");
+            }
+        }
+        for tick in td.ticks.iter().flatten() {
+            if let Some(guard) = &tick.guard {
+                view.visit(guard, "TICK_GUARD");
+            }
+            for effect in &tick.effects {
+                view.visit(effect, "TICK");
+            }
+        }
+        for field in td.config.iter().flat_map(|c| c.values()) {
+            if let Some(default) = &field.default {
+                view.visit(default, "CONFIG_DEFAULT");
+            }
+        }
+        view
+    }
+
+    pub fn visit(&mut self, expr: &SExpression, site: &str) {
+        walk(
+            expr,
+            site,
+            &mut self.entity_reads,
+            &mut self.entity_sets,
+            Some(&mut self.trait_refs),
+        );
+    }
+}
+
+pub(crate) fn walk(
+    expr: &SExpression,
+    site: &str,
+    reads: &mut HashMap<String, String>,
+    sets: &mut HashSet<String>,
+    mut trait_refs: Option<&mut Vec<String>>,
+) {
+    match expr {
+        SExpression::String(s) => {
+            if let Some(path) = s.strip_prefix("@entity.") {
+                let field = root_field(path);
+                if !field.is_empty() && !matches!(field, "id" | "createdAt" | "updatedAt") {
+                    reads
+                        .entry(field.to_string())
+                        .or_insert_with(|| site.to_string());
+                }
+            } else if let (Some(name), Some(refs)) = (trait_ref_name(s), trait_refs.as_deref_mut())
+            {
+                if !refs.iter().any(|r| r == name) {
+                    refs.push(name.to_string());
+                }
+            }
+        }
+        SExpression::Array(arr) => {
+            if let (Some(SExpression::String(op)), Some(SExpression::String(target))) =
+                (arr.first(), arr.get(1))
+            {
+                if op == "set" {
+                    if let Some(path) = target.strip_prefix("@entity.") {
+                        let field = root_field(path);
+                        if !field.is_empty() {
+                            sets.insert(field.to_string());
+                        }
+                    }
+                }
+            }
+            for item in arr {
+                walk(item, site, reads, sets, trait_refs.as_deref_mut());
+            }
+        }
+        SExpression::Object(obj) => {
+            for value in obj.values() {
+                walk(value, site, reads, sets, trait_refs.as_deref_mut());
+            }
+        }
+        _ => {}
+    }
+}

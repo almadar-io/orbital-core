@@ -2,7 +2,6 @@
 //!
 //! These types mirror the TypeScript OrbitalSchema and can deserialize `.orb` files.
 
-pub mod embed_tokens;
 pub mod format;
 pub mod fingerprint;
 pub use fingerprint::{capture_trait_source_declaration, expression_fingerprint, trait_execution_fingerprint};
@@ -12,11 +11,10 @@ pub mod primary_entity;
 pub mod quote;
 pub mod row_route;
 pub mod sexpr;
+pub mod trait_use;
 pub mod types;
 
-pub use embed_tokens::{
-    collect_state_machine_trait_tokens, collect_trait_tokens, trait_embed_children,
-};
+pub use trait_use::{trait_ref_name, TraitUse};
 pub use format::format_sexpr;
 pub use behavior_value::is_pascal;
 pub use non_empty::{

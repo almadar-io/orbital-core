@@ -9,6 +9,7 @@ use std::prelude::v1::*;
 use crate::ir::effects::OirEffect;
 use crate::ir::expr::OirExpr;
 use crate::ir::types::{OirModule, OirPattern, OirValue};
+use crate::schema::trait_ref_name;
 use std::collections::HashSet;
 
 /// Every `render-ui` pattern reachable from a transition's effects,
@@ -38,24 +39,6 @@ pub fn render_ui_patterns(effects: &[OirExpr]) -> Vec<&OirPattern> {
         walk(effect, &mut out);
     }
     out
-}
-
-/// The bare trait token of an `@trait.<PascalName>` string, else `None`.
-/// Multi-segment forms (`@trait.X.anything`) intentionally do not match.
-pub fn parse_trait_embed_token(s: &str) -> Option<&str> {
-    let rest = s.strip_prefix("@trait.")?;
-    if rest.is_empty() || rest.contains('.') {
-        return None;
-    }
-    let mut chars = rest.chars();
-    let first = chars.next()?;
-    if !first.is_ascii_uppercase() {
-        return None;
-    }
-    if !chars.all(|c| c.is_ascii_alphanumeric()) {
-        return None;
-    }
-    Some(rest)
 }
 
 /// Recursively collect trait names from every `@trait.<Name>` string in a
@@ -104,7 +87,7 @@ pub fn collect_trait_refs_from_value(
 /// pattern in the module. A trait in this set renders only at the
 /// `@trait.X` site of its host, never as a standalone slot writer.
 pub fn build_embedded_trait_set(module: &OirModule) -> HashSet<String> {
-    let resolve = |s: &str| parse_trait_embed_token(s).map(str::to_string);
+    let resolve = |s: &str| trait_ref_name(s).map(str::to_string);
     let mut out = HashSet::new();
     for trait_def in &module.traits {
         for trans in &trait_def.transitions {
@@ -180,17 +163,17 @@ mod tests {
     }
 
     #[test]
-    fn malformed_tokens_do_not_match() {
-        for bad in [
-            "@trait.x",
-            "@trait.A.b",
-            "@trait.",
-            "@entity.A",
-            "A",
-            "@trait.1A",
+    fn trait_tokens_follow_the_one_dotted_rule() {
+        for (text, want) in [
+            ("@trait.NoteList", Some("NoteList")),
+            ("@trait.A.b", Some("A")),
+            ("@trait.A[1]", Some("A")),
+            ("@trait.", None),
+            ("@trait.[0]", None),
+            ("@entity.A", None),
+            ("A", None),
         ] {
-            assert!(parse_trait_embed_token(bad).is_none(), "{bad}");
+            assert_eq!(trait_ref_name(text), want, "{text}");
         }
-        assert_eq!(parse_trait_embed_token("@trait.NoteList"), Some("NoteList"));
     }
 }

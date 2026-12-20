@@ -682,52 +682,6 @@ fn is_statically_false_false_for_binding_string() {
     assert!(!SExpression::string("@config.knob").is_statically_false());
 }
 
-fn reads(node: serde_json::Value) -> Vec<String> {
-    let expr: SExpression = from_json_value(&node).expect("s-expression");
-    let mut out = std::collections::HashSet::new();
-    expr.collect_entity_reads(&mut out);
-    let mut v: Vec<String> = out.into_iter().collect();
-    v.sort();
-    v
-}
-
-#[test]
-fn entity_reads_skip_the_set_target() {
-    assert!(reads(serde_json::json!([
-        "set",
-        "@entity.searchTerm",
-        "?searchTerm"
-    ]))
-    .is_empty());
-}
-
-#[test]
-fn entity_reads_count_a_field_read_inside_the_set_value() {
-    assert_eq!(
-        reads(serde_json::json!([
-            "set",
-            "@entity.total",
-            ["+", "@entity.subtotal", 1]
-        ])),
-        vec!["subtotal"]
-    );
-}
-
-#[test]
-fn entity_reads_count_render_bindings_by_their_root_field() {
-    assert_eq!(
-        reads(
-            serde_json::json!(["render-ui", "main", { "type": "typography", "content": "@entity.profile.name", "items": "@entity.rows[0]" }])
-        ),
-        vec!["profile", "rows"]
-    );
-}
-
-#[test]
-fn entity_reads_ignore_payload_and_config_bindings() {
-    assert!(reads(serde_json::json!(["if", "@config.on", "@payload.x", "?y"])).is_empty());
-}
-
 #[test]
 fn an_ir_node_is_16_bytes_because_lists_and_objects_are_shared_handles() {
     assert_eq!(std::mem::size_of::<SExpression>(), 16);

@@ -1548,6 +1548,62 @@ fn a_trait_states_its_step_owner_by_the_step_owner_config_knob() {
     assert_eq!(trait_with(serde_json::json!({ "stepOwner": { "type": "string" } })).declared_step_owner(), None);
 }
 
+fn trait_use_fixture() -> TraitDefinition {
+    crate::json_value::from_json_value(&serde_json::json!({
+        "name": "Host",
+        "stateMachine": {
+            "states": [{ "name": "idle", "isInitial": true }],
+            "transitions": [{
+                "from": "idle", "to": "idle", "event": "GO",
+                "guard": ["=", "@entity.a", 1],
+                "effects": [["set", "@entity.b", "@trait.Child.x"]]
+            }]
+        },
+        "ticks": [{
+            "name": "t", "interval": 100,
+            "effects": [["render-ui", "main", { "children": ["@trait.Other[0]"] }]]
+        }],
+        "listens": [{ "event": "E", "triggers": "GO", "payloadMapping": { "v": "@entity.c" } }],
+        "config": { "body": { "type": "string", "default": "@trait.Dflt" } }
+    }))
+    .expect("a trait")
+}
+
+#[test]
+fn trait_use_view_answers_fields_sets_and_trait_refs_in_one_pass() {
+    let view = crate::schema::TraitUse::of(&trait_use_fixture());
+    assert_eq!(view.entity_sets, HashSet::from(["b".to_string()]));
+    assert_eq!(view.entity_reads.get("a").map(String::as_str), Some("GUARD"));
+    assert_eq!(view.entity_reads.get("b").map(String::as_str), Some("EFFECT"));
+    assert_eq!(view.trait_refs, vec!["Child", "Other", "Dflt"]);
+}
+
+#[test]
+fn trait_use_control_entity_field_names_keep_their_surface() {
+    let td = trait_use_fixture();
+    assert_eq!(
+        td.referenced_entity_field_names(),
+        HashSet::from(["a".to_string(), "b".to_string()]),
+        "a listen payloadMapping read is not part of the surface"
+    );
+    assert_eq!(td.set_entity_field_names(), HashSet::from(["b".to_string()]));
+}
+
+#[test]
+fn trait_ref_name_is_one_token_rule() {
+    for (text, want) in [
+        ("@trait.A", Some("A")),
+        ("@trait.A.b", Some("A")),
+        ("@trait.A[1]", Some("A")),
+        ("@trait.", None),
+        ("@trait.[0]", None),
+        ("trait.A", None),
+        ("@traitA", None),
+    ] {
+        assert_eq!(crate::schema::trait_ref_name(text), want, "{text}");
+    }
+}
+
 mod sh3_refusals {
     use super::*;
     use serde_json::json;

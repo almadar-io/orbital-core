@@ -4131,6 +4131,42 @@ mod static_check {
         );
     }
 
+    fn needs_runs_during(run: impl FnOnce()) -> usize {
+        use crate::os_grants::static_check::NEEDS_RUNS;
+        let before = NEEDS_RUNS.with(|runs| runs.get());
+        run();
+        NEEDS_RUNS.with(|runs| runs.get()) - before
+    }
+
+    #[test]
+    fn prune_runs_no_analysis_when_no_orbital_declares_grants() {
+        let call = json!([["os/getenv", "AUTH_ISSUER_HOST"]]);
+        let runs = needs_runs_during(|| {
+            let schema = pruned(vec![orbital("Bare", json!(null), None, call.clone(), json!({}))], &[]);
+            assert!(grants_of(&schema, "Bare").is_none());
+        });
+        assert_eq!(runs, 0, "nothing to prune, nothing analysed");
+        let unpruned = program(json!(null), vec![orbital("Bare", json!(null), None, call.clone(), json!({}))]);
+        let pruned_schema = pruned(vec![orbital("Bare", json!(null), None, call, json!({}))], &[]);
+        assert_eq!(
+            findings(&pruned_schema, OsGrantPass::Final),
+            findings(&unpruned, OsGrantPass::Final),
+            "control: the early return leaves the final findings as they were"
+        );
+    }
+
+    #[test]
+    fn prune_analyses_once_when_an_orbital_declares_grants_and_findings_are_unchanged() {
+        let call = json!([["os/getenv", "AUTH_ISSUER_HOST"]]);
+        let runs = needs_runs_during(|| {
+            let schema = pruned(vec![orbital("Holder", stamped(), None, call.clone(), json!({}))], &[]);
+            assert_eq!(grants_of(&schema, "Holder").expect("kept").env, vec!["AUTH_ISSUER_HOST".to_string()]);
+        });
+        assert_eq!(runs, 1);
+        let unused = program(json!(null), vec![orbital("Idle", stamped(), None, json!([]), json!({}))]);
+        assert!(has(&findings(&unused, OsGrantPass::Final), OsGrantFindingCode::Unused), "an unused grant is still reported");
+    }
+
     // EXEC-GRANTS-2: a grant composition copied onto an orbital stays only where a call of that orbital uses it.
     #[test]
     fn a_composed_grant_lands_only_on_the_orbital_whose_call_uses_it() {

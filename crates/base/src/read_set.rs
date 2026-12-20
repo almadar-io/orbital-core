@@ -1,7 +1,7 @@
 //! The files a piece of work read, each with its state at the read, so a result built from them is reused only while all are unchanged.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::path::{Path, PathBuf};
 
@@ -73,6 +73,41 @@ pub fn is_immutable(path: &Path) -> bool {
 
 thread_local! {
     static OPEN: RefCell<Vec<Open>> = const { RefCell::new(Vec::new()) };
+}
+
+#[derive(Default)]
+struct EpochState {
+    depth: usize,
+    verified: HashSet<u64>,
+    stamps: HashMap<PathBuf, Option<String>>,
+}
+
+thread_local! {
+    static EPOCH: RefCell<EpochState> = RefCell::new(EpochState::default());
+}
+
+/// Guard of one resolve, validate or request on this thread: while any guard is alive, [`ReadSet::is_current`] stats a
+/// path once and skips a set it already proved current. Nested guards share the outermost epoch; it ends when the last drops.
+pub struct Epoch(());
+
+/// Opens (or joins) the epoch of this thread. A change made after a path's first stat reads as unchanged until the
+/// epoch ends, as in a recording, which keeps the first stamp. Hold it per request, never across a long-lived loop.
+pub fn epoch() -> Epoch {
+    EPOCH.with(|e| e.borrow_mut().depth += 1);
+    Epoch(())
+}
+
+impl Drop for Epoch {
+    fn drop(&mut self) {
+        EPOCH.with(|e| {
+            let mut e = e.borrow_mut();
+            e.depth -= 1;
+            if e.depth == 0 {
+                e.verified.clear();
+                e.stamps.clear();
+            }
+        });
+    }
 }
 
 #[cfg(test)]
@@ -211,13 +246,41 @@ impl ReadSet {
 
     /// Every recorded path is in the state it was read in. Inside a recording that already merged this set it was
     /// verified when merged: what is built from it matches the stamps the recording keeps, which are checked the next
-    /// time the recording's own result is reused.
+    /// time the recording's own result is reused. Inside an [`epoch`] a set proved current, and a path already stat-ed,
+    /// are not checked again; a stale answer is never kept.
     pub fn is_current(&self) -> bool {
-        let mut verified = OPEN.with(|open| open.borrow().last().map(|o| o.merged.clone()).unwrap_or_default());
-        let mut now: BTreeMap<&PathBuf, Option<String>> = BTreeMap::new();
-        self.each_set(&mut verified, &mut |set| {
-            set.paths.iter().all(|(path, seen)| is_immutable(path) || state_matches(path, seen, now.entry(path).or_insert_with(|| stamp(path))))
+        OPEN.with(|open| {
+            EPOCH.with(|epoch| {
+                let open = open.borrow();
+                let merged = open.last().map(|o| &o.merged);
+                let mut state = epoch.borrow_mut();
+                let EpochState { depth, verified, stamps } = &mut *state;
+                let tracking = *depth > 0;
+                let mut local = HashMap::new();
+                let stamps = if tracking { stamps } else { &mut local };
+                let mut visited = HashSet::new();
+                let ok = self.verify(&mut visited, &|id| merged.is_some_and(|m| m.contains(&id)) || verified.contains(&id), stamps);
+                if ok && tracking {
+                    verified.extend(visited);
+                }
+                ok
+            })
         })
+    }
+
+    fn verify(&self, visited: &mut HashSet<u64>, skip: &dyn Fn(u64) -> bool, stamps: &mut HashMap<PathBuf, Option<String>>) -> bool {
+        if self.id != 0 && (skip(self.id) || !visited.insert(self.id)) {
+            return true;
+        }
+        let own = self.paths.iter().all(|(path, seen)| {
+            is_immutable(path) || {
+                if !stamps.contains_key(path) {
+                    stamps.insert(path.clone(), stamp(path));
+                }
+                state_matches(path, seen, &stamps[path])
+            }
+        });
+        own && self.includes.iter().all(|included| included.verify(visited, skip, stamps))
     }
 
     /// Whether this set read `path` and it is still in the state it was read in; `false` for a path the set never read.
@@ -489,5 +552,63 @@ mod tests {
         assert!(!control.is_current(), "control: a path outside the root is re-stat'ed and seen changed");
         assert_eq!(STAMPS.with(std::cell::Cell::get) - before, 1);
         assert!(declare_immutable_roots(vec![live]).is_err(), "the roots are declared once");
+    }
+
+    #[test]
+    fn an_epoch_stats_a_path_once_across_is_current_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "one").unwrap();
+        begin();
+        read_to_string(&file).unwrap();
+        let a = end();
+        begin();
+        read_to_string(&file).unwrap();
+        let b = end();
+        let before = STAMPS.with(std::cell::Cell::get);
+        assert!(a.is_current() && a.is_current());
+        assert_eq!(STAMPS.with(std::cell::Cell::get) - before, 2, "control: with no epoch each call stats");
+        let before = STAMPS.with(std::cell::Cell::get);
+        let _e = epoch();
+        assert!(a.is_current() && b.is_current() && a.is_current());
+        assert_eq!(STAMPS.with(std::cell::Cell::get) - before, 1, "one path, one stat in the epoch");
+    }
+
+    #[test]
+    fn an_epoch_never_memoizes_a_stale_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "one").unwrap();
+        begin();
+        read_to_string(&file).unwrap();
+        let reads = end();
+        std::fs::write(&file, "two!").unwrap();
+        let _e = epoch();
+        assert!(!reads.is_current());
+        assert!(!reads.is_current(), "a false answer is evaluated again, never kept as current");
+    }
+
+    #[test]
+    fn epoch_ends_with_its_guard_and_an_edit_between_epochs_is_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "one").unwrap();
+        begin();
+        read_to_string(&file).unwrap();
+        let reads = end();
+        {
+            let _outer = epoch();
+            {
+                let _inner = epoch();
+                assert!(reads.is_current());
+            }
+            std::fs::write(&file, "two!").unwrap();
+            assert!(reads.is_current(), "inside the epoch the first stat stands, and the nested guard did not end it");
+        }
+        assert!(!reads.is_current(), "after the guard drops the edit is seen");
+        {
+            let _next = epoch();
+            assert!(!reads.is_current(), "control: a new epoch re-stats");
+        }
     }
 }

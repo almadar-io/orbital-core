@@ -648,34 +648,6 @@ impl SExpression {
         }
     }
 
-    /// Every `@entity.<field>` this node READS, by root field. A `set` target is a write, so
-    /// only its value is walked (`collect_entity_field_refs` counts the target too).
-    pub fn collect_entity_reads(&self, out: &mut HashSet<String>) {
-        match self {
-            SExpression::String(s) => {
-                if let Some(path) = s.strip_prefix("@entity.") {
-                    let field = path.split(['.', '[']).next().unwrap_or("");
-                    if !field.is_empty() {
-                        out.insert(field.to_string());
-                    }
-                }
-            }
-            SExpression::Array(arr) => {
-                let is_set = matches!(
-                    (arr.first(), arr.get(1)),
-                    (Some(SExpression::String(op)), Some(SExpression::String(target)))
-                        if op == "set" && target.starts_with("@entity.")
-                );
-                let skip = if is_set { 2 } else { 0 };
-                arr.iter()
-                    .skip(skip)
-                    .for_each(|i| i.collect_entity_reads(out));
-            }
-            SExpression::Object(obj) => obj.values().for_each(|v| v.collect_entity_reads(out)),
-            _ => {}
-        }
-    }
-
     /// Walk this S-expression collecting every `@entity.<field>` reference into
     /// `referenced_fields` (keyed by field name → the originating event, first
     /// reference wins) and every `["set", "@entity.<field>", ...]` setter call
@@ -692,51 +664,6 @@ impl SExpression {
         set_fields: &mut HashSet<String>,
         transition_event: &str,
     ) {
-        match self {
-            SExpression::String(s) if s.starts_with("@entity.") => {
-                let path = &s[8..];
-                let field = path.split('.').next().unwrap_or("");
-                let field = field.split('[').next().unwrap_or(field);
-                if !field.is_empty()
-                    && field != "id"
-                    && field != "createdAt"
-                    && field != "updatedAt"
-                {
-                    referenced_fields
-                        .entry(field.to_string())
-                        .or_insert_with(|| transition_event.to_string());
-                }
-            }
-            SExpression::Array(arr) => {
-                if arr.len() >= 2 {
-                    if let (SExpression::String(op), SExpression::String(target)) =
-                        (&arr[0], &arr[1])
-                    {
-                        if op == "set" && target.starts_with("@entity.") {
-                            let setter_path = &target[8..];
-                            let setter_field = setter_path.split('.').next().unwrap_or("");
-                            let setter_field =
-                                setter_field.split('[').next().unwrap_or(setter_field);
-                            if !setter_field.is_empty() {
-                                set_fields.insert(setter_field.to_string());
-                            }
-                        }
-                    }
-                }
-                for item in arr {
-                    item.collect_entity_field_refs(referenced_fields, set_fields, transition_event);
-                }
-            }
-            SExpression::Object(obj) => {
-                for value in obj.values() {
-                    value.collect_entity_field_refs(
-                        referenced_fields,
-                        set_fields,
-                        transition_event,
-                    );
-                }
-            }
-            _ => {}
-        }
+        crate::schema::trait_use::walk(self, transition_event, referenced_fields, set_fields, None);
     }
 }
