@@ -429,6 +429,15 @@ impl StrictOperator for NthOp {
     }
 }
 
+/// The first position holding a value equal to `needle`; a packed list is compared lane by lane, and a needle that is not a number matches none.
+fn position_of(items: ListView<'_>, needle: &Value) -> Option<usize> {
+    match items {
+        ListView::Boxed(items) => items.iter().position(|candidate| candidate == needle),
+        ListView::I64(items) => needle.is_numeric().then(|| items.iter().position(|n| Value::Int(*n) == *needle)).flatten(),
+        ListView::F64(items) => needle.is_numeric().then(|| items.iter().position(|n| Value::Number(*n) == *needle)).flatten(),
+    }
+}
+
 pub struct IncludesOp;
 impl StrictOperator for IncludesOp {
     fn apply(&self, args: &[&Value], _ctx: &BindingContext) -> EvalResult {
@@ -436,7 +445,7 @@ impl StrictOperator for IncludesOp {
         let arr = args[0];
         let item = args[1];
         let items = arr.as_list().ok_or_else(|| arr.kind_error("array"))?;
-        Ok(Value::Bool(items.iter().any(|candidate| candidate.as_ref() == item)))
+        Ok(Value::Bool(position_of(items, item).is_some()))
     }
 }
 
@@ -859,7 +868,8 @@ impl OwningOperator for ArraySortOp {
             }
         };
         let mut anchor: Option<Value> = None;
-        for item in array.view().iter() {
+        let checked = if key.is_none() && array.as_boxed_or_empty().is_none() { ListView::Boxed(&[]) } else { array.view() };
+        for item in checked.iter() {
             let sort_key = field(&item);
             if sort_key.is_null() {
                 continue;
@@ -973,13 +983,7 @@ impl StrictOperator for ArrayIndexOfOp {
 
         let array = require_array!(arr);
 
-        for (i, item) in array.view().iter().enumerate() {
-            if *item == *needle {
-                return Ok(super::util::int_of(i));
-            }
-        }
-
-        Ok(Value::Int(-1))
+        Ok(position_of(array.view(), needle).map_or(Value::Int(-1), super::util::int_of))
     }
 }
 
@@ -1230,10 +1234,10 @@ impl OwningOperator for ArrayZipOp {
         };
 
         let result: Vec<Value> = array1
-            .into_inner()
-            .into_iter()
-            .zip(array2.into_inner())
-            .map(|(a, b)| Value::array(vec![a, b]))
+            .view()
+            .iter()
+            .zip(array2.view().iter())
+            .map(|(a, b)| Value::array(vec![a.into_owned(), b.into_owned()]))
             .collect();
 
         Ok(Value::array(result))
@@ -1422,6 +1426,15 @@ impl OwningOperator for ArrayDropOp {
 }
 
 /// array/range - Generate numeric range
+/// The elements a range will hold, reserved up front but never past the steps the unit has left to make them.
+fn range_capacity(count: f64) -> usize {
+    let count = count.ceil();
+    if !count.is_finite() || count <= 0.0 {
+        return 0;
+    }
+    (count as u64).min(crate::evaluator::steps::left()).min(1 << 24) as usize
+}
+
 pub struct ArrayRangeOp;
 impl StrictOperator for ArrayRangeOp {
     fn apply(&self, args: &[&Value], _ctx: &BindingContext) -> EvalResult {
@@ -1448,7 +1461,8 @@ impl StrictOperator for ArrayRangeOp {
             if *step == 0 {
                 return Err(EvalError::InvalidArgument("range: step 0 must be a non-zero finite number".to_string()).into());
             }
-            let mut result: Vec<i64> = Vec::new();
+            let span = if *step > 0 { end.saturating_sub(*start) } else { start.saturating_sub(*end) };
+            let mut result: Vec<i64> = Vec::with_capacity(range_capacity(span.max(0) as f64 / (*step as f64).abs()));
             let mut current = *start;
             while if *step > 0 { current < *end } else { current > *end } {
                 crate::evaluator::steps::step()?;
@@ -1470,7 +1484,7 @@ impl StrictOperator for ArrayRangeOp {
             .into());
         }
 
-        let mut result: Vec<f64> = Vec::new();
+        let mut result: Vec<f64> = Vec::with_capacity(range_capacity(((end - start) / step).max(0.0)));
         let mut current = start;
 
         if step > 0.0 {
@@ -2110,14 +2124,7 @@ impl OwningOperator for ArrayRemoveItemOp {
         require_arity!(args, "array/removeItem", >= 2);
         let item = std::mem::take(&mut args[1]);
         let mut array = require_array!(std::mem::take(&mut args[0]));
-        let mut found = None;
-        for (pos, v) in array.view().iter().enumerate() {
-            if *v == item {
-                found = Some(pos);
-                break;
-            }
-        }
-        if let Some(pos) = found {
+        if let Some(pos) = position_of(array.view(), &item) {
             if let Some(items) = array.i64_mut() {
                 items.remove(pos);
             } else if let Some(items) = array.f64_mut() {
@@ -2133,30 +2140,32 @@ impl OwningOperator for ArrayRemoveItemOp {
 /// Shared cosine core for array/cosine and array/nearest — the exact twin of
 /// `@almadar/evaluator`'s `cosineSimilarity` (std/array.ts), including its
 /// error conditions; a length mismatch, an empty vector or a zero-magnitude vector has no similarity (`None`).
+fn packed_lane<'a>(view: ListView<'a>) -> Option<Box<dyn Iterator<Item = f64> + 'a>> {
+    match view {
+        ListView::F64(items) => Some(Box::new(items.iter().copied())),
+        ListView::I64(items) => Some(Box::new(items.iter().map(|n| *n as f64))),
+        ListView::Boxed(_) => None,
+    }
+}
+
 fn cosine_similarity(a: ListView<'_>, b: ListView<'_>) -> Result<Option<f64>, OrbitalError> {
     if a.len() != b.len() || a.is_empty() {
         return Ok(None);
     }
-    if let (Some(a), Some(b)) = (a.as_f64(), b.as_f64()) {
-        let (mut dot, mut norm_a, mut norm_b) = (0.0, 0.0, 0.0);
-        for (av, bv) in a.iter().zip(b) {
+    let (mut dot, mut norm_a, mut norm_b) = (0.0, 0.0, 0.0);
+    if let (Some(a), Some(b)) = (packed_lane(a), packed_lane(b)) {
+        for (av, bv) in a.zip(b) {
             dot += av * bv;
             norm_a += av * av;
             norm_b += bv * bv;
         }
-        if norm_a == 0.0 || norm_b == 0.0 {
-            return Ok(None);
+    } else {
+        for (av, bv) in a.iter().zip(b.iter()) {
+            let (av, bv) = (av.number()?, bv.number()?);
+            dot += av * bv;
+            norm_a += av * av;
+            norm_b += bv * bv;
         }
-        return Ok(Some(dot / (norm_a.sqrt() * norm_b.sqrt())));
-    }
-    let mut dot = 0.0;
-    let mut norm_a = 0.0;
-    let mut norm_b = 0.0;
-    for (av, bv) in a.iter().zip(b.iter()) {
-        let (av, bv) = (av.number()?, bv.number()?);
-        dot += av * bv;
-        norm_a += av * av;
-        norm_b += bv * bv;
     }
     if norm_a == 0.0 || norm_b == 0.0 {
         return Ok(None);

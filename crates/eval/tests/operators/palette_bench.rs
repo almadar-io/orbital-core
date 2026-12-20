@@ -171,6 +171,7 @@ fn an_island_matching_nothing_adds_no_allocation_to_a_warm_loop() {
     let walked = metered(&expr, &ctx);
     let unrelated: orbital_core_base::schema::SExpression = from_json_value(&serde_json::json!(["math/hypot", 3, 4])).unwrap();
     let spec = IslandSpec {
+        table: orbital_core_base::language::registry::operator_table_identity().unwrap_or_default().to_string(),
         key: orbital_core_base::schema::expression_fingerprint(&unrelated).unwrap(),
         head: "+".to_string(),
         arity: 3,

@@ -40,6 +40,9 @@ pub struct IslandSpec {
     /// The operators the island calls through `kernel.call`, by the index it passes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calls: Vec<IslandCall>,
+    /// The identity of the operator table the island's `op_id`s were assigned from; a kernel with another table refuses it.
+    #[serde(default)]
+    pub table: String,
 }
 
 /// One operator call an island makes through `kernel.call`: the operator and how its arguments and answer are laid
@@ -341,6 +344,9 @@ fn bind(ty: &OperatorTypeRef, arg: &Machine, bound: &mut Bindings) -> bool {
                     OperatorTypeRef::Tagged(OperatorTypeRefKind::Record) => {
                         matches!(arg, Machine::Record { .. })
                     }
+                    OperatorTypeRef::Tagged(OperatorTypeRefKind::Union { of }) => {
+                        of.iter().any(|member| bind(member, arg, &mut Bindings::new()))
+                    }
                     other => bind(other, arg, &mut Bindings::new()),
                 };
                 if !fits {
@@ -363,6 +369,20 @@ fn bind(ty: &OperatorTypeRef, arg: &Machine, bound: &mut Bindings) -> bool {
             (Some(kept), Machine::Optional { inner }) => bind(kept, inner, bound),
             _ => false,
         },
+        OperatorTypeRef::Tagged(OperatorTypeRefKind::Object { fields, open, optional }) => {
+            let Machine::Record { fields: held } = arg else {
+                return false;
+            };
+            *open != Some(true)
+                && optional.is_empty()
+                && !fields.is_empty()
+                && fields.len() == held.len()
+                && fields.iter().all(|(name, ty)| {
+                    held.iter()
+                        .find(|(held_name, _)| held_name == name)
+                        .is_some_and(|(_, machine)| bind(ty, machine, bound))
+                })
+        }
         _ => machine_of(ty, bound).as_ref() == Some(arg),
     }
 }
@@ -650,6 +670,7 @@ mod tests {
     #[test]
     fn a_spec_carries_its_module_as_text_and_reads_back_whole() {
         let spec = IslandSpec {
+            table: String::new(),
             key: "ab".to_string(),
             head: "array/reduce".to_string(),
             arity: 4,

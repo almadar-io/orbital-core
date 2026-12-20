@@ -48,6 +48,7 @@ fn used_by(expr: &SExpression) -> (Value, u64) {
 
 fn spec_of(expr: &SExpression, head: &str, arity: usize) -> IslandSpec {
     IslandSpec {
+        table: orbital_core_base::language::registry::operator_table_identity().unwrap_or_default().to_string(),
         key: expression_fingerprint(expr).expect("fingerprint"),
         head: head.to_string(),
         arity,

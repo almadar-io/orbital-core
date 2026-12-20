@@ -9,7 +9,7 @@ use orbital_core_base::ir::expr::OirBinding;
 use orbital_core_base::ir::layout::PathStep;
 use orbital_core_base::error::{EvalError, OrbitalError};
 use orbital_core_base::ir::step::island::{decode, encode, encode_at, IslandCall, IslandMemory, IslandSpec, Machine, ANSWER};
-use orbital_core_base::language::registry::{operator_by_id, operators};
+use orbital_core_base::language::registry::{operator_by_id, operator_table_identity, operators};
 use super::operators::{get_operator, CallSite, EvalResult, OperatorKind};
 use orbital_core_base::schema::expression_fingerprint;
 use orbital_core_base::schema::sexpr::SExpression;
@@ -187,6 +187,12 @@ type Heads = HashMap<(String, usize), Vec<usize>>;
 
 fn tabulate(specs: &[IslandSpec], mut entries: Vec<Entry>, mut heads: Heads) -> Result<(Vec<Entry>, Heads), String> {
     for spec in specs {
+        let running = operator_table_identity().unwrap_or_default();
+        if spec.table != running {
+            let error = format!("island {} is stamped with operator table {:?}, this kernel runs {running:?}", spec.key, spec.table);
+            tracing::error!(target: "orbital_core_eval", %error, "islands refused");
+            return Err(error);
+        }
         if entries.iter().any(|entry: &Entry| entry.key == spec.key) {
             continue;
         }

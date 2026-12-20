@@ -97,6 +97,7 @@ fn spec_with(
         output: island.output,
         wasm: island.wasm,
         calls: island.calls,
+        table: orbital_core_base::language::registry::operator_table_identity().ok_or("no operator table installed")?.to_string(),
     })
 }
 
@@ -179,6 +180,18 @@ mod tests {
             expr = call("+", vec![expr, num(1.0)]);
         }
         expr
+    }
+
+    #[test]
+    fn a_compiled_island_is_stamped_with_the_running_operator_table() {
+        let source = call("+", vec![num(1.0), num(2.0)]);
+        let lowered = lower_sexpr(&source).expect("lowers");
+        let (entity, payload) = (HashMap::new(), HashMap::new());
+        let ctx = ExprReturnCtx { entity: &entity, payload: &payload, types: None, schema: None };
+        let trace = trace_step_types_under(&lowered, None, &ctx);
+        let spec = try_spec(&source, &lowered, &trace).expect("compiles");
+        let running = orbital_core_base::language::registry::operator_table_identity().expect("table");
+        assert_eq!(spec.table, running);
     }
 
     #[test]

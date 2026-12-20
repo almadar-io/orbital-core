@@ -194,6 +194,21 @@ fn leaked_operators(json: &str) -> &'static HashMap<String, EmbeddedOperator> {
 }
 
 #[test]
+fn the_table_identity_follows_the_ids_and_names_not_the_text() {
+    let one = leaked_operators(
+        r#"{"a":{"opId":2,"category":"x","minArity":0,"returnType":"void"},"b":{"opId":7,"category":"x","minArity":0,"returnType":"void"}}"#,
+    );
+    let reordered = leaked_operators(
+        "{ \"b\" : { \"returnType\":\"void\", \"minArity\":0, \"category\":\"x\", \"opId\":7 },\n \"a\":{\"opId\":2,\"category\":\"x\",\"minArity\":0,\"returnType\":\"void\"} }",
+    );
+    let renumbered = leaked_operators(
+        r#"{"a":{"opId":3,"category":"x","minArity":0,"returnType":"void"},"b":{"opId":7,"category":"x","minArity":0,"returnType":"void"}}"#,
+    );
+    assert_eq!(identity_of(one), identity_of(reordered));
+    assert_ne!(identity_of(one), identity_of(renumbered));
+}
+
+#[test]
 fn operators_are_found_by_id_and_by_name() {
     let ops = leaked_operators(
         r#"{"a":{"opId":2,"category":"x","minArity":0,"returnType":"void"},"b":{"opId":7,"category":"x","minArity":0,"returnType":"void"}}"#,

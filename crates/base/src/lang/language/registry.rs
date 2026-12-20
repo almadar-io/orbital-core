@@ -34,6 +34,24 @@ pub fn try_operators_json() -> Result<&'static str, crate::language_data::Langua
     Ok(crate::language_data::operator_data()?.operators.as_str())
 }
 
+/// The identity of the installed operator table: the hash of its sorted `<op_id>:<name>` lines, which every compiled
+/// island set is stamped with. It follows the table's content, not its text, so a re-serialized bundle keeps it.
+pub fn operator_table_identity() -> Option<&'static str> {
+    static IDENTITY: OnceLock<Option<String>> = OnceLock::new();
+    IDENTITY
+        .get_or_init(|| {
+            try_operators_json().ok()?;
+            Some(identity_of(operators()))
+        })
+        .as_deref()
+}
+
+fn identity_of(operators: &HashMap<String, EmbeddedOperator>) -> String {
+    let mut lines: Vec<String> = operators.iter().map(|(name, operator)| format!("{}:{name}\n", operator.op_id)).collect();
+    lines.sort();
+    crate::codec::hex(&crate::codec::sha256(lines.concat().as_bytes()))
+}
+
 /// Operator type reference, mirror of `OperatorTypeRef` in `packages/almadar-std/types.ts`.
 ///
 /// A bare string names a concrete type (`"number"`, `"string"`, `"boolean"`, `"void"`, a std struct such as

@@ -271,3 +271,104 @@ fn empty_packed_lists_answer_what_the_empty_boxed_list_answers() {
         assert_eq!(packed_floats, boxed_answer, "{op}");
     }
 }
+
+fn allocs_of(expr: Json) -> (Value, usize) {
+    let sexpr = from_json_value(&expr).unwrap();
+    let ctx = BindingContextBuilder::new().build();
+    let evaluator = Evaluator::new();
+    evaluator.evaluate(&sexpr, &ctx).unwrap();
+    alloc_meter::set_metering(true);
+    let before = alloc_meter::thread_counts();
+    let v = evaluator.evaluate(&sexpr, &ctx).unwrap();
+    (v, alloc_meter::thread_counts().since(before).allocs)
+}
+
+#[test]
+fn membership_over_packed_matches_boxed() {
+    let cases = [
+        (json!(["array/includes", ["array/range", 0, 5], 3]), json!(true)),
+        (json!(["array/includes", ["array/range", 0, 5], 3.0]), json!(true)),
+        (json!(["array/includes", ["array/range", 0, 5], 9]), json!(false)),
+        (json!(["array/includes", ["array/range", 0, 5], "3"]), json!(false)),
+        (json!(["array/includes", ["array/range", 0.5, 3.0], 1.5]), json!(true)),
+        (json!(["array/includes", ["array/range", 0.5, 3.0], 1]), json!(false)),
+        (json!(["array/indexOf", ["array/range", 0, 5], 4]), json!(4)),
+        (json!(["array/indexOf", ["array/range", 0, 5], 4.0]), json!(4)),
+        (json!(["array/indexOf", ["array/range", 0, 5], null]), json!(-1)),
+        (json!(["array/indexOf", ["array/range", 0.5, 3.0], 2.5]), json!(2)),
+    ];
+    for (packed, want) in cases {
+        let boxed_expr = packed.clone().as_array().map(|a| {
+            let mut a = a.clone();
+            a[1] = match a[1].as_array() {
+                Some(r) if r[0] == "array/range" => {
+                    let v = run(a[1].clone());
+                    to_json(&v)
+                }
+                _ => a[1].clone(),
+            };
+            Json::Array(a)
+        });
+        assert_eq!(to_json(&run(packed.clone())), want, "{packed}");
+        assert_eq!(to_json(&run(boxed_expr.unwrap())), want, "{packed}");
+    }
+}
+
+#[test]
+fn membership_over_a_packed_list_allocates_nothing_per_element() {
+    for op in ["array/includes", "array/indexOf"] {
+        let (_, small) = allocs_of(json!([op, ["array/range", 0, 100], 99]));
+        let (_, large) = allocs_of(json!([op, ["array/range", 0, 10000], 9999]));
+        assert!(large <= small + 8, "{op}: {small} vs {large}");
+    }
+}
+
+#[test]
+fn remove_item_over_packed_matches_boxed_and_keeps_packed() {
+    let v = run(json!(["array/removeItem", ["array/range", 0, 4], 2.0]));
+    assert!(ints(&v));
+    assert_eq!(to_json(&v), json!([0, 1, 3]));
+    let v = run(json!(["array/removeItem", ["array/range", 0, 4], "x"]));
+    assert_eq!(to_json(&v), json!([0, 1, 2, 3]));
+    assert_eq!(to_json(&run(json!(["array/removeItem", [0, 1, 2, 3], 2.0]))), json!([0, 1, 3]));
+}
+
+#[test]
+fn cosine_over_packed_ints_and_mixed_matches_boxed() {
+    let want = to_json(&run(json!(["array/cosine", [1, 2, 3], [4, 5, 6]])));
+    assert_eq!(to_json(&run(json!(["array/cosine", ["array/range", 1, 4], ["array/range", 4, 7]]))), want);
+    let want = to_json(&run(json!(["array/cosine", [1.5, 2.5, 3.5], [4, 5, 6]])));
+    assert_eq!(to_json(&run(json!(["array/cosine", ["array/range", 1.5, 4.0], ["array/range", 4, 7]]))), want);
+    assert_eq!(run(json!(["array/cosine", ["array/range", 0, 3], ["array/range", 1, 4]])), run(json!(["array/cosine", [0, 1, 2], [1, 2, 3]])));
+}
+
+#[test]
+fn cosine_over_packed_does_not_allocate_per_element() {
+    let (_, small) = allocs_of(json!(["array/cosine", ["array/range", 1, 101], ["array/range", 2, 102]]));
+    let (_, large) = allocs_of(json!(["array/cosine", ["array/range", 1, 10001], ["array/range", 2, 10002]]));
+    assert!(large <= small + 8, "{small} vs {large}");
+}
+
+#[test]
+fn sort_of_packed_without_a_key_does_not_allocate_per_element() {
+    let (v, small) = allocs_of(json!(["array/sort", ["array/reverse", ["array/range", 0, 100]]]));
+    assert!(ints(&v));
+    let (_, large) = allocs_of(json!(["array/sort", ["array/reverse", ["array/range", 0, 10000]]]));
+    assert!(large <= small + 8, "{small} vs {large}");
+}
+
+#[test]
+fn zip_of_packed_matches_boxed() {
+    let packed = run(json!(["array/zip", ["array/range", 0, 3], ["array/range", 0.5, 3.0]]));
+    let plain = run(json!(["array/zip", [0, 1, 2], [0.5, 1.5, 2.5]]));
+    assert_eq!(packed, plain);
+    assert_eq!(to_json(&packed), json!([[0, 0.5], [1, 1.5], [2, 2.5]]));
+    assert_eq!(to_json(&run(json!(["array/zip", ["array/range", 0, 5], [7]]))), json!([[0, 7]]));
+}
+
+#[test]
+fn control_boxed_membership_and_mixed_sort_unchanged() {
+    assert_eq!(run(json!(["array/includes", [1, "a", 2.5], "a"])), Value::Bool(true));
+    assert_eq!(run(json!(["array/indexOf", [1, "a", 2.5], 2.5])), Value::Int(2));
+    assert_eq!(to_json(&run(json!(["array/sort", [3, 1.5, 2]]))), json!([1.5, 2, 3]));
+}

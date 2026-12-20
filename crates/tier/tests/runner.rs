@@ -10,6 +10,7 @@ fn empty_specs_answer_none() {
 #[test]
 fn invalid_wasm_names_its_key() {
     let spec = IslandSpec {
+        table: orbital_core_base::language::registry::operator_table_identity().unwrap_or_default().to_string(),
         key: "bad-island".to_string(),
         head: "+".to_string(),
         arity: 2,
@@ -123,6 +124,7 @@ fn expr() -> SExpression {
 
 fn spec() -> IslandSpec {
     IslandSpec {
+        table: orbital_core_base::language::registry::operator_table_identity().unwrap_or_default().to_string(),
         key: expression_fingerprint(&expr()).expect("fingerprint"),
         head: "+".to_string(),
         arity: 3,

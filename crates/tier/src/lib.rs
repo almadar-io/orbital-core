@@ -1,4 +1,5 @@
 use orbital_core_base::ir::step::island::{IslandCall, IslandSpec};
+use orbital_core_base::language::registry::operator_table_identity;
 use orbital_core_base::schema::OrbitalSchema;
 use orbital_core_eval::evaluator::islands::{answer_bytes, call_value, pow, publish_more, IslandRunner, IslandRunnerFactory, TraitCompiler};
 use std::cell::RefCell;
@@ -6,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use wasmtime::{Caller, Engine, Global, Instance, Linker, Memory, Module, Store, TypedFunc, Val};
 
 /// A hard safety net only: a non-terminating island is bounded by its `steps_left` global; fuel guards a defect.
@@ -288,16 +289,6 @@ impl TraitCompiler for BackgroundCompiler {
         *self.shared.open.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         self.send(Job::Run(job));
     }
-}
-
-fn operator_table_identity() -> Option<&'static str> {
-    static IDENTITY: OnceLock<Option<String>> = OnceLock::new();
-    IDENTITY
-        .get_or_init(|| {
-            let table = orbital_core_base::language::registry::try_operators_json().ok()?;
-            Some(orbital_core_base::codec::hex(&orbital_core_base::codec::sha256(table.as_bytes())))
-        })
-        .as_deref()
 }
 
 impl Shared {

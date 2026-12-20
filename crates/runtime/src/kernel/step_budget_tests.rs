@@ -388,6 +388,7 @@ fn a_trait_is_handed_to_the_island_compiler_once_on_its_first_step_and_registrat
 
 fn served_spec() -> orbital_core_base::ir::step::island::IslandSpec {
     orbital_core_base::ir::step::island::IslandSpec {
+        table: orbital_core_base::language::registry::operator_table_identity().unwrap_or_default().to_string(),
         key: "served".into(),
         head: "+".into(),
         arity: 3,

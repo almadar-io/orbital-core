@@ -53,6 +53,7 @@ fn an_island_of_a_sub_expression_answers_inside_the_larger_expression_at_the_wal
 
         let runs = Rc::new(Cell::new(0));
         let spec = IslandSpec {
+            table: orbital_core_base::language::registry::operator_table_identity().unwrap_or_default().to_string(),
             key: expression_fingerprint(&inner).expect("fingerprint"),
             head: "*".to_string(),
             arity: 3,
@@ -71,6 +72,54 @@ fn an_island_of_a_sub_expression_answers_inside_the_larger_expression_at_the_wal
         assert_eq!(runs.get(), 1, "the island of the inner call ran");
         assert_eq!(answered, walked);
         assert_eq!(island_steps, walker_steps);
+    })
+    .join()
+    .expect("thread");
+}
+
+fn stamped_spec(inner: &SExpression, table: String) -> IslandSpec {
+    IslandSpec {
+        table,
+        key: expression_fingerprint(inner).expect("fingerprint"),
+        head: "*".to_string(),
+        arity: 3,
+        inputs: Vec::new(),
+        output: Machine::Float,
+        wasm: Vec::new(),
+        calls: Vec::new(),
+    }
+}
+
+#[test]
+fn an_island_set_stamped_with_another_operator_table_is_refused_and_the_walker_answers() {
+    std::thread::spawn(|| {
+        let inner = parse(inner_json());
+        uninstall();
+        let (walked, _) = used_by(&inner);
+        let runs = Rc::new(Cell::new(0));
+        let spec = stamped_spec(&inner, "another-table".to_string());
+        let error = install(&[spec], Box::new(Answering { used: 1, runs: runs.clone() })).expect_err("refused");
+        assert!(error.contains("another-table"), "{error}");
+        let running = orbital_core_base::language::registry::operator_table_identity().expect("table");
+        assert!(error.contains(running), "{error}");
+        let (answered, _) = used_by(&inner);
+        uninstall();
+        assert_eq!(runs.get(), 0, "no island ran");
+        assert_eq!(answered, walked);
+    })
+    .join()
+    .expect("thread");
+}
+
+#[test]
+fn control_an_island_set_stamped_with_the_running_operator_table_installs() {
+    std::thread::spawn(|| {
+        let inner = parse(inner_json());
+        uninstall();
+        let table = orbital_core_base::language::registry::operator_table_identity().expect("table").to_string();
+        let spec = stamped_spec(&inner, table);
+        install(&[spec], Box::new(Answering { used: 1, runs: Rc::new(Cell::new(0)) })).expect("installs");
+        uninstall();
     })
     .join()
     .expect("thread");

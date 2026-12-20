@@ -18,7 +18,7 @@ use orbital_core_base::language::registry::operator_id;
 use orbital_core_base::ir::step::{Arg, Op, SiteOperand, StepFunction, StepModule, Terminator, ValueId};
 use orbital_core_base::ir::OirType;
 use wasm_encoder::{
-    BlockType, CodeSection, ConstExpr, EntityType, ExportKind, ExportSection, Function,
+    BlockType, CodeSection, ConstExpr, DataCountSection, DataSection, EntityType, ExportKind, ExportSection, Function,
     FunctionSection, GlobalSection, GlobalType, ImportSection, Instruction, MemArg, MemorySection,
     MemoryType, Module, TypeSection, ValType,
 };
@@ -562,6 +562,28 @@ impl Shapes<'_> {
                 memory(&answer)?;
                 Ok(Shape::List(Box::new(answer)))
             }
+            "array/filter" | "array/reject" | "array/count" | "array/some" | "array/every" | "array/find"
+            | "array/findIndex"
+                if operands.len() == 2 =>
+            {
+                let item = element(&operand(0)?)?;
+                let (callee, own, captured) = self.callee(values, &operands[1])?;
+                let mut params = match own {
+                    1 => vec![item.clone()],
+                    2 => vec![item.clone(), Shape::Num],
+                    _ => return Err(format!("{operator}: a function of {own} parameters")),
+                };
+                params.extend(captured);
+                if self.function(callee, params)? != Shape::Bool {
+                    return Err(format!("{operator}: a predicate that does not always answer a boolean"));
+                }
+                Ok(match operator {
+                    "array/filter" | "array/reject" => Shape::List(Box::new(item)),
+                    "array/count" | "array/findIndex" => Shape::Num,
+                    "array/find" => optional(item),
+                    _ => Shape::Bool,
+                })
+            }
             "array/reduce" | "array/preduce" if operands.len() == 3 => {
                 let item = element(&operand(0)?)?;
                 let (callee, own, captured) = self.callee(values, &operands[2])?;
@@ -838,6 +860,8 @@ const NUM_NEG: u32 = 11;
 const STEPS: u32 = 12;
 const HEAP: u32 = 0;
 const STEPS_LEFT: u32 = 1;
+/// Where the string literals sit once a run has copied its data segment to the heap.
+const TEXT: u32 = 2;
 
 fn mem(offset: u32, align: u32) -> MemArg {
     MemArg {
@@ -1198,12 +1222,17 @@ struct Gen<'s, 'm> {
     shapes: &'s Shapes<'m>,
     types: Types,
     calls: Vec<IslandCall>,
+    /// Every string literal once, in the data segment, and the offset of each.
+    text: Vec<u8>,
+    texts: HashMap<String, u32>,
 }
 
 impl<'s, 'm> Gen<'s, 'm> {
     fn module(shapes: &Shapes<'_>, result: &Shape) -> Result<(Vec<u8>, Vec<IslandCall>), Refused> {
         let mut gen = Gen {
             calls: Vec::new(),
+            text: Vec::new(),
+            texts: HashMap::new(),
             shapes,
             types: Types {
                 section: TypeSection::new(),
@@ -1256,6 +1285,16 @@ impl<'s, 'm> Gen<'s, 'm> {
             },
             &ConstExpr::i64_const(i64::MAX),
         );
+        if !gen.text.is_empty() {
+            globals.global(
+                GlobalType {
+                    val_type: ValType::I32,
+                    mutable: true,
+                    shared: false,
+                },
+                &ConstExpr::i32_const(0),
+            );
+        }
         let mut exports = ExportSection::new();
         exports.export("memory", ExportKind::Memory, 0);
         exports.export("heap", ExportKind::Global, HEAP);
@@ -1269,8 +1308,16 @@ impl<'s, 'm> Gen<'s, 'm> {
             .section(&functions)
             .section(&memories)
             .section(&globals)
-            .section(&exports)
-            .section(&code);
+            .section(&exports);
+        if !gen.text.is_empty() {
+            module.section(&DataCountSection { count: 1 });
+        }
+        module.section(&code);
+        if !gen.text.is_empty() {
+            let mut data = DataSection::new();
+            data.passive(gen.text.iter().copied());
+            module.section(&data);
+        }
         Ok((module.finish(), gen.calls))
     }
 
@@ -1318,7 +1365,7 @@ impl<'s, 'm> Gen<'s, 'm> {
             .i(Instruction::GlobalSet(HEAP));
         body.i(Instruction::Call(self.types.imports + STEPS));
         let (answer, stored) = match result {
-            Shape::Text(text) => (literal(&mut body, self.types.imports + ALLOC, text), Shape::Str),
+            Shape::Text(text) => (literal(&mut body, self, text), Shape::Str),
             _ => {
                 let answer = body.fresh(result);
                 body.pop_into(&answer);
@@ -1334,12 +1381,25 @@ impl<'s, 'm> Gen<'s, 'm> {
             .i(Instruction::LocalGet(at))
             .i(Instruction::I32Store(mem(0, 2)));
         body.i(Instruction::I32Const(0));
+        if !self.text.is_empty() {
+            let size = self.text.len() as i32;
+            let init = [
+                Instruction::I32Const(size),
+                Instruction::Call(self.types.imports + ALLOC),
+                Instruction::GlobalSet(TEXT),
+                Instruction::GlobalGet(TEXT),
+                Instruction::I32Const(0),
+                Instruction::I32Const(size),
+                Instruction::MemoryInit { mem: 0, data_index: 0 },
+            ];
+            body.code.splice(2..2, init);
+        }
         Ok((ty, body.finish()))
     }
 }
 
-/// Copies a literal string into the heap at run time, so it sits clear of the inputs the host writes and of the heap
-/// the island grows; answers where it is held.
+/// The string literals sit once in a data segment that a run copies to the heap on entry, clear of the inputs the
+/// host writes; a use reads its place there.
 fn entries(block: &orbital_core_base::ir::step::Block) -> u32 {
     block.steps
 }
@@ -1350,19 +1410,23 @@ pub(crate) fn block_charges(module: &StepModule) -> Vec<u32> {
     module.functions.iter().flat_map(|function| function.blocks.iter().map(entries)).collect()
 }
 
-fn literal(body: &mut Body, alloc: u32, text: &str) -> Loc {
+fn literal(body: &mut Body, gen: &mut Gen, text: &str) -> Loc {
+    let at = match gen.texts.get(text) {
+        Some(at) => *at,
+        None => {
+            let at = gen.text.len() as u32;
+            gen.text.extend_from_slice(text.as_bytes());
+            gen.texts.insert(text.to_string(), at);
+            at
+        }
+    };
     let (ptr, len) = (body.local(ValType::I32), body.local(ValType::I32));
-    body.i(Instruction::I32Const(text.len() as i32))
-        .i(Instruction::LocalTee(len))
-        .i(Instruction::Call(alloc))
-        .i(Instruction::LocalSet(ptr));
-    for (k, chunk) in text.as_bytes().chunks(8).enumerate() {
-        let mut word = [0u8; 8];
-        word[..chunk.len()].copy_from_slice(chunk);
-        body.i(Instruction::LocalGet(ptr))
-            .i(Instruction::I64Const(i64::from_le_bytes(word)))
-            .i(Instruction::I64Store(mem(k as u32 * 8, 3)));
-    }
+    body.i(Instruction::GlobalGet(TEXT))
+        .i(Instruction::I32Const(at as i32))
+        .i(Instruction::I32Add)
+        .i(Instruction::LocalSet(ptr))
+        .i(Instruction::I32Const(text.len() as i32))
+        .i(Instruction::LocalSet(len));
     Loc::L(ptr, len)
 }
 
@@ -2348,7 +2412,7 @@ impl FnGen<'_, '_, '_> {
         for ((arg, arg_shape), machine) in args.iter().zip(&shapes).zip(&machines) {
             match arg_shape {
                 Shape::Text(text) => {
-                    let loc = literal(&mut self.body, self.gen.types.imports + ALLOC, text);
+                    let loc = literal(&mut self.body, self.gen, text);
                     self.body.store(base, at, &loc, &Shape::Str)?;
                 }
                 _ => {
@@ -2476,6 +2540,140 @@ impl FnGen<'_, '_, '_> {
                     .i(Instruction::End)
                     .i(Instruction::End);
                 Ok(Loc::L(out, *len))
+            }
+            "array/filter" | "array/reject" | "array/count" | "array/some" | "array/every" | "array/find"
+            | "array/findIndex" => {
+                let (list, list_shape) = self.record(value(0)?)?;
+                let (Loc::L(ptr, len), Shape::List(of)) = (&list, &list_shape) else {
+                    return Err(format!("{operator} of a value that is not a list"));
+                };
+                let (callee, captures) = callable(1)?;
+                if self.gen.shapes.results[callee] != Shape::Bool {
+                    return Err(format!("{operator}: a predicate that does not always answer a boolean"));
+                }
+                let size = memory(of)?.size();
+                let own = self.gen.shapes.module.functions[callee].params.len() - captures.len();
+                let (index, count) = (self.body.local(ValType::I32), self.body.local(ValType::I32));
+                let (out, found) = (self.body.local(ValType::I32), self.body.local(ValType::I32));
+                let element = self.body.fresh(of);
+                let (tag, bits) = (self.body.local(ValType::I32), self.body.local(ValType::I64));
+                let verdict = self.body.local(ValType::I32);
+                self.body.i(Instruction::I32Const(0)).i(Instruction::LocalSet(count));
+                self.body.i(Instruction::I32Const(0)).i(Instruction::LocalSet(found));
+                self.body.i(Instruction::I32Const(1)).i(Instruction::LocalSet(tag));
+                self.body.i(Instruction::I64Const(-1)).i(Instruction::LocalSet(bits));
+                self.body
+                    .i(Instruction::I32Const(i32::from(operator == "array/every")))
+                    .i(Instruction::LocalSet(verdict));
+                if matches!(operator, "array/filter" | "array/reject") {
+                    self.body
+                        .i(Instruction::LocalGet(*len))
+                        .i(Instruction::I32Const(size as i32))
+                        .i(Instruction::I32Mul)
+                        .i(Instruction::Call(self.gen.types.imports + ALLOC))
+                        .i(Instruction::LocalSet(out));
+                }
+                self.body
+                    .i(Instruction::I32Const(0))
+                    .i(Instruction::LocalSet(index))
+                    .i(Instruction::Block(BlockType::Empty))
+                    .i(Instruction::Loop(BlockType::Empty))
+                    .i(Instruction::LocalGet(index))
+                    .i(Instruction::LocalGet(*len))
+                    .i(Instruction::I32GeU)
+                    .i(Instruction::BrIf(1));
+                let from = self.body.element_at(*ptr, index, size);
+                let item = self.body.load(from, 0, of)?;
+                let mut args = vec![(item.clone(), (**of).clone())];
+                if own == 2 {
+                    let (itag, ibits) = (self.body.local(ValType::I32), self.body.local(ValType::I64));
+                    self.body.i(Instruction::I32Const(1)).i(Instruction::LocalSet(itag));
+                    self.body
+                        .i(Instruction::LocalGet(index))
+                        .i(Instruction::I64ExtendI32U)
+                        .i(Instruction::LocalSet(ibits));
+                    args.push((Loc::N(itag, ibits), Shape::Num));
+                }
+                let answer = self.invoke(callee, args, &captures)?;
+                let Loc::B(answer) = answer else {
+                    return Err(format!("{operator}: a predicate that does not answer a boolean"));
+                };
+                self.body.i(Instruction::LocalGet(answer));
+                if matches!(operator, "array/reject" | "array/every") {
+                    self.body.i(Instruction::I32Eqz);
+                }
+                self.body.i(Instruction::If(BlockType::Empty));
+                match operator {
+                    "array/filter" | "array/reject" => {
+                        let to = self.body.element_at(out, count, size);
+                        self.body.store(to, 0, &item, of)?;
+                        self.body
+                            .i(Instruction::LocalGet(count))
+                            .i(Instruction::I32Const(1))
+                            .i(Instruction::I32Add)
+                            .i(Instruction::LocalSet(count));
+                    }
+                    "array/count" => {
+                        self.body
+                            .i(Instruction::LocalGet(count))
+                            .i(Instruction::I32Const(1))
+                            .i(Instruction::I32Add)
+                            .i(Instruction::LocalSet(count));
+                    }
+                    "array/some" => {
+                        self.body.i(Instruction::I32Const(1)).i(Instruction::LocalSet(verdict));
+                        self.body.i(Instruction::Br(2));
+                    }
+                    "array/every" => {
+                        self.body.i(Instruction::I32Const(0)).i(Instruction::LocalSet(verdict));
+                        self.body.i(Instruction::Br(2));
+                    }
+                    "array/find" => {
+                        self.body.assign(&element, &item);
+                        self.body.i(Instruction::I32Const(1)).i(Instruction::LocalSet(found));
+                        self.body.i(Instruction::Br(2));
+                    }
+                    _ => {
+                        self.body
+                            .i(Instruction::LocalGet(index))
+                            .i(Instruction::I64ExtendI32U)
+                            .i(Instruction::LocalSet(bits));
+                        self.body.i(Instruction::Br(2));
+                    }
+                }
+                self.body
+                    .i(Instruction::End)
+                    .i(Instruction::LocalGet(index))
+                    .i(Instruction::I32Const(1))
+                    .i(Instruction::I32Add)
+                    .i(Instruction::LocalSet(index))
+                    .i(Instruction::Br(0))
+                    .i(Instruction::End)
+                    .i(Instruction::End);
+                match operator {
+                    "array/filter" | "array/reject" => Ok(Loc::L(out, count)),
+                    "array/count" => {
+                        self.body
+                            .i(Instruction::LocalGet(count))
+                            .i(Instruction::I64ExtendI32U)
+                            .i(Instruction::LocalSet(bits));
+                        Ok(Loc::N(tag, bits))
+                    }
+                    "array/some" | "array/every" => Ok(Loc::B(verdict)),
+                    "array/find" => match element {
+                        Loc::O(inner_present, inner) => {
+                            let both = self.body.local(ValType::I32);
+                            self.body
+                                .i(Instruction::LocalGet(found))
+                                .i(Instruction::LocalGet(inner_present))
+                                .i(Instruction::I32And)
+                                .i(Instruction::LocalSet(both));
+                            Ok(Loc::O(both, inner))
+                        }
+                        element => Ok(Loc::O(found, Box::new(element))),
+                    },
+                    _ => Ok(Loc::N(tag, bits)),
+                }
             }
             "array/reduce" | "array/preduce" => {
                 let (list, list_shape) = self.record(value(0)?)?;
