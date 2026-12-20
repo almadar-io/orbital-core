@@ -344,30 +344,11 @@ fn bake_value(
     changed
 }
 
-/// Whether the orbital's text names `xml/parse` anywhere, read as it is written out, so no copy of it is held.
-fn calls_xml_parse(orbital: &orbital_core_base::schema::Orbital) -> Result<bool, serde_json::Error> {
-    const NEEDLE: &[u8] = b"\"xml/parse\"";
-    struct Scan {
-        tail: Vec<u8>,
-        found: bool,
-    }
-    impl std::io::Write for Scan {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if !self.found {
-                self.tail.extend_from_slice(bytes);
-                self.found = self.tail.windows(NEEDLE.len()).any(|w| w == NEEDLE);
-                let keep = self.tail.len().saturating_sub(NEEDLE.len() - 1);
-                self.tail.drain(..keep);
-            }
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut scan = Scan { tail: Vec::with_capacity(64), found: false };
-    serde_json::to_writer(&mut scan, orbital)?;
-    Ok(scan.found)
+/// Whether the orbital calls `xml/parse` anywhere, read as a stream of steps with each shared expression met once.
+fn calls_xml_parse(orbital: &orbital_core_base::schema::Orbital) -> bool {
+    let mut found = false;
+    orbital_core_base::serde_walk::once_calls(orbital, "xml/parse", 1, &mut |_| found = true);
+    found
 }
 
 /// Rewrite every `(xml/parse s Shape)` whose `Shape` is one of its orbital's declared struct aliases and declares
@@ -378,7 +359,7 @@ pub fn bake_list_shapes(schema: &mut OrbitalSchema) -> Result<(), serde_json::Er
         let Some(types) = orbital.types.clone().filter(|t| !t.is_empty()) else {
             continue;
         };
-        if !calls_xml_parse(orbital)? {
+        if !calls_xml_parse(orbital) {
             continue;
         }
         let mut tree = serde_json::to_value(&*orbital)?;
@@ -625,6 +606,15 @@ mod tests {
             baked_call(&undeclared),
             serde_json::json!(["xml/parse", "@payload.body", "Nope"])
         );
+    }
+
+    #[test]
+    fn a_program_is_scanned_for_xml_parse_calls_without_writing_it_out() {
+        let types = serde_json::json!({ "Feed": [{ "name": "id", "type": "string" }] });
+        let calling = schema_with(serde_json::json!(["xml/parse", "@payload.body", "Feed"]), types.clone());
+        assert!(calls_xml_parse(&calling.orbitals[0]));
+        let quoting = schema_with(serde_json::json!(["set", "@entity.id", "xml/parse"]), types);
+        assert!(!calls_xml_parse(&quoting.orbitals[0]));
     }
 
     #[test]
