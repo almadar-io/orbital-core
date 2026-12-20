@@ -5,7 +5,10 @@
 //! (`emit_contract`) is the single source; this pass only intersects it over every producer in the program and
 //! gives up on any event something outside the effect slots can deliver.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+type Fast<V> = orbital_core_base::collections::HashMap<String, V>;
+type Fields = BTreeSet<String>;
 
 use orbital_core_base::schema::{ListenSource, OrbitalSchema, SExpression, TraitReference};
 
@@ -19,12 +22,12 @@ thread_local! {
 
 #[derive(Default)]
 struct Producers {
-    slot_fields: HashMap<String, Option<HashSet<String>>>,
-    unguaranteed: HashSet<String>,
+    slot_fields: Fast<Option<Fields>>,
+    unguaranteed: Fast<()>,
 }
 
 impl Producers {
-    fn narrow(&mut self, event: &str, guaranteed: HashSet<String>) {
+    fn narrow(&mut self, event: &str, guaranteed: Fields) {
         self.slot_fields
             .entry(event.to_string())
             .and_modify(|held| {
@@ -55,7 +58,7 @@ pub fn guaranteed_payload_fields(
         return HashMap::new();
     }
     // `Trait.EVENT` -> the payload fields that trait's emit declares required (enforced at each of its emit sites).
-    let declared: HashMap<String, HashSet<String>> = schema
+    let declared: Fast<Fields> = schema
         .orbitals
         .iter()
         .flat_map(|o| o.traits.iter())
@@ -77,11 +80,14 @@ pub fn guaranteed_payload_fields(
         })
         .collect();
     let controls = collect_schema_fired_events(schema);
-    let mut known = HashMap::new();
+    let mut known = Fast::<Fields>::default();
     loop {
         let next = one_round(schema, &known, &declared, &controls);
         if next == known {
-            return next;
+            return next
+                .into_iter()
+                .map(|(event, fields)| (event, fields.into_iter().collect::<HashSet<String>>()))
+                .collect();
         }
         known = next;
     }
@@ -89,7 +95,7 @@ pub fn guaranteed_payload_fields(
 
 struct Scope<'a> {
     event: Option<&'a str>,
-    known: &'a HashMap<String, HashSet<String>>,
+    known: &'a Fast<Fields>,
 }
 
 impl Scope<'_> {
@@ -105,10 +111,10 @@ impl Scope<'_> {
 
 fn one_round(
     schema: &OrbitalSchema,
-    known: &HashMap<String, HashSet<String>>,
-    declared: &HashMap<String, HashSet<String>>,
+    known: &Fast<Fields>,
+    declared: &Fast<Fields>,
     controls: &super::fired_events::FiredEvents,
-) -> HashMap<String, HashSet<String>> {
+) -> Fast<Fields> {
     let mut producers = Producers::default();
     for orbital in &schema.orbitals {
         for listen in orbital.listens.iter().flatten() {
@@ -117,6 +123,7 @@ fn one_round(
                     .triggers
                     .as_ref()
                     .map_or_else(|| listen.event.to_string(), ToString::to_string),
+                (),
             );
         }
         for trait_ref in &orbital.traits {
@@ -141,13 +148,13 @@ fn one_round(
                     None => declared.get(listen.event.as_str()),
                 };
                 let Some(required) = emitter else {
-                    producers.unguaranteed.insert(trigger);
+                    producers.unguaranteed.insert(trigger, ());
                     continue;
                 };
                 match &listen.payload_mapping {
                     None => producers.narrow(&trigger, required.clone()),
                     Some(mapping) => {
-                        let source = HashMap::from([(listen.event.to_string(), required.clone())]);
+                        let source = Fast::<Fields>::from_iter([(listen.event.to_string(), required.clone())]);
                         let scope = Scope {
                             event: Some(listen.event.as_str()),
                             known: &source,
@@ -189,7 +196,7 @@ fn one_round(
         .slot_fields
         .into_iter()
         .filter(|(event, _)| {
-            !producers.unguaranteed.contains(event)
+            !producers.unguaranteed.contains_key(event)
                 && !controls.by_control.iter().any(|(_, e)| e == event)
         })
         .filter_map(|(event, fields)| fields.filter(|f| !f.is_empty()).map(|f| (event, f)))
@@ -209,7 +216,7 @@ fn walk(expr: &SExpression, producers: &mut Producers, scope: &Scope<'_>) {
                             .filter(|(_, v)| scope.sets(v))
                             .map(|(k, _)| k.as_str().to_string())
                             .collect(),
-                        _ => HashSet::new(),
+                        _ => Fields::new(),
                     };
                     producers.narrow(event.as_str(), set);
                 }
@@ -219,7 +226,7 @@ fn walk(expr: &SExpression, producers: &mut Producers, scope: &Scope<'_>) {
                             address,
                             options.keys().map(|k| k.as_str()),
                         ) {
-                            producers.unguaranteed.insert(event.to_string());
+                            producers.unguaranteed.insert(event.to_string(), ());
                         }
                     }
                 }
@@ -250,7 +257,7 @@ fn walk(expr: &SExpression, producers: &mut Producers, scope: &Scope<'_>) {
                                 );
                             }
                             _ => {
-                                producers.unguaranteed.insert(event.to_string());
+                                producers.unguaranteed.insert(event.to_string(), ());
                             }
                         }
                     }
