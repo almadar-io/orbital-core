@@ -97,10 +97,16 @@ impl Deadlines {
 pub struct HostWake {
     generation: std::sync::Mutex<u64>,
     changed: std::sync::Condvar,
+    pokes: std::sync::Mutex<Vec<std::sync::Weak<dyn super::call::Poke + Send + Sync>>>,
 }
 
 #[cfg(feature = "std")]
 impl HostWake {
+    /// `slot` is poked at every ring until it is dropped.
+    pub(crate) fn watch(&self, slot: &Arc<dyn super::call::Poke + Send + Sync>) {
+        self.pokes.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(Arc::downgrade(slot));
+    }
+
     pub fn generation(&self) -> u64 {
         *self.generation.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -108,6 +114,14 @@ impl HostWake {
     pub fn ring(&self) {
         *self.generation.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) += 1;
         self.changed.notify_all();
+        let live: Vec<Arc<dyn super::call::Poke + Send + Sync>> = {
+            let mut pokes = self.pokes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            pokes.retain(|held| held.strong_count() > 0);
+            pokes.iter().filter_map(std::sync::Weak::upgrade).collect()
+        };
+        for slot in live {
+            slot.poke();
+        }
     }
 
     /// Block this host thread until a ring after `seen` or until `within` has passed (`None`: until a ring). A scheduler

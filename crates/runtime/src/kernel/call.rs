@@ -150,7 +150,31 @@ struct State<T> {
     reply: Option<Result<T, Down>>,
     /// The reply has landed; it stays set after a caller has taken it.
     filled: bool,
+    /// A watcher asked the waiter to look again ([`CallSlot::poke`]); cleared when a wait returns for it.
+    poked: bool,
     wakes: Vec<Wake>,
+}
+
+/// What ended one [`CallSlot::wait_landed_or_poked_before`].
+#[cfg(feature = "std")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Woke {
+    Landed,
+    Poked,
+    TimedOut,
+}
+
+/// A thing the host's bell tells to look again when it rings.
+#[cfg(feature = "std")]
+pub(crate) trait Poke {
+    fn poke(&self);
+}
+
+#[cfg(feature = "std")]
+impl<T> Poke for CallSlot<T> {
+    fn poke(&self) {
+        CallSlot::poke(self);
+    }
 }
 
 /// Where one call's answer lands, whatever the call is: a unit another owner steps, a store driver's work, a guest's
@@ -171,7 +195,7 @@ impl<T> Default for CallSlot<T> {
 
 impl<T> CallSlot<T> {
     pub(crate) fn new(what: String, landing: Option<Landing>) -> Self {
-        CallSlot { state: Mutex::new(State { reply: None, filled: false, wakes: Vec::new() }), ready: Condvar::new(), what, landing }
+        CallSlot { state: Mutex::new(State { reply: None, filled: false, poked: false, wakes: Vec::new() }), ready: Condvar::new(), what, landing }
     }
 
     pub(crate) fn what(&self) -> &str {
@@ -228,23 +252,41 @@ impl<T> CallSlot<T> {
         }
     }
 
-    /// As [`Self::wait_landed`], ending the call with [`Down::Timeout`] once `deadline` has passed with no reply.
+    /// Ask the thread waiting in [`Self::wait_landed_or_poked_before`] to look again, without filling the slot.
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
+    pub(crate) fn poke(&self) {
+        let mut state = self.state.lock();
+        state.poked = true;
+        self.ready.notify_all();
+    }
+
+    /// Wait for the reply until `deadline` (then end the call with [`Down::Timeout`]), returning [`Woke::Poked`] (the poke cleared) when [`Self::poke`] came first.
     #[cfg(feature = "std")]
-    pub(crate) fn wait_landed_before(&self, deadline: Option<orbital_core_base::time_util::Instant>) {
-        let Some(deadline) = deadline else {
-            return self.wait_landed();
-        };
+    pub(crate) fn wait_landed_or_poked_before(&self, deadline: Option<orbital_core_base::time_util::Instant>) -> Woke {
         {
             let mut state = self.state.lock();
-                while !state.filled {
-                let now = orbital_core_base::time_util::instant_now();
-                if now >= deadline {
-                    break;
+            while !state.filled && !state.poked {
+                match deadline {
+                    None => self.ready.wait(&mut state),
+                    Some(deadline) => {
+                        let now = orbital_core_base::time_util::instant_now();
+                        if now >= deadline {
+                            break;
+                        }
+                        self.ready.wait_for(&mut state, deadline - now);
+                    }
                 }
-                    self.ready.wait_for(&mut state, deadline - now);
+            }
+            if state.filled {
+                return Woke::Landed;
+            }
+            if state.poked {
+                state.poked = false;
+                return Woke::Poked;
             }
         }
         self.fill(Err(Down::Timeout));
+        Woke::TimedOut
     }
 
     /// Take the reply once it has landed, never waiting: for a caller woken by [`Self::when_ready`].
@@ -371,6 +413,33 @@ mod tests {
         calls.end_all(&Down::ReRegistered("again".to_string()));
         assert_eq!(open.reply(), Some(Err(Down::ReRegistered("again".to_string()))));
         assert_eq!(answered.reply(), Some(Ok(3)));
+    }
+
+    #[test]
+    fn a_poke_wakes_a_waiter_without_filling_and_a_fill_still_lands() {
+        let slot: Arc<CallSlot<u32>> = Arc::default();
+        let waiter = {
+            let slot = Arc::clone(&slot);
+            std::thread::spawn(move || {
+                let first = slot.wait_landed_or_poked_before(None);
+                let second = slot.wait_landed_or_poked_before(None);
+                (first, second)
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        slot.poke();
+        while slot.state.lock().poked {
+            std::thread::yield_now();
+        }
+        assert!(!slot.ready());
+        slot.fill(Ok(4));
+        assert_eq!(waiter.join().unwrap(), (Woke::Poked, Woke::Landed));
+        assert_eq!(slot.reply(), Some(Ok(4)));
+
+        let idle: CallSlot<u32> = CallSlot::default();
+        let deadline = orbital_core_base::time_util::instant_now() + std::time::Duration::from_millis(5);
+        assert_eq!(idle.wait_landed_or_poked_before(Some(deadline)), Woke::TimedOut);
+        assert_eq!(idle.reply(), Some(Err(Down::Timeout)));
     }
 
     #[test]

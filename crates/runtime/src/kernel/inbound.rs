@@ -141,7 +141,7 @@ impl RuntimeKernel {
         let lineage = Arc::new(super::mount_barrier::MountLineage::default());
         let (waiter, enrolled) = self.await_inbound_reply(route, Arc::clone(&lineage));
         let pool = Arc::downgrade(&self.owners);
-        InboundWait { waiter, lineage, pool, _enrolled: enrolled }
+        InboundWait { waiter, lineage, pool, wake: self.host_wake(), _enrolled: enrolled }
     }
 
     /// The answer a finished delivery produced: the first emit (one that did not fail; a kernel with no event bus reports it `NoOp`) of the route's answer event
@@ -188,6 +188,7 @@ pub struct InboundWait {
     waiter: Arc<super::reply_wait::InboundWaiter>,
     lineage: Arc<super::mount_barrier::MountLineage>,
     pool: std::sync::Weak<super::owners::OwnerPool>,
+    wake: Arc<super::deadlines::HostWake>,
     _enrolled: super::reply_wait::Enrolled,
 }
 
@@ -258,7 +259,13 @@ impl InboundWait {
         let deadline = timeout.map(|limit| orbital_core_base::time_util::instant_now() + limit);
         self.settle_without_reply(Arc::new(ticks_wanted));
         let pool = self.pool.upgrade();
-        super::owners::OwnerPool::wait_on_host(pool.as_deref(), || slot.ready(), || slot.wait_landed_before(deadline));
+        let watched: Arc<dyn super::call::Poke + Send + Sync> = Arc::clone(slot) as Arc<dyn super::call::Poke + Send + Sync>;
+        self.wake.watch(&watched);
+        super::owners::OwnerPool::wait_on_host(pool.as_deref(), || slot.ready(), || {
+            while let super::call::Woke::Poked = slot.wait_landed_or_poked_before(deadline) {
+                self.lineage.notify();
+            }
+        });
         match slot.reply() {
             Some(Ok(answer)) => answer,
             Some(Err(down)) => inbound_down_answer(&down, route, &self.waiter.failures.lock()),
