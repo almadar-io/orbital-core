@@ -80,6 +80,7 @@ impl SecretSource for StepCredentials {
 pub struct StepAnswers {
     scripted: Mutex<Vec<(usize, OsOp, Option<Result<Value, OsError>>)>>,
     host: Mutex<Vec<(usize, String, Option<RelayedAnswer>)>>,
+    pending: Mutex<Vec<(usize, String, bool)>>,
     deferred: Mutex<Vec<(CallSite, String, Deferred)>>,
 }
 
@@ -94,6 +95,7 @@ enum Deferred {
 struct ScriptedAnswers {
     os: Vec<(usize, OsOp, Result<Value, OsError>)>,
     host: Vec<(usize, String, RelayedAnswer)>,
+    pending: Vec<(usize, String)>,
 }
 
 impl StepAnswers {
@@ -104,7 +106,14 @@ impl StepAnswers {
     fn hold(&self, scripted: ScriptedAnswers) {
         *self.scripted.lock() = scripted.os.into_iter().map(|(n, op, outcome)| (n, op, Some(outcome))).collect();
         *self.host.lock() = scripted.host.into_iter().map(|(n, op, outcome)| (n, op, Some(outcome))).collect();
+        *self.pending.lock() = scripted.pending.into_iter().map(|(n, op)| (n, op, false)).collect();
         self.deferred.lock().clear();
+    }
+
+    fn take_pending(&self, op: &str) {
+        if let Some(entry) = self.pending.lock().iter_mut().find(|(_, named, taken)| named == op && !taken) {
+            entry.2 = true;
+        }
     }
 
     fn take(&self, op: OsOp) -> Option<Result<Value, OsError>> {
@@ -124,6 +133,7 @@ impl StepAnswers {
             .map(|(n, op, _)| (*n, op.name().to_string()))
             .collect();
         left.extend(self.host.lock().iter().filter(|(_, _, outcome)| outcome.is_some()).map(|(n, op, _)| (*n, op.clone())));
+        left.extend(self.pending.lock().iter().filter(|(_, _, taken)| !taken).map(|(n, op, _)| (*n, op.clone())));
         left.sort_by_key(|(n, _)| *n);
         left.into_iter().map(|(n, op)| format!("answers[{n}] ({op})")).collect()
     }
@@ -144,7 +154,7 @@ fn scripted_answers(i: usize, answers: &serde_json::Value, live: bool) -> Result
     for (n, answer) in list.iter().enumerate() {
         let at = format!("step {i}: answers[{n}]");
         let fields = answer.as_object().ok_or_else(|| format!("{at} must be an object"))?;
-        if let Some(extra) = fields.keys().find(|k| !["operator", "ok", "error"].contains(&k.as_str())) {
+        if let Some(extra) = fields.keys().find(|k| !["operator", "ok", "error", "pending"].contains(&k.as_str())) {
             return Err(format!("{at}: unknown key `{extra}`"));
         }
         let name = fields.get("operator").and_then(serde_json::Value::as_str).ok_or_else(|| format!("{at}: `operator` must be an os operator or client host ask name"))?;
@@ -154,7 +164,15 @@ fn scripted_answers(i: usize, answers: &serde_json::Value, live: bool) -> Result
                 error.get("message").and_then(serde_json::Value::as_str).map(str::to_string),
             )
         };
+        let pending = match fields.get("pending") {
+            None => false,
+            Some(serde_json::Value::Bool(true)) if !fields.contains_key("ok") && !fields.contains_key("error") => true,
+            Some(_) => return Err(format!("{at}: `pending` must be true and stand without `ok` or `error`")),
+        };
         if let Some(op) = OsOp::from_name(name) {
+            if pending {
+                return Err(format!("{at}: `pending` is only for a client host ask"));
+            }
             let outcome = match (fields.get("ok"), fields.get("error")) {
                 (Some(ok), None) => Ok(to_value(ok).map_err(|e| format!("{at}: {e}"))?),
                 (None, Some(error)) => match error_parts(error) {
@@ -168,6 +186,10 @@ fn scripted_answers(i: usize, answers: &serde_json::Value, live: bool) -> Result
             };
             scripted.os.push((n, op, outcome));
         } else if orbital_core_base::runs_on::runs_on_known(name) == Some(orbital_core_base::runs_on::RunsOn::Client) {
+            if pending {
+                scripted.pending.push((n, name.to_string()));
+                continue;
+            }
             let outcome = match (fields.get("ok"), fields.get("error")) {
                 (Some(ok), None) => RelayedAnswer::Ok { ok: to_value(ok).map_err(|e| format!("{at}: {e}"))? },
                 (None, Some(error)) => match error_parts(error) {
@@ -677,12 +699,16 @@ pub fn replay_dispatch(
     let dispatched = post_fire(&turn, session, trait_name, fire, payload, &answer).map_err(|e| e.to_string())?;
     let mut completions = Vec::new();
     let mut asks = host_asks(&dispatched);
+    let mut left_open = Vec::new();
     loop {
         let deferred = answers.take_deferred();
-        let answered: Vec<_> = std::mem::take(&mut asks)
-            .into_iter()
-            .filter_map(|ask| answers.take_host(&ask.op).map(|outcome| (ask, outcome)))
-            .collect();
+        let mut answered = Vec::new();
+        for ask in std::mem::take(&mut asks) {
+            match answers.take_host(&ask.op) {
+                Some(outcome) => answered.push((ask, outcome)),
+                None => left_open.push(ask.op),
+            }
+        }
         if deferred.is_empty() && answered.is_empty() {
             break;
         }
@@ -719,6 +745,9 @@ pub fn replay_dispatch(
                 outcomes: hops.map_err(|e| e.to_string()),
             });
         }
+    }
+    for op in &left_open {
+        answers.take_pending(op);
     }
     with_completions(dispatched, completions)
 }
@@ -983,7 +1012,7 @@ fn play_step(
         .transpose()
         .map_err(|e| format!("step {i}: {e}"))?;
     credentials.hold(held);
-    kernel.effect_executor().set_asks_viewer(!scripted.host.is_empty());
+    kernel.effect_executor().set_asks_viewer(!scripted.host.is_empty() || !scripted.pending.is_empty());
     answers.hold(scripted);
     let asks_mark = kernel.deferred_asks_mark();
     let refusals_mark = kernel.refusals_mark();
@@ -1729,6 +1758,24 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_host_ask_answer_leaves_the_ask_open_and_the_trait_waiting() {
+        let report = consent_step("GO", serde_json::json!({ "operator": "audio/clock", "pending": true })).unwrap();
+        assert_eq!(last_state(&report), "idle", "{report}");
+        assert!(report["steps"][0]["entityAfter"]["seen"].as_str().unwrap_or("").is_empty(), "no route fired: {report}");
+    }
+
+    #[test]
+    fn control_a_pending_answer_no_ask_takes_refuses_the_step() {
+        consent_on_the_client();
+        let two = serde_json::json!([{ "trait": "Caller", "event": "GO", "answers": [
+            { "operator": "audio/clock", "pending": true },
+            { "operator": "audio/clock", "pending": true }
+        ] }]);
+        let error = play_on(CONSENT, two).unwrap_err();
+        assert!(error.contains("no ask took answers[1] (audio/clock)"), "{error}");
+    }
+
+    #[test]
     fn a_host_ask_answer_naming_an_operator_that_is_neither_os_nor_client_is_refused() {
         let error = consent_step("GO", serde_json::json!({ "operator": "str/concat", "ok": {} })).unwrap_err();
         assert!(error.contains("is not an os operator or a client host ask"), "{error}");
@@ -1742,6 +1789,9 @@ mod tests {
             (serde_json::json!({ "operator": "gpu/device-open", "ok": {}, "error": { "kind": "io", "message": "x" } }), "exactly one of `ok` or `error`"),
             (serde_json::json!({ "operator": "gpu/device-open", "error": { "kind": "nope", "message": "x" } }), "`error` must be"),
             (serde_json::json!({ "operator": "gpu/device-open", "ok": {}, "extra": 1 }), "unknown key `extra`"),
+            (serde_json::json!({ "operator": "gpu/device-open", "pending": false }), "`pending` must be true"),
+            (serde_json::json!({ "operator": "gpu/device-open", "pending": true, "ok": {} }), "`pending` must be true"),
+            (serde_json::json!({ "operator": "gpu/device-open", "pending": true }), "`pending` is only for a client host ask"),
         ] {
             let error = play_on(GPU, serde_json::json!([{ "trait": "Host", "event": "OPEN", "answers": [answer] }])).unwrap_err();
             assert!(error.contains(says), "{error}");
