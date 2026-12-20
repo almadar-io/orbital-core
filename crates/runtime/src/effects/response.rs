@@ -587,8 +587,10 @@ pub enum RequestChannel {
     /// A client's request (a browser leg, an events route): only an event the client side can produce, or a declared
     /// external input.
     Client,
-    /// The outside-client input channel (`/inputs`, an agent's tool call): only a declared external input.
+    /// The program's own input channel (an agent's tool call): only a declared external input.
     Input,
+    /// The outside-client input channel (`/inputs`): only a declared external input a client may send.
+    ClientInput,
 }
 
 /// Mirrors `@almadar/core` `TransitionRejection`: why a trait (or the whole request)

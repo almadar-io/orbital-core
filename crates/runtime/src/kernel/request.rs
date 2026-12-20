@@ -54,7 +54,8 @@ impl RequestCaller {
     pub fn channel(&self) -> crate::effects::response::RequestChannel {
         use crate::effects::response::RequestChannel;
         match (self.input, self.client.unwrap_or(self.wire)) {
-            (true, _) => RequestChannel::Input,
+            (true, true) => RequestChannel::ClientInput,
+            (true, false) => RequestChannel::Input,
             (false, true) => RequestChannel::Client,
             (false, false) => RequestChannel::Program,
         }

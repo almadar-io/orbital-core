@@ -585,8 +585,8 @@ impl RuntimeKernel {
 
     /// Why a server-role host refuses `request` to `orbital` before it is admitted, the one admission every host calls:
     /// a `locale` the program does not declare (EXEC-DIST-12); an inbound hook's event outside the hook intake
-    /// (EXEC-INBOUND-1); on the input channel, an event that is not a declared external input; on the client channel, an
-    /// event no client can produce and no declared input (G-CROSS-959); and, once [`Self::set_stateful`], circuit state
+    /// (EXEC-INBOUND-1); on an input channel, an event that is not a declared external input, and on a client's one, an
+    /// input of a trait no route page places; on the client channel, an event no client can produce (G-CROSS-959); and, once [`Self::set_stateful`], circuit state
     /// on a request that is not a delegated leg (EXEC-DIST-11). A host strips and checks nothing itself.
     pub fn refusal(&self, orbital: &str, request: &EventRequest, channel: crate::effects::response::RequestChannel) -> Option<EventResponse> {
         if let Some(message) = self.locale_refusal(request.locale.as_deref()) {
@@ -615,14 +615,18 @@ impl RuntimeKernel {
     /// What `channel` may not send. A mount, a frames read and a lifecycle event dispatch nothing a client chose; a
     /// lazy orbital is loaded first, so its traits are in the table.
     fn channel_refusal(&self, orbital: &str, request: &EventRequest, channel: crate::effects::response::RequestChannel) -> Option<EventResponse> {
+        use crate::effects::response::RequestChannel;
         let target = request.target_trait.as_deref();
-        if channel == crate::effects::response::RequestChannel::Input {
+        if matches!(channel, RequestChannel::Input | RequestChannel::ClientInput) {
             let trait_name = target?;
             let _ = self.ensure_orbital_loaded(orbital);
             let declared = self.external_inputs().iter().any(|i| i.orbital == orbital && i.trait_name == trait_name && i.event == request.event);
-            return (!declared).then(|| EventResponse::not_an_external_input(trait_name, &request.event));
+            if !declared {
+                return Some(EventResponse::not_an_external_input(trait_name, &request.event));
+            }
+            return if channel == RequestChannel::ClientInput { self.client_refusal(trait_name, &request.event) } else { None };
         }
-        if channel != crate::effects::response::RequestChannel::Client {
+        if channel != RequestChannel::Client {
             return None;
         }
         if let Some(handler) = self.inbound_only_trait(orbital, target, &request.event) {

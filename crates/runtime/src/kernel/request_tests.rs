@@ -111,7 +111,8 @@ fn a_wire_request_that_states_client_false_is_the_programs() {
     assert_eq!(RequestCaller { wire: true, client: Some(false), ..caller() }.channel(), RequestChannel::Program);
     assert_eq!(caller().channel(), RequestChannel::Program, "no wire, no option: the program's own dispatch");
     assert_eq!(RequestCaller { client: Some(true), ..caller() }.channel(), RequestChannel::Client);
-    assert_eq!(RequestCaller { input: true, wire: true, ..caller() }.channel(), RequestChannel::Input);
+    assert_eq!(RequestCaller { input: true, wire: true, client: Some(false) }.channel(), RequestChannel::Input);
+    assert_eq!(RequestCaller { input: true, wire: true, ..caller() }.channel(), RequestChannel::ClientInput, "an unstated door is a client's");
     let kernel = desk();
     let _mounted = kernel.program_turn().open_request("Desk", &mount("tab-1", 0), caller()).ok();
     let opened = kernel.program_turn().open_request("Desk", &add("tab-1"), RequestCaller { wire: true, client: Some(false), ..caller() });

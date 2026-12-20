@@ -95,6 +95,10 @@ fn schema() -> OrbitalSchema {
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                       "events": [{ "key": "GO", "name": "Go", "input": true }],
                       "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [["set", "@entity.went", "yes"]] }] } },
+                { "name": "Runner", "linkedEntity": "Obj",
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "events": [{ "key": "RUN", "name": "Run", "input": true }],
+                      "transitions": [{ "from": "idle", "to": "idle", "event": "RUN", "effects": [["set", "@entity.went", "ran"]] }] } },
                 { "name": "Hook", "linkedEntity": "Obj",
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                       "events": [{ "key": "PUSH", "inbound": { "name": "pusher", "answers": "PUSH_ANSWERED" } }],
@@ -125,8 +129,8 @@ fn schema() -> OrbitalSchema {
                       "transitions": [{ "from": "idle", "to": "idle", "event": "SEND", "effects": [["set", "@entity.signed", "sent"]] }] } }
             ],
             "pages": [
-                { "name": "Home", "path": "/", "traits": [{ "ref": "Form" }, { "ref": "Uploader" }, { "ref": "Meter" }, { "ref": "Draft" }, { "ref": "Transport" }] },
-                { "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Shipper" }, { "ref": "Sender" }] }
+                { "name": "Home", "path": "/", "traits": [{ "ref": "Form" }, { "ref": "Uploader" }, { "ref": "Meter" }, { "ref": "Draft" }, { "ref": "Transport" }, { "ref": "Agent" }] },
+                { "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Shipper" }, { "ref": "Sender" }, { "ref": "Runner" }] }
             ]
         }]
     }))
@@ -227,6 +231,43 @@ fn attack_a_client_trait_on_a_boot_page_starts_nothing_a_client_can_send() {
         let refused = finish(&server, request(Some(target), event));
         assert_eq!(code(&refused).as_deref(), Some("not-client-sendable"), "{target}.{event}: the host runs a [client] trait no route places (EXEC-ENDPOINT-3a): {refused:?}");
     }
+}
+
+fn finish_as(server: &EmbeddedServer, request: EventRequest, caller: RequestCaller) -> EventResponse {
+    match server.start_as("Bucket", request, caller).expect("the request starts") {
+        ServerProgress::Done(response) => response,
+        _ => panic!("nothing here asks the host"),
+    }
+}
+
+#[test]
+fn attack_a_declared_input_of_a_trait_no_route_page_places_is_refused_on_every_client_door() {
+    let server = served();
+    let events = finish(&server, request(Some("Runner"), "RUN"));
+    assert_eq!(code(&events).as_deref(), Some("not-client-sendable"), "the events door: {events:?}");
+    for client in [Some(true), None] {
+        let inputs = finish_as(&server, request(Some("Runner"), "RUN"), RequestCaller { wire: true, input: true, client });
+        assert_eq!(code(&inputs).as_deref(), Some("not-client-sendable"), "the inputs door, client {client:?}: {inputs:?}");
+        assert_eq!(inputs.transitioned, false, "nothing ran: {inputs:?}");
+    }
+}
+
+#[test]
+fn control_a_declared_input_of_a_routed_trait_is_admitted_on_every_client_door() {
+    let server = served();
+    let events = finish(&server, request(Some("Agent"), "GO"));
+    assert_eq!(code(&events), None, "{events:?}");
+    let inputs = finish_as(&server, request(Some("Agent"), "GO"), RequestCaller { wire: true, input: true, client: Some(true) });
+    assert_eq!((code(&inputs), inputs.success), (None, true), "{inputs:?}");
+    assert_eq!(inputs.transitioned, true, "the step ran: {inputs:?}");
+}
+
+#[test]
+fn control_the_program_still_sends_a_declared_input_no_route_page_places() {
+    let server = served();
+    let ran = finish_as(&server, request(Some("Runner"), "RUN"), RequestCaller { input: true, ..RequestCaller::default() });
+    assert_eq!((code(&ran), ran.success), (None, true), "an agent's tool call is the program's own ask: {ran:?}");
+    assert_eq!(ran.transitioned, true, "the step ran: {ran:?}");
 }
 
 #[test]

@@ -25,7 +25,7 @@ pub enum Origin {
     Tick,
     /// A server listener of an emit the browser makes (EXEC-DIST-2).
     Leg,
-    /// A declared external input.
+    /// A declared external input of a trait a route page places.
     Input,
 }
 
@@ -557,7 +557,9 @@ pub fn client_origin(
             }
         }
     }
-    for (trait_name, event) in inputs {
+    // A declared input is a client's only where a route page places its trait; on a boot or endpoint page the program
+    // alone sends it.
+    for (trait_name, event) in inputs.into_iter().filter(|(trait_name, _)| routed.contains(trait_name)) {
         admit(&mut sendable, &trait_name, &event, Origin::Input);
     }
 
@@ -635,7 +637,7 @@ mod tests {
             def(serde_json::json!({ "name": "Api", "stateMachine": machine(serde_json::json!([
                 { "from": "idle", "to": "idle", "event": "PING", "effects": [] }])) })),
         ];
-        (traits, ["Form", "Uploader"].into_iter().map(str::to_string).collect())
+        (traits, ["Form", "Uploader", "Api"].into_iter().map(str::to_string).collect())
     }
 
     fn origin_of(trait_name: &str, event: &str) -> Option<Origin> {
@@ -663,6 +665,16 @@ mod tests {
     }
 
     #[test]
+    fn a_declared_input_of_a_trait_no_route_page_places_is_no_clients() {
+        let (traits, mut routed) = program();
+        routed.remove("Api");
+        let refs: Vec<&TraitDefinition> = traits.iter().collect();
+        let table = client_origin(&refs, &Residence::none(), &routed, [("Api".to_string(), "PING".to_string())]);
+        assert_eq!(table.origin("Api", "PING"), None, "only the program sends it (EXEC-FIELD-3)");
+        assert_eq!(origin_of("Api", "PING"), Some(Origin::Input), "control: a route page places Api");
+    }
+
+    #[test]
     fn a_client_run_trait_no_route_page_places_starts_no_step() {
         let (traits, _) = program();
         let refs: Vec<&TraitDefinition> = traits.iter().collect();
@@ -685,7 +697,7 @@ mod tests {
                 { "from": "idle", "to": "idle", "event": "PING", "effects": [ping] }])) })),
         ];
         let refs: Vec<&TraitDefinition> = traits.iter().collect();
-        let routed: HashSet<String> = ["Form", "Uploader"].into_iter().map(str::to_string).collect();
+        let routed: HashSet<String> = ["Form", "Uploader", "Api"].into_iter().map(str::to_string).collect();
         let table = client_origin(&refs, &Residence::none(), &routed, [("Api".to_string(), "PING".to_string())]);
         [table.origin("Uploader", "UPLOAD"), table.origin("Uploader", "REFRESH"), table.origin("Api", "PING")]
     }
