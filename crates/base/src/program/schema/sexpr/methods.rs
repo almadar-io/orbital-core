@@ -647,23 +647,4 @@ impl SExpression {
             _ => false,
         }
     }
-
-    /// Walk this S-expression collecting every `@entity.<field>` reference into
-    /// `referenced_fields` (keyed by field name → the originating event, first
-    /// reference wins) and every `["set", "@entity.<field>", ...]` setter call
-    /// into `set_fields`. Recurses through arrays and object values. `id`,
-    /// `createdAt`, and `updatedAt` are skipped as referenced fields (runtime-
-    /// managed); the setter scan keeps them.
-    ///
-    /// The single canonical walker behind the explicit-binding "every read has a
-    /// setter" check — used by both the lolo lowerer and the post-inline
-    /// compiler validator.
-    pub fn collect_entity_field_refs(
-        &self,
-        referenced_fields: &mut HashMap<String, String>,
-        set_fields: &mut HashSet<String>,
-        transition_event: &str,
-    ) {
-        crate::schema::trait_use::walk(self, transition_event, referenced_fields, set_fields, None);
-    }
 }

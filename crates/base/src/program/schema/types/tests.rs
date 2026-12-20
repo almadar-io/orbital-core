@@ -1579,6 +1579,35 @@ fn trait_use_view_answers_fields_sets_and_trait_refs_in_one_pass() {
 }
 
 #[test]
+fn trait_use_finds_trait_refs_in_every_expression_position() {
+    let td: TraitDefinition = crate::json_value::from_json_value(&serde_json::json!({
+        "name": "Host",
+        "stateMachine": {
+            "states": [{ "name": "idle", "isInitial": true, "holds": ["=", "@trait.Holds", 1] }],
+            "transitions": [{
+                "from": "idle", "to": "idle", "event": "GO",
+                "ensures": [["=", "@trait.Ensures", 1]]
+            }]
+        },
+        "ticks": [{ "name": "t", "interval": 100, "at": "@trait.At", "effects": [["noop"]] }],
+        "listens": [{
+            "event": "E", "triggers": "GO",
+            "guard": ["=", "@trait.LGuard", 1],
+            "key": "@trait.LKey",
+            "payloadMapping": { "v": "@trait.LPayload" }
+        }],
+        "config": { "src": { "type": "string" } }
+    }))
+    .expect("a trait");
+    let mut td = td;
+    td.config.as_mut().expect("config").get_mut("src").expect("src").forward_source =
+        Some(crate::json_value::from_json_value(&serde_json::json!("@trait.Forward")).expect("sexpr"));
+    let mut refs = crate::schema::TraitUse::of(&td).trait_refs;
+    refs.sort();
+    assert_eq!(refs, ["At", "Ensures", "Forward", "Holds", "LGuard", "LKey", "LPayload"]);
+}
+
+#[test]
 fn trait_use_control_entity_field_names_keep_their_surface() {
     let td = trait_use_fixture();
     assert_eq!(

@@ -339,14 +339,7 @@ fn stamp_orbital(orbital: &mut Orbital, synthetic_traits: &HashSet<String>, mint
         let td = Arc::make_mut(td);
         td.entity_ref_ids = (!entity_map.is_empty()).then_some(entity_map);
 
-        let mut embed_names: HashSet<String> = HashSet::new();
-        collect_embed_ref_names(&body, &ids.traits, &mut embed_names);
-        let embed_names: std::collections::BTreeSet<String> = embed_names.into_iter().collect();
-        let embed_map: crate::collections::IndexMap<String, String> = embed_names
-            .into_iter()
-            .filter_map(|n| ids.traits.get(&n).map(|id| (n, id.clone())))
-            .collect();
-        td.trait_embed_ids = (!embed_map.is_empty()).then_some(embed_map);
+        td.trait_embed_ids = embed_id_map(td, &ids.traits);
     }
 
     // V4-W5 config-ref id side-map — covers BOTH inline and REFERENCE traits
@@ -509,31 +502,21 @@ fn collect_entity_ref_names(
     }
 }
 
-/// Collect every bare `@trait.<Name>` embed token (no dotted alias path) whose
-/// `<Name>` is a sibling trait (`traits`), from a serialized trait body. Same
-/// token shape as `collect_trait_refs`, applied over the whole body (embeds also
-/// live in `config` values, not only effects).
-fn collect_embed_ref_names(
-    v: &serde_json::Value,
-    traits: &HashMap<String, String>,
-    out: &mut HashSet<String>,
-) {
-    match v {
-        serde_json::Value::String(s) => {
-            if let Some(name) = s.strip_prefix("@trait.") {
-                if !name.is_empty() && !name.contains('.') && traits.contains_key(name) {
-                    out.insert(name.to_string());
-                }
-            }
-        }
-        serde_json::Value::Array(a) => a
-            .iter()
-            .for_each(|x| collect_embed_ref_names(x, traits, out)),
-        serde_json::Value::Object(o) => o
-            .values()
-            .for_each(|x| collect_embed_ref_names(x, traits, out)),
-        _ => {}
-    }
+/// The `name -> id` map of the sibling traits a trait body embeds via `@trait.<Name>`, sorted by name.
+fn embed_id_map(
+    td: &crate::schema::types::TraitDefinition,
+    ids: &HashMap<String, String>,
+) -> Option<crate::collections::IndexMap<String, String>> {
+    let names: std::collections::BTreeSet<&String> = crate::schema::TraitUse::of(td)
+        .trait_refs
+        .iter()
+        .filter_map(|n| ids.get_key_value(n).map(|(k, _)| k))
+        .collect();
+    let map: crate::collections::IndexMap<String, String> = names
+        .into_iter()
+        .map(|n| (n.clone(), ids[n].clone()))
+        .collect();
+    (!map.is_empty()).then_some(map)
 }
 
 /// Rebuild every inline trait's `trait_embed_ids` from its body as it stands now: a call-site config override that swaps
@@ -550,15 +533,7 @@ pub fn refresh_trait_embed_ids(schema: &mut OrbitalSchema) {
             .collect();
         for tr in &mut orbital.traits {
             let TraitReference::Inline(td) = tr else { continue };
-            let Ok(body) = serde_json::to_value(&**td) else { continue };
-            let mut names: HashSet<String> = HashSet::new();
-            collect_embed_ref_names(&body, &trait_ids, &mut names);
-            let names: std::collections::BTreeSet<String> = names.into_iter().collect();
-            let map: crate::collections::IndexMap<String, String> = names
-                .into_iter()
-                .filter_map(|n| trait_ids.get(&n).map(|id| (n, id.clone())))
-                .collect();
-            let next = (!map.is_empty()).then_some(map);
+            let next = embed_id_map(td, &trait_ids);
             if td.trait_embed_ids != next {
                 Arc::make_mut(td).trait_embed_ids = next;
             }
@@ -840,7 +815,7 @@ fn resolve_listen_source(source: &mut ListenSource, ids: &OrbitalIds) {
 #[cfg(test)]
 mod tests {
     use crate::json_value::from_json_value;
-    use super::stamp_schema_identity;
+    use super::{refresh_trait_embed_ids, stamp_schema_identity};
     use crate::schema::types::{OrbitalSchema, TraitReference};
     use std::collections::HashSet;
 
@@ -878,6 +853,53 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn embed_host() -> OrbitalSchema {
+        let sm = |ev: &str| serde_json::json!({
+            "states": [{ "name": "idle", "isInitial": true }],
+            "events": [{ "key": ev, "name": ev }],
+            "transitions": [{ "from": "idle", "to": "idle", "event": ev }]
+        });
+        let mut host = serde_json::json!({ "name": "Host", "linkedEntity": "E", "stateMachine": sm("GO") });
+        host["stateMachine"]["transitions"][0]["effects"] = serde_json::json!([["render-ui", "main", "@trait.A"]]);
+        host["ticks"] = serde_json::json!([{ "name": "t", "interval": 1000, "effects": [["render-ui", "main", "@trait.B"]] }]);
+        host["listens"] = serde_json::json!([{ "event": "E", "triggers": "GO", "payloadMapping": { "v": "@trait.C" } }]);
+        host["config"] = serde_json::json!({ "slot": { "type": "string", "default": "@trait.D.x" } });
+        let traits: Vec<_> = std::iter::once(host)
+            .chain(["A", "B", "C", "D"].map(|n| serde_json::json!({ "name": n, "linkedEntity": "E", "stateMachine": sm("GO") })))
+            .collect();
+        let mut o = orbital("O", "E");
+        o["traits"] = serde_json::Value::Array(traits);
+        stamped(vec![o], None)
+    }
+
+    fn host_embeds(schema: &OrbitalSchema) -> Vec<(String, String)> {
+        let TraitReference::Inline(td) = &schema.orbitals[0].traits[0] else { panic!("inline") };
+        td.trait_embed_ids.iter().flatten().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    #[test]
+    fn refresh_trait_embed_ids_finds_an_embed_in_every_position() {
+        let mut schema = embed_host();
+        let expected = host_embeds(&schema);
+        let names: Vec<&str> = expected.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(names, ["A", "B", "C", "D"]);
+        let TraitReference::Inline(td) = &mut schema.orbitals[0].traits[0] else { panic!("inline") };
+        std::sync::Arc::make_mut(td).trait_embed_ids = None;
+        refresh_trait_embed_ids(&mut schema);
+        assert_eq!(host_embeds(&schema), expected);
+    }
+
+    #[test]
+    fn refresh_trait_embed_ids_follows_a_swapped_embed() {
+        let mut schema = embed_host();
+        let TraitReference::Inline(td) = &mut schema.orbitals[0].traits[0] else { panic!("inline") };
+        let td = std::sync::Arc::make_mut(td);
+        td.ticks = None;
+        refresh_trait_embed_ids(&mut schema);
+        let names: Vec<String> = host_embeds(&schema).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(names, ["A", "C", "D"]);
     }
 
     #[test]

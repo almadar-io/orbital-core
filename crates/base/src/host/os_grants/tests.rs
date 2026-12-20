@@ -4361,9 +4361,10 @@ mod static_check {
                     { "from": "idle", "to": "idle", "event": "LOAD", "effects": [["os/getenv", "OPEN_VAR", {}]] }
                 ] }
         })).expect("trait parses");
-        let guarded = config_guarded_transitions(&trait_def);
+        let knob_uses = crate::schema::config_use::KnobUses::of(&trait_def);
+        let guarded = knob_uses.guarded_transitions();
         assert_eq!(guarded, vec![0]);
-        let knobs = config_guard_knobs(&trait_def, &guarded);
+        let knobs = knob_uses.guard_knobs(&guarded);
         assert_eq!(knobs, vec!["mode".to_string(), "on".to_string()]);
         let uses = config_gated_uses(&trait_def, &guarded, &knobs).expect("reads");
         assert_eq!(uses.len(), 1, "{uses:?}");

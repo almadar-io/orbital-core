@@ -37,7 +37,9 @@ impl TraitUse {
         Self::default()
     }
 
-    /// Transition guards and effects, tick guards and effects, config-field defaults.
+    /// Entity field facts: transition guards and effects, tick guards and effects, config-field defaults.
+    /// `trait_refs` additionally covers every other expression position: transition `ensures`, tick `at`,
+    /// listen `guard`/`key`/`payloadMapping`, state `holds`, config `forward_source`.
     pub fn of(td: &TraitDefinition) -> Self {
         let mut view = Self::empty();
         for transition in &td.state_machine.transitions {
@@ -61,7 +63,45 @@ impl TraitUse {
                 view.visit(default, "CONFIG_DEFAULT");
             }
         }
+        for transition in &td.state_machine.transitions {
+            for ensure in transition.ensures.iter().flatten() {
+                view.visit_trait_refs(ensure);
+            }
+        }
+        for state in &td.state_machine.states {
+            if let Some(holds) = &state.holds {
+                view.visit_trait_refs(holds);
+            }
+        }
+        for tick in td.ticks.iter().flatten() {
+            if let Some(at) = &tick.at {
+                view.visit_trait_refs(at);
+            }
+        }
+        for listen in td.listens.iter().flat_map(|l| l.iter()) {
+            for expr in listen.guard.iter().chain(listen.key.iter()) {
+                view.visit_trait_refs(expr);
+            }
+            for expr in listen.payload_mapping.iter().flat_map(|m| m.values()) {
+                view.visit_trait_refs(expr);
+            }
+        }
+        for field in td.config.iter().flat_map(|c| c.values()) {
+            if let Some(source) = &field.forward_source {
+                view.visit_trait_refs(source);
+            }
+        }
         view
+    }
+
+    fn visit_trait_refs(&mut self, expr: &SExpression) {
+        walk(
+            expr,
+            "",
+            &mut HashMap::new(),
+            &mut HashSet::new(),
+            Some(&mut self.trait_refs),
+        );
     }
 
     pub fn visit(&mut self, expr: &SExpression, site: &str) {

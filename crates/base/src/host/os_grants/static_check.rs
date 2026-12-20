@@ -10,6 +10,7 @@ use super::{
 use crate::collections::IndexMap;
 use crate::os::{split_envelope, OsOp};
 use crate::schema::types::{ListenDefinition, ListenSource, TickDefinition, TransitionDefinition};
+use crate::schema::config_use::KnobUses;
 use crate::schema::{ConfigField, Orbital, OrbitalSchema, SExpression, TraitDefinition, TraitReference};
 use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
@@ -1397,54 +1398,7 @@ fn trait_needs(
     Ok(())
 }
 
-/// Whether a guard reads a knob: a `@config.<knob>` binding anywhere in it.
-fn reads_config(expr: &SExpression) -> bool {
-    match expr {
-        SExpression::String(text) => text.starts_with("@config."),
-        SExpression::Array(items) => items.iter().any(reads_config),
-        SExpression::Object(fields) => fields.iter().any(|(_, value)| reads_config(value)),
-        _ => false,
-    }
-}
-
-/// The transitions of a trait whose guard reads `@config`: under some knob value their effects run. Read before the
-/// inline phase folds the knobs to their defaults, after which such a guard can look statically false.
-pub fn config_guarded_transitions(trait_def: &TraitDefinition) -> Vec<usize> {
-    trait_def
-        .state_machine
-        .transitions
-        .iter()
-        .enumerate()
-        .filter(|(_, transition)| transition.guard.as_ref().is_some_and(reads_config))
-        .map(|(i, _)| i)
-        .collect()
-}
-
-/// The knobs the guards of the transitions at `guarded` read, sorted and unique.
-pub fn config_guard_knobs(trait_def: &TraitDefinition, guarded: &[usize]) -> Vec<String> {
-    let mut knobs = BTreeSet::new();
-    guarded
-        .iter()
-        .filter_map(|i| trait_def.state_machine.transitions.get(*i))
-        .filter_map(|transition| transition.guard.as_ref())
-        .for_each(|guard| config_reads(guard, &mut knobs));
-    knobs.into_iter().collect()
-}
-
-fn config_reads(expr: &SExpression, out: &mut BTreeSet<String>) {
-    match expr {
-        SExpression::String(text) => {
-            if let Some(rest) = text.strip_prefix("@config.") {
-                out.insert(rest.split('.').next().unwrap_or(rest).to_string());
-            }
-        }
-        SExpression::Array(items) => items.iter().for_each(|item| config_reads(item, out)),
-        SExpression::Object(fields) => fields.iter().for_each(|(_, value)| config_reads(value, out)),
-        _ => {}
-    }
-}
-
-/// What the `os/` calls of the transitions at `guarded` need (the result of [`config_guarded_transitions`] read before
+/// What the `os/` calls of the transitions at `guarded` need (the result of [`KnobUses::guarded_transitions`] read before
 /// the fold, `trait_def` read after it so the targets are literals). The inline phase stamps it on the orbital's grants
 /// (`OsGrants::config_gated`) so the unused-entry check counts the entries that cover it as used.
 pub fn config_gated_uses(trait_def: &TraitDefinition, guarded: &[usize], knobs: &[String]) -> Result<Vec<super::ConfigGatedUse>, crate::language_data::LanguageDataError> {

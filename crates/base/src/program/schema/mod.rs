@@ -6,6 +6,7 @@ pub mod format;
 pub mod fingerprint;
 pub use fingerprint::{capture_trait_source_declaration, expression_fingerprint, trait_execution_fingerprint};
 pub mod behavior_value;
+pub mod config_use;
 pub mod non_empty;
 pub mod primary_entity;
 pub mod quote;

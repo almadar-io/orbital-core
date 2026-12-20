@@ -614,7 +614,7 @@ pub use proc_grant::{proc_target, ProcGrant, ProcKind, ProcTarget};
 pub use sched_grant::{sched_target, SchedGrant, SchedKind, SchedTarget};
 pub use clock_grant::{clock_target, ClockGrant, ClockKind, ClockTarget};
 pub use ffi::{parse_ffi_signature, FfiGrant, FfiRet, FfiSignature, FfiType, FFI_MAX_PARAMS};
-pub use static_check::{config_gated_uses, config_guard_knobs, config_guarded_transitions, os_grant_findings, prune_composed_unused_grants, OsGrantFinding, OsGrantFindingCode, OsGrantPass, OsGrantVia, OsGrantsReport};
+pub use static_check::{config_gated_uses, os_grant_findings, prune_composed_unused_grants, OsGrantFinding, OsGrantFindingCode, OsGrantPass, OsGrantVia, OsGrantsReport};
 use matching::*;
 pub use matching::{covers, open_refusals, narrow, narrow_egress, narrow_program_egress, narrow_program_grants, union};
 use anchors::*;
