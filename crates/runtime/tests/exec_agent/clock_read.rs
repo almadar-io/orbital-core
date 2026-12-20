@@ -272,6 +272,10 @@ mod guest_armed {
     }
 
     fn opener() -> (Arc<RuntimeKernel>, Arc<AtomicU64>) {
+        opener_of(guest_program())
+    }
+
+    fn opener_of(guest: Json) -> (Arc<RuntimeKernel>, Arc<AtomicU64>) {
         let emit: Json = serde_json::from_str(EMIT).unwrap();
         let transitions = json!([
             { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
@@ -291,7 +295,7 @@ mod guest_armed {
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, config);
         kernel.register_schema(program).expect("the opener registers");
         kernel.serve_here();
-        let open: Value = from_json_value(&json!({ "program": guest_program() })).unwrap();
+        let open: Value = from_json_value(&json!({ "program": guest })).unwrap();
         kernel.program_turn().dispatch("Opener", None, "GO", open).expect("the guest opens");
         (kernel, now)
     }
@@ -331,5 +335,41 @@ mod guest_armed {
         let got = tick_pass(&kernel);
         let ran = got["ran"].as_array().cloned().unwrap_or_default();
         assert!(ran.iter().all(|row| !row["tick"].as_str().is_some_and(|t| t.starts_with("$armed:"))), "{got}");
+    }
+
+    /// A guest whose interval tick runs `pulse` effects each pass; the armed `nudge` event is due in the same pass.
+    fn pulsing_guest(pulse: Json) -> Json {
+        let mut guest = guest_program();
+        guest["osGrants"] = json!({ "clock": [{ "target": "deadline", "kinds": ["arm", "cancel", "take"] }] });
+        let sink = &mut guest["orbitals"][0]["traits"][0];
+        sink["ticks"] = json!([{ "name": "pulse", "interval": "frame", "background": true, "effects": pulse }]);
+        sink["stateMachine"]["transitions"].as_array_mut().unwrap().extend([
+            json!({ "from": "idle", "to": "idle", "event": "DONE" }),
+            json!({ "from": "idle", "to": "idle", "event": "FAILED" }),
+        ]);
+        guest
+    }
+
+    fn nudge_ran(kernel: &RuntimeKernel, now: &AtomicU64) -> bool {
+        arm_in_guest(kernel, START + 100);
+        now.store(START + 100, Ordering::SeqCst);
+        let got = tick_pass(kernel);
+        let ran = got["ran"].as_array().unwrap_or_else(|| panic!("a tick pass answered its ran rows: {got}"));
+        ran.iter().any(|row| row["trait"] == "Sink" && row["tick"].as_str().is_some_and(|t| t.starts_with("$armed:")))
+    }
+
+    // P-095: the tick pass takes each due tick as it runs (deadlines.rs take_due_tick)
+    #[test]
+    fn a_tick_whose_step_cancels_a_due_deadline_in_the_same_pass_keeps_it_from_firing() {
+        let cancel = json!([["clock/submit", [{ "cancel": { "key": "nudge" } }], { "emit": { "success": "DONE", "failure": "FAILED" } }]]);
+        let (kernel, now) = opener_of(pulsing_guest(cancel));
+        assert!(!nudge_ran(&kernel, &now), "the interval tick's step cancelled the due deadline before it was taken");
+    }
+
+    // P-095: the tick pass takes each due tick as it runs (deadlines.rs take_due_tick)
+    #[test]
+    fn control_without_the_cancel_the_due_deadline_fires_in_the_same_pass() {
+        let (kernel, now) = opener_of(pulsing_guest(json!([["log", "tick"]])));
+        assert!(nudge_ran(&kernel, &now), "the same pass fires the due deadline");
     }
 }

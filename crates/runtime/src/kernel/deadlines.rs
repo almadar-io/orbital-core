@@ -443,7 +443,8 @@ impl RuntimeKernel {
         }
         if self.is_armed_tick(&tick) {
             let events = self.take_due_events(&trait_name, &tick, deadline_now);
-            return Ok(vec![DueTick::Armed { trait_name, tick, events }]);
+            // An armed event an earlier tick of the pass cancelled leaves nothing to take, and nothing runs.
+            return Ok(if events.is_empty() { Vec::new() } else { vec![DueTick::Armed { trait_name, tick, events }] });
         }
         let mut by_session: Vec<(Option<Arc<str>>, Vec<(String, String)>)> = Vec::new();
         for (armed, state_entity, row) in self.take_due_rows(&trait_name, &tick, deadline_now) {
