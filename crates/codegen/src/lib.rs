@@ -847,17 +847,14 @@ const CALL: u32 = 1;
 // Helpers and steps count from the first defined function, after the imports (`Types::imports`).
 const ALLOC: u32 = 0;
 const NUM_F64: u32 = 1;
-const NUM_ADD: u32 = 2;
-const NUM_SUB: u32 = 3;
-const NUM_MUL: u32 = 4;
-const NUM_CMP: u32 = 5;
-const INT_FLOAT_CMP: u32 = 6;
-const WHOLE_INDEX: u32 = 7;
-const FLOAT_MAX: u32 = 8;
-const FLOAT_MIN: u32 = 9;
-const NUM_CLAMP: u32 = 10;
-const NUM_NEG: u32 = 11;
-const STEPS: u32 = 12;
+const NUM_CMP: u32 = 2;
+const INT_FLOAT_CMP: u32 = 3;
+const WHOLE_INDEX: u32 = 4;
+const FLOAT_MAX: u32 = 5;
+const FLOAT_MIN: u32 = 6;
+const NUM_CLAMP: u32 = 7;
+const NUM_NEG: u32 = 8;
+const STEPS: u32 = 9;
 const HEAP: u32 = 0;
 const STEPS_LEFT: u32 = 1;
 /// Where the string literals sit once a run has copied its data segment to the heap.
@@ -1606,6 +1603,37 @@ impl FnGen<'_, '_, '_> {
         Ok(out)
     }
 
+    /// `0 + n` as the walker folds a sum: an int stays, a float turns -0.0 into 0.0.
+    fn zero_plus(&mut self, n: &Loc) -> Loc {
+        match n {
+            Loc::F(f) => {
+                self.body
+                    .i(Instruction::LocalGet(*f))
+                    .i(Instruction::F64Const(0.0))
+                    .i(Instruction::F64Add);
+                Loc::F(self.set_float())
+            }
+            Loc::N(t, b) => {
+                let out = self.body.fresh(&Shape::Num);
+                let Loc::N(ot, ob) = out else { unreachable!() };
+                self.body
+                    .i(Instruction::LocalGet(*b))
+                    .i(Instruction::LocalGet(*b))
+                    .i(Instruction::F64ReinterpretI64)
+                    .i(Instruction::F64Const(0.0))
+                    .i(Instruction::F64Add)
+                    .i(Instruction::I64ReinterpretF64)
+                    .i(Instruction::LocalGet(*t))
+                    .i(Instruction::Select)
+                    .i(Instruction::LocalSet(ob))
+                    .i(Instruction::LocalGet(*t))
+                    .i(Instruction::LocalSet(ot));
+                out
+            }
+            other => other.clone(),
+        }
+    }
+
     fn set_float(&mut self) -> u32 {
         let out = self.body.local(ValType::F64);
         self.body.i(Instruction::LocalSet(out));
@@ -1771,10 +1799,10 @@ impl FnGen<'_, '_, '_> {
                     .iter()
                     .map(|arg| self.number(arg.value))
                     .collect::<Result<Vec<_>, _>>()?;
-                let (float_op, helper) = match operator {
-                    "+" => (Instruction::F64Add, NUM_ADD),
-                    "*" => (Instruction::F64Mul, NUM_MUL),
-                    _ => (Instruction::F64Sub, NUM_SUB),
+                let (int_op, float_op) = match operator {
+                    "+" => (Instruction::I64Add, Instruction::F64Add),
+                    "*" => (Instruction::I64Mul, Instruction::F64Mul),
+                    _ => (Instruction::I64Sub, Instruction::F64Sub),
                 };
                 if operator == "-" && numbers.len() == 1 {
                     return Ok(match &numbers[0] {
@@ -1795,7 +1823,7 @@ impl FnGen<'_, '_, '_> {
                 }
                 let (mut acc, rest) = if operator == "-" {
                     (numbers[0].clone(), &numbers[1..])
-                } else {
+                } else if numbers.is_empty() {
                     let (tag, bits) =
                         (self.body.local(ValType::I32), self.body.local(ValType::I64));
                     let start = i64::from(operator == "*");
@@ -1806,15 +1834,24 @@ impl FnGen<'_, '_, '_> {
                         .i(Instruction::I64Const(start))
                         .i(Instruction::LocalSet(bits));
                     (Loc::N(tag, bits), &numbers[..])
+                } else if operator == "+" {
+                    (self.zero_plus(&numbers[0]), &numbers[1..])
+                } else {
+                    (numbers[0].clone(), &numbers[1..])
                 };
                 for operand in rest {
                     acc = match (&acc, operand) {
-                        (Loc::N(..), Loc::N(..)) => {
-                            self.body.tagged(&acc)?;
-                            self.body.tagged(operand)?;
-                            self.body.i(Instruction::Call(self.gen.types.imports + helper));
+                        (Loc::N(ta, a), Loc::N(tb, b)) => {
                             let out = self.body.fresh(&Shape::Num);
-                            self.body.pop_into(&out);
+                            let Loc::N(ot, ob) = out else { unreachable!() };
+                            tagged_arith(
+                                &mut self.body,
+                                &int_op,
+                                &float_op,
+                                (*ta, *a),
+                                (*tb, *b),
+                                (ot, ob),
+                            );
                             out
                         }
                         _ => {
@@ -2110,8 +2147,26 @@ impl FnGen<'_, '_, '_> {
                     return Err("nth of a value that is not a list".to_string());
                 };
                 let index = self.number(args[1].value)?;
-                self.body.tagged(&index)?;
-                self.body.i(Instruction::Call(self.gen.types.imports + WHOLE_INDEX));
+                if let Loc::N(tag, bits) = &index {
+                    self.body
+                        .i(Instruction::LocalGet(*tag))
+                        .i(Instruction::If(BlockType::Result(ValType::I32)))
+                        .i(Instruction::LocalGet(*bits))
+                        .i(Instruction::I64Const(4_294_967_295))
+                        .i(Instruction::I64GtU);
+                    self.body.trap_if();
+                    self.body
+                        .i(Instruction::LocalGet(*bits))
+                        .i(Instruction::I32WrapI64)
+                        .i(Instruction::Else)
+                        .i(Instruction::LocalGet(*tag))
+                        .i(Instruction::LocalGet(*bits))
+                        .i(Instruction::Call(self.gen.types.imports + WHOLE_INDEX))
+                        .i(Instruction::End);
+                } else {
+                    self.body.tagged(&index)?;
+                    self.body.i(Instruction::Call(self.gen.types.imports + WHOLE_INDEX));
+                }
                 let at = self.body.local(ValType::I32);
                 self.body.i(Instruction::LocalSet(at));
                 let present = self.body.local(ValType::I32);
@@ -2151,14 +2206,15 @@ impl FnGen<'_, '_, '_> {
                 let current = self.set_float();
                 self.body.float(&end)?;
                 let end = self.set_float();
-                let (ptr, len, slot) = (
+                let (ptr, len, slot, first) = (
                     self.body.local(ValType::I32),
                     self.body.local(ValType::I32),
                     self.body.local(ValType::I32),
+                    self.body.local(ValType::F64),
                 );
                 self.body
-                    .i(Instruction::GlobalGet(HEAP))
-                    .i(Instruction::LocalSet(ptr))
+                    .i(Instruction::LocalGet(current))
+                    .i(Instruction::LocalSet(first))
                     .i(Instruction::I32Const(0))
                     .i(Instruction::LocalSet(len))
                     .i(Instruction::Block(BlockType::Empty))
@@ -2170,15 +2226,40 @@ impl FnGen<'_, '_, '_> {
                     .i(Instruction::BrIf(1));
                 self.body.charge(1);
                 self.body
-                    .i(Instruction::I32Const(16))
-                    .i(Instruction::Call(self.gen.types.imports + ALLOC))
-                    .i(Instruction::LocalSet(slot));
-                self.body.store(slot, 0, &Loc::F(current), &Shape::Float)?;
-                self.body
                     .i(Instruction::LocalGet(len))
                     .i(Instruction::I32Const(1))
                     .i(Instruction::I32Add)
                     .i(Instruction::LocalSet(len))
+                    .i(Instruction::LocalGet(current))
+                    .i(Instruction::F64Const(1.0))
+                    .i(Instruction::F64Add)
+                    .i(Instruction::LocalSet(current))
+                    .i(Instruction::Br(0))
+                    .i(Instruction::End)
+                    .i(Instruction::End);
+                self.body
+                    .i(Instruction::LocalGet(len))
+                    .i(Instruction::I32Const(16))
+                    .i(Instruction::I32Mul)
+                    .i(Instruction::Call(self.gen.types.imports + ALLOC))
+                    .i(Instruction::LocalSet(ptr))
+                    .i(Instruction::LocalGet(first))
+                    .i(Instruction::LocalSet(current))
+                    .i(Instruction::I32Const(0))
+                    .i(Instruction::LocalSet(slot))
+                    .i(Instruction::Block(BlockType::Empty))
+                    .i(Instruction::Loop(BlockType::Empty))
+                    .i(Instruction::LocalGet(slot))
+                    .i(Instruction::LocalGet(len))
+                    .i(Instruction::I32GeU)
+                    .i(Instruction::BrIf(1));
+                let at = self.body.element_at(ptr, slot, 16);
+                self.body.store(at, 0, &Loc::F(current), &Shape::Float)?;
+                self.body
+                    .i(Instruction::LocalGet(slot))
+                    .i(Instruction::I32Const(1))
+                    .i(Instruction::I32Add)
+                    .i(Instruction::LocalSet(slot))
                     .i(Instruction::LocalGet(current))
                     .i(Instruction::F64Const(1.0))
                     .i(Instruction::F64Add)
@@ -2802,6 +2883,109 @@ impl FnGen<'_, '_, '_> {
     }
 }
 
+/// `a op b` over tagged numbers into `out`: ints checked as the walker checks them, anything else as floats.
+fn tagged_arith(
+    body: &mut Body,
+    int_op: &Instruction<'static>,
+    float_op: &Instruction<'static>,
+    (ta, a): (u32, u32),
+    (tb, b): (u32, u32),
+    (ot, ob): (u32, u32),
+) {
+    use Instruction as I;
+    let r = body.local(ValType::I64);
+    body.i(I::LocalGet(ta))
+        .i(I::LocalGet(tb))
+        .i(I::I32And)
+        .i(I::If(BlockType::Empty));
+    match int_op {
+        I::I64Mul => {
+            body.i(I::LocalGet(a))
+                .i(I::I64Const(-1))
+                .i(I::I64Eq)
+                .i(I::LocalGet(b))
+                .i(I::I64Const(i64::MIN))
+                .i(I::I64Eq)
+                .i(I::I32And)
+                .i(I::LocalGet(b))
+                .i(I::I64Const(-1))
+                .i(I::I64Eq)
+                .i(I::LocalGet(a))
+                .i(I::I64Const(i64::MIN))
+                .i(I::I64Eq)
+                .i(I::I32And)
+                .i(I::I32Or);
+            body.trap_if();
+            body.i(I::LocalGet(a))
+                .i(I::LocalGet(b))
+                .i(I::I64Mul)
+                .i(I::LocalSet(r));
+            body.i(I::LocalGet(a))
+                .i(I::I64Const(0))
+                .i(I::I64Ne)
+                .i(I::If(BlockType::Empty))
+                .i(I::LocalGet(r))
+                .i(I::LocalGet(a))
+                .i(I::I64DivS)
+                .i(I::LocalGet(b))
+                .i(I::I64Ne);
+            body.trap_if();
+            body.i(I::End);
+        }
+        I::I64Sub => {
+            body.i(I::LocalGet(a))
+                .i(I::LocalGet(b))
+                .i(I::I64Sub)
+                .i(I::LocalSet(r));
+            body.i(I::LocalGet(a))
+                .i(I::LocalGet(b))
+                .i(I::I64Xor)
+                .i(I::LocalGet(a))
+                .i(I::LocalGet(r))
+                .i(I::I64Xor)
+                .i(I::I64And)
+                .i(I::I64Const(0))
+                .i(I::I64LtS);
+            body.trap_if();
+        }
+        _ => {
+            body.i(I::LocalGet(a))
+                .i(I::LocalGet(b))
+                .i(I::I64Add)
+                .i(I::LocalSet(r));
+            body.i(I::LocalGet(a))
+                .i(I::LocalGet(r))
+                .i(I::I64Xor)
+                .i(I::LocalGet(b))
+                .i(I::LocalGet(r))
+                .i(I::I64Xor)
+                .i(I::I64And)
+                .i(I::I64Const(0))
+                .i(I::I64LtS);
+            body.trap_if();
+        }
+    }
+    body.i(I::I32Const(1))
+        .i(I::LocalSet(ot))
+        .i(I::LocalGet(r))
+        .i(I::LocalSet(ob))
+        .i(I::Else);
+    for (t, v) in [(ta, a), (tb, b)] {
+        body.i(I::LocalGet(v))
+            .i(I::F64ConvertI64S)
+            .i(I::LocalGet(v))
+            .i(I::F64ReinterpretI64)
+            .i(I::LocalGet(t))
+            .i(I::Select);
+    }
+    body.i(float_op.clone())
+        .i(I::I64ReinterpretF64)
+        .i(I::LocalSet(ob))
+        .i(I::I32Const(0))
+        .i(I::LocalSet(ot))
+        .i(I::End);
+}
+
 /// The module's own functions, in the order of their indices from [`ALLOC`] on.
 fn helpers(types: &mut Types) -> Vec<(u32, Function)> {
     use Instruction as I;
@@ -2863,101 +3047,6 @@ fn helpers(types: &mut Types) -> Vec<(u32, Function)> {
         .i(I::F64ReinterpretI64)
         .i(I::End);
     out.push((types.of(vec![i32_, i64_], vec![f64_]), to_float.finish()));
-
-    let tagged = types.of(vec![i32_, i64_, i32_, i64_], vec![i32_, i64_]);
-    for (int_op, float_op) in [
-        (I::I64Add, I::F64Add),
-        (I::I64Sub, I::F64Sub),
-        (I::I64Mul, I::F64Mul),
-    ] {
-        let mut body = Body::new(4);
-        let r = body.local(i64_);
-        body.i(I::LocalGet(0))
-            .i(I::LocalGet(2))
-            .i(I::I32And)
-            .i(I::If(BlockType::Empty));
-        match int_op {
-            I::I64Mul => {
-                body.i(I::LocalGet(1))
-                    .i(I::I64Const(-1))
-                    .i(I::I64Eq)
-                    .i(I::LocalGet(3))
-                    .i(I::I64Const(i64::MIN))
-                    .i(I::I64Eq)
-                    .i(I::I32And)
-                    .i(I::LocalGet(3))
-                    .i(I::I64Const(-1))
-                    .i(I::I64Eq)
-                    .i(I::LocalGet(1))
-                    .i(I::I64Const(i64::MIN))
-                    .i(I::I64Eq)
-                    .i(I::I32And)
-                    .i(I::I32Or);
-                body.trap_if();
-                body.i(I::LocalGet(1))
-                    .i(I::LocalGet(3))
-                    .i(I::I64Mul)
-                    .i(I::LocalSet(r));
-                body.i(I::LocalGet(1))
-                    .i(I::I64Const(0))
-                    .i(I::I64Ne)
-                    .i(I::If(BlockType::Empty))
-                    .i(I::LocalGet(r))
-                    .i(I::LocalGet(1))
-                    .i(I::I64DivS)
-                    .i(I::LocalGet(3))
-                    .i(I::I64Ne);
-                body.trap_if();
-                body.i(I::End);
-            }
-            I::I64Sub => {
-                body.i(I::LocalGet(1))
-                    .i(I::LocalGet(3))
-                    .i(I::I64Sub)
-                    .i(I::LocalSet(r));
-                body.i(I::LocalGet(1))
-                    .i(I::LocalGet(3))
-                    .i(I::I64Xor)
-                    .i(I::LocalGet(1))
-                    .i(I::LocalGet(r))
-                    .i(I::I64Xor)
-                    .i(I::I64And)
-                    .i(I::I64Const(0))
-                    .i(I::I64LtS);
-                body.trap_if();
-            }
-            _ => {
-                body.i(I::LocalGet(1))
-                    .i(I::LocalGet(3))
-                    .i(I::I64Add)
-                    .i(I::LocalSet(r));
-                body.i(I::LocalGet(1))
-                    .i(I::LocalGet(r))
-                    .i(I::I64Xor)
-                    .i(I::LocalGet(3))
-                    .i(I::LocalGet(r))
-                    .i(I::I64Xor)
-                    .i(I::I64And)
-                    .i(I::I64Const(0))
-                    .i(I::I64LtS);
-                body.trap_if();
-            }
-        }
-        body.i(I::I32Const(1))
-            .i(I::LocalGet(r))
-            .i(I::Return)
-            .i(I::End);
-        body.i(I::I32Const(0))
-            .i(I::LocalGet(0))
-            .i(I::LocalGet(1))
-            .i(I::Call(types.imports + NUM_F64))
-            .i(I::LocalGet(2))
-            .i(I::LocalGet(3))
-            .i(I::Call(types.imports + NUM_F64))
-            .i(float_op)
-            .i(I::I64ReinterpretF64);
-        out.push((tagged, body.finish()));
-    }
 
     let mut cmp = Body::new(4);
     let (fa, fb) = (cmp.local(f64_), cmp.local(f64_));

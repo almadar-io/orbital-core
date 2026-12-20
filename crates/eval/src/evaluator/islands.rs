@@ -424,9 +424,10 @@ pub fn uninstall() {
     }
 }
 
-/// Steps a list's walked runs must charge before it tiers, and the mean steps per run it needs to go hot. Placeholders until measured at E6 (P-086).
+/// Steps a list's walked runs must charge before it tiers, and the mean steps per run it needs to go hot. The break-even
+/// is one crossing into compiled code over one walked step, measured 12-20 (P-086 E6): 6.6 natively, 6.9 in V8.
 pub(crate) const TIER_BUDGET: u64 = 10_000;
-pub(crate) const TIER_BREAK_EVEN: u64 = 64;
+pub(crate) const TIER_BREAK_EVEN: u64 = 7;
 
 #[cfg(feature = "test-hooks")]
 pub(crate) static TIER_AT_ONCE: AtomicBool = AtomicBool::new(false);
