@@ -294,6 +294,7 @@ fn g_orbital_core_138_a_table_missing_an_os_operator_is_a_typed_error_at_parse_e
         std_version: "0.0.0".into(),
         root: Default::default(),
         operators: table.to_string(),
+        typed: Default::default(),
     });
     assert!(installed.is_ok(), "the child process starts with no table installed");
 

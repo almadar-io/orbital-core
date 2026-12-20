@@ -585,13 +585,14 @@ mod tests {
 
     fn table_naming(names: impl Iterator<Item = &'static str>) -> crate::language_data::OperatorData {
         let operators: serde_json::Map<String, serde_json::Value> = names
-            .map(|name| (name.to_string(), json!({ "category": "os", "minArity": 0, "maxArity": 1 })))
+            .map(|name| (name.to_string(), json!({ "category": "os", "minArity": 0, "maxArity": 1, "returnType": "void" })))
             .collect();
         crate::language_data::OperatorData {
             running: String::new(),
             std_version: "0.0.0".into(),
             root: Default::default(),
-            operators: json!({ "categories": { "os": { "target": ["rust"] } }, "operators": operators }).to_string(),
+            operators: json!({ "categories": { "os": { "description": "", "target": ["rust"] } }, "operators": operators }).to_string(),
+            typed: Default::default(),
         }
     }
 

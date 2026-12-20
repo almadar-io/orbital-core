@@ -328,17 +328,36 @@ pub enum OperatorEvaluation {
 /// The grant needs this orb can read: a need naming a capability variant a newer language added is a typed skip, so a
 /// 1.x reader still loads a 1.y table (owner ruling 2026-11-08). The preflight refuses an unreadable need of an
 /// operator this orb carries.
-fn readable_grant_needs<'de, D>(deserializer: D) -> Result<Option<Vec<crate::os_grants::OsGrantNeed>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let entries = Option::<Vec<serde_json::Value>>::deserialize(deserializer)?;
-    Ok(entries.map(|entries| {
-        entries
-            .iter()
-            .filter_map(|entry| from_json_value::<crate::os_grants::OsGrantNeed>(entry).ok())
-            .collect()
-    }))
+#[derive(Debug, Clone, Default)]
+pub struct GrantNeeds {
+    needs: Vec<crate::os_grants::OsGrantNeed>,
+    /// The reading failure of each need this orb cannot read, which `check_operator_entries` refuses on an operator it carries.
+    pub unreadable: Vec<String>,
+}
+
+impl std::ops::Deref for GrantNeeds {
+    type Target = [crate::os_grants::OsGrantNeed];
+
+    fn deref(&self) -> &Self::Target {
+        &self.needs
+    }
+}
+
+impl<'de> Deserialize<'de> for GrantNeeds {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let entries = Vec::<serde_json::Value>::deserialize(deserializer)?;
+        let mut grant = GrantNeeds::default();
+        for entry in &entries {
+            match from_json_value::<crate::os_grants::OsGrantNeed>(entry) {
+                Ok(need) => grant.needs.push(need),
+                Err(e) => grant.unreadable.push(e.to_string()),
+            }
+        }
+        Ok(grant)
+    }
 }
 
 /// Metadata for a single operator parsed from `operators.json`.
@@ -426,13 +445,13 @@ pub struct EmbeddedOperator {
     pub sign: Option<ResultSign>,
     /// The event names the bus never delivers (`busExcluded`, on `emit`): a control or emit naming one fires nothing.
     #[serde(rename = "busExcluded", default)]
-    pub bus_excluded: Vec<String>,
+    pub bus_excluded: Option<Vec<String>>,
     /// The events the kernel itself emits and the bus delivers (`kernelProduced`, on `emit`).
     #[serde(rename = "kernelProduced", default)]
-    pub kernel_produced: Vec<String>,
+    pub kernel_produced: Option<Vec<String>>,
     /// The options that name a dispatch's target (`targetOptions`, on `program/dispatch`).
     #[serde(rename = "targetOptions", default)]
-    pub target_options: Vec<String>,
+    pub target_options: Option<Vec<String>>,
     /// A result selected by a literal option (`resultByOption` in the operator table): `returnType` is the result
     /// when the option is absent, and each declared value of the option answers its own type.
     #[serde(rename = "resultByOption", default)]
@@ -474,8 +493,8 @@ pub struct EmbeddedOperator {
     pub host: Option<String>,
     /// What an `os/` or `kv/` call needs from the program's grants (`grant` in the operator table); `Some(vec![])` for
     /// a call on a handle, `None` on every other operator.
-    #[serde(default, deserialize_with = "readable_grant_needs")]
-    pub grant: Option<Vec<crate::os_grants::OsGrantNeed>>,
+    #[serde(default)]
+    pub grant: Option<GrantNeeds>,
     /// Set on the host effects (`closedCall` in the operator table): the validator holds the call to its declared
     /// arity, options and request.
     #[serde(rename = "closedCall", default)]
@@ -633,19 +652,104 @@ pub struct EmbeddedCategory {
     pub target: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct OperatorsSchema {
-    #[serde(default)]
-    categories: HashMap<String, EmbeddedCategory>,
-    operators: HashMap<String, EmbeddedOperator>,
+    pub(crate) categories: HashMap<String, EmbeddedCategory>,
+    pub(crate) operators: HashMap<String, EmbeddedOperator>,
 }
 
-pub fn parsed_operators() -> &'static OperatorsSchema {
-    static PARSED: OnceLock<OperatorsSchema> = OnceLock::new();
-    PARSED.get_or_init(|| {
-        from_json_str(operators_json())
-            .expect("installed canonical-operators.json was validated at load")
+/// Why an operator table text is not the typed table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableError {
+    Json(String),
+    Missing(&'static str),
+    Entry { entry: String, reason: String },
+}
+
+const ENTRY_MARK: char = '\u{1f}';
+
+trait TableEntry {
+    const LABEL: &'static str;
+}
+
+impl TableEntry for EmbeddedCategory {
+    const LABEL: &'static str = "category";
+}
+
+impl TableEntry for EmbeddedOperator {
+    const LABEL: &'static str = "operator";
+}
+
+/// A table section read entry by entry; an entry that does not read fails with its label and name in front of the reason.
+struct Entries<T>(Vec<(String, T)>);
+
+struct EntriesVisitor<T>(std::marker::PhantomData<T>);
+
+impl<'de, T: Deserialize<'de> + TableEntry> serde::de::Visitor<'de> for EntriesVisitor<T> {
+    type Value = Entries<T>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an object of table entries")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Entries<T>, A::Error> {
+        let mut entries = Vec::with_capacity(map.size_hint().unwrap_or(0));
+        while let Some(name) = map.next_key::<String>()? {
+            let value = map.next_value::<T>().map_err(|e| {
+                <A::Error as serde::de::Error>::custom(format!("{ENTRY_MARK}{}{ENTRY_MARK}{name}{ENTRY_MARK}{e}", T::LABEL))
+            })?;
+            entries.push((name, value));
+        }
+        Ok(Entries(entries))
+    }
+}
+
+impl<'de, T: Deserialize<'de> + TableEntry> Deserialize<'de> for Entries<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(EntriesVisitor(std::marker::PhantomData))
+    }
+}
+
+#[derive(Deserialize)]
+struct RawTable {
+    #[serde(default)]
+    categories: Option<Entries<EmbeddedCategory>>,
+    #[serde(default)]
+    operators: Option<Entries<EmbeddedOperator>>,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static TYPED_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The one typed read of an operator table text.
+pub(crate) fn parse_operator_table(text: &str) -> Result<OperatorsSchema, TableError> {
+    #[cfg(test)]
+    TYPED_PARSES.with(|count| count.set(count.get() + 1));
+    let raw: RawTable = from_json_str(text).map_err(|e| {
+        let message = e.to_string();
+        match message.strip_prefix(ENTRY_MARK).map(|rest| rest.splitn(3, ENTRY_MARK).collect::<Vec<_>>()) {
+            Some(parts) if parts.len() == 3 => TableError::Entry {
+                entry: format!("{} `{}`", parts[0], parts[1]),
+                reason: parts[2].to_string(),
+            },
+            _ => TableError::Json(message),
+        }
+    })?;
+    let categories = raw.categories.ok_or(TableError::Missing("categories"))?;
+    let operators = raw.operators.ok_or(TableError::Missing("operators"))?;
+    Ok(OperatorsSchema {
+        categories: categories.0.into_iter().collect(),
+        operators: operators.0.into_iter().collect(),
     })
+}
+
+/// The typed table of the installed operator data: the read `check_operator_entries` made when the data was loaded.
+pub fn parsed_operators() -> &'static OperatorsSchema {
+    crate::language_data::operator_data_after_preflight()
+        .typed()
+        .expect("installed canonical-operators.json was validated at load")
 }
 
 fn index_by_id(
@@ -732,7 +836,7 @@ pub fn takes_emit_options(name: &str) -> bool {
 
 /// The events the kernel itself emits and the bus delivers (`emit` `kernelProduced`); empty until the operator table is installed.
 pub fn kernel_produced_events() -> &'static [String] {
-    try_get_operator("emit").map(|op| op.kernel_produced.as_slice()).unwrap_or(&[])
+    try_get_operator("emit").and_then(|op| op.kernel_produced.as_deref()).unwrap_or(&[])
 }
 
 /// What a kernel reads at dispatch from the operator table: the events the bus never delivers (`emit` `busExcluded`)
@@ -752,12 +856,12 @@ pub fn table_dispatch_facts() -> Option<&'static DispatchFacts> {
     static TABLE: OnceLock<DispatchFacts> = OnceLock::new();
     crate::language_data::operator_data().ok()?;
     Some(TABLE.get_or_init(|| {
-        let list = |op: &str, read: fn(&EmbeddedOperator) -> &Vec<String>| {
-            get_operator(op).map(read).cloned().expect("the operator table declares its dispatch facts (checked at load)")
+        let list = |op: &str, read: fn(&EmbeddedOperator) -> Option<&Vec<String>>| {
+            get_operator(op).and_then(read).cloned().expect("the operator table declares its dispatch facts (checked at load)")
         };
         DispatchFacts {
-            bus_excluded: list("emit", |op| &op.bus_excluded),
-            target_options: list("program/dispatch", |op| &op.target_options),
+            bus_excluded: list("emit", |op| op.bus_excluded.as_ref()),
+            target_options: list("program/dispatch", |op| op.target_options.as_ref()),
         }
     }))
 }

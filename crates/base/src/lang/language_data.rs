@@ -113,6 +113,52 @@ pub struct OperatorData {
     pub std_version: String,
     pub root: PathBuf,
     pub operators: String,
+    /// The table's one typed read, made when it is first checked, certified or read by the registry.
+    pub typed: TypedTable,
+}
+
+/// The typed read of an [`OperatorData`] text, shared by every copy of the data; it is the cache of `operators`, so it
+/// never makes two data differ.
+#[derive(Clone, Default)]
+pub struct TypedTable(std::sync::Arc<OnceLock<crate::language::registry::OperatorsSchema>>);
+
+impl core::fmt::Debug for TypedTable {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("TypedTable")
+    }
+}
+
+impl PartialEq for TypedTable {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for TypedTable {}
+
+impl OperatorData {
+    /// The table as the registry's types, read from the text once.
+    pub(crate) fn typed(&self) -> Result<&crate::language::registry::OperatorsSchema, crate::language::registry::TableError> {
+        if let Some(read) = self.typed.0.get() {
+            return Ok(read);
+        }
+        let read = crate::language::registry::parse_operator_table(&self.operators)?;
+        Ok(self.typed.0.get_or_init(|| read))
+    }
+
+    fn table_error(&self, error: crate::language::registry::TableError) -> LanguageDataError {
+        use crate::language::registry::TableError;
+        match error {
+            TableError::Json(reason) => LanguageDataError::Invalid { path: self.root.clone(), reason: format!("invalid JSON: {reason}") },
+            TableError::Missing(name) => LanguageDataError::Invalid { path: self.root.clone(), reason: format!("missing `{name}`") },
+            TableError::Entry { entry, reason } => LanguageDataError::Unreadable {
+                package: STD_PACKAGE,
+                version: self.std_version.clone(),
+                entry,
+                reason,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -313,6 +359,7 @@ pub fn load_operator_data_for(
         operators,
         std_version: block.pkg.version,
         root: block.pkg.root,
+        typed: TypedTable::default(),
     };
     check_operator_entries(&data)?;
     Ok(data)
@@ -323,30 +370,13 @@ pub fn load_operator_data_for(
 /// Each `optionSince` names a plain release and an option its operator declares; a program that states one newer than
 /// the running orb is refused where it is validated.
 pub fn check_operator_entries(data: &OperatorData) -> Result<(), LanguageDataError> {
-    use crate::language::registry::{EmbeddedCategory, EmbeddedOperator};
-    let invalid = |reason: String| LanguageDataError::Invalid {
-        path: data.root.clone(),
-        reason,
-    };
-    let doc: Value = from_json_str(&data.operators).map_err(|e| invalid(format!("invalid JSON: {e}")))?;
-    let section = |name: &str| {
-        doc.get(name)
-            .and_then(Value::as_object)
-            .ok_or_else(|| invalid(format!("missing `{name}`")))
-    };
-    let unreadable = |entry: String, e: serde_json::Error| LanguageDataError::Unreadable {
-        package: STD_PACKAGE,
-        version: data.std_version.clone(),
-        entry,
-        reason: e.to_string(),
-    };
-    for (name, meta) in section("categories")? {
-        from_json_value::<EmbeddedCategory>(&meta).map_err(|e| unreadable(format!("category `{name}`"), e))?;
-    }
-    let operators = section("operators")?;
+    let schema = data.typed().map_err(|e| data.table_error(e))?;
+    let operators = &schema.operators;
+    let mut names: Vec<&String> = operators.keys().collect();
+    names.sort();
     let mut ids: std::collections::HashMap<u32, &str> = std::collections::HashMap::new();
-    for (name, meta) in operators {
-        let operator = from_json_value::<EmbeddedOperator>(&meta).map_err(|e| unreadable(format!("operator `{name}`"), e))?;
+    for name in names {
+        let operator = &operators[name];
         let refuse_id = |reason: String| LanguageDataError::Unreadable {
             package: STD_PACKAGE,
             version: data.std_version.clone(),
@@ -359,16 +389,25 @@ pub fn check_operator_entries(data: &OperatorData) -> Result<(), LanguageDataErr
         if let Some(other) = ids.insert(operator.op_id, name.as_str()) {
             return Err(refuse_id(format!("`opId` {} is also declared by `{other}`", operator.op_id)));
         }
-        check_option_since(data, name, meta, &operator)?;
+        check_option_since(data, name, operator)?;
         if crate::os::OsOp::from_name(name).is_some() {
-            for need in meta.get("grant").and_then(Value::as_array).into_iter().flatten() {
-                from_json_value::<crate::os_grants::OsGrantNeed>(need)
-                    .map_err(|e| unreadable(format!("operator `{name}` grant"), e))?;
+            if let Some(reason) = operator.grant.as_ref().and_then(|grant| grant.unreadable.first()) {
+                return Err(LanguageDataError::Unreadable {
+                    package: STD_PACKAGE,
+                    version: data.std_version.clone(),
+                    entry: format!("operator `{name}` grant"),
+                    reason: reason.clone(),
+                });
             }
         }
     }
-    for (name, field) in [("emit", "busExcluded"), ("emit", "kernelProduced"), ("program/dispatch", "targetOptions")] {
-        if operators.get(name).and_then(|meta| meta.get(field)).and_then(Value::as_array).is_none() {
+    let declared = |name: &str| operators.get(name);
+    for (name, field, present) in [
+        ("emit", "busExcluded", declared("emit").is_some_and(|op| op.bus_excluded.is_some())),
+        ("emit", "kernelProduced", declared("emit").is_some_and(|op| op.kernel_produced.is_some())),
+        ("program/dispatch", "targetOptions", declared("program/dispatch").is_some_and(|op| op.target_options.is_some())),
+    ] {
+        if !present {
             return Err(LanguageDataError::Unreadable {
                 package: STD_PACKAGE,
                 version: data.std_version.clone(),
@@ -383,7 +422,6 @@ pub fn check_operator_entries(data: &OperatorData) -> Result<(), LanguageDataErr
 fn check_option_since(
     data: &OperatorData,
     name: &str,
-    meta: &Value,
     operator: &crate::language::registry::EmbeddedOperator,
 ) -> Result<(), LanguageDataError> {
     let refuse = |reason: String| LanguageDataError::Unreadable {
@@ -392,7 +430,6 @@ fn check_option_since(
         entry: format!("operator `{name}`"),
         reason,
     };
-    let params = meta.get("params").and_then(Value::as_array);
     for (option, since) in &operator.option_since {
         semver::Version::parse(since)
             .ok()
@@ -401,12 +438,11 @@ fn check_option_since(
         let segments: Vec<&str> = option.split('/').collect();
         let declared = segments.split_first().is_some_and(|(param, rest)| {
             !rest.is_empty()
-                && params
-                    .into_iter()
-                    .flatten()
-                    .find(|p| p.get("name").and_then(Value::as_str) == Some(*param))
-                    .and_then(|p| p.get("type"))
-                    .is_some_and(|ty| declares_path(ty, rest))
+                && operator
+                    .params
+                    .iter()
+                    .find(|p| p.name == *param)
+                    .is_some_and(|p| declares_path(&p.ty, rest))
         });
         if !declared {
             return Err(refuse(format!("`optionSince` names {option:?}, which is not an option the operator declares")));
@@ -417,19 +453,18 @@ fn check_option_since(
 
 /// Whether the operator-table type `ty` declares the object-field path `segments`; an array's element and a union's
 /// branches are looked through.
-fn declares_path(ty: &Value, segments: &[&str]) -> bool {
+fn declares_path(ty: &crate::language::registry::OperatorTypeRef, segments: &[&str]) -> bool {
+    use crate::language::registry::{OperatorTypeRef, OperatorTypeRefKind};
     let Some((first, rest)) = segments.split_first() else {
         return true;
     };
-    if ty.get("kind").and_then(Value::as_str) == Some("object") {
-        return ty
-            .get("fields")
-            .and_then(|fields| fields.get(*first))
-            .is_some_and(|field| declares_path(field, rest));
-    }
-    match ty.get("of") {
-        Some(Value::Array(branches)) => branches.iter().any(|branch| declares_path(branch, segments)),
-        Some(inner @ Value::Object(_)) => declares_path(inner, segments),
+    match ty {
+        OperatorTypeRef::Tagged(OperatorTypeRefKind::Object { fields, .. }) => {
+            fields.get(*first).is_some_and(|field| declares_path(field, rest))
+        }
+        OperatorTypeRef::Tagged(OperatorTypeRefKind::Union { of }) => of.iter().any(|branch| declares_path(branch, segments)),
+        OperatorTypeRef::Tagged(OperatorTypeRefKind::Array { of }) => declares_path(of, segments),
+        OperatorTypeRef::Tagged(OperatorTypeRefKind::Sexpr { of: Some(inner) }) => declares_path(inner, segments),
         _ => false,
     }
 }
@@ -441,33 +476,22 @@ pub fn release_newer(since: &str, running: &str) -> Result<bool, semver::Error> 
 
 /// Operators whose canonical category targets `rust` but that the evaluator
 /// cannot resolve, sorted.
-pub fn unimplemented_rust_operators(table: &str, implemented: OperatorProbe) -> Result<Vec<String>, String> {
-    let doc: Value = from_json_str(table).map_err(|e| format!("invalid JSON: {e}"))?;
-    let categories = doc
-        .get("categories")
-        .and_then(Value::as_object)
-        .ok_or("missing `categories`")?;
-    let operators = doc
-        .get("operators")
-        .and_then(Value::as_object)
-        .ok_or("missing `operators`")?;
+pub fn unimplemented_rust_operators(table: &crate::language::registry::OperatorsSchema, implemented: OperatorProbe) -> Vec<String> {
     let targets_rust = |category: &str| {
-        categories
+        table
+            .categories
             .get(category)
-            .and_then(|c| c.get("target"))
-            .and_then(Value::as_array)
-            .is_some_and(|t| t.iter().any(|x| x.as_str() == Some("rust")))
+            .is_some_and(|c| c.target.iter().any(|target| target == "rust"))
     };
-    let mut missing: Vec<String> = operators
+    let mut missing: Vec<String> = table
+        .operators
         .iter()
-        .filter(|(_, meta)| {
-            targets_rust(meta.get("category").and_then(Value::as_str).unwrap_or(""))
-        })
+        .filter(|(_, operator)| targets_rust(&operator.category))
         .filter(|(name, _)| !implemented(name))
         .map(|(name, _)| name.clone())
         .collect();
     missing.sort();
-    Ok(missing)
+    missing
 }
 
 #[cfg(feature = "std")]
@@ -864,8 +888,9 @@ pub fn parse_language_bundle(
         std_version: version(std, "std")?,
         root: PathBuf::new(),
         operators,
+        typed: TypedTable::default(),
     };
-check_operator_entries(&ops)?;
+    check_operator_entries(&ops)?;
     let packs = value
         .get("vocabularies")
         .and_then(Value::as_array)
@@ -961,12 +986,7 @@ pub type OperatorProbe = fn(&str) -> bool;
 
 /// Refuses an operator table naming a rust-target operator `implemented` rejects.
 pub fn certify_operator_data(data: &OperatorData, implemented: OperatorProbe) -> Result<(), LanguageDataError> {
-    let missing = unimplemented_rust_operators(&data.operators, implemented).map_err(|reason| {
-        LanguageDataError::Invalid {
-            path: data.root.clone(),
-            reason,
-        }
-    })?;
+    let missing = unimplemented_rust_operators(data.typed().map_err(|e| data.table_error(e))?, implemented);
     if missing.is_empty() {
         return certify_os_operator_coverage(data);
     }
@@ -980,8 +1000,7 @@ pub fn certify_operator_data(data: &OperatorData, implemented: OperatorProbe) ->
 /// Refuses an operator table that predates this orb: every os operation the binary carries must be declared in it.
 fn certify_os_operator_coverage(data: &OperatorData) -> Result<(), LanguageDataError> {
     let invalid = |reason: String| LanguageDataError::Invalid { path: data.root.clone(), reason };
-    let doc: Value = from_json_str(&data.operators).map_err(|e| invalid(format!("invalid JSON: {e}")))?;
-    let declared = doc.get("operators").and_then(Value::as_object).ok_or_else(|| invalid("missing `operators`".into()))?;
+    let declared = &data.typed().map_err(|e| data.table_error(e))?.operators;
     let lacking: Vec<&str> = crate::os::OsOp::ALL.iter().map(|op| op.name()).filter(|name| !declared.contains_key(*name)).collect();
     if lacking.is_empty() {
         return Ok(());
@@ -1054,8 +1073,25 @@ mod grant_variant_tests {
             std_version: "1.0.0".to_string(),
             root: std::path::PathBuf::new(),
             operators: format!(r#"{{"categories":{{}},"operators":{{{lists},{operators}}}}}"#),
+            typed: Default::default(),
         }
     }
+
+    #[test]
+    fn the_operator_table_text_is_parsed_once() {
+        let data = table_with(r#""a":{"opId":5,"category":"x","minArity":0,"returnType":"void"}"#);
+        let before = crate::language::registry::TYPED_PARSES.with(std::cell::Cell::get);
+        assert_eq!(super::check_operator_entries(&data), Ok(()));
+        let _ = super::certify_operator_data(&data, |_| true);
+        let copy = data.clone();
+        assert!(copy.typed().is_ok(), "the registry reads the table through `typed`");
+        assert!(data.typed().is_ok());
+        let parses = crate::language::registry::TYPED_PARSES.with(std::cell::Cell::get) - before;
+        assert_eq!(parses, 1, "checking, certifying and reading the registry share one typed read");
+    }
+
+    // TODO: no allocation meter is installed in this crate's unit tests (a binary installs the counting allocator);
+    // `loading_the_operator_table_allocates_under_a_bound` belongs in runtime/tests/dispatch_alloc_count.rs.
 
     #[test]
     fn an_operator_without_an_op_id_is_refused() {
