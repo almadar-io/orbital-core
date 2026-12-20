@@ -128,11 +128,11 @@ impl RuntimeKernel {
         turn
     }
 
-    /// A host's turn for work an ask asked for: in the asking run's context, carried by the ask; an ask that carries none
+    /// A host's turn for work an ask asked for: in the asking run's context, carried by the ask, with a scratch of its own; an ask that carries none
     /// is in its asking session (`None` the program session).
     pub fn asked_turn(&self, asker: &crate::resumable::Asker) -> Turn<'_> {
         match (asker.context(), asker.session()) {
-            (Some(context), _) => self.turn(Arc::clone(context)),
+            (Some(context), _) => self.turn(Arc::new(context.apart())),
             (None, Some(session)) => self.host_turn(Some(session)),
             (None, None) => self.program_turn(),
         }
@@ -141,7 +141,7 @@ impl RuntimeKernel {
     /// A host's turn for a held completion's run: in the context of the run that deferred its ask (EXEC-FIELD-3).
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     pub fn requester_turn(&self, requester: &crate::os_host::completion::Requester) -> Turn<'_> {
-        self.turn_of(&requester.context)
+        self.turn(Arc::new(requester.context.apart()))
     }
 
     /// A host's turn in the program session whose work is detached: nobody awaits its cascade, so its deliveries to other

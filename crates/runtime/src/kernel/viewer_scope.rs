@@ -253,7 +253,7 @@ impl RunContext {
     /// sender's viewer, host scope, step, stamp and locale, with `identity` fixed. A delivery's run is a dispatch of its own,
     /// observed as one.
     pub(crate) fn as_run(&self, called: bool, identity: Arc<super::identity_session::RunIdentity>) -> Self {
-        RunContext { carried: std::sync::OnceLock::new(), called, identity: Some(identity), step: None, ..self.copied() }
+        RunContext { carried: std::sync::OnceLock::new(), called, identity: Some(identity), step: None, ..self.apart() }
     }
 
     /// This context as a host's turn for a viewer's dispatch enters it: the viewer, the sending thread's `detached` and who
@@ -261,7 +261,7 @@ impl RunContext {
     pub(crate) fn viewer_entry(&self, detached: bool) -> Self {
         let carried = std::sync::OnceLock::new();
         let _ = carried.set(Carried { detached });
-        RunContext { carried, host: None, called: false, program_step: false, seam: false, step: None, ..self.copied() }
+        RunContext { carried, host: None, called: false, program_step: false, seam: false, step: None, ..self.apart() }
     }
 
     /// This context for the completion of an ask this thread's step makes, detachment included.
@@ -272,9 +272,16 @@ impl RunContext {
         RunContext { carried, host: None, called: false, identity: Some(identity), step: None, ..self.copied() }
     }
 
+    /// This context as another run starts in it, with a scratch of its own ([`Self::with_own_scratch`]).
+    pub(super) fn apart(&self) -> Self {
+        let mut context = self.copied();
+        context.with_own_scratch();
+        context
+    }
+
     /// This context with a scratch of its own, holding the stamp and locale the one it had held: a run another thread steps
-    /// (a store driver's pass, the first message of its frame) never writes the scratch of the run that asked, whose
-    /// other passes step at the same time.
+    /// (a store driver's pass, a tool's dispatch, a delivery, the first message of its frame) never writes the scratch of
+    /// the run that asked, whose other passes step at the same time.
     pub(super) fn with_own_scratch(&mut self) {
         let own = super::run_scratch::RunScratch::default();
         let held = self.run_scratch();
@@ -977,6 +984,33 @@ mod program_step_tests {
         let source = RunContext::default();
         let copy = source.copied();
         assert!(Arc::ptr_eq(source.run_scratch(), copy.run_scratch()));
+    }
+
+    // EXEC-CONC-11, EXEC-STEP-1: work a run asked for is a run of its own, on whichever thread steps it. Writing the
+    // asking run's scratch, a tool's dispatch renamed the call site its caller replayed on, and the replay diverged
+    // (an agent's MCP call on the review box, 2026-12-20).
+    #[test]
+    fn a_run_started_for_another_run_never_writes_the_scratch_of_the_one_that_asked() {
+        let kernel = kernel();
+        let site = |context: &RunContext| context.run_scratch().step_site.read().clone();
+        let asking = Arc::new(sourced());
+        *asking.run_scratch().dispatch_now.write() = Some(7.0);
+        *asking.run_scratch().step_site.write() = Some(("Loop".to_string(), true));
+        let identity = kernel.program_turn().starting_identity(None);
+        let asker = crate::resumable::Asker::new(Some(Arc::from("s1"))).in_context(Arc::clone(&asking));
+        let started = [
+            ("asked_turn", kernel.asked_turn(&asker).thread_context()),
+            ("viewer_entry", Arc::new(asking.viewer_entry(false))),
+            ("a delivery's as_run", Arc::new(asking.as_run(false, Arc::clone(&identity)))),
+            ("a called unit's as_run", Arc::new(asking.as_run(true, identity))),
+        ];
+        for (start, context) in started {
+            assert_eq!((site(&context), *context.run_scratch().dispatch_now.read()), (None, Some(7.0)), "{start} starts on no site, at the asking run's instant");
+            *context.run_scratch().step_site.write() = Some(("Desk".to_string(), false));
+            assert_eq!(site(&asking), Some(("Loop".to_string(), true)), "{start} leaves the asking run's site");
+        }
+        let unit = kernel.turn(Arc::clone(&asking));
+        assert_eq!(site(&unit.thread_context()), Some(("Loop".to_string(), true)), "control: the run's own turn steps in its own scratch");
     }
 
     fn sourced() -> RunContext {
