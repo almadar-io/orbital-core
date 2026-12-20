@@ -1984,7 +1984,7 @@ fn a_program_wide_client_traits_emit_to_program_wide_work_stays_with_the_host() 
         if let Some(dispatch) = dispatch {
             worker["dispatch"] = serde_json::json!(dispatch);
         }
-        let kernel = server_kernel_with(serde_json::from_value(schema).unwrap());
+        let kernel = server_kernel_with(from_json_value(&schema).unwrap());
         let view = kernel.client_view_for(worker_response(&kernel), "tab-a");
         view.emitted_events.into_iter().map(|e| e.event).collect::<Vec<_>>()
     };
