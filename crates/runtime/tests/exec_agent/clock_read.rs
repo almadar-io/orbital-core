@@ -43,10 +43,14 @@ fn clock_program(grants: Json) -> OrbitalSchema {
 }
 
 fn clock_kernel(grants: Json) -> (Arc<RuntimeKernel>, Arc<AtomicU64>) {
+    clock_kernel_over(grants, Arc::new(InMemoryEntityCache::new()))
+}
+
+fn clock_kernel_over(grants: Json, cache: Arc<InMemoryEntityCache>) -> (Arc<RuntimeKernel>, Arc<AtomicU64>) {
     let now = Arc::new(AtomicU64::new(START));
     let seen = Arc::clone(&now);
     let config = KernelConfig { clock: Some(Arc::new(move || seen.load(Ordering::SeqCst) as f64)), ..KernelConfig::default() };
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, config);
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache as Arc<dyn EntitySource>, config);
     kernel.register_schema(clock_program(grants)).expect("the program registers");
     kernel.serve_here();
     (kernel, now)
@@ -107,6 +111,27 @@ fn clock_table_lists_the_declared_interval_tick() {
     assert_eq!((beat["trait"].clone(), beat["kind"].clone()), (json!("Beat"), json!("interval")));
     assert!(beat["at"].as_u64().is_some_and(|at| at >= START), "{beat}");
     assert_eq!(read(&kernel, "NEXT")["key"], "Beat.pulse", "with nothing else armed the next wake is the tick's");
+}
+
+#[test]
+fn clock_table_rows_name_the_tick_and_its_rows() {
+    let cache = Arc::new(InMemoryEntityCache::new());
+    for id in ["a", "b"] {
+        cache.create("Cart", &from_json_value::<Value>(&json!({ "id": id, "hits": 0 })).unwrap()).expect("a row");
+    }
+    let (kernel, _) = clock_kernel_over(read_granted(), cache);
+    let table = read(&kernel, "TABLE");
+    let beat = table.as_array().unwrap().iter().find(|row| row["key"] == "Beat.pulse").unwrap_or_else(|| panic!("{table}"));
+    assert_eq!(beat["tick"], "pulse");
+    assert_eq!(beat["rows"], json!(["a", "b"]), "{beat}");
+}
+
+#[test]
+fn control_clock_table_an_unkeyed_tick_reports_no_rows() {
+    let (kernel, _) = clock_kernel(read_granted());
+    let table = read(&kernel, "TABLE");
+    let beat = table.as_array().unwrap().iter().find(|row| row["key"] == "Beat.pulse").unwrap_or_else(|| panic!("{table}"));
+    assert_eq!((beat["tick"].clone(), beat["rows"].clone()), (json!("pulse"), json!([])), "{beat}");
 }
 
 #[test]

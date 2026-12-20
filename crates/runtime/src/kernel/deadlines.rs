@@ -24,6 +24,9 @@ pub(crate) struct ClockRow {
     pub at: f64,
     pub trait_name: String,
     pub kind: &'static str,
+    pub tick: String,
+    pub rows: Vec<String>,
+    pub session: Option<String>,
 }
 
 /// The program's one clock (P-058 step 11 W7b): the declared interval and cron ticks' phases, beside the armed deadline
@@ -349,24 +352,27 @@ impl RuntimeKernel {
 
     /// Everything the clock will fire, by instant (`clock/table`): the declared interval and cron ticks (`interval`,
     /// `cron`), each armed row of a declared deadline tick (`tick`) and each armed event (`deadline`).
-    pub(crate) fn clock_rows(&self) -> Vec<ClockRow> {
+    pub(crate) fn clock_rows(&self) -> Result<Vec<ClockRow>, String> {
         let now = self.clock_now();
         let mut rows: Vec<ClockRow> = Vec::new();
         for (trait_name, tick, kind, in_ms) in self.deadlines.clock.lock().rows(self.clock_monotonic_ms()) {
-            rows.push(ClockRow { key: format!("{trait_name}.{tick}"), at: now + in_ms as f64, trait_name, kind });
+            let listed = self.entity_source.list(&self.tick_entity_type(&trait_name)).map_err(|error| format!("clock/table: the rows of {trait_name}'s {tick} tick could not be listed: {error}"))?;
+            let covered = self.tick_rows(&trait_name, super::RUNTIME_SINGLETON, &listed).into_iter().filter_map(|row| row.entity_id).collect();
+            rows.push(ClockRow { key: format!("{trait_name}.{tick}"), at: now + in_ms as f64, trait_name, kind, tick, rows: covered, session: None });
         }
         if !self.tick_paused() {
-            for (_, (trait_name, tick), (state_entity, entity_id), at) in self.records.armed_table() {
-                let (key, kind) = match armed_key(tick.as_str()) {
-                    Some(key) => (key.to_string(), "deadline"),
-                    None if self.tick_runs(trait_name.as_str(), tick.as_str()) && !self.due_tick_held(trait_name.as_str(), tick.as_str()) => (format!("{}.{}:{state_entity}:{entity_id}", trait_name.as_str(), tick.as_str()), "tick"),
+            for (process, (trait_name, tick), (state_entity, entity_id), at) in self.records.armed_table() {
+                let session = process.viewer_arc().map(|viewer| viewer.to_string());
+                let (key, kind, fires, covered) = match armed_key(tick.as_str()) {
+                    Some(key) => (key.to_string(), "deadline", entity_id.strip_prefix(&format!("{ARMED_ROW}:")).unwrap_or_default().to_string(), Vec::new()),
+                    None if self.tick_runs(trait_name.as_str(), tick.as_str()) && !self.due_tick_held(trait_name.as_str(), tick.as_str()) => (format!("{}.{}:{state_entity}:{entity_id}", trait_name.as_str(), tick.as_str()), "tick", tick.to_string(), vec![entity_id]),
                     None => continue,
                 };
-                rows.push(ClockRow { key, at, trait_name: trait_name.to_string(), kind });
+                rows.push(ClockRow { key, at, trait_name: trait_name.to_string(), kind, tick: fires, rows: covered, session });
             }
         }
         rows.sort_by(|a, b| a.at.total_cmp(&b.at).then_with(|| a.key.cmp(&b.key)));
-        rows
+        Ok(rows)
     }
 
     pub(super) fn fired_rows(&self) -> usize {

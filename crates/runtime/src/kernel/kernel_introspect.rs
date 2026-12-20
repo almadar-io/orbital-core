@@ -294,7 +294,7 @@ impl KernelIntrospect for StepKernel {
     }
 
     fn clock_next(&self, guest: Option<&str>) -> Result<Value, String> {
-        let rows = self.proc_kernel_of("clock/next", guest)?.clock_rows();
+        let rows = self.proc_kernel_of("clock/next", guest)?.clock_rows()?;
         Ok(match rows.first() {
             Some(row) => record([("at", Value::Int(row.at as i64)), ("key", Value::string(row.key.as_str()))]),
             None => record([("at", Value::Null), ("key", Value::Null)]),
@@ -302,10 +302,20 @@ impl KernelIntrospect for StepKernel {
     }
 
     fn clock_table(&self, guest: Option<&str>) -> Result<Value, String> {
-        let rows = self.proc_kernel_of("clock/table", guest)?.clock_rows();
+        let rows = self.proc_kernel_of("clock/table", guest)?.clock_rows()?;
         Ok(Value::array(
             rows.iter()
-                .map(|row| record([("key", Value::string(row.key.as_str())), ("at", Value::Int(row.at as i64)), ("trait", Value::string(row.trait_name.as_str())), ("kind", Value::string(row.kind))]))
+                .map(|row| {
+                    let rows = Value::array(row.rows.iter().map(|id| Value::string(id.as_str())).collect::<Vec<Value>>());
+                    let base = [("key", Value::string(row.key.as_str())), ("at", Value::Int(row.at as i64)), ("trait", Value::string(row.trait_name.as_str())), ("kind", Value::string(row.kind)), ("tick", Value::string(row.tick.as_str())), ("rows", rows)];
+                    match &row.session {
+                        Some(session) => {
+                            let [a, b, c, d, e, f] = base;
+                            record([a, b, c, d, e, f, ("session", Value::string(session.as_str()))])
+                        }
+                        None => record(base),
+                    }
+                })
                 .collect::<Vec<Value>>(),
         ))
     }
