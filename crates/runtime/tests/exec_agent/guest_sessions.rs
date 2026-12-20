@@ -4023,6 +4023,26 @@ mod kernel_step {
     }
 
     #[test]
+    fn submit_hold_mail_on_self_holds_the_asking_kernels_posted_mail() {
+        let transitions = json!([{ "from": "idle", "to": "idle", "event": "HOLD", "effects": [
+            ["kernel/submit", "self", [{ "hold-mail": true }], { "emit": { "success": "SUBMITTED", "failure": "REFUSED" } }]
+        ] }, { "from": "idle", "to": "idle", "event": "SUBMITTED", "effects": [["set", "@entity.submitted", "@payload.value"]] }]);
+        let own = opener_granted(transitions, submit_grants());
+        assert!(!own.holds_mail_for_opener(), "a kernel holds no posted mail until asked");
+        own.program_turn().dispatch("Opener", None, "HOLD", Value::Null).unwrap();
+        assert_eq!(entity(&own)["submitted"]["failed"], serde_json::Value::Null, "{}", entity(&own));
+        assert!(own.holds_mail_for_opener(), "{}", entity(&own));
+    }
+
+    #[test]
+    fn control_submit_hold_mail_takes_only_true() {
+        let kernel = sealing_kernel();
+        let answer = seal(&kernel, json!([{ "hold-mail": false }]));
+        assert_eq!(answer["failed"], 0, "{answer}");
+        assert!(!kernel.holds_mail_for_opener());
+    }
+
+    #[test]
     fn submit_snapshot_then_restore_puts_back_the_frame_a_later_commit_wrote() {
         let kernel = sealing_kernel();
         let id = snapshot_of(&kernel);

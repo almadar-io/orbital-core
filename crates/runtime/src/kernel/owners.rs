@@ -3300,6 +3300,11 @@ impl RuntimeKernel {
         self.owner_pool().held_for_opener.store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// Whether posted mail in this kernel's pool waits for its opener to take it.
+    pub fn holds_mail_for_opener(&self) -> bool {
+        self.owner_pool().held_for_opener.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// The kernel that owns `site`'s row: a scheduler for a program-wide row once a pool serves the program, else this one.
     pub(crate) fn owner_of_site(&self, trait_name: &str, row: &str) -> ProcessId {
         if row == crate::process_result::RUNTIME_SINGLETON || !self.scheduled_rows(trait_name) {

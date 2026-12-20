@@ -611,6 +611,37 @@ impl StepKernel {
         }))
     }
 
+    /// `kernel/submit hold-mail`: posted mail of the named kernel ("self" or an opened guest) waits for its `.lolo` kernel
+    /// to take it, as a guest opened `kernel: "lolo"` does.
+    fn holding_mail(&self, guest: &Value, body: &Value) -> Result<Box<dyn FnOnce() -> Result<Value, String> + Send>, String> {
+        let op = "kernel/submit: hold-mail";
+        let need = OsRequirement::Kernel { kind: KernelKind::Step, operator: None };
+        if !(self.enabled() && self.position(|position| self.grants().allows(position.orbital.as_deref(), &need))) {
+            return Err(format!("{op}: denied: no `kernel: {{ \"guest\": [step] }}` grant covers it"));
+        }
+        if !matches!(body, Value::Bool(true)) {
+            return Err(format!("{op}: takes true"));
+        }
+        let kernel = match guest {
+            Value::String(handle) if handle.as_str() == "self" => self
+                .owner
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .ok_or_else(|| format!("{op}: \"self\" names the kernel the step runs on, and this one is not shared"))?,
+            Value::String(handle) => self
+                .guests
+                .upgrade()
+                .and_then(|open| open.read().get(handle.as_str()).cloned())
+                .map(|opened| Arc::clone(&opened.kernel))
+                .ok_or_else(|| format!("{op}: no open guest '{}' (it was never opened or is closed)", handle.as_str()))?,
+            _ => return Err(format!("{op}: guest must be \"self\" or the handle program/open answered")),
+        };
+        Ok(Box::new(move || {
+            kernel.hold_mail_for_opener();
+            Ok(Value::object(ValueMap::default()))
+        }))
+    }
+
     fn prepared(&self, guest: &Value, request: &Value, committing: bool) -> Result<PreparedStep, String> {
         self.prepared_as(guest, request, committing, false)
     }
@@ -2317,7 +2348,8 @@ impl crate::kernel::Turn<'_> {
                 }
                 "snapshot" | "restore" | "drop-snapshot" => SubmitItem::Seal(self.step_kernel().sealing(name, guest, body)),
                 "mount" => SubmitItem::Seal(self.step_kernel().mounting(guest, body)),
-                other => return Err(invalid(&format!("`{other}` is not a command; commit, mount, snapshot, restore, drop-snapshot, queue-front and queue-back are"))),
+                "hold-mail" => SubmitItem::Seal(self.step_kernel().holding_mail(guest, body)),
+                other => return Err(invalid(&format!("`{other}` is not a command; commit, mount, hold-mail, snapshot, restore, drop-snapshot, queue-front and queue-back are"))),
             });
         }
         let total = rest.len();
