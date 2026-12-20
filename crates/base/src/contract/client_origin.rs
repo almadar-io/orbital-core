@@ -252,7 +252,7 @@ fn embedded_traits(expr: &SExpression, out: &mut HashSet<String>) {
         SExpression::Array(items) => items.iter().for_each(|item| embedded_traits(item, out)),
         SExpression::Object(fields) => fields.values().for_each(|value| embedded_traits(value, out)),
         other => {
-            if let Some(name) = other.as_str().and_then(|text| text.strip_prefix("@trait.")) {
+            if let Some(name) = other.as_str().and_then(crate::schema::trait_ref_name) {
                 out.insert(name.to_string());
             }
         }

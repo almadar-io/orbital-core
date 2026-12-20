@@ -11,9 +11,14 @@ use std::collections::{HashMap, HashSet};
 /// The `<Name>` of an `@trait.<Name>` token: the text after `@trait.` up to the first `.` or `[`,
 /// non-empty. `@trait.X`, `@trait.X.y` and `@trait.X[0]` all name `X`.
 pub fn trait_ref_name(text: &str) -> Option<&str> {
+    trait_ref_parts(text).map(|(name, _)| name)
+}
+
+/// [`trait_ref_name`] with the rest of the token after the name (`.y`, `[0]`, or empty), for a rewrite that renames `X`.
+pub fn trait_ref_parts(text: &str) -> Option<(&str, &str)> {
     let rest = text.strip_prefix("@trait.")?;
     let end = rest.find(['.', '[']).unwrap_or(rest.len());
-    (end > 0).then(|| &rest[..end])
+    (end > 0).then(|| rest.split_at(end))
 }
 
 fn root_field(path: &str) -> &str {

@@ -407,15 +407,12 @@ fn embed_parents(orbital: &Orbital, synthetic_traits: &HashSet<String>) -> HashM
         .collect()
 }
 
-/// Collect bare `@trait.<Name>` sibling references (no dotted alias path) from
-/// an S-expression tree.
+/// Collect the `@trait.<Name>` sibling references of an S-expression tree, by the one token rule.
 fn collect_trait_refs(expr: &SExpression, out: &mut HashSet<String>) {
     match expr {
         SExpression::String(s) => {
-            if let Some(name) = s.strip_prefix("@trait.") {
-                if !name.is_empty() && !name.contains('.') {
-                    out.insert(name.to_string());
-                }
+            if let Some(name) = crate::schema::trait_ref_name(s) {
+                out.insert(name.to_string());
             }
         }
         SExpression::Array(items) => items.iter().for_each(|i| collect_trait_refs(i, out)),
