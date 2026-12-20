@@ -427,7 +427,7 @@ impl crate::kernel::Turn<'_> {
         let landing = match self.post_entry(Self::envelope_start(Arc::clone(&judged), Arc::clone(&admission), envelope)) {
             drive::Entry::Sent { reply, program, here } => {
                 if let Some(runner) = here.then(|| program.here_runner.read().clone()).flatten() {
-                    let _drained = runner.queue().drain_until(|| reply.ready());
+                    let _drained = super::scheduler::serve::serve_queue_until(Some(runner.queue()), &|| reply.ready(), super::scheduler::serve::OnIdle::Return);
                 }
                 Landing::Sent(reply)
             }

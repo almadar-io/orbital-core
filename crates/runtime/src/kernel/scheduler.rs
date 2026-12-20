@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) mod here;
 pub(crate) mod pick;
+pub(crate) mod serve;
 
 /// The kernel's monotonic clock in nanoseconds; zero where the host has none.
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]

@@ -153,7 +153,7 @@ impl RuntimeKernel {
         let slot = pending.slot();
         let Some(token) = runner.token_of(slot) else { return Ok(false) };
         let settled = || slot.ready() || runner.is_asking(token);
-        if !settled() && runner.queue().drain_until(&settled) != super::scheduler::here::Drained::Ready {
+        if super::scheduler::serve::serve_queue_until(Some(runner.queue()), &settled, super::scheduler::serve::OnIdle::Return)? == super::scheduler::serve::Served::Idle {
             return Err(super::KernelError::SelfWait("the call can never be answered: nothing is runnable on the calling-thread scheduler and its callee did not ask the host, so its caller would wait on itself (EXEC-CONC-2)".to_string()));
         }
         if slot.ready() {
@@ -175,10 +175,10 @@ impl RuntimeKernel {
         use super::viewer_dispatch::HostWait;
         let Some(runner) = self.host_runner() else { return HostWait::Idle };
         let asking = || if runner.is_asking(token) { Some(token) } else { runner.asking_tokens().into_iter().find(|asked| !claimed.contains(asked)) };
-        match runner.queue().drain_until(|| reply.ready() || asking().is_some()) {
-            super::scheduler::here::Drained::Ready if reply.ready() => HostWait::Replied,
-            super::scheduler::here::Drained::Ready => asking().map_or(HostWait::Idle, HostWait::Asking),
-            super::scheduler::here::Drained::Idle => HostWait::Idle,
+        match super::scheduler::serve::serve_queue_until(Some(runner.queue()), &|| reply.ready() || asking().is_some(), super::scheduler::serve::OnIdle::Return) {
+            Ok(super::scheduler::serve::Served::Ready) if reply.ready() => HostWait::Replied,
+            Ok(super::scheduler::serve::Served::Ready) => asking().map_or(HostWait::Idle, HostWait::Asking),
+            _ => HostWait::Idle,
         }
     }
 

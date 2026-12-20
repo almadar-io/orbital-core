@@ -1968,7 +1968,7 @@ impl OwnerPool {
         self.runner.read().upgrade()
     }
 
-    fn threads(&self) -> bool {
+    pub(crate) fn threads(&self) -> bool {
         self.threads.load(std::sync::atomic::Ordering::Acquire)
     }
 
@@ -1978,7 +1978,7 @@ impl OwnerPool {
     }
 
     /// The pool's calling-thread run queue, while its runner lives and runs mailboxes there.
-    fn with_here_queue<R>(&self, f: impl FnOnce(&super::scheduler::here::HereQueue) -> R) -> Option<R> {
+    pub(crate) fn with_here_queue<R>(&self, f: impl FnOnce(&super::scheduler::here::HereQueue) -> R) -> Option<R> {
         let runner = self.runner()?;
         runner.here_queue().map(f)
     }
@@ -2013,48 +2013,26 @@ impl OwnerPool {
     /// On the calling-thread scheduler a send runs nothing: the sender that waits for its message to have run drains until
     /// `ran` holds (EXEC-CONC-2).
     pub(crate) fn drain_here_until(&self, ran: impl Fn() -> bool) {
-        if !self.threads() {
-            let _ = self.with_here_queue(|queue| queue.drain_until(ran));
-        }
+        let _ = super::scheduler::serve::serve_until(Some(self), &ran, super::scheduler::serve::OnIdle::Return);
     }
 
     /// A wait no turn can park for. A reply already in is taken. The calling-thread scheduler runs what is runnable until
     /// `ready`, and a reply nothing runnable can land is a wait on itself, refused; a host's thread, which serves no
     /// mailbox, blocks in `block` (EXEC-CONC-2). A scheduler thread never reaches it: every turn parks on a reply.
     pub(crate) fn wait_in_place(pool: Option<&OwnerPool>, what: &str, ready: impl Fn() -> bool, block: impl FnOnce()) -> Result<(), KernelError> {
-        if ready() {
-            return Ok(());
+        use super::scheduler::serve::{serve_until, OnIdle, Served};
+        if serve_until(pool, &ready, OnIdle::Refuse(what))? == Served::Idle {
+            block();
         }
-        match pool {
-            Some(pool) if !pool.threads() => match pool.with_here_queue(|queue| queue.drain_until(&ready)) {
-                Some(super::scheduler::here::Drained::Ready) => Ok(()),
-                _ => Err(KernelError::SelfWait(format!("{what} can never be answered: nothing is runnable on the calling-thread scheduler, so its caller would wait on itself (EXEC-CONC-2)"))),
-            },
-            _ => {
-                super::scheduler::never_blocks_a_scheduler(what);
-                block();
-                Ok(())
-            }
-        }
+        Ok(())
     }
 
     /// [`Self::wait_in_place`] for a reply a host's own thread may still land (a deferred ask's completion closing a
     /// lineage ticket): the calling-thread scheduler runs what is runnable, then the host's thread blocks for the rest.
     #[cfg(feature = "std")]
     pub(crate) fn wait_on_host(pool: Option<&OwnerPool>, ready: impl Fn() -> bool, block: impl FnOnce()) {
-        if ready() {
-            return;
-        }
-        match pool {
-            Some(pool) if !pool.threads() => {
-                let _ = pool.with_here_queue(|queue| queue.drain_until(&ready));
-            }
-            _ => {}
-        }
-        if !ready() {
-            super::scheduler::never_blocks_a_scheduler("a host's reply");
-            block();
-        }
+        use super::scheduler::serve::{serve_until, OnIdle};
+        let _ = serve_until(pool, &ready, OnIdle::Block(Box::new(block)));
     }
 
     /// Whether a turn of `session` waits on a call or a host ask, or its rest waits to run: the session is not quiet
@@ -2544,10 +2522,8 @@ impl RuntimeKernel {
     /// The result of a dispatch sent to this kernel's mailbox, drained for on this thread until it lands. Nothing runnable
     /// while the reply is still out is a wait on itself, refused.
     pub(super) fn await_entry(&self, reply: super::viewer_dispatch::ViewerReply) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
-        let drained = self.here_runner.read().clone().map(|runner| runner.queue().drain_until(|| reply.ready()));
-        if drained != Some(super::scheduler::here::Drained::Ready) {
-            return Err(KernelError::SelfWait("the dispatch can never be answered: nothing is runnable on the calling-thread scheduler, so its caller would wait on itself (EXEC-CONC-2)".to_string()).into());
-        }
+        let runner = self.here_runner.read().clone();
+        super::scheduler::serve::serve_queue_until(runner.as_ref().map(|runner| runner.queue()), &|| reply.ready(), super::scheduler::serve::OnIdle::Refuse("the dispatch"))?;
         reply.wait()
     }
 
