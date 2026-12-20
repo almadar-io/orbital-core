@@ -1710,6 +1710,18 @@ enum Opened {
 }
 
 impl Opened {
+    /// With no guest host the guest's own kernel mounts and answers at once (it still waits in place, G-CROSS-1270), so
+    /// no host is asked to run kernel work (pillar 3).
+    fn answer_here(self) -> Result<Value, AgentPortFailure> {
+        let landed: Arc<orbital_core_base::sync::Mutex<Option<Result<Value, crate::effects::executor::SubstrateFailure>>>> = Arc::default();
+        let into = Arc::clone(&landed);
+        self.start(Box::new(move |answered| *into.lock() = Some(answered)));
+        let answered = landed.lock().take();
+        answered
+            .unwrap_or_else(|| Err(crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Invalid, "the guest's own kernel did not answer its mount at once")))
+            .map_err(|failed| AgentPortFailure { error: failed.message, errors: failed.errors })
+    }
+
     /// The answer through `done`: the mount lands through its mounter's later form, and no thread waits on it.
     fn start(self, done: super::guest_hosting::GuestLegDone) {
         let substrate = |refused: AgentPortFailure| crate::effects::executor::SubstrateFailure { message: refused.error, errors: refused.errors };
@@ -2614,6 +2626,10 @@ impl crate::kernel::Turn<'_> {
             }
         };
         match path {
+            None if self.guest_hosting().is_none() => {
+                let (schema, carried, lazy_behavior) = parse_open_program(program)?;
+                finish(schema, carried, lazy_behavior, None)?.answer_here()
+            }
             None => {
                 let (schema, carried, lazy_behavior) = parse_open_program(program)?;
                 let work = crate::resumable::GuestWorkOnce::later(Box::new(move |done| match finish(schema, carried, lazy_behavior, None) {
@@ -2982,7 +2998,20 @@ impl crate::kernel::Turn<'_> {
         if !mount {
             return answer_mounted(Vec::new());
         }
-        let mounter = hosted.map_or_else(|| Mounter::Kernel(Arc::clone(&mounting)), Mounter::Host);
+        let Some(host) = hosted else {
+            let payload = mount_payload(&mounting.program_turn(), mount_route.as_deref(), &mount_seeds_of);
+            return Opened::Mounting {
+                mounter: Mounter::Kernel(Arc::clone(&mounting)),
+                route: mount_route,
+                crumb: mount_crumb,
+                seeds: mount_seeds_of,
+                payload,
+                op: "program/navigate",
+                then: Box::new(answer_mounted),
+            }
+            .answer_here();
+        };
+        let mounter = Mounter::Host(host);
         // A guest's mount is guest work the opener's turn parks on (EXEC-CONC-2, EXEC-CONC-14), as program/open's
         // is: the whole answer is the work's, so a resumed step reads it from the journal. It answers when the mount lands,
         // and no thread waits on it (G-ORBITAL-CORE-366).
