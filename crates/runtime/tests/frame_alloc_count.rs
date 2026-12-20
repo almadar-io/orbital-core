@@ -497,26 +497,97 @@ fn guest_open_memory_of_a_resolved_program() {
                 "transitions": [
                     { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/open", "@payload.program", { "mount": true }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
                     { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
-                    { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.guest", "@payload"]] }
+                    { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.guest", "@payload"]] },
+                    { "from": "idle", "to": "idle", "event": "LEAVE", "effects": [["program/close", "@entity.guest", { "emit": { "success": "CLOSED", "failure": "REFUSED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "CLOSED", "effects": [] }
                 ] } }]
         }]
     }))
     .unwrap();
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, std::sync::Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
     kernel.register_schema(opener).unwrap();
-    let text = std::fs::read_to_string(&path).expect("reads the program");
-    let program: orbital_core_base::value::Value = from_json_str(&format!("{{\"program\":{text}}}")).expect("the program parses");
-    drop(text);
+    let read = || {
+        let bytes = std::fs::read(&path).expect("reads the program");
+        let schema: OrbitalSchema = from_json_value(&orbital_core_base::blobs::blob_json(&bytes).expect("reads the blob")).expect("the program parses");
+        let mut fields = orbital_core_base::value::ValueMap::default();
+        fields.insert("program".into(), orbital_core_base::value_serialize::to_canonical_value(&schema).expect("a program is a value"));
+        orbital_core_base::value::Value::object(fields)
+    };
     alloc_meter::set_metering(true);
+    drop(read());
     let before = alloc_meter::totals().live;
     alloc_meter::reset_peak(before);
     let turn = kernel.program_turn();
-    turn.dispatch("Opener", None, "GO", program).expect("dispatches");
+    turn.dispatch("Opener", None, "GO", read()).expect("dispatches");
     let t = alloc_meter::totals();
     println!("guest open+mount: live +{:.1} MB, peak +{:.1} MB", mb(t.live - before), mb(t.peak - before));
     println!("held after open: {:?}", kernel.held_bytes());
     let turn = kernel.program_turn();
     println!("opener: {}", serde_json::to_string(&turn.snapshot_trait("Opener", None).entity).unwrap_or_default().chars().take(300).collect::<String>());
+    drop(turn);
+    for round in 1..=5 {
+        kernel.program_turn().dispatch("Opener", None, "LEAVE", orbital_core_base::value::Value::Null).expect("closes");
+        let closed = alloc_meter::totals().live;
+        kernel.program_turn().dispatch("Opener", None, "GO", read()).expect("dispatches");
+        println!("round {round}: live after close +{:.1} MB, after the next open +{:.1} MB", mb(closed - before), mb(alloc_meter::totals().live - before));
+    }
+}
+
+/// EXEC-CONC-7, G-CROSS-632: a closed guest gives back everything it held, its settings and a callback it never ran
+/// included. The central orb opens and closes programs all day, so what one close keeps is kept once per open.
+#[test]
+fn a_closed_guest_keeps_none_of_its_program() {
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+    use orbital_core_base::value::Value;
+    use orbital_core_runtime::{config::KernelConfig, entity_source::InMemoryEntityCache, kernel::RuntimeKernel};
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let words: Vec<String> = (0..4000).map(|n| format!("a setting of the guest, number {n}")).collect();
+    let guest = json!({ "name": "guest", "typeContractVersion": 1, "orbitals": [{
+        "name": "Home",
+        "entity": { "name": "View", "persistence": "runtime", "fields": [{ "name": "id", "type": "string", "required": true }, { "name": "seen", "type": "number" }, { "name": "marks", "type": "array", "items": { "type": "number" } }] },
+        "traits": [{ "name": "Shown", "linkedEntity": "View",
+            "config": { "words": { "type": "array", "items": { "type": "string" }, "default": words } },
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                { "from": "idle", "to": "idle", "event": "INIT", "effects": [["set", "@entity.seen", ["array/len", "@config.words"]]] },
+                { "from": "idle", "to": "idle", "event": "NEVER_SENT", "effects": [["set", "@entity.marks", ["array/map", "@entity.marks", ["fn", "m", ["+", "@m", 1]]]]] }
+            ] } }],
+        "pages": [{ "name": "HomePage", "path": "/", "traits": [{ "ref": "Shown" }] }]
+    }] });
+    let opener: OrbitalSchema = from_json_value(&json!({
+        "name": "opener", "typeContractVersion": 1, "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn"] }] },
+        "orbitals": [{ "name": "Opening",
+            "entity": { "name": "Run", "persistence": "runtime", "fields": [{ "name": "id", "type": "string", "required": true }, { "name": "guest", "type": "string" }, { "name": "refused", "type": "string" }] },
+            "traits": [{ "name": "Opener", "linkedEntity": "Run", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/open", "@payload.program", { "mount": true }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
+                { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
+                { "from": "idle", "to": "idle", "event": "LEAVE", "effects": [["program/close", "@entity.guest", { "emit": { "success": "CLOSED", "failure": "REFUSED" } }]] },
+                { "from": "idle", "to": "idle", "event": "CLOSED", "effects": [["set", "@entity.guest", ""]] },
+                { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload.error"]] }
+            ] } }] }]
+    }))
+    .unwrap();
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, std::sync::Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+    kernel.register_schema(opener).unwrap();
+    alloc_meter::set_metering(true);
+    let held = |kernel: &std::sync::Arc<RuntimeKernel>| {
+        let program: Value = from_json_value(&json!({ "program": guest })).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).expect("opens");
+        let entity = kernel.program_turn().snapshot_trait("Opener", None).entity;
+        let entity = serde_json::to_value(&entity).unwrap();
+        assert!(entity["guest"].as_str().is_some_and(|guest| !guest.is_empty()), "the guest opened: {entity}");
+        let open = alloc_meter::totals().live;
+        kernel.program_turn().dispatch("Opener", None, "LEAVE", Value::Null).expect("closes");
+        (open, alloc_meter::totals().live)
+    };
+    let (_, warm) = (held(&kernel), held(&kernel).1);
+    let (open, _) = held(&kernel);
+    let one_program = open - warm;
+    assert!(one_program > 200_000, "control: an open guest holds its program, {one_program} bytes");
+    for _ in 0..5 {
+        held(&kernel);
+    }
+    let kept = held(&kernel).1 - warm;
+    assert!(kept < one_program / 4, "seven closed guests keep {kept} bytes; one open guest holds {one_program}");
 }
 
 /// Memory of brotli-compressing one answer body the way std-http-server does (quality 4, window 22), P-049. Diagnostic:

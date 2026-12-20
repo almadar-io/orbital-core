@@ -329,12 +329,24 @@ impl RuntimeKernel {
         Arc::clone(&self.registry.program.read())
     }
 
+    fn program_ends(&self) -> bool {
+        self.settings.ends_with_opener.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Program data every process reads and none writes: frozen when the program lives as long as the process, so a read
+    /// touches no shared counter; counted for a guest's, so closing it frees it.
+    pub(super) fn read_only(&self, data: Value) -> Value {
+        if self.program_ends() { data } else { data.frozen() }
+    }
+
     /// Make `next` the registered program, whole.
     pub(super) fn publish_program(&self, mut next: ProgramSnapshot) {
-        next.nav_pages = NavPages(next.nav_pages.0.frozen());
-        next.entity_defaults = Arc::new(
-            next.entity_defaults.iter().map(|(name, entity)| (name.clone(), SharedEntity::from_value(entity.to_value().frozen()))).collect(),
-        );
+        if !self.program_ends() {
+            next.nav_pages = NavPages(next.nav_pages.0.frozen());
+            next.entity_defaults = Arc::new(
+                next.entity_defaults.iter().map(|(name, entity)| (name.clone(), SharedEntity::from_value(entity.to_value().frozen()))).collect(),
+            );
+        }
         *self.registry.program.write() = Arc::new(next);
         self.parsed_epoch.store(crate::kernel::fresh_parsed_epoch(), std::sync::atomic::Ordering::Release);
     }

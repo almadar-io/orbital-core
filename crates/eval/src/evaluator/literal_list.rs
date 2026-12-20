@@ -29,6 +29,7 @@ enum Verdict {
 
 /// One trait body's callback typing, handed once to the host's background worker; a trait shared by several holders is
 /// typed once, not once per holder at load. Without a worker the typing never runs and the maps stay boxed.
+/// The store keeps this beside the lists it types, so `typer` must hold their program weakly.
 pub struct PendingTraitTypes {
     submitted: AtomicBool,
     typer: Mutex<Option<Box<dyn FnOnce() -> Vec<(Shared<Vec<SExpression>>, ListKind)> + Send + Sync>>>,

@@ -206,8 +206,9 @@ impl RuntimeKernel {
                     continue;
                 }
                 let entry = pending.entry(Arc::as_ptr(trait_def)).or_insert_with(|| {
-                    let schema = Arc::clone(schema);
-                    PendingTraitTypes::new(move || callback_result_kinds_of_trait(&schema, oi, ti))
+                    // Weak: the typing is kept beside lists of this very program, so a strong hold would never let it go.
+                    let schema = Arc::downgrade(schema);
+                    PendingTraitTypes::new(move || schema.upgrade().map(|schema| callback_result_kinds_of_trait(&schema, oi, ti)).unwrap_or_default())
                 });
                 mark_pending_callbacks(lists, Arc::clone(entry));
             }

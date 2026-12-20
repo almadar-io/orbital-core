@@ -2430,6 +2430,7 @@ impl crate::kernel::Turn<'_> {
                     (guest, Some(source))
                 }
             };
+            guest.settings.ends_with_opener.store(true, std::sync::atomic::Ordering::Relaxed);
             guest.set_runs_client_traits(!split);
             if lolo {
                 guest.hold_mail_for_opener();

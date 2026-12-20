@@ -18,6 +18,9 @@ pub(crate) struct ProgramSettings {
     pub(super) stateful: AtomicBool,
     /// No browser runs this program's `[client]` traits, so it runs them itself ([`RuntimeKernel::set_runs_client_traits`]).
     pub(super) runs_client_traits: AtomicBool,
+    /// The program ends before the process does: a guest's, so its read-only data is counted and freed with it, never
+    /// frozen for the process ([`super::RuntimeKernel::read_only`]).
+    pub(super) ends_with_opener: AtomicBool,
     /// The host's clock and allocation reading, used only inside a cost scope (EXEC-COST-1).
     pub(super) cost_meter: RwLock<Option<Arc<dyn orbital_core_base::cost::CostMeter>>>,
     /// The tags every JSON log line of the program's event steps carries (a guest's app and release, `program/open { log }`).
