@@ -1738,6 +1738,16 @@ fn report_presence_pauses_and_resumes_a_visible_tick() {
     assert!(core.drive_ticks_blocking());
 }
 
+#[test]
+fn starting_a_client_posts_no_presence_and_an_unreported_trait_still_ticks() {
+    let mut core = kernel_core(serde_json::json!([{ "name": "f", "interval": "frame", "whileVisible": true, "effects": [["log", "tick"]] }]));
+    assert!(core.on_screen_reported.is_empty(), "start seeds no presence report");
+    assert!(core.drive_ticks_blocking(), "a trait no host reported is on screen by the kernel's default");
+    let name = core.schema.orbitals[0].traits[0].trait_name().expect("the fixture's trait").to_string();
+    core.report_presence(&HashMap::from([(name.clone(), true)]));
+    assert_eq!(core.on_screen_reported.get(&name), Some(&true), "the first real report is still posted");
+}
+
 /// A transition's `navigate {external}` reaches the host's external-open queue and moves no page.
 #[test]
 fn a_transitions_external_navigate_reaches_the_hosts_open_queue() {

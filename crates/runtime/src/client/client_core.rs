@@ -424,12 +424,8 @@ impl ClientCore {
     }
 
     /// Open the kernel's first page (EXEC-ENDPOINT-3), or the page at `path` when the host was opened at one, and start
-    /// the live stream when the host has one. Every trait is reported on screen: this host reads no viewport (EXEC-TICK-4).
+    /// the live stream when the host has one. No presence is posted: an unreported trait is on screen by the kernel's default (EXEC-TICK-4).
     pub fn start(&mut self, path: Option<&str>) {
-        for trait_name in self.trait_names() {
-            self.on_screen_reported.insert(trait_name.clone(), true);
-            self.post(ClientIn::OnScreen { trait_name, on_screen: true });
-        }
         if self.driver.as_ref().is_some_and(PortDriver::feeds) {
             self.post(ClientIn::FeedStart);
         }
