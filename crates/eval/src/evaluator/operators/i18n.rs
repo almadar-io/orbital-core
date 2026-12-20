@@ -8,6 +8,7 @@ use super::*;
 
 /// The `i18n/t` and `i18n/direction` option naming the locale to read instead of the active one; never a placeholder.
 const LOCALE_OPTION: &str = "locale";
+use orbital_core_base::messages::COUNT_PARAM;
 
 pub struct I18nTOp;
 impl StrictOperator for I18nTOp {
@@ -29,17 +30,17 @@ impl StrictOperator for I18nTOp {
                 None => ctx.message(k),
             }
         }
-        let plural = match (map.and_then(|m| m.get("count")).and_then(|c| c.as_number()), &locale) {
-            (Some(count), Some(locale)) => Some(orbital_core_base::messages::plural_category(locale, count)),
-            (Some(count), None) => ctx
-                .locale
-                .as_str()
-                .map(|active| orbital_core_base::messages::plural_category(active, count)),
-            (None, _) => None,
+        let count = map.and_then(|m| m.get(COUNT_PARAM)).and_then(|c| c.as_number());
+        let plural_locale = locale.as_deref().or_else(|| ctx.locale.as_str());
+        let message = match (count, plural_locale) {
+            (Some(n), Some(pl)) => {
+                let category = orbital_core_base::messages::plural_category(pl, n);
+                lookup(ctx, &locale, &format!("{key}_{category}"))
+                    .or_else(|| lookup(ctx, &locale, &format!("{key}_other")))
+                    .or_else(|| lookup(ctx, &locale, &key))
+            }
+            _ => lookup(ctx, &locale, &key),
         };
-        let message = plural
-            .and_then(|category| lookup(ctx, &locale, &format!("{key}_{category}")))
-            .or_else(|| lookup(ctx, &locale, &key));
         let Some(message) = message else {
             return Ok(Value::Null);
         };
@@ -238,5 +239,60 @@ mod tests {
         assert!(eval_expr(&call(serde_json::json!(["i18n/t", "k", [1]])), &c).is_err());
         let v = eval_expr(&call(serde_json::json!(["i18n/t", "k", { "n": 2 }])), &c).unwrap();
         assert_eq!(v, Value::string("2 items"));
+    }
+
+    fn plural_t(locale: &str, messages: &[(&str, &str)], count: serde_json::Value) -> Value {
+        eval_expr(&call(serde_json::json!(["i18n/t", "a:n", { "count": count }])), &ctx(locale, messages)).unwrap()
+    }
+
+    #[test]
+    fn count_picks_the_cldr_plural_form_in_english() {
+        let m = [("a:n", "{{count}} invoices"), ("a:n_one", "{{count}} invoice"), ("a:n_other", "{{count}} invoices")];
+        assert_eq!(plural_t("en", &m, serde_json::json!(1)), Value::string("1 invoice"));
+        assert_eq!(plural_t("en", &m, serde_json::json!(0)), Value::string("0 invoices"));
+        assert_eq!(plural_t("en", &m, serde_json::json!(2)), Value::string("2 invoices"));
+        assert_eq!(plural_t("en", &m, serde_json::json!(1.5)), Value::string("1.5 invoices"));
+    }
+
+    #[test]
+    fn count_picks_the_slovenian_one_two_few_other_forms() {
+        let m = [("a:n_one", "one"), ("a:n_two", "two"), ("a:n_few", "few"), ("a:n_other", "other")];
+        for (n, want) in [(1, "one"), (2, "two"), (3, "few"), (4, "few"), (5, "other"), (0, "other"), (101, "one"), (102, "two"), (103, "few"), (111, "other")] {
+            assert_eq!(plural_t("sl", &m, serde_json::json!(n)), Value::string(want), "n = {n}");
+        }
+    }
+
+    #[test]
+    fn a_missing_form_falls_back_to_other_then_the_bare_key() {
+        assert_eq!(plural_t("sl", &[("a:n_other", "other"), ("a:n", "bare")], serde_json::json!(3)), Value::string("other"));
+        assert_eq!(plural_t("sl", &[("a:n", "bare {{count}}")], serde_json::json!(3)), Value::string("bare 3"));
+    }
+
+    #[test]
+    fn control_without_count_the_bare_key_is_read() {
+        let c = ctx("en", &[("a:n", "bare"), ("a:n_one", "one")]);
+        let v = eval_expr(&call(serde_json::json!(["i18n/t", "a:n", { "n": 1 }])), &c).unwrap();
+        assert_eq!(v, Value::string("bare"));
+    }
+
+    #[test]
+    fn a_named_locale_picks_its_own_plural_rule() {
+        let c = ctx_all("en", &[("en", &[("a:n_other", "en other")]), ("sl", &[("a:n_two", "sl two"), ("a:n_other", "sl other")])]);
+        let v = eval_expr(&call(serde_json::json!(["i18n/t", "a:n", { "count": 2, "locale": "sl" }])), &c).unwrap();
+        assert_eq!(v, Value::string("sl two"));
+    }
+
+    #[test]
+    fn the_plural_category_matches_intl_plural_rules() {
+        use orbital_core_base::messages::plural_category;
+        // Expected values are Intl.PluralRules(locale).select(n), the renderer's t() rule (twin of createTranslate.plural.test.ts).
+        let cases: &[(&str, f64, &str)] = &[
+            ("en", 0.0, "other"), ("en", 1.0, "one"), ("en", 2.0, "other"), ("en-GB", 1.0, "one"),
+            ("sl", 1.0, "one"), ("sl", 2.0, "two"), ("sl", 3.0, "few"), ("sl", 5.0, "other"), ("sl", 201.0, "one"), ("sl", 1.5, "few"),
+            ("ar", 0.0, "zero"), ("ar", 1.0, "one"), ("ar", 2.0, "two"), ("ar", 3.0, "few"), ("ar", 11.0, "many"), ("ar", 100.0, "other"), ("ar", 103.0, "few"),
+        ];
+        for (locale, n, want) in cases {
+            assert_eq!(plural_category(locale, *n), *want, "{locale} {n}");
+        }
     }
 }

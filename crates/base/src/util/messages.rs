@@ -403,6 +403,8 @@ struct Call {
     params: Option<Vec<String>>,
     /// The catalog a literal `locale` option names; a computed one is not known before run time.
     locale: Option<String>,
+    /// The call passes `count`, so it reads a plural form before the bare key.
+    counted: bool,
 }
 
 /// The `i18n/t` option naming the catalog to read instead of the active one; never a placeholder.
@@ -431,7 +433,8 @@ fn collect_calls(value: &Value, prefix: &str, out: &mut Vec<Call>, issues: &mut 
                             },
                             _ => None,
                         };
-                        out.push(Call { key: key.to_string(), params, locale });
+                        let counted = matches!(items.get(2), Some(Value::Object(map)) if map.contains_key(COUNT_PARAM));
+                        out.push(Call { key: key.to_string(), params, locale, counted });
                     }
                 }
             }
@@ -483,7 +486,7 @@ pub fn check_catalogs(
         knob_keys
             .iter()
             .filter_map(|k| k.strip_prefix(&prefix))
-            .map(|key| Call { key: key.to_string(), params: None, locale: None }),
+            .map(|key| Call { key: key.to_string(), params: None, locale: None, counted: false }),
     );
 
     let declared: Vec<String> = locales.map(|l| l.to_vec()).unwrap_or_default();
@@ -533,30 +536,32 @@ pub fn check_catalogs(
             }
         }
     }
-    let used: BTreeSet<&str> = calls.iter().map(|c| c.key.as_str()).collect();
+    let used: BTreeSet<String> = calls.iter().flat_map(|c| plural_lookup_keys(&c.key, c.counted)).collect();
     for locale in &declared {
         let messages = parsed.get(locale);
         for call in &calls {
-            match messages.and_then(|m| m.get(&call.key)) {
-                None if locale == "en" => issues.push(CatalogIssue::KeyMissing { key: call.key.clone() }),
-                None => issues.push(CatalogIssue::KeyUntranslated {
-                    key: call.key.clone(),
-                    locale: locale.clone(),
-                }),
-                Some(message) => {
-                    if let Some(passed) = &call.params {
-                        let mut passed = passed.clone();
-                        passed.sort();
-                        let expected = placeholders(message);
-                        if expected != passed {
-                            issues.push(CatalogIssue::ParamMismatch {
-                                key: call.key.clone(),
-                                locale: locale.clone(),
-                                expected,
-                                passed,
-                            });
-                        }
-                    }
+            let other = format!("{}_other", call.key);
+            let fallback = messages.and_then(|m| m.get(&call.key).or_else(|| if call.counted { m.get(&other) } else { None }));
+            if fallback.is_none() {
+                if locale == "en" {
+                    issues.push(CatalogIssue::KeyMissing { key: call.key.clone() });
+                } else {
+                    issues.push(CatalogIssue::KeyUntranslated { key: call.key.clone(), locale: locale.clone() });
+                }
+                continue;
+            }
+            let Some(passed) = &call.params else { continue };
+            for form in plural_lookup_keys(&call.key, call.counted) {
+                let Some(message) = messages.and_then(|m| m.get(&form)) else { continue };
+                let mut passed = passed.clone();
+                let mut expected = placeholders(message);
+                if form != call.key {
+                    passed.retain(|p| p != COUNT_PARAM);
+                    expected.retain(|p| p != COUNT_PARAM);
+                }
+                passed.sort();
+                if expected != passed {
+                    issues.push(CatalogIssue::ParamMismatch { key: form, locale: locale.clone(), expected, passed });
                 }
             }
         }
@@ -578,11 +583,42 @@ pub fn check_catalogs(
 /// read through a binding was written as one of these where it was declared.
 pub fn used_message_keys(schema: &crate::schema::OrbitalSchema) -> std::collections::BTreeSet<String> {
     let mut keys: std::collections::BTreeSet<String> = config_message_keys(schema).into_iter().collect();
-    crate::serde_walk::calls(schema, TRANSLATE_OP, 2, &mut |items| {
-        if let Some(key) = items[1].filter(|key| !key.starts_with('@')) {
-            keys.insert(key.to_string());
+    {
+        use crate::serde_walk::{walk, Step};
+        struct Frame {
+            hit: bool,
+            record: bool,
+            counted: bool,
+            key: Option<String>,
         }
-    });
+        let mut stack: Vec<Frame> = Vec::new();
+        walk(schema, &mut |step| match step {
+            Step::Open => stack.push(Frame { hit: false, record: false, counted: false, key: None }),
+            Step::Key(name) => {
+                let Some(top) = stack.len().checked_sub(1) else { return };
+                stack[top].record = true;
+                if name == COUNT_PARAM && top >= 1 && stack[top - 1].hit {
+                    stack[top - 1].counted = true;
+                }
+            }
+            Step::Str { at, text } => {
+                if let (Some(at), Some(top)) = (at, stack.last_mut()) {
+                    if at == 0 {
+                        top.hit = text == TRANSLATE_OP;
+                    } else if at == 1 && top.hit {
+                        top.key = Some(text.to_string());
+                    }
+                }
+            }
+            Step::Close => {
+                if let Some(frame) = stack.pop().filter(|f| f.hit && !f.record) {
+                    if let Some(key) = frame.key.filter(|key| !key.starts_with('@')) {
+                        keys.extend(plural_lookup_keys(&key, frame.counted));
+                    }
+                }
+            }
+        });
+    }
     keys
 }
 
@@ -613,6 +649,52 @@ mod catalog_tests {
             json!({ "hero.title": "Hello", "posts.count": "{{n}} posts" }),
             json!({ "hero.title": "مرحبا", "posts.count": "{{n}} مقالات" }),
         )
+    }
+
+    fn counted_program() -> Value {
+        json!(["do", ["i18n/t", "home:fix.fields", { "count": 2 }]])
+    }
+
+    #[test]
+    fn a_counted_call_is_satisfied_by_its_plural_forms_and_uses_them() {
+        let c = catalogs(
+            json!({ "fix.fields_one": "Fix 1 field", "fix.fields_other": "Fix {{count}} fields" }),
+            json!({ "fix.fields_other": "{{count}} حقول" }),
+        );
+        assert!(check_catalogs(&counted_program(), &[], "home", Some(&locales()), &c).is_empty());
+    }
+
+    #[test]
+    fn control_an_uncounted_call_is_not_satisfied_by_plural_forms() {
+        let program = json!(["do", ["i18n/t", "home:fix.fields"]]);
+        let c = catalogs(json!({ "fix.fields_other": "Fix fields" }), json!({ "fix.fields_other": "حقول" }));
+        let found = codes(&check_catalogs(&program, &[], "home", Some(&locales()), &c));
+        assert!(found.contains(&"ORB_I18N_KEY_MISSING"));
+        assert!(found.contains(&"ORB_I18N_KEY_UNUSED"));
+    }
+
+    #[test]
+    fn a_counted_call_needs_an_other_form_or_the_bare_key() {
+        let c = catalogs(json!({ "fix.fields_one": "Fix 1 field" }), json!({ "fix.fields_one": "حقل" }));
+        let found = codes(&check_catalogs(&counted_program(), &[], "home", Some(&locales()), &c));
+        assert!(found.contains(&"ORB_I18N_KEY_MISSING"));
+    }
+
+    #[test]
+    fn a_plural_form_with_a_stray_placeholder_is_a_mismatch() {
+        let c = catalogs(
+            json!({ "fix.fields_other": "Fix {{count}} {{thing}}" }),
+            json!({ "fix.fields_other": "{{count}} حقول" }),
+        );
+        assert_eq!(codes(&check_catalogs(&counted_program(), &[], "home", Some(&locales()), &c)), vec!["ORB_I18N_PARAM_MISMATCH"]);
+    }
+
+    #[test]
+    fn plural_lookup_keys_list_every_form_only_for_a_counted_call() {
+        assert_eq!(plural_lookup_keys("k", false), vec!["k".to_string()]);
+        let counted = plural_lookup_keys("k", true);
+        assert_eq!(counted.len(), PLURAL_CATEGORIES.len() + 1);
+        assert!(counted.contains(&"k_few".to_string()) && counted.contains(&"k".to_string()));
     }
 
     #[test]
@@ -970,31 +1052,54 @@ pub fn locale_direction(locale: &str) -> &'static str {
     }
 }
 
-/// The CLDR plural category (`zero`, `one`, `two`, `few`, `many`, `other`) of a count in a locale; a fraction is `other`.
-/// A locale with no rule here reads `one` for 1, else `other`.
-pub fn plural_category(locale: &str, count: f64) -> &'static str {
-    if count.fract() != 0.0 || count < 0.0 {
-        return "other";
-    }
-    let n = count as u64;
-    let language = locale.split(['-', '_']).next().unwrap_or(locale);
+/// The `i18n/t` param whose number picks a plural form: `key_<category>`, then `key_other`, then `key`.
+pub const COUNT_PARAM: &str = "count";
+
+/// Every CLDR cardinal category a `key_<category>` form may name.
+pub const PLURAL_CATEGORIES: [&str; 6] = ["zero", "one", "two", "few", "many", "other"];
+
+/// The catalog keys an `i18n/t` call of `key` may read: with a `count` param its plural forms and the bare key.
+pub fn plural_lookup_keys(key: &str, counted: bool) -> Vec<String> {
+    let mut keys: Vec<String> =
+        if counted { PLURAL_CATEGORIES.iter().map(|c| format!("{key}_{c}")).collect() } else { Vec::new() };
+    keys.push(key.to_string());
+    keys
+}
+
+/// The CLDR cardinal plural category of `n` in `locale` (its language subtag):
+/// `zero`, `one`, `two`, `few`, `many` or `other`, as `Intl.PluralRules` gives it.
+pub fn plural_category(locale: &str, n: f64) -> &'static str {
+    let language = locale.split(['-', '_']).next().unwrap_or("");
+    let integer = n.fract() == 0.0 && n.is_finite();
+    let i = n.abs().trunc();
     match language {
-        "ar" => match (n, n % 100) {
-            (0, _) => "zero",
-            (1, _) => "one",
-            (2, _) => "two",
-            (_, 3..=10) => "few",
-            (_, 11..=99) => "many",
-            _ => "other",
-        },
-        "sl" => match n % 100 {
-            1 => "one",
-            2 => "two",
-            3 | 4 => "few",
-            _ => "other",
-        },
+        "sl" => {
+            if !integer {
+                return "few";
+            }
+            match i % 100.0 {
+                r if r == 1.0 => "one",
+                r if r == 2.0 => "two",
+                r if r == 3.0 || r == 4.0 => "few",
+                _ => "other",
+            }
+        }
+        "ar" => {
+            if !integer {
+                return "other";
+            }
+            let r = i % 100.0;
+            match i {
+                v if v == 0.0 => "zero",
+                v if v == 1.0 => "one",
+                v if v == 2.0 => "two",
+                _ if (3.0..=10.0).contains(&r) => "few",
+                _ if (11.0..=99.0).contains(&r) => "many",
+                _ => "other",
+            }
+        }
         _ => {
-            if n == 1 {
+            if integer && i == 1.0 {
                 "one"
             } else {
                 "other"

@@ -410,12 +410,24 @@ fn decompress(args: &[&Value], ctx: &BindingContext, op: &str) -> EvalResult {
     }
     let data = bytes_of(args[0])?;
     let max = whole_in(args[1], 0, i64::from(u32::MAX))?.map(|n| n as usize);
-    let options = codec_options(args, 2, ctx, op, &["result"])?;
+    let gzip = op == "gzip/decompress";
+    let keys: &[&str] = if gzip { &["result", "format"] } else { &["result"] };
+    let options = codec_options(args, 2, ctx, op, keys)?;
     let (Some(data), Some(max), Some(options)) = (data, max, options) else {
         return Ok(Value::Null);
     };
-    let answer = if op == "gzip/decompress" {
-        codec::gzip_decode(&data, max)
+    let answer = if gzip {
+        let zlib = match options.as_object().and_then(|fields| fields.get("format")) {
+            None => false,
+            Some(Value::String(format)) if format.as_ref() == "gzip" => false,
+            Some(Value::String(format)) if format.as_ref() == "zlib" => true,
+            Some(_) => {
+                return Err(OrbitalError::Eval(EvalError::InvalidArgument(format!(
+                    "{op}: invalid option format"
+                ))))
+            }
+        };
+        if zlib { codec::zlib_decode(&data, max) } else { codec::gzip_decode(&data, max) }
     } else {
         brotli_decode(&data, max, op)?
     };

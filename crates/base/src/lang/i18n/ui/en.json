@@ -865,6 +865,8 @@
   "violationAlert.citation": "{{law}} Art. {{article}}",
   "aria.search": "Search",
   "form.fixFields": "Please fix {{count}} fields",
+  "form.fixFields_one": "Please fix {{count}} field",
+  "form.fixFields_other": "Please fix {{count}} fields",
   "form.invalidValue": "Invalid value",
   "form.timePlaceholder": "HH:MM",
   "form.timeOfField": "{{label}} time",

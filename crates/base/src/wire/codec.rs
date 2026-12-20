@@ -289,26 +289,9 @@ pub fn gzip_decode(data: &[u8], max: usize) -> CodecResult {
             if u16::from_le_bytes([header_crc[0], header_crc[1]]) != header_sum as u16 { return Err(CodecFailure::HeaderCrc); }
             offset += 2;
         }
-        let mut decoder = miniz_oxide::inflate::stream::InflateState::new_boxed(miniz_oxide::DataFormat::Raw);
-        let mut crc = crc32fast::Hasher::new();
         let member_start = out.len();
-        loop {
-            let mut buffer = [0; 8192];
-            let step = miniz_oxide::inflate::stream::inflate(&mut decoder, &data[offset..], &mut buffer, miniz_oxide::MZFlush::None);
-            let ended = match step.status {
-                Ok(status) => status == miniz_oxide::MZStatus::StreamEnd,
-                Err(miniz_oxide::MZError::Buf) => false,
-                Err(_) => return Err(CodecFailure::Block),
-            };
-            let (consumed, produced) = (step.bytes_consumed, step.bytes_written);
-            offset += consumed;
-            if produced > max - out.len() { return Err(CodecFailure::OutputLimit); }
-            crc.update(&buffer[..produced]);
-            out.extend_from_slice(&buffer[..produced]);
-            if ended { break; }
-            if consumed == 0 && produced == 0 { return Err(if offset == data.len() { CodecFailure::Truncated } else { CodecFailure::Block }); }
-        }
-        let sum = crc.finalize();
+        inflate_raw(data, &mut offset, &mut out, max)?;
+        let sum = crc32fast::hash(&out[member_start..]);
         let trailer = data.get(offset..offset + 8).ok_or(CodecFailure::Truncated)?;
         let expected_crc = u32::from_le_bytes(trailer[..4].try_into().expect("four bytes"));
         let expected_size = u32::from_le_bytes(trailer[4..].try_into().expect("four bytes"));
@@ -317,6 +300,52 @@ pub fn gzip_decode(data: &[u8], max: usize) -> CodecResult {
         offset += 8;
         if offset == data.len() { return Ok(CodecDecoded { data: out, crc: Some(sum) }); }
     }
+}
+
+/// Inflates one raw DEFLATE stream from `data[*offset..]` onto `out`, advancing `offset` past its last block.
+fn inflate_raw(data: &[u8], offset: &mut usize, out: &mut Vec<u8>, max: usize) -> Result<(), CodecFailure> {
+    let mut decoder = miniz_oxide::inflate::stream::InflateState::new_boxed(miniz_oxide::DataFormat::Raw);
+    loop {
+        let mut buffer = [0; 8192];
+        let step = miniz_oxide::inflate::stream::inflate(&mut decoder, &data[*offset..], &mut buffer, miniz_oxide::MZFlush::None);
+        let ended = match step.status {
+            Ok(status) => status == miniz_oxide::MZStatus::StreamEnd,
+            Err(miniz_oxide::MZError::Buf) => false,
+            Err(_) => return Err(CodecFailure::Block),
+        };
+        let (consumed, produced) = (step.bytes_consumed, step.bytes_written);
+        *offset += consumed;
+        if produced > max - out.len() { return Err(CodecFailure::OutputLimit); }
+        out.extend_from_slice(&buffer[..produced]);
+        if ended { return Ok(()); }
+        if consumed == 0 && produced == 0 { return Err(if *offset == data.len() { CodecFailure::Truncated } else { CodecFailure::Block }); }
+    }
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for chunk in data.chunks(5552) {
+        for byte in chunk { a += u32::from(*byte); b += a; }
+        a %= 65521;
+        b %= 65521;
+    }
+    (b << 16) | a
+}
+
+/// One zlib stream (RFC 1950), as a PNG's IDAT chunks carry: the two-byte header (deflate, no preset dictionary), the raw
+/// deflate stream and the Adler-32 of the output, which is checked; `crc` is that Adler-32.
+pub fn zlib_decode(data: &[u8], max: usize) -> CodecResult {
+    if data.len() < 6 { return Err(CodecFailure::Truncated); }
+    if (u16::from(data[0]) * 256 + u16::from(data[1])) % 31 != 0 { return Err(CodecFailure::Magic); }
+    if data[0] & 15 != 8 || data[0] >> 4 > 7 { return Err(CodecFailure::Method); }
+    if data[1] & 32 != 0 { return Err(CodecFailure::Flags); }
+    let (mut offset, mut out) = (2, Vec::new());
+    inflate_raw(data, &mut offset, &mut out, max)?;
+    let trailer = data.get(offset..offset + 4).ok_or(CodecFailure::Truncated)?;
+    let sum = adler32(&out);
+    if u32::from_be_bytes(trailer.try_into().expect("four bytes")) != sum { return Err(CodecFailure::Crc); }
+    if offset + 4 != data.len() { return Err(CodecFailure::Trailing); }
+    Ok(CodecDecoded { data: out, crc: Some(sum) })
 }
 
 #[cfg(feature = "std")]
@@ -871,6 +900,34 @@ mod structured_codec_tests {
         assert_eq!(gzip_decode(&valid, 4).unwrap_err(), CodecFailure::OutputLimit);
         assert_eq!(gzip_decode(&valid, 5).unwrap().data, b"hello");
         assert_eq!(gzip_decode(&[valid.clone(), valid].concat(), 10).unwrap().data, b"hellohello");
+    }
+
+    #[test]
+    fn zlib_decode_reads_what_flate2_wrote_and_refuses_structurally() {
+        use std::io::Write;
+        for data in [&b""[..], b"hello", &[7u8; 70_000]] {
+            let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(6));
+            encoder.write_all(data).unwrap();
+            let packed = encoder.finish().unwrap();
+            let decoded = zlib_decode(&packed, data.len()).unwrap();
+            assert_eq!(decoded.data, data);
+            assert_eq!(decoded.crc, Some(adler32(data)));
+        }
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(6));
+        encoder.write_all(b"hello").unwrap();
+        let valid = encoder.finish().unwrap();
+        let code = |bytes: &[u8]| zlib_decode(bytes, 100).unwrap_err();
+        assert_eq!(code(&valid[..4]), CodecFailure::Truncated);
+        let mut bad = valid.clone(); bad[1] ^= 1;
+        assert_eq!(code(&bad), CodecFailure::Magic);
+        bad = valid.clone(); bad[0] = 0x79; bad[1] = 0x9c - ((0x79u16 * 256 + 0x9c) % 31) as u8;
+        assert_eq!(code(&bad), CodecFailure::Method);
+        bad = valid.clone(); let n = bad.len(); bad[n - 1] ^= 1;
+        assert_eq!(code(&bad), CodecFailure::Crc);
+        bad = valid.clone(); bad.push(0);
+        assert_eq!(code(&bad), CodecFailure::Trailing);
+        assert_eq!(zlib_decode(&valid, 4).unwrap_err(), CodecFailure::OutputLimit);
+        assert!(gzip_decode(&valid, 100).is_err());
     }
 
     #[test]
