@@ -261,6 +261,8 @@ impl InboundWait {
         let pool = self.pool.upgrade();
         let watched: Arc<dyn super::call::Poke + Send + Sync> = Arc::clone(slot) as Arc<dyn super::call::Poke + Send + Sync>;
         self.wake.watch(&watched);
+        // A ring before the watch began is not lost: the settle check runs once more now.
+        self.lineage.notify();
         super::owners::OwnerPool::wait_on_host(pool.as_deref(), || slot.ready(), || {
             while let super::call::Woke::Poked = slot.wait_landed_or_poked_before(deadline) {
                 self.lineage.notify();

@@ -126,7 +126,7 @@ impl Default for KernelConfig {
             clock: None,
             unit: None,
             runtime_rows_in_kernel: false,
-            step_budget: COMMAND_LINE_STEP_BUDGET,
+            step_budget: KernelRole::CommandLine.step_budget(),
             load_check: LoadCheck::default(),
             test_hosts: false,
             live_reconnect_window_ms: 30_000,

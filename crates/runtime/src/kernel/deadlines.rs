@@ -104,7 +104,9 @@ pub struct HostWake {
 impl HostWake {
     /// `slot` is poked at every ring until it is dropped.
     pub(crate) fn watch(&self, slot: &Arc<dyn super::call::Poke + Send + Sync>) {
-        self.pokes.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(Arc::downgrade(slot));
+        let mut pokes = self.pokes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        pokes.retain(|held| held.strong_count() > 0);
+        pokes.push(Arc::downgrade(slot));
     }
 
     pub fn generation(&self) -> u64 {

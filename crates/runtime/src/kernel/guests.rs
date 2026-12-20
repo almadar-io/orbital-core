@@ -2953,6 +2953,7 @@ impl crate::kernel::Turn<'_> {
         let hosted = session.host.clone();
         let (session, handle, crumb) = (session.clone(), handle.clone(), crumb);
         let (mounting, mount_route, mount_crumb, mount_seeds_of) = (Arc::clone(&session.kernel), resolved.clone(), crumb.clone(), fresh.clone());
+        let session_kernel = Arc::clone(&mounting);
         let stamp = mount.then(|| now.map(|now| mounting.program_turn().hold_stamp(now))).flatten();
         let answer_mounted = move |outcomes: crate::resumable::DispatchOutcomes| -> Result<Value, AgentPortFailure> {
             let _stamp = stamp;
@@ -2998,36 +2999,17 @@ impl crate::kernel::Turn<'_> {
         if !mount {
             return answer_mounted(Vec::new());
         }
-        let Some(host) = hosted else {
+        let navigation = move |mounter: Mounter| {
             let payload = mount_payload(&mounting.program_turn(), mount_route.as_deref(), &mount_seeds_of);
-            return Opened::Mounting {
-                mounter: Mounter::Kernel(Arc::clone(&mounting)),
-                route: mount_route,
-                crumb: mount_crumb,
-                seeds: mount_seeds_of,
-                payload,
-                op: "program/navigate",
-                then: Box::new(answer_mounted),
-            }
-            .answer_here();
+            Opened::Mounting { mounter, route: mount_route, crumb: mount_crumb, seeds: mount_seeds_of, payload, op: "program/navigate", then: Box::new(answer_mounted) }
         };
-        let mounter = Mounter::Host(host);
+        let Some(host) = hosted else {
+            return navigation(Mounter::Kernel(Arc::clone(&session_kernel))).answer_here();
+        };
         // A guest's mount is guest work the opener's turn parks on (EXEC-CONC-2, EXEC-CONC-14), as program/open's
         // is: the whole answer is the work's, so a resumed step reads it from the journal. It answers when the mount lands,
         // and no thread waits on it (G-ORBITAL-CORE-366).
-        let work = crate::resumable::GuestWorkOnce::later(Box::new(move |done| {
-            let payload = mount_payload(&mounting.program_turn(), mount_route.as_deref(), &mount_seeds_of);
-            Opened::Mounting {
-                mounter,
-                route: mount_route,
-                crumb: mount_crumb,
-                seeds: mount_seeds_of,
-                payload,
-                op: "program/navigate",
-                then: Box::new(answer_mounted),
-            }
-            .start(done)
-        }));
+        let work = crate::resumable::GuestWorkOnce::later(Box::new(move |done| navigation(Mounter::Host(host)).start(done)));
         self.step_io()
             .guest_work_at("program/navigate", work, args.to_vec(), None, None)
             .map(|answer| answer.unwrap_or(Value::Null))
