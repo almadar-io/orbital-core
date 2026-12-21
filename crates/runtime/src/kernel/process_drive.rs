@@ -164,7 +164,7 @@ impl Held {
         };
         let replies = {
             let scope = &self.scope;
-            let _off = super::scheduler::TurnBudget::off();
+            let _off = super::scheduler::host_answer_scope();
             let answering = Answering::of(ask, continuation.dispatch_id(), Some(pool), true);
             let answer = |request: &IoRequest| scope.answer(kernel, &answering, request);
             #[cfg(feature = "std")]
@@ -182,7 +182,7 @@ impl Held {
         let program = self.program.upgrade();
         let on = program.as_deref().unwrap_or(kernel);
         let _viewer = self.viewer_thread().map(|thread| on.viewer_turn(&thread));
-        let _off = super::scheduler::TurnBudget::off();
+        let _off = super::scheduler::start_later_scope();
         for pending in later {
             let Some(work) = pending.request.later_guest_work() else { continue };
             let id = pending.id;
@@ -428,7 +428,7 @@ impl RuntimeKernel {
     fn answer_without_io(&self, message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, held: Held, continuation: DispatchContinuation, requests: &[PendingRequest]) {
         let replies = {
             let scope = &held.scope;
-            let _off = super::scheduler::TurnBudget::off();
+            let _off = super::scheduler::host_answer_scope();
             let _unwound = message.answer_unwound(continuation.dispatch_id());
             let answering = Answering::of(AskId::mint(), continuation.dispatch_id(), message.own_mailbox().map(|mailbox| mailbox.pool), false);
             requests.iter().map(|p| IoReply { id: p.id, answer: scope.answer(self, &answering, &p.request) }).collect()

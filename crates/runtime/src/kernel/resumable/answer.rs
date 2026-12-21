@@ -265,7 +265,7 @@ fn served(
     let held = continuation.host_hold.as_ref().and_then(|hold| hold.ask());
     let ask = held.unwrap_or_else(crate::kernel::AskId::mint);
     let _answering = if held.is_some() { None } else { by.answering_host(ask) };
-    let _off = crate::kernel::scheduler::TurnBudget::off();
+    let _off = crate::kernel::scheduler::host_answer_scope();
     let _unwound = by.answer_unwound(continuation.dispatch_id());
     let answering = crate::kernel::Answering::of(ask, continuation.dispatch_id(), by.own_mailbox().map(|mailbox| mailbox.pool), false);
     serve(&answering, requests)

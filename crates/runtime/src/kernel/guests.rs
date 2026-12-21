@@ -752,7 +752,7 @@ fn post_guest_start(
             HostWait::Replied => return reply.wait(),
             HostWait::Asking(asked) => {
                 let requests = kernel.posted_requests(asked);
-                let _off = super::scheduler::TurnBudget::off();
+                let _off = super::scheduler::host_answer_scope();
                 kernel.answer_posted(asked, crate::resumable::answer_batch(&requests, answer));
             }
             HostWait::Idle if reply.ready() => return reply.wait(),

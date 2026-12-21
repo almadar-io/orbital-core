@@ -139,7 +139,7 @@ impl crate::kernel::Turn<'_> {
                 HostWait::Replied => return reply.wait(),
                 HostWait::Idle => return Err(KernelError::SelfWait("the dispatch can never be answered: nothing is runnable on the calling-thread scheduler and it did not ask the host, so its caller would wait on itself (EXEC-CONC-2)".to_string()).into()),
                 HostWait::Asking(asked) => {
-                    let _off = crate::kernel::scheduler::TurnBudget::off();
+                    let _off = crate::kernel::scheduler::host_answer_scope();
                     let replies = kernel.posted_requests(asked).iter().map(|pending| IoReply { id: pending.id, answer: answer(&pending.request) }).collect();
                     kernel.answer_posted(asked, replies);
                 }

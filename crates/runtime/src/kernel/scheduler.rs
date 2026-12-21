@@ -78,9 +78,29 @@ impl TurnBudget {
         Self::set(Some((units.max(1), false)), true)
     }
 
-    pub(crate) fn off() -> Self {
+    fn off() -> Self {
         Self::set(None, false)
     }
+}
+
+/// Scopes a host's answer to an ask, which is not the yielded cascade's work: no unit is charged and nothing parks.
+pub(crate) fn host_answer_scope() -> TurnBudget {
+    TurnBudget::off()
+}
+
+/// Scopes one unit, which runs whole: its nested work is not charged and may not park.
+pub(crate) fn atomic_unit_scope() -> TurnBudget {
+    TurnBudget::off()
+}
+
+/// Scopes a kernel's step of itself inside its own turn, which never parks or yields that turn (EXEC-METAL-7).
+pub(crate) fn own_run_scope() -> TurnBudget {
+    TurnBudget::off()
+}
+
+/// Scopes starting later work, which only posts and is not charged to any turn.
+pub(crate) fn start_later_scope() -> TurnBudget {
+    TurnBudget::off()
 }
 
 impl Drop for TurnBudget {

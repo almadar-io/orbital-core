@@ -285,7 +285,7 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<DispatchOutcomes, KernelError> {
         let kernel = self.kernel();
         let _now = kernel.answer_kernel_now_in(self.scratch());
-        let _in_place = crate::kernel::scheduler::TurnBudget::off();
+        let _in_place = crate::kernel::scheduler::own_run_scope();
         let started = {
             let _own = self.own_run();
             start(self).map_err(RuntimeKernel::kernel_error)?
@@ -534,7 +534,7 @@ impl crate::kernel::Turn<'_> {
             let (result, mut end) =
                 self.io
                     .run_step_as(journal, std::mem::take(&mut c.reads), asker, |io| {
-                        let _unit = crate::kernel::scheduler::TurnBudget::off();
+                        let _unit = crate::kernel::scheduler::atomic_unit_scope();
                         self.unit(&mut c.run, parks, child, io)
                     });
             let committed = std::mem::replace(&mut *self.scratch().suspended_commit.write(), outer_commit);
