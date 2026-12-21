@@ -18,7 +18,8 @@ use orbital_core_base::schema::instantiate::{
 use orbital_core_base::schema::{
     EntityRef, FieldDefinition, ListenSource, ListenSourceRetarget, NonEmptyText, OrbitalSchema, TraitBinding, TraitDefinition, TraitReference,
 };
-use std::collections::HashMap;
+use orbital_core_base::schema::{ConfigProvenanceRecord, PayloadField};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 /// The trait this use stands for: an inline body as is, a bound body instantiated by its binding, `None` for an
@@ -73,6 +74,10 @@ pub fn instantiate(body: &Arc<TraitDefinition>, binding: &TraitBinding) -> Resul
     }
     if let Some(args) = binding.type_args.as_ref().filter(|args| !args.is_empty()) {
         td.type_args = Some(args.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
+    }
+    let type_renames = live_renames(&binding.type_renames);
+    if !type_renames.is_empty() {
+        orbital_core_base::schema::type_rename::rename_types_in_trait(&mut td, &type_renames);
     }
     let renamed = td.name != original_name;
     if renamed {
@@ -196,8 +201,7 @@ pub fn instantiate(body: &Arc<TraitDefinition>, binding: &TraitBinding) -> Resul
     if let Some(retargets) = binding.listen_sources.as_ref().filter(|sources| !sources.is_empty()) {
         retarget_listen_sources(&mut td, retargets);
     }
-    override_fold::apply_post_subst_overrides(&mut td, binding.listens.as_ref(), binding.emits_scope.as_ref())?;
-    td.dispatch = binding.dispatch.or(td.dispatch);
+    finish(&mut td, binding)?;
     if let Some(names) = binding.event_names.as_ref().filter(|names| !names.is_empty()) {
         td.state_machine.edit(|machine| {
             for event in machine.events.iter_mut().flatten() {
@@ -207,14 +211,64 @@ pub fn instantiate(body: &Arc<TraitDefinition>, binding: &TraitBinding) -> Resul
             }
         });
     }
-    if let Some(source) = &binding.source_behavior {
-        td.source_behavior = Some(source.clone());
-    }
     let id_renames = live_renames(&binding.event_id_renames);
     if !id_renames.is_empty() {
         swap_event_ids(&mut td, &|id| id_renames.get(id).cloned());
     }
     Ok(Arc::new(td))
+}
+
+/// What the compiler's per-use pass holds beyond the binding: the consumer's entity ids, whether an import load
+/// defers `@config` substitution, the declaring atom's types, the provenance sink, and the edits only the
+/// composing orbital knows, run right after the overrides.
+pub struct InstantiateContext<'a> {
+    pub entity_ids: &'a IndexMap<String, String>,
+    pub defer_config_subst: bool,
+    pub declared_types: Option<&'a BTreeMap<String, Vec<PayloadField>>>,
+    pub recorder: &'a mut Vec<ConfigProvenanceRecord>,
+    pub after_overrides: &'a mut dyn FnMut(&mut TraitDefinition),
+}
+
+/// `instantiate` for a body still carrying live `@config` knobs: the overrides routine folds and substitutes the
+/// binding's config, then the binding's structural fields land as in `instantiate`. The use's type arguments
+/// and source entity replace the body's outright. Answers the knob reads the use's substitution made.
+pub fn instantiate_in(
+    body: Arc<TraitDefinition>,
+    binding: &TraitBinding,
+    cx: &mut InstantiateContext<'_>,
+) -> Result<(Arc<TraitDefinition>, Vec<overrides::EffectKnobRead>), overrides::LinkError> {
+    let mut td = Arc::unwrap_or_clone(body);
+    let plain = |map: &IndexMap<orbital_core_base::schema::NonEmptyText, orbital_core_base::schema::NonEmptyText>| {
+        map.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<IndexMap<String, String>>()
+    };
+    let events = binding.events.as_ref().map(plain);
+    let fields = binding.fields.as_ref().map(plain);
+    let knob_reads = overrides::apply_overrides_to_trait(
+        &mut td,
+        binding.linked_entity.as_ref(),
+        cx.entity_ids,
+        binding.config.as_ref(),
+        binding.name.as_deref(),
+        events.as_ref(),
+        fields.as_ref(),
+        cx.defer_config_subst,
+        cx.recorder,
+        cx.declared_types,
+    )?;
+    (cx.after_overrides)(&mut td);
+    td.type_args = binding.type_args.as_ref().map(plain);
+    finish(&mut td, binding)?;
+    td.source_entity_definition = binding.source_entity_definition.clone();
+    Ok((Arc::new(td), knob_reads))
+}
+
+fn finish(td: &mut TraitDefinition, binding: &TraitBinding) -> Result<(), InstantiateError> {
+    override_fold::apply_post_subst_overrides(td, binding.listens.as_ref(), binding.emits_scope.as_ref())?;
+    td.dispatch = binding.dispatch.or(td.dispatch);
+    if let Some(source) = &binding.source_behavior {
+        td.source_behavior = Some(source.clone());
+    }
+    Ok(())
 }
 
 fn retarget_source(source: &ListenSource, retargets: &IndexMap<String, ListenSourceRetarget>) -> Option<ListenSource> {
@@ -236,7 +290,7 @@ fn retarget_source(source: &ListenSource, retargets: &IndexMap<String, ListenSou
     }
 }
 
-fn retarget_listen_sources(td: &mut TraitDefinition, retargets: &IndexMap<String, ListenSourceRetarget>) {
+pub fn retarget_listen_sources(td: &mut TraitDefinition, retargets: &IndexMap<String, ListenSourceRetarget>) {
     if let Some(listens) = td.listens.as_mut() {
         listens.edit(|listens| {
             for listen in listens.iter_mut() {
@@ -708,6 +762,16 @@ mod link_tests {
         assert!(instantiate(&body, &binding).is_ok());
         let (body, binding) = bound_with(body_json(), serde_json::json!({ "typeRenames": { "T": "U" } }));
         assert!(!changes_nothing(&body, &binding));
+    }
+
+    #[test]
+    fn a_type_rename_retypes_the_payload_of_the_instantiated_trait() {
+        let mut json = body_json();
+        json["stateMachine"]["events"] = serde_json::json!([{ "key": "PICK", "payloadSchema": [{ "name": "item", "type": "[Old?]" }] }]);
+        let (body, binding) = bound_with(json, serde_json::json!({ "typeRenames": { "Old": "New" } }));
+        let out = instantiate(&body, &binding).expect("instantiate");
+        let out = serde_json::to_value(&*out).expect("serializes");
+        assert_eq!(out["stateMachine"]["events"][0]["payloadSchema"][0]["type"], "[New?]", "{out}");
     }
 
     #[test]

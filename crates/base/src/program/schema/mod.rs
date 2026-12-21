@@ -15,6 +15,7 @@ pub mod sexpr;
 pub mod entity_slots;
 pub mod instantiate;
 pub mod trait_use;
+pub mod type_rename;
 pub mod types;
 
 pub use entity_slots::{entity_slot_sites, slot_mut, SlotSite};
