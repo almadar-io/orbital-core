@@ -183,6 +183,8 @@ fn orbital_forwards_folded(schema: &OrbitalSchema) -> Option<OrbitalSchema> {
 
 /// Every obligation the program's spec propositions owe, with its verdict.
 pub fn prove(schema: &OrbitalSchema) -> Vec<Finding> {
+    let linked = crate::link::linked_program(schema);
+    let schema = &*linked;
     let folded = orbital_forwards_folded(schema);
     let schema = folded.as_ref().unwrap_or(schema);
     obligations(schema)

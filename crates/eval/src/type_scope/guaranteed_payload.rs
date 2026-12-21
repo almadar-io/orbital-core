@@ -49,6 +49,8 @@ pub fn guaranteed_payload_fields(
 ) -> HashMap<String, HashSet<String>> {
     #[cfg(any(test, feature = "test-hooks"))]
     RUNS.with(|r| r.set(r.get() + 1));
+    let linked = crate::link::linked_program(schema);
+    let schema = &*linked;
     if schema
         .orbitals
         .iter()

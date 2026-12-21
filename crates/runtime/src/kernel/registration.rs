@@ -107,6 +107,7 @@ impl RuntimeKernel {
         let schema = {
             let mut schema = schema;
             if self.anchors_placed() {
+                orbital_core_eval::link::link(&mut schema).map_err(KernelError::LinkFailed)?;
                 orbital_core_base::os_grants::resolve_config_env(&mut schema, &self.os_anchors().env).map_err(KernelError::ConfigEnv)?;
             }
             schema

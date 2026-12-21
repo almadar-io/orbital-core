@@ -138,6 +138,8 @@ fn units_of(
 type Unit<'f> = dyn FnMut(&str, Option<&SExpression>, &[&SExpression], &ExprReturnCtx<'_>) + 'f;
 
 fn each_unit(schema: &OrbitalSchema, only: Option<(usize, usize)>, visit: &mut Unit<'_>) {
+    let linked = crate::link::linked_program(schema);
+    let schema = &*linked;
     let entity_definitions: HashMap<String, EntityDefinition> = schema
         .orbitals
         .iter()

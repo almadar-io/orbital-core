@@ -32,6 +32,23 @@ pub fn linked(reference: &TraitReference) -> Option<Arc<TraitDefinition>> {
     }
 }
 
+/// The program with every bound use linked, for a pass that reads a program it does not own: the program itself when
+/// it holds no bound use, else a linked copy. A binding the body refuses never reaches here on the validate path
+/// (`ORB_LOAD_LINK_REFUSED`) or the kernel path (`LinkFailed`); if one does, the program is kept as is and the error is logged.
+pub fn linked_program(schema: &OrbitalSchema) -> std::borrow::Cow<'_, OrbitalSchema> {
+    if !schema.orbitals.iter().flat_map(|o| &o.traits).any(|t| matches!(t, TraitReference::Bound { .. })) {
+        return std::borrow::Cow::Borrowed(schema);
+    }
+    let mut owned = schema.clone();
+    match link(&mut owned) {
+        Ok(()) => std::borrow::Cow::Owned(owned),
+        Err(refused) => {
+            tracing::error!(%refused, "linked_program met a binding its body refuses; validate and registration refuse such a program first");
+            std::borrow::Cow::Borrowed(schema)
+        }
+    }
+}
+
 fn changes_nothing(body: &TraitDefinition, binding: &TraitBinding) -> bool {
     binding.name.as_ref().is_none_or(|name| *name == body.name)
         && binding.id.as_ref().is_none_or(|id| body.id.as_ref() == Some(id))

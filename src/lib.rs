@@ -35,6 +35,7 @@ pub use orbital_core_base::generate;
 pub use orbital_core_base::i18n;
 pub use orbital_core_base::language;
 pub use orbital_core_eval::evaluator;
+pub use orbital_core_eval::link;
 pub use orbital_core_eval::proof;
 pub use orbital_core_runtime::embed;
 pub mod language_data {

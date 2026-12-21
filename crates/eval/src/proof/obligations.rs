@@ -89,6 +89,8 @@ pub struct Obligation {
 /// Every proposition the program owes, once: each strict spec proposition, and each one written on a real entity,
 /// state or transition. A structurally equal pair is one proposition.
 pub fn propositions(schema: &OrbitalSchema) -> Vec<Proposition> {
+    let linked = crate::link::linked_program(schema);
+    let schema = &*linked;
     let mut out: Vec<Proposition> = Vec::new();
     let mut add = |p: Proposition| {
         if !out.contains(&p) {
@@ -190,6 +192,8 @@ pub fn propositions(schema: &OrbitalSchema) -> Vec<Proposition> {
 
 /// Every obligation the program owes its propositions.
 pub fn obligations(schema: &OrbitalSchema) -> Vec<Obligation> {
+    let linked = crate::link::linked_program(schema);
+    let schema = &*linked;
     let props = propositions(schema);
     let program = Program::new(schema);
     let mut out = Vec::new();

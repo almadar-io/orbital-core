@@ -100,6 +100,8 @@ impl FiredEvents {
 }
 
 pub fn collect_schema_fired_events(schema: &OrbitalSchema) -> FiredEvents {
+    let linked = crate::link::linked_program(schema);
+    let schema = &*linked;
     let mut fired = FiredEvents::default();
     for orbital in &schema.orbitals {
         for trait_ref in &orbital.traits {
@@ -778,6 +780,20 @@ mod tests {
             fired.contains_any_trait("EDIT"),
             "file-scope query must see EDIT fired by the sibling renderer"
         );
+    }
+
+    #[test]
+    fn a_bound_trait_use_reports_as_its_flat_twin() {
+        let edit = Arc::new(trait_rendering_control("ArticleEdit", "EDIT"));
+        let bound = minimal_schema(vec![TraitReference::Bound {
+            body: Arc::clone(&edit),
+            binding: std::sync::Arc::new(orbital_core_base::schema::TraitBinding::default()),
+        }]);
+        let flat = minimal_schema(vec![TraitReference::Inline(edit)]);
+        let (bound, flat) = (collect_schema_fired_events(&bound), collect_schema_fired_events(&flat));
+        assert!(flat.contains_for_trait("ArticleEdit", "EDIT"), "control: the flat twin credits the control");
+        assert_eq!(bound.by_control, flat.by_control);
+        assert_eq!(bound.by_effect, flat.by_effect);
     }
 
     // ---- Rule 5: fold-aware emitter counting -------------------------------

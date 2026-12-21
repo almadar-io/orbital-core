@@ -1468,14 +1468,15 @@ pub fn os_grant_findings(schema: &OrbitalSchema, pass: OsGrantPass) -> Result<Ve
         #[cfg(feature = "wgsl")]
         OsGrantPass::Final => {
             let mut found = finished(schema)?;
-            found.extend(config_env_os_findings(schema));
-            found.extend(orbital_core_base::os_grants::gpu_bindings::binding_mismatches(schema)?);
+            let program = crate::link::linked_program(schema);
+            found.extend(config_env_os_findings(&program));
+            found.extend(orbital_core_base::os_grants::gpu_bindings::binding_mismatches(&program)?);
             Ok(found)
         }
         #[cfg(not(feature = "wgsl"))]
         OsGrantPass::Final => {
             let mut found = finished(schema)?;
-            found.extend(config_env_os_findings(schema));
+            found.extend(config_env_os_findings(&crate::link::linked_program(schema)));
             Ok(found)
         }
     }
