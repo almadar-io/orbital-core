@@ -165,8 +165,8 @@ impl RunContext {
         self.asks.take()
     }
 
-    pub(crate) fn peak_key(&self) -> Option<(usize, u64)> {
-        self.peak.as_ref().map(super::dispatch_run::DispatchPeak::key)
+    pub(crate) fn peak(&self) -> Option<&super::dispatch_run::DispatchPeak> {
+        self.peak.as_ref()
     }
 
     /// A context holding `scratch` and nothing else: building one from [`Default`] would mint a scratch only to drop it.
@@ -744,7 +744,7 @@ impl RuntimeKernel {
         }
         let mut ctx = BindingContext::new();
         ctx.set_user(user.clone());
-        let ctx = self.held_ctx(&policy.iter().collect::<Vec<_>>(), &ctx);
+        let ctx = self.held_ctx(&policy.iter().map(crate::entity_access::Policy::value).collect::<Vec<_>>(), &ctx);
         apply_read_access(rows, policy.as_ref(), None, &ctx, entity_type);
     }
 

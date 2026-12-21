@@ -332,16 +332,9 @@ pub fn process_seed() -> u64 {
 /// (the clock via `crate::time_util`, never `getrandom`).
 pub fn std_entropy() -> impl FnMut(usize) -> Vec<u8> {
     use std::sync::atomic::{AtomicU64, Ordering};
-    static THREADS: AtomicU64 = AtomicU64::new(0);
-    crate::kernel_local! {
-        static LOCAL: (u64, std::cell::Cell<u64>) = (THREADS.fetch_add(1, Ordering::Relaxed), std::cell::Cell::new(0));
-    }
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     move |n| {
-        let counter = LOCAL.with(|(thread, next)| {
-            let c = next.get();
-            next.set(c.wrapping_add(1));
-            (thread << 40) | (c & ((1 << 40) - 1))
-        });
+        let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
         seeded_entropy(
             process_seed(),
             crate::time_util::now_millis() as u64,
@@ -466,6 +459,14 @@ mod tests {
         let a = mint_id(IdKind::Entity, &mut e);
         let b = mint_id(IdKind::Entity, &mut e);
         assert_ne!(a, b, "distinct entropy must yield distinct ids");
+    }
+
+    #[test]
+    fn std_entropy_sources_are_distinct_on_one_thread_and_across_threads() {
+        let (mut x, mut y) = (std_entropy(), std_entropy());
+        assert_ne!(mint_id(IdKind::Entity, &mut x), mint_id(IdKind::Entity, &mut y));
+        let other = std::thread::spawn(|| mint_id(IdKind::Entity, &mut std_entropy())).join().unwrap();
+        assert_ne!(other, mint_id(IdKind::Entity, &mut x));
     }
 
     const SEED_LINE: &str = "PROCESS_SEED=";

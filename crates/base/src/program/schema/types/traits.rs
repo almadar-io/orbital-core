@@ -806,6 +806,31 @@ pub struct TraitDefinition {
     /// it — it never appears in a final emitted `.orb`.
     #[serde(rename = "typeArgs", default, skip_serializing_if = "Option::is_none")]
     pub type_args: Option<crate::collections::IndexMap<String, String>>,
+
+    /// The trait's [`TraitUse`] view, built on first read; a clone starts empty so a rewritten copy never carries a stale view.
+    #[serde(skip)]
+    pub use_view: UseView,
+}
+
+#[derive(Default)]
+pub struct UseView(std::sync::OnceLock<std::sync::Arc<TraitUse>>);
+
+impl UseView {
+    pub fn get_or_build(&self, build: impl FnOnce() -> TraitUse) -> std::sync::Arc<TraitUse> {
+        std::sync::Arc::clone(self.0.get_or_init(|| std::sync::Arc::new(build())))
+    }
+}
+
+impl Clone for UseView {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl core::fmt::Debug for UseView {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("UseView")
+    }
 }
 
 impl TraitDefinition {

@@ -188,7 +188,7 @@ impl EntitySourceHandler {
     /// The collection fetch as a [`RowQuery`], or why it is not expressible (the interpreter runs it).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn compile_fetch(
-        policy: Option<&Value>,
+        policy: Option<&crate::entity_access::Policy>,
         filter: Option<&Value>,
         order: Option<&RowOrder>,
         limit: Option<usize>,
@@ -207,7 +207,7 @@ impl EntitySourceHandler {
         }
         Ok(RowQuery {
             policy: policy
-                .map(|p| compile_predicate(p, ctx, PredicateRole::Policy, required))
+                .map(|p| compile_predicate(p.value(), ctx, PredicateRole::Policy, required))
                 .transpose()?,
             filter: filter
                 .map(|f| compile_predicate(f, ctx, PredicateRole::Filter, required))
@@ -221,7 +221,7 @@ impl EntitySourceHandler {
     }
 
     /// The `@read` policy a read of `entity_type` at `site` is scoped by, once the read gate lets it through.
-    fn read_policy(&self, entity_type: &str, site: crate::entity_access::ReadSite) -> Result<Option<Value>, FetchError> {
+    fn read_policy(&self, entity_type: &str, site: crate::entity_access::ReadSite) -> Result<Option<crate::entity_access::Policy>, FetchError> {
         match crate::entity_access::read_gate(self.snapshot().entity_policies.get(entity_type), entity_type, site) {
             crate::entity_access::ReadScope::Refused(message) => Err(FetchError::Denied(message)),
             scope => Ok(scope.policy().cloned()),
@@ -246,13 +246,13 @@ impl EntitySourceHandler {
         let entity_type = reference.entity_type.as_str();
         // A reference is rehydrated for the viewer asking, never as the program step that made it (EXEC-FIELD-3).
         let policy = self.read_policy(entity_type, crate::entity_access::ReadSite::VIEWER).map_err(|refused| refused.to_string())?;
-        let bound = self.held(&policy.iter().collect::<Vec<_>>(), ctx);
+        let bound = self.held(&policy.iter().map(crate::entity_access::Policy::value).collect::<Vec<_>>(), ctx);
         let ctx = &*bound;
         let required_fields = self.required_fields_of(entity_type);
         let required = |field: &str| field == "id" || required_fields.contains(field);
         let viewer_policy = policy
             .as_ref()
-            .map(|p| compile_predicate(p, ctx, PredicateRole::Policy, &required))
+            .map(|p| compile_predicate(p.value(), ctx, PredicateRole::Policy, &required))
             .transpose();
         let Ok(viewer_policy) = viewer_policy else {
             return self.resolve_rows_interpreted(reference, policy.as_ref(), ctx);
@@ -324,7 +324,7 @@ impl EntitySourceHandler {
     pub(super) fn resolve_rows_interpreted(
         &self,
         reference: &RowSetRef,
-        policy: Option<&Value>,
+        policy: Option<&crate::entity_access::Policy>,
         ctx: &BindingContext,
     ) -> Result<RowPage, String> {
         let entity_type = reference.entity_type.as_str();
@@ -363,7 +363,7 @@ impl EntitySourceHandler {
             )));
         }
         let policy = self.read_policy(entity_type, crate::entity_access::ReadSite::of(ctx))?;
-        let bound = self.held(&policy.iter().collect::<Vec<_>>(), ctx);
+        let bound = self.held(&policy.iter().map(crate::entity_access::Policy::value).collect::<Vec<_>>(), ctx);
         let ctx = &*bound;
         let mut tier = "interpreted";
         let mut compiled: Option<FetchPage> = None;
@@ -428,7 +428,7 @@ impl EntitySourceHandler {
                         entity = %entity_type,
                         reason = why.reason(),
                         detail = %why,
-                        policy = %policy.as_ref().map_or_else(String::new, ToString::to_string),
+                        policy = %policy.as_ref().map_or_else(String::new, |policy| policy.value().to_string()),
                         filter = %filter.map_or_else(String::new, ToString::to_string),
                         "kernel.fetch.pushdown-fallback",
                     );
@@ -588,7 +588,7 @@ impl FetchHandler for EntitySourceHandler {
         ctx: &BindingContext,
     ) -> Result<RowSetRef, FetchError> {
         let policy = self.read_policy(entity_type, crate::entity_access::ReadSite::of(ctx))?;
-        let bound = self.held(&policy.iter().collect::<Vec<_>>(), ctx);
+        let bound = self.held(&policy.iter().map(crate::entity_access::Policy::value).collect::<Vec<_>>(), ctx);
         let ctx = &*bound;
         let required_fields = self.required_fields_of(entity_type);
         let required = |field: &str| field == "id" || required_fields.contains(field);

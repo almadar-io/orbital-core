@@ -231,7 +231,7 @@ impl EffectExecutor {
     }
 
     /// The `@update`/`@delete` directive that guards a pushed write of `operation`.
-    pub(super) fn guard_directive(policies: Option<&EntityAccessPolicies>, operation: PersistOperation) -> Option<&Value> {
+    pub(super) fn guard_directive(policies: Option<&EntityAccessPolicies>, operation: PersistOperation) -> Option<&crate::entity_access::Policy> {
         match operation {
             PersistOperation::Update => policies?.update.as_ref(),
             PersistOperation::Delete => policies?.delete.as_ref(),
@@ -314,7 +314,7 @@ impl EffectExecutor {
     /// words the denial.
     pub(super) fn write_guard(
         operation: PersistOperation,
-        policy: Option<&Value>,
+        policy: Option<&crate::entity_access::Policy>,
         ctx: &BindingContext,
         declared_required: &[String],
     ) -> Result<Option<RowPredicate>, ()> {
@@ -322,7 +322,7 @@ impl EffectExecutor {
         let ctx = &*crate::entity_access::write_context(operation, ctx);
         match policy {
             None => Ok(None),
-            Some(policy) => compile_predicate(policy, ctx, PredicateRole::Filter, &|f| {
+            Some(policy) => compile_predicate(policy.value(), ctx, PredicateRole::Filter, &|f| {
                 f == "id" || declared_required.iter().any(|r| r == f)
             })
             .map(Some)
@@ -339,7 +339,7 @@ impl EffectExecutor {
         entity_type: &str,
         entity_id: &str,
         data: &Value,
-        policy: Option<&Value>,
+        policy: Option<&crate::entity_access::Policy>,
         declared_required: &[String],
         row_where: Option<&RowPredicate>,
         ctx: &BindingContext,

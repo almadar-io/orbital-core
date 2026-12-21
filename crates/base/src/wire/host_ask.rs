@@ -50,7 +50,7 @@ pub fn write(op: &str, args: &[Value], completion: Option<&HostAskCompletion>) -
 }
 
 /// Read a relayed ask's text; refused unless it names a client host ask other than an identity ask or another relay.
-pub fn relayed(arg: Option<&Value>) -> Result<RelayedAsk, String> {
+pub fn relayed(arg: Option<&Value>, sites: &std::collections::BTreeMap<String, crate::runs_on::RunsOn>) -> Result<RelayedAsk, String> {
     let Some(text) = arg.and_then(Value::as_str) else {
         return Err("program/host-ask takes the ask text a guest answer carries".to_string());
     };
@@ -58,7 +58,7 @@ pub fn relayed(arg: Option<&Value>) -> Result<RelayedAsk, String> {
     if ask.op == "program/host-ask" || crate::runs_on::is_identity_ask(&ask.op) {
         return Err(format!("program/host-ask: {} is not an ask a viewer answers for a guest", ask.op));
     }
-    if crate::runs_on::runs_on_known(&ask.op) != Some(crate::runs_on::RunsOn::Client) {
+    if crate::runs_on::runs_on_known(&ask.op, sites) != Some(crate::runs_on::RunsOn::Client) {
         return Err(format!("program/host-ask: {} is not a client host ask", ask.op));
     }
     Ok(ask)

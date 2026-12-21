@@ -44,6 +44,9 @@ pub(crate) struct ProgramSnapshot {
     pub(crate) sealed_emit_fields: Arc<HashMap<String, HashMap<String, Vec<(String, String)>>>>,
     /// The listens of the orbitals a client program leaves out (EXEC-DIST-2).
     pub(crate) server_listens: Arc<Vec<ServerListen>>,
+    /// The operator sites the registered programs carry (`_metadata.operatorSites`), additive across registrations: what
+    /// places an effect on a kernel with no operator table (a browser).
+    pub(crate) operator_sites: Arc<std::collections::BTreeMap<String, orbital_core_base::runs_on::RunsOn>>,
     /// The cross-orbital listeners, in first-registration order.
     pub(crate) listeners: Arc<crate::listener::ListenerTable>,
     /// The lazy orbitals not loaded yet, in declaration order (EXEC-LOAD-2).
@@ -129,6 +132,7 @@ impl ProgramSnapshot {
             embed_index: Arc::clone(&self.embed_index),
             sealed_emit_fields: Arc::clone(&self.sealed_emit_fields),
             server_listens: Arc::clone(&self.server_listens),
+            operator_sites: Arc::clone(&self.operator_sites),
             listeners: Arc::clone(&self.listeners),
             lazy_pending: Arc::clone(&self.lazy_pending),
             egress: Arc::clone(&self.egress),
@@ -348,6 +352,6 @@ impl RuntimeKernel {
             );
         }
         *self.registry.program.write() = Arc::new(next);
-        self.parsed_epoch.store(crate::kernel::fresh_parsed_epoch(), std::sync::atomic::Ordering::Release);
+        self.program_memo.forget_plans();
     }
 }

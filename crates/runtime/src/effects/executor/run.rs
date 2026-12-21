@@ -11,6 +11,10 @@ impl EffectExecutor {
         }
     }
 
+    fn program_sites(&self) -> Arc<std::collections::BTreeMap<String, RunsOn>> {
+        self.operator_sites.as_ref().map(|sites| sites.read()).unwrap_or_default()
+    }
+
     pub(super) fn run_effect(&self, effect: &Effect, ctx: &BindingContext) -> EffectResult {
         let _span = tracing::trace_span!(target: orbital_core_base::logging::ns::RUNTIME_EFFECTS, "effect", op = effect.operator()).entered();
         if let Effect::Custom { name, args, .. } = effect {
@@ -37,12 +41,15 @@ impl EffectExecutor {
                 }
             }
         }
-        if self.environment.is_client() && !matches!(effect, Effect::Custom { .. }) && runs_on(effect.operator()) == RunsOn::Server {
+        if self.environment.is_client()
+            && !matches!(effect, Effect::Custom { .. })
+            && orbital_core_base::runs_on::runs_on_known(effect.operator(), &self.program_sites()).unwrap_or(RunsOn::Any) == RunsOn::Server
+        {
             return self.delegate_to_server(effect.clone());
         }
         if !self.environment.is_client() && self.asks_viewer.load(std::sync::atomic::Ordering::SeqCst) {
             if let Effect::Custom { name, .. } = effect {
-                if orbital_core_base::runs_on::runs_on_known(name) == Some(RunsOn::Client)
+                if orbital_core_base::runs_on::runs_on_known(name, &self.program_sites()) == Some(RunsOn::Client)
                     && !orbital_core_base::runs_on::is_identity_ask(name)
                 {
                     return self.ask_client_host(effect.clone());
@@ -50,7 +57,7 @@ impl EffectExecutor {
             }
         }
         if self.environment.is_client() && matches!(effect, Effect::Custom { .. }) {
-            match orbital_core_base::runs_on::runs_on_known(effect.operator()) {
+            match orbital_core_base::runs_on::runs_on_known(effect.operator(), &self.program_sites()) {
                 Some(RunsOn::Server) => return self.delegate_to_server(effect.clone()),
                 Some(RunsOn::Client) => return self.ask_client_host(effect.clone()),
                 Some(RunsOn::Any) => {}
@@ -267,7 +274,7 @@ impl EffectExecutor {
         };
         if let Effect::Custom { name, args, .. } = &effect {
             if name == "program/host-ask" {
-                if let Err(reason) = orbital_core_base::host_ask::relayed(args.first()) {
+                if let Err(reason) = orbital_core_base::host_ask::relayed(args.first(), &self.program_sites()) {
                     return EffectResult::failed(effect.clone(), &reason);
                 }
             }

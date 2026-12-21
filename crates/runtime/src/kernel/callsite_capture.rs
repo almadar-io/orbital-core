@@ -186,7 +186,7 @@ pub(crate) fn scan(def: &TraitDefinition) -> TraitScan {
     let TraitDefinition {
         name: _, id: _, entity_rebindable: _, entity_contract, effect_row, description: _, linked_entity: _, linked_entity_id: _,
         entity_ref_ids: _, trait_embed_ids: _, emits, listens, dropped_listens, state_machine, ticks, config, data_entities,
-        dispatch: _, source_behavior, source_declaration, source_entity_definition, type_params, type_args: _,
+        dispatch: _, source_behavior, source_declaration, source_entity_definition, type_params, type_args: _, use_view: _,
     } = def;
     serde_walk::once(|| {
         let mut typed = Typed { visit: &mut visit, found: &mut found };

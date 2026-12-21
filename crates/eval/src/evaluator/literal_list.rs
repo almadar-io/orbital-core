@@ -8,10 +8,8 @@ use super::operators::kind::OperatorKind;
 use orbital_core_base::schema::sexpr::SExpression;
 use orbital_core_base::value::{value_map_with_capacity, ByAllocation, Shared, Value};
 use orbital_core_base::effect_types::Effect;
-use std::cell::{Cell, OnceCell, RefCell};
-use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 /// The element kind a callback list's results are declared to take, so a map over it may be built packed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,52 +38,132 @@ impl PendingTraitTypes {
         Arc::new(Self { submitted: AtomicBool::new(false), typer: Mutex::new(Some(Box::new(typer))) })
     }
 
-    fn submit(&self) {
+    fn submit(&self, memo: &Arc<ProgramMemo>) {
         if !super::islands::compiler_installed() || self.submitted.swap(true, Ordering::AcqRel) {
             return;
         }
         let typer = self.typer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
         if let Some(typer) = typer {
-            super::islands::run_in_background(Box::new(move || declare_callback_kinds(typer())));
+            let memo = Arc::clone(memo);
+            super::islands::run_in_background(Box::new(move || memo.declare_callback_kinds(typer())));
         }
     }
 }
 
-static DECLARED_KINDS: LazyLock<RwLock<ByAllocation<Vec<SExpression>, Verdict>>> = LazyLock::new(|| RwLock::new(ByAllocation::default()));
+/// What one program keeps per expression list, owned by the program and reached through the evaluation's context: the
+/// plans of its lists and the result kinds declared for its callback lists. Both are keyed by the allocation of a list
+/// the program holds, so a table lives exactly as long as the program it was made for.
+#[derive(Default)]
+pub struct ProgramMemo {
+    plans: RwLock<ByAllocation<Vec<SExpression>, Arc<ExprPlan>>>,
+    declared: RwLock<ByAllocation<Vec<SExpression>, Verdict>>,
+}
 
-/// Declares the result kind of each callback list; the store holds no strong reference, so a list's entry dies with it.
-pub fn declare_callback_kinds(kinds: impl IntoIterator<Item = (Shared<Vec<SExpression>>, ListKind)>) {
-    let mut store = DECLARED_KINDS.write().unwrap_or_else(|poisoned| poisoned.into_inner());
-    for (items, kind) in kinds {
-        store.insert(&items, Verdict::Known(kind));
+impl std::fmt::Debug for ProgramMemo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProgramMemo").field("plans", &self.held_plans()).finish_non_exhaustive()
     }
 }
 
-/// Marks each callback list as typed by `pending` on its first read; a list already known keeps its kind.
-pub fn mark_pending_callbacks(lists: impl IntoIterator<Item = Shared<Vec<SExpression>>>, pending: Arc<PendingTraitTypes>) {
-    let mut store = DECLARED_KINDS.write().unwrap_or_else(|poisoned| poisoned.into_inner());
-    for items in lists {
-        if !matches!(store.get(&items), Some(Verdict::Known(_))) {
-            store.insert(&items, Verdict::Pending(pending.clone()));
+impl ProgramMemo {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Drops every kept plan: the program the lists belonged to was replaced.
+    pub fn forget_plans(&self) {
+        self.plans.write().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
+    }
+
+    /// Declares the result kind of each callback list; the store holds no strong reference, so a list's entry dies with it.
+    pub fn declare_callback_kinds(&self, kinds: impl IntoIterator<Item = (Shared<Vec<SExpression>>, ListKind)>) {
+        let mut store = self.declared.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (items, kind) in kinds {
+            store.insert(&items, Verdict::Known(kind));
         }
     }
-}
 
-fn stored(items: &Shared<Vec<SExpression>>) -> Option<Verdict> {
-    DECLARED_KINDS.read().unwrap_or_else(|poisoned| poisoned.into_inner()).get(items).cloned()
+    /// Marks each callback list as typed by `pending` on its first read; a list already known keeps its kind.
+    pub fn mark_pending_callbacks(&self, lists: impl IntoIterator<Item = Shared<Vec<SExpression>>>, pending: Arc<PendingTraitTypes>) {
+        let mut store = self.declared.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        for items in lists {
+            if !matches!(store.get(&items), Some(Verdict::Known(_))) {
+                store.insert(&items, Verdict::Pending(pending.clone()));
+            }
+        }
+    }
+
+    fn stored(&self, items: &Shared<Vec<SExpression>>) -> Option<Verdict> {
+        self.declared.read().unwrap_or_else(|poisoned| poisoned.into_inner()).get(items).cloned()
+    }
+
+    /// How many lists hold a plan.
+    pub fn held_plans(&self) -> usize {
+        self.plans.read().unwrap_or_else(|poisoned| poisoned.into_inner()).len()
+    }
+
+    /// Whether the list `items` holds a plan.
+    pub fn holds_plan(&self, items: &Shared<Vec<SExpression>>) -> bool {
+        self.plans.read().unwrap_or_else(|poisoned| poisoned.into_inner()).get(items).is_some()
+    }
+
+    fn plan_for(&self, items: &Shared<Vec<SExpression>>) -> Arc<ExprPlan> {
+        if let Some(kept) = self.plans.read().unwrap_or_else(|poisoned| poisoned.into_inner()).get(items) {
+            return kept.clone();
+        }
+        let mut table = self.plans.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(kept) = table.get(items) {
+            return kept.clone();
+        }
+        let made = Arc::new(ExprPlan::default());
+        table.insert(items, made.clone());
+        made
+    }
+
+    /// The effect the list `items` parses to, computed once per list allocation.
+    pub fn effect_of(&self, items: &Shared<Vec<SExpression>>, compute: impl FnOnce() -> Option<Arc<Effect>>) -> Option<Arc<Effect>> {
+        match self.try_effect_of(items, || Ok::<_, std::convert::Infallible>(compute())) {
+            Ok(effect) => effect,
+            Err(never) => match never {},
+        }
+    }
+
+    /// As `effect_of`, when computing may fail; a failure keeps nothing.
+    pub fn try_effect_of<E>(&self, items: &Shared<Vec<SExpression>>, compute: impl FnOnce() -> Result<Option<Arc<Effect>>, E>) -> Result<Option<Arc<Effect>>, E> {
+        let kept = self.plan_for(items);
+        if let Some(found) = kept.effect.get() {
+            return Ok(found.clone());
+        }
+        let made = compute()?;
+        Ok(kept.effect.get_or_init(|| made).clone())
+    }
+
+    /// The credential operands the list `items` names, computed once per list allocation.
+    pub fn credential_operands_of(&self, items: &Shared<Vec<SExpression>>, compute: impl FnOnce() -> Vec<SExpression>) -> Vec<SExpression> {
+        self.plan_for(items).credential_operands.get_or_init(compute).clone()
+    }
+
+    /// The island fingerprint of the list `items`, computed once per list allocation.
+    pub fn fingerprint_of(&self, items: &Shared<Vec<SExpression>>, compute: impl FnOnce() -> Option<String>) -> Option<String> {
+        self.plan_for(items).fingerprint.get_or_init(compute).clone()
+    }
 }
 
 /// The declared result kind of the callback list `items`; read straight from the store, since a plan for a callback
 /// list the walker never plans would cost an allocation per list for the same one lookup. A list whose trait is not yet
 /// typed answers none (boxed) and hands the typing to the background worker once; the read never waits for it.
-pub(crate) fn callback_kind(items: &Shared<Vec<SExpression>>) -> Option<ListKind> {
-    match stored(items)? {
+pub(crate) fn callback_kind(memo: &Arc<ProgramMemo>, items: &Shared<Vec<SExpression>>) -> Option<ListKind> {
+    match memo.stored(items)? {
         Verdict::Known(kind) => Some(kind),
         Verdict::Pending(pending) => {
-            pending.submit();
+            pending.submit(memo);
             None
         }
     }
+}
+
+fn plan_for(memo: &ProgramMemo, items: &Shared<Vec<SExpression>>) -> Arc<ExprPlan> {
+    memo.plan_for(items)
 }
 
 /// What a list evaluates as.
@@ -131,54 +209,41 @@ impl Default for Tier {
 /// Everything kept for one expression list: how it evaluates, the effect it parses to, the credential operands it names.
 #[derive(Default)]
 struct ExprPlan {
-    list: OnceCell<Plan>,
-    effect: OnceCell<Option<Arc<Effect>>>,
-    credential_operands: OnceCell<Vec<SExpression>>,
-    fingerprint: OnceCell<Option<String>>,
-    island: Cell<(u64, IslandSlot)>,
-    tier: Cell<Tier>,
-    reads: RefCell<Vec<(Vec<Shared<String>>, Option<Arc<super::map_memo::Reads>>)>>,
+    list: OnceLock<Plan>,
+    effect: OnceLock<Option<Arc<Effect>>>,
+    credential_operands: OnceLock<Vec<SExpression>>,
+    fingerprint: OnceLock<Option<String>>,
+    island: Mutex<(u64, IslandSlot)>,
+    tier: AtomicU64,
+    reads: Mutex<Vec<(Vec<Shared<String>>, Option<Arc<super::map_memo::Reads>>)>>,
 }
 
-#[derive(Default)]
-struct PlanTable {
-    epoch: u64,
-    entries: ByAllocation<Vec<SExpression>, Rc<ExprPlan>>,
+const TIER_HOT: u64 = u64::MAX;
+const TIER_COLD: u64 = u64::MAX - 1;
+
+/// A counting tier is `runs << 32 | steps`; its steps stay under the tier budget, so they never reach the two sentinels.
+fn tier_bits(tier: Tier) -> u64 {
+    match tier {
+        Tier::Counting { runs, steps } => (u64::from(runs) << 32) | steps,
+        Tier::Hot => TIER_HOT,
+        Tier::Cold => TIER_COLD,
+    }
 }
 
-orbital_core_base::kernel_local! {
-    static PLANS: RefCell<PlanTable> = RefCell::new(PlanTable::default());
-}
-
-fn plan_for(items: &Shared<Vec<SExpression>>) -> Rc<ExprPlan> {
-    PLANS.with(|table| {
-        let mut table = table.borrow_mut();
-        if let Some(kept) = table.entries.get(items) {
-            return kept.clone();
-        }
-        let made = Rc::new(ExprPlan::default());
-        table.entries.insert(items, made.clone());
-        made
-    })
-}
-
-/// Drops every kept plan when the program epoch is not `epoch`.
-pub fn sync_epoch(epoch: u64) {
-    PLANS.with(|table| {
-        let mut table = table.borrow_mut();
-        if table.epoch != epoch {
-            table.epoch = epoch;
-            table.entries.clear();
-        }
-    });
+fn tier_of(bits: u64) -> Tier {
+    match bits {
+        TIER_HOT => Tier::Hot,
+        TIER_COLD => Tier::Cold,
+        counting => Tier::Counting { runs: (counting >> 32) as u32, steps: counting & u64::from(u32::MAX) },
+    }
 }
 
 /// The kept plan of one list, held across the island consult and the evaluation that follows it.
-pub(crate) struct Kept(Rc<ExprPlan>);
+pub(crate) struct Kept(Arc<ExprPlan>);
 
 impl Kept {
-    pub(crate) fn of(items: &Shared<Vec<SExpression>>) -> Self {
-        Self(plan_for(items))
+    pub(crate) fn of(memo: &ProgramMemo, items: &Shared<Vec<SExpression>>) -> Self {
+        Self(plan_for(memo, items))
     }
 
     pub(crate) fn plan(&self, items: &[SExpression]) -> Plan {
@@ -194,12 +259,12 @@ impl Kept {
         if super::islands::TIER_AT_ONCE.load(std::sync::atomic::Ordering::Relaxed) {
             return Tier::Hot;
         }
-        self.0.tier.get()
+        tier_of(self.0.tier.load(Ordering::Relaxed))
     }
 
     /// Records one walked run that charged `steps`; the list tiers once its counted work reaches the budget.
     pub(crate) fn record_walk(&self, steps: u64) {
-        let Tier::Counting { runs, steps: total } = self.0.tier.get() else { return };
+        let Tier::Counting { runs, steps: total } = tier_of(self.0.tier.load(Ordering::Relaxed)) else { return };
         let (runs, total) = (runs.saturating_add(1), total.saturating_add(steps));
         let next = if total < super::islands::TIER_BUDGET {
             Tier::Counting { runs, steps: total }
@@ -208,12 +273,13 @@ impl Kept {
         } else {
             Tier::Cold
         };
-        self.0.tier.set(next);
+        self.0.tier.store(tier_bits(next), Ordering::Relaxed);
     }
 
     /// The island index of this list under island table `table`, resolved once per table.
     pub(crate) fn island(&self, table: u64, resolve: impl FnOnce() -> Option<usize>) -> Option<usize> {
-        let (held, slot) = self.0.island.get();
+        let mut cell = self.0.island.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (held, slot) = *cell;
         if held == table {
             match slot {
                 IslandSlot::Island(index) => return Some(index),
@@ -222,19 +288,14 @@ impl Kept {
             }
         }
         let found = resolve();
-        self.0.island.set((table, found.map_or(IslandSlot::NoIsland, IslandSlot::Island)));
+        *cell = (table, found.map_or(IslandSlot::NoIsland, IslandSlot::Island));
         found
     }
 }
 
-/// The island fingerprint of the list `items`, computed once per list allocation.
-pub fn fingerprint_of(items: &Shared<Vec<SExpression>>, compute: impl FnOnce() -> Option<String>) -> Option<String> {
-    Kept::of(items).fingerprint(compute)
-}
-
 /// What the list `items` evaluates as.
-pub(crate) fn plan(items: &Shared<Vec<SExpression>>) -> Plan {
-    plan_in(&plan_for(items), items)
+pub(crate) fn plan(memo: &ProgramMemo, items: &Shared<Vec<SExpression>>) -> Plan {
+    plan_in(&plan_for(memo, items), items)
 }
 
 fn plan_in(kept: &ExprPlan, items: &[SExpression]) -> Plan {
@@ -248,52 +309,20 @@ fn plan_in(kept: &ExprPlan, items: &[SExpression]) -> Plan {
     made
 }
 
-/// The effect the list `items` parses to, computed once per list allocation.
-pub fn effect_of(items: &Shared<Vec<SExpression>>, compute: impl FnOnce() -> Option<Arc<Effect>>) -> Option<Arc<Effect>> {
-    match try_effect_of(items, || Ok::<_, std::convert::Infallible>(compute())) {
-        Ok(effect) => effect,
-        Err(never) => match never {},
-    }
-}
-
-/// As `effect_of`, when computing may fail; a failure keeps nothing.
-pub fn try_effect_of<E>(items: &Shared<Vec<SExpression>>, compute: impl FnOnce() -> Result<Option<Arc<Effect>>, E>) -> Result<Option<Arc<Effect>>, E> {
-    let kept = plan_for(items);
-    if let Some(found) = kept.effect.get() {
-        return Ok(found.clone());
-    }
-    let made = compute()?;
-    Ok(kept.effect.get_or_init(|| made).clone())
-}
-
-/// The credential operands the list `items` names, computed once per list allocation.
-pub fn credential_operands_of(items: &Shared<Vec<SExpression>>, compute: impl FnOnce() -> Vec<SExpression>) -> Vec<SExpression> {
-    plan_for(items).credential_operands.get_or_init(compute).clone()
-}
-
 /// What the callback body `items` reads under `params`, computed once per list allocation and parameter list.
 pub(crate) fn reads_of(
+    memo: &ProgramMemo,
     items: &Shared<Vec<SExpression>>,
     params: &[Shared<String>],
     compute: impl FnOnce() -> Option<Arc<super::map_memo::Reads>>,
 ) -> Option<Arc<super::map_memo::Reads>> {
-    let kept = plan_for(items);
-    if let Some((_, found)) = kept.reads.borrow().iter().find(|(key, _)| key.as_slice() == params) {
+    let kept = plan_for(memo, items);
+    if let Some((_, found)) = kept.reads.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().find(|(key, _)| key.as_slice() == params) {
         return found.clone();
     }
     let made = compute();
-    kept.reads.borrow_mut().push((params.to_vec(), made.clone()));
+    kept.reads.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push((params.to_vec(), made.clone()));
     made
-}
-
-/// How many lists hold a plan.
-pub fn held_plans() -> usize {
-    PLANS.with(|table| table.borrow().entries.len())
-}
-
-/// Whether the list `items` holds a plan.
-pub fn holds_plan(items: &Shared<Vec<SExpression>>) -> bool {
-    PLANS.with(|table| table.borrow().entries.get(items).is_some())
 }
 
 /// The plan, and whether it is final: a call seen before the operator table loads is planned again later.
@@ -316,8 +345,8 @@ fn plan_of(items: &[SExpression]) -> (Plan, bool) {
 
 /// The value of the list `items` when nothing in it reads a binding or calls an operator other than `list`.
 #[cfg(test)]
-fn shared(items: &Shared<Vec<SExpression>>) -> Option<Value> {
-    match plan(items) {
+fn shared(memo: &ProgramMemo, items: &Shared<Vec<SExpression>>) -> Option<Value> {
+    match plan(memo, items) {
         Plan::Literal(value) => Some(value),
         _ => None,
     }
@@ -380,8 +409,8 @@ fn literal_value(expr: &SExpression) -> Option<Value> {
 mod tests {
     use super::*;
 
-    fn kept_list(items: &Shared<Vec<SExpression>>) -> Option<Plan> {
-        plan_for(items).list.get().cloned()
+    fn kept_list(memo: &ProgramMemo, items: &Shared<Vec<SExpression>>) -> Option<Plan> {
+        memo.plan_for(items).list.get().cloned()
     }
 
     fn literal(n: usize) -> Shared<Vec<SExpression>> {
@@ -401,10 +430,11 @@ mod tests {
             counter.fetch_add(1, Ordering::SeqCst);
             vec![(typed, ListKind::Number)]
         });
-        mark_pending_callbacks([a.clone(), b.clone()], pending);
+        let memo = ProgramMemo::new();
+        memo.mark_pending_callbacks([a.clone(), b.clone()], pending);
         for _ in 0..3 {
-            assert_eq!(callback_kind(&a), None);
-            assert_eq!(callback_kind(&b), None);
+            assert_eq!(callback_kind(&memo, &a), None);
+            assert_eq!(callback_kind(&memo, &b), None);
         }
         assert_eq!(runs.load(Ordering::SeqCst), 0);
     }
@@ -416,13 +446,14 @@ mod tests {
             SExpression::Array(items) => items,
             other => panic!("{other:?}"),
         };
-        assert_eq!(shared(&items), None);
+        let memo = ProgramMemo::new();
+        assert_eq!(shared(&memo, &items), None);
         if orbital_core_base::language_data::operator_data_if_loaded().is_some() {
-            assert!(kept_list(&items).is_some(), "the verdict is kept with the list");
+            assert!(kept_list(&memo, &items).is_some(), "the verdict is kept with the list");
         } else {
-            assert!(kept_list(&items).is_none(), "a call planned before the operator table loads is not kept");
+            assert!(kept_list(&memo, &items).is_none(), "a call planned before the operator table loads is not kept");
         }
-        assert_eq!(shared(&items), None, "control: it still answers no value");
+        assert_eq!(shared(&memo, &items), None, "control: it still answers no value");
     }
 
     #[test]
@@ -432,25 +463,41 @@ mod tests {
             SExpression::Array(items) => items,
             other => panic!("{other:?}"),
         };
-        assert!(matches!(plan(&items), Plan::Call(OperatorKind::AddOp)));
-        assert!(matches!(kept_list(&items), Some(Plan::Call(_))), "the operator is kept with the call");
+        let memo = ProgramMemo::new();
+        assert!(matches!(plan(&memo, &items), Plan::Call(OperatorKind::AddOp)));
+        assert!(matches!(kept_list(&memo, &items), Some(Plan::Call(_))), "the operator is kept with the call");
         let wrong = match orbital_core_base::json_value::from_json_value(&serde_json::json!(["not", 1, 2, 3])).expect("a call") {
             SExpression::Array(items) => items,
             other => panic!("{other:?}"),
         };
-        assert!(matches!(plan(&wrong), Plan::ArityBreach(..)), "control: a call breaking its arity is refused by the plan");
+        assert!(matches!(plan(&memo, &wrong), Plan::ArityBreach(..)), "control: a call breaking its arity is refused by the plan");
     }
 
     #[test]
     fn g_cross_1219_dropped_lists_are_held_only_up_to_a_slack_past_the_live_ones() {
+        let memo = ProgramMemo::new();
         let live: Vec<_> = (0..2000).map(literal).collect();
-        live.iter().for_each(|items| assert!(shared(items).is_some()));
+        live.iter().for_each(|items| assert!(shared(&memo, items).is_some()));
         for n in 0..3000 {
-            assert!(shared(&literal(10_000 + n)).is_some());
+            assert!(shared(&memo, &literal(10_000 + n)).is_some());
         }
-        let held = held_plans();
+        let held = memo.held_plans();
         assert!(held <= live.len() + orbital_core_base::value::BY_ALLOCATION_DEAD_SLACK + 1, "held {held} for {} live lists", live.len());
-        assert_eq!(shared(&live[7]), list_value(&live[7]), "control: a live list keeps its value");
-        assert!(holds_plan(&live[7]), "control: a live list stays cached");
+        assert_eq!(shared(&memo, &live[7]), list_value(&live[7]), "control: a live list keeps its value");
+        assert!(memo.holds_plan(&live[7]), "control: a live list stays cached");
+    }
+
+    #[test]
+    fn plans_follow_the_memo_not_the_thread() {
+        let items = literal(31);
+        let (one, other) = (ProgramMemo::new(), ProgramMemo::new());
+        assert!(shared(&one, &items).is_some());
+        assert!(one.holds_plan(&items));
+        assert!(!other.holds_plan(&items), "control: a second memo on the same thread keeps nothing of the first");
+        let moved = Arc::clone(&one);
+        let held = std::thread::spawn(move || moved.held_plans()).join().expect("joins");
+        assert_eq!(held, 1, "the plan is visible from another thread through the memo");
+        one.forget_plans();
+        assert_eq!(one.held_plans(), 0);
     }
 }

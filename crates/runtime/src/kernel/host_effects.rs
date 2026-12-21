@@ -94,7 +94,7 @@ impl RuntimeKernel {
                     ReadScope::Refused(_) => false,
                     scope => {
                         let mut rows = vec![row];
-                        let viewer_ctx = self.held_ctx(&scope.policy().into_iter().collect::<Vec<_>>(), &viewer_ctx);
+                        let viewer_ctx = self.held_ctx(&scope.policy().into_iter().map(crate::entity_access::Policy::value).collect::<Vec<_>>(), &viewer_ctx);
                         apply_read_access(&mut rows, scope.policy(), None, &viewer_ctx, entity);
                         !rows.is_empty()
                     }

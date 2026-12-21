@@ -16,11 +16,11 @@
 //! resolution runs over the whole accumulated table.
 
 use orbital_core_base::ir::{OirEntity, OirExpr, OirModule};
-use orbital_core_runtime::entity_access::{resolve_collection_inheritance, EntityAccessPolicies, EntityAccessTable};
+use orbital_core_runtime::entity_access::{resolve_collection_inheritance, EntityAccessPolicies, EntityAccessTable, Policy};
 use orbital_core_base::value::Value;
 
-fn policy(marker: &str) -> Value {
-    Value::string(marker.to_string())
+fn policy(marker: &str) -> Policy {
+    Policy::new(Value::string(marker.to_string()))
 }
 
 fn declared(collection: &str, read: &str) -> EntityAccessPolicies {

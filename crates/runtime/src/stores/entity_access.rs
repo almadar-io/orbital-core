@@ -267,10 +267,10 @@ pub fn intrinsic_now_defaults(def: &EntityDefinition) -> Vec<(String, StampShape
 /// "no restriction" for that operation, exactly like an absent fetch `filter:`.
 #[derive(Debug, Clone, Default)]
 pub struct EntityAccessPolicies {
-    pub read: Option<Value>,
-    pub create: Option<Value>,
-    pub update: Option<Value>,
-    pub delete: Option<Value>,
+    pub read: Option<Policy>,
+    pub create: Option<Policy>,
+    pub update: Option<Policy>,
+    pub delete: Option<Policy>,
     /// The `persistent:` collection this entity binds, when it has one. Access
     /// is a property of the DATA, so this is what policies are ultimately keyed
     /// by — see `resolve_collection_inheritance`.
@@ -495,39 +495,57 @@ pub fn check_anonymous_write(
 /// with both the fetch and persist paths.
 pub type EntityAccessTable = HashMap<String, EntityAccessPolicies>;
 
-orbital_core_base::kernel_local! {
-    static POLICY_EXPRESSIONS: std::cell::RefCell<orbital_core_base::value::ByAllocation<orbital_core_base::array_data::ArrayData, Result<SExpression, String>>> =
-        std::cell::RefCell::new(orbital_core_base::value::ByAllocation::default());
+/// A declared access predicate with its expression form, converted once when the program is registered.
+#[derive(Debug, Clone)]
+pub struct Policy {
+    value: Value,
+    expression: std::sync::Arc<Result<SExpression, String>>,
 }
 
-/// A declared policy or filter as its expression: a list the program holds is converted once, not on every read or write.
-fn policy_expression(policy: &Value) -> Result<SExpression, String> {
-    let Value::Array(items) = policy else {
-        return SExpression::try_from(policy.clone()).map_err(|err| err.to_string());
-    };
-    if let Some(found) = POLICY_EXPRESSIONS.with(|memo| memo.borrow().get(items).cloned()) {
-        return found;
+impl Policy {
+    pub fn new(value: Value) -> Self {
+        let expression = std::sync::Arc::new(SExpression::try_from(value.clone()).map_err(|err| err.to_string()));
+        Self { value, expression }
     }
-    let converted = SExpression::try_from(policy.clone()).map_err(|err| err.to_string());
-    POLICY_EXPRESSIONS.with(|memo| memo.borrow_mut().insert(items, converted.clone()));
-    converted
+
+    pub fn value(&self) -> &Value {
+        &self.value
+    }
+
+    fn expression(&self) -> Result<&SExpression, String> {
+        self.expression.as_ref().as_ref().map_err(Clone::clone)
+    }
+}
+
+impl PartialEq for Policy {
+    fn eq(&self, other: &Self) -> bool {
+        self.value == other.value
+    }
 }
 
 /// One read-access predicate, as the compiled row test when it compiles to one (`row_query::compile_predicate`, the
 /// form drivers run, so both answer alike), else the expression the evaluator walks per row.
-enum RowCheck {
+enum RowCheck<'a> {
     Compiled(orbital_core_base::row_set::RowPredicate),
-    Walked(SExpression),
+    Walked(std::borrow::Cow<'a, SExpression>),
 }
 
 /// Only an ordering on `id` is taken as safe to compile here: the entity's required fields are not known at this seam.
-fn row_check(value: &Value, role: crate::row_query::PredicateRole, ctx: &BindingContext) -> Result<RowCheck, String> {
+fn row_check<'a>(
+    value: &'a Value,
+    declared: Option<&'a Policy>,
+    role: crate::row_query::PredicateRole,
+    ctx: &BindingContext,
+) -> Result<RowCheck<'a>, String> {
     if matches!(value, Value::Array(_) | Value::Bool(_)) {
         if let Ok(predicate) = crate::row_query::compile_predicate(value, ctx, role, &|field| field == "id") {
             return Ok(RowCheck::Compiled(predicate));
         }
     }
-    policy_expression(value).map(RowCheck::Walked)
+    match declared {
+        Some(policy) => policy.expression().map(|expression| RowCheck::Walked(std::borrow::Cow::Borrowed(expression))),
+        None => SExpression::try_from(value.clone()).map(|expression| RowCheck::Walked(std::borrow::Cow::Owned(expression))).map_err(|err| err.to_string()),
+    }
 }
 
 /// Retain only the rows BOTH the declared `@read` policy and the call-site
@@ -538,7 +556,7 @@ fn row_check(value: &Value, role: crate::row_query::PredicateRole, ctx: &Binding
 /// cannot be evaluated must never widen the result set.
 pub fn apply_read_access(
     rows: &mut Vec<Value>,
-    policy: Option<&Value>,
+    policy: Option<&Policy>,
     filter: Option<&Value>,
     ctx: &BindingContext,
     entity_type: &str,
@@ -548,8 +566,12 @@ pub fn apply_read_access(
     }
     let evaluator = Evaluator::new();
     let before = rows.len();
-    let roles = [(policy, crate::row_query::PredicateRole::Policy), (filter, crate::row_query::PredicateRole::Filter)];
-    let checks: Result<Vec<RowCheck>, _> = roles.into_iter().filter_map(|(value, role)| value.map(|value| row_check(value, role, ctx))).collect();
+    let roles = [
+        (policy.map(|policy| (policy.value(), Some(policy))), crate::row_query::PredicateRole::Policy),
+        (filter.map(|filter| (filter, None)), crate::row_query::PredicateRole::Filter),
+    ];
+    let checks: Result<Vec<RowCheck>, _> =
+        roles.into_iter().filter_map(|(declared, role)| declared.map(|(value, policy)| row_check(value, policy, role, ctx))).collect();
     let checks = match checks {
         Ok(checks) => checks,
         Err(err) => {
@@ -606,7 +628,7 @@ pub fn apply_read_access(
 #[allow(clippy::too_many_arguments)]
 pub fn scope_fetched_rows(
     rows: &mut Vec<Value>,
-    policy: Option<&Value>,
+    policy: Option<&Policy>,
     filter: Option<&Value>,
     limit: Option<usize>,
     offset: Option<usize>,
@@ -655,19 +677,20 @@ impl std::fmt::Display for AccessDenied {
 pub fn check_mutation_access(
     operation: PersistOperation,
     row: &Value,
-    policy: Option<&Value>,
+    policy: Option<&Policy>,
     ctx: &BindingContext,
     entity_type: &str,
 ) -> Result<(), AccessDenied> {
     let Some(policy) = policy else {
         return Ok(());
     };
-    let predicate = policy_expression(policy)
+    let predicate = policy
+        .expression()
         .map_err(|err| AccessDenied(format!("{entity_type}: the access policy has no expression form: {err}")))?;
     let mut row_ctx = ctx.clone();
     row_ctx.set_entity(row.clone());
     let evaluator = Evaluator::new();
-    match evaluator.evaluate(&predicate, &row_ctx).and_then(|v| Ok(v.boolean()?)) {
+    match evaluator.evaluate(predicate, &row_ctx).and_then(|v| Ok(v.boolean()?)) {
         Ok(true) => Ok(()),
         Ok(false) => Err(AccessDenied(format!(
             "@{operation:?} denied: the declared access policy for `{entity_type}` rejected this row"
@@ -1198,13 +1221,13 @@ pub enum ReadScope {
     /// No `@read` applies to this read.
     Unscoped,
     /// The `@read` policy every row must satisfy.
-    Scoped(Value),
+    Scoped(Policy),
     /// The read is refused with this message.
     Refused(String),
 }
 
 impl ReadScope {
-    pub fn policy(&self) -> Option<&Value> {
+    pub fn policy(&self) -> Option<&Policy> {
         match self {
             Self::Scoped(policy) => Some(policy),
             _ => None,
@@ -1428,14 +1451,14 @@ pub fn identity_fields_expecting<'a>(
 /// The directives of `policies` an `operation` evaluates: `@read` for a read, `@create` for a create, `@update` for an
 /// update, both for an upsert, `@delete` for a delete.
 pub fn directives_of(policies: &EntityAccessPolicies, operation: PersistOperation) -> Vec<&Value> {
-    let named: [Option<&Value>; 2] = match operation {
+    let named: [Option<&Policy>; 2] = match operation {
         PersistOperation::Read => [policies.read.as_ref(), None],
         PersistOperation::Create => [policies.create.as_ref(), None],
         PersistOperation::Update => [policies.update.as_ref(), None],
         PersistOperation::Upsert => [policies.create.as_ref(), policies.update.as_ref()],
         PersistOperation::Delete => [policies.delete.as_ref(), None],
     };
-    named.into_iter().flatten().collect()
+    named.into_iter().flatten().map(Policy::value).collect()
 }
 
 /// `ctx` with `@held` bound for `directives` ([`resolve_held`]): the one door every site that evaluates or compiles an
@@ -1514,12 +1537,12 @@ mod tests {
     }
 
     /// `["=", "@entity.memberId", "@user.id"]` — the ownership-scoping shape.
-    fn owner_predicate() -> Value {
-        Value::array(vec![
+    fn owner_predicate() -> Policy {
+        Policy::new(Value::array(vec![
             Value::String(("=".to_string()).into()),
             Value::String(("@entity.memberId".to_string()).into()),
             Value::String(("@user.id".to_string()).into()),
-        ])
+        ]))
     }
 
     fn status_open_predicate() -> Value {
@@ -1581,18 +1604,18 @@ mod tests {
             let ctx = BindingContextBuilder::new().user(viewer(user)).build();
             for policy in &predicates {
                 let mut kept = rows.clone();
-                apply_read_access(&mut kept, Some(policy), None, &ctx, "RosterEntry");
+                apply_read_access(&mut kept, Some(&Policy::new(policy.clone())), None, &ctx, "RosterEntry");
                 assert_eq!(kept, walked(&rows, &[policy], &ctx), "policy {policy:?} as {user}");
                 for filter in &predicates {
                     let mut kept = rows.clone();
-                    apply_read_access(&mut kept, Some(policy), Some(filter), &ctx, "RosterEntry");
+                    apply_read_access(&mut kept, Some(&Policy::new(policy.clone())), Some(filter), &ctx, "RosterEntry");
                     assert_eq!(kept, walked(&rows, &[policy, filter], &ctx), "policy {policy:?} and filter {filter:?} as {user}");
                 }
             }
         }
-        let compiled = row_check(&predicates[0], crate::row_query::PredicateRole::Policy, &BindingContextBuilder::new().user(viewer("member-1")).build());
+        let compiled = row_check(&predicates[0], None, crate::row_query::PredicateRole::Policy, &BindingContextBuilder::new().user(viewer("member-1")).build());
         assert!(matches!(compiled, Ok(RowCheck::Compiled(_))), "the viewer's equality compiles");
-        let walked_only = row_check(&predicates[5], crate::row_query::PredicateRole::Policy, &BindingContextBuilder::new().build());
+        let walked_only = row_check(&predicates[5], None, crate::row_query::PredicateRole::Policy, &BindingContextBuilder::new().build());
         assert!(matches!(walked_only, Ok(RowCheck::Walked(_))), "control: an ordering on a field not known required is walked");
     }
 
@@ -1748,6 +1771,23 @@ mod tests {
     }
 
     #[test]
+    fn a_policy_is_judged_the_same_on_any_thread_and_never_by_a_per_thread_memo() {
+        let policy = owner_predicate();
+        let ctx = BindingContextBuilder::new().user(viewer("member-1")).build();
+        let owned = row("r1", "member-1");
+        assert!(check_mutation_access(PersistOperation::Update, &owned, Some(&policy), &ctx, "Ticket").is_ok());
+        let moved = policy.clone();
+        let elsewhere = std::thread::spawn(move || {
+            let ctx = BindingContextBuilder::new().user(viewer("member-2")).build();
+            check_mutation_access(PersistOperation::Update, &row("r1", "member-1"), Some(&moved), &ctx, "Ticket").is_err()
+        })
+        .join()
+        .unwrap();
+        assert!(elsewhere, "the expression travels with the policy, so another thread denies the other viewer");
+        assert!(check_mutation_access(PersistOperation::Update, &owned, Some(&policy), &ctx, "Ticket").is_ok(), "control: the owner still passes here");
+    }
+
+    #[test]
     fn no_policy_allows_the_mutation() {
         let ctx = BindingContextBuilder::new()
             .user(viewer("member-1"))
@@ -1837,7 +1877,7 @@ mod tests {
         assert_eq!(read_gate(Some(&runtime), "Note", ReadSite::VIEWER), ReadScope::Unscoped);
     }
 
-    fn program_arm_policy() -> Value {
+    fn program_arm_policy() -> Policy {
         let arm = Value::array(vec![
             Value::String("=".to_string().into()),
             Value::String("@user.program".to_string().into()),
@@ -1848,7 +1888,7 @@ mod tests {
             Value::String("@user.id".to_string().into()),
             Value::String("member-1".to_string().into()),
         ]);
-        Value::array(vec![Value::String("or".to_string().into()), arm, viewer_arm])
+        Policy::new(Value::array(vec![Value::String("or".to_string().into()), arm, viewer_arm]))
     }
 
     #[test]

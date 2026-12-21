@@ -7,7 +7,7 @@ use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::row_set::{RowPredicate, RowQuery};
 use orbital_core_base::value::Value;
 use orbital_core_eval::evaluator::{BindingContext, BindingContextBuilder};
-use orbital_core_runtime::entity_access::{apply_read_access, check_mutation_access, resolve_held};
+use orbital_core_runtime::entity_access::{apply_read_access, check_mutation_access, resolve_held, Policy};
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache, QueryAnswer};
 use orbital_core_runtime::row_query::{compile_predicate, PredicateRole, RowPage};
 use serde_json::json;
@@ -71,14 +71,14 @@ fn ids(rows: &[Value]) -> Vec<String> {
 fn read_as(source: &dyn EntitySource, ctx: &BindingContext, policy: &Value) -> Vec<String> {
     let bound = resolve_held(policy, &identity_fields(), source, ctx);
     let mut rows = messages();
-    apply_read_access(&mut rows, Some(policy), None, &bound, "ChatMessage");
+    apply_read_access(&mut rows, Some(&Policy::new(policy.clone())), None, &bound, "ChatMessage");
     ids(&rows)
 }
 
 fn create_as(source: &dyn EntitySource, ctx: &BindingContext, row: &Value) -> Result<(), String> {
     let policy = member_create();
     let bound = resolve_held(&policy, &identity_fields(), source, ctx);
-    check_mutation_access(PersistOperation::Create, row, Some(&policy), &bound, "ChatMessage").map_err(|denied| denied.into_message())
+    check_mutation_access(PersistOperation::Create, row, Some(&Policy::new(policy.clone())), &bound, "ChatMessage").map_err(|denied| denied.into_message())
 }
 
 struct Failing;
@@ -150,7 +150,7 @@ fn a_failed_membership_read_denies_the_read_and_the_write() {
     let policy = member_read();
     let bound = resolve_held(&policy, &identity_fields(), &Failing, &viewer("ann"));
     let mut rows = messages();
-    apply_read_access(&mut rows, Some(&policy), None, &bound, "ChatMessage");
+    apply_read_access(&mut rows, Some(&Policy::new(policy.clone())), None, &bound, "ChatMessage");
     assert!(rows.is_empty());
     assert_eq!(compile_predicate(&policy, &bound, PredicateRole::Policy, &|_| true).unwrap(), RowPredicate::Const { value: false });
     assert!(create_as(&Failing, &viewer("ann"), &message("n", "c1", "ann")).is_err());
@@ -162,7 +162,7 @@ fn an_entity_with_no_identity_relation_field_leaves_the_policy_refusing() {
     let policy = v(json!(["array/includes", "@held.Unrelated.channel", ["object/get", "@entity", "channel"]]));
     let bound = resolve_held(&policy, &identity_fields(), &*cache, &viewer("ann"));
     let mut rows = messages();
-    apply_read_access(&mut rows, Some(&policy), None, &bound, "ChatMessage");
+    apply_read_access(&mut rows, Some(&Policy::new(policy.clone())), None, &bound, "ChatMessage");
     assert!(rows.is_empty());
 }
 
@@ -188,6 +188,6 @@ fn control_a_policy_without_held_is_unchanged_and_never_asks_the_store() {
     let bound = resolve_held(&policy, &identity_fields(), &Failing, &viewer("ann"));
     assert!(bound.resolve("held").is_none());
     let mut rows = messages();
-    apply_read_access(&mut rows, Some(&policy), None, &bound, "ChatMessage");
+    apply_read_access(&mut rows, Some(&Policy::new(policy.clone())), None, &bound, "ChatMessage");
     assert_eq!(ids(&rows), vec!["a"]);
 }

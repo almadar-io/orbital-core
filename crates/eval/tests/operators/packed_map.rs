@@ -5,7 +5,9 @@ use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::sexpr::SExpression;
 use orbital_core_base::value::Value;
 use orbital_core_eval::evaluator::context::BindingContextBuilder;
-use orbital_core_eval::evaluator::literal_list::{declare_callback_kinds, ListKind};
+use orbital_core_eval::evaluator::context::BindingContext;
+use orbital_core_eval::evaluator::literal_list::{ListKind, ProgramMemo};
+use std::sync::Arc;
 use orbital_core_eval::evaluator::Evaluator;
 use serde_json::{json, Value as Json};
 
@@ -13,21 +15,28 @@ fn parse(callback: Json) -> SExpression {
     from_json_value(&json!(["array/map", ["array/range", 0, 4], callback])).unwrap()
 }
 
-fn run(expr: &SExpression) -> Value {
-    Evaluator::new().evaluate(expr, &BindingContextBuilder::new().build()).unwrap()
+fn ctx_of(memo: &Arc<ProgramMemo>) -> BindingContext {
+    let mut ctx = BindingContextBuilder::new().build();
+    ctx.set_program_memo(Arc::clone(memo));
+    ctx
 }
 
-fn declare(expr: &SExpression, kind: ListKind) {
+fn run(memo: &Arc<ProgramMemo>, expr: &SExpression) -> Value {
+    Evaluator::new().evaluate(expr, &ctx_of(memo)).unwrap()
+}
+
+fn declare(memo: &ProgramMemo, expr: &SExpression, kind: ListKind) {
     let SExpression::Array(items) = expr else { panic!("a call") };
     let SExpression::Array(callback) = &items[2] else { panic!("a fn list") };
-    declare_callback_kinds([(callback.clone(), kind)]);
+    memo.declare_callback_kinds([(callback.clone(), kind)]);
 }
 
 #[test]
 fn a_number_callback_builds_packed_floats() {
     let expr = parse(json!(["fn", "x", ["*", "@x", 2.5]]));
-    declare(&expr, ListKind::Number);
-    let got = run(&expr);
+    let memo = ProgramMemo::new();
+    declare(&memo, &expr, ListKind::Number);
+    let got = run(&memo, &expr);
     assert!(got.as_list().unwrap().as_f64().is_some());
     assert_eq!(serde_json::to_value(&got).unwrap(), json!([0.0, 2.5, 5.0, 7.5]));
 }
@@ -35,8 +44,9 @@ fn a_number_callback_builds_packed_floats() {
 #[test]
 fn an_int_callback_builds_packed_ints() {
     let expr = parse(json!(["fn", "x", ["+", "@x", 1]]));
-    declare(&expr, ListKind::Int);
-    let got = run(&expr);
+    let memo = ProgramMemo::new();
+    declare(&memo, &expr, ListKind::Int);
+    let got = run(&memo, &expr);
     assert!(got.as_list().unwrap().as_i64().is_some());
     assert_eq!(serde_json::to_value(&got).unwrap(), json!([1, 2, 3, 4]));
 }
@@ -44,8 +54,9 @@ fn an_int_callback_builds_packed_ints() {
 #[test]
 fn a_kind_the_values_break_stays_boxed() {
     let expr = parse(json!(["fn", "x", ["+", "@x", 1]]));
-    declare(&expr, ListKind::Number);
-    let got = run(&expr);
+    let memo = ProgramMemo::new();
+    declare(&memo, &expr, ListKind::Number);
+    let got = run(&memo, &expr);
     assert!(got.as_list().unwrap().as_boxed().is_some());
     assert_eq!(serde_json::to_value(&got).unwrap(), json!([1, 2, 3, 4]));
 }
@@ -53,7 +64,7 @@ fn a_kind_the_values_break_stays_boxed() {
 #[test]
 fn an_undeclared_callback_stays_boxed() {
     let expr = parse(json!(["fn", "x", ["*", "@x", 2.5]]));
-    let got = run(&expr);
+    let got = run(&ProgramMemo::new(), &expr);
     assert!(got.as_list().unwrap().as_boxed().is_some());
 }
 
@@ -65,14 +76,14 @@ fn first_fn(expr: &SExpression) -> Option<orbital_core_base::value::Shared<Vec<S
     items.iter().find_map(first_fn)
 }
 
-fn declared(source: Json, kind: ListKind) -> SExpression {
+fn declared(memo: &ProgramMemo, source: Json, kind: ListKind) -> SExpression {
     let expr: SExpression = from_json_value(&source).unwrap();
-    declare_callback_kinds([(first_fn(&expr).expect("a fn list"), kind)]);
+    memo.declare_callback_kinds([(first_fn(&expr).expect("a fn list"), kind)]);
     expr
 }
 
-fn allocations(expr: &SExpression) -> usize {
-    let ctx = BindingContextBuilder::new().build();
+fn allocations(memo: &Arc<ProgramMemo>, expr: &SExpression) -> usize {
+    let ctx = ctx_of(memo);
     let evaluator = Evaluator::new();
     evaluator.evaluate(expr, &ctx).unwrap();
     alloc_meter::set_metering(true);
@@ -83,8 +94,9 @@ fn allocations(expr: &SExpression) -> usize {
 
 #[test]
 fn a_result_of_another_kind_midway_answers_the_boxed_list_in_order() {
-    let expr = declared(json!(["array/map", ["array/range", 0, 4], ["fn", "x", ["if", [">", "@x", 1], ["*", "@x", 1.5], "@x"]]]), ListKind::Int);
-    let got = run(&expr);
+    let memo = ProgramMemo::new();
+    let expr = declared(&memo, json!(["array/map", ["array/range", 0, 4], ["fn", "x", ["if", [">", "@x", 1], ["*", "@x", 1.5], "@x"]]]), ListKind::Int);
+    let got = run(&memo, &expr);
     assert!(got.as_list().unwrap().as_boxed().is_some());
     assert_eq!(serde_json::to_value(&got).unwrap(), json!([0, 1, 3.0, 4.5]));
 }
@@ -92,19 +104,22 @@ fn a_result_of_another_kind_midway_answers_the_boxed_list_in_order() {
 #[test]
 fn a_declared_map_over_a_packed_range_reuses_the_ranges_buffer() {
     let source = |n| json!(["array/map", ["array/range", 0, n], ["fn", "x", ["*", "@x", 2.5]]]);
-    let declared_map = declared(source(64), ListKind::Number);
+    let memo = ProgramMemo::new();
+    let declared_map = declared(&memo, source(64), ListKind::Number);
     let undeclared_map: SExpression = from_json_value(&source(64)).unwrap();
-    let (reused, copied) = (allocations(&declared_map), allocations(&undeclared_map));
+    let (reused, copied) = (allocations(&memo, &declared_map), allocations(&memo, &undeclared_map));
     assert!(reused < copied, "declared {reused} vs undeclared {copied}");
 }
 
 #[test]
 fn a_list_another_binding_holds_is_never_rewritten_in_place() {
+    let memo = ProgramMemo::new();
     let expr = declared(
+        &memo,
         json!(["let", [["xs", ["array/range", 0, 4]]], ["array/concat", ["array/map", "@xs", ["fn", "x", ["*", "@x", 2.5]]], "@xs"]]),
         ListKind::Number,
     );
-    assert_eq!(serde_json::to_value(run(&expr)).unwrap(), json!([0.0, 2.5, 5.0, 7.5, 0, 1, 2, 3]));
+    assert_eq!(serde_json::to_value(run(&memo, &expr)).unwrap(), json!([0.0, 2.5, 5.0, 7.5, 0, 1, 2, 3]));
 }
 
 struct Recorder(std::sync::Mutex<Vec<Box<dyn FnOnce() + Send>>>);
@@ -123,7 +138,7 @@ impl orbital_core_eval::evaluator::islands::TraitCompiler for Recorder {
 
 #[test]
 fn a_pending_callback_answers_boxed_at_once_and_is_typed_in_the_background_once() {
-    use orbital_core_eval::evaluator::literal_list::{mark_pending_callbacks, PendingTraitTypes};
+    use orbital_core_eval::evaluator::literal_list::PendingTraitTypes;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     let recorder = Arc::new(Recorder(std::sync::Mutex::new(Vec::new())));
@@ -133,12 +148,13 @@ fn a_pending_callback_answers_boxed_at_once_and_is_typed_in_the_background_once(
     let SExpression::Array(callback) = &items[2] else { panic!("a fn list") };
     let runs = Arc::new(AtomicUsize::new(0));
     let (counter, typed) = (runs.clone(), callback.clone());
-    mark_pending_callbacks([callback.clone()], PendingTraitTypes::new(move || {
+    let memo = ProgramMemo::new();
+    memo.mark_pending_callbacks([callback.clone()], PendingTraitTypes::new(move || {
         counter.fetch_add(1, Ordering::SeqCst);
         vec![(typed, ListKind::Number)]
     }));
     for _ in 0..3 {
-        let got = run(&expr);
+        let got = run(&memo, &expr);
         assert!(got.as_list().unwrap().as_boxed().is_some());
         assert_eq!(serde_json::to_value(&got).unwrap(), json!([0.0, 2.5, 5.0, 7.5]));
     }
@@ -149,5 +165,5 @@ fn a_pending_callback_answers_boxed_at_once_and_is_typed_in_the_background_once(
         job();
     }
     assert_eq!(runs.load(Ordering::SeqCst), 1);
-    assert!(run(&expr).as_list().unwrap().as_f64().is_some(), "typed, the next map answers packed");
+    assert!(run(&memo, &expr).as_list().unwrap().as_f64().is_some(), "typed, the next map answers packed");
 }

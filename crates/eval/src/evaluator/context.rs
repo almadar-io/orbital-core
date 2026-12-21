@@ -238,6 +238,9 @@ pub struct BindingContext {
     /// A local the scope reads at most once (a reduce accumulator its body reads once): the read moves it out,
     /// so a write to it (`array/append @acc …`) is in place instead of a copy of the whole accumulator.
     linear: Option<Arc<LinearLocal>>,
+    /// What the program keeps per expression list (plans, declared callback kinds); `None` outside a kernel step, where
+    /// nothing is kept between evaluations.
+    program_memo: Arc<super::literal_list::ProgramMemo>,
 }
 
 /// The step-wide bindings of a [`BindingContext`] (read and written through it).
@@ -371,6 +374,7 @@ impl Default for BindingContext {
             }),
             locals: Arc::default(),
             linear: None,
+            program_memo: super::literal_list::ProgramMemo::new(),
         }
     }
 }
@@ -853,6 +857,7 @@ impl BindingContext {
             entity: self.entity.clone(),
             locals: Arc::clone(&self.locals),
             linear: self.linear.clone(),
+            program_memo: self.program_memo.clone(),
         }
     }
 
@@ -870,6 +875,20 @@ impl BindingContext {
     pub fn set_map_memo(&mut self, memo: super::map_memo::SharedMapMemo) -> &mut Self {
         self.map_memo = Some(memo);
         self
+    }
+
+    /// Evaluate under the program's per-list memo.
+    pub fn set_program_memo(&mut self, memo: Arc<super::literal_list::ProgramMemo>) -> &mut Self {
+        self.program_memo = memo;
+        self
+    }
+
+    pub(crate) fn program_memo(&self) -> &Arc<super::literal_list::ProgramMemo> {
+        &self.program_memo
+    }
+
+    pub(crate) fn plans(&self) -> &super::literal_list::ProgramMemo {
+        &self.program_memo
     }
 
     pub(crate) fn map_memo(&self) -> Option<&super::map_memo::SharedMapMemo> {

@@ -338,9 +338,9 @@ fn engine_pair_cascade_allocations() {
 #[test]
 fn read_access_allocation_count_is_pinned() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let policy =
-        from_json_value::<Value>(&json!(["=", ["object/get", "@entity", "owner"], "u1"]))
-            .unwrap();
+    let policy = orbital_core_runtime::entity_access::Policy::new(
+        from_json_value::<Value>(&json!(["=", ["object/get", "@entity", "owner"], "u1"])).unwrap(),
+    );
     let filter =
         from_json_value::<Value>(&json!(["=", ["object/get", "@entity", "status"], "open"]))
             .unwrap();

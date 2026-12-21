@@ -727,7 +727,7 @@ fn control_a_cloned_program_shares_its_inline_traits_and_a_write_copies_only_tha
     let mut copy = schema.clone();
     let body = |s: &OrbitalSchema| match &s.orbitals[0].traits[0] {
         TraitReference::Inline(td) => Arc::clone(td),
-        TraitReference::Reference { .. } => unreachable!("fixture trait is inline"),
+        TraitReference::Reference { .. } | TraitReference::Bound { .. } => unreachable!("fixture trait is inline"),
     };
     assert!(Arc::ptr_eq(&body(&schema), &body(&copy)), "a clone shares the trait body");
     if let TraitReference::Inline(td) = &mut copy.orbitals[0].traits[0] {

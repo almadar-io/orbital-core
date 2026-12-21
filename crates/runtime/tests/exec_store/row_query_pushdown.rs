@@ -329,7 +329,7 @@ fn the_project_membership_read_rule_compiles_and_agrees_with_the_interpreter() {
     for (user, want) in viewers {
         let ctx = ctx_of(&json!({ "user": user }));
         let mut interpreted: Vec<Value> = rows.iter().map(|r| (**r).clone()).collect();
-        apply_read_access(&mut interpreted, Some(&value), None, &ctx, "Row");
+        apply_read_access(&mut interpreted, Some(&orbital_core_runtime::entity_access::Policy::new(value.clone())), None, &ctx, "Row");
         let mut got = ids_of(&interpreted);
         got.sort();
         assert_eq!(got, want, "interpreter, {user}");
@@ -364,7 +364,7 @@ fn an_or_policy_over_a_field_some_rows_lack_admits_what_another_branch_admits() 
         for policy in &policies {
             let value = v(policy);
             let mut interpreted: Vec<Value> = rows.iter().map(|r| (**r).clone()).collect();
-            apply_read_access(&mut interpreted, Some(&value), None, &ctx, "Row");
+            apply_read_access(&mut interpreted, Some(&orbital_core_runtime::entity_access::Policy::new(value.clone())), None, &ctx, "Row");
             let mut want = vec!["lesson", "nokind"];
             if !anonymous {
                 want.push("mine");

@@ -1046,23 +1046,23 @@ fn replace_each_match(regex: &regex::Regex, text: &str, replacement: &str) -> St
 
 const COMPILED_REGEX_CACHE_SIZE: usize = 1000;
 
+static COMPILED_REGEXES: orbital_core_base::sync::LazyLock<
+    orbital_core_base::sync::Mutex<lru::LruCache<String, Option<regex::Regex>>>,
+> = orbital_core_base::sync::LazyLock::new(|| {
+    orbital_core_base::sync::Mutex::new(lru::LruCache::new(
+        std::num::NonZeroUsize::new(COMPILED_REGEX_CACHE_SIZE).expect("non-zero"),
+    ))
+});
+
 /// Compiles a pattern of the shared dialect; `None` when it is outside the dialect. Compilation is memoized
-/// per exact pattern text (failures included) in a per-thread LRU shared by every regex-taking operator.
+/// per exact pattern text (failures included) in one process-wide LRU shared by every regex-taking operator.
 pub fn compile_shared_regex(pattern: &str) -> Option<regex::Regex> {
-    orbital_core_base::kernel_local! {
-        static COMPILED: std::cell::RefCell<lru::LruCache<String, Option<regex::Regex>>> = std::cell::RefCell::new(
-            lru::LruCache::new(std::num::NonZeroUsize::new(COMPILED_REGEX_CACHE_SIZE).expect("non-zero")),
-        );
+    if let Some(hit) = COMPILED_REGEXES.lock().get(pattern) {
+        return hit.clone();
     }
-    COMPILED.with(|cache| {
-        if let Some(hit) = cache.borrow_mut().get(pattern) {
-            return hit.clone();
-        }
-        let compiled = translate_shared_regex(pattern)
-            .and_then(|translated| regex::Regex::new(&translated).ok());
-        cache.borrow_mut().put(pattern.to_string(), compiled.clone());
-        compiled
-    })
+    let compiled = translate_shared_regex(pattern).and_then(|translated| regex::Regex::new(&translated).ok());
+    COMPILED_REGEXES.lock().put(pattern.to_string(), compiled.clone());
+    compiled
 }
 
 #[cfg(test)]
@@ -1096,6 +1096,15 @@ mod tests {
             replace_pattern("a1b22", "[0-9]+", "#"),
             Value::string("a#b#")
         );
+    }
+
+    #[test]
+    fn compiled_regex_cache_is_shared_across_threads() {
+        let here = compile_shared_regex("q{2}z").expect("compiles");
+        let there = std::thread::spawn(|| compile_shared_regex("q{2}z").expect("compiles")).join().expect("joins");
+        assert_eq!(here.as_str(), there.as_str());
+        assert!(there.is_match("qqz"));
+        assert_eq!(std::thread::spawn(|| compile_shared_regex("(unclosed").map(|_| ())).join().expect("joins"), None);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use super::{record_refusal, ShareRefusal};
+use super::ShareRefusal;
 use super::override_fold::{canonicalize_unbound_trait_override, fold_call_site_knob, resolve_config_ref_emit_names};
 use crate::evaluator::{parse_iso, IsoShape};
 use orbital_core_base::collections::IndexMap;
@@ -721,14 +721,6 @@ pub fn override_outcome(
 /// entity, entity-typed knob retargets, payload `@typeWhen`, a
 /// source entity or type arguments the body carries and the binding does not replace), so it stays a copy.
 pub fn bind_deferred_use(
-    body: &TraitDefinition,
-    binding: TraitBinding,
-    entity_ids: &IndexMap<String, String>,
-) -> Result<TraitBinding, ShareRefusal> {
-    bind_deferred_use_unrecorded(body, binding, entity_ids).inspect_err(|reason| record_refusal("bind_deferred_use", *reason))
-}
-
-fn bind_deferred_use_unrecorded(
     body: &TraitDefinition,
     mut binding: TraitBinding,
     entity_ids: &IndexMap<String, String>,

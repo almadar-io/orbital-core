@@ -590,10 +590,6 @@ fn text(value: &str) -> Option<NonEmptyText> {
 /// The binding that turns `body` into `linked` when the two differ only in name, id, entity, event keys and ids,
 /// config values and provenance; refused when they differ in shape (event count, or a knob the use dropped).
 pub fn bind_by_diff(body: &TraitDefinition, linked: &TraitDefinition) -> Result<TraitBinding, ShareRefusal> {
-    bind_by_diff_unrecorded(body, linked).inspect_err(|reason| record_refusal("bind_by_diff", *reason))
-}
-
-fn bind_by_diff_unrecorded(body: &TraitDefinition, linked: &TraitDefinition) -> Result<TraitBinding, ShareRefusal> {
     let unstamped = ShareRefusal::EventKeyUnstamped;
     let body_events = body.state_machine.events.as_deref().unwrap_or_default();
     let linked_events = linked.state_machine.events.as_deref().unwrap_or_default();
@@ -699,18 +695,6 @@ pub enum ShareRefusal {
     DiffMismatch,
 }
 
-static REFUSALS: std::sync::Mutex<BTreeMap<(&'static str, ShareRefusal), usize>> = std::sync::Mutex::new(BTreeMap::new());
-
-pub fn record_refusal(phase: &'static str, reason: ShareRefusal) {
-    let mut counts = REFUSALS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    *counts.entry((phase, reason)).or_default() += 1;
-}
-
-pub fn take_refusals() -> Vec<((&'static str, ShareRefusal), usize)> {
-    let mut counts = REFUSALS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    std::mem::take(&mut *counts).into_iter().collect()
-}
-
 /// What `share_uses` did to a program's trait uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShareCount {
@@ -753,11 +737,7 @@ pub fn share_uses(schema: &mut OrbitalSchema) -> Result<ShareCount, InstantiateE
                 Ok(binding) if serde_json::to_value(&*instantiate(&body, &binding)?).ok() == serde_json::to_value(&**td).ok() => {
                     Some(binding)
                 }
-                Ok(_) => {
-                    record_refusal("share_uses", ShareRefusal::DiffMismatch);
-                    None
-                }
-                Err(_) => None,
+                Ok(_) | Err(_) => None,
             };
             match bound {
                 Some(binding) => {

@@ -161,7 +161,7 @@ mod tests {
     use std::sync::Arc;
 
     fn create_user_management_trait() -> TraitDefinition {
-        TraitDefinition { dropped_listens: None,
+        TraitDefinition { use_view: Default::default(), dropped_listens: None,
             effect_row: None,
             type_params: None,
             type_args: None,
@@ -380,7 +380,7 @@ mod tests {
     }
 
     fn create_gated_trait() -> TraitDefinition {
-        TraitDefinition { dropped_listens: None,
+        TraitDefinition { use_view: Default::default(), dropped_listens: None,
             effect_row: None,
             type_params: None,
             type_args: None,

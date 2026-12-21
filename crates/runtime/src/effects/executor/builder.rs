@@ -14,6 +14,7 @@ impl EffectExecutor {
             substrate_handler: None,
             delegate: None,
             entity_policies: None,
+            operator_sites: None,
             trait_modes: None,
             host_streams: Arc::default(),
             asks_viewer: Arc::default(),
@@ -128,6 +129,15 @@ impl EffectExecutor {
     /// [`Self::with_entity_policies`] read through a view: the kernel's is the registered program's table.
     pub(crate) fn with_policy_view(mut self, table: crate::kernel::program_snapshot::TableView<EntityAccessTable>) -> Self {
         self.entity_policies = Some(table);
+        self
+    }
+
+    /// The operator sites the kernel's registered program carries.
+    pub(crate) fn with_operator_sites(
+        mut self,
+        sites: crate::kernel::program_snapshot::TableView<std::collections::BTreeMap<String, orbital_core_base::runs_on::RunsOn>>,
+    ) -> Self {
+        self.operator_sites = Some(sites);
         self
     }
 

@@ -86,17 +86,17 @@ impl Reads {
 }
 
 /// The `@entity` fields `source` reads against the live entity, walked as [`resolve_deferred`] walks it.
-fn entity_reads(source: &Value, flushed: &BindingContext, hops: u8) -> Reads {
+fn entity_reads(shared: &SharedRenders, source: &Value, flushed: &BindingContext, hops: u8) -> Reads {
     match source {
         Value::String(s) => {
-            if is_marker(source) {
-                return fields_named(source);
+            if is_marker(shared, source) {
+                return fields_named(shared, source);
             }
             if let Some(key) = s.strip_prefix("@config.") {
                 if !s.contains(' ') && hops < CONFIG_HOPS {
                     let forwarded = flushed.config.as_object().and_then(|o| o.get(key));
                     if let Some(next) = forwarded.filter(|next| *next != source) {
-                        return entity_reads(next, flushed, hops + 1);
+                        return entity_reads(shared, next, flushed, hops + 1);
                     }
                 }
             }
@@ -110,50 +110,36 @@ fn entity_reads(source: &Value, flushed: &BindingContext, hops: u8) -> Reads {
             match operator {
                 Some("fn") => Reads::none(),
                 Some(op) if get_operator(op).is_some() => {
-                    if is_marker(source) {
-                        fields_named(source)
+                    if is_marker(shared, source) {
+                        fields_named(shared, source)
                     } else {
                         Reads::none()
                     }
                 }
-                _ => items.as_boxed().unwrap_or(&[]).iter().fold(Reads::none(), |acc, item| acc.union(entity_reads(item, flushed, hops))),
+                _ => items.as_boxed().unwrap_or(&[]).iter().fold(Reads::none(), |acc, item| acc.union(entity_reads(shared, item, flushed, hops))),
             }
         }
-        Value::Object(map) => map.values().fold(Reads::none(), |acc, v| acc.union(entity_reads(v, flushed, hops))),
+        Value::Object(map) => map.values().fold(Reads::none(), |acc, v| acc.union(entity_reads(shared, v, flushed, hops))),
         _ => Reads::none(),
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    static SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-orbital_core_base::kernel_local! {
-    /// A render source's marker verdict and the entity fields it names, per array allocation: the source does not change
-    /// while it is held, and a repaint asks of every node in it.
-    static SOURCE_FACTS: std::cell::RefCell<orbital_core_base::value::ByAllocation<ArrayData, (Option<bool>, Option<Reads>)>> =
-        std::cell::RefCell::new(Default::default());
-}
-
 /// Every `@entity.<field>` a value names; a bare `@entity` names them all.
-fn fields_named(value: &Value) -> Reads {
-    let Value::Array(items) = value else { return fields_named_scanned(value) };
-    if let Some(found) = SOURCE_FACTS.with(|facts| facts.borrow().get(items).and_then(|(_, reads)| reads.clone())) {
+fn fields_named(shared: &SharedRenders, value: &Value) -> Reads {
+    let Value::Array(items) = value else { return fields_named_scanned(shared, value) };
+    if let Some(found) = shared.source_facts.read().get(items).and_then(|(_, reads)| reads.clone()) {
         return found;
     }
-    let reads = fields_named_scanned(value);
-    SOURCE_FACTS.with(|facts| {
-        let mut facts = facts.borrow_mut();
-        let marker = facts.get(items).and_then(|(marker, _)| *marker);
-        facts.insert(items, (marker, Some(reads.clone())));
-    });
+    let reads = fields_named_scanned(shared, value);
+    let mut facts = shared.source_facts.write();
+    let marker = facts.get(items).and_then(|(marker, _)| *marker);
+    facts.insert(items, (marker, Some(reads.clone())));
     reads
 }
 
-fn fields_named_scanned(value: &Value) -> Reads {
+fn fields_named_scanned(shared: &SharedRenders, value: &Value) -> Reads {
     #[cfg(test)]
-    SCANS.with(|scans| scans.set(scans.get() + 1));
+    shared.scans.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     match value {
         Value::String(s) => {
             let mut fields = BTreeSet::new();
@@ -174,8 +160,8 @@ fn fields_named_scanned(value: &Value) -> Reads {
             }
             Reads::Fields(fields)
         }
-        Value::Array(items) => items.as_boxed().unwrap_or(&[]).iter().fold(Reads::none(), |acc, v| acc.union(fields_named(v))),
-        Value::Object(map) => map.values().fold(Reads::none(), |acc, v| acc.union(fields_named(v))),
+        Value::Array(items) => items.as_boxed().unwrap_or(&[]).iter().fold(Reads::none(), |acc, v| acc.union(fields_named(shared, v))),
+        Value::Object(map) => map.values().fold(Reads::none(), |acc, v| acc.union(fields_named(shared, v))),
         _ => Reads::none(),
     }
 }
@@ -222,6 +208,11 @@ type WeakMemo = std::sync::Weak<orbital_core_base::sync::Mutex<MapMemo>>;
 pub(crate) struct SharedRenders {
     last: orbital_core_base::sync::RwLock<BTreeMap<String, BTreeMap<String, (Value, Value)>>>,
     memos: orbital_core_base::sync::RwLock<BTreeMap<String, BTreeMap<String, WeakMemo>>>,
+    /// A render source's marker verdict and the entity fields it names, per array allocation: the source does not change
+    /// while it is held, and a repaint asks of every node in it.
+    source_facts: orbital_core_base::sync::RwLock<orbital_core_base::value::ByAllocation<ArrayData, (Option<bool>, Option<Reads>)>>,
+    #[cfg(test)]
+    scans: std::sync::atomic::AtomicUsize,
 }
 
 impl SharedRenders {
@@ -405,7 +396,7 @@ impl ProcessRenders {
             }
             let reads = match &previous {
                 Some(p) if same_allocation(&source, &p.source) && (Arc::ptr_eq(&flushed.config, &p.flushed.config) || flushed.config == p.flushed.config) => p.reads.clone(),
-                _ => entity_reads(&source, &flushed, 0),
+                _ => entity_reads(shared, &source, &flushed, 0),
             };
             let (row_sets, guest_view) = kept.unwrap_or_else(|| (row_sets_in(&resolved), holds_guest_view(&resolved)));
             slots.push(RenderedSlot {
@@ -609,6 +600,7 @@ impl ProcessRenders {
     /// call with nothing new returns nothing.
     pub(crate) fn stale(
         &mut self,
+        shared: &SharedRenders,
         mine: impl Fn(&str) -> Option<String>,
         reads_live: impl Fn(&str) -> bool,
         entity_now: impl Fn(&str, &str) -> Option<Value>,
@@ -634,7 +626,7 @@ impl ProcessRenders {
                 let user_changed = user_now.filter(|u| *slot.flushed.user != **u);
                 if let Some(user) = user_changed {
                     slot.flushed = Arc::new(rebind_user(trait_name, &slot.flushed, user));
-                    slot.reads = entity_reads(&slot.source, &slot.flushed, 0);
+                    slot.reads = entity_reads(shared, &slot.source, &slot.flushed, 0);
                 }
                 let locale_changed = locale_moved(&slot.flushed, locale_now);
                 if let Some(locale) = locale_now.filter(|_| locale_changed) {
@@ -654,7 +646,7 @@ impl ProcessRenders {
                         .or_default();
                     memo.lock().begin();
                     live.set_map_memo(memo.clone());
-                    match resolve_deferred(&slot.source, &slot.flushed, &live, 0) {
+                    match resolve_deferred(shared, &slot.source, &slot.flushed, &live, 0) {
                         Ok(resolved) => resolved,
                         Err(fault) => {
                             if let Some(now) = entity_changed {
@@ -725,23 +717,27 @@ fn holds_binding(value: &Value, names: &[&str]) -> bool {
 }
 
 /// A leaf the host re-evaluates against the live entity: it reads `@entity` and no payload.
-fn is_marker(value: &Value) -> bool {
-    let Value::Array(items) = value else { return is_marker_scanned(value) };
-    if let Some(found) = SOURCE_FACTS.with(|facts| facts.borrow().get(items).and_then(|(marker, _)| *marker)) {
+fn is_marker(shared: &SharedRenders, value: &Value) -> bool {
+    #[cfg(test)]
+    let counted = || shared.scans.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let Value::Array(items) = value else {
+        #[cfg(test)]
+        counted();
+        return is_marker_scanned(value);
+    };
+    if let Some(found) = shared.source_facts.read().get(items).and_then(|(marker, _)| *marker) {
         return found;
     }
+    #[cfg(test)]
+    counted();
     let marker = is_marker_scanned(value);
-    SOURCE_FACTS.with(|facts| {
-        let mut facts = facts.borrow_mut();
-        let reads = facts.get(items).and_then(|(_, reads)| reads.clone());
-        facts.insert(items, (Some(marker), reads));
-    });
+    let mut facts = shared.source_facts.write();
+    let reads = facts.get(items).and_then(|(_, reads)| reads.clone());
+    facts.insert(items, (Some(marker), reads));
     marker
 }
 
 fn is_marker_scanned(value: &Value) -> bool {
-    #[cfg(test)]
-    SCANS.with(|scans| scans.set(scans.get() + 1));
     holds_binding(value, &["@entity"]) && !holds_binding(value, &["@payload", "@callsitePayload"])
 }
 
@@ -749,6 +745,7 @@ fn is_marker_scanned(value: &Value) -> bool {
 /// `flushed`; the same leaf split `deferEntityBindings` makes. With `live == flushed` the
 /// result is `flushed.resolve_value(source)`.
 pub(crate) fn resolve_deferred(
+    shared: &SharedRenders,
     source: &Value,
     flushed: &BindingContext,
     live: &BindingContext,
@@ -756,14 +753,14 @@ pub(crate) fn resolve_deferred(
 ) -> Result<Value, EvalError> {
     Ok(match source {
         Value::String(s) => {
-            if is_marker(source) {
+            if is_marker(shared, source) {
                 return Ok(live.resolve_value_checked(source)?.into_owned());
             }
             if let Some(key) = s.strip_prefix("@config.") {
                 if !s.contains(' ') && hops < CONFIG_HOPS {
                     let forwarded = flushed.config.as_object().and_then(|o| o.get(key));
                     if let Some(next) = forwarded.filter(|next| *next != source) {
-                        return resolve_deferred(next, flushed, live, hops + 1);
+                        return resolve_deferred(shared, next, flushed, live, hops + 1);
                     }
                 }
             }
@@ -778,7 +775,7 @@ pub(crate) fn resolve_deferred(
             match operator {
                 Some("fn") => flushed.resolve_value_checked(source)?.into_owned(),
                 Some(op) if get_operator(op).is_some() => {
-                    let ctx = if is_marker(source) { live } else { flushed };
+                    let ctx = if is_marker(shared, source) { live } else { flushed };
                     ctx.resolve_value_checked(source)?.into_owned()
                 }
                 _ => Value::array(
@@ -788,7 +785,7 @@ pub(crate) fn resolve_deferred(
                             if flushed.is_unset_config_binding(item) {
                                 Ok(Value::Null)
                             } else {
-                                resolve_deferred(item, flushed, live, hops)
+                                resolve_deferred(shared, item, flushed, live, hops)
                             }
                         })
                         .collect::<Result<Vec<Value>, _>>()?,
@@ -798,7 +795,7 @@ pub(crate) fn resolve_deferred(
         Value::Object(map) => Value::Object(
             map.iter()
                 .filter(|(_, v)| !flushed.is_unset_config_binding(v))
-                .map(|(k, v)| Ok((k.clone(), resolve_deferred(v, flushed, live, hops)?)))
+                .map(|(k, v)| Ok((k.clone(), resolve_deferred(shared, v, flushed, live, hops)?)))
                 .collect::<Result<_, EvalError>>()?,
         ),
         other => other.clone(),
@@ -823,18 +820,34 @@ mod tests {
     fn a_render_sources_marker_and_reads_are_scanned_once_per_allocation() {
         let source = from_json_value(&json!(["str/concat", "@entity.title", " · ", ["math/add", "@entity.count", 1]])).unwrap();
         let payloaded = from_json_value(&json!(["str/concat", "@entity.title", "@payload.note"])).unwrap();
-        let scans = || SCANS.with(|scans| scans.get());
-        let (marker, reads) = (is_marker(&source), fields_named(&source));
+        let shared = SharedRenders::default();
+        let scans = || shared.scans.load(std::sync::atomic::Ordering::Relaxed);
+        let (marker, reads) = (is_marker(&shared, &source), fields_named(&shared, &source));
         let after_first = scans();
-        assert_eq!((is_marker(&source), fields_named(&source)), (marker.clone(), reads.clone()));
+        assert_eq!((is_marker(&shared, &source), fields_named(&shared, &source)), (marker.clone(), reads.clone()));
         assert_eq!(scans(), after_first, "the same source was scanned again");
         assert!(marker);
         assert_eq!(reads, Reads::Fields(["count".to_string(), "title".to_string()].into_iter().collect()));
-        assert_eq!(is_marker(&payloaded), is_marker_scanned(&payloaded), "control: a payload-reading leaf is no marker");
-        assert!(!is_marker(&payloaded));
+        assert_eq!(is_marker(&shared, &payloaded), is_marker_scanned(&payloaded), "control: a payload-reading leaf is no marker");
+        assert!(!is_marker(&shared, &payloaded));
         let mut changed = source.clone();
         changed.as_boxed_list_mut().unwrap()[1] = Value::string("@entity.other".to_string());
-        assert_eq!(fields_named(&changed), Reads::Fields(["count".to_string(), "other".to_string()].into_iter().collect()), "control: a changed copy answers for itself");
+        assert_eq!(fields_named(&shared, &changed), Reads::Fields(["count".to_string(), "other".to_string()].into_iter().collect()), "control: a changed copy answers for itself");
+    }
+
+    #[test]
+    fn a_sources_facts_are_shared_across_threads_and_not_across_holders() {
+        let source = from_json_value(&json!(["str/concat", "@entity.title"])).unwrap();
+        let shared = SharedRenders::default();
+        std::thread::scope(|scope| {
+            scope.spawn(|| is_marker(&shared, &source)).join().unwrap();
+        });
+        let after_thread = shared.scans.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(is_marker(&shared, &source));
+        assert_eq!(shared.scans.load(std::sync::atomic::Ordering::Relaxed), after_thread, "another thread's scan was not seen");
+        let other = SharedRenders::default();
+        assert!(is_marker(&other, &source));
+        assert_eq!(other.scans.load(std::sync::atomic::Ordering::Relaxed), 1, "control: another holder scans for itself");
     }
 
     fn program() -> Process {
@@ -882,7 +895,7 @@ mod tests {
             rebind_user: impl Fn(&str, &BindingContext, &Value) -> BindingContext,
             rebind_locale: impl Fn(&BindingContext, &Value) -> BindingContext,
         ) -> Vec<Stale> {
-            self.part.stale(mine, reads_live, entity_now, user_now, locale_now, rebind_user, rebind_locale)
+            self.part.stale(&self.shared, mine, reads_live, entity_now, user_now, locale_now, rebind_user, rebind_locale)
         }
     }
 
@@ -922,7 +935,7 @@ mod tests {
             "e": 5
         }));
         assert_eq!(
-            resolve_deferred(&source, &c, &c, 0).unwrap(),
+            resolve_deferred(&SharedRenders::default(), &source, &c, &c, 0).unwrap(),
             c.resolve_value(&source).into_owned()
         );
     }
@@ -936,7 +949,7 @@ mod tests {
         );
         let plain = c.resolve_value(&source).into_owned();
         assert_eq!(plain, val(json!({ "title": "T", "rows": [null, 1] })));
-        assert_eq!(resolve_deferred(&source, &c, &c, 0).unwrap(), plain);
+        assert_eq!(resolve_deferred(&SharedRenders::default(), &source, &c, &c, 0).unwrap(), plain);
     }
 
     #[test]
@@ -945,7 +958,7 @@ mod tests {
         c.set_config(val(json!({ "asset": { "src": "a.png" } })));
         let source = val(json!({ "asset": "@config.asset" }));
         assert_eq!(
-            resolve_deferred(&source, &c, &c, 0).unwrap(),
+            resolve_deferred(&SharedRenders::default(), &source, &c, &c, 0).unwrap(),
             val(json!({ "asset": { "src": "a.png" } }))
         );
     }
@@ -958,7 +971,7 @@ mod tests {
             json!({ "pure": "@entity.n", "embedded": "n=@entity.n", "call": ["+", "@entity.n", 10] }),
         );
         assert_eq!(
-            resolve_deferred(&source, &flushed, &live, 0).unwrap(),
+            resolve_deferred(&SharedRenders::default(), &source, &flushed, &live, 0).unwrap(),
             val(json!({ "pure": 2, "embedded": "n=2", "call": 12 }))
         );
     }
@@ -970,7 +983,7 @@ mod tests {
         let source = val(
             json!({ "mixed": "n=@entity.n @payload.tag", "call": ["str/concat", "@entity.n", "@payload.tag"] }),
         );
-        let resolved = resolve_deferred(&source, &flushed, &live, 0).unwrap();
+        let resolved = resolve_deferred(&SharedRenders::default(), &source, &flushed, &live, 0).unwrap();
         assert_eq!(
             resolved.as_object().unwrap().get("mixed"),
             Some(&val(json!("n=1 t")))
@@ -984,7 +997,7 @@ mod tests {
         let mut live = flushed.clone();
         live.set_entity(val(json!({ "n": 9 })));
         assert_eq!(
-            resolve_deferred(&val(json!("@config.body")), &flushed, &live, 0).unwrap(),
+            resolve_deferred(&SharedRenders::default(), &val(json!("@config.body")), &flushed, &live, 0).unwrap(),
             val(json!(9))
         );
     }
@@ -993,7 +1006,7 @@ mod tests {
     fn control_a_self_forwarding_config_knob_terminates() {
         let mut flushed = ctx(json!({}), json!({}));
         flushed.set_config(val(json!({ "loop": "@config.loop" })));
-        let out = resolve_deferred(&val(json!("@config.loop")), &flushed, &flushed.clone(), 0);
+        let out = resolve_deferred(&SharedRenders::default(), &val(json!("@config.loop")), &flushed, &flushed.clone(), 0);
         assert_eq!(out.unwrap(), val(json!("@config.loop")));
     }
 
@@ -1004,7 +1017,7 @@ mod tests {
         let source =
             val(json!(["fn", "row", { "type": "typography", "content": "@entity.n @row.name" }]));
         assert_eq!(
-            resolve_deferred(&source, &flushed, &live, 0).unwrap(),
+            resolve_deferred(&SharedRenders::default(), &source, &flushed, &live, 0).unwrap(),
             flushed.resolve_value(&source).into_owned()
         );
     }
@@ -1239,7 +1252,7 @@ mod tests {
     #[test]
     fn a_slot_reads_the_entity_fields_its_marker_leaves_name() {
         let flushed = ctx(json!({}), json!({}));
-        let reads = |source: serde_json::Value| entity_reads(&val(source), &flushed, 0);
+        let reads = |source: serde_json::Value| entity_reads(&SharedRenders::default(), &val(source), &flushed, 0);
         let fields = |names: &[&str]| Reads::Fields(names.iter().map(|n| n.to_string()).collect());
         assert_eq!(reads(json!({ "a": "@entity.n", "b": ["+", "@entity.m.x", 1] })), fields(&["m", "n"]));
         assert_eq!(reads(json!({ "a": "@entity" })), Reads::All, "the whole entity read is every field");
@@ -1252,7 +1265,7 @@ mod tests {
     fn a_config_knob_that_forwards_to_an_entity_leaf_reads_that_field() {
         let mut flushed = ctx(json!({}), json!({}));
         flushed.set_config(val(json!({ "label": "@entity.title" })));
-        assert_eq!(entity_reads(&val(json!({ "a": "@config.label" })), &flushed, 0), Reads::Fields(["title".to_string()].into_iter().collect()));
+        assert_eq!(entity_reads(&SharedRenders::default(), &val(json!({ "a": "@config.label" })), &flushed, 0), Reads::Fields(["title".to_string()].into_iter().collect()));
     }
 
     #[test]
@@ -1414,7 +1427,7 @@ mod tests {
     }
     #[test]
     fn an_unchanged_repaint_scans_nothing_and_a_changed_config_or_source_rescans() {
-        let scans = || SCANS.with(|scans| scans.get());
+        let scans = |store: &RenderStore| store.shared.scans.load(std::sync::atomic::Ordering::Relaxed);
         let source = val(json!("@entity.title"));
         let mut flushed = ctx(json!({ "title": "t" }), json!({}));
         flushed.set_config(val(json!({ "k": 1 })));
@@ -1423,16 +1436,16 @@ mod tests {
             store.record(&program(), "App", "e", vec![("main".into(), source.clone(), source.clone(), None)], flushed);
         };
         paint(&mut store, &source, &flushed);
-        let first = scans();
+        let first = scans(&store);
         assert!(first > 0);
         paint(&mut store, &source, &flushed);
-        assert_eq!(scans(), first, "an unchanged repaint scanned the source");
+        assert_eq!(scans(&store), first, "an unchanged repaint scanned the source");
         flushed.set_config(val(json!({ "k": 2 })));
         paint(&mut store, &source, &flushed);
-        assert!(scans() > first, "a changed config did not rescan");
-        let after_config = scans();
+        assert!(scans(&store) > first, "a changed config did not rescan");
+        let after_config = scans(&store);
         paint(&mut store, &val(json!("@entity.other")), &flushed);
-        assert!(scans() > after_config, "a changed source did not rescan");
+        assert!(scans(&store) > after_config, "a changed source did not rescan");
     }
 
     #[test]

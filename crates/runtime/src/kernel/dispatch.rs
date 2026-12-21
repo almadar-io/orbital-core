@@ -324,6 +324,7 @@ impl crate::kernel::Turn<'_> {
         ctx.set_sealed_outputs(self.sealed_outputs());
         ctx.set_kernel_mem(self.kernel_mem());
         ctx.set_kernel_introspect(self.kernel_introspect());
+        ctx.set_program_memo(Arc::clone(&self.program_memo));
         ctx
     }
 

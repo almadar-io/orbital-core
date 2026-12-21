@@ -779,7 +779,7 @@ operator_dispatch! {
 pub fn eval_expr(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
     if let SExpression::Array(arr) = expr {
         if !arr.is_empty() && super::islands::present() && !super::trace::is_active() {
-            let kept = super::literal_list::Kept::of(arr);
+            let kept = super::literal_list::Kept::of(ctx.plans(), arr);
             let tier = kept.tier();
             if tier == super::literal_list::Tier::Hot {
                 if let Some(value) = super::islands::answer(expr, &kept, ctx) {
@@ -881,7 +881,7 @@ fn eval_node(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
             if arr.is_empty() {
                 return Ok(Value::array(vec![]));
             }
-            return eval_list(expr, arr, super::literal_list::plan(arr), ctx);
+            return eval_list(expr, arr, super::literal_list::plan(ctx.plans(), arr), ctx);
         }
     }
 }

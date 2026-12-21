@@ -77,13 +77,6 @@ impl StrictOperator for ValidateObjectOp {
 /// (`validate/email`, `validate/url`, `validate/phone`, `validate/uuid`). The pattern is `@almadar/core`
 /// `SEMANTIC_STRING_PATTERNS`, carried by the table; a table that lacks it is an error, never a fallback.
 pub fn matches_semantic_pattern(operator: &str, value: &str) -> Result<bool, OrbitalError> {
-    orbital_core_base::kernel_local! {
-        static COMPILED: std::cell::RefCell<std::collections::HashMap<String, regex::Regex>> =
-            std::cell::RefCell::new(std::collections::HashMap::new());
-    }
-    if let Some(hit) = COMPILED.with(|cache| cache.borrow().get(operator).cloned()) {
-        return Ok(hit.is_match(value));
-    }
     let pattern = orbital_core_base::language::registry::lookup_operator(operator)
         .map_err(|e| OrbitalError::Eval(EvalError::InvalidArgument(format!("{}: {e}", e.code()))))?
         .and_then(|meta| meta.pattern.as_deref())
@@ -97,9 +90,7 @@ pub fn matches_semantic_pattern(operator: &str, value: &str) -> Result<bool, Orb
             "{operator}: the declared pattern is outside the shared regex dialect"
         )))
     })?;
-    let matched = regex.is_match(value);
-    COMPILED.with(|cache| cache.borrow_mut().insert(operator.to_string(), regex));
-    Ok(matched)
+    Ok(regex.is_match(value))
 }
 
 /// Does `value` satisfy the semantic domain `kind` (`email`, `url`, `image`, `phone`, `uuid`; `image` is a URL)?

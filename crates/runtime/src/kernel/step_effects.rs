@@ -330,8 +330,7 @@ impl crate::kernel::Turn<'_> {
 
     /// The credential operands every call form in `list` and its nested lists names, walked once per call list the program holds.
     fn credential_operands(&self, list: &orbital_core_base::value::Shared<Vec<SExpression>>) -> Vec<SExpression> {
-        orbital_core_eval::evaluator::literal_list::sync_epoch(self.parsed_epoch.load(std::sync::atomic::Ordering::Acquire));
-        orbital_core_eval::evaluator::literal_list::credential_operands_of(list, || self.walk_credential_operands(list))
+        self.program_memo.credential_operands_of(list, || self.walk_credential_operands(list))
     }
 
     fn walk_credential_operands(&self, list: &orbital_core_base::value::Shared<Vec<SExpression>>) -> Vec<SExpression> {
@@ -421,8 +420,7 @@ impl crate::kernel::Turn<'_> {
         let SExpression::Array(list) = expr else {
             return Ok(orbital_core_base::effect_types::parse_effect(expr)?.map(Arc::new));
         };
-        orbital_core_eval::evaluator::literal_list::sync_epoch(self.parsed_epoch.load(std::sync::atomic::Ordering::Acquire));
-        orbital_core_eval::evaluator::literal_list::try_effect_of(list, || Ok(orbital_core_base::effect_types::parse_effect(expr)?.map(Arc::new)))
+        self.program_memo.try_effect_of(list, || Ok(orbital_core_base::effect_types::parse_effect(expr)?.map(Arc::new)))
     }
 
     /// Execute a single leaf effect (`set`/`render-ui`/`emit`/`fetch`/…) via the
@@ -741,7 +739,7 @@ impl crate::kernel::Turn<'_> {
         let key = resolved.call_key().map(str::to_string);
         let delegated = shape.client_executes
             && self.effect_executor.environment().is_client()
-            && !(shape.runs_any_host_op_here && orbital_core_base::runs_on::runs_on(resolved.operator()) == orbital_core_base::runs_on::RunsOn::Any);
+            && !(shape.runs_any_host_op_here && orbital_core_base::runs_on::runs_on_known(resolved.operator(), &self.program().operator_sites).unwrap_or(orbital_core_base::runs_on::RunsOn::Any) == orbital_core_base::runs_on::RunsOn::Any);
         let (mut result, verdict) =
             if delegated {
                 (self.effect_executor.execute(&resolved, ctx), None)
@@ -1307,10 +1305,10 @@ mod parsed_effect_cache_tests {
             }
         }
         assert!(dropped.iter().all(|weak| weak.strong_count() == 0), "the cache kept a dropped effect list alive");
-        let kept = orbital_core_eval::evaluator::literal_list::held_plans();
+        let kept = kernel.program_memo.held_plans();
         assert!(kept <= 1 + orbital_core_base::value::BY_ALLOCATION_DEAD_SLACK + 1, "the cache holds {kept} entries");
         let SExpression::Array(items) = &held else { unreachable!() };
-        assert!(orbital_core_eval::evaluator::literal_list::holds_plan(items), "control: a list still held stays cached");
+        assert!(kernel.program_memo.holds_plan(items), "control: a list still held stays cached");
     }
 
     #[test]
@@ -1320,7 +1318,7 @@ mod parsed_effect_cache_tests {
         let first = kernel.program_turn().parsed_leaf_effect(&list).expect("parses").expect("an effect");
         let second = kernel.program_turn().parsed_leaf_effect(&list).expect("parses").expect("an effect");
         assert!(Arc::ptr_eq(&first, &second), "a second turn re-parsed the list");
-        kernel.parsed_epoch.store(crate::kernel::fresh_parsed_epoch(), std::sync::atomic::Ordering::Release);
+        kernel.program_memo.forget_plans();
         let third = kernel.program_turn().parsed_leaf_effect(&list).expect("parses").expect("an effect");
         assert!(!Arc::ptr_eq(&first, &third), "control: a new epoch parses again");
     }

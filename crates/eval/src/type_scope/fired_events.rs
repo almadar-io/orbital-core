@@ -550,7 +550,7 @@ mod tests {
     }
 
     fn bare_trait(name: &str) -> TraitDefinition {
-        TraitDefinition { dropped_listens: None,
+        TraitDefinition { use_view: Default::default(), dropped_listens: None,
             dispatch: None,
             effect_row: None,
             type_params: None,

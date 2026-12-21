@@ -397,7 +397,7 @@ impl RuntimeKernel {
             .policy()
             .cloned();
         let ctx = crate::embed::eval_wire::context_of(&bindings.to_string())?;
-        let ctx = self.held_ctx(&policy.iter().collect::<Vec<_>>(), &ctx);
+        let ctx = self.held_ctx(&policy.iter().map(crate::entity_access::Policy::value).collect::<Vec<_>>(), &ctx);
         let scoped = crate::embed::eval_wire::scope_rows(rows.to_vec(), policy, None, Default::default(), &ctx, entity)?;
         let scoped = orbital_core_base::js_readable::to_js_readable_json(&scoped)?;
         from_json_str(&scoped).map_err(|e| format!("parse scoped rows: {e}"))

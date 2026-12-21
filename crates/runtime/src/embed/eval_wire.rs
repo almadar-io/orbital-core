@@ -6,7 +6,7 @@ use orbital_core_base::json_value::from_json_value;
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use crate::entity_access::{apply_read_access, read_gate, EntityAccessPolicies, ReadScope, ReadSite};
+use crate::entity_access::{apply_read_access, read_gate, EntityAccessPolicies, Policy, ReadScope, ReadSite};
 #[cfg(test)]
 use crate::entity_access::{names_held, plan_write, Existing, WriteActor, WriteMode};
 use crate::kernel::envelope::mapped_listen_payload;
@@ -353,7 +353,7 @@ const HELD_REFUSAL: &str = "the access policy reads the viewer's memberships (`@
 /// Over a context the caller built: the rows that pass the entity's `@read` and the `filter:` under `ctx`.
 pub(crate) fn scope_rows(
     mut rows: Vec<Value>,
-    policy: Option<Value>,
+    policy: Option<Policy>,
     filter: Option<&Value>,
     rule: ReadRuleWire,
     ctx: &BindingContext,
@@ -398,17 +398,17 @@ fn check_mutation_json(
     let mut policies = EntityAccessPolicies::default();
     let (data, existing) = match operation {
         PersistOperation::Create => {
-            policies.create = policy;
+            policies.create = policy.map(Policy::new);
             policies.create_anyone = rule.open_to_anyone;
             (row.clone(), Existing::Absent)
         }
         PersistOperation::Update => {
-            policies.update = policy;
+            policies.update = policy.map(Policy::new);
             policies.update_anyone = rule.open_to_anyone;
             (Value::object(ValueMap::default()), Existing::Check(&row))
         }
         _ => {
-            policies.delete = policy;
+            policies.delete = policy.map(Policy::new);
             policies.delete_anyone = rule.open_to_anyone;
             (Value::Null, Existing::Check(&row))
         }

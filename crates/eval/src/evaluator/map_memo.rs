@@ -360,7 +360,7 @@ impl<'a> Kept<'a> {
                 reads: match body {
                     SExpression::Array(items) => {
                         let owned: Vec<Shared<String>> = params.iter().map(|param| (*param).clone()).collect();
-                        super::literal_list::reads_of(items, &owned, || reads(params, body).map(Arc::new))
+                        super::literal_list::reads_of(ctx.plans(), items, &owned, || reads(params, body).map(Arc::new))
                     }
                     _ => reads(params, body).map(Arc::new),
                 },

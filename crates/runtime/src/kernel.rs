@@ -528,8 +528,8 @@ pub struct RuntimeKernel {
     settings: Arc<program_settings::ProgramSettings>,
     /// The replay steps recorded for each in-flight dispatch, by dispatch id, while the observer asks for steps.
     trace_steps: orbital_core_base::sync::Mutex<std::collections::BTreeMap<u64, Vec<crate::dispatch_trace::TraceStep>>>,
-    /// Each leaf effect parsed once, by the address of its call list; the entry holds the list so the address stays its own.
-    parsed_epoch: std::sync::atomic::AtomicU64,
+    /// What the program keeps per expression list: each leaf effect parsed once, plans, declared callback kinds.
+    program_memo: Arc<orbital_core_eval::evaluator::literal_list::ProgramMemo>,
     /// The `program/dispatch { reply }` calls into this kernel waiting for a reply emit.
     reply_waiters: Arc<orbital_core_base::sync::Mutex<Vec<Arc<reply_wait::ReplyWaiter>>>>,
     entity_source: Arc<dyn EntitySource>,
@@ -598,6 +598,10 @@ pub struct RuntimeKernel {
     schedule: RwLock<Option<(Arc<schedule::Schedule>, String)>>,
     /// Steps this kernel ran, by trait and event: how many and their wall nanoseconds, for `program/inputs { turns }`.
     step_costs: Box<[orbital_core_base::sync::Mutex<StepCostShard>]>,
+    /// The peak windows open for this kernel's dispatches.
+    dispatch_peaks: Arc<std::sync::atomic::AtomicUsize>,
+    /// The dispatches that crashed on this kernel (owner 2026-12-01).
+    dispatches_crashed: std::sync::atomic::AtomicUsize,
     /// The most evaluation steps one unit took, over the program's kernels, for `program/inputs { turns }`.
     unit_steps_peak: Arc<std::sync::atomic::AtomicU64>,
     /// The traits registered while an island compiler was installed that have not stepped yet, by name; the count is
@@ -826,6 +830,7 @@ impl RuntimeKernel {
             .with_fetch_handler(entity_handler.clone())
             .with_persistence(entity_handler.clone())
             .with_policy_view(TableView::of(&program, |p| &p.entity_policies))
+            .with_operator_sites(TableView::of(&program, |p| &p.operator_sites))
             .with_host_contracts({
                 let declared = Arc::clone(&program);
                 Arc::new(move |args: &[Value]| {
@@ -892,7 +897,7 @@ impl RuntimeKernel {
             settings,
             reply_waiters: Arc::default(),
             trace_steps: orbital_core_base::sync::Mutex::default(),
-            parsed_epoch: std::sync::atomic::AtomicU64::new(fresh_parsed_epoch()),
+            program_memo: orbital_core_eval::evaluator::literal_list::ProgramMemo::new(),
             entity_source,
             io,
             rows: entity_handler,
@@ -916,6 +921,8 @@ impl RuntimeKernel {
             #[cfg(feature = "std")]
             schedule: RwLock::new(None),
             step_costs: (0..STEP_COST_SHARDS).map(|_| orbital_core_base::sync::Mutex::default()).collect(),
+            dispatch_peaks: Arc::default(),
+            dispatches_crashed: std::sync::atomic::AtomicUsize::new(0),
             unit_steps_peak: Arc::default(),
             first_runs: Default::default(),
             first_runs_left: std::sync::atomic::AtomicUsize::new(0),
@@ -1712,12 +1719,6 @@ mod failure_names_tests {
             assert_eq!((error.refusal().code, error.refusal().status, error.failure()), (code, status, kind), "{error}");
         }
     }
-}
-
-/// A process-wide unique epoch, so a per-thread parsed-effect cache never serves another kernel or program.
-pub(crate) fn fresh_parsed_epoch() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(test)]

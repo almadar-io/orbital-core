@@ -5,6 +5,7 @@ use orbital_core_base::schema::{expression_fingerprint, SExpression};
 use orbital_core_base::value::Value;
 use orbital_core_eval::evaluator::context::BindingContextBuilder;
 use orbital_core_eval::evaluator::islands::{install, uninstall, IslandRunner};
+use orbital_core_eval::evaluator::literal_list::ProgramMemo;
 use orbital_core_eval::evaluator::steps;
 use orbital_core_eval::evaluator::Evaluator;
 use serde_json::json;
@@ -39,8 +40,9 @@ fn loop_expr() -> SExpression {
     parse(json!(["*", 1.5, ["array/len", ["array/map", ["array/range", 0, 200], ["fn", "x", ["+", "@x", 1]]]]]))
 }
 
-fn used_by(expr: &SExpression) -> (Value, u64) {
-    let ctx = BindingContextBuilder::new().build();
+fn used_by(expr: &SExpression, memo: &std::sync::Arc<ProgramMemo>) -> (Value, u64) {
+    let mut ctx = BindingContextBuilder::new().build();
+    ctx.set_program_memo(std::sync::Arc::clone(memo));
     let unit = steps::enter(1_000_000, "t", "e");
     let value = Evaluator::new().evaluate(expr, &ctx).expect("evaluates");
     (value, unit.used())
@@ -69,11 +71,12 @@ fn install_runner(expr: &SExpression, head: &str, arity: usize, answer: f64, use
 fn a_trivial_guard_run_ten_thousand_times_never_enters_its_island() {
     std::thread::spawn(|| {
         let expr = tiny();
+        let memo = ProgramMemo::new();
         uninstall();
-        let (walked, _) = used_by(&expr);
+        let (walked, _) = used_by(&expr, &memo);
         let runs = install_runner(&expr, "+", 3, 3.0, 3);
         for _ in 0..10_000 {
-            assert_eq!(used_by(&expr).0, walked);
+            assert_eq!(used_by(&expr, &memo).0, walked);
         }
         uninstall();
         assert_eq!(runs.get(), 0);
@@ -86,18 +89,19 @@ fn a_trivial_guard_run_ten_thousand_times_never_enters_its_island() {
 fn a_loop_enters_its_island_once_its_budget_is_spent() {
     std::thread::spawn(|| {
         let expr = loop_expr();
+        let memo = ProgramMemo::new();
         uninstall();
-        let (walked, walker_steps) = used_by(&expr);
+        let (walked, walker_steps) = used_by(&expr, &memo);
         assert_eq!(walked, Value::from(300.0));
         let runs = install_runner(&expr, "*", 3, 300.0, walker_steps);
         let mut evaluations = 0;
         while runs.get() == 0 {
-            assert_eq!(used_by(&expr).0, walked);
+            assert_eq!(used_by(&expr, &memo).0, walked);
             evaluations += 1;
             assert!(evaluations < 1000, "the loop never tiered");
         }
         assert!(evaluations > 1, "the island did not answer on the first run");
-        assert_eq!(used_by(&expr).0, walked);
+        assert_eq!(used_by(&expr, &memo).0, walked);
         assert_eq!(runs.get(), 2);
         uninstall();
     })
@@ -109,15 +113,16 @@ fn a_loop_enters_its_island_once_its_budget_is_spent() {
 fn a_cold_node_is_never_rechecked() {
     std::thread::spawn(|| {
         let expr = tiny();
+        let memo = ProgramMemo::new();
         uninstall();
         let first = install_runner(&expr, "+", 3, 3.0, 3);
         for _ in 0..5_000 {
-            used_by(&expr);
+            used_by(&expr, &memo);
         }
         uninstall();
         let second = install_runner(&expr, "+", 3, 3.0, 3);
         for _ in 0..1_000 {
-            used_by(&expr);
+            used_by(&expr, &memo);
         }
         uninstall();
         assert_eq!((first.get(), second.get()), (0, 0));
@@ -130,14 +135,15 @@ fn a_cold_node_is_never_rechecked() {
 fn control_steps_charged_are_equal_on_a_counting_and_a_hot_node() {
     std::thread::spawn(|| {
         let expr = loop_expr();
+        let memo = ProgramMemo::new();
         uninstall();
-        let (_, walker_steps) = used_by(&expr);
+        let (_, walker_steps) = used_by(&expr, &memo);
         let runs = install_runner(&expr, "*", 3, 300.0, walker_steps);
-        let (_, counting) = used_by(&expr);
+        let (_, counting) = used_by(&expr, &memo);
         while runs.get() == 0 {
-            used_by(&expr);
+            used_by(&expr, &memo);
         }
-        let (_, hot) = used_by(&expr);
+        let (_, hot) = used_by(&expr, &memo);
         uninstall();
         assert_eq!(counting, walker_steps);
         assert_eq!(hot, walker_steps);

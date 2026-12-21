@@ -206,9 +206,10 @@ struct BytesDigests {
     by_address: orbital_core_base::value::ByAllocation<Vec<u8>, u128>,
 }
 
-orbital_core_base::kernel_local! {
-    static BYTES_DIGESTS: core::cell::RefCell<BytesDigests> = core::cell::RefCell::new(BytesDigests { by_address: orbital_core_base::value::ByAllocation::default() });
-}
+static BYTES_DIGESTS: orbital_core_base::sync::LazyLock<orbital_core_base::sync::Mutex<BytesDigests>> =
+    orbital_core_base::sync::LazyLock::new(|| {
+        orbital_core_base::sync::Mutex::new(BytesDigests { by_address: orbital_core_base::value::ByAllocation::default() })
+    });
 
 
 
@@ -218,12 +219,12 @@ fn bytes_digest(bytes: &Shared<Vec<u8>>) -> u128 {
     if bytes.len() < BYTES_MEMO_MIN {
         return xxhash_rust::xxh3::xxh3_128(bytes);
     }
-    let cached = BYTES_DIGESTS.with(|memo| memo.borrow().by_address.get(bytes).copied());
+    let cached = BYTES_DIGESTS.lock().by_address.get(bytes).copied();
     if let Some(digest) = cached {
         return digest;
     }
     let digest = xxhash_rust::xxh3::xxh3_128(bytes);
-    BYTES_DIGESTS.with(|memo| memo.borrow_mut().by_address.insert(bytes, digest));
+    BYTES_DIGESTS.lock().by_address.insert(bytes, digest);
     digest
 }
 
@@ -235,10 +236,13 @@ struct ContainerDigests {
     objects: orbital_core_base::value::ByAllocation<orbital_core_base::value::ValueMap, u128>,
 }
 
-orbital_core_base::kernel_local! {
-    static CONTAINER_DIGESTS: core::cell::RefCell<ContainerDigests> =
-        core::cell::RefCell::new(ContainerDigests { arrays: orbital_core_base::value::ByAllocation::default(), objects: orbital_core_base::value::ByAllocation::default() });
-}
+static CONTAINER_DIGESTS: orbital_core_base::sync::LazyLock<orbital_core_base::sync::Mutex<ContainerDigests>> =
+    orbital_core_base::sync::LazyLock::new(|| {
+        orbital_core_base::sync::Mutex::new(ContainerDigests {
+            arrays: orbital_core_base::value::ByAllocation::default(),
+            objects: orbital_core_base::value::ByAllocation::default(),
+        })
+    });
 
 #[cfg(test)]
 thread_local! {
@@ -254,7 +258,7 @@ fn container_digests_computed() -> usize {
 /// `Shared`'s copy-on-write, which moves it to a new allocation while this memo's weak handle exists, so a held
 /// address always names the content that was digested. A table that grows by one row digests the new row only.
 fn array_digest(items: &Shared<orbital_core_base::array_data::ArrayData>) -> u128 {
-    let cached = CONTAINER_DIGESTS.with(|memo| memo.borrow().arrays.get(items).copied());
+    let cached = CONTAINER_DIGESTS.lock().arrays.get(items).copied();
     if let Some(digest) = cached {
         return digest;
     }
@@ -263,13 +267,13 @@ fn array_digest(items: &Shared<orbital_core_base::array_data::ArrayData>) -> u12
     let digest = h.digest128();
     #[cfg(test)]
     CONTAINER_DIGESTS_COMPUTED.with(|count| count.set(count.get() + 1));
-    CONTAINER_DIGESTS.with(|memo| memo.borrow_mut().arrays.insert(items, digest));
+    CONTAINER_DIGESTS.lock().arrays.insert(items, digest);
     digest
 }
 
 /// [`array_digest`] for a wide object: its keys sorted, each with its value.
 fn object_digest(map: &Shared<orbital_core_base::value::ValueMap>) -> u128 {
-    let cached = CONTAINER_DIGESTS.with(|memo| memo.borrow().objects.get(map).copied());
+    let cached = CONTAINER_DIGESTS.lock().objects.get(map).copied();
     if let Some(digest) = cached {
         return digest;
     }
@@ -283,7 +287,7 @@ fn object_digest(map: &Shared<orbital_core_base::value::ValueMap>) -> u128 {
     let digest = h.digest128();
     #[cfg(test)]
     CONTAINER_DIGESTS_COMPUTED.with(|count| count.set(count.get() + 1));
-    CONTAINER_DIGESTS.with(|memo| memo.borrow_mut().objects.insert(map, digest));
+    CONTAINER_DIGESTS.lock().objects.insert(map, digest);
     digest
 }
 
@@ -674,12 +678,24 @@ mod tests {
     }
 
     #[test]
+    fn a_wide_container_digested_on_another_thread_answers_here_identically() {
+        let items: Shared<orbital_core_base::array_data::ArrayData> = (0..CONTAINER_MEMO_MIN as i64).map(|k| EValue::Int(k + 7_000_000)).collect::<Vec<_>>().into();
+        let value = EValue::Array(items);
+        let there = std::thread::scope(|scope| scope.spawn(|| payload_digest(&value)).join().expect("digests"));
+        let before = container_digests_computed();
+        assert_eq!(payload_digest(&value), there);
+        assert_eq!(container_digests_computed() - before, 0, "the memo is the process's, not the digesting thread's");
+        let other: Shared<orbital_core_base::array_data::ArrayData> = (0..CONTAINER_MEMO_MIN as i64).map(|k| EValue::Int(k + 8_000_000)).collect::<Vec<_>>().into();
+        assert_ne!(payload_digest(&EValue::Array(other)), there, "control: another content is another digest");
+    }
+
+    #[test]
     fn the_container_memo_does_not_grow_with_freed_allocations() {
         for i in 0..20_000i64 {
             let items: Shared<orbital_core_base::array_data::ArrayData> = (0..CONTAINER_MEMO_MIN as i64).map(|k| EValue::Int(i * 100 + k)).collect::<Vec<_>>().into();
             payload_digest(&EValue::Array(items));
         }
-        let held = CONTAINER_DIGESTS.with(|memo| memo.borrow().arrays.len());
+        let held = CONTAINER_DIGESTS.lock().arrays.len();
         assert!(held <= orbital_core_base::value::BY_ALLOCATION_DEAD_SLACK + 1, "20000 freed arrays left {held} entries in the memo");
     }
 

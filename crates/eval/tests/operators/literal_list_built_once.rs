@@ -5,6 +5,7 @@ use orbital_core_base::alloc_meter;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::value::Value;
 use orbital_core_eval::evaluator::context::{BindingContext, BindingContextBuilder};
+use orbital_core_eval::evaluator::literal_list::ProgramMemo;
 use orbital_core_eval::evaluator::Evaluator;
 use serde_json::{json, Value as Json};
 
@@ -43,9 +44,11 @@ fn tiles_local() -> BindingContext {
     let tiles: Vec<Value> = (0..TILES)
         .map(|i| Value::string(format!("tile-{i}")))
         .collect();
-    BindingContextBuilder::new()
+    let mut ctx = BindingContextBuilder::new()
         .local("t", Value::array(tiles))
-        .build()
+        .build();
+    ctx.set_program_memo(ProgramMemo::new());
+    ctx
 }
 
 #[test]
@@ -110,22 +113,22 @@ fn list_of(json: Json) -> orbital_core_base::value::Shared<Vec<orbital_core_base
 
 #[test]
 fn one_plan_holds_the_list_plan_and_the_parsed_effect_for_one_list() {
-    use orbital_core_eval::evaluator::literal_list::{credential_operands_of, effect_of};
     use std::cell::Cell;
+    let memo = ProgramMemo::new();
     let items = list_of(json!(["list", "plan-once", 1]));
     let runs = Cell::new(0);
-    let first = effect_of(&items, || {
+    let first = memo.effect_of(&items, || {
         runs.set(runs.get() + 1);
         None
     });
-    let second = effect_of(&items, || {
+    let second = memo.effect_of(&items, || {
         runs.set(runs.get() + 1);
         None
     });
     assert_eq!((first.is_none(), second.is_none(), runs.get()), (true, true, 1), "the second read ran the closure");
     let walks = Cell::new(0);
     for _ in 0..2 {
-        credential_operands_of(&items, || {
+        memo.credential_operands_of(&items, || {
             walks.set(walks.get() + 1);
             Vec::new()
         });
@@ -134,36 +137,49 @@ fn one_plan_holds_the_list_plan_and_the_parsed_effect_for_one_list() {
 }
 
 #[test]
-fn a_new_epoch_drops_every_kept_plan() {
-    use orbital_core_eval::evaluator::literal_list::{effect_of, sync_epoch};
+fn a_replaced_program_drops_every_kept_plan() {
     use std::cell::Cell;
+    let memo = ProgramMemo::new();
     let items = list_of(json!(["list", "epoch-drop", 2]));
     let runs = Cell::new(0);
     let read = || {
-        effect_of(&items, || {
+        memo.effect_of(&items, || {
             runs.set(runs.get() + 1);
             None
         })
     };
-    sync_epoch(41);
     read();
-    sync_epoch(41);
     read();
-    assert_eq!(runs.get(), 1, "control: the same epoch keeps the plan");
-    sync_epoch(42);
+    assert_eq!(runs.get(), 1, "control: the same program keeps the plan");
+    memo.forget_plans();
     read();
-    assert_eq!(runs.get(), 2, "a new epoch kept the old plan");
+    assert_eq!(runs.get(), 2, "a replaced program kept the old plan");
+}
+
+#[test]
+fn a_plan_belongs_to_its_memo_on_the_same_thread() {
+    use std::cell::Cell;
+    let items = list_of(json!(["list", "two-programs", 4]));
+    let runs = Cell::new(0);
+    let (one, other) = (ProgramMemo::new(), ProgramMemo::new());
+    for memo in [&one, &other, &one] {
+        memo.effect_of(&items, || {
+            runs.set(runs.get() + 1);
+            None
+        });
+    }
+    assert_eq!(runs.get(), 2, "each memo parses once; the first kept its plan across the second's read");
 }
 
 #[test]
 fn an_equal_but_distinct_list_gets_its_own_plan() {
-    use orbital_core_eval::evaluator::literal_list::effect_of;
     use std::cell::Cell;
+    let memo = ProgramMemo::new();
     let one = list_of(json!(["list", "twin", 3]));
     let other = list_of(json!(["list", "twin", 3]));
     let runs = Cell::new(0);
     for items in [&one, &other] {
-        effect_of(items, || {
+        memo.effect_of(items, || {
             runs.set(runs.get() + 1);
             None
         });
@@ -204,12 +220,12 @@ fn a_data_list_evaluates_its_elements_every_call() {
 
 #[test]
 fn the_island_fingerprint_is_computed_once_per_list() {
-    use orbital_core_eval::evaluator::literal_list::fingerprint_of;
     use std::cell::Cell;
+    let memo = ProgramMemo::new();
     let items = list_of(json!(["list", "fingerprint-once", 3]));
     let runs = Cell::new(0);
     for _ in 0..2 {
-        let got = fingerprint_of(&items, || {
+        let got = memo.fingerprint_of(&items, || {
             runs.set(runs.get() + 1);
             Some("k".to_string())
         });

@@ -2,6 +2,8 @@
 //! versions it last saw for an instance's slots and reads its `@entity` again only when one moved.
 
 use crate::shared_entity::SharedEntity;
+use orbital_core_base::value::Value;
+use std::sync::Arc;
 use std::borrow::Borrow;
 use orbital_core_base::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -63,9 +65,21 @@ pub(crate) fn slot_get<'a, V>(map: &'a HashMap<FrameSlot, V>, key: &str, row: &s
     map.get(&parts as &dyn SlotKey)
 }
 
+fn fields_addr(entity: &SharedEntity) -> Option<usize> {
+    entity.fields().map(|f| f as *const _ as usize)
+}
+
+/// `defaults + row` for the store row a slot read last: a hit is the same row allocation under the same defaults.
+struct RowMerge {
+    row: Arc<Value>,
+    defaults: SharedEntity,
+    merged: SharedEntity,
+}
+
 #[derive(Default)]
 pub(crate) struct FrameTable {
     frames: HashMap<FrameSlot, SharedEntity>,
+    row_merges: HashMap<FrameSlot, RowMerge>,
     versions: HashMap<FrameSlot, u64>,
     next: u64,
 }
@@ -114,11 +128,13 @@ impl FrameTable {
 
     pub(crate) fn remove_at(&mut self, key: &str, row: &str) -> Option<SharedEntity> {
         let parts = (key, row);
+        self.row_merges.remove(&parts as &dyn SlotKey);
         self.versions.remove(&parts as &dyn SlotKey);
         self.frames.remove(&parts as &dyn SlotKey)
     }
 
     pub(crate) fn remove(&mut self, slot: &FrameSlot) -> Option<SharedEntity> {
+        self.row_merges.remove(slot);
         self.versions.remove(slot);
         self.frames.remove(slot)
     }
@@ -127,6 +143,24 @@ impl FrameTable {
         self.frames.retain(|slot, frame| keep(slot, frame));
         let frames = &self.frames;
         self.versions.retain(|slot, _| frames.contains_key(slot));
+        self.row_merges.retain(|slot, _| frames.contains_key(slot));
+    }
+
+    /// The `defaults + row` merge the slot kept for this very `row` allocation under these very `defaults`.
+    pub(crate) fn row_merge_at(&self, key: &str, entity_id: &str, row: &Arc<Value>, defaults: &SharedEntity) -> Option<SharedEntity> {
+        let held = slot_get(&self.row_merges, key, entity_id)?;
+        (Arc::ptr_eq(&held.row, row) && fields_addr(&held.defaults) == fields_addr(defaults)).then(|| held.merged.clone())
+    }
+
+    pub(crate) fn keep_row_merge_at(&mut self, key: &str, entity_id: &str, row: Arc<Value>, defaults: SharedEntity, merged: SharedEntity) {
+        let entry = RowMerge { row, defaults, merged };
+        let parts = (key, entity_id);
+        match self.row_merges.get_mut(&parts as &dyn SlotKey) {
+            Some(held) => *held = entry,
+            None => {
+                self.row_merges.insert((key.to_string(), entity_id.to_string()), entry);
+            }
+        }
     }
 
     /// The version of `slot`'s last write, `None` when it holds no frame.
@@ -183,5 +217,19 @@ mod tests {
         assert!(table.get_at("A", "r2").is_none(), "control: another row has no frame");
         assert!(table.remove_at("A", "r1").is_some());
         assert!(table.version_at("A", "r1").is_none());
+    }
+
+    #[test]
+    fn a_row_merge_is_kept_per_slot_for_the_same_row_and_dropped_with_its_frame() {
+        let mut table = FrameTable::default();
+        let row = Arc::new(Value::Null);
+        let defaults = SharedEntity::empty_object();
+        table.insert_at("A", "r1", SharedEntity::empty_object());
+        table.keep_row_merge_at("A", "r1", row.clone(), defaults.clone(), SharedEntity::empty_object());
+        assert!(table.row_merge_at("A", "r1", &row, &defaults).is_some());
+        assert!(table.row_merge_at("A", "r1", &Arc::new(Value::Null), &defaults).is_none(), "control: another allocation misses");
+        assert!(table.row_merge_at("B", "r1", &row, &defaults).is_none(), "control: another slot misses");
+        table.remove_at("A", "r1");
+        assert!(table.row_merge_at("A", "r1", &row, &defaults).is_none());
     }
 }

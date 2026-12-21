@@ -371,11 +371,6 @@ impl ViewRecords {
     }
 }
 
-thread_local! {
-    /// The frame slot a seal reads a written field's current value under, reused so a seal builds no key.
-    static SEAL_SLOT: std::cell::RefCell<(String, String)> = const { std::cell::RefCell::new((String::new(), String::new())) };
-}
-
 /// Where a delta is cursored: the record of one session, or nowhere.
 enum Cursor {
     Session(SessionKey),
@@ -666,6 +661,7 @@ impl crate::kernel::Turn<'_> {
         }
         let mut written: IndexMap<String, ValueMap> = IndexMap::default();
         let mut gone: Vec<String> = Vec::new();
+        let mut slot: (String, String) = (String::new(), String::new());
         for (trait_name, outcome) in outcomes {
             // A boot trait's row lives in the program session (EXEC-FIELD-3), never in the viewer's record.
             if !outcome.executed || self.program_wide(trait_name) {
@@ -676,8 +672,7 @@ impl crate::kernel::Turn<'_> {
             // Each written field is sealed as its frame holds it now: a dispatch that parked after writing must not send
             // a value a later dispatch of the session has since replaced (EXEC-DIST-7).
             let shared_slot = self.entity_is_shared(&outcome.linked_entity);
-            SEAL_SLOT.with(|slot| {
-                let mut slot = slot.borrow_mut();
+            {
                 let look = |slot: &mut (String, String), own: bool, field: &str, wrote: &Value| -> Value {
                     super::frames::frame_slot_into(slot, trait_name, &outcome.linked_entity, &outcome.entity_id, shared_slot && !own);
                     self.with_frames(|frames| frames.get(&*slot).and_then(|frame| frame.get(field)).unwrap_or(wrote).clone())
@@ -689,13 +684,13 @@ impl crate::kernel::Turn<'_> {
                         for (k, v) in outcome.written_values() {
                             let own = names.iter().any(|n| n == k.as_str());
                             let key = if own { own_key.clone() } else { shared_key.clone() };
-                            let now = look(&mut *slot, own, k.as_str(), v);
+                            let now = look(&mut slot, own, k.as_str(), v);
                             written.entry(key).or_default().insert(k.clone(), now);
                         }
                     }
-                    None => fields.extend(outcome.written_values().map(|(k, v)| (k.clone(), look(&mut *slot, false, k.as_str(), v)))),
+                    None => fields.extend(outcome.written_values().map(|(k, v)| (k.clone(), look(&mut slot, false, k.as_str(), v)))),
                 }
-            });
+            }
             let id = outcome.entity_data.get("id").filter(|id| !id.is_null());
             let own_key = intrinsic.as_ref().map(|_| self.own_row_frame_key(trait_name, &outcome.entity_id));
             for key in std::iter::once(&shared_key).chain(own_key.as_ref()) {
@@ -733,9 +728,8 @@ impl crate::kernel::Turn<'_> {
                         continue;
                     }
                     let shared = self.entity_is_shared(entity_type);
-                    let holds = SEAL_SLOT.with(|slot| {
-                        let mut slot = slot.borrow_mut();
-                        super::frames::frame_slot_into(&mut *slot, sibling, entity_type, &outcome.entity_id, shared);
+                    let holds = {
+                        super::frames::frame_slot_into(&mut slot, sibling, entity_type, &outcome.entity_id, shared);
                         let (key, eid) = (&slot.0, &slot.1);
                         self.with_frames_mut(|frames| {
                             let mut next = match frames.get_at(key, eid) {
@@ -749,7 +743,7 @@ impl crate::kernel::Turn<'_> {
                             frames.insert_at(key, eid, next);
                             true
                         })
-                    });
+                    };
                     if !holds {
                         continue;
                     }

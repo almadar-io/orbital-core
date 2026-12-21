@@ -439,11 +439,11 @@ fn test_persist_denied_delete_is_failed_not_executed() {
     policies.insert(
         "Note".to_string(),
         crate::entity_access::EntityAccessPolicies {
-            delete: Some(Value::array(vec![
+            delete: Some(crate::entity_access::Policy::new(Value::array(vec![
                 Value::String(("=".to_string()).into()),
                 Value::String(("@entity.authorId".to_string()).into()),
                 Value::String(("@user.id".to_string()).into()),
-            ])),
+            ]))),
             ..Default::default()
         },
     );
@@ -868,11 +868,11 @@ fn test_fetch_policy_predicate_stays_row_scoped() {
                     m.into()
                 }),
             ];
-            let policy = Value::array(vec![
+            let policy = crate::entity_access::Policy::new(Value::array(vec![
                 Value::String(("=".to_string()).into()),
                 Value::String(("@entity.ownerId".to_string()).into()),
                 Value::String(("@user.id".to_string()).into()),
-            ]);
+            ]));
             crate::entity_access::apply_read_access(
                 &mut rows,
                 Some(&policy),
@@ -955,7 +955,7 @@ mod derived_fields {
         table.insert(
             "Person".to_string(),
             EntityAccessPolicies {
-                create: create.map(v),
+                create: create.map(v).map(crate::entity_access::Policy::new),
                 required_create_fields: required.iter().map(|r| r.to_string()).collect(),
                 derived_fields: derived.into_iter().map(|(n, e)| (n.to_string(), e)).collect(),
                 ..Default::default()
@@ -1363,7 +1363,7 @@ mod in_memory_read_access {
         table.insert(
             "Note".to_string(),
             EntityAccessPolicies {
-                read: read.map(v),
+                read: read.map(v).map(crate::entity_access::Policy::new),
                 ..Default::default()
             },
         );
@@ -1914,8 +1914,8 @@ mod field_updates {
         from_json_value(&j).unwrap()
     }
 
-    fn own_row() -> Value {
-        v(json!(["=", "@entity.id", "@user.id"]))
+    fn own_row() -> crate::entity_access::Policy {
+        crate::entity_access::Policy::new(v(json!(["=", "@entity.id", "@user.id"])))
     }
 
     fn executor(with_rules: bool) -> (EffectExecutor, Arc<InMemoryPersistence>) {
@@ -2151,7 +2151,7 @@ mod field_updates {
             "Invite".to_string(),
             EntityAccessPolicies {
                 create_server: Some("the sign-in binder writes a first row".to_string()),
-                create: Some(v(json!(["=", "@user.role", "owner"]))),
+                create: Some(crate::entity_access::Policy::new(v(json!(["=", "@user.role", "owner"])))),
                 ..Default::default()
             },
         );

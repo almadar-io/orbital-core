@@ -6,19 +6,8 @@ use std::prelude::v1::*;
 use crate::schema::entity_slots::entity_slot_sites;
 use crate::schema::sexpr::SExpression;
 use crate::schema::types::TraitDefinition;
-use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Weak};
-
-thread_local! {
-    static SHARED: RefCell<HashMap<usize, (Weak<TraitDefinition>, Arc<TraitUse>)>> = RefCell::new(HashMap::new());
-    static SHARED_FLOOR: Cell<usize> = const { Cell::new(1024) };
-}
-
-#[cfg(test)]
-thread_local! {
-    static SHARED_BUILDS: Cell<usize> = const { Cell::new(0) };
-}
+use std::sync::Arc;
 
 /// The `<Name>` of an `@trait.<Name>` token: the text after `@trait.` up to the first `.` or `[`,
 /// non-empty. `@trait.X`, `@trait.X.y` and `@trait.X[0]` all name `X`.
@@ -122,37 +111,10 @@ impl TraitUse {
         view
     }
 
-    /// The view of a trait allocation, built once per allocation. An entry holds a `Weak` of the trait, so its address
-    /// cannot be reused while the entry lives, and a trait rewritten in place (`Arc::make_mut` with the entry's `Weak`
-    /// out) moves to a new allocation and misses; a hit also checks `Weak::ptr_eq`. A caller holding only a
-    /// `&TraitDefinition` calls [`TraitUse::of`]. Dead entries are dropped when the table doubles, and
-    /// [`TraitUse::forget_shared`] empties it where an epoch ends.
+    /// The view of a trait, built once and kept on the trait; a clone starts without it. A caller holding only a
+    /// `&TraitDefinition` calls [`TraitUse::of`].
     pub fn shared(td: &Arc<TraitDefinition>) -> Arc<TraitUse> {
-        let key = Arc::as_ptr(td) as usize;
-        let weak = Arc::downgrade(td);
-        if let Some(view) = SHARED.with(|m| {
-            m.borrow().get(&key).filter(|(w, _)| w.ptr_eq(&weak)).map(|(_, v)| Arc::clone(v))
-        }) {
-            return view;
-        }
-        #[cfg(test)]
-        SHARED_BUILDS.with(|n| n.set(n.get() + 1));
-        let view = Arc::new(Self::of(td));
-        SHARED.with(|m| {
-            let mut m = m.borrow_mut();
-            if m.len() >= SHARED_FLOOR.with(|f| f.get()) {
-                m.retain(|_, (w, _)| w.strong_count() > 0);
-                SHARED_FLOOR.with(|f| f.set((m.len() * 2).max(1024)));
-            }
-            m.insert(key, (weak, Arc::clone(&view)));
-        });
-        view
-    }
-
-    /// Empties the [`TraitUse::shared`] table of this thread.
-    pub fn forget_shared() {
-        SHARED.with(|m| m.borrow_mut().clear());
-        SHARED_FLOOR.with(|f| f.set(1024));
+        td.use_view.get_or_build(|| Self::of(td))
     }
 
     /// Every `@trait.<Name>` the trait could embed: the live positions, then the forward sources.
@@ -270,27 +232,21 @@ mod tests {
         )
     }
 
-    fn builds() -> usize {
-        SHARED_BUILDS.with(|n| n.get())
-    }
-
     #[test]
-    fn trait_use_is_built_once_per_trait_allocation_in_a_scope() {
-        TraitUse::forget_shared();
+    fn trait_use_is_built_once_per_trait_and_does_not_depend_on_the_thread() {
         let td = trait_with("Child");
-        let before = builds();
         let first = TraitUse::shared(&td);
         let second = TraitUse::shared(&Arc::clone(&td));
-        assert_eq!(builds() - before, 1);
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(first.trait_refs, ["Child"]);
+        let other = Arc::clone(&td);
+        let from_thread = std::thread::spawn(move || TraitUse::shared(&other)).join().expect("thread");
+        assert!(Arc::ptr_eq(&first, &from_thread));
     }
 
     #[test]
-    fn a_trait_rewritten_to_a_new_allocation_gets_its_own_view() {
-        TraitUse::forget_shared();
+    fn a_trait_rewritten_in_place_gets_its_own_view() {
         let mut td = trait_with("Child");
-        let before = builds();
         let old = TraitUse::shared(&td);
         let kept = Arc::clone(&td);
         Arc::make_mut(&mut td).state_machine.transitions[0].effects =
@@ -299,6 +255,5 @@ mod tests {
         assert_eq!(new.trait_refs, ["Other"]);
         assert_eq!(TraitUse::shared(&kept).trait_refs, ["Child"]);
         assert!(Arc::ptr_eq(&old, &TraitUse::shared(&kept)));
-        assert_eq!(builds() - before, 2);
     }
 }

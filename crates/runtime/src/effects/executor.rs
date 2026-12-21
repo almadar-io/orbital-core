@@ -5,7 +5,7 @@
 use std::prelude::v1::*;
 
 use orbital_core_base::bus_event::ServerEffectCode;
-use orbital_core_base::runs_on::{runs_on, RunsOn};
+use orbital_core_base::runs_on::RunsOn;
 use orbital_core_base::effect_types::{call_key_text, Effect, EffectResult, FetchDeliver, LogLevel, PersistOperation, RuntimeEnvironment};
 use orbital_core_base::value::ValueMap;
 use orbital_core_eval::evaluator::context::{BindingContext, StepLedgerRef};
@@ -353,6 +353,9 @@ pub struct EffectExecutor {
     /// un-bypassable twin of the read-side policy `FetchHandler`s apply via
     /// `apply_read_access`. `None` when no kernel has wired a schema yet.
     entity_policies: Option<crate::kernel::program_snapshot::TableView<EntityAccessTable>>,
+
+    /// The operator sites the registered program carries; none for an executor no kernel wired.
+    operator_sites: Option<crate::kernel::program_snapshot::TableView<std::collections::BTreeMap<String, orbital_core_base::runs_on::RunsOn>>>,
 
     /// The dispatch mode of a registered trait by name: what places a trace subscription (EXEC-DIST-14).
     trait_modes: Option<Arc<TraitModes>>,

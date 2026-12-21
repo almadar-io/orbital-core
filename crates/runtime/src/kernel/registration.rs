@@ -153,7 +153,7 @@ impl RuntimeKernel {
         let mut pending: HashMap<*const TraitDefinition, Arc<orbital_core_eval::evaluator::literal_list::PendingTraitTypes>> = HashMap::new();
         for name in &landed.schemas {
             if let Some(schema) = registered.schemas.get(name) {
-                Self::mark_trait_callbacks_pending(schema, &mut pending);
+                self.mark_trait_callbacks_pending(schema, &mut pending);
                 self.bind_program_rows(schema);
             }
         }
@@ -194,10 +194,11 @@ impl RuntimeKernel {
     /// Marks each numeric-callback list of the schema's inline traits to be typed with its trait on first use; a trait
     /// body shared by several holders gets one typing, keyed by its allocation.
     fn mark_trait_callbacks_pending(
+        &self,
         schema: &Arc<OrbitalSchema>,
         pending: &mut HashMap<*const TraitDefinition, Arc<orbital_core_eval::evaluator::literal_list::PendingTraitTypes>>,
     ) {
-        use orbital_core_eval::evaluator::literal_list::{mark_pending_callbacks, PendingTraitTypes};
+        use orbital_core_eval::evaluator::literal_list::PendingTraitTypes;
         use orbital_core_eval::type_scope::callback_kinds::{callback_result_kinds_of_trait, map_callback_lists};
         for (oi, orbital) in schema.orbitals.iter().enumerate() {
             for (ti, trait_ref) in orbital.traits.iter().enumerate() {
@@ -211,7 +212,7 @@ impl RuntimeKernel {
                     let schema = Arc::downgrade(schema);
                     PendingTraitTypes::new(move || schema.upgrade().map(|schema| callback_result_kinds_of_trait(&schema, oi, ti)).unwrap_or_default())
                 });
-                mark_pending_callbacks(lists, Arc::clone(entry));
+                self.program_memo.mark_pending_callbacks(lists, Arc::clone(entry));
             }
         }
     }
@@ -259,7 +260,8 @@ impl RuntimeKernel {
         info!(schema = %schema_name, "Registering schema");
         Arc::make_mut(&mut next.theme_presets).merge(ThemePresets::from_definitions(schema.theme_definitions.iter().flatten()));
         if let Some(sites) = schema.metadata.as_ref().and_then(|m| m.operator_sites.as_ref()) {
-            orbital_core_base::runs_on::install_operator_sites(sites).map_err(KernelError::Internal)?;
+            let parsed = orbital_core_base::runs_on::parse_operator_sites(sites).map_err(KernelError::Internal)?;
+            Arc::make_mut(&mut next.operator_sites).extend(parsed);
         }
         if let Some(listens) = schema.metadata.as_ref().and_then(|m| m.server_listens.as_ref()) {
             Arc::make_mut(&mut next.server_listens).extend(listens.iter().cloned());
@@ -306,10 +308,10 @@ impl RuntimeKernel {
                         table.insert(
                             def.name.clone(),
                             EntityAccessPolicies {
-                                read: def.read_policy.as_ref().map(sexpr_to_value),
-                                create: def.create_policy.as_ref().map(sexpr_to_value),
-                                update: def.update_policy.as_ref().map(sexpr_to_value),
-                                delete: def.delete_policy.as_ref().map(sexpr_to_value),
+                                read: def.read_policy.as_ref().map(|policy| crate::entity_access::Policy::new(sexpr_to_value(policy))),
+                                create: def.create_policy.as_ref().map(|policy| crate::entity_access::Policy::new(sexpr_to_value(policy))),
+                                update: def.update_policy.as_ref().map(|policy| crate::entity_access::Policy::new(sexpr_to_value(policy))),
+                                delete: def.delete_policy.as_ref().map(|policy| crate::entity_access::Policy::new(sexpr_to_value(policy))),
                                 collection: def.collection.clone(),
                                 inherited: false,
                                 required_create_fields:

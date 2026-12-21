@@ -400,19 +400,7 @@ pub fn ir_effect_site(effect: &OirEffect, residence: &Residence) -> RunsOn {
 /// Site of an effect operator by registry name; `Any` for every effect not in
 /// [`EFFECT_SITES`] (and for a name that is not an effect at all).
 pub fn runs_on(operator: &str) -> RunsOn {
-    runs_on_known(operator).unwrap_or(RunsOn::Any)
-}
-
-/// The operator sites a compiled program carries (`_metadata.operatorSites`), for a kernel with no installed
-/// operator table (a browser).
-static PROGRAM_SITES: crate::sync::LazyLock<crate::sync::RwLock<std::sync::Arc<std::collections::BTreeMap<String, RunsOn>>>> =
-    crate::sync::LazyLock::new(|| crate::sync::RwLock::new(std::sync::Arc::new(std::collections::BTreeMap::new())));
-
-static PROGRAM_SITES_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-crate::kernel_local! {
-    static SITES_CACHE: std::cell::RefCell<(u64, std::sync::Arc<std::collections::BTreeMap<String, RunsOn>>)> =
-        std::cell::RefCell::new((u64::MAX, std::sync::Arc::new(std::collections::BTreeMap::new())));
+    runs_on_known(operator, &std::collections::BTreeMap::new()).unwrap_or(RunsOn::Any)
 }
 
 impl RunsOn {
@@ -432,20 +420,11 @@ pub fn parse_operator_site(operator: &str, site: &str) -> Result<RunsOn, String>
     RunsOn::parse(site).ok_or_else(|| format!("operatorSites: {operator}: `{site}` is not client, server or any"))
 }
 
-/// Install the sites a compiled program carries; refuses a site that is not `client`, `server` or `any`.
-pub fn install_operator_sites(sites: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
-    let mut parsed = std::collections::BTreeMap::new();
-    for (operator, site) in sites {
-        let site = parse_operator_site(operator, site)?;
-        parsed.insert(operator.clone(), site);
-    }
-    let mut guard = PROGRAM_SITES.write();
-    let mut next = (**guard).clone();
-    next.extend(parsed);
-    *guard = std::sync::Arc::new(next);
-    PROGRAM_SITES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
-    drop(guard);
-    Ok(())
+/// The sites a compiled program carries, parsed; refuses a site that is not `client`, `server` or `any`.
+pub fn parse_operator_sites(
+    sites: &std::collections::BTreeMap<String, String>,
+) -> Result<std::collections::BTreeMap<String, RunsOn>, String> {
+    sites.iter().map(|(operator, site)| Ok((operator.clone(), parse_operator_site(operator, site)?))).collect()
 }
 
 /// Whether `operator` is one of the program's own identity asks (the operator table's `std-auth` category): a guest
@@ -455,22 +434,14 @@ pub fn is_identity_ask(operator: &str) -> bool {
         && crate::language::registry::get_operator(operator).is_some_and(|op| op.category == "std-auth")
 }
 
-/// The site of `operator`, or `None` when neither the kernel's own tables, the installed program sites nor an
-/// installed operator table can place it: a client kernel then refuses the effect instead of guessing `Any`.
-pub fn runs_on_known(operator: &str) -> Option<RunsOn> {
+/// The site of `operator`, or `None` when neither the kernel's own tables, the program's `sites`
+/// (`_metadata.operatorSites`) nor an installed operator table can place it: a client kernel then refuses the effect
+/// instead of guessing `Any`.
+pub fn runs_on_known(operator: &str, sites: &std::collections::BTreeMap<String, RunsOn>) -> Option<RunsOn> {
     let registry = crate::language_data::operator_data()
         .ok()
         .map(|_| crate::language::registry::get_operator(operator).and_then(|op| op.runs_on.as_deref()));
-    let generation = PROGRAM_SITES_GEN.load(std::sync::atomic::Ordering::Acquire);
-    let sites = SITES_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.0 != generation {
-            cache.1 = PROGRAM_SITES.read().clone();
-            cache.0 = generation;
-        }
-        cache.1.clone()
-    });
-    known_site(operator, &sites, registry)
+    known_site(operator, sites, registry)
 }
 
 /// `registry`: `None` when no operator table is installed, else the operator's declared site if it has one.
@@ -1523,7 +1494,17 @@ mod tests {
         assert_eq!(known_site("behavior/catalog", &none, None), None);
         assert_eq!(known_site("program/print", &none, Some(None)), Some(RunsOn::Any));
         let bad = std::collections::BTreeMap::from([("x/y".to_string(), "sideways".to_string())]);
-        assert!(install_operator_sites(&bad).unwrap_err().contains("not client, server or any"));
+        assert!(parse_operator_sites(&bad).unwrap_err().contains("not client, server or any"));
+    }
+
+    #[test]
+    fn a_program_site_places_an_operator_for_the_table_it_is_handed_and_no_other() {
+        let mine = std::collections::BTreeMap::from([("x/y".to_string(), RunsOn::Client)]);
+        let theirs = std::collections::BTreeMap::new();
+        assert_eq!(runs_on_known("x/y", &mine), Some(RunsOn::Client));
+        assert_ne!(runs_on_known("x/y", &theirs), Some(RunsOn::Client), "control: another program's table does not carry it");
+        let parsed = parse_operator_sites(&std::collections::BTreeMap::from([("x/y".to_string(), "client".to_string())])).unwrap();
+        assert_eq!(parsed, mine);
     }
 
     #[test]

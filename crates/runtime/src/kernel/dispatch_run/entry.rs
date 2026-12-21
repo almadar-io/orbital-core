@@ -2,35 +2,36 @@
 
 use super::*;
 
-/// Each run's peak window, open from its start to its end, by kernel and dispatch (P-049): held beside the run so the
-/// run itself does not grow.
-static DISPATCH_PEAKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(usize, u64), (orbital_core_base::alloc_meter::PeakWindow, std::thread::ThreadId)>>> =
-    std::sync::LazyLock::new(Default::default);
-
 /// Whether runs open a peak window: while allocation metering is on.
 fn peaks_tracked() -> bool {
     orbital_core_base::alloc_meter::metering()
 }
 
-/// A run's open peak window in [`DISPATCH_PEAKS`], keyed by the kernel that built the run: removed when the run is
-/// dropped, however and on whichever kernel it ends.
+/// A run's open peak window, closed with the run's end and counted on its kernel while open (P-049).
 #[derive(Debug)]
-pub(crate) struct DispatchPeak((usize, u64));
+pub(crate) struct DispatchPeak {
+    window: orbital_core_base::alloc_meter::PeakWindow,
+    closed: std::sync::atomic::AtomicBool,
+    open: Arc<std::sync::atomic::AtomicUsize>,
+}
 
 impl DispatchPeak {
-    pub(crate) fn key(&self) -> (usize, u64) {
-        self.0
+    fn open(open: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        open.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self { window: orbital_core_base::alloc_meter::PeakWindow::open(), closed: std::sync::atomic::AtomicBool::new(false), open: Arc::clone(open) }
+    }
+
+    /// The bytes the run peaked above its start; `None` once read.
+    pub(crate) fn close(&self) -> Option<u64> {
+        (!self.closed.swap(true, std::sync::atomic::Ordering::Relaxed)).then(|| self.window.close())
     }
 }
 
 impl Drop for DispatchPeak {
     fn drop(&mut self) {
-        DISPATCH_PEAKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.0);
+        self.open.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
-
-/// The dispatches that crashed on each kernel, by kernel id (owner 2026-12-01).
-static DISPATCHES_CRASHED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u64, usize>>> = std::sync::LazyLock::new(Default::default);
 
 thread_local! {
     static CONTAINING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -85,8 +86,7 @@ fn unwinding() -> bool {
 impl RuntimeKernel {
     /// The peak windows open for this kernel's dispatches.
     pub(crate) fn dispatch_peaks_count(&self) -> usize {
-        let me = self as *const Self as usize;
-        DISPATCH_PEAKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).keys().filter(|(kernel, _)| *kernel == me).count()
+        self.dispatch_peaks.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Run a dispatch a host entered on its own thread, a panic in it contained (owner 2026-12-01, "contain per
@@ -107,7 +107,7 @@ impl RuntimeKernel {
     /// Count a dispatch that panicked on this kernel and report it to the dispatch observer: the one crash record, made by
     /// whichever containment caught it.
     pub(in crate::kernel) fn dispatch_crashed(&self, cause: &str) -> crate::kernel::call::Down {
-        *DISPATCHES_CRASHED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(self.id).or_default() += 1;
+        self.dispatches_crashed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, cause = %cause, "crashed: a dispatch panicked; it is dropped and the kernel serves the next one");
         let error = crate::kernel::call::Down::Crashed(format!("the dispatch panicked and was dropped: {cause}"));
         let observer = self.settings.dispatch_observer.read().clone();
@@ -122,8 +122,7 @@ impl RuntimeKernel {
 
     /// The dispatches that crashed on the program's kernels.
     pub(crate) fn dispatches_crashed(&self) -> usize {
-        let crashed = DISPATCHES_CRASHED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        crashed.get(&self.id).copied().unwrap_or(0)
+        self.dispatches_crashed.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// `payload` with each of `params` it does not carry itself: the one merge every route-param read goes through.
@@ -1421,9 +1420,7 @@ impl crate::kernel::Turn<'_> {
             context: Box::new(context),
         };
         if peaks_tracked() {
-            let key = (self.kernel() as *const RuntimeKernel as usize, run.dispatch_id());
-            DISPATCH_PEAKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, (orbital_core_base::alloc_meter::PeakWindow::open(), std::thread::current().id()));
-            run.context.hold_peak(DispatchPeak(key));
+            run.context.hold_peak(DispatchPeak::open(&self.kernel().dispatch_peaks));
         }
         run
     }
@@ -1487,18 +1484,15 @@ impl crate::kernel::Turn<'_> {
     fn record_dispatch(&self, run: &DispatchRun, error: Option<String>) {
         let recorded_steps = self.trace_steps.lock().remove(&run.origin.seq);
         self.end_dispatch_mem(run.dispatch_id());
-        let opened = run.context.peak_key().and_then(|key| DISPATCH_PEAKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key));
-        if let Some((window, opened_on)) = opened {
-            if opened_on == std::thread::current().id() {
-                let seed = run.trace_seeds.first();
-                tracing::debug!(
-                    target: "almadar:runtime:mem",
-                    trait_name = seed.map_or("", |s| s.trait_name.as_str()),
-                    event = seed.map_or("", |s| s.event.as_str()),
-                    peak_bytes = window.close(),
-                    "dispatch peak"
-                );
-            }
+        if let Some(peak_bytes) = run.context.peak().and_then(DispatchPeak::close) {
+            let seed = run.trace_seeds.first();
+            tracing::debug!(
+                target: "almadar:runtime:mem",
+                trait_name = seed.map_or("", |s| s.trait_name.as_str()),
+                event = seed.map_or("", |s| s.event.as_str()),
+                peak_bytes,
+                "dispatch peak"
+            );
         }
         if run.context.is_called() {
             return;
@@ -1556,6 +1550,25 @@ mod dispatch_context_tests {
     use serde_json::json;
 
     type Store = Arc<dyn EntitySource>;
+
+    #[test]
+    fn a_peak_window_is_counted_on_its_own_counter_and_read_once_from_any_thread() {
+        let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak = Arc::new(DispatchPeak::open(&open));
+        assert_eq!(open.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let read = Arc::clone(&peak);
+        let (first, second) = std::thread::spawn(move || (read.close().is_some(), read.close().is_some())).join().unwrap();
+        assert!((first, second) == (true, false), "a window is read once, on whichever thread ends the run");
+        drop(peak);
+        assert_eq!(open.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn control_two_counters_do_not_see_each_others_windows() {
+        let (one, two) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let _held = DispatchPeak::open(&one);
+        assert_eq!((one.load(std::sync::atomic::Ordering::Relaxed), two.load(std::sync::atomic::Ordering::Relaxed)), (1, 0));
+    }
 
     #[test]
     fn w14_a_mount_announcing_for_a_session_is_seen_by_every_kernel_that_runs_it() {

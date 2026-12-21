@@ -136,6 +136,7 @@ fn without_a_delegate_a_client_skips_a_server_effect_by_name() {
 fn host_ask_kernel(env_client: bool, effect: serde_json::Value) -> std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel> {
     let schema = serde_json::json!({
         "name": "App",
+        "_metadata": { "operatorSites": { "auth/consent": "client" } },
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
             "entity": { "name": "Shell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
@@ -371,15 +372,9 @@ fn the_authorize_url() -> Value {
     Value::object(orbital_core_base::value::ValueMap::from_iter([("url".into(), Value::String("https://idp.example/authorize?state=s1".to_string().into()))]))
 }
 
-fn place_consent_on_the_client() {
-    let sites = std::collections::BTreeMap::from([("auth/consent".to_string(), "client".to_string())]);
-    orbital_core_base::runs_on::install_operator_sites(&sites).unwrap();
-}
-
 #[test]
 fn an_auth_consent_ask_hands_the_authorize_url_to_the_host_with_its_return_address() {
     use orbital_core_base::client_effect::{ClientEffect, HostAskCompletion};
-    place_consent_on_the_client();
     let routes = serde_json::json!({ "key": "consent-1", "emit": { "success": "CONSENT_GRANTED", "failure": "CONSENT_FAILED" } });
     let (asks, statuses) = host_asks(&host_ask_kernel(true, consent(routes)), the_authorize_url());
     let ClientEffect::HostAsk { op, args, completion } = &asks[0] else { panic!("a host ask: {asks:?}") };
@@ -406,7 +401,6 @@ fn an_auth_consent_ask_hands_the_authorize_url_to_the_host_with_its_return_addre
 
 #[test]
 fn control_a_server_kernel_lists_no_host_ask_for_a_routed_auth_consent() {
-    place_consent_on_the_client();
     let routes = serde_json::json!({ "emit": { "success": "CONSENT_GRANTED", "failure": "CONSENT_FAILED" } });
     assert!(host_asks(&host_ask_kernel(false, consent(routes)), the_authorize_url()).0.is_empty());
 }

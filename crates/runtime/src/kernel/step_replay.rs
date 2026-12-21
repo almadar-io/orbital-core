@@ -143,7 +143,7 @@ impl StepAnswers {
     }
 }
 
-fn scripted_answers(i: usize, answers: &serde_json::Value, live: bool) -> Result<ScriptedAnswers, String> {
+fn scripted_answers(i: usize, answers: &serde_json::Value, live: bool, sites: &BTreeMap<String, orbital_core_base::runs_on::RunsOn>) -> Result<ScriptedAnswers, String> {
     let list = match answers {
         serde_json::Value::Null => return Ok(ScriptedAnswers::default()),
         serde_json::Value::Array(_) if live => return Err(format!("step {i}: `answers` apply to a replay with no live host only")),
@@ -193,7 +193,7 @@ fn scripted_answers(i: usize, answers: &serde_json::Value, live: bool) -> Result
                 _ => return Err(format!("{at}: give exactly one of `ok` or `error`")),
             };
             scripted.os.push((n, op, outcome));
-        } else if orbital_core_base::runs_on::runs_on_known(name) == Some(orbital_core_base::runs_on::RunsOn::Client) {
+        } else if orbital_core_base::runs_on::runs_on_known(name, sites) == Some(orbital_core_base::runs_on::RunsOn::Client) {
             if pending {
                 scripted.pending.push((n, name.to_string()));
                 continue;
@@ -994,7 +994,7 @@ fn play_step(
         serde_json::Value::Bool(b) => *b,
         _ => return Err(format!("step {i}: `client` must be true or false")),
     };
-    let scripted = scripted_answers(i, &step["answers"], live)?;
+    let scripted = scripted_answers(i, &step["answers"], live, &kernel.program().operator_sites)?;
     seed_held_rows(kernel, i, &step["held"])?;
     let now = match &step["now"] {
         serde_json::Value::Null => None,
@@ -1712,15 +1712,18 @@ mod tests {
         {"from":"idle","to":"idle","event":"GO_SUCCESS_ONLY","effects":[["audio/clock",{"key":"c2","emit":{"success":"GRANTED"}}]]},
         {"from":"idle","to":"granted","event":"GRANTED","effects":[["set","@entity.seen",["str/concat","@payload.code","-","@payload.key"]]]},
         {"from":"idle","to":"failed","event":"FAILED","effects":[["set","@entity.seen",["str/concat","@payload.kind","-","@payload.error","-","@payload.key"]]]}
-    ]}}]}]}"#;
+    ]}}]}],"_metadata":{"operatorSites":{"audio/clock":"client"}}}"#;
 
-    fn consent_on_the_client() {
-        let sites = std::collections::BTreeMap::from([("audio/clock".to_string(), "client".to_string())]);
-        orbital_core_base::runs_on::install_operator_sites(&sites).unwrap();
+    #[test]
+    fn a_program_places_its_own_operators_and_a_run_of_another_program_on_the_same_thread_does_not_inherit_them() {
+        let placed = play_on(CONSENT, serde_json::json!([{ "trait": "Caller", "event": "GO", "answers": [{ "operator": "audio/clock", "ok": { "code": "abc" } }] }]));
+        assert!(placed.is_ok(), "{placed:?}");
+        let bare = CONSENT.replace(r#","_metadata":{"operatorSites":{"audio/clock":"client"}}"#, "");
+        let error = play_on(&bare, serde_json::json!([{ "trait": "Caller", "event": "GO", "answers": [{ "operator": "audio/clock", "ok": { "code": "abc" } }] }])).unwrap_err();
+        assert!(error.contains("is not an os operator or a client host ask"), "control: the first program's sites do not leak: {error}");
     }
 
     fn consent_step(event: &str, answer: serde_json::Value) -> Result<serde_json::Value, String> {
-        consent_on_the_client();
         play_on(CONSENT, serde_json::json!([{ "trait": "Caller", "event": event, "answers": [answer] }]))
     }
 
@@ -1740,7 +1743,6 @@ mod tests {
 
     #[test]
     fn control_a_host_ask_with_no_answer_fails_unavailable_as_a_step_with_no_host() {
-        consent_on_the_client();
         let report = play_on(CONSENT, serde_json::json!([{ "trait": "Caller", "event": "GO", "answers": [] }])).unwrap();
         assert_eq!(last_state(&report), "failed", "{report}");
         assert!(report["steps"][0]["entityAfter"]["seen"].as_str().unwrap_or("").starts_with("unavailable-"), "{report}");
@@ -1757,7 +1759,6 @@ mod tests {
     fn a_host_ask_answer_no_ask_takes_refuses_the_step() {
         let error = consent_step("GO", serde_json::json!({ "operator": "audio/clock", "ok": { "code": "a" } }))
             .and_then(|_| {
-                consent_on_the_client();
                 play_on(CONSENT, serde_json::json!([{ "trait": "Caller", "event": "GO", "answers": [
                     { "operator": "audio/clock", "ok": { "code": "a" } },
                     { "operator": "audio/clock", "ok": { "code": "b" } }
@@ -1779,16 +1780,10 @@ mod tests {
         {"from":"capturing","to":"idle","event":"TAKEN","effects":[]},
         {"from":"capturing","to":"idle","event":"CLOSED","effects":[]},
         {"from":"capturing","to":"failed","event":"FAILED","effects":[["set","@entity.seen",["str/concat","@payload.kind","-","@payload.error"]]]}
-    ]}}]}]}"#;
-
-    fn camera_on_the_client() {
-        let sites = std::collections::BTreeMap::from([("browser/camera-capture".to_string(), "client".to_string())]);
-        orbital_core_base::runs_on::install_operator_sites(&sites).unwrap();
-    }
+    ]}}]}],"_metadata":{"operatorSites":{"browser/camera-capture":"client"}}}"#;
 
     #[test]
     fn a_pending_camera_answer_leaves_the_photo_ask_open_and_the_trait_capturing() {
-        camera_on_the_client();
         let report = play_on(CAMERA, serde_json::json!([{ "trait": "Camera", "event": "GO", "answers": [{ "operator": "browser/camera-capture", "pending": true }] }])).unwrap();
         assert_eq!(report["steps"][0]["entityAfter"]["seen"], "", "no failure route fired: {report}");
         assert_eq!(last_state(&report), "capturing", "{report}");
@@ -1796,21 +1791,18 @@ mod tests {
 
     #[test]
     fn control_a_camera_answer_with_an_error_fires_the_failure_route_with_its_kind() {
-        camera_on_the_client();
         let report = play_on(CAMERA, serde_json::json!([{ "trait": "Camera", "event": "GO", "answers": [{ "operator": "browser/camera-capture", "error": { "kind": "denied", "message": "no" } }] }])).unwrap();
         assert_eq!(report["steps"][0]["entityAfter"]["seen"], "denied-no", "{report}");
     }
 
     #[test]
     fn a_cancelled_camera_answer_fires_the_cancelled_route() {
-        camera_on_the_client();
         let report = play_on(CAMERA, serde_json::json!([{ "trait": "Camera", "event": "GO", "answers": [{ "operator": "browser/camera-capture", "cancelled": true }] }])).unwrap();
         assert_eq!(last_state(&report), "idle", "{report}");
     }
 
     #[test]
     fn control_a_pending_answer_no_ask_takes_refuses_the_step() {
-        consent_on_the_client();
         let two = serde_json::json!([{ "trait": "Caller", "event": "GO", "answers": [
             { "operator": "audio/clock", "pending": true },
             { "operator": "audio/clock", "pending": true }

@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use orbital_core_base::sync::Mutex;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub trait IslandRunner {
     /// Runs the island of `key` with `input` written from address 0, its `steps_left` global set to `steps_left`;
@@ -97,26 +97,31 @@ impl CallSite for Refuse {
     }
 }
 
-orbital_core_base::kernel_local! {
-    static KINDS: RefCell<Vec<Option<(OperatorKind, &'static str)>>> = const { RefCell::new(Vec::new()) };
-}
+type OperatorKinds = Vec<Option<(OperatorKind, &'static str)>>;
 
 fn kind_of(op_id: u32) -> Option<(OperatorKind, &'static str)> {
-    KINDS.with(|cell| {
-        let mut kinds = cell.borrow_mut();
-        if kinds.is_empty() {
-            for (name, operator) in operators() {
-                let at = operator.op_id as usize;
-                if kinds.len() <= at {
-                    kinds.resize_with(at + 1, || None);
-                }
-                if kinds[at].is_none() {
-                    kinds[at] = get_operator(name).map(|kind| (kind, name.as_str()));
-                }
+    static KINDS: OnceLock<OperatorKinds> = OnceLock::new();
+    if let Some(kinds) = KINDS.get() {
+        return kinds.get(op_id as usize)?.clone();
+    }
+    let built = {
+        let mut kinds: OperatorKinds = Vec::new();
+        for (name, operator) in operators() {
+            let at = operator.op_id as usize;
+            if kinds.len() <= at {
+                kinds.resize_with(at + 1, || None);
+            }
+            if kinds[at].is_none() {
+                kinds[at] = get_operator(name).map(|kind| (kind, name.as_str()));
             }
         }
-        kinds.get(op_id as usize)?.clone()
-    })
+        kinds
+    };
+    let found = built.get(op_id as usize).cloned().flatten();
+    if !built.is_empty() {
+        let _ = KINDS.set(built);
+    }
+    found
 }
 
 /// Applies operator `op_id` to `args` exactly as the walker does; None when the operator needs a call site or does not answer from values.

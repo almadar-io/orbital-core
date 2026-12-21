@@ -177,9 +177,9 @@ impl<'a> Callback<'a> {
 
     /// The result kind a `(fn …)` literal is declared to produce; read only when a map asks, so reading a callback's
     /// shape (the trait typer does) never types its trait.
-    fn kind(&self) -> Option<ListKind> {
+    fn kind(&self, ctx: &BindingContext) -> Option<ListKind> {
         match self {
-            Callback::Literal { list, .. } => callback_kind(list),
+            Callback::Literal { list, .. } => callback_kind(ctx.program_memo(), list),
             _ => None,
         }
     }
@@ -541,7 +541,7 @@ fn map_each(array: Shared<ArrayData>, callback: &Callback, ctx: &BindingContext)
         let results: Result<Vec<Value>, _> = array.view().iter().enumerate().map(|(i, item)| kept.answer(i, item.as_ref(), callback, ctx)).collect();
         return Ok(Value::array(results?));
     }
-    let kind = callback.kind();
+    let kind = callback.kind(ctx);
     let mut each = callback.each(ctx);
     let mut array = array;
     if let Some(kind) = kind {
@@ -1814,7 +1814,7 @@ fn each_in_parallel(items: &ArrayData, callback: &Callback, ctx: &BindingContext
         Some(item) => each.apply_indexed(item.into_owned(), i),
         None => unreachable!("an index under the list's length"),
     })?;
-    let Some(kind) = callback.kind() else {
+    let Some(kind) = callback.kind(ctx) else {
         return Ok(Value::array(results));
     };
     let len = results.len();
