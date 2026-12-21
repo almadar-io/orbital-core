@@ -148,9 +148,9 @@ fn each_trait_config_mut(
                     let def = std::sync::Arc::make_mut(def);
                     (def.name.clone(), def.config.as_mut())
                 }
-                TraitReference::Reference { name, reference, config, .. } => (
-                    name.clone().or_else(|| reference.clone()).unwrap_or_else(|| index.to_string()),
-                    config.as_mut(),
+                TraitReference::Reference { reference, binding, .. } => (
+                    binding.name.clone().or_else(|| reference.clone()).unwrap_or_else(|| index.to_string()),
+                    binding.config.as_mut(),
                 ),
             };
             for (knob, field) in config.into_iter().flatten() {
@@ -159,7 +159,7 @@ fn each_trait_config_mut(
         }
         let overrides = orbital.reference.as_mut().and_then(|import| import.traits.as_mut());
         for (name, over) in overrides.into_iter().flatten() {
-            for (knob, field) in over.config.iter_mut().flatten() {
+            for (knob, field) in over.0.config.iter_mut().flatten() {
                 visit(format!("{}.{name}.config.{knob}", orbital.name), field);
             }
         }
@@ -216,14 +216,14 @@ pub fn config_message_keys(schema: &crate::schema::OrbitalSchema) -> Vec<String>
         .iter()
         .filter_map(|o| o.reference.as_ref().and_then(|import| import.traits.as_ref()))
         .flatten()
-        .flat_map(|(_, over)| over.config.iter().flatten());
+        .flat_map(|(_, over)| over.0.config.iter().flatten());
     let fields = schema
         .orbitals
         .iter()
         .flat_map(|o| &o.traits)
         .flat_map(|t| match t {
             TraitReference::Inline(def) => def.config.iter().flatten(),
-            TraitReference::Reference { config, .. } => config.iter().flatten(),
+            TraitReference::Reference { binding, .. } => binding.config.iter().flatten(),
         })
         .chain(overrides);
     let mut keys = Vec::new();

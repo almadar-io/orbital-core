@@ -484,9 +484,9 @@ impl RuntimeKernel {
         match trait_ref {
             TraitReference::Inline(def) => Some(Arc::clone(def)),
             TraitReference::Reference {
-                reference, name, ..
+                reference, binding, ..
             } => {
-                let lookup_name = reference.as_ref().or(name.as_ref())?;
+                let lookup_name = reference.as_ref().or(binding.name.as_ref())?;
                 for orbital in &schema.orbitals {
                     for other_trait_ref in &orbital.traits {
                         if let TraitReference::Inline(trait_def) = other_trait_ref {

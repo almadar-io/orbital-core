@@ -5,7 +5,7 @@ use std::prelude::v1::*;
 use crate::schema::sexpr::SExpression;
 use crate::schema::types::{
     ConfigField, EntityDefinition, EntityRef, FieldDefinition, FieldUpdate, ListenDefinition, Orbital, PageRef,
-    OrbitalRefObject, PayloadField, TraitDefinition, TraitReference,
+    OrbitalRefObject, PayloadField, TraitBinding, TraitDefinition, TraitReference,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -250,7 +250,8 @@ fn entity_reads(entity: &EntityDefinition, found: &mut dyn FnMut(&str)) {
 }
 
 fn trait_ref_reads(trait_ref: &TraitReference, found: &mut dyn FnMut(&str)) {
-    if let TraitReference::Reference { config, listens, linked_entity, .. } = trait_ref {
+    if let TraitReference::Reference { binding, .. } = trait_ref {
+        let TraitBinding { config, listens, linked_entity, .. } = binding;
         config.iter().flat_map(|c| c.values()).for_each(|field| config_field_reads(field, &mut *found));
         listens.iter().flatten().for_each(|listen| listen_reads(listen, &mut *found));
         if let Some(entity) = linked_entity {
@@ -375,10 +376,13 @@ impl ClosureKnobReads {
         }
         reference.config.iter().flat_map(|c| c.values()).for_each(|field| config_field_reads(field, &mut found));
         reference.extend.iter().chain(reference.retype.iter()).flatten().for_each(|field| field_def_reads(field, &mut found));
-        for over in reference.traits.iter().flat_map(|t| t.values()) {
+        for over in reference.traits.iter().flat_map(|t| t.values()).map(|o| &o.0) {
             over.config.iter().flat_map(|c| c.values()).for_each(|field| config_field_reads(field, &mut found));
-            for text in over.events.iter().chain(over.fields.iter()).flat_map(|m| m.values()).chain(over.linked_entity.iter()) {
+            for text in over.events.iter().chain(over.fields.iter()).flat_map(|m| m.values()).map(|t| t.as_str()) {
                 text_reads(text, &mut found);
+            }
+            if let Some(entity) = &over.linked_entity {
+                text_reads(entity, &mut found);
             }
             over.listens.iter().flatten().for_each(|listen| listen_reads(listen, &mut found));
         }

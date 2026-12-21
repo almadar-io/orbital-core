@@ -117,8 +117,8 @@ fn declaration_ids(schema: &OrbitalSchema) -> Vec<(String, Option<String>)> {
                         ));
                     }
                 }
-                TraitReference::Reference { id, .. } => {
-                    out.push((format!("{trait_at}.id"), id.clone()));
+                TraitReference::Reference { binding, .. } => {
+                    out.push((format!("{trait_at}.id"), binding.id.clone()));
                 }
             }
         }
@@ -358,7 +358,7 @@ fn stamp_orbital(orbital: &mut Orbital, synthetic_traits: &HashSet<String>, mint
             // derive definer knobs from — its `config` overrides only reach
             // an already-resolved base trait at inline time, so there is
             // nothing to skip here (probe P2).
-            TraitReference::Reference { config, .. } => (config.as_mut(), HashSet::new()),
+            TraitReference::Reference { binding, .. } => (binding.config.as_mut(), HashSet::new()),
         };
         stamp_config_ref_ids(config, &ids, &definer_knobs);
     }
@@ -615,14 +615,13 @@ fn mint_trait_ids(
     for tr in orbital.traits.iter_mut() {
         let TraitReference::Reference {
             reference,
-            id,
-            name,
+            binding,
             ..
         } = tr
         else {
             continue;
         };
-        let local_name = name.clone().or_else(|| {
+        let local_name = binding.name.clone().or_else(|| {
             reference
                 .as_ref()
                 .map(|r| r.rsplit('.').next().unwrap_or(r).to_string())
@@ -634,7 +633,7 @@ fn mint_trait_ids(
             continue;
         }
         let minted = minter.mint(IdKind::Trait, &local_name, None);
-        *id = Some(minted.clone());
+        binding.id = Some(minted.clone());
         ids.traits.insert(local_name, minted);
     }
 }
@@ -725,9 +724,7 @@ fn resolve_trait_ref_edges(tr: &mut TraitReference, ids: &OrbitalIds) {
         TraitReference::Reference {
             reference,
             ref_id,
-            linked_entity,
-            linked_entity_id,
-            ..
+            binding,
         } => {
             // Bare in-file trait name resolves (page `-> TraitName`); dotted
             // `Alias.traits.X` import paths stay None.
@@ -735,7 +732,8 @@ fn resolve_trait_ref_edges(tr: &mut TraitReference, ids: &OrbitalIds) {
                 .as_ref()
                 .filter(|r| !r.contains('.'))
                 .and_then(|r| ids.traits.get(r).cloned());
-            *linked_entity_id = linked_entity
+            binding.linked_entity_id = binding
+                .linked_entity
                 .as_ref()
                 .and_then(|n| ids.entities.get(n).cloned());
         }

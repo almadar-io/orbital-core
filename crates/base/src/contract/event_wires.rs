@@ -40,8 +40,8 @@ pub fn event_wires(schema: &OrbitalSchema) -> Result<Vec<EventWire>, MalformedId
             let def = match reference {
                 TraitReference::Inline(def) => Some(Arc::clone(def)),
                 TraitReference::Reference {
-                    reference, name, ..
-                } => reference.as_ref().or(name.as_ref()).and_then(|wanted| {
+                    reference, binding, ..
+                } => reference.as_ref().or(binding.name.as_ref()).and_then(|wanted| {
                     schema
                         .orbitals
                         .iter()

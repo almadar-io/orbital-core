@@ -641,40 +641,71 @@ pub struct OrbitalRefObject {
 
 /// One `traits { UpstreamTrait { ... } }` entry of an orbital import: the §8
 /// trait-reference override surface, applied to a single imported trait.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct OrbitalRefTraitOverride {
-    /// `-> Entity` on the entry: rebinds the trait's linked entity.
+#[derive(Debug, Clone, Default)]
+pub struct OrbitalRefTraitOverride(pub TraitBinding);
+
+#[derive(Serialize, Deserialize)]
+struct OrbitalRefTraitOverrideWire {
     #[serde(
         rename = "linkedEntity",
         default,
         skip_serializing_if = "Option::is_none"
     )]
-    pub linked_entity: Option<String>,
-
+    linked_entity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config: Option<crate::collections::IndexMap<String, ConfigField>>,
-
+    config: Option<crate::collections::IndexMap<String, ConfigField>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub events: Option<crate::collections::IndexMap<String, String>>,
-
+    events: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fields: Option<crate::collections::IndexMap<String, String>>,
-
-    /// Replaces the trait's whole `listens` array when present.
+    fields: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub listens: Option<Vec<ListenDefinition>>,
-
+    listens: Option<Vec<ListenDefinition>>,
     #[serde(
         rename = "emitsScope",
         default,
         skip_serializing_if = "Option::is_none"
     )]
-    pub emits_scope: Option<EventScope>,
-
-    /// `traits { Up [client|server] }`: replaces the imported trait's
-    /// declared dispatch mode.
+    emits_scope: Option<EventScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dispatch: Option<DispatchMode>,
+    dispatch: Option<DispatchMode>,
+}
+
+impl Serialize for OrbitalRefTraitOverride {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let b = &self.0;
+        OrbitalRefTraitOverrideWire {
+            linked_entity: b.linked_entity.clone(),
+            config: b.config.clone(),
+            events: b.events.clone(),
+            fields: b.fields.clone(),
+            listens: b.listens.clone(),
+            emits_scope: b.emits_scope.clone(),
+            dispatch: b.dispatch,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for OrbitalRefTraitOverride {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let w = OrbitalRefTraitOverrideWire::deserialize(deserializer)?;
+        Ok(OrbitalRefTraitOverride(TraitBinding {
+            linked_entity: w.linked_entity,
+            config: w.config,
+            events: w.events,
+            fields: w.fields,
+            listens: w.listens,
+            emits_scope: w.emits_scope,
+            dispatch: w.dispatch,
+            ..Default::default()
+        }))
+    }
 }
 
 /// One `listens { Source.EVENT -> Target.TRIGGER }` entry of an orbital

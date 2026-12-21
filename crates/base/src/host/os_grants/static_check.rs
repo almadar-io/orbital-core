@@ -451,8 +451,9 @@ fn trait_path(
     let name = match trait_ref {
         TraitReference::Inline(td) => td.name.as_str(),
         TraitReference::Reference {
-            name, reference, ..
-        } => name
+            binding, reference, ..
+        } => binding
+            .name
             .as_deref()
             .or(reference.as_deref())
             .unwrap_or("<anonymous>"),

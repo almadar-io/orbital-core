@@ -49,7 +49,7 @@ pub struct OirPage {
     #[serde(default)]
     pub sections: Vec<OirSection>,
     #[serde(default)]
-    pub traits: Vec<OirTraitBinding>,
+    pub traits: Vec<OirPageTraitBinding>,
     #[serde(default)]
     pub entity_bindings: Vec<OirEntityBinding>,
     #[serde(default)]
@@ -169,7 +169,7 @@ pub struct OirSectionEvent {
 /// Trait binding
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct OirTraitBinding {
+pub struct OirPageTraitBinding {
     pub trait_name: String,
     /// V4 dual-carry id sibling of `trait_name` — optional until the Phase-7 flip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -178,7 +178,7 @@ pub struct OirTraitBinding {
     pub config: Option<OirObject>,
 }
 
-impl OirTraitBinding {
+impl OirPageTraitBinding {
     /// Create a new trait binding
     pub fn new(trait_name: impl Into<String>) -> Self {
         Self {

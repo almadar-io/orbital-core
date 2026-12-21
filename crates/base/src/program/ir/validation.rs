@@ -632,7 +632,7 @@ mod tests {
         // Add page
         let mut page = OirPage::new("TaskList", "/tasks");
         page.traits
-            .push(crate::ir::types::OirTraitBinding::new("TaskLifecycle"));
+            .push(crate::ir::types::OirPageTraitBinding::new("TaskLifecycle"));
         module.pages.push(page);
 
         module

@@ -96,8 +96,8 @@ pub fn normalize_fn_shapes(schema: &mut OrbitalSchema) {
                         }
                     }
                 }
-                TraitReference::Reference { config, .. } => {
-                    if let Some(cfg) = config.as_mut() {
+                TraitReference::Reference { binding, .. } => {
+                    if let Some(cfg) = binding.config.as_mut() {
                         for field in cfg.values_mut() {
                             if let Some(default) = field.default.as_mut() {
                                 default.normalize_fn_shapes();

@@ -991,6 +991,59 @@ fn orbital_ref_object_roundtrips_through_serde() {
 }
 
 #[test]
+fn trait_reference_with_every_key_round_trips_unchanged() {
+    let wire = serde_json::json!({
+        "ref": "Up.traits.Thing",
+        "refId": "trait_up",
+        "id": "trait_local",
+        "name": "LocalThing",
+        "linkedEntity": "Item",
+        "linkedEntityId": "entity_item",
+        "config": { "size": { "type": "string", "default": "x" } },
+        "events": { "OPEN": "ADD_ITEM" },
+        "eventIds": { "OPEN": "event_open" },
+        "fields": { "title": "dishName" },
+        "listens": [{ "event": "A", "triggers": "B" }],
+        "emitsScope": "internal",
+        "typeArgs": { "V": "string" },
+        "dispatch": "client"
+    });
+    let parsed: TraitReference = from_json_value(&wire).expect("deserializes");
+    let TraitReference::Reference { reference, ref_id, binding } = &parsed else {
+        panic!("a ref key is a reference");
+    };
+    assert_eq!(reference.as_deref(), Some("Up.traits.Thing"));
+    assert_eq!(ref_id.as_deref(), Some("trait_up"));
+    assert_eq!(binding.name.as_deref(), Some("LocalThing"));
+    assert_eq!(serde_json::to_value(&parsed).expect("serializes"), wire);
+}
+
+#[test]
+fn orbital_ref_trait_override_round_trips_unchanged() {
+    let wire = serde_json::json!({
+        "linkedEntity": "Item",
+        "config": { "size": { "type": "string", "default": "x" } },
+        "events": { "OPEN": "ADD_ITEM" },
+        "fields": { "title": "dishName" },
+        "listens": [{ "event": "A", "triggers": "B" }],
+        "emitsScope": "external",
+        "dispatch": "server"
+    });
+    let parsed: OrbitalRefTraitOverride = from_json_value(&wire).expect("deserializes");
+    assert_eq!(serde_json::to_value(&parsed).expect("serializes"), wire);
+}
+
+#[test]
+fn a_default_trait_binding_overrides_nothing() {
+    let binding = TraitBinding::default();
+    assert!(binding.id.is_none() && binding.name.is_none());
+    assert!(binding.linked_entity.is_none() && binding.linked_entity_id.is_none());
+    assert!(binding.config.is_none() && binding.events.is_none() && binding.event_ids.is_none());
+    assert!(binding.fields.is_none() && binding.listens.is_none() && binding.emits_scope.is_none());
+    assert!(binding.type_args.is_none() && binding.dispatch.is_none());
+}
+
+#[test]
 fn orbital_config_defaults_to_none_on_missing_key() {
     let orbital_json = r#"{
             "name": "TestOrbital",

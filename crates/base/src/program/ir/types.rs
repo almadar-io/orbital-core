@@ -360,7 +360,7 @@ pub use entity::{OirCardinality, OirConstraint, OirEntity, OirField, OirPersiste
 pub use oir_type::{no_fields, OirType};
 pub use page::{
     initial_of, OirEntityBinding, OirNavigation, OirPage, OirPattern, OirSection, OirSectionEvent,
-    OirTraitBinding, OirViewType,
+    OirPageTraitBinding, OirViewType,
 };
 pub(crate) use shape::{deserialize_ledger_schema_version, deserialize_resolved_contract_version, deserialize_type_contract_version, exact_version};
 pub use shape::{

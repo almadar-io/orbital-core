@@ -72,17 +72,25 @@ pub enum TraitReference {
         reference: Option<String>,
         /// V4 dual-carry id sibling of `reference` — optional until the Phase-7 flip.
         ref_id: Option<String>,
+        binding: TraitBinding,
+    },
+}
+
+/// The per-use override record of a trait reference: every field a call site
+/// may set on the trait it references.
+#[derive(Debug, Clone, Default)]
+pub struct TraitBinding {
         /// V4 LOCAL DECLARATION id — the identity of this trait AS DECLARED in
         /// its orbital (`trait X = Alias.traits.Y` declares node X; `ref_id`
         /// carries Y's id). Minted by `stamp_identity` so page trait refs and
         /// `@trait.X` embeds resolve by id across `name:` renames — the
         /// composed-organism surface was the one declaration class without an
         /// id (battery 2026-07-20 FACTORY-PAGE-TRAIT-NAME-COUPLING).
-        id: Option<String>,
-        name: Option<String>,
-        linked_entity: Option<String>,
+        pub id: Option<String>,
+        pub name: Option<String>,
+        pub linked_entity: Option<String>,
         /// V4 dual-carry id sibling of `linked_entity` — optional until the Phase-7 flip.
-        linked_entity_id: Option<String>,
+        pub linked_entity_id: Option<String>,
         /// Call-site config overrides. Each entry may be a plain wiring
         /// (`ConfigField` with only `default` set, `field_type` = `"unknown"`)
         /// or a fully-annotated re-declaration (`field_type`, `label`,
@@ -95,32 +103,32 @@ pub enum TraitReference {
         /// Serialization: a plain wiring value serializes as
         /// `{ "key": { "type": "unknown", "default": <SExpr> } }` — the
         /// same shape the atom's config block uses, so round-trip is clean.
-        config: Option<crate::collections::IndexMap<String, ConfigField>>,
+        pub config: Option<crate::collections::IndexMap<String, ConfigField>>,
         /// Phase F: caller-supplied event-key renames, e.g. {"OPEN": "ADD_ITEM"}.
         /// The inline phase rewrites every occurrence of the atom-declared event
         /// key (StateMachine.events[*].key, transitions[*].event, emits[*].event,
         /// listens[*].event/triggers, and any SExpression event references) to
         /// the caller-supplied value.
-        events: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
+        pub events: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
         /// V4 dual-carry id siblings of `events` keys (baked event name → id) —
         /// optional until the Phase-7 flip.
-        event_ids: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
+        pub event_ids: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
         /// Per-key entity-field rename map, e.g. {"title": "dishName"}. Mirrors
         /// `events`: the inline phase rewrites every `@entity.<old>` read inside
         /// the resolved trait to `@entity.<new>` at the call site, so a DATA
         /// field the trait reads can be satisfied by a differently-named field
         /// on the rebind target. Keys are the trait's declared field names;
         /// values are the target entity's field names.
-        fields: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
+        pub fields: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
         /// Phase F.7: replace the imported trait's `listens` array with the
         /// caller-supplied list. Empty array clears all upstream listens.
         /// Applied AFTER the substitution pass, overwriting whatever the
         /// upstream declared. Use sparingly: this drops external event wiring.
-        listens: Option<Vec<ListenDefinition>>,
+        pub listens: Option<Vec<ListenDefinition>>,
         /// Phase F.7: set every emit's `scope` to the caller-supplied value.
         /// `Internal` confines emits to the orbital's internal bus; `External`
         /// broadcasts them. Applied after substitution and listens replacement.
-        emits_scope: Option<EventScope>,
+        pub emits_scope: Option<EventScope>,
         /// Increment 3-II: call-site type-parameter arguments, e.g.
         /// `{"V": "string"}` from `trait X :: V string = Alias.traits.Y { ... }`.
         /// Reinterpretation of the pre-existing `::` type-annotation surface —
@@ -131,11 +139,10 @@ pub enum TraitReference {
         /// resolved source trait's `type_params` to substitute each
         /// `"$<param>"` payload sentinel; unconsumed keys (source declares no
         /// matching param) are a harmless no-op.
-        type_args: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
+        pub type_args: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
         /// Call-site dispatch mode (`trait X = Alias.traits.Y -> E [client]`):
         /// replaces the mode the atom declared when present.
-        dispatch: Option<DispatchMode>,
-    },
+        pub dispatch: Option<DispatchMode>,
 }
 
 impl TraitReference {
@@ -144,8 +151,8 @@ impl TraitReference {
         match self {
             TraitReference::Inline(def) => Some(&def.name),
             TraitReference::Reference {
-                reference, name, ..
-            } => reference.as_deref().or(name.as_deref()),
+                reference, binding, ..
+            } => reference.as_deref().or(binding.name.as_deref()),
         }
     }
 
@@ -164,7 +171,7 @@ impl TraitReference {
     pub fn trait_decl_id(&self) -> Option<&str> {
         match self {
             TraitReference::Inline(def) => def.id.as_deref(),
-            TraitReference::Reference { id, .. } => id.as_deref(),
+            TraitReference::Reference { binding, .. } => binding.id.as_deref(),
         }
     }
 }
@@ -256,33 +263,22 @@ impl Serialize for TraitReference {
             TraitReference::Reference {
                 reference,
                 ref_id,
-                id,
-                name,
-                linked_entity,
-                linked_entity_id,
-                config,
-                events,
-                event_ids,
-                fields,
-                listens,
-                emits_scope,
-                type_args,
-                dispatch,
+                binding,
             } => TraitReferenceFieldsRef {
                 reference,
                 ref_id,
-                id,
-                name,
-                linked_entity,
-                linked_entity_id,
-                config,
-                events,
-                event_ids,
-                fields,
-                listens,
-                emits_scope,
-                type_args,
-                dispatch,
+                id: &binding.id,
+                name: &binding.name,
+                linked_entity: &binding.linked_entity,
+                linked_entity_id: &binding.linked_entity_id,
+                config: &binding.config,
+                events: &binding.events,
+                event_ids: &binding.event_ids,
+                fields: &binding.fields,
+                listens: &binding.listens,
+                emits_scope: &binding.emits_scope,
+                type_args: &binding.type_args,
+                dispatch: &binding.dispatch,
             }
             .serialize(serializer),
         }
@@ -407,18 +403,20 @@ impl<'de> Deserialize<'de> for TraitReference {
             Ok(TraitReference::Reference {
                 reference: f.reference,
                 ref_id: f.ref_id,
-                id: f.id,
-                name: f.name,
-                linked_entity: f.linked_entity,
-                linked_entity_id: f.linked_entity_id,
-                config: f.config,
-                events: f.events,
-                event_ids: f.event_ids,
-                fields: f.fields,
-                listens: f.listens,
-                emits_scope: f.emits_scope,
-                type_args: f.type_args,
-                dispatch: f.dispatch,
+                binding: TraitBinding {
+                    id: f.id,
+                    name: f.name,
+                    linked_entity: f.linked_entity,
+                    linked_entity_id: f.linked_entity_id,
+                    config: f.config,
+                    events: f.events,
+                    event_ids: f.event_ids,
+                    fields: f.fields,
+                    listens: f.listens,
+                    emits_scope: f.emits_scope,
+                    type_args: f.type_args,
+                    dispatch: f.dispatch,
+                },
             })
         } else {
             let td = held

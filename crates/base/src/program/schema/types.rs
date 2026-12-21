@@ -423,8 +423,8 @@ pub use theme::{
 };
 pub use traits::{
     retired_trait_keys, ConfigField, DispatchMode, EntityFieldContract, RetiredTraitKey,
-    SourceBehaviorMetadata, SourceDeclarationMetadata, StepOwner, TraitDefinition, TraitReference,
-    TraitTypeParamDef, RETIRED_TRAIT_KEY_CODE,
+    SourceBehaviorMetadata, SourceDeclarationMetadata, StepOwner, TraitBinding, TraitDefinition,
+    TraitReference, TraitTypeParamDef, RETIRED_TRAIT_KEY_CODE,
 };
 
 #[cfg(test)]
