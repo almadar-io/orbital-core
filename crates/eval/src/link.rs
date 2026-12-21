@@ -18,7 +18,7 @@ use orbital_core_base::schema::instantiate::{
 use orbital_core_base::schema::{
     EntityRef, FieldDefinition, ListenSource, ListenSourceRetarget, NonEmptyText, OrbitalSchema, TraitBinding, TraitDefinition, TraitReference,
 };
-use orbital_core_base::schema::{ConfigProvenanceRecord, PayloadField};
+use orbital_core_base::schema::PayloadField;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -128,20 +128,7 @@ pub fn instantiate(body: &Arc<TraitDefinition>, binding: &TraitBinding) -> Resul
     let field_subs = live_renames(&binding.fields);
     if !field_subs.is_empty() {
         rewrite_entity_fields_in_trait(&mut td, &field_subs);
-        if let Some(bound) = td.linked_entity.clone() {
-            td.state_machine.edit(|machine| {
-                for transition in machine.transitions.iter_mut() {
-                    for effect in transition.effects.iter_mut().flatten() {
-                        rewrite_persist_data_keys(effect, &field_subs, &bound);
-                    }
-                }
-            });
-            for tick in td.ticks.iter_mut().flatten() {
-                for effect in tick.effects.iter_mut() {
-                    rewrite_persist_data_keys(effect, &field_subs, &bound);
-                }
-            }
-        }
+        rewrite_persist_keys(&mut td, &field_subs);
     }
 
     let page_paths = live_renames(&binding.page_paths);
@@ -218,32 +205,123 @@ pub fn instantiate(body: &Arc<TraitDefinition>, binding: &TraitBinding) -> Resul
     Ok(Arc::new(td))
 }
 
+fn rewrite_persist_keys(td: &mut TraitDefinition, field_subs: &IndexMap<String, String>) {
+    if field_subs.is_empty() {
+        return;
+    }
+    let Some(bound) = td.linked_entity.clone() else {
+        return;
+    };
+    td.state_machine.edit(|machine| {
+        for transition in machine.transitions.iter_mut() {
+            for effect in transition.effects.iter_mut().flatten() {
+                rewrite_persist_data_keys(effect, field_subs, &bound);
+            }
+        }
+    });
+    for tick in td.ticks.iter_mut().flatten() {
+        for effect in tick.effects.iter_mut() {
+            rewrite_persist_data_keys(effect, field_subs, &bound);
+        }
+    }
+}
+
+/// The identifier, field-path and persist-key walk over a trait's transitions and ticks for the entity, event and
+/// field renames of one use, then the entity contract's field names.
+fn apply_renames(
+    td: &mut TraitDefinition,
+    entity_subs: &IndexMap<String, String>,
+    event_subs: &IndexMap<String, String>,
+    field_subs: &IndexMap<String, String>,
+) {
+    use orbital_core_base::schema::instantiate::{rewrite_entity_field_paths, rewrite_identifiers};
+    if !entity_subs.is_empty() || !event_subs.is_empty() || !field_subs.is_empty() {
+        let names_a_sub = |text: &str| {
+            entity_subs.contains_key(text)
+                || event_subs.contains_key(text)
+                || text.strip_prefix('@').is_some_and(|rest| {
+                    entity_subs.contains_key(&rest[..rest.find('.').unwrap_or(rest.len())])
+                })
+        };
+        let plan = |machine: &orbital_core_base::schema::StateMachine| {
+            // Field renames also reach persist data keys, which no string leaf shows.
+            if !field_subs.is_empty() {
+                return Some(());
+            }
+            let in_machine = machine.states.iter().filter_map(|s| s.holds.as_ref()).any(|e| e.any_string(names_a_sub))
+                || machine.transitions.iter().any(|t| {
+                    t.ensures.iter().flatten().chain(t.guard.iter()).chain(t.effects.iter().flatten()).any(|e| e.any_string(names_a_sub))
+                });
+            in_machine.then_some(())
+        };
+        td.state_machine.edit_if(plan, |machine, ()| {
+            for p in machine.propositions_mut() {
+                rewrite_identifiers(p, entity_subs, event_subs);
+                rewrite_entity_field_paths(p, field_subs);
+            }
+            for transition in machine.transitions.iter_mut() {
+                if let Some(guard) = transition.guard.as_mut() {
+                    rewrite_identifiers(guard, entity_subs, event_subs);
+                    rewrite_entity_field_paths(guard, field_subs);
+                }
+                if let Some(effects) = transition.effects.as_mut() {
+                    for effect in effects.iter_mut() {
+                        rewrite_identifiers(effect, entity_subs, event_subs);
+                        rewrite_entity_field_paths(effect, field_subs);
+                    }
+                }
+            }
+        });
+        if let Some(ticks) = td.ticks.as_mut() {
+            for tick in ticks.iter_mut() {
+                if let Some(guard) = tick.guard.as_mut() {
+                    rewrite_identifiers(guard, entity_subs, event_subs);
+                    rewrite_entity_field_paths(guard, field_subs);
+                }
+                for effect in tick.effects.iter_mut() {
+                    rewrite_identifiers(effect, entity_subs, event_subs);
+                    rewrite_entity_field_paths(effect, field_subs);
+                }
+            }
+        }
+        rewrite_persist_keys(td, field_subs);
+    }
+    if !field_subs.is_empty() {
+        if let Some(contract) = td.entity_contract.as_mut() {
+            for f in contract.requires.iter_mut().chain(contract.provides.iter_mut()) {
+                if let Some(to) = field_subs.get(f) {
+                    *f = to.clone();
+                }
+            }
+        }
+    }
+}
+
 /// What the compiler's per-use pass holds beyond the binding: the consumer's entity ids, whether an import load
-/// defers `@config` substitution, the declaring atom's types, the provenance sink, and the edits only the
+/// defers `@config` substitution, the declaring atom's types, and the edits only the
 /// composing orbital knows, run right after the overrides.
 pub struct InstantiateContext<'a> {
     pub entity_ids: &'a IndexMap<String, String>,
     pub defer_config_subst: bool,
     pub declared_types: Option<&'a BTreeMap<String, Vec<PayloadField>>>,
-    pub recorder: &'a mut Vec<ConfigProvenanceRecord>,
     pub after_overrides: &'a mut dyn FnMut(&mut TraitDefinition),
 }
 
 /// `instantiate` for a body still carrying live `@config` knobs: the overrides routine folds and substitutes the
 /// binding's config, then the binding's structural fields land as in `instantiate`. The use's type arguments
-/// and source entity replace the body's outright. Answers the knob reads the use's substitution made.
+/// and source entity replace the body's outright. Answers what the use's substitution learned.
 pub fn instantiate_in(
     body: Arc<TraitDefinition>,
     binding: &TraitBinding,
     cx: &mut InstantiateContext<'_>,
-) -> Result<(Arc<TraitDefinition>, Vec<overrides::EffectKnobRead>), overrides::LinkError> {
+) -> Result<(Arc<TraitDefinition>, overrides::OverrideOutcome), overrides::LinkError> {
     let mut td = Arc::unwrap_or_clone(body);
     let plain = |map: &IndexMap<orbital_core_base::schema::NonEmptyText, orbital_core_base::schema::NonEmptyText>| {
         map.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<IndexMap<String, String>>()
     };
     let events = binding.events.as_ref().map(plain);
     let fields = binding.fields.as_ref().map(plain);
-    let knob_reads = overrides::apply_overrides_to_trait(
+    let outcome = overrides::apply_overrides_to_trait(
         &mut td,
         binding.linked_entity.as_ref(),
         cx.entity_ids,
@@ -252,14 +330,13 @@ pub fn instantiate_in(
         events.as_ref(),
         fields.as_ref(),
         cx.defer_config_subst,
-        cx.recorder,
         cx.declared_types,
     )?;
     (cx.after_overrides)(&mut td);
     td.type_args = binding.type_args.as_ref().map(plain);
     finish(&mut td, binding)?;
     td.source_entity_definition = binding.source_entity_definition.clone();
-    Ok((Arc::new(td), knob_reads))
+    Ok((Arc::new(td), outcome))
 }
 
 fn finish(td: &mut TraitDefinition, binding: &TraitBinding) -> Result<(), InstantiateError> {

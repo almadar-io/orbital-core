@@ -8,8 +8,8 @@ use super::override_fold::{canonicalize_unbound_trait_override, fold_call_site_k
 use crate::evaluator::{parse_iso, IsoShape};
 use orbital_core_base::collections::IndexMap;
 use orbital_core_base::schema::instantiate::{
-    resolve_event_scope_renames, rewrite_entity_field_paths, rewrite_entity_ref_ids,
-    rewrite_entity_typed_config_values, rewrite_identifiers, rewrite_payload_entity_refs, rewrite_persist_data_keys,
+    resolve_event_scope_renames, rewrite_entity_ref_ids,
+    rewrite_entity_typed_config_values, rewrite_payload_entity_refs,
     rewrite_trait_event_fields, rewrite_trait_expressions, InstantiateError,
 };
 use orbital_core_base::schema::{
@@ -156,11 +156,10 @@ pub fn apply_overrides_to_trait(
     // (top-level target), the `@config.X` strings are baked to their effective
     // values as before.
     defer_config_subst: bool,
-    recorder: &mut Vec<ConfigProvenanceRecord>,
     declared_types: Option<&BTreeMap<String, Vec<PayloadField>>>,
-) -> Result<Vec<EffectKnobRead>, LinkError> {
+) -> Result<OverrideOutcome, LinkError> {
     let original_name = trait_def.name.clone();
-    let mut knob_reads = Vec::new();
+    let mut outcome = OverrideOutcome::default();
     // 1. Direct name rename — applied first so all subsequent operations
     //    refer to the final name in any error messages.
     if let Some(new_name) = name {
@@ -415,82 +414,7 @@ pub fn apply_overrides_to_trait(
     }
 
     // 4. Walk SExpressions in transitions and ticks ONCE with both maps.
-    if !entity_subs.is_empty() || !event_subs.is_empty() || !field_subs.is_empty() {
-        let bound_entity = trait_def.linked_entity.as_deref();
-        let names_a_sub = |text: &str| {
-            entity_subs.contains_key(text)
-                || event_subs.contains_key(text)
-                || text.strip_prefix('@').is_some_and(|rest| {
-                    entity_subs.contains_key(&rest[..rest.find('.').unwrap_or(rest.len())])
-                })
-        };
-        let plan = |machine: &orbital_core_base::schema::StateMachine| {
-            // Field renames also reach persist data keys, which no string leaf shows.
-            if !field_subs.is_empty() {
-                return Some(());
-            }
-            let in_machine = machine.states.iter().filter_map(|s| s.holds.as_ref()).any(|e| e.any_string(names_a_sub))
-                || machine.transitions.iter().any(|t| {
-                    t.ensures.iter().flatten().chain(t.guard.iter()).chain(t.effects.iter().flatten()).any(|e| e.any_string(names_a_sub))
-                });
-            in_machine.then_some(())
-        };
-        trait_def.state_machine.edit_if(plan, |machine, ()| {
-            for p in machine.propositions_mut() {
-                rewrite_identifiers(p, &entity_subs, &event_subs);
-                rewrite_entity_field_paths(p, &field_subs);
-            }
-            for transition in machine.transitions.iter_mut() {
-                if let Some(guard) = transition.guard.as_mut() {
-                    rewrite_identifiers(guard, &entity_subs, &event_subs);
-                    rewrite_entity_field_paths(guard, &field_subs);
-                }
-                if let Some(effects) = transition.effects.as_mut() {
-                    for effect in effects.iter_mut() {
-                        rewrite_identifiers(effect, &entity_subs, &event_subs);
-                        rewrite_entity_field_paths(effect, &field_subs);
-                        if let Some(bound) = bound_entity {
-                            rewrite_persist_data_keys(effect, &field_subs, bound);
-                        }
-                    }
-                }
-            }
-        });
-        if let Some(ticks) = trait_def.ticks.as_mut() {
-            for tick in ticks.iter_mut() {
-                if let Some(guard) = tick.guard.as_mut() {
-                    rewrite_identifiers(guard, &entity_subs, &event_subs);
-                    rewrite_entity_field_paths(guard, &field_subs);
-                }
-                for effect in tick.effects.iter_mut() {
-                    rewrite_identifiers(effect, &entity_subs, &event_subs);
-                    rewrite_entity_field_paths(effect, &field_subs);
-                    if let Some(bound) = trait_def.linked_entity.as_deref() {
-                        rewrite_persist_data_keys(effect, &field_subs, bound);
-                    }
-                }
-            }
-        }
-    }
-
-    // 4b. Rewrite the trait's inferred `entity_contract.requires`/`provides` so
-    //     the post-inline rebind validator checks the RENAMED field names. A
-    //     `fields` remap turns a `requires: ["title"]` into `requires:
-    //     ["dishName"]`, matching the target entity.
-    if !field_subs.is_empty() {
-        if let Some(contract) = trait_def.entity_contract.as_mut() {
-            for f in contract.requires.iter_mut() {
-                if let Some(to) = field_subs.get(f) {
-                    *f = to.clone();
-                }
-            }
-            for f in contract.provides.iter_mut() {
-                if let Some(to) = field_subs.get(f) {
-                    *f = to.clone();
-                }
-            }
-        }
-    }
+    super::apply_renames(trait_def, &entity_subs, &event_subs, &field_subs);
 
     // 5. Walk the structured event-key fields. These live outside SExpression
     //    payloads, so the SExpression walk above does not reach them.
@@ -708,7 +632,7 @@ pub fn apply_overrides_to_trait(
         }
     }
     if !defer_config_subst && !effective_config.is_empty() {
-        record_config_provenance(trait_def, &effective_config, recorder);
+        outcome.provenance = record_config_provenance(trait_def, &effective_config);
         // Call-site payload captures stay UNSUBSTITUTED in the child body:
         // a knob whose effective value is a `@callsitePayload.<field>` capture
         // must remain `@config.<knob>` in the child's render so each engine
@@ -749,10 +673,10 @@ pub fn apply_overrides_to_trait(
         };
         let subst_config = without_callsite_captures(&effective_config, |k| !secret(k));
         let declared = declared_list_types(trait_def.config.as_ref(), &subst_config);
-        knob_reads = effect_knob_reads(trait_def, &subst_config);
-        rewrite_trait_config_bindings(trait_def, &subst_config, &declared);
+        outcome.knob_reads = effect_knob_reads(trait_def, &subst_config);
+        outcome.gated_os_uses = rewrite_trait_config_bindings(trait_def, &subst_config, &declared);
     }
-    Ok(knob_reads)
+    Ok(outcome)
 }
 
 /// §61 OPEN 1 replacement: resolve every emit payload field AND matching
@@ -1352,12 +1276,13 @@ fn declared_read(knob: &str, literal: &SExpression, shape: &SExpression) -> SExp
     ].into())
 }
 
-/// [`rewrite_config_bindings`] over every expression a trait carries.
+/// [`rewrite_config_bindings`] over every expression a trait carries. Answers what the `os/` calls behind a
+/// knob-reading guard need, noted where a guard reading `@config` becomes a literal.
 pub fn rewrite_trait_config_bindings(
     trait_def: &mut TraitDefinition,
     cfg: &orbital_core_base::schema::SObject,
     declared: &orbital_core_base::schema::SObject,
-) {
+) -> GatedOsUses {
     let fields = trait_def.config.clone();
     let knob_uses = orbital_core_base::schema::config_use::KnobUses::of(trait_def);
     let guarded = knob_uses.guarded_transitions();
@@ -1368,47 +1293,59 @@ pub fn rewrite_trait_config_bindings(
         }
         rewrite_config_bindings(expr, cfg, declared)
     });
+    let mut gated = GatedOsUses::default();
     if !guarded.is_empty() {
-        note_config_gated_os_uses(crate::os_grants::config_gated_uses(trait_def, &guarded, &knobs));
+        gated.note(crate::os_grants::config_gated_uses(trait_def, &guarded, &knobs));
     }
+    gated
 }
 
+/// The `os/` calls behind knob-reading guards that folds of trait knobs found, deduplicated in first-seen order,
+/// with the first error a fold met. The orbital being inlined stamps the uses on its grants.
 #[derive(Default)]
-struct GatedOsUses {
+pub struct GatedOsUses {
     uses: Vec<orbital_core_base::os_grants::ConfigGatedUse>,
     error: Option<orbital_core_base::language_data::LanguageDataError>,
 }
 
-thread_local! {
-    static GATED_OS_USES: std::cell::RefCell<GatedOsUses> = std::cell::RefCell::new(GatedOsUses::default());
-}
-
-fn note_config_gated_os_uses(found: Result<Vec<orbital_core_base::os_grants::ConfigGatedUse>, orbital_core_base::language_data::LanguageDataError>) {
-    GATED_OS_USES.with(|state| {
-        let mut state = state.borrow_mut();
+impl GatedOsUses {
+    fn note(&mut self, found: Result<Vec<orbital_core_base::os_grants::ConfigGatedUse>, orbital_core_base::language_data::LanguageDataError>) {
         match found {
             Ok(found) => {
                 for need in found {
-                    if !state.uses.contains(&need) {
-                        state.uses.push(need);
+                    if !self.uses.contains(&need) {
+                        self.uses.push(need);
                     }
                 }
             }
             Err(error) => {
-                state.error.get_or_insert(error);
+                self.error.get_or_insert(error);
             }
         }
-    });
+    }
+
+    pub fn absorb(&mut self, other: GatedOsUses) {
+        self.note(Ok(other.uses));
+        if let Some(error) = other.error {
+            self.error.get_or_insert(error);
+        }
+    }
+
+    pub fn finish(self) -> Result<Vec<orbital_core_base::os_grants::ConfigGatedUse>, orbital_core_base::language_data::LanguageDataError> {
+        match self.error {
+            Some(error) => Err(error),
+            None => Ok(self.uses),
+        }
+    }
 }
 
-/// What the `os/` calls behind a knob-reading guard need, noted by every fold of a trait's knobs since the last take
-/// (the fold is where a guard reading `@config` becomes a literal); the orbital being inlined stamps it on its grants.
-pub fn take_config_gated_os_uses() -> Result<Vec<orbital_core_base::os_grants::ConfigGatedUse>, orbital_core_base::language_data::LanguageDataError> {
-    let state = GATED_OS_USES.with(|state| std::mem::take(&mut *state.borrow_mut()));
-    match state.error {
-        Some(error) => Err(error),
-        None => Ok(state.uses),
-    }
+/// What one use's overrides learned beyond the edited trait: the binding knobs its effects read, the config
+/// provenance of the knobs substituted, and the `os/` needs of its knob-reading guards.
+#[derive(Default)]
+pub struct OverrideOutcome {
+    pub knob_reads: Vec<EffectKnobRead>,
+    pub provenance: Vec<ConfigProvenanceRecord>,
+    pub gated_os_uses: GatedOsUses,
 }
 
 /// `expr` with every bare `@config.<knob>` read in an `os/` call's target position (the positions the kernel's
@@ -1747,23 +1684,24 @@ pub fn effect_knob_reads(
 pub fn record_config_provenance(
     trait_def: &TraitDefinition,
     cfg: &orbital_core_base::schema::SObject,
-    recorder: &mut Vec<ConfigProvenanceRecord>,
-) {
+) -> Vec<ConfigProvenanceRecord> {
+    let mut recorder = Vec::new();
     let trait_name = trait_def.name.as_str();
     for transition in &trait_def.state_machine.transitions {
         if let Some(effects) = transition.effects.as_ref() {
             for effect in effects {
-                record_render_ui_effect(effect, cfg, trait_name, recorder);
+                record_render_ui_effect(effect, cfg, trait_name, &mut recorder);
             }
         }
     }
     if let Some(ticks) = trait_def.ticks.as_ref() {
         for tick in ticks {
             for effect in &tick.effects {
-                record_render_ui_effect(effect, cfg, trait_name, recorder);
+                record_render_ui_effect(effect, cfg, trait_name, &mut recorder);
             }
         }
     }
+    recorder
 }
 
 /// Detect a `["render-ui", slot, {pattern}]` effect and walk its pattern tree.
