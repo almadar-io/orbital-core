@@ -271,6 +271,22 @@ mod tests {
     }
 
     #[test]
+    fn overriding_a_field_knob_keeps_its_declared_field_type() {
+        let declared: IndexMap<String, ConfigField> = from_json_value(
+            &json!({ "searchField": { "type": "field", "record": "@entity", "default": "name" } }),
+        )
+        .expect("declared");
+        let over: IndexMap<String, ConfigField> =
+            from_json_value(&json!({ "searchField": { "type": "unknown", "default": "title" } })).expect("override");
+        let folded = fold_declared_config_override(Some(&declared), Some(&over)).expect("declared folds");
+        assert_eq!(folded["searchField"].field_type, "field");
+        assert_eq!(folded["searchField"].default, Some(SExpression::string("title")));
+        let mut knob = declared["searchField"].clone();
+        fold_call_site_knob(&mut knob, &over["searchField"]);
+        assert_eq!(knob.field_type, "field");
+    }
+
+    #[test]
     fn a_none_override_of_a_trait_knob_is_unbound_and_other_knobs_keep_the_string() {
         let value = SExpression::string("none");
         assert_eq!(canonicalize_unbound_trait_override("trait", value.clone()), SExpression::Null);

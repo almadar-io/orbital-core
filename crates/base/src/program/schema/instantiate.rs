@@ -1245,55 +1245,9 @@ pub fn rewrite_persist_data_keys(
     }
 }
 
-/// A `fields {}` rename must also reach a config knob's OWN default value
-/// when the default value itself IS the field-name reference: a bare
-/// string equal to the renamed field (`searchField : string = title`,
-/// `std-app-search`) or a bare list of them (`formFields : [string] =
-/// (title contactId amount stage closedAt)`, `std-board`) — G3, `docs/
-/// Almadar_Compiler_Gaps.md` §82. The struct/array-of-struct case
-/// (`columns : [ColumnSpec]`, `resultFields : [AppSearchFieldSpec]`,
-/// `metrics : [MetricSpec]`) is already covered by
-/// `rewrite_entity_field_paths`'s `key`/`name`/`field` member rule above,
-/// which every call site of this function also runs on the same default.
-///
-/// A call-site `config {}` override collapses the atom's own declared
-/// `field_type` to `"unknown"` on the materialized trait (a separate,
-/// pre-existing gap in the override fold, not this one — the type is
-/// genuinely unrecoverable here), so this dispatches on the DEFAULT
-/// VALUE's shape (bare string / bare array of strings), not the declared
-/// type string. Deliberately scoped to config DEFAULTS ONLY — never
-/// guards/effects, where a bare string literal is far more likely to be an
-/// unrelated comparison value than a field name. `field_subs`'s domain is
-/// the small, closed set of field names actually being renamed on THIS
-/// import, so the residual risk this accepts is a config default whose
-/// value happens to literally equal one of those few old names.
-pub fn rewrite_bare_field_name_config_default(
-    default: &mut SExpression,
-    field_subs: &crate::collections::IndexMap<String, String>,
-) {
-    if field_subs.is_empty() {
-        return;
-    }
-    match default {
-        SExpression::String(s) => {
-            if !s.is_empty() && !s.starts_with('@') {
-                if let Some(to) = field_subs.get(s.as_str()) {
-                    *s = to.clone().into();
-                }
-            }
-        }
-        SExpression::Array(items) if items.iter().all(|i| matches!(i, SExpression::String(_))) => {
-            for item in items.iter_mut() {
-                if let SExpression::String(s) = item {
-                    if !s.is_empty() && !s.starts_with('@') {
-                        if let Some(to) = field_subs.get(s.as_str()) {
-                            *s = to.clone().into();
-                        }
-                    }
-                }
-            }
-        }
-        _ => {}
+fn rename_field_name(name: &mut crate::value::Shared<String>,field_subs: &crate::collections::IndexMap<String, String>) {
+    if let Some(to) = field_subs.get(name.as_str()) {
+        *name = to.clone().into();
     }
 }
 
@@ -2135,8 +2089,8 @@ pub fn rename_entities_in_trait(
 }
 
 /// Rewrite every config default in `cfg` through the field-rename map — the
-/// two-rewriter pair (`rewrite_entity_field_paths` +
-/// `rewrite_bare_field_name_config_default`) `rewrite_entity_fields_in_trait`
+/// path rewrite (`rewrite_entity_field_paths`) plus the rename of a default
+/// whose knob is declared `field` or `[field]`, which `rewrite_entity_fields_in_trait`
 /// applies to a trait's OWN declared config. Factored out so the SAME pass
 /// can ALSO run a second time, AFTER the per-trait loop's config-forward
 /// steps resolve a knob's `@config.<parent>` reference into a literal value
@@ -2162,12 +2116,20 @@ pub fn rewrite_entity_fields_in_config(
     for f in cfg.values_mut() {
         if let Some(default) = f.default.as_mut() {
             rewrite_entity_field_paths(default, field_subs);
-            // G3: the knob's OWN default value IS the field-name reference
-            // for a `string`/`[string]`-shaped knob (`searchField`/
-            // `formFields`-style) — see the function doc for why this
-            // dispatches on VALUE SHAPE, not the (post-override-fold, often
-            // `"unknown"`) declared type.
-            rewrite_bare_field_name_config_default(default, field_subs);
+            let bound_record = |record: Option<&str>| record == Some("@entity");
+            match (f.field_type.as_str(), default) {
+                ("field", SExpression::String(s)) if bound_record(f.record.as_deref()) => rename_field_name(s, field_subs),
+                ("[field]", SExpression::Array(items))
+                    if bound_record(f.items.as_ref().and_then(|item| item.record.as_deref())) =>
+                {
+                    for item in items.iter_mut() {
+                        if let SExpression::String(s) = item {
+                            rename_field_name(s, field_subs);
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -3703,5 +3665,51 @@ mod entity_ref_id_tests {
         let refs = t.entity_ref_ids.expect("refs");
         assert!(!refs.contains_key("ChannelMember"), "{refs:?}");
         assert_eq!(refs.get("Other").map(String::as_str), Some("ent_other"));
+    }
+}
+
+#[cfg(test)]
+mod field_knob_rename_tests {
+    use super::*;
+    use crate::json_value::from_json_value;
+    use serde_json::json;
+
+    fn config(knobs: serde_json::Value) -> crate::collections::IndexMap<String, ConfigField> {
+        from_json_value(&knobs).expect("config")
+    }
+
+    fn subs() -> crate::collections::IndexMap<String, String> {
+        [("name".to_string(), "title".to_string())].into_iter().collect()
+    }
+
+    #[test]
+    fn a_field_knob_default_is_renamed() {
+        let mut cfg = config(json!({ "searchField": { "type": "field", "record": "@entity", "default": "name" } }));
+        rewrite_entity_fields_in_config(&mut cfg, &subs());
+        assert_eq!(cfg["searchField"].default, Some(SExpression::string("title")));
+    }
+
+    #[test]
+    fn a_string_knob_default_equal_to_a_renamed_field_is_kept() {
+        let mut cfg = config(json!({ "label": { "type": "string", "default": "name" } }));
+        rewrite_entity_fields_in_config(&mut cfg, &subs());
+        assert_eq!(cfg["label"].default, Some(SExpression::string("name")));
+    }
+
+    #[test]
+    fn a_field_list_knob_is_renamed_element_wise() {
+        let mut cfg = config(json!({ "formFields": { "type": "[field]", "items": { "type": "field", "record": "@entity" }, "default": ["name", "stage"] } }));
+        rewrite_entity_fields_in_config(&mut cfg, &subs());
+        assert_eq!(
+            cfg["formFields"].default,
+            Some(SExpression::Array(vec![SExpression::string("title"), SExpression::string("stage")].into()))
+        );
+    }
+
+    #[test]
+    fn a_field_knob_of_another_entity_is_kept() {
+        let mut cfg = config(json!({ "dateField": { "type": "field", "record": "@entity(rowEntity)", "default": "name" } }));
+        rewrite_entity_fields_in_config(&mut cfg, &subs());
+        assert_eq!(cfg["dateField"].default, Some(SExpression::string("name")));
     }
 }
