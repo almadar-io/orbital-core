@@ -31,7 +31,7 @@ fn publication_reaches_fresh_threads_own_installs_win_and_an_empty_program_publi
     let schema = orbital_core_base::schema::parse_schema(r#"{"name":"empty","orbitals":[]}"#)
         .expect("a schema");
     assert_eq!(orbital_core_tier::publish_program(&schema), Ok(0));
-    background_compiler_publishes_a_run_trait_once_caches_it_and_skips_the_rest();
+    island_compiler_publishes_a_run_trait_once_caches_it_and_skips_the_rest();
 }
 
 fn two_trait_schema() -> Arc<orbital_core_base::schema::OrbitalSchema> {
@@ -46,7 +46,7 @@ fn two_trait_schema() -> Arc<orbital_core_base::schema::OrbitalSchema> {
         })
     };
     let schema = serde_json::json!({
-        "name": "BackgroundCompiled",
+        "name": "IslandCompiled",
         "typeContractVersion": 1,
         "orbitals": [{
             "name": "Counting",
@@ -57,19 +57,17 @@ fn two_trait_schema() -> Arc<orbital_core_base::schema::OrbitalSchema> {
     Arc::new(orbital_core_base::schema::parse_schema(&schema.to_string()).expect("a schema"))
 }
 
-fn background_compiler_publishes_a_run_trait_once_caches_it_and_skips_the_rest() {
+fn island_compiler_publishes_a_run_trait_once_caches_it_and_skips_the_rest() {
     use orbital_core_eval::evaluator::islands::TraitCompiler;
     let dir = std::env::temp_dir().join(format!("islands-cache-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let schema = two_trait_schema();
 
-    let first = orbital_core_tier::BackgroundCompiler::new(Some(dir.clone()));
-    first.idle();
+    let first = orbital_core_tier::IslandCompiler::new(Some(dir.clone()));
     assert!(first.compiled_of(&schema, 0, 0).is_empty(), "nothing is compiled before the trait runs");
     assert_eq!(first.typings(), 0, "a trait that never runs compiles nothing");
     first.first_run(&schema, 0, 0);
     first.first_run(&schema, 0, 0);
-    first.idle();
     assert_eq!(first.typings(), 1, "one typing for a trait body, however many first runs");
     assert!(!first.compiled_of(&schema, 0, 0).is_empty(), "the compiled islands of the trait are answered");
     assert!(first.compiled_of(&schema, 0, 1).is_empty(), "a trait that never ran has none");
@@ -87,9 +85,8 @@ fn background_compiler_publishes_a_run_trait_once_caches_it_and_skips_the_rest()
     assert_eq!(value, Value::Int(3));
     assert!(orbital_core_eval::evaluator::islands::stage(5) > answered, "the run trait's island answered a run that took the publication");
 
-    let second = orbital_core_tier::BackgroundCompiler::new(Some(dir.clone()));
+    let second = orbital_core_tier::IslandCompiler::new(Some(dir.clone()));
     second.first_run(&schema, 0, 0);
-    second.idle();
     assert_eq!(second.typings(), 0, "a second compiler on the same cache types nothing");
     assert!(!second.compiled_of(&schema, 0, 0).is_empty(), "a cache hit answers its islands too");
     let _ = std::fs::remove_dir_all(&dir);

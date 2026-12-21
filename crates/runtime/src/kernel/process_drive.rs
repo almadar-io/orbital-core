@@ -395,7 +395,7 @@ impl RuntimeKernel {
                 return here.park_asked(self, message, token, turn, frame, holds, requests);
             }
         };
-        self.yield_held(message, runner, held, continuation, parked);
+        self.yield_held(message, held, continuation, parked);
     }
 
     /// A turn on a scheduler thread stopped on host asks. Asks that never wait on I/O (deferred, a cancel, a draw, the
@@ -413,13 +413,13 @@ impl RuntimeKernel {
         let completion = matches!(held.reply, Some(ReplyTo::Completion(_)));
         let turn = YieldedTurn { continuation, held: Some(held), what, viewer, completion, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None };
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-        let parked = self.park_on_host_asks(message, turn, frame, requests);
+        self.park_on_host_asks(message, turn, frame, requests);
         #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
-        let parked: Result<(), (YieldedTurn, Vec<PendingRequest>)> = Err((turn, requests));
-        if let Err((mut turn, _)) = parked {
+        {
+            let (mut turn, _) = (turn, (frame, requests));
             let Some(held) = turn.held.take() else { return };
-            let why = format!("{} stopped on an I/O ask on a scheduler thread with no running process to park in", turn.what);
-            tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, what = %turn.what, "owner:host-ask-without-process");
+            let why = format!("{} stopped on an I/O ask on a kernel with no I/O pool to park on", turn.what);
+            tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, what = %turn.what, "owner:host-ask-without-io-pool");
             self.end_held(message, runner, held, Err(DispatchError::Kernel(super::KernelError::Internal(why))));
         }
     }
@@ -439,7 +439,7 @@ impl RuntimeKernel {
         }
     }
 
-    fn yield_held(&self, message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, mut held: Held, continuation: DispatchContinuation, parked: bool) {
+    fn yield_held(&self, message: &crate::kernel::Turn<'_>, mut held: Held, continuation: DispatchContinuation, parked: bool) {
         if let Some(ReplyTo::Completion(end)) = held.reply.as_mut() {
             message.carrying(self.turn(Arc::clone(&end.context))).route_parked(&end.site, &mut end.route);
         }
@@ -447,15 +447,11 @@ impl RuntimeKernel {
         let viewer = matches!(held.reply, Some(ReplyTo::Viewer { .. }));
         let completion = matches!(held.reply, Some(ReplyTo::Completion(_)));
         let turn = YieldedTurn { continuation, held: Some(held), what, viewer, completion, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None };
-        let sent = match (parked, frame) {
+        match (parked, frame) {
             (true, Some(frame)) => self.park_store_call_turn(message, &frame, turn),
             (true, None) => self.park_turn(message, turn),
             (false, Some(frame)) => self.continue_store_call_turn(&frame, turn),
             (false, None) => self.continue_owner_turn(message, turn),
-        };
-        if let Err(turn) = sent {
-            let _whole = super::scheduler::TurnBudget::off();
-            self.continue_held(message, runner, turn);
         }
     }
 

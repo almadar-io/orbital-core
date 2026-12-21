@@ -1468,6 +1468,8 @@ pub mod process_drive;
 pub use process_drive::{Answering, AskId};
 pub(crate) mod process;
 pub mod viewer_dispatch;
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+pub mod trait_compiler;
 pub(crate) mod scheduler;
 #[cfg(feature = "std")]
 pub mod schedule;

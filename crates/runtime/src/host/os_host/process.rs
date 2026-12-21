@@ -855,7 +855,6 @@ fn route_stdin<R: Read + Send + 'static>(
             site,
             move |job| start.submit(job),
             move |_| {
-                turn.wait();
                 let (outcome, bytes) = read_kept_or(&held, count, &mut reader);
                 (outcome, bytes, turn)
             },

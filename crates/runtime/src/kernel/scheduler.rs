@@ -26,7 +26,6 @@ pub(crate) fn clock_ns() -> u64 {
     0
 }
 
-#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 pub(crate) mod clock;
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 mod threads;

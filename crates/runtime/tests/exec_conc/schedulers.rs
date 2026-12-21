@@ -345,3 +345,62 @@ fn no_in_kernel_wait_blocks_a_scheduler_thread() {
     until("every owner ran its messages", || !kernel.owner_work_in_flight());
     assert_eq!(table(&kernel, "schedulerThreads"), table(&kernel, "schedulerSlots"), "a scheduler thread was started beside the slots' own");
 }
+
+/// Records the thread each job runs on; its compile is held until the gate opens.
+struct RecordingCompiler {
+    gate: Mutex<std::sync::mpsc::Receiver<()>>,
+    ran_on: Arc<Mutex<Vec<String>>>,
+}
+
+fn thread_name() -> String {
+    std::thread::current().name().unwrap_or_default().to_string()
+}
+
+impl orbital_core_eval::evaluator::islands::TraitCompiler for RecordingCompiler {
+    fn first_run(&self, _: &Arc<OrbitalSchema>, _: usize, _: usize) {
+        self.gate.lock().unwrap().recv_timeout(Duration::from_secs(10)).expect("the gate opens");
+        self.ran_on.lock().unwrap().push(thread_name());
+    }
+
+    fn compiled_of(&self, _: &OrbitalSchema, _: usize, _: usize) -> Vec<orbital_core_base::ir::step::island::IslandSpec> {
+        self.ran_on
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|_| orbital_core_base::ir::step::island::IslandSpec {
+                table: String::new(),
+                key: "compiled".to_string(),
+                head: "+".to_string(),
+                arity: 2,
+                inputs: Vec::new(),
+                output: orbital_core_base::ir::step::island::Machine::Float,
+                wasm: Vec::new(),
+                calls: Vec::new(),
+            })
+            .collect()
+    }
+
+    fn background(&self, job: Box<dyn FnOnce() + Send>) {
+        job();
+    }
+}
+
+#[test]
+fn compile_jobs_run_on_the_io_pool() {
+    use orbital_core_eval::evaluator::islands::TraitCompiler;
+    use orbital_core_runtime::kernel::trait_compiler::PooledTraitCompiler;
+    let (open, gate) = std::sync::mpsc::channel();
+    let ran_on = Arc::new(Mutex::new(Vec::new()));
+    let pooled = PooledTraitCompiler::new(Arc::new(RecordingCompiler { gate: Mutex::new(gate), ran_on: Arc::clone(&ran_on) }));
+    let schema = Arc::new(orbital_core_base::schema::parse_schema(r#"{"name":"empty","orbitals":[]}"#).unwrap());
+
+    pooled.first_run(&schema, 0, 0);
+    assert!(pooled.compiled_of(&schema, 0, 0).is_empty(), "control: neither the first run nor the ask waits for the compile");
+    open.send(()).unwrap();
+    until("the compile", || !pooled.compiled_of(&schema, 0, 0).is_empty());
+
+    let background = Arc::clone(&ran_on);
+    pooled.background(Box::new(move || background.lock().unwrap().push(thread_name())));
+    until("the background job", || ran_on.lock().unwrap().len() == 2);
+    assert_eq!(*ran_on.lock().unwrap(), ["os-worker", "os-worker"]);
+}

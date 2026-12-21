@@ -531,7 +531,6 @@ pub(super) fn recv_later(args: &[Value], key: &str, site: &CallSite, host: &OsHo
         site,
         move |job| start.submit(job),
         move |_| {
-            turn.wait();
             let (outcome, bytes) = recv_from(&net, id, stream, want);
             (outcome, bytes, turn)
         },
@@ -631,7 +630,6 @@ pub(super) fn recvfrom_later(args: &[Value], key: &str, site: &CallSite, host: &
         site,
         move |job| start.submit(job),
         move |_| {
-            turn.wait();
             let (outcome, datagram) = recvfrom_from(&net, id, socket, want);
             (outcome, datagram, turn)
         },

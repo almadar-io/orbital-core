@@ -143,9 +143,11 @@ pub fn parse_tab_call(
         }
         TabOp::ApplyMany => {
             closed(name, map, op.request_keys())?;
-            let items = match map.get("items") {
-                Some(Value::Array(items)) if items.as_boxed_or_empty().is_some() => items.as_boxed_or_empty().unwrap_or(&[]),
-                _ => return Err(format!("{name}: 'items' must be a list of {{ tab, elementId, treatment, label? }}")),
+            let Some(items) = map.get("items").and_then(|items| match items {
+                Value::Array(items) => items.as_boxed_or_empty(),
+                _ => None,
+            }) else {
+                return Err(format!("{name}: 'items' must be a list of {{ tab, elementId, treatment, label? }}"));
             };
             let mut groups: Vec<(i64, Vec<TabApply>)> = Vec::new();
             for (index, item) in items.iter().enumerate() {

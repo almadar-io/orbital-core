@@ -268,7 +268,7 @@ impl Core {
     fn settle_after<T>(&self, answer: T) -> T {
         let stream = std::mem::take(&mut *self.dispatch_stream.lock());
         self.kernel.settle_host_work();
-        self.deliver_queued();
+        self.conclude_queued();
         *self.dispatch_stream.lock() = stream;
         answer
     }
@@ -409,10 +409,6 @@ impl Core {
 
     /// Answer the starts that waited for their process once their dispatch has run or parked on host asks, each held for the
     /// host to take with [`EmbeddedServer::next`].
-    fn deliver_queued(&self) {
-        self.conclude_queued();
-    }
-
     fn conclude_queued(&self) {
         let waiting = std::mem::take(&mut *self.queued.lock());
         for QueuedStart { ticket, token, reply, run, tick } in waiting {
@@ -1318,7 +1314,7 @@ impl EmbeddedServer {
     pub fn next(&self) -> Option<(u64, Result<ServerProgress, ServerRefusal>)> {
         self.drop_ended_flights();
         self.kernel.settle_host_work();
-        self.deliver_queued();
+        self.conclude_queued();
         let (ticket, answer, stream) = self.ready.lock().pop_front()?;
         *self.dispatch_stream.lock() = stream;
         Some((ticket, answer))

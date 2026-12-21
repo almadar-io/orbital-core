@@ -316,7 +316,6 @@ pub(super) fn read_later(
         site,
         move |job| start.submit(job),
         move |_| {
-            turn.wait();
             let (outcome, bytes) = finish_read(&fs, fd, OsOp::Read, count, pipe, buf);
             (outcome, bytes, turn)
         },

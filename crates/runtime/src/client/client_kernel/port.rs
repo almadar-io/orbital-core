@@ -15,6 +15,8 @@ use crate::client::refusal::{answer_of_leg, topology_of_register};
 use crate::effects::frame_delta::FrameIdentity;
 use crate::effects::response::{EventRequest, EventResponse, MountSeed, TransitionRejection};
 use orbital_core_base::dispatch_mode::DispatchMode;
+use crate::kernel::scheduler::clock::{DeadlineId, Deadlines};
+use crate::kernel::scheduler::pick::{Queued, RunQueue};
 use crate::kernel::AwaitingTrait;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::sync::Mutex;
@@ -535,19 +537,19 @@ struct FeedState {
     wanted: bool,
     stream: Stream,
     seen: Seen,
-    /// The instant to ask for the stream again.
-    reopen_at: Option<u64>,
+    /// The armed deadline to ask for the stream again.
+    reopen: Option<DeadlineId>,
     /// The wait after the next open the host could not make.
     refused_delay: u64,
-    /// Since when the page has been away.
-    away_since: Option<u64>,
+    /// The armed deadline that closes the stream of a page that stays away.
+    away: Option<DeadlineId>,
     /// Closed for being away; opened again when the page is back.
     paused: bool,
 }
 
 impl Default for FeedState {
     fn default() -> Self {
-        Self { held: VecDeque::new(), wanted: false, stream: Stream::Closed, seen: Seen::default(), reopen_at: None, refused_delay: FEED_REOPEN_MS, away_since: None, paused: false }
+        Self { held: VecDeque::new(), wanted: false, stream: Stream::Closed, seen: Seen::default(), reopen: None, refused_delay: FEED_REOPEN_MS, away: None, paused: false }
     }
 }
 
@@ -563,6 +565,25 @@ enum Posted {
     /// A job ready to advance: it runs once the register answer is in and, when it holds a flight, once every older
     /// flight is done. `flight` is its place in the order.
     Job { flight: Option<u64>, job: Job },
+}
+
+impl Posted {
+    /// The pick rule's rank: a job that holds no flight, then a flight's job, then every other input.
+    fn rank(&self) -> u8 {
+        match self {
+            Posted::Job { flight: None, .. } => 0,
+            Posted::Job { flight: Some(_), .. } => 1,
+            _ => 2,
+        }
+    }
+}
+
+/// The stream's deadlines.
+enum FeedDue {
+    /// Ask for the stream again after a drop.
+    Reopen,
+    /// Close it: the page stayed away too long.
+    Away,
 }
 
 /// What waits for the answer to a post.
@@ -587,8 +608,9 @@ struct PendingOpen {
 
 #[derive(Default)]
 struct PortState {
-    /// Every input and job not yet run, in arrival order; [`ClientPort::runnable`] picks the one that runs next.
-    inputs: Vec<(u64, Posted)>,
+    /// Every input and job not yet run; the one that runs next is the pick rule's among those
+    /// [`ClientPort::runs_now`] accepts.
+    inputs: RunQueue<(u64, Posted)>,
     outbox: VecDeque<ClientOut>,
     next_input: u64,
     next_ask: u64,
@@ -600,6 +622,7 @@ struct PortState {
     /// The instant last named in [`ClientOut::NextWake`], on the host's monotonic clock.
     wake: Option<Option<u64>>,
     feed: FeedState,
+    due: Deadlines<FeedDue>,
     kept: Kept,
     /// What each live frame input folds, until it is settled.
     folding: HashMap<u64, FeedFolded>,
@@ -610,6 +633,19 @@ struct PortState {
     unreleased: Vec<crate::embed::wire::Left>,
     beyond: Vec<(u64, ByTopology<Vec<AwaitingTrait>>)>,
     pages: Pages,
+}
+
+impl PortState {
+    fn queue(&mut self, input: u64, posted: Posted) {
+        let rank = posted.rank();
+        self.inputs.push(Queued::new((input, posted), rank));
+    }
+
+    fn cancel_reopen(&mut self) {
+        if let Some(id) = self.feed.reopen.take() {
+            self.due.cancel(id);
+        }
+    }
 }
 
 pub struct ClientPort {
@@ -656,7 +692,7 @@ impl ClientPort {
         let mut state = self.state.lock();
         let number = state.next_input;
         state.next_input += 1;
-        state.inputs.push((number, input));
+        state.queue(number, input);
         number
     }
 
@@ -699,7 +735,7 @@ impl ClientPort {
         state.pages.entered_locale = locale;
         let number = state.next_input;
         state.next_input += 1;
-        state.inputs.push((number, Posted::Reenter));
+        state.queue(number, Posted::Reenter);
     }
 
     fn session_locale(&self) -> Option<String> {
@@ -731,33 +767,23 @@ impl ClientPort {
 
     fn next_input(&self) -> Option<(u64, Posted)> {
         let mut state = self.state.lock();
-        let at = self.runnable(&state)?;
-        Some(state.inputs.remove(at))
+        let registered = state.registered;
+        state.inputs.take_where(|(_, posted)| self.runs_now(registered, posted)).map(|entry| entry.item)
     }
 
     fn has_runnable_input(&self) -> bool {
-        self.runnable(&self.state.lock()).is_some()
+        let state = self.state.lock();
+        state.inputs.any(|(_, posted)| self.runs_now(state.registered, posted))
     }
 
-    /// The place of the input that runs next, by selective receive: a job waits for the register answer, and one that
-    /// holds a flight also for every older flight to be done; a job that waits for no flight runs first, then the
-    /// front flight's job, then the other inputs in arrival order.
-    fn runnable(&self, state: &PortState) -> Option<usize> {
-        state
-            .inputs
-            .iter()
-            .enumerate()
-            .filter_map(|(at, (_, posted))| {
-                let rank = match posted {
-                    Posted::Job { flight: None, .. } if state.registered => 0,
-                    Posted::Job { flight: Some(number), .. } if state.registered && self.kernel.flights.is_front(*number) => 1,
-                    Posted::Job { .. } => return None,
-                    _ => 2,
-                };
-                Some((rank, at))
-            })
-            .min()
-            .map(|(_, at)| at)
+    /// Selective receive: a job waits for the register answer, and one that holds a flight also for every older flight
+    /// to be done.
+    fn runs_now(&self, registered: bool, posted: &Posted) -> bool {
+        match posted {
+            Posted::Job { flight: None, .. } => registered,
+            Posted::Job { flight: Some(number), .. } => registered && self.kernel.flights.is_front(*number),
+            _ => true,
+        }
     }
 
     /// The host answered the register with `topology` (none: it has no host): name what the inputs begun before it
@@ -828,10 +854,9 @@ impl ClientPort {
                     let mut state = self.state.lock();
                     state.asked = false;
                     state.beyond.clear();
-                    let (unstarted, kept): (Vec<_>, Vec<_>) =
-                        std::mem::take(&mut state.inputs).into_iter().partition(|(_, posted)| matches!(posted, Posted::Job { flight: None, .. }));
-                    state.inputs = kept;
-                    unstarted
+                    std::iter::from_fn(|| state.inputs.take_where(|(_, posted)| matches!(posted, Posted::Job { flight: None, .. })))
+                        .map(|entry| entry.item)
+                        .collect::<Vec<_>>()
                 };
                 self.out(ClientOut::failed_by(input, None, &e));
                 for (waiting, _) in unstarted {
@@ -840,10 +865,10 @@ impl ClientPort {
                 loop {
                     let front = {
                         let mut state = self.state.lock();
-                        let at = state.inputs.iter().position(|(_, posted)| {
-                            matches!(posted, Posted::Job { flight: Some(number), .. } if self.kernel.flights.is_front(*number))
-                        });
-                        at.map(|at| state.inputs.remove(at))
+                        state
+                            .inputs
+                            .take_where(|(_, posted)| matches!(posted, Posted::Job { flight: Some(number), .. } if self.kernel.flights.is_front(*number)))
+                            .map(|entry| entry.item)
                     };
                     let Some((waiting, Posted::Job { flight: Some(number), .. })) = front else { break };
                     self.kernel.flights.finish(number);
@@ -1374,7 +1399,7 @@ impl ClientPort {
             ClientIn::FeedStop => {
                 let mut state = self.state.lock();
                 state.feed.wanted = false;
-                state.feed.reopen_at = None;
+                state.cancel_reopen();
                 if state.feed.stream != Stream::Closed {
                     state.feed.stream = Stream::Closed;
                     state.outbox.push_back(ClientOut::CloseFeed);
@@ -1387,25 +1412,31 @@ impl ClientPort {
             }
             ClientIn::FeedClosed { refused } => {
                 let mut state = self.state.lock();
-                let feed = &mut state.feed;
-                feed.stream = Stream::Closed;
-                if feed.wanted && !feed.paused {
+                state.feed.stream = Stream::Closed;
+                if state.feed.wanted && !state.feed.paused {
                     let wait = if refused {
-                        let wait = feed.refused_delay;
-                        feed.refused_delay = wait.saturating_mul(2).min(FEED_REOPEN_MAX_MS);
+                        let wait = state.feed.refused_delay;
+                        state.feed.refused_delay = wait.saturating_mul(2).min(FEED_REOPEN_MAX_MS);
                         wait
                     } else {
                         FEED_REOPEN_MS
                     };
-                    feed.reopen_at = Some(now_ms.saturating_add(wait));
+                    state.cancel_reopen();
+                    let id = state.due.arm(now_ms.saturating_add(wait), FeedDue::Reopen);
+                    state.feed.reopen = Some(id);
                 }
             }
             ClientIn::Presence { away } => {
                 let mut state = self.state.lock();
                 if away {
-                    state.feed.away_since.get_or_insert(now_ms);
+                    if state.feed.away.is_none() {
+                        let id = state.due.arm(now_ms.saturating_add(FEED_AWAY_CLOSE_MS), FeedDue::Away);
+                        state.feed.away = Some(id);
+                    }
                 } else {
-                    state.feed.away_since = None;
+                    if let Some(id) = state.feed.away.take() {
+                        state.due.cancel(id);
+                    }
                     if state.feed.paused {
                         state.feed.paused = false;
                         Self::open_feed(&mut state);
@@ -1598,12 +1629,12 @@ impl ClientPort {
                     self.out(ClientOut::failed_by(input, None, &e));
                     return;
                 }
-                self.state.lock().inputs.push((input, Posted::Job { flight: Some(flight.number), job }));
+                self.state.lock().queue(input, Posted::Job { flight: Some(flight.number), job });
             }
             None => {
                 let mut state = self.state.lock();
                 if !state.registered {
-                    state.inputs.push((input, Posted::Job { flight: None, job }));
+                    state.queue(input, Posted::Job { flight: None, job });
                     return;
                 }
                 drop(state);
@@ -1666,7 +1697,7 @@ impl ClientPort {
     /// Ask for the stream when the host wants one and none is open, opening or waiting to reopen.
     fn open_feed(state: &mut PortState) {
         let feed = &mut state.feed;
-        if !feed.wanted || feed.paused || feed.stream != Stream::Closed || feed.reopen_at.is_some() {
+        if !feed.wanted || feed.paused || feed.stream != Stream::Closed || feed.reopen.is_some() {
             return;
         }
         feed.stream = Stream::Opening;
@@ -1677,17 +1708,26 @@ impl ClientPort {
     /// The stream's deadlines that came by `now_ms`: close it for a page away too long, ask for it again after a drop.
     fn feed_due(&self, now_ms: u64) {
         let mut state = self.state.lock();
-        if state.feed.away_since.is_some_and(|since| now_ms >= since.saturating_add(FEED_AWAY_CLOSE_MS)) {
-            state.feed.away_since = None;
-            state.feed.paused = true;
-            state.feed.reopen_at = None;
-            if state.feed.stream != Stream::Closed {
-                state.feed.stream = Stream::Closed;
-                state.outbox.push_back(ClientOut::CloseFeed);
+        // Opened after every due entry: an away close due in the same pass forbids the reopen.
+        let mut reopen = false;
+        while let Some(due) = state.due.take_due(now_ms) {
+            match due {
+                FeedDue::Away => {
+                    state.feed.away = None;
+                    state.feed.paused = true;
+                    state.cancel_reopen();
+                    if state.feed.stream != Stream::Closed {
+                        state.feed.stream = Stream::Closed;
+                        state.outbox.push_back(ClientOut::CloseFeed);
+                    }
+                }
+                FeedDue::Reopen => {
+                    state.feed.reopen = None;
+                    reopen = true;
+                }
             }
         }
-        if state.feed.reopen_at.is_some_and(|at| now_ms >= at) {
-            state.feed.reopen_at = None;
+        if reopen {
             Self::open_feed(&mut state);
         }
     }
@@ -1697,8 +1737,7 @@ impl ClientPort {
     fn name_next_wake(&self, now_ms: u64) {
         let ticks = self.kernel.embedded.next_wake_in_ms(now_ms).map(|wait| now_ms.saturating_add(wait));
         let mut state = self.state.lock();
-        let away = state.feed.away_since.map(|since| since.saturating_add(FEED_AWAY_CLOSE_MS));
-        let at = [ticks, state.feed.reopen_at, away].into_iter().flatten().min();
+        let at = [ticks, state.due.next_due_ms()].into_iter().flatten().min();
         let in_ms = at.map(|at| at.saturating_sub(now_ms));
         if state.wake != Some(at) {
             state.wake = Some(at);
@@ -1710,4 +1749,86 @@ impl ClientPort {
 /// What an input awaits beyond what it named, on a host of each topology.
 fn beyond_of(beyond: impl Fn(HostTopology) -> Vec<AwaitingTrait>) -> ByTopology<Vec<AwaitingTrait>> {
     ByTopology { carries: beyond(HostTopology::CarriesCircuitState), holds: beyond(HostTopology::HoldsCircuitState) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn port() -> ClientPort {
+        let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({
+            "name": "queue", "typeContractVersion": 1, "orbitals": [{
+                "name": "Items",
+                "entity": { "name": "Item", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": []
+            }]
+        }))
+        .unwrap();
+        ClientPort::new(schema, "t").unwrap()
+    }
+
+    fn job(flight: Option<u64>) -> Posted {
+        Posted::Job { flight, job: Job::new(None, Vec::new()) }
+    }
+
+    fn taken(port: &ClientPort) -> Option<u64> {
+        port.next_input().map(|(input, _)| input)
+    }
+
+    #[test]
+    fn client_inputs_run_by_the_one_pick_rule() {
+        let port = port();
+        let _first = port.kernel.flights.open(1, false);
+        let _second = port.kernel.flights.open(2, false);
+        {
+            let mut state = port.state.lock();
+            state.registered = true;
+            state.queue(10, Posted::Reenter);
+            state.queue(11, job(Some(2)));
+            state.queue(12, job(Some(1)));
+            state.queue(13, job(None));
+            let ranks: Vec<(String, u8)> = state.inputs.rows(|(input, _)| input.to_string()).into_iter().map(|(name, rank, _)| (name, rank)).collect();
+            let expected: Vec<(String, u8)> = [("13", 0), ("11", 1), ("12", 1), ("10", 2)].iter().map(|(name, rank)| (name.to_string(), *rank)).collect();
+            assert_eq!(ranks, expected);
+        }
+        assert_eq!(taken(&port), Some(13));
+        assert_eq!(taken(&port), Some(12), "the front flight folds first, though its job arrived later");
+        assert_eq!(taken(&port), Some(10));
+        assert_eq!(taken(&port), None);
+        port.kernel.flights.finish(1);
+        assert_eq!(taken(&port), Some(11));
+    }
+
+    #[test]
+    fn control_a_non_front_flight_job_waits() {
+        let port = port();
+        let _first = port.kernel.flights.open(1, false);
+        let _second = port.kernel.flights.open(2, false);
+        {
+            let mut state = port.state.lock();
+            state.registered = true;
+            state.queue(10, job(Some(2)));
+        }
+        assert!(!port.has_runnable_input());
+        assert_eq!(taken(&port), None);
+        port.kernel.flights.finish(1);
+        assert!(port.has_runnable_input());
+        assert_eq!(taken(&port), Some(10));
+    }
+
+    #[test]
+    fn feed_reopen_is_named_as_the_next_wake() {
+        let port = port();
+        let outs = |port: &ClientPort| std::iter::from_fn(|| port.take()).collect::<Vec<_>>();
+        port.post(ClientIn::FeedStart);
+        port.run(0);
+        assert!(outs(&port).iter().any(|out| matches!(out, ClientOut::OpenFeed { .. })));
+        port.post(ClientIn::FeedClosed { refused: false });
+        port.run(100);
+        let dropped = outs(&port);
+        assert!(dropped.iter().any(|out| matches!(out, ClientOut::NextWake { in_ms: Some(FEED_REOPEN_MS) })), "{dropped:?}");
+        port.run(100 + FEED_REOPEN_MS);
+        let due = outs(&port);
+        assert!(due.iter().any(|out| matches!(out, ClientOut::OpenFeed { .. })), "{due:?}");
+    }
 }

@@ -168,11 +168,6 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: one-off.
   Evidence: finding.
   Validate-preventable: yes (type system).
-- **G-ORBITAL-CORE-428** [architectural] — A second run queue, picker and timer table sit beside `kernel/scheduler/pick.rs` and `scheduler/clock.rs`: the client port's `PortState.inputs` with its own (rank, arrival) picker, feed-reopen and away-close deadlines armed outside the clock, and the BackgroundCompiler worker in `orbital-core/tier`. Rust Guidelines: "One run queue, one clock … a second queue, picker or timer table is a defect". Owner ruling 2026-12-21: fold the port picker into `pick.rs` with rank as a key, arm the deadlines on `clock.rs`, run compile jobs on the bounded I/O pool. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R070, R071, R199): crates/runtime/src/client/client_kernel/port.rs:745, crates/runtime/src/client/client_kernel/port.rs:517, crates/tier/src/lib.rs:212. Prevention rung: (3) verifiers: a grepwall ban on thread::spawn, mpsc::channel and Instant deadline fields outside scheduler/ and os_host, ratcheted.
-  Severity: medium.
-  Root cause: K3.
-  Evidence: finding.
-  Validate-preventable: no.
 - **G-ORBITAL-CORE-429** [mechanical] — Client host code reads broken state as empty (EXEC-BOUND-2): `client/client_kernel/port_driver.rs` `FileKept::write`/`at` read a corrupt kept file as default and then overwrite it, and `client/http.rs` `topology()`/`register()` default on a poisoned RwLock. Fix: `read_checked` and a surfaced error; a `BridgeError` for the poisoned lock (or a topology type that cannot poison). Occurrences (P-097 review of erlang → main, 2026-12-21; findings R069, R074): crates/runtime/src/client/client_kernel/port_driver.rs:62, crates/runtime/src/client/http.rs:232. Prevention rung: (3) verifiers: a grepwall ban on unwrap_or_default() over a lock or file-read Result in kernel host code.
   Severity: medium.
   Root cause: OK2.
@@ -333,18 +328,19 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: OK3.
   Evidence: finding.
   Validate-preventable: yes (type system).
-- **G-ORBITAL-CORE-463** [mechanical] — Dead code, redundant waits and guards: a `turn.wait()` inside an already-gated job, `as_boxed_or_empty` bound twice behind a guard, a wrapper that only forwards. Fix: delete or inline each. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R094, R028, R090): crates/runtime/src/host/os_host/fs/ops.rs:319, crates/base/src/wire/tab_call.rs:147, crates/runtime/src/embed/server.rs:404. Prevention rung: none.
-  Severity: low.
-  Root cause: one-off.
-  Evidence: finding.
-  Validate-preventable: no.
 - **G-ORBITAL-CORE-464** [mechanical] — base `contracts` test target does not compile on erlang, and once it does, its size pin fails. P-086 R16 (2fa4a864) added `TraitReference::Bound` without updating `tests/contracts/wire_format_roundtrip.rs:728`'s match (E0004), so the whole target has been unbuilt; with the match fixed on branch p097-review-fixes, `an_inline_trait_reference_does_not_carry_its_body_in_the_enum` reports TraitReference 1392 bytes against TraitDefinition 704: `Reference { binding: TraitBinding }` holds the binding by value while `Bound` already shares it as `Arc<TraitBinding>`. Fix: `Reference` carries `Arc<TraitBinding>` like `Bound` (one representation of a binding). Prevention rung: the release check builds every test target (a target that does not compile is a failed gate, not a skipped one).
   Severity: medium.
   Root cause: OK3.
   Evidence: observed.
   Validate-preventable: no.
 
-Next code: `G-ORBITAL-CORE-465`
+- **G-ORBITAL-CORE-465** [architectural] — `runtime/src/host/os_host/net.rs` `recv_later`, on its `NetPoll::when_readable_for` route, checks `net.reads.busy(id)` and takes `net.reads.ticket(id)` under two separate locks, and its job then calls `turn.wait()` outside the read gate: a second reader of the same socket that takes a ticket between the two makes the wait block an I/O worker in place (EXEC-CONC-3, EXEC-CONC-9a). The in-place `turn.wait()` of `fs/ops/files.rs` `read`, `net.rs` `recv`/`recvfrom` and `process.rs` `stdin_read` block behind an earlier read the same way. Owner: orbital-core runtime (`host/os_host`). Symptom: one slow reader holds a worker for every later reader of that handle. Reproduction: two `recv_later` on one socket racing the busy check. Fix: take the busy check and the ticket under one lock and submit the job through `TurnStart::submit`, as the gated routes do; the in-place readers park through the same gate. Found by P-097 while closing G-ORBITAL-CORE-463. Prevention rung: (3) verifiers: the grepwall ratchet on `turn.wait()` outside `read_gate.rs`.
+  Severity: medium.
+  Root cause: K3.
+  Evidence: latent.
+  Validate-preventable: no.
+
+Next code: `G-ORBITAL-CORE-466`
 
 - **G-ORBITAL-CORE-384** [mechanical] — `client::client_core::tests::host_feed::a_keyed_completion_pushed_to_the_window_folds_into_its_state_and_paint` fails under a loaded parallel lib run and passes alone: `heard_until` polls the window 50 times 100 ms apart (wall clock), so a busy machine runs out the 5 s before the host's completion lands (seen 2026-12-18 in a filtered `cargo test -p orbital-core-runtime --lib -- callsite fold capture` run, load ~3.5; passed alone 0.22 s). Owner: orbital-core runtime tests (wait on the completion itself, or drive the host feed deterministically, not on a wall-clock budget). Reproduce: run the runtime lib suite while another cargo build loads the machine. Prevention rung: none (a test-harness timing defect).
   Severity: low.

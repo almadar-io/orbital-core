@@ -75,6 +75,11 @@ impl<T> RunQueue<T> {
         self.entries.remove(at)
     }
 
+    /// Whether any queued entry is one `named` accepts.
+    pub(crate) fn any(&self, named: impl Fn(&T) -> bool) -> bool {
+        self.entries.iter().any(|entry| named(&entry.item))
+    }
+
     /// The first entry [`pick`] would take among those `named` accepts, taken out.
     pub(crate) fn take_where(&mut self, named: impl Fn(&T) -> bool) -> Option<Queued<T>> {
         let at = self.entries.iter().enumerate().filter(|(_, entry)| named(&entry.item)).min_by_key(|(_, entry)| entry.key()).map(|(at, _)| at)?;

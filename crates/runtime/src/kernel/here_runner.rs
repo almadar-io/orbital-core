@@ -82,12 +82,8 @@ impl HereRunner {
             tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "a turn asked the host on a kernel no host holds; its dispatch ends");
             return;
         };
-        match kernel.park_for_host(message, turn, frame, holds, requests.clone()) {
-            Ok(parked) => self.asked.lock().push(AskedTurn { token, requests, parked, kernel: Arc::downgrade(&own) }),
-            Err((turn, _)) => {
-                tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, what = %turn.what, "a turn asked the host with no running process to park in; its dispatch ends");
-            }
-        }
+        let parked = kernel.park_for_host(message, turn, frame, holds);
+        self.asked.lock().push(AskedTurn { token, requests, parked, kernel: Arc::downgrade(&own) });
     }
 
     /// End the turn parked on `token` unanswered: its rest is dropped and its reply hears that it ended; false when none is

@@ -7,8 +7,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use wasmtime::{Caller, Engine, Global, Instance, Linker, Memory, Module, Store, TypedFunc, Val};
 
 /// A hard safety net only: a non-terminating island is bounded by its `steps_left` global; fuel guards a defect.
@@ -200,103 +199,49 @@ pub fn publish_program(schema: &OrbitalSchema) -> Result<usize, String> {
     publish_new(&orbital_core_codegen::policy::islands_of(schema))
 }
 
-enum Job {
-    Compile { schema: Arc<OrbitalSchema>, orbital: usize, trait_index: usize },
-    Run(Box<dyn FnOnce() + Send>),
-}
-
-struct Shared {
+/// Compiles the islands of each trait that runs, on the calling thread: one compile per trait body, the typed islands
+/// of a body kept in `cache` so the same program installs them without typing again. A host that runs programs installs
+/// it behind the kernel's pooled compiler.
+pub struct IslandCompiler {
     cache: Option<PathBuf>,
-    open: Mutex<usize>,
-    drained: Condvar,
     seen: Mutex<HashSet<String>>,
     compiled: Mutex<HashMap<String, Arc<Vec<IslandSpec>>>>,
     typings: AtomicUsize,
 }
 
-/// Compiles the islands of each trait that runs, off the thread that runs it: one worker, one job per trait body, the
-/// typed islands of a body kept in `cache` so the same program installs them without typing again.
-pub struct BackgroundCompiler {
-    jobs: Mutex<Sender<Job>>,
-    shared: Arc<Shared>,
-}
-
-impl BackgroundCompiler {
+impl IslandCompiler {
     pub fn new(cache: Option<PathBuf>) -> Self {
-        let (jobs, queue) = channel::<Job>();
-        let shared = Arc::new(Shared {
+        Self {
             cache,
-            open: Mutex::new(0),
-            drained: Condvar::new(),
             seen: Mutex::new(HashSet::new()),
             compiled: Mutex::new(HashMap::new()),
             typings: AtomicUsize::new(0),
-        });
-        let worker = shared.clone();
-        std::thread::spawn(move || {
-            for job in queue {
-                match job {
-                    Job::Compile { schema, orbital, trait_index } => {
-                        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.run(&schema, orbital, trait_index)));
-                        if ran.is_err() {
-                            tracing::error!(target: "orbital_core_tier", program = %schema.name, "islands of a trait not compiled: the compiler panicked");
-                        }
-                    }
-                    Job::Run(run) => {
-                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
-                            tracing::error!(target: "orbital_core_tier", "a background job panicked");
-                        }
-                    }
-                }
-                let mut open = worker.open.lock().unwrap_or_else(|e| e.into_inner());
-                *open -= 1;
-                worker.drained.notify_all();
-            }
-        });
-        Self { jobs: Mutex::new(jobs), shared }
-    }
-
-    /// Blocks until every job handed so far is done.
-    pub fn idle(&self) {
-        let mut open = self.shared.open.lock().unwrap_or_else(|e| e.into_inner());
-        while *open > 0 {
-            open = self.shared.drained.wait(open).unwrap_or_else(|e| e.into_inner());
         }
     }
 
     /// How many traits this compiler typed (a cache hit types none).
     pub fn typings(&self) -> usize {
-        self.shared.typings.load(Ordering::Relaxed)
+        self.typings.load(Ordering::Relaxed)
     }
 }
 
-impl BackgroundCompiler {
-    fn send(&self, job: Job) {
-        if self.jobs.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_err() {
-            *self.shared.open.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
-        }
-    }
-}
-
-impl TraitCompiler for BackgroundCompiler {
+impl TraitCompiler for IslandCompiler {
     fn compiled_of(&self, schema: &OrbitalSchema, orbital: usize, trait_index: usize) -> Vec<IslandSpec> {
-        let Ok(key) = self.shared.key_in(schema, orbital, trait_index) else { return Vec::new() };
-        let held = self.shared.compiled.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+        let Ok(key) = self.key_in(schema, orbital, trait_index) else { return Vec::new() };
+        let held = self.compiled.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
         held.map(|specs| specs.as_ref().clone()).unwrap_or_default()
     }
 
     fn first_run(&self, schema: &Arc<OrbitalSchema>, orbital: usize, trait_index: usize) {
-        *self.shared.open.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-        self.send(Job::Compile { schema: schema.clone(), orbital, trait_index });
+        self.compile_trait(schema, orbital, trait_index);
     }
 
     fn background(&self, job: Box<dyn FnOnce() + Send>) {
-        *self.shared.open.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-        self.send(Job::Run(job));
+        job();
     }
 }
 
-impl Shared {
+impl IslandCompiler {
     /// What the islands of the trait follow from: the trait, what its typing reads of the program (entities, named
     /// types, expectations), the codegen version and the operator table.
     fn key_in(&self, schema: &OrbitalSchema, orbital: usize, trait_index: usize) -> Result<String, String> {
@@ -313,7 +258,7 @@ impl Shared {
         Ok(orbital_core_base::codec::hex(&orbital_core_base::codec::sha256(&bytes)))
     }
 
-    fn run(&self, schema: &Arc<OrbitalSchema>, orbital: usize, trait_index: usize) {
+    fn compile_trait(&self, schema: &Arc<OrbitalSchema>, orbital: usize, trait_index: usize) {
         let key = match self.key_in(schema, orbital, trait_index) {
             Ok(key) => key,
             Err(error) => {
