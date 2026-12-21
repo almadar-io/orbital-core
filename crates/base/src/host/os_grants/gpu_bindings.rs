@@ -317,7 +317,7 @@ fn mismatches(
 }
 
 /// Every `gpu/bind-group-create` of the finished program whose literal entries disagree with a pipeline it is traced to.
-pub(super) fn binding_mismatches(schema: &OrbitalSchema) -> Result<Vec<OsGrantFinding>, crate::language_data::LanguageDataError> {
+pub fn binding_mismatches(schema: &OrbitalSchema) -> Result<Vec<OsGrantFinding>, crate::language_data::LanguageDataError> {
     let mut out: Vec<OsGrantFinding> = Vec::new();
     for (i, orbital) in schema.orbitals.iter().enumerate() {
         for (j, trait_ref) in orbital.traits.iter().enumerate() {

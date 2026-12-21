@@ -14,7 +14,6 @@ pub mod row_route;
 pub mod sexpr;
 pub mod entity_slots;
 pub mod instantiate;
-pub mod override_fold;
 pub mod trait_use;
 pub mod types;
 
@@ -32,7 +31,6 @@ pub use sexpr::{SObject,
 pub use types::*;
 
 use crate::error::Result;
-use std::sync::Arc;
 
 /// Parse an OrbitalSchema from a JSON string.
 ///
@@ -54,105 +52,6 @@ pub fn parse_schema(json: &str) -> Result<OrbitalSchema> {
 pub fn parse_schema_file(path: &std::path::Path) -> Result<OrbitalSchema> {
     let content = std::fs::read_to_string(path)?;
     parse_schema(&content)
-}
-
-/// Canonicalize every flat `fn` lambda in the schema to the grouped form
-/// (see [`SExpression::normalize_fn_shapes`]). Walks the SExpr-bearing
-/// positions: inline-trait transition guards + effects and tick guards +
-/// effects, reference-trait `config` values, and entity-field defaults
-/// (recursing into array/object field shapes). Idempotent.
-///
-/// Called from the lolo lowerer (so the emitted/baked `.orb` is canonical) and
-/// post-inline in the compiler (so raw `.orb` input is canonicalized before
-/// validation + codegen).
-pub fn normalize_fn_shapes(schema: &mut OrbitalSchema) {
-    crate::schema::instantiate::edit_bodies(schema, |td| normalize_trait_body(Arc::make_mut(td)));
-    for orbital in &mut schema.orbitals {
-        normalize_entity_ref_defaults(&mut orbital.entity);
-        for tref in &mut orbital.traits {
-            match tref {
-                TraitReference::Inline(_) => {}
-                TraitReference::Bound { binding, .. } => {
-                    if let Some(cfg) = Arc::make_mut(binding).config.as_mut() {
-                        for field in cfg.values_mut() {
-                            if let Some(default) = field.default.as_mut() {
-                                default.normalize_fn_shapes();
-                            }
-                        }
-                    }
-                }
-                TraitReference::Reference { binding, .. } => {
-                    if let Some(cfg) = binding.config.as_mut() {
-                        for field in cfg.values_mut() {
-                            if let Some(default) = field.default.as_mut() {
-                                default.normalize_fn_shapes();
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn normalize_trait_body(td: &mut crate::schema::TraitDefinition) {
-    td.state_machine.edit(|machine| {
-        for p in machine.propositions_mut() {
-            p.normalize_fn_shapes();
-        }
-        for tr in &mut machine.transitions {
-            if let Some(g) = tr.guard.as_mut() {
-                g.normalize_fn_shapes();
-            }
-            if let Some(effs) = tr.effects.as_mut() {
-                for e in effs.iter_mut() {
-                    e.normalize_fn_shapes();
-                }
-            }
-        }
-    });
-    if let Some(ticks) = td.ticks.as_mut() {
-        for tk in ticks.iter_mut() {
-            if let Some(g) = tk.guard.as_mut() {
-                g.normalize_fn_shapes();
-            }
-            for e in tk.effects.iter_mut() {
-                e.normalize_fn_shapes();
-            }
-        }
-    }
-}
-
-fn normalize_entity_ref_defaults(eref: &mut EntityRef) {
-    match eref {
-        EntityRef::Inline(ed) => {
-            for f in &mut ed.fields {
-                normalize_field_default(f);
-            }
-        }
-        EntityRef::Extends(ere) => {
-            if let Some(fields) = ere.fields.as_mut() {
-                for f in fields.iter_mut() {
-                    normalize_field_default(f);
-                }
-            }
-        }
-        EntityRef::Reference(_) => {}
-    }
-}
-
-fn normalize_field_default(f: &mut FieldDefinition) {
-    if let Some(d) = f.default.as_mut() {
-        d.normalize_fn_shapes();
-    }
-    if let Some(items) = f.items.as_mut() {
-        normalize_field_default(items);
-    }
-    if let Some(props) = f.properties.as_mut() {
-        for p in props.values_mut() {
-            normalize_field_default(p);
-        }
-    }
 }
 
 #[cfg(test)]

@@ -1,0 +1,746 @@
+//! The linker: the trait a use stands for, and every pass that reads or edits uses through their linked bodies.
+//! The data types are base's (`TraitReference`, `TraitBinding`, `TraitDefinition`) and so are the pure renames a
+//! binding applies (`orbital_core_base::schema::instantiate`); this module runs them over a use.
+
+#[cfg(not(feature = "std"))]
+use std::prelude::v1::*;
+
+pub mod override_fold;
+
+use orbital_core_base::collections::IndexMap;
+use orbital_core_base::schema::instantiate::{
+    live_renames, map_config_event_addresses, rename_entities_in_trait, rename_events_in_trait,
+    resolve_event_scope_renames, rewrite_entity_fields_in_trait, rewrite_persist_data_keys,
+    rewrite_role_literals_in_trait, rewrite_trait_embed_tokens, rewrite_trait_navigate_targets, swap_event_ids,
+    InstantiateError,
+};
+use orbital_core_base::schema::{
+    EntityRef, FieldDefinition, ListenSource, NonEmptyText, OrbitalSchema, TraitBinding, TraitDefinition, TraitReference,
+};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// The trait this use stands for: an inline body as is, a bound body instantiated by its binding, `None` for an
+/// unresolved reference or a binding the body refuses.
+pub fn linked(reference: &TraitReference) -> Option<Arc<TraitDefinition>> {
+    match reference {
+        TraitReference::Inline(def) => Some(Arc::clone(def)),
+        TraitReference::Bound { body, binding } => instantiate(body, binding).ok(),
+        TraitReference::Reference { .. } => None,
+    }
+}
+
+fn changes_nothing(body: &TraitDefinition, binding: &TraitBinding) -> bool {
+    binding.name.as_ref().is_none_or(|name| *name == body.name)
+        && binding.id.as_ref().is_none_or(|id| body.id.as_ref() == Some(id))
+        && binding.linked_entity.as_ref().is_none_or(|e| body.linked_entity.as_ref() == Some(e))
+        && binding.linked_entity_id.as_ref().is_none_or(|id| body.linked_entity_id.as_ref() == Some(id))
+        && binding.config.as_ref().is_none_or(|config| config.is_empty())
+        && live_renames(&binding.entities).is_empty()
+        && live_renames(&binding.events).is_empty()
+        && live_renames(&binding.fields).is_empty()
+        && live_renames(&binding.trait_refs).is_empty()
+        && live_renames(&binding.page_paths).is_empty()
+        && binding.roles.as_ref().is_none_or(|roles| roles.is_empty())
+        && binding.listens.is_none()
+        && binding.emits_scope.is_none()
+        && binding.source_behavior.is_none()
+        && live_renames(&binding.event_id_renames).is_empty()
+        && binding.event_names.as_ref().is_none_or(|names| names.is_empty())
+        && binding.dispatch.is_none_or(|mode| body.dispatch == Some(mode))
+}
+
+/// The trait a use of `body` stands for: the body copied once and rewritten by the use's binding. A binding that
+/// changes nothing answers the body itself.
+pub fn instantiate(body: &Arc<TraitDefinition>, binding: &TraitBinding) -> Result<Arc<TraitDefinition>, InstantiateError> {
+    if changes_nothing(body, binding) {
+        return Ok(Arc::clone(body));
+    }
+    let mut td = (**body).clone();
+    let original_name = td.name.clone();
+    if let Some(name) = &binding.name {
+        td.name = name.clone();
+    }
+    if let Some(id) = &binding.id {
+        td.id = Some(id.clone());
+    }
+    let renamed = td.name != original_name;
+    if renamed {
+        let new_name = td.name.clone();
+        map_config_event_addresses(&mut td, &mut |event, source| {
+            let ListenSource::Trait { trait_name, .. } = source else {
+                return None;
+            };
+            if *trait_name != original_name {
+                return None;
+            }
+            Some((event.to_string(), ListenSource::Trait { trait_name: new_name.clone(), trait_id: None }))
+        });
+    }
+
+    let trait_refs = live_renames(&binding.trait_refs);
+    if !trait_refs.is_empty() {
+        rewrite_trait_embed_tokens(&mut td, &trait_refs);
+    }
+
+    let mut entity_subs = live_renames(&binding.entities);
+    if let (Some(to), Some(from)) = (&binding.linked_entity, &td.linked_entity) {
+        if to != from {
+            entity_subs.insert(from.clone(), to.clone());
+        }
+    }
+    let mut entity_ids = live_renames(&binding.entity_ids);
+    if let (Some(name), Some(id)) = (&binding.linked_entity, &binding.linked_entity_id) {
+        entity_ids.insert(name.clone(), id.clone());
+    }
+    rename_entities_in_trait(&mut td, &entity_subs, &entity_ids);
+    if let Some(entity) = &binding.linked_entity {
+        td.linked_entity = Some(entity.clone());
+        td.linked_entity_id = binding.linked_entity_id.clone().or_else(|| entity_ids.get(entity).cloned());
+    } else if binding.linked_entity_id.is_some() {
+        td.linked_entity_id = binding.linked_entity_id.clone();
+    }
+
+    if let Some(roles) = &binding.roles {
+        let role_fields = binding.role_fields.clone().unwrap_or_default();
+        rewrite_role_literals_in_trait(&mut td, &role_fields, roles);
+    }
+
+    let field_subs = live_renames(&binding.fields);
+    if !field_subs.is_empty() {
+        rewrite_entity_fields_in_trait(&mut td, &field_subs);
+        if let Some(bound) = td.linked_entity.clone() {
+            td.state_machine.edit(|machine| {
+                for transition in machine.transitions.iter_mut() {
+                    for effect in transition.effects.iter_mut().flatten() {
+                        rewrite_persist_data_keys(effect, &field_subs, &bound);
+                    }
+                }
+            });
+            for tick in td.ticks.iter_mut().flatten() {
+                for effect in tick.effects.iter_mut() {
+                    rewrite_persist_data_keys(effect, &field_subs, &bound);
+                }
+            }
+        }
+    }
+
+    let page_paths = live_renames(&binding.page_paths);
+    if !page_paths.is_empty() {
+        rewrite_trait_navigate_targets(&mut td, &page_paths);
+    }
+
+    if let Some(config) = &binding.config {
+        if let Some(declared) = td.config.as_mut() {
+            for (knob, call_site) in config {
+                let Some(field) = declared.get_mut(knob) else {
+                    continue;
+                };
+                override_fold::fold_call_site_knob(field, call_site);
+            }
+        }
+        for (knob, call_site) in config {
+            let declared = td.config.as_ref().is_some_and(|m| m.contains_key(knob));
+            if !declared && call_site.is_declaration_form() {
+                td.config.get_or_insert_with(Default::default).insert(knob.clone(), call_site.clone());
+            }
+        }
+    }
+
+    let event_subs = live_renames(&binding.events);
+    if !event_subs.is_empty() {
+        if let Some(ids) = &binding.event_ids {
+            td.state_machine.edit_if(
+                |machine| {
+                    machine
+                        .events
+                        .iter()
+                        .flatten()
+                        .any(|event| event.id.is_none() && ids.contains_key(event.key.as_str()))
+                        .then_some(())
+                },
+                |machine, ()| {
+                    for event in machine.events.iter_mut().flatten() {
+                        if event.id.is_none() {
+                            event.id = ids.get(event.key.as_str()).map(|id| id.to_string());
+                        }
+                    }
+                },
+            );
+        }
+        let scope = resolve_event_scope_renames([&td], &event_subs)?;
+        let mut subs: IndexMap<String, String> = IndexMap::default();
+        if renamed {
+            subs.insert(original_name, td.name.clone());
+        }
+        rename_events_in_trait(&mut td, &event_subs, &subs, &scope)?;
+    }
+
+    override_fold::apply_post_subst_overrides(&mut td, binding.listens.as_ref(), binding.emits_scope.as_ref())?;
+    td.dispatch = binding.dispatch.or(td.dispatch);
+    if let Some(names) = binding.event_names.as_ref().filter(|names| !names.is_empty()) {
+        td.state_machine.edit(|machine| {
+            for event in machine.events.iter_mut().flatten() {
+                if let Some(name) = names.get(event.key.as_str()) {
+                    event.name = name.clone();
+                }
+            }
+        });
+    }
+    if let Some(source) = &binding.source_behavior {
+        td.source_behavior = Some(source.clone());
+    }
+    let id_renames = live_renames(&binding.event_id_renames);
+    if !id_renames.is_empty() {
+        swap_event_ids(&mut td, &|id| id_renames.get(id).cloned());
+    }
+    Ok(Arc::new(td))
+}
+
+fn differs<T: serde::Serialize>(a: &T, b: &T) -> bool {
+    serde_json::to_value(a).ok() != serde_json::to_value(b).ok()
+}
+
+fn text(value: &str) -> Option<NonEmptyText> {
+    NonEmptyText::new(value.to_string()).ok()
+}
+
+/// The binding that turns `body` into `linked` when the two differ only in name, id, entity, event keys and ids,
+/// config values and provenance; `None` when they differ in shape (event count, or a knob the use dropped).
+pub fn bind_by_diff(body: &TraitDefinition, linked: &TraitDefinition) -> Option<TraitBinding> {
+    let body_events = body.state_machine.events.as_deref().unwrap_or_default();
+    let linked_events = linked.state_machine.events.as_deref().unwrap_or_default();
+    if body_events.len() != linked_events.len() {
+        return None;
+    }
+    let mut binding = TraitBinding::default();
+    if linked.name != body.name {
+        binding.name = Some(linked.name.clone());
+    }
+    if linked.id != body.id {
+        binding.id = linked.id.clone();
+    }
+    if linked.linked_entity != body.linked_entity {
+        binding.linked_entity = linked.linked_entity.clone();
+    }
+    if linked.linked_entity_id != body.linked_entity_id {
+        binding.linked_entity_id = linked.linked_entity_id.clone();
+    }
+    let mut events = IndexMap::default();
+    let mut names = IndexMap::default();
+    let mut id_renames = IndexMap::default();
+    for (from, to) in body_events.iter().zip(linked_events) {
+        if from.name != to.name {
+            names.insert(text(to.key.as_str())?, to.name.clone());
+        }
+        if from.key != to.key {
+            events.insert(text(from.key.as_str())?, text(to.key.as_str())?);
+        }
+        if from.id != to.id {
+            id_renames.insert(text(from.id.as_deref()?)?, text(to.id.as_deref()?)?);
+        }
+    }
+    if !events.is_empty() {
+        binding.events = Some(events);
+    }
+    if !id_renames.is_empty() {
+        binding.event_id_renames = Some(id_renames);
+    }
+    if !names.is_empty() {
+        binding.event_names = Some(names);
+    }
+    let body_config = body.config.as_ref();
+    let linked_config = linked.config.as_ref();
+    if body_config.is_some_and(|config| config.keys().any(|key| !linked_config.is_some_and(|l| l.contains_key(key)))) {
+        return None;
+    }
+    let mut config = IndexMap::default();
+    for (key, field) in linked_config.into_iter().flatten() {
+        if body_config.and_then(|b| b.get(key)).is_none_or(|declared| differs(declared, field)) {
+            config.insert(key.clone(), field.clone());
+        }
+    }
+    if !config.is_empty() {
+        binding.config = Some(config);
+    }
+    if differs(&body.source_behavior, &linked.source_behavior) {
+        binding.source_behavior = linked.source_behavior.clone();
+    }
+    Some(binding)
+}
+
+/// What `share_uses` did to a program's trait uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShareCount {
+    pub shared: usize,
+    pub kept_inline: usize,
+}
+
+/// Turn the uses of one trait declaration (the traits that carry one `sourceDeclaration`, at least two of them) into
+/// `Bound` uses of one shared body when a binding reproduces each use exactly; a use it cannot reproduce stays inline.
+pub fn share_uses(schema: &mut OrbitalSchema) -> Result<ShareCount, InstantiateError> {
+    let declaration = |td: &TraitDefinition| td.source_declaration.as_ref().map(|d| (d.trait_id.clone(), d.fingerprint.clone()));
+    let mut uses: HashMap<(String, String), usize> = HashMap::new();
+    for reference in schema.orbitals.iter().flat_map(|o| &o.traits) {
+        match reference {
+            TraitReference::Inline(td) => {
+                if let Some(key) = declaration(td) {
+                    *uses.entry(key).or_default() += 1;
+                }
+            }
+            TraitReference::Bound { .. } | TraitReference::Reference { .. } => {}
+        }
+    }
+    // The shared body of a declaration is its first use, so what every use gained from the passes after the copy
+    // (effect rows, stamps) is held once and the bindings hold only what differs between uses.
+    let mut bodies: HashMap<(String, String), Arc<TraitDefinition>> = HashMap::new();
+    let mut count = ShareCount { shared: 0, kept_inline: 0 };
+    for orbital in &mut schema.orbitals {
+        for reference in &mut orbital.traits {
+            let TraitReference::Inline(td) = reference else {
+                continue;
+            };
+            let Some(key) = declaration(td) else {
+                continue;
+            };
+            if uses.get(&key).is_none_or(|n| *n < 2) {
+                continue;
+            }
+            let body = Arc::clone(bodies.entry(key).or_insert_with(|| Arc::clone(td)));
+            let bound = match bind_by_diff(&body, td) {
+                Some(binding) if serde_json::to_value(&*instantiate(&body, &binding)?).ok() == serde_json::to_value(&**td).ok() => {
+                    Some(binding)
+                }
+                _ => None,
+            };
+            match bound {
+                Some(binding) => {
+                    *reference = TraitReference::Bound { body, binding: Arc::new(binding) };
+                    count.shared += 1;
+                }
+                None => count.kept_inline += 1,
+            }
+        }
+    }
+    tracing::info!(shared = count.shared, kept_inline = count.kept_inline, "share_uses");
+    Ok(count)
+}
+
+/// Run `edit` on one use's linked trait. An inline trait is edited in place; a bound use stays bound unless `edit`
+/// changed what its binding makes, and then it becomes that changed trait, inline (materialize on change).
+pub fn edit_linked(
+    reference: &mut TraitReference,
+    edit: impl FnOnce(&mut Arc<TraitDefinition>),
+) -> Result<(), InstantiateError> {
+    match reference {
+        TraitReference::Inline(td) => edit(td),
+        TraitReference::Bound { body, binding } => {
+            let linked = instantiate(body, binding)?;
+            let mut edited = Arc::clone(&linked);
+            edit(&mut edited);
+            if !Arc::ptr_eq(&edited, &linked) {
+                *reference = TraitReference::Inline(edited);
+            }
+        }
+        TraitReference::Reference { .. } => {}
+    }
+    Ok(())
+}
+
+/// Run `edit` once per trait body of the program: each inline trait, and each distinct shared body however many uses
+/// bind it, so a body-only pass keeps every use of one body pointing at the one edited body.
+pub fn edit_bodies(schema: &mut OrbitalSchema, mut edit: impl FnMut(&mut Arc<TraitDefinition>)) {
+    // The original body is held beside its edit so its address is never reused while it keys the map.
+    let mut edited: HashMap<*const TraitDefinition, (Arc<TraitDefinition>, Arc<TraitDefinition>)> = HashMap::new();
+    for orbital in &mut schema.orbitals {
+        for reference in &mut orbital.traits {
+            match reference {
+                TraitReference::Inline(td) => edit(td),
+                TraitReference::Bound { body, .. } => {
+                    let key = Arc::as_ptr(body);
+                    let (_, next) = edited.entry(key).or_insert_with(|| {
+                        let mut copy = Arc::clone(body);
+                        edit(&mut copy);
+                        (Arc::clone(body), copy)
+                    });
+                    *body = Arc::clone(next);
+                }
+                TraitReference::Reference { .. } => {}
+            }
+        }
+    }
+}
+
+/// Turn every `Bound` trait of the program into the `Inline` trait its binding makes, then settle what depends on the
+/// bodies as they now stand: unlinked traits bind their host's entity and embed ids follow the resolved embeds.
+pub fn link(schema: &mut OrbitalSchema) -> Result<(), InstantiateError> {
+    let mut linked_any = false;
+    for orbital in &mut schema.orbitals {
+        for reference in &mut orbital.traits {
+            let linked = match reference {
+                TraitReference::Bound { body, binding } => Some(instantiate(body, binding)?),
+                _ => None,
+            };
+            if let Some(td) = linked {
+                *reference = TraitReference::Inline(td);
+                linked_any = true;
+            }
+        }
+    }
+    bind_unlinked_traits_to_host_entity(schema)?;
+    if linked_any {
+        crate::stamp::refresh_trait_embed_ids(schema)?;
+    }
+    Ok(())
+}
+
+/// An orbital's inline trait with no `linkedEntity` binds its host orbital's
+/// entity (name + id) — the default `@almadar/runtime`'s `buildTraitIndex`
+/// applies, settled once so the kernel, every shell and every validator
+/// read one declared binding.
+pub fn bind_unlinked_traits_to_host_entity(schema: &mut OrbitalSchema) -> Result<(), InstantiateError> {
+    for orbital in &mut schema.orbitals {
+        let EntityRef::Inline(host) = &orbital.entity else {
+            continue;
+        };
+        let (name, id) = (host.name.clone(), host.id.clone());
+        for t in &mut orbital.traits {
+            edit_linked(t, |td| {
+                if td.linked_entity.is_none() {
+                    let td = Arc::make_mut(td);
+                    td.linked_entity = Some(name.clone());
+                    td.linked_entity_id = id.clone();
+                }
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Canonicalize every flat `fn` lambda in the schema to the grouped form
+/// (see [`orbital_core_base::schema::SExpression::normalize_fn_shapes`]). Walks the SExpr-bearing
+/// positions: inline-trait transition guards + effects and tick guards +
+/// effects, reference-trait `config` values, and entity-field defaults
+/// (recursing into array/object field shapes). Idempotent.
+///
+/// Called from the lolo lowerer (so the emitted/baked `.orb` is canonical) and
+/// post-inline in the compiler (so raw `.orb` input is canonicalized before
+/// validation + codegen).
+pub fn normalize_fn_shapes(schema: &mut OrbitalSchema) {
+    edit_bodies(schema, |td| normalize_trait_body(Arc::make_mut(td)));
+    for orbital in &mut schema.orbitals {
+        normalize_entity_ref_defaults(&mut orbital.entity);
+        for tref in &mut orbital.traits {
+            match tref {
+                TraitReference::Inline(_) => {}
+                TraitReference::Bound { binding, .. } => {
+                    if let Some(cfg) = Arc::make_mut(binding).config.as_mut() {
+                        for field in cfg.values_mut() {
+                            if let Some(default) = field.default.as_mut() {
+                                default.normalize_fn_shapes();
+                            }
+                        }
+                    }
+                }
+                TraitReference::Reference { binding, .. } => {
+                    if let Some(cfg) = binding.config.as_mut() {
+                        for field in cfg.values_mut() {
+                            if let Some(default) = field.default.as_mut() {
+                                default.normalize_fn_shapes();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn normalize_trait_body(td: &mut TraitDefinition) {
+    td.state_machine.edit(|machine| {
+        for p in machine.propositions_mut() {
+            p.normalize_fn_shapes();
+        }
+        for tr in &mut machine.transitions {
+            if let Some(g) = tr.guard.as_mut() {
+                g.normalize_fn_shapes();
+            }
+            if let Some(effs) = tr.effects.as_mut() {
+                for e in effs.iter_mut() {
+                    e.normalize_fn_shapes();
+                }
+            }
+        }
+    });
+    if let Some(ticks) = td.ticks.as_mut() {
+        for tk in ticks.iter_mut() {
+            if let Some(g) = tk.guard.as_mut() {
+                g.normalize_fn_shapes();
+            }
+            for e in tk.effects.iter_mut() {
+                e.normalize_fn_shapes();
+            }
+        }
+    }
+}
+
+fn normalize_entity_ref_defaults(eref: &mut EntityRef) {
+    match eref {
+        EntityRef::Inline(ed) => {
+            for f in &mut ed.fields {
+                normalize_field_default(f);
+            }
+        }
+        EntityRef::Extends(ere) => {
+            if let Some(fields) = ere.fields.as_mut() {
+                for f in fields.iter_mut() {
+                    normalize_field_default(f);
+                }
+            }
+        }
+        EntityRef::Reference(_) => {}
+    }
+}
+
+fn normalize_field_default(f: &mut FieldDefinition) {
+    if let Some(d) = f.default.as_mut() {
+        d.normalize_fn_shapes();
+    }
+    if let Some(items) = f.items.as_mut() {
+        normalize_field_default(items);
+    }
+    if let Some(props) = f.properties.as_mut() {
+        for p in props.values_mut() {
+            normalize_field_default(p);
+        }
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+    use orbital_core_base::json_value::{from_json_value, program_document};
+
+    fn body_json() -> serde_json::Value {
+        serde_json::json!({
+            "name": "Rail",
+            "linkedEntity": "E",
+            "description": "unique-body-marker",
+            "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "events": [{ "key": "OPEN", "name": "OPEN", "id": "ev_open" }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "OPEN", "eventId": "ev_open", "effects": [["emit", "OPEN"]] }]
+            },
+            "emits": [{ "event": "OPEN", "eventId": "ev_open" }]
+        })
+    }
+
+    fn body() -> Arc<TraitDefinition> {
+        Arc::new(from_json_value(&body_json()).expect("body"))
+    }
+
+    fn binding(wire: serde_json::Value) -> TraitBinding {
+        match from_json_value::<TraitReference>(&serde_json::json!({ "body": body_json(), "binding": wire })).expect("bound") {
+            TraitReference::Bound { binding, .. } => (*binding).clone(),
+            _ => panic!("bound"),
+        }
+    }
+
+    fn schema_of(traits: Vec<serde_json::Value>) -> OrbitalSchema {
+        from_json_value(&serde_json::json!({
+            "name": "P",
+            "orbitals": [{
+                "name": "O",
+                "entity": { "name": "E", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": traits,
+                "pages": []
+            }]
+        }))
+        .expect("schema")
+    }
+
+    fn bound(binding: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "body": body_json(), "binding": binding })
+    }
+
+    fn inline_of(schema: &OrbitalSchema, at: usize) -> Arc<TraitDefinition> {
+        match &schema.orbitals[0].traits[at] {
+            TraitReference::Inline(td) => Arc::clone(td),
+            _ => panic!("inline"),
+        }
+    }
+
+    fn configured_body_json() -> serde_json::Value {
+        let mut value = body_json();
+        value["config"] = serde_json::json!({ "label": { "type": "string", "default": "Open" } });
+        value
+    }
+
+    fn renamed_copy_json(name: &str, id: &str) -> serde_json::Value {
+        let mut value = configured_body_json();
+        value["name"] = serde_json::json!(name);
+        value["config"]["label"]["default"] = serde_json::json!("Add");
+        value["stateMachine"]["events"] = serde_json::json!([{ "key": "ADD", "name": "ADD", "id": id }]);
+        value["stateMachine"]["transitions"] = serde_json::json!([{ "from": "idle", "to": "idle", "event": "ADD", "eventId": id, "effects": [["emit", "ADD"]] }]);
+        value["emits"] = serde_json::json!([{ "event": "ADD", "eventId": id }]);
+        value["sourceBehavior"] = serde_json::json!({ "behavior": "std-rail", "alias": "R", "originalName": "Rail" });
+        value["sourceDeclaration"] = serde_json::json!({ "traitId": "trt_rail", "fingerprint": "rail-print" });
+        value
+    }
+
+    fn trait_of(value: &serde_json::Value) -> TraitDefinition {
+        from_json_value(value).expect("trait")
+    }
+
+    #[test]
+    fn bind_by_diff_of_a_renamed_copy_reproduces_it() {
+        let mut declared = configured_body_json();
+        declared["sourceDeclaration"] = serde_json::json!({ "traitId": "trt_rail", "fingerprint": "rail-print" });
+        let body = Arc::new(trait_of(&declared));
+        let copy = trait_of(&renamed_copy_json("SideRail", "ev_add"));
+        let binding = bind_by_diff(&body, &copy).expect("binding");
+        assert!(binding.event_id_renames.is_some() && binding.events.is_some() && binding.source_behavior.is_some());
+        let out = instantiate(&body, &binding).expect("instantiate");
+        assert_eq!(serde_json::to_value(&*out).unwrap(), serde_json::to_value(&copy).unwrap());
+    }
+
+    #[test]
+    fn share_uses_shares_two_copies_of_one_body() {
+        let copies = vec![renamed_copy_json("First", "ev_a"), renamed_copy_json("Second", "ev_b")];
+        let mut schema = schema_of(copies.clone());
+        let count = share_uses(&mut schema).expect("share");
+        assert_eq!(count, ShareCount { shared: 2, kept_inline: 0 });
+        let (TraitReference::Bound { body: a, .. }, TraitReference::Bound { body: b, .. }) =
+            (&schema.orbitals[0].traits[0], &schema.orbitals[0].traits[1])
+        else {
+            panic!("bound")
+        };
+        assert!(Arc::ptr_eq(a, b));
+        link(&mut schema).expect("link");
+        for (at, copy) in copies.iter().enumerate() {
+            assert_eq!(serde_json::to_value(&*inline_of(&schema, at)).unwrap(), serde_json::to_value(trait_of(copy)).unwrap());
+        }
+    }
+
+    #[test]
+    fn control_a_copy_the_binding_cannot_reproduce_stays_inline() {
+        let mut differs = renamed_copy_json("Second", "ev_b");
+        differs["stateMachine"]["transitions"][0]["effects"] = serde_json::json!([["emit", "ADD"], ["emit", "ADD"]]);
+        let mut schema = schema_of(vec![renamed_copy_json("First", "ev_a"), differs]);
+        let count = share_uses(&mut schema).expect("share");
+        assert_eq!(count, ShareCount { shared: 1, kept_inline: 1 });
+        assert!(matches!(schema.orbitals[0].traits[1], TraitReference::Inline(_)));
+    }
+
+    #[test]
+    fn an_identity_binding_returns_the_same_body() {
+        let body = body();
+        let same = binding(serde_json::json!({ "name": "Rail", "linkedEntity": "E" }));
+        let out = instantiate(&body, &same).expect("instantiate");
+        assert!(Arc::ptr_eq(&body, &out));
+    }
+
+    #[test]
+    fn a_name_and_event_rename_binding_renames_only_the_copy() {
+        let body = body();
+        let renamed = binding(serde_json::json!({ "name": "SideRail", "events": { "OPEN": "ADD" } }));
+        let out = instantiate(&body, &renamed).expect("instantiate");
+        assert_eq!(out.name, "SideRail");
+        assert_eq!(out.state_machine.transitions[0].event, "ADD");
+        assert_eq!(out.emits.as_ref().expect("emits")[0].event, "ADD");
+        assert_eq!(body.name, "Rail");
+        assert_eq!(body.state_machine.transitions[0].event, "OPEN");
+        assert_eq!(body.emits.as_ref().expect("emits")[0].event, "OPEN");
+    }
+
+    #[test]
+    fn a_bound_reference_round_trips_and_two_uses_share_one_body() {
+        let schema = schema_of(vec![bound(serde_json::json!({ "name": "First" })), bound(serde_json::json!({ "name": "Second" }))]);
+        let (a, b) = match (&schema.orbitals[0].traits[0], &schema.orbitals[0].traits[1]) {
+            (TraitReference::Bound { body: a, .. }, TraitReference::Bound { body: b, .. }) => (Arc::clone(a), Arc::clone(b)),
+            _ => panic!("bound"),
+        };
+        assert!(!Arc::ptr_eq(&a, &b));
+        let shared = {
+            let mut schema = schema;
+            let TraitReference::Bound { body, .. } = schema.orbitals[0].traits[0].clone() else { panic!("bound") };
+            schema.orbitals[0].traits[1] = match schema.orbitals[0].traits[1].clone() {
+                TraitReference::Bound { binding, .. } => TraitReference::Bound { body, binding },
+                other => other,
+            };
+            schema
+        };
+        let text = program_document(&shared).expect("document");
+        assert_eq!(text.matches("unique-body-marker").count(), 1, "{text}");
+        let back: OrbitalSchema = orbital_core_base::json_value::program_from_json(text.as_bytes()).expect("read back");
+        let (x, y) = match (&back.orbitals[0].traits[0], &back.orbitals[0].traits[1]) {
+            (TraitReference::Bound { body: x, .. }, TraitReference::Bound { body: y, .. }) => (Arc::clone(x), Arc::clone(y)),
+            _ => panic!("bound"),
+        };
+        assert!(Arc::ptr_eq(&x, &y));
+    }
+
+    #[test]
+    fn link_is_idempotent() {
+        let mut schema = schema_of(vec![bound(serde_json::json!({ "name": "First", "events": { "OPEN": "ADD" } }))]);
+        link(&mut schema).expect("link");
+        let once = program_document(&schema).expect("document");
+        link(&mut schema).expect("link again");
+        assert_eq!(once, program_document(&schema).expect("document"));
+    }
+
+    #[test]
+    fn link_turns_every_bound_into_inline() {
+        let mut schema = schema_of(vec![bound(serde_json::json!({ "name": "First" })), bound(serde_json::json!({ "name": "Second" }))]);
+        link(&mut schema).expect("link");
+        assert!(schema.orbitals[0].traits.iter().all(|t| matches!(t, TraitReference::Inline(_))));
+        assert_eq!(inline_of(&schema, 0).name, "First");
+        assert_eq!(inline_of(&schema, 1).name, "Second");
+    }
+
+    fn one_body_twice() -> OrbitalSchema {
+        let mut schema = schema_of(vec![bound(serde_json::json!({ "name": "First" })), bound(serde_json::json!({ "name": "Second" }))]);
+        let TraitReference::Bound { body, .. } = schema.orbitals[0].traits[0].clone() else { panic!("bound") };
+        if let TraitReference::Bound { body: second, .. } = &mut schema.orbitals[0].traits[1] {
+            *second = body;
+        }
+        schema
+    }
+
+    fn body_of(schema: &OrbitalSchema, at: usize) -> Arc<TraitDefinition> {
+        match &schema.orbitals[0].traits[at] {
+            TraitReference::Bound { body, .. } => Arc::clone(body),
+            _ => panic!("bound"),
+        }
+    }
+
+    #[test]
+    fn an_edit_that_changes_nothing_keeps_the_use_bound() {
+        let mut schema = one_body_twice();
+        edit_linked(&mut schema.orbitals[0].traits[0], |td| assert_eq!(td.name, "First")).expect("edit");
+        assert!(matches!(schema.orbitals[0].traits[0], TraitReference::Bound { .. }));
+    }
+
+    #[test]
+    fn an_edit_that_changes_a_use_makes_only_that_use_inline() {
+        let mut schema = one_body_twice();
+        edit_linked(&mut schema.orbitals[0].traits[0], |td| Arc::make_mut(td).description = Some("changed".into())).expect("edit");
+        assert_eq!(inline_of(&schema, 0).description.as_deref(), Some("changed"));
+        assert_eq!(inline_of(&schema, 0).name, "First");
+        assert!(matches!(schema.orbitals[0].traits[1], TraitReference::Bound { .. }));
+        assert_eq!(body_of(&schema, 1).description.as_deref(), Some("unique-body-marker"));
+    }
+
+    #[test]
+    fn a_body_edit_runs_once_per_shared_body_and_both_uses_keep_sharing_it() {
+        let mut schema = one_body_twice();
+        let mut runs = 0;
+        edit_bodies(&mut schema, |td| {
+            runs += 1;
+            Arc::make_mut(td).description = Some("edited".into());
+        });
+        assert_eq!(runs, 1);
+        assert!(Arc::ptr_eq(&body_of(&schema, 0), &body_of(&schema, 1)));
+        assert_eq!(body_of(&schema, 0).description.as_deref(), Some("edited"));
+    }
+}

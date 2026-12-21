@@ -236,7 +236,7 @@ impl RuntimeKernel {
                 orbital,
             });
         }
-        orbital_core_base::schema::instantiate::link(&mut schema).map_err(KernelError::LinkFailed)?;
+        orbital_core_eval::link::link(&mut schema).map_err(KernelError::LinkFailed)?;
         self.check_at_load(&schema)?;
         if let Some(kernel) = &schema.dispatch_kernel {
             next.dispatch_kernel = Some(Arc::new(kernel.clone()));

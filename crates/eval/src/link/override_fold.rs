@@ -4,8 +4,12 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use super::instantiate::InstantiateError;
-use crate::schema::{ConfigField, SExpression, TraitDefinition};
+use orbital_core_base::collections::IndexMap;
+use orbital_core_base::schema::instantiate::InstantiateError;
+use orbital_core_base::schema::{
+    config_ref_event_knob, resolve_config_ref_event_name, ConfigField, EventScope, ListenDefinition, NonEmptyText,
+    SExpression, SObject, TraitDefinition,
+};
 
 /// A call-site `config { <traitKnob>: none }` override is plain-wiring: L1 cannot see the atom's declared field
 /// type, so the bare identifier lowers to the string `"none"`. The atom's declared type (`base_field_type`) is first
@@ -21,9 +25,9 @@ pub fn canonicalize_unbound_trait_override(base_field_type: &str, value: SExpres
 /// replaced by the override's value when one is supplied; an override key naming an UNDECLARED knob is absent from
 /// the result. `None` declared gives `None`. One owner for the orbital-level rung and the alias rung of the fold.
 pub fn fold_declared_config_override(
-    declared: Option<&crate::collections::IndexMap<String, ConfigField>>,
-    overrides: Option<&crate::collections::IndexMap<String, ConfigField>>,
-) -> Option<crate::collections::IndexMap<String, ConfigField>> {
+    declared: Option<&IndexMap<String, ConfigField>>,
+    overrides: Option<&IndexMap<String, ConfigField>>,
+) -> Option<IndexMap<String, ConfigField>> {
     declared.map(|decl| {
         decl.iter()
             .map(|(k, field)| {
@@ -78,7 +82,7 @@ pub fn fold_call_site_knob(field: &mut ConfigField, call_site: &ConfigField) {
 /// just the resolved default, or `ORB_X_RENDER_UI_EVENT_LITERAL_STALE` fires.
 pub fn resolve_config_ref_emit_names(
     trait_def: &mut TraitDefinition,
-    effective_config: &crate::schema::SObject,
+    effective_config: &SObject,
 ) -> Vec<String> {
     let mut resolved_triples: Vec<(String, String, String)> = Vec::new();
     {
@@ -86,10 +90,10 @@ pub fn resolve_config_ref_emit_names(
             return Vec::new();
         };
         for emit in emits.iter() {
-            let Some(knob) = crate::schema::config_ref_event_knob(&emit.event) else {
+            let Some(knob) = config_ref_event_knob(&emit.event) else {
                 continue;
             };
-            match crate::schema::resolve_config_ref_event_name(
+            match resolve_config_ref_event_name(
                 &emit.event,
                 effective_config,
                 trait_def.config.as_ref(),
@@ -162,11 +166,11 @@ pub fn resolve_config_ref_emit_names(
 /// by the time these structural changes apply.
 pub fn apply_post_subst_overrides(
     trait_def: &mut TraitDefinition,
-    listens: Option<&Vec<crate::schema::ListenDefinition>>,
-    emits_scope: Option<&crate::schema::EventScope>,
+    listens: Option<&Vec<ListenDefinition>>,
+    emits_scope: Option<&EventScope>,
 ) -> Result<(), InstantiateError> {
     if let Some(new_listens) = listens {
-        let delivered = |l: &crate::schema::ListenDefinition| {
+        let delivered = |l: &ListenDefinition| {
             l.triggers.as_ref().unwrap_or(&l.event).to_string()
         };
         let keyed: Vec<String> = trait_def
@@ -185,7 +189,7 @@ pub fn apply_post_subst_overrides(
                 trigger: delivered(dropped),
             });
         }
-        let dropped: Vec<crate::schema::ListenDefinition> = trait_def
+        let dropped: Vec<ListenDefinition> = trait_def
             .listens
             .iter()
             .flatten()
@@ -217,7 +221,7 @@ pub fn apply_post_subst_overrides(
 /// trait's own declared event of that name, the same edge the stamper draws for an inline trait, so a later id-based
 /// rename reaches them.
 fn stamp_call_site_triggers(
-    listens: &mut [crate::schema::ListenDefinition],
+    listens: &mut [ListenDefinition],
     trait_def: &TraitDefinition,
 ) {
     for listen in listens.iter_mut().filter(|l| l.triggers_id.is_none()) {
@@ -230,16 +234,15 @@ fn stamp_call_site_triggers(
             .iter()
             .flatten()
             .find(|ev| ev.key == trigger)
-            .and_then(|ev| ev.id.as_ref().and_then(|id| crate::schema::NonEmptyText::new(id.clone()).ok()));
+            .and_then(|ev| ev.id.as_ref().and_then(|id| NonEmptyText::new(id.clone()).ok()));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::json_value::from_json_value;
-    use crate::schema::instantiate::{resolve_event_scope_renames, rewrite_trait_event_fields};
-    use crate::schema::TraitDefinition;
+    use orbital_core_base::json_value::from_json_value;
+    use orbital_core_base::schema::instantiate::{resolve_event_scope_renames, rewrite_trait_event_fields};
     use serde_json::json;
 
     /// The orbital-level fold replaces a declared knob's default with the call-site value; the `refId` follows the
@@ -252,17 +255,17 @@ mod tests {
             field.ref_id = ref_id.map(str::to_string);
             field
         };
-        let declared = <crate::collections::IndexMap<_, _>>::from_iter([
+        let declared = <IndexMap<_, _>>::from_iter([
             ("who".to_string(), knob("AtomRow", Some("ent_atom"))),
             ("kept".to_string(), knob("AtomRow", Some("ent_atom"))),
         ]);
-        let named = <crate::collections::IndexMap<_, _>>::from_iter([("who".to_string(), knob("AppRow", Some("ent_app")))]);
+        let named = <IndexMap<_, _>>::from_iter([("who".to_string(), knob("AppRow", Some("ent_app")))]);
         let folded = fold_declared_config_override(Some(&declared), Some(&named)).expect("declared folds");
         assert_eq!(folded["who"].default, Some(SExpression::string("AppRow")));
         assert_eq!(folded["who"].ref_id.as_deref(), Some("ent_app"));
         assert_eq!(folded["kept"].ref_id.as_deref(), Some("ent_atom"), "control: untouched knob");
 
-        let unstamped = <crate::collections::IndexMap<_, _>>::from_iter([("who".to_string(), knob("AppRow", None))]);
+        let unstamped = <IndexMap<_, _>>::from_iter([("who".to_string(), knob("AppRow", None))]);
         let folded = fold_declared_config_override(Some(&declared), Some(&unstamped)).expect("declared folds");
         assert_eq!(folded["who"].ref_id, None, "an unstamped call-site value drops the atom's id");
     }
@@ -301,7 +304,7 @@ mod tests {
     #[test]
     fn a_knob_resolved_to_empty_declares_no_event_and_no_emit() {
         let mut td = calendar_trait();
-        let config = crate::schema::SObject::from([(
+        let config = SObject::from([(
             "onEventClick".into(),
             SExpression::String(String::new().into()),
         )]);
@@ -328,7 +331,7 @@ mod tests {
     #[test]
     fn control_a_knob_resolved_to_a_name_renames_both() {
         let mut td = calendar_trait();
-        let config = crate::schema::SObject::from([(
+        let config = SObject::from([(
             "onEventClick".into(),
             SExpression::String(("OPEN_NOTE".to_string()).into()),
         )]);
@@ -364,7 +367,7 @@ mod tests {
         .expect("trait")
     }
 
-    fn listen(triggers: &str) -> crate::schema::ListenDefinition {
+    fn listen(triggers: &str) -> ListenDefinition {
         from_json_value(&serde_json::json!({ "event": "EXTRACT", "triggers": triggers }))
             .expect("listen")
     }
@@ -378,7 +381,7 @@ mod tests {
             td.listens.as_ref().unwrap()[0].triggers_id.as_deref(),
             Some("evt_extract")
         );
-        let mut renames = crate::collections::IndexMap::default();
+        let mut renames = IndexMap::default();
         renames.insert("LLM_EXTRACT".to_string(), "ORIGINATOR_EXTRACT".to_string());
         let scope =
             resolve_event_scope_renames([&td], &renames).expect("stamped");
@@ -408,13 +411,13 @@ mod tests {
 
     #[test]
     fn a_call_site_listen_that_restates_the_per_clause_keeps_it() {
-        let keyed: crate::schema::ListenDefinition =
+        let keyed: ListenDefinition =
             from_json_value(&serde_json::json!({ "event": "EXTRACT", "triggers": "LLM_EXTRACT", "key": "@payload.key" })).expect("listen");
         let mut td = keyed_atom();
         apply_post_subst_overrides(&mut td, Some(&vec![keyed]), None).unwrap();
         assert_eq!(
             td.listens.as_ref().unwrap()[0].key,
-            Some(crate::schema::SExpression::string(
+            Some(SExpression::string(
                 "@payload.key"
             ))
         );
@@ -486,7 +489,7 @@ mod tests {
     #[test]
     fn control_g_cross_436_a_call_site_listens_that_restates_the_route_records_nothing() {
         let mut td = routed_atom();
-        let restated: crate::schema::ListenDefinition =
+        let restated: ListenDefinition =
             from_json_value(&serde_json::json!({ "event": "CLI_DONE", "triggers": "UPTIME_DONE", "source": { "kind": "trait", "trait": "OrbUptimeRunner" } })).expect("listen");
         apply_post_subst_overrides(&mut td, Some(&vec![restated]), None).unwrap();
         assert!(dropped_listens(&td).is_null());

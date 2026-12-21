@@ -222,7 +222,7 @@ where
     // or its `from` state isn't the post-INIT state) is inconclusive, not a failure — we
     // only flag a slot that opens but renders an unreal/stub pattern.
     let mut overlay_offenders: Vec<String> = Vec::new();
-    let open_paths = orbital_core_base::slots::modal_open_paths(&schema).map_err(|e| format!("{}: {e}", e.code()))?;
+    let open_paths = orbital_core_eval::slots::modal_open_paths(&schema).map_err(|e| format!("{}: {e}", e.code()))?;
     for path in open_paths {
         // `--trait`: only drive open paths whose render-ui TARGET is a selected trait.
         if let Some(s) = &scope {
@@ -377,7 +377,7 @@ impl ProgramFacts {
                 _ => None,
             })
             .collect();
-        let overlay_only = orbital_core_base::slots::overlay_only_traits(schema).map_err(|e| format!("{}: {e}", e.code()))?;
+        let overlay_only = orbital_core_eval::slots::overlay_only_traits(schema).map_err(|e| format!("{}: {e}", e.code()))?;
         Ok(Self {
             gated,
             linked_entity,

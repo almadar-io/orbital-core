@@ -243,29 +243,6 @@ impl OrbitalSchema {
         grants.union(&self.os_grants_of(&self.orbitals));
         grants
     }
-
-    /// An orbital's inline trait with no `linkedEntity` binds its host orbital's
-    /// entity (name + id) — the default `@almadar/runtime`'s `buildTraitIndex`
-    /// applies, settled once so the kernel, every shell and every validator
-    /// read one declared binding.
-    pub fn bind_unlinked_traits_to_host_entity(&mut self) -> Result<(), crate::schema::instantiate::InstantiateError> {
-        for orbital in &mut self.orbitals {
-            let EntityRef::Inline(host) = &orbital.entity else {
-                continue;
-            };
-            let (name, id) = (host.name.clone(), host.id.clone());
-            for t in &mut orbital.traits {
-                crate::schema::instantiate::edit_linked(t, |td| {
-                    if td.linked_entity.is_none() {
-                        let td = Arc::make_mut(td);
-                        td.linked_entity = Some(name.clone());
-                        td.linked_entity_id = id.clone();
-                    }
-                })?;
-            }
-        }
-        Ok(())
-    }
 }
 
 /// Schema metadata

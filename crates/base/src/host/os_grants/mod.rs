@@ -606,7 +606,7 @@ mod clock_grant;
 mod requirements;
 mod static_check;
 #[cfg(feature = "wgsl")]
-mod gpu_bindings;
+pub mod gpu_bindings;
 mod table;
 pub use table::OsGrantTable;
 pub use gpu::{gpu_target, GpuGrant, GpuKind, GpuTarget};
@@ -614,16 +614,16 @@ pub use proc_grant::{proc_target, ProcGrant, ProcKind, ProcTarget};
 pub use sched_grant::{sched_target, SchedGrant, SchedKind, SchedTarget};
 pub use clock_grant::{clock_target, ClockGrant, ClockKind, ClockTarget};
 pub use ffi::{parse_ffi_signature, FfiGrant, FfiRet, FfiSignature, FfiType, FFI_MAX_PARAMS};
-pub use static_check::{config_gated_uses, os_grant_findings, prune_composed_unused_grants, OsGrantFinding, OsGrantFindingCode, OsGrantPass, OsGrantVia, OsGrantsReport};
+pub use static_check::{config_values, OsGrantFinding, OsGrantFindingCode, OsGrantPass, OsGrantVia, OsGrantsReport};
 use matching::*;
 pub use matching::{covers, open_refusals, narrow, narrow_egress, narrow_program_egress, narrow_program_grants, union};
 use anchors::*;
 pub use config_env::{config_env_findings, is_env_value, resolve_config_env, ConfigEnvFinding, CONFIG_ENV_KEY, CONFIG_ENV_UNGRANTED, CONFIG_ENV_UNRESOLVED, CONFIG_ENV_UNSET};
-pub use anchors::{AnchoredPath, EntryProblem, EnvSnapshot, GrantAtom, OsAnchors};
+pub use anchors::{anchored_sexpr, AnchoredPath,EntryProblem, EnvSnapshot, GrantAtom, OsAnchors};
 #[cfg(feature = "std")]
 pub use anchors::ToolPaths;
 pub use requirements::{
-    anchored_arg_positions, anchored_net_args, concat_static_prefix, os_requirements,
+    anchored_arg_positions, anchored_net_args, concat_static_prefix, need_of, os_requirements,
     os_possible_uses, os_requirements_deferring, requirement_target_positions, resolve_anchored_args, OsRequirement,
 };
 

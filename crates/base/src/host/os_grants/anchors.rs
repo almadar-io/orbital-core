@@ -498,7 +498,7 @@ impl AnchoredPath {
 /// An argument written as an anchored path: its literal anchor and its `path` expression (absent for the anchor
 /// itself). `Ok(None)` when the argument is not an object of that shape; `Err(())` when it is one whose anchor is
 /// not a literal anchor.
-pub(super) fn anchored_sexpr(expr: &SExpression) -> Result<Option<(GrantAnchor, Option<&SExpression>)>, ()> {
+pub fn anchored_sexpr(expr: &SExpression) -> Result<Option<(GrantAnchor, Option<&SExpression>)>, ()> {
     let SExpression::Object(map) = expr else { return Ok(None) };
     if !map.contains_key("anchor") || !anchored_keys(map.keys()) {
         return Ok(None);

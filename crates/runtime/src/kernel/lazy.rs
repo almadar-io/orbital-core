@@ -1189,9 +1189,9 @@ mod tests {
         }
     }
 
-    fn split_importer(source: Arc<XPart>) -> Arc<RuntimeKernel> {
+    fn split_importer(source: Arc<dyn LazySource>) -> Arc<RuntimeKernel> {
         let kernel = bare_kernel();
-        kernel.set_lazy_source(source as Arc<dyn LazySource>);
+        kernel.set_lazy_source(source);
         let entry = orbital("R", "E", emitter(), serde_json::json!([{ "name": "Home", "path": "/", "traits": [{ "ref": "Emitter" }] }]));
         let stub = serde_json::json!({ "name": "X", "entity": { "name": "E2", "fields": [{ "name": "id", "type": "string" }] }, "traits": [] });
         let lazy = serde_json::json!([{
@@ -1223,6 +1223,41 @@ mod tests {
         let source = Arc::new(XPart(serde_json::json!("Y.entity"), AtomicUsize::new(0)));
         let kernel = split_importer(source);
         assert!(matches!(kernel.ensure_orbital_loaded("X"), Err(KernelError::LazyLoad { .. })));
+    }
+
+    struct BoundPart;
+
+    impl LazySource for BoundPart {
+        fn read(&self, _file: &str) -> Result<LazyProgram, String> {
+            let mut body = hear(false);
+            body["name"] = "HearBody".into();
+            Ok(LazyProgram {
+                schema: from_json_value(&serde_json::json!({
+                    "name": "XPart", "typeContractVersion": 1,
+                    "orbitals": [{
+                        "name": "X", "entity": "X.entity",
+                        "traits": [{ "body": body, "binding": { "name": "Hear" } }],
+                        "pages": [{ "name": "XPage", "path": "/x", "traits": [{ "ref": "Hear" }] }]
+                    }]
+                }))
+                .unwrap(),
+            })
+        }
+    }
+
+    fn registered_x(kernel: &RuntimeKernel) -> serde_json::Value {
+        let program = kernel.program();
+        let x = program.schemas.values().flat_map(|s| s.orbitals.iter()).find(|o| o.name == "X").unwrap();
+        serde_json::to_value(x).unwrap()
+    }
+
+    #[test]
+    fn a_lazy_part_with_a_bound_trait_registers_as_its_flat_twin() {
+        let bound = split_importer(Arc::new(BoundPart));
+        bound.ensure_orbital_loaded("X").unwrap();
+        let flat = split_importer(Arc::new(XPart(serde_json::json!("X.entity"), AtomicUsize::new(0))));
+        flat.ensure_orbital_loaded("X").unwrap();
+        assert_eq!(registered_x(&bound), registered_x(&flat));
     }
 
     struct TwoParts(AtomicUsize);

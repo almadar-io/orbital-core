@@ -24,8 +24,13 @@ pub mod language_loader;
 pub mod language_registry_tests;
 #[path = "language/literal_type.rs"]
 pub mod literal_type;
+pub mod config_use;
+pub mod link;
 pub mod lower;
+pub mod os_grants;
 pub mod proof;
+pub mod slots;
+pub mod stamp;
 pub mod state_machine;
 pub mod type_infer;
 pub mod type_scope;

@@ -932,7 +932,7 @@ pub(super) fn requirements_of(
     Ok(needs)
 }
 
-pub(super) fn need_of(need: &OsGrantNeed, args: &[SExpression], deferred: Deferred) -> Result<Vec<OsRequirement>, usize> {
+pub fn need_of(need: &OsGrantNeed, args: &[SExpression], deferred: Deferred) -> Result<Vec<OsRequirement>, usize> {
     match need {
         OsGrantNeed::Fs { access, path } => fs_need(args, *path, *access, deferred),
         OsGrantNeed::FsGlob { glob } => match args.get(*glob).map(anchored_sexpr).transpose().map_err(|()| *glob)?.flatten() {

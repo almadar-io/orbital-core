@@ -70,7 +70,7 @@ client-http = ["std", "dep:ureq", "ureq/tls"]
 # The native `ffi/call` answerer (dlopen + a bundled static libffi, so static musl builds link): a native host capability the other builds leave out.
 ffi = ["std", "dep:libloading", "dep:libffi"]
 # The static WGSL check behind `gpu/shader-create` findings (naga).
-wgsl = ["std", "orbital-core-base/wgsl"]
+wgsl = ["std", "orbital-core-base/wgsl", "orbital-core-eval/wgsl"]
 # The TypeScript mirror of the embed wire and its staleness test (`kernel_wire_ts`); off so test builds share the kernel orb uses.
 ts-export = ["std", "dep:ts-rs", "orbital-core-base/ts-export", "orbital-core-eval/ts-export"]
 
@@ -109,6 +109,10 @@ path = "tests/dispatch_alloc_count.rs"
 [[test]]
 name = "frame_alloc_count"
 path = "tests/frame_alloc_count.rs"
+
+[[test]]
+name = "link_alloc_count"
+path = "tests/link_alloc_count.rs"
 
 [[test]]
 name = "public_layout_contract"

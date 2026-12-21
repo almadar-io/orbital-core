@@ -181,16 +181,6 @@ impl TraitReference {
         }
     }
 
-    /// The trait this use stands for: an inline body as is, a bound body instantiated by its binding, `None` for an
-    /// unresolved reference or a binding the body refuses.
-    pub fn linked(&self) -> Option<Arc<TraitDefinition>> {
-        match self {
-            TraitReference::Inline(def) => Some(Arc::clone(def)),
-            TraitReference::Bound { body, binding } => crate::schema::instantiate::instantiate(body, binding).ok(),
-            TraitReference::Reference { .. } => None,
-        }
-    }
-
     /// V4 dual-carry id of the referenced trait (inline node id, or the
     /// reference's `refId`). `None` until the Phase-7 flip mints ids everywhere.
     pub fn trait_ref_id(&self) -> Option<&str> {
