@@ -2715,6 +2715,53 @@ pub fn instantiate(
     Ok(Arc::new(td))
 }
 
+/// Run `edit` on one use's linked trait. An inline trait is edited in place; a bound use stays bound unless `edit`
+/// changed what its binding makes, and then it becomes that changed trait, inline (materialize on change).
+pub fn edit_linked(
+    reference: &mut crate::schema::TraitReference,
+    edit: impl FnOnce(&mut Arc<TraitDefinition>),
+) -> Result<(), InstantiateError> {
+    use crate::schema::TraitReference;
+    match reference {
+        TraitReference::Inline(td) => edit(td),
+        TraitReference::Bound { body, binding } => {
+            let linked = instantiate(body, binding)?;
+            let mut edited = Arc::clone(&linked);
+            edit(&mut edited);
+            if !Arc::ptr_eq(&edited, &linked) {
+                *reference = TraitReference::Inline(edited);
+            }
+        }
+        TraitReference::Reference { .. } => {}
+    }
+    Ok(())
+}
+
+/// Run `edit` once per trait body of the program: each inline trait, and each distinct shared body however many uses
+/// bind it, so a body-only pass keeps every use of one body pointing at the one edited body.
+pub fn edit_bodies(schema: &mut crate::schema::OrbitalSchema, mut edit: impl FnMut(&mut Arc<TraitDefinition>)) {
+    use crate::schema::TraitReference;
+    // The original body is held beside its edit so its address is never reused while it keys the map.
+    let mut edited: HashMap<*const TraitDefinition, (Arc<TraitDefinition>, Arc<TraitDefinition>)> = HashMap::new();
+    for orbital in &mut schema.orbitals {
+        for reference in &mut orbital.traits {
+            match reference {
+                TraitReference::Inline(td) => edit(td),
+                TraitReference::Bound { body, .. } => {
+                    let key = Arc::as_ptr(body);
+                    let (_, next) = edited.entry(key).or_insert_with(|| {
+                        let mut copy = Arc::clone(body);
+                        edit(&mut copy);
+                        (Arc::clone(body), copy)
+                    });
+                    *body = Arc::clone(next);
+                }
+                TraitReference::Reference { .. } => {}
+            }
+        }
+    }
+}
+
 /// Turn every `Bound` trait of the program into the `Inline` trait its binding makes, then settle what depends on the
 /// bodies as they now stand: unlinked traits bind their host's entity and embed ids follow the resolved embeds.
 pub fn link(schema: &mut crate::schema::OrbitalSchema) -> Result<(), InstantiateError> {
@@ -3886,5 +3933,51 @@ mod link_tests {
         assert!(schema.orbitals[0].traits.iter().all(|t| matches!(t, TraitReference::Inline(_))));
         assert_eq!(inline_of(&schema, 0).name, "First");
         assert_eq!(inline_of(&schema, 1).name, "Second");
+    }
+
+    fn one_body_twice() -> OrbitalSchema {
+        let mut schema = schema_of(vec![bound(serde_json::json!({ "name": "First" })), bound(serde_json::json!({ "name": "Second" }))]);
+        let TraitReference::Bound { body, .. } = schema.orbitals[0].traits[0].clone() else { panic!("bound") };
+        if let TraitReference::Bound { body: second, .. } = &mut schema.orbitals[0].traits[1] {
+            *second = body;
+        }
+        schema
+    }
+
+    fn body_of(schema: &OrbitalSchema, at: usize) -> Arc<TraitDefinition> {
+        match &schema.orbitals[0].traits[at] {
+            TraitReference::Bound { body, .. } => Arc::clone(body),
+            _ => panic!("bound"),
+        }
+    }
+
+    #[test]
+    fn an_edit_that_changes_nothing_keeps_the_use_bound() {
+        let mut schema = one_body_twice();
+        edit_linked(&mut schema.orbitals[0].traits[0], |td| assert_eq!(td.name, "First")).expect("edit");
+        assert!(matches!(schema.orbitals[0].traits[0], TraitReference::Bound { .. }));
+    }
+
+    #[test]
+    fn an_edit_that_changes_a_use_makes_only_that_use_inline() {
+        let mut schema = one_body_twice();
+        edit_linked(&mut schema.orbitals[0].traits[0], |td| Arc::make_mut(td).description = Some("changed".into())).expect("edit");
+        assert_eq!(inline_of(&schema, 0).description.as_deref(), Some("changed"));
+        assert_eq!(inline_of(&schema, 0).name, "First");
+        assert!(matches!(schema.orbitals[0].traits[1], TraitReference::Bound { .. }));
+        assert_eq!(body_of(&schema, 1).description.as_deref(), Some("unique-body-marker"));
+    }
+
+    #[test]
+    fn a_body_edit_runs_once_per_shared_body_and_both_uses_keep_sharing_it() {
+        let mut schema = one_body_twice();
+        let mut runs = 0;
+        edit_bodies(&mut schema, |td| {
+            runs += 1;
+            Arc::make_mut(td).description = Some("edited".into());
+        });
+        assert_eq!(runs, 1);
+        assert!(Arc::ptr_eq(&body_of(&schema, 0), &body_of(&schema, 1)));
+        assert_eq!(body_of(&schema, 0).description.as_deref(), Some("edited"));
     }
 }
