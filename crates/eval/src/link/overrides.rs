@@ -14,7 +14,7 @@ use orbital_core_base::schema::instantiate::{
 };
 use orbital_core_base::schema::{
     ConfigField, ConfigProvenanceRecord, FieldDefinition, FieldType, PayloadField, SExpression,
-    TraitDefinition,
+    TraitBinding, TraitDefinition,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -677,6 +677,155 @@ pub fn apply_overrides_to_trait(
         outcome.gated_os_uses = rewrite_trait_config_bindings(trait_def, &subst_config, &declared);
     }
     Ok(outcome)
+}
+
+/// What an import load's use (`defer_config_subst`) reads off its body and binding without copying the body: the
+/// call-site config checks `apply_overrides_to_trait` makes while folding, and the per-use side results. A deferred
+/// load never bakes `@config`, so there are no knob reads, provenance or gated `os/` uses to report.
+pub fn override_outcome(
+    body: &TraitDefinition,
+    binding: &TraitBinding,
+    declared_types: Option<&BTreeMap<String, Vec<PayloadField>>>,
+) -> Result<OverrideOutcome, LinkError> {
+    let (Some(call_site), Some(declared)) = (binding.config.as_ref(), body.config.as_ref()) else {
+        return Ok(OverrideOutcome::default());
+    };
+    let trait_name = binding.name.clone().unwrap_or_else(|| body.name.clone());
+    for (knob, cf) in call_site {
+        let Some(field) = declared.get(knob) else {
+            continue;
+        };
+        if !cf.wired {
+            continue;
+        }
+        if let (Some(source), Some(target)) = (
+            config_declared_kind(&cf.field_type).filter(|_| cf.field_type != "unknown"),
+            config_declared_kind(&field.field_type),
+        ) {
+            if !wired_source_fits_knob(target, source, declared_types) {
+                return Err(LinkError::ConfigWiringTypeMismatch {
+                    trait_name,
+                    knob: knob.clone(),
+                    wired: cf.field_type.clone(),
+                    declared: field.field_type.clone(),
+                });
+            }
+        }
+    }
+    for knob in call_site.keys() {
+        if declared.get(knob).is_some_and(|field| field.field_type == "unknown") {
+            return Err(LinkError::UnstampedConfigKnob { trait_name, knob: knob.clone() });
+        }
+    }
+    Ok(OverrideOutcome::default())
+}
+
+/// The binding a deferred use stands on when `instantiate(body, binding)` alone reproduces what
+/// `apply_overrides_to_trait` plus the type-argument and source-entity replacement make of the use: the consumer's
+/// entity ids it reads ride in `entity_ids`, call-site payload captures are retagged, the use's id is the caller's.
+/// `None` when the use needs a write `instantiate` cannot express (consumer-roster entity rebinds beyond the bound
+/// entity, entity-typed knob retargets, knob folds of an events rename, payload `@typeWhen`, field renames, a
+/// source entity or type arguments the body carries and the binding does not replace), so it stays a copy.
+pub fn bind_deferred_use(
+    body: &TraitDefinition,
+    mut binding: TraitBinding,
+    entity_ids: &IndexMap<String, String>,
+) -> Option<TraitBinding> {
+    match binding.type_args.as_ref() {
+        Some(args) if args.is_empty() => return None,
+        None if body.type_args.is_some() => return None,
+        _ => {}
+    }
+    if binding.source_entity_definition.is_none() && body.source_entity_definition.is_some() {
+        return None;
+    }
+    let conditional = |fields: &Option<orbital_core_base::value::Shared<Vec<PayloadField>>>| fields.iter().flat_map(|f| f.iter()).any(|f| f.type_when.is_some());
+    if body.emits.iter().flat_map(|emits| emits.iter()).any(|emit| conditional(&emit.payload_schema))
+        || body.state_machine.events.iter().flatten().any(|event| conditional(&event.payload_schema))
+    {
+        return None;
+    }
+    let renames = |map: &Option<IndexMap<orbital_core_base::schema::NonEmptyText, orbital_core_base::schema::NonEmptyText>>| {
+        map.iter().flatten().any(|(from, to)| from.as_str() != to.as_str())
+    };
+    if renames(&binding.fields) {
+        return None;
+    }
+    let declared = body.config.as_ref();
+    if renames(&binding.events) {
+        let event_knob = declared.is_some_and(|c| c.values().any(|f| f.field_type == "event" || f.items.is_some()));
+        let emit_knob = body
+            .emits
+            .iter()
+            .flat_map(|emits| emits.iter())
+            .any(|emit| orbital_core_base::schema::config_ref_event_knob(&emit.event).is_some());
+        if event_knob || emit_knob {
+            return None;
+        }
+    }
+    let has_call_site_config = binding.config.as_ref().is_some_and(|c| !c.is_empty());
+    if has_call_site_config && declared.is_some_and(|c| c.values().any(|f| f.field_type == "entity")) {
+        return None;
+    }
+    if !consumer_known_entity_rebind_subs(body, entity_ids).is_empty() {
+        return None;
+    }
+    let mut subs: IndexMap<String, String> = IndexMap::default();
+    if let Some(new_entity) = binding.linked_entity.as_deref() {
+        if stale_entity_rebind_subs(body, new_entity).keys().any(|key| body.linked_entity.as_ref() != Some(key)) {
+            return None;
+        }
+        if let Some(orig) = body.linked_entity.as_ref().filter(|orig| orig.as_str() != new_entity) {
+            subs.insert(orig.clone(), new_entity.to_string());
+        }
+    }
+    let mut roster: IndexMap<orbital_core_base::schema::NonEmptyText, orbital_core_base::schema::NonEmptyText> =
+        IndexMap::default();
+    let mut want = |name: &str| -> Option<()> {
+        if let Some(id) = entity_ids.get(name) {
+            roster.insert(
+                orbital_core_base::schema::NonEmptyText::new(name.to_string()).ok()?,
+                orbital_core_base::schema::NonEmptyText::new(id.clone()).ok()?,
+            );
+        }
+        Some(())
+    };
+    for (from, old_id) in body.entity_ref_ids.iter().flatten() {
+        let name = subs.get(from).unwrap_or(from);
+        if subs.is_empty() {
+            if entity_ids.get(name).is_some_and(|id| id != old_id) {
+                return None;
+            }
+        } else {
+            want(name)?;
+        }
+    }
+    if !subs.is_empty() {
+        for field in declared.into_iter().flat_map(|c| c.values()).filter(|f| f.field_type == "entity") {
+            if let Some(SExpression::String(name)) = field.default.as_ref() {
+                if let Some(to) = subs.get(name.as_str()) {
+                    want(to)?;
+                }
+            }
+        }
+        if let Some(new_entity) = binding.linked_entity.as_deref() {
+            want(new_entity)?;
+        }
+    }
+    if let Some(new_entity) = binding.linked_entity.as_deref() {
+        binding.linked_entity_id = entity_ids.get(new_entity).cloned();
+    }
+    binding.entities = None;
+    binding.entity_ids = (!roster.is_empty()).then_some(roster);
+    if let Some(config) = binding.config.as_mut() {
+        for (knob, field) in config.iter_mut() {
+            if let Some(default) = field.default.as_mut() {
+                let local = local_payload_fields_for_knob(body, knob);
+                orbital_core_base::schema::retag_callsite_payload(default, &local);
+            }
+        }
+    }
+    Some(binding)
 }
 
 /// §61 OPEN 1 replacement: resolve every emit payload field AND matching
