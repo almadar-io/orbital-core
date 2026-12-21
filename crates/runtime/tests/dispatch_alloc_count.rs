@@ -148,7 +148,8 @@ fn search_dispatch_allocation_count_is_pinned() {
 // `@entity` beside the scope so a row read copies no scope, and the program's mailbox kept rather than re-made per dispatch.
 // 588 -> 600 after the 2026-12-14 main merge, not attributed (G-ORBITAL-CORE-225).
 // 474: P-086 hot path 2026-12-18 (merge short-cut, foldhash maps, epoch-keyed parse cache, visit digest).
-const PINNED_SEARCH: usize = 474;
+// 474 -> 477: a run started for another run steps in a scratch of its own (core 2e594916, EXEC-CONC-11), one per started run.
+const PINNED_SEARCH: usize = 477;
 
 fn fetch_schema() -> OrbitalSchema {
     from_json_value(&json!({
@@ -215,7 +216,8 @@ fn fetch_dispatch_allocation_count_is_pinned() {
 // 183 -> 214: +31 across the 2026-12-10 main merge on erlang, re-pinned on the owner ruling, not attributed (G-ORBITAL-CORE-225).
 // 214 -> 207 measured 2026-12-14, same changes (G-ORBITAL-CORE-085).
 // 183: P-086 hot path 2026-12-18 (merge short-cut, foldhash maps, epoch-keyed parse cache, visit digest).
-const PINNED_FETCH: usize = 183;
+// 183 -> 184: the viewer's run steps in a scratch of its own (core 2e594916, EXEC-CONC-11).
+const PINNED_FETCH: usize = 184;
 
 /// Allocations and bytes `f` allocates, freed or not.
 fn count_bytes<R>(f: impl FnOnce() -> R) -> (usize, usize, R) {
@@ -298,7 +300,8 @@ fn engine_pair_fetch_allocations() {
 const STRAIGHT_THROUGH_FETCH_ALLOCATIONS: usize = 214;
 // 12238 -> 23808 bytes (2026-12-10 main merge on erlang, G-ORBITAL-CORE-225); 23808 -> 23872: the list ask carries an optional
 // row limit (G-CROSS-850), 2026-12-11.
-const STRAIGHT_THROUGH_FETCH_BYTES: usize = 23_872;
+// 23872 -> 24273: the viewer's run's own scratch (core 2e594916, EXEC-CONC-11).
+const STRAIGHT_THROUGH_FETCH_BYTES: usize = 24_273;
 
 /// What the straight-through engine cost on the fetch workload when it was measured: `dispatch` runs the one engine,
 /// the kernel answering its asks at the ask point, and must cost no more.
@@ -1591,6 +1594,8 @@ fn retained_by_render(k: &RuntimeKernel, session: &str, tag: &str) -> isize {
     let out = turn.dispatch("Page", None, "SHOW", payload).unwrap();
     assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), 1);
     drop(out);
+    // Read once the render's turn has ended: the turn's own run scratch is not what the render keeps.
+    drop(turn);
     alloc_meter::thread_held().live - before
 }
 
