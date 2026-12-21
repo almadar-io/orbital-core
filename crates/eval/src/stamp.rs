@@ -20,13 +20,15 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use crate::identity::{
+use crate::link::edit_linked;
+use crate::link::linked;
+use orbital_core_base::identity::{
     derive_id, derive_node_id, IdKind, IdentityLedger, LedgerEntry, LedgerOwner,
 };
-use crate::schema::instantiate::InstantiateError;
-use crate::schema::NonEmptyText;
-use crate::schema::sexpr::SExpression;
-use crate::schema::types::{
+use orbital_core_base::schema::instantiate::InstantiateError;
+use orbital_core_base::schema::NonEmptyText;
+use orbital_core_base::schema::sexpr::SExpression;
+use orbital_core_base::schema::types::{
     ConfigField, EntityRef, FieldDefinition, ListenSource, Orbital, OrbitalSchema, PageRef,
     TraitDefinition, TraitReference,
 };
@@ -305,7 +307,7 @@ fn stamp_orbital(
 
     // Per-trait event ids (parent = the owning trait id).
     for tr in &orbital.traits {
-        let Some(td) = tr.linked() else {
+        let Some(td) = linked(tr) else {
             continue;
         };
         let Some(trait_id) = td.id.clone() else {
@@ -336,14 +338,14 @@ fn stamp_orbital(
     // map only at genuine ref positions, so extra entries are inert; a MISSING entry is
     // the only hazard, so the scan errs broad.
     for tr in &mut orbital.traits {
-        crate::schema::instantiate::edit_linked(tr, |td| {
+        edit_linked(tr, |td| {
             let Ok(body) = serde_json::to_value(&**td) else {
                 return;
             };
             let mut ent_names: HashSet<String> = HashSet::new();
             collect_entity_ref_names(&body, &ids.entities, &mut ent_names);
             let ent_names: std::collections::BTreeSet<String> = ent_names.into_iter().collect();
-            let entity_map: crate::collections::IndexMap<String, String> = ent_names
+            let entity_map: orbital_core_base::collections::IndexMap<String, String> = ent_names
                 .into_iter()
                 .filter_map(|n| ids.entities.get(&n).map(|id| (n, id.clone())))
                 .collect();
@@ -366,7 +368,7 @@ fn stamp_orbital(
     for tr in &mut orbital.traits {
         let (config, definer_knobs) = match tr {
             TraitReference::Inline(td) => {
-                let definer_knobs = crate::schema::types::definer_knobs_for_trait(td);
+                let definer_knobs = orbital_core_base::schema::types::definer_knobs_for_trait(td);
                 (Arc::make_mut(td).config.as_mut(), definer_knobs)
             }
             // A Reference trait's own body carries no emits/stateMachine to
@@ -398,7 +400,7 @@ fn stamp_orbital(
 fn embed_parents(orbital: &Orbital, synthetic_traits: &HashSet<String>) -> HashMap<String, String> {
     let mut candidates: HashMap<String, Vec<String>> = HashMap::new();
     for tr in &orbital.traits {
-        let Some(td) = tr.linked() else {
+        let Some(td) = linked(tr) else {
             continue;
         };
         let mut refs: HashSet<String> = HashSet::new();
@@ -428,7 +430,7 @@ fn embed_parents(orbital: &Orbital, synthetic_traits: &HashSet<String>) -> HashM
 fn collect_trait_refs(expr: &SExpression, out: &mut HashSet<String>) {
     match expr {
         SExpression::String(s) => {
-            if let Some(name) = crate::schema::trait_ref_name(s) {
+            if let Some(name) = orbital_core_base::schema::trait_ref_name(s) {
                 out.insert(name.to_string());
             }
         }
@@ -454,7 +456,7 @@ fn collect_trait_refs(expr: &SExpression, out: &mut HashSet<String>) {
 /// name would false-bind, and a later rename of that sibling would then
 /// rewrite this knob's DEFINITION out from under it via identity-normalize.
 fn stamp_config_ref_ids(
-    config: Option<&mut crate::collections::IndexMap<String, ConfigField>>,
+    config: Option<&mut orbital_core_base::collections::IndexMap<String, ConfigField>>,
     ids: &OrbitalIds,
     definer_knobs: &HashSet<String>,
 ) {
@@ -518,15 +520,15 @@ fn collect_entity_ref_names(
 
 /// The `name -> id` map of the sibling traits a trait body embeds via `@trait.<Name>`, sorted by name.
 fn embed_id_map(
-    td: &crate::schema::types::TraitDefinition,
+    td: &orbital_core_base::schema::types::TraitDefinition,
     ids: &HashMap<String, String>,
-) -> Option<crate::collections::IndexMap<String, String>> {
-    let refs = crate::schema::TraitUse::of(td).all_trait_refs();
+) -> Option<orbital_core_base::collections::IndexMap<String, String>> {
+    let refs = orbital_core_base::schema::TraitUse::of(td).all_trait_refs();
     let names: std::collections::BTreeSet<&String> = refs
         .iter()
         .filter_map(|n| ids.get_key_value(n).map(|(k, _)| k))
         .collect();
-    let map: crate::collections::IndexMap<String, String> = names
+    let map: orbital_core_base::collections::IndexMap<String, String> = names
         .into_iter()
         .map(|n| (n.clone(), ids[n].clone()))
         .collect();
@@ -548,7 +550,7 @@ pub fn refresh_trait_embed_ids(schema: &mut OrbitalSchema) -> Result<(), Instant
             })
             .collect();
         for tr in &mut orbital.traits {
-            crate::schema::instantiate::edit_linked(tr, |td| {
+            edit_linked(tr, |td| {
                 let next = embed_id_map(td, &trait_ids);
                 if td.trait_embed_ids != next {
                     Arc::make_mut(td).trait_embed_ids = next;
@@ -842,9 +844,9 @@ fn resolve_listen_source(source: &mut ListenSource, ids: &OrbitalIds) {
 
 #[cfg(test)]
 mod tests {
-    use crate::json_value::from_json_value;
+    use orbital_core_base::json_value::from_json_value;
     use super::{refresh_trait_embed_ids, stamp_schema_identity};
-    use crate::schema::types::{OrbitalSchema, TraitReference};
+    use orbital_core_base::schema::types::{OrbitalSchema, TraitReference};
     use std::collections::HashSet;
 
     fn orbital(name: &str, entity: &str) -> serde_json::Value {
@@ -981,7 +983,7 @@ mod tests {
         let mut o = orbital("O", "E");
         o["traits"][0]["id"] = serde_json::json!("t-1");
         let mut schema = program(vec![o]);
-        schema.ledger = Some(crate::identity::IdentityLedger {
+        schema.ledger = Some(orbital_core_base::identity::IdentityLedger {
             schema_version: 1,
             entries: Default::default(),
         });

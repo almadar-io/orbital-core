@@ -46,8 +46,6 @@ pub mod ir;
 pub mod schema;
 #[path = "program/slots.rs"]
 pub mod slots;
-#[path = "program/stamp.rs"]
-pub mod stamp;
 pub mod failure;
 pub mod read_set;
 pub mod session_key;

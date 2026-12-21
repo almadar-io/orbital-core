@@ -276,11 +276,18 @@ mod guest_armed {
     }
 
     fn opener_of(guest: Json) -> (Arc<RuntimeKernel>, Arc<AtomicU64>) {
+        let now = Arc::new(AtomicU64::new(START));
+        let seen = Arc::clone(&now);
+        (opener_clocked(guest, Arc::new(move || seen.load(Ordering::SeqCst) as f64)), now)
+    }
+
+    fn opener_clocked(guest: Json, clock: orbital_core_runtime::config::DispatchClock) -> Arc<RuntimeKernel> {
         let emit: Json = serde_json::from_str(EMIT).unwrap();
         let transitions = json!([
             { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
             { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
             { "from": "idle", "to": "idle", "event": "SUBMIT", "effects": [["clock/submit", "@payload.cmds", { "emit": emit.clone() }]] },
+            { "from": "idle", "to": "idle", "event": "ENTER", "effects": [["program/dispatch", "G.Sink.GO", {}, { "guest": "@entity.guest", "emit": emit }]] },
             { "from": "idle", "to": "idle", "event": "TICK", "effects": [["program/tick", { "guest": "@entity.guest", "emit": emit }]] },
             { "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [["set", "@entity.got", "@payload.value"]] },
             { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] }]);
@@ -289,15 +296,13 @@ mod guest_armed {
             "orbitals": [{ "name": "Main", "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
                 "traits": [{ "name": "Opener", "linkedEntity": "Run", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": transitions } }] }] }))
         .unwrap();
-        let now = Arc::new(AtomicU64::new(START));
-        let seen = Arc::clone(&now);
-        let config = KernelConfig { clock: Some(Arc::new(move || seen.load(Ordering::SeqCst) as f64)), ..KernelConfig::default() };
+        let config = KernelConfig { clock: Some(clock), ..KernelConfig::default() };
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, config);
         kernel.register_schema(program).expect("the opener registers");
         kernel.serve_here();
         let open: Value = from_json_value(&json!({ "program": guest })).unwrap();
         kernel.program_turn().dispatch("Opener", None, "GO", open).expect("the guest opens");
-        (kernel, now)
+        kernel
     }
 
     fn entity(kernel: &RuntimeKernel) -> Json {
@@ -371,5 +376,67 @@ mod guest_armed {
     fn control_without_the_cancel_the_due_deadline_fires_in_the_same_pass() {
         let (kernel, now) = opener_of(pulsing_guest(json!([["log", "tick"]])));
         assert!(nudge_ran(&kernel, &now), "the same pass fires the due deadline");
+    }
+
+    // G-CROSS-1274, EXEC-TICK-9: a step's pinned `now` is the one clock of every tick it runs. The wall clock below reads
+    // far ahead of the pinned instant on every read but the one that stamps the dispatch.
+    fn timing_guest() -> Json {
+        let mut guest = guest_program();
+        let sink = &mut guest["orbitals"][0]["traits"][0];
+        sink["stateMachine"]["states"] = json!([{ "name": "idle", "isInitial": true }, { "name": "waiting", "timeBoundMs": 600 }, { "name": "done" }]);
+        sink["stateMachine"]["transitions"] = json!([
+            { "from": "idle", "to": "waiting", "event": "GO" },
+            { "from": "waiting", "to": "done", "event": "TIMEOUT" }]);
+        sink["ticks"] = json!([
+            { "name": "wait", "interval": 100, "runsInBackground": true, "appliesTo": ["waiting"], "afterEntryMs": 600, "effects": [["log", "timeout"]] },
+            { "name": "pulse", "interval": 100, "runsInBackground": true, "effects": [["log", "pulse"]] }]);
+        guest
+    }
+
+    fn pinned_opener() -> (Arc<RuntimeKernel>, Arc<AtomicU64>, Arc<std::sync::atomic::AtomicBool>) {
+        let pin = Arc::new(AtomicU64::new(START));
+        let fresh = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (seen, stamped) = (Arc::clone(&pin), Arc::clone(&fresh));
+        let clock: orbital_core_runtime::config::DispatchClock =
+            Arc::new(move || seen.load(Ordering::SeqCst) as f64 + if stamped.swap(false, Ordering::SeqCst) { 0.0 } else { 10_000_000.0 });
+        (opener_clocked(timing_guest(), clock), pin, fresh)
+    }
+
+    fn step_at(kernel: &RuntimeKernel, pin: &AtomicU64, fresh: &std::sync::atomic::AtomicBool, now: u64, event: &str) -> Json {
+        pin.store(now, Ordering::SeqCst);
+        fresh.store(true, Ordering::SeqCst);
+        kernel.program_turn().dispatch("Opener", None, event, Value::Null).unwrap_or_else(|e| panic!("{event} runs: {e}"));
+        entity(kernel)["got"].clone()
+    }
+
+    fn ran_wait(got: &Json) -> bool {
+        got["ran"].as_array().is_some_and(|ran| ran.iter().any(|row| row["trait"] == "Sink" && row["tick"] == "wait"))
+    }
+
+    #[test]
+    fn a_for_timeout_fires_when_a_later_step_pins_now_past_the_bound_whatever_the_wall_clock() {
+        let (kernel, pin, fresh) = pinned_opener();
+        step_at(&kernel, &pin, &fresh, START, "ENTER");
+        assert!(!ran_wait(&step_at(&kernel, &pin, &fresh, START + 599, "TICK")), "not before T+600, though the wall clock is far past it");
+        assert!(ran_wait(&step_at(&kernel, &pin, &fresh, START + 600, "TICK")), "at T+600 the step's now has reached the bound");
+    }
+
+    #[test]
+    fn an_interval_tick_and_a_deadline_tick_of_one_step_read_the_same_now() {
+        let (kernel, pin, fresh) = pinned_opener();
+        step_at(&kernel, &pin, &fresh, START, "ENTER");
+        let got = step_at(&kernel, &pin, &fresh, START + 600, "TICK");
+        let ran = got["ran"].as_array().cloned().unwrap_or_default();
+        assert!(ran_wait(&got) && ran.iter().any(|row| row["tick"] == "pulse"), "both ticks are due at the one pinned instant: {got}");
+    }
+
+    #[test]
+    fn control_with_no_pinned_now_the_deadline_reads_the_wall_clock() {
+        let (kernel, now) = opener_of(timing_guest());
+        kernel.program_turn().dispatch("Opener", None, "ENTER", Value::Null).expect("ENTER runs");
+        let got = tick_pass(&kernel);
+        assert!(!ran_wait(&got), "not due before the bound: {got}");
+        now.store(START + 600, Ordering::SeqCst);
+        assert!(ran_wait(&tick_pass(&kernel)), "due once the clock reaches the bound");
     }
 }
