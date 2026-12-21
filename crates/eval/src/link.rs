@@ -6,16 +6,17 @@
 use std::prelude::v1::*;
 
 pub mod override_fold;
+pub mod overrides;
 
 use orbital_core_base::collections::IndexMap;
 use orbital_core_base::schema::instantiate::{
-    live_renames, map_config_event_addresses, rename_entities_in_trait, rename_events_in_trait,
+    live_renames, map_config_event_addresses, map_effect_event_addresses, rename_entities_in_trait, rename_events_in_trait,
     resolve_event_scope_renames, rewrite_entity_fields_in_trait, rewrite_persist_data_keys,
     rewrite_role_literals_in_trait, rewrite_trait_embed_tokens, rewrite_trait_navigate_targets, swap_event_ids,
     InstantiateError,
 };
 use orbital_core_base::schema::{
-    EntityRef, FieldDefinition, ListenSource, NonEmptyText, OrbitalSchema, TraitBinding, TraitDefinition, TraitReference,
+    EntityRef, FieldDefinition, ListenSource, ListenSourceRetarget, NonEmptyText, OrbitalSchema, TraitBinding, TraitDefinition, TraitReference,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -48,6 +49,12 @@ fn changes_nothing(body: &TraitDefinition, binding: &TraitBinding) -> bool {
         && live_renames(&binding.event_id_renames).is_empty()
         && binding.event_names.as_ref().is_none_or(|names| names.is_empty())
         && binding.dispatch.is_none_or(|mode| body.dispatch == Some(mode))
+        && binding.listen_sources.as_ref().is_none_or(|sources| sources.is_empty())
+        && binding.event_scope.is_none()
+        && live_renames(&binding.trait_subs).is_empty()
+        && live_renames(&binding.type_renames).is_empty()
+        && binding.type_args.as_ref().is_none_or(|args| args.is_empty())
+        && binding.source_entity_definition.is_none()
 }
 
 /// The trait a use of `body` stands for: the body copied once and rewritten by the use's binding. A binding that
@@ -63,6 +70,9 @@ pub fn instantiate(body: &Arc<TraitDefinition>, binding: &TraitBinding) -> Resul
     }
     if let Some(id) = &binding.id {
         td.id = Some(id.clone());
+    }
+    if let Some(args) = binding.type_args.as_ref().filter(|args| !args.is_empty()) {
+        td.type_args = Some(args.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
     }
     let renamed = td.name != original_name;
     if renamed {
@@ -99,6 +109,10 @@ pub fn instantiate(body: &Arc<TraitDefinition>, binding: &TraitBinding) -> Resul
         td.linked_entity_id = binding.linked_entity_id.clone().or_else(|| entity_ids.get(entity).cloned());
     } else if binding.linked_entity_id.is_some() {
         td.linked_entity_id = binding.linked_entity_id.clone();
+    }
+
+    if let Some(source) = &binding.source_entity_definition {
+        td.source_entity_definition = Some(Arc::clone(source));
     }
 
     if let Some(roles) = &binding.roles {
@@ -168,14 +182,20 @@ pub fn instantiate(body: &Arc<TraitDefinition>, binding: &TraitBinding) -> Resul
                 },
             );
         }
-        let scope = resolve_event_scope_renames([&td], &event_subs)?;
-        let mut subs: IndexMap<String, String> = IndexMap::default();
+        let scope = match &binding.event_scope {
+            Some(scope) => scope.clone(),
+            None => resolve_event_scope_renames([&td], &event_subs)?,
+        };
+        let mut subs: IndexMap<String, String> = live_renames(&binding.trait_subs);
         if renamed {
             subs.insert(original_name, td.name.clone());
         }
         rename_events_in_trait(&mut td, &event_subs, &subs, &scope)?;
     }
 
+    if let Some(retargets) = binding.listen_sources.as_ref().filter(|sources| !sources.is_empty()) {
+        retarget_listen_sources(&mut td, retargets);
+    }
     override_fold::apply_post_subst_overrides(&mut td, binding.listens.as_ref(), binding.emits_scope.as_ref())?;
     td.dispatch = binding.dispatch.or(td.dispatch);
     if let Some(names) = binding.event_names.as_ref().filter(|names| !names.is_empty()) {
@@ -195,6 +215,39 @@ pub fn instantiate(body: &Arc<TraitDefinition>, binding: &TraitBinding) -> Resul
         swap_event_ids(&mut td, &|id| id_renames.get(id).cloned());
     }
     Ok(Arc::new(td))
+}
+
+fn retarget_source(source: &ListenSource, retargets: &IndexMap<String, ListenSourceRetarget>) -> Option<ListenSource> {
+    match source {
+        ListenSource::Any => None,
+        ListenSource::Trait { trait_name, .. } => {
+            let to = retargets.get(trait_name)?;
+            Some(ListenSource::Trait { trait_name: to.trait_name.clone(), trait_id: to.trait_id.clone() })
+        }
+        ListenSource::Orbital { orbital, trait_name, .. } => {
+            let to = retargets.get(&format!("{orbital}.{trait_name}"))?;
+            Some(ListenSource::Orbital {
+                orbital: to.orbital.clone().unwrap_or_else(|| orbital.clone()),
+                orbital_id: None,
+                trait_name: to.trait_name.clone(),
+                trait_id: to.trait_id.clone(),
+            })
+        }
+    }
+}
+
+fn retarget_listen_sources(td: &mut TraitDefinition, retargets: &IndexMap<String, ListenSourceRetarget>) {
+    if let Some(listens) = td.listens.as_mut() {
+        listens.edit(|listens| {
+            for listen in listens.iter_mut() {
+                if let Some(to) = listen.source.as_ref().and_then(|source| retarget_source(source, retargets)) {
+                    listen.source = Some(to);
+                }
+            }
+        });
+    }
+    map_config_event_addresses(td, &mut |event, source| retarget_source(source, retargets).map(|to| (event.to_string(), to)));
+    map_effect_event_addresses(td, &mut |event, source| retarget_source(source, retargets).map(|to| (event.to_string(), to)));
 }
 
 fn differs<T: serde::Serialize>(a: &T, b: &T) -> bool {
@@ -262,6 +315,13 @@ pub fn bind_by_diff(body: &TraitDefinition, linked: &TraitDefinition) -> Option<
     }
     if !config.is_empty() {
         binding.config = Some(config);
+    }
+    if differs(&body.type_args, &linked.type_args) {
+        let args = linked.type_args.as_ref()?;
+        binding.type_args = Some(args.iter().map(|(k, v)| Some((text(k)?, text(v)?))).collect::<Option<_>>()?);
+    }
+    if differs(&body.source_entity_definition, &linked.source_entity_definition) {
+        binding.source_entity_definition = Some(Arc::clone(linked.source_entity_definition.as_ref()?));
     }
     if differs(&body.source_behavior, &linked.source_behavior) {
         binding.source_behavior = linked.source_behavior.clone();
@@ -590,6 +650,106 @@ mod link_tests {
 
     fn trait_of(value: &serde_json::Value) -> TraitDefinition {
         from_json_value(value).expect("trait")
+    }
+
+    fn bound_with(body: serde_json::Value, wire: serde_json::Value) -> (Arc<TraitDefinition>, TraitBinding) {
+        match from_json_value::<TraitReference>(&serde_json::json!({ "body": body, "binding": wire })).expect("bound") {
+            TraitReference::Bound { body, binding } => (body, (*binding).clone()),
+            _ => panic!("bound"),
+        }
+    }
+
+    fn entity_json(name: &str) -> serde_json::Value {
+        serde_json::json!({ "name": name, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] })
+    }
+
+    #[test]
+    fn listen_sources_retarget_trait_and_orbital_sources() {
+        let mut body = body_json();
+        body["listens"] = serde_json::json!([
+            { "event": "PING", "source": { "kind": "trait", "trait": "Other" } },
+            { "event": "PONG", "source": { "kind": "orbital", "orbital": "Up", "orbitalId": "o1", "trait": "Other" } }
+        ]);
+        let wire = serde_json::json!({ "listenSources": {
+            "Other": { "traitName": "Prefixed", "traitId": "t1" },
+            "Up.Other": { "traitName": "Deep", "orbital": "Mid" }
+        } });
+        let (body, binding) = bound_with(body, wire);
+        assert!(!changes_nothing(&body, &binding));
+        let out = instantiate(&body, &binding).expect("instantiate");
+        let listens = out.listens.as_ref().expect("listens");
+        assert_eq!(
+            listens[0].source,
+            Some(ListenSource::Trait { trait_name: "Prefixed".into(), trait_id: Some("t1".into()) })
+        );
+        assert_eq!(
+            listens[1].source,
+            Some(ListenSource::Orbital { orbital: "Mid".into(), orbital_id: None, trait_name: "Deep".into(), trait_id: None })
+        );
+    }
+
+    #[test]
+    fn event_scope_replaces_the_local_resolution() {
+        let wire = serde_json::json!({
+            "events": { "OPEN": "ADD" },
+            "eventScope": { "renames": [{ "id": "ev_open", "from": "OPEN", "to": "ADD" }], "toById": { "ev_open": "ADD" }, "renamedFrom": ["OPEN"] }
+        });
+        let (body, binding) = bound_with(body_json(), wire);
+        assert!(binding.event_scope.is_some());
+        assert!(!changes_nothing(&body, &binding));
+        let out = instantiate(&body, &binding).expect("instantiate");
+        assert_eq!(out.state_machine.transitions[0].event, "ADD");
+    }
+
+    #[test]
+    fn trait_subs_and_type_renames_are_never_a_no_op() {
+        let (body, binding) = bound_with(body_json(), serde_json::json!({ "traitSubs": { "A": "B" } }));
+        assert!(!changes_nothing(&body, &binding));
+        assert!(instantiate(&body, &binding).is_ok());
+        let (body, binding) = bound_with(body_json(), serde_json::json!({ "typeRenames": { "T": "U" } }));
+        assert!(!changes_nothing(&body, &binding));
+    }
+
+    #[test]
+    fn type_args_land_on_the_instantiated_trait() {
+        let (body, binding) = bound_with(body_json(), serde_json::json!({ "typeArgs": { "V": "string" } }));
+        assert!(!changes_nothing(&body, &binding));
+        let out = instantiate(&body, &binding).expect("instantiate");
+        assert_eq!(out.type_args.as_ref().and_then(|a| a.get("V")).map(String::as_str), Some("string"));
+    }
+
+    #[test]
+    fn source_entity_definition_is_set_by_the_binding() {
+        let (body, binding) = bound_with(body_json(), serde_json::json!({ "sourceEntityDefinition": entity_json("Src") }));
+        assert!(!changes_nothing(&body, &binding));
+        let out = instantiate(&body, &binding).expect("instantiate");
+        assert_eq!(out.source_entity_definition.as_ref().map(|e| e.name.as_str()), Some("Src"));
+    }
+
+    #[test]
+    fn entity_rename_follows_into_the_source_entity_definition() {
+        let mut declared = entity_json("Src");
+        declared["fields"] = serde_json::json!([{ "name": "owner", "type": "relation", "relation": { "entity": "Src", "cardinality": "one" } }]);
+        let mut body = body_json();
+        body["sourceEntityDefinition"] = declared;
+        let (body, binding) = bound_with(body, serde_json::json!({ "entities": { "Src": "Dst" } }));
+        let out = instantiate(&body, &binding).expect("instantiate");
+        let source = out.source_entity_definition.as_ref().expect("source");
+        assert_eq!(source.name, "Dst");
+        assert_eq!(source.fields[0].relation.as_ref().map(|r| r.entity.as_str()), Some("Dst"));
+    }
+
+    #[test]
+    fn bind_by_diff_carries_type_args_and_source_entity_definition() {
+        let body = trait_of(&body_json());
+        let mut linked_json = body_json();
+        linked_json["typeArgs"] = serde_json::json!({ "V": "string" });
+        linked_json["sourceEntityDefinition"] = entity_json("Src");
+        let linked = trait_of(&linked_json);
+        let binding = bind_by_diff(&body, &linked).expect("binding");
+        assert!(binding.type_args.is_some() && binding.source_entity_definition.is_some());
+        let out = instantiate(&Arc::new(body), &binding).expect("instantiate");
+        assert_eq!(serde_json::to_value(&*out).unwrap(), serde_json::to_value(&linked).unwrap());
     }
 
     #[test]

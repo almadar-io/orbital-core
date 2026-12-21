@@ -167,6 +167,27 @@ pub struct TraitBinding {
         pub event_id_renames: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
         /// Event display names by the use-site event key.
         pub event_names: Option<crate::collections::IndexMap<NonEmptyText, Option<String>>>,
+        /// Listen source retargets keyed by the body's source (`Trait` or `Upstream.Trait`).
+        pub listen_sources: Option<crate::collections::IndexMap<String, ListenSourceRetarget>>,
+        /// Event renames resolved at the scope the rename was declared, replacing the trait-local resolution.
+        pub event_scope: Option<crate::schema::instantiate::EventScopeRenames>,
+        /// Trait-name substitutions the event rename pass applies besides the use's own rename.
+        pub trait_subs: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
+        /// Type renames (body type name → use-site type name) over payload schemas.
+        pub type_renames: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
+        /// The entity definition the use was materialized from, after the use's entity renames.
+        pub source_entity_definition: Option<Arc<EntityDefinition>>,
+}
+
+/// Where a listen source points at a use: the retargeted trait, its id and, for an orbital source, the orbital.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ListenSourceRetarget {
+    pub trait_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trait_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbital: Option<String>,
 }
 
 impl TraitReference {
@@ -255,6 +276,16 @@ pub(super) struct TraitReferenceFields {
     pub(super) event_id_renames: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
     #[serde(rename = "eventNames", default)]
     pub(super) event_names: Option<crate::collections::IndexMap<NonEmptyText, Option<String>>>,
+    #[serde(rename = "listenSources", default)]
+    pub(super) listen_sources: Option<crate::collections::IndexMap<String, ListenSourceRetarget>>,
+    #[serde(rename = "eventScope", default)]
+    pub(super) event_scope: Option<crate::schema::instantiate::EventScopeRenames>,
+    #[serde(rename = "traitSubs", default)]
+    pub(super) trait_subs: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
+    #[serde(rename = "typeRenames", default)]
+    pub(super) type_renames: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
+    #[serde(rename = "sourceEntityDefinition", default)]
+    pub(super) source_entity_definition: Option<Arc<EntityDefinition>>,
 }
 
 impl TraitReferenceFields {
@@ -284,6 +315,11 @@ impl TraitReferenceFields {
                 source_behavior: self.source_behavior,
                 event_id_renames: self.event_id_renames,
                 event_names: self.event_names,
+                listen_sources: self.listen_sources,
+                event_scope: self.event_scope,
+                trait_subs: self.trait_subs,
+                type_renames: self.type_renames,
+                source_entity_definition: self.source_entity_definition,
             },
         )
     }
@@ -319,6 +355,11 @@ impl TraitBinding {
             source_behavior: &self.source_behavior,
             event_id_renames: &self.event_id_renames,
             event_names: &self.event_names,
+            listen_sources: &self.listen_sources,
+            event_scope: &self.event_scope,
+            trait_subs: &self.trait_subs,
+            type_renames: &self.type_renames,
+            source_entity_definition: &self.source_entity_definition,
         }
     }
 }
@@ -382,6 +423,16 @@ pub(super) struct TraitReferenceFieldsRef<'a> {
     pub(super) event_id_renames: &'a Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
     #[serde(rename = "eventNames", skip_serializing_if = "Option::is_none")]
     pub(super) event_names: &'a Option<crate::collections::IndexMap<NonEmptyText, Option<String>>>,
+    #[serde(rename = "listenSources", skip_serializing_if = "Option::is_none")]
+    pub(super) listen_sources: &'a Option<crate::collections::IndexMap<String, ListenSourceRetarget>>,
+    #[serde(rename = "eventScope", skip_serializing_if = "Option::is_none")]
+    pub(super) event_scope: &'a Option<crate::schema::instantiate::EventScopeRenames>,
+    #[serde(rename = "traitSubs", skip_serializing_if = "Option::is_none")]
+    pub(super) trait_subs: &'a Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
+    #[serde(rename = "typeRenames", skip_serializing_if = "Option::is_none")]
+    pub(super) type_renames: &'a Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
+    #[serde(rename = "sourceEntityDefinition", skip_serializing_if = "Option::is_none")]
+    pub(super) source_entity_definition: &'a Option<Arc<EntityDefinition>>,
 }
 
 impl Serialize for TraitReference {

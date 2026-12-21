@@ -1777,7 +1777,7 @@ pub fn rewrite_entity_typed_config_values(
 }
 
 /// One `events { FROM: TO }` rename resolved to the declaring event's stable id.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EventIdRename {
     pub id: String,
     pub from: String,
@@ -1786,11 +1786,12 @@ pub struct EventIdRename {
 
 /// An `events { FROM: TO }` map resolved once, at the scope it is declared,
 /// to the stable ids of the events it renames.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EventScopeRenames {
     pub renames: Vec<EventIdRename>,
     to_by_id: crate::collections::IndexMap<String, String>,
-    renamed_from: HashSet<String>,
+    renamed_from: std::collections::BTreeSet<String>,
 }
 
 /// Resolve `event_subs` against every trait of one scope (a single trait for a
@@ -2022,6 +2023,36 @@ fn rewrite_trait_embed_in_sexpr(expr: &mut SExpression, subs: &crate::collection
     }
 }
 
+/// Rewrite relation targets and projection types in `fields` through the entity rename map; an id sibling follows
+/// the new name or is dropped.
+pub fn rename_relation_targets_in_fields(
+    fields: &mut [FieldDefinition],
+    entity_subs: &crate::collections::IndexMap<String, String>,
+    entity_ids: &crate::collections::IndexMap<String, String>,
+) {
+    for f in fields.iter_mut() {
+        if let Some(rel) = f.relation.as_mut() {
+            if let Some(to) = entity_subs.get(&rel.entity) {
+                rel.entity = to.clone();
+                rel.entity_id = entity_ids.get(to).cloned();
+            }
+        }
+        if let Some(projection) = f.projected_from.as_mut() {
+            if let Some(to) = entity_subs.get(&projection.type_name) {
+                projection.type_name = to.clone();
+            }
+        }
+        if let Some(items) = f.items.as_mut() {
+            rename_relation_targets_in_fields(std::slice::from_mut(&mut **items), entity_subs, entity_ids);
+        }
+        if let Some(props) = f.properties.as_mut() {
+            for v in props.values_mut() {
+                rename_relation_targets_in_fields(std::slice::from_mut(v), entity_subs, entity_ids);
+            }
+        }
+    }
+}
+
 pub fn rename_entities_in_trait(
     td: &mut TraitDefinition,
     entity_subs: &crate::collections::IndexMap<String, String>,
@@ -2035,6 +2066,15 @@ pub fn rename_entities_in_trait(
             td.linked_entity = Some(to.clone());
             td.linked_entity_id = entity_ids.get(to).cloned();
         }
+    }
+    if let Some(source) = td.source_entity_definition.as_mut() {
+        let source = Arc::make_mut(source);
+        if let Some(to) = entity_subs.get(&source.name) {
+            source.name = to.clone();
+        }
+        source.fields.edit_if(|_| Some(()), |fields: &mut Vec<FieldDefinition>, ()| {
+            rename_relation_targets_in_fields(fields.as_mut_slice(), entity_subs, entity_ids)
+        });
     }
     let no_events: crate::collections::IndexMap<String, String> = crate::collections::IndexMap::default();
     let live: crate::collections::IndexMap<String, String> =
