@@ -127,6 +127,10 @@ pub enum KernelError {
     #[error("{0}")]
     LoadRefused(Box<load_check::LoadRefusal>),
 
+    /// A bound trait reference whose binding does not apply to its body (EXEC-LOAD-4): nothing of the program was loaded.
+    #[error("{0}")]
+    LinkFailed(orbital_core_base::schema::instantiate::InstantiateError),
+
     /// A server's response the program cannot take: it names what the program does not declare or breaks a declared shape.
     #[error("server response refused: {0}")]
     InvalidResponse(String),
@@ -168,6 +172,7 @@ impl KernelError {
             KernelError::LanguageData(_) => Refusal::LANGUAGE_DATA_UNAVAILABLE,
             KernelError::NestedCrossing(_) => Refusal::NESTED_CROSSING,
             KernelError::LoadRefused(_) => Refusal::LOAD_REFUSED,
+            KernelError::LinkFailed(_) => Refusal::LOAD_REFUSED,
             KernelError::DuplicateProgram { .. } => Refusal::LOAD_REFUSED,
             KernelError::ConfigEnv(_) => Refusal::LOAD_REFUSED,
             KernelError::InvalidResponse(_) => Refusal::INVALID_RESPONSE,
@@ -194,6 +199,7 @@ impl KernelError {
             | KernelError::LanguageData(_)
             | KernelError::NestedCrossing(_)
             | KernelError::LoadRefused(_)
+            | KernelError::LinkFailed(_)
             | KernelError::DuplicateProgram { .. }
             | KernelError::ConfigEnv(_)
             | KernelError::SelfWait(_) => FailureKind::Failed,

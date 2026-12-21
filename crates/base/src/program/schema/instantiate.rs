@@ -22,6 +22,21 @@ pub enum InstantiateError {
     ListenKeyDropped { trait_name: String, trigger: String },
 }
 
+impl std::fmt::Display for InstantiateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InstantiateError::UnknownEventRef { trait_name, event, site } => {
+                write!(f, "trait `{trait_name}` binds event `{event}` at {site}, which its body does not declare")
+            }
+            InstantiateError::ListenKeyDropped { trait_name, trigger } => {
+                write!(f, "trait `{trait_name}` rebinds the keyed listen `{trigger}` without its key")
+            }
+        }
+    }
+}
+
+impl std::error::Error for InstantiateError {}
+
 /// Fold an `events:` rename into the `event`-TYPED MEMBERS of a config knob
 /// value (SCAN-DETAIL-PANEL-ACTIONS-UNTAGGED-1).
 ///
@@ -2704,6 +2719,7 @@ pub fn instantiate(
 /// bodies as they now stand: unlinked traits bind their host's entity and embed ids follow the resolved embeds.
 pub fn link(schema: &mut crate::schema::OrbitalSchema) -> Result<(), InstantiateError> {
     use crate::schema::TraitReference;
+    let mut linked_any = false;
     for orbital in &mut schema.orbitals {
         for reference in &mut orbital.traits {
             let linked = match reference {
@@ -2712,11 +2728,14 @@ pub fn link(schema: &mut crate::schema::OrbitalSchema) -> Result<(), Instantiate
             };
             if let Some(td) = linked {
                 *reference = TraitReference::Inline(td);
+                linked_any = true;
             }
         }
     }
     schema.bind_unlinked_traits_to_host_entity();
-    crate::stamp::refresh_trait_embed_ids(schema);
+    if linked_any {
+        crate::stamp::refresh_trait_embed_ids(schema);
+    }
     Ok(())
 }
 

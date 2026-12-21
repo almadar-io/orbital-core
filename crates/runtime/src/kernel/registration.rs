@@ -236,8 +236,8 @@ impl RuntimeKernel {
                 orbital,
             });
         }
+        orbital_core_base::schema::instantiate::link(&mut schema).map_err(KernelError::LinkFailed)?;
         self.check_at_load(&schema)?;
-        schema.bind_unlinked_traits_to_host_entity();
         if let Some(kernel) = &schema.dispatch_kernel {
             next.dispatch_kernel = Some(Arc::new(kernel.clone()));
         }
@@ -1164,4 +1164,66 @@ fn register_fold_definitions(
         Arc::make_mut(table).insert(text, parsed);
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
+mod link_at_load_tests {
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use crate::kernel::{KernelError, RuntimeKernel};
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+    use orbital_core_base::json_value::from_json_value;
+    use orbital_core_base::schema::TraitReference;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn rail(name: &str, event: &str) -> serde_json::Value {
+        json!({
+            "name": name,
+            "linkedEntity": "Thing",
+            "listens": [{ "event": "SAVED", "triggers": event, "triggersId": "evt_open", "key": "@payload.id" }],
+            "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "events": [{ "key": event, "name": "OPEN", "id": "evt_open" }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": event, "eventId": "evt_open", "effects": [] }]
+            }
+        })
+    }
+
+    fn program(traits: Vec<serde_json::Value>) -> orbital_core_base::schema::types::OrbitalSchema {
+        from_json_value(&json!({ "name": "app", "typeContractVersion": 1, "orbitals": [{
+            "name": "Things",
+            "entity": { "name": "Thing", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": traits, "pages": [] }] }))
+        .unwrap()
+    }
+
+    fn kernel() -> Arc<RuntimeKernel> {
+        RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default())
+    }
+
+    fn registered(traits: Vec<serde_json::Value>) -> Result<serde_json::Value, KernelError> {
+        let kernel = kernel();
+        kernel.register_schema(program(traits))?;
+        let schema = kernel.registered_schema("app").expect("registered");
+        assert!(schema.orbitals.iter().flat_map(|o| &o.traits).all(|t| matches!(t, TraitReference::Inline(_))), "no bound reference outlives registration");
+        Ok(serde_json::to_value(&*schema).unwrap())
+    }
+
+    /// EXEC-LOAD-4: a program holding one body bound twice registers as its flat twin.
+    #[test]
+    fn a_bound_program_registers_as_its_flat_twin() {
+        let bound = registered(vec![
+            json!({ "body": rail("Rail", "OPEN"), "binding": { "name": "First" } }),
+            json!({ "body": rail("Rail", "OPEN"), "binding": { "name": "Second", "events": { "OPEN": "ADD" } } }),
+        ])
+        .expect("bound program registers");
+        let flat = registered(vec![rail("First", "OPEN"), rail("Second", "ADD")]).expect("flat program registers");
+        assert_eq!(bound, flat);
+    }
+
+    #[test]
+    fn edge_a_binding_dropping_a_keyed_listens_key_refuses_the_program() {
+        let refused = registered(vec![json!({ "body": rail("Rail", "OPEN"), "binding": { "name": "First", "listens": [{ "event": "SAVED", "triggers": "OPEN" }] } })]);
+        assert!(matches!(refused, Err(KernelError::LinkFailed(_))), "{refused:?}");
+    }
 }
