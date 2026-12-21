@@ -377,7 +377,7 @@ pub fn rewrite_identifiers(
     expr: &mut SExpression,
     entity_subs: &crate::collections::IndexMap<String, String>,
     event_subs: &crate::collections::IndexMap<String, String>,
-) {
+) -> bool {
     let names_a_sub = |text: &str| {
         entity_subs.contains_key(text)
             || event_subs.contains_key(text)
@@ -385,9 +385,11 @@ pub fn rewrite_identifiers(
                 entity_subs.contains_key(&rest[..rest.find('.').unwrap_or(rest.len())])
             })
     };
-    if expr.any_string(names_a_sub) {
+    let names = expr.any_string(names_a_sub);
+    if names {
         rewrite_identifiers_inner(expr, entity_subs, event_subs);
     }
+    names
 }
 
 fn rename_entity_slots(
@@ -1946,7 +1948,8 @@ pub fn rewrite_trait_event_fields(
 pub fn rewrite_trait_embed_tokens(
     td: &mut TraitDefinition,
     trait_subs: &crate::collections::IndexMap<String, String>,
-) {
+) -> bool {
+    let mut changed = false;
     let names_an_embed = |text: &str| {
         crate::schema::trait_ref_name(text).is_some_and(|name| trait_subs.contains_key(name))
     };
@@ -1961,6 +1964,7 @@ pub fn rewrite_trait_embed_tokens(
                 .then_some(())
         },
         |machine, ()| {
+            changed = true;
             for transition in machine.transitions.iter_mut() {
                 if let Some(effects) = transition.effects.as_mut() {
                     for effect in effects.iter_mut() {
@@ -1973,17 +1977,18 @@ pub fn rewrite_trait_embed_tokens(
     if let Some(ticks) = td.ticks.as_mut() {
         for tick in ticks.iter_mut() {
             for effect in tick.effects.iter_mut() {
-                rewrite_trait_embed_in_sexpr(effect, trait_subs);
+                changed |= rewrite_trait_embed_in_sexpr(effect, trait_subs);
             }
         }
     }
     if let Some(config) = td.config.as_mut() {
         for cf in config.values_mut() {
             if let Some(default) = cf.default.as_mut() {
-                rewrite_trait_embed_in_sexpr(default, trait_subs);
+                changed |= rewrite_trait_embed_in_sexpr(default, trait_subs);
             }
         }
     }
+    changed
 }
 
 /// Rewrite `@trait.<from>` embed roots to `@trait.<to>` in an S-expression tree.
@@ -2002,25 +2007,28 @@ pub fn rewrite_config_embed_tokens(
     }
 }
 
-fn rewrite_trait_embed_in_sexpr(expr: &mut SExpression, subs: &crate::collections::IndexMap<String, String>) {
+fn rewrite_trait_embed_in_sexpr(expr: &mut SExpression, subs: &crate::collections::IndexMap<String, String>) -> bool {
+    let mut changed = false;
     match expr {
         SExpression::String(s) => {
             if let Some(renamed) = crate::schema::trait_ref_parts(s).and_then(|(name, suffix)| subs.get(name).map(|to| format!("@trait.{to}{suffix}"))) {
+                changed = renamed.as_str() != &s[..];
                 *s = renamed.into();
             }
         }
         SExpression::Array(items) => {
             for item in items.iter_mut() {
-                rewrite_trait_embed_in_sexpr(item, subs);
+                changed |= rewrite_trait_embed_in_sexpr(item, subs);
             }
         }
         SExpression::Object(map) => {
             for v in map.values_mut() {
-                rewrite_trait_embed_in_sexpr(v, subs);
+                changed |= rewrite_trait_embed_in_sexpr(v, subs);
             }
         }
         SExpression::Null | SExpression::Bool(_) | SExpression::Number(_) => {}
     }
+    changed
 }
 
 /// Rewrite relation targets and projection types in `fields` through the entity rename map; an id sibling follows
