@@ -4130,6 +4130,83 @@ mod tests {
         assert_eq!((third.status, third.body.as_str()), (200, "c"), "{third:?}");
     }
 
+    // G-STD-773, the shape of std-mcp-http: the hook's trait hands two messages (a self-loop setup, then the work) to a
+    // protocol trait that is busy with an earlier request, and the answer comes back through the hook's trait.
+    #[test]
+    fn a_request_whose_two_messages_wait_behind_a_busy_protocol_gets_its_answer_back_through_the_hook() {
+        use crate::config::KernelConfig;
+        use crate::kernel::viewer_dispatch::{PostTo, ViewerDispatch};
+        use orbital_core_base::effect_types::RuntimeEnvironment;
+        let id = serde_json::json!([{ "name": "id", "type": "string" }]);
+        let program = from_json_value(&serde_json::json!({
+            "name": "McpShape", "inbound": ["ask"], "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Work",
+                "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "asked", "type": "string" }] },
+                "traits": [
+                    { "name": "Front", "linkedEntity": "Job",
+                      "emits": [{ "event": "SERVE", "scope": "external" }, { "event": "MESSAGE", "scope": "external", "payloadSchema": id }, { "event": "ANSWERED" }],
+                      "listens": [{ "event": "REPLY", "triggers": "REPLIED", "source": { "kind": "trait", "trait": "Rpc" } }],
+                      "stateMachine": { "states": [{ "name": "open", "isInitial": true }],
+                          "events": [{ "key": "ASK", "inbound": { "name": "ask", "answers": "ANSWERED" } }, { "key": "REPLIED" }],
+                          "transitions": [
+                              { "from": "open", "to": "open", "event": "ASK", "effects": [["emit", "SERVE", {}], ["emit", "MESSAGE", { "id": "@payload.rawBody" }]] },
+                              { "from": "open", "to": "open", "event": "REPLIED", "effects": [["emit", "ANSWERED", { "status": 200, "body": "@payload.id" }]] }] } },
+                    { "name": "Rpc", "linkedEntity": "Job",
+                      "emits": [{ "event": "REPLY", "scope": "external", "payloadSchema": id }],
+                      "listens": [
+                          { "event": "SERVE", "triggers": "SERVE", "source": { "kind": "trait", "trait": "Front" } },
+                          { "event": "MESSAGE", "triggers": "MESSAGE", "source": { "kind": "trait", "trait": "Front" } }],
+                      "stateMachine": { "states": [{ "name": "ready", "isInitial": true }, { "name": "calling" }], "transitions": [
+                          { "from": "ready", "to": "ready", "event": "SERVE", "effects": [] },
+                          { "from": "ready", "to": "calling", "event": "MESSAGE", "effects": [["set", "@entity.asked", "@payload.id"], ["os/wait", 7, { "key": "@payload.id", "emit": { "success": "DONE" } }]] },
+                          { "from": "calling", "to": "ready", "event": "DONE", "effects": [["emit", "REPLY", { "id": "@entity.asked" }]] }] } }],
+                "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Front" }, { "ref": "Rpc" }] }] }]
+        }))
+        .expect("a program");
+        let config = KernelConfig { service_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::ServiceHandler>), ..KernelConfig::default() };
+        let store = Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn crate::entity_source::EntitySource>;
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
+        kernel.register_schema(program).expect("registered");
+        let (asked, keys) = std::sync::mpsc::channel::<String>();
+        let asked = Mutex::new(asked);
+        let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| match request {
+            IoRequest::Os { key: Some(key), .. } => {
+                asked.lock().send(key.clone()).expect("the test waits for the ask");
+                IoAnswer::ServiceDeferred
+            }
+            other => crate::resumable::BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(other),
+        });
+        let done: Arc<CompletionDone> = Arc::new(|_, _, _, _, _| {});
+        let sink = attach(KernelCompletionSink::new(kernel.clone(), answer, done));
+        let route = kernel.inbound_route("ask").expect("served");
+        let post = |body: &'static str| {
+            let wait = kernel.await_inbound(&route);
+            let started = route.clone();
+            let start: crate::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_inbound(&started, [], body, None));
+            let outcomes = kernel.program_turn().post_dispatch(ViewerDispatch::new(None, Some(wait.lineage()), start), PostTo::Viewer).wait().expect("delivered");
+            (wait, outcomes)
+        };
+        let finish = |key: String| {
+            let mut at = site(Some("DONE"), None);
+            at.trait_name = "Rpc".to_string();
+            let completing = sink.clone();
+            std::thread::spawn(move || completing.complete(&at, &key, Ok(exited(0.0)))).join().expect("completed");
+        };
+        let ask = || keys.recv_timeout(std::time::Duration::from_secs(5)).expect("the step deferred its ask");
+        let limit = Some(std::time::Duration::from_secs(5));
+        let (first, first_outcomes) = post("a");
+        let first_key = ask();
+        let (second, second_outcomes) = post("b");
+        assert!(second.lineage().open_tickets() > 0, "the waiting messages are no open work of their request");
+        finish(first_key);
+        let first = first.answer(&first_outcomes, || false, limit);
+        assert_eq!((first.status, first.body.as_str()), (200, "a"), "{first:?}");
+        finish(ask());
+        let second = second.answer(&second_outcomes, || false, limit);
+        assert_eq!((second.status, second.body.as_str()), (200, "b"), "{second:?}");
+    }
+
     // The answer is emitted inside the cascade of a dispatch a keyed `program/dispatch` runs (SelfSubstrate::run_as posts it in the asker's lineage), before the call completes.
     #[test]
     fn an_awaited_hook_answered_inside_a_keyed_program_dispatchs_cascade_reaches_its_caller() {
