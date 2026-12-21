@@ -163,7 +163,13 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Evidence: observed.
   Validate-preventable: no.
 
-Next code: `G-ORBITAL-CORE-425`
+- **G-ORBITAL-CORE-425** [architectural] — A field rename still reaches object members named `key`/`name`/`field` inside guard and effect expressions by member NAME (base `rewrite_entity_field_paths`, instantiate.rs), because expression object literals carry no declared member types; config defaults already rename by declared `field @entity` (owner 12-21, "By declared type, no text match"). An unrelated member that happens to equal a renamed field name is renamed too. Owner orbital-core base. Fix: type the operator argument that takes a field-spec object (its member declared `field @entity`) and dispatch on it. Prevention rung: (1) type system.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: yes (type system).
+
+Next code: `G-ORBITAL-CORE-426`
 
 - **G-ORBITAL-CORE-384** [mechanical] — `client::client_core::tests::host_feed::a_keyed_completion_pushed_to_the_window_folds_into_its_state_and_paint` fails under a loaded parallel lib run and passes alone: `heard_until` polls the window 50 times 100 ms apart (wall clock), so a busy machine runs out the 5 s before the host's completion lands (seen 2026-12-18 in a filtered `cargo test -p orbital-core-runtime --lib -- callsite fold capture` run, load ~3.5; passed alone 0.22 s). Owner: orbital-core runtime tests (wait on the completion itself, or drive the host feed deterministically, not on a wall-clock budget). Reproduce: run the runtime lib suite while another cargo build loads the machine. Prevention rung: none (a test-harness timing defect).
   Severity: low.

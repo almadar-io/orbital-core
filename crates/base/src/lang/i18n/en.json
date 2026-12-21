@@ -443,6 +443,7 @@
     "traitRefs": "traitRefs",
     "eventIdRenames": "eventIdRenames",
     "eventNames": "eventNames",
+    "bake": "bake",
     "eventScope": "eventScope",
     "listenSources": "listenSources",
     "traitSubs": "traitSubs",

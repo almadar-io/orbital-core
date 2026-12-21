@@ -167,6 +167,8 @@ pub struct TraitBinding {
         pub event_id_renames: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
         /// Event display names by the use-site event key.
         pub event_names: Option<crate::collections::IndexMap<NonEmptyText, Option<String>>>,
+        /// Bake the effective config into the body as the use's last step (a top-level use).
+        pub bake: Option<bool>,
         /// Listen source retargets keyed by the body's source (`Trait` or `Upstream.Trait`).
         pub listen_sources: Option<crate::collections::IndexMap<String, ListenSourceRetarget>>,
         /// Event renames resolved at the scope the rename was declared, replacing the trait-local resolution.
@@ -276,6 +278,8 @@ pub(super) struct TraitReferenceFields {
     pub(super) event_id_renames: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
     #[serde(rename = "eventNames", default)]
     pub(super) event_names: Option<crate::collections::IndexMap<NonEmptyText, Option<String>>>,
+    #[serde(default)]
+    pub(super) bake: Option<bool>,
     #[serde(rename = "listenSources", default)]
     pub(super) listen_sources: Option<crate::collections::IndexMap<String, ListenSourceRetarget>>,
     #[serde(rename = "eventScope", default)]
@@ -315,6 +319,7 @@ impl TraitReferenceFields {
                 source_behavior: self.source_behavior,
                 event_id_renames: self.event_id_renames,
                 event_names: self.event_names,
+                bake: self.bake,
                 listen_sources: self.listen_sources,
                 event_scope: self.event_scope,
                 trait_subs: self.trait_subs,
@@ -355,6 +360,7 @@ impl TraitBinding {
             source_behavior: &self.source_behavior,
             event_id_renames: &self.event_id_renames,
             event_names: &self.event_names,
+            bake: &self.bake,
             listen_sources: &self.listen_sources,
             event_scope: &self.event_scope,
             trait_subs: &self.trait_subs,
@@ -423,6 +429,8 @@ pub(super) struct TraitReferenceFieldsRef<'a> {
     pub(super) event_id_renames: &'a Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
     #[serde(rename = "eventNames", skip_serializing_if = "Option::is_none")]
     pub(super) event_names: &'a Option<crate::collections::IndexMap<NonEmptyText, Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) bake: &'a Option<bool>,
     #[serde(rename = "listenSources", skip_serializing_if = "Option::is_none")]
     pub(super) listen_sources: &'a Option<crate::collections::IndexMap<String, ListenSourceRetarget>>,
     #[serde(rename = "eventScope", skip_serializing_if = "Option::is_none")]

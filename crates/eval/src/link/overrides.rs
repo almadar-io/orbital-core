@@ -4,13 +4,13 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
+use super::{record_refusal, ShareRefusal};
 use super::override_fold::{canonicalize_unbound_trait_override, fold_call_site_knob, resolve_config_ref_emit_names};
 use crate::evaluator::{parse_iso, IsoShape};
 use orbital_core_base::collections::IndexMap;
 use orbital_core_base::schema::instantiate::{
-    resolve_event_scope_renames, rewrite_entity_ref_ids,
-    rewrite_entity_typed_config_values, rewrite_payload_entity_refs,
-    rewrite_trait_event_fields, rewrite_trait_expressions, InstantiateError,
+    rename_entities_in_trait, rename_events_in_trait, resolve_event_scope_renames, rewrite_entity_fields_in_trait,
+    rewrite_entity_ref_ids, rewrite_trait_expressions, InstantiateError,
 };
 use orbital_core_base::schema::{
     ConfigField, ConfigProvenanceRecord, FieldDefinition, FieldType, PayloadField, SExpression,
@@ -209,13 +209,10 @@ pub fn apply_overrides_to_trait(
     // REBOUND name and carry that entity's CURRENT id (`entity_ids`), not
     // the atom's original id — same rule the orbital-import splice enforces
     // in `phases/inline/orbital.rs::rename_entities_in_trait`.
+    // Runs BEFORE step 3c snapshots `trait_def.config` defaults into `effective_config`, so the
+    // `@config.<knob>` body substitution at step 6 never bakes in a pre-rebind name.
+    rename_entities_in_trait(trait_def, &entity_subs, entity_ids);
     rewrite_entity_ref_ids(trait_def, &entity_subs, entity_ids);
-    // G2 (`docs/Almadar_Compiler_Gaps.md` §82): a config knob declared
-    // `: entity` holds an entity-name VALUE the identifier walk below never
-    // reaches. Runs BEFORE step 3c snapshots `trait_def.config` defaults
-    // into `effective_config` — otherwise the `@config.<knob>` body
-    // substitution at step 6 would still bake in the pre-rebind name.
-    rewrite_entity_typed_config_values(trait_def, &entity_subs, entity_ids);
 
     // 3. Build the event substitution map directly from the caller args.
     //    Empty entries (or self-mapped no-ops) are pruned to keep the walker
@@ -241,6 +238,10 @@ pub fn apply_overrides_to_trait(
             }
         }
     }
+
+    // Before the config snapshot, so field-named knob defaults substitute renamed into bodies.
+    rewrite_entity_fields_in_trait(trait_def, &field_subs);
+    super::rewrite_persist_keys(trait_def, &field_subs);
 
     // 3b'. Call-site payload capture — SCOPE-AWARE. A `@payload.<field>` in this
     //      reference's call-site config is a capture from the COMPOSING effect's
@@ -308,34 +309,7 @@ pub fn apply_overrides_to_trait(
             ))
         });
     }
-    let mut effective_config: orbital_core_base::schema::SObject =
-        orbital_core_base::schema::SObject::new();
-    if let Some(declared) = trait_def.config.as_ref() {
-        for (k, field) in declared.iter() {
-            if let Some(default) = field.default.as_ref() {
-                effective_config.insert(k.as_str().into(), default.clone());
-            }
-        }
-    }
-    if let Some(cfg) = config {
-        for (k, cf) in cfg.iter() {
-            if let Some(v) = cf.default.as_ref() {
-                let base_field_type = trait_def
-                    .config
-                    .as_ref()
-                    .and_then(|d| d.get(k))
-                    .map(|f| f.field_type.as_str())
-                    .unwrap_or("");
-                effective_config.insert(
-                    k.as_str().into(),
-                    canonicalize_unbound_trait_override(base_field_type, v.clone()),
-                );
-            }
-        }
-    }
-    if let Some(declared) = trait_def.config.as_ref() {
-        bind_unset_optional_knobs(declared, &mut effective_config);
-    }
+    let mut effective_config = declared_effective_config(trait_def, config);
     // A call-site override of an `entity`-typed knob retargets every effect that names `@config.<knob>`; the
     // `entity_ref_ids` side-map still carries the knob DEFAULT's entity, which names no node in the consumer's
     // program. Follow the override like a rebind: the old key goes, the override's entity joins under its current id.
@@ -379,54 +353,13 @@ pub fn apply_overrides_to_trait(
     // token, so without this fold the rename is silently dropped and every
     // consumer's button emits the raw pattern slot
     // (S-EVENTS-RENAME-LOST-WHEN-AN-ATOM-IS-IMPORTED).
-    if !event_subs.is_empty() {
-        let renames: Vec<(String, String)> = trait_def
-            .emits
-            .as_ref()
-            .map(|emits| {
-                emits
-                    .iter()
-                    .filter_map(|emit| {
-                        let knob = orbital_core_base::schema::config_ref_event_knob(&emit.event)?;
-                        let resolved = orbital_core_base::schema::resolve_config_ref_event_name(
-                            &emit.event,
-                            &effective_config,
-                            trait_def.config.as_ref(),
-                        )
-                        .ok()?;
-                        let renamed = event_subs.get(&resolved)?;
-                        Some((knob.to_string(), renamed.clone()))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        for (knob, renamed) in renames {
-            effective_config.insert(knob.as_str().into(), SExpression::string(renamed.clone()));
-            if let Some(cfg) = trait_def.config.as_mut() {
-                if let Some(field) = cfg.get_mut(&knob) {
-                    field.default = Some(SExpression::string(renamed));
-                }
-            }
-        }
+    for (knob, renamed) in orbital_core_base::schema::instantiate::fold_emit_knob_renames(
+        trait_def,
+        Some(&effective_config),
+        &event_subs,
+    ) {
+        effective_config.insert(knob.as_str().into(), renamed);
     }
-    if !defer_config_subst {
-        resolve_config_ref_emit_names(trait_def, &effective_config);
-    }
-
-    // 4. Walk SExpressions in transitions and ticks ONCE with both maps.
-    super::apply_renames(trait_def, &entity_subs, &event_subs, &field_subs);
-
-    // 5. Walk the structured event-key fields. These live outside SExpression
-    //    payloads, so the SExpression walk above does not reach them.
-    let event_scope = resolve_event_scope_renames([&*trait_def], &event_subs)?;
-    rewrite_trait_event_fields(trait_def, &event_scope, None)?;
-
-    // 5b. Walk the typed payload schemas (emits[*].payloadSchema,
-    //     state_machine.events[*].payloadSchema). Their `type` strings can
-    //     reference the atom's original entity name (`[Matter]`); after a
-    //     linkedEntity rebind those references would otherwise survive as
-    //     dangling types in downstream handler.ts codegen.
-    rewrite_payload_entity_refs(trait_def, &entity_subs);
 
     // 6. Phase 3.A: Substitute `@config.<param>` bindings with concrete
     //    SExpression values supplied by the caller. Unlike entity/event
@@ -454,13 +387,7 @@ pub fn apply_overrides_to_trait(
     // `list` constructor so they are never mis-read as S-expression calls
     // (see `mark_literal_list_in_place`). Type-directed off each slot's
     // declared `field_type`.
-    if let Some(declared) = trait_def.config.as_ref() {
-        for (k, value) in effective_config.iter_mut() {
-            if let Some(field) = declared.get(k.as_str()) {
-                mark_config_literal_lists(value, field);
-            }
-        }
-    }
+    mark_effective_lists(trait_def, &mut effective_config);
     // GAP-AG-VALUE-DRIFT: fold call-site overrides AND annotations into the
     // atom's declared config schema so the inlined trait carries the
     // organism's intent end-to-end. For each call-site `ConfigField`:
@@ -631,52 +558,119 @@ pub fn apply_overrides_to_trait(
             }
         }
     }
-    if !defer_config_subst && !effective_config.is_empty() {
-        outcome.provenance = record_config_provenance(trait_def, &effective_config);
-        // Call-site payload captures stay UNSUBSTITUTED in the child body:
-        // a knob whose effective value is a `@callsitePayload.<field>` capture
-        // must remain `@config.<knob>` in the child's render so each engine
-        // resolves the capture against the COMPOSING effect's event payload at
-        // the call site and passes the literal into the child's config (the
-        // capture value is retained on the child's declared config-field default
-        // above, where the call site reads it). Baking it into the child body
-        // would (mis)evaluate it in the child's own INIT scope.
-        //
-        // A `trait`-typed knob's condition-of-`(if|when @config.<knob> ...)`
-        // slot is resolved to a plain `Bool` (is it bound?) BEFORE the
-        // general substitution below bakes the raw `@trait.<Name>`/`Null`
-        // value into every OTHER position — correctly, e.g. a render-ui
-        // children entry, which is exactly what lets the compiled
-        // TypeScript backend keep baking a bound knob into a static
-        // `<TraitFrame>`-equivalent import. See
-        // `coerce_trait_knob_conditions`'s doc comment for the full
-        // rationale (a raw `@trait.X` string landing in a guard condition
-        // is rejected by `ORB_BINDING_TRAIT_OUTSIDE_RENDER_UI` — a
-        // render-only primitive has no boolean truth value).
-        let trait_knobs: HashSet<String> = trait_def
-            .config
-            .as_ref()
-            .map(|c| {
-                c.iter()
-                    .filter(|(_, f)| f.field_type == "trait")
-                    .map(|(k, _)| k.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        coerce_trait_knob_conditions(trait_def, &trait_knobs, &effective_config);
-        let secret = |knob: &str| {
-            trait_def
-                .config
-                .as_ref()
-                .and_then(|c| c.get(knob))
-                .is_some_and(|f| f.field_type == SECRET_KNOB_TYPE)
-        };
-        let subst_config = without_callsite_captures(&effective_config, |k| !secret(k));
-        let declared = declared_list_types(trait_def.config.as_ref(), &subst_config);
-        outcome.knob_reads = effect_knob_reads(trait_def, &subst_config);
-        outcome.gated_os_uses = rewrite_trait_config_bindings(trait_def, &subst_config, &declared);
+    // After the knob folds above, which read the unrenamed defaults.
+    let event_scope = resolve_event_scope_renames([&*trait_def], &event_subs)?;
+    let mut own_name: IndexMap<String, String> = IndexMap::default();
+    if trait_def.name != original_name {
+        own_name.insert(original_name.clone(), trait_def.name.clone());
+    }
+    rename_events_in_trait(trait_def, &event_subs, &own_name, &event_scope)?;
+
+    if !defer_config_subst {
+        outcome = bake_config(trait_def, &effective_config);
     }
     Ok(outcome)
+}
+
+/// The knob values a use sees: declared defaults overlaid by the call site's, unset optional knobs bound.
+pub fn declared_effective_config(
+    trait_def: &TraitDefinition,
+    config: Option<&IndexMap<String, ConfigField>>,
+) -> orbital_core_base::schema::SObject {
+    let mut effective_config = orbital_core_base::schema::SObject::new();
+    if let Some(declared) = trait_def.config.as_ref() {
+        for (k, field) in declared.iter() {
+            if let Some(default) = field.default.as_ref() {
+                effective_config.insert(k.as_str().into(), default.clone());
+            }
+        }
+    }
+    if let Some(cfg) = config {
+        for (k, cf) in cfg.iter() {
+            if let Some(v) = cf.default.as_ref() {
+                let base_field_type = trait_def
+                    .config
+                    .as_ref()
+                    .and_then(|d| d.get(k))
+                    .map(|f| f.field_type.as_str())
+                    .unwrap_or("");
+                effective_config.insert(
+                    k.as_str().into(),
+                    canonicalize_unbound_trait_override(base_field_type, v.clone()),
+                );
+            }
+        }
+    }
+    if let Some(declared) = trait_def.config.as_ref() {
+        bind_unset_optional_knobs(declared, &mut effective_config);
+    }
+    effective_config
+}
+
+/// Wraps string-headed array values bound for literal-array slots in the `list` constructor so they are never
+/// read as S-expression calls (see `mark_literal_list_in_place`), directed by each slot's declared `field_type`.
+pub fn mark_effective_lists(trait_def: &TraitDefinition, effective_config: &mut orbital_core_base::schema::SObject) {
+    if let Some(declared) = trait_def.config.as_ref() {
+        for (k, value) in effective_config.iter_mut() {
+            if let Some(field) = declared.get(k.as_str()) {
+                mark_config_literal_lists(value, field);
+            }
+        }
+    }
+}
+
+/// Substitutes the effective `@config` values into the body: emit-name knobs resolve, trait-knob conditions coerce,
+/// call-site captures and secret knobs stay `@config`, and every other read becomes its literal.
+pub fn bake_config(trait_def: &mut TraitDefinition, effective_config: &orbital_core_base::schema::SObject) -> OverrideOutcome {
+    let mut outcome = OverrideOutcome::default();
+    resolve_config_ref_emit_names(trait_def, effective_config);
+    if effective_config.is_empty() {
+        return outcome;
+    }
+    outcome.provenance = record_config_provenance(trait_def, effective_config);
+    // Call-site payload captures stay UNSUBSTITUTED in the child body:
+    // a knob whose effective value is a `@callsitePayload.<field>` capture
+    // must remain `@config.<knob>` in the child's render so each engine
+    // resolves the capture against the COMPOSING effect's event payload at
+    // the call site and passes the literal into the child's config (the
+    // capture value is retained on the child's declared config-field default
+    // above, where the call site reads it). Baking it into the child body
+    // would (mis)evaluate it in the child's own INIT scope.
+    //
+    // A `trait`-typed knob's condition-of-`(if|when @config.<knob> ...)`
+    // slot is resolved to a plain `Bool` (is it bound?) BEFORE the
+    // general substitution below bakes the raw `@trait.<Name>`/`Null`
+    // value into every OTHER position — correctly, e.g. a render-ui
+    // children entry, which is exactly what lets the compiled
+    // TypeScript backend keep baking a bound knob into a static
+    // `<TraitFrame>`-equivalent import. See
+    // `coerce_trait_knob_conditions`'s doc comment for the full
+    // rationale (a raw `@trait.X` string landing in a guard condition
+    // is rejected by `ORB_BINDING_TRAIT_OUTSIDE_RENDER_UI` — a
+    // render-only primitive has no boolean truth value).
+    let trait_knobs: HashSet<String> = trait_def
+        .config
+        .as_ref()
+        .map(|c| {
+            c.iter()
+                .filter(|(_, f)| f.field_type == "trait")
+                .map(|(k, _)| k.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    coerce_trait_knob_conditions(trait_def, &trait_knobs, effective_config);
+    let secret = |knob: &str| {
+        trait_def
+            .config
+            .as_ref()
+            .and_then(|c| c.get(knob))
+            .is_some_and(|f| f.field_type == SECRET_KNOB_TYPE)
+    };
+    let subst_config = without_callsite_captures(effective_config, |k| !secret(k));
+    let declared = declared_list_types(trait_def.config.as_ref(), &subst_config);
+    outcome.knob_reads = effect_knob_reads(trait_def, &subst_config);
+    outcome.gated_os_uses = rewrite_trait_config_bindings(trait_def, &subst_config, &declared);
+    outcome
 }
 
 /// What an import load's use (`defer_config_subst`) reads off its body and binding without copying the body: the
@@ -723,57 +717,48 @@ pub fn override_outcome(
 /// The binding a deferred use stands on when `instantiate(body, binding)` alone reproduces what
 /// `apply_overrides_to_trait` plus the type-argument and source-entity replacement make of the use: the consumer's
 /// entity ids it reads ride in `entity_ids`, call-site payload captures are retagged, the use's id is the caller's.
-/// `None` when the use needs a write `instantiate` cannot express (consumer-roster entity rebinds beyond the bound
-/// entity, entity-typed knob retargets, knob folds of an events rename, payload `@typeWhen`, field renames, a
+/// Refused when the use needs a write `instantiate` cannot express (consumer-roster entity rebinds beyond the bound
+/// entity, entity-typed knob retargets, payload `@typeWhen`, a
 /// source entity or type arguments the body carries and the binding does not replace), so it stays a copy.
 pub fn bind_deferred_use(
     body: &TraitDefinition,
+    binding: TraitBinding,
+    entity_ids: &IndexMap<String, String>,
+) -> Result<TraitBinding, ShareRefusal> {
+    bind_deferred_use_unrecorded(body, binding, entity_ids).inspect_err(|reason| record_refusal("bind_deferred_use", *reason))
+}
+
+fn bind_deferred_use_unrecorded(
+    body: &TraitDefinition,
     mut binding: TraitBinding,
     entity_ids: &IndexMap<String, String>,
-) -> Option<TraitBinding> {
+) -> Result<TraitBinding, ShareRefusal> {
     match binding.type_args.as_ref() {
-        Some(args) if args.is_empty() => return None,
-        None if body.type_args.is_some() => return None,
+        Some(args) if args.is_empty() => return Err(ShareRefusal::TypeArgs),
+        None if body.type_args.is_some() => return Err(ShareRefusal::TypeArgs),
         _ => {}
     }
     if binding.source_entity_definition.is_none() && body.source_entity_definition.is_some() {
-        return None;
+        return Err(ShareRefusal::SourceEntityUnbound);
     }
     let conditional = |fields: &Option<orbital_core_base::value::Shared<Vec<PayloadField>>>| fields.iter().flat_map(|f| f.iter()).any(|f| f.type_when.is_some());
     if body.emits.iter().flat_map(|emits| emits.iter()).any(|emit| conditional(&emit.payload_schema))
         || body.state_machine.events.iter().flatten().any(|event| conditional(&event.payload_schema))
     {
-        return None;
-    }
-    let renames = |map: &Option<IndexMap<orbital_core_base::schema::NonEmptyText, orbital_core_base::schema::NonEmptyText>>| {
-        map.iter().flatten().any(|(from, to)| from.as_str() != to.as_str())
-    };
-    if renames(&binding.fields) {
-        return None;
+        return Err(ShareRefusal::TypeWhenPayload);
     }
     let declared = body.config.as_ref();
-    if renames(&binding.events) {
-        let event_knob = declared.is_some_and(|c| c.values().any(|f| f.field_type == "event" || f.items.is_some()));
-        let emit_knob = body
-            .emits
-            .iter()
-            .flat_map(|emits| emits.iter())
-            .any(|emit| orbital_core_base::schema::config_ref_event_knob(&emit.event).is_some());
-        if event_knob || emit_knob {
-            return None;
-        }
-    }
     let has_call_site_config = binding.config.as_ref().is_some_and(|c| !c.is_empty());
     if has_call_site_config && declared.is_some_and(|c| c.values().any(|f| f.field_type == "entity")) {
-        return None;
+        return Err(ShareRefusal::EntityTypedKnob);
     }
     if !consumer_known_entity_rebind_subs(body, entity_ids).is_empty() {
-        return None;
+        return Err(ShareRefusal::EntityRebindConsumerKnown);
     }
-    let mut subs: IndexMap<String, String> = IndexMap::default();
+    let mut subs: IndexMap<String, String> = orbital_core_base::schema::instantiate::live_renames(&binding.entities);
     if let Some(new_entity) = binding.linked_entity.as_deref() {
         if stale_entity_rebind_subs(body, new_entity).keys().any(|key| body.linked_entity.as_ref() != Some(key)) {
-            return None;
+            return Err(ShareRefusal::StaleEntityKey);
         }
         if let Some(orig) = body.linked_entity.as_ref().filter(|orig| orig.as_str() != new_entity) {
             subs.insert(orig.clone(), new_entity.to_string());
@@ -781,20 +766,21 @@ pub fn bind_deferred_use(
     }
     let mut roster: IndexMap<orbital_core_base::schema::NonEmptyText, orbital_core_base::schema::NonEmptyText> =
         IndexMap::default();
-    let mut want = |name: &str| -> Option<()> {
+    let mut want = |name: &str| -> Result<(), ShareRefusal> {
         if let Some(id) = entity_ids.get(name) {
+            let unnamed = ShareRefusal::EntityRosterName;
             roster.insert(
-                orbital_core_base::schema::NonEmptyText::new(name.to_string()).ok()?,
-                orbital_core_base::schema::NonEmptyText::new(id.clone()).ok()?,
+                orbital_core_base::schema::NonEmptyText::new(name.to_string()).map_err(|_| unnamed)?,
+                orbital_core_base::schema::NonEmptyText::new(id.clone()).map_err(|_| unnamed)?,
             );
         }
-        Some(())
+        Ok(())
     };
     for (from, old_id) in body.entity_ref_ids.iter().flatten() {
         let name = subs.get(from).unwrap_or(from);
         if subs.is_empty() {
             if entity_ids.get(name).is_some_and(|id| id != old_id) {
-                return None;
+                return Err(ShareRefusal::LiveEntityRefIds);
             }
         } else {
             want(name)?;
@@ -815,7 +801,6 @@ pub fn bind_deferred_use(
     if let Some(new_entity) = binding.linked_entity.as_deref() {
         binding.linked_entity_id = entity_ids.get(new_entity).cloned();
     }
-    binding.entities = None;
     binding.entity_ids = (!roster.is_empty()).then_some(roster);
     if let Some(config) = binding.config.as_mut() {
         for (knob, field) in config.iter_mut() {
@@ -825,7 +810,7 @@ pub fn bind_deferred_use(
             }
         }
     }
-    Some(binding)
+    Ok(binding)
 }
 
 /// §61 OPEN 1 replacement: resolve every emit payload field AND matching

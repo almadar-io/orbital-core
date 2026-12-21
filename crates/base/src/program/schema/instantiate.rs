@@ -9,7 +9,7 @@ use crate::language::pattern_props::{PATTERN_EVENT_LIST_PROPS, PATTERN_EVENT_PRO
 use crate::language::registry::get_pattern;
 use crate::persist_batch::persist_entity_index;
 use crate::schema::{
-    ConfigField, EntityDefinition, FieldDefinition, ListenSource, PayloadField, SExpression, TraitDefinition,
+    ConfigField, EntityDefinition, FieldDefinition, FieldType, ListenSource, PayloadField, SExpression, TraitDefinition,
 };
 use crate::value_walk::all_sources;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1135,9 +1135,19 @@ pub fn rewrite_entity_field_paths(
     expr: &mut SExpression,
     field_subs: &crate::collections::IndexMap<String, String>,
 ) {
+    rewrite_field_paths(expr, field_subs, true);
+}
+
+// G-ORBITAL-CORE-425: guards and effects carry no declared member types, so their `key`/`name`/`field` members still
+// rename by name; config defaults rename members by declared `field @entity` only.
+fn rewrite_field_paths(
+    expr: &mut SExpression,
+    field_subs: &crate::collections::IndexMap<String, String>,
+    members_by_name: bool,
+) {
     if field_subs.is_empty()
         || !expr.any_string(|text| {
-            field_subs.contains_key(text)
+            (members_by_name && field_subs.contains_key(text))
                 || ROW_ALIAS_SIGILS.iter().any(|sigil| {
                     text.strip_prefix(sigil).is_some_and(|rest| {
                         field_subs.contains_key(&rest[..rest.find(['.', '[']).unwrap_or(rest.len())])
@@ -1147,12 +1157,13 @@ pub fn rewrite_entity_field_paths(
     {
         return;
     }
-    rewrite_entity_field_paths_inner(expr, field_subs);
+    rewrite_entity_field_paths_inner(expr, field_subs, members_by_name);
 }
 
 fn rewrite_entity_field_paths_inner(
     expr: &mut SExpression,
     field_subs: &crate::collections::IndexMap<String, String>,
+    members_by_name: bool,
 ) {
     match expr {
         SExpression::Null | SExpression::Bool(_) | SExpression::Number(_) => {}
@@ -1182,19 +1193,21 @@ fn rewrite_entity_field_paths_inner(
                 }
             }
             for item in items.iter_mut() {
-                rewrite_entity_field_paths_inner(item, field_subs);
+                rewrite_entity_field_paths_inner(item, field_subs, members_by_name);
             }
         }
         SExpression::Object(map) => {
-            for key in ["key", "name", "field"] {
-                if let Some(SExpression::String(v)) = map.get_mut(key) {
-                    if let Some(to) = field_subs.get(v.as_str()) {
-                        *v = to.clone().into();
+            if members_by_name {
+                for key in ["key", "name", "field"] {
+                    if let Some(SExpression::String(v)) = map.get_mut(key) {
+                        if let Some(to) = field_subs.get(v.as_str()) {
+                            *v = to.clone().into();
+                        }
                     }
                 }
             }
             for v in map.values_mut() {
-                rewrite_entity_field_paths_inner(v, field_subs);
+                rewrite_entity_field_paths_inner(v, field_subs, members_by_name);
             }
         }
     }
@@ -2115,9 +2128,9 @@ pub fn rewrite_entity_fields_in_config(
     }
     for f in cfg.values_mut() {
         if let Some(default) = f.default.as_mut() {
-            rewrite_entity_field_paths(default, field_subs);
+            rewrite_field_paths(default, field_subs, false);
             let bound_record = |record: Option<&str>| record == Some("@entity");
-            match (f.field_type.as_str(), default) {
+            match (f.field_type.as_str(), &mut *default) {
                 ("field", SExpression::String(s)) if bound_record(f.record.as_deref()) => rename_field_name(s, field_subs),
                 ("[field]", SExpression::Array(items))
                     if bound_record(f.items.as_ref().and_then(|item| item.record.as_deref())) =>
@@ -2130,7 +2143,61 @@ pub fn rewrite_entity_fields_in_config(
                 }
                 _ => {}
             }
+            match default {
+                SExpression::Array(items) => {
+                    if let Some(item) = f.items.as_ref() {
+                        for v in items.iter_mut() {
+                            rename_declared_field_members(v, item, field_subs);
+                        }
+                    }
+                }
+                SExpression::Object(_) => {
+                    if let Some(props) = f.properties.as_ref() {
+                        rename_struct_members(default, props, field_subs);
+                    }
+                }
+                _ => {}
+            }
         }
+    }
+}
+
+fn rename_struct_members(
+    value: &mut SExpression,
+    props: &crate::collections::IndexMap<String, FieldDefinition>,
+    field_subs: &crate::collections::IndexMap<String, String>,
+) {
+    if let SExpression::Object(map) = value {
+        for (key, def) in props.iter() {
+            if let Some(member) = map.get_mut(key.as_str()) {
+                rename_declared_field_members(member, def, field_subs);
+            }
+        }
+    }
+}
+
+fn rename_declared_field_members(
+    value: &mut SExpression,
+    def: &FieldDefinition,
+    field_subs: &crate::collections::IndexMap<String, String>,
+) {
+    match value {
+        SExpression::String(s) if matches!(def.field_type, FieldType::Field) && def.record.as_deref() == Some("@entity") => {
+            rename_field_name(s, field_subs)
+        }
+        SExpression::Array(items) => {
+            if let Some(item) = def.items.as_ref() {
+                for v in items.iter_mut() {
+                    rename_declared_field_members(v, item, field_subs);
+                }
+            }
+        }
+        SExpression::Object(_) => {
+            if let Some(props) = def.properties.as_ref() {
+                rename_struct_members(value, props, field_subs);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -2284,6 +2351,45 @@ pub fn rewrite_role_literals_in_trait(
     if let Some(src) = td.source_entity_definition.as_mut() {
         rewrite_role_literals_in_entity(Arc::make_mut(src), role_fields, roles);
     }
+}
+
+/// Fold an `events:` rename of a `@config.<knob>` emit name into the knob's declared default, so the rename
+/// survives a load that leaves the emit raw. The knob's value is `call_site_cfg` (the call site's canonicalized
+/// effective config) when it holds the knob, else the declared default. Returns the renamed knobs and their values.
+pub fn fold_emit_knob_renames(
+    td: &mut TraitDefinition,
+    call_site_cfg: Option<&crate::schema::SObject>,
+    event_subs: &crate::collections::IndexMap<String, String>,
+) -> Vec<(String, SExpression)> {
+    if event_subs.is_empty() {
+        return Vec::new();
+    }
+    let mut effective = crate::schema::SObject::new();
+    for (k, field) in td.config.iter().flatten() {
+        if let Some(default) = field.default.as_ref() {
+            effective.insert(k.as_str().into(), default.clone());
+        }
+    }
+    for (k, v) in call_site_cfg.into_iter().flat_map(|c| c.iter()) {
+        effective.insert(k.clone(), v.clone());
+    }
+    let renames: Vec<(String, SExpression)> = td
+        .emits
+        .iter()
+        .flat_map(|emits| emits.iter())
+        .filter_map(|emit| {
+            let knob = crate::schema::config_ref_event_knob(&emit.event)?;
+            let resolved = crate::schema::resolve_config_ref_event_name(&emit.event, &effective, td.config.as_ref()).ok()?;
+            let renamed = event_subs.get(&resolved)?;
+            Some((knob.to_string(), SExpression::string(renamed.clone())))
+        })
+        .collect();
+    for (knob, renamed) in &renames {
+        if let Some(field) = td.config.as_mut().and_then(|cfg| cfg.get_mut(knob)) {
+            field.default = Some(renamed.clone());
+        }
+    }
+    renames
 }
 
 /// Apply an `OrbitalRefObject.events` rename (`{ UP: LOCAL }`) to every
@@ -3704,6 +3810,23 @@ mod field_knob_rename_tests {
             cfg["formFields"].default,
             Some(SExpression::Array(vec![SExpression::string("title"), SExpression::string("stage")].into()))
         );
+    }
+
+    #[test]
+    fn a_struct_member_declared_field_entity_is_renamed_and_a_string_member_is_kept() {
+        let mut cfg = config(json!({ "columns": {
+            "type": "[ColumnSpec]",
+            "items": { "type": "object", "properties": {
+                "name": { "type": "string" },
+                "field": { "type": "field", "record": "@entity" }
+            } },
+            "default": [{ "name": "name", "field": "name" }]
+        } }));
+        rewrite_entity_fields_in_config(&mut cfg, &subs());
+        let SExpression::Array(rows) = cfg["columns"].default.clone().expect("default") else { panic!("array") };
+        let SExpression::Object(row) = &rows[0] else { panic!("object") };
+        assert_eq!(row.get("field"), Some(&SExpression::string("title")));
+        assert_eq!(row.get("name"), Some(&SExpression::string("name")));
     }
 
     #[test]

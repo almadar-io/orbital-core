@@ -73,13 +73,22 @@ fn changes_nothing(body: &TraitDefinition, binding: &TraitBinding) -> bool {
         && live_renames(&binding.type_renames).is_empty()
         && binding.type_args.as_ref().is_none_or(|args| args.is_empty())
         && binding.source_entity_definition.is_none()
+        && binding.bake != Some(true)
 }
 
 /// The trait a use of `body` stands for: the body copied once and rewritten by the use's binding. A binding that
 /// changes nothing answers the body itself.
 pub fn instantiate(body: &Arc<TraitDefinition>, binding: &TraitBinding) -> Result<Arc<TraitDefinition>, InstantiateError> {
+    instantiate_outcome(body, binding).map(|(td, _)| td)
+}
+
+/// `instantiate`, answering also what baking the use's config learned (empty when the binding does not bake).
+pub fn instantiate_outcome(
+    body: &Arc<TraitDefinition>,
+    binding: &TraitBinding,
+) -> Result<(Arc<TraitDefinition>, overrides::OverrideOutcome), InstantiateError> {
     if changes_nothing(body, binding) {
-        return Ok(Arc::clone(body));
+        return Ok((Arc::clone(body), overrides::OverrideOutcome::default()));
     }
     let mut td = (**body).clone();
     let original_name = td.name.clone();
@@ -199,6 +208,7 @@ pub fn instantiate(body: &Arc<TraitDefinition>, binding: &TraitBinding) -> Resul
         if renamed {
             subs.insert(original_name, td.name.clone());
         }
+        orbital_core_base::schema::instantiate::fold_emit_knob_renames(&mut td, None, &event_subs);
         rename_events_in_trait(&mut td, &event_subs, &subs, &scope)?;
     }
 
@@ -219,7 +229,20 @@ pub fn instantiate(body: &Arc<TraitDefinition>, binding: &TraitBinding) -> Resul
     if !id_renames.is_empty() {
         swap_event_ids(&mut td, &|id| id_renames.get(id).cloned());
     }
-    Ok(Arc::new(td))
+    let mut outcome = overrides::OverrideOutcome::default();
+    if binding.bake == Some(true) {
+        let undeclared: Option<IndexMap<String, _>> = binding.config.as_ref().map(|config| {
+            config
+                .iter()
+                .filter(|(knob, _)| !td.config.as_ref().is_some_and(|declared| declared.contains_key(knob.as_str())))
+                .map(|(knob, field)| (knob.clone(), field.clone()))
+                .collect()
+        });
+        let mut effective = overrides::declared_effective_config(&td, undeclared.as_ref());
+        overrides::mark_effective_lists(&td, &mut effective);
+        outcome = overrides::bake_config(&mut td, &effective);
+    }
+    Ok((Arc::new(td), outcome))
 }
 
 fn rewrite_persist_keys(td: &mut TraitDefinition, field_subs: &IndexMap<String, String>) {
@@ -239,77 +262,6 @@ fn rewrite_persist_keys(td: &mut TraitDefinition, field_subs: &IndexMap<String, 
     for tick in td.ticks.iter_mut().flatten() {
         for effect in tick.effects.iter_mut() {
             rewrite_persist_data_keys(effect, field_subs, &bound);
-        }
-    }
-}
-
-/// The identifier, field-path and persist-key walk over a trait's transitions and ticks for the entity, event and
-/// field renames of one use, then the entity contract's field names.
-fn apply_renames(
-    td: &mut TraitDefinition,
-    entity_subs: &IndexMap<String, String>,
-    event_subs: &IndexMap<String, String>,
-    field_subs: &IndexMap<String, String>,
-) {
-    use orbital_core_base::schema::instantiate::{rewrite_entity_field_paths, rewrite_identifiers};
-    if !entity_subs.is_empty() || !event_subs.is_empty() || !field_subs.is_empty() {
-        let names_a_sub = |text: &str| {
-            entity_subs.contains_key(text)
-                || event_subs.contains_key(text)
-                || text.strip_prefix('@').is_some_and(|rest| {
-                    entity_subs.contains_key(&rest[..rest.find('.').unwrap_or(rest.len())])
-                })
-        };
-        let plan = |machine: &orbital_core_base::schema::StateMachine| {
-            // Field renames also reach persist data keys, which no string leaf shows.
-            if !field_subs.is_empty() {
-                return Some(());
-            }
-            let in_machine = machine.states.iter().filter_map(|s| s.holds.as_ref()).any(|e| e.any_string(names_a_sub))
-                || machine.transitions.iter().any(|t| {
-                    t.ensures.iter().flatten().chain(t.guard.iter()).chain(t.effects.iter().flatten()).any(|e| e.any_string(names_a_sub))
-                });
-            in_machine.then_some(())
-        };
-        td.state_machine.edit_if(plan, |machine, ()| {
-            for p in machine.propositions_mut() {
-                rewrite_identifiers(p, entity_subs, event_subs);
-                rewrite_entity_field_paths(p, field_subs);
-            }
-            for transition in machine.transitions.iter_mut() {
-                if let Some(guard) = transition.guard.as_mut() {
-                    rewrite_identifiers(guard, entity_subs, event_subs);
-                    rewrite_entity_field_paths(guard, field_subs);
-                }
-                if let Some(effects) = transition.effects.as_mut() {
-                    for effect in effects.iter_mut() {
-                        rewrite_identifiers(effect, entity_subs, event_subs);
-                        rewrite_entity_field_paths(effect, field_subs);
-                    }
-                }
-            }
-        });
-        if let Some(ticks) = td.ticks.as_mut() {
-            for tick in ticks.iter_mut() {
-                if let Some(guard) = tick.guard.as_mut() {
-                    rewrite_identifiers(guard, entity_subs, event_subs);
-                    rewrite_entity_field_paths(guard, field_subs);
-                }
-                for effect in tick.effects.iter_mut() {
-                    rewrite_identifiers(effect, entity_subs, event_subs);
-                    rewrite_entity_field_paths(effect, field_subs);
-                }
-            }
-        }
-        rewrite_persist_keys(td, field_subs);
-    }
-    if !field_subs.is_empty() {
-        if let Some(contract) = td.entity_contract.as_mut() {
-            for f in contract.requires.iter_mut().chain(contract.provides.iter_mut()) {
-                if let Some(to) = field_subs.get(f) {
-                    *f = to.clone();
-                }
-            }
         }
     }
 }
@@ -349,6 +301,7 @@ pub fn instantiate_in(
         cx.defer_config_subst,
         cx.declared_types,
     )?;
+    rename_entities_in_trait(&mut td, &live_renames(&binding.entities), cx.entity_ids);
     (cx.after_overrides)(&mut td);
     td.type_args = binding.type_args.as_ref().map(plain);
     finish(&mut td, binding)?;
@@ -581,14 +534,14 @@ pub fn compose(inner: &TraitBinding, outer: &TraitBinding) -> Option<TraitBindin
         }
         (None, Some(id), _) => Some(id.clone()),
         (None, None, Some(id)) => {
-            let renamed = inner
+            let renamed_to = inner
                 .linked_entity
                 .as_deref()
-                .is_some_and(|entity| outer.entities.as_ref().is_some_and(|outer| outer.contains_key(entity)));
-            if renamed {
-                return None;
+                .and_then(|entity| outer.entities.as_ref().and_then(|outer| outer.get(entity)));
+            match renamed_to {
+                Some(to) => Some(outer.entity_ids.as_ref().and_then(|ids| ids.get(to.as_str()))?.to_string()),
+                None => Some(id.clone()),
             }
-            Some(id.clone())
         }
         (None, None, None) => None,
     };
@@ -622,6 +575,7 @@ pub fn compose(inner: &TraitBinding, outer: &TraitBinding) -> Option<TraitBindin
         trait_subs: compose_renames(&inner.trait_subs, &outer.trait_subs),
         type_renames: compose_renames(&inner.type_renames, &outer.type_renames),
         source_entity_definition,
+        bake: outer.bake.or(inner.bake),
     })
 }
 
@@ -634,12 +588,17 @@ fn text(value: &str) -> Option<NonEmptyText> {
 }
 
 /// The binding that turns `body` into `linked` when the two differ only in name, id, entity, event keys and ids,
-/// config values and provenance; `None` when they differ in shape (event count, or a knob the use dropped).
-pub fn bind_by_diff(body: &TraitDefinition, linked: &TraitDefinition) -> Option<TraitBinding> {
+/// config values and provenance; refused when they differ in shape (event count, or a knob the use dropped).
+pub fn bind_by_diff(body: &TraitDefinition, linked: &TraitDefinition) -> Result<TraitBinding, ShareRefusal> {
+    bind_by_diff_unrecorded(body, linked).inspect_err(|reason| record_refusal("bind_by_diff", *reason))
+}
+
+fn bind_by_diff_unrecorded(body: &TraitDefinition, linked: &TraitDefinition) -> Result<TraitBinding, ShareRefusal> {
+    let unstamped = ShareRefusal::EventKeyUnstamped;
     let body_events = body.state_machine.events.as_deref().unwrap_or_default();
     let linked_events = linked.state_machine.events.as_deref().unwrap_or_default();
     if body_events.len() != linked_events.len() {
-        return None;
+        return Err(ShareRefusal::EventCountMismatch);
     }
     let mut binding = TraitBinding::default();
     if linked.name != body.name {
@@ -659,13 +618,16 @@ pub fn bind_by_diff(body: &TraitDefinition, linked: &TraitDefinition) -> Option<
     let mut id_renames = IndexMap::default();
     for (from, to) in body_events.iter().zip(linked_events) {
         if from.name != to.name {
-            names.insert(text(to.key.as_str())?, to.name.clone());
+            names.insert(text(to.key.as_str()).ok_or(unstamped)?, to.name.clone());
         }
         if from.key != to.key {
-            events.insert(text(from.key.as_str())?, text(to.key.as_str())?);
+            events.insert(text(from.key.as_str()).ok_or(unstamped)?, text(to.key.as_str()).ok_or(unstamped)?);
         }
         if from.id != to.id {
-            id_renames.insert(text(from.id.as_deref()?)?, text(to.id.as_deref()?)?);
+            id_renames.insert(
+                text(from.id.as_deref().ok_or(unstamped)?).ok_or(unstamped)?,
+                text(to.id.as_deref().ok_or(unstamped)?).ok_or(unstamped)?,
+            );
         }
     }
     if !events.is_empty() {
@@ -680,7 +642,7 @@ pub fn bind_by_diff(body: &TraitDefinition, linked: &TraitDefinition) -> Option<
     let body_config = body.config.as_ref();
     let linked_config = linked.config.as_ref();
     if body_config.is_some_and(|config| config.keys().any(|key| !linked_config.is_some_and(|l| l.contains_key(key)))) {
-        return None;
+        return Err(ShareRefusal::DroppedKnob);
     }
     let mut config = IndexMap::default();
     for (key, field) in linked_config.into_iter().flatten() {
@@ -692,16 +654,61 @@ pub fn bind_by_diff(body: &TraitDefinition, linked: &TraitDefinition) -> Option<
         binding.config = Some(config);
     }
     if differs(&body.type_args, &linked.type_args) {
-        let args = linked.type_args.as_ref()?;
-        binding.type_args = Some(args.iter().map(|(k, v)| Some((text(k)?, text(v)?))).collect::<Option<_>>()?);
+        let args = linked.type_args.as_ref().ok_or(ShareRefusal::TypeArgsDiff)?;
+        binding.type_args = Some(
+            args.iter()
+                .map(|(k, v)| Some((text(k)?, text(v)?)))
+                .collect::<Option<_>>()
+                .ok_or(ShareRefusal::TypeArgsDiff)?,
+        );
     }
     if differs(&body.source_entity_definition, &linked.source_entity_definition) {
-        binding.source_entity_definition = Some(Arc::clone(linked.source_entity_definition.as_ref()?));
+        binding.source_entity_definition =
+            Some(Arc::clone(linked.source_entity_definition.as_ref().ok_or(ShareRefusal::SourceEntityDiff)?));
     }
     if differs(&body.source_behavior, &linked.source_behavior) {
         binding.source_behavior = linked.source_behavior.clone();
     }
-    Some(binding)
+    Ok(binding)
+}
+
+/// Why a use stays a copy instead of binding to a shared body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ShareRefusal {
+    EntityRebindConsumerKnown,
+    StaleEntityKey,
+    EntityTypedKnob,
+    LiveEntityRefIds,
+    EntityRosterName,
+    TypeWhenPayload,
+    TypeArgs,
+    SourceEntityUnbound,
+    BodyTouched,
+    LocalTypes,
+    ConfigForward,
+    ConfigForwardTopLevel,
+    OrbitalConfigOverride,
+    OrbitalTraitOverride,
+    ListenedTrait,
+    ComposeRefused,
+    EventCountMismatch,
+    EventKeyUnstamped,
+    DroppedKnob,
+    TypeArgsDiff,
+    SourceEntityDiff,
+    DiffMismatch,
+}
+
+static REFUSALS: std::sync::Mutex<BTreeMap<(&'static str, ShareRefusal), usize>> = std::sync::Mutex::new(BTreeMap::new());
+
+pub fn record_refusal(phase: &'static str, reason: ShareRefusal) {
+    let mut counts = REFUSALS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *counts.entry((phase, reason)).or_default() += 1;
+}
+
+pub fn take_refusals() -> Vec<((&'static str, ShareRefusal), usize)> {
+    let mut counts = REFUSALS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    std::mem::take(&mut *counts).into_iter().collect()
 }
 
 /// What `share_uses` did to a program's trait uses.
@@ -743,10 +750,14 @@ pub fn share_uses(schema: &mut OrbitalSchema) -> Result<ShareCount, InstantiateE
             }
             let body = Arc::clone(bodies.entry(key).or_insert_with(|| Arc::clone(td)));
             let bound = match bind_by_diff(&body, td) {
-                Some(binding) if serde_json::to_value(&*instantiate(&body, &binding)?).ok() == serde_json::to_value(&**td).ok() => {
+                Ok(binding) if serde_json::to_value(&*instantiate(&body, &binding)?).ok() == serde_json::to_value(&**td).ok() => {
                     Some(binding)
                 }
-                _ => None,
+                Ok(_) => {
+                    record_refusal("share_uses", ShareRefusal::DiffMismatch);
+                    None
+                }
+                Err(_) => None,
             };
             match bound {
                 Some(binding) => {
@@ -1327,5 +1338,66 @@ mod link_tests {
         assert_eq!(runs, 1);
         assert!(Arc::ptr_eq(&body_of(&schema, 0), &body_of(&schema, 1)));
         assert_eq!(body_of(&schema, 0).description.as_deref(), Some("edited"));
+    }
+
+    #[test]
+    fn an_events_rename_of_an_emit_knob_binds_and_links_to_the_override_copy() {
+        let mut value = body_json();
+        value["config"] = serde_json::json!({ "action": { "type": "event", "default": "ACTION" } });
+        value["stateMachine"]["events"] = serde_json::json!([
+            { "key": "CLICK", "name": "CLICK", "id": "ev_click" },
+            { "key": "ACTION", "name": "ACTION", "id": "ev_action" }
+        ]);
+        value["stateMachine"]["transitions"] = serde_json::json!([{
+            "from": "idle", "to": "idle", "event": "CLICK", "eventId": "ev_click",
+            "effects": [["emit", "@config.action"]]
+        }]);
+        value["emits"] = serde_json::json!([{ "event": "@config.action" }]);
+        let entity_ids: IndexMap<String, String> = IndexMap::default();
+        for (to, call_site) in [("SAVE", None), ("DELETE", None), ("DELETE", Some("ACTION"))] {
+            let mut wire = serde_json::json!({ "events": { "ACTION": to } });
+            if let Some(knob) = call_site {
+                wire["config"] = serde_json::json!({ "action": { "type": "event", "default": knob } });
+            }
+            let (body, binding) = bound_with(value.clone(), wire);
+            let bound_binding = overrides::bind_deferred_use(&body, binding.clone(), &entity_ids).expect("binds");
+            let linked = instantiate(&body, &bound_binding).expect("instantiates");
+            let mut copy = (*body).clone();
+            let events: IndexMap<String, String> = [("ACTION".to_string(), to.to_string())].into_iter().collect();
+            overrides::apply_overrides_to_trait(&mut copy, None, &entity_ids, binding.config.as_ref(), None, Some(&events), None, true, None)
+                .expect("overrides");
+            assert_eq!(serde_json::to_value(&*linked).unwrap(), serde_json::to_value(&copy).unwrap());
+            let knob = linked.config.as_ref().and_then(|c| c.get("action")).and_then(|f| f.default.clone());
+            assert_eq!(knob, Some(orbital_core_base::schema::SExpression::string(to.to_string())));
+        }
+    }
+
+    #[test]
+    fn a_baking_binding_links_to_what_the_overrides_routine_bakes() {
+        let mut value = body_json();
+        value["config"] = serde_json::json!({
+            "x": { "type": "string", "default": "Open" },
+            "slot": { "type": "trait", "default": "@trait.Panel" }
+        });
+        value["stateMachine"]["transitions"] = serde_json::json!([{
+            "from": "idle", "to": "idle", "event": "OPEN", "eventId": "ev_open",
+            "guard": ["if", "@config.slot", true, false],
+            "effects": [["set", "@entity.title", "@config.x"]]
+        }]);
+        let body: Arc<TraitDefinition> = Arc::new(from_json_value(&value).expect("body"));
+        let wire = serde_json::json!({ "config": { "x": { "type": "string", "default": "Close" } }, "bake": true });
+        let bound = match from_json_value::<TraitReference>(&serde_json::json!({ "body": value, "binding": wire })).expect("bound") {
+            TraitReference::Bound { binding, .. } => (*binding).clone(),
+            _ => panic!("bound"),
+        };
+        assert_eq!(bound.bake, Some(true));
+        let baked = instantiate(&body, &bound).expect("instantiates");
+        let mut copy = (*body).clone();
+        overrides::apply_overrides_to_trait(&mut copy, None, &IndexMap::default(), bound.config.as_ref(), None, None, None, false, None)
+            .expect("overrides");
+        let baked_json = serde_json::to_value(&*baked).expect("serializes");
+        assert_eq!(baked_json, serde_json::to_value(&copy).expect("serializes"));
+        let text = baked_json.to_string();
+        assert!(text.contains("Close") && !text.contains("@config.x"), "{text}");
     }
 }
