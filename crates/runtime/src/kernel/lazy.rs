@@ -433,7 +433,7 @@ impl RuntimeKernel {
 
     /// Whether `listener` hears an event whose payload is `payload`, without loading its part: false only when its trait
     /// is in a still-pending lazy orbital and a guard that reads just the payload refuses.
-    pub(super) fn pending_listener_guard_admits(&self, listener: &crate::listener::ListenerInfo, payload: &Value, meter: &Arc<orbital_core_eval::evaluator::steps::StepMeter>) -> bool {
+    pub(super) fn pending_listener_guard_admits(&self, listener: &crate::listener::ListenerInfo, payload: &Value, meter: &Arc<orbital_core_eval::evaluator::steps::StepMeter>, islands: Option<&orbital_core_eval::evaluator::islands::RunIslands>) -> bool {
         let Some(guard) = listener.guard.as_deref() else {
             return true;
         };
@@ -443,6 +443,9 @@ impl RuntimeKernel {
         }
         let mut ctx = BindingContext::new();
         ctx.set_step_meter(Arc::clone(meter));
+        if let Some(islands) = islands {
+            ctx.set_islands(islands.clone());
+        }
         ctx.set_payload(payload.clone());
         matches!(Evaluator::new().evaluate_guard(guard, &ctx), Ok(true))
     }

@@ -125,8 +125,10 @@ impl crate::kernel::Turn<'_> {
         let locale = self.session_locale().map(|code| Value::string(&*code));
         let registered = self.program();
         let steps = self.steps();
+        let islands = self.islands();
         let stale = self.renders.stale(
             Some(&steps),
+            islands.as_ref(),
             &session_key,
             mine,
             |trait_name| {

@@ -22,6 +22,23 @@ impl RuntimeKernel {
         }
     }
 
+    /// `f` over the key of the frame a trait reads when its entity is `shared`: the `[shared]` key is built on the stack.
+    pub(super) fn with_frame_key<R>(trait_name: &str, entity_type: &str, shared: bool, f: impl FnOnce(&str) -> R) -> R {
+        if !shared {
+            return f(trait_name);
+        }
+        let mut buf = [0u8; 128];
+        let len = SHARED_FRAME_PREFIX.len() + entity_type.len();
+        if len <= buf.len() {
+            buf[..SHARED_FRAME_PREFIX.len()].copy_from_slice(SHARED_FRAME_PREFIX.as_bytes());
+            buf[SHARED_FRAME_PREFIX.len()..len].copy_from_slice(entity_type.as_bytes());
+            if let Ok(key) = std::str::from_utf8(&buf[..len]) {
+                return f(key);
+            }
+        }
+        f(&format!("{SHARED_FRAME_PREFIX}{entity_type}"))
+    }
+
     /// Whether `trait_name` reads its entity's one `[shared]` frame.
     pub fn reads_shared_frame(&self, trait_name: &str) -> bool {
         let registered = self.program();

@@ -12,8 +12,6 @@ use orbital_core_eval::state_machine::types::TraitState;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-static NEXT_SNAPSHOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
 /// What one process's record held: its trait instances and, for the program and a viewer, its frames.
 pub(super) struct RecordCopy {
     key: ProcessKey,
@@ -45,11 +43,12 @@ impl Sealed {
 #[derive(Default)]
 pub(crate) struct Snapshots {
     sealed: Mutex<HashMap<String, Arc<Sealed>>>,
+    minted: std::sync::atomic::AtomicU64,
 }
 
 impl Snapshots {
     pub(crate) fn keep(&self, sealed: Sealed) -> String {
-        let id = format!("snapshot-{}", NEXT_SNAPSHOT.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+        let id = format!("snapshot-{}", self.minted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1);
         self.sealed.lock().insert(id.clone(), Arc::new(sealed));
         id
     }
@@ -114,5 +113,31 @@ impl RuntimeKernel {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity_source::InMemoryEntityCache;
+
+    fn sealed() -> Sealed {
+        Sealed { rows: InMemoryEntityCache::new().copy_rows(), records: Vec::new() }
+    }
+
+    #[test]
+    fn two_kernels_each_mint_their_first_snapshot_id() {
+        let (one, two) = (Snapshots::default(), Snapshots::default());
+        assert_eq!(one.keep(sealed()), "snapshot-1");
+        assert_eq!(two.keep(sealed()), "snapshot-1");
+    }
+
+    #[test]
+    fn control_one_kernel_mints_increasing_ids() {
+        let one = Snapshots::default();
+        let first = one.keep(sealed());
+        let second = one.keep(sealed());
+        assert_eq!(first, "snapshot-1");
+        assert_eq!(second, "snapshot-2");
     }
 }

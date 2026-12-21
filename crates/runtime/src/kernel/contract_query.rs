@@ -378,13 +378,13 @@ impl RuntimeKernel {
                 entity,
                 rows,
                 viewer,
-            } => self.read_rows_as(&entity, &rows, &viewer, None),
+            } => self.read_rows_as(&entity, &rows, &viewer, None, None),
         }
     }
 
     /// `rows` of `entity` narrowed by its declared `@read` (the one read gate), `@user` bound to `viewer` (`null`: no
     /// viewer): the rows a viewer reads, as JSON.
-    pub(crate) fn read_rows_as(&self, entity: &str, rows: &[Value], viewer: &serde_json::Value, meter: Option<&Arc<orbital_core_eval::evaluator::steps::StepMeter>>) -> Result<serde_json::Value, String> {
+    pub(crate) fn read_rows_as(&self, entity: &str, rows: &[Value], viewer: &serde_json::Value, meter: Option<&Arc<orbital_core_eval::evaluator::steps::StepMeter>>, islands: Option<&orbital_core_eval::evaluator::islands::RunIslands>) -> Result<serde_json::Value, String> {
         let bindings = if viewer.is_null() {
             serde_json::json!({ "state": "idle" })
         } else {
@@ -396,6 +396,9 @@ impl RuntimeKernel {
         let mut ctx = crate::embed::eval_wire::context_of(&bindings.to_string())?;
         if let Some(meter) = meter {
             ctx.set_step_meter(Arc::clone(meter));
+        }
+        if let Some(islands) = islands {
+            ctx.set_islands(islands.clone());
         }
         let ctx = self.held_ctx(&policy.iter().map(crate::entity_access::Policy::value).collect::<Vec<_>>(), &ctx);
         let scoped = crate::embed::eval_wire::scope_rows(rows.to_vec(), policy, None, Default::default(), &ctx, entity)?;

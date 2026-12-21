@@ -82,6 +82,9 @@ impl RuntimeKernel {
         if let Some(meter) = step.step_meter() {
             viewer_ctx.set_step_meter(Arc::clone(meter));
         }
+        if let Some(islands) = step.islands() {
+            viewer_ctx.set_islands(islands.clone());
+        }
         let signed_out = match field("identity") {
             Some(Value::Null) | None => true,
             Some(identity @ Value::Object(_)) => {

@@ -70,7 +70,23 @@ pub(super) struct StepKernel {
     /// (G-ORBITAL-SHELL-RUST-090).
     asking: Option<crate::resumable::IoPort>,
     /// The mailbox message the step runs in.
-    mailbox: Option<Arc<super::owners::MailboxTurn>>,
+    mailbox: Option<StepMailbox>,
+}
+
+/// The message a step runs in: the record itself for a read that ends with its message, or the pool and process it names
+/// for a read the step's port keeps, which must not hold the record past the message.
+enum StepMailbox {
+    Message(Arc<super::owners::MailboxTurn>),
+    Named { pool: u64, process: super::process::ProcessId },
+}
+
+impl StepMailbox {
+    fn process_in(&self, pool: u64) -> Option<super::process::ProcessId> {
+        match self {
+            StepMailbox::Message(mailbox) => (mailbox.pool == pool).then(|| mailbox.process.clone()),
+            StepMailbox::Named { pool: own, process } => (*own == pool).then(|| process.clone()),
+        }
+    }
 }
 
 impl std::fmt::Debug for StepKernel {
@@ -154,7 +170,7 @@ impl StepKernel {
         let kernel = self.proc_kernel_of(op, None)?;
         let (trait_name, row) = self.position(|position| (position.trait_name.clone(), position.entity_id.clone()));
         let row = if row.is_empty() { crate::process_result::RUNTIME_SINGLETON } else { row.as_str() };
-        let id = self.mailbox.as_ref().filter(|mailbox| mailbox.pool == kernel.owners.id()).map(|mailbox| mailbox.process.clone()).unwrap_or_else(|| kernel.owner_of_site(&trait_name, row));
+        let id = self.mailbox.as_ref().and_then(|mailbox| mailbox.process_in(kernel.owners.id())).unwrap_or_else(|| kernel.owner_of_site(&trait_name, row));
         Ok((kernel, id))
     }
 
@@ -1907,7 +1923,7 @@ fn moved(queue: VecDeque<CascadeItem>, event: &str, front: bool) -> VecDeque<Cas
 impl crate::kernel::Turn<'_> {
     /// What this turn's pure `kernel/*` reads see: the shared kernel state over its own run's scratch.
     pub(super) fn step_kernel(&self) -> StepKernel {
-        StepKernel { state: Arc::clone(&self.introspect), scratch: self.scratch(), asking: None, mailbox: self.mailbox().cloned() }
+        StepKernel { state: Arc::clone(&self.introspect), scratch: self.scratch(), asking: None, mailbox: self.mailbox().cloned().map(StepMailbox::Message) }
     }
 
     /// [`Self::step_kernel`] as a step's `kernel/*` operators read it: it asks through the step's own port.
@@ -1916,7 +1932,12 @@ impl crate::kernel::Turn<'_> {
     }
 
     pub(super) fn kernel_introspect(&self) -> Arc<dyn KernelIntrospect> {
-        Arc::new(self.step_kernel_asking())
+        let mut step = self.step_kernel_asking();
+        step.mailbox = step.mailbox.take().map(|held| match held {
+            StepMailbox::Message(mailbox) => StepMailbox::Named { pool: mailbox.pool, process: mailbox.process.clone() },
+            named => named,
+        });
+        Arc::new(step)
     }
 }
 

@@ -87,8 +87,8 @@ pub(super) struct SessionLives {
     left_waiting: Mutex<HashMap<(String, String), String>>,
     /// The program's kernel once a host serves its owners: a session's scheduler is found through it.
     program: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>>,
-    /// Sessions whose end was asked for and has not run yet: its message waits for the session's scheduler's turn.
-    ending: Mutex<HashSet<String>>,
+    /// Sessions whose end was asked for and has not finished, each `true` once its end steps run: its message waits for the session's scheduler's turn.
+    ending: Mutex<HashMap<String, bool>>,
     /// Who each keyed ask of a parked dispatch was made as, from its park to its resume (EXEC-FIELD-3).
     pub(super) ask_identities: super::identity_session::AskIdentities,
     /// The deferred asks a dropped parked dispatch ended, whose late answers are refused.
@@ -136,7 +136,7 @@ impl SessionLives {
         ended: Arc<RwLock<HashMap<String, EndedSession>>>,
         program: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>>,
     ) -> Self {
-        Self { lives: Mutex::new(HashMap::new()), busy_expired: std::sync::atomic::AtomicBool::new(false), unconnected_expiry_ms: RwLock::new(None), pending: RwLock::new(None), guests, mounts, views, tables, rows: std::sync::OnceLock::new(), ended, ended_at: Mutex::new(HashMap::new()), ended_expiry_ms: RwLock::new(Some(DEFAULT_ENDED_SESSION_EXPIRY_MS)), request_locales: Mutex::new(HashMap::new()), left_waiting: Mutex::new(HashMap::new()), program, ending: Mutex::new(HashSet::new()), ask_identities: Arc::default(), ask_calls: Arc::default() }
+        Self { lives: Mutex::new(HashMap::new()), busy_expired: std::sync::atomic::AtomicBool::new(false), unconnected_expiry_ms: RwLock::new(None), pending: RwLock::new(None), guests, mounts, views, tables, rows: std::sync::OnceLock::new(), ended, ended_at: Mutex::new(HashMap::new()), ended_expiry_ms: RwLock::new(Some(DEFAULT_ENDED_SESSION_EXPIRY_MS)), request_locales: Mutex::new(HashMap::new()), left_waiting: Mutex::new(HashMap::new()), program, ending: Mutex::new(HashMap::new()), ask_identities: Arc::default(), ask_calls: Arc::default() }
     }
 
     /// Link guest `handle` to the process `owner` that opened it.
@@ -171,7 +171,7 @@ impl SessionLives {
 
     /// Whether `session`'s end was asked for and has not finished running.
     pub(super) fn end_asked(&self, session: &str) -> bool {
-        self.ending.lock().contains(session)
+        self.ending.lock().contains_key(session)
     }
 
     /// The sessions whose end was asked for and has not run yet.
@@ -198,7 +198,7 @@ impl SessionLives {
     /// Ask for `session`'s end (EXEC-DIST-9): once a host serves owners it is a message to the session's scheduler, run
     /// in that owner's turn, and the caller returns at once (`true`); else it ends here (`false`).
     fn request_end(&self, session: &str) -> bool {
-        self.ending.lock().insert(session.to_string());
+        self.ending.lock().entry(session.to_string()).or_insert(false);
         let program = self.program.read().as_ref().and_then(std::sync::Weak::upgrade);
         if program.is_some_and(|program| program.send_end_session(session)) {
             return true;
@@ -207,19 +207,24 @@ impl SessionLives {
         false
     }
 
-    /// End `session` if its end is still asked for, under the lives lock so a request is admitted before or after it. Its
+    /// End `session` if its end is still asked for and no caller runs it: claimed under the lives lock, so a request is
+    /// admitted before or after it, then run with no lock held while the asked-for mark keeps refusing requests. Its
     /// lifetime goes with it unless an open stream or a request of it must still find it; the last of those drops it.
     fn end_asked_for(&self, session: &str) -> bool {
-        let mut lives = self.lives.lock();
-        let asked = self.ending.lock().contains(session);
-        if asked {
-            self.free(session);
-            self.ending.lock().remove(session);
-            if lives.get(session).is_some_and(Life::unheld) {
-                lives.remove(session);
+        {
+            let _lives = self.lives.lock();
+            match self.ending.lock().get_mut(session) {
+                Some(running) if !*running => *running = true,
+                _ => return false,
             }
         }
-        asked
+        self.free(session);
+        let mut lives = self.lives.lock();
+        self.ending.lock().remove(session);
+        if lives.get(session).is_some_and(Life::unheld) {
+            lives.remove(session);
+        }
+        true
     }
 
     /// Free `session` and mark it ended: a request but a mount to it is refused until a mount revives it. A session
@@ -432,7 +437,7 @@ impl SessionLives {
             let mut ending = self.ending.lock();
             for session in &chosen {
                 lives.remove(session);
-                ending.insert(session.clone());
+                ending.entry(session.clone()).or_insert(false);
             }
             chosen
         };
@@ -786,6 +791,54 @@ mod tests {
         drop(on);
         until("the queued end ran in its scheduler's turn", || !kernel.owner_work_in_flight() && kernel.queued_session_ends("ana").is_empty());
         assert!(kernel.program_turn().admit_request(Some("ana"), true, true).is_ok(), "the mount after the end was refused");
+    }
+
+    /// A host whose end callback reads the session lives and asks to enter the ending session.
+    struct ReentersOnFree {
+        kernel: orbital_core_base::sync::Mutex<Option<std::sync::Weak<RuntimeKernel>>>,
+        seen: orbital_core_base::sync::Mutex<Option<(usize, bool)>>,
+    }
+
+    impl super::SessionPending for ReentersOnFree {
+        fn pending(&self, _: &str) -> bool {
+            false
+        }
+
+        fn session_freed(&self, session: &str) {
+            let kernel = self.kernel.lock().as_ref().and_then(std::sync::Weak::upgrade);
+            if let Some(kernel) = kernel {
+                let lives = kernel.session_lives.life_count();
+                let refused = kernel.program_turn().admit_request(Some(session), false, false).is_err();
+                *self.seen.lock() = Some((lives, refused));
+            }
+        }
+    }
+
+    fn end_with_reentering_host() -> (usize, bool) {
+        let kernel = program();
+        let host = Arc::new(ReentersOnFree { kernel: orbital_core_base::sync::Mutex::new(Some(Arc::downgrade(&kernel))), seen: orbital_core_base::sync::Mutex::new(None) });
+        kernel.set_session_pending(host.clone());
+        ask_in(&kernel, "ana");
+        let (done, finished) = std::sync::mpsc::channel();
+        let ending = Arc::clone(&kernel);
+        std::thread::spawn(move || {
+            ending.request_session_end("ana");
+            let _ = done.send(());
+        });
+        finished.recv_timeout(std::time::Duration::from_secs(5)).expect("the session's end deadlocked on a host callback re-entering the kernel");
+        let seen = host.seen.lock().take();
+        seen.expect("the host's end callback never ran")
+    }
+
+    #[test]
+    fn a_host_callback_during_free_can_reenter_the_kernel() {
+        let (_, _) = end_with_reentering_host();
+    }
+
+    #[test]
+    fn control_a_request_during_end_is_refused() {
+        let (_, refused) = end_with_reentering_host();
+        assert!(refused, "a request entered the session while its end ran");
     }
 
     /// Control: with no owners served, the stream's end frees its quiet session at once.

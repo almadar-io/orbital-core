@@ -33,7 +33,7 @@ impl crate::kernel::Turn<'_> {
             Some(rows) => crate::effects::executor::PersistenceHandler::list(&*rows, &read.entity),
             None => crate::effects::executor::PersistenceHandler::list(&*self.rows, &read.entity),
         }?;
-        let scoped = self.read_rows_as(&read.entity, &listed, &read.viewer, Some(&self.steps()))?;
+        let scoped = self.read_rows_as(&read.entity, &listed, &read.viewer, Some(&self.steps()), self.islands().as_ref())?;
         let rows: Vec<Value> = orbital_core_base::json_value::from_json_value(&scoped).map_err(|e| format!("parse scoped rows: {e}"))?;
         Ok(RowPage { total: rows.len(), rows })
     }

@@ -155,7 +155,7 @@ fn lab_pixels_allocation_pin() {
     assert!(allocs <= LAB_PIN, "lab_pixels allocated {allocs} times");
 }
 
-/// Never answers: an island present on the thread that matches nothing in the loop.
+/// Never answers: an island on the run that matches nothing in the loop.
 struct Absent;
 
 impl orbital_core_eval::evaluator::islands::IslandRunner for Absent {
@@ -167,7 +167,7 @@ impl orbital_core_eval::evaluator::islands::IslandRunner for Absent {
 #[test]
 fn an_island_matching_nothing_adds_no_allocation_to_a_warm_loop() {
     use orbital_core_base::ir::step::island::{IslandSpec, Machine};
-    let (expr, ctx) = lab_pixels(100);
+    let (expr, mut ctx) = lab_pixels(100);
     let walked = metered(&expr, &ctx);
     let unrelated: orbital_core_base::schema::SExpression = from_json_value(&serde_json::json!(["math/hypot", 3, 4])).unwrap();
     let spec = IslandSpec {
@@ -180,9 +180,8 @@ fn an_island_matching_nothing_adds_no_allocation_to_a_warm_loop() {
         wasm: Vec::new(),
         calls: Vec::new(),
     };
-    orbital_core_eval::evaluator::islands::install(&[spec], Box::new(Absent)).unwrap();
+    ctx.set_islands(orbital_core_eval::evaluator::islands::RunIslands::own(&[spec], Box::new(Absent)).unwrap());
     let consulted = metered(&expr, &ctx);
-    orbital_core_eval::evaluator::islands::uninstall();
     assert_eq!(consulted, walked, "a consult that finds no island allocated");
 }
 

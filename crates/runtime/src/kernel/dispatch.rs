@@ -326,12 +326,25 @@ impl crate::kernel::Turn<'_> {
         ctx.set_kernel_introspect(self.kernel_introspect());
         ctx.set_program_memo(Arc::clone(&self.program_memo));
         ctx.set_step_meter(self.steps());
+        self.hold_islands(&mut ctx);
         ctx
     }
 
     /// Make `ctx` evaluate under this run's step budget, for a context built outside [`Self::step_context`].
     pub(crate) fn meter(&self, ctx: &mut BindingContext) {
         ctx.set_step_meter(self.steps());
+        self.hold_islands(ctx);
+    }
+
+    /// This run's islands, when it has any.
+    pub(crate) fn islands(&self) -> Option<orbital_core_eval::evaluator::islands::RunIslands> {
+        self.scratch().islands(&self.kernel().island_pool, &self.kernel().own_islands).cloned()
+    }
+
+    fn hold_islands(&self, ctx: &mut BindingContext) {
+        if let Some(islands) = self.islands() {
+            ctx.set_islands(islands);
+        }
     }
 
     /// This run's step meter.

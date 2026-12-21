@@ -1393,6 +1393,7 @@ impl Renders {
     pub(super) fn stale(
         &self,
         meter: Option<&Arc<orbital_core_eval::evaluator::steps::StepMeter>>,
+        islands: Option<&orbital_core_eval::evaluator::islands::RunIslands>,
         process: &SessionKey,
         mine: impl Fn(&str) -> Option<String>,
         reads_live: impl Fn(&str) -> bool,
@@ -1405,7 +1406,7 @@ impl Renders {
         let Some(mut lent) = self.records.write_existing(KeyRef::of(process), |record| record.renders.lend()) else {
             return Vec::new();
         };
-        let out = lent.stale(meter, &self.shared, mine, reads_live, entity_now, user_now, locale_now, rebind_user, rebind_locale);
+        let out = lent.stale(meter, islands, &self.shared, mine, reads_live, entity_now, user_now, locale_now, rebind_user, rebind_locale);
         self.records.write(process, |record| record.renders.take_back(lent));
         out
     }

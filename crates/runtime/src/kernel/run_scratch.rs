@@ -76,6 +76,52 @@ impl MeterPool {
     }
 }
 
+/// The island runners of a kernel's finished runs of the published set, for the next run to take: a run never builds one
+/// once the kernel has run. Spares of an older publication are dropped on the next take.
+#[derive(Default)]
+pub(crate) struct IslandPool(orbital_core_base::sync::Mutex<PooledIslands>);
+
+#[derive(Default)]
+struct PooledIslands {
+    generation: u64,
+    spare: Vec<orbital_core_eval::evaluator::islands::RunIslands>,
+}
+
+impl IslandPool {
+    fn take(&self, own: &orbital_core_base::sync::Mutex<Option<orbital_core_eval::evaluator::islands::RunIslands>>) -> HeldIslands {
+        use orbital_core_eval::evaluator::islands::RunIslands;
+        if let Some(own) = own.lock().clone() {
+            return HeldIslands { islands: Some(own), published: 0 };
+        }
+        let generation = RunIslands::published_generation();
+        if generation == 0 {
+            return HeldIslands { islands: None, published: 0 };
+        }
+        let spare = {
+            let mut pooled = self.0.lock();
+            if pooled.generation != generation {
+                pooled.spare.clear();
+                pooled.generation = generation;
+            }
+            pooled.spare.pop()
+        };
+        HeldIslands { islands: spare.or_else(RunIslands::published), published: generation }
+    }
+
+    fn give(&self, islands: orbital_core_eval::evaluator::islands::RunIslands, generation: u64) {
+        let mut pooled = self.0.lock();
+        if pooled.generation == generation {
+            pooled.spare.push(islands);
+        }
+    }
+}
+
+/// A run's islands: the kernel's own install, or a runner of the publication `published` (0 when it is not one).
+pub(crate) struct HeldIslands {
+    islands: Option<orbital_core_eval::evaluator::islands::RunIslands>,
+    published: u64,
+}
+
 /// A run's step meter and the pool it goes back to when the run ends.
 pub(crate) struct HeldMeter {
     meter: Arc<orbital_core_eval::evaluator::steps::StepMeter>,
@@ -140,12 +186,19 @@ pub(crate) struct RunScratch {
     /// The step budget of the units the run enters (EXEC-EVAL-13), taken from the kernel's pool on first use; the contexts
     /// the run builds carry it.
     steps: std::sync::OnceLock<HeldMeter>,
+    /// The islands of the units the run enters, taken beside its meter; the contexts the run builds carry them.
+    islands: std::sync::OnceLock<(HeldIslands, Arc<IslandPool>)>,
 }
 
 impl Drop for RunScratch {
     fn drop(&mut self) {
         if let Some(HeldMeter { meter, pool }) = self.steps.take() {
             pool.give(meter);
+        }
+        if let Some((HeldIslands { islands: Some(islands), published }, pool)) = self.islands.take() {
+            if published != 0 {
+                pool.give(islands, published);
+            }
         }
     }
 }
@@ -154,6 +207,16 @@ impl RunScratch {
     /// The run's step meter, taken from `pool` the first time the run asks.
     pub(crate) fn steps(&self, pool: &Arc<MeterPool>) -> &Arc<orbital_core_eval::evaluator::steps::StepMeter> {
         &self.steps.get_or_init(|| HeldMeter { meter: pool.take(), pool: Arc::clone(pool) }).meter
+    }
+
+    /// The run's islands, taken from `own` (the kernel's own install) or `pool` the first time the run asks; `None` when the
+    /// kernel has none and nothing is published.
+    pub(crate) fn islands(
+        &self,
+        pool: &Arc<IslandPool>,
+        own: &orbital_core_base::sync::Mutex<Option<orbital_core_eval::evaluator::islands::RunIslands>>,
+    ) -> Option<&orbital_core_eval::evaluator::islands::RunIslands> {
+        self.islands.get_or_init(|| (pool.take(own), Arc::clone(pool))).0.islands.as_ref()
     }
 
     /// The number this run's scratch was born with.
@@ -193,6 +256,28 @@ mod tests {
         };
         let third = kernel.turn(Arc::new(viewer_scope::RunContext::default()));
         assert_ne!(Arc::as_ptr(&third.steps()), Arc::as_ptr(&held), "control: a meter a context still holds is not handed on");
+    }
+
+    #[test]
+    fn the_island_pool_hands_back_the_own_install_and_none_when_nothing_is_published() {
+        let kernel = kernel();
+        let turn = kernel.turn(Arc::new(viewer_scope::RunContext::default()));
+        assert!(turn.islands().is_none(), "nothing installed or published: no islands");
+        drop(turn);
+        kernel.install_islands(&[], Box::new(NoRunner)).expect("installs");
+        let turn = kernel.turn(Arc::new(viewer_scope::RunContext::default()));
+        assert!(turn.islands().is_some(), "the kernel's own install reaches its runs");
+        kernel.uninstall_islands();
+        let later = kernel.turn(Arc::new(viewer_scope::RunContext::default()));
+        assert!(later.islands().is_none(), "control: a run born after the uninstall carries none");
+    }
+
+    struct NoRunner;
+
+    impl orbital_core_eval::evaluator::islands::IslandRunner for NoRunner {
+        fn run(&self, _key: &str, _input: &[u8], _steps_left: u64, _meter: Option<&Arc<orbital_core_eval::evaluator::steps::StepMeter>>) -> Option<(Vec<u8>, u64)> {
+            None
+        }
     }
 
     #[test]

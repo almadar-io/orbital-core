@@ -511,7 +511,7 @@ impl crate::kernel::Turn<'_> {
     /// the run that reads it.
     fn stamped_user(&self, user: Value, roster: bool) -> Value {
         if same_object(&user, &self.sessions.anonymous) {
-            return anonymous_stamped(roster);
+            return self.sessions.anonymous_stamped[usize::from(roster)].clone();
         }
         match self.run_identity() {
             Some(run) => run.stamped(user, roster),
@@ -795,10 +795,9 @@ fn with_roster(user: Value, roster: bool) -> Value {
     }
 }
 
-/// [`anonymous_user`] stamped with `roster`, built once per process.
-fn anonymous_stamped(roster: bool) -> Value {
-    static STAMPED: std::sync::OnceLock<[Value; 2]> = std::sync::OnceLock::new();
-    STAMPED.get_or_init(|| [with_roster(anonymous_user(), false), with_roster(anonymous_user(), true)])[usize::from(roster)].clone()
+/// [`anonymous_user`] stamped with `roster` false and true.
+pub(super) fn anonymous_stamped() -> [Value; 2] {
+    [with_roster(anonymous_user(), false), with_roster(anonymous_user(), true)]
 }
 
 /// Whether `a` and `b` are the same object allocation.

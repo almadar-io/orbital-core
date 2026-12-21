@@ -245,6 +245,10 @@ pub struct BindingContext {
     program_memo: std::sync::OnceLock<Arc<super::literal_list::ProgramMemo>>,
     /// The step budget of the run this evaluation belongs to; `None` is unbounded, as outside a unit.
     step_meter: Option<Arc<super::steps::StepMeter>>,
+    /// The islands this run's expressions may answer from; `None` is the walker alone.
+    islands: Option<super::islands::RunIslands>,
+    /// The walker alone evaluates in this context, whatever islands it carries.
+    walk_only: bool,
     /// The trace this evaluation records into; `None` outside [`super::trace::evaluate_traced`].
     trace: Option<Arc<super::trace::Collector>>,
 }
@@ -382,6 +386,8 @@ impl Default for BindingContext {
             linear: None,
             program_memo: std::sync::OnceLock::new(),
             step_meter: None,
+            islands: None,
+            walk_only: false,
             trace: None,
         }
     }
@@ -867,6 +873,8 @@ impl BindingContext {
             linear: self.linear.clone(),
             program_memo: self.program_memo.clone(),
             step_meter: self.step_meter.clone(),
+            islands: self.islands.clone(),
+            walk_only: self.walk_only,
             trace: self.trace.clone(),
         }
     }
@@ -907,6 +915,31 @@ impl BindingContext {
 
     pub fn step_meter(&self) -> Option<&Arc<super::steps::StepMeter>> {
         self.step_meter.as_ref()
+    }
+
+    /// Evaluate with `islands` answering the expressions they compiled.
+    pub fn set_islands(&mut self, islands: super::islands::RunIslands) -> &mut Self {
+        self.islands = Some(islands);
+        self
+    }
+
+    pub fn clear_islands(&mut self) -> &mut Self {
+        self.islands = None;
+        self
+    }
+
+    pub fn islands(&self) -> Option<&super::islands::RunIslands> {
+        self.islands.as_ref()
+    }
+
+    /// The walker alone evaluates in this context: no island answers (the reference a compiled run is held to, EXEC-EVAL-14).
+    pub fn set_walk_only(&mut self, on: bool) -> &mut Self {
+        self.walk_only = on;
+        self
+    }
+
+    pub fn walk_only(&self) -> bool {
+        self.walk_only
     }
 
     /// One evaluated node, charged to this evaluation's meter.

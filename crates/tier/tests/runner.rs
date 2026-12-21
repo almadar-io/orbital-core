@@ -27,7 +27,7 @@ fn invalid_wasm_names_its_key() {
 #[test]
 fn publication_reaches_fresh_threads_own_installs_win_and_an_empty_program_publishes_none() {
     orbital_core_eval::evaluator::islands::tier_every_list_at_once();
-    published_islands_reach_fresh_threads_and_own_installs_win();
+    published_islands_reach_a_run_and_own_installs_win();
     let schema = orbital_core_base::schema::parse_schema(r#"{"name":"empty","orbitals":[]}"#)
         .expect("a schema");
     assert_eq!(orbital_core_tier::publish_program(&schema), Ok(0));
@@ -78,12 +78,14 @@ fn background_compiler_publishes_a_run_trait_once_caches_it_and_skips_the_rest()
     let answered = orbital_core_eval::evaluator::islands::stage(5);
     let value = std::thread::spawn(|| {
         let expr: SExpression = serde_json::from_value(serde_json::json!(["let", [["x", 2]], ["+", "@x", 1]])).expect("expression");
-        Evaluator::new().evaluate(&expr, &BindingContextBuilder::new().build()).expect("evaluates")
+        let mut ctx = BindingContextBuilder::new().build();
+        ctx.set_islands(orbital_core_eval::evaluator::islands::RunIslands::published().expect("the trait's islands are published"));
+        Evaluator::new().evaluate(&expr, &ctx).expect("evaluates")
     })
     .join()
     .expect("thread");
     assert_eq!(value, Value::Int(3));
-    assert!(orbital_core_eval::evaluator::islands::stage(5) > answered, "the run trait's island answered on a fresh thread");
+    assert!(orbital_core_eval::evaluator::islands::stage(5) > answered, "the run trait's island answered a run that took the publication");
 
     let second = orbital_core_tier::BackgroundCompiler::new(Some(dir.clone()));
     second.first_run(&schema, 0, 0);
@@ -96,7 +98,7 @@ fn background_compiler_publishes_a_run_trait_once_caches_it_and_skips_the_rest()
 use orbital_core_base::schema::{expression_fingerprint, SExpression};
 use orbital_core_base::value::Value;
 use orbital_core_eval::evaluator::context::BindingContextBuilder;
-use orbital_core_eval::evaluator::islands::{install, publish, IslandRunner, IslandRunnerFactory};
+use orbital_core_eval::evaluator::islands::{publish, IslandRunner, IslandRunnerFactory, RunIslands};
 use orbital_core_eval::evaluator::Evaluator;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -135,46 +137,36 @@ fn spec() -> IslandSpec {
     }
 }
 
-fn evaluate() -> Value {
-    let ctx = BindingContextBuilder::new().build();
+fn evaluate(islands: Option<RunIslands>) -> Value {
+    let mut ctx = BindingContextBuilder::new().build();
+    if let Some(islands) = islands {
+        ctx.set_islands(islands);
+    }
     Evaluator::new().evaluate(&expr(), &ctx).expect("walks")
 }
 
-fn published_islands_reach_fresh_threads_and_own_installs_win() {
+fn published_islands_reach_a_run_and_own_installs_win() {
     let published = Arc::new(AtomicUsize::new(0));
     let own = Arc::new(AtomicUsize::new(0));
 
-    std::thread::spawn(evaluate).join().expect("thread");
+    assert!(RunIslands::published().is_none(), "nothing published: a run carries none");
+    evaluate(None);
     assert_eq!(published.load(Ordering::Relaxed), 0);
 
     publish(&[spec()], Arc::new(Factory(published.clone()))).expect("publish");
-    let answer = std::thread::spawn(evaluate).join().expect("thread");
+    let answer = evaluate(RunIslands::published());
     assert_eq!(answer, Value::from(3.0));
     assert_eq!(published.load(Ordering::Relaxed), 1);
 
-    let mine = own.clone();
-    let republished = published.clone();
-    std::thread::spawn(move || {
-        install(&[spec()], Box::new(Counting(mine))).expect("install");
-        publish(&[spec()], Arc::new(Factory(republished))).expect("publish");
-        evaluate();
-    })
-    .join()
-    .expect("thread");
+    let mine = RunIslands::own(&[spec()], Box::new(Counting(own.clone()))).expect("install");
+    publish(&[spec()], Arc::new(Factory(published.clone()))).expect("publish");
+    evaluate(Some(mine.clone()));
     assert_eq!(own.load(Ordering::Relaxed), 1);
     assert_eq!(published.load(Ordering::Relaxed), 1);
 
-    let kept = own.clone();
-    std::thread::spawn(move || {
-        let mut more = spec();
-        more.key = "more".into();
-        orbital_core_eval::evaluator::islands::install_more(&[more.clone()]).expect("no own install: nothing happens");
-        install(&[spec()], Box::new(Counting(kept))).expect("install");
-        orbital_core_eval::evaluator::islands::install_more(&[more]).expect("adds to the own install");
-        evaluate();
-    })
-    .join()
-    .expect("thread");
+    let mut more = spec();
+    more.key = "more".into();
+    let grown = mine.with_more(&[more]).expect("adds to the own install");
+    evaluate(Some(grown));
     assert_eq!(own.load(Ordering::Relaxed), 2, "the own install keeps its runner after an addition");
 }
-

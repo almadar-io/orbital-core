@@ -108,7 +108,7 @@ pub struct Residence {
     /// Services whose only runtime is the browser: a call to one runs there.
     browser_services: std::collections::HashSet<String>,
     /// The program's own `operatorSites`: the placement of an operator the kernel's tables and the registry do not name.
-    sites: std::sync::Arc<std::collections::BTreeMap<String, RunsOn>>,
+    sites: Option<std::sync::Arc<std::collections::BTreeMap<String, RunsOn>>>,
 }
 
 impl Residence {
@@ -130,7 +130,7 @@ impl Residence {
                 .map(|e| e.name.clone())
                 .collect(),
             browser_services: Default::default(),
-            sites: Default::default(),
+            sites: None,
         }
     }
 
@@ -144,13 +144,13 @@ impl Residence {
                 .map(|e| e.name.clone())
                 .collect(),
             browser_services: module.browser_services.iter().cloned().collect(),
-            sites: Default::default(),
+            sites: None,
         }
     }
 
     /// The same residence, placing operators by the program's `sites` table.
     pub fn with_operator_sites(mut self, sites: std::sync::Arc<std::collections::BTreeMap<String, RunsOn>>) -> Self {
-        self.sites = sites;
+        self.sites = Some(sites);
         self
     }
 
@@ -167,7 +167,8 @@ impl Residence {
 
     /// Where `operator` runs for this program: its own sites table, the kernel's tables, then the registry.
     pub fn site_of(&self, operator: &str) -> RunsOn {
-        runs_on_known(operator, &self.sites).unwrap_or(RunsOn::Any)
+        static NO_SITES: std::collections::BTreeMap<String, RunsOn> = std::collections::BTreeMap::new();
+        runs_on_known(operator, self.sites.as_deref().unwrap_or(&NO_SITES)).unwrap_or(RunsOn::Any)
     }
 
     /// The same residence, with `services` declared browser-only.

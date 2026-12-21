@@ -230,17 +230,23 @@ pub(super) fn drive_with(
     mut progress: Progress<DispatchOutcomes>,
     mut serve: impl FnMut(&crate::kernel::Answering, &[PendingRequest]) -> Vec<IoReply>,
 ) -> Result<DispatchOutcomes, DispatchError> {
+    let mut spare: Option<crate::kernel::Turn<'_>> = None;
     loop {
         match progress {
             Progress::Done(outcomes) => return Ok(outcomes),
             Progress::Await { continuation, requests } => {
-                let by = kernel.program_turn();
+                let by = spare.take().unwrap_or_else(|| kernel.turn(Arc::clone(&kernel.answer_context)));
                 let replies = served(&by, &continuation, &requests, &mut serve);
-                let by = match continuation.host_hold.as_ref().and_then(|hold| hold.answering_of(continuation.dispatch_id())) {
-                    Some(held) => by.answering(&held),
-                    None => by,
-                };
-                progress = kernel.resume_as(&by, continuation, replies)?;
+                match continuation.host_hold.as_ref().and_then(|hold| hold.answering_of(continuation.dispatch_id())) {
+                    Some(held) => {
+                        let by = by.answering(&held);
+                        progress = kernel.resume_as(&by, continuation, replies)?;
+                    }
+                    None => {
+                        progress = kernel.resume_as(&by, continuation, replies)?;
+                        spare = Some(by);
+                    }
+                }
             }
         }
     }

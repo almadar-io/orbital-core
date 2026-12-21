@@ -661,7 +661,6 @@ impl crate::kernel::Turn<'_> {
         }
         let mut written: IndexMap<String, ValueMap> = IndexMap::default();
         let mut gone: Vec<String> = Vec::new();
-        let mut slot: (String, String) = (String::new(), String::new());
         for (trait_name, outcome) in outcomes {
             // A boot trait's row lives in the program session (EXEC-FIELD-3), never in the viewer's record.
             if !outcome.executed || self.program_wide(trait_name) {
@@ -673,9 +672,10 @@ impl crate::kernel::Turn<'_> {
             // a value a later dispatch of the session has since replaced (EXEC-DIST-7).
             let shared_slot = self.entity_is_shared(&outcome.linked_entity);
             {
-                let look = |slot: &mut (String, String), own: bool, field: &str, wrote: &Value| -> Value {
-                    super::frames::frame_slot_into(slot, trait_name, &outcome.linked_entity, &outcome.entity_id, shared_slot && !own);
-                    self.with_frames(|frames| frames.get(&*slot).and_then(|frame| frame.get(field)).unwrap_or(wrote).clone())
+                let look = |own: bool, field: &str, wrote: &Value| -> Value {
+                    RuntimeKernel::with_frame_key(trait_name, &outcome.linked_entity, shared_slot && !own, |frame_key| {
+                        self.with_frames(|frames| frames.get_at(frame_key, &outcome.entity_id).and_then(|frame| frame.get(field)).unwrap_or(wrote).clone())
+                    })
                 };
                 let fields = written.entry(shared_key.clone()).or_default();
                 match &intrinsic {
@@ -684,11 +684,11 @@ impl crate::kernel::Turn<'_> {
                         for (k, v) in outcome.written_values() {
                             let own = names.iter().any(|n| n == k.as_str());
                             let key = if own { own_key.clone() } else { shared_key.clone() };
-                            let now = look(&mut slot, own, k.as_str(), v);
+                            let now = look(own, k.as_str(), v);
                             written.entry(key).or_default().insert(k.clone(), now);
                         }
                     }
-                    None => fields.extend(outcome.written_values().map(|(k, v)| (k.clone(), look(&mut slot, false, k.as_str(), v)))),
+                    None => fields.extend(outcome.written_values().map(|(k, v)| (k.clone(), look(false, k.as_str(), v)))),
                 }
             }
             let id = outcome.entity_data.get("id").filter(|id| !id.is_null());
@@ -729,6 +729,7 @@ impl crate::kernel::Turn<'_> {
                     }
                     let shared = self.entity_is_shared(entity_type);
                     let holds = {
+                        let mut slot: (String, String) = (String::new(), String::new());
                         super::frames::frame_slot_into(&mut slot, sibling, entity_type, &outcome.entity_id, shared);
                         let (key, eid) = (&slot.0, &slot.1);
                         self.with_frames_mut(|frames| {
@@ -827,24 +828,62 @@ impl crate::kernel::Turn<'_> {
 /// What a client acknowledged of the server sessions' records (EXEC-DIST-7): the confirmed record per session.
 #[derive(Default)]
 pub(super) struct InboundViews {
-    views: Mutex<HashMap<String, Confirmed>>,
+    views: Mutex<ViewTable>,
+}
+
+/// The confirmed records by session, and the one record of deltas that name no session.
+#[derive(Default)]
+struct ViewTable {
+    by_session: HashMap<String, Confirmed>,
+    sessionless: Option<Confirmed>,
+}
+
+impl ViewTable {
+    fn take(&mut self, session: Option<&str>) -> Option<Confirmed> {
+        match session {
+            Some(session) => self.by_session.remove(session),
+            None => self.sessionless.take(),
+        }
+    }
+
+    /// Put `record` back under `session`; refused when another writer made one meanwhile.
+    fn put(&mut self, session: Option<&str>, record: Confirmed) -> Result<(), KernelError> {
+        let taken = match session {
+            Some(session) => self.by_session.contains_key(session),
+            None => self.sessionless.is_some(),
+        };
+        if taken {
+            return Err(KernelError::Internal(format!(
+                "a second writer made the confirmed record of session {} while its fold ran",
+                session.unwrap_or("(none)")
+            )));
+        }
+        match session {
+            Some(session) => {
+                self.by_session.insert(session.to_string(), record);
+            }
+            None => self.sessionless = Some(record),
+        }
+        Ok(())
+    }
 }
 
 impl InboundViews {
     pub(super) fn view_count(&self) -> usize {
-        self.views.lock().len()
+        let views = self.views.lock();
+        views.by_session.len() + usize::from(views.sessionless.is_some())
     }
 
     /// Whether a host numbered a record's epoch to this client: it speaks frame protocol 2, so its server-run traits'
     /// states reach this client as `state` ops and never through the unversioned `states`.
     pub(super) fn versioned(&self) -> bool {
-        self.views.lock().values().any(|view| view.epoch.is_some())
+        self.views.lock().by_session.values().any(|view| view.epoch.is_some())
     }
 
     /// A gap a held delta waits behind and no resync was handed out for yet: the version to ask `framesSince` from.
     fn gap(&self) -> Option<FramesResync> {
         let mut views = self.views.lock();
-        let (session, view) = views.iter_mut().find(|(_, view)| !view.held.is_empty() && view.asked != Some(view.version))?;
+        let (session, view) = views.by_session.iter_mut().find(|(_, view)| !view.held.is_empty() && view.asked != Some(view.version))?;
         view.asked = Some(view.version);
         Some(FramesResync { session: session.clone(), since: view.version })
     }
@@ -852,7 +891,7 @@ impl InboundViews {
     /// Each session's record this client holds, as the resync that asks for its frames since the version held.
     fn held(&self) -> Vec<FramesResync> {
         let views = self.views.lock();
-        let mut held: Vec<FramesResync> = views.iter().map(|(session, view)| FramesResync { session: session.clone(), since: view.version }).collect();
+        let mut held: Vec<FramesResync> = views.by_session.iter().map(|(session, view)| FramesResync { session: session.clone(), since: view.version }).collect();
         held.sort_by(|a, b| a.session.cmp(&b.session));
         held
     }
@@ -860,14 +899,14 @@ impl InboundViews {
     /// Whether `delta` starts past the version held of its record.
     fn ahead(&self, delta: &FrameDelta) -> bool {
         let Some(session) = delta.session.as_deref() else { return false };
-        let (version, epoch) = self.views.lock().get(session).map_or((0, None), |view| (view.version, view.epoch));
+        let (version, epoch) = self.views.lock().by_session.get(session).map_or((0, None), |view| (view.version, view.epoch));
         delta.from > version && (epoch.is_none() || delta.epoch.as_deref().copied() == epoch)
     }
 
     /// `resync` handed out once: `None` when one was already handed out for its session at that version.
     fn claim(&self, resync: FramesResync) -> Option<FramesResync> {
         let mut views = self.views.lock();
-        let Some(view) = views.get_mut(&resync.session) else { return Some(resync) };
+        let Some(view) = views.by_session.get_mut(&resync.session) else { return Some(resync) };
         (view.asked != Some(resync.since)).then(|| {
             view.asked = Some(resync.since);
             resync
@@ -1023,15 +1062,15 @@ impl RuntimeKernel {
     }
 
     /// Run the one client fold over session `key`'s confirmed record, and keep what it answers.
-    fn fold_client(&self, key: &str, keep_view: bool, delta: Option<&FrameDelta>, owners: &Owners<'_>) -> Folded {
-        let mut views = self.inbound_views.views.lock();
-        let held = views.remove(key);
+    fn fold_client(&self, key: Option<&str>, keep_view: bool, delta: Option<&FrameDelta>, owners: &Owners<'_>) -> Result<Folded, KernelError> {
+        let held = self.inbound_views.views.lock().take(key);
         let keep_view = keep_view || held.is_some();
-        let folded = client_fold::fold(held.unwrap_or_default(), delta, owners);
+        let mut folded = client_fold::fold(held.unwrap_or_default(), delta, owners);
         if keep_view {
-            views.insert(key.to_string(), folded.confirmed.clone());
+            let confirmed = std::mem::take(&mut folded.confirmed);
+            self.inbound_views.views.lock().put(key, confirmed)?;
         }
-        folded
+        Ok(folded)
     }
 
     /// Whether this client owns the state of trait instance `instance`: only a server-run trait's is the host's (EXEC-DIST-4).
@@ -1080,11 +1119,11 @@ impl crate::kernel::Turn<'_> {
         if let Some(delta) = delta {
             self.check_server_delta(delta, &client_only)?;
         }
-        let key = delta.and_then(|delta| delta.session.clone()).unwrap_or_default();
+        let key = delta.and_then(|delta| delta.session.as_deref());
         let here = |frame: &str, field: &str| self.frame_is_kept_here(frame, &client_only) || self.field_owned_here(frame, field);
         let state_here = |instance: &str| self.state_owned_here(instance);
         let owners = Owners { here: &here, state_here: &state_here };
-        let folded = self.fold_client(&key, delta.is_some(), delta, &owners);
+        let folded = self.fold_client(key, delta.is_some(), delta, &owners)?;
         let writes = self.paint_client(&folded.paint, &here);
         let moved = self.restate_client(&folded.states);
         for applied in &folded.applied {
@@ -1100,7 +1139,7 @@ impl crate::kernel::Turn<'_> {
         }
         Ok(FramesApplied {
             writes,
-            resync: folded.resync.map(|since| FramesResync { session: key, since }),
+            resync: folded.resync.zip(key).map(|(since, session)| FramesResync { session: session.to_string(), since }),
             ids: HashMap::new(),
             host_left: Vec::new(),
             states: moved,
@@ -1226,4 +1265,69 @@ fn trait_sets_field(def: &TraitDefinition, field: &str) -> bool {
     let transitions = def.state_machine.transitions.iter().flat_map(|t| t.effects.iter().flatten());
     let ticks = def.ticks.iter().flatten().flat_map(|tick| tick.effects.iter());
     transitions.chain(ticks).any(|effect| sets(effect, field))
+}
+
+#[cfg(test)]
+mod fold_client_tests {
+    use super::*;
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn kernel() -> Arc<RuntimeKernel> {
+        RuntimeKernel::new(
+            RuntimeEnvironment::Client,
+            Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+            crate::config::KernelConfig { environment: RuntimeEnvironment::Client, ..Default::default() },
+        )
+    }
+
+    fn delta(session: Option<&str>, frame: &str) -> FrameDelta {
+        FrameDelta {
+            session: session.map(str::to_string),
+            ops: vec![FrameOp::Put { frame: frame.to_string(), fields: ValueMap::from_iter([("n".into(), Value::Number(1.0))]) }],
+            ..FrameDelta::default()
+        }
+    }
+
+    #[test]
+    fn a_fold_owner_closure_can_read_the_views_table() {
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            let kernel = kernel();
+            let reads = |_: &str, _: &str| kernel.inbound_views.view_count() == 0;
+            let state = |_: &str| kernel.inbound_views.view_count() == 0;
+            let owners = Owners { here: &reads, state_here: &state };
+            let folded = kernel.fold_client(Some("s1"), true, Some(&delta(Some("s1"), "f")), &owners);
+            let _ = done.send(folded.is_ok());
+        });
+        assert_eq!(finished.recv_timeout(Duration::from_secs(5)), Ok(true));
+    }
+
+    #[test]
+    fn control_the_folded_record_is_back_in_the_table_after_the_fold() {
+        let kernel = kernel();
+        let here = |_: &str, _: &str| false;
+        let state = |_: &str| false;
+        let owners = Owners { here: &here, state_here: &state };
+        kernel.fold_client(Some("s1"), true, Some(&delta(Some("s1"), "f")), &owners).unwrap();
+        let table = kernel.inbound_views.views.lock();
+        let record = table.by_session.get("s1").expect("the record is back");
+        assert_eq!(record.version, 0);
+        assert_eq!(table.by_session.len(), 1);
+    }
+
+    #[test]
+    fn a_missing_session_is_absent_not_the_empty_string() {
+        let kernel = kernel();
+        let here = |_: &str, _: &str| false;
+        let state = |_: &str| false;
+        let owners = Owners { here: &here, state_here: &state };
+        kernel.fold_client(None, true, Some(&delta(None, "f")), &owners).unwrap();
+        let table = kernel.inbound_views.views.lock();
+        assert!(!table.by_session.contains_key(""));
+        assert!(table.by_session.is_empty());
+        assert!(table.sessionless.is_some());
+    }
 }

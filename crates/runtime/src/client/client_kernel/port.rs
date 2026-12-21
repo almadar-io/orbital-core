@@ -866,7 +866,7 @@ impl ClientPort {
             LazyAnswer::Read { text, islands } => orbital_core_base::schema::parse_schema(&text)
                 .map_err(|e| e.to_string())
                 .and_then(|schema| self.kernel.embedded.load_lazy_orbital(&orbital, schema))
-                .and_then(|()| orbital_core_eval::evaluator::islands::install_more(&islands)),
+                .and_then(|()| self.kernel.embedded.kernel().install_more_islands(&islands)),
             LazyAnswer::Unreadable { message } => Err(message),
         };
         let Some(open) = open else {

@@ -778,7 +778,7 @@ operator_dispatch! {
 /// reads an argument of the wrong kind, and no per-argument signature check runs here.
 pub fn eval_expr(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
     if let SExpression::Array(arr) = expr {
-        if !arr.is_empty() && super::islands::present() && ctx.trace().is_none() {
+        if !arr.is_empty() && ctx.islands().is_some() && !ctx.walk_only() && ctx.trace().is_none() {
             let kept = super::literal_list::Kept::of(ctx.plans(), arr);
             let tier = kept.tier();
             if tier == super::literal_list::Tier::Hot {

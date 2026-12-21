@@ -102,6 +102,11 @@ struct Carried {
 }
 
 impl RunContext {
+    /// The context of a host answering asks outside any turn: no run's, and fixed as awaited so no use can change it.
+    pub(crate) fn answering_host() -> Self {
+        RunContext { carried: std::sync::OnceLock::from(Carried { detached: false }), ..Self::default() }
+    }
+
     /// The session the run steps in; `None` for the program session.
     pub(crate) fn session(&self) -> Option<&str> {
         self.session.as_deref()

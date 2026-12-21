@@ -331,6 +331,8 @@ struct Sessions {
     scratch_sessions: Arc<std::sync::atomic::AtomicU64>,
     /// `@user` of a session with no bound identity.
     anonymous: Value,
+    /// `anonymous` stamped with `roster` false and true, built once with the kernel.
+    anonymous_stamped: [Value; 2],
     /// Sessions whose states and frames were freed (EXEC-DIST-19); a request but a mount to one is refused. Never pruned.
     ended_sessions: Arc<RwLock<HashMap<String, session_life::EndedSession>>>,
 }
@@ -495,6 +497,32 @@ struct Grants {
 #[cfg(feature = "std")]
 impl RuntimeKernel {
     /// Place the program's anchored grants under the host's anchors; owner kernels share them, a guest kernel holds its own.
+    /// Adds `specs` to this kernel's own islands, all of them run by `runner` from now on; a spec already installed is kept.
+    /// Runs begun after this answer from them, and a publication never replaces them.
+    pub fn install_islands(&self, specs: &[orbital_core_base::ir::step::island::IslandSpec], runner: Box<dyn orbital_core_eval::evaluator::islands::IslandRunner>) -> Result<(), String> {
+        let mut own = self.own_islands.lock();
+        let installed = match own.as_ref() {
+            Some(held) => held.with_runner(specs, runner)?,
+            None => orbital_core_eval::evaluator::islands::RunIslands::own(specs, runner)?,
+        };
+        *own = Some(installed);
+        Ok(())
+    }
+
+    /// Adds `specs` to this kernel's own islands, its runner kept; nothing happens when it has none.
+    pub fn install_more_islands(&self, specs: &[orbital_core_base::ir::step::island::IslandSpec]) -> Result<(), String> {
+        let mut own = self.own_islands.lock();
+        let Some(held) = own.as_ref() else { return Ok(()) };
+        let more = held.with_more(specs)?;
+        *own = Some(more);
+        Ok(())
+    }
+
+    /// Clears this kernel's own islands; a publication still reaches its runs.
+    pub fn uninstall_islands(&self) {
+        self.own_islands.lock().take();
+    }
+
     pub fn set_os_anchors(&self, anchors: orbital_core_base::os_grants::OsAnchors) {
         *self.grants.os_anchors.write() = anchors;
         self.grants.anchors_placed.store(true, core::sync::atomic::Ordering::Release);
@@ -531,6 +559,11 @@ pub struct RuntimeKernel {
     /// What the program keeps per expression list: each leaf effect parsed once, plans, declared callback kinds.
     program_memo: Arc<orbital_core_eval::evaluator::literal_list::ProgramMemo>,
     meters: Arc<run_scratch::MeterPool>,
+    /// The context of the program-session turn a blocking drive answers its host's asks under, built once.
+    pub(crate) answer_context: Arc<viewer_scope::RunContext>,
+    /// The islands this kernel's runs consult: the published set's runners, or `own_islands` when its host installed its own.
+    island_pool: Arc<run_scratch::IslandPool>,
+    own_islands: orbital_core_base::sync::Mutex<Option<orbital_core_eval::evaluator::islands::RunIslands>>,
     /// The `program/dispatch { reply }` calls into this kernel waiting for a reply emit.
     reply_waiters: Arc<orbital_core_base::sync::Mutex<Vec<Arc<reply_wait::ReplyWaiter>>>>,
     entity_source: Arc<dyn EntitySource>,
@@ -900,6 +933,9 @@ impl RuntimeKernel {
             trace_steps: orbital_core_base::sync::Mutex::default(),
             program_memo: orbital_core_eval::evaluator::literal_list::ProgramMemo::new(),
             meters: Arc::default(),
+            answer_context: Arc::new(viewer_scope::RunContext::answering_host()),
+            island_pool: Arc::default(),
+            own_islands: orbital_core_base::sync::Mutex::new(None),
             entity_source,
             io,
             rows: entity_handler,
@@ -910,6 +946,7 @@ impl RuntimeKernel {
                 row_askers: Arc::default(),
                 scratch_sessions: Arc::default(),
                 anonymous: identity_session::anonymous_user(),
+                anonymous_stamped: identity_session::anonymous_stamped(),
                 ended_sessions,
             },
             session_lives,
