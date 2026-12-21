@@ -161,6 +161,12 @@ pub struct TraitBinding {
         pub role_fields: Option<crate::collections::IndexMap<String, Vec<String>>>,
         /// Navigate path renames (body page path → use-site page path).
         pub page_paths: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
+        /// Provenance of the use (`sourceBehavior` on the instantiated trait).
+        pub source_behavior: Option<SourceBehaviorMetadata>,
+        /// Event id renames (body event id → use-site event id), applied last.
+        pub event_id_renames: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
+        /// Event display names by the use-site event key.
+        pub event_names: Option<crate::collections::IndexMap<NonEmptyText, Option<String>>>,
 }
 
 impl TraitReference {
@@ -253,6 +259,12 @@ pub(super) struct TraitReferenceFields {
     pub(super) role_fields: Option<crate::collections::IndexMap<String, Vec<String>>>,
     #[serde(rename = "pagePaths", default)]
     pub(super) page_paths: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
+    #[serde(rename = "sourceBehavior", default)]
+    pub(super) source_behavior: Option<SourceBehaviorMetadata>,
+    #[serde(rename = "eventIdRenames", default)]
+    pub(super) event_id_renames: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
+    #[serde(rename = "eventNames", default)]
+    pub(super) event_names: Option<crate::collections::IndexMap<NonEmptyText, Option<String>>>,
 }
 
 impl TraitReferenceFields {
@@ -279,6 +291,9 @@ impl TraitReferenceFields {
                 roles: self.roles,
                 role_fields: self.role_fields,
                 page_paths: self.page_paths,
+                source_behavior: self.source_behavior,
+                event_id_renames: self.event_id_renames,
+                event_names: self.event_names,
             },
         )
     }
@@ -311,6 +326,9 @@ impl TraitBinding {
             roles: &self.roles,
             role_fields: &self.role_fields,
             page_paths: &self.page_paths,
+            source_behavior: &self.source_behavior,
+            event_id_renames: &self.event_id_renames,
+            event_names: &self.event_names,
         }
     }
 }
@@ -368,6 +386,12 @@ pub(super) struct TraitReferenceFieldsRef<'a> {
     pub(super) role_fields: &'a Option<crate::collections::IndexMap<String, Vec<String>>>,
     #[serde(rename = "pagePaths", skip_serializing_if = "Option::is_none")]
     pub(super) page_paths: &'a Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
+    #[serde(rename = "sourceBehavior", skip_serializing_if = "Option::is_none")]
+    pub(super) source_behavior: &'a Option<SourceBehaviorMetadata>,
+    #[serde(rename = "eventIdRenames", skip_serializing_if = "Option::is_none")]
+    pub(super) event_id_renames: &'a Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
+    #[serde(rename = "eventNames", skip_serializing_if = "Option::is_none")]
+    pub(super) event_names: &'a Option<crate::collections::IndexMap<NonEmptyText, Option<String>>>,
 }
 
 impl Serialize for TraitReference {

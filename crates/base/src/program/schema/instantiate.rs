@@ -2574,7 +2574,71 @@ fn changes_nothing(body: &TraitDefinition, binding: &crate::schema::TraitBinding
         && binding.roles.as_ref().is_none_or(|roles| roles.is_empty())
         && binding.listens.is_none()
         && binding.emits_scope.is_none()
+        && binding.source_behavior.is_none()
+        && live_renames(&binding.event_id_renames).is_empty()
+        && binding.event_names.as_ref().is_none_or(|names| names.is_empty())
         && binding.dispatch.is_none_or(|mode| body.dispatch == Some(mode))
+}
+
+/// A slot that holds an event id: a plain string or a non-empty text.
+pub trait IdSlot: Sized {
+    fn id(&self) -> &str;
+    fn make(text: &str) -> Option<Self>;
+}
+
+impl IdSlot for String {
+    fn id(&self) -> &str {
+        self
+    }
+    fn make(text: &str) -> Option<Self> {
+        Some(text.to_string())
+    }
+}
+
+impl IdSlot for crate::schema::NonEmptyText {
+    fn id(&self) -> &str {
+        self.as_str()
+    }
+    fn make(text: &str) -> Option<Self> {
+        Self::new(text.to_string()).ok()
+    }
+}
+
+fn swap_id<T: IdSlot>(slot: &mut Option<T>, to: &dyn Fn(&str) -> Option<String>) {
+    if let Some(new) = slot.as_ref().and_then(|id| to(id.id())).and_then(|new| T::make(&new)) {
+        *slot = Some(new);
+    }
+}
+
+/// Replace every event id the trait holds for which `to` answers a new id: the event list, each transition, each
+/// emit, each listen's `eventId` and `triggersId`, and each config knob's `refId`. The one owner of those positions.
+pub fn swap_event_ids(td: &mut TraitDefinition, to: &dyn Fn(&str) -> Option<String>) {
+    td.state_machine.edit(|machine| {
+        for ev in machine.events.iter_mut().flatten() {
+            swap_id(&mut ev.id, to);
+        }
+        for t in machine.transitions.iter_mut() {
+            swap_id(&mut t.event_id, to);
+        }
+    });
+    if let Some(emits) = td.emits.as_mut() {
+        emits.edit(|emits| {
+            for e in emits.iter_mut() {
+                swap_id(&mut e.event_id, to);
+            }
+        });
+    }
+    if let Some(listens) = td.listens.as_mut() {
+        listens.edit(|listens| {
+            for l in listens.iter_mut() {
+                swap_id(&mut l.event_id, to);
+                swap_id(&mut l.triggers_id, to);
+            }
+        });
+    }
+    for cf in td.config.iter_mut().flat_map(|c| c.values_mut()) {
+        swap_id(&mut cf.ref_id, to);
+    }
 }
 
 /// The trait a use of `body` stands for: the body copied once and rewritten by the use's binding. A binding that
@@ -2712,7 +2776,153 @@ pub fn instantiate(
         binding.emits_scope.as_ref(),
     )?;
     td.dispatch = binding.dispatch.or(td.dispatch);
+    if let Some(names) = binding.event_names.as_ref().filter(|names| !names.is_empty()) {
+        td.state_machine.edit(|machine| {
+            for event in machine.events.iter_mut().flatten() {
+                if let Some(name) = names.get(event.key.as_str()) {
+                    event.name = name.clone();
+                }
+            }
+        });
+    }
+    if let Some(source) = &binding.source_behavior {
+        td.source_behavior = Some(source.clone());
+    }
+    let id_renames = live_renames(&binding.event_id_renames);
+    if !id_renames.is_empty() {
+        swap_event_ids(&mut td, &|id| id_renames.get(id).cloned());
+    }
     Ok(Arc::new(td))
+}
+
+fn differs<T: serde::Serialize>(a: &T, b: &T) -> bool {
+    serde_json::to_value(a).ok() != serde_json::to_value(b).ok()
+}
+
+fn text(value: &str) -> Option<crate::schema::NonEmptyText> {
+    crate::schema::NonEmptyText::new(value.to_string()).ok()
+}
+
+/// The binding that turns `body` into `linked` when the two differ only in name, id, entity, event keys and ids,
+/// config values and provenance; `None` when they differ in shape (event count, or a knob the use dropped).
+pub fn bind_by_diff(body: &TraitDefinition, linked: &TraitDefinition) -> Option<crate::schema::TraitBinding> {
+    let body_events = body.state_machine.events.as_deref().unwrap_or_default();
+    let linked_events = linked.state_machine.events.as_deref().unwrap_or_default();
+    if body_events.len() != linked_events.len() {
+        return None;
+    }
+    let mut binding = crate::schema::TraitBinding::default();
+    if linked.name != body.name {
+        binding.name = Some(linked.name.clone());
+    }
+    if linked.id != body.id {
+        binding.id = linked.id.clone();
+    }
+    if linked.linked_entity != body.linked_entity {
+        binding.linked_entity = linked.linked_entity.clone();
+    }
+    if linked.linked_entity_id != body.linked_entity_id {
+        binding.linked_entity_id = linked.linked_entity_id.clone();
+    }
+    let mut events = crate::collections::IndexMap::default();
+    let mut names = crate::collections::IndexMap::default();
+    let mut id_renames = crate::collections::IndexMap::default();
+    for (from, to) in body_events.iter().zip(linked_events) {
+        if from.name != to.name {
+            names.insert(text(to.key.as_str())?, to.name.clone());
+        }
+        if from.key != to.key {
+            events.insert(text(from.key.as_str())?, text(to.key.as_str())?);
+        }
+        if from.id != to.id {
+            id_renames.insert(text(from.id.as_deref()?)?, text(to.id.as_deref()?)?);
+        }
+    }
+    if !events.is_empty() {
+        binding.events = Some(events);
+    }
+    if !id_renames.is_empty() {
+        binding.event_id_renames = Some(id_renames);
+    }
+    if !names.is_empty() {
+        binding.event_names = Some(names);
+    }
+    let body_config = body.config.as_ref();
+    let linked_config = linked.config.as_ref();
+    if body_config.is_some_and(|config| config.keys().any(|key| !linked_config.is_some_and(|l| l.contains_key(key)))) {
+        return None;
+    }
+    let mut config = crate::collections::IndexMap::default();
+    for (key, field) in linked_config.into_iter().flatten() {
+        if body_config.and_then(|b| b.get(key)).is_none_or(|declared| differs(declared, field)) {
+            config.insert(key.clone(), field.clone());
+        }
+    }
+    if !config.is_empty() {
+        binding.config = Some(config);
+    }
+    if differs(&body.source_behavior, &linked.source_behavior) {
+        binding.source_behavior = linked.source_behavior.clone();
+    }
+    Some(binding)
+}
+
+/// What `share_uses` did to a program's trait uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShareCount {
+    pub shared: usize,
+    pub kept_inline: usize,
+}
+
+/// Turn the uses of one trait declaration (the traits that carry one `sourceDeclaration`, at least two of them) into
+/// `Bound` uses of one shared body when a binding reproduces each use exactly; a use it cannot reproduce stays inline.
+pub fn share_uses(schema: &mut crate::schema::OrbitalSchema) -> Result<ShareCount, InstantiateError> {
+    use crate::schema::TraitReference;
+    let declaration = |td: &TraitDefinition| td.source_declaration.as_ref().map(|d| (d.trait_id.clone(), d.fingerprint.clone()));
+    let mut uses: HashMap<(String, String), usize> = HashMap::new();
+    for reference in schema.orbitals.iter().flat_map(|o| &o.traits) {
+        match reference {
+            TraitReference::Inline(td) => {
+                if let Some(key) = declaration(td) {
+                    *uses.entry(key).or_default() += 1;
+                }
+            }
+            TraitReference::Bound { .. } | TraitReference::Reference { .. } => {}
+        }
+    }
+    // The shared body of a declaration is its first use, so what every use gained from the passes after the copy
+    // (effect rows, stamps) is held once and the bindings hold only what differs between uses.
+    let mut bodies: HashMap<(String, String), Arc<TraitDefinition>> = HashMap::new();
+    let mut count = ShareCount { shared: 0, kept_inline: 0 };
+    for orbital in &mut schema.orbitals {
+        for reference in &mut orbital.traits {
+            let TraitReference::Inline(td) = reference else {
+                continue;
+            };
+            let Some(key) = declaration(td) else {
+                continue;
+            };
+            if uses.get(&key).is_none_or(|n| *n < 2) {
+                continue;
+            }
+            let body = Arc::clone(bodies.entry(key).or_insert_with(|| Arc::clone(td)));
+            let bound = match bind_by_diff(&body, td) {
+                Some(binding) if serde_json::to_value(&*instantiate(&body, &binding)?).ok() == serde_json::to_value(&**td).ok() => {
+                    Some(binding)
+                }
+                _ => None,
+            };
+            match bound {
+                Some(binding) => {
+                    *reference = TraitReference::Bound { body, binding: Arc::new(binding) };
+                    count.shared += 1;
+                }
+                None => count.kept_inline += 1,
+            }
+        }
+    }
+    tracing::info!(shared = count.shared, kept_inline = count.kept_inline, "share_uses");
+    Ok(count)
 }
 
 /// Run `edit` on one use's linked trait. An inline trait is edited in place; a bound use stays bound unless `edit`
@@ -3867,6 +4077,68 @@ mod link_tests {
             TraitReference::Inline(td) => Arc::clone(td),
             _ => panic!("inline"),
         }
+    }
+
+    fn configured_body_json() -> serde_json::Value {
+        let mut value = body_json();
+        value["config"] = serde_json::json!({ "label": { "type": "string", "default": "Open" } });
+        value
+    }
+
+    fn renamed_copy_json(name: &str, id: &str) -> serde_json::Value {
+        let mut value = configured_body_json();
+        value["name"] = serde_json::json!(name);
+        value["config"]["label"]["default"] = serde_json::json!("Add");
+        value["stateMachine"]["events"] = serde_json::json!([{ "key": "ADD", "name": "ADD", "id": id }]);
+        value["stateMachine"]["transitions"] = serde_json::json!([{ "from": "idle", "to": "idle", "event": "ADD", "eventId": id, "effects": [["emit", "ADD"]] }]);
+        value["emits"] = serde_json::json!([{ "event": "ADD", "eventId": id }]);
+        value["sourceBehavior"] = serde_json::json!({ "behavior": "std-rail", "alias": "R", "originalName": "Rail" });
+        value["sourceDeclaration"] = serde_json::json!({ "traitId": "trt_rail", "fingerprint": "rail-print" });
+        value
+    }
+
+    fn trait_of(value: &serde_json::Value) -> TraitDefinition {
+        from_json_value(value).expect("trait")
+    }
+
+    #[test]
+    fn bind_by_diff_of_a_renamed_copy_reproduces_it() {
+        let mut declared = configured_body_json();
+        declared["sourceDeclaration"] = serde_json::json!({ "traitId": "trt_rail", "fingerprint": "rail-print" });
+        let body = Arc::new(trait_of(&declared));
+        let copy = trait_of(&renamed_copy_json("SideRail", "ev_add"));
+        let binding = bind_by_diff(&body, &copy).expect("binding");
+        assert!(binding.event_id_renames.is_some() && binding.events.is_some() && binding.source_behavior.is_some());
+        let out = instantiate(&body, &binding).expect("instantiate");
+        assert_eq!(serde_json::to_value(&*out).unwrap(), serde_json::to_value(&copy).unwrap());
+    }
+
+    #[test]
+    fn share_uses_shares_two_copies_of_one_body() {
+        let copies = vec![renamed_copy_json("First", "ev_a"), renamed_copy_json("Second", "ev_b")];
+        let mut schema = schema_of(copies.clone());
+        let count = share_uses(&mut schema).expect("share");
+        assert_eq!(count, ShareCount { shared: 2, kept_inline: 0 });
+        let (TraitReference::Bound { body: a, .. }, TraitReference::Bound { body: b, .. }) =
+            (&schema.orbitals[0].traits[0], &schema.orbitals[0].traits[1])
+        else {
+            panic!("bound")
+        };
+        assert!(Arc::ptr_eq(a, b));
+        link(&mut schema).expect("link");
+        for (at, copy) in copies.iter().enumerate() {
+            assert_eq!(serde_json::to_value(&*inline_of(&schema, at)).unwrap(), serde_json::to_value(trait_of(copy)).unwrap());
+        }
+    }
+
+    #[test]
+    fn control_a_copy_the_binding_cannot_reproduce_stays_inline() {
+        let mut differs = renamed_copy_json("Second", "ev_b");
+        differs["stateMachine"]["transitions"][0]["effects"] = serde_json::json!([["emit", "ADD"], ["emit", "ADD"]]);
+        let mut schema = schema_of(vec![renamed_copy_json("First", "ev_a"), differs]);
+        let count = share_uses(&mut schema).expect("share");
+        assert_eq!(count, ShareCount { shared: 1, kept_inline: 1 });
+        assert!(matches!(schema.orbitals[0].traits[1], TraitReference::Inline(_)));
     }
 
     #[test]
