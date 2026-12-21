@@ -19,6 +19,7 @@ use std::sync::Arc;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstantiateError {
     UnknownEventRef { trait_name: String, event: String, site: String },
+    ListenKeyDropped { trait_name: String, trigger: String },
 }
 
 /// Fold an `events:` rename into the `event`-TYPED MEMBERS of a config knob
@@ -2650,24 +2651,7 @@ pub fn instantiate(
                 let Some(field) = declared.get_mut(knob) else {
                     continue;
                 };
-                if let Some(value) = &call_site.default {
-                    field.default = Some(value.clone());
-                    field.forwarded_from = call_site.forwarded_from.clone();
-                    field.nested_forwarded_from = call_site.nested_forwarded_from.clone();
-                    field.ref_id = call_site.ref_id.clone();
-                }
-                if call_site.label.is_some() {
-                    field.label = call_site.label.clone();
-                }
-                if call_site.description.is_some() {
-                    field.description = call_site.description.clone();
-                }
-                if call_site.synonyms.is_some() {
-                    field.synonyms = call_site.synonyms.clone();
-                }
-                if call_site.tier.is_some() {
-                    field.tier = call_site.tier.clone();
-                }
+                crate::schema::override_fold::fold_call_site_knob(field, call_site);
             }
         }
         for (knob, call_site) in config {
@@ -2707,26 +2691,11 @@ pub fn instantiate(
         rename_events_in_trait(&mut td, &event_subs, &subs, &scope)?;
     }
 
-    if let Some(listens) = &binding.listens {
-        let delivered = |listen: &crate::schema::ListenDefinition| listen.triggers.as_ref().unwrap_or(&listen.event).to_string();
-        let dropped: Vec<crate::schema::ListenDefinition> = td
-            .listens
-            .iter()
-            .flatten()
-            .filter(|old| !listens.iter().any(|new| delivered(new) == delivered(old)))
-            .cloned()
-            .collect();
-        if !dropped.is_empty() {
-            td.dropped_listens = Some(dropped.into());
-        }
-        td.listens = Some(listens.clone().into());
-    }
-    if let Some(scope) = &binding.emits_scope {
-        for emit in td.emits.iter_mut().flat_map(|emits| emits.iter_mut()) {
-            emit.scope = Some(scope.clone());
-            emit.scope_overridden = Some(true);
-        }
-    }
+    crate::schema::override_fold::apply_post_subst_overrides(
+        &mut td,
+        binding.listens.as_ref(),
+        binding.emits_scope.as_ref(),
+    )?;
     td.dispatch = binding.dispatch.or(td.dispatch);
     Ok(Arc::new(td))
 }
