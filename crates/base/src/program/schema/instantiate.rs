@@ -2779,9 +2779,9 @@ pub fn link(schema: &mut crate::schema::OrbitalSchema) -> Result<(), Instantiate
             }
         }
     }
-    schema.bind_unlinked_traits_to_host_entity();
+    schema.bind_unlinked_traits_to_host_entity()?;
     if linked_any {
-        crate::stamp::refresh_trait_embed_ids(schema);
+        crate::stamp::refresh_trait_embed_ids(schema)?;
     }
     Ok(())
 }

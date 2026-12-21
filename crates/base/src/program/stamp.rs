@@ -23,6 +23,7 @@ use std::prelude::v1::*;
 use crate::identity::{
     derive_id, derive_node_id, IdKind, IdentityLedger, LedgerEntry, LedgerOwner,
 };
+use crate::schema::instantiate::InstantiateError;
 use crate::schema::NonEmptyText;
 use crate::schema::sexpr::SExpression;
 use crate::schema::types::{
@@ -44,11 +45,11 @@ pub fn stamp_schema_identity(
     schema: &mut OrbitalSchema,
     prior: Option<&OrbitalSchema>,
     synthetic_traits: &HashSet<String>,
-) {
+) -> Result<(), InstantiateError> {
     let mut minter = Minter::new(prior.and_then(|p| p.ledger.as_ref()), &schema.name);
 
     for orbital in &mut schema.orbitals {
-        stamp_orbital(orbital, synthetic_traits, &mut minter);
+        stamp_orbital(orbital, synthetic_traits, &mut minter)?;
     }
 
     schema.ledger = Some(IdentityLedger {
@@ -56,6 +57,7 @@ pub fn stamp_schema_identity(
         entries: minter.entries,
     });
     schema.schema_version = Some(SCHEMA_VERSION);
+    Ok(())
 }
 
 /// Auto-stamp on load. If `schema` carries no identity ledger — a raw,
@@ -66,20 +68,20 @@ pub fn stamp_schema_identity(
 /// chokepoint that makes name-only inputs impossible past the parse boundary,
 /// so the compiler's name-fallback rewriters are dead code.
 /// Returns every declaration id the author wrote that this re-mint replaced.
-pub fn ensure_stamped(schema: &mut OrbitalSchema) -> Vec<ReplacedAuthoredId> {
+pub fn ensure_stamped(schema: &mut OrbitalSchema) -> Result<Vec<ReplacedAuthoredId>, InstantiateError> {
     if schema.ledger.is_some() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let authored = declaration_ids(schema);
-    stamp_schema_identity(schema, None, &HashSet::new());
-    authored
+    stamp_schema_identity(schema, None, &HashSet::new())?;
+    Ok(authored
         .into_iter()
         .zip(declaration_ids(schema))
         .filter_map(|((path, before), (_, after))| match before {
             Some(id) if Some(&id) != after.as_ref() => Some(ReplacedAuthoredId { path, id }),
             _ => None,
         })
-        .collect()
+        .collect())
 }
 
 /// An authored declaration id that loading a ledger-less `.orb` replaced.
@@ -269,7 +271,11 @@ struct OrbitalIds {
     events_any: HashMap<String, String>,
 }
 
-fn stamp_orbital(orbital: &mut Orbital, synthetic_traits: &HashSet<String>, minter: &mut Minter) {
+fn stamp_orbital(
+    orbital: &mut Orbital,
+    synthetic_traits: &HashSet<String>,
+    minter: &mut Minter,
+) -> Result<(), InstantiateError> {
     orbital.id = Some(minter.mint(IdKind::Orbital, &orbital.name, None));
 
     let mut ids = OrbitalIds::default();
@@ -330,7 +336,7 @@ fn stamp_orbital(orbital: &mut Orbital, synthetic_traits: &HashSet<String>, mint
     // map only at genuine ref positions, so extra entries are inert; a MISSING entry is
     // the only hazard, so the scan errs broad.
     for tr in &mut orbital.traits {
-        let _ = crate::schema::instantiate::edit_linked(tr, |td| {
+        crate::schema::instantiate::edit_linked(tr, |td| {
             let Ok(body) = serde_json::to_value(&**td) else {
                 return;
             };
@@ -348,7 +354,7 @@ fn stamp_orbital(orbital: &mut Orbital, synthetic_traits: &HashSet<String>, mint
                 td.entity_ref_ids = entity_ref_ids;
                 td.trait_embed_ids = trait_embed_ids;
             }
-        });
+        })?;
     }
 
     // V4-W5 config-ref id side-map — covers BOTH inline and REFERENCE traits
@@ -382,6 +388,7 @@ fn stamp_orbital(orbital: &mut Orbital, synthetic_traits: &HashSet<String>, mint
 
     // Reference edges (dual-carry id siblings).
     resolve_orbital_edges(orbital, &ids);
+    Ok(())
 }
 
 /// Map each hoisted-synthetic trait name to its unique embedding parent trait
@@ -528,7 +535,7 @@ fn embed_id_map(
 
 /// Rebuild every inline trait's `trait_embed_ids` from its body as it stands now: a call-site config override that swaps
 /// an embed (`idleContent: <trait.X />`) changes the body after the first stamp, so the map follows the resolved embeds.
-pub fn refresh_trait_embed_ids(schema: &mut OrbitalSchema) {
+pub fn refresh_trait_embed_ids(schema: &mut OrbitalSchema) -> Result<(), InstantiateError> {
     for orbital in &mut schema.orbitals {
         let trait_ids: HashMap<String, String> = orbital
             .traits
@@ -541,14 +548,15 @@ pub fn refresh_trait_embed_ids(schema: &mut OrbitalSchema) {
             })
             .collect();
         for tr in &mut orbital.traits {
-            let _ = crate::schema::instantiate::edit_linked(tr, |td| {
+            crate::schema::instantiate::edit_linked(tr, |td| {
                 let next = embed_id_map(td, &trait_ids);
                 if td.trait_embed_ids != next {
                     Arc::make_mut(td).trait_embed_ids = next;
                 }
-            });
+            })?;
         }
     }
+    Ok(())
 }
 
 /// Write a minted declaration id onto its use: an inline body, or the binding of a bound or referenced use.
@@ -859,7 +867,7 @@ mod tests {
 
     fn stamped(orbitals: Vec<serde_json::Value>, prior: Option<&OrbitalSchema>) -> OrbitalSchema {
         let mut schema = program(orbitals);
-        stamp_schema_identity(&mut schema, prior, &HashSet::new());
+        stamp_schema_identity(&mut schema, prior, &HashSet::new()).unwrap();
         schema
     }
 
@@ -907,7 +915,7 @@ mod tests {
         assert_eq!(names, ["A", "B", "C", "D"]);
         let TraitReference::Inline(td) = &mut schema.orbitals[0].traits[0] else { panic!("inline") };
         std::sync::Arc::make_mut(td).trait_embed_ids = None;
-        refresh_trait_embed_ids(&mut schema);
+        refresh_trait_embed_ids(&mut schema).unwrap();
         assert_eq!(host_embeds(&schema), expected);
     }
 
@@ -917,7 +925,7 @@ mod tests {
         let TraitReference::Inline(td) = &mut schema.orbitals[0].traits[0] else { panic!("inline") };
         let td = std::sync::Arc::make_mut(td);
         td.ticks = None;
-        refresh_trait_embed_ids(&mut schema);
+        refresh_trait_embed_ids(&mut schema).unwrap();
         let names: Vec<String> = host_embeds(&schema).into_iter().map(|(k, _)| k).collect();
         assert_eq!(names, ["A", "C", "D"]);
     }
@@ -951,7 +959,7 @@ mod tests {
         let mut o = orbital("O", "E");
         o["traits"][0]["id"] = serde_json::json!("t-1");
         let mut schema = program(vec![o]);
-        let replaced = super::ensure_stamped(&mut schema);
+        let replaced = super::ensure_stamped(&mut schema).unwrap();
         assert_eq!(
             replaced,
             vec![super::ReplacedAuthoredId {
@@ -965,7 +973,7 @@ mod tests {
     #[test]
     fn control_ledgerless_load_without_authored_ids_reports_nothing() {
         let mut schema = program(vec![orbital("O", "E")]);
-        assert!(super::ensure_stamped(&mut schema).is_empty());
+        assert!(super::ensure_stamped(&mut schema).unwrap().is_empty());
     }
 
     #[test]
@@ -977,7 +985,7 @@ mod tests {
             schema_version: 1,
             entries: Default::default(),
         });
-        assert!(super::ensure_stamped(&mut schema).is_empty());
+        assert!(super::ensure_stamped(&mut schema).unwrap().is_empty());
         assert_eq!(trait_ids(&schema), vec!["t-1".to_string()]);
     }
 
