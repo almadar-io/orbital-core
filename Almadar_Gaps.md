@@ -151,7 +151,13 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Evidence: latent.
   Validate-preventable: no.
 
-Next code: `G-ORBITAL-CORE-422`
+- **G-ORBITAL-CORE-422** [architectural] — the server's main thread spun at 100% for over 30 minutes, with no log line and no answer to any request of the hosted review app, after a 10-second `program/inputs { stats: true }` tick ran while a 140 MB guest had just opened. Seen once on the erlang box (2026-12-20, release 18 of almadar-review-launchpad with a local stats tick; last stats line at 23:05:19, `guestBytes` 105 MB → 140 MB; `/proc/7/task/7` gained 100 ticks a second in user code while `orb-clock` slept on a futex). Without the stats tick (releases 19 and 20) the main thread stayed near 1%. Suspect, not proven (the box image has no debugger): `Kernel::held_into` (`kernel.rs`, EXEC-COST-2) walks every guest's whole kernel under `guests.read()` on the main thread, so a count over a large guest either runs for a very long time or never ends. Owner: orbital-core (the held-bytes count is bounded, or taken off the dispatch thread). Reproduce: a hosted program ticks `program/inputs { stats: true }` every 10 s while it opens Project Friday or Tukaj Lej as a guest twice. Prevention rung: (3) a kernel test that counts the held bytes of a program holding a large guest within a time limit.
+  Severity: high.
+  Root cause: OK9.
+  Evidence: observed.
+  Validate-preventable: no.
+
+Next code: `G-ORBITAL-CORE-423`
 
 - **G-ORBITAL-CORE-384** [mechanical] — `client::client_core::tests::host_feed::a_keyed_completion_pushed_to_the_window_folds_into_its_state_and_paint` fails under a loaded parallel lib run and passes alone: `heard_until` polls the window 50 times 100 ms apart (wall clock), so a busy machine runs out the 5 s before the host's completion lands (seen 2026-12-18 in a filtered `cargo test -p orbital-core-runtime --lib -- callsite fold capture` run, load ~3.5; passed alone 0.22 s). Owner: orbital-core runtime tests (wait on the completion itself, or drive the host feed deterministically, not on a wall-clock budget). Reproduce: run the runtime lib suite while another cargo build loads the machine. Prevention rung: none (a test-harness timing defect).
   Severity: low.
