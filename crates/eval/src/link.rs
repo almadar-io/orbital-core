@@ -697,6 +697,7 @@ pub enum ShareRefusal {
     TypeArgsDiff,
     SourceEntityDiff,
     DiffMismatch,
+    DiffNotInstantiable,
 }
 
 /// How often each link phase refused to share a use, by reason; one log per program resolve.
@@ -744,9 +745,9 @@ pub fn share_uses(schema: &mut OrbitalSchema, log: &mut RefusalLog) -> Result<Sh
     // The shared body of a declaration is its first use, so what every use gained from the passes after the copy
     // (effect rows, stamps) is held once and the bindings hold only what differs between uses.
     let mut bodies: HashMap<(String, String), Arc<TraitDefinition>> = HashMap::new();
-    let mut count = ShareCount { shared: 0, kept_inline: 0 };
-    for orbital in &mut schema.orbitals {
-        for reference in &mut orbital.traits {
+    let mut candidates: Vec<(usize, usize, Arc<TraitDefinition>, Arc<TraitDefinition>)> = Vec::new();
+    for (i, orbital) in schema.orbitals.iter().enumerate() {
+        for (j, reference) in orbital.traits.iter().enumerate() {
             let TraitReference::Inline(td) = reference else {
                 continue;
             };
@@ -757,23 +758,60 @@ pub fn share_uses(schema: &mut OrbitalSchema, log: &mut RefusalLog) -> Result<Sh
                 continue;
             }
             let body = Arc::clone(bodies.entry(key).or_insert_with(|| Arc::clone(td)));
-            let bound = match bind_by_diff(&body, td, log) {
-                Ok(binding) if serde_json::to_value(&*instantiate(&body, &binding)?).ok() == serde_json::to_value(&**td).ok() => {
-                    Some(binding)
-                }
+            candidates.push((i, j, body, Arc::clone(td)));
+        }
+    }
+    // Each use is checked on its own (its binding must rebuild it exactly), so the checks run on worker threads; each
+    // worker keeps its own refusal log and the caller's log absorbs them.
+    let check = |(_, _, body, td): &(usize, usize, Arc<TraitDefinition>, Arc<TraitDefinition>), log: &mut RefusalLog| -> Option<TraitBinding> {
+        match bind_by_diff(body, td, log) {
+            Ok(binding) => match instantiate(body, &binding) {
+                Ok(linked) if Arc::ptr_eq(&linked, td) || serde_json::to_value(&*linked).ok() == serde_json::to_value(&**td).ok() => Some(binding),
                 Ok(_) => {
                     log.record("share_uses", ShareRefusal::DiffMismatch);
                     None
                 }
-                Err(_) => None,
-            };
-            match bound {
-                Some(binding) => {
-                    *reference = TraitReference::Bound { body, binding: Arc::new(binding) };
-                    count.shared += 1;
+                Err(_) => {
+                    log.record("share_uses", ShareRefusal::DiffNotInstantiable);
+                    None
                 }
-                None => count.kept_inline += 1,
+            },
+            Err(_) => None,
+        }
+    };
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let decided: Vec<Option<TraitBinding>> = if workers < 2 || candidates.len() < 256 {
+        candidates.iter().map(|candidate| check(candidate, log)).collect()
+    } else {
+        let size = candidates.len().div_ceil(workers);
+        let chunks: Vec<(Vec<Option<TraitBinding>>, RefusalLog)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = candidates
+                .chunks(size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        let mut log = RefusalLog::default();
+                        let decided = chunk.iter().map(|candidate| check(candidate, &mut log)).collect::<Vec<_>>();
+                        (decided, log)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+        });
+        let mut decided = Vec::with_capacity(candidates.len());
+        for (chunk, chunk_log) in chunks {
+            decided.extend(chunk);
+            log.absorb(chunk_log);
+        }
+        decided
+    };
+    let mut count = ShareCount { shared: 0, kept_inline: 0 };
+    for ((i, j, body, _), bound) in candidates.into_iter().zip(decided) {
+        match bound {
+            Some(binding) => {
+                schema.orbitals[i].traits[j] = TraitReference::Bound { body, binding: Arc::new(binding) };
+                count.shared += 1;
             }
+            None => count.kept_inline += 1,
         }
     }
     tracing::info!(shared = count.shared, kept_inline = count.kept_inline, "share_uses");
