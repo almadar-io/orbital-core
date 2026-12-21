@@ -240,7 +240,13 @@ pub struct BindingContext {
     linear: Option<Arc<LinearLocal>>,
     /// What the program keeps per expression list (plans, declared callback kinds); `None` outside a kernel step, where
     /// nothing is kept between evaluations.
-    program_memo: Arc<super::literal_list::ProgramMemo>,
+    /// The program's per-list memo: the kernel's, set before a step runs; one of its own only when a context no kernel
+    /// built first reads it.
+    program_memo: std::sync::OnceLock<Arc<super::literal_list::ProgramMemo>>,
+    /// The step budget of the run this evaluation belongs to; `None` is unbounded, as outside a unit.
+    step_meter: Option<Arc<super::steps::StepMeter>>,
+    /// The trace this evaluation records into; `None` outside [`super::trace::evaluate_traced`].
+    trace: Option<Arc<super::trace::Collector>>,
 }
 
 /// The step-wide bindings of a [`BindingContext`] (read and written through it).
@@ -374,7 +380,9 @@ impl Default for BindingContext {
             }),
             locals: Arc::default(),
             linear: None,
-            program_memo: super::literal_list::ProgramMemo::new(),
+            program_memo: std::sync::OnceLock::new(),
+            step_meter: None,
+            trace: None,
         }
     }
 }
@@ -858,6 +866,8 @@ impl BindingContext {
             locals: Arc::clone(&self.locals),
             linear: self.linear.clone(),
             program_memo: self.program_memo.clone(),
+            step_meter: self.step_meter.clone(),
+            trace: self.trace.clone(),
         }
     }
 
@@ -879,16 +889,70 @@ impl BindingContext {
 
     /// Evaluate under the program's per-list memo.
     pub fn set_program_memo(&mut self, memo: Arc<super::literal_list::ProgramMemo>) -> &mut Self {
-        self.program_memo = memo;
+        self.program_memo = std::sync::OnceLock::from(memo);
         self
     }
 
+    /// Evaluate under `meter`: every node and operator work this evaluation does is charged to it.
+    pub fn set_step_meter(&mut self, meter: Arc<super::steps::StepMeter>) -> &mut Self {
+        self.step_meter = Some(meter);
+        self
+    }
+
+    /// Evaluate under no meter: a context kept past its run does not carry that run's.
+    pub fn clear_step_meter(&mut self) -> &mut Self {
+        self.step_meter = None;
+        self
+    }
+
+    pub fn step_meter(&self) -> Option<&Arc<super::steps::StepMeter>> {
+        self.step_meter.as_ref()
+    }
+
+    /// One evaluated node, charged to this evaluation's meter.
+    #[inline]
+    pub(crate) fn step(&self) -> Result<(), OrbitalError> {
+        match &self.step_meter {
+            Some(meter) => meter.step(),
+            None => Ok(()),
+        }
+    }
+
+    /// `work` steps an operator does in one call, charged to this evaluation's meter.
+    #[inline]
+    pub(crate) fn charge(&self, work: u64) -> Result<(), OrbitalError> {
+        match &self.step_meter {
+            Some(meter) => meter.charge(work),
+            None => Ok(()),
+        }
+    }
+
+    /// The steps this evaluation's unit has left; `u64::MAX` when nothing bounds it.
+    #[inline]
+    pub(crate) fn steps_left(&self) -> u64 {
+        self.step_meter.as_ref().map_or(u64::MAX, |meter| meter.left())
+    }
+
+    pub(crate) fn restore_steps(&self, left: u64) {
+        if let Some(meter) = &self.step_meter {
+            meter.restore(left);
+        }
+    }
+
+    pub(crate) fn set_trace(&mut self, trace: Arc<super::trace::Collector>) {
+        self.trace = Some(trace);
+    }
+
+    pub(crate) fn trace(&self) -> Option<&Arc<super::trace::Collector>> {
+        self.trace.as_ref()
+    }
+
     pub(crate) fn program_memo(&self) -> &Arc<super::literal_list::ProgramMemo> {
-        &self.program_memo
+        self.program_memo.get_or_init(super::literal_list::ProgramMemo::new)
     }
 
     pub(crate) fn plans(&self) -> &super::literal_list::ProgramMemo {
-        &self.program_memo
+        self.program_memo()
     }
 
     pub(crate) fn map_memo(&self) -> Option<&super::map_memo::SharedMapMemo> {
@@ -993,6 +1057,7 @@ use super::operators;
 
 mod builder;
 mod resolve;
+pub(crate) use resolve::BindingPath;
 pub use builder::{BindingContextBuilder, StepFacts};
 
 #[cfg(test)]

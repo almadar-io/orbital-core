@@ -1279,7 +1279,7 @@ use orbital_core_base::secret::Secret;
     }
 
     fn open(host: &NativeHost, fx: &Fx) {
-        let answer = host.answer(&request(OsOp::Open, vec![fx.s("file"), st("r")], Some("open")));
+        let answer = host.answer(&crate::kernel::Answering::outside(), &request(OsOp::Open, vec![fx.s("file"), st("r")], Some("open")));
         assert!(matches!(answer, IoAnswer::ServiceDeferred), "keyed Open must defer before waiting for a worker: {answer:?}");
     }
 
@@ -1300,7 +1300,7 @@ use orbital_core_base::secret::Secret;
                 let mut peer = None;
                 let fd = match kind {
                     "file" => {
-                        let IoAnswer::Os(Ok(opened)) = host.answer(&request(OsOp::Open, vec![fx.s("file"), st("r")], None)) else { panic!("inline Open") };
+                        let IoAnswer::Os(Ok(opened)) = host.answer(&crate::kernel::Answering::outside(), &request(OsOp::Open, vec![fx.s("file"), st("r")], None)) else { panic!("inline Open") };
                         let opened = opened.into_inner();
                         let Value::Number(fd) = get(&opened, "fd") else { panic!("Open descriptor") };
                         *fd as i64
@@ -1315,7 +1315,7 @@ use orbital_core_base::secret::Secret;
                 };
                 let result = if keyed {
                     let paused = pause_first(&handles, CompletionTestPhase::BeforeClaim);
-                    let answer = host.answer(&request(OsOp::Close, vec![n(fd)], Some("open")));
+                    let answer = host.answer(&crate::kernel::Answering::outside(), &request(OsOp::Close, vec![n(fd)], Some("open")));
                     assert!(matches!(answer, IoAnswer::ServiceDeferred), "{kind}: {answer:?}");
                     let lease = paused.entered.recv_timeout(Duration::from_secs(5)).expect("Close before claim");
                     paused.release.send(()).unwrap();
@@ -1324,7 +1324,7 @@ use orbital_core_base::secret::Secret;
                     terminal(&paused, lease);
                     result
                 } else {
-                    let IoAnswer::Os(result) = host.answer(&request(OsOp::Close, vec![n(fd)], None)) else { panic!("inline Close") };
+                    let IoAnswer::Os(result) = host.answer(&crate::kernel::Answering::outside(), &request(OsOp::Close, vec![n(fd)], None)) else { panic!("inline Close") };
                     result.map(Secret::into_inner)
                 };
                 if kind == "unknown" {
@@ -1349,13 +1349,13 @@ use orbital_core_base::secret::Secret;
         fs::write(fx.p("second/file"), b"second").unwrap();
         let handles = Arc::new(OsHandles::default());
         let (host, delivered) = native(&fx, handles.clone());
-        assert!(matches!(host.answer(&request(OsOp::Chdir, vec![fx.s("first")], None)), IoAnswer::Os(Ok(_))));
-        let IoAnswer::Os(Ok(expected)) = host.answer(&request(OsOp::ReadFile, vec![st("file")], None)) else { panic!("inline read") };
+        assert!(matches!(host.answer(&crate::kernel::Answering::outside(), &request(OsOp::Chdir, vec![fx.s("first")], None)), IoAnswer::Os(Ok(_))));
+        let IoAnswer::Os(Ok(expected)) = host.answer(&crate::kernel::Answering::outside(), &request(OsOp::ReadFile, vec![st("file")], None)) else { panic!("inline read") };
         let paused = pause_first(&handles, CompletionTestPhase::BeforeWork);
-        let answer = host.answer(&request(OsOp::ReadFile, vec![st("file")], Some("open")));
+        let answer = host.answer(&crate::kernel::Answering::outside(), &request(OsOp::ReadFile, vec![st("file")], Some("open")));
         assert!(matches!(answer, IoAnswer::ServiceDeferred), "{answer:?}");
         let lease = paused.entered.recv_timeout(Duration::from_secs(5)).expect("read paused before work");
-        assert!(matches!(host.answer(&request(OsOp::Chdir, vec![fx.s("second")], None)), IoAnswer::Os(Ok(_))));
+        assert!(matches!(host.answer(&crate::kernel::Answering::outside(), &request(OsOp::Chdir, vec![fx.s("second")], None)), IoAnswer::Os(Ok(_))));
         paused.release.send(()).unwrap();
         let (_, result) = delivered.recv_timeout(Duration::from_secs(5)).expect("read completion");
         assert_eq!(result, Ok(expected.into_inner()));
@@ -1374,9 +1374,9 @@ use orbital_core_base::secret::Secret;
             start: Some(fx.p("first")), ..Default::default()
         }, ..Default::default() });
         let (host, delivered) = native(&fx, handles.clone());
-        let IoAnswer::Os(Ok(expected)) = host.answer(&request(OsOp::ReadFile, vec![st("./file")], None)) else { panic!("inline anchored read") };
+        let IoAnswer::Os(Ok(expected)) = host.answer(&crate::kernel::Answering::outside(), &request(OsOp::ReadFile, vec![st("./file")], None)) else { panic!("inline anchored read") };
         let paused = pause_first(&handles, CompletionTestPhase::BeforeWork);
-        let answer = host.answer(&request(OsOp::ReadFile, vec![st("./file")], Some("open")));
+        let answer = host.answer(&crate::kernel::Answering::outside(), &request(OsOp::ReadFile, vec![st("./file")], Some("open")));
         assert!(matches!(answer, IoAnswer::ServiceDeferred), "{answer:?}");
         let lease = paused.entered.recv_timeout(Duration::from_secs(5)).expect("read paused before work");
         drop(host);
@@ -1384,7 +1384,7 @@ use orbital_core_base::secret::Secret;
             .anchors.start = Some(fx.p("second"));
         let denied = Fx::new().with_grants(|_| Vec::new());
         let later_host = native_context(&denied, handles.clone());
-        assert!(matches!(later_host.answer(&request(OsOp::ReadFile, vec![st("./file")], None)), IoAnswer::Os(Err(OsError { kind: OsErrorKind::Denied, .. }))));
+        assert!(matches!(later_host.answer(&crate::kernel::Answering::outside(), &request(OsOp::ReadFile, vec![st("./file")], None)), IoAnswer::Os(Err(OsError { kind: OsErrorKind::Denied, .. }))));
         paused.release.send(()).unwrap();
         let (_, result) = delivered.recv_timeout(Duration::from_secs(5)).expect("original-context completion");
         assert_eq!(result, Ok(expected.into_inner()));
@@ -1408,11 +1408,11 @@ use orbital_core_base::secret::Secret;
             }),
             principal: None, orbital: None,
         };
-        match host.answer(&request(None)) {
+        match host.answer(&crate::kernel::Answering::outside(), &request(None)) {
             IoAnswer::Os(Err(error)) => assert_eq!(error, expected),
             other => panic!("unkeyed refusal must remain inline: {other:?}"),
         }
-        let answer = host.answer(&request(Some("open".into())));
+        let answer = host.answer(&crate::kernel::Answering::outside(), &request(Some("open".into())));
         assert!(matches!(answer, IoAnswer::ServiceDeferred), "keyed stat refusal must defer: {answer:?}");
         let lease = paused.entered.recv_timeout(Duration::from_secs(5)).expect("refusal before claim");
         paused.release.send(()).unwrap();

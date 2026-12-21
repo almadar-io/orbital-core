@@ -11,12 +11,6 @@ pub(in crate::kernel) enum Entry {
 }
 
 impl RuntimeKernel {
-    /// The kernel a host's entry is sent to: this one when it is behind the `Arc` of [`RuntimeKernel::shared`] and no host
-    /// drives it.
-    pub(crate) fn entry_program(&self) -> Option<Arc<RuntimeKernel>> {
-        self.here_program()
-    }
-
     pub(in crate::kernel) fn kernel_error(error: DispatchError) -> KernelError {
         error.into_kernel()
     }
@@ -250,6 +244,12 @@ impl RuntimeKernel {
 }
 
 impl crate::kernel::Turn<'_> {
+    /// The kernel a host's entry is sent to: this one when it is behind the `Arc` of [`RuntimeKernel::shared`] and no host
+    /// drives it.
+    pub(crate) fn entry_program(&self) -> Option<Arc<RuntimeKernel>> {
+        self.here_program()
+    }
+
     /// Run the dispatch `start` begins to its end for a host's thread: a message to the program's mailbox, run in turns
     /// bounded at [`crate::kernel::owners::UNITS_PER_TURN`] units by the calling-thread scheduler while this thread drains
     /// until the reply lands; the kernel answers its asks itself. An entry nothing could answer while its caller waits (its own
@@ -865,11 +865,11 @@ impl crate::kernel::Turn<'_> {
     /// The first pass of a store ask's driver, run as its frame's message on the row kernel the frame's key chose, under
     /// that kernel: driven to its end with the host's answers, then the call lands with the driver's reply, parks
     /// on the work it booked, or fails.
-    pub(crate) fn run_driver_pass(&self, pass: crate::kernel::store_park::DriverPass, runner: &std::sync::Arc<dyn crate::kernel::owners::OwnerRunner>) {
+    pub(crate) fn run_driver_pass(&self, message: &crate::kernel::Turn<'_>, pass: crate::kernel::store_park::DriverPass, runner: &std::sync::Arc<dyn crate::kernel::owners::OwnerRunner>) {
         let crate::kernel::store_park::DriverPass { driver, call, .. } = pass;
         match self.admit_entry().map_err(DispatchError::from).and_then(|()| self.drive_entry(driver)) {
             Err(error) => self.finish_driver_pass(&call, Err(error)),
-            Ok(progress) => self.kernel().drive_store_pass(runner, progress, call),
+            Ok(progress) => self.kernel().drive_store_pass(message, runner, progress, call),
         }
     }
 
@@ -1125,7 +1125,7 @@ mod later_entry_tests {
             crate::os_host::OsGrants::default(),
             handles.clone(),
         ));
-        let answer: Arc<crate::os_host::completion::CompletionAnswerer> = Arc::new(move |request: &crate::resumable::IoRequest| native.answer(request));
+        let answer: Arc<crate::os_host::completion::CompletionAnswerer> = Arc::new(move |ask: &_, request: &crate::resumable::IoRequest| native.answer(ask, request));
         let sink = Arc::new(crate::os_host::completion::KernelCompletionSink::new(kernel.clone(), answer, Arc::new(|_: &crate::resumable::CallSite, _: &str, _: &orbital_core_base::value::Value, _: Option<&str>, _: Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError>| {})));
         handles.completions.set_sink(sink);
         let _ = kernel.start_owners();

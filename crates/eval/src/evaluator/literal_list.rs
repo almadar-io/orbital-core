@@ -8,6 +8,7 @@ use super::operators::kind::OperatorKind;
 use orbital_core_base::schema::sexpr::SExpression;
 use orbital_core_base::value::{value_map_with_capacity, ByAllocation, Shared, Value};
 use orbital_core_base::effect_types::Effect;
+use orbital_core_base::ir::types::DeclaredShape;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -57,6 +58,15 @@ impl PendingTraitTypes {
 pub struct ProgramMemo {
     plans: RwLock<ByAllocation<Vec<SExpression>, Arc<ExprPlan>>>,
     declared: RwLock<ByAllocation<Vec<SExpression>, Verdict>>,
+    paths: RwLock<ByAllocation<String, Arc<super::context::BindingPath>>>,
+    shapes: RwLock<DeclaredShapes>,
+}
+
+/// The declared shapes a program reads: by the allocation of the text they were read from, and by the text itself.
+#[derive(Default)]
+struct DeclaredShapes {
+    at: ByAllocation<String, Arc<DeclaredShape>>,
+    by_text: std::collections::HashMap<String, Arc<DeclaredShape>>,
 }
 
 impl std::fmt::Debug for ProgramMemo {
@@ -95,6 +105,38 @@ impl ProgramMemo {
 
     fn stored(&self, items: &Shared<Vec<SExpression>>) -> Option<Verdict> {
         self.declared.read().unwrap_or_else(|poisoned| poisoned.into_inner()).get(items).cloned()
+    }
+
+    /// The parse of the binding text `binding`, made once per allocation of that text.
+    pub(crate) fn binding_path(&self, binding: &Shared<String>) -> Arc<super::context::BindingPath> {
+        if let Some(known) = self.paths.read().unwrap_or_else(|poisoned| poisoned.into_inner()).get(binding) {
+            return known.clone();
+        }
+        let path = Arc::new(super::context::BindingPath::parse(binding.strip_prefix('@').unwrap_or(binding.as_str())));
+        self.paths.write().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(binding, path.clone());
+        path
+    }
+
+    /// The shape of the declared-shape text `text`, read once per text and found again by the allocation holding it.
+    pub(crate) fn declared_shape_of<E>(
+        &self,
+        text: &Shared<String>,
+        read: impl FnOnce() -> Result<DeclaredShape, E>,
+    ) -> Result<Arc<DeclaredShape>, E> {
+        if let Some(known) = self.shapes.read().unwrap_or_else(|poisoned| poisoned.into_inner()).at.get(text) {
+            return Ok(known.clone());
+        }
+        let mut shapes = self.shapes.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let shape = match shapes.by_text.get(text.as_str()) {
+            Some(known) => known.clone(),
+            None => {
+                let made = Arc::new(read()?);
+                shapes.by_text.insert(text.as_str().to_owned(), made.clone());
+                made
+            }
+        };
+        shapes.at.insert(text, shape.clone());
+        Ok(shape)
     }
 
     /// How many lists hold a plan.

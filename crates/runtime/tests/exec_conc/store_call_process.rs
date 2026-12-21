@@ -159,12 +159,12 @@ fn served() -> Served {
     let asked: Arc<Mutex<Vec<(String, CallSite)>>> = Arc::default();
     let answer: Arc<CompletionAnswerer> = {
         let asked = Arc::clone(&asked);
-        Arc::new(move |request: &IoRequest| match request {
+        Arc::new(move |ask: &_, request: &IoRequest| match request {
             IoRequest::Os { key: Some(key), site: Some(site), .. } => {
                 asked.lock().unwrap().push((key.clone(), site.clone()));
                 IoAnswer::ServiceDeferred
             }
-            other => native.answer(other),
+            other => native.answer(ask, other),
         })
     };
     let done: Arc<CompletionDone> = Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
@@ -252,7 +252,7 @@ fn dispatch_desk(served: &Served, session: Option<&str>, event: &str) -> Result<
     }
     let scope = served.sink.begin_dispatch();
     let answer = Arc::clone(&served.answer);
-    let ask = |request: &IoRequest| scope.answer(&*answer, request);
+    let ask = |request: &IoRequest| scope.answer(&|inner| answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
     turn
         .start_dispatch("Desk", None, event, Value::Null, None, None)
         .and_then(|progress| drive_blocking(&served.kernel, progress, &ask))

@@ -530,6 +530,7 @@ pub struct RuntimeKernel {
     trace_steps: orbital_core_base::sync::Mutex<std::collections::BTreeMap<u64, Vec<crate::dispatch_trace::TraceStep>>>,
     /// What the program keeps per expression list: each leaf effect parsed once, plans, declared callback kinds.
     program_memo: Arc<orbital_core_eval::evaluator::literal_list::ProgramMemo>,
+    meters: Arc<run_scratch::MeterPool>,
     /// The `program/dispatch { reply }` calls into this kernel waiting for a reply emit.
     reply_waiters: Arc<orbital_core_base::sync::Mutex<Vec<Arc<reply_wait::ReplyWaiter>>>>,
     entity_source: Arc<dyn EntitySource>,
@@ -898,6 +899,7 @@ impl RuntimeKernel {
             reply_waiters: Arc::default(),
             trace_steps: orbital_core_base::sync::Mutex::default(),
             program_memo: orbital_core_eval::evaluator::literal_list::ProgramMemo::new(),
+            meters: Arc::default(),
             entity_source,
             io,
             rows: entity_handler,
@@ -1028,49 +1030,6 @@ impl RuntimeKernel {
         self.settings.cost_meter.read().clone()
     }
 
-    /// Measure every step and authored effect this thread runs until the guard drops (EXEC-COST-1).
-    pub fn cost_scope() -> CostScope {
-        CostScope::enter()
-    }
-
-    /// Run `f` with every step and authored effect it runs on this thread measured (EXEC-COST-1).
-    pub fn with_cost<R>(&self, f: impl FnOnce() -> R) -> R {
-        let _scope = CostScope::enter();
-        f()
-    }
-
-    /// A reading for a step or effect starting now, when a cost scope is open and the host gave a meter.
-    pub(crate) fn cost_begin(&self) -> Option<orbital_core_base::cost::CostStart> {
-        if COST_SCOPE.with(std::cell::Cell::get) == 0 {
-            return None;
-        }
-        self.settings.cost_meter.read().clone().map(orbital_core_base::cost::CostStart::begin)
-    }
-
-    /// Record a planner notice for the measured step running on this thread; nothing outside a cost scope.
-    pub(crate) fn cost_notice(code: &str) {
-        if COST_SCOPE.with(std::cell::Cell::get) != 0 {
-            COST_NOTICES.with(|notices| notices.borrow_mut().push(code.to_string()));
-        }
-    }
-
-    /// Where this thread's notice list stands as a measured step starts.
-    pub(crate) fn cost_notice_mark(started: &Option<orbital_core_base::cost::CostStart>) -> usize {
-        if started.is_none() {
-            return 0;
-        }
-        COST_NOTICES.with(|notices| notices.borrow().len())
-    }
-
-    /// The notices a measured step recorded since `mark`, removed from the list.
-    pub(crate) fn cost_notices_since(mark: usize) -> Vec<String> {
-        COST_NOTICES.with(|notices| {
-            let mut notices = notices.borrow_mut();
-            let at = mark.min(notices.len());
-            notices.split_off(at)
-        })
-    }
-
     /// The bytes each of this kernel's tables holds (EXEC-COST-2).
     pub fn held_bytes(&self) -> HeldTables {
         let mut tables = self.held_into(&mut orbital_core_base::held::HeldBytes::default());
@@ -1186,6 +1145,7 @@ impl crate::kernel::Turn<'_> {
         // holding no owner's turn (P-058 L8).
         let viewer = self.session_viewer().map_err(|e| e.to_string())?;
         let mut ctx = BindingContext::new();
+        self.meter(&mut ctx);
         ctx.set_user(viewer);
         self.rows.resolve_rows(reference, &ctx)
     }
@@ -1468,6 +1428,7 @@ pub use deadlines::HostWake;
 pub mod owners;
 mod here_runner;
 pub mod process_drive;
+pub use process_drive::{Answering, AskId};
 pub(crate) mod process;
 pub mod viewer_dispatch;
 pub(crate) mod scheduler;
@@ -1560,17 +1521,24 @@ pub(crate) struct UnitStepScope<'a> {
     entity_id: &'a str,
 }
 
-impl RuntimeKernel {
-    /// Start the unit of `trait_name` handling `event` on `entity_id` with the kernel's step budget.
-    pub(crate) fn enter_unit_steps<'a>(&'a self, trait_name: &'a str, event: &'a str, entity_id: &'a str) -> UnitStepScope<'a> {
+impl<'k> crate::kernel::Turn<'k> {
+    /// Start the unit of `trait_name` handling `event` on `entity_id` with the kernel's step budget, on this run's meter.
+    pub(crate) fn enter_unit_steps<'a>(&self, trait_name: &'a str, event: &'a str, entity_id: &'a str) -> UnitStepScope<'a>
+    where
+        'k: 'a,
+    {
+        let kernel = self.kernel();
         UnitStepScope {
-            kernel: self,
-            steps: orbital_core_eval::evaluator::steps::enter(self.config.step_budget, trait_name, event),
+            kernel,
+            steps: self.steps().enter(kernel.config.step_budget, trait_name, event),
             trait_name,
             event,
             entity_id,
         }
     }
+}
+
+impl RuntimeKernel {
 
     /// Hands `trait_name` to the island compiler on its first step; one atomic read once every trait has stepped, or
     /// when no compiler was installed at registration.
@@ -1643,11 +1611,6 @@ const STEP_COST_SHARDS: usize = 64;
 /// One shard of step costs: place, then trait, then event, to (count, wall nanoseconds).
 type StepCostShard = std::collections::HashMap<Option<usize>, std::collections::HashMap<String, std::collections::HashMap<String, (u64, u64)>>>;
 
-orbital_core_base::kernel_local! {
-    static COST_SCOPE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    static COST_NOTICES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
 /// What [`RuntimeKernel::held_bytes`] answers: the bytes of each table, every shared allocation counted once across
 /// all of them (a guest's tables count toward `guests`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1661,19 +1624,54 @@ pub struct HeldTables {
     pub host: u64,
 }
 
-/// An open cost scope on this thread; scopes nest and the last one out closes it.
-pub struct CostScope;
-
-impl CostScope {
-    pub(crate) fn enter() -> Self {
-        COST_SCOPE.with(|depth| depth.set(depth.get() + 1));
-        Self
-    }
-}
+/// An open cost scope on a run's scratch; scopes nest and the last one out closes it.
+pub struct CostScope(Arc<run_scratch::RunScratch>);
 
 impl Drop for CostScope {
     fn drop(&mut self) {
-        COST_SCOPE.with(|depth| depth.set(depth.get() - 1));
+        self.0.cost.close();
+    }
+}
+
+impl crate::kernel::Turn<'_> {
+    /// Measure every step and authored effect of the run this turn steps in, and of the runs it starts, until the guard drops
+    /// (EXEC-COST-1).
+    pub fn cost_scope(&self) -> CostScope {
+        let scratch = self.scratch();
+        scratch.cost.open();
+        CostScope(scratch)
+    }
+
+    /// This turn with every step and authored effect of the runs it starts measured (EXEC-COST-1).
+    pub fn measured(self) -> Self {
+        self.measure();
+        self
+    }
+
+    /// Measure every step and authored effect of the runs this turn starts (EXEC-COST-1).
+    pub fn measure(&self) {
+        self.scratch().cost.open();
+    }
+
+    /// A reading for a step or effect starting now, when its run is measured and the host gave a meter.
+    pub(crate) fn cost_begin(&self) -> Option<orbital_core_base::cost::CostStart> {
+        if !self.scratch().cost.is_open() {
+            return None;
+        }
+        self.settings.cost_meter.read().clone().map(orbital_core_base::cost::CostStart::begin)
+    }
+
+    /// Where the notice list of this turn's run stands as a measured step starts.
+    pub(crate) fn cost_notice_mark(&self, started: &Option<orbital_core_base::cost::CostStart>) -> usize {
+        if started.is_none() {
+            return 0;
+        }
+        self.scratch().cost.mark()
+    }
+
+    /// The notices a measured step recorded since `mark`, removed from the list.
+    pub(crate) fn cost_notices_since(&self, mark: usize) -> Vec<String> {
+        self.scratch().cost.since(mark)
     }
 }
 

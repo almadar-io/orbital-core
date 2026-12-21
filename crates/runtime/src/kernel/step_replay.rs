@@ -700,11 +700,13 @@ pub fn replay_dispatch(
     fire: StepFire<'_>,
     payload: Value,
     session: Option<&str>,
+    cost: bool,
 ) -> Result<DispatchOutcomes, String> {
     let turn = match session {
         Some(session) => kernel.host_turn(Some(session)),
         None => kernel.program_turn(),
     };
+    let turn = if cost { turn.measured() } else { turn };
     let answer = |request: &IoRequest| step_answer(kernel, credentials, answers, request);
     let dispatched = post_fire(&turn, session, trait_name, fire, payload, &answer).map_err(|e| e.to_string())?;
     let mut completions = Vec::new();
@@ -1271,7 +1273,7 @@ mod tests {
             false,
             true,
             true,
-            &mut |t, e, p, _, s| replay_dispatch(&kernel, &credentials, &answers, t, e, p, s),
+            &mut |t, e, p, _, s| replay_dispatch(&kernel, &credentials, &answers, t, e, p, s, false),
         )
         .map(|report| serde_json::to_value(report).unwrap())
     }
@@ -1315,7 +1317,7 @@ mod tests {
             false,
             true,
             true,
-            &mut |t, e, p, _, s| replay_dispatch(&kernel, &credentials, &answers, t, e, p, s),
+            &mut |t, e, p, _, s| replay_dispatch(&kernel, &credentials, &answers, t, e, p, s, false),
         )
         .map(|report| serde_json::to_value(report).unwrap())
         .map_err(|r| r.error)
@@ -1432,7 +1434,7 @@ mod tests {
         let steps = vec![serde_json::json!({ "trait": trait_name, "event": "ASK", "session": session })];
         let _ = play_steps(&kernel, &clock, &credentials, &answers, &defs, &steps, false, true, true, &mut |t, e, p, _, s| {
             *posted.borrow_mut() = Some(s.map(str::to_string));
-            replay_dispatch(&kernel, &credentials, &answers, t, e, p, s)
+            replay_dispatch(&kernel, &credentials, &answers, t, e, p, s, false)
         });
         posted.into_inner().flatten()
     }
@@ -1716,11 +1718,12 @@ mod tests {
 
     #[test]
     fn a_program_places_its_own_operators_and_a_run_of_another_program_on_the_same_thread_does_not_inherit_them() {
-        let placed = play_on(CONSENT, serde_json::json!([{ "trait": "Caller", "event": "GO", "answers": [{ "operator": "audio/clock", "ok": { "code": "abc" } }] }]));
-        assert!(placed.is_ok(), "{placed:?}");
-        let bare = CONSENT.replace(r#","_metadata":{"operatorSites":{"audio/clock":"client"}}"#, "");
-        let error = play_on(&bare, serde_json::json!([{ "trait": "Caller", "event": "GO", "answers": [{ "operator": "audio/clock", "ok": { "code": "abc" } }] }])).unwrap_err();
-        assert!(error.contains("is not an os operator or a client host ask"), "control: the first program's sites do not leak: {error}");
+        let answers = serde_json::json!([{ "operator": "zz-unplaced/ask", "ok": { "code": "abc" } }]);
+        let mine = BTreeMap::from([("zz-unplaced/ask".to_string(), orbital_core_base::runs_on::RunsOn::Client)]);
+        let placed = scripted_answers(0, &answers, false, &mine).unwrap();
+        assert_eq!(placed.host.len(), 1, "the program's own site table places its ask");
+        let error = scripted_answers(0, &answers, false, &BTreeMap::new()).err().unwrap();
+        assert!(error.contains("is not an os operator or a client host ask"), "control: another program's table does not carry it: {error}");
     }
 
     fn consent_step(event: &str, answer: serde_json::Value) -> Result<serde_json::Value, String> {
@@ -2007,7 +2010,7 @@ mod tests {
         kernel.register_schema(schema).unwrap();
         let (credentials, answers) = (StepCredentials::new(), StepAnswers::new());
         play_steps(&kernel, &clock, &credentials, &answers, &defs, steps.as_array().unwrap(), false, keep_states, true,
-            &mut |t, e, p, _, s| replay_dispatch(&kernel, &credentials, &answers, t, e, p, s))
+            &mut |t, e, p, _, s| replay_dispatch(&kernel, &credentials, &answers, t, e, p, s, false))
         .expect("the steps play")
     }
 
@@ -2051,7 +2054,7 @@ mod tests {
             let mut seen = false;
             play_steps(&kernel, &clock, &credentials, &answers, &defs, steps.as_array().unwrap(), false, false, ask, &mut |t, e, p, _, s| {
                 seen |= kernel.records_entity_after();
-                replay_dispatch(&kernel, &credentials, &answers, t, e, p, s)
+                replay_dispatch(&kernel, &credentials, &answers, t, e, p, s, false)
             })
             .expect("the steps play");
             seen
@@ -2121,7 +2124,7 @@ mod tests {
                 if serde_json::to_value(&p).unwrap()["key"] == "i" {
                     Err("Payload validation failed for event 'KEY': key (wrong-type)".to_string())
                 } else {
-                    replay_dispatch(&kernel, &credentials, &answers, t, e, p, s)
+                    replay_dispatch(&kernel, &credentials, &answers, t, e, p, s, false)
                 }
             },
         )

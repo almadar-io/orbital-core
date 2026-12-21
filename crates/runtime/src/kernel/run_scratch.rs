@@ -20,9 +20,73 @@ impl Default for ScratchId {
     }
 }
 
+/// Whether the run's steps are measured and the planner notices they recorded (EXEC-COST-1); scopes nest.
+#[derive(Default)]
+pub(crate) struct CostBook {
+    open: std::sync::atomic::AtomicU32,
+    notices: orbital_core_base::sync::Mutex<Vec<String>>,
+}
+
+impl CostBook {
+    pub(crate) fn is_open(&self) -> bool {
+        self.open.load(std::sync::atomic::Ordering::Relaxed) != 0
+    }
+
+    pub(crate) fn open(&self) {
+        self.open.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn close(&self) {
+        self.open.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Record a planner notice for the measured step running; nothing while no scope is open.
+    pub(crate) fn notice(&self, code: &str) {
+        if self.is_open() {
+            self.notices.lock().push(code.to_string());
+        }
+    }
+
+    pub(crate) fn mark(&self) -> usize {
+        self.notices.lock().len()
+    }
+
+    pub(crate) fn since(&self, mark: usize) -> Vec<String> {
+        let mut notices = self.notices.lock();
+        let at = mark.min(notices.len());
+        notices.split_off(at)
+    }
+}
+
+/// The step meters of a kernel's finished runs, for the next run to take: a run never allocates one once the kernel has
+/// run (the meter and its name buffers are made once and reset).
+#[derive(Default)]
+pub(crate) struct MeterPool(orbital_core_base::sync::Mutex<Vec<Arc<orbital_core_eval::evaluator::steps::StepMeter>>>);
+
+impl MeterPool {
+    fn take(&self) -> Arc<orbital_core_eval::evaluator::steps::StepMeter> {
+        self.0.lock().pop().unwrap_or_else(orbital_core_eval::evaluator::steps::StepMeter::new)
+    }
+
+    fn give(&self, meter: Arc<orbital_core_eval::evaluator::steps::StepMeter>) {
+        if Arc::strong_count(&meter) == 1 {
+            meter.reset();
+            self.0.lock().push(meter);
+        }
+    }
+}
+
+/// A run's step meter and the pool it goes back to when the run ends.
+pub(crate) struct HeldMeter {
+    meter: Arc<orbital_core_eval::evaluator::steps::StepMeter>,
+    pool: Arc<MeterPool>,
+}
+
 #[derive(Default)]
 pub(crate) struct RunScratch {
     id: ScratchId,
+    /// Whether the run's steps are measured, and the notices they recorded.
+    pub(crate) cost: CostBook,
     /// The answerer the run's drive installed for its asks ([`crate::resumable::IoPort::answer_now_in`]), held on the run's
     /// scratch so two drives on one kernel never answer each other's asks.
     pub(crate) answerer: orbital_core_base::sync::Mutex<Option<crate::resumable::NowCall>>,
@@ -73,9 +137,25 @@ pub(crate) struct RunScratch {
     pub(super) held_origin: RwLock<Option<envelope::Origin>>,
     /// The state a step committed as it suspended on I/O (G-CROSS-259), for the resumable run to carry.
     pub(crate) suspended_commit: RwLock<Option<ProvisionalCommit>>,
+    /// The step budget of the units the run enters (EXEC-EVAL-13), taken from the kernel's pool on first use; the contexts
+    /// the run builds carry it.
+    steps: std::sync::OnceLock<HeldMeter>,
+}
+
+impl Drop for RunScratch {
+    fn drop(&mut self) {
+        if let Some(HeldMeter { meter, pool }) = self.steps.take() {
+            pool.give(meter);
+        }
+    }
 }
 
 impl RunScratch {
+    /// The run's step meter, taken from `pool` the first time the run asks.
+    pub(crate) fn steps(&self, pool: &Arc<MeterPool>) -> &Arc<orbital_core_eval::evaluator::steps::StepMeter> {
+        &self.steps.get_or_init(|| HeldMeter { meter: pool.take(), pool: Arc::clone(pool) }).meter
+    }
+
     /// The number this run's scratch was born with.
     pub(crate) fn id(&self) -> u64 {
         self.id.0
@@ -91,6 +171,28 @@ mod tests {
     fn kernel() -> Arc<RuntimeKernel> {
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
         RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default())
+    }
+
+    #[test]
+    fn a_finished_run_hands_its_step_meter_to_the_next_and_a_meter_still_held_is_not_reused() {
+        let kernel = kernel();
+        let first = {
+            let turn = kernel.turn(Arc::new(viewer_scope::RunContext::default()));
+            let meter = turn.steps();
+            let _unit = meter.enter(10, "A", "GO");
+            Arc::as_ptr(&meter)
+        };
+        let turn = kernel.turn(Arc::new(viewer_scope::RunContext::default()));
+        let again = turn.steps();
+        assert_eq!(Arc::as_ptr(&again), first, "the next run took the meter the finished one left");
+        assert_eq!(again.left(), u64::MAX, "the meter came back reset");
+        drop(turn);
+        let held = {
+            let turn = kernel.turn(Arc::new(viewer_scope::RunContext::default()));
+            turn.steps()
+        };
+        let third = kernel.turn(Arc::new(viewer_scope::RunContext::default()));
+        assert_ne!(Arc::as_ptr(&third.steps()), Arc::as_ptr(&held), "control: a meter a context still holds is not handed on");
     }
 
     #[test]

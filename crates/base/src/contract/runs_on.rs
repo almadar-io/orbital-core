@@ -107,6 +107,8 @@ pub struct Residence {
     client: std::collections::HashSet<String>,
     /// Services whose only runtime is the browser: a call to one runs there.
     browser_services: std::collections::HashSet<String>,
+    /// The program's own `operatorSites`: the placement of an operator the kernel's tables and the registry do not name.
+    sites: std::sync::Arc<std::collections::BTreeMap<String, RunsOn>>,
 }
 
 impl Residence {
@@ -128,6 +130,7 @@ impl Residence {
                 .map(|e| e.name.clone())
                 .collect(),
             browser_services: Default::default(),
+            sites: Default::default(),
         }
     }
 
@@ -141,7 +144,30 @@ impl Residence {
                 .map(|e| e.name.clone())
                 .collect(),
             browser_services: module.browser_services.iter().cloned().collect(),
+            sites: Default::default(),
         }
+    }
+
+    /// The same residence, placing operators by the program's `sites` table.
+    pub fn with_operator_sites(mut self, sites: std::sync::Arc<std::collections::BTreeMap<String, RunsOn>>) -> Self {
+        self.sites = sites;
+        self
+    }
+
+    /// The same residence, placing operators by the `operatorSites` a program's `_metadata` carries.
+    pub fn with_metadata_operator_sites(
+        self,
+        sites: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> Result<Self, String> {
+        match sites {
+            Some(sites) => Ok(self.with_operator_sites(std::sync::Arc::new(parse_operator_sites(sites)?))),
+            None => Ok(self),
+        }
+    }
+
+    /// Where `operator` runs for this program: its own sites table, the kernel's tables, then the registry.
+    pub fn site_of(&self, operator: &str) -> RunsOn {
+        runs_on_known(operator, &self.sites).unwrap_or(RunsOn::Any)
     }
 
     /// The same residence, with `services` declared browser-only.
@@ -193,7 +219,7 @@ pub fn effect_site(
     args: &[crate::schema::sexpr::SExpression],
     residence: &Residence,
 ) -> RunsOn {
-    let site = runs_on(operator);
+    let site = residence.site_of(operator);
     if site != RunsOn::Server {
         return site;
     }
@@ -246,7 +272,7 @@ pub fn effect_placements(
             Value::Array(list) => {
                 let items = list.as_boxed().unwrap_or(&[]);
                 if let Some(Value::String(head)) = items.first() {
-                    if runs_on(head.as_str()) == RunsOn::Server {
+                    if residence.site_of(head.as_str()) == RunsOn::Server {
                         let args = items[1..]
                             .iter()
                             .map(|arg| SExpression::try_from(arg.clone()).map_err(|e| format!("{}: {e}", head.as_str())))
@@ -899,7 +925,7 @@ pub fn expr_leg_touches(
                 return Ok(then_each(&cond, &arms));
             }
             let own = match head {
-                Some(op) if runs_on(op) == RunsOn::Server => match crate::effect_types::parse_effect(expr)? {
+                Some(op) if residence.site_of(op) == RunsOn::Server => match crate::effect_types::parse_effect(expr)? {
                     Some(e) => LegTouch::of_effect(&e, residence),
                     None => LegTouch { browser_rows: false, server_work: true },
                 },
@@ -1495,6 +1521,15 @@ mod tests {
         assert_eq!(known_site("program/print", &none, Some(None)), Some(RunsOn::Any));
         let bad = std::collections::BTreeMap::from([("x/y".to_string(), "sideways".to_string())]);
         assert!(parse_operator_sites(&bad).unwrap_err().contains("not client, server or any"));
+    }
+
+    #[test]
+    fn the_analyser_places_a_custom_operator_as_the_executor_does_by_the_programs_sites() {
+        let sites = std::sync::Arc::new(std::collections::BTreeMap::from([("x/y".to_string(), RunsOn::Client)]));
+        let mine = Residence::none().with_operator_sites(sites.clone());
+        assert_eq!(mine.site_of("x/y"), runs_on_known("x/y", &sites).unwrap_or(RunsOn::Any));
+        assert_eq!(effect_site("x/y", &[], &mine), RunsOn::Client);
+        assert_eq!(effect_site("x/y", &[], &Residence::none()), RunsOn::Any, "control: another program's residence does not place it");
     }
 
     #[test]

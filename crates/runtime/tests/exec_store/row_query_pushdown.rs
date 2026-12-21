@@ -820,9 +820,20 @@ fn fly(
     host: &InMemoryEntityCache,
     override_with: &dyn Fn(&IoRequest) -> Option<IoAnswer>,
 ) -> (Vec<IoRequest>, Result<DispatchOutcomes, String>) {
+    fly_in(kernel.program_turn(), event, host, override_with)
+}
+
+/// [`fly`] as the turn `turn` starts the dispatch, so a measured turn measures it.
+fn fly_in(
+    turn: orbital_core_runtime::kernel::Turn<'_>,
+    event: &str,
+    host: &InMemoryEntityCache,
+    override_with: &dyn Fn(&IoRequest) -> Option<IoAnswer>,
+) -> (Vec<IoRequest>, Result<DispatchOutcomes, String>) {
+    let kernel = turn.kernel();
     let mut log = Vec::new();
-    let mut progress = kernel
-        .program_turn().start_dispatch("Tickets", None, event, Value::Null, None, None)
+    let mut progress = turn
+        .start_dispatch("Tickets", None, event, Value::Null, None, None)
         .unwrap();
     loop {
         match progress {
@@ -2174,7 +2185,7 @@ fn notices_of(out: &[(String, orbital_core_runtime::process_result::ProcessEvent
 fn cost_notices_a_declined_fetch_lists_its_fallback_in_every_measured_step() {
     let k = metered_kernel();
     for _ in 0..2 {
-        let out = k.with_cost(|| fly(&k, "LIST", &seeded(), &decline_all).1.unwrap());
+        let out = fly_in(k.program_turn().measured(), "LIST", &seeded(), &decline_all).1.unwrap();
         assert!(out.iter().all(|(_, r)| r.cost.is_some()));
         let notices = notices_of(&out);
         assert!(!notices.is_empty(), "{notices:?}");
@@ -2185,7 +2196,7 @@ fn cost_notices_a_declined_fetch_lists_its_fallback_in_every_measured_step() {
 #[test]
 fn cost_notices_control_a_pushed_down_fetch_lists_none() {
     let k = metered_kernel();
-    let out = k.with_cost(|| fly(&k, "LIST", &seeded(), &pushed).1.unwrap());
+    let out = fly_in(k.program_turn().measured(), "LIST", &seeded(), &pushed).1.unwrap();
     assert!(out.iter().all(|(_, r)| r.cost.is_some()));
     assert_eq!(notices_of(&out), Vec::<String>::new());
 }

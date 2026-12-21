@@ -19,7 +19,7 @@ struct Answering {
 }
 
 impl IslandRunner for Answering {
-    fn run(&self, _key: &str, _input: &[u8], _steps_left: u64) -> Option<(Vec<u8>, u64)> {
+    fn run(&self, _key: &str, _input: &[u8], _steps_left: u64, _meter: Option<&std::sync::Arc<orbital_core_eval::evaluator::steps::StepMeter>>) -> Option<(Vec<u8>, u64)> {
         self.runs.set(self.runs.get() + 1);
         let mut memory = vec![0u8; 64];
         memory[ANSWER as usize..ANSWER as usize + 4].copy_from_slice(&32u32.to_le_bytes());
@@ -43,7 +43,9 @@ fn loop_expr() -> SExpression {
 fn used_by(expr: &SExpression, memo: &std::sync::Arc<ProgramMemo>) -> (Value, u64) {
     let mut ctx = BindingContextBuilder::new().build();
     ctx.set_program_memo(std::sync::Arc::clone(memo));
-    let unit = steps::enter(1_000_000, "t", "e");
+    let meter = steps::StepMeter::new();
+    ctx.set_step_meter(std::sync::Arc::clone(&meter));
+    let unit = meter.enter(1_000_000, "t", "e");
     let value = Evaluator::new().evaluate(expr, &ctx).expect("evaluates");
     (value, unit.used())
 }

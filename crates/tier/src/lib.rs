@@ -1,6 +1,7 @@
 use orbital_core_base::ir::step::island::{IslandCall, IslandSpec};
 use orbital_core_base::language::registry::operator_table_identity;
 use orbital_core_base::schema::OrbitalSchema;
+use orbital_core_eval::evaluator::steps::StepMeter;
 use orbital_core_eval::evaluator::islands::{answer_bytes, call_value, pow, publish_more, IslandRunner, IslandRunnerFactory, TraitCompiler};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -20,7 +21,7 @@ struct Compiled {
 }
 
 struct Live {
-    store: Store<()>,
+    store: Store<Option<Arc<StepMeter>>>,
     memory: Memory,
     run: TypedFunc<i32, i32>,
     heap: Global,
@@ -71,7 +72,7 @@ impl WasmtimeRunner {
 
     fn instantiate(&self, key: &str) -> Option<Live> {
         let (module, calls) = self.compiled.islands.get(key)?;
-        let mut store = Store::new(&self.compiled.engine, ());
+        let mut store = Store::new(&self.compiled.engine, None);
         let linker = self.linker(calls.clone())?;
         let instance: Instance = linker.instantiate(&mut store, module).ok()?;
         let memory = instance.get_memory(&mut store, "memory")?;
@@ -87,8 +88,9 @@ impl WasmtimeRunner {
         })
     }
 
-    fn execute(live: &mut Live, input: &[u8], steps_left: u64) -> Option<(Vec<u8>, u64)> {
+    fn execute(live: &mut Live, input: &[u8], steps_left: u64, meter: Option<&Arc<StepMeter>>) -> Option<(Vec<u8>, u64)> {
         let store = &mut live.store;
+        *store.data_mut() = meter.cloned();
         store.set_fuel(FUEL_PER_RUN).ok()?;
         let pages = (input.len() as u64).div_ceil(65536);
         let have = live.memory.size(&*store);
@@ -111,8 +113,8 @@ impl WasmtimeRunner {
         Some((live.memory.data(&*store).get(..top)?.to_vec(), steps_left.checked_sub(after)?))
     }
 
-    fn linker(&self, calls: Vec<IslandCall>) -> Option<Linker<()>> {
-        let mut linker = Linker::<()>::new(&self.compiled.engine);
+    fn linker(&self, calls: Vec<IslandCall>) -> Option<Linker<Option<Arc<StepMeter>>>> {
+        let mut linker = Linker::<Option<Arc<StepMeter>>>::new(&self.compiled.engine);
         linker
             .func_wrap("kernel", "pow", |a: f64, b: f64| -> f64 { pow(a, b) })
             .ok()?;
@@ -120,16 +122,17 @@ impl WasmtimeRunner {
             .func_wrap(
                 "kernel",
                 "call",
-                move |mut caller: Caller<'_, ()>, index: i32, args: i32| -> i32 {
+                move |mut caller: Caller<'_, Option<Arc<StepMeter>>>, index: i32, args: i32| -> i32 {
                     let answered = (|| {
                         let call = calls.get(usize::try_from(index).ok()?)?;
+                        let meter = caller.data().clone();
                         let memory = caller.get_export("memory")?.into_memory()?;
                         let alloc = caller
                             .get_export("alloc")?
                             .into_func()?
                             .typed::<i32, i32>(&caller)
                             .ok()?;
-                        let value = call_value(memory.data(&caller), call, args as u32)?;
+                        let value = call_value(memory.data(&caller), call, args as u32, meter.as_ref())?;
                         let (origin, bytes) = answer_bytes(&value, call, &mut |size| {
                             alloc.call(&mut caller, size as i32).ok().map(|at| at as u32)
                         })?;
@@ -145,13 +148,15 @@ impl WasmtimeRunner {
 }
 
 impl IslandRunner for WasmtimeRunner {
-    fn run(&self, key: &str, input: &[u8], steps_left: u64) -> Option<(Vec<u8>, u64)> {
+    fn run(&self, key: &str, input: &[u8], steps_left: u64, meter: Option<&Arc<StepMeter>>) -> Option<(Vec<u8>, u64)> {
         let mut live = self.live.borrow_mut();
         let mut kept = match live.remove(key) {
             Some(kept) => kept,
             None => self.instantiate(key)?,
         };
-        let answer = Self::execute(&mut kept, input, steps_left)?;
+        let answer = Self::execute(&mut kept, input, steps_left, meter);
+        kept.store.data_mut().take();
+        let answer = answer?;
         live.insert(key.to_string(), kept);
         Some(answer)
     }

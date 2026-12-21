@@ -2,8 +2,6 @@
 
 use super::*;
 use std::borrow::Cow;
-use std::cell::RefCell;
-use std::rc::Rc;
 
 /// The fixed roots of a binding; every other root names a local.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,7 +98,7 @@ impl<'a> Rest<'a> {
 }
 
 /// A binding path (`payload.a.b`, no `@`) split once: its root, the text after the root, and that text's segments.
-struct BindingPath {
+pub(crate) struct BindingPath {
     root: Root,
     name: String,
     rest: Option<String>,
@@ -108,7 +106,7 @@ struct BindingPath {
 }
 
 impl BindingPath {
-    fn parse(path: &str) -> Self {
+    pub(crate) fn parse(path: &str) -> Self {
         let (name, rest) = split_root(path);
         let segments = rest
             .map(|rest| {
@@ -137,21 +135,6 @@ fn split_root(path: &str) -> (&str, Option<&str>) {
     }
 }
 
-orbital_core_base::kernel_local! {
-    /// The parsed paths by the allocation of the binding text they were read from; an entry never keeps its text alive.
-    static PARSED: RefCell<orbital_core_base::value::ByAllocation<String, Rc<BindingPath>>> = RefCell::new(orbital_core_base::value::ByAllocation::default());
-}
-
-/// The parse of the binding text `binding` (`@payload.a.b`), made once per allocation of that text.
-fn parsed(binding: &Shared<String>) -> Rc<BindingPath> {
-    if let Some(known) = PARSED.with(|table| table.borrow().get(binding).map(Rc::clone)) {
-        return known;
-    }
-    let path = Rc::new(BindingPath::parse(binding.strip_prefix('@').unwrap_or(binding.as_str())));
-    PARSED.with(|table| table.borrow_mut().insert(binding, Rc::clone(&path)));
-    path
-}
-
 impl BindingContext {
     /// Resolve a binding path (e.g., "payload.data.email")
     ///
@@ -166,7 +149,7 @@ impl BindingContext {
         if !binding.starts_with('@') {
             return None;
         }
-        let path = parsed(binding);
+        let path = self.program_memo().binding_path(binding);
         self.resolve_rooted(path.root, &path.name, path.rest())
     }
 
@@ -175,7 +158,7 @@ impl BindingContext {
         if !binding.starts_with('@') {
             return None;
         }
-        let path = parsed(binding);
+        let path = self.program_memo().binding_path(binding);
         self.resolve_rooted_borrowed(path.root, &path.name, path.rest())
     }
 

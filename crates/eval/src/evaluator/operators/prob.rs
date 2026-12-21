@@ -366,7 +366,7 @@ prob_strict_op!(ProbHistogramOp, "prob/histogram", 2, |args, ctx| {
         w => w,
     };
     let bin_count = bins as usize;
-    crate::evaluator::steps::charge(bin_count as u64)?;
+    ctx.charge(bin_count as u64)?;
     let mut counts = vec![0.0; bin_count];
     for s in samples.iter() {
         let idx = (((s - min) / width).floor() as usize).min(bin_count - 1);

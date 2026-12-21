@@ -277,6 +277,9 @@ impl crate::kernel::Turn<'_> {
             },
         };
         let mut ctx = BindingContext::new();
+        if let Some(meter) = asker.step_meter() {
+            ctx.set_step_meter(std::sync::Arc::clone(meter));
+        }
         ctx.set_user(user);
         guest.run_read_named(effect, args.get(..1).unwrap_or(&[]), &ctx)
     }

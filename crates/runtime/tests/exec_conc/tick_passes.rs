@@ -182,12 +182,12 @@ fn served_program(schema: OrbitalSchema, clock: Option<orbital_core_runtime::con
     let asked: Arc<Mutex<Vec<(String, CallSite)>>> = Arc::default();
     let answer: Arc<CompletionAnswerer> = {
         let asked = Arc::clone(&asked);
-        Arc::new(move |request: &IoRequest| match request {
+        Arc::new(move |ask: &_, request: &IoRequest| match request {
             IoRequest::Os { key: Some(key), site: Some(site), .. } => {
                 asked.lock().unwrap().push((key.clone(), site.clone()));
                 IoAnswer::ServiceDeferred
             }
-            other => native.answer(other),
+            other => native.answer(ask, other),
         })
     };
     let reports: Arc<Mutex<Vec<(String, Result<DispatchOutcomes, String>)>>> = Arc::default();
@@ -474,7 +474,7 @@ mod guest_ticker {
         fn mount(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value) -> Result<DispatchOutcomes, String> {
             Ok(Default::default())
         }
-        fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value, _: Option<&orbital_core_runtime::kernel::HostViewer>) -> Result<DispatchOutcomes, String> {
+        fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value, _: Option<&orbital_core_runtime::kernel::HostViewer>, _: bool) -> Result<DispatchOutcomes, String> {
             Ok(Default::default())
         }
         fn request(&self, _: &Value, _: &orbital_core_base::value::ValueMap) -> Result<Value, orbital_core_runtime::effects::executor::SubstrateFailure> {

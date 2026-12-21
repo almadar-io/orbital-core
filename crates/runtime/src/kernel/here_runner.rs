@@ -28,7 +28,7 @@ struct AskedTurn {
 struct KernelAnswers;
 
 impl AskScope for KernelAnswers {
-    fn answer(&self, kernel: &RuntimeKernel, request: &IoRequest) -> IoAnswer {
+    fn answer(&self, kernel: &RuntimeKernel, _ask: &super::Answering, request: &IoRequest) -> IoAnswer {
         kernel.io.answer_here(request)
     }
 }
@@ -42,8 +42,6 @@ pub(crate) struct HereRunner {
     by_host: AtomicBool,
     next_token: AtomicU64,
     asked: Mutex<Vec<AskedTurn>>,
-    /// The call each pending call's slot (its address) sent, by token.
-    calls: Mutex<Vec<(usize, u64)>>,
 }
 
 impl HereRunner {
@@ -57,20 +55,6 @@ impl HereRunner {
 
     pub(crate) fn new_token(&self) -> u64 {
         self.next_token.fetch_add(1, Ordering::AcqRel)
-    }
-
-    pub(crate) fn bind(&self, slot: &Arc<super::owners::CalledSlot>, token: u64) {
-        self.calls.lock().push((Arc::as_ptr(slot) as usize, token));
-    }
-
-    pub(crate) fn token_of(&self, slot: &Arc<super::owners::CalledSlot>) -> Option<u64> {
-        let at = Arc::as_ptr(slot) as usize;
-        self.calls.lock().iter().find(|(bound, _)| *bound == at).map(|(_, token)| *token)
-    }
-
-    pub(crate) fn unbind(&self, slot: &Arc<super::owners::CalledSlot>) {
-        let at = Arc::as_ptr(slot) as usize;
-        self.calls.lock().retain(|(bound, _)| *bound != at);
     }
 
     pub(crate) fn is_asking(&self, token: u64) -> bool {
@@ -93,12 +77,12 @@ impl HereRunner {
 
     /// A turn's host asks: it parks holding them in its process's mailbox record, its flight hands them to the host and
     /// the host's answers come back through [`Self::answer_asked`].
-    pub(crate) fn park_asked(&self, kernel: &RuntimeKernel, token: u64, turn: YieldedTurn, frame: Option<String>, holds: bool, requests: Vec<PendingRequest>) {
+    pub(crate) fn park_asked(&self, kernel: &RuntimeKernel, message: &super::Turn<'_>, token: u64, turn: YieldedTurn, frame: Option<String>, holds: bool, requests: Vec<PendingRequest>) {
         let Some(own) = kernel.self_ref.read().clone().and_then(|own| own.upgrade()) else {
             tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "a turn asked the host on a kernel no host holds; its dispatch ends");
             return;
         };
-        match kernel.park_for_host(turn, frame, holds, requests.clone()) {
+        match kernel.park_for_host(message, turn, frame, holds, requests.clone()) {
             Ok(parked) => self.asked.lock().push(AskedTurn { token, requests, parked, kernel: Arc::downgrade(&own) }),
             Err((turn, _)) => {
                 tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, what = %turn.what, "a turn asked the host with no running process to park in; its dispatch ends");
@@ -151,13 +135,12 @@ impl RuntimeKernel {
     pub(crate) fn callee_asks_host(&self, pending: &super::owners::PendingCall) -> Result<bool, super::KernelError> {
         let Some(runner) = self.host_runner() else { return Ok(false) };
         let slot = pending.slot();
-        let Some(token) = runner.token_of(slot) else { return Ok(false) };
+        let Some(token) = slot.token() else { return Ok(false) };
         let settled = || slot.ready() || runner.is_asking(token);
         if super::scheduler::serve::serve_queue_until(Some(runner.queue()), &settled, super::scheduler::serve::OnIdle::Return)? == super::scheduler::serve::Served::Idle {
             return Err(super::KernelError::SelfWait("the call can never be answered: nothing is runnable on the calling-thread scheduler and its callee did not ask the host, so its caller would wait on itself (EXEC-CONC-2)".to_string()));
         }
         if slot.ready() {
-            runner.unbind(slot);
             return Ok(false);
         }
         Ok(true)
@@ -207,7 +190,7 @@ impl RuntimeKernel {
     /// The requests the unit called on `slot` is parked on, when it asked the host.
     pub(crate) fn callee_requests(&self, slot: &Arc<super::owners::CalledSlot>) -> Vec<PendingRequest> {
         let runner = self.here_runner.read().clone();
-        runner.and_then(|runner| runner.token_of(slot).map(|token| runner.requests_of(token))).unwrap_or_default()
+        runner.and_then(|runner| slot.token().map(|token| runner.requests_of(token))).unwrap_or_default()
     }
 
     /// The host's `replies` to a dispatch parked on a call whose callee asked the host: the callee resumes with them and
@@ -215,7 +198,7 @@ impl RuntimeKernel {
     pub(crate) fn answer_callee(&self, continuation: &mut DispatchContinuation, replies: Vec<IoReply>) -> Option<Vec<IoReply>> {
         let runner = self.here_runner.read().clone();
         let routed = runner.as_ref().and_then(|runner| {
-            let token = runner.token_of(continuation.parked_on_owner_call()?)?;
+            let token = continuation.parked_on_owner_call()?.token()?;
             runner.is_asking(token).then_some((runner, token))
         });
         match routed {
@@ -252,7 +235,7 @@ impl OwnerRunner for HereRunner {
         }
     }
 
-    fn run_completion(&self, _kernel: &RuntimeKernel, completion: OwnerCompletion, _postponed: bool) {
+    fn run_completion(&self, _kernel: &RuntimeKernel, _message: &super::Turn<'_>, completion: OwnerCompletion, _postponed: bool) {
         drop(completion);
     }
 

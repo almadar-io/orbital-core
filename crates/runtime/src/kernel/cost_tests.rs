@@ -54,7 +54,11 @@ fn kernel() -> Arc<RuntimeKernel> {
 }
 
 fn bump(kernel: &RuntimeKernel) -> ProcessEventResult {
-    kernel.program_turn()
+    bump_in(kernel.program_turn())
+}
+
+fn bump_in(turn: crate::kernel::Turn<'_>) -> ProcessEventResult {
+    turn
         .dispatch("Counter", None, "BUMP", Value::Null)
         .unwrap()
         .into_iter()
@@ -67,7 +71,7 @@ fn bump(kernel: &RuntimeKernel) -> ProcessEventResult {
 fn cost_a_step_in_a_cost_scope_carries_its_cost_and_each_authored_effects() {
     let kernel = kernel();
     kernel.set_cost_meter(Some(scripted()));
-    let result = kernel.with_cost(|| bump(&kernel));
+    let result = bump_in(kernel.program_turn().measured());
     assert!(result.executed);
     let effects: Vec<Option<StepCost>> = result.effect_runs.iter().map(|run| run.cost).collect();
     assert_eq!(
@@ -91,9 +95,18 @@ fn cost_control_outside_a_cost_scope_nothing_is_measured() {
 }
 
 #[test]
+fn cost_a_measured_turn_does_not_measure_another_turn_on_the_same_thread() {
+    let kernel = kernel();
+    kernel.set_cost_meter(Some(scripted()));
+    let measured = kernel.program_turn().measured();
+    assert_eq!(bump(&kernel).cost, None, "another turn's run is not measured");
+    assert!(bump_in(measured).cost.is_some(), "control: the measured turn's own run is");
+}
+
+#[test]
 fn cost_control_a_scope_without_a_meter_measures_nothing() {
     let kernel = kernel();
-    let result = kernel.with_cost(|| bump(&kernel));
+    let result = bump_in(kernel.program_turn().measured());
     assert!(result.executed);
     assert_eq!(result.cost, None);
     assert!(result.effect_runs.iter().all(|run| run.cost.is_none()));
@@ -109,7 +122,7 @@ fn cost_the_traced_transition_has_no_cost_key_unless_measured() {
 
     let measured_kernel = self::kernel();
     measured_kernel.set_cost_meter(Some(scripted()));
-    let measured = measured_kernel.with_cost(|| bump(&measured_kernel));
+    let measured = bump_in(measured_kernel.program_turn().measured());
     let traced = serde_json::to_value(crate::dispatch_trace::transition_of("Counter", &measured, None)).unwrap();
     assert_eq!(traced["cost"], serde_json::json!({ "startNs": 1_000, "ns": 1_250, "allocs": 15, "allocBytes": 120 }));
     assert_eq!(traced["effects"][1]["cost"]["startNs"], 1_750);

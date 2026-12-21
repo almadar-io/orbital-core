@@ -95,12 +95,12 @@ fn served() -> Served {
     ));
     let gate = Arc::new(Gate::default());
     let probe = Arc::clone(&gate);
-    let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| {
+    let answer: Arc<CompletionAnswerer> = Arc::new(move |ask: &_, request: &IoRequest| {
         if format!("{request:?}").contains("PROBE") {
             probe.hold();
             return IoAnswer::Os(Err(OsError::new(OsErrorKind::Io, "held")));
         }
-        native.answer(request)
+        native.answer(ask, request)
     });
     let done: Arc<CompletionDone> = Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
     let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), answer, done));

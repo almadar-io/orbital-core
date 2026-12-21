@@ -1690,7 +1690,7 @@ mod os_completion {
         let grants = Arc::new(grants);
         let answer: Arc<CompletionAnswerer> = {
             let (handles, grants) = (handles.clone(), grants.clone());
-            Arc::new(move |request: &IoRequest| match request {
+            Arc::new(move |_: &_, request: &IoRequest| match request {
                 IoRequest::Os { .. } => {
                     answer_os(Some(&OsHost { grants: &grants, handles: &handles, secrets: None }), request)
                 }
@@ -1736,7 +1736,7 @@ mod os_completion {
         kernel.register_schema(schema).unwrap();
         let handles = Arc::new(OsHandles::default());
         let grants = Arc::new(OsGrants { env: vec!["HOME".to_string()], ..OsGrants::default() });
-        let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| match request {
+        let answer: Arc<CompletionAnswerer> = Arc::new(move |_: &_, request: &IoRequest| match request {
             IoRequest::Os { .. } => {
                 answer_os(Some(&OsHost { grants: &grants, handles: &handles, secrets: None }), request)
             }
@@ -2307,7 +2307,7 @@ mod os_twin {
                 caller: None,
                 site: None,
             };
-            let IoAnswer::Service(Err(message)) = native_host().answer(&request) else {
+            let IoAnswer::Service(Err(message)) = native_host().answer(&orbital_core_runtime::kernel::Answering::outside(), &request) else {
                 panic!("{service}.{method}: not a refused service answer")
             };
             assert_eq!(message, format!("Integration not configured: {service}.{method}"));
@@ -2388,7 +2388,7 @@ mod os_twin {
             let key = step.get("key").and_then(Json::as_str).map(str::to_string);
             let site = key.as_ref().map(|_| routed_site());
             let request = IoRequest::Os { op, args, key: key.clone(), site, principal: None, orbital: None };
-            let answered = if through_native_host { native.answer(&request) } else { answer_os(Some(&host), &request) };
+            let answered = if through_native_host { native.answer(&orbital_core_runtime::kernel::Answering::outside(), &request) } else { answer_os(Some(&host), &request) };
             if let Some(deferred) = step.get("deferred") {
                 assert!(matches!(answered, IoAnswer::ServiceDeferred), "{name}: {answered:?}");
                 if deferred != "pending" {
@@ -2891,7 +2891,7 @@ mod os_grants_per_orbital {
             kernel.os_grant_table(),
             Arc::new(OsHandles::default()),
         );
-        let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| host.answer(request));
+        let answer: Arc<CompletionAnswerer> = Arc::new(move |ask: &_, request: &IoRequest| host.answer(ask, request));
         let on_done: Arc<CompletionDone> =
             Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
         let sink = KernelCompletionSink::new(kernel.clone(), answer, on_done);
@@ -3764,7 +3764,7 @@ mod kernel_effects {
             let mut session = opened(parent_grants(), atomic_grants());
             let (host, settled) = native();
             let (response, seen) = drive(&session.server, spawn_at(&session, "SPAWN", "G.Work.BUMP", arena_data(&session)), |request| match request {
-                IoRequest::Guest { .. } => host.answer(request),
+                IoRequest::Guest { .. } => host.answer(&orbital_core_runtime::kernel::Answering::outside(), request),
                 other => panic!("the fixture asks for {other:?}"),
             });
             assert!(response.success);
@@ -3793,7 +3793,7 @@ mod kernel_effects {
             let mut session = opened(parent_grants(), atomic_grants());
             let (host, settled) = native();
             let (response, seen) = drive(&session.server, spawn_at(&session, "SPAWN_UNKEYED", "G.Work.BUMP", arena_data(&session)), |request| match request {
-                IoRequest::Guest { .. } => host.answer(request),
+                IoRequest::Guest { .. } => host.answer(&orbital_core_runtime::kernel::Answering::outside(), request),
                 other => panic!("the fixture asks for {other:?}"),
             });
             assert!(matches!(seen.as_slice(), [IoRequest::Guest { key: None, .. }]), "{seen:?}");
@@ -3807,7 +3807,7 @@ mod kernel_effects {
         fn guest_emitted(session: &Session, address: &str) -> Vec<Value> {
             let (host, settled) = native();
             drive(&session.server, spawn_at(session, "SPAWN", address, arena_data(session)), |request| match request {
-                IoRequest::Guest { .. } => host.answer(request),
+                IoRequest::Guest { .. } => host.answer(&orbital_core_runtime::kernel::Answering::outside(), request),
                 other => panic!("the fixture asks for {other:?}"),
             });
             let (_, _, outcome, _) = settled.recv_timeout(Duration::from_secs(10)).expect("the guest settles");

@@ -4,7 +4,7 @@ use crate::kernel::scheduler::clock_ns;
 use crate::os_host::supervise::{self, Exit, Supervised};
 use orbital_core_base::logging::ns::RUNTIME_KERNEL;
 use orbital_core_base::sync::{Condvar, Mutex};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -130,38 +130,6 @@ static SHARED: OnceLock<Arc<Schedulers>> = OnceLock::new();
 
 thread_local! {
     static ON: RefCell<Option<(Arc<Schedulers>, u64, usize)>> = const { RefCell::new(None) };
-    static ANSWERING_PARKED: Cell<Option<usize>> = const { Cell::new(None) };
-}
-
-/// An I/O pool thread answering the host asks of a turn of the owner pool `pool` parked, until dropped: what it does is
-/// part of that turn.
-pub(crate) struct AnsweringParked(Option<usize>);
-
-impl AnsweringParked {
-    pub(crate) fn enter(pool: usize) -> Self {
-        AnsweringParked(ANSWERING_PARKED.with(|on| on.replace(Some(pool))))
-    }
-}
-
-impl Drop for AnsweringParked {
-    fn drop(&mut self) {
-        ANSWERING_PARKED.with(|on| on.set(self.0));
-    }
-}
-
-/// The owner pool whose parked turn's asks the calling thread answers.
-pub(crate) fn answering_parked_for() -> Option<usize> {
-    ANSWERING_PARKED.with(Cell::get)
-}
-
-fn answering_parked() -> bool {
-    answering_parked_for().is_some()
-}
-
-/// Whether the calling thread runs a turn, on a scheduler thread or answering a parked turn's asks: it never waits
-/// in place on another process.
-pub(crate) fn holds_a_turn() -> bool {
-    on_scheduler_thread() || answering_parked()
 }
 
 /// Whether the calling thread is one of the process's scheduler threads.

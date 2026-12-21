@@ -31,12 +31,24 @@ pub struct Turn<'k> {
     first: Frame,
     /// The contexts the work entered since, innermost last.
     frames: RefCell<Nested>,
-    /// The process whose message this turn runs; `None` for a turn no mailbox message made.
-    process: Option<ProcessId>,
+    /// The mailbox message this turn runs; `None` for a turn no mailbox message made.
+    mailbox: Option<Arc<crate::kernel::owners::MailboxTurn>>,
+    /// The turn is the mailbox message's own, not a turn that carries it: a dispatch it starts steps in a scratch of its own.
+    message_born: bool,
+    /// The host answer this turn runs inside, when its host named one: a dispatch it sends names that answer.
+    answering: Option<crate::kernel::process_drive::Answering>,
+    /// The turn runs a dispatch a containment encloses ([`Turn::contain_dispatch`]): a dispatch it starts meanwhile is
+    /// nested in that one.
+    contained: Cell<bool>,
+    /// The dispatch whose unit a panic unwound through while this turn ran it, for the containment to report.
+    crashed: Cell<Option<u64>>,
     /// How many units this turn has entered and not yet left.
     units_entered: Cell<usize>,
     /// The turn runs its own process's work in place ([`Turn::run_own`]): an entry it starts is admitted.
     own_run: Cell<bool>,
+    /// The dispatch whose rest the runner sent on from the mailbox message this turn runs (P-058 L4), and whether the
+    /// message ended parked on a reply.
+    rest: Cell<(Option<u64>, bool)>,
 }
 
 impl std::ops::Deref for Turn<'_> {
@@ -91,11 +103,18 @@ impl RuntimeKernel {
         Turn::born(self, Frame { context, tick: false, detached })
     }
 
-    /// The turn of `process`'s mailbox message: it names its process by value and enters nothing on the thread.
+    /// The turn of `process`'s mailbox message, as a message of no particular kind: it names its process by value and
+    /// enters nothing on the thread.
     pub(crate) fn message_turn(&self, process: ProcessId) -> Turn<'_> {
+        self.mailbox_turn(self.owners.plain_message(process))
+    }
+
+    /// The turn of the mailbox message `mailbox` names.
+    pub(crate) fn mailbox_turn(&self, mailbox: Arc<crate::kernel::owners::MailboxTurn>) -> Turn<'_> {
         let context = Arc::new(RunContext::default());
         let mut turn = Turn::born(self, Frame { context, tick: false, detached: false });
-        turn.process = Some(process);
+        turn.mailbox = Some(mailbox);
+        turn.message_born = true;
         turn
     }
 
@@ -131,10 +150,14 @@ impl RuntimeKernel {
     /// A host's turn for work an ask asked for: in the asking run's context, carried by the ask, with a scratch of its own; an ask that carries none
     /// is in its asking session (`None` the program session).
     pub fn asked_turn(&self, asker: &crate::resumable::Asker) -> Turn<'_> {
-        match (asker.context(), asker.session()) {
+        let turn = match (asker.context(), asker.session()) {
             (Some(context), _) => self.turn(Arc::new(context.apart())),
             (None, Some(session)) => self.host_turn(Some(session)),
             (None, None) => self.program_turn(),
+        };
+        match asker.answering() {
+            Some(answering) => turn.answering(answering),
+            None => turn,
         }
     }
 
@@ -168,7 +191,90 @@ impl<'k> Turn<'k> {
     }
 
     fn born(kernel: &'k RuntimeKernel, first: Frame) -> Self {
-        Turn { kernel, first, frames: RefCell::new(Nested::new()), process: None, units_entered: Cell::new(0), own_run: Cell::new(false) }
+        Turn { kernel, first, frames: RefCell::new(Nested::new()), mailbox: None, message_born: false, answering: None, contained: Cell::new(false), crashed: Cell::new(None), units_entered: Cell::new(0), own_run: Cell::new(false), rest: Cell::new((None, false)) }
+    }
+
+    /// This turn as the work of the mailbox message `mailbox`.
+    pub(crate) fn in_message(mut self, mailbox: Option<Arc<crate::kernel::owners::MailboxTurn>>) -> Self {
+        self.mailbox = mailbox;
+        self
+    }
+
+    /// This turn as work its host does while it answers `ask`: a dispatch it sends names that answer.
+    pub fn answering(mut self, ask: &crate::kernel::process_drive::Answering) -> Self {
+        self.answering = Some(*ask);
+        self
+    }
+
+    /// The host answer this turn runs inside.
+    pub(crate) fn answered(&self) -> Option<&crate::kernel::process_drive::Answering> {
+        self.answering.as_ref()
+    }
+
+    /// The mailbox message this turn runs.
+    pub(crate) fn mailbox(&self) -> Option<&Arc<crate::kernel::owners::MailboxTurn>> {
+        self.mailbox.as_ref()
+    }
+
+    /// `turn`, a turn of another run, as the work of this turn's message and answer.
+    pub fn carrying<'o>(&self, mut turn: Turn<'o>) -> Turn<'o> {
+        turn.mailbox = self.mailbox.clone();
+        turn.answering = self.answering;
+        turn.contained.set(self.contained.get());
+        turn
+    }
+
+    /// A turn of the same message and answer stepping in `context`: work this turn hands to a turn of its own.
+    pub(crate) fn sibling(&self, context: Arc<RunContext>) -> Turn<'k> {
+        let detached = context.is_detached();
+        let mut turn = Turn::born(self.kernel, Frame { context, tick: false, detached });
+        turn.mailbox = self.mailbox.clone();
+        turn.answering = self.answering;
+        turn.contained.set(self.contained.get());
+        turn
+    }
+
+    /// A turn of the same message and answer in the program session.
+    pub(crate) fn program_sibling(&self) -> Turn<'k> {
+        self.sibling(Arc::new(RunContext::default()))
+    }
+
+    /// A turn of the same message and answer stepping in `context` when it carries one, else in the program session.
+    pub(crate) fn message_context_sibling(&self, context: &Arc<RunContext>) -> Turn<'k> {
+        *context.run_scratch().dispatch_now.write() = Some(context.now);
+        *context.run_scratch().dispatch_locale.write() = context.locale.clone();
+        self.sibling(Arc::clone(context))
+    }
+
+    /// Record that a panic unwound through a unit of `dispatch` this turn ran, for its containment to report.
+    pub(crate) fn note_crash(&self, dispatch: u64) {
+        match &self.mailbox {
+            Some(mailbox) => mailbox.note_crash(dispatch),
+            None => self.crashed.set(Some(dispatch)),
+        }
+    }
+
+    /// A guard that, dropped while a panic unwinds, names `dispatch` as the one whose host answer it was.
+    pub(crate) fn answer_unwound(&self, dispatch: u64) -> AnswerUnwound<'_, 'k> {
+        AnswerUnwound(self, dispatch)
+    }
+
+    /// The dispatch a panic unwound through, taken.
+    pub(crate) fn take_crash(&self) -> Option<u64> {
+        match &self.mailbox {
+            Some(mailbox) => mailbox.take_crash(),
+            None => self.crashed.take(),
+        }
+    }
+
+    /// Mark this turn as running a contained dispatch until the guard drops; `None` when it already does.
+    pub(crate) fn contain(&self) -> Option<Containing<'_>> {
+        (!self.contained.replace(true)).then_some(Containing(&self.contained))
+    }
+
+    /// Whether this turn runs a dispatch a containment encloses.
+    pub(crate) fn contained(&self) -> bool {
+        self.contained.get()
     }
 
     /// The kernel this turn runs on.
@@ -179,12 +285,31 @@ impl<'k> Turn<'k> {
     /// This turn's work as it steps on `other`, a kernel of the same program: the same context, on that kernel.
     pub(crate) fn on<'o>(&self, other: &'o RuntimeKernel) -> Turn<'o> {
         let frame = self.innermost(Frame::clone);
-        Turn::born(other, frame)
+        let mut turn = Turn::born(other, frame);
+        turn.mailbox = self.mailbox.clone();
+        turn.answering = self.answering;
+        turn.contained.set(self.contained.get());
+        turn
     }
 
-    /// The process this turn acts as: the one whose message it runs, else the one its thread acts as.
+    /// The mailbox message this turn runs leaves the dispatch `dispatch` as its rest, parked on a reply when `parked`.
+    pub(crate) fn note_rest(&self, dispatch: u64, parked: bool) {
+        self.rest.set((Some(dispatch), parked));
+    }
+
+    /// The mailbox message this turn runs ended parked on a store call's reply.
+    pub(crate) fn note_store_call_parked(&self) {
+        self.rest.set((self.rest.get().0, true));
+    }
+
+    /// The rest the message this turn ran left, and whether it ended parked.
+    pub(crate) fn rest(&self) -> (Option<u64>, bool) {
+        self.rest.get()
+    }
+
+    /// The process this turn acts as: the one whose message it runs.
     pub(crate) fn acting(&self) -> Option<ProcessId> {
-        self.process.clone().or_else(|| self.kernel.acting())
+        self.own_mailbox().map(|mailbox| mailbox.process.clone())
     }
 
     /// Admit a dispatch entry on this turn: the kernel's rule ([`RuntimeKernel::admit_entry`]), and always for the turn's
@@ -193,7 +318,7 @@ impl<'k> Turn<'k> {
         if self.own_run.get() {
             return Ok(());
         }
-        if self.inside_unit() && !self.kernel.nested_here() {
+        if self.inside_unit() && !self.nested_here() {
             return Err(crate::kernel::KernelError::Internal("an entry on a thread running a step on this kernel is refused: a dispatch is a message to its process, never a run in place".to_string()));
         }
         Ok(())
@@ -212,7 +337,7 @@ impl<'k> Turn<'k> {
     /// Whether a dispatch this turn starts writes the scratch this turn steps in: a host's turn is born in the run it
     /// starts; a mailbox message's turn starts each run apart, unless it entered a frame or unit of a run.
     pub(in crate::kernel) fn starts_in_its_scratch(&self) -> bool {
-        self.process.is_none() || self.entered_past_birth()
+        !self.message_born || self.entered_past_birth()
     }
 
     /// Mark this turn as running its own process's work in place until the guard drops.
@@ -512,7 +637,19 @@ mod tests {
             assert!(turn.inside_unit());
         }
         assert!(!turn.inside_unit());
-        assert!(kernel.host_turn(None).acting().is_none(), "control: a turn no message made reads its thread");
+        assert!(kernel.host_turn(None).acting().is_none(), "control: a turn no message made acts as no process");
+    }
+
+    // A thread running a message does not make the turns it builds that message's: only a turn born of it carries it.
+    #[test]
+    fn a_turn_acts_as_its_message_whatever_thread_builds_it() {
+        use crate::kernel::process::ProcessId;
+        let kernel = kernel();
+        let message = kernel.message_turn(ProcessId::Session("s".to_string()));
+        let mailbox = message.mailbox().cloned();
+        let on_other = std::thread::scope(|scope| scope.spawn(|| kernel.program_turn().in_message(mailbox).acting()).join().unwrap());
+        assert_eq!(on_other, Some(ProcessId::Session("s".to_string())), "the identity travels with the turn");
+        assert!(kernel.program_turn().acting().is_none(), "control: a fresh turn on the thread that built the message turn acts as nobody");
     }
 
     // Control: what a turn enters is its own, innermost last, and is put back when the guard drops.
@@ -532,6 +669,26 @@ mod tests {
         }
         assert_eq!(turn.thread_session().as_deref(), Some("outer"));
         assert!(!turn.program_step() && !turn.on_seam());
+    }
+}
+
+/// Held while a host answers a dispatch's ask: a panic unwinding through it names that dispatch as the crashed one.
+pub(crate) struct AnswerUnwound<'t, 'k>(&'t Turn<'k>, u64);
+
+impl Drop for AnswerUnwound<'_, '_> {
+    fn drop(&mut self) {
+        if crate::kernel::dispatch_run::unwinding() {
+            self.0.note_crash(self.1);
+        }
+    }
+}
+
+/// A turn running a contained dispatch; dropping it ends the containment.
+pub(crate) struct Containing<'t>(&'t Cell<bool>);
+
+impl Drop for Containing<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
     }
 }
 

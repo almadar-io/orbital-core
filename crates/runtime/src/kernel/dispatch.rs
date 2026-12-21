@@ -325,7 +325,18 @@ impl crate::kernel::Turn<'_> {
         ctx.set_kernel_mem(self.kernel_mem());
         ctx.set_kernel_introspect(self.kernel_introspect());
         ctx.set_program_memo(Arc::clone(&self.program_memo));
+        ctx.set_step_meter(self.steps());
         ctx
+    }
+
+    /// Make `ctx` evaluate under this run's step budget, for a context built outside [`Self::step_context`].
+    pub(crate) fn meter(&self, ctx: &mut BindingContext) {
+        ctx.set_step_meter(self.steps());
+    }
+
+    /// This run's step meter.
+    pub(crate) fn steps(&self) -> Arc<orbital_core_eval::evaluator::steps::StepMeter> {
+        Arc::clone(self.scratch().steps(&self.kernel().meters))
     }
 
     /// The facts of a step of `trait_def` in `state` at `now`: `payload` is the event's, `user` the viewer, the config the
@@ -412,7 +423,7 @@ impl crate::kernel::Turn<'_> {
         callsite: Option<&Value>,
     ) -> Result<ProcessEventResult, Fault> {
         let started = self.cost_begin();
-        let notice_mark = RuntimeKernel::cost_notice_mark(&started);
+        let notice_mark = self.cost_notice_mark(&started);
         let began = super::scheduler::clock_ns();
         let weight = self.payload_weight(&payload);
         let stepped = self.process_event_unmetered(trait_name, entity_id, event_name, payload, view, follow_on, callsite);
@@ -440,7 +451,7 @@ impl crate::kernel::Turn<'_> {
         }
         let mut result = stepped?;
         if started.is_some() {
-            result.notices = RuntimeKernel::cost_notices_since(notice_mark);
+            result.notices = self.cost_notices_since(notice_mark);
         }
         result.cost = started.map(orbital_core_base::cost::CostStart::finish);
         Ok(result)

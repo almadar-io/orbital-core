@@ -1046,12 +1046,12 @@ mod run_identity_tests {
             let asked: Arc<Mutex<Vec<(String, CallSite)>>> = Arc::default();
             let answer: Arc<CompletionAnswerer> = {
                 let asked = Arc::clone(&asked);
-                Arc::new(move |request: &IoRequest| match request {
+                Arc::new(move |ask: &_, request: &IoRequest| match request {
                     IoRequest::Os { key: Some(key), site: Some(site), .. } => {
                         asked.lock().unwrap().push((key.clone(), site.clone()));
                         IoAnswer::ServiceDeferred
                     }
-                    other => native.answer(other),
+                    other => native.answer(ask, other),
                 })
             };
             let marks: Arc<Mutex<Vec<String>>> = Arc::default();

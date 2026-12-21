@@ -12,7 +12,7 @@ use orbital_core_runtime::kernel::schedule::Schedule;
 use orbital_core_runtime::kernel::viewer_dispatch::{DispatchStart, PostTo, ViewerDispatch};
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDone, DispatchScope, KernelCompletionSink, OsCompletionSink};
-use orbital_core_runtime::resumable::{drive_blocking, CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
+use orbital_core_runtime::resumable::{drive_asked, drive_blocking, CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
 use serde_json::json;
 use std::cell::RefCell;
 use std::sync::mpsc::Receiver;
@@ -106,12 +106,12 @@ fn serving(config: orbital_core_runtime::config::KernelConfig) -> Served {
     let asked: Arc<Mutex<Vec<(String, CallSite)>>> = Arc::default();
     let answer: Arc<CompletionAnswerer> = {
         let asked = Arc::clone(&asked);
-        Arc::new(move |request: &IoRequest| match request {
+        Arc::new(move |ask: &_, request: &IoRequest| match request {
             IoRequest::Os { key: Some(key), site: Some(site), .. } => {
                 asked.lock().unwrap().push((key.clone(), site.clone()));
                 IoAnswer::ServiceDeferred
             }
-            other => native.answer(other),
+            other => native.answer(ask, other),
         })
     };
     let ran: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -214,7 +214,7 @@ fn look_on_a_thread(served: &Served, session: Option<&'static str>) -> Receiver<
             turn.post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait()
         } else {
             let scope = sink.begin_dispatch();
-            let ask = |request: &IoRequest| scope.answer(&*answer, request);
+            let ask = |request: &IoRequest| scope.answer(&|inner| answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
             turn.start_dispatch("Desk", None, "LOOK", Value::Null, None, None).and_then(|progress| drive_blocking(&kernel, progress, &ask))
         };
         let _ = tx.send(result.map(|outcomes| looked(&outcomes)).map_err(|e| e.to_string()));
@@ -226,19 +226,20 @@ fn look_on_a_thread(served: &Served, session: Option<&'static str>) -> Receiver<
 /// the process whose parked dispatch it is answering. `held` records whether the session's own next message, sent by the
 /// answering thread as the nesting began, was refused with a named end (the thread's wait on it would be its own answer's
 /// wait) rather than queued.
-fn serve_nesting(kernel: &Arc<RuntimeKernel>, scope: &DispatchScope, answer: &CompletionAnswerer, nested: &RefCell<Option<Looked>>, held: &std::cell::Cell<Option<bool>>, session: Option<&str>, request: &IoRequest) -> IoAnswer {
+fn serve_nesting(kernel: &Arc<RuntimeKernel>, scope: &DispatchScope, answer: &CompletionAnswerer, nested: &RefCell<Option<Looked>>, held: &std::cell::Cell<Option<bool>>, session: Option<&str>, ask: &orbital_core_runtime::kernel::Answering, request: &IoRequest) -> IoAnswer {
     match request {
         IoRequest::CallService { key: None, .. } => {
             let own_next = match (held.get().is_none(), session) {
                 (true, Some(session)) => {
                     let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch("Outer", None, "TOUCH", Value::Null, None, None));
-                    kernel.host_turn(Some(session)).send_viewer_dispatch(ViewerDispatch::new(Some(session.to_string()), None, start)).ok()
+                    kernel.host_turn(Some(session)).answering(ask).send_viewer_dispatch(ViewerDispatch::new(Some(session.to_string()), None, start)).ok()
                 }
                 _ => None,
             };
             let result = kernel.host_turn(session)
+                .answering(ask)
                 .start_dispatch("Desk", None, "LOOK", Value::Null, None, None)
-                .and_then(|progress| drive_blocking(kernel, progress, &|inner| serve_nesting(kernel, scope, answer, nested, held, session, inner)));
+                .and_then(|progress| drive_asked(kernel, progress, &|ask, inner| serve_nesting(kernel, scope, answer, nested, held, session, ask, inner)));
             if let Some(reply) = own_next {
                 let refused = reply.wait().err().is_some_and(|error| error.to_string().contains("waits on the host's answer"));
                 held.set(Some(refused));
@@ -246,7 +247,7 @@ fn serve_nesting(kernel: &Arc<RuntimeKernel>, scope: &DispatchScope, answer: &Co
             *nested.borrow_mut() = Some(result.map(|outcomes| looked(&outcomes)).map_err(|e| e.to_string()));
             IoAnswer::Service(Ok(Value::Null))
         }
-        other => scope.answer(answer, other),
+        other => scope.answer(&|inner| answer(ask, inner), other),
     }
 }
 
@@ -267,7 +268,7 @@ fn nested_look_on_a_thread(served: &Served, session: &'static str) -> Receiver<(
         let held = std::cell::Cell::new(None);
         let outer = turn
             .start_dispatch("Outer", None, "ASK", Value::Null, None, None)
-            .and_then(|progress| drive_blocking(&kernel, progress, &|request| serve_nesting(&kernel, &scope, &*answer, &nested, &held, Some(session), request)));
+            .and_then(|progress| drive_asked(&kernel, progress, &|ask, request| serve_nesting(&kernel, &scope, &*answer, &nested, &held, Some(session), ask, request)));
         drop(scope);
         let _ = tx.send((outer.map(|_| ()).map_err(|e| e.to_string()), nested.into_inner(), held.get()));
     });
@@ -306,7 +307,7 @@ fn nested_program_look_on_a_thread(served: &Served) -> Receiver<(Result<(), Stri
         let held = std::cell::Cell::new(None);
         let outer = kernel.program_turn()
             .start_dispatch("Outer", None, "ASK", Value::Null, None, None)
-            .and_then(|progress| drive_blocking(&kernel, progress, &|request| serve_nesting(&kernel, &scope, &*answer, &nested, &held, None, request)));
+            .and_then(|progress| drive_asked(&kernel, progress, &|ask, request| serve_nesting(&kernel, &scope, &*answer, &nested, &held, None, ask, request)));
         drop(scope);
         let _ = tx.send((outer.map(|_| ()).map_err(|e| e.to_string()), nested.into_inner()));
     });

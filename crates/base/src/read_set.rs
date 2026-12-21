@@ -1,8 +1,8 @@
 //! The files a piece of work read, each with its state at the read, so a result built from them is reused only while all are unchanged.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::path::{Path, PathBuf};
 
 /// The files read by one recording, by path, with the stamp each had when first read (`None`: the path did not exist).
@@ -56,10 +56,6 @@ pub fn is_immutable(path: &Path) -> bool {
     IMMUTABLE_ROOTS.get().is_some_and(|roots| roots.iter().any(|root| path.starts_with(root)))
 }
 
-thread_local! {
-    static OPEN: RefCell<Vec<Open>> = const { RefCell::new(Vec::new()) };
-}
-
 #[derive(Default)]
 struct EpochState {
     depth: usize,
@@ -68,32 +64,40 @@ struct EpochState {
     hashes: HashMap<PathBuf, Option<String>>,
 }
 
-thread_local! {
-    static EPOCH: RefCell<EpochState> = RefCell::new(EpochState::default());
+/// What one resolve, validate or request records: the open recordings (nested, innermost last) and the epoch that
+/// caches stats. One value per piece of work, handed down to every reader; two recorders never see each other's reads. A clone is another
+/// handle on the same recording, for the readers of one piece of work on one thread of control.
+#[derive(Clone, Default)]
+pub struct ReadRecorder {
+    state: std::sync::Arc<Mutex<RecorderState>>,
 }
 
-/// Guard of one resolve, validate or request on this thread: while any guard is alive, [`ReadSet::is_current`] stats a
+impl std::fmt::Debug for ReadRecorder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadRecorder").finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
+struct RecorderState {
+    open: Vec<Open>,
+    epoch: EpochState,
+}
+
+/// Guard of one resolve, validate or request on a recorder: while any guard is alive, [`ReadRecorder::is_current`] stats a
 /// path once and skips a set it already proved current. Nested guards share the outermost epoch; it ends when the last drops.
-pub struct Epoch(());
+pub struct Epoch<'a>(&'a ReadRecorder);
 
-/// Opens (or joins) the epoch of this thread. A change made after a path's first stat reads as unchanged until the
-/// epoch ends, as in a recording, which keeps the first stamp. Hold it per request, never across a long-lived loop.
-pub fn epoch() -> Epoch {
-    EPOCH.with(|e| e.borrow_mut().depth += 1);
-    Epoch(())
-}
-
-impl Drop for Epoch {
+impl Drop for Epoch<'_> {
     fn drop(&mut self) {
-        EPOCH.with(|e| {
-            let mut e = e.borrow_mut();
-            e.depth -= 1;
-            if e.depth == 0 {
-                e.verified.clear();
-                e.stamps.clear();
-                e.hashes.clear();
-            }
-        });
+        let mut state = self.0.lock();
+        let e = &mut state.epoch;
+        e.depth -= 1;
+        if e.depth == 0 {
+            e.verified.clear();
+            e.stamps.clear();
+            e.hashes.clear();
+        }
     }
 }
 
@@ -125,16 +129,34 @@ pub fn stamp(path: &Path) -> Option<String> {
     }
 }
 
-/// Starts recording every read made on this thread until the matching [`end`].
-pub fn begin() {
-    OPEN.with(|open| open.borrow_mut().push(Open { reads: ReadSet::default(), merged: HashSet::new() }));
-}
+impl ReadRecorder {
+    pub fn new() -> Self {
+        Self::default()
+    }
 
-/// The reads since the matching [`begin`].
-pub fn end() -> ReadSet {
-    let mut reads = OPEN.with(|open| open.borrow_mut().pop().map(|o| o.reads).unwrap_or_default());
-    reads.id = next_id();
-    reads
+    fn lock(&self) -> std::sync::MutexGuard<'_, RecorderState> {
+        self.state.lock().expect("read recorder poisoned")
+    }
+
+    /// Opens (or joins) the epoch of this recorder. A change made after a path's first stat reads as unchanged until the
+    /// epoch ends, as in a recording, which keeps the first stamp. Hold it per request, never across a long-lived loop.
+    pub fn epoch(&self) -> Epoch<'_> {
+        self.lock().epoch.depth += 1;
+        Epoch(self)
+    }
+
+    /// Starts recording every read made on this recorder until the matching [`end`](Self::end).
+    pub fn begin(&self) {
+        self.lock().open.push(Open { reads: ReadSet::default(), merged: HashSet::new() });
+    }
+
+    /// The reads since the matching [`begin`](Self::begin).
+    pub fn end(&self) -> ReadSet {
+        let popped = self.lock().open.pop();
+        let mut reads = popped.map(|o| o.reads).unwrap_or_default();
+        reads.id = next_id();
+        reads
+    }
 }
 
 /// The state recorded for `path`: its [`stamp`], and for a regular file the SHA-256 of its content after a `#`. A stamp
@@ -173,10 +195,11 @@ fn state_matches_with(seen: &Option<String>, now: &Option<String>, hash_now: &mu
     !hash.is_empty() && hash_now().is_some_and(|now_hash| now_hash == hash)
 }
 
-/// Counts `path` (a file, a directory listed, or a path whose absence decided something) as read, stamped now.
-pub fn note(path: &Path) {
-    OPEN.with(|open| {
-        let mut open = open.borrow_mut();
+impl ReadRecorder {
+    /// Counts `path` (a file, a directory listed, or a path whose absence decided something) as read, stamped now.
+    pub fn note(&self, path: &Path) {
+        let mut state = self.lock();
+        let open = &mut state.open;
         if open.is_empty() {
             return;
         }
@@ -187,35 +210,55 @@ pub fn note(path: &Path) {
         for o in open.iter_mut() {
             std::sync::Arc::make_mut(&mut o.reads.paths).entry(path.to_path_buf()).or_insert_with(|| stamp.clone());
         }
-    });
-}
+    }
 
-/// `std::fs::read_to_string`, recorded: the path is stamped before the read, so a change in between reads as changed.
-pub fn read_to_string(path: &Path) -> std::io::Result<String> {
-    note(path);
-    std::fs::read_to_string(path)
+    /// `std::fs::read_to_string`, recorded: the path is stamped before the read, so a change in between reads as changed.
+    pub fn read_to_string(&self, path: &Path) -> std::io::Result<String> {
+        self.note(path);
+        std::fs::read_to_string(path)
+    }
+
+    /// Counts every path of `reads` as read by the open recordings, with the state it was recorded in. A recording that
+    /// already merged this set takes nothing again.
+    pub fn replay(&self, reads: &ReadSet) {
+        for o in self.lock().open.iter_mut() {
+            if reads.id == 0 {
+                let mut all = BTreeMap::new();
+                reads.collect(&mut all);
+                let own = std::sync::Arc::make_mut(&mut o.reads.paths);
+                for (path, seen) in all {
+                    own.entry(path.clone()).or_insert_with(|| seen.clone());
+                }
+            } else if o.merged.insert(reads.id) {
+                o.reads.includes.push(reads.clone());
+            }
+        }
+    }
+
+    /// Every recorded path of `reads` is in the state it was read in. Inside a recording that already merged this set it
+    /// was verified when merged: what is built from it matches the stamps the recording keeps, which are checked the
+    /// next time the recording's own result is reused. Inside an [`epoch`](Self::epoch) a set proved current, and a path
+    /// already stat-ed, are not checked again; a stale answer is never kept.
+    pub fn is_current(&self, reads: &ReadSet) -> bool {
+        let mut state = self.lock();
+        let RecorderState { open, epoch } = &mut *state;
+        let merged = open.last().map(|o| &o.merged);
+        let EpochState { depth, verified, stamps, hashes } = epoch;
+        let tracking = *depth > 0;
+        let mut local = HashMap::new();
+        let mut local_hashes = HashMap::new();
+        let stamps = if tracking { stamps } else { &mut local };
+        let hashes = if tracking { hashes } else { &mut local_hashes };
+        let mut visited = HashSet::new();
+        let ok = reads.verify(&mut visited, &|id| merged.is_some_and(|m| m.contains(&id)) || verified.contains(&id), stamps, hashes);
+        if ok && tracking {
+            verified.extend(visited);
+        }
+        ok
+    }
 }
 
 impl ReadSet {
-    /// Counts every path of `reads` as read by the open recordings, with the state it was recorded in. A recording that
-    /// already merged this set takes nothing again.
-    pub fn replay(&self) {
-        OPEN.with(|open| {
-            for o in open.borrow_mut().iter_mut() {
-                if self.id == 0 {
-                    let mut all = BTreeMap::new();
-                    self.collect(&mut all);
-                    let own = std::sync::Arc::make_mut(&mut o.reads.paths);
-                    for (path, seen) in all {
-                        own.entry(path.clone()).or_insert_with(|| seen.clone());
-                    }
-                } else if o.merged.insert(self.id) {
-                    o.reads.includes.push(self.clone());
-                }
-            }
-        });
-    }
-
     /// Every path this set holds, its own and its included sets', with the stamp it was first read with.
     fn collect<'a>(&'a self, into: &mut BTreeMap<&'a PathBuf, &'a Option<String>>) {
         self.each_set(&mut HashSet::new(), &mut |set| {
@@ -233,32 +276,6 @@ impl ReadSet {
             return true;
         }
         visit(self) && self.includes.iter().all(|included| included.each_set(visited, visit))
-    }
-
-    /// Every recorded path is in the state it was read in. Inside a recording that already merged this set it was
-    /// verified when merged: what is built from it matches the stamps the recording keeps, which are checked the next
-    /// time the recording's own result is reused. Inside an [`epoch`] a set proved current, and a path already stat-ed,
-    /// are not checked again; a stale answer is never kept.
-    pub fn is_current(&self) -> bool {
-        OPEN.with(|open| {
-            EPOCH.with(|epoch| {
-                let open = open.borrow();
-                let merged = open.last().map(|o| &o.merged);
-                let mut state = epoch.borrow_mut();
-                let EpochState { depth, verified, stamps, hashes } = &mut *state;
-                let tracking = *depth > 0;
-                let mut local = HashMap::new();
-                let mut local_hashes = HashMap::new();
-                let stamps = if tracking { stamps } else { &mut local };
-                let hashes = if tracking { hashes } else { &mut local_hashes };
-                let mut visited = HashSet::new();
-                let ok = self.verify(&mut visited, &|id| merged.is_some_and(|m| m.contains(&id)) || verified.contains(&id), stamps, hashes);
-                if ok && tracking {
-                    verified.extend(visited);
-                }
-                ok
-            })
-        })
     }
 
     fn verify(&self, visited: &mut HashSet<u64>, skip: &dyn Fn(u64) -> bool, stamps: &mut HashMap<PathBuf, Option<String>>, hashes: &mut HashMap<PathBuf, Option<String>>) -> bool {
@@ -307,141 +324,170 @@ mod tests {
     }
 
     #[test]
+    fn two_recorders_on_one_thread_never_see_each_others_reads_and_a_clone_shares_its_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a_file, b_file) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+        std::fs::write(&a_file, "x").unwrap();
+        std::fs::write(&b_file, "y").unwrap();
+        let (a, b) = (ReadRecorder::new(), ReadRecorder::new());
+        a.begin();
+        b.begin();
+        a.note(&a_file);
+        b.note(&b_file);
+        let (a_reads, b_reads) = (a.end(), b.end());
+        assert_eq!(a_reads.paths().collect::<Vec<_>>(), vec![&a_file]);
+        assert_eq!(b_reads.paths().collect::<Vec<_>>(), vec![&b_file]);
+        let shared = a.clone();
+        a.begin();
+        shared.note(&b_file);
+        assert_eq!(a.end().paths().collect::<Vec<_>>(), vec![&b_file], "control: a clone is the same recording");
+    }
+
+    #[test]
     fn a_read_is_current_until_the_file_changes_or_a_missing_one_appears() {
+        let rec = ReadRecorder::new();
         let dir = tempfile::tempdir().unwrap();
         let (present, absent) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
         std::fs::write(&present, "one").unwrap();
-        begin();
-        read_to_string(&present).unwrap();
-        note(&absent);
-        let reads = end();
-        assert!(reads.is_current());
+        rec.begin();
+        rec.read_to_string(&present).unwrap();
+        rec.note(&absent);
+        let reads = rec.end();
+        assert!(rec.is_current(&reads));
         std::fs::write(&absent, "now here").unwrap();
-        assert!(!reads.is_current(), "a path that did not exist and now does");
+        assert!(!rec.is_current(&reads), "a path that did not exist and now does");
         std::fs::remove_file(&absent).unwrap();
-        assert!(reads.is_current());
+        assert!(rec.is_current(&reads));
         std::fs::write(&present, "changed").unwrap();
-        assert!(!reads.is_current());
+        assert!(!rec.is_current(&reads));
     }
 
     #[test]
     fn a_file_rewritten_with_the_same_content_reads_current_and_an_edit_of_the_same_size_reads_changed() {
+        let rec = ReadRecorder::new();
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a.txt");
         std::fs::write(&file, "one").unwrap();
-        begin();
-        read_to_string(&file).unwrap();
-        let reads = end();
+        rec.begin();
+        rec.read_to_string(&file).unwrap();
+        let reads = rec.end();
         std::fs::write(&file, "one").unwrap();
-        assert!(reads.is_current(), "same content under a new stamp (a restored or copied tree) is the same input");
+        assert!(rec.is_current(&reads), "same content under a new stamp (a restored or copied tree) is the same input");
         assert!(reads.path_is_current(&file));
         std::fs::write(&file, "two").unwrap();
-        assert!(!reads.is_current(), "control: the same size with other content is changed");
+        assert!(!rec.is_current(&reads), "control: the same size with other content is changed");
         assert!(!reads.path_is_current(&file));
     }
 
     #[test]
     fn edge_a_set_stored_with_a_stamp_only_record_still_compares_the_stamp() {
+        let rec = ReadRecorder::new();
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a.txt");
         std::fs::write(&file, "one").unwrap();
         let written = serde_json::json!({ file.to_string_lossy(): stamp(&file) });
         let old: ReadSet = from_json_value(&written).unwrap();
-        assert!(old.is_current());
+        assert!(rec.is_current(&old));
         std::fs::write(&file, "one").unwrap();
-        assert!(!old.is_current(), "a record with no content hash cannot be matched by content");
+        assert!(!rec.is_current(&old), "a record with no content hash cannot be matched by content");
     }
 
     #[test]
     fn a_replayed_set_lands_in_the_open_recording() {
+        let rec = ReadRecorder::new();
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a.txt");
         std::fs::write(&file, "x").unwrap();
-        begin();
-        read_to_string(&file).unwrap();
-        let inner = end();
-        begin();
-        inner.replay();
-        let outer = end();
+        rec.begin();
+        rec.read_to_string(&file).unwrap();
+        let inner = rec.end();
+        rec.begin();
+        rec.replay(&inner);
+        let outer = rec.end();
         assert!(outer.paths().any(|p| p == &file));
         std::fs::write(&file, "yy").unwrap();
-        assert!(!outer.is_current());
+        assert!(!rec.is_current(&outer));
     }
 
     #[test]
     fn nothing_is_recorded_outside_a_recording() {
+        let rec = ReadRecorder::new();
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a.txt");
         std::fs::write(&file, "x").unwrap();
-        read_to_string(&file).unwrap();
-        begin();
-        assert_eq!(end().paths().count(), 0);
+        rec.read_to_string(&file).unwrap();
+        rec.begin();
+        assert_eq!(rec.end().paths().count(), 0);
     }
 
     #[test]
     fn inside_a_recording_a_set_it_merged_counts_as_current_and_the_recording_keeps_the_first_stamp() {
+        let rec = ReadRecorder::new();
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a.txt");
         std::fs::write(&file, "x").unwrap();
-        begin();
-        read_to_string(&file).unwrap();
-        let inner = end();
-        begin();
-        assert!(inner.is_current());
-        inner.replay();
+        rec.begin();
+        rec.read_to_string(&file).unwrap();
+        let inner = rec.end();
+        rec.begin();
+        assert!(rec.is_current(&inner));
+        rec.replay(&inner);
         std::fs::write(&file, "changed").unwrap();
-        assert!(inner.is_current(), "verified once for this recording: what is built from it matches the stamp the recording keeps");
-        let outer = end();
-        assert!(!outer.is_current(), "the recording kept the first stamp, so its result is seen as stale next time");
-        assert!(!inner.is_current(), "control: outside the recording the change is seen");
+        assert!(rec.is_current(&inner), "verified once for this recording: what is built from it matches the stamp the recording keeps");
+        let outer = rec.end();
+        assert!(!rec.is_current(&outer), "the recording kept the first stamp, so its result is seen as stale next time");
+        assert!(!rec.is_current(&inner), "control: outside the recording the change is seen");
     }
 
     #[test]
     fn a_set_replayed_again_into_the_same_recording_changes_nothing() {
+        let rec = ReadRecorder::new();
         let dir = tempfile::tempdir().unwrap();
         let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
         std::fs::write(&a, "x").unwrap();
         std::fs::write(&b, "y").unwrap();
-        begin();
-        read_to_string(&a).unwrap();
-        let inner = end();
-        begin();
-        inner.replay();
-        read_to_string(&b).unwrap();
-        inner.replay();
-        let outer = end();
+        rec.begin();
+        rec.read_to_string(&a).unwrap();
+        let inner = rec.end();
+        rec.begin();
+        rec.replay(&inner);
+        rec.read_to_string(&b).unwrap();
+        rec.replay(&inner);
+        let outer = rec.end();
         assert_eq!(outer.paths().count(), 2);
     }
 
     #[test]
     fn edge_a_set_read_back_from_disk_keeps_its_paths_and_stamps_and_merges_as_any_other() {
+        let rec = ReadRecorder::new();
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a.txt");
         std::fs::write(&file, "x").unwrap();
-        begin();
-        read_to_string(&file).unwrap();
-        let written = serde_json::to_string(&end()).unwrap();
+        rec.begin();
+        rec.read_to_string(&file).unwrap();
+        let written = serde_json::to_string(&rec.end()).unwrap();
         assert!(written.starts_with('{') && written.contains("a.txt"), "the stored form is the path map alone: {written}");
         let read_back: ReadSet = from_json_str(&written).unwrap();
-        assert!(read_back.is_current());
-        begin();
-        read_back.replay();
-        assert_eq!(end().paths().count(), 1);
+        assert!(rec.is_current(&read_back));
+        rec.begin();
+        rec.replay(&read_back);
+        assert_eq!(rec.end().paths().count(), 1);
     }
 
     #[test]
     fn a_set_replayed_into_many_recordings_is_shared_by_them_not_copied() {
+        let rec = ReadRecorder::new();
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a.txt");
         std::fs::write(&file, "one").unwrap();
-        begin();
-        note(&file);
-        let shared = end();
+        rec.begin();
+        rec.note(&file);
+        let shared = rec.end();
         let recorded: Vec<ReadSet> = (0..3)
             .map(|_| {
-                begin();
-                shared.replay();
-                end()
+                rec.begin();
+                rec.replay(&shared);
+                rec.end()
             })
             .collect();
         for reads in &recorded {
@@ -450,83 +496,87 @@ mod tests {
             assert_eq!(reads.paths().collect::<Vec<_>>(), vec![&file]);
         }
         std::fs::write(&file, "two").unwrap();
-        assert!(recorded.iter().all(|reads| !reads.is_current()), "a change under a shared set makes each recording stale");
+        assert!(recorded.iter().all(|reads| !rec.is_current(reads)), "a change under a shared set makes each recording stale");
     }
 
-    fn diamonds_over(file: &Path, depth: usize) -> ReadSet {
-        begin();
-        note(file);
-        let mut top = end();
+    fn diamonds_over(rec: &ReadRecorder, file: &Path, depth: usize) -> ReadSet {
+        rec.begin();
+        rec.note(file);
+        let mut top = rec.end();
         for _ in 0..depth {
             let sides: Vec<ReadSet> = (0..2)
                 .map(|_| {
-                    begin();
-                    top.replay();
-                    end()
+                    rec.begin();
+                    rec.replay(&top);
+                    rec.end()
                 })
                 .collect();
-            begin();
-            sides.iter().for_each(ReadSet::replay);
-            top = end();
+            rec.begin();
+            sides.iter().for_each(|side| rec.replay(side));
+            top = rec.end();
         }
         top
     }
 
     #[test]
     fn a_set_shared_through_many_paths_is_checked_once_and_each_path_stamped_once() {
+        let rec = ReadRecorder::new();
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a.txt");
         std::fs::write(&file, "one").unwrap();
-        let reads = diamonds_over(&file, 16);
+        let reads = diamonds_over(&rec, &file, 16);
         let before = STAMPS.with(std::cell::Cell::get);
-        assert!(reads.is_current());
+        assert!(rec.is_current(&reads));
         assert_eq!(STAMPS.with(std::cell::Cell::get) - before, 1, "one path, one stat, however many ways it is included");
         assert_eq!(reads.paths().collect::<Vec<_>>(), vec![&file]);
         std::fs::write(&file, "two!").unwrap();
-        assert!(!reads.is_current(), "control: a change under the shared set is still seen");
+        assert!(!rec.is_current(&reads), "control: a change under the shared set is still seen");
     }
 
     #[test]
     fn edge_two_sets_recording_one_path_with_different_stamps_are_each_compared_to_its_one_current_stamp() {
+        let rec = ReadRecorder::new();
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a.txt");
         std::fs::write(&file, "one").unwrap();
-        begin();
-        note(&file);
-        let old = end();
+        rec.begin();
+        rec.note(&file);
+        let old = rec.end();
         std::fs::write(&file, "two!").unwrap();
-        begin();
-        note(&file);
-        let new = end();
-        begin();
-        new.replay();
-        old.replay();
-        let both = end();
-        assert!(new.is_current());
-        assert!(!both.is_current(), "the older stamp no longer matches, even though the newer one does");
+        rec.begin();
+        rec.note(&file);
+        let new = rec.end();
+        rec.begin();
+        rec.replay(&new);
+        rec.replay(&old);
+        let both = rec.end();
+        assert!(rec.is_current(&new));
+        assert!(!rec.is_current(&both), "the older stamp no longer matches, even though the newer one does");
     }
 
     #[test]
     fn control_a_recording_with_a_shared_set_writes_the_same_flat_form() {
+        let rec = ReadRecorder::new();
         let dir = tempfile::tempdir().unwrap();
         let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
         std::fs::write(&a, "one").unwrap();
-        begin();
-        note(&a);
-        let shared = end();
-        begin();
-        shared.replay();
-        note(&b);
-        let reads = end();
+        rec.begin();
+        rec.note(&a);
+        let shared = rec.end();
+        rec.begin();
+        rec.replay(&shared);
+        rec.note(&b);
+        let reads = rec.end();
         let written = serde_json::to_value(&reads).unwrap();
         assert_eq!(written.as_object().unwrap().len(), 2, "{written}");
         let back: ReadSet = from_json_value(&written).unwrap();
         assert_eq!(serde_json::to_value(&back).unwrap(), written);
-        assert!(back.is_current());
+        assert!(rec.is_current(&back));
     }
 
     #[test]
     fn a_changed_file_under_an_immutable_root_reads_current_with_no_stat_and_a_control_outside_it_reads_changed() {
+        let rec = ReadRecorder::new();
         let dir = tempfile::tempdir().unwrap();
         let (frozen, live) = (dir.path().join("frozen"), dir.path().join("live"));
         std::fs::create_dir_all(&frozen).unwrap();
@@ -536,99 +586,103 @@ mod tests {
         std::fs::write(&outside, "one").unwrap();
         assert!(declare_immutable_roots(vec![frozen.clone()]).is_ok());
         let before_notes = STAMPS.with(std::cell::Cell::get);
-        begin();
-        note(&inside);
-        let under_root = end();
+        rec.begin();
+        rec.note(&inside);
+        let under_root = rec.end();
         assert_eq!(STAMPS.with(std::cell::Cell::get) - before_notes, 0, "noting a path under an immutable root takes no stat");
         assert!(is_immutable(&inside) && !is_immutable(&outside));
-        begin();
-        note(&outside);
-        let control = end();
+        rec.begin();
+        rec.note(&outside);
+        let control = rec.end();
         std::fs::write(&inside, "changed!").unwrap();
         std::fs::write(&outside, "changed!").unwrap();
         let before = STAMPS.with(std::cell::Cell::get);
-        assert!(under_root.is_current());
+        assert!(rec.is_current(&under_root));
         assert!(under_root.path_is_current(&inside));
         assert_eq!(STAMPS.with(std::cell::Cell::get) - before, 0, "a path under an immutable root is not stat'ed");
-        assert!(!control.is_current(), "control: a path outside the root is re-stat'ed and seen changed");
+        assert!(!rec.is_current(&control), "control: a path outside the root is re-stat'ed and seen changed");
         assert_eq!(STAMPS.with(std::cell::Cell::get) - before, 1);
         assert!(declare_immutable_roots(vec![live]).is_err(), "the roots are declared once");
     }
 
     #[test]
     fn an_epoch_stats_a_path_once_across_is_current_calls() {
+        let rec = ReadRecorder::new();
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a.txt");
         std::fs::write(&file, "one").unwrap();
-        begin();
-        read_to_string(&file).unwrap();
-        let a = end();
-        begin();
-        read_to_string(&file).unwrap();
-        let b = end();
+        rec.begin();
+        rec.read_to_string(&file).unwrap();
+        let a = rec.end();
+        rec.begin();
+        rec.read_to_string(&file).unwrap();
+        let b = rec.end();
         let before = STAMPS.with(std::cell::Cell::get);
-        assert!(a.is_current() && a.is_current());
+        assert!(rec.is_current(&a) && rec.is_current(&a));
         assert_eq!(STAMPS.with(std::cell::Cell::get) - before, 2, "control: with no epoch each call stats");
         let before = STAMPS.with(std::cell::Cell::get);
-        let _e = epoch();
-        assert!(a.is_current() && b.is_current() && a.is_current());
+        let _e = rec.epoch();
+        assert!(rec.is_current(&a) && rec.is_current(&b) && rec.is_current(&a));
         assert_eq!(STAMPS.with(std::cell::Cell::get) - before, 1, "one path, one stat in the epoch");
     }
 
     #[test]
     fn an_epoch_hashes_a_touched_file_once_across_many_sets() {
+        let rec = ReadRecorder::new();
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a.txt");
         std::fs::write(&file, "one").unwrap();
         let sets: Vec<ReadSet> = (0..5)
             .map(|_| {
-                begin();
-                read_to_string(&file).unwrap();
-                end()
+                rec.begin();
+                rec.read_to_string(&file).unwrap();
+                rec.end()
             })
             .collect();
         std::fs::write(&file, "one").unwrap();
         let before = STAMPS.with(std::cell::Cell::get);
-        let _e = epoch();
-        assert!(sets.iter().all(ReadSet::is_current), "same content reads current after a rewrite");
+        let _e = rec.epoch();
+        assert!(sets.iter().all(|set| rec.is_current(set)), "same content reads current after a rewrite");
         assert_eq!(STAMPS.with(std::cell::Cell::get) - before, 1, "five loads of one file stat it once in the epoch");
     }
 
     #[test]
     fn an_epoch_never_memoizes_a_stale_answer() {
+        let rec = ReadRecorder::new();
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a.txt");
         std::fs::write(&file, "one").unwrap();
-        begin();
-        read_to_string(&file).unwrap();
-        let reads = end();
+        rec.begin();
+        rec.read_to_string(&file).unwrap();
+        let reads = rec.end();
         std::fs::write(&file, "two!").unwrap();
-        let _e = epoch();
-        assert!(!reads.is_current());
-        assert!(!reads.is_current(), "a false answer is evaluated again, never kept as current");
+        let _e = rec.epoch();
+        assert!(!rec.is_current(&reads));
+        assert!(!rec.is_current(&reads), "a false answer is evaluated again, never kept as current");
     }
 
     #[test]
     fn epoch_ends_with_its_guard_and_an_edit_between_epochs_is_seen() {
+        let rec = ReadRecorder::new();
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a.txt");
         std::fs::write(&file, "one").unwrap();
-        begin();
-        read_to_string(&file).unwrap();
-        let reads = end();
+        rec.begin();
+        rec.read_to_string(&file).unwrap();
+        let reads = rec.end();
         {
-            let _outer = epoch();
+            let _outer = rec.epoch();
             {
-                let _inner = epoch();
-                assert!(reads.is_current());
+                let _inner = rec.epoch();
+                assert!(rec.is_current(&reads));
             }
             std::fs::write(&file, "two!").unwrap();
-            assert!(reads.is_current(), "inside the epoch the first stat stands, and the nested guard did not end it");
+            assert!(rec.is_current(&reads), "inside the epoch the first stat stands, and the nested guard did not end it");
         }
-        assert!(!reads.is_current(), "after the guard drops the edit is seen");
+        assert!(!rec.is_current(&reads), "after the guard drops the edit is seen");
         {
-            let _next = epoch();
-            assert!(!reads.is_current(), "control: a new epoch re-stats");
+            let _next = rec.epoch();
+            assert!(!rec.is_current(&reads), "control: a new epoch re-stats");
         }
     }
 }

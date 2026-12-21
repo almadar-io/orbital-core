@@ -8,12 +8,12 @@
 use std::prelude::v1::*;
 
 use orbital_core_base::sync::OnceLock;
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::{discriminant, Discriminant};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::get_operator;
+use crate::evaluator::literal_list::ProgramMemo;
 use crate::evaluator::operators::kind::OperatorKind;
 use orbital_core_base::error::{EvalError, OrbitalError};
 use orbital_core_base::ir::types::{DeclaredShape, OirType};
@@ -79,52 +79,21 @@ pub fn operator_signature(name: &str) -> Option<Signature<'static>> {
     declared_signature(&get_operator(name)?)
 }
 
-orbital_core_base::kernel_local! {
-    static DECLARED: RefCell<HashMap<String, std::rc::Rc<DeclaredShape>>> = RefCell::new(HashMap::new());
-    /// The shapes by the address of the shared text they were read from, which each entry keeps alive so the address
-    /// is never reused: a program's declared-shape text is one allocation read on every call, and hashing it whole was the cost.
-    // Keyed by the shape text's allocation; the list plan cannot hold it (P-086 E2).
-    static DECLARED_AT: RefCell<HashMap<usize, (orbital_core_base::value::Shared<String>, std::rc::Rc<DeclaredShape>), std::hash::BuildHasherDefault<WordHasher>>> = RefCell::new(HashMap::default());
-}
-
 /// The declared shape a `let` binding or a `json/parse` shape records as JSON text: a bare `OirType`, or the type with
 /// the definitions of the program types it names (`DeclaredShape`).
-pub fn declared_shape(arg: &SExpression) -> Result<std::rc::Rc<DeclaredShape>, OrbitalError> {
+pub fn declared_shape(arg: &SExpression, memo: &ProgramMemo) -> Result<std::sync::Arc<DeclaredShape>, OrbitalError> {
     let SExpression::String(text) = arg else {
         return Err(OrbitalError::Eval(EvalError::InvalidArgument(
             "declared type: the shape must be JSON text".into(),
         )));
     };
-    let at = text.as_str().as_ptr() as usize;
-    if let Some(known) = DECLARED_AT.with(|d| {
-        d.borrow()
-            .get(&at)
-            .map(|(_, shape)| std::rc::Rc::clone(shape))
-    }) {
-        return Ok(known);
-    }
-    if let Some(known) = DECLARED.with(|d| d.borrow().get(text.as_str()).cloned()) {
-        DECLARED_AT.with(|d| {
-            d.borrow_mut()
-                .insert(at, (text.clone(), std::rc::Rc::clone(&known)))
-        });
-        return Ok(known);
-    }
-    let shape = DeclaredShape::read(text).map_err(|error| {
-        OrbitalError::Eval(EvalError::InvalidArgument(format!(
-            "declared type: the shape is not a type: {error}"
-        )))
-    })?;
-    let shape = std::rc::Rc::new(shape);
-    DECLARED.with(|d| {
-        d.borrow_mut()
-            .insert(text.clone().into_inner(), std::rc::Rc::clone(&shape))
-    });
-    DECLARED_AT.with(|d| {
-        d.borrow_mut()
-            .insert(at, (text.clone(), std::rc::Rc::clone(&shape)))
-    });
-    Ok(shape)
+    memo.declared_shape_of(text, || {
+        DeclaredShape::read(text).map_err(|error| {
+            OrbitalError::Eval(EvalError::InvalidArgument(format!(
+                "declared type: the shape is not a type: {error}"
+            )))
+        })
+    })
 }
 
 /// The type a declared type is written as in a message: `[number | string]`, `[Adv | string]`, `[SExpr]`.
@@ -546,7 +515,7 @@ mod tests {
             serde_json::json!({"version":2,"type":{"kind":"string"},"kind":"string"}),
         ] {
             assert!(
-                declared_shape(&SExpression::string(wire.to_string())).is_err(),
+                declared_shape(&SExpression::string(wire.to_string()), &ProgramMemo::new()).is_err(),
                 "{wire}"
             );
         }
@@ -558,11 +527,22 @@ mod tests {
         let first = SExpression::string(text.clone());
         let second = SExpression::string(text);
         let other = SExpression::string(serde_json::json!({"version":1,"type":{"kind":"number"}}).to_string());
-        let a = declared_shape(&first).unwrap();
-        let b = declared_shape(&second).unwrap();
-        let again = declared_shape(&first).unwrap();
-        assert!(std::rc::Rc::ptr_eq(&a, &b) && std::rc::Rc::ptr_eq(&a, &again));
-        assert!(!std::rc::Rc::ptr_eq(&a, &declared_shape(&other).unwrap()), "control: other text, other shape");
+        let memo = ProgramMemo::new();
+        let a = declared_shape(&first, &memo).unwrap();
+        let b = declared_shape(&second, &memo).unwrap();
+        let again = declared_shape(&first, &memo).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&a, &b) && std::sync::Arc::ptr_eq(&a, &again));
+        assert!(!std::sync::Arc::ptr_eq(&a, &declared_shape(&other, &memo).unwrap()), "control: other text, other shape");
+    }
+
+    #[test]
+    fn a_declared_shape_is_kept_by_the_program_not_the_thread() {
+        let first = SExpression::string(serde_json::json!({"version":1,"type":{"kind":"string"}}).to_string());
+        let one = ProgramMemo::new();
+        let two = ProgramMemo::new();
+        let a = declared_shape(&first, &one).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&a, &declared_shape(&first, &two).unwrap()));
+        assert!(std::sync::Arc::ptr_eq(&a, &declared_shape(&first, &one).unwrap()), "control: same program, same shape");
     }
 
     fn num(n: f64) -> Value {

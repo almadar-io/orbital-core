@@ -638,7 +638,7 @@ fn served_host(
     let store = store.clone();
     let service = setup.service.clone();
     let substrate = setup.substrate.clone();
-    Arc::new(move |request: &IoRequest| {
+    Arc::new(move |_: &_, request: &IoRequest| {
         log(request);
         if let Some(slot) = &wrong {
             let (wrong, at) = *slot.lock().unwrap();

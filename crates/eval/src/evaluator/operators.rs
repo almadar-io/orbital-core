@@ -132,7 +132,7 @@ pub fn operand_read(operator: &str, operand: usize) -> orbital_core_base::ir::st
 /// The operands of a strict operator, in order: a plain binding is read where it is bound (as [`with_operand`] reads
 /// it) unless a trace is recording, every other operand is evaluated by [`eval_expr`].
 fn apply_strict<O: StrictOperator + ?Sized>(operator: &O, args: &[SExpression], ctx: &BindingContext) -> EvalResult {
-    let traced = super::trace::is_active();
+    let traced = ctx.trace().is_some();
     let bound = |expr: &SExpression| -> Option<Cow<'_, Value>> {
         if traced {
             return None;
@@ -778,7 +778,7 @@ operator_dispatch! {
 /// reads an argument of the wrong kind, and no per-argument signature check runs here.
 pub fn eval_expr(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
     if let SExpression::Array(arr) = expr {
-        if !arr.is_empty() && super::islands::present() && !super::trace::is_active() {
+        if !arr.is_empty() && super::islands::present() && ctx.trace().is_none() {
             let kept = super::literal_list::Kept::of(ctx.plans(), arr);
             let tier = kept.tier();
             if tier == super::literal_list::Tier::Hot {
@@ -786,24 +786,24 @@ pub fn eval_expr(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
                     return Ok(value);
                 }
             }
-            let before = super::steps::left();
-            let walked = super::steps::step().and_then(|()| eval_list(expr, arr, kept.plan(arr), ctx));
+            let before = ctx.steps_left();
+            let walked = ctx.step().and_then(|()| eval_list(expr, arr, kept.plan(arr), ctx));
             if matches!(tier, super::literal_list::Tier::Counting { .. }) {
-                kept.record_walk(before.saturating_sub(super::steps::left()));
+                kept.record_walk(before.saturating_sub(ctx.steps_left()));
             }
             return walked;
         }
     }
-    super::steps::step()?;
-    if super::trace::is_active() {
-        return super::trace::step(expr, ctx, eval_node);
+    ctx.step()?;
+    if let Some(collector) = ctx.trace() {
+        return super::trace::step(collector, expr, ctx, eval_node);
     }
     eval_node(expr, ctx)
 }
 
 /// Evaluates `expr` without charging a step; a recording trace still enters it through [`eval_expr`].
 pub(crate) fn eval_operand_uncharged(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
-    if super::trace::is_active() {
+    if ctx.trace().is_some() {
         return eval_expr(expr, ctx);
     }
     eval_node(expr, ctx)
@@ -888,7 +888,7 @@ fn eval_node(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
 
 fn eval_list(expr: &SExpression, arr: &[SExpression], plan: super::literal_list::Plan, ctx: &BindingContext) -> EvalResult {
     match plan {
-        super::literal_list::Plan::Literal(value) if !super::trace::is_active() => return Ok(value),
+        super::literal_list::Plan::Literal(value) if ctx.trace().is_none() => return Ok(value),
         super::literal_list::Plan::Call(operator) => {
             return operator.evaluate(&arr[1..], ctx).inspect_err(|error| {
                 tracing::debug!(target: orbital_core_base::logging::ns::EVAL_RAISE, operator = %arr[0].as_str().unwrap_or_default(), %error, call = %serde_json::to_string(expr).unwrap_or_default(), "operator raised");

@@ -64,7 +64,7 @@ fn served() -> Served {
     let boomed = Arc::new(AtomicBool::new(false));
     let answer: Arc<CompletionAnswerer> = {
         let (asked, boomed) = (Arc::clone(&asked), Arc::clone(&boomed));
-        Arc::new(move |request: &IoRequest| match request {
+        Arc::new(move |ask: &_, request: &IoRequest| match request {
             IoRequest::Os { key: Some(key), site: Some(site), .. } => {
                 asked.lock().unwrap().push((key.clone(), site.clone()));
                 IoAnswer::ServiceDeferred
@@ -73,7 +73,7 @@ fn served() -> Served {
                 boomed.store(true, Ordering::SeqCst);
                 panic!("the host's answerer panicked on BOOM");
             }
-            other => native.answer(other),
+            other => native.answer(ask, other),
         })
     };
     let done: Arc<CompletionDone> = Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
@@ -96,7 +96,7 @@ fn wait(served: &Served, trait_name: &str) -> (String, CallSite) {
     {
         let scope = served.sink.begin_dispatch();
         let answer = Arc::clone(&served.answer);
-        let ask = |request: &IoRequest| scope.answer(&*answer, request);
+        let ask = |request: &IoRequest| scope.answer(&|inner| answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
         served
             .kernel
             .program_turn().start_dispatch(trait_name, None, "WAIT", Value::Null, None, None)

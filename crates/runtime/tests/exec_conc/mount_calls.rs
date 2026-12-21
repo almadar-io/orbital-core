@@ -64,12 +64,12 @@ fn served() -> Served {
     let asked: Arc<Mutex<Vec<(String, CallSite)>>> = Arc::default();
     let answer: Arc<CompletionAnswerer> = {
         let asked = Arc::clone(&asked);
-        Arc::new(move |request: &IoRequest| match request {
+        Arc::new(move |ask: &_, request: &IoRequest| match request {
             IoRequest::Os { key: Some(key), site: Some(site), .. } => {
                 asked.lock().unwrap().push((key.clone(), site.clone()));
                 IoAnswer::ServiceDeferred
             }
-            other => native.answer(other),
+            other => native.answer(ask, other),
         })
     };
     let ran: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -121,7 +121,7 @@ fn step_until_parked_at(schedule: &Schedule, point: &str) {
 fn wait_in(served: &Served, lineage: &Arc<MountLineage>) -> (String, CallSite) {
     let scope = served.sink.begin_dispatch_in(None, Some(Arc::clone(lineage)));
     let answer = Arc::clone(&served.answer);
-    let ask = |request: &IoRequest| scope.answer(&*answer, request);
+    let ask = |request: &IoRequest| scope.answer(&|inner| answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
     served
         .kernel
         .program_turn().start_dispatch("Waiter", None, "WAIT", Value::Null, None, None)
@@ -192,7 +192,7 @@ fn wait_from_another_thread(served: &Served, lineage: Option<&Arc<MountLineage>>
     let parked = kernel.program_turn().start_dispatch("Waiter", None, "WAIT", Value::Null, None, None).expect("WAIT started");
     std::thread::scope(|threads| {
         threads
-            .spawn(move || drive_blocking(kernel, parked, &|request: &IoRequest| scope.answer(&*answer, request)).expect("WAIT ran to its end"))
+            .spawn(move || drive_blocking(kernel, parked, &|request: &IoRequest| scope.answer(&|inner| answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request)).expect("WAIT ran to its end"))
             .join()
             .unwrap();
     });

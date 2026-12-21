@@ -234,6 +234,29 @@ pub fn credential_unset(credential: &str) -> InboundAnswer {
     }
 }
 
+/// What the kernel decides before an inbound event is delivered: the refusal when the route verifies a credential the
+/// host holds no value for, else the payload to deliver. The host passes the raw secret it read and decides nothing.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InboundBegun {
+    Answer(InboundAnswer),
+    Payload(Value),
+}
+
+/// [`credential_unset`] when `route.verifies` names a credential `credential` does not hold (`None` or empty), else the
+/// [`inbound_payload`] of the delivery.
+pub fn inbound_begin<'a>(
+    route: &InboundRoute,
+    headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+    raw_body: &str,
+    credential: Option<&str>,
+) -> InboundBegun {
+    match (&route.verifies, credential) {
+        (Some(v), None | Some("")) => InboundBegun::Answer(credential_unset(&v.credential)),
+        _ => InboundBegun::Payload(inbound_payload(route, headers, raw_body, credential)),
+    }
+}
+
 /// The payload an inbound event is delivered with: `headers` (names lower-cased; a name given twice
 /// joins its values with `, `), `rawBody` exactly as received, `body`, the parsed JSON of `rawBody`
 /// or null when it is empty or not JSON, and, when the route declares `verifies`, `verified`: the
@@ -510,6 +533,21 @@ mod tests {
         let answer = credential_unset("GOOGLE_CALENDAR_CHANNEL_TOKEN");
         assert_eq!(answer.status, 401);
         assert_eq!(answer.body, r#"{"error":"credential GOOGLE_CALENDAR_CHANNEL_TOKEN is not set"}"#);
+    }
+
+    #[test]
+    fn begin_refuses_a_verifying_route_whose_credential_is_unset_or_empty_and_delivers_otherwise() {
+        for held in [None, Some("")] {
+            match inbound_begin(&verifying_route(), [], "{}", held) {
+                InboundBegun::Answer(answer) => {
+                    assert_eq!(answer.status, 401);
+                    assert!(answer.body.contains("GOOGLE_CALENDAR_CHANNEL_TOKEN"));
+                }
+                InboundBegun::Payload(_) => panic!("a held credential of {held:?} must refuse before delivery"),
+            }
+        }
+        assert!(matches!(inbound_begin(&verifying_route(), [], "{}", Some("s3cret")), InboundBegun::Payload(_)));
+        assert!(matches!(inbound_begin(&route(), [], "{}", None), InboundBegun::Payload(_)), "control: a route with no verifies needs no secret");
     }
 
     #[test]

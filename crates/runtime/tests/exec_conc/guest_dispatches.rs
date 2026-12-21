@@ -54,7 +54,7 @@ fn served(program: OrbitalSchema) -> (Arc<RuntimeKernel>, Arc<KernelCompletionSi
         orbital_core_runtime::os_host::OsGrants::default(),
         handles.clone(),
     ));
-    let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| native.answer(request));
+    let answer: Arc<CompletionAnswerer> = Arc::new(move |ask: &_, request: &IoRequest| native.answer(ask, request));
     let sink = Arc::new(KernelCompletionSink::new(
         kernel.clone(),
         answer,
@@ -74,11 +74,11 @@ enum FromOpener {
 fn touch_from_an_openers_turn(opener: &Arc<RuntimeKernel>, guest: &Arc<RuntimeKernel>, key: &str, calls_back: bool) -> FromOpener {
     let (tx, rx) = std::sync::mpsc::channel();
     let (guest, key) = (Arc::clone(guest), key.to_string());
-    let start: DispatchStart = Box::new(move |_| {
+    let start: DispatchStart = Box::new(move |opener_turn| {
         let payload: Value = from_json_value(&json!({ "key": key })).unwrap();
         let inner: DispatchStart = Box::new(move |turn| turn.start_dispatch("Sender", None, "SEND_TOUCH", payload, None, None));
         // The turn only sends; the guest's reply is waited for off the scheduler thread (G-ORBITAL-CORE-369).
-        let _ = tx.send(guest.program_turn().send_guest_dispatch(ViewerDispatch::new(None, None, inner), calls_back).ok());
+        let _ = tx.send(opener_turn.carrying(guest.program_turn()).send_guest_dispatch(ViewerDispatch::new(None, None, inner), calls_back).ok());
         Ok(Progress::Done(Vec::new()))
     });
     let reply = opener.program_turn().send_program_dispatch(ViewerDispatch::new(None, None, start)).unwrap_or_else(|_| panic!("the opener's dispatch was not sent to its mailbox"));
@@ -331,7 +331,7 @@ impl GuestHost for SteppingHost {
     fn mount(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value) -> Result<DispatchOutcomes, String> {
         Ok(Default::default())
     }
-    fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value, _: Option<&orbital_core_runtime::kernel::HostViewer>) -> Result<DispatchOutcomes, String> {
+    fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value, _: Option<&orbital_core_runtime::kernel::HostViewer>, _: bool) -> Result<DispatchOutcomes, String> {
         Ok(Default::default())
     }
     fn request(&self, _: &Value, _: &orbital_core_base::value::ValueMap) -> Result<Value, orbital_core_runtime::effects::executor::SubstrateFailure> {
@@ -488,7 +488,7 @@ impl GuestHost for LaterHost {
     fn mount(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value) -> Result<DispatchOutcomes, String> {
         Ok(Default::default())
     }
-    fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value, _: Option<&orbital_core_runtime::kernel::HostViewer>) -> Result<DispatchOutcomes, String> {
+    fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value, _: Option<&orbital_core_runtime::kernel::HostViewer>, _: bool) -> Result<DispatchOutcomes, String> {
         Ok(Default::default())
     }
     fn request(&self, _: &Value, _: &orbital_core_base::value::ValueMap) -> Result<Value, orbital_core_runtime::effects::executor::SubstrateFailure> {
@@ -600,7 +600,7 @@ impl GuestHost for MountLaterHost {
     fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
         *self.held.lock().unwrap() = Some(done);
     }
-    fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value, _: Option<&orbital_core_runtime::kernel::HostViewer>) -> Result<DispatchOutcomes, String> {
+    fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value, _: Option<&orbital_core_runtime::kernel::HostViewer>, _: bool) -> Result<DispatchOutcomes, String> {
         Ok(Default::default())
     }
     fn request(&self, _: &Value, _: &orbital_core_base::value::ValueMap) -> Result<Value, orbital_core_runtime::effects::executor::SubstrateFailure> {

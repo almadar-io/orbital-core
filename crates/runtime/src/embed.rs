@@ -17,7 +17,7 @@ pub mod wire;
 pub use crate::kernel::contract_query::contract_query_without_program;
 pub use server::{
     os_deferring_ops_json, os_stream_ops_json, tab_url_matches,
-    CallOutcomeWire, CompletionRequestWire, CompletionWire, DriveDue, EmbeddedServer, InboundStep, tick_request, HeldGpuAsk, HeldGpuCompletion, ServerProgress, ServerRefusal, ServerResolve,
+    CallOutcomeWire, CompletionRequestWire, CompletionWire, DriveDue, EmbeddedServer, InboundHeld, InboundSettled, tick_request, HeldGpuAsk, HeldGpuCompletion, ServerProgress, ServerRefusal, ServerResolve,
 };
 #[cfg(feature = "std")]
 pub use server::os_glob_matches;

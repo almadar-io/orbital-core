@@ -25,26 +25,26 @@ impl Operator for JsonParseOp {
 
     fn evaluate(&self, args: &[SExpression], ctx: &BindingContext) -> EvalResult {
         require_arity!(args, "json/parse", >= 2);
-        parse_as(&eval_expr(&args[0], ctx)?, &args[1])
+        parse_as(&eval_expr(&args[0], ctx)?, &args[1], ctx)
     }
 
     fn evaluation(&self) -> OperatorEvaluation {
         OperatorEvaluation::Site
     }
 
-    fn apply_values(&self, args: &mut [Value], site: &dyn CallSite, _ctx: &BindingContext) -> Option<EvalResult> {
+    fn apply_values(&self, args: &mut [Value], site: &dyn CallSite, ctx: &BindingContext) -> Option<EvalResult> {
         require_arity_some!(args, "json/parse", 2);
-        Some(parse_as(&args[0], &written_shape(args, site, 1)))
+        Some(parse_as(&args[0], &written_shape(args, site, 1), ctx))
     }
 }
 
-fn parse_as(val: &Value, shape: &SExpression) -> EvalResult {
+fn parse_as(val: &Value, shape: &SExpression, ctx: &BindingContext) -> EvalResult {
     let s = val.text()?;
     shape_operand(shape)?;
     let Ok(parsed) = parse_json::<Value>(s) else {
         return Ok(Value::Null);
     };
-    typed_decode("json/parse", parsed, shape)
+    typed_decode("json/parse", parsed, shape, ctx)
 }
 
 /// The shape operand at `index` as the expression it was written as: its text when it was a literal string, else an
@@ -58,8 +58,8 @@ pub(super) fn written_shape(args: &[Value], site: &dyn CallSite, index: usize) -
 
 /// The shape check every `*/parse` operator that takes a declared shape shares: the value decoded from the text is returned
 /// when it is of the shape the second operand names, `Value::Null` when it is not.
-pub(super) fn typed_decode(op: &str, parsed: Value, shape_arg: &SExpression) -> EvalResult {
-    let Some((shape, declared)) = run_time_shape(shape_arg)? else {
+pub(super) fn typed_decode(op: &str, parsed: Value, shape_arg: &SExpression, ctx: &BindingContext) -> EvalResult {
+    let Some((shape, declared)) = run_time_shape(shape_arg, ctx)? else {
         return Ok(parsed);
     };
     match super::arg_types::misfit_of_shape(&parsed, &declared) {
@@ -91,7 +91,8 @@ pub(super) fn shape_operand(
 /// recorded as JSON (`orb resolve` writes a program alias as its type with the types it names) or a built-in type name.
 pub(super) fn run_time_shape(
     arg: &SExpression,
-) -> Result<Option<(String, std::rc::Rc<DeclaredShape>)>, OrbitalError> {
+    ctx: &BindingContext,
+) -> Result<Option<(String, std::sync::Arc<DeclaredShape>)>, OrbitalError> {
     let text = shape_operand(arg)?;
     if orbital_core_base::sealed::is_sealed_type(text) {
         return Err(OrbitalError::Eval(EvalError::InvalidArgument(format!(
@@ -99,7 +100,7 @@ pub(super) fn run_time_shape(
         ))));
     }
     if text.starts_with('{') {
-        let declared = super::arg_types::declared_shape(arg)?;
+        let declared = super::arg_types::declared_shape(arg, ctx.program_memo())?;
         let shown = declared
             .name
             .clone()
@@ -115,7 +116,7 @@ pub(super) fn run_time_shape(
         CompatType::Ty(OirType::Union { variants }) if variants.is_empty() => None,
         CompatType::Ty(declared) => Some((
             text.clone().into_inner(),
-            std::rc::Rc::new(DeclaredShape {
+            std::sync::Arc::new(DeclaredShape {
                 version: None,
                 name: None,
                 ty: declared,

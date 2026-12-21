@@ -109,7 +109,7 @@ fn served_on(schema: OrbitalSchema, calling_thread: bool) -> Arc<RuntimeKernel> 
     ));
     let sink = orbital_core_runtime::os_host::completion::KernelCompletionSink::new(
         kernel.clone(),
-        Arc::new(move |request: &orbital_core_runtime::resumable::IoRequest| native.answer(request)),
+        Arc::new(move |ask: &_, request: &orbital_core_runtime::resumable::IoRequest| native.answer(ask, request)),
         Arc::new(|_: &orbital_core_runtime::resumable::CallSite, _: &str, _: &orbital_core_base::value::Value, _: Option<&str>, _: Result<orbital_core_runtime::resumable::DispatchOutcomes, orbital_core_runtime::resumable::DispatchError>| {}),
     );
     let sink = Arc::new(if calling_thread { sink.on_calling_thread() } else { sink });
@@ -426,7 +426,7 @@ struct NoRunner;
 struct NoAnswers;
 
 impl orbital_core_runtime::kernel::process_drive::AskScope for NoAnswers {
-    fn answer(&self, _: &RuntimeKernel, _: &orbital_core_runtime::resumable::IoRequest) -> orbital_core_runtime::resumable::IoAnswer {
+    fn answer(&self, _: &RuntimeKernel, _: &orbital_core_runtime::kernel::Answering, _: &orbital_core_runtime::resumable::IoRequest) -> orbital_core_runtime::resumable::IoAnswer {
         orbital_core_runtime::resumable::IoAnswer::Unprovided
     }
 }
@@ -436,7 +436,7 @@ impl orbital_core_runtime::kernel::owners::OwnerRunner for NoRunner {
         Box::new(NoAnswers)
     }
     fn report(&self, _: &orbital_core_runtime::resumable::CallSite, _: &str, _: &orbital_core_base::value::Value, _: Option<&str>, _: Result<orbital_core_runtime::resumable::DispatchOutcomes, orbital_core_runtime::resumable::DispatchError>) {}
-    fn run_completion(&self, _: &RuntimeKernel, _: orbital_core_runtime::kernel::owners::OwnerCompletion, _: bool) {}
+    fn run_completion(&self, _: &RuntimeKernel, _: &orbital_core_runtime::kernel::Turn<'_>, _: orbital_core_runtime::kernel::owners::OwnerCompletion, _: bool) {}
     fn completion_waits(&self, _: &str, _: &dyn Fn(&str) -> bool) -> bool {
         false
     }

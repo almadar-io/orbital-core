@@ -2618,7 +2618,7 @@ fn a_program_session_step_keeps_its_asker_and_its_standing_across_a_host_answere
     host_rows.write("teams", "t-own", &from_json_value(&(serde_json::json!({ "id": "t-own", "ownerId": "u1" }))).unwrap()).unwrap();
     let answer: Arc<CompletionAnswerer> = {
         let host_rows = Arc::clone(&host_rows);
-        Arc::new(move |request: &crate::resumable::IoRequest| BlockingHost { source: &*host_rows, service: None, substrate: None }.answer(request))
+        Arc::new(move |_: &_, request: &crate::resumable::IoRequest| BlockingHost { source: &*host_rows, service: None, substrate: None }.answer(request))
     };
     let sink = Arc::new(KernelCompletionSink::new(Arc::clone(&kernel), answer, Arc::new(|_: &_, _: &str, _: &_, _: Option<&str>, _| {})));
     Arc::clone(&sink).attached();

@@ -123,7 +123,7 @@ fn served_parts_with(gate: Option<ProbeGate>) -> (Arc<RuntimeKernel>, Probed, Ar
     let probed: Probed = Arc::default();
     let answer = {
         let probed = Arc::clone(&probed);
-        Arc::new(move |request: &IoRequest| probe_answer(&probed, gate.as_ref(), request).unwrap_or_else(|| native.answer(request)))
+        Arc::new(move |ask: &_, request: &IoRequest| probe_answer(&probed, gate.as_ref(), request).unwrap_or_else(|| native.answer(ask, request)))
     };
     let done = Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
     let sink = Arc::new(orbital_core_runtime::os_host::completion::KernelCompletionSink::new(kernel.clone(), answer, done));

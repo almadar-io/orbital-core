@@ -62,7 +62,8 @@ impl RuntimeKernel {
     pub(super) fn leg_residence<'e>(&self, effects: impl IntoIterator<Item = &'e Effect>) -> (LegResidence, bool) {
         let residence = orbital_core_base::runs_on::Residence::of_entities(
             self.program().entity_definitions.values(),
-        );
+        )
+        .with_operator_sites(Arc::clone(&self.program().operator_sites));
         let touch = effects
             .into_iter()
             .fold(orbital_core_base::runs_on::LegTouch::NONE, |acc, e| {
@@ -883,12 +884,11 @@ impl crate::kernel::Turn<'_> {
     ) -> EventRequest {
         let UnheardDelivery { listener, event, payload, source } = unheard;
         let mapped = match listener.payload_mapping.as_deref() {
-            Some(mapping) => envelope::mapped_listen_payload(
-                &Evaluator::new(),
-                &BindingContextBuilder::new().payload(payload.clone()).now(self.entry_ms() as f64).build(),
-                Some(mapping),
-                &payload,
-            ),
+            Some(mapping) => {
+                let mut ctx = BindingContextBuilder::new().payload(payload.clone()).now(self.entry_ms() as f64).build();
+                self.meter(&mut ctx);
+                envelope::mapped_listen_payload(&Evaluator::new(), &ctx, Some(mapping), &payload)
+            }
             None => payload.clone(),
         };
         let held = self.snapshot_trait(&listener.trait_name, entity_id);
@@ -945,7 +945,8 @@ impl crate::kernel::Turn<'_> {
         let registered = self.program();
         let residence = orbital_core_base::runs_on::Residence::of_entities(
             registered.entity_definitions.values(),
-        );
+        )
+        .with_operator_sites(Arc::clone(&registered.operator_sites));
         let delegates = |result: &ProcessEventResult| {
             result.executed
                 && result

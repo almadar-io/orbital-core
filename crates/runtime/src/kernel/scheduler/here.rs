@@ -36,6 +36,11 @@ pub struct HereQueue {
     turn_ended: Condvar,
 }
 
+/// A raw run a host thread holds on the queue: the thread it started on, which the queue's drain skips when it counts who
+/// else may still make progress.
+#[derive(Debug)]
+pub(crate) struct RawHold(ThreadId);
+
 /// What [`HereQueue::drain_until`] ended on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Drained {
@@ -124,15 +129,18 @@ impl HereQueue {
         let _ = self.drain_until(|| false);
     }
 
-    /// `thread` holds a raw run of a process until [`Self::released_by`]: a caller on another thread waits on its release.
-    pub(crate) fn held_by(&self, thread: ThreadId) {
+    /// A raw run of a process starts on this thread and holds it until [`Self::released`]: a caller on another thread waits
+    /// on its release.
+    pub(crate) fn held(&self) -> RawHold {
+        let thread = std::thread::current().id();
         self.lock().holding.push(thread);
+        RawHold(thread)
     }
 
-    /// `thread` let a raw run go: the process it held runs its mailbox again.
-    pub(crate) fn released_by(&self, thread: ThreadId) {
+    /// The raw run `hold` names let go: the process it held runs its mailbox again.
+    pub(crate) fn released(&self, hold: RawHold) {
         let mut state = self.lock();
-        if let Some(at) = state.holding.iter().position(|holder| *holder == thread) {
+        if let Some(at) = state.holding.iter().position(|holder| *holder == hold.0) {
             state.holding.swap_remove(at);
         }
         drop(state);

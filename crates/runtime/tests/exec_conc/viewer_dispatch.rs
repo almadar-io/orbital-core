@@ -144,11 +144,11 @@ fn served(program: OrbitalSchema) -> Served {
     let (probed, nested, asked): (Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<&'static str>>>, Arc<Mutex<Vec<(String, CallSite)>>>) = Default::default();
     let answer: Arc<CompletionAnswerer> = {
         let (probed, nested, asked, program) = (Arc::clone(&probed), Arc::clone(&nested), Arc::clone(&asked), Arc::downgrade(&kernel));
-        Arc::new(move |request: &IoRequest| {
+        Arc::new(move |ask: &_, request: &IoRequest| {
             if format!("{request:?}").contains("PROBE") {
                 if let Some(program) = program.upgrade() {
                     let dispatch = ViewerDispatch::new(None, None, Box::new(|_: &orbital_core_runtime::kernel::Turn<'_>| Ok(Progress::Done(Default::default()))));
-                    let ended = match program.host_turn(Some("tab-a")).send_viewer_dispatch(dispatch) {
+                    let ended = match program.host_turn(Some("tab-a")).answering(ask).send_viewer_dispatch(dispatch) {
                         Ok(reply) => if reply.wait().is_ok() { "ran" } else { "refused" },
                         Err(_) => "in place",
                     };
@@ -162,7 +162,7 @@ fn served(program: OrbitalSchema) -> Served {
                     asked.lock().unwrap().push((key.clone(), site.clone()));
                     IoAnswer::ServiceDeferred
                 }
-                other => native.answer(other),
+                other => native.answer(ask, other),
             }
         })
     };

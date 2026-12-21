@@ -244,32 +244,35 @@ std::thread_local! {
 /// changed (a file added, removed or renamed changes its folder), and a reuse still counts those folders as read.
 pub fn index_registry_source(
     source: &RegistrySource,
+    reads: &crate::read_set::ReadRecorder,
 ) -> Result<HashMap<String, PathBuf>, DiscoverError> {
-    indexed_registry(source).map(|index| (*index).clone())
+    indexed_registry(source, reads).map(|index| (*index).clone())
 }
 
 /// [`index_registry_source`] as the one index the process holds for `source`, shared rather than copied per lookup.
 pub fn indexed_registry(
     source: &RegistrySource,
+    reads: &crate::read_set::ReadRecorder,
 ) -> Result<std::sync::Arc<HashMap<String, PathBuf>>, DiscoverError> {
     let key = (source.root().to_path_buf(), source.extension().to_string());
     let held = REGISTRY_INDEXES.lock().get(&key).cloned();
-    if let Some(held) = held.filter(|held| held.reads.is_current()) {
-        held.reads.replay();
+    if let Some(held) = held.filter(|held| reads.is_current(&held.reads)) {
+        reads.replay(&held.reads);
         return Ok(std::sync::Arc::clone(&held.index));
     }
-    crate::read_set::begin();
-    let walked = walk_registry_source(source);
-    let reads = crate::read_set::end();
+    reads.begin();
+    let walked = walk_registry_source(source, reads);
+    let walk_reads = reads.end();
     let index = std::sync::Arc::new(walked?);
     #[cfg(test)]
     REGISTRY_WALKS.with(|walks| *walks.borrow_mut().entry(source.root().to_path_buf()).or_default() += 1);
-    REGISTRY_INDEXES.lock().insert(key, std::sync::Arc::new(IndexedRegistry { index: std::sync::Arc::clone(&index), reads }));
+    REGISTRY_INDEXES.lock().insert(key, std::sync::Arc::new(IndexedRegistry { index: std::sync::Arc::clone(&index), reads: walk_reads }));
     Ok(index)
 }
 
 fn walk_registry_source(
     source: &RegistrySource,
+    reads: &crate::read_set::ReadRecorder,
 ) -> Result<HashMap<String, PathBuf>, DiscoverError> {
     let mut index = HashMap::new();
     let mut visited = HashSet::new();
@@ -283,7 +286,7 @@ fn walk_registry_source(
         if !visited.insert(canonical) {
             continue;
         }
-        crate::read_set::note(&dir);
+        reads.note(&dir);
         let mut entries = fs::read_dir(&dir)
             .map_err(io)?
             .collect::<Result<Vec<_>, _>>()
@@ -342,12 +345,13 @@ fn insert_registry_path(
 
 pub fn index_registry_sources<'a>(
     sources: impl IntoIterator<Item = &'a RegistrySource>,
+    reads: &crate::read_set::ReadRecorder,
 ) -> Result<HashMap<String, PathBuf>, DiscoverError> {
     let mut sources: Vec<_> = sources.into_iter().collect();
     sources.sort_by(|a, b| a.root().cmp(b.root()));
     let mut index = HashMap::new();
     for source in sources {
-        let mut entries: Vec<_> = index_registry_source(source)?.into_iter().collect();
+        let mut entries: Vec<_> = index_registry_source(source, reads)?.into_iter().collect();
         entries.sort_by(|(a, _), (b, _)| a.cmp(b));
         for (name, path) in entries {
             insert_registry_path(&mut index, name, path)?;
@@ -519,7 +523,7 @@ fn discover_uncached(
 
     check_prefix_conflicts(&found)?;
     for package in found.iter().filter(|package| !package.registry_is_locked()) {
-        index_registry_source(&package.registry)?;
+        index_registry_source(&package.registry, &crate::read_set::ReadRecorder::new())?;
     }
     Ok(found)
 }

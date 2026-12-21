@@ -69,6 +69,8 @@ pub(super) struct StepKernel {
     /// The asking step's port: a hosted guest's step is a host ask through it, which a scheduler turn parks on
     /// (G-ORBITAL-SHELL-RUST-090).
     asking: Option<crate::resumable::IoPort>,
+    /// The mailbox message the step runs in.
+    mailbox: Option<Arc<super::owners::MailboxTurn>>,
 }
 
 impl std::fmt::Debug for StepKernel {
@@ -152,7 +154,7 @@ impl StepKernel {
         let kernel = self.proc_kernel_of(op, None)?;
         let (trait_name, row) = self.position(|position| (position.trait_name.clone(), position.entity_id.clone()));
         let row = if row.is_empty() { crate::process_result::RUNTIME_SINGLETON } else { row.as_str() };
-        let id = kernel.acting().unwrap_or_else(|| kernel.owner_of_site(&trait_name, row));
+        let id = self.mailbox.as_ref().filter(|mailbox| mailbox.pool == kernel.owners.id()).map(|mailbox| mailbox.process.clone()).unwrap_or_else(|| kernel.owner_of_site(&trait_name, row));
         Ok((kernel, id))
     }
 
@@ -1045,7 +1047,7 @@ impl super::guest_hosting::GuestHost for SelfHost {
     fn mount(&self, _: Option<&str>, _: Option<&str>, _: &[crate::effects::MountSeed], _: Value) -> Result<crate::resumable::DispatchOutcomes, String> {
         Err("a kernel stepping itself mounts nothing".to_string())
     }
-    fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value, _: Option<&super::HostViewer>) -> Result<crate::resumable::DispatchOutcomes, String> {
+    fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value, _: Option<&super::HostViewer>, _: bool) -> Result<crate::resumable::DispatchOutcomes, String> {
         Err("a kernel stepping itself runs no whole dispatch".to_string())
     }
     fn request(&self, _: &Value, _: &orbital_core_base::value::ValueMap) -> Result<Value, crate::effects::executor::SubstrateFailure> {
@@ -1345,7 +1347,8 @@ impl crate::kernel::Turn<'_> {
                 ..DispatchView::default()
             });
             if let Some(mapping) = listen.payload_mapping.as_ref() {
-                let ctx = BindingContextBuilder::new().payload(input.payload.clone()).build();
+                let mut ctx = BindingContextBuilder::new().payload(input.payload.clone()).build();
+                self.meter(&mut ctx);
                 input.payload = super::envelope::mapped_listen_payload(&Evaluator::new(), &ctx, Some(mapping), &input.payload);
             }
         } else {
@@ -1603,7 +1606,7 @@ impl crate::kernel::Turn<'_> {
         self.canonical_emits(trait_name, Some(&mut result));
         let before = before_slot.lock().take().ok_or_else(|| "the host ran the step without framing it".to_string())?;
         let residence = facts
-            .then(|| orbital_core_base::runs_on::Residence::of_entities(self.program().entity_definitions.values()));
+            .then(|| orbital_core_base::runs_on::Residence::of_entities(self.program().entity_definitions.values()).with_operator_sites(Arc::clone(&self.program().operator_sites)));
         let mut answer = step_answer(&result, keyed.as_deref(), before, residence.as_ref());
         if let (Some(framed), Value::Object(fields)) = (framed, &mut answer) {
             fields.insert("entity".into(), result.entity_data.merged(&framed).to_value());
@@ -1904,7 +1907,7 @@ fn moved(queue: VecDeque<CascadeItem>, event: &str, front: bool) -> VecDeque<Cas
 impl crate::kernel::Turn<'_> {
     /// What this turn's pure `kernel/*` reads see: the shared kernel state over its own run's scratch.
     pub(super) fn step_kernel(&self) -> StepKernel {
-        StepKernel { state: Arc::clone(&self.introspect), scratch: self.scratch(), asking: None }
+        StepKernel { state: Arc::clone(&self.introspect), scratch: self.scratch(), asking: None, mailbox: self.mailbox().cloned() }
     }
 
     /// [`Self::step_kernel`] as a step's `kernel/*` operators read it: it asks through the step's own port.

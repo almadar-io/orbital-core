@@ -140,7 +140,7 @@ fn load(
     let last = framing
         .count
         .map_or(total, |count| first.saturating_add(count).min(total));
-    crate::evaluator::steps::charge(((last - first) as u64).saturating_add(1).saturating_mul(framing.window as u64))?;
+    ctx.charge(((last - first) as u64).saturating_add(1).saturating_mul(framing.window as u64))?;
     Ok((pcm, framing, (first..last).collect()))
 }
 
@@ -286,7 +286,7 @@ impl StrictOperator for SignalEnvelopeOp {
 /// signal/autocorrelate (xs, minLag, maxLag) - the mean lagged product of a list of numbers, one value per lag
 pub struct SignalAutocorrelateOp;
 impl StrictOperator for SignalAutocorrelateOp {
-    fn apply(&self, args: &[&Value], _ctx: &BindingContext) -> EvalResult {
+    fn apply(&self, args: &[&Value], ctx: &BindingContext) -> EvalResult {
         const OP: &str = "signal/autocorrelate";
         require_arity!(args, OP, == 3);
         let list = args[0];
@@ -310,7 +310,7 @@ impl StrictOperator for SignalAutocorrelateOp {
             return Err(invalid(OP, "needs 0 <= minLag <= maxLag"));
         }
         let n = xs.len();
-        crate::evaluator::steps::charge(u64::try_from(max_lag - min_lag).unwrap_or(u64::MAX).saturating_add(1).saturating_mul(n as u64 + 1))?;
+        ctx.charge(u64::try_from(max_lag - min_lag).unwrap_or(u64::MAX).saturating_add(1).saturating_mul(n as u64 + 1))?;
         let values = (min_lag..=max_lag)
             .map(|lag| {
                 let lag = usize::try_from(lag).unwrap_or(usize::MAX);

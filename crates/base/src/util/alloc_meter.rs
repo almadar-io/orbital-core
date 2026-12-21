@@ -99,20 +99,24 @@ pub fn restart_thread_peak(at: isize) {
 pub struct PeakWindow {
     start: isize,
     outer: isize,
+    meter: std::thread::ThreadId,
 }
 
 impl PeakWindow {
     pub fn open() -> Self {
         let held = thread_held();
         restart_thread_peak(held.live);
-        Self { start: held.live, outer: held.peak }
+        Self { start: held.live, outer: held.peak, meter: std::thread::current().id() }
     }
 
-    /// The bytes the window peaked above its start.
-    pub fn close(self) -> u64 {
+    /// The bytes the window peaked above its start; `None` when read on a thread other than the meter it opened on.
+    pub fn close(self) -> Option<u64> {
+        if std::thread::current().id() != self.meter {
+            return None;
+        }
         let peak = thread_held().peak;
         restart_thread_peak(self.outer.max(peak));
-        u64::try_from(peak - self.start).unwrap_or(0)
+        Some(u64::try_from(peak - self.start).unwrap_or(0))
     }
 }
 
@@ -381,9 +385,17 @@ mod tests {
             let small = Layout::from_size_align(512, 8).unwrap();
             meter.dealloc(meter.alloc(small), small);
         }
-        let inner_peak = inner.close();
+        let inner_peak = inner.close().unwrap();
         assert!((512..8192).contains(&inner_peak), "the inner window saw only its own block: {inner_peak}");
-        assert!(outer.close() >= 8192, "the outer window kept the block it saw before the inner one opened");
+        assert!(outer.close().unwrap() >= 8192, "the outer window kept the block it saw before the inner one opened");
+    }
+
+    #[test]
+    fn a_peak_window_read_on_another_thread_gives_no_peak_and_on_its_own_thread_gives_one() {
+        let _serial = serial();
+        let moved = PeakWindow::open();
+        assert_eq!(std::thread::spawn(move || moved.close()).join().unwrap(), None);
+        assert!(PeakWindow::open().close().is_some(), "control: closed where it opened");
     }
 
     #[test]

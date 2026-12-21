@@ -710,7 +710,7 @@ mod tests {
             Box::new(StoreAnswers(Arc::new(InMemoryEntityCache::new())))
         }
         fn report(&self, _: &crate::resumable::CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError>) {}
-        fn run_completion(&self, _: &RuntimeKernel, _: crate::kernel::owners::OwnerCompletion, _: bool) {}
+        fn run_completion(&self, _: &RuntimeKernel, _: &crate::kernel::Turn<'_>, _: crate::kernel::owners::OwnerCompletion, _: bool) {}
         fn completion_waits(&self, _: &str, _: &dyn Fn(&str) -> bool) -> bool {
             false
         }
@@ -720,7 +720,7 @@ mod tests {
     struct StoreAnswers(Arc<InMemoryEntityCache>);
 
     impl crate::kernel::process_drive::AskScope for StoreAnswers {
-        fn answer(&self, _: &RuntimeKernel, request: &crate::resumable::IoRequest) -> crate::resumable::IoAnswer {
+        fn answer(&self, _: &RuntimeKernel, _: &crate::kernel::Answering, request: &crate::resumable::IoRequest) -> crate::resumable::IoAnswer {
             crate::resumable::BlockingHost { source: &*self.0 as &dyn EntitySource, service: None, substrate: None }.answer(request)
         }
     }
@@ -751,10 +751,7 @@ mod tests {
         let stream = kernel.open_session_stream("ana");
         ask_in(&kernel, "ana");
         let owner = kernel.viewer_owner("ana").expect("a host serves the program's owners");
-        let stepping = {
-            let _on = kernel.in_mailbox_of(owner);
-            kernel.hold_session_turn(Some("ana")).expect("a session's process holds its session's turn")
-        };
+        let stepping = kernel.message_turn(owner).hold_session_turn(Some("ana")).expect("a session's process holds its session's turn");
         let freeing = std::thread::spawn(move || drop(stream));
         until("the stream's end neither queued behind the session's turn nor freed", || freeing.is_finished() || !kernel.queued_session_ends("ana").is_empty());
         assert_eq!(kernel.armed_rows(), 1, "the quiet path freed the session while its own message was parked");
@@ -776,11 +773,11 @@ mod tests {
         let _stream = kernel.open_session_stream("ana");
         ask_in(&kernel, "ana");
         let owner = kernel.viewer_owner("ana").expect("a host serves the program's owners");
-        let on = kernel.in_mailbox_of(owner);
-        let parked = kernel.hold_session_turn(Some("ana")).expect("a session's process holds its session's turn");
-        let turn = kernel.program_turn();
+        let on = kernel.message_turn(owner);
+        let parked = on.hold_session_turn(Some("ana")).expect("a session's process holds its session's turn");
+        let turn = on.carrying(kernel.program_turn());
         let stepping = turn.enter_unit(Arc::new(crate::kernel::viewer_dispatch::RunContext::default()));
-        kernel.free_session("ana");
+        turn.free_session("ana");
         assert_eq!(kernel.queued_session_ends("ana"), vec![false], "the end is queued behind the session's parked message");
         assert!(turn.admit_request(Some("ana"), true, true).is_err(), "the mount ran past the queued end");
         assert_eq!(kernel.queued_session_ends("ana"), vec![false], "the refused mount dropped or ran the queued end");
@@ -1025,7 +1022,7 @@ mod tests {
                 self.failures.lock().push(error.to_string());
             }
         }
-        fn run_completion(&self, _: &RuntimeKernel, completion: crate::kernel::owners::OwnerCompletion, _: bool) {
+        fn run_completion(&self, _: &RuntimeKernel, _: &crate::kernel::Turn<'_>, completion: crate::kernel::owners::OwnerCompletion, _: bool) {
             self.failures.lock().push(format!("no completion was asked for, got one for {}", completion.key));
         }
         fn completion_waits(&self, _: &str, _: &dyn Fn(&str) -> bool) -> bool {

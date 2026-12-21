@@ -143,6 +143,14 @@ pub struct DispatchContinuation {
 }
 
 impl DispatchContinuation {
+    /// The answer a host that holds this dispatch as a raw run sends under: what its own dispatches name to be admitted by
+    /// the process the run holds.
+    pub fn host_answering(&self) -> Option<crate::kernel::Answering> {
+        self.host_hold.as_ref().and_then(|hold| hold.answering_of(self.dispatch_id()))
+    }
+}
+
+impl DispatchContinuation {
     pub fn dispatch_id(&self) -> u64 { self.run.dispatch_id() }
 
     /// The store call this dispatch is parked on with no host ask open: its driver's run has ended and the reply is

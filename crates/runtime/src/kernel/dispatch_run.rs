@@ -525,7 +525,7 @@ impl crate::kernel::Turn<'_> {
 }
 
 mod entry;
-pub(crate) use entry::{note_answer_unwound, DispatchPeak};
+pub(crate) use entry::{unwinding, DispatchPeak};
 mod drive;
 mod units;
 pub(crate) use units::{CalledReply, CalledUnit};

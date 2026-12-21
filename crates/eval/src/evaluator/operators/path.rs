@@ -70,7 +70,7 @@ fn arg_bool(args: &[&Value], i: usize) -> Result<bool, OrbitalError> {
 
 pub struct PathAstarOp;
 impl StrictOperator for PathAstarOp {
-    fn apply(&self, args: &[&Value], _ctx: &BindingContext) -> EvalResult {
+    fn apply(&self, args: &[&Value], ctx: &BindingContext) -> EvalResult {
         const OP: &str = "path/astar";
         require_arity!(args, OP, >= 5);
         let start = eval_cell(OP, "start", args[0])?;
@@ -119,7 +119,7 @@ impl StrictOperator for PathAstarOp {
         g_score.insert(key(start), 0);
 
         while !open.is_empty() {
-            crate::evaluator::steps::charge(open.len() as u64)?;
+            ctx.charge(open.len() as u64)?;
             // Pick lowest f, then lowest h, then earliest insertion.
             let mut best = 0usize;
             for i in 1..open.len() {
@@ -184,7 +184,7 @@ impl StrictOperator for PathAstarOp {
 
 pub struct PathReachableOp;
 impl StrictOperator for PathReachableOp {
-    fn apply(&self, args: &[&Value], _ctx: &BindingContext) -> EvalResult {
+    fn apply(&self, args: &[&Value], ctx: &BindingContext) -> EvalResult {
         const OP: &str = "path/reachable";
         require_arity!(args, OP, >= 5);
         let start = eval_cell(OP, "start", args[0])?;
@@ -204,7 +204,7 @@ impl StrictOperator for PathReachableOp {
 
         let mut idx = 0;
         while idx < frontier.len() {
-            crate::evaluator::steps::step()?;
+            ctx.step()?;
             let (cell, dist) = frontier[idx];
             idx += 1;
             if dist >= steps {

@@ -420,3 +420,18 @@ fn a_client_program_is_served_the_compiled_islands_of_its_traits_once_and_none_w
     assert_eq!(listed[0].get("key").and_then(Value::as_str), Some("served"));
     assert_eq!(super::guests::client_islands(&program("Uncompiled"), &client), Value::Null);
 }
+
+#[test]
+fn a_listen_mapping_context_carries_the_runs_meter_and_a_mapping_past_the_unit_budget_fails() {
+    let kernel = counter(100);
+    let turn = kernel.program_turn();
+    let ctx = turn.listen_mapping_context(&items(5_000), None);
+    assert!(ctx.step_meter().is_some_and(|meter| Arc::ptr_eq(meter, &turn.steps())), "the context holds the run's meter");
+    let expr: orbital_core_base::schema::sexpr::SExpression = from_json_value(&json!(["array/len", ["array/map", "@payload.items", ["fn", "x", ["+", "@x", 1]]]])).unwrap();
+    {
+        let _unit = turn.enter_unit_steps("Counter", "GO", "");
+        assert!(orbital_core_eval::evaluator::Evaluator::new().evaluate(&expr, &ctx).is_err(), "a mapping that runs past the unit's budget fails");
+    }
+    let _next = turn.enter_unit_steps("Counter", "GO", "");
+    assert!(orbital_core_eval::evaluator::Evaluator::new().evaluate(&expr, &turn.listen_mapping_context(&items(2), None)).is_ok(), "control: a mapping within it answers");
+}

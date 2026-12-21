@@ -16,6 +16,14 @@ pub type DispatchStart = Box<dyn for<'k> FnOnce(&super::Turn<'k>) -> Result<Prog
 
 /// The start of `event` delivered to `trait_name` (on `row`), as the viewer `viewer` when one is named: what a host posts
 /// through [`super::Turn::post_dispatch`] to run a step, never running it itself (G-ORBITAL-CORE-379).
+/// `start` as a run its host wants measured (EXEC-COST-1): every step and authored effect of the run it begins is metered.
+pub fn measured_start(start: DispatchStart) -> DispatchStart {
+    Box::new(move |turn| {
+        turn.measure();
+        start(turn)
+    })
+}
+
 pub fn event_start(
     trait_name: String,
     row: Option<String>,
@@ -67,7 +75,7 @@ pub struct ViewerDispatch {
     pub(crate) announces: bool,
     /// The host's thread that sent it while answering a parked turn's ask (P-058 W19b, EXEC-CONC-1): the asking process
     /// admits it beside that turn, as it admits a call, while this thread answers its ask.
-    pub(crate) for_ask: Option<std::thread::ThreadId>,
+    pub(crate) for_ask: Option<super::process_drive::AskId>,
     /// The token a host-answered kernel's host answers this dispatch's asks under: its turn parks on host asks with it
     /// ([`super::here_runner::HereRunner::park_asked`]) instead of answering them in a scope.
     pub(crate) asked_by_host: Option<u64>,
@@ -188,6 +196,11 @@ pub struct ViewerReplyTo {
 }
 
 impl ViewerReplyTo {
+    /// Whether this end answers `reply`.
+    pub(crate) fn answers(&self, reply: &ViewerReply) -> bool {
+        Arc::ptr_eq(self.callee.slot(), &reply.slot)
+    }
+
     pub(crate) fn send(self, result: Reply) {
         self.callee.answer(Ok((super::scheduler::clock_ns(), result)));
     }

@@ -191,12 +191,12 @@ fn served_with(program: OrbitalSchema, also: impl FnOnce(&RuntimeKernel)) -> Ser
     let (crash, crash_gate) = (Arc::new(AtomicBool::new(false)), Arc::new(Gate::default()));
     let answer: Arc<CompletionAnswerer> = {
         let (asked, nested, crash, crash_gate, program) = (Arc::clone(&asked), Arc::clone(&nested), Arc::clone(&crash), Arc::clone(&crash_gate), Arc::downgrade(&kernel));
-        Arc::new(move |request: &IoRequest| match request {
+        Arc::new(move |ask: &_, request: &IoRequest| match request {
             IoRequest::CallService { key: None, .. } => {
                 if let Some(kernel) = program.upgrade() {
-                    let inner = |inner: &IoRequest| native.answer(inner);
+                    let inner = |inner: &IoRequest| native.answer(ask, inner);
                     let result = kernel
-                        .program_turn().start_dispatch("Desk", None, "LOOK", Value::Null, None, None)
+                        .program_turn().answering(ask).start_dispatch("Desk", None, "LOOK", Value::Null, None, None)
                         .and_then(|progress| drive_blocking(&kernel, progress, &inner));
                     nested.lock().unwrap().push(result.map(|outcomes| looked(&outcomes)).map_err(|e| e.to_string()));
                 }
@@ -210,7 +210,7 @@ fn served_with(program: OrbitalSchema, also: impl FnOnce(&RuntimeKernel)) -> Ser
                 }
                 IoAnswer::ServiceDeferred
             }
-            other => native.answer(other),
+            other => native.answer(ask, other),
         })
     };
     let reports: Arc<Mutex<Vec<(String, Result<DispatchOutcomes, String>)>>> = Arc::default();
@@ -261,7 +261,7 @@ fn look_in_place(served: &Served, session: Option<&str>) -> Receiver<Result<Disp
     std::thread::spawn(move || {
         let turn = kernel.host_turn(session.as_deref());
         let scope = sink.begin_dispatch();
-        let ask = |request: &IoRequest| scope.answer(&*answer, request);
+        let ask = |request: &IoRequest| scope.answer(&|inner| answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
         let result = turn
             .start_dispatch("Desk", None, "LOOK", Value::Null, None, None)
             .and_then(|progress| drive_blocking(&kernel, progress, &ask));
@@ -538,14 +538,14 @@ fn call_served() -> CallServed {
     let (hold, held) = (Arc::new(Gate::default()), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
     let answer: Arc<CompletionAnswerer> = {
         let (hold, held) = (Arc::clone(&hold), Arc::clone(&held));
-        Arc::new(move |request: &IoRequest| match request {
+        Arc::new(move |ask: &_, request: &IoRequest| match request {
             IoRequest::CallService { key: None, method, .. } if method == "boom" => panic!("an injected callee crash"),
             IoRequest::CallService { key: None, .. } => {
                 held.fetch_add(1, Ordering::SeqCst);
                 hold.wait();
                 IoAnswer::Service(Ok(Value::Null))
             }
-            other => native.answer(other),
+            other => native.answer(ask, other),
         })
     };
     let done: Arc<CompletionDone> = Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
@@ -577,7 +577,7 @@ fn call_in_place(served: &CallServed, event: &'static str, body: serde_json::Val
     std::thread::spawn(move || {
         let turn = kernel.program_turn();
         let scope = sink.begin_dispatch();
-        let ask = |request: &IoRequest| scope.answer(&*answer, request);
+        let ask = |request: &IoRequest| scope.answer(&|inner| answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
         let result = turn.start_dispatch("View", None, event, payload(body), None, None).and_then(|progress| drive_blocking(&kernel, progress, &ask));
         drop(scope);
         let _ = tx.send(result.map_err(|e| e.to_string()));
@@ -936,7 +936,7 @@ fn a_program_mailbox_delivery_that_reads_a_store_parks_and_a_viewers_call_to_the
         let (kernel, sink, answer) = (Arc::clone(&served.kernel), Arc::clone(&served.sink), Arc::clone(&served.answer));
         std::thread::spawn(move || {
             let scope = sink.begin_dispatch();
-            let ask = |request: &IoRequest| scope.answer(&*answer, request);
+            let ask = |request: &IoRequest| scope.answer(&|inner| answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
             let result = kernel.program_turn().start_dispatch("Reader", None, "BACK", Value::Null, None, None).and_then(|progress| drive_blocking(&kernel, progress, &ask));
             drop(scope);
             let _ = tx.send(result.map_err(|e| e.to_string()));
@@ -1157,7 +1157,7 @@ fn call_in_place_on(served: &Served, event: &'static str) -> DispatchOutcomes {
     std::thread::spawn(move || {
         let turn = kernel.program_turn();
         let scope = sink.begin_dispatch();
-        let ask = |request: &IoRequest| scope.answer(&*answer, request);
+        let ask = |request: &IoRequest| scope.answer(&|inner| answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
         let result = turn.start_dispatch("View", None, event, Value::Null, None, None).and_then(|progress| drive_blocking(&kernel, progress, &ask));
         drop(scope);
         let _ = tx.send(result.map_err(|e| e.to_string()));
@@ -1581,7 +1581,7 @@ fn routes(hopping: bool) -> OrbitalSchema {
 fn kick_and_answer(served: &Served) {
     {
         let scope = served.sink.begin_dispatch();
-        let ask = |request: &IoRequest| scope.answer(&*served.answer, request);
+        let ask = |request: &IoRequest| scope.answer(&|r| (served.answer)(&orbital_core_runtime::kernel::Answering::outside(), r), request);
         let started = served.kernel.program_turn().start_dispatch("Keeper", None, "KICK", Value::Null, None, None).expect("KICK started");
         drive_blocking(&served.kernel, started, &ask).expect("KICK ran to its end");
     }
@@ -1749,7 +1749,7 @@ fn a_store_call_that_reaches_the_instance_its_parked_route_holds_is_refused_nami
     schedule.run_free();
     {
         let scope = served.sink.begin_dispatch();
-        let ask = |request: &IoRequest| scope.answer(&*served.answer, request);
+        let ask = |request: &IoRequest| scope.answer(&|r| (served.answer)(&orbital_core_runtime::kernel::Answering::outside(), r), request);
         let started = served.kernel.program_turn().start_dispatch("Keeper", None, "KICK", Value::Null, None, None).expect("KICK started");
         drive_blocking(&served.kernel, started, &ask).expect("KICK ran to its end");
     }
@@ -1997,7 +1997,7 @@ fn row_in_place(served: &Served, row: &str, event: &'static str) -> DispatchOutc
     let (kernel, sink, answer, row) = (Arc::clone(&served.kernel), Arc::clone(&served.sink), Arc::clone(&served.answer), row.to_string());
     std::thread::spawn(move || {
         let scope = sink.begin_dispatch();
-        let ask = |request: &IoRequest| scope.answer(&*answer, request);
+        let ask = |request: &IoRequest| scope.answer(&|inner| answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
         let result = kernel.program_turn().start_dispatch("Line", Some(&row), event, payload(json!({ "key": row })), None, None).and_then(|progress| drive_blocking(&kernel, progress, &ask));
         drop(scope);
         let _ = tx.send(result.map_err(|e| e.to_string()));
@@ -2074,10 +2074,10 @@ fn a_hosts_answerer_that_dispatches_to_the_trait_waiting_on_its_unkeyed_ask_befo
     let dispatched: Arc<Mutex<Vec<Result<(), String>>>> = Arc::default();
     let answer: Arc<CompletionAnswerer> = {
         let dispatched = Arc::clone(&dispatched);
-        Arc::new(move |request: &IoRequest| match request {
+        Arc::new(move |ask: &_, request: &IoRequest| match request {
             IoRequest::CallService { key: None, .. } => {
                 if let Some(kernel) = program.upgrade() {
-                    let turn = kernel.host_turn(Some("dl"));
+                    let turn = kernel.host_turn(Some("dl")).answering(ask);
                     let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch("Outer", None, "TOUCH", Value::Null, None, None));
                     let ran = match turn.send_viewer_dispatch(ViewerDispatch::new(Some("dl".to_string()), None, start)) {
                         Ok(reply) => reply.wait().map(|_| ()).map_err(|error| error.to_string()),
@@ -2118,7 +2118,7 @@ fn a_request_from_another_thread_during_an_unkeyed_ask_queues_and_runs_after_it(
     let order: Arc<Mutex<Vec<&'static str>>> = Arc::default();
     let answer: Arc<CompletionAnswerer> = {
         let (queued, order) = (Arc::clone(&queued), Arc::clone(&order));
-        Arc::new(move |request: &IoRequest| match request {
+        Arc::new(move |_: &_, request: &IoRequest| match request {
             IoRequest::CallService { key: None, .. } => {
                 if let Some(kernel) = program.upgrade() {
                     *queued.lock().unwrap() = Some(begin(&kernel, "dl", "Outer", "TOUCH"));

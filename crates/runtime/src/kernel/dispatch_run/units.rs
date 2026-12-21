@@ -2,15 +2,6 @@
 
 use super::*;
 
-/// A panic that unwinds out of a unit names the dispatch it was running: the unit's scratch is gone by the time a
-/// containment reports it.
-struct CrashNote(u64);
-
-impl Drop for CrashNote {
-    fn drop(&mut self) {
-        note_answer_unwound(self.0);
-    }
-}
 
 impl RuntimeKernel {
 
@@ -102,7 +93,7 @@ impl RuntimeKernel {
     /// Step the one unit `unit` another owner called this kernel for (a row kernel's row, or the program's own state),
     /// on this kernel, its asks answered by `runner` in the caller's host scope, and answer `call` with what
     /// it did.
-    pub(crate) fn run_called_unit(self: &Arc<Self>, turn: &crate::kernel::Turn<'_>, unit: CalledUnit, call: super::owners::OwnerCall, runner: &Arc<dyn super::owners::OwnerRunner>) {
+    pub(crate) fn run_called_unit(self: &Arc<Self>, message: &crate::kernel::Turn<'_>, turn: &crate::kernel::Turn<'_>, unit: CalledUnit, call: super::owners::OwnerCall, runner: &Arc<dyn super::owners::OwnerRunner>) {
         let CalledUnit { unit, creates, visited, context, token } = unit;
         let identity = context.identity().cloned().unwrap_or_else(|| turn.starting_identity(context.asker().or(context.session_held())));
         let (now, program, seam, host) = (context.now(), context.program_step(), context.seam(), context.host().cloned());
@@ -148,15 +139,15 @@ impl RuntimeKernel {
         match turn.admit_entry().map_err(DispatchError::from).and_then(|()| turn.drive_entry(Self::continuation_of(run))) {
             Err(error) => called.finish(Err(error)),
             Ok(progress) => {
-                self.drive_called(runner, progress, host.as_ref(), called, token)
+                self.drive_called(message, runner, progress, host.as_ref(), called, token)
             }
         }
     }
 
     /// The instance a route's run steps, `(trait, row)`, while its run is the route of a host's answer: its site instance,
     /// held by the route's park on a store read so no call moves what its replay reads.
-    pub(super) fn route_instance(run: &DispatchRun) -> Option<(String, String)> {
-        if !Self::on_completion_turn() {
+    pub(super) fn route_instance(run: &DispatchRun, completion: bool) -> Option<(String, String)> {
+        if !completion {
             return None;
         }
         let seed = run.trace_seeds.first()?;
@@ -302,7 +293,7 @@ impl crate::kernel::Turn<'_> {
         let _stamp = self.hold_stamp(in_flight.now);
         let _locale = self.hold_locale(locale.as_deref());
         let committed_from = origin.emits;
-        let _crash = CrashNote(origin.seq);
+        let _crash = self.answer_unwound(origin.seq);
         self.hold_origin(origin);
         let _deliver = in_flight.span.clone().entered();
         let program_scope = in_flight.program || *program;
@@ -1006,11 +997,7 @@ impl crate::kernel::Turn<'_> {
         let token = runner.as_ref().map(|runner| runner.new_token());
         let context = self.carrier_for_item(&scope.context, unit.item.asker.as_ref(), unit.item.asker_row.as_ref());
         let called = CalledUnit { unit, creates, visited: std::mem::take(visited), context, token };
-        let pending = self.send_call(pool, to, called);
-        if let (Some(runner), Some(token)) = (runner, token) {
-            runner.bind(pending.slot(), token);
-        }
-        pending
+        self.send_call(pool, to, called)
     }
 
     /// Send `item` to its owner as a call nobody waits on (EXEC-CONC-11): the sender's context, visits and loop counters go
@@ -1544,6 +1531,10 @@ pub(crate) struct CalledUnit {
 }
 
 impl CalledUnit {
+    pub(crate) fn token(&self) -> Option<u64> {
+        self.token
+    }
+
     pub(crate) fn trait_name(&self) -> &str {
         &self.unit.item.trait_name
     }

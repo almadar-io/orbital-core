@@ -427,6 +427,8 @@ pub struct Asker {
     /// The context of the asking run: work a host begins for the ask steps in it ([`crate::kernel::RuntimeKernel::asked_turn`]).
     #[cfg(feature = "std")]
     context: Option<Arc<crate::kernel::viewer_dispatch::RunContext>>,
+    /// The host answer the ask is being answered under: work the host begins for it names that answer.
+    answering: Option<crate::kernel::Answering>,
 }
 
 impl Asker {
@@ -465,6 +467,16 @@ impl Asker {
     #[cfg(feature = "std")]
     pub fn lineage(&self) -> Option<&Arc<crate::kernel::mount_barrier::MountLineage>> {
         self.lineage.as_ref()
+    }
+
+    /// This asker for work begun while the host answers under `answering`.
+    pub(crate) fn answered_by(self, answering: &crate::kernel::Answering) -> Self {
+        Asker { answering: Some(*answering), ..self }
+    }
+
+    /// The host answer the ask is being answered under, when the host named one.
+    pub(crate) fn answering(&self) -> Option<&crate::kernel::Answering> {
+        self.answering.as_ref()
     }
 
     /// This asker for the dispatch serving `client` in the route mount `lineage`.

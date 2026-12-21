@@ -310,7 +310,7 @@ impl RuntimeKernel {
     /// Register the wait for `route`'s answer before its delivery starts, so an answer emitted by the delivery's own
     /// cascade is not missed.
     pub(super) fn await_inbound_reply(&self, route: &InboundRoute, lineage: Arc<super::mount_barrier::MountLineage>) -> (Arc<InboundWaiter>, Enrolled) {
-        let slot = Arc::new(CallSlot::new(format!("inbound {}", route.trait_name), self.call_landing(|| route.answer.clone())));
+        let slot = Arc::new(CallSlot::new(format!("inbound {}", route.trait_name), self.program_turn().call_landing(|| route.answer.clone())));
         let callee = Callee::new(Arc::clone(&slot), "the kernel ended before the hook was answered", "the hook's step panicked before it answered");
         let waiter = Arc::new(InboundWaiter { route: route.clone(), lineage, slot, callee: Mutex::new(Some(callee)), failures: Mutex::new(Vec::new()) });
         let enrolled = self.enroll(ReplyWaiter::Inbound(Arc::clone(&waiter)));

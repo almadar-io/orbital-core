@@ -341,7 +341,7 @@ impl RuntimeKernel {
             runner.queue().follow(schedule.clone());
         }
         *self.schedule.write() = Some((schedule, label.to_string()));
-        self.store_calls.follow(self.schedule_tap());
+        self.store_calls.follow(self.schedule_tap_at(None));
     }
 
     /// The schedule this kernel follows, for the scheduler kernels made after it began to.
@@ -360,10 +360,10 @@ impl RuntimeKernel {
         place.map_or_else(|| own.to_string(), |index| format!("scheduler-{index}"))
     }
 
-    pub(crate) fn schedule_point(&self, point: &str) {
+    pub(crate) fn schedule_point_at(&self, place: Option<usize>, point: &str) {
         let followed = self.schedule.read().clone();
         if let Some((schedule, label)) = followed {
-            schedule.at(format!("{}:{point}", self.schedule_label(&label, self.owner_index())));
+            schedule.at(format!("{}:{point}", self.schedule_label(&label, place)));
         }
     }
 
@@ -375,6 +375,19 @@ impl RuntimeKernel {
         }
     }
 
+
+    /// The means to record points in the schedule this kernel follows, for a call slot that lands on another thread;
+    /// `None` when it follows none.
+    pub(crate) fn schedule_tap_at(&self, place: Option<usize>) -> Option<ScheduleTap> {
+        self.schedule.read().clone().map(|(schedule, label)| ScheduleTap { label: self.schedule_label(&label, place), schedule })
+    }
+}
+
+impl crate::kernel::Turn<'_> {
+    pub(crate) fn schedule_point(&self, point: &str) {
+        self.schedule_point_at(self.owner_index(), point);
+    }
+
     /// Record `<label>:<point>` in the schedule this kernel follows, without stopping there.
     pub(crate) fn schedule_note(&self, point: &str) {
         if let Some(tap) = self.schedule_tap() {
@@ -382,11 +395,8 @@ impl RuntimeKernel {
         }
     }
 
-    /// The means to record points in the schedule this kernel follows, for a call slot that lands on another thread;
-    /// `None` when it follows none.
     pub(crate) fn schedule_tap(&self) -> Option<ScheduleTap> {
-        let place = self.owner_index();
-        self.schedule.read().clone().map(|(schedule, label)| ScheduleTap { label: self.schedule_label(&label, place), schedule })
+        self.schedule_tap_at(self.owner_index())
     }
 }
 

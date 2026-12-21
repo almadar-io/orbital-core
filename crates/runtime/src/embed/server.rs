@@ -198,6 +198,8 @@ pub struct EmbeddedServer {
     source: Arc<dyn EntitySource>,
     /// The client live streams the host opened, by the id it reads and closes them with.
     live_streams: Mutex<HashMap<u64, LiveStream>>,
+    /// The inbound deliveries kept open until their answer event is emitted (EXEC-INBOUND): the kernel holds them, the host's one wake timer settles them.
+    inbound_open: Mutex<OpenInbounds>,
 }
 
 /// What running a request needs, shared with the host work a process's mailbox runs for this server (P-058 W19b-3).
@@ -273,17 +275,23 @@ impl Core {
 
     /// Open `request` through the kernel's one request lifecycle and run its plan; the answer is the kernel's, from
     /// [`RuntimeKernel::finish_request`]. A tick firing (`runTick`) is the one request the plan has no case for.
-    fn start_now(&self, orbital: &str, request: EventRequest, caller: RequestCaller, ticket: Option<u64>) -> Result<ServerProgress, ServerRefusal> {
-        let turn = self.kernel.host_turn(request.client_id.as_deref());
+    fn start_now(&self, message: Option<&crate::kernel::Turn<'_>>, orbital: &str, request: EventRequest, caller: RequestCaller, ticket: Option<u64>) -> Result<ServerProgress, ServerRefusal> {
+        fn in_message<'o>(message: Option<&crate::kernel::Turn<'_>>, turn: crate::kernel::Turn<'o>) -> crate::kernel::Turn<'o> {
+            match message {
+                Some(message) => message.carrying(turn),
+                None => turn,
+            }
+        }
+        let turn = in_message(message, self.kernel.host_turn(request.client_id.as_deref()));
         self.dispatch_stream.lock().clear();
         let run = match turn.open_request(orbital, &request, caller).map_err(Core::refused)? {
             Opened::Answered(answer) => return Ok(ServerProgress::Done(answer)),
             Opened::Run(run) => run,
         };
-        let turn_a = self.kernel.host_turn(run.runs_in());
+        let turn_a = in_message(message, self.kernel.host_turn(run.runs_in()));
         let _locale = turn_a.enter_locale(request.locale.as_deref()).map_err(|e| e.to_string())?;
         if let Some(tick) = request.run_tick.as_ref() {
-            return self.start_tick(tick, run);
+            return self.start_tick(message, tick, run);
         }
         let entity_id = run.entity_id.clone();
         let event = request.event.clone();
@@ -419,7 +427,7 @@ impl Core {
         }
     }
 
-    fn start_tick(&self, tick: &RunTick, run: Box<RequestRun>) -> Result<ServerProgress, ServerRefusal> {
+    fn start_tick(&self, message: Option<&crate::kernel::Turn<'_>>, tick: &RunTick, run: Box<RequestRun>) -> Result<ServerProgress, ServerRefusal> {
         let event = run.request.event.as_str();
         if self.kernel.tick_of(&tick.trait_name, &tick.tick).is_none() && !self.kernel.is_armed_tick(&tick.tick) {
             return Ok(ServerProgress::Done(EventResponse::from_discovery(&[], &[], event, HashMap::new())));
@@ -437,7 +445,11 @@ impl Core {
             if let (None, Some(row)) = (dispatch.client_id.as_ref(), run.request.entity_id.as_deref()) {
                 dispatch = dispatch.addressed_to(&tick.trait_name, row);
             }
-            self.kernel.host_turn(run.runs_in()).post_dispatch(dispatch, to)
+            let turn = self.kernel.host_turn(run.runs_in());
+            match message {
+                Some(message) => message.carrying(turn).post_dispatch(dispatch, to),
+                None => turn.post_dispatch(dispatch, to),
+            }
         };
         // A row's tick is its row's message; the program's own firing its due-tick message; a session's tick leg that
         // session's dispatch (EXEC-CONC-0).
@@ -458,11 +470,11 @@ impl Core {
 
     /// The work a request posted behind its process's hold runs once the mailbox reaches it, admitted already, opened and
     /// started then, so a session that ends meanwhile is revived by it (EXEC-DIST-9).
-    fn waiting_work(&self, ticket: u64, orbital: String, request: EventRequest, caller: RequestCaller, admitted: crate::kernel::RequestSession) -> Box<dyn FnOnce() + Send> {
+    fn waiting_work(&self, ticket: u64, orbital: String, request: EventRequest, caller: RequestCaller, admitted: crate::kernel::RequestSession) -> crate::kernel::owners::HostWork {
         let core = self.clone();
-        Box::new(move || {
+        Box::new(move |message| {
             core.dispatch_stream.lock().clear();
-            let started = core.start_now(&orbital, request, caller, Some(ticket));
+            let started = core.start_now(Some(message), &orbital, request, caller, Some(ticket));
             drop(admitted);
             if !matches!(started, Ok(ServerProgress::Queued { .. })) {
                 core.answer_ready(ticket, started);
@@ -704,6 +716,7 @@ impl EmbeddedServer {
             tick_relay: Mutex::new(Default::default()),
             streams: Mutex::new(HashMap::new()),
             live_streams: Mutex::new(HashMap::new()),
+            inbound_open: Mutex::default(),
         })
     }
 
@@ -720,6 +733,7 @@ impl EmbeddedServer {
             tick_relay: Mutex::new(Default::default()),
             streams: Mutex::new(HashMap::new()),
             live_streams: Mutex::new(HashMap::new()),
+            inbound_open: Mutex::default(),
         })
     }
 
@@ -741,6 +755,7 @@ impl EmbeddedServer {
             tick_relay: Mutex::new(Default::default()),
             streams: Mutex::new(HashMap::new()),
             live_streams: Mutex::new(HashMap::new()),
+            inbound_open: Mutex::default(),
         })
     }
 
@@ -854,10 +869,9 @@ impl EmbeddedServer {
         to_js_readable_json(&self.drive_due(now_ms))
     }
 
-    /// Where an inbound delivery stands at `now_ms` after the host evaluated what the kernel handed it: its answer once the
-    /// route's answer event was emitted, the delivery failed, or no `[background]` tick waits on a state its trait is in;
-    /// else the kernel-named wait until the clock next has something due.
-    pub fn inbound_step(&self, route: &orbital_core_base::inbound::InboundRoute, emitted: &[crate::kernel::contract_query::EmittedEventQuery], error: Option<&str>, now_ms: u64) -> InboundStep {
+    /// Where an inbound delivery stands at `now_ms`: its answer once the route's answer event was emitted, the delivery
+    /// failed, or no `[background]` tick waits on a state its trait is in; else a wait until the clock next has something due.
+    fn inbound_step(&self, route: &orbital_core_base::inbound::InboundRoute, emitted: &[crate::kernel::contract_query::EmittedEventQuery], error: Option<&str>, now_ms: u64) -> InboundStep {
         let empty = Value::object(orbital_core_base::value::ValueMap::default());
         let emits: Vec<(&str, &Value)> = emitted.iter().map(|e| (e.event.as_str(), e.payload.as_ref().unwrap_or(&empty))).collect();
         let answered = error.is_some() || emits.iter().any(|(event, _)| *event == route.answer);
@@ -869,10 +883,46 @@ impl EmbeddedServer {
         InboundStep::Answer(orbital_core_base::inbound::answer_of_response(route, emits, error))
     }
 
-    /// [`Self::inbound_step`] over JSON: `{ route, emitted, error? }` in, `{ answer }` or `{ wakeInMs }` out.
-    pub fn inbound_step_json(&self, step_json: &str, now_ms: u64) -> Result<String, String> {
-        let step: InboundStepQuery = orbital_core_base::json_value::parse_deep_json(step_json, "step_json")?;
-        to_js_readable_json(&self.inbound_step(&step.route, &step.emitted, step.error.as_deref(), now_ms))
+    /// The delivery whose handler event the host just evaluated: its answer, or an id the kernel keeps it open under until
+    /// [`Self::inbound_settle`] answers it. The host's wake timer already names the instant the next tick is due.
+    pub fn inbound_hold(&self, route: orbital_core_base::inbound::InboundRoute, emitted: Vec<crate::kernel::contract_query::EmittedEventQuery>, error: Option<String>, now_ms: u64) -> InboundHeld {
+        if let InboundStep::Answer(answer) = self.inbound_step(&route, &emitted, error.as_deref(), now_ms) {
+            return InboundHeld::Answer(answer);
+        }
+        let mut open = self.inbound_open.lock();
+        open.next += 1;
+        let id = open.next;
+        open.open.insert(id, OpenInbound { route, emitted, error });
+        InboundHeld::Pending(id)
+    }
+
+    /// What the host's wake evaluated (`emitted`, the events the due ticks emitted) is added to every open delivery; those
+    /// whose answer is now due are closed and returned.
+    pub fn inbound_settle(&self, emitted: &[crate::kernel::contract_query::EmittedEventQuery], now_ms: u64) -> Vec<InboundSettled> {
+        let mut open = self.inbound_open.lock();
+        let mut settled = Vec::new();
+        for (id, delivery) in open.open.iter_mut() {
+            delivery.emitted.extend(emitted.iter().cloned());
+            if let InboundStep::Answer(answer) = self.inbound_step(&delivery.route, &delivery.emitted, delivery.error.as_deref(), now_ms) {
+                settled.push(InboundSettled { id: *id, answer });
+            }
+        }
+        for done in &settled {
+            open.open.remove(&done.id);
+        }
+        settled
+    }
+
+    /// [`Self::inbound_hold`] over JSON: `{ route, emitted, error? }` in, `{ answer }` or `{ pending }` out.
+    pub fn inbound_hold_json(&self, hold_json: &str, now_ms: u64) -> Result<String, String> {
+        let hold: InboundHoldQuery = orbital_core_base::json_value::parse_deep_json(hold_json, "hold_json")?;
+        to_js_readable_json(&self.inbound_hold(hold.route, hold.emitted, hold.error, now_ms))
+    }
+
+    /// [`Self::inbound_settle`] over JSON: `{ emitted }` in, `[{ id, answer }]` out.
+    pub fn inbound_settle_json(&self, settle_json: &str, now_ms: u64) -> Result<String, String> {
+        let settle: InboundSettleQuery = orbital_core_base::json_value::parse_deep_json(settle_json, "settle_json")?;
+        to_js_readable_json(&self.inbound_settle(&settle.emitted, now_ms))
     }
 
     #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
@@ -1180,7 +1230,7 @@ impl EmbeddedServer {
             (Err(refusal), _) => Err(refusal),
             (Ok(crate::kernel::owners::HostSlot::Posted), _) => Ok(ServerProgress::Queued { ticket: ticket.get() }),
             (Ok(crate::kernel::owners::HostSlot::Free(claim)), Some((request, caller))) => {
-                let started = self.start_now(orbital, request, caller, None);
+                let started = self.start_now(None, orbital, request, caller, None);
                 drop(claim);
                 started
             }
@@ -1791,20 +1841,51 @@ pub struct DriveDue {
     pub next_wake_in_ms: Option<u64>,
 }
 
-/// Where an inbound delivery stands: answered, or waiting on the clock.
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum InboundStep {
+enum InboundStep {
     Answer(orbital_core_base::inbound::InboundAnswer),
     WakeInMs(u64),
 }
 
+/// An inbound delivery the kernel keeps open: its route and every event emitted for it so far.
+struct OpenInbound {
+    route: orbital_core_base::inbound::InboundRoute,
+    emitted: Vec<crate::kernel::contract_query::EmittedEventQuery>,
+    error: Option<String>,
+}
+
+#[derive(Default)]
+struct OpenInbounds {
+    next: u64,
+    open: BTreeMap<u64, OpenInbound>,
+}
+
+/// An inbound delivery answered, or kept open under an id.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InboundHeld {
+    Answer(orbital_core_base::inbound::InboundAnswer),
+    Pending(u64),
+}
+
+/// A kept-open inbound delivery the host's wake closed, with its answer.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboundSettled {
+    pub id: u64,
+    pub answer: orbital_core_base::inbound::InboundAnswer,
+}
+
 #[derive(Debug, serde::Deserialize)]
-struct InboundStepQuery {
+struct InboundHoldQuery {
     route: orbital_core_base::inbound::InboundRoute,
     emitted: Vec<crate::kernel::contract_query::EmittedEventQuery>,
     #[serde(default)]
     error: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct InboundSettleQuery {
+    emitted: Vec<crate::kernel::contract_query::EmittedEventQuery>,
 }
 
 /// The request a completion starts, at the orbital it runs on.

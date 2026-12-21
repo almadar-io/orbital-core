@@ -65,6 +65,7 @@ impl crate::kernel::Turn<'_> {
         let callsite = self
             .composed_of(trait_def.name.as_str())
             .unwrap_or_else(|| Value::object(ValueMap::default()));
+        self.meter(&mut ctx);
         ctx.set_callsite_payload(callsite);
         let Value::Object(mut map) = defaults else {
             return defaults;

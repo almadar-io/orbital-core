@@ -1427,17 +1427,17 @@ impl OwningOperator for ArrayDropOp {
 
 /// array/range - Generate numeric range
 /// The elements a range will hold, reserved up front but never past the steps the unit has left to make them.
-fn range_capacity(count: f64) -> usize {
+fn range_capacity(count: f64, ctx: &BindingContext) -> usize {
     let count = count.ceil();
     if !count.is_finite() || count <= 0.0 {
         return 0;
     }
-    (count as u64).min(crate::evaluator::steps::left()).min(1 << 24) as usize
+    (count as u64).min(ctx.steps_left()).min(1 << 24) as usize
 }
 
 pub struct ArrayRangeOp;
 impl StrictOperator for ArrayRangeOp {
-    fn apply(&self, args: &[&Value], _ctx: &BindingContext) -> EvalResult {
+    fn apply(&self, args: &[&Value], ctx: &BindingContext) -> EvalResult {
         require_arity!(args, "range", 1);
 
         let first = args[0].clone();
@@ -1462,10 +1462,10 @@ impl StrictOperator for ArrayRangeOp {
                 return Err(EvalError::InvalidArgument("range: step 0 must be a non-zero finite number".to_string()).into());
             }
             let span = if *step > 0 { end.saturating_sub(*start) } else { start.saturating_sub(*end) };
-            let mut result: Vec<i64> = Vec::with_capacity(range_capacity(span.max(0) as f64 / (*step as f64).abs()));
+            let mut result: Vec<i64> = Vec::with_capacity(range_capacity(span.max(0) as f64 / (*step as f64).abs(), ctx));
             let mut current = *start;
             while if *step > 0 { current < *end } else { current > *end } {
-                crate::evaluator::steps::step()?;
+                ctx.step()?;
                 result.push(current);
                 match current.checked_add(*step) {
                     Some(next) => current = next,
@@ -1484,18 +1484,18 @@ impl StrictOperator for ArrayRangeOp {
             .into());
         }
 
-        let mut result: Vec<f64> = Vec::with_capacity(range_capacity(((end - start) / step).max(0.0)));
+        let mut result: Vec<f64> = Vec::with_capacity(range_capacity(((end - start) / step).max(0.0), ctx));
         let mut current = start;
 
         if step > 0.0 {
             while current < end {
-                crate::evaluator::steps::step()?;
+                ctx.step()?;
                 result.push(current);
                 current += step;
             }
         } else {
             while current > end {
-                crate::evaluator::steps::step()?;
+                ctx.step()?;
                 result.push(current);
                 current += step;
             }
@@ -1735,52 +1735,75 @@ fn folded(array: Shared<ArrayData>, initial: Value, mut step: impl FnMut(Value, 
 /// how many threads ran it.
 const PREDUCE_CHUNK: usize = 1024;
 
-/// `0..count` through `f`, in index order: on worker threads when the `parallel` feature is on, else on this one.
-/// The first error in index order is the one returned, whichever thread met an error first.
-fn indexed<T: Send>(count: usize, f: impl Fn(usize) -> Result<T, OrbitalError> + Sync + Send) -> Result<Vec<T>, OrbitalError> {
+/// The context a parallel worker evaluates under: `ctx`'s own scope and, when the section's unit holds a budget, a meter
+/// of the worker's that draws from the section's pool.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+fn worker_of(ctx: &BindingContext, shared: &Option<crate::evaluator::steps::Shared>) -> (BindingContext, Option<crate::evaluator::steps::Worker>) {
+    let worker = shared.as_ref().and_then(crate::evaluator::steps::Shared::worker);
+    let mut scope = ctx.child();
+    if let Some(worker) = &worker {
+        scope.set_step_meter(Arc::clone(worker.meter()));
+    }
+    (scope, worker)
+}
+
+/// `0..count` through `f`, in index order: on worker threads when the `parallel` feature is on, else on this one. `f`
+/// evaluates under the context it is given. The first error in index order is the one returned, whichever thread met an
+/// error first.
+fn indexed<T: Send>(
+    count: usize,
+    ctx: &BindingContext,
+    f: impl Fn(usize, &BindingContext) -> Result<T, OrbitalError> + Sync + Send,
+) -> Result<Vec<T>, OrbitalError> {
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     {
         use rayon::prelude::*;
-        let shared = crate::evaluator::steps::share();
+        let shared = ctx.step_meter().map(|meter| meter.share());
         let results: Vec<Result<T, OrbitalError>> = (0..count)
             .into_par_iter()
-            .map(|i| {
-                let _steps = crate::evaluator::steps::work(&shared);
-                f(i)
-            })
+            .map_init(|| worker_of(ctx, &shared), |(scope, _), i| f(i, scope))
             .collect();
-        crate::evaluator::steps::rejoin(shared);
+        if let (Some(meter), Some(shared)) = (ctx.step_meter(), shared) {
+            meter.rejoin(shared);
+        }
         results.into_iter().collect()
     }
     #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
     {
-        (0..count).map(f).collect()
+        (0..count).map(|i| f(i, ctx)).collect()
     }
 }
 
-/// [`indexed`] with one state per worker, built by `init` and reused for every index that worker runs.
+/// [`indexed`] with one state per worker, built by `init` from the worker's context and reused for every index that
+/// worker runs.
 fn indexed_with<S, T: Send>(
     count: usize,
-    init: impl Fn() -> S + Sync + Send,
+    ctx: &BindingContext,
+    init: impl Fn(&BindingContext) -> S + Sync + Send,
     f: impl Fn(&mut S, usize) -> Result<T, OrbitalError> + Sync + Send,
 ) -> Result<Vec<T>, OrbitalError> {
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     {
         use rayon::prelude::*;
-        let shared = crate::evaluator::steps::share();
+        let shared = ctx.step_meter().map(|meter| meter.share());
         let results: Vec<Result<T, OrbitalError>> = (0..count)
             .into_par_iter()
-            .map_init(&init, |state, i| {
-                let _steps = crate::evaluator::steps::work(&shared);
-                f(state, i)
-            })
+            .map_init(
+                || {
+                    let (scope, worker) = worker_of(ctx, &shared);
+                    (init(&scope), worker)
+                },
+                |(state, _), i| f(state, i),
+            )
             .collect();
-        crate::evaluator::steps::rejoin(shared);
+        if let (Some(meter), Some(shared)) = (ctx.step_meter(), shared) {
+            meter.rejoin(shared);
+        }
         results.into_iter().collect()
     }
     #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
     {
-        let mut state = init();
+        let mut state = init(ctx);
         (0..count).map(|i| f(&mut state, i)).collect()
     }
 }
@@ -1810,7 +1833,7 @@ impl Operator for ArrayPmapOp {
 
 fn each_in_parallel(items: &ArrayData, callback: &Callback, ctx: &BindingContext) -> EvalResult {
     let view = items.view();
-    let results = indexed_with(view.len(), || callback.each(ctx), |each, i| match view.get(i) {
+    let results = indexed_with(view.len(), ctx, |scope| callback.each(scope), |each, i| match view.get(i) {
         Some(item) => each.apply_indexed(item.into_owned(), i),
         None => unreachable!("an index under the list's length"),
     })?;
@@ -2020,18 +2043,18 @@ impl Operator for ArrayPreduceOp {
         let array = require_array!(arr);
         let (params, body) = require_lambda!(lambda_operand(&args[2], ctx)?);
         let binding = params.first().map_or(AccBinding::Copied, |acc| acc_binding(&body, acc));
-        folded_in_chunks(array.view(), initial, || ctx.child(), |child, acc, item| fold_step_in(child, &params, &body, &binding, acc, item))
+        folded_in_chunks(array.view(), initial, ctx, |scope| scope.child(), |child, acc, item| fold_step_in(child, &params, &body, &binding, acc, item))
     }
 
     fn evaluation(&self) -> OperatorEvaluation {
         OperatorEvaluation::Site
     }
 
-    fn apply_values(&self, args: &mut [Value], site: &dyn CallSite, _ctx: &BindingContext) -> Option<EvalResult> {
+    fn apply_values(&self, args: &mut [Value], site: &dyn CallSite, ctx: &BindingContext) -> Option<EvalResult> {
         require_arity_some!(args, "array/preduce", 3);
         let initial = std::mem::take(&mut args[1]);
         Some(listed(std::mem::take(&mut args[0])).and_then(|array| {
-            folded_in_chunks(array.view(), initial, || (), |_, acc, item| site.invoke(2, vec![acc, item]))
+            folded_in_chunks(array.view(), initial, ctx, |_| (), |_, acc, item| site.invoke(2, vec![acc, item]))
         }))
     }
 }
@@ -2040,11 +2063,12 @@ impl Operator for ArrayPreduceOp {
 fn folded_in_chunks<F>(
     items: ListView<'_>,
     initial: Value,
-    frame: impl Fn() -> F + Sync + Send,
+    ctx: &BindingContext,
+    frame: impl Fn(&BindingContext) -> F + Sync + Send,
     step: impl Fn(&mut F, Value, Value) -> EvalResult + Sync + Send,
 ) -> EvalResult {
-    let folded = indexed(items.len().div_ceil(PREDUCE_CHUNK), |c| {
-        let mut state = frame();
+    let folded = indexed(items.len().div_ceil(PREDUCE_CHUNK), ctx, |c, scope| {
+        let mut state = frame(scope);
         let start = c * PREDUCE_CHUNK;
         let mut rest = (start..items.len().min(start + PREDUCE_CHUNK)).filter_map(|i| items.get(i).map(Cow::into_owned));
         let mut accumulator = rest.next().unwrap_or(Value::Null);
@@ -2053,7 +2077,7 @@ fn folded_in_chunks<F>(
         }
         Ok(accumulator)
     })?;
-    let mut state = frame();
+    let mut state = frame(ctx);
     let mut accumulator = initial;
     for chunk in folded {
         accumulator = step(&mut state, accumulator, chunk)?;

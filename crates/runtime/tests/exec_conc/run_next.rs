@@ -206,7 +206,7 @@ fn served_with(schema: OrbitalSchema) -> Served {
     let answer: Arc<CompletionAnswerer> = {
         let (rows, rows_asked, probes) = (Arc::clone(&rows), Arc::clone(&rows_asked), Arc::clone(&probes));
         let (inits, inits_asked) = (Arc::clone(&inits), Arc::clone(&inits_asked));
-        Arc::new(move |request: &IoRequest| match request {
+        Arc::new(move |ask: &_, request: &IoRequest| match request {
             IoRequest::CallService { key: None, method, .. } => {
                 if method == "row" {
                     let n = rows_asked.fetch_add(1, Ordering::SeqCst) + 1;
@@ -219,7 +219,7 @@ fn served_with(schema: OrbitalSchema) -> Served {
                 probes.lock().unwrap().push((method.to_string(), std::thread::current().name().unwrap_or_default().to_string()));
                 IoAnswer::Service(Ok(Value::Null))
             }
-            other => native.answer(other),
+            other => native.answer(ask, other),
         })
     };
     let done: Arc<CompletionDone> = Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
@@ -262,7 +262,7 @@ fn in_place_result(served: &Served, session: &str, event: &'static str, body: se
     std::thread::spawn(move || {
         let turn = kernel.host_turn(Some(&session));
         let scope = sink.begin_dispatch();
-        let ask = |request: &IoRequest| scope.answer(&*answer, request);
+        let ask = |request: &IoRequest| scope.answer(&|inner| answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
         let result = turn.start_dispatch("View", None, event, payload(body), None, None).and_then(|progress| drive_blocking(&kernel, progress, &ask));
         drop(scope);
         result.map_err(|e| e.to_string())
@@ -306,9 +306,9 @@ fn alone(schema: OrbitalSchema, session: &str, event: &str, body: serde_json::Va
     );
     let sink = crate::support::hosted(
         &kernel,
-        Arc::new(move |request: &IoRequest| match request {
+        Arc::new(move |ask: &_, request: &IoRequest| match request {
             IoRequest::CallService { key: None, .. } => IoAnswer::Service(Ok(Value::Null)),
-            other => native.answer(other),
+            other => native.answer(ask, other),
         }),
     );
     let turn = kernel.host_turn(Some(session));

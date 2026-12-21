@@ -432,7 +432,7 @@ impl StrictOperator for StrSliceOp {
 /// str/padStart - Pad start to length
 pub struct StrPadStartOp;
 impl StrictOperator for StrPadStartOp {
-    fn apply(&self, args: &[&Value], _ctx: &BindingContext) -> EvalResult {
+    fn apply(&self, args: &[&Value], ctx: &BindingContext) -> EvalResult {
         require_arity!(args, "padStart", >= 2);
         let s = args[0].text()?.to_string();
         let target_len = count_arg(args[1])?;
@@ -448,7 +448,7 @@ impl StrictOperator for StrPadStartOp {
             return Ok(Value::string(s));
         }
 
-        crate::evaluator::steps::charge((target_len - current_len) as u64)?;
+        ctx.charge((target_len - current_len) as u64)?;
         let padding: String = std::iter::repeat_n(pad_char, target_len - current_len).collect();
         Ok(Value::string(format!("{}{}", padding, s)))
     }
@@ -457,7 +457,7 @@ impl StrictOperator for StrPadStartOp {
 /// str/padEnd - Pad end to length
 pub struct StrPadEndOp;
 impl StrictOperator for StrPadEndOp {
-    fn apply(&self, args: &[&Value], _ctx: &BindingContext) -> EvalResult {
+    fn apply(&self, args: &[&Value], ctx: &BindingContext) -> EvalResult {
         require_arity!(args, "padEnd", >= 2);
         let s = args[0].text()?.to_string();
         let target_len = count_arg(args[1])?;
@@ -473,7 +473,7 @@ impl StrictOperator for StrPadEndOp {
             return Ok(Value::string(s));
         }
 
-        crate::evaluator::steps::charge((target_len - current_len) as u64)?;
+        ctx.charge((target_len - current_len) as u64)?;
         let padding: String = std::iter::repeat_n(pad_char, target_len - current_len).collect();
         Ok(Value::string(format!("{}{}", s, padding)))
     }
@@ -551,11 +551,11 @@ impl StrictOperator for StrTrimEndOp {
 /// str/repeat - Repeat string n times
 pub struct StrRepeatOp;
 impl StrictOperator for StrRepeatOp {
-    fn apply(&self, args: &[&Value], _ctx: &BindingContext) -> EvalResult {
+    fn apply(&self, args: &[&Value], ctx: &BindingContext) -> EvalResult {
         require_arity!(args, "str/repeat", >= 2);
         let s = args[0].text()?.to_string();
         let n = count_arg(args[1])?;
-        crate::evaluator::steps::charge((s.len() as u64).saturating_mul(n as u64))?;
+        ctx.charge((s.len() as u64).saturating_mul(n as u64))?;
 
         Ok(Value::string(s.repeat(n)))
     }

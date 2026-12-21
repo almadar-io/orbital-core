@@ -624,7 +624,7 @@ pub(super) enum RunLaterError {
 }
 
 /// How a [`KernelCompletionSink`] answers the host asks of the completion's own dispatch.
-pub type CompletionAnswerer = dyn Fn(&IoRequest) -> IoAnswer + Send + Sync;
+pub type CompletionAnswerer = dyn Fn(&crate::kernel::Answering, &IoRequest) -> IoAnswer + Send + Sync;
 
 /// Told how each completion dispatch ended: the call site, the event and payload dispatched, the client whose request
 /// deferred the key (EXEC-QUEUE-10: where the completion's result goes), and its outcomes or error.
@@ -646,7 +646,7 @@ impl OsSessionPending {
 impl crate::kernel::SessionPending for OsSessionPending {
     fn close_socket(&self, sock: i64) -> Option<Result<(), OsError>> {
         let request = IoRequest::Os { op: orbital_core_base::os::OsOp::Close, args: vec![Value::Number(sock as f64)], key: None, site: None, principal: None, orbital: None };
-        Some(match answered_in_place(&*self.sink.answer, &request) {
+        Some(match answered_in_place(&|request| (self.sink.answer)(&crate::kernel::Answering::outside(), request), &request) {
             IoAnswer::Os(answer) => answer.map(|_| ()),
             other => Err(OsError::new(orbital_core_base::os::OsErrorKind::Io, format!("os/close: unexpected host answer {other:?}"))),
         })
@@ -654,7 +654,7 @@ impl crate::kernel::SessionPending for OsSessionPending {
 
     fn close_gpu_device(&self, device: i64) -> Option<Result<(), OsError>> {
         let request = IoRequest::Os { op: orbital_core_base::os::OsOp::GpuDeviceClose, args: vec![Value::Int(device)], key: None, site: None, principal: None, orbital: None };
-        Some(match answered_in_place(&*self.sink.answer, &request) {
+        Some(match answered_in_place(&|request| (self.sink.answer)(&crate::kernel::Answering::outside(), request), &request) {
             IoAnswer::Os(answer) => answer.map(|_| ()),
             other => Err(OsError::new(orbital_core_base::os::OsErrorKind::Io, format!("gpu/device-close: unexpected host answer {other:?}"))),
         })
@@ -1045,11 +1045,9 @@ impl crate::kernel::process_drive::AskScope for SinkScope {
         Some(Arc::clone(&self.scope.handle))
     }
 
-    fn answer(&self, _kernel: &RuntimeKernel, request: &IoRequest) -> IoAnswer {
-        self.scope.answer(&*self.answer, request)
+    fn answer(&self, _kernel: &RuntimeKernel, ask: &crate::kernel::Answering, request: &IoRequest) -> IoAnswer {
+        self.scope.answer(&|request| (self.answer)(ask, request), request)
     }
-
-
 }
 
 fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
@@ -1338,8 +1336,8 @@ impl KernelCompletionSink {
             DispatchError::Kernel(crate::kernel::KernelError::Internal("the kernel this sink served has ended".to_string()))
         })?;
         let scope = self.begin_dispatch();
-        let answer = |request: &IoRequest| scope.answer(&*self.answer, request);
-        drive_blocking(&kernel, progress, &answer)
+        let answer = |ask: &crate::kernel::Answering, request: &IoRequest| scope.answer(&|request| (self.answer)(ask, request), request);
+        crate::resumable::drive_asked(&kernel, progress, &answer)
     }
 }
 
@@ -1372,10 +1370,10 @@ impl crate::kernel::owners::OwnerRunner for KernelCompletionSink {
         (self.done)(site, event, payload, client_id, result);
     }
 
-    fn run_completion(&self, _kernel: &RuntimeKernel, completion: crate::kernel::owners::OwnerCompletion, _postponed: bool) {
+    fn run_completion(&self, _kernel: &RuntimeKernel, message: &crate::kernel::Turn<'_>, completion: crate::kernel::owners::OwnerCompletion, _postponed: bool) {
         let crate::kernel::owners::OwnerCompletion { site, key, kind, receipt, context, receiver: _ } = completion;
         let _receipt = receipt;
-        self.run_kind(&site, &key, kind, &context);
+        self.run_kind(message, &site, &key, kind, &context);
     }
 
     /// A dispatch of the session that asked waits on a call (owner 2026-11-30, Q1); a dispatch that deferred `key` and is
@@ -1535,38 +1533,38 @@ impl KernelCompletionSink {
     }
 
     /// Run a host's answer, taken from its owner's mailbox once the dispatch that asked had ended.
-    fn run_kind(&self, site: &CallSite, key: &str, kind: crate::kernel::owners::CompletionKind, context: &Arc<crate::kernel::viewer_dispatch::RunContext>) {
+    fn run_kind(&self, message: &crate::kernel::Turn<'_>, site: &CallSite, key: &str, kind: crate::kernel::owners::CompletionKind, context: &Arc<crate::kernel::viewer_dispatch::RunContext>) {
         match kind {
-            crate::kernel::owners::CompletionKind::Complete(outcome) => self.complete_now(site, key, outcome, context),
-            crate::kernel::owners::CompletionKind::Settle(outcome) => self.settle_now(site, key, outcome, context),
-            crate::kernel::owners::CompletionKind::Ended => self.ended_now(site, key),
+            crate::kernel::owners::CompletionKind::Complete(outcome) => self.complete_now(message, site, key, outcome, context),
+            crate::kernel::owners::CompletionKind::Settle(outcome) => self.settle_now(message, site, key, outcome, context),
+            crate::kernel::owners::CompletionKind::Ended => self.ended_now(message, site, key),
         }
     }
 
-    fn complete_now(&self, site: &CallSite, key: &str, outcome: Result<Value, OsError>, context: &Arc<crate::kernel::viewer_dispatch::RunContext>) {
+    fn complete_now(&self, message: &crate::kernel::Turn<'_>, site: &CallSite, key: &str, outcome: Result<Value, OsError>, context: &Arc<crate::kernel::viewer_dispatch::RunContext>) {
         let outcome = self.finish_tls(key, outcome);
         let failed_outcome = outcome.is_err();
         let Some(kernel) = self.owner_turn() else { return };
         match kernel.completion_route(site, key, outcome) {
-            Some((event, payload, failed)) => self.dispatch_completion(site, key, event, payload, failed, context),
+            Some((event, payload, failed)) => self.dispatch_completion(message, site, key, event, payload, failed, context),
             None => {
                 if failed_outcome {
                     self.release_stream_requester(key);
                 }
-                self.end_unrouted(site, key)
+                self.end_unrouted(message, site, key)
             }
         }
     }
 
-    fn settle_now(&self, site: &CallSite, key: &str, outcome: Result<Value, Value>, context: &Arc<crate::kernel::viewer_dispatch::RunContext>) {
+    fn settle_now(&self, message: &crate::kernel::Turn<'_>, site: &CallSite, key: &str, outcome: Result<Value, Value>, context: &Arc<crate::kernel::viewer_dispatch::RunContext>) {
         let failed = outcome.is_err();
         match crate::resumable::substrate_completion_event(site, key, outcome) {
-            Some((event, payload)) => self.dispatch_completion(site, key, event, payload, failed, context),
+            Some((event, payload)) => self.dispatch_completion(message, site, key, event, payload, failed, context),
             None => {
                 if failed {
                     self.release_stream_requester(key);
                 }
-                self.end_unrouted(site, key)
+                self.end_unrouted(message, site, key)
             }
         }
     }
@@ -1575,7 +1573,7 @@ impl KernelCompletionSink {
     /// so the ask is over. It is answered, and its keyed record ends as an ended stream's does, so the row it held is
     /// checked for quiet (EXEC-STEP-1b) and a retired store frame lets its driver go (EXEC-STORE-4). A stream still
     /// open keeps its ask: its later items are still to come.
-    fn end_unrouted(&self, site: &CallSite, key: &str) {
+    fn end_unrouted(&self, message: &crate::kernel::Turn<'_>, site: &CallSite, key: &str) {
         let requester = {
             let requesters = self.requesters.lock();
             match requesters.get(key) {
@@ -1592,7 +1590,7 @@ impl KernelCompletionSink {
         if requester.session().is_some_and(|session| kernel.session_ended(session)) {
             return;
         }
-        if let Err(error) = kernel.host_turn(requester.session()).end_keyed_ask(&site.trait_name, &site.entity_id, key) {
+        if let Err(error) = message.carrying(kernel.host_turn(requester.session())).end_keyed_ask(&site.trait_name, &site.entity_id, key) {
             tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, key, error = %error, "a keyed call whose outcome took no route could not settle its row");
         }
     }
@@ -1618,7 +1616,7 @@ impl KernelCompletionSink {
         }
     }
 
-    fn ended_now(&self, site: &CallSite, key: &str) {
+    fn ended_now(&self, message: &crate::kernel::Turn<'_>, site: &CallSite, key: &str) {
         let Some(kernel) = self.owner_turn() else { return };
         let requester = self.requesters.lock().remove(key).map(|(requester, _, _)| requester).unwrap_or_default();
         let _work = requester.store_call.as_ref().map(|frame| kernel.store_calls.booked(frame, key));
@@ -1626,7 +1624,7 @@ impl KernelCompletionSink {
         if requester.session().is_some_and(|session| kernel.session_ended(session)) {
             return;
         }
-        if let Err(error) = kernel.host_turn(requester.session()).end_keyed_ask(&site.trait_name, &site.entity_id, key) {
+        if let Err(error) = message.carrying(kernel.host_turn(requester.session())).end_keyed_ask(&site.trait_name, &site.entity_id, key) {
             tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, key, error = %error, "a keyed call that ended with no route could not settle its row");
         }
     }
@@ -1671,7 +1669,7 @@ impl KernelCompletionSink {
                 Some(TlsCompletion::Done(done)) => return done,
                 Some(TlsCompletion::Ask { op, args }) => {
                     parked = true;
-                    raw = match answered_in_place(&*self.answer, &IoRequest::Os { op, args, key: None, site: None, principal: None, orbital: None }) {
+                    raw = match answered_in_place(&|request| (self.answer)(&crate::kernel::Answering::outside(), request), &IoRequest::Os { op, args, key: None, site: None, principal: None, orbital: None }) {
                         IoAnswer::Os(answer) => answer.map(Secret::into_inner),
                         other => Err(OsError::new(orbital_core_base::os::OsErrorKind::Io, format!("unexpected host answer {other:?}"))),
                     };
@@ -1687,7 +1685,7 @@ impl KernelCompletionSink {
 
     /// EXEC-QUEUE-10: the completion runs in the session that asked, so `@user` is that session's identity, and a key
     /// it defers again keeps that requester. The route itself runs through [`RuntimeKernel::dispatch_route`].
-    fn dispatch_completion(&self, site: &CallSite, key: &str, event: String, payload: Value, failed: bool, context: &Arc<crate::kernel::viewer_dispatch::RunContext>) {
+    fn dispatch_completion(&self, message: &crate::kernel::Turn<'_>, site: &CallSite, key: &str, event: String, payload: Value, failed: bool, context: &Arc<crate::kernel::viewer_dispatch::RunContext>) {
         // A completion that outlives its kernel has nothing to dispatch into.
         let Some(kernel) = self.owner_turn() else { return };
         let (requester, ticket, _running) = self.requester_of(key, context, failed);
@@ -1722,7 +1720,7 @@ impl KernelCompletionSink {
         let _ticket = ticket;
         // It resumes in the context of the run that made the ask (EXEC-FIELD-3): its session, asker, who it steps as,
         // whether it was a program step, on the seam, or detached, whoever the session is signed in as now.
-        let turn = kernel.requester_turn(&requester);
+        let turn = message.carrying(kernel.requester_turn(&requester));
         let _context = turn.enter_context(&requester.context);
         let scope = self.scope(requester.clone());
         // A completion is its owner's mailbox message (P-058 L3): the route is driven on that owner's turns and parks on the
@@ -1745,7 +1743,7 @@ impl KernelCompletionSink {
             _work,
         };
         let scope = Box::new(SinkScope { scope, answer: Arc::clone(&self.answer) });
-        kernel.drive_route(&runner, scope, end);
+        kernel.drive_route(message, &runner, scope, end);
     }
 }
 
@@ -1774,7 +1772,7 @@ mod tests {
         ));
         let sink = Arc::new(KernelCompletionSink::new(
             kernel.clone(),
-            Arc::new(move |request: &IoRequest| native.answer(request)),
+            Arc::new(move |ask: &_, request: &IoRequest| native.answer(ask, request)),
             Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError>| {}),
         ));
         handles.completions.set_sink(sink.clone());
@@ -2283,7 +2281,7 @@ mod tests {
             KernelConfig::default(),
         );
         kernel.register_schema(schema).expect("register");
-        let answer: Arc<CompletionAnswerer> = Arc::new(|request| match request {
+        let answer: Arc<CompletionAnswerer> = Arc::new(|_: &_, request| match request {
             IoRequest::ReadRow { .. } => IoAnswer::Row(Err("no row".to_string())),
             _ => IoAnswer::Service(Err("no host".to_string())),
         });
@@ -2335,7 +2333,7 @@ mod tests {
             Arc::new(crate::entity_source::InMemoryEntityCache::new()),
             KernelConfig::default(),
         );
-        let answer: Arc<CompletionAnswerer> = Arc::new(|request: &IoRequest| match request {
+        let answer: Arc<CompletionAnswerer> = Arc::new(|_: &_, request: &IoRequest| match request {
             IoRequest::Clock => IoAnswer::Clock(Ok(0)),
             _ => IoAnswer::Service(Err("no host".to_string())),
         });
@@ -2383,7 +2381,7 @@ mod tests {
         })))
         .unwrap();
         kernel.register_schema(schema).unwrap();
-        let answer: Arc<CompletionAnswerer> = Arc::new(|request| match request {
+        let answer: Arc<CompletionAnswerer> = Arc::new(|_: &_, request| match request {
             IoRequest::ReadRow { .. } => IoAnswer::Row(Err("no row".to_string())),
             _ => IoAnswer::Service(Err("no host".to_string())),
         });
@@ -2439,7 +2437,7 @@ mod tests {
             Arc::new(crate::entity_source::InMemoryEntityCache::new()),
             KernelConfig::default(),
         );
-        let answer: Arc<CompletionAnswerer> = Arc::new(|_| IoAnswer::Service(Err("no host".to_string())));
+        let answer: Arc<CompletionAnswerer> = Arc::new(|_: &_, _| IoAnswer::Service(Err("no host".to_string())));
         let (told, asked) = std::sync::mpsc::channel();
         let told = Mutex::new(told);
         let seen = Arc::downgrade(&kernel);
@@ -2564,7 +2562,7 @@ mod tests {
             crate::os_host::OsGrants::default(),
             handles,
         ));
-        let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| native.answer(request));
+        let answer: Arc<CompletionAnswerer> = Arc::new(move |ask: &_, request: &IoRequest| native.answer(ask, request));
         let (told, ran) = std::sync::mpsc::channel();
         let told = Mutex::new(told);
         let done: Arc<CompletionDone> = Arc::new(move |_, _, _, _, result| {
@@ -2656,7 +2654,7 @@ mod tests {
         kernel.register_schema(boot_emits_to_a_page_trait()).expect("registered");
         let deferred = DeferredKeys::default();
         let recorded = deferred.clone();
-        let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| match request {
+        let answer: Arc<CompletionAnswerer> = Arc::new(move |_: &_, request: &IoRequest| match request {
             IoRequest::Os { key: Some(key), .. } => {
                 recorded.0.lock().push(key.clone());
                 IoAnswer::ServiceDeferred
@@ -2835,7 +2833,7 @@ mod tests {
         kernel.register_schema(schema).expect("registered");
         let deferred = DeferredKeys::default();
         let recorded = deferred.clone();
-        let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| match request {
+        let answer: Arc<CompletionAnswerer> = Arc::new(move |_: &_, request: &IoRequest| match request {
             IoRequest::Os { key: Some(key), .. } => {
                 recorded.0.lock().push(key.clone());
                 IoAnswer::ServiceDeferred
@@ -2885,7 +2883,7 @@ mod tests {
         use crate::config::KernelConfig;
         use orbital_core_base::effect_types::RuntimeEnvironment;
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(crate::entity_source::InMemoryEntityCache::new()), KernelConfig::default());
-        let answer: Arc<CompletionAnswerer> = Arc::new(|_| IoAnswer::Service(Err("no host".to_string())));
+        let answer: Arc<CompletionAnswerer> = Arc::new(|_: &_, _| IoAnswer::Service(Err("no host".to_string())));
         let (told, ran) = std::sync::mpsc::channel();
         let told = Mutex::new(told);
         let done: Arc<CompletionDone> = Arc::new(move |_, event, _, client_id, _| {
@@ -3246,7 +3244,7 @@ mod tests {
             Arc::new(crate::entity_source::InMemoryEntityCache::new()),
             KernelConfig::default(),
         );
-        let answer: Arc<CompletionAnswerer> = Arc::new(|_: &IoRequest| IoAnswer::Service(Err("no host".to_string())));
+        let answer: Arc<CompletionAnswerer> = Arc::new(|_: &_, _: &IoRequest| IoAnswer::Service(Err("no host".to_string())));
         let (told, ran) = std::sync::mpsc::channel();
         let told = Mutex::new(told);
         let done: Arc<CompletionDone> = Arc::new(move |_, event, _, _, _| {
@@ -3502,7 +3500,7 @@ mod tests {
         };
         let reads = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen = reads.clone();
-        let answer: Arc<CompletionAnswerer> = Arc::new(move |request| match request {
+        let answer: Arc<CompletionAnswerer> = Arc::new(move |_: &_, request| match request {
             IoRequest::Clock => IoAnswer::Clock(Ok(0)),
             IoRequest::ReadRow { entity_type, .. } => {
                 seen.lock().push(entity_type.clone());
@@ -3716,7 +3714,7 @@ mod tests {
             .expect("a program"))
             .expect("registered");
         let store = cache.clone();
-        let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| match request {
+        let answer: Arc<CompletionAnswerer> = Arc::new(move |_: &_, request: &IoRequest| match request {
             IoRequest::Os { key: Some(_), .. } => IoAnswer::ServiceDeferred,
             other => crate::resumable::BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(other),
         });
@@ -3798,7 +3796,7 @@ mod tests {
         kernel.register_schema(marking_program()).expect("registered");
         let asked = AskedKey::default();
         let recorded = asked.clone();
-        let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| match request {
+        let answer: Arc<CompletionAnswerer> = Arc::new(move |_: &_, request: &IoRequest| match request {
             IoRequest::Os { key: Some(key), site: Some(site), .. } => {
                 *recorded.0.lock() = Some((key.clone(), site.clone()));
                 IoAnswer::ServiceDeferred
@@ -3823,13 +3821,13 @@ mod tests {
     fn drive_marking(sink: &KernelCompletionSink, kernel: &RuntimeKernel, client: Option<&str>, started: Progress<DispatchOutcomes>, trait_name: &str) -> ((String, CallSite), Option<String>) {
         let asked = Mutex::new(None);
         let scope = sink.begin_dispatch_for(client);
-        let answer = |request: &IoRequest| {
+        let answer = |ask: &crate::kernel::Answering, request: &IoRequest| {
             if let IoRequest::Os { key: Some(key), site: Some(site), .. } = request {
                 *asked.lock() = Some((key.clone(), site.clone()));
             }
-            scope.answer(&*sink.answer, request)
+            scope.answer(&|request| (sink.answer)(ask, request), request)
         };
-        let outcomes = crate::resumable::drive_blocking(kernel, started, &answer).expect("ran to its end");
+        let outcomes = crate::resumable::drive_asked(kernel, started, &answer).expect("ran to its end");
         drop(scope);
         let asked = asked.lock().clone().expect("the step deferred its keyed ask");
         (asked, mark_of(&outcomes, trait_name))
@@ -3902,7 +3900,7 @@ mod tests {
         let store = Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn crate::entity_source::EntitySource>;
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
         kernel.register_schema(hook_program()).expect("registered");
-        let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| match request {
+        let answer: Arc<CompletionAnswerer> = Arc::new(move |_: &_, request: &IoRequest| match request {
             IoRequest::Os { key: Some(_), .. } => IoAnswer::ServiceDeferred,
             other => crate::resumable::BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(other),
         });
@@ -3936,14 +3934,14 @@ mod tests {
         let keys = Mutex::new(Vec::new());
         let outcomes = {
             let scope = sink.begin_dispatch_in(None, Some(wait.lineage()));
-            let answer = |request: &IoRequest| {
+            let answer = |ask: &crate::kernel::Answering, request: &IoRequest| {
                 if let IoRequest::Os { key: Some(key), .. } = request {
                     keys.lock().push(key.clone());
                 }
-                scope.answer(&*sink.answer, request)
+                scope.answer(&|request| (sink.answer)(ask, request), request)
             };
             let started = kernel.program_turn().start_inbound(&route, [], "", None).expect("delivered");
-            crate::resumable::drive_blocking(kernel, started, &answer).expect("the delivering dispatch ran")
+            crate::resumable::drive_asked(kernel, started, &answer).expect("the delivering dispatch ran")
         };
         assert!(!RuntimeKernel::inbound_answered(&route, &outcomes), "the handler asked and did not answer");
         between(kernel);
@@ -4022,7 +4020,7 @@ mod tests {
         kernel.register_schema(program).expect("registered");
         let (asked, keys) = std::sync::mpsc::channel::<String>();
         let asked = Mutex::new(asked);
-        let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| match request {
+        let answer: Arc<CompletionAnswerer> = Arc::new(move |_: &_, request: &IoRequest| match request {
             IoRequest::Os { key: Some(key), .. } => {
                 asked.lock().send(key.clone()).expect("the test waits for the ask");
                 IoAnswer::ServiceDeferred
@@ -4089,7 +4087,7 @@ mod tests {
         kernel.register_schema(program).expect("registered");
         let (asked, keys) = std::sync::mpsc::channel::<String>();
         let asked = Mutex::new(asked);
-        let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| match request {
+        let answer: Arc<CompletionAnswerer> = Arc::new(move |_: &_, request: &IoRequest| match request {
             IoRequest::Os { key: Some(key), .. } => {
                 asked.lock().send(key.clone()).expect("the test waits for the ask");
                 IoAnswer::ServiceDeferred
@@ -4170,7 +4168,7 @@ mod tests {
         kernel.register_schema(program).expect("registered");
         let (asked, keys) = std::sync::mpsc::channel::<String>();
         let asked = Mutex::new(asked);
-        let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| match request {
+        let answer: Arc<CompletionAnswerer> = Arc::new(move |_: &_, request: &IoRequest| match request {
             IoRequest::Os { key: Some(key), .. } => {
                 asked.lock().send(key.clone()).expect("the test waits for the ask");
                 IoAnswer::ServiceDeferred

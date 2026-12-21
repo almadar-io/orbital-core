@@ -545,7 +545,7 @@ impl crate::kernel::Turn<'_> {
         let listeners = self.on_open_page(event, listeners);
         let listeners: Vec<_> = listeners
             .into_iter()
-            .filter(|listener| self.pending_listener_guard_admits(listener, source_payload))
+            .filter(|listener| self.pending_listener_guard_admits(listener, source_payload, &self.steps()))
             .filter(|listener| match self.ensure_trait_loaded(&listener.trait_name) {
                 Ok(()) => true,
                 Err(_) if self.host_reads_lazy_files() => {

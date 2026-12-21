@@ -131,7 +131,7 @@ fn host(serves: bool) -> Host {
     let boomed = Arc::new(AtomicBool::new(false));
     let answer: Arc<CompletionAnswerer> = {
         let (asked, boomed) = (Arc::clone(&asked), Arc::clone(&boomed));
-        Arc::new(move |request: &IoRequest| match request {
+        Arc::new(move |ask: &_, request: &IoRequest| match request {
             IoRequest::Os { key: Some(key), site: Some(site), .. } => {
                 asked.lock().unwrap().push((key.clone(), site.clone()));
                 IoAnswer::ServiceDeferred
@@ -140,7 +140,7 @@ fn host(serves: bool) -> Host {
                 boomed.store(true, Ordering::SeqCst);
                 panic!("the host's answerer panicked on BOOM");
             }
-            other => native.answer(other),
+            other => native.answer(ask, other),
         })
     };
     let ran: Arc<Mutex<Vec<(String, Result<Vec<Step>, String>)>>> = Arc::default();
@@ -175,7 +175,7 @@ fn ask(host: &Host, session: Option<&str>, trait_name: &str, event: &str, body: 
         } else {
             let scope = host.sink.begin_dispatch();
             let inner = Arc::clone(&host.answer);
-            let answer = |request: &IoRequest| scope.answer(&*inner, request);
+            let answer = |request: &IoRequest| scope.answer(&|r| inner(&orbital_core_runtime::kernel::Answering::outside(), r), request);
             let started = turn.start_dispatch(trait_name, None, event, payload(body), None, None).expect("the asking dispatch started");
             drive_blocking(&host.kernel, started, &answer).expect("the asking dispatch ran to its end");
         }

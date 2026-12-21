@@ -4,7 +4,7 @@ use orbital_core_tier::WasmtimeRunner;
 #[test]
 fn empty_specs_answer_none() {
     let runner = WasmtimeRunner::new(&[]).expect("an engine");
-    assert!(runner.run("missing", &[], 1_000).is_none());
+    assert!(runner.run("missing", &[], 1_000, None).is_none());
 }
 
 #[test]
@@ -104,7 +104,7 @@ use std::sync::Arc;
 struct Counting(Arc<AtomicUsize>);
 
 impl IslandRunner for Counting {
-    fn run(&self, _key: &str, _input: &[u8], _steps_left: u64) -> Option<(Vec<u8>, u64)> {
+    fn run(&self, _key: &str, _input: &[u8], _steps_left: u64, _meter: Option<&std::sync::Arc<orbital_core_eval::evaluator::steps::StepMeter>>) -> Option<(Vec<u8>, u64)> {
         self.0.fetch_add(1, Ordering::Relaxed);
         None
     }

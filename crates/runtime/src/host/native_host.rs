@@ -41,7 +41,7 @@ impl SecretSource for NoSecrets {
 /// One guest session dispatch on this host (EXEC-CONC-7): `event` with `payload` to each of `targets` in the session's
 /// kernel, its asks answered by a host over the session's own rows holding exactly `grants`, no credentials and no
 /// substrate host, or by the guest's own host when it is hosted. A wire-detached session (no live kernel) is refused.
-fn run_guest(request: &IoRequest) -> Result<Value, SubstrateFailure> {
+fn run_guest(ask: &crate::kernel::Answering, request: &IoRequest) -> Result<Value, SubstrateFailure> {
     let IoRequest::Guest { kernel, targets, event, payload, row, grants, leg, reply, .. } = request else {
         return Err(guest_failure(OsErrorKind::Unsupported, "program/dispatch: not a guest dispatch"));
     };
@@ -54,9 +54,9 @@ fn run_guest(request: &IoRequest) -> Result<Value, SubstrateFailure> {
             let handles = Arc::new(OsHandles::default());
             session.kernel.set_os_anchors(handles.anchors.clone());
             let host = NativeHost::new(source.clone(), Arc::new(NoSecrets), (**grants).clone(), handles);
-            crate::kernel::run_guest_session(session, targets, event, payload, row, leg, reply, &|request: &IoRequest| host.answer(request))
+            crate::kernel::run_guest_session(session, targets, event, payload, row, leg, reply, ask, &|request: &IoRequest| host.answer(&crate::kernel::Answering::outside(), request))
         }
-        None => crate::kernel::run_guest_session(session, targets, event, payload, row, leg, reply, &|_: &IoRequest| {
+        None => crate::kernel::run_guest_session(session, targets, event, payload, row, leg, reply, ask, &|_: &IoRequest| {
             IoAnswer::Service(Err("a hosted guest's asks are answered by its own host".to_string()))
         }),
     }
@@ -143,7 +143,7 @@ impl NativeHost {
 
     /// A keyed substrate op with a declared route, when a completion sink is installed, runs as a dispatch of its own
     /// (R-a): the ask is answered `ServiceDeferred` and its outcome settles through the sink.
-    fn defer_substrate(&self, request: &IoRequest) -> Option<IoAnswer> {
+    fn defer_substrate(&self, ask: &crate::kernel::Answering, request: &IoRequest) -> Option<IoAnswer> {
         let IoRequest::Substrate { op, args, key: Some(key), site: Some(site), asker } = request else {
             return None;
         };
@@ -154,9 +154,9 @@ impl NativeHost {
             }
         }
         let work = match (&self.substrate_later, &self.substrate) {
-            (Some(later), _) => later(op, args, asker),
+            (Some(later), _) => later(op, args, &asker.clone().answered_by(ask)),
             (None, Some(handler)) => {
-                let (handler, op, args, asker) = (handler.clone(), op.clone(), args.clone(), asker.clone());
+                let (handler, op, args, asker) = (handler.clone(), op.clone(), args.clone(), asker.clone().answered_by(ask));
                 Box::new(move || handler.run_as(&asker, &op, &args)) as SubstrateWork
             }
             (None, None) => return None,
@@ -181,7 +181,7 @@ impl NativeHost {
     /// A guest session dispatch. Keyed, when a completion sink is installed, it runs on a thread of its own and its outcome
     /// settles through the sink; without a sink there is nothing to answer later, and the blocking answer refuses it.
     /// Unkeyed, it runs here and answers in place.
-    fn answer_guest(&self, request: &IoRequest) -> Option<IoAnswer> {
+    fn answer_guest(&self, ask: &crate::kernel::Answering, request: &IoRequest) -> Option<IoAnswer> {
         if let IoRequest::GuestWork { work, key, site, .. } = request {
             let (Some(key), Some(site)) = (key, site) else {
                 return Some(IoAnswer::Substrate(work.run()));
@@ -197,18 +197,19 @@ impl NativeHost {
             return None;
         };
         let (Some(key), Some(site)) = (key, site) else {
-            return Some(IoAnswer::Substrate(run_guest(request)));
+            return Some(IoAnswer::Substrate(run_guest(ask, request)));
         };
         self.handles.completions.sink()?;
         let request = request.clone();
         if let IoRequest::Guest { leg: Some(_), reply: None, .. } = &request {
             return Some(crate::os_host::completion::Completions::defer_guest_later(&self.handles.completions, key, site, move |done| serve_guest_leg_later(&request, done)));
         }
-        Some(crate::os_host::completion::Completions::defer_guest(&self.handles.completions, key, site, move || run_guest(&request)))
+        let ask = *ask;
+        Some(crate::os_host::completion::Completions::defer_guest(&self.handles.completions, key, site, move || run_guest(&ask, &request)))
     }
 
-    pub fn answer(&self, request: &IoRequest) -> IoAnswer {
-        if let Some(deferred) = self.defer_substrate(request).or_else(|| self.defer_service(request)).or_else(|| self.answer_guest(request)) {
+    pub fn answer(&self, ask: &crate::kernel::Answering, request: &IoRequest) -> IoAnswer {
+        if let Some(deferred) = self.defer_substrate(ask, request).or_else(|| self.defer_service(request)).or_else(|| self.answer_guest(ask, request)) {
             return deferred;
         }
         if let (IoRequest::CancelCall { key }, Some(service)) = (request, &self.service) {
@@ -229,12 +230,18 @@ impl NativeHost {
             secrets: self.secrets.as_ref(),
             os: Some(&os),
         };
-        BlockingHost {
+        let host = BlockingHost {
             source: self.source.as_ref(),
             service: self.service.clone(),
             substrate: self.substrate.as_deref(),
+        };
+        match request {
+            IoRequest::Substrate { op, args, key, site, asker } => {
+                let answered = IoRequest::Substrate { op: op.clone(), args: args.clone(), key: key.clone(), site: site.clone(), asker: asker.clone().answered_by(ask) };
+                host.answer_with_ports(&ports, &answered)
+            }
+            _ => host.answer_with_ports(&ports, request),
         }
-        .answer_with_ports(&ports, request)
     }
 }
 
@@ -267,7 +274,7 @@ pub(crate) mod tests {
     }
 
     fn ask(host: &NativeHost) -> IoAnswer {
-        host.answer(&IoRequest::Substrate { op: "program/read".to_string(), args: vec![Value::Null], key: None, site: None, asker: Default::default() })
+        host.answer(&crate::kernel::Answering::outside(), &IoRequest::Substrate { op: "program/read".to_string(), args: vec![Value::Null], key: None, site: None, asker: Default::default() })
     }
 
     #[test]
@@ -281,11 +288,11 @@ pub(crate) mod tests {
     #[test]
     fn a_program_prove_ask_reaches_the_handler_and_a_host_without_one_names_it() {
         let prove = || IoRequest::Substrate { op: "program/prove".to_string(), args: vec![Value::Null, Value::Null], key: None, site: None, asker: Default::default() };
-        match host().with_substrate(Some(Arc::new(Echo))).answer(&prove()) {
+        match host().with_substrate(Some(Arc::new(Echo))).answer(&crate::kernel::Answering::outside(), &prove()) {
             IoAnswer::Substrate(Ok(Value::String(answer))) => assert_eq!(answer, "program/prove/2"),
             other => panic!("expected the handler's answer, got {other:?}"),
         }
-        match host().answer(&prove()) {
+        match host().answer(&crate::kernel::Answering::outside(), &prove()) {
             IoAnswer::Substrate(Err(failure)) => assert_eq!(failure.message, "no substrate host configured for program/prove"),
             other => panic!("control: expected the refusal, got {other:?}"),
         }
@@ -348,7 +355,7 @@ pub(crate) mod tests {
     #[test]
     fn a_keyed_routed_substrate_ask_is_answered_later_through_the_sink() {
         let (host, settled) = sinking_host(true);
-        assert!(matches!(host.answer(&keyed("program/read", Some("k1"))), IoAnswer::ServiceDeferred));
+        assert!(matches!(host.answer(&crate::kernel::Answering::outside(), &keyed("program/read", Some("k1"))), IoAnswer::ServiceDeferred));
         let (key, outcome) = settled.recv_timeout(std::time::Duration::from_secs(2)).expect("the deferred op settles");
         assert_eq!(key, "k1");
         assert_eq!(outcome, Ok(Value::string("program/read/1")));
@@ -357,7 +364,7 @@ pub(crate) mod tests {
     #[test]
     fn control_an_unkeyed_substrate_ask_is_answered_in_place() {
         let (host, settled) = sinking_host(true);
-        assert!(matches!(host.answer(&keyed("program/read", None)), IoAnswer::Substrate(Ok(_))));
+        assert!(matches!(host.answer(&crate::kernel::Answering::outside(), &keyed("program/read", None)), IoAnswer::Substrate(Ok(_))));
         assert!(settled.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "nothing settles later");
     }
 
@@ -387,10 +394,10 @@ pub(crate) mod tests {
     #[test]
     fn an_unkeyed_substrate_ask_is_answered_while_a_keyed_dependencies_read_is_in_flight() {
         let (host, entered, release, settled) = gated_host();
-        assert!(matches!(host.answer(&keyed("behavior/dependencies", Some("deps"))), IoAnswer::ServiceDeferred));
+        assert!(matches!(host.answer(&crate::kernel::Answering::outside(), &keyed("behavior/dependencies", Some("deps"))), IoAnswer::ServiceDeferred));
         entered.recv_timeout(std::time::Duration::from_secs(2)).expect("the keyed read is in flight");
         for op in ["behavior/source", "behavior/resolve", "behavior/describe", "program/validate"] {
-            match host.answer(&keyed(op, None)) {
+            match host.answer(&crate::kernel::Answering::outside(), &keyed(op, None)) {
                 IoAnswer::Substrate(Ok(Value::String(answer))) => assert_eq!(answer, op),
                 other => panic!("{op} was not answered while the keyed read was in flight: {other:?}"),
             }
@@ -405,9 +412,9 @@ pub(crate) mod tests {
     #[test]
     fn control_two_keyed_substrate_asks_in_flight_both_settle() {
         let (host, entered, release, settled) = gated_host();
-        assert!(matches!(host.answer(&keyed("behavior/dependencies", Some("deps"))), IoAnswer::ServiceDeferred));
+        assert!(matches!(host.answer(&crate::kernel::Answering::outside(), &keyed("behavior/dependencies", Some("deps"))), IoAnswer::ServiceDeferred));
         entered.recv_timeout(std::time::Duration::from_secs(2)).expect("the keyed read is in flight");
-        assert!(matches!(host.answer(&keyed("behavior/source", Some("src"))), IoAnswer::ServiceDeferred));
+        assert!(matches!(host.answer(&crate::kernel::Answering::outside(), &keyed("behavior/source", Some("src"))), IoAnswer::ServiceDeferred));
         let (key, _) = settled.recv_timeout(std::time::Duration::from_secs(2)).expect("the second settles");
         assert_eq!(key, "src");
         release.send(()).unwrap();
@@ -418,7 +425,7 @@ pub(crate) mod tests {
     #[test]
     fn edge_a_keyed_ask_with_no_sink_is_answered_in_place() {
         let (host, _settled) = sinking_host(false);
-        assert!(matches!(host.answer(&keyed("program/read", Some("k1"))), IoAnswer::Substrate(Ok(_))));
+        assert!(matches!(host.answer(&crate::kernel::Answering::outside(), &keyed("program/read", Some("k1"))), IoAnswer::Substrate(Ok(_))));
     }
 
     #[test]
@@ -428,7 +435,7 @@ pub(crate) mod tests {
         if let IoRequest::Substrate { args, .. } = &mut ask {
             *args = vec![object(&[("inbound", Value::string("hook")), ("body", Value::string(String::new())), ("headers", object(&[]))])];
         }
-        assert!(matches!(host.answer(&ask), IoAnswer::ServiceDeferred));
+        assert!(matches!(host.answer(&crate::kernel::Answering::outside(), &ask), IoAnswer::ServiceDeferred));
         let (_, outcome) = settled.recv_timeout(std::time::Duration::from_secs(2)).expect("the deferred op settles");
         let answer = Value::string("program/dispatch/1");
         assert_eq!(outcome, Ok(answer), "the result once, with no text copy");
@@ -492,7 +499,7 @@ pub(crate) mod tests {
     #[test]
     fn a_keyed_routed_service_ask_is_answered_later_through_the_sink_and_does_not_hold_the_asker() {
         let (host, entered, release, settled, _) = service_host(true, false);
-        assert!(matches!(host.answer(&service_ask(Some("k1"))), IoAnswer::ServiceDeferred), "the asking dispatch is released before the service answers");
+        assert!(matches!(host.answer(&crate::kernel::Answering::outside(), &service_ask(Some("k1"))), IoAnswer::ServiceDeferred), "the asking dispatch is released before the service answers");
         let caller = entered.recv_timeout(std::time::Duration::from_secs(2)).expect("the service call is in flight");
         assert_eq!(caller, Some(ServiceCaller { principal: "u1".to_string(), role: None }), "the call runs as the asking user");
         assert!(settled.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "nothing settles before the service answers");
@@ -505,7 +512,7 @@ pub(crate) mod tests {
     #[test]
     fn a_keyed_routed_service_failure_settles_as_an_error_payload() {
         let (host, _entered, release, settled, _) = service_host(true, true);
-        assert!(matches!(host.answer(&service_ask(Some("k1"))), IoAnswer::ServiceDeferred));
+        assert!(matches!(host.answer(&crate::kernel::Answering::outside(), &service_ask(Some("k1"))), IoAnswer::ServiceDeferred));
         release.send(()).unwrap();
         let (_, outcome) = settled.recv_timeout(std::time::Duration::from_secs(2)).expect("the failure settles");
         assert_eq!(outcome, Err(object(&[("error", Value::string("mail.send refused"))])));
@@ -515,19 +522,19 @@ pub(crate) mod tests {
     fn control_an_unkeyed_service_ask_and_a_keyed_one_with_no_sink_are_answered_in_place() {
         let (host, _entered, release, settled, _) = service_host(true, false);
         release.send(()).unwrap();
-        assert!(matches!(host.answer(&service_ask(None)), IoAnswer::Service(Ok(_))));
+        assert!(matches!(host.answer(&crate::kernel::Answering::outside(), &service_ask(None)), IoAnswer::Service(Ok(_))));
         assert!(settled.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "nothing settles later");
         let (host, _entered, release, _settled, _) = service_host(false, false);
         release.send(()).unwrap();
-        assert!(matches!(host.answer(&service_ask(Some("k1"))), IoAnswer::Service(Ok(_))));
+        assert!(matches!(host.answer(&crate::kernel::Answering::outside(), &service_ask(Some("k1"))), IoAnswer::Service(Ok(_))));
     }
 
     #[test]
     fn cancel_call_of_a_service_ask_in_flight_reaches_the_handler_and_drops_its_outcome() {
         let (host, entered, release, settled, cancelled) = service_host(true, false);
-        assert!(matches!(host.answer(&service_ask(Some("k1"))), IoAnswer::ServiceDeferred));
+        assert!(matches!(host.answer(&crate::kernel::Answering::outside(), &service_ask(Some("k1"))), IoAnswer::ServiceDeferred));
         entered.recv_timeout(std::time::Duration::from_secs(2)).expect("the service call is in flight");
-        assert!(matches!(host.answer(&IoRequest::CancelCall { key: "k1".to_string() }), IoAnswer::Cancelled(Ok(()))));
+        assert!(matches!(host.answer(&crate::kernel::Answering::outside(), &IoRequest::CancelCall { key: "k1".to_string() }), IoAnswer::Cancelled(Ok(()))));
         assert_eq!(cancelled.recv_timeout(std::time::Duration::from_secs(2)).expect("the handler hears the cancel"), "k1");
         release.send(()).unwrap();
         assert!(settled.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "a cancelled call's outcome is never delivered");
@@ -590,7 +597,7 @@ pub(crate) mod tests {
     fn a_keyed_guest_dispatch_runs_the_session_on_its_own_lane_and_settles_its_answer_later() {
         let (host, settled) = sinking_host(true);
         let session = guest_session(guest_program());
-        assert!(matches!(host.answer(&guest_ask(session.clone(), "Work", Some("g1"))), IoAnswer::ServiceDeferred));
+        assert!(matches!(host.answer(&crate::kernel::Answering::outside(), &guest_ask(session.clone(), "Work", Some("g1"))), IoAnswer::ServiceDeferred));
         let (key, outcome) = settled.recv_timeout(std::time::Duration::from_secs(10)).expect("the guest settles");
         assert_eq!(key, "g1");
         let outcome = outcome.expect("the guest dispatch succeeded");
@@ -603,7 +610,7 @@ pub(crate) mod tests {
     #[test]
     fn an_unkeyed_guest_dispatch_answers_in_place() {
         let (host, _settled) = sinking_host(true);
-        match host.answer(&guest_ask(guest_session(guest_program()), "Work", None)) {
+        match host.answer(&crate::kernel::Answering::outside(), &guest_ask(guest_session(guest_program()), "Work", None)) {
             IoAnswer::Substrate(Ok(answer)) => assert_eq!(moved_to(&answer), Some(Value::string("done"))),
             other => panic!("expected the answer in place, got {other:?}"),
         }
@@ -612,13 +619,13 @@ pub(crate) mod tests {
     #[test]
     fn a_detached_session_is_refused_and_a_trait_the_guest_lacks_moves_nothing() {
         let (host, _settled) = sinking_host(true);
-        match host.answer(&guest_ask(GuestKernel(None), "Work", None)) {
+        match host.answer(&crate::kernel::Answering::outside(), &guest_ask(GuestKernel(None), "Work", None)) {
             IoAnswer::Substrate(Err(failure)) => {
                 assert_eq!(crate::agent_ports::guest_failure_kind(&failure.errors), Some(Value::string("unsupported")), "{failure:?}");
             }
             other => panic!("expected the refusal, got {other:?}"),
         }
-        match host.answer(&guest_ask(guest_session(guest_program()), "Missing", None)) {
+        match host.answer(&crate::kernel::Answering::outside(), &guest_ask(guest_session(guest_program()), "Missing", None)) {
             IoAnswer::Substrate(Ok(answer)) => assert_eq!(moved_to(&answer), None, "as an in-kernel guest dispatch answers it"),
             other => panic!("expected an empty answer, got {other:?}"),
         }
@@ -646,7 +653,7 @@ pub(crate) mod tests {
         fn mount(&self, _route: Option<&str>, _crumb: Option<&str>, _seeds: &[crate::effects::response::MountSeed], _payload: Value) -> Result<crate::resumable::DispatchOutcomes, String> {
             Ok(Vec::new())
         }
-        fn dispatch(&self, _trait_name: &str, _row: Option<&str>, _event: &str, _payload: Value, _viewer: Option<&crate::kernel::HostViewer>) -> Result<crate::resumable::DispatchOutcomes, String> {
+        fn dispatch(&self, _trait_name: &str, _row: Option<&str>, _event: &str, _payload: Value, _viewer: Option<&crate::kernel::HostViewer>, _cost: bool) -> Result<crate::resumable::DispatchOutcomes, String> {
             Ok(Vec::new())
         }
         fn request(&self, _payload: &Value, _options: &orbital_core_base::value::ValueMap) -> Result<Value, SubstrateFailure> {
@@ -682,7 +689,7 @@ pub(crate) mod tests {
     #[test]
     fn g_cross_729_a_keyed_leg_to_an_ended_session_settles_with_its_session_ended_code() {
         let (host, settled) = sinking_host(true);
-        assert!(matches!(host.answer(&leg_ask(ended_split_guest(), Some("g1"))), IoAnswer::ServiceDeferred));
+        assert!(matches!(host.answer(&crate::kernel::Answering::outside(), &leg_ask(ended_split_guest(), Some("g1"))), IoAnswer::ServiceDeferred));
         let (_, outcome) = settled.recv_timeout(std::time::Duration::from_secs(10)).expect("the guest settles");
         let failure = outcome.expect_err("an ended session refuses the leg");
         let Some(Value::Array(errors)) = failure.get("errors") else { panic!("the settled failure carries no errors: {failure:?}") };
@@ -693,7 +700,7 @@ pub(crate) mod tests {
     #[test]
     fn control_an_unkeyed_leg_to_an_ended_session_keeps_its_code_too() {
         let (host, _settled) = sinking_host(true);
-        match host.answer(&leg_ask(ended_split_guest(), None)) {
+        match host.answer(&crate::kernel::Answering::outside(), &leg_ask(ended_split_guest(), None)) {
             IoAnswer::Substrate(Err(failure)) => assert_eq!(first_code(&failure.errors), Some(Value::string("SESSION_ENDED")), "{failure:?}"),
             other => panic!("expected the refusal, got {other:?}"),
         }
@@ -702,7 +709,7 @@ pub(crate) mod tests {
     #[test]
     fn edge_a_host_with_no_sink_starts_no_keyed_guest_and_names_why() {
         let (host, _settled) = sinking_host(false);
-        match host.answer(&guest_ask(guest_session(guest_program()), "Work", Some("g1"))) {
+        match host.answer(&crate::kernel::Answering::outside(), &guest_ask(guest_session(guest_program()), "Work", Some("g1"))) {
             IoAnswer::Substrate(Err(failure)) => {
                 assert_eq!(crate::agent_ports::guest_failure_kind(&failure.errors), Some(Value::string("unsupported")));
             }

@@ -287,6 +287,9 @@ impl RunContext {
         let held = self.run_scratch();
         *own.dispatch_now.write() = *held.dispatch_now.read();
         *own.dispatch_locale.write() = held.dispatch_locale.read().clone();
+        if held.cost.is_open() {
+            own.cost.open();
+        }
         self.scratch = std::sync::OnceLock::from(Arc::new(own));
     }
 

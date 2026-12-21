@@ -159,7 +159,7 @@ fn lab_pixels_allocation_pin() {
 struct Absent;
 
 impl orbital_core_eval::evaluator::islands::IslandRunner for Absent {
-    fn run(&self, _key: &str, _input: &[u8], _steps_left: u64) -> Option<(Vec<u8>, u64)> {
+    fn run(&self, _key: &str, _input: &[u8], _steps_left: u64, _meter: Option<&std::sync::Arc<orbital_core_eval::evaluator::steps::StepMeter>>) -> Option<(Vec<u8>, u64)> {
         None
     }
 }

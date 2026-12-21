@@ -444,7 +444,7 @@ fn completion_sink(
     let seen: Seen = Arc::default();
     let sink = orbital_core_runtime::os_host::completion::KernelCompletionSink::new(
         kernel.clone(),
-        Arc::new(move |request: &orbital_core_runtime::resumable::IoRequest| {
+        Arc::new(move |_: &_, request: &orbital_core_runtime::resumable::IoRequest| {
             orbital_core_runtime::resumable::BlockingHost { source: store.as_ref(), service: Some(gate_host.clone()), substrate: None }
                 .answer(request)
         }),
@@ -565,7 +565,7 @@ fn a_dispatch_another_thread_sends_a_process_parked_on_an_unkeyed_ask_waits_behi
 // `program/dispatch`) is a dispatch of its own: the parked one holds nothing it needs.
 #[test]
 fn a_dispatch_started_while_answering_a_parked_dispatchs_ask_in_place_runs_as_a_dispatch_of_its_own() {
-    use orbital_core_runtime::resumable::{drive_blocking, BlockingHost, IoAnswer, IoRequest};
+    use orbital_core_runtime::resumable::{drive_asked, BlockingHost, IoAnswer, IoRequest};
     let (kernel, store) = held_kernel();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn({
@@ -573,9 +573,9 @@ fn a_dispatch_started_while_answering_a_parked_dispatchs_ask_in_place_runs_as_a_
         move || {
             let nested = std::cell::RefCell::new(None);
             let progress = kernel.program_turn().start_dispatch("Counter", None, "ASK", Value::Null, None, None).unwrap();
-            let outcomes = drive_blocking(&kernel, progress, &|request| match request {
+            let outcomes = drive_asked(&kernel, progress, &|ask, request| match request {
                 IoRequest::CallService { .. } => {
-                    *nested.borrow_mut() = Some(kernel.program_turn().dispatch("Counter", None, "READ", Value::Null).map(|o| added(&o)));
+                    *nested.borrow_mut() = Some(kernel.program_turn().answering(ask).dispatch("Counter", None, "READ", Value::Null).map(|o| added(&o)));
                     IoAnswer::Service(Ok(Value::Null))
                 }
                 other => BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(other),
@@ -595,7 +595,8 @@ fn control_a_call_on_the_thread_that_parked_a_dispatch_runs_as_its_own_dispatch(
     use orbital_core_runtime::resumable::IoAnswer;
     let (kernel, store) = held_kernel();
     let first = parked(&kernel, "ASK");
-    let second = kernel.program_turn().dispatch("Counter", None, "BUMP", Value::Null).map(|o| added(&o));
+    let held = first.0.host_answering().expect("the parked dispatch holds its process as a raw run");
+    let second = kernel.program_turn().answering(&held).dispatch("Counter", None, "BUMP", Value::Null).map(|o| added(&o));
     assert_eq!(second.expect("the call on the parking thread was refused"), vec![serde_json::json!(1)]);
     assert_eq!(finish(&kernel, &store, first, IoAnswer::Service(Ok(Value::Null))), vec![serde_json::json!(2)]);
 }
@@ -656,11 +657,11 @@ struct Nested {
 }
 
 impl Nested {
-    fn dispatch(kernel: &RuntimeKernel, args: &[Value]) -> Result<Value, orbital_core_runtime::effects::SubstrateFailure> {
+    fn dispatch(kernel: &RuntimeKernel, args: &[Value], asker: &orbital_core_runtime::resumable::Asker) -> Result<Value, orbital_core_runtime::effects::SubstrateFailure> {
         let address = args[0].as_str().expect("a qualified address").to_string();
         let event = address.rsplit('.').next().expect("an event").to_string();
         kernel
-            .program_turn().dispatch("Target", None, &event, args[1].clone())
+            .asked_turn(asker).dispatch("Target", None, &event, args[1].clone())
             .map(|outcomes| {
                 let response = orbital_core_runtime::effects::response::EventResponse::from_process_results(&outcomes, "Target", &event);
                 from_json_value(&serde_json::to_value(&response).expect("a response serializes")).expect("a response is a value")
@@ -671,8 +672,12 @@ impl Nested {
 
 impl orbital_core_runtime::effects::SubstrateHandler for Nested {
     fn run(&self, op: &str, args: &[Value]) -> Result<Value, orbital_core_runtime::effects::SubstrateFailure> {
+        self.run_as(&orbital_core_runtime::resumable::Asker::default(), op, args)
+    }
+
+    fn run_as(&self, asker: &orbital_core_runtime::resumable::Asker, op: &str, args: &[Value]) -> Result<Value, orbital_core_runtime::effects::SubstrateFailure> {
         assert_eq!(op, "program/dispatch");
-        Self::dispatch(&self.kernel, args)
+        Self::dispatch(&self.kernel, args, asker)
     }
 }
 
@@ -738,9 +743,9 @@ fn asking_kernel(keyed: bool) -> Asking {
         .with_substrate(Some(nested.clone() as Arc<dyn orbital_core_runtime::effects::SubstrateHandler>))
         .with_substrate_later(Some({
             let kernel = kernel.clone();
-            Arc::new(move |_: &str, args: &[Value], _: &orbital_core_runtime::resumable::Asker| {
-                let (kernel, args) = (kernel.clone(), args.to_vec());
-                Box::new(move || Nested::dispatch(&kernel, &args)) as orbital_core_runtime::native_host::SubstrateWork
+            Arc::new(move |_: &str, args: &[Value], asker: &orbital_core_runtime::resumable::Asker| {
+                let (kernel, args, asker) = (kernel.clone(), args.to_vec(), asker.clone());
+                Box::new(move || Nested::dispatch(&kernel, &args, &asker)) as orbital_core_runtime::native_host::SubstrateWork
             }) as Arc<orbital_core_runtime::native_host::SubstrateLater>
         })),
     );
@@ -748,7 +753,7 @@ fn asking_kernel(keyed: bool) -> Asking {
     let done: Done = std::sync::Mutex::new(tx);
     let sink = Arc::new(KernelCompletionSink::new(
         kernel.clone(),
-        Arc::new(move |request: &orbital_core_runtime::resumable::IoRequest| native.answer(request)),
+        Arc::new(move |ask: &_, request: &orbital_core_runtime::resumable::IoRequest| native.answer(ask, request)),
         Arc::new(move |_: &orbital_core_runtime::resumable::CallSite, event: &str, _: &orbital_core_base::value::Value, _: Option<&str>, result: Result<orbital_core_runtime::resumable::DispatchOutcomes, orbital_core_runtime::resumable::DispatchError>| {
             let ran = result.unwrap().iter().filter(|(_, r)| r.executed).map(|(t, _)| t.clone()).collect();
             done.lock().unwrap().send((event.to_string(), ran)).unwrap();
@@ -872,7 +877,7 @@ fn asking_service_kernel() -> (Asking, std::sync::mpsc::Receiver<()>, std::sync:
     let done: Done = std::sync::Mutex::new(tx);
     let sink = Arc::new(KernelCompletionSink::new(
         kernel.clone(),
-        Arc::new(move |request: &orbital_core_runtime::resumable::IoRequest| native.answer(request)),
+        Arc::new(move |ask: &_, request: &orbital_core_runtime::resumable::IoRequest| native.answer(ask, request)),
         Arc::new(move |_: &orbital_core_runtime::resumable::CallSite, event: &str, _: &orbital_core_base::value::Value, _: Option<&str>, result: Result<orbital_core_runtime::resumable::DispatchOutcomes, orbital_core_runtime::resumable::DispatchError>| {
             let ran = result.unwrap().iter().filter(|(_, r)| r.executed).map(|(t, _)| t.clone()).collect();
             done.lock().unwrap().send((event.to_string(), ran)).unwrap();
@@ -1001,7 +1006,7 @@ fn live_kernel_over(
     let done = std::sync::Mutex::new(tx);
     let sink = Arc::new(KernelCompletionSink::new(
         kernel.clone(),
-        Arc::new(move |request: &orbital_core_runtime::resumable::IoRequest| native.answer(request)),
+        Arc::new(move |ask: &_, request: &orbital_core_runtime::resumable::IoRequest| native.answer(ask, request)),
         Arc::new(move |_: &orbital_core_runtime::resumable::CallSite, event: &str, _: &orbital_core_base::value::Value, _: Option<&str>, result: Result<orbital_core_runtime::resumable::DispatchOutcomes, orbital_core_runtime::resumable::DispatchError>| {
             let payload = result.unwrap().first().map(|(_, r)| serde_json::to_value(&*r.payload).unwrap()).unwrap_or_default();
             std::thread::sleep(reading);
@@ -1205,7 +1210,7 @@ fn reading_kernel() -> Reading {
     let done = std::sync::Mutex::new(tx);
     let sink = Arc::new(KernelCompletionSink::new(
         kernel.clone(),
-        Arc::new(move |request: &orbital_core_runtime::resumable::IoRequest| native.answer(request)),
+        Arc::new(move |ask: &_, request: &orbital_core_runtime::resumable::IoRequest| native.answer(ask, request)),
         Arc::new(move |_: &orbital_core_runtime::resumable::CallSite, event: &str, _: &orbital_core_base::value::Value, _: Option<&str>, result: Result<orbital_core_runtime::resumable::DispatchOutcomes, orbital_core_runtime::resumable::DispatchError>| {
             result.unwrap();
             done.lock().unwrap().send(event.to_string()).unwrap();

@@ -135,7 +135,7 @@ impl StrictOperator for GridNeighborsOp {
 
 pub struct GridCellsInRadiusOp;
 impl StrictOperator for GridCellsInRadiusOp {
-    fn apply(&self, args: &[&Value], _ctx: &BindingContext) -> EvalResult {
+    fn apply(&self, args: &[&Value], ctx: &BindingContext) -> EvalResult {
         const OP: &str = "grid/cells-in-radius";
         require_arity!(args, OP, >= 2);
         let [cx, cy] = read_fields(OP, "cell", args[0], POINT)?;
@@ -144,7 +144,7 @@ impl StrictOperator for GridCellsInRadiusOp {
         let ri = rf as i64;
         let r2 = r * r;
         let side = u64::try_from(ri.max(0)).unwrap_or(0).saturating_mul(2).saturating_add(1);
-        crate::evaluator::steps::charge(side.saturating_mul(side))?;
+        ctx.charge(side.saturating_mul(side))?;
         let mut out = Vec::new();
         let mut dy = -ri;
         while dy <= ri {
@@ -165,7 +165,7 @@ impl StrictOperator for GridCellsInRadiusOp {
 
 pub struct GridLineOp;
 impl StrictOperator for GridLineOp {
-    fn apply(&self, args: &[&Value], _ctx: &BindingContext) -> EvalResult {
+    fn apply(&self, args: &[&Value], ctx: &BindingContext) -> EvalResult {
         const OP: &str = "grid/line";
         require_arity!(args, OP, >= 2);
         let [a_x, a_y] = read_fields(OP, "a", args[0], POINT)?;
@@ -181,7 +181,7 @@ impl StrictOperator for GridLineOp {
         let mut err = dx + dy;
         let mut out = Vec::new();
         loop {
-            crate::evaluator::steps::step()?;
+            ctx.step()?;
             out.push(cell(x0 as f64, y0 as f64));
             if x0 == x1 && y0 == y1 {
                 break;

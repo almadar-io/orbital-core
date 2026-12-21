@@ -23,35 +23,13 @@ impl DispatchPeak {
 
     /// The bytes the run peaked above its start; `None` once read.
     pub(crate) fn close(&self) -> Option<u64> {
-        (!self.closed.swap(true, std::sync::atomic::Ordering::Relaxed)).then(|| self.window.close())
+        (!self.closed.swap(true, std::sync::atomic::Ordering::Relaxed)).then(|| self.window.close()).flatten()
     }
 }
 
 impl Drop for DispatchPeak {
     fn drop(&mut self) {
         self.open.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-thread_local! {
-    static CONTAINING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The dispatch whose unit a panic unwound through on this thread, for its containment to report.
-    static CRASHED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-}
-
-/// This thread runs a contained dispatch until the guard drops: a dispatch it starts meanwhile is nested in that one.
-struct Containing(bool);
-
-impl Containing {
-    fn enter() -> Self {
-        Containing(CONTAINING.with(|held| held.replace(true)))
-    }
-}
-
-impl Drop for Containing {
-    fn drop(&mut self) {
-        let outer = self.0;
-        CONTAINING.with(|held| held.set(outer));
     }
 }
 
@@ -67,20 +45,30 @@ impl Drop for RestoreOnCrash<'_, '_> {
     }
 }
 
-/// A host's answer to `dispatch` unwound with a panic: the dispatch it was answering is the one a containment reports.
-pub(crate) fn note_answer_unwound(dispatch: u64) {
-    if unwinding() {
-        CRASHED.with(|crashed| crashed.set(Some(dispatch)));
-    }
-}
-
 #[allow(clippy::let_and_return)]
-fn unwinding() -> bool {
+pub(crate) fn unwinding() -> bool {
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     let unwinding = std::thread::panicking();
     #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
     let unwinding = false;
     unwinding
+}
+
+impl crate::kernel::Turn<'_> {
+    /// Run a dispatch a host entered on its own thread, a panic in it contained (owner 2026-12-01, "contain per
+    /// dispatch"): it answers `crashed` and the kernel serves the next one. A dispatch nested in one this turn runs, or
+    /// run by a scheduler thread as a mailbox message, is contained by what encloses it.
+    pub(crate) fn contain_dispatch<T, E: From<crate::kernel::call::Down>>(&self, run: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+        if self.contained() || self.mailbox().is_some() || crate::kernel::scheduler::on_scheduler_thread() {
+            return run();
+        }
+        let _outermost = self.contain();
+        self.take_crash();
+        match crate::kernel::owners::contained(run) {
+            Ok(ran) => ran,
+            Err(cause) => Err(self.dispatch_crashed(&cause, self.take_crash()).into()),
+        }
+    }
 }
 
 impl RuntimeKernel {
@@ -89,29 +77,14 @@ impl RuntimeKernel {
         self.dispatch_peaks.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Run a dispatch a host entered on its own thread, a panic in it contained (owner 2026-12-01, "contain per
-    /// dispatch"): it answers `crashed` and the kernel serves the next one. A dispatch nested in one this thread runs, or
-    /// run by a scheduler thread as a mailbox message, is contained by what encloses it.
-    pub(crate) fn contain_dispatch<T, E: From<crate::kernel::call::Down>>(&self, run: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
-        if CONTAINING.with(std::cell::Cell::get) || crate::kernel::scheduler::on_scheduler_thread() {
-            return run();
-        }
-        let _outermost = Containing::enter();
-        CRASHED.with(|crashed| crashed.set(None));
-        match crate::kernel::owners::contained(run) {
-            Ok(ran) => ran,
-            Err(cause) => Err(self.dispatch_crashed(&cause).into()),
-        }
-    }
-
     /// Count a dispatch that panicked on this kernel and report it to the dispatch observer: the one crash record, made by
     /// whichever containment caught it.
-    pub(in crate::kernel) fn dispatch_crashed(&self, cause: &str) -> crate::kernel::call::Down {
+    pub(in crate::kernel) fn dispatch_crashed(&self, cause: &str, crashed: Option<u64>) -> crate::kernel::call::Down {
         self.dispatches_crashed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, cause = %cause, "crashed: a dispatch panicked; it is dropped and the kernel serves the next one");
         let error = crate::kernel::call::Down::Crashed(format!("the dispatch panicked and was dropped: {cause}"));
         let observer = self.settings.dispatch_observer.read().clone();
-        if let (Some(dispatch_id), Some(observer)) = (CRASHED.with(std::cell::Cell::take), observer) {
+        if let (Some(dispatch_id), Some(observer)) = (crashed, observer) {
             let record = crate::dispatch_trace::DispatchTraceRecord { dispatch_id, seeds: Vec::new(), outcomes: Vec::new(), steps: None, error: Some(error.to_string()) };
             if let Err(again) = crate::kernel::owners::contained(|| if (observer.enabled)() { (observer.completed)(record) }) {
                 tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, cause = %again, "crashed: the dispatch observer panicked on a crashed dispatch's record");
@@ -232,6 +205,16 @@ impl RuntimeKernel {
         self.turn_of(&continuation.run.context).resume(continuation, replies)
     }
 
+    /// [`Self::resume`] as the work of `by`'s mailbox message and host answer.
+    pub(crate) fn resume_as(
+        &self,
+        by: &crate::kernel::Turn<'_>,
+        continuation: DispatchContinuation,
+        replies: Vec<IoReply>,
+    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        by.carrying(self.turn_of(&continuation.run.context)).resume(continuation, replies)
+    }
+
     /// The run of `parked` that made the store ask it waits on: itself, or the first child that did.
     fn asking_run(parked: &DispatchContinuation) -> &DispatchContinuation {
         let mut asking = parked;
@@ -346,15 +329,15 @@ impl RuntimeKernel {
         }
     }
 
-    /// A cost scope for a dispatch an enabled observer wants measured (EXEC-COST-1, EXEC-DIST-14).
-    pub(super) fn observed_cost_scope(&self) -> Option<crate::kernel::CostScope> {
-        let observer = self.settings.dispatch_observer.read().clone()?;
-        ((observer.enabled)() && (observer.cost)()).then(crate::kernel::CostScope::enter)
-    }
-
 }
 
 impl crate::kernel::Turn<'_> {
+    /// A cost scope for a dispatch an enabled observer wants measured (EXEC-COST-1, EXEC-DIST-14).
+    pub(super) fn observed_cost_scope(&self) -> Option<crate::kernel::CostScope> {
+        let observer = self.settings.dispatch_observer.read().clone()?;
+        ((observer.enabled)() && (observer.cost)()).then(|| self.cost_scope())
+    }
+
     pub(crate) fn restore_on_crash(&self) -> RestoreOnCrash<'_, '_> {
         RestoreOnCrash((!self.nested_here()).then_some(self))
     }
@@ -372,7 +355,7 @@ impl crate::kernel::Turn<'_> {
         self.scratch().isolated_directives.write().clear();
         if let Some(dispatch) = self.held_dispatch() {
             self.end_dispatch_mem(dispatch);
-            CRASHED.with(|crashed| crashed.set(Some(dispatch)));
+            self.note_crash(dispatch);
         }
         *self.scratch().held_origin.write() = None;
         self.settle_identity(false);
@@ -877,20 +860,20 @@ impl crate::kernel::Turn<'_> {
                 // A viewer's dispatch run as its session's message that sent a unit to another owner ends its turn and
                 // gives the thread back; the session keeps its turn, as for a store call (P5-4). A reply already landed,
                 // or a drive that cannot park, goes on and applies it.
-                Progress::Await { continuation: parked, requests } if requests.is_empty() && parked.parked_on_owner_call().is_some() => {
+                Progress::Await { continuation: mut parked, requests } if requests.is_empty() && parked.parked_on_owner_call().is_some() => {
                     let waits = parked.parked_on_owner_call().is_some_and(|slot| !slot.ready());
                     if waits && outermost && self.parks_here() {
                         let session = self.hold_parked_turn(parked.run.context.session(), RuntimeKernel::called_instance(&parked.run), None);
                         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
                         self.schedule_point("reply-wait");
-                        crate::kernel::owners::stash_parked_session_turn(session);
+                        parked.held = session.map(Box::new);
                         return Ok(Progress::Await { continuation: parked, requests: Vec::new() });
                     }
                     continuation = parked;
                 }
                 // A run whose children (EXEC-CONC-1a) are all parked, each on its store call or its call to another owner,
                 // parks on all of them with one wake, or its outermost drive waits in place for the first reply (P-058 L7).
-                Progress::Await { continuation: parked, requests }
+                Progress::Await { continuation: mut parked, requests }
                     if requests.is_empty() && outermost && RuntimeKernel::parked_on_children(&parked) =>
                 {
                     let waits = RuntimeKernel::child_waits(&parked);
@@ -904,7 +887,7 @@ impl crate::kernel::Turn<'_> {
                         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
                         self.schedule_point("reply-wait");
                         if parks {
-                            crate::kernel::owners::stash_parked_session_turn(session);
+                            parked.held = session.map(Box::new);
                             return Ok(Progress::Await { continuation: parked, requests: Vec::new() });
                         }
                         if let Err(error) = self.wait_for_a_child(&waits) {
@@ -916,7 +899,7 @@ impl crate::kernel::Turn<'_> {
                     continuation = parked;
                 }
                 Progress::Await {
-                    continuation: parked,
+                    continuation: mut parked,
                     requests,
                 } if requests.is_empty() && parked.parked_on_call().is_some() => {
                     // A reply already in is taken where the outermost drive stands: nothing is lent or given up (P-058 L1).
@@ -926,7 +909,7 @@ impl crate::kernel::Turn<'_> {
                             let parks = !call.ready() && self.parks_here();
                             // The session keeps its turn while it waits (owner 2026-11-30, Q1).
                             let session = if parks {
-                                self.hold_parked_turn(parked.run.context.session(), RuntimeKernel::called_instance(&parked.run).or_else(|| RuntimeKernel::route_instance(&parked.run)), Some(call.key()))
+                                self.hold_parked_turn(parked.run.context.session(), RuntimeKernel::called_instance(&parked.run).or_else(|| RuntimeKernel::route_instance(&parked.run, self.on_completion_turn())), Some(call.key()))
                             } else {
                                 self.hold_session_turn(parked.run.context.session())
                             };
@@ -935,7 +918,7 @@ impl crate::kernel::Turn<'_> {
                             // A viewer's dispatch run as its session's message ends its turn here and gives the thread back
                             // (P5-4): its rest goes to the front of the mailbox once the call's reply lands.
                             if parks {
-                                crate::kernel::owners::stash_parked_session_turn(session);
+                                parked.held = session.map(Box::new);
                                 return Ok(Progress::Await { continuation: parked, requests: Vec::new() });
                             }
                             if let Err(error) = crate::kernel::owners::OwnerPool::wait_in_place(Some(&*self.owners), "a dispatch's wait on a call", || call.ready(), || call.wait()) {
@@ -1552,15 +1535,18 @@ mod dispatch_context_tests {
     type Store = Arc<dyn EntitySource>;
 
     #[test]
-    fn a_peak_window_is_counted_on_its_own_counter_and_read_once_from_any_thread() {
+    fn a_peak_window_is_counted_on_its_own_counter_read_once_and_only_on_the_thread_it_measured() {
         let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let peak = Arc::new(DispatchPeak::open(&open));
         assert_eq!(open.load(std::sync::atomic::Ordering::Relaxed), 1);
         let read = Arc::clone(&peak);
-        let (first, second) = std::thread::spawn(move || (read.close().is_some(), read.close().is_some())).join().unwrap();
-        assert!((first, second) == (true, false), "a window is read once, on whichever thread ends the run");
+        let elsewhere = std::thread::spawn(move || read.close().is_some()).join().unwrap();
+        assert!(!elsewhere, "a run ended on another thread measured that thread's allocator: no peak");
+        assert!(peak.close().is_none(), "the run ended once: its window is spent");
         drop(peak);
         assert_eq!(open.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let here = DispatchPeak::open(&open);
+        assert_eq!((here.close().is_some(), here.close().is_some()), (true, false), "control: read once on its own thread");
     }
 
     #[test]
@@ -2028,7 +2014,7 @@ mod dispatch_peak_tests {
             crate::os_host::OsGrants::default(),
             handles.clone(),
         ));
-        let answer: Arc<crate::os_host::completion::CompletionAnswerer> = Arc::new(move |request: &IoRequest| native.answer(request));
+        let answer: Arc<crate::os_host::completion::CompletionAnswerer> = Arc::new(move |ask: &_, request: &IoRequest| native.answer(ask, request));
         let sink = Arc::new(crate::os_host::completion::KernelCompletionSink::new(
             kernel.clone(),
             Arc::clone(&answer),

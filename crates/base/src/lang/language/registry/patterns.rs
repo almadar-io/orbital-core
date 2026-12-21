@@ -345,7 +345,7 @@ pub fn package_behavior_names(pkg: &crate::behavior_packages::BehaviorPackage) -
     {
         return names.clone();
     }
-    let names = crate::behavior_index::indexed_names(pkg).unwrap_or_default();
+    let names = crate::behavior_index::indexed_names(pkg, &crate::read_set::ReadRecorder::new()).unwrap_or_default();
     cache
         .lock()
         .expect("package behavior name cache poisoned")

@@ -159,7 +159,7 @@ pub fn drive_blocking(
     progress: Progress<DispatchOutcomes>,
     answer: &dyn Fn(&IoRequest) -> IoAnswer,
 ) -> Result<DispatchOutcomes, DispatchError> {
-    drive_with(kernel, progress, |requests| {
+    drive_with(kernel, progress, |_, requests| {
         requests
             .iter()
             .map(|p| IoReply { id: p.id, answer: answer(&p.request) })
@@ -175,7 +175,17 @@ pub fn drive_concurrent(
     progress: Progress<DispatchOutcomes>,
     answer: &(dyn Fn(&IoRequest) -> IoAnswer + Sync),
 ) -> Result<DispatchOutcomes, DispatchError> {
-    drive_with(kernel, progress, |requests| answer_batch(requests, answer))
+    drive_with(kernel, progress, |_, requests| answer_batch(requests, answer))
+}
+
+/// [`drive_blocking`] for a host that answers as the work the kernel hands it: each answer is given the [`crate::kernel::Answering`]
+/// it runs under, so a dispatch the host sends meanwhile names it ([`crate::kernel::Turn::answering`]).
+pub fn drive_asked(
+    kernel: &crate::kernel::RuntimeKernel,
+    progress: Progress<DispatchOutcomes>,
+    answer: &dyn Fn(&crate::kernel::Answering, &IoRequest) -> IoAnswer,
+) -> Result<DispatchOutcomes, DispatchError> {
+    drive_with(kernel, progress, |ask, requests| requests.iter().map(|p| IoReply { id: p.id, answer: answer(ask, &p.request) }).collect())
 }
 
 #[cfg(feature = "std")]
@@ -185,17 +195,13 @@ pub fn answer_batch(
     requests: &[PendingRequest],
     answer: &(dyn Fn(&IoRequest) -> IoAnswer + Sync),
 ) -> Vec<IoReply> {
-    let dispatch_id = crate::dispatch_trace::answer_dispatch_id();
     #[allow(clippy::disallowed_methods)] // host answers to keyed call-service asks overlap (EXEC-QUEUE-8); no kernel step runs here
     std::thread::scope(|scope| {
         let overlapped: Vec<_> = requests
             .iter()
             .map(|p| {
                 matches!(p.request, IoRequest::CallService { key: Some(_), .. })
-                    .then(|| scope.spawn(move || {
-                        let _context = crate::dispatch_trace::AnswerContext::enter(dispatch_id);
-                        answer(&p.request)
-                    }))
+                    .then(|| scope.spawn(move || answer(&p.request)))
             })
             .collect();
         requests
@@ -222,14 +228,19 @@ pub fn answer_batch(
 pub(super) fn drive_with(
     kernel: &crate::kernel::RuntimeKernel,
     mut progress: Progress<DispatchOutcomes>,
-    mut serve: impl FnMut(&[PendingRequest]) -> Vec<IoReply>,
+    mut serve: impl FnMut(&crate::kernel::Answering, &[PendingRequest]) -> Vec<IoReply>,
 ) -> Result<DispatchOutcomes, DispatchError> {
     loop {
         match progress {
             Progress::Done(outcomes) => return Ok(outcomes),
             Progress::Await { continuation, requests } => {
-                let replies = served(kernel, &continuation, &requests, &mut serve);
-                progress = kernel.resume(continuation, replies)?;
+                let by = kernel.program_turn();
+                let replies = served(&by, &continuation, &requests, &mut serve);
+                let by = match continuation.host_hold.as_ref().and_then(|hold| hold.answering_of(continuation.dispatch_id())) {
+                    Some(held) => by.answering(&held),
+                    None => by,
+                };
+                progress = kernel.resume_as(&by, continuation, replies)?;
             }
         }
     }
@@ -238,19 +249,20 @@ pub(super) fn drive_with(
 /// The host's replies to one parked step's `requests`, answered with no turn budget armed: what a host's answer runs
 /// is not the yielded cascade's work.
 fn served(
-    kernel: &crate::kernel::RuntimeKernel,
+    by: &crate::kernel::Turn<'_>,
     continuation: &DispatchContinuation,
     requests: &[PendingRequest],
-    serve: &mut impl FnMut(&[PendingRequest]) -> Vec<IoReply>,
+    serve: &mut impl FnMut(&crate::kernel::Answering, &[PendingRequest]) -> Vec<IoReply>,
 ) -> Vec<IoReply> {
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    kernel.schedule_point("asks-out");
-    let _answering = kernel.answering_host().or_else(|| continuation.host_hold.as_ref().map(|hold| kernel.answering_held(hold)));
+    by.schedule_point("asks-out");
+    let held = continuation.host_hold.as_ref().and_then(|hold| hold.ask());
+    let ask = held.unwrap_or_else(crate::kernel::AskId::mint);
+    let _answering = if held.is_some() { None } else { by.answering_host(ask) };
     let _off = crate::kernel::scheduler::TurnBudget::off();
-    let context = crate::dispatch_trace::AnswerContext::enter(Some(continuation.dispatch_id()));
-    let replies = serve(requests);
-    drop(context);
-    replies
+    let _unwound = by.answer_unwound(continuation.dispatch_id());
+    let answering = crate::kernel::Answering::of(ask, continuation.dispatch_id(), by.own_mailbox().map(|mailbox| mailbox.pool), false);
+    serve(&answering, requests)
 }
 
 /// What one scheduler turn of a cascade came to (P5-1b).
@@ -275,10 +287,11 @@ pub(crate) enum Asking {
 /// boundary ([`crate::kernel::scheduler::TurnBudget`]). A target with no threads answers a step's requests in order.
 pub(crate) fn drive_turn(
     kernel: &crate::kernel::RuntimeKernel,
+    message: &crate::kernel::Turn<'_>,
     progress: Progress<DispatchOutcomes>,
-    answer: &(dyn Fn(&IoRequest) -> IoAnswer + Sync),
+    answer: &(dyn Fn(&crate::kernel::Answering, &IoRequest) -> IoAnswer + Sync),
 ) -> Turn {
-    match turn_loop(kernel, progress, Some(answer)) {
+    match turn_loop(kernel, message, progress, Some(answer)) {
         Asking::Turn(turn) => turn,
         Asking::Asked(..) => Turn::Ended(Err(DispatchError::Kernel(crate::kernel::KernelError::Internal("a turn that answers every ask stopped on the host".to_string())))),
     }
@@ -286,14 +299,15 @@ pub(crate) fn drive_turn(
 
 /// [`drive_turn`] for a turn whose host answers its asks itself: a step's requests are not answered here but handed back
 /// as [`Asking::Asked`], the dispatch parked on them.
-pub(crate) fn drive_turn_asking(kernel: &crate::kernel::RuntimeKernel, progress: Progress<DispatchOutcomes>) -> Asking {
-    turn_loop(kernel, progress, None)
+pub(crate) fn drive_turn_asking(kernel: &crate::kernel::RuntimeKernel, message: &crate::kernel::Turn<'_>, progress: Progress<DispatchOutcomes>) -> Asking {
+    turn_loop(kernel, message, progress, None)
 }
 
 fn turn_loop(
     kernel: &crate::kernel::RuntimeKernel,
+    message: &crate::kernel::Turn<'_>,
     mut progress: Progress<DispatchOutcomes>,
-    answer: Option<&(dyn Fn(&IoRequest) -> IoAnswer + Sync)>,
+    answer: Option<&(dyn Fn(&crate::kernel::Answering, &IoRequest) -> IoAnswer + Sync)>,
 ) -> Asking {
     loop {
         match progress {
@@ -311,15 +325,15 @@ fn turn_loop(
                 let replies = match answer {
                     Some(answer) => {
                         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-                        let mut serve = |requests: &[PendingRequest]| answer_batch(requests, answer);
+                        let mut serve = |ask: &crate::kernel::Answering, requests: &[PendingRequest]| answer_batch(requests, &|request: &IoRequest| answer(ask, request));
                         #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
-                        let mut serve = |requests: &[PendingRequest]| -> Vec<IoReply> { requests.iter().map(|p| IoReply { id: p.id, answer: answer(&p.request) }).collect() };
-                        served(kernel, &continuation, &requests, &mut serve)
+                        let mut serve = |ask: &crate::kernel::Answering, requests: &[PendingRequest]| -> Vec<IoReply> { requests.iter().map(|p| IoReply { id: p.id, answer: answer(ask, &p.request) }).collect() };
+                        served(message, &continuation, &requests, &mut serve)
                     }
                     None if requests.is_empty() => Vec::new(),
                     None => return Asking::Asked(continuation, requests),
                 };
-                progress = match kernel.resume(continuation, replies) {
+                progress = match kernel.resume_as(message, continuation, replies) {
                     Ok(progress) => progress,
                     Err(error) => return Asking::Turn(Turn::Ended(Err(error))),
                 };

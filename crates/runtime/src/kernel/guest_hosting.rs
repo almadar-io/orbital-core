@@ -98,6 +98,7 @@ pub trait GuestHost: Send + Sync {
         event: &str,
         payload: Value,
         viewer: Option<&super::HostViewer>,
+        cost: bool,
     ) -> Result<DispatchOutcomes, String>;
     /// A split guest's server leg: `payload` with the request `options` a viewer kernel posts, answered as this host
     /// answers a served program's events request (the `EventResponse` wire for `wire: true`).

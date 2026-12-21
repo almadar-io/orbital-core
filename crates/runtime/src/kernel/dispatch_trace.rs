@@ -301,31 +301,6 @@ impl TraceFeed {
     }
 }
 
-orbital_core_base::kernel_local! {
-    static ANSWER_DISPATCH: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-}
-
-pub fn answer_dispatch_id() -> Option<u64> {
-    ANSWER_DISPATCH.with(std::cell::Cell::get)
-}
-
-pub(crate) struct AnswerContext(Option<u64>);
-
-impl AnswerContext {
-    pub(crate) fn enter(dispatch_id: Option<u64>) -> Self {
-        Self(ANSWER_DISPATCH.with(|current| current.replace(dispatch_id)))
-    }
-}
-
-impl Drop for AnswerContext {
-    fn drop(&mut self) {
-        let answering = ANSWER_DISPATCH.with(|current| current.replace(self.0));
-        if let Some(dispatch) = answering {
-            crate::kernel::dispatch_run::note_answer_unwound(dispatch);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,49 +338,23 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_trace_answer_context_restores_the_outer_dispatch_after_nested_answers() {
-        assert_eq!(answer_dispatch_id(), None);
-        let outer = AnswerContext::enter(Some(7));
-        {
-            let _inner = AnswerContext::enter(Some(9));
-            assert_eq!(answer_dispatch_id(), Some(9));
-        }
-        assert_eq!(answer_dispatch_id(), Some(7));
-        drop(outer);
-        assert_eq!(answer_dispatch_id(), None);
-    }
-
-    #[test]
-    fn dispatch_trace_answer_context_follows_keyed_workers_and_inline_answers() {
-        let outer = AnswerContext::enter(Some(41));
+    fn an_answer_names_its_dispatch_on_whatever_thread_runs_it() {
+        let ask = crate::kernel::Answering::of(crate::kernel::AskId::mint(), 41, None, false);
         let requests = [
             PendingRequest {
                 id: crate::resumable::RequestId::from_raw(1),
-                request: IoRequest::CallService {
-                    service: "fixture".into(),
-                    method: "read".into(),
-                    args: Value::Null,
-                    key: Some("call".into()),
-                    caller: None,
-                    site: None,
-                },
+                request: IoRequest::CallService { service: "fixture".into(), method: "read".into(), args: Value::Null, key: Some("call".into()), caller: None, site: None },
             },
             PendingRequest {
                 id: crate::resumable::RequestId::from_raw(2),
-                request: IoRequest::ListRows {
-                    entity_type: "Fixture".into(),
-                    collection: "Fixture".into(),
-                    limit: None,
-                },
+                request: IoRequest::ListRows { entity_type: "Fixture".into(), collection: "Fixture".into(), limit: None },
             },
         ];
         let replies = answer_batch(&requests, &|_| {
-            assert_eq!(answer_dispatch_id(), Some(41));
+            assert_eq!(ask.dispatch_id(), Some(41));
             IoAnswer::Service(Ok(Value::Null))
         });
         assert_eq!(replies.len(), 2);
-        assert_eq!(answer_dispatch_id(), Some(41));
-        drop(outer);
-        assert_eq!(answer_dispatch_id(), None);
+        assert_eq!(crate::kernel::Answering::outside().dispatch_id(), None, "an answer no cascade waits on names no dispatch");
     }
 }

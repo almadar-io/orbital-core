@@ -1298,7 +1298,7 @@ mod inbound_wait_over_a_keyed_dispatch {
         let sink_cell: Arc<OnceLock<Arc<KernelCompletionSink>>> = Arc::default();
         let answer: Arc<CompletionAnswerer> = {
             let (kernel, sink_cell, store) = (kernel.clone(), sink_cell.clone(), store.clone());
-            Arc::new(move |request: &IoRequest| match request {
+            Arc::new(move |_: &_, request: &IoRequest| match request {
                 IoRequest::Substrate { key: Some(key), site: Some(site), asker, .. } => {
                     let (kernel, sink_cell, key, site, lineage) = (kernel.clone(), sink_cell.clone(), key.clone(), site.clone(), asker.lineage().cloned());
                     let opened = opened.lock().unwrap().take().expect("one ask");
@@ -1328,7 +1328,7 @@ mod inbound_wait_over_a_keyed_dispatch {
         let wait = kernel.await_inbound(&route);
         let outcomes = {
             let scope = sink.begin_dispatch_in(None, Some(wait.lineage()));
-            let ask = |request: &IoRequest| scope.answer(&*answer, request);
+            let ask = |request: &IoRequest| scope.answer(&|inner| answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
             let started = kernel.program_turn().start_inbound(&route, [], "", None).expect("delivered");
             orbital_core_runtime::resumable::drive_blocking(&kernel, started, &ask).expect("the delivering dispatch ran")
         };

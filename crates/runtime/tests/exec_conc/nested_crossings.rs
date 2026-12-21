@@ -12,7 +12,7 @@ use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::kernel::viewer_dispatch::{DispatchStart, PostTo, ViewerDispatch};
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, KernelCompletionSink};
-use orbital_core_runtime::resumable::{drive_blocking, CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
+use orbital_core_runtime::resumable::{drive_asked, drive_blocking, CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
 use serde_json::json;
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
@@ -59,7 +59,7 @@ fn served() -> (Arc<RuntimeKernel>, Arc<CompletionAnswerer>, Arc<KernelCompletio
         orbital_core_runtime::os_host::OsGrants::default(),
         handles.clone(),
     ));
-    let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| native.answer(request));
+    let answer: Arc<CompletionAnswerer> = Arc::new(move |ask: &_, request: &IoRequest| native.answer(ask, request));
     let sink = Arc::new(KernelCompletionSink::new(
         kernel.clone(),
         Arc::clone(&answer),
@@ -77,9 +77,10 @@ fn steps(outcomes: &DispatchOutcomes) -> Vec<(String, String, String)> {
 /// `Desk`'s `GO` to row `k1`, started beside the parked outer: the outer's end and what the nested `GO` came to.
 fn nested_go(kernel: &RuntimeKernel, other: &dyn Fn(&IoRequest) -> IoAnswer) -> (Result<(), String>, Option<Result<Vec<(String, String, String)>, String>>) {
     let nested = RefCell::new(None);
-    let answer = |request: &IoRequest| match request {
+    let answer = |ask: &orbital_core_runtime::kernel::Answering, request: &IoRequest| match request {
         IoRequest::CallService { key: None, .. } => {
             let go = kernel.program_turn()
+                .answering(ask)
                 .start_dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "k1" })).unwrap(), None, None)
                 .and_then(|progress| drive_blocking(kernel, progress, other));
             *nested.borrow_mut() = Some(go.map(|outcomes| steps(&outcomes)).map_err(|e| e.to_string()));
@@ -87,7 +88,7 @@ fn nested_go(kernel: &RuntimeKernel, other: &dyn Fn(&IoRequest) -> IoAnswer) -> 
         }
         request => other(request),
     };
-    let outer = kernel.program_turn().start_dispatch("Outer", None, "ASK", Value::Null, None, None).and_then(|progress| drive_blocking(kernel, progress, &answer));
+    let outer = kernel.program_turn().start_dispatch("Outer", None, "ASK", Value::Null, None, None).and_then(|progress| drive_asked(kernel, progress, &answer));
     (outer.map(|_| ()).map_err(|e| e.to_string()), nested.into_inner())
 }
 
@@ -108,7 +109,7 @@ fn a_dispatch_started_into_the_program_process_while_its_parked_dispatch_is_answ
     let _ = kernel.start_owners();
     let (outer, nested) = {
         let scope = sink.begin_dispatch();
-        let other = |request: &IoRequest| scope.answer(&*answer, request);
+        let other = |request: &IoRequest| scope.answer(&|inner| answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
         nested_go(&kernel, &other)
     };
     assert_eq!(outer, Ok(()), "the outer dispatch did not end (nested: {nested:?})");
@@ -126,7 +127,7 @@ fn control_an_outermost_program_dispatch_reaching_the_row_is_not_refused() {
     let (kernel, answer, sink, _handles) = served();
     let _ = kernel.start_owners();
     let scope = sink.begin_dispatch();
-    let other = |request: &IoRequest| scope.answer(&*answer, request);
+    let other = |request: &IoRequest| scope.answer(&|inner| answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
     let go = kernel.program_turn()
         .start_dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "k1" })).unwrap(), None, None)
         .and_then(|progress| drive_blocking(&kernel, progress, &other));
@@ -197,13 +198,13 @@ fn asking(calling_thread: bool) -> Asking {
     let asked: Arc<Mutex<Vec<String>>> = Arc::default();
     let answer: Arc<CompletionAnswerer> = {
         let asked = Arc::clone(&asked);
-        Arc::new(move |request: &IoRequest| match request {
+        Arc::new(move |ask: &_, request: &IoRequest| match request {
             IoRequest::CallService { method, args, .. } if method == "ask" => {
                 let who = serde_json::to_value(args).ok().and_then(|args| args["who"].as_str().map(str::to_string)).unwrap_or_default();
                 asked.lock().unwrap().push(who.clone());
                 IoAnswer::Service(Ok(Value::from(who.as_str())))
             }
-            other => native.answer(other),
+            other => native.answer(ask, other),
         })
     };
     let sink = KernelCompletionSink::new(
@@ -304,7 +305,7 @@ fn a_host_run_posted_to_a_process_a_host_run_holds_runs_after_the_holder_release
         let (kernel, sink, answer) = (Arc::clone(&kernel), Arc::clone(&sink), Arc::clone(&answer));
         std::thread::spawn(move || {
             let scope = sink.begin_dispatch();
-            let other = |request: &IoRequest| scope.answer(&*answer, request);
+            let other = |request: &IoRequest| scope.answer(&|inner| answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
             let answered = |request: &IoRequest| match request {
                 IoRequest::CallService { key: None, .. } => {
                     holding_tx.send(()).unwrap();
@@ -320,7 +321,7 @@ fn a_host_run_posted_to_a_process_a_host_run_holds_runs_after_the_holder_release
     };
     holding_rx.recv().unwrap();
     assert!(kernel.host_run_waits(None), "control: the holder's run holds the program's process");
-    kernel.post_host_run(None, false, Box::new(move || ran_tx.send(()).unwrap()));
+    kernel.post_host_run(None, false, Box::new(move |_| ran_tx.send(()).unwrap()));
     assert!(matches!(ran_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)), "the posted run ran beside the holder");
     release_tx.send(()).unwrap();
     assert_eq!(holder.join().unwrap(), Ok(()), "the holding dispatch ended whole");
@@ -339,7 +340,7 @@ fn a_dispatch_posted_to_a_process_a_host_run_holds_runs_after_the_holder_release
         let (kernel, sink, answer) = (Arc::clone(&kernel), Arc::clone(&sink), Arc::clone(&answer));
         std::thread::spawn(move || {
             let scope = sink.begin_dispatch();
-            let other = |request: &IoRequest| scope.answer(&*answer, request);
+            let other = |request: &IoRequest| scope.answer(&|inner| answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
             let answered = |request: &IoRequest| match request {
                 IoRequest::CallService { key: None, .. } => {
                     holding_tx.send(()).unwrap();

@@ -204,10 +204,10 @@ impl crate::kernel::Turn<'_> {
         tick_name: &str,
     ) -> Result<ProcessEventResult, Fault> {
         let started = self.cost_begin();
-        let notice_mark = RuntimeKernel::cost_notice_mark(&started);
+        let notice_mark = self.cost_notice_mark(&started);
         let mut result = self.process_tick_unmetered(trait_name, entity_id, state_entity, tick_name)?;
         if started.is_some() {
-            result.notices = RuntimeKernel::cost_notices_since(notice_mark);
+            result.notices = self.cost_notices_since(notice_mark);
         }
         result.cost = started.map(orbital_core_base::cost::CostStart::finish);
         Ok(result)
@@ -511,7 +511,8 @@ impl crate::kernel::Turn<'_> {
         } else {
             let residence = orbital_core_base::runs_on::Residence::of_entities(
                 self.program().entity_definitions.values(),
-            );
+            )
+            .with_operator_sites(Arc::clone(&self.program().operator_sites));
             tick_own
                 .into_iter()
                 .partition(|effect| browser_data_effect(effect, &residence))

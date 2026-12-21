@@ -119,10 +119,12 @@ impl crate::kernel::Turn<'_> {
     /// step emitted it, that step's `@user` and `@entity`.
     pub(super) fn listen_mapping_context(&self, source_payload: &Value, facts: Option<&ListenFacts<'_>>) -> BindingContext {
         let builder = BindingContextBuilder::new().payload(source_payload.clone()).now(self.entry_ms() as f64);
-        match facts {
+        let mut ctx = match facts {
             Some(facts) => builder.user(facts.user.clone()).entity(facts.emitted_by.entity_data.to_value()).build(),
             None => builder.build(),
-        }
+        };
+        self.meter(&mut ctx);
+        ctx
     }
 }
 
@@ -348,9 +350,10 @@ impl crate::kernel::Turn<'_> {
                 continue;
             }
             let evaluator = Evaluator::new();
-            let ctx = BindingContextBuilder::new()
+            let mut ctx = BindingContextBuilder::new()
                 .payload(payload.clone())
                 .build();
+            self.meter(&mut ctx);
             for listener in remote {
                 let Some(to_unit) = self.program().placement.get(&listener.orbital).cloned()
                 else {

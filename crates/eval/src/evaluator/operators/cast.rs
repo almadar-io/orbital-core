@@ -17,21 +17,21 @@ impl Operator for AsOp {
     fn evaluate(&self, args: &[SExpression], ctx: &BindingContext) -> EvalResult {
         require_arity!(args, "as", == 2);
         super::json::shape_operand(&args[1])?;
-        cast(eval_expr(&args[0], ctx)?, &args[1])
+        cast(eval_expr(&args[0], ctx)?, &args[1], ctx)
     }
 
     fn evaluation(&self) -> OperatorEvaluation {
         OperatorEvaluation::Site
     }
 
-    fn apply_values(&self, args: &mut [Value], site: &dyn CallSite, _ctx: &BindingContext) -> Option<EvalResult> {
+    fn apply_values(&self, args: &mut [Value], site: &dyn CallSite, ctx: &BindingContext) -> Option<EvalResult> {
         require_arity_some!(args, "as", 2);
         let shape = super::json::written_shape(args, site, 1);
-        Some(cast(std::mem::take(&mut args[0]), &shape))
+        Some(cast(std::mem::take(&mut args[0]), &shape, ctx))
     }
 }
 
-fn cast(value: Value, shape: &SExpression) -> EvalResult {
+fn cast(value: Value, shape: &SExpression, ctx: &BindingContext) -> EvalResult {
     let target = super::json::shape_operand(shape)?;
     {
         match target.as_str() {
@@ -45,7 +45,7 @@ fn cast(value: Value, shape: &SExpression) -> EvalResult {
                     actual: other.type_name().into(),
                 })),
             },
-            other => match super::json::run_time_shape(shape)? {
+            other => match super::json::run_time_shape(shape, ctx)? {
                 // A declared shape narrows: the value when it fits, null when it does not (a failable result).
                 Some((shape, declared)) => {
                     match super::arg_types::misfit_of_shape(&value, &declared) {

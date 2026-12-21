@@ -44,7 +44,7 @@ impl RuntimeKernel {
     fn client_origin_table(&self, registered: &super::program_snapshot::ProgramSnapshot) -> ClientOrigin {
         let defs: Vec<Arc<TraitDefinition>> = registered.trait_definitions.values().cloned().collect();
         let traits: Vec<&TraitDefinition> = defs.iter().map(|def| def.as_ref()).collect();
-        let residence = Residence::of_entities(registered.entity_definitions.values());
+        let residence = Residence::of_entities(registered.entity_definitions.values()).with_operator_sites(Arc::clone(&registered.operator_sites));
         let inputs = registered.external_inputs().into_iter().map(|input| (input.trait_name, input.event));
         client_origin(&traits, &residence, &registered.route_page_traits(self.lazy_routed_traits()), inputs)
     }

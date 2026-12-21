@@ -103,8 +103,8 @@ impl IndexedFile {
 
 /// Every behavior `pkg` ships, in path order: the files of its registry (or source) tree that its
 /// `files` allowlist covers.
-pub fn indexed_files(pkg: &BehaviorPackage) -> Result<Vec<IndexedFile>, DiscoverError> {
-    let mut files: Vec<(String, PathBuf)> = index_registry_source(&pkg.registry)?
+pub fn indexed_files(pkg: &BehaviorPackage, reads: &crate::read_set::ReadRecorder) -> Result<Vec<IndexedFile>, DiscoverError> {
+    let mut files: Vec<(String, PathBuf)> = index_registry_source(&pkg.registry, reads)?
         .into_iter()
         .filter(|(_, path)| pkg.ships(path))
         .collect();
@@ -133,8 +133,8 @@ pub fn indexed_file_at(pkg: &BehaviorPackage, name: String, path: PathBuf) -> In
 }
 
 /// The names of the behaviors `pkg` ships.
-pub fn indexed_names(pkg: &BehaviorPackage) -> Result<HashSet<String>, DiscoverError> {
-    Ok(indexed_files(pkg)?.into_iter().map(|f| f.name).collect())
+pub fn indexed_names(pkg: &BehaviorPackage, reads: &crate::read_set::ReadRecorder) -> Result<HashSet<String>, DiscoverError> {
+    Ok(indexed_files(pkg, reads)?.into_iter().map(|f| f.name).collect())
 }
 
 // ---------------------------------------------------------------------------

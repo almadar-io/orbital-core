@@ -103,12 +103,12 @@ fn served() -> Served {
     let asked: Arc<Mutex<Vec<(String, CallSite)>>> = Arc::default();
     let answer: Arc<CompletionAnswerer> = {
         let asked = Arc::clone(&asked);
-        Arc::new(move |request: &IoRequest| match request {
+        Arc::new(move |ask: &_, request: &IoRequest| match request {
             IoRequest::Os { key: Some(key), site: Some(site), .. } => {
                 asked.lock().unwrap().push((key.clone(), site.clone()));
                 IoAnswer::ServiceDeferred
             }
-            other => native.answer(other),
+            other => native.answer(ask, other),
         })
     };
     let ran: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::default();
@@ -312,7 +312,7 @@ fn a_keyed_ask_a_called_step_makes_is_booked_as_the_callers() {
         let scope = served.sink.begin_dispatch_for(Some("tab-1"));
         let turn = scope.turn(&served.kernel, Some("s1"));
         let inner = Arc::clone(&served.answer);
-        let answer = |request: &IoRequest| scope.answer(&*inner, request);
+        let answer = |request: &IoRequest| scope.answer(&|r| inner(&orbital_core_runtime::kernel::Answering::outside(), r), request);
         let started = turn.start_dispatch("View", None, "ASKROW", payload(json!({ "key": "k3" })), None, None).expect("ASKROW started");
         drive_blocking(&served.kernel, started, &answer).expect("ASKROW ran to its end");
         scope

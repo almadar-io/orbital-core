@@ -79,6 +79,9 @@ impl RuntimeKernel {
             return fail(format!("`{entity}` is not an entity of this program"));
         };
         let mut viewer_ctx = BindingContext::new();
+        if let Some(meter) = step.step_meter() {
+            viewer_ctx.set_step_meter(Arc::clone(meter));
+        }
         let signed_out = match field("identity") {
             Some(Value::Null) | None => true,
             Some(identity @ Value::Object(_)) => {

@@ -103,7 +103,7 @@ pub(crate) struct Landing {
     pub(super) label: String,
 }
 
-impl RuntimeKernel {
+impl crate::kernel::Turn<'_> {
     /// The landing for a slot of a call made here, when this kernel follows a schedule; `label` is built only then.
     pub(crate) fn call_landing(&self, label: impl FnOnce() -> String) -> Option<Landing> {
         #[cfg(feature = "std")]
@@ -185,6 +185,8 @@ pub(crate) struct CallSlot<T> {
     /// What the call is, for the tables that list parked calls.
     what: String,
     landing: Option<Landing>,
+    /// The token the host answers the callee's asks under, when the call is one a host-answered kernel sent.
+    token: Option<u64>,
 }
 
 impl<T> Default for CallSlot<T> {
@@ -195,7 +197,17 @@ impl<T> Default for CallSlot<T> {
 
 impl<T> CallSlot<T> {
     pub(crate) fn new(what: String, landing: Option<Landing>) -> Self {
-        CallSlot { state: Mutex::new(State { reply: None, filled: false, poked: false, wakes: Vec::new() }), ready: Condvar::new(), what, landing }
+        CallSlot { state: Mutex::new(State { reply: None, filled: false, poked: false, wakes: Vec::new() }), ready: Condvar::new(), what, landing, token: None }
+    }
+
+    /// This slot as the call a host answers the callee's asks of under `token`.
+    pub(crate) fn tokened(mut self, token: Option<u64>) -> Self {
+        self.token = token;
+        self
+    }
+
+    pub(crate) fn token(&self) -> Option<u64> {
+        self.token
     }
 
     pub(crate) fn what(&self) -> &str {

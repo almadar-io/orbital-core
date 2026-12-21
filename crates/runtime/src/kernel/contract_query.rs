@@ -9,7 +9,7 @@ use std::prelude::v1::*;
 use super::*;
 use orbital_core_base::external_inputs::{find_external_input, readable_entities_of};
 use orbital_core_base::inbound::{
-    answer_of_response, credential_unset, dispatch_failed, inbound_only_message, inbound_payload,
+    answer_of_response, dispatch_failed, inbound_begin, inbound_only_message,
     InboundRoute,
 };
 use orbital_core_base::payload_check::{
@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// An event a dispatch emitted, as a host reads it off the response.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct EmittedEventQuery {
     pub event: String,
     #[serde(default)]
@@ -86,9 +86,9 @@ pub enum ContractQuery {
         trait_name: Option<String>,
         event: String,
     },
-    /// The payload an inbound event is delivered with.
+    /// The refusal for a verifying route whose credential the host holds no value for, else the payload an inbound event is delivered with.
     #[serde(rename_all = "camelCase")]
-    InboundPayload {
+    InboundBegin {
         route: InboundRoute,
         headers: BTreeMap<String, String>,
         raw_body: String,
@@ -103,8 +103,6 @@ pub enum ContractQuery {
         #[serde(default)]
         error: Option<String>,
     },
-    /// The answer for a route whose credential the host holds no value for.
-    CredentialUnset { credential: String },
     /// The answer for a delivery whose dispatch failed.
     DispatchFailed { message: String },
     /// The name of the `[identity]` entity, or null.
@@ -338,12 +336,12 @@ impl RuntimeKernel {
                         serde_json::json!({ "trait": handler, "message": message })
                     }),
             ),
-            ContractQuery::InboundPayload {
+            ContractQuery::InboundBegin {
                 route,
                 headers,
                 raw_body,
                 credential,
-            } => json(&inbound_payload(
+            } => json(&inbound_begin(
                 &route,
                 headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
                 &raw_body,
@@ -361,7 +359,6 @@ impl RuntimeKernel {
                     .collect();
                 json(&answer_of_response(&route, emits, error.as_deref()))
             }
-            ContractQuery::CredentialUnset { credential } => json(&credential_unset(&credential)),
             ContractQuery::DispatchFailed { message } => json(&dispatch_failed(&message)),
             ContractQuery::IdentityEntity => {
                 json(&self.registered_programs().iter().find_map(|schema| {
@@ -381,13 +378,13 @@ impl RuntimeKernel {
                 entity,
                 rows,
                 viewer,
-            } => self.read_rows_as(&entity, &rows, &viewer),
+            } => self.read_rows_as(&entity, &rows, &viewer, None),
         }
     }
 
     /// `rows` of `entity` narrowed by its declared `@read` (the one read gate), `@user` bound to `viewer` (`null`: no
     /// viewer): the rows a viewer reads, as JSON.
-    pub(crate) fn read_rows_as(&self, entity: &str, rows: &[Value], viewer: &serde_json::Value) -> Result<serde_json::Value, String> {
+    pub(crate) fn read_rows_as(&self, entity: &str, rows: &[Value], viewer: &serde_json::Value, meter: Option<&Arc<orbital_core_eval::evaluator::steps::StepMeter>>) -> Result<serde_json::Value, String> {
         let bindings = if viewer.is_null() {
             serde_json::json!({ "state": "idle" })
         } else {
@@ -396,7 +393,10 @@ impl RuntimeKernel {
         let policy = crate::entity_access::read_gate(self.program().entity_policies.get(entity), entity, crate::entity_access::ReadSite::VIEWER)
             .policy()
             .cloned();
-        let ctx = crate::embed::eval_wire::context_of(&bindings.to_string())?;
+        let mut ctx = crate::embed::eval_wire::context_of(&bindings.to_string())?;
+        if let Some(meter) = meter {
+            ctx.set_step_meter(Arc::clone(meter));
+        }
         let ctx = self.held_ctx(&policy.iter().map(crate::entity_access::Policy::value).collect::<Vec<_>>(), &ctx);
         let scoped = crate::embed::eval_wire::scope_rows(rows.to_vec(), policy, None, Default::default(), &ctx, entity)?;
         let scoped = orbital_core_base::js_readable::to_js_readable_json(&scoped)?;
@@ -1172,8 +1172,9 @@ mod tests {
         let route = ask(&k, json!({ "kind": "findInbound", "name": "hook" }))["route"].clone();
         let payload = ask(
             &k,
-            json!({ "kind": "inboundPayload", "route": route, "headers": { "X-A": "1" }, "rawBody": "{\"a\":1}" }),
-        );
+            json!({ "kind": "inboundBegin", "route": route, "headers": { "X-A": "1" }, "rawBody": "{\"a\":1}" }),
+        )["payload"]
+            .clone();
         assert_eq!(payload["headers"]["x-a"], "1");
         assert_eq!(payload["body"]["a"].as_f64(), Some(1.0));
         let answered = ask(
@@ -1192,10 +1193,15 @@ mod tests {
             (unanswered["status"].as_u64(), unanswered["body"].as_str()),
             (Some(500), Some("{\"error\":\"boom\"}"))
         );
-        assert_eq!(
-            ask(&k, json!({ "kind": "credentialUnset", "credential": "T" }))["status"],
-            401
-        );
+        let mut verifying = route.clone();
+        verifying["verifies"] = json!({ "header": "x-t", "credential": "T" });
+        for credential in [json!(null), json!("")] {
+            let mut query = json!({ "kind": "inboundBegin", "route": verifying, "headers": {}, "rawBody": "{}" });
+            if let Some(held) = credential.as_str() {
+                query["credential"] = json!(held);
+            }
+            assert_eq!(ask(&k, query)["answer"]["status"], 401, "an unset or empty credential refuses before delivery");
+        }
         assert_eq!(
             ask(&k, json!({ "kind": "dispatchFailed", "message": "m" }))["status"],
             500

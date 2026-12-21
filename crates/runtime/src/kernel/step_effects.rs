@@ -1237,7 +1237,9 @@ impl EffectPeak {
 impl Drop for EffectPeak {
     fn drop(&mut self) {
         if let Some((window, op, trait_name)) = self.0.take() {
-            tracing::debug!(target: "almadar:runtime:mem", trait_name = %trait_name, op = %op, peak_bytes = window.close(), "effect peak");
+            if let Some(peak_bytes) = window.close() {
+                tracing::debug!(target: "almadar:runtime:mem", trait_name = %trait_name, op = %op, peak_bytes, "effect peak");
+            }
         }
     }
 }

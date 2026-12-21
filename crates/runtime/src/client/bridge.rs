@@ -642,7 +642,7 @@ impl KernelBridge {
                 HostWait::Asking(asked) => {
                     let requests = kernel.posted_requests(asked);
                     let _off = crate::kernel::scheduler::TurnBudget::off();
-                    let replies = crate::resumable::answer_batch(&requests, &|request| host.answer(request));
+                    let replies = crate::resumable::answer_batch(&requests, &|request| host.answer(&crate::kernel::Answering::outside(), request));
                     if !kernel.answer_posted(asked, replies) {
                         return Err(crate::kernel::KernelError::Internal("the host's answers reached no dispatch parked on its asks".to_string()).into());
                     }

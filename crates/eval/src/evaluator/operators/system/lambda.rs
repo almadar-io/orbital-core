@@ -8,7 +8,7 @@ use super::*;
 
 pub struct FnOp;
 impl Operator for FnOp {
-    fn evaluate(&self, args: &[SExpression], _ctx: &BindingContext) -> EvalResult {
+    fn evaluate(&self, args: &[SExpression], ctx: &BindingContext) -> EvalResult {
         // ["fn", "x", body] or ["fn", ["a", "b"], body]
         require_arity!(args, "fn", >= 2);
 
@@ -35,7 +35,7 @@ impl Operator for FnOp {
 
         // Store body as-is (not evaluated yet)
         let body = std::sync::Arc::new(args[1].clone());
-        crate::evaluator::trace::adopt(&body, &args[1]);
+        crate::evaluator::trace::adopt(&body, &args[1], ctx);
 
         Ok(Value::lambda(params, body))
     }

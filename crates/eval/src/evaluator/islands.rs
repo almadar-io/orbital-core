@@ -5,6 +5,7 @@
 use std::prelude::v1::*;
 
 use super::context::BindingContext;
+use super::steps::StepMeter;
 use orbital_core_base::ir::expr::OirBinding;
 use orbital_core_base::ir::layout::PathStep;
 use orbital_core_base::error::{EvalError, OrbitalError};
@@ -25,8 +26,8 @@ use std::sync::{Arc, OnceLock};
 pub trait IslandRunner {
     /// Runs the island of `key` with `input` written from address 0, its `steps_left` global set to `steps_left`;
     /// answers its memory up to the top of its heap and the steps it used, or `None` when it trapped (running out of
-    /// steps included).
-    fn run(&self, key: &str, input: &[u8], steps_left: u64) -> Option<(Vec<u8>, u64)>;
+    /// steps included). `meter` is the caller's: the island's host calls ([`call_operator`], [`call_value`]) charge it.
+    fn run(&self, key: &str, input: &[u8], steps_left: u64, meter: Option<&Arc<StepMeter>>) -> Option<(Vec<u8>, u64)>;
 
     /// Told the specs `install_more` added, so a runner that holds its own modules can take them in; native runners built from a full `Compiled` need nothing.
     fn learn(&self, _specs: &[IslandSpec]) {}
@@ -124,15 +125,19 @@ fn kind_of(op_id: u32) -> Option<(OperatorKind, &'static str)> {
     found
 }
 
-/// Applies operator `op_id` to `args` exactly as the walker does; None when the operator needs a call site or does not answer from values.
-pub fn call_operator(op_id: u32, args: Vec<Value>) -> Option<Result<Value, OrbitalError>> {
+/// Applies operator `op_id` to `args` exactly as the walker does, charging `meter` the work it does; None when the
+/// operator needs a call site or does not answer from values.
+pub fn call_operator(op_id: u32, args: Vec<Value>, meter: Option<&Arc<StepMeter>>) -> Option<Result<Value, OrbitalError>> {
     let (kind, _) = kind_of(op_id)?;
     let declared = operator_by_id(op_id)?;
     if args.len() < declared.min_arity as usize || declared.max_arity.is_some_and(|max| args.len() > max as usize) {
         return None;
     }
     let mut args = args;
-    let ctx = BindingContext::new();
+    let mut ctx = BindingContext::new();
+    if let Some(meter) = meter {
+        ctx.set_step_meter(Arc::clone(meter));
+    }
     let site = Refuse(AtomicBool::new(false));
     let answer = kind.apply_values(&mut args, &site, &ctx)?;
     if site.0.load(Ordering::Relaxed) {
@@ -143,14 +148,14 @@ pub fn call_operator(op_id: u32, args: Vec<Value>) -> Option<Result<Value, Orbit
 
 /// The host side of `kernel.call` (EXEC-EVAL-14), first half: decodes the arguments of `call` from `memory` at
 /// `args_ptr` and applies the operator; the borrow of `memory` ends with the answer.
-pub fn call_value(memory: &(impl IslandMemory + ?Sized), call: &IslandCall, args_ptr: u32) -> Option<Value> {
+pub fn call_value(memory: &(impl IslandMemory + ?Sized), call: &IslandCall, args_ptr: u32, meter: Option<&Arc<StepMeter>>) -> Option<Value> {
     let mut at = args_ptr;
     let mut args = Vec::with_capacity(call.args.len());
     for machine in &call.args {
         args.push(decode(memory, at, machine)?);
         at += machine.size();
     }
-    call_operator(call.op_id, args)?.ok()
+    call_operator(call.op_id, args, meter)?.ok()
 }
 
 /// Second half: takes room for `value` through the island's `alloc` and answers that address with the bytes to copy there.
@@ -480,14 +485,14 @@ pub(crate) fn answer(
         .collect();
     let input = encode(&pairs)?;
     reached(3);
-    let held = super::steps::left();
+    let held = ctx.steps_left();
     let left = held.min(i64::MAX as u64);
-    let Some((memory, used)) = installed.runner.run(&entry.key, &input, left) else {
-        super::steps::restore(held);
+    let Some((memory, used)) = installed.runner.run(&entry.key, &input, left, ctx.step_meter()) else {
+        ctx.restore_steps(held);
         return None;
     };
-    if super::steps::charge(used).is_err() {
-        super::steps::restore(held);
+    if ctx.charge(used).is_err() {
+        ctx.restore_steps(held);
         return None;
     }
     reached(4);

@@ -589,7 +589,11 @@ fn text(value: &str) -> Option<NonEmptyText> {
 
 /// The binding that turns `body` into `linked` when the two differ only in name, id, entity, event keys and ids,
 /// config values and provenance; refused when they differ in shape (event count, or a knob the use dropped).
-pub fn bind_by_diff(body: &TraitDefinition, linked: &TraitDefinition) -> Result<TraitBinding, ShareRefusal> {
+pub fn bind_by_diff(body: &TraitDefinition, linked: &TraitDefinition, log: &mut RefusalLog) -> Result<TraitBinding, ShareRefusal> {
+    bind_by_diff_unrecorded(body, linked).inspect_err(|reason| log.record("bind_by_diff", *reason))
+}
+
+fn bind_by_diff_unrecorded(body: &TraitDefinition, linked: &TraitDefinition) -> Result<TraitBinding, ShareRefusal> {
     let unstamped = ShareRefusal::EventKeyUnstamped;
     let body_events = body.state_machine.events.as_deref().unwrap_or_default();
     let linked_events = linked.state_machine.events.as_deref().unwrap_or_default();
@@ -695,6 +699,26 @@ pub enum ShareRefusal {
     DiffMismatch,
 }
 
+/// How often each link phase refused to share a use, by reason; one log per program resolve.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RefusalLog(BTreeMap<(&'static str, ShareRefusal), usize>);
+
+impl RefusalLog {
+    pub fn record(&mut self, phase: &'static str, reason: ShareRefusal) {
+        *self.0.entry((phase, reason)).or_default() += 1;
+    }
+
+    pub fn absorb(&mut self, other: RefusalLog) {
+        for (key, n) in other.0 {
+            *self.0.entry(key).or_default() += n;
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&(&'static str, ShareRefusal), &usize)> {
+        self.0.iter()
+    }
+}
+
 /// What `share_uses` did to a program's trait uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShareCount {
@@ -704,7 +728,7 @@ pub struct ShareCount {
 
 /// Turn the uses of one trait declaration (the traits that carry one `sourceDeclaration`, at least two of them) into
 /// `Bound` uses of one shared body when a binding reproduces each use exactly; a use it cannot reproduce stays inline.
-pub fn share_uses(schema: &mut OrbitalSchema) -> Result<ShareCount, InstantiateError> {
+pub fn share_uses(schema: &mut OrbitalSchema, log: &mut RefusalLog) -> Result<ShareCount, InstantiateError> {
     let declaration = |td: &TraitDefinition| td.source_declaration.as_ref().map(|d| (d.trait_id.clone(), d.fingerprint.clone()));
     let mut uses: HashMap<(String, String), usize> = HashMap::new();
     for reference in schema.orbitals.iter().flat_map(|o| &o.traits) {
@@ -733,11 +757,15 @@ pub fn share_uses(schema: &mut OrbitalSchema) -> Result<ShareCount, InstantiateE
                 continue;
             }
             let body = Arc::clone(bodies.entry(key).or_insert_with(|| Arc::clone(td)));
-            let bound = match bind_by_diff(&body, td) {
+            let bound = match bind_by_diff(&body, td, log) {
                 Ok(binding) if serde_json::to_value(&*instantiate(&body, &binding)?).ok() == serde_json::to_value(&**td).ok() => {
                     Some(binding)
                 }
-                Ok(_) | Err(_) => None,
+                Ok(_) => {
+                    log.record("share_uses", ShareRefusal::DiffMismatch);
+                    None
+                }
+                Err(_) => None,
             };
             match bound {
                 Some(binding) => {
@@ -1122,7 +1150,7 @@ mod link_tests {
         linked_json["typeArgs"] = serde_json::json!({ "V": "string" });
         linked_json["sourceEntityDefinition"] = entity_json("Src");
         let linked = trait_of(&linked_json);
-        let binding = bind_by_diff(&body, &linked).expect("binding");
+        let binding = bind_by_diff(&body, &linked, &mut RefusalLog::default()).expect("binding");
         assert!(binding.type_args.is_some() && binding.source_entity_definition.is_some());
         let out = instantiate(&Arc::new(body), &binding).expect("instantiate");
         assert_eq!(serde_json::to_value(&*out).unwrap(), serde_json::to_value(&linked).unwrap());
@@ -1134,7 +1162,7 @@ mod link_tests {
         declared["sourceDeclaration"] = serde_json::json!({ "traitId": "trt_rail", "fingerprint": "rail-print" });
         let body = Arc::new(trait_of(&declared));
         let copy = trait_of(&renamed_copy_json("SideRail", "ev_add"));
-        let binding = bind_by_diff(&body, &copy).expect("binding");
+        let binding = bind_by_diff(&body, &copy, &mut RefusalLog::default()).expect("binding");
         assert!(binding.event_id_renames.is_some() && binding.events.is_some() && binding.source_behavior.is_some());
         let out = instantiate(&body, &binding).expect("instantiate");
         assert_eq!(serde_json::to_value(&*out).unwrap(), serde_json::to_value(&copy).unwrap());
@@ -1144,8 +1172,10 @@ mod link_tests {
     fn share_uses_shares_two_copies_of_one_body() {
         let copies = vec![renamed_copy_json("First", "ev_a"), renamed_copy_json("Second", "ev_b")];
         let mut schema = schema_of(copies.clone());
-        let count = share_uses(&mut schema).expect("share");
+        let mut log = RefusalLog::default();
+        let count = share_uses(&mut schema, &mut log).expect("share");
         assert_eq!(count, ShareCount { shared: 2, kept_inline: 0 });
+        assert_eq!(log, RefusalLog::default());
         let (TraitReference::Bound { body: a, .. }, TraitReference::Bound { body: b, .. }) =
             (&schema.orbitals[0].traits[0], &schema.orbitals[0].traits[1])
         else {
@@ -1163,8 +1193,10 @@ mod link_tests {
         let mut differs = renamed_copy_json("Second", "ev_b");
         differs["stateMachine"]["transitions"][0]["effects"] = serde_json::json!([["emit", "ADD"], ["emit", "ADD"]]);
         let mut schema = schema_of(vec![renamed_copy_json("First", "ev_a"), differs]);
-        let count = share_uses(&mut schema).expect("share");
+        let mut log = RefusalLog::default();
+        let count = share_uses(&mut schema, &mut log).expect("share");
         assert_eq!(count, ShareCount { shared: 1, kept_inline: 1 });
+        assert_eq!(log.iter().map(|(key, n)| (*key, *n)).collect::<Vec<_>>(), vec![(("share_uses", ShareRefusal::DiffMismatch), 1)]);
         assert!(matches!(schema.orbitals[0].traits[1], TraitReference::Inline(_)));
     }
 
@@ -1340,7 +1372,7 @@ mod link_tests {
                 wire["config"] = serde_json::json!({ "action": { "type": "event", "default": knob } });
             }
             let (body, binding) = bound_with(value.clone(), wire);
-            let bound_binding = overrides::bind_deferred_use(&body, binding.clone(), &entity_ids).expect("binds");
+            let bound_binding = overrides::bind_deferred_use(&body, binding.clone(), &entity_ids, &mut RefusalLog::default()).expect("binds");
             let linked = instantiate(&body, &bound_binding).expect("instantiates");
             let mut copy = (*body).clone();
             let events: IndexMap<String, String> = [("ACTION".to_string(), to.to_string())].into_iter().collect();

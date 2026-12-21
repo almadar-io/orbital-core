@@ -1780,7 +1780,7 @@ fn profile_frame_100_ticking_traits() {
         let turn = kernel.program_turn();
         let mut outcomes = Vec::new();
         let mut mark = (alloc_meter::totals().allocs, Instant::now());
-        let mut lap = |slot: usize, mark: &mut (usize, Instant), stage: &mut [(Vec<f64>, Vec<f64>); 4]| {
+        let lap = |slot: usize, mark: &mut (usize, Instant), stage: &mut [(Vec<f64>, Vec<f64>); 4]| {
             stage[slot].0.push(mark.1.elapsed().as_secs_f64() * 1000.0);
             stage[slot].1.push((alloc_meter::totals().allocs - mark.0) as f64);
             *mark = (alloc_meter::totals().allocs, Instant::now());
@@ -1893,7 +1893,7 @@ fn baking_list_shapes_without_an_xml_parse_holds_no_copy_of_the_orbital() {
     let mut schema = typed_orbital_schema(json!(effects));
     let window = alloc_meter::PeakWindow::open();
     orbital_core_eval::evaluator::bake_list_shapes(&mut schema).unwrap();
-    let peak = window.close();
+    let peak = window.close().unwrap();
     println!("BAKE_PEAK {peak}");
     assert!(peak < 64 * 1024, "baking held {peak} bytes");
 }
@@ -1928,7 +1928,7 @@ fn hashing_a_program_holds_no_expanded_copy_of_its_shared_expressions() {
     let expanded = serde_json::to_vec(&schema).unwrap().len();
     let window = alloc_meter::PeakWindow::open();
     let digest = orbital_core_base::program_ref::ProgramDigest::of(&schema).unwrap();
-    let peak = window.close();
+    let peak = window.close().unwrap();
     println!("DIGEST_PEAK {peak} EXPANDED {expanded}");
     assert!(expanded > 16 * 1024 * 1024, "the fixture expands to {expanded} bytes");
     assert!(peak < 1024 * 1024, "hashing held {peak} bytes of a program that expands to {expanded}");
@@ -1945,7 +1945,7 @@ fn counting_a_programs_held_bytes_writes_no_text_and_counts_a_shared_expression_
     let window = alloc_meter::PeakWindow::open();
     let mut held = orbital_core_base::held::HeldBytes::default();
     held.serialized(&schema);
-    let peak = window.close();
+    let peak = window.close().unwrap();
     println!("HELD_PEAK {peak} HELD {} EXPANDED {expanded}", held.bytes());
     assert!(peak < 64 * 1024, "counting held {peak} bytes");
     assert!(held.bytes() * 100 < expanded, "{} bytes counted for a program that expands to {expanded}", held.bytes());

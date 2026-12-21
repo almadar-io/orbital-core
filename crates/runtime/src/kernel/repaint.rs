@@ -124,7 +124,9 @@ impl crate::kernel::Turn<'_> {
         // Only a locale the session bound (`locale/set`) repaints; a request's own locale never does (G-CROSS-958).
         let locale = self.session_locale().map(|code| Value::string(&*code));
         let registered = self.program();
+        let steps = self.steps();
         let stale = self.renders.stale(
+            Some(&steps),
             &session_key,
             mine,
             |trait_name| {

@@ -19,6 +19,7 @@ impl crate::kernel::Turn<'_> {
     fn resolve_rows_in(&self, reference: &RowSetRef, io: &crate::resumable::IoPort) -> Result<RowPage, String> {
         let viewer = self.session_viewer().map_err(|e| e.to_string())?;
         let mut ctx = BindingContext::new();
+        self.meter(&mut ctx);
         ctx.set_user(viewer);
         match io.step_handle().and_then(|step| self.rows.stepped(step)) {
             Some(rows) => rows.resolve_rows(reference, &ctx),
@@ -32,7 +33,7 @@ impl crate::kernel::Turn<'_> {
             Some(rows) => crate::effects::executor::PersistenceHandler::list(&*rows, &read.entity),
             None => crate::effects::executor::PersistenceHandler::list(&*self.rows, &read.entity),
         }?;
-        let scoped = self.read_rows_as(&read.entity, &listed, &read.viewer)?;
+        let scoped = self.read_rows_as(&read.entity, &listed, &read.viewer, Some(&self.steps()))?;
         let rows: Vec<Value> = orbital_core_base::json_value::from_json_value(&scoped).map_err(|e| format!("parse scoped rows: {e}"))?;
         Ok(RowPage { total: rows.len(), rows })
     }
