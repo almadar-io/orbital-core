@@ -152,6 +152,10 @@ fn each_trait_config_mut(
                     binding.name.clone().or_else(|| reference.clone()).unwrap_or_else(|| index.to_string()),
                     binding.config.as_mut(),
                 ),
+                TraitReference::Bound { body, binding } => {
+                    let name = binding.name.clone().unwrap_or_else(|| body.name.clone());
+                    (name, std::sync::Arc::make_mut(binding).config.as_mut())
+                }
             };
             for (knob, field) in config.into_iter().flatten() {
                 visit(format!("{}.{name}.config.{knob}", orbital.name), field);
@@ -224,6 +228,7 @@ pub fn config_message_keys(schema: &crate::schema::OrbitalSchema) -> Vec<String>
         .flat_map(|t| match t {
             TraitReference::Inline(def) => def.config.iter().flatten(),
             TraitReference::Reference { binding, .. } => binding.config.iter().flatten(),
+            TraitReference::Bound { binding, .. } => binding.config.iter().flatten(),
         })
         .chain(overrides);
     let mut keys = Vec::new();

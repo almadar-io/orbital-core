@@ -120,6 +120,9 @@ fn declaration_ids(schema: &OrbitalSchema) -> Vec<(String, Option<String>)> {
                 TraitReference::Reference { binding, .. } => {
                     out.push((format!("{trait_at}.id"), binding.id.clone()));
                 }
+                TraitReference::Bound { binding, body } => {
+                    out.push((format!("{trait_at}.id"), binding.id.clone().or_else(|| body.id.clone())));
+                }
             }
         }
         for (pi, page) in orbital.pages.iter().flatten().enumerate() {
@@ -359,6 +362,7 @@ fn stamp_orbital(orbital: &mut Orbital, synthetic_traits: &HashSet<String>, mint
             // an already-resolved base trait at inline time, so there is
             // nothing to skip here (probe P2).
             TraitReference::Reference { binding, .. } => (binding.config.as_mut(), HashSet::new()),
+            TraitReference::Bound { binding, .. } => (Arc::make_mut(binding).config.as_mut(), HashSet::new()),
         };
         stamp_config_ref_ids(config, &ids, &definer_knobs);
     }
@@ -711,6 +715,7 @@ fn resolve_field_relations(field: &mut FieldDefinition, ids: &OrbitalIds) {
 fn trait_ref_id_of(tr: &TraitReference, ids: &OrbitalIds) -> Option<String> {
     match tr {
         TraitReference::Inline(td) => td.id.clone(),
+        TraitReference::Bound { binding, body } => binding.id.clone().or_else(|| body.id.clone()),
         TraitReference::Reference { reference, .. } => reference
             .as_ref()
             .filter(|r| !r.contains('.'))
@@ -721,6 +726,10 @@ fn trait_ref_id_of(tr: &TraitReference, ids: &OrbitalIds) -> Option<String> {
 fn resolve_trait_ref_edges(tr: &mut TraitReference, ids: &OrbitalIds) {
     match tr {
         TraitReference::Inline(td) => resolve_inline_trait_edges(Arc::make_mut(td), ids),
+        TraitReference::Bound { binding, .. } => {
+            let binding = Arc::make_mut(binding);
+            binding.linked_entity_id = binding.linked_entity.as_ref().and_then(|n| ids.entities.get(n).cloned());
+        }
         TraitReference::Reference {
             reference,
             ref_id,

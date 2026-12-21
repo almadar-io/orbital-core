@@ -450,6 +450,7 @@ fn trait_path(
 ) -> String {
     let name = match trait_ref {
         TraitReference::Inline(td) => td.name.as_str(),
+        TraitReference::Bound { body, binding } => binding.name.as_deref().unwrap_or(body.name.as_str()),
         TraitReference::Reference {
             binding, reference, ..
         } => binding

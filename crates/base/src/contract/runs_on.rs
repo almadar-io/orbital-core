@@ -532,6 +532,7 @@ pub fn orbital_serves_only_protocol_pages(orbital: &crate::schema::Orbital) -> b
     }) && !orbital.traits.iter().any(|t| match t {
         TraitReference::Inline(def) => def.dispatch == Some(DispatchMode::Client),
         TraitReference::Reference { binding, .. } => binding.dispatch == Some(DispatchMode::Client),
+        TraitReference::Bound { body, binding } => binding.dispatch.or(body.dispatch) == Some(DispatchMode::Client),
     })
 }
 

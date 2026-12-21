@@ -97,6 +97,15 @@ pub fn normalize_fn_shapes(schema: &mut OrbitalSchema) {
                         }
                     }
                 }
+                TraitReference::Bound { binding, .. } => {
+                    if let Some(cfg) = Arc::make_mut(binding).config.as_mut() {
+                        for field in cfg.values_mut() {
+                            if let Some(default) = field.default.as_mut() {
+                                default.normalize_fn_shapes();
+                            }
+                        }
+                    }
+                }
                 TraitReference::Reference { binding, .. } => {
                     if let Some(cfg) = binding.config.as_mut() {
                         for field in cfg.values_mut() {

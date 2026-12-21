@@ -2534,6 +2534,223 @@ pub fn entity_text(name: &str) -> Option<crate::schema::NonEmptyText> {
     crate::schema::NonEmptyText::new(name.to_string()).ok()
 }
 
+type TextMap = Option<crate::collections::IndexMap<crate::schema::NonEmptyText, crate::schema::NonEmptyText>>;
+
+fn live_renames(map: &TextMap) -> crate::collections::IndexMap<String, String> {
+    map.iter()
+        .flatten()
+        .filter(|(from, to)| from.as_str() != to.as_str())
+        .map(|(from, to)| (from.to_string(), to.to_string()))
+        .collect()
+}
+
+fn changes_nothing(body: &TraitDefinition, binding: &crate::schema::TraitBinding) -> bool {
+    binding.name.as_ref().is_none_or(|name| *name == body.name)
+        && binding.id.as_ref().is_none_or(|id| body.id.as_ref() == Some(id))
+        && binding.linked_entity.as_ref().is_none_or(|e| body.linked_entity.as_ref() == Some(e))
+        && binding.linked_entity_id.as_ref().is_none_or(|id| body.linked_entity_id.as_ref() == Some(id))
+        && binding.config.as_ref().is_none_or(|config| config.is_empty())
+        && live_renames(&binding.entities).is_empty()
+        && live_renames(&binding.events).is_empty()
+        && live_renames(&binding.fields).is_empty()
+        && live_renames(&binding.trait_refs).is_empty()
+        && live_renames(&binding.page_paths).is_empty()
+        && binding.roles.as_ref().is_none_or(|roles| roles.is_empty())
+        && binding.listens.is_none()
+        && binding.emits_scope.is_none()
+        && binding.dispatch.is_none_or(|mode| body.dispatch == Some(mode))
+}
+
+/// The trait a use of `body` stands for: the body copied once and rewritten by the use's binding. A binding that
+/// changes nothing answers the body itself.
+pub fn instantiate(
+    body: &Arc<TraitDefinition>,
+    binding: &crate::schema::TraitBinding,
+) -> Result<Arc<TraitDefinition>, InstantiateError> {
+    if changes_nothing(body, binding) {
+        return Ok(Arc::clone(body));
+    }
+    let mut td = (**body).clone();
+    let original_name = td.name.clone();
+    if let Some(name) = &binding.name {
+        td.name = name.clone();
+    }
+    if let Some(id) = &binding.id {
+        td.id = Some(id.clone());
+    }
+    let renamed = td.name != original_name;
+    if renamed {
+        let new_name = td.name.clone();
+        map_config_event_addresses(&mut td, &mut |event, source| {
+            let ListenSource::Trait { trait_name, .. } = source else {
+                return None;
+            };
+            if *trait_name != original_name {
+                return None;
+            }
+            Some((event.to_string(), ListenSource::Trait { trait_name: new_name.clone(), trait_id: None }))
+        });
+    }
+
+    let trait_refs = live_renames(&binding.trait_refs);
+    if !trait_refs.is_empty() {
+        rewrite_trait_embed_tokens(&mut td, &trait_refs);
+    }
+
+    let mut entity_subs = live_renames(&binding.entities);
+    if let (Some(to), Some(from)) = (&binding.linked_entity, &td.linked_entity) {
+        if to != from {
+            entity_subs.insert(from.clone(), to.clone());
+        }
+    }
+    let mut entity_ids = live_renames(&binding.entity_ids);
+    if let (Some(name), Some(id)) = (&binding.linked_entity, &binding.linked_entity_id) {
+        entity_ids.insert(name.clone(), id.clone());
+    }
+    rename_entities_in_trait(&mut td, &entity_subs, &entity_ids);
+    if let Some(entity) = &binding.linked_entity {
+        td.linked_entity = Some(entity.clone());
+        td.linked_entity_id = binding.linked_entity_id.clone().or_else(|| entity_ids.get(entity).cloned());
+    } else if binding.linked_entity_id.is_some() {
+        td.linked_entity_id = binding.linked_entity_id.clone();
+    }
+
+    if let Some(roles) = &binding.roles {
+        let role_fields = binding.role_fields.clone().unwrap_or_default();
+        rewrite_role_literals_in_trait(&mut td, &role_fields, roles);
+    }
+
+    let field_subs = live_renames(&binding.fields);
+    if !field_subs.is_empty() {
+        rewrite_entity_fields_in_trait(&mut td, &field_subs);
+        if let Some(bound) = td.linked_entity.clone() {
+            td.state_machine.edit(|machine| {
+                for transition in machine.transitions.iter_mut() {
+                    for effect in transition.effects.iter_mut().flatten() {
+                        rewrite_persist_data_keys(effect, &field_subs, &bound);
+                    }
+                }
+            });
+            for tick in td.ticks.iter_mut().flatten() {
+                for effect in tick.effects.iter_mut() {
+                    rewrite_persist_data_keys(effect, &field_subs, &bound);
+                }
+            }
+        }
+    }
+
+    let page_paths = live_renames(&binding.page_paths);
+    if !page_paths.is_empty() {
+        rewrite_trait_navigate_targets(&mut td, &page_paths);
+    }
+
+    if let Some(config) = &binding.config {
+        if let Some(declared) = td.config.as_mut() {
+            for (knob, call_site) in config {
+                let Some(field) = declared.get_mut(knob) else {
+                    continue;
+                };
+                if let Some(value) = &call_site.default {
+                    field.default = Some(value.clone());
+                    field.forwarded_from = call_site.forwarded_from.clone();
+                    field.nested_forwarded_from = call_site.nested_forwarded_from.clone();
+                    field.ref_id = call_site.ref_id.clone();
+                }
+                if call_site.label.is_some() {
+                    field.label = call_site.label.clone();
+                }
+                if call_site.description.is_some() {
+                    field.description = call_site.description.clone();
+                }
+                if call_site.synonyms.is_some() {
+                    field.synonyms = call_site.synonyms.clone();
+                }
+                if call_site.tier.is_some() {
+                    field.tier = call_site.tier.clone();
+                }
+            }
+        }
+        for (knob, call_site) in config {
+            let declared = td.config.as_ref().is_some_and(|m| m.contains_key(knob));
+            if !declared && call_site.is_declaration_form() {
+                td.config.get_or_insert_with(Default::default).insert(knob.clone(), call_site.clone());
+            }
+        }
+    }
+
+    let event_subs = live_renames(&binding.events);
+    if !event_subs.is_empty() {
+        if let Some(ids) = &binding.event_ids {
+            td.state_machine.edit_if(
+                |machine| {
+                    machine
+                        .events
+                        .iter()
+                        .flatten()
+                        .any(|event| event.id.is_none() && ids.contains_key(event.key.as_str()))
+                        .then_some(())
+                },
+                |machine, ()| {
+                    for event in machine.events.iter_mut().flatten() {
+                        if event.id.is_none() {
+                            event.id = ids.get(event.key.as_str()).map(|id| id.to_string());
+                        }
+                    }
+                },
+            );
+        }
+        let scope = resolve_event_scope_renames([&td], &event_subs)?;
+        let mut subs: crate::collections::IndexMap<String, String> = crate::collections::IndexMap::default();
+        if renamed {
+            subs.insert(original_name, td.name.clone());
+        }
+        rename_events_in_trait(&mut td, &event_subs, &subs, &scope)?;
+    }
+
+    if let Some(listens) = &binding.listens {
+        let delivered = |listen: &crate::schema::ListenDefinition| listen.triggers.as_ref().unwrap_or(&listen.event).to_string();
+        let dropped: Vec<crate::schema::ListenDefinition> = td
+            .listens
+            .iter()
+            .flatten()
+            .filter(|old| !listens.iter().any(|new| delivered(new) == delivered(old)))
+            .cloned()
+            .collect();
+        if !dropped.is_empty() {
+            td.dropped_listens = Some(dropped.into());
+        }
+        td.listens = Some(listens.clone().into());
+    }
+    if let Some(scope) = &binding.emits_scope {
+        for emit in td.emits.iter_mut().flat_map(|emits| emits.iter_mut()) {
+            emit.scope = Some(scope.clone());
+            emit.scope_overridden = Some(true);
+        }
+    }
+    td.dispatch = binding.dispatch.or(td.dispatch);
+    Ok(Arc::new(td))
+}
+
+/// Turn every `Bound` trait of the program into the `Inline` trait its binding makes, then settle what depends on the
+/// bodies as they now stand: unlinked traits bind their host's entity and embed ids follow the resolved embeds.
+pub fn link(schema: &mut crate::schema::OrbitalSchema) -> Result<(), InstantiateError> {
+    use crate::schema::TraitReference;
+    for orbital in &mut schema.orbitals {
+        for reference in &mut orbital.traits {
+            let linked = match reference {
+                TraitReference::Bound { body, binding } => Some(instantiate(body, binding)?),
+                _ => None,
+            };
+            if let Some(td) = linked {
+                *reference = TraitReference::Inline(td);
+            }
+        }
+    }
+    schema.bind_unlinked_traits_to_host_entity();
+    crate::stamp::refresh_trait_embed_ids(schema);
+    Ok(())
+}
+
 #[cfg(test)]
 mod conditional_event_list_tests {
     use super::*;
@@ -3559,5 +3776,127 @@ mod entity_ref_id_tests {
         let refs = t.entity_ref_ids.expect("refs");
         assert!(!refs.contains_key("ChannelMember"), "{refs:?}");
         assert_eq!(refs.get("Other").map(String::as_str), Some("ent_other"));
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+    use crate::json_value::{from_json_value, program_document};
+    use crate::schema::{OrbitalSchema, TraitBinding, TraitReference};
+
+    fn body_json() -> serde_json::Value {
+        serde_json::json!({
+            "name": "Rail",
+            "linkedEntity": "E",
+            "description": "unique-body-marker",
+            "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "events": [{ "key": "OPEN", "name": "OPEN", "id": "ev_open" }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "OPEN", "eventId": "ev_open", "effects": [["emit", "OPEN"]] }]
+            },
+            "emits": [{ "event": "OPEN", "eventId": "ev_open" }]
+        })
+    }
+
+    fn body() -> Arc<TraitDefinition> {
+        Arc::new(from_json_value(&body_json()).expect("body"))
+    }
+
+    fn binding(wire: serde_json::Value) -> TraitBinding {
+        match from_json_value::<TraitReference>(&serde_json::json!({ "body": body_json(), "binding": wire })).expect("bound") {
+            TraitReference::Bound { binding, .. } => (*binding).clone(),
+            _ => panic!("bound"),
+        }
+    }
+
+    fn schema_of(traits: Vec<serde_json::Value>) -> OrbitalSchema {
+        from_json_value(&serde_json::json!({
+            "name": "P",
+            "orbitals": [{
+                "name": "O",
+                "entity": { "name": "E", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": traits,
+                "pages": []
+            }]
+        }))
+        .expect("schema")
+    }
+
+    fn bound(binding: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "body": body_json(), "binding": binding })
+    }
+
+    fn inline_of(schema: &OrbitalSchema, at: usize) -> Arc<TraitDefinition> {
+        match &schema.orbitals[0].traits[at] {
+            TraitReference::Inline(td) => Arc::clone(td),
+            _ => panic!("inline"),
+        }
+    }
+
+    #[test]
+    fn an_identity_binding_returns_the_same_body() {
+        let body = body();
+        let same = binding(serde_json::json!({ "name": "Rail", "linkedEntity": "E" }));
+        let out = instantiate(&body, &same).expect("instantiate");
+        assert!(Arc::ptr_eq(&body, &out));
+    }
+
+    #[test]
+    fn a_name_and_event_rename_binding_renames_only_the_copy() {
+        let body = body();
+        let renamed = binding(serde_json::json!({ "name": "SideRail", "events": { "OPEN": "ADD" } }));
+        let out = instantiate(&body, &renamed).expect("instantiate");
+        assert_eq!(out.name, "SideRail");
+        assert_eq!(out.state_machine.transitions[0].event, "ADD");
+        assert_eq!(out.emits.as_ref().expect("emits")[0].event, "ADD");
+        assert_eq!(body.name, "Rail");
+        assert_eq!(body.state_machine.transitions[0].event, "OPEN");
+        assert_eq!(body.emits.as_ref().expect("emits")[0].event, "OPEN");
+    }
+
+    #[test]
+    fn a_bound_reference_round_trips_and_two_uses_share_one_body() {
+        let schema = schema_of(vec![bound(serde_json::json!({ "name": "First" })), bound(serde_json::json!({ "name": "Second" }))]);
+        let (a, b) = match (&schema.orbitals[0].traits[0], &schema.orbitals[0].traits[1]) {
+            (TraitReference::Bound { body: a, .. }, TraitReference::Bound { body: b, .. }) => (Arc::clone(a), Arc::clone(b)),
+            _ => panic!("bound"),
+        };
+        assert!(!Arc::ptr_eq(&a, &b));
+        let shared = {
+            let mut schema = schema;
+            let TraitReference::Bound { body, .. } = schema.orbitals[0].traits[0].clone() else { panic!("bound") };
+            schema.orbitals[0].traits[1] = match schema.orbitals[0].traits[1].clone() {
+                TraitReference::Bound { binding, .. } => TraitReference::Bound { body, binding },
+                other => other,
+            };
+            schema
+        };
+        let text = program_document(&shared).expect("document");
+        assert_eq!(text.matches("unique-body-marker").count(), 1, "{text}");
+        let back: OrbitalSchema = crate::json_value::program_from_json(text.as_bytes()).expect("read back");
+        let (x, y) = match (&back.orbitals[0].traits[0], &back.orbitals[0].traits[1]) {
+            (TraitReference::Bound { body: x, .. }, TraitReference::Bound { body: y, .. }) => (Arc::clone(x), Arc::clone(y)),
+            _ => panic!("bound"),
+        };
+        assert!(Arc::ptr_eq(&x, &y));
+    }
+
+    #[test]
+    fn link_is_idempotent() {
+        let mut schema = schema_of(vec![bound(serde_json::json!({ "name": "First", "events": { "OPEN": "ADD" } }))]);
+        link(&mut schema).expect("link");
+        let once = program_document(&schema).expect("document");
+        link(&mut schema).expect("link again");
+        assert_eq!(once, program_document(&schema).expect("document"));
+    }
+
+    #[test]
+    fn link_turns_every_bound_into_inline() {
+        let mut schema = schema_of(vec![bound(serde_json::json!({ "name": "First" })), bound(serde_json::json!({ "name": "Second" }))]);
+        link(&mut schema).expect("link");
+        assert!(schema.orbitals[0].traits.iter().all(|t| matches!(t, TraitReference::Inline(_))));
+        assert_eq!(inline_of(&schema, 0).name, "First");
+        assert_eq!(inline_of(&schema, 1).name, "Second");
     }
 }

@@ -498,6 +498,7 @@ impl RuntimeKernel {
                 }
                 None
             }
+            TraitReference::Bound { .. } => None,
         }
     }
 

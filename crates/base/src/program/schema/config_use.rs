@@ -250,7 +250,12 @@ fn entity_reads(entity: &EntityDefinition, found: &mut dyn FnMut(&str)) {
 }
 
 fn trait_ref_reads(trait_ref: &TraitReference, found: &mut dyn FnMut(&str)) {
-    if let TraitReference::Reference { binding, .. } = trait_ref {
+    let binding = match trait_ref {
+        TraitReference::Reference { binding, .. } => Some(binding),
+        TraitReference::Bound { binding, .. } => Some(&**binding),
+        TraitReference::Inline(_) => None,
+    };
+    if let Some(binding) = binding {
         let TraitBinding { config, listens, linked_entity, .. } = binding;
         config.iter().flat_map(|c| c.values()).for_each(|field| config_field_reads(field, &mut *found));
         listens.iter().flatten().for_each(|listen| listen_reads(listen, &mut *found));
@@ -323,7 +328,7 @@ impl OrbitalKnobReads {
                         reads.declared.extend(found.into_iter().map(|knob| (index, name.clone(), knob)));
                     }
                 }
-                TraitReference::Reference { .. } => {
+                TraitReference::Reference { .. } | TraitReference::Bound { .. } => {
                     trait_ref_reads(trait_ref, &mut |knob| {
                         reads.elsewhere.insert(knob.to_string());
                     });

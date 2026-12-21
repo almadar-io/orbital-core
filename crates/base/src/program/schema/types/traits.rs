@@ -74,6 +74,12 @@ pub enum TraitReference {
         ref_id: Option<String>,
         binding: TraitBinding,
     },
+    /// One shared body written in the atom's own names plus the per-use binding that
+    /// `instantiate` applies; `link` turns it into `Inline`.
+    Bound {
+        body: Arc<TraitDefinition>,
+        binding: Arc<TraitBinding>,
+    },
 }
 
 /// The per-use override record of a trait reference: every field a call site
@@ -143,6 +149,18 @@ pub struct TraitBinding {
         /// Call-site dispatch mode (`trait X = Alias.traits.Y -> E [client]`):
         /// replaces the mode the atom declared when present.
         pub dispatch: Option<DispatchMode>,
+        /// Entity name renames beyond `linked_entity` (body name → use-site name).
+        pub entities: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
+        /// Entity name → id of the use-site entity the rename targets.
+        pub entity_ids: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
+        /// Trait embed-token renames (body trait name → use-site trait name).
+        pub trait_refs: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
+        /// Role literal expansion: body role → the use-site roles it stands for.
+        pub roles: Option<crate::collections::IndexMap<String, Vec<String>>>,
+        /// Entity name → the field that holds its role.
+        pub role_fields: Option<crate::collections::IndexMap<String, Vec<String>>>,
+        /// Navigate path renames (body page path → use-site page path).
+        pub page_paths: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
 }
 
 impl TraitReference {
@@ -153,6 +171,17 @@ impl TraitReference {
             TraitReference::Reference {
                 reference, binding, ..
             } => reference.as_deref().or(binding.name.as_deref()),
+            TraitReference::Bound { body, binding } => Some(binding.name.as_deref().unwrap_or(&body.name)),
+        }
+    }
+
+    /// The trait this use stands for: an inline body as is, a bound body instantiated by its binding, `None` for an
+    /// unresolved reference or a binding the body refuses.
+    pub fn linked(&self) -> Option<Arc<TraitDefinition>> {
+        match self {
+            TraitReference::Inline(def) => Some(Arc::clone(def)),
+            TraitReference::Bound { body, binding } => crate::schema::instantiate::instantiate(body, binding).ok(),
+            TraitReference::Reference { .. } => None,
         }
     }
 
@@ -162,6 +191,7 @@ impl TraitReference {
         match self {
             TraitReference::Inline(def) => def.id.as_deref(),
             TraitReference::Reference { ref_id, .. } => ref_id.as_deref(),
+            TraitReference::Bound { body, binding } => binding.id.as_deref().or(body.id.as_deref()),
         }
     }
 
@@ -172,6 +202,7 @@ impl TraitReference {
         match self {
             TraitReference::Inline(def) => def.id.as_deref(),
             TraitReference::Reference { binding, .. } => binding.id.as_deref(),
+            TraitReference::Bound { body, binding } => binding.id.as_deref().or(body.id.as_deref()),
         }
     }
 }
@@ -210,6 +241,84 @@ pub(super) struct TraitReferenceFields {
     pub(super) type_args: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
     #[serde(default)]
     pub(super) dispatch: Option<DispatchMode>,
+    #[serde(default)]
+    pub(super) entities: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
+    #[serde(rename = "entityIds", default)]
+    pub(super) entity_ids: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
+    #[serde(rename = "traitRefs", default)]
+    pub(super) trait_refs: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
+    #[serde(default)]
+    pub(super) roles: Option<crate::collections::IndexMap<String, Vec<String>>>,
+    #[serde(rename = "roleFields", default)]
+    pub(super) role_fields: Option<crate::collections::IndexMap<String, Vec<String>>>,
+    #[serde(rename = "pagePaths", default)]
+    pub(super) page_paths: Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
+}
+
+impl TraitReferenceFields {
+    fn into_binding(self) -> (Option<String>, Option<String>, TraitBinding) {
+        (
+            self.reference,
+            self.ref_id,
+            TraitBinding {
+                id: self.id,
+                name: self.name,
+                linked_entity: self.linked_entity,
+                linked_entity_id: self.linked_entity_id,
+                config: self.config,
+                events: self.events,
+                event_ids: self.event_ids,
+                fields: self.fields,
+                listens: self.listens,
+                emits_scope: self.emits_scope,
+                type_args: self.type_args,
+                dispatch: self.dispatch,
+                entities: self.entities,
+                entity_ids: self.entity_ids,
+                trait_refs: self.trait_refs,
+                roles: self.roles,
+                role_fields: self.role_fields,
+                page_paths: self.page_paths,
+            },
+        )
+    }
+}
+
+impl TraitBinding {
+    fn wire<'a>(
+        &'a self,
+        reference: &'a Option<String>,
+        ref_id: &'a Option<String>,
+    ) -> TraitReferenceFieldsRef<'a> {
+        TraitReferenceFieldsRef {
+            reference,
+            ref_id,
+            id: &self.id,
+            name: &self.name,
+            linked_entity: &self.linked_entity,
+            linked_entity_id: &self.linked_entity_id,
+            config: &self.config,
+            events: &self.events,
+            event_ids: &self.event_ids,
+            fields: &self.fields,
+            listens: &self.listens,
+            emits_scope: &self.emits_scope,
+            type_args: &self.type_args,
+            dispatch: &self.dispatch,
+            entities: &self.entities,
+            entity_ids: &self.entity_ids,
+            trait_refs: &self.trait_refs,
+            roles: &self.roles,
+            role_fields: &self.role_fields,
+            page_paths: &self.page_paths,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct BoundWire<'a> {
+    body: &'a TraitDefinition,
+    binding: TraitReferenceFieldsRef<'a>,
 }
 
 /// Borrowing mirror of the `Reference` variant used only by the hand-written
@@ -247,6 +356,18 @@ pub(super) struct TraitReferenceFieldsRef<'a> {
     pub(super) type_args: &'a Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) dispatch: &'a Option<DispatchMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) entities: &'a Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
+    #[serde(rename = "entityIds", skip_serializing_if = "Option::is_none")]
+    pub(super) entity_ids: &'a Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
+    #[serde(rename = "traitRefs", skip_serializing_if = "Option::is_none")]
+    pub(super) trait_refs: &'a Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) roles: &'a Option<crate::collections::IndexMap<String, Vec<String>>>,
+    #[serde(rename = "roleFields", skip_serializing_if = "Option::is_none")]
+    pub(super) role_fields: &'a Option<crate::collections::IndexMap<String, Vec<String>>>,
+    #[serde(rename = "pagePaths", skip_serializing_if = "Option::is_none")]
+    pub(super) page_paths: &'a Option<crate::collections::IndexMap<NonEmptyText, NonEmptyText>>,
 }
 
 impl Serialize for TraitReference {
@@ -264,21 +385,10 @@ impl Serialize for TraitReference {
                 reference,
                 ref_id,
                 binding,
-            } => TraitReferenceFieldsRef {
-                reference,
-                ref_id,
-                id: &binding.id,
-                name: &binding.name,
-                linked_entity: &binding.linked_entity,
-                linked_entity_id: &binding.linked_entity_id,
-                config: &binding.config,
-                events: &binding.events,
-                event_ids: &binding.event_ids,
-                fields: &binding.fields,
-                listens: &binding.listens,
-                emits_scope: &binding.emits_scope,
-                type_args: &binding.type_args,
-                dispatch: &binding.dispatch,
+            } => binding.wire(reference, ref_id).serialize(serializer),
+            TraitReference::Bound { body, binding } => BoundWire {
+                body,
+                binding: binding.wire(&None, &None),
             }
             .serialize(serializer),
         }
@@ -396,28 +506,33 @@ impl<'de> Deserialize<'de> for TraitReference {
             return Err(D::Error::custom(retired.message()));
         }
 
+        if obj.contains_key("body") {
+            let (body, binding) = held
+                .read(|value| {
+                    let crate::value::Value::Object(o) = value else {
+                        return Err("a bound trait must be an object".to_string());
+                    };
+                    let body_value = o.get("body").ok_or_else(|| "a bound trait needs a `body`".to_string())?;
+                    let binding_value = o.get("binding").ok_or_else(|| "a bound trait needs a `binding`".to_string())?;
+                    let body = crate::value_deserialize::read_shared_with(body_value, |v| from_value::<TraitDefinition>(v).map(Arc::new))
+                        .map_err(|e| e.to_string())?;
+                    let fields: TraitReferenceFields = from_value(binding_value).map_err(|e| e.to_string())?;
+                    let (reference, ref_id, binding) = fields.into_binding();
+                    if reference.is_some() || ref_id.is_some() {
+                        return Err("a bound trait's binding carries no `ref` or `refId`".to_string());
+                    }
+                    Ok((body, Arc::new(binding)))
+                })
+                .map_err(D::Error::custom)?;
+            return Ok(TraitReference::Bound { body, binding });
+        }
+
         let is_reference = obj.contains_key("ref") || !obj.contains_key("stateMachine");
         if is_reference {
             let f: TraitReferenceFields =
                 held.read(from_value).map_err(D::Error::custom)?;
-            Ok(TraitReference::Reference {
-                reference: f.reference,
-                ref_id: f.ref_id,
-                binding: TraitBinding {
-                    id: f.id,
-                    name: f.name,
-                    linked_entity: f.linked_entity,
-                    linked_entity_id: f.linked_entity_id,
-                    config: f.config,
-                    events: f.events,
-                    event_ids: f.event_ids,
-                    fields: f.fields,
-                    listens: f.listens,
-                    emits_scope: f.emits_scope,
-                    type_args: f.type_args,
-                    dispatch: f.dispatch,
-                },
-            })
+            let (reference, ref_id, binding) = f.into_binding();
+            Ok(TraitReference::Reference { reference, ref_id, binding })
         } else {
             let td = held
                 .read(|value| crate::value_deserialize::read_shared_with(value, |v| from_value::<TraitDefinition>(v).map(Arc::new)))
