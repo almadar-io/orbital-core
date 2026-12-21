@@ -599,3 +599,21 @@ mod guarded_on_a_client_set_field {
         })), ["STATS_SAMPLE"], "the tick sees the field the client's event set");
     }
 }
+
+#[test]
+fn a_shared_trait_use_ticks_as_its_flat_twin_does() {
+    let body = trait_with_tick("Beat", "BG_PULSE", true, None);
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Board",
+            "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "body": body, "binding": { "name": "First" } }, { "body": body, "binding": { "name": "Second" } }]
+        }]
+    }))
+    .unwrap();
+    let server = EmbeddedServer::new(schema).unwrap();
+    for used in ["First", "Second"] {
+        assert_eq!(emitted(&drive(&server, tick(used, None), &["a"])), ["BG_PULSE"], "{used}");
+    }
+}

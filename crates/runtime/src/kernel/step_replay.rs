@@ -22,7 +22,7 @@ use orbital_core_base::os::{OsError, OsErrorKind, OsOp};
 use crate::secret_source::SecretSource;
 use orbital_core_base::dispatch_mode::DispatchMode;
 use orbital_core_base::effect_types::Effect;
-use orbital_core_base::schema::types::{OrbitalSchema, TraitDefinition, TraitReference};
+use orbital_core_base::schema::types::{OrbitalSchema, TraitDefinition};
 use orbital_core_base::sync::Mutex;
 use orbital_core_base::value::Value;
 use serde::{Deserialize, Serialize};
@@ -241,10 +241,8 @@ pub fn trait_definitions(resolved: &OrbitalSchema) -> BTreeMap<String, Arc<Trait
         .orbitals
         .iter()
         .flat_map(|o| o.traits.iter())
-        .filter_map(|t| match t {
-            TraitReference::Inline(td) => Some((td.name.clone(), Arc::clone(td))),
-            _ => None,
-        })
+        .filter_map(orbital_core_eval::link::linked)
+        .map(|td| (td.name.clone(), td))
         .collect()
 }
 

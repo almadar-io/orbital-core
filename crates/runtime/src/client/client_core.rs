@@ -1423,15 +1423,12 @@ fn init_seeds(traits: &[String]) -> Vec<crate::effects::response::MountSeed> {
 
 /// Every trait some host embeds (orbital-core [`EmbedIndex`] over the schema's inline traits).
 fn embedded_traits(schema: &OrbitalSchema) -> std::collections::HashSet<String> {
-    use orbital_core_base::schema::types::TraitReference;
     let defs: HashMap<String, Arc<orbital_core_base::schema::types::TraitDefinition>> = schema
         .orbitals
         .iter()
         .flat_map(|orbital| orbital.traits.iter())
-        .filter_map(|t| match t {
-            TraitReference::Inline(def) => Some((def.name.clone(), Arc::clone(def))),
-            _ => None,
-        })
+        .filter_map(orbital_core_eval::link::linked)
+        .map(|def| (def.name.clone(), def))
         .collect();
     let index = crate::embed_index::EmbedIndex::build(&defs);
     defs.into_keys()

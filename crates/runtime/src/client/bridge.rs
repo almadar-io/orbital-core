@@ -663,7 +663,6 @@ impl KernelBridge {
 
     /// The inline trait names of `orbital`, in declaration order.
     fn orbital_traits(&self, orbital: &str) -> Vec<String> {
-        use orbital_core_base::schema::types::TraitReference;
         self.schema
             .orbitals
             .iter()
@@ -671,10 +670,8 @@ impl KernelBridge {
             .map(|o| {
                 o.traits
                     .iter()
-                    .filter_map(|tr| match tr {
-                        TraitReference::Inline(td) => Some(td.name.clone()),
-                        _ => None,
-                    })
+                    .filter_map(orbital_core_eval::link::linked)
+                    .map(|td| td.name.clone())
                     .collect()
             })
             .unwrap_or_default()

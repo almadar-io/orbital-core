@@ -458,3 +458,33 @@ fn control_a_clock_armed_event_not_yet_due_does_not_fire_on_the_clients_frame() 
     arm_work(&k, epoch_ms() + 3_600_000.0);
     assert_eq!(fired(&k, 16), Vec::<String>::new());
 }
+
+fn bound_twin() -> EmbeddedKernel {
+    let body = json!({
+        "name": "Beat", "linkedEntity": "E", "dispatch": "client",
+        "stateMachine": { "states": [{ "name": "on", "isInitial": true }], "transitions": [] },
+        "ticks": [{ "name": "beat", "interval": "frame", "effects": [["set", "@entity.n", 1]] }]
+    });
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "E", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] },
+            "traits": [{ "body": body, "binding": { "name": "A" } }, { "body": body, "binding": { "name": "B" } }]
+        }]
+    }))
+    .unwrap();
+    EmbeddedKernel::new(schema, "c").unwrap()
+}
+
+#[test]
+fn a_shared_trait_use_ticks_as_its_flat_twin_does() {
+    assert_eq!(fired(&bound_twin(), 0), fired(&kernel(), 0));
+}
+
+#[test]
+fn a_shared_trait_use_mounts_under_its_bound_name() {
+    let k = bound_twin();
+    k.remount(vec!["B".to_string()]);
+    assert_eq!(fired(&k, 0), ["B"]);
+}

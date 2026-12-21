@@ -218,10 +218,11 @@ impl EmbeddedKernel {
 
     /// [`Self::new`] with `lazy` installed before the program registers, so its lazy orbitals stay stubs that load on
     /// first use (EXEC-LOAD-2).
-    pub fn with_lazy_source(schema: OrbitalSchema, client_id: impl Into<String>, lazy: Option<Arc<dyn crate::LazySource>>) -> Result<Self, EntryError> {
+    pub fn with_lazy_source(mut schema: OrbitalSchema, client_id: impl Into<String>, lazy: Option<Arc<dyn crate::LazySource>>) -> Result<Self, EntryError> {
         if schema.orbitals.is_empty() {
             return Err(EntryError::NoOrbitals);
         }
+        orbital_core_eval::link::link(&mut schema).map_err(|e| EntryError::Register(crate::kernel::KernelError::LinkFailed(e)))?;
         orbital_core_eval::language_loader::preflight().map_err(EntryError::Language)?;
         let ticks = TickClock::browser_from_schema(&schema);
         let entities = Arc::new(InMemoryEntityCache::new());
@@ -321,10 +322,11 @@ impl EmbeddedKernel {
     /// Load a lazy page's program into this kernel (EXEC-LOAD-2: the viewer's kernel loads a lazy page when its route
     /// first needs it), so the frames its session sends for that page's traits are this kernel's own. A program whose
     /// orbitals are all registered already is loaded.
-    pub fn register_lazy(&self, schema: OrbitalSchema) -> Result<(), EntryError> {
+    pub fn register_lazy(&self, mut schema: OrbitalSchema) -> Result<(), EntryError> {
         if schema.orbitals.is_empty() {
             return Err(EntryError::NoOrbitals);
         }
+        orbital_core_eval::link::link(&mut schema).map_err(|e| EntryError::Register(crate::kernel::KernelError::LinkFailed(e)))?;
         if schema.orbitals.iter().all(|o| self.kernel.get_orbital(&o.name).is_some()) {
             return Ok(());
         }
@@ -337,7 +339,8 @@ impl EmbeddedKernel {
 
     /// Load the pending lazy orbital `orbital` from `schema`, the file its host read (EXEC-LOAD-2), as [`Self::register_lazy`]
     /// loads a program: its traits then dispatch and its ticks run.
-    pub fn load_lazy_orbital(&self, orbital: &str, schema: OrbitalSchema) -> Result<(), String> {
+    pub fn load_lazy_orbital(&self, orbital: &str, mut schema: OrbitalSchema) -> Result<(), String> {
+        orbital_core_eval::link::link(&mut schema).map_err(|e| crate::kernel::KernelError::LinkFailed(e).to_string())?;
         let ticks = TickClock::browser_from_schema(&schema);
         self.kernel.load_orbital_from(orbital, crate::LazyProgram { schema }).map_err(|e| e.to_string())?;
         *self.trait_owners.lock() = Arc::new(TraitOwners::from_kernel(&self.kernel));

@@ -15,7 +15,7 @@ use std::prelude::v1::*;
 
 use orbital_core_base::value::Shared;
 use orbital_core_base::cron::{cron_matches, parse_cron, CronFields};
-use orbital_core_base::schema::types::{Orbital, OrbitalSchema, StringOrNumber, TraitReference};
+use orbital_core_base::schema::types::{Orbital, OrbitalSchema, StringOrNumber};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -126,7 +126,7 @@ impl TickClock {
         let mut deadlines = BTreeSet::new();
         for orbital in orbitals {
             for reference in &orbital.traits {
-                let TraitReference::Inline(def) = reference else {
+                let Some(def) = orbital_core_eval::link::linked(reference) else {
                     continue;
                 };
                 for tick in def.ticks.iter().flatten().filter(|tick| tick.is_deadline() && (!browser || def.browser_fires(tick))) {
@@ -367,6 +367,7 @@ impl TickClock {
 mod tests {
     use super::*;
     use orbital_core_base::json_value::from_json_value;
+    use orbital_core_base::schema::types::TraitReference;
     use serde_json::json;
 
     fn schema(ticks: serde_json::Value) -> OrbitalSchema {

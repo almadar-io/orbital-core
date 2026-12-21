@@ -27,7 +27,7 @@ use crate::program_machine::{
 };
 use crate::render_report::{RenderReport, RenderVerdict};
 use orbital_core_base::drawable::{is_draw_host, is_drawable};
-use orbital_core_base::schema::types::{OrbitalSchema, TraitDefinition, TraitReference};
+use orbital_core_base::schema::types::{OrbitalSchema, TraitDefinition};
 use orbital_core_base::value::Value;
 use orbital_core_base::value::ValueMap;
 use std::collections::{HashMap, HashSet};
@@ -59,16 +59,13 @@ pub trait RenderTarget {
     }
 }
 
-/// Every inline trait in `schema` (post-`uses` resolution they are all inline).
-fn inline_traits(schema: &OrbitalSchema) -> Vec<&TraitDefinition> {
+/// Every trait in `schema`, each use linked to the body it stands for.
+fn inline_traits(schema: &OrbitalSchema) -> Vec<Arc<TraitDefinition>> {
     schema
         .orbitals
         .iter()
         .flat_map(|orbital| orbital.traits.iter())
-        .filter_map(|tr| match tr {
-            TraitReference::Inline(td) => Some(&**td),
-            _ => None,
-        })
+        .filter_map(orbital_core_eval::link::linked)
         .collect()
 }
 
@@ -234,9 +231,7 @@ where
         // goes through the same cross-trait listener routing the GUI uses — not the modal
         // trait in isolation (which masked the routing gap).
         let Some(idx) = schema.orbitals.iter().position(|o| {
-            o.traits.iter().any(|t| {
-                matches!(t, orbital_core_base::schema::types::TraitReference::Inline(td) if td.name == path.source_trait)
-            })
+            o.traits.iter().any(|t| orbital_core_eval::link::linked(t).is_some_and(|td| td.name == path.source_trait))
         }) else {
             continue;
         };
@@ -249,17 +244,14 @@ where
                 .orbitals
                 .iter()
                 .flat_map(|o| o.traits.iter())
-                .find_map(|t| match t {
-                    orbital_core_base::schema::types::TraitReference::Inline(td)
-                        if td.name == trait_name =>
-                    {
-                        td.state_machine
-                            .events
-                            .as_ref()
-                            .and_then(|events| events.iter().find(|e| e.key == event))
-                            .and_then(|e| e.payload_schema.clone())
-                    }
-                    _ => None,
+                .filter_map(orbital_core_eval::link::linked)
+                .find(|td| td.name == trait_name)
+                .and_then(|td| {
+                    td.state_machine
+                        .events
+                        .as_ref()
+                        .and_then(|events| events.iter().find(|e| e.key == event))
+                        .and_then(|e| e.payload_schema.clone())
                 })
         };
         let rows_for = |entity: &str| app.entities.get(entity).map(Vec::as_slice);
@@ -355,7 +347,7 @@ struct ProgramFacts {
 
 impl ProgramFacts {
     fn new(schema: &OrbitalSchema) -> Result<Self, String> {
-        use orbital_core_base::schema::types::{EntityRef, TraitReference};
+        use orbital_core_base::schema::types::EntityRef;
         let gated = schema
             .orbitals
             .iter()
@@ -369,13 +361,8 @@ impl ProgramFacts {
             .orbitals
             .iter()
             .flat_map(|o| o.traits.iter())
-            .filter_map(|t| match t {
-                TraitReference::Inline(td) => td
-                    .linked_entity
-                    .as_ref()
-                    .map(|e| (td.name.clone(), e.clone())),
-                _ => None,
-            })
+            .filter_map(orbital_core_eval::link::linked)
+            .filter_map(|td| td.linked_entity.as_ref().map(|e| (td.name.clone(), e.clone())))
             .collect();
         let overlay_only = orbital_core_eval::slots::overlay_only_traits(schema).map_err(|e| format!("{}: {e}", e.code()))?;
         Ok(Self {
@@ -454,15 +441,10 @@ pub fn played_render_facts<F>(
 where
     F: Fn(&OrbitalSchema, usize) -> Result<Arc<dyn ServerBridge>, String>,
 {
-    use orbital_core_base::schema::types::TraitReference;
     let idx = schema
         .orbitals
         .iter()
-        .position(|o| {
-            o.traits
-                .iter()
-                .any(|t| matches!(t, TraitReference::Inline(td) if td.name == trait_name))
-        })
+        .position(|o| o.traits.iter().any(|t| orbital_core_eval::link::linked(t).is_some_and(|td| td.name == trait_name)))
         .ok_or_else(|| format!("the program has no trait \"{trait_name}\""))?;
     let build_app = |idx: usize| -> Result<ClientCore, String> {
         let bridge = make_bridge(schema, idx)?;
