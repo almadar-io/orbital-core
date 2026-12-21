@@ -20,7 +20,7 @@ fn schema_json() -> serde_json::Value {
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
-            "entity": { "name": "Draft", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "name", "type": "string" }, { "name": "seen", "type": "string" }] },
+            "entity": { "name": "Draft", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "name", "type": "string" }, { "name": "seen", "type": "string" }, { "name": "who", "type": "string" }] },
             "traits": [{ "name": "Editor", "linkedEntity": "Draft",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                     "transitions": [
@@ -1014,4 +1014,75 @@ fn k4_a_mount_inside_the_ended_expiry_revives_and_one_past_it_sets_the_session_u
     assert!(!server.kernel().session_ended("tab-b"), "the expiry did not prune the ended mark");
     done(server.start("Main", mount("tab-b", Some("kept"))).unwrap());
     assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-b", None)).unwrap())), json!("fresh"), "a mount past the expiry revived a pruned session");
+}
+
+/// EXEC-DIST-20: a session's end is delivered once, as `$SESSION_FREED { clientId }`, to a program-wide trait that listens.
+fn presence_schema() -> OrbitalSchema {
+    let mut program = schema_json();
+    let orbital = &mut program["orbitals"][0];
+    orbital["traits"].as_array_mut().unwrap().push(json!({ "name": "Presence", "linkedEntity": "Draft",
+        "listens": [{ "event": "$SESSION_FREED", "triggers": "GONE" }],
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+            "transitions": [{ "from": "idle", "to": "idle", "event": "GONE", "effects": [["set", "@entity.seen", "@payload.clientId"], ["set", "@entity.who", "@payload.userId"]] }] } }));
+    orbital["pages"] = json!([{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Presence" }] }]);
+    from_json_value(&program).unwrap()
+}
+
+/// The embedded host runs the program's mailbox in its next turn (as `settle` does for `$PROC_DOWN`): the caller pumps one mount first.
+fn presence_seen(server: &EmbeddedServer) -> serde_json::Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let seen = serde_json::to_value(&server.kernel().program_turn().snapshot_trait("Presence", None).entity).unwrap()["seen"].clone();
+        if !seen.is_null() || std::time::Instant::now() > deadline {
+            return seen;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn exec_dist_20_a_sessions_end_tells_a_listening_program_trait_the_client_id() {
+    let server = EmbeddedServer::new(presence_schema()).unwrap();
+    mount_session(&server, "Main", "tab-a");
+    let stream = server.open_session_stream("tab-a");
+    assert!(server.close_session_stream(stream));
+    mount_session(&server, "Main", "tab-z");
+    assert_eq!(presence_seen(&server), json!("tab-a"));
+}
+
+#[test]
+fn exec_dist_20_control_a_session_with_an_open_stream_is_not_announced() {
+    let server = EmbeddedServer::new(presence_schema()).unwrap();
+    mount_session(&server, "Main", "tab-a");
+    let _stream = server.open_session_stream("tab-a");
+    mount_session(&server, "Main", "tab-b");
+    server.kernel().free_session("tab-b");
+    mount_session(&server, "Main", "tab-z");
+    assert_eq!(presence_seen(&server), json!("tab-b"), "only the freed session is named; the live tab-a (control) is not");
+}
+
+fn presence_who(server: &EmbeddedServer) -> serde_json::Value {
+    serde_json::to_value(&server.kernel().program_turn().snapshot_trait("Presence", None).entity).unwrap()["who"].clone()
+}
+
+#[test]
+fn exec_dist_20_the_payload_carries_the_signed_in_members_id() {
+    let server = EmbeddedServer::new(presence_schema()).unwrap();
+    crate::support::identity::enable(server.kernel(), &[]);
+    crate::support::identity::sign_in_server(&server, "tab-a", "u1", json!({}));
+    server.kernel().free_session("tab-a");
+    mount_session(&server, "Main", "tab-z");
+    assert_eq!(presence_seen(&server), json!("tab-a"));
+    assert_eq!(presence_who(&server), json!("u1"));
+}
+
+#[test]
+fn exec_dist_20_control_a_session_with_no_signed_in_member_carries_no_user_id() {
+    let server = EmbeddedServer::new(presence_schema()).unwrap();
+    crate::support::identity::enable(server.kernel(), &[]);
+    mount_session(&server, "Main", "tab-a");
+    server.kernel().free_session("tab-a");
+    mount_session(&server, "Main", "tab-z");
+    assert_eq!(presence_seen(&server), json!("tab-a"));
+    assert!(presence_who(&server).is_null(), "no member signed in: userId is absent");
 }

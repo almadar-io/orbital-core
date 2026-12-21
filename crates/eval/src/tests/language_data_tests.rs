@@ -345,7 +345,7 @@ mod tests {
         let mut doc: Value = orbital_core_base::json_value::from_json_str(&format!(
             r#"{{"categories":{{"arithmetic":{{"description":"","target":["rust","ts"]}},"other":{{"description":"","target":{category_targets}}},"effect":{{"description":"","target":[]}}}},
                 "operators":{{"+":{{"category":"arithmetic","minArity":2,"returnType":"number"}},"{op}":{{"category":"other","minArity":0,"returnType":"number"}},
-                "emit":{{"category":"effect","minArity":1,"returnType":"void","busExcluded":["INIT","LOAD","$MOUNT"],"kernelProduced":["$PROC_DOWN"]}},
+                "emit":{{"category":"effect","minArity":1,"returnType":"void","busExcluded":["INIT","LOAD","$MOUNT"],"kernelProduced":["$PROC_DOWN","$SESSION_FREED"]}},
                 "program/dispatch":{{"category":"effect","minArity":1,"returnType":"void","targetOptions":["orbital","targetTrait","event"]}}}}}}"#
         ))
         .unwrap();

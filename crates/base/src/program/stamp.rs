@@ -122,6 +122,9 @@ fn declaration_ids(schema: &OrbitalSchema) -> Vec<(String, Option<String>)> {
                 }
                 TraitReference::Bound { binding, body } => {
                     out.push((format!("{trait_at}.id"), binding.id.clone().or_else(|| body.id.clone())));
+                    for (ei, ev) in body.state_machine.events.iter().flatten().enumerate() {
+                        out.push((format!("{trait_at}.stateMachine.events[{ei}].id"), ev.id.clone()));
+                    }
                 }
             }
         }
@@ -295,25 +298,26 @@ fn stamp_orbital(orbital: &mut Orbital, synthetic_traits: &HashSet<String>, mint
     mint_trait_ids(orbital, synthetic_traits, &parent_of, &mut ids, minter);
 
     // Per-trait event ids (parent = the owning trait id).
-    for tr in &mut orbital.traits {
-        if let TraitReference::Inline(td) = tr {
-            let Some(trait_id) = td.id.clone() else {
-                continue;
-            };
-            let mut event_ids: HashMap<String, String> = HashMap::new();
-            for ev in td.state_machine.events.iter().flatten() {
-                let id = minter.mint(IdKind::Event, &ev.key, Some(&trait_id));
-                ids.events_any.entry(ev.key.clone()).or_insert(id.clone());
-                event_ids.insert(ev.key.clone(), id);
-            }
-            for e in td.emits.iter().flatten() {
-                if !event_ids.contains_key(&e.event) {
-                    let id = minter.mint(IdKind::Event, &e.event, Some(&trait_id));
-                    event_ids.insert(e.event.clone(), id);
-                }
-            }
-            ids.trait_events.insert(trait_id, event_ids);
+    for tr in &orbital.traits {
+        let Some(td) = tr.linked() else {
+            continue;
+        };
+        let Some(trait_id) = td.id.clone() else {
+            continue;
+        };
+        let mut event_ids: HashMap<String, String> = HashMap::new();
+        for ev in td.state_machine.events.iter().flatten() {
+            let id = minter.mint(IdKind::Event, &ev.key, Some(&trait_id));
+            ids.events_any.entry(ev.key.clone()).or_insert(id.clone());
+            event_ids.insert(ev.key.clone(), id);
         }
+        for e in td.emits.iter().flatten() {
+            if !event_ids.contains_key(&e.event) {
+                let id = minter.mint(IdKind::Event, &e.event, Some(&trait_id));
+                event_ids.insert(e.event.clone(), id);
+            }
+        }
+        ids.trait_events.insert(trait_id, event_ids);
     }
 
     // Per-trait entity-ref + trait-embed id side-maps (V4 leverage-ids). Scan each
@@ -326,23 +330,25 @@ fn stamp_orbital(orbital: &mut Orbital, synthetic_traits: &HashSet<String>, mint
     // map only at genuine ref positions, so extra entries are inert; a MISSING entry is
     // the only hazard, so the scan errs broad.
     for tr in &mut orbital.traits {
-        let TraitReference::Inline(td) = tr else {
-            continue;
-        };
-        let Ok(body) = serde_json::to_value(&**td) else {
-            continue;
-        };
-        let mut ent_names: HashSet<String> = HashSet::new();
-        collect_entity_ref_names(&body, &ids.entities, &mut ent_names);
-        let ent_names: std::collections::BTreeSet<String> = ent_names.into_iter().collect();
-        let entity_map: crate::collections::IndexMap<String, String> = ent_names
-            .into_iter()
-            .filter_map(|n| ids.entities.get(&n).map(|id| (n, id.clone())))
-            .collect();
-        let td = Arc::make_mut(td);
-        td.entity_ref_ids = (!entity_map.is_empty()).then_some(entity_map);
-
-        td.trait_embed_ids = embed_id_map(td, &ids.traits);
+        let _ = crate::schema::instantiate::edit_linked(tr, |td| {
+            let Ok(body) = serde_json::to_value(&**td) else {
+                return;
+            };
+            let mut ent_names: HashSet<String> = HashSet::new();
+            collect_entity_ref_names(&body, &ids.entities, &mut ent_names);
+            let ent_names: std::collections::BTreeSet<String> = ent_names.into_iter().collect();
+            let entity_map: crate::collections::IndexMap<String, String> = ent_names
+                .into_iter()
+                .filter_map(|n| ids.entities.get(&n).map(|id| (n, id.clone())))
+                .collect();
+            let entity_ref_ids = (!entity_map.is_empty()).then_some(entity_map);
+            let trait_embed_ids = embed_id_map(td, &ids.traits);
+            if td.entity_ref_ids != entity_ref_ids || td.trait_embed_ids != trait_embed_ids {
+                let td = Arc::make_mut(td);
+                td.entity_ref_ids = entity_ref_ids;
+                td.trait_embed_ids = trait_embed_ids;
+            }
+        });
     }
 
     // V4-W5 config-ref id side-map — covers BOTH inline and REFERENCE traits
@@ -385,7 +391,7 @@ fn stamp_orbital(orbital: &mut Orbital, synthetic_traits: &HashSet<String>, mint
 fn embed_parents(orbital: &Orbital, synthetic_traits: &HashSet<String>) -> HashMap<String, String> {
     let mut candidates: HashMap<String, Vec<String>> = HashMap::new();
     for tr in &orbital.traits {
-        let TraitReference::Inline(td) = tr else {
+        let Some(td) = tr.linked() else {
             continue;
         };
         let mut refs: HashSet<String> = HashSet::new();
@@ -528,17 +534,29 @@ pub fn refresh_trait_embed_ids(schema: &mut OrbitalSchema) {
             .traits
             .iter()
             .filter_map(|tr| match tr {
-                TraitReference::Inline(td) => td.id.clone().map(|id| (td.name.clone(), id)),
-                _ => None,
+                TraitReference::Inline(_) | TraitReference::Bound { .. } => {
+                    Some((tr.trait_name()?.to_string(), tr.trait_decl_id()?.to_string()))
+                }
+                TraitReference::Reference { .. } => None,
             })
             .collect();
         for tr in &mut orbital.traits {
-            let TraitReference::Inline(td) = tr else { continue };
-            let next = embed_id_map(td, &trait_ids);
-            if td.trait_embed_ids != next {
-                Arc::make_mut(td).trait_embed_ids = next;
-            }
+            let _ = crate::schema::instantiate::edit_linked(tr, |td| {
+                let next = embed_id_map(td, &trait_ids);
+                if td.trait_embed_ids != next {
+                    Arc::make_mut(td).trait_embed_ids = next;
+                }
+            });
         }
+    }
+}
+
+/// Write a minted declaration id onto its use: an inline body, or the binding of a bound or referenced use.
+fn set_trait_decl_id(tr: &mut TraitReference, id: &str) {
+    match tr {
+        TraitReference::Inline(td) => Arc::make_mut(td).id = Some(id.to_string()),
+        TraitReference::Bound { binding, .. } => Arc::make_mut(binding).id = Some(id.to_string()),
+        TraitReference::Reference { binding, .. } => binding.id = Some(id.to_string()),
     }
 }
 
@@ -555,7 +573,10 @@ fn mint_trait_ids(
         .traits
         .iter()
         .enumerate()
-        .filter_map(|(i, tr)| matches!(tr, TraitReference::Inline(_)).then_some(i))
+        .filter_map(|(i, tr)| match tr {
+            TraitReference::Inline(_) | TraitReference::Bound { .. } => Some(i),
+            TraitReference::Reference { .. } => None,
+        })
         .collect();
 
     loop {
@@ -564,7 +585,11 @@ fn mint_trait_ids(
         for idx in pending {
             let name = match &orbital.traits[idx] {
                 TraitReference::Inline(td) => td.name.clone(),
-                _ => continue,
+                tr @ TraitReference::Bound { .. } => match tr.trait_name() {
+                    Some(name) => name.to_string(),
+                    None => continue,
+                },
+                TraitReference::Reference { .. } => continue,
             };
             let derive_parent = synthetic_traits
                 .contains(&name)
@@ -581,9 +606,7 @@ fn mint_trait_ids(
                 },
                 None => minter.mint(IdKind::Trait, &name, None),
             };
-            if let TraitReference::Inline(td) = &mut orbital.traits[idx] {
-                Arc::make_mut(td).id = Some(id.clone());
-            }
+            set_trait_decl_id(&mut orbital.traits[idx], &id);
             ids.traits.insert(name, id);
             progressed = true;
         }
@@ -594,12 +617,9 @@ fn mint_trait_ids(
             // Cycle / missing parent — mint the remainder normally so no node
             // is left id-less.
             for idx in &still_pending {
-                if let TraitReference::Inline(td) = &orbital.traits[*idx] {
-                    let name = td.name.clone();
+                if let Some(name) = orbital.traits[*idx].trait_name().map(str::to_string) {
                     let id = minter.mint(IdKind::Trait, &name, None);
-                    if let TraitReference::Inline(td) = &mut orbital.traits[*idx] {
-                        Arc::make_mut(td).id = Some(id.clone());
-                    }
+                    set_trait_decl_id(&mut orbital.traits[*idx], &id);
                     ids.traits.insert(name, id);
                 }
             }
@@ -617,13 +637,9 @@ fn mint_trait_ids(
     // The local name is the explicit `name:` else the reference's last
     // `.`-segment; a name already minted is skipped (first declaration wins).
     for tr in orbital.traits.iter_mut() {
-        let TraitReference::Reference {
-            reference,
-            binding,
-            ..
-        } = tr
-        else {
-            continue;
+        let (reference, binding) = match tr {
+            TraitReference::Reference { reference, binding, .. } => (reference, binding),
+            TraitReference::Inline(_) | TraitReference::Bound { .. } => continue,
         };
         let local_name = binding.name.clone().or_else(|| {
             reference

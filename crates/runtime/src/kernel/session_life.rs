@@ -240,9 +240,17 @@ impl SessionLives {
                 return;
             }
         };
+        let already_ended = self.ended.read().contains_key(session);
         // Ended first, so a message checked from here on is dropped rather than stepped into what goes next.
         if mark {
             self.ended.write().entry(session.to_string()).or_default();
+        }
+        if mark && !already_ended {
+            contain_end_step(session, "freed listeners", || {
+                if let Some(kernel) = self.program.read().as_ref().and_then(std::sync::Weak::upgrade) {
+                    kernel.notify_session_freed(session);
+                }
+            });
         }
         contain_end_step(session, "guests", || {
             self.close_guests_of(dispatch_scope::KeyRef::of(&key));

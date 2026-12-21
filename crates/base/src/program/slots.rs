@@ -135,7 +135,7 @@ pub fn non_main_slot_transitions(schema: &OrbitalSchema) -> Result<Vec<SlotTrans
     let mut out = Vec::new();
     for orbital in &schema.orbitals {
         for tr in &orbital.traits {
-            let TraitReference::Inline(td) = tr else {
+            let Some(td) = tr.linked() else {
                 continue;
             };
             for t in &td.state_machine.transitions {
@@ -189,12 +189,12 @@ pub struct ModalOpenPath {
 /// opens it: if the modal trait `listens` for the transition's event from another trait,
 /// that emitter is the source; otherwise the modal trait opens it directly.
 pub fn modal_open_paths(schema: &OrbitalSchema) -> Result<Vec<ModalOpenPath>, crate::language_data::LanguageDataError> {
-    type ListenRoute<'a> = (&'a str, &'a str, &'a Option<crate::schema::sexpr::SObject>);
-    let mut listen_index: std::collections::HashMap<(&str, &str), Vec<ListenRoute<'_>>> =
+    type ListenRoute = (String, String, Option<crate::schema::sexpr::SObject>);
+    let mut listen_index: std::collections::HashMap<(String, String), Vec<ListenRoute>> =
         std::collections::HashMap::new();
     for orbital in &schema.orbitals {
         for tr in &orbital.traits {
-            let TraitReference::Inline(td) = tr else {
+            let Some(td) = tr.linked() else {
                 continue;
             };
             let Some(listens) = &td.listens else { continue };
@@ -202,9 +202,9 @@ pub fn modal_open_paths(schema: &OrbitalSchema) -> Result<Vec<ModalOpenPath>, cr
                 let triggers = l.triggers.as_deref().unwrap_or(&l.event);
                 if let Some(src) = listen_source_trait(&l.source) {
                     listen_index
-                        .entry((td.name.as_str(), triggers))
+                        .entry((td.name.clone(), triggers.to_string()))
                         .or_default()
-                        .push((src, l.event.as_str(), &l.payload_mapping));
+                        .push((src.to_string(), l.event.to_string(), l.payload_mapping.clone()));
                 }
             }
         }
@@ -212,13 +212,13 @@ pub fn modal_open_paths(schema: &OrbitalSchema) -> Result<Vec<ModalOpenPath>, cr
 
     let mut paths = Vec::new();
     for st in non_main_slot_transitions(schema)? {
-        match listen_index.get(&(st.trait_name.as_str(), st.event.as_str())) {
+        match listen_index.get(&(st.trait_name.clone(), st.event.clone())) {
             Some(routes) => {
                 for (src_trait, src_event, mapping) in routes {
                     paths.push(ModalOpenPath {
-                        source_trait: src_trait.to_string(),
-                        source_event: src_event.to_string(),
-                        payload_mapping: (*mapping).clone(),
+                        source_trait: src_trait.clone(),
+                        source_event: src_event.clone(),
+                        payload_mapping: mapping.clone(),
                         modal_trait: st.trait_name.clone(),
                         slot: st.slot.clone(),
                         modal_event: st.event.clone(),
@@ -268,7 +268,7 @@ pub fn overlay_only_traits(schema: &OrbitalSchema) -> Result<std::collections::H
     let mut out = std::collections::HashSet::new();
     for orbital in &schema.orbitals {
         for tr in &orbital.traits {
-            let TraitReference::Inline(td) = tr else {
+            let Some(td) = tr.linked() else {
                 continue;
             };
             let sm = &td.state_machine;

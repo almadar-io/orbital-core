@@ -184,6 +184,7 @@ pub fn inbound_end_answer(end: InboundEnd<'_>, trait_name: &str, event: &str, fa
     if !failures.is_empty() {
         body["failures"] = serde_json::json!(failures);
     }
+    tracing::warn!(target: crate::logging::ns::RUNTIME_KERNEL, code, trait_name, event, error = %error, "an inbound request ended without its answer");
     InboundAnswer {
         status: 500,
         body: body.to_string(),

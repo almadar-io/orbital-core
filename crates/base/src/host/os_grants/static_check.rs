@@ -10,8 +10,9 @@ use super::{
 use crate::collections::IndexMap;
 use crate::os::{split_envelope, OsOp};
 use crate::schema::types::{ListenDefinition, ListenSource, TickDefinition, TransitionDefinition};
-use crate::schema::{ConfigField, Orbital, OrbitalSchema, SExpression, TraitDefinition, TraitReference};
+use crate::schema::{ConfigField, OrbitalSchema, SExpression, TraitDefinition, TraitReference};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 #[cfg(not(feature = "std"))]
@@ -335,13 +336,10 @@ impl Reach {
 /// no state or a reachable one. What a running transition or tick effect names becomes a live event, until nothing
 /// new runs. An event no edge triggers and no effect of the trait names is an entry, as is a lifecycle event. A
 /// machine with no initial state counts every state as reachable.
-fn live_reach<'a>(orbital: &'a Orbital, trait_def: &'a TraitDefinition, raised_cache: &mut Raised<'a>) -> Reach {
+fn live_reach<'a>(siblings: &'a [(usize, Arc<TraitDefinition>)], trait_def: &'a TraitDefinition, raised_cache: &mut Raised<'a>) -> Reach {
     let listens: Vec<&ListenDefinition> = trait_def.listens.iter().flat_map(|l| l.iter()).collect();
     let trait_named = |name: &str| {
-        orbital.traits.iter().find_map(|reference| match reference {
-            TraitReference::Inline(td) if td.name == name => Some(td),
-            _ => None,
-        })
+        siblings.iter().map(|(_, td)| &**td).find(|td| td.name == name)
     };
     let mut raised_by = |source: &'a TraitDefinition, event: &str| {
         raised_cache
@@ -437,8 +435,8 @@ fn live_reach<'a>(orbital: &'a Orbital, trait_def: &'a TraitDefinition, raised_c
     }
 }
 
-fn reachable_effect_sites<'a>(orbital: &'a Orbital, trait_def: &'a TraitDefinition, path: &str, raised_cache: &mut Raised<'a>) -> Vec<(&'a SExpression, String)> {
-    let reach = live_reach(orbital, trait_def, raised_cache);
+fn reachable_effect_sites<'a>(siblings: &'a [(usize, Arc<TraitDefinition>)], trait_def: &'a TraitDefinition, path: &str, raised_cache: &mut Raised<'a>) -> Vec<(&'a SExpression, String)> {
+    let reach = live_reach(siblings, trait_def, raised_cache);
     sites_where(trait_def, path, |transition| reach.transition_runs(transition), |tick| reach.tick_runs(tick))
 }
 
@@ -976,13 +974,13 @@ fn written(schema: &OrbitalSchema) -> Result<Vec<OsGrantFinding>, crate::languag
             );
         }
         let grants = schema.orbital_os_grants(orbital);
+        let linked: Vec<(usize, Arc<TraitDefinition>)> =
+            orbital.traits.iter().enumerate().filter_map(|(j, reference)| reference.linked().map(|td| (j, td))).collect();
         let mut raised_cache = Raised::new();
-        for (j, trait_ref) in orbital.traits.iter().enumerate() {
-            let TraitReference::Inline(trait_def) = trait_ref else {
-                continue;
-            };
-            let path = trait_path(i, &orbital.name, j, trait_ref);
-            for (effect, site) in reachable_effect_sites(orbital, trait_def, &path, &mut raised_cache) {
+        for (j, trait_def) in &linked {
+            let trait_ref = &orbital.traits[*j];
+            let path = trait_path(i, &orbital.name, *j, trait_ref);
+            for (effect, site) in reachable_effect_sites(&linked, trait_def, &path, &mut raised_cache) {
                 each_os_call(effect, &mut |op, args| {
                     let (positional, _) = split_envelope(op, args)?;
                     #[cfg(feature = "wgsl")]
@@ -1518,17 +1516,17 @@ fn needs(schema: &OrbitalSchema, mut out: FindingSink<'_>) -> Result<Needs, crat
     NEEDS_RUNS.with(|runs| runs.set(runs.get() + 1));
     let mut needs_by_orbital: Vec<Vec<OsRequirement>> = Vec::new();
     let mut declared_by_orbital: Vec<bool> = Vec::new();
-    let mut relevant: BTreeMap<*const TraitDefinition, bool> = BTreeMap::new();
+    let mut relevant: BTreeMap<*const TraitDefinition, (Arc<TraitDefinition>, bool)> = BTreeMap::new();
     for (i, orbital) in schema.orbitals.iter().enumerate() {
         let grants = schema.orbital_os_grants(orbital);
         let mut needs: Vec<OsRequirement> = Vec::new();
         let mut declared_guest = false;
+        let linked: Vec<(usize, Arc<TraitDefinition>)> =
+            orbital.traits.iter().enumerate().filter_map(|(j, reference)| reference.linked().map(|td| (j, td))).collect();
         let mut raised_cache = Raised::new();
-        for (j, trait_ref) in orbital.traits.iter().enumerate() {
-            let TraitReference::Inline(trait_def) = trait_ref else {
-                continue;
-            };
-            let path = trait_path(i, &orbital.name, j, trait_ref);
+        for (j, trait_def) in &linked {
+            let trait_ref = &orbital.traits[*j];
+            let path = trait_path(i, &orbital.name, *j, trait_ref);
             let config = trait_def.config.clone().unwrap_or_default();
             for knob in config.values() {
                 knob.default.iter().for_each(|default| program_uses(default, &config, &mut needs));
@@ -1536,12 +1534,15 @@ fn needs(schema: &OrbitalSchema, mut out: FindingSink<'_>) -> Result<Needs, crat
                     needs.push(OsRequirement::Env { name: name.to_string() });
                 }
             }
-            if !*relevant.entry(std::sync::Arc::as_ptr(trait_def)).or_insert_with(|| body_grant_relevant(trait_def)) {
+            let (_, is_relevant) = relevant
+                .entry(Arc::as_ptr(trait_def))
+                .or_insert_with(|| (Arc::clone(trait_def), body_grant_relevant(trait_def)));
+            if !*is_relevant {
                 continue;
             }
             #[cfg(test)]
             TRAIT_BODIES_ANALYSED.with(|runs| runs.set(runs.get() + 1));
-            trait_needs(&orbital.name, &grants, trait_def, reachable_effect_sites(orbital, trait_def, &path, &mut raised_cache), &mut needs, &mut declared_guest, FindingSink(out.0.as_deref_mut()))?;
+            trait_needs(&orbital.name, &grants, trait_def, reachable_effect_sites(&linked, trait_def, &path, &mut raised_cache), &mut needs, &mut declared_guest, FindingSink(out.0.as_deref_mut()))?;
         }
         needs.extend(grants.config_gated.iter().map(|gated| gated.need.clone()));
         needs_by_orbital.push(needs);

@@ -66,38 +66,12 @@ pub fn parse_schema_file(path: &std::path::Path) -> Result<OrbitalSchema> {
 /// post-inline in the compiler (so raw `.orb` input is canonicalized before
 /// validation + codegen).
 pub fn normalize_fn_shapes(schema: &mut OrbitalSchema) {
+    crate::schema::instantiate::edit_bodies(schema, |td| normalize_trait_body(Arc::make_mut(td)));
     for orbital in &mut schema.orbitals {
         normalize_entity_ref_defaults(&mut orbital.entity);
         for tref in &mut orbital.traits {
             match tref {
-                TraitReference::Inline(td) => {
-                    let td = Arc::make_mut(td);
-                    td.state_machine.edit(|machine| {
-                        for p in machine.propositions_mut() {
-                            p.normalize_fn_shapes();
-                        }
-                        for tr in &mut machine.transitions {
-                            if let Some(g) = tr.guard.as_mut() {
-                                g.normalize_fn_shapes();
-                            }
-                            if let Some(effs) = tr.effects.as_mut() {
-                                for e in effs.iter_mut() {
-                                    e.normalize_fn_shapes();
-                                }
-                            }
-                        }
-                    });
-                    if let Some(ticks) = td.ticks.as_mut() {
-                        for tk in ticks.iter_mut() {
-                            if let Some(g) = tk.guard.as_mut() {
-                                g.normalize_fn_shapes();
-                            }
-                            for e in tk.effects.iter_mut() {
-                                e.normalize_fn_shapes();
-                            }
-                        }
-                    }
-                }
+                TraitReference::Inline(_) => {}
                 TraitReference::Bound { binding, .. } => {
                     if let Some(cfg) = Arc::make_mut(binding).config.as_mut() {
                         for field in cfg.values_mut() {
@@ -116,6 +90,34 @@ pub fn normalize_fn_shapes(schema: &mut OrbitalSchema) {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+fn normalize_trait_body(td: &mut crate::schema::TraitDefinition) {
+    td.state_machine.edit(|machine| {
+        for p in machine.propositions_mut() {
+            p.normalize_fn_shapes();
+        }
+        for tr in &mut machine.transitions {
+            if let Some(g) = tr.guard.as_mut() {
+                g.normalize_fn_shapes();
+            }
+            if let Some(effs) = tr.effects.as_mut() {
+                for e in effs.iter_mut() {
+                    e.normalize_fn_shapes();
+                }
+            }
+        }
+    });
+    if let Some(ticks) = td.ticks.as_mut() {
+        for tk in ticks.iter_mut() {
+            if let Some(g) = tk.guard.as_mut() {
+                g.normalize_fn_shapes();
+            }
+            for e in tk.effects.iter_mut() {
+                e.normalize_fn_shapes();
             }
         }
     }

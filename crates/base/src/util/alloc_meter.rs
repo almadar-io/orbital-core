@@ -41,6 +41,39 @@ static PEAK: AtomicIsize = AtomicIsize::new(0);
 std::thread_local! {
     static THREAD_COUNTS: Cell<AllocCounts> = const { Cell::new(AllocCounts { allocs: 0, bytes: 0 }) };
     static THREAD_HELD: Cell<ThreadHeld> = const { Cell::new(ThreadHeld { live: 0, peak: 0 }) };
+    static METER_HERE: Cell<bool> = const { Cell::new(false) };
+}
+
+static METERING_HERE: AtomicUsize = AtomicUsize::new(0);
+
+fn counting() -> bool {
+    metering() || (METERING_HERE.load(Ordering::Relaxed) > 0 && METER_HERE.try_with(Cell::get).unwrap_or(false))
+}
+
+/// What this thread allocates from [`Kept::start`] to [`Kept::bytes`] and does not free, counted whether or not
+/// [`set_metering`] is on (EXEC-COST-2). Zero in a binary that declared no counting allocator ([`installed`]).
+pub struct Kept {
+    was: bool,
+    before: isize,
+}
+
+impl Kept {
+    pub fn start() -> Self {
+        let was = METER_HERE.try_with(|here| here.replace(true)).unwrap_or(false);
+        METERING_HERE.fetch_add(1, Ordering::Relaxed);
+        Kept { was, before: thread_held().live }
+    }
+
+    pub fn bytes(self) -> u64 {
+        (thread_held().live - self.before).max(0) as u64
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        METERING_HERE.fetch_sub(1, Ordering::Relaxed);
+        let _ = METER_HERE.try_with(|here| here.set(self.was));
+    }
 }
 
 /// The bytes this thread has allocated and not freed (what another thread frees of its blocks is not seen), and the
@@ -206,7 +239,7 @@ impl crate::cost::CostMeter for NativeMeter {
 
 #[inline(always)]
 fn count(totals: bool, requested: usize, grow: isize) {
-    if !totals && !metering() {
+    if !totals && !counting() {
         return;
     }
     if totals {
@@ -234,7 +267,7 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for CountingAlloc<A> {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        if self.totals || metering() {
+        if self.totals || counting() {
             thread_grow(-(layout.size() as isize));
             if self.totals {
                 LIVE.fetch_sub(layout.size() as isize, Ordering::Relaxed);

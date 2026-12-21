@@ -255,13 +255,13 @@ impl OrbitalSchema {
             };
             let (name, id) = (host.name.clone(), host.id.clone());
             for t in &mut orbital.traits {
-                if let TraitReference::Inline(td) = t {
+                let _ = crate::schema::instantiate::edit_linked(t, |td| {
                     if td.linked_entity.is_none() {
                         let td = Arc::make_mut(td);
                         td.linked_entity = Some(name.clone());
                         td.linked_entity_id = id.clone();
                     }
-                }
+                });
             }
         }
     }

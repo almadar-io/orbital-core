@@ -318,9 +318,9 @@ impl OrbitalKnobReads {
             }
         }
         for (index, trait_ref) in orbital.traits.iter().enumerate() {
-            match trait_ref {
-                TraitReference::Inline(def) => {
-                    let body = KnobUses::of_body(def);
+            match trait_ref.linked() {
+                Some(def) => {
+                    let body = KnobUses::of_body(&def);
                     reads.elsewhere.extend(body.by_knob.into_keys());
                     for (name, field) in def.config.iter().flat_map(|c| c.iter()) {
                         let mut found = Vec::new();
@@ -328,11 +328,14 @@ impl OrbitalKnobReads {
                         reads.declared.extend(found.into_iter().map(|knob| (index, name.clone(), knob)));
                     }
                 }
-                TraitReference::Reference { .. } | TraitReference::Bound { .. } => {
-                    trait_ref_reads(trait_ref, &mut |knob| {
-                        reads.elsewhere.insert(knob.to_string());
-                    });
-                }
+                None => match trait_ref {
+                    TraitReference::Reference { .. } | TraitReference::Bound { .. } => {
+                        trait_ref_reads(trait_ref, &mut |knob| {
+                            reads.elsewhere.insert(knob.to_string());
+                        });
+                    }
+                    TraitReference::Inline(_) => {}
+                },
             }
         }
         reads

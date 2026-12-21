@@ -154,6 +154,35 @@ impl RuntimeKernel {
         }
     }
 
+    /// The id of the identity row `@user.id` reads in `session`: the subject it is signed in as; `None` for a session with no signed-in member.
+    fn session_subject(&self, session: &str) -> Option<Arc<str>> {
+        let key = orbital_core_base::session_key::SessionKey::viewer(session).ok()?;
+        match self.records.identity(&key)? {
+            super::super::identity_session::IdentityBinding::Subject { subject, .. } => Some(subject),
+            super::super::identity_session::IdentityBinding::Anonymous => None,
+        }
+    }
+
+    /// A session ends (EXEC-DIST-20): each program-wide trait that listens for `$SESSION_FREED` is sent `{ clientId, userId? }` through
+    /// the program's mailbox, in declared order, before the session's drop begins. A trait with one instance per session hears nothing: its instance goes with the session.
+    pub(crate) fn notify_session_freed(&self, session: &str) {
+        let mut fields = vec![("clientId".into(), Value::string(session))];
+        if let Some(subject) = self.session_subject(session) {
+            fields.push(("userId".into(), Value::string(subject.as_ref())));
+        }
+        let payload = Value::object(fields.into_iter().collect::<ValueMap>());
+        let mut heard = Vec::new();
+        self.program_turn().collect_listener_targets(&BusEventSource::default(), "", orbital_core_base::bus_event::SESSION_FREED_EVENT, &payload, &[], &mut heard);
+        for item in heard {
+            if !self.program_wide(item.trait_name.as_str()) {
+                continue;
+            }
+            let context = Arc::new(crate::kernel::viewer_dispatch::RunContext::detached());
+            let sent = SentUnit { item, at: None, visited: Default::default(), steps: 0, memory: Default::default(), context, ticket: None };
+            self.owners.mail(ProcessId::Program, OwnerMessage::Deliver(Box::new(sent)));
+        }
+    }
+
     /// Whether this kernel holds the process `id` names: its program, a mailbox in the pool or a record.
     fn proc_exists(&self, id: &ProcessId) -> bool {
         matches!(id, ProcessId::Program) || self.owners.procs.with(id, |_| ()).is_some() || self.records.holds(id.key_ref())
