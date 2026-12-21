@@ -916,7 +916,7 @@ impl PendingCall {
         use super::dispatch_run::Fault;
         let pool = self.pool.upgrade();
         let what = format!("the call for {}", self.slot.what());
-        OwnerPool::wait_in_place(pool.as_deref(), &what, || self.slot.ready(), || self.slot.wait_landed()).map_err(Fault::Kernel)?;
+        super::scheduler::host_wait::wait_in_place(pool.as_deref(), &what, || self.slot.ready(), || self.slot.wait_landed()).map_err(Fault::Kernel)?;
         match self.slot.wait() {
             Ok(called) => called.map_err(Fault::Kernel),
             Err(down) => Err(Fault::Down(down)),
@@ -1980,31 +1980,6 @@ impl OwnerPool {
         }
     }
 
-    /// On the calling-thread scheduler a send runs nothing: the sender that waits for its message to have run drains until
-    /// `ran` holds (EXEC-CONC-2).
-    pub(crate) fn drain_here_until(&self, ran: impl Fn() -> bool) {
-        let _ = super::scheduler::serve::serve_until(Some(self), &ran, super::scheduler::serve::OnIdle::Return);
-    }
-
-    /// A wait no turn can park for. A reply already in is taken. The calling-thread scheduler runs what is runnable until
-    /// `ready`, and a reply nothing runnable can land is a wait on itself, refused; a host's thread, which serves no
-    /// mailbox, blocks in `block` (EXEC-CONC-2). A scheduler thread never reaches it: every turn parks on a reply.
-    pub(crate) fn wait_in_place(pool: Option<&OwnerPool>, what: &str, ready: impl Fn() -> bool, block: impl FnOnce()) -> Result<(), KernelError> {
-        use super::scheduler::serve::{serve_until, OnIdle, Served};
-        if serve_until(pool, &ready, OnIdle::Refuse(what))? == Served::Idle {
-            block();
-        }
-        Ok(())
-    }
-
-    /// [`Self::wait_in_place`] for a reply a host's own thread may still land (a deferred ask's completion closing a
-    /// lineage ticket): the calling-thread scheduler runs what is runnable, then the host's thread blocks for the rest.
-    #[cfg(feature = "std")]
-    pub(crate) fn wait_on_host(pool: Option<&OwnerPool>, ready: impl Fn() -> bool, block: impl FnOnce()) {
-        use super::scheduler::serve::{serve_until, OnIdle};
-        let _ = serve_until(pool, &ready, OnIdle::Block(Box::new(block)));
-    }
-
     /// Whether a turn of `session` waits on a call or a host ask, or its rest waits to run: the session is not quiet
     /// (EXEC-DIST-9).
     fn session_waits(&self, session: &str) -> bool {
@@ -2490,29 +2465,6 @@ impl RuntimeKernel {
         self.serve_owners(Arc::downgrade(&runner));
     }
 
-    /// The result of a dispatch sent to this kernel's mailbox, drained for on this thread until it lands. Nothing runnable
-    /// while the reply is still out is a wait on itself, refused.
-    pub(super) fn await_entry(&self, reply: super::viewer_dispatch::ViewerReply) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
-        let runner = self.here_runner.read().clone();
-        let waited = super::scheduler::serve::serve_queue_until(runner.as_ref().map(|runner| runner.queue()), &|| reply.ready(), super::scheduler::serve::OnIdle::Refuse("the dispatch"));
-        if let Err(refused) = waited {
-            self.owner_pool().withdraw(&reply);
-            return Err(refused.into());
-        }
-        reply.wait()
-    }
-
-    /// The result of a dispatch sent to the Program mailbox of a kernel a host serves: a pool run by the calling thread is
-    /// drained for on this thread until the reply lands, a pool of scheduler threads is waited on.
-    pub(super) fn await_served_entry(&self, reply: super::viewer_dispatch::ViewerReply) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
-        let pool = self.owner_pool();
-        if let Err(refused) = OwnerPool::wait_in_place(Some(&**pool), "the dispatch", || reply.ready(), || {}) {
-            pool.withdraw(&reply);
-            return Err(refused.into());
-        }
-        reply.wait()
-    }
-
     /// What each owner's mailbox turns have cost (EXEC-CONC-10): the program kernel's and each scheduler's, for the host's
     /// report.
     pub(crate) fn turn_stats(&self) -> Vec<(String, TurnStats)> {
@@ -2631,7 +2583,7 @@ impl RuntimeKernel {
         let to = Some(pool.session_scheduler(session));
         let context = Arc::new(super::viewer_dispatch::RunContext::at_boundary(Some(Arc::from(session))));
         pool.send_past_bound(to, OwnerMessage::EndSession { session: session.to_string(), ended, context });
-        pool.drain_here_until(|| self.queued_session_ends(session).is_empty() && !self.session_lives.end_asked(session));
+        super::scheduler::host_wait::drain_here_until(pool, || self.queued_session_ends(session).is_empty() && !self.session_lives.end_asked(session));
         true
     }
 
@@ -2639,7 +2591,7 @@ impl RuntimeKernel {
     /// scheduler the end runs only when a thread drains, so the host drains it now. Nothing is dropped or waited for beyond
     /// the end already asked for.
     pub fn run_session_end(&self, session: &str) {
-        self.owner_pool().drain_here_until(|| self.queued_session_ends(session).is_empty() && !self.session_lives.end_asked(session));
+        super::scheduler::host_wait::drain_here_until(self.owner_pool(), || self.queued_session_ends(session).is_empty() && !self.session_lives.end_asked(session));
     }
 
     /// How many messages the program's mailbox holds waiting for their turn.
@@ -2730,7 +2682,7 @@ impl RuntimeKernel {
         let armed = pool.due_ticks.book.lock().armed.get(&key).and_then(std::sync::Weak::upgrade);
         let context = Arc::new(super::viewer_dispatch::RunContext::default().in_lineage(armed));
         if pool.send(None, OwnerMessage::DueTick { trait_name: key.0.clone(), tick: key.1.clone(), waiter, asked_by_host, context }) {
-            pool.drain_here_until(|| !pool.due_ticks.book.lock().open.contains_key(&key));
+            super::scheduler::host_wait::drain_here_until(pool, || !pool.due_ticks.book.lock().open.contains_key(&key));
             return DueTickSent::Sent;
         }
         {
@@ -3889,7 +3841,7 @@ mod store_call_tests {
         let pool = kernel.owner_pool();
         let landed = Arc::new(AtomicBool::new(false));
         pool.offer_here(Arc::new(Lands(Arc::clone(&landed))));
-        let waited = OwnerPool::wait_in_place(Some(&*pool), "the probe", || landed.load(Ordering::SeqCst), || panic!("a calling-thread wait blocked"));
+        let waited = super::super::scheduler::host_wait::wait_in_place(Some(&*pool), "the probe", || landed.load(Ordering::SeqCst), || panic!("a calling-thread wait blocked"));
         assert!(waited.is_ok(), "{waited:?}");
         assert!(landed.load(Ordering::SeqCst));
     }
@@ -3899,7 +3851,7 @@ mod store_call_tests {
     fn control_a_wait_in_place_with_nothing_runnable_on_the_calling_thread_scheduler_is_refused() {
         let kernel = bare_shared();
         let pool = kernel.owner_pool();
-        let waited = OwnerPool::wait_in_place(Some(&*pool), "the probe", || false, || panic!("a calling-thread wait blocked"));
+        let waited = super::super::scheduler::host_wait::wait_in_place(Some(&*pool), "the probe", || false, || panic!("a calling-thread wait blocked"));
         assert!(waited.is_err_and(|error| error.to_string().contains("wait on itself")));
     }
 
@@ -3909,9 +3861,9 @@ mod store_call_tests {
         let kernel = served();
         let pool = kernel.owner_pool();
         let mut blocked = false;
-        OwnerPool::wait_in_place(Some(&*pool), "the probe", || false, || blocked = true).unwrap();
+        super::super::scheduler::host_wait::wait_in_place(Some(&*pool), "the probe", || false, || blocked = true).unwrap();
         assert!(blocked, "a host thread did not block for a reply that was not in");
-        OwnerPool::wait_in_place(Some(&*pool), "the probe", || true, || panic!("blocked for a reply already in")).unwrap();
+        super::super::scheduler::host_wait::wait_in_place(Some(&*pool), "the probe", || true, || panic!("blocked for a reply already in")).unwrap();
     }
 
     // A dispatch posted from a turn that holds the process it is for is refused (nothing could answer it while its poster

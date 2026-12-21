@@ -703,7 +703,7 @@ fn post_guest_mount(
     let mount = RouteMount { route: route.map(str::to_string), crumb: crumb.map(str::to_string), seeds: seeds.to_vec(), entity_id: None, payload, locale: locale.map(str::to_string) };
     let to = PostTo::Guest { calls_back: false, program_only: false };
     let reply = kernel.post_route_mount(by, mount, client.map(str::to_string), None, to);
-    kernel.await_served_entry(reply)
+    super::scheduler::host_wait::await_served_entry(kernel, reply)
 }
 
 #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
@@ -1053,7 +1053,7 @@ fn dispatch_served(
         dispatch = dispatch.addressed_to(trait_name, row);
     }
     let ran = match turn.send_guest_dispatch(dispatch, false) {
-        Ok(reply) => guest.await_served_entry(reply),
+        Ok(reply) => super::scheduler::host_wait::await_served_entry(guest, reply),
         Err(_) => Err(super::KernelError::Internal("a served guest's dispatch was answered back to run in place".to_string()).into()),
     };
     ran.map_err(|e| AgentPortFailure {

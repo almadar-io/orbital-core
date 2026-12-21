@@ -319,7 +319,7 @@ impl ViewerReply {
     #[track_caller]
     pub fn wait(self) -> Reply {
         if let Some(pool) = self.here.as_ref().and_then(std::sync::Weak::upgrade) {
-            pool.drain_here_until(|| self.slot.ready());
+            super::scheduler::host_wait::drain_here_until(&pool, || self.slot.ready());
         }
         if !self.slot.ready() {
             super::scheduler::never_blocks_a_scheduler("a dispatch's reply");

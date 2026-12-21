@@ -12,6 +12,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) mod here;
+pub(crate) mod host_wait;
 pub(crate) mod pick;
 pub(crate) mod serve;
 

@@ -122,7 +122,7 @@ impl RuntimeKernel {
                 woken.1.wait(&mut ready);
             }
         };
-        crate::kernel::owners::OwnerPool::wait_in_place(Some(&*self.owners), "a run's wait on its children", ready, block)
+        crate::kernel::scheduler::host_wait::wait_in_place(Some(&*self.owners), "a run's wait on its children", ready, block)
     }
 
     /// Every registered seed not yet landed, each under a fresh ask key: a run writes them before its first step,
@@ -270,8 +270,8 @@ impl crate::kernel::Turn<'_> {
         start: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
     ) -> Result<DispatchOutcomes, KernelError> {
         match self.post_entry_to(target, start) {
-            Entry::Sent { reply, program, here: true } => program.await_entry(reply).map_err(RuntimeKernel::kernel_error),
-            Entry::Sent { reply, program, here: false } => program.await_served_entry(reply).map_err(RuntimeKernel::kernel_error),
+            Entry::Sent { reply, program, here: true } => crate::kernel::scheduler::host_wait::await_entry(&program, reply).map_err(RuntimeKernel::kernel_error),
+            Entry::Sent { reply, program, here: false } => crate::kernel::scheduler::host_wait::await_served_entry(&program, reply).map_err(RuntimeKernel::kernel_error),
             Entry::Refused(error) => Err(error),
         }
     }
@@ -373,7 +373,7 @@ impl crate::kernel::Turn<'_> {
             then(value);
         };
         match entry {
-            Entry::Sent { reply, program, here: true } => finish(program.await_entry(reply).map_err(RuntimeKernel::kernel_error)),
+            Entry::Sent { reply, program, here: true } => finish(crate::kernel::scheduler::host_wait::await_entry(&program, reply).map_err(RuntimeKernel::kernel_error)),
             Entry::Sent { reply, here: false, .. } => reply.when_ready(move |landed| finish(landed.map_err(RuntimeKernel::kernel_error))),
             Entry::Refused(error) => finish(Err(error)),
         }

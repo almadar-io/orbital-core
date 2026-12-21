@@ -129,7 +129,7 @@ impl super::RuntimeKernel {
     /// still land.
     pub fn await_lineage(&self, lineage: &Arc<MountLineage>, done: impl Fn(usize) -> bool + Send + Sync + 'static) {
         let slot = lineage.waiter(Arc::new(done), true);
-        super::owners::OwnerPool::wait_on_host(Some(&*self.owners), || slot.ready(), || slot.wait_landed());
+        super::scheduler::host_wait::wait_on_host(Some(&*self.owners), || slot.ready(), || slot.wait_landed());
     }
 }
 

@@ -921,7 +921,7 @@ impl crate::kernel::Turn<'_> {
                                 parked.held = session.map(Box::new);
                                 return Ok(Progress::Await { continuation: parked, requests: Vec::new() });
                             }
-                            if let Err(error) = crate::kernel::owners::OwnerPool::wait_in_place(Some(&*self.owners), "a dispatch's wait on a call", || call.ready(), || call.wait()) {
+                            if let Err(error) = crate::kernel::scheduler::host_wait::wait_in_place(Some(&*self.owners), "a dispatch's wait on a call", || call.ready(), || call.wait()) {
                                 call.give_up();
                                 self.end_asking_frame(&parked);
                                 self.observe_dispatch(&parked.run, Some(error.to_string()));
