@@ -157,7 +157,13 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Evidence: observed.
   Validate-preventable: no.
 
-Next code: `G-ORBITAL-CORE-423`
+- **G-ORBITAL-CORE-423** [mechanical] — Type checking one record literal grows out of hand when its fields read optional `Map` fields typed with a record. In std-rasm-trend, the RASM_TREND emit rebuilds `motion` field by field inside `(if (= @s null) @m { … })`. Adding `curves: @m.curves, durations: @m.durations, transitions: @m.transitions` (`Map string [number]?`, `Map string number?`, `Map string RasmTransition?`, where RasmTransition has a 7-arm string union) took `orb validate` on that atom from about 7 s to over 300 s (killed by timeout, 2026-12-21, erlang orb-erlang 19.8.0). The same three fields passed whole through `object/merge` validate in about 6 s. Owner: orbital-core (type checker: the `if` arm join or record-literal inference). Reproduce: in std-rasm-trend, replace `(default (as (object/merge @m { enterMs: @s.enterMs, keyframes: @s.keyframes }) RasmMotion) @m)` with the full literal listing all nine RasmMotion fields, then `orb validate` it. Prevention rung: (3) the verifiers (a validate-time budget per atom in the release check).
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: observed.
+  Validate-preventable: no.
+
+Next code: `G-ORBITAL-CORE-424`
 
 - **G-ORBITAL-CORE-384** [mechanical] — `client::client_core::tests::host_feed::a_keyed_completion_pushed_to_the_window_folds_into_its_state_and_paint` fails under a loaded parallel lib run and passes alone: `heard_until` polls the window 50 times 100 ms apart (wall clock), so a busy machine runs out the 5 s before the host's completion lands (seen 2026-12-18 in a filtered `cargo test -p orbital-core-runtime --lib -- callsite fold capture` run, load ~3.5; passed alone 0.22 s). Owner: orbital-core runtime tests (wait on the completion itself, or drive the host feed deterministically, not on a wall-clock budget). Reproduce: run the runtime lib suite while another cargo build loads the machine. Prevention rung: none (a test-harness timing defect).
   Severity: low.

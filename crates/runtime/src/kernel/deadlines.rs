@@ -518,7 +518,7 @@ impl crate::kernel::Turn<'_> {
         }
         let stepped_in = self.thread_session();
         let stepped_for = stepped_in.clone().or_else(|| self.thread_asker());
-        let now = self.clock_now();
+        let now = self.stamp_now();
         for (def, state_entity, entity_id) in touched {
             let session = match self.owner_class(&def.name) {
                 super::owners::OwnerClass::Shared => None,

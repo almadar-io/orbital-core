@@ -3499,7 +3499,9 @@ impl crate::kernel::Turn<'_> {
         let viewer: Option<Arc<str>> = session_option(args.first(), "program/tick")?.map(Arc::from);
         let now_ms = (*self.scratch().dispatch_now.read()).unwrap_or_else(|| self.clock_now()).max(0.0) as u64;
         let guest = &session.kernel;
-        let deadline_now = self.clock_now();
+        let deadline_now = self.stamp_now();
+        let held = guest.host_turn(viewer.as_deref());
+        let _stamp = self.guest_now(false).map(|now| held.hold_stamp(now));
         let names = guest.due_tick_names(now_ms, deadline_now, deadline_now as i64, viewer.as_deref());
         let mut ran = Vec::new();
         let mut outcomes: Vec<(String, ProcessEventResult)> = Vec::new();
