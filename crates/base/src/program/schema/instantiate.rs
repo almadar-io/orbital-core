@@ -2053,6 +2053,20 @@ pub fn rename_relation_targets_in_fields(
     }
 }
 
+/// A trait's source entity under an entity rename: its own name and the targets of its relation fields.
+pub fn rename_source_entity(
+    source: &mut EntityDefinition,
+    entity_subs: &crate::collections::IndexMap<String, String>,
+    entity_ids: &crate::collections::IndexMap<String, String>,
+) {
+    if let Some(to) = entity_subs.get(&source.name) {
+        source.name = to.clone();
+    }
+    source.fields.edit_if(|_| Some(()), |fields: &mut Vec<FieldDefinition>, ()| {
+        rename_relation_targets_in_fields(fields.as_mut_slice(), entity_subs, entity_ids)
+    });
+}
+
 pub fn rename_entities_in_trait(
     td: &mut TraitDefinition,
     entity_subs: &crate::collections::IndexMap<String, String>,
@@ -2068,13 +2082,7 @@ pub fn rename_entities_in_trait(
         }
     }
     if let Some(source) = td.source_entity_definition.as_mut() {
-        let source = Arc::make_mut(source);
-        if let Some(to) = entity_subs.get(&source.name) {
-            source.name = to.clone();
-        }
-        source.fields.edit_if(|_| Some(()), |fields: &mut Vec<FieldDefinition>, ()| {
-            rename_relation_targets_in_fields(fields.as_mut_slice(), entity_subs, entity_ids)
-        });
+        rename_source_entity(Arc::make_mut(source), entity_subs, entity_ids);
     }
     let no_events: crate::collections::IndexMap<String, String> = crate::collections::IndexMap::default();
     let live: crate::collections::IndexMap<String, String> =

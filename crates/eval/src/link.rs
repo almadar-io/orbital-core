@@ -381,6 +381,233 @@ pub fn retarget_listen_sources(td: &mut TraitDefinition, retargets: &IndexMap<St
     map_effect_event_addresses(td, &mut |event, source| retarget_source(source, retargets).map(|to| (event.to_string(), to)));
 }
 
+type Renames = IndexMap<NonEmptyText, NonEmptyText>;
+
+fn rename_pairs(map: &Option<Renames>) -> impl Iterator<Item = (&NonEmptyText, &NonEmptyText)> {
+    map.iter().flatten()
+}
+
+fn rewrites(binding: &TraitBinding) -> bool {
+    let live = |map: &Option<Renames>| rename_pairs(map).any(|(from, to)| from != to);
+    binding.name.is_some()
+        || binding.linked_entity.is_some()
+        || binding.linked_entity_id.is_some()
+        || live(&binding.entities)
+        || live(&binding.events)
+        || live(&binding.fields)
+        || live(&binding.trait_refs)
+        || live(&binding.page_paths)
+        || live(&binding.type_renames)
+        || live(&binding.trait_subs)
+        || live(&binding.event_id_renames)
+        || binding.roles.as_ref().is_some_and(|roles| !roles.is_empty())
+        || binding.listens.is_some()
+        || binding.listen_sources.as_ref().is_some_and(|sources| !sources.is_empty())
+}
+
+fn compose_renames(inner: &Option<Renames>, outer: &Option<Renames>) -> Option<Renames> {
+    if inner.is_none() && outer.is_none() {
+        return None;
+    }
+    let mut out = Renames::default();
+    let mut targets: Vec<&NonEmptyText> = Vec::new();
+    for (from, to) in rename_pairs(inner) {
+        let end = outer.as_ref().and_then(|outer| outer.get(to)).unwrap_or(to);
+        out.insert(from.clone(), end.clone());
+        targets.push(to);
+    }
+    for (from, to) in rename_pairs(outer) {
+        if !targets.contains(&from) && !out.contains_key(from) {
+            out.insert(from.clone(), to.clone());
+        }
+    }
+    Some(out)
+}
+
+fn retarget_key(from: &str, to: &ListenSourceRetarget) -> String {
+    match from.split_once('.') {
+        Some((orbital, _)) => format!("{}.{}", to.orbital.as_deref().unwrap_or(orbital), to.trait_name),
+        None => to.trait_name.clone(),
+    }
+}
+
+fn compose_listen_sources(
+    inner: &Option<IndexMap<String, ListenSourceRetarget>>,
+    outer: &Option<IndexMap<String, ListenSourceRetarget>>,
+) -> Option<IndexMap<String, ListenSourceRetarget>> {
+    if inner.is_none() && outer.is_none() {
+        return None;
+    }
+    let mut out: IndexMap<String, ListenSourceRetarget> = IndexMap::default();
+    let mut targets: Vec<String> = Vec::new();
+    for (from, first) in inner.iter().flatten() {
+        let key = retarget_key(from, first);
+        let step = match outer.as_ref().and_then(|outer| outer.get(&key)) {
+            Some(second) => ListenSourceRetarget {
+                trait_name: second.trait_name.clone(),
+                trait_id: second.trait_id.clone(),
+                orbital: second.orbital.clone().or_else(|| first.orbital.clone()),
+            },
+            None => first.clone(),
+        };
+        out.insert(from.clone(), step);
+        targets.push(key);
+    }
+    for (from, to) in outer.iter().flatten() {
+        if !targets.contains(from) && !out.contains_key(from) {
+            out.insert(from.clone(), to.clone());
+        }
+    }
+    Some(out)
+}
+
+fn compose_event_names(
+    inner: &Option<IndexMap<NonEmptyText, Option<String>>>,
+    outer: &Option<IndexMap<NonEmptyText, Option<String>>>,
+    events: &Option<Renames>,
+) -> Option<IndexMap<NonEmptyText, Option<String>>> {
+    if inner.is_none() && outer.is_none() {
+        return None;
+    }
+    let mut out = IndexMap::default();
+    for (key, name) in inner.iter().flatten() {
+        let end = events.as_ref().and_then(|events| events.get(key)).unwrap_or(key);
+        out.insert(end.clone(), name.clone());
+    }
+    for (key, name) in outer.iter().flatten() {
+        out.insert(key.clone(), name.clone());
+    }
+    Some(out)
+}
+
+/// The one binding that does what `inner` then `outer` do: `instantiate(body, compose(inner, outer))` is
+/// `instantiate(instantiate(body, inner), outer)`. `None` when a field of the pair cannot be composed exactly,
+/// and the caller then materializes the use.
+pub fn compose(inner: &TraitBinding, outer: &TraitBinding) -> Option<TraitBinding> {
+    let non_empty = |map: &Option<IndexMap<NonEmptyText, NonEmptyText>>| map.as_ref().is_some_and(|map| !map.is_empty());
+    let inner_events_live = rename_pairs(&inner.events).any(|(from, to)| from != to);
+    if inner.event_scope.is_some()
+        || inner.event_ids.is_some()
+        || outer.event_ids.is_some()
+        || (outer.event_scope.is_some() && inner_events_live)
+    {
+        return None;
+    }
+    let inner_config = inner.config.as_ref().is_some_and(|config| !config.is_empty());
+    let outer_config = outer.config.as_ref().is_some_and(|config| !config.is_empty());
+    if (inner_config && (outer_config || rewrites(outer))) || (outer_config && rewrites(inner)) {
+        return None;
+    }
+    let inner_roles = inner.roles.is_some() || inner.role_fields.is_some();
+    let outer_roles = outer.roles.is_some() || outer.role_fields.is_some();
+    if (inner_roles && (outer_roles || rewrites(outer))) || (outer_roles && rewrites(inner)) {
+        return None;
+    }
+    if inner.listens.is_some() && outer.listens.is_none() && rewrites(outer) {
+        return None;
+    }
+    let source_entity_definition = match (&outer.source_entity_definition, &inner.source_entity_definition) {
+        (Some(outer_source), _) => Some(Arc::clone(outer_source)),
+        (None, Some(_)) if outer.linked_entity.is_some() || outer.linked_entity_id.is_some() => return None,
+        (None, Some(inner_source)) => {
+            let (subs, ids) = (live_renames(&outer.entities), live_renames(&outer.entity_ids));
+            if subs.is_empty() {
+                Some(Arc::clone(inner_source))
+            } else {
+                let mut renamed = (**inner_source).clone();
+                orbital_core_base::schema::instantiate::rename_source_entity(&mut renamed, &subs, &ids);
+                Some(Arc::new(renamed))
+            }
+        }
+        (None, None) => None,
+    };
+
+    let entities = compose_renames(&inner.entities, &outer.entities);
+    let mut entity_ids = None;
+    if non_empty(&inner.entity_ids) || non_empty(&outer.entity_ids) {
+        let mut ids = Renames::default();
+        for (name, id) in rename_pairs(&inner.entity_ids) {
+            match outer.entities.as_ref().and_then(|outer| outer.get(name)).filter(|to| *to != name) {
+                Some(to) if !outer.entity_ids.as_ref().is_some_and(|ids| ids.contains_key(to)) => return None,
+                Some(_) => {}
+                None => {
+                    if !outer.entity_ids.as_ref().is_some_and(|ids| ids.contains_key(name)) {
+                        ids.insert(name.clone(), id.clone());
+                    }
+                }
+            }
+        }
+        for (name, id) in rename_pairs(&outer.entity_ids) {
+            ids.insert(name.clone(), id.clone());
+        }
+        entity_ids = Some(ids);
+    }
+    let linked_entity = match (&outer.linked_entity, &inner.linked_entity) {
+        (Some(entity), _) => Some(entity.clone()),
+        (None, Some(entity)) => Some(
+            outer
+                .entities
+                .as_ref()
+                .and_then(|outer| outer.get(entity.as_str()))
+                .map_or_else(|| entity.clone(), |to| to.to_string()),
+        ),
+        (None, None) => None,
+    };
+    let linked_entity_id = match (&outer.linked_entity, &outer.linked_entity_id, &inner.linked_entity_id) {
+        (Some(entity), id, _) => {
+            let from_ids = entity_ids.as_ref().and_then(|ids| ids.get(entity.as_str())).map(|id| id.to_string());
+            let outer_from_ids = outer.entity_ids.as_ref().and_then(|ids| ids.get(entity.as_str())).map(|id| id.to_string());
+            if id.is_none() && from_ids != outer_from_ids {
+                return None;
+            }
+            id.clone()
+        }
+        (None, Some(id), _) => Some(id.clone()),
+        (None, None, Some(id)) => {
+            let renamed = inner
+                .linked_entity
+                .as_deref()
+                .is_some_and(|entity| outer.entities.as_ref().is_some_and(|outer| outer.contains_key(entity)));
+            if renamed {
+                return None;
+            }
+            Some(id.clone())
+        }
+        (None, None, None) => None,
+    };
+
+    let events = compose_renames(&inner.events, &outer.events);
+    let event_names = compose_event_names(&inner.event_names, &outer.event_names, &outer.events);
+    Some(TraitBinding {
+        id: outer.id.clone().or_else(|| inner.id.clone()),
+        name: outer.name.clone().or_else(|| inner.name.clone()),
+        linked_entity,
+        linked_entity_id,
+        config: if outer_config { outer.config.clone() } else { inner.config.clone() },
+        events,
+        event_ids: None,
+        fields: compose_renames(&inner.fields, &outer.fields),
+        listens: outer.listens.clone().or_else(|| inner.listens.clone()),
+        emits_scope: outer.emits_scope.clone().or_else(|| inner.emits_scope.clone()),
+        type_args: if non_empty(&outer.type_args) { outer.type_args.clone() } else { inner.type_args.clone() },
+        dispatch: outer.dispatch.or(inner.dispatch),
+        entities,
+        entity_ids,
+        trait_refs: compose_renames(&inner.trait_refs, &outer.trait_refs),
+        roles: if outer_roles { outer.roles.clone() } else { inner.roles.clone() },
+        role_fields: if outer_roles { outer.role_fields.clone() } else { inner.role_fields.clone() },
+        page_paths: compose_renames(&inner.page_paths, &outer.page_paths),
+        source_behavior: outer.source_behavior.clone().or_else(|| inner.source_behavior.clone()),
+        event_id_renames: compose_renames(&inner.event_id_renames, &outer.event_id_renames),
+        event_names,
+        listen_sources: compose_listen_sources(&inner.listen_sources, &outer.listen_sources),
+        event_scope: outer.event_scope.clone(),
+        trait_subs: compose_renames(&inner.trait_subs, &outer.trait_subs),
+        type_renames: compose_renames(&inner.type_renames, &outer.type_renames),
+        source_entity_definition,
+    })
+}
+
 fn differs<T: serde::Serialize>(a: &T, b: &T) -> bool {
     serde_json::to_value(a).ok() != serde_json::to_value(b).ok()
 }
@@ -997,6 +1224,46 @@ mod link_tests {
         assert!(schema.orbitals[0].traits.iter().all(|t| matches!(t, TraitReference::Inline(_))));
         assert_eq!(inline_of(&schema, 0).name, "First");
         assert_eq!(inline_of(&schema, 1).name, "Second");
+    }
+
+    fn wire_of<T: serde::Serialize>(value: &T) -> serde_json::Value {
+        serde_json::to_value(value).expect("serialize")
+    }
+
+    #[test]
+    fn composed_renames_equal_instantiating_twice() {
+        let inner = binding(serde_json::json!({
+            "name": "NoteView",
+            "events": { "OPEN": "SHOW" },
+            "eventIdRenames": { "ev_open": "ev_show" },
+            "entities": { "E": "Note" }
+        }));
+        let outer = binding(serde_json::json!({
+            "name": "FirstNoteView",
+            "events": { "SHOW": "FIRST_SHOW", "CLOSE": "FIRST_CLOSE" },
+            "eventIdRenames": { "ev_show": "ev_first" },
+            "entities": { "Note": "FirstNote", "Other": "FirstOther" }
+        }));
+        let composed = compose(&inner, &outer).expect("composes");
+        let once = instantiate(&body(), &composed).expect("composed");
+        let twice = instantiate(&instantiate(&body(), &inner).expect("inner"), &outer).expect("outer");
+        assert_eq!(wire_of(&*once), wire_of(&*twice));
+        assert_eq!(once.name, "FirstNoteView");
+        assert_eq!(once.linked_entity.as_deref(), Some("FirstNote"));
+        let events = once.state_machine.events.as_deref().expect("events");
+        assert_eq!(events[0].key.as_str(), "FIRST_SHOW");
+    }
+
+    #[test]
+    fn compose_refuses_what_it_cannot_express() {
+        let inner = binding(serde_json::json!({ "config": { "label": { "type": "string", "default": "Add" } } }));
+        let outer = binding(serde_json::json!({ "name": "Renamed" }));
+        assert!(compose(&inner, &outer).is_none());
+        let scoped = binding(serde_json::json!({
+            "events": { "OPEN": "ADD" },
+            "eventScope": { "renames": [{ "id": "ev_open", "from": "OPEN", "to": "ADD" }], "toById": { "ev_open": "ADD" }, "renamedFrom": ["OPEN"] }
+        }));
+        assert!(compose(&scoped, &outer).is_none());
     }
 
     fn one_body_twice() -> OrbitalSchema {
