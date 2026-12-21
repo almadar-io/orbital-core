@@ -122,6 +122,8 @@ pub mod emit_contract;
 pub mod refusals;
 #[path = "contract/persist_batch.rs"]
 pub mod persist_batch;
+#[path = "contract/value_walk.rs"]
+pub mod value_walk;
 #[path = "contract/runs_on.rs"]
 pub mod runs_on;
 #[path = "contract/client_hosts.rs"]

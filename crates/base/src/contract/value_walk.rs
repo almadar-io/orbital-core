@@ -5,13 +5,13 @@
 //! (`SExpression::value_leaves`); the operator registry supplies the lookup. No operator is named anywhere on
 //! this path.
 
-use orbital_core_base::language::canonical_operators::get_canonical_operator;
-use orbital_core_base::schema::{OperatorReturn, ValueWalk};
+use crate::schema::{OperatorReturn, ValueWalk};
 
 fn operator_return(name: &str) -> Option<OperatorReturn> {
-    get_canonical_operator(name).map(|meta| OperatorReturn {
-        semantics: meta.return_semantics,
-        returns_function: meta.return_type == "function",
+    let op = crate::language::registry::try_operators().ok()?.get(name)?;
+    Some(OperatorReturn {
+        semantics: op.return_semantics.as_deref(),
+        returns_function: op.return_type.kind_name() == "function",
     })
 }
 

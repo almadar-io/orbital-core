@@ -7,6 +7,5 @@ pub mod guaranteed_payload;
 pub mod identity;
 pub mod produced_shape;
 pub mod trait_scopes;
-pub mod value_walk;
 pub mod expr_types;
 pub mod callback_kinds;

@@ -227,7 +227,7 @@ pub fn batch_writes(ops: &SExpression) -> Vec<BatchWrite<'_>> {
 /// The op tuples of a batch's `<ops>` that can be read statically, found by the one value-source walk (the declared
 /// `returnSemantics` of the list builders, a branch, a map's op template): a source that is anything else is skipped.
 fn readable_ops(ops: &SExpression) -> Vec<BatchOp<'_>> {
-    let walk = crate::schema::ValueWalk { lookup: &installed_operator_return, skip_dead_branches: false };
+    let walk = crate::value_walk::all_sources();
     let mut sources = Vec::new();
     readable_sources(ops, &walk, &mut sources);
     let mut found = Vec::new();
@@ -322,7 +322,7 @@ pub fn op_tuple_paths(ops: &SExpression) -> Vec<Vec<usize>> {
             }
         }
     }
-    let walk = crate::schema::ValueWalk { lookup: &installed_operator_return, skip_dead_branches: false };
+    let walk = crate::value_walk::all_sources();
     let mut out = Vec::new();
     let mut path = Vec::new();
     collect(ops, &walk, &mut path, &mut out);
@@ -352,13 +352,21 @@ pub enum BatchPlacement {
     Undetermined,
 }
 
-/// The installed operator table's declared result facts, the lookup of the value-source walk.
-fn installed_operator_return(name: &str) -> Option<crate::schema::OperatorReturn> {
-    let op = crate::language::registry::try_operators().ok()?.get(name)?;
-    Some(crate::schema::OperatorReturn {
-        semantics: op.return_semantics.as_deref(),
-        returns_function: op.return_type.kind_name() == "function",
-    })
+/// Position of the entity-name literal in a `persist` call array: 2 for the
+/// 4-element form (`["persist", "create"|"upsert"|"update"|"delete", "Entity", data]`),
+/// 1 for the legacy 3-element form (`["persist", "Entity", data]`). Shared
+/// with the compiler's field-usage collector (`phases/inline/entity.rs`) so
+/// both readers agree on where the entity name and data literal sit — no
+/// second copy of this positional rule.
+pub fn persist_entity_index(arr: &[SExpression]) -> usize {
+    match arr.get(1) {
+        Some(SExpression::String(op))
+            if op == "create" || op == "upsert" || op == "update" || op == "delete" =>
+        {
+            2
+        }
+        _ => 1,
+    }
 }
 
 /// Every entity a batch's `<ops>` can touch (create, update, upsert or delete), following its value sources through
@@ -366,7 +374,7 @@ fn installed_operator_return(name: &str) -> Option<crate::schema::OperatorReturn
 /// an op tuple or a literal list whose every element's sources are op tuples naming a literal entity. `None` when some
 /// source is anything else (a binding, an undeclared call, an op whose entity is not a literal).
 pub fn batch_touched_entities(ops: &SExpression) -> Option<std::collections::BTreeSet<&str>> {
-    let walk = crate::schema::ValueWalk { lookup: &installed_operator_return, skip_dead_branches: false };
+    let walk = crate::value_walk::all_sources();
     let mut out = std::collections::BTreeSet::new();
     let mut sources = Vec::new();
     value_sources(ops, &walk, &mut sources)?;

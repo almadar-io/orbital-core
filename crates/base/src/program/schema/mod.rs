@@ -13,6 +13,7 @@ pub mod quote;
 pub mod row_route;
 pub mod sexpr;
 pub mod entity_slots;
+pub mod instantiate;
 pub mod trait_use;
 pub mod types;
 

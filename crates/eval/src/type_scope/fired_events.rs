@@ -31,7 +31,7 @@ use orbital_core_base::envelope::DELIVERY_REJECTED;
 use orbital_core_base::schema::{ListenSource, OrbitalSchema, SExpression, TraitDefinition, TraitReference};
 
 use orbital_core_base::language::registry::patterns;
-use super::value_walk::live_sources;
+use orbital_core_base::value_walk::live_sources;
 
 /// Every event name fired anywhere in the schema: transition effects, tick
 /// effects, and RESOLVED config defaults.

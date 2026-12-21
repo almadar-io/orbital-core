@@ -72,6 +72,7 @@ std = [
 ts-export = ["std", "dep:ts-rs"]
 async = ["std", "dep:tokio"]
 wgsl = ["dep:naga"]
+test-hooks = []
 
 [dev-dependencies]
 flate2 = "1.1"
