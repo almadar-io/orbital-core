@@ -2,7 +2,7 @@
 //! W3): a runner only gives the scope a dispatch's asks are answered in, and hears what a cascade nobody waits on did.
 
 use super::completion_route::{RouteEnd, RouteRun};
-use super::owners::{CalledAnswer, HostHandle, OwnerRunner, YieldedTurn};
+use super::owners::{AnswerOn, CalledAnswer, HostHandle, OwnerRunner, YieldedTurn};
 use super::viewer_dispatch::{ViewerDispatch, ViewerReplyTo, ViewerThread};
 use super::RuntimeKernel;
 use crate::resumable::{Asking, CallSite, DispatchContinuation, DispatchError, DispatchOutcomes, IoAnswer, IoReply, IoRequest, PendingRequest, Progress, Turn};
@@ -379,14 +379,17 @@ impl RuntimeKernel {
             None => {
                 let scope = &held.scope;
                 let answer = |ask: &Answering, request: &IoRequest| scope.answer(self, ask, request);
-                Asking::Turn(crate::resumable::drive_turn(self, message, progress, &answer))
+                crate::resumable::drive_turn_parking_later(self, message, progress, &answer)
             }
         };
         let (continuation, parked) = match driven {
             Asking::Turn(Turn::Ended(result)) => return self.end_held(message, runner, held, result),
             Asking::Turn(Turn::Yielded(continuation)) => (continuation, false),
             Asking::Turn(Turn::Parked(continuation)) => (continuation, true),
-            Asking::Asked(continuation, requests) if pooled => return self.park_held_on_host_asks(message, runner, held, continuation, requests),
+            Asking::Asked(continuation, requests) if flight.is_none() => {
+                let on = if pooled { AnswerOn::IoPool } else { AnswerOn::ThisThread };
+                return self.park_held_on_host_asks(message, runner, held, continuation, requests, on);
+            }
             Asking::Asked(continuation, requests) => {
                 let Some((token, here)) = flight else { return self.end_held(message, runner, held, Err(DispatchError::Kernel(super::KernelError::Internal("a turn that answers every ask stopped on the host".to_string())))) };
                 let (holds, what, frame) = (held.holds_its_process() && continuation.holds_process(), held.what(), held.frame());
@@ -400,8 +403,9 @@ impl RuntimeKernel {
 
     /// A turn on a scheduler thread stopped on host asks. Asks that never wait on I/O (deferred, a cancel, a draw, the
     /// clock) are answered here and the turn goes on; any other parks the turn while the I/O pool answers them (S9, one way
-    /// to wait). A scheduler thread never answers an I/O ask itself (EXEC-CONC-3).
-    fn park_held_on_host_asks(&self, message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, mut held: Held, continuation: DispatchContinuation, requests: Vec<PendingRequest>) {
+    /// to wait). A scheduler thread never answers an I/O ask itself (EXEC-CONC-3). A calling-thread turn parks here when it
+    /// asks guest work that answers later, its other asks answered `on` its own thread.
+    fn park_held_on_host_asks(&self, message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, mut held: Held, continuation: DispatchContinuation, requests: Vec<PendingRequest>, on: AnswerOn) {
         if requests.iter().all(|pending| pending.request.answers_without_io()) {
             return self.answer_without_io(message, runner, held, continuation, &requests);
         }
@@ -413,10 +417,10 @@ impl RuntimeKernel {
         let completion = matches!(held.reply, Some(ReplyTo::Completion(_)));
         let turn = YieldedTurn { continuation, held: Some(held), what, viewer, completion, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None };
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-        self.park_on_host_asks(message, turn, frame, requests);
+        self.park_on_host_asks(message, turn, frame, requests, on);
         #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
         {
-            let (mut turn, _) = (turn, (frame, requests));
+            let (mut turn, _) = (turn, (frame, requests, on));
             let Some(held) = turn.held.take() else { return };
             let why = format!("{} stopped on an I/O ask on a kernel with no I/O pool to park on", turn.what);
             tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, what = %turn.what, "owner:host-ask-without-io-pool");

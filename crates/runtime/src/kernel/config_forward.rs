@@ -1,6 +1,7 @@
 //! Trait config defaults and the forwards that resolve one knob from another.
 
 use super::*;
+use orbital_core_base::serde_walk;
 
 /// Build the `@config` root for the live render context from the trait's declared
 /// config field defaults. Mirrors the JS runtime, where `@config.X` resolves against
@@ -102,30 +103,21 @@ impl crate::kernel::Turn<'_> {
 /// composer declares all of them; otherwise it keeps the value the orbital resolves.
 fn config_reads(default: &SExpression) -> Vec<String> {
     let mut keys = Vec::new();
-    let mut visit = |v: &Value| {
-        if let Value::String(s) = v {
-            if let Some(rest) = s.strip_prefix("@config.") {
-                let key = rest.split('.').next().unwrap_or_default().to_string();
-                if !key.is_empty() && !keys.contains(&key) {
-                    keys.push(key);
-                }
+    serde_walk::strings(default, &mut |s| {
+        if let Some(rest) = s.strip_prefix("@config.") {
+            let key = rest.split_once('.').map_or(rest, |(key, _)| key);
+            if !key.is_empty() && !keys.iter().any(|held| held == key) {
+                keys.push(key.to_string());
             }
         }
-    };
-    fn walk(v: &Value, visit: &mut dyn FnMut(&Value)) {
-        visit(v);
-        match v {
-            Value::Array(items) => items.as_boxed().unwrap_or(&[]).iter().for_each(|i| walk(i, visit)),
-            Value::Object(map) => map.values().for_each(|i| walk(i, visit)),
-            _ => {}
-        }
-    }
-    walk(&sexpr_to_value(default), &mut visit);
+    });
     keys
 }
 
 fn reads_callsite(default: &SExpression) -> bool {
-    super::callsite_capture::config_references_callsite_payload(&serde_json::to_value(sexpr_to_value(default)).unwrap_or_default())
+    let mut found = false;
+    serde_walk::strings(default, &mut |s| found |= s.starts_with("@callsitePayload."));
+    found
 }
 
 /// How many composers up a wired default is followed.
@@ -246,4 +238,24 @@ pub(super) fn resolve_forward_key<T: std::borrow::Borrow<TraitDefinition>>(
         return Some(v);
     }
     chained_next.and_then(|next| resolve_forward_key(&next, all_traits, visited))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orbital_core_base::json_value::from_json_value;
+
+    #[test]
+    fn control_a_wired_default_names_the_knobs_and_callsite_fields_it_reads() {
+        let default: SExpression = from_json_value(&serde_json::json!(
+            ["concat", [1, 2], { "a": "@config.title.text", "b": ["@config.title", "@config.size"] }]
+        ))
+        .unwrap();
+        let mut keys = config_reads(&default);
+        keys.sort();
+        assert_eq!(keys, ["size", "title"]);
+        assert!(!reads_callsite(&default));
+        let callsite: SExpression = from_json_value(&serde_json::json!({ "a": ["@callsitePayload.id"] })).unwrap();
+        assert!(reads_callsite(&callsite));
+    }
 }

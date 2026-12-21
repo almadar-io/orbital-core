@@ -2139,7 +2139,7 @@ fn a_completion_that_stepped_a_browser_trait_is_a_dispatch_item_for_the_asking_t
     kernel.stamp_hops(&mut response, &outcomes);
     let ran = HostRan { orbital: None, trait_name: "Viewer", event: "PONG", payload: &Value::Null, entity_id: None };
     let item = kernel.host_dispatch_item(&ran, response.clone(), Some("tab-a")).expect("a browser runs Viewer");
-    let frame = item.frame_value();
+    let frame = item.frame_value().unwrap();
     assert_eq!(serde_json::to_value(&frame).unwrap()["type"], "dispatch");
     assert!(kernel.host_dispatch_item(&ran, response, None).is_none(), "control: no asking tab, no dispatch");
 }

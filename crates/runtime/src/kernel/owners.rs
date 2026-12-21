@@ -336,6 +336,17 @@ struct LaterAnswers {
     replies: Vec<crate::resumable::IoReply>,
     turn: Option<YieldedTurn>,
     hold: Option<AskingHold>,
+    /// Dropped last: a calling-thread drain waits until the turn is back or gone.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    landing: Option<super::scheduler::here::Landing>,
+}
+
+/// Which thread answers the asks of a turn [`RuntimeKernel::park_on_host_asks`] parked.
+pub(crate) enum AnswerOn {
+    /// The bounded I/O pool: a scheduler thread answers no I/O ask itself.
+    IoPool,
+    /// The turn's own thread, which a calling-thread turn answers its asks on.
+    ThisThread,
 }
 
 pub(crate) struct Asked {
@@ -2160,7 +2171,6 @@ impl OwnerPool {
         let (Some(kernel), Some(runner)) = (self.kernel(), runner) else { return };
         super::scheduler::note_message();
         let entry = next.recorded(id);
-        let point = entry.point();
         let budgeted = !matches!(next, OwnerMessage::EndSession { .. });
         let due = self.due_ticks.of(&next);
         let kind = match &next {
@@ -2192,7 +2202,7 @@ impl OwnerPool {
                 return None;
             }
             #[cfg(feature = "std")]
-            kernel.schedule_note_as(to, &point);
+            kernel.schedule_message_as(to, &entry);
             // A cascade a message starts or continues yields at a unit boundary once its turn's budget is spent (P5-1b), and
             // parks on a call it must wait for (P-058 L1-L5, P5-3, P5-4).
             let turn = budgeted.then(|| super::scheduler::TurnBudget::arm_parking(UNITS_PER_TURN));
@@ -2200,7 +2210,7 @@ impl OwnerPool {
             Some(turn.as_ref().map_or(0, super::scheduler::TurnBudget::spent))
         });
         if let Err(cause) = &ran {
-            tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, owner = %owner_label(to), message = %point, cause = %cause, "crashed: an owner's message panicked; it is dropped and the mailbox goes on");
+            tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, owner = %owner_label(to), message = %entry.point(), cause = %cause, "crashed: an owner's message panicked; it is dropped and the mailbox goes on");
             if dispatches {
                 kernel.dispatch_crashed(cause, message_turn.take_crash());
             }
@@ -2816,10 +2826,10 @@ impl crate::kernel::Turn<'_> {
 
 impl RuntimeKernel {
     /// Park `turn`, whose dispatch waits on `requests`, host asks a scheduler thread does not answer in place (S9, one way
-    /// to wait): its process keeps its turn, the bounded I/O pool answers the asks in the turn's own scope, and the turn
+    /// to wait): its process keeps its turn, the asks are answered `on` its thread in the turn's own scope, and the turn
     /// goes to the front of its mailbox with the replies.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    pub(crate) fn park_on_host_asks(&self, message: &super::Turn<'_>, mut turn: YieldedTurn, frame: Option<String>, requests: Vec<crate::resumable::PendingRequest>) {
+    pub(crate) fn park_on_host_asks(&self, message: &super::Turn<'_>, mut turn: YieldedTurn, frame: Option<String>, requests: Vec<crate::resumable::PendingRequest>, on: AnswerOn) {
         let pool = Arc::clone(&self.owners);
         let who = frame.map_or_else(|| message.running_process(), ProcessId::StoreCall);
         let kernel = self.self_ref.read().clone().and_then(|own| own.upgrade());
@@ -2857,7 +2867,8 @@ impl RuntimeKernel {
             // Guest work that answers later holds no thread: the turn goes back when its last answer lands (G-ORBITAL-CORE-366).
             // The starter counts as one answer, so the turn never goes back before its scope is in it again.
             let Some(held) = turn.held.take() else { return };
-            let waiting = Arc::new(orbital_core_base::sync::Mutex::new(LaterAnswers { left: later.len() + 1, replies, turn: Some(turn), hold: Some(hold) }));
+            let landing = pool.runner().and_then(|runner| super::scheduler::here::Landing::on(runner, |runner| runner.here_queue()));
+            let waiting = Arc::new(orbital_core_base::sync::Mutex::new(LaterAnswers { left: later.len() + 1, replies, turn: Some(turn), hold: Some(hold), landing }));
             let back = {
                 let (pool, who, waiting) = (Arc::clone(&pool), who.clone(), Arc::clone(&waiting));
                 move |reply: Option<crate::resumable::IoReply>| {
@@ -2865,11 +2876,12 @@ impl RuntimeKernel {
                         let mut answers = waiting.lock();
                         answers.replies.extend(reply);
                         answers.left -= 1;
-                        (answers.left == 0).then(|| (answers.turn.take(), std::mem::take(&mut answers.replies), answers.hold.take()))
+                        (answers.left == 0).then(|| (answers.turn.take(), std::mem::take(&mut answers.replies), answers.hold.take(), answers.landing.take()))
                     };
-                    if let Some((Some(mut turn), replies, hold)) = finished {
+                    if let Some((Some(mut turn), replies, hold, landing)) = finished {
                         turn.asked = Some(Asked { replies: Ok(replies), _hold: hold });
                         pool.send_front(who.clone(), Box::new(turn));
+                        drop(landing);
                     }
                 }
             };
@@ -2886,8 +2898,13 @@ impl RuntimeKernel {
             back(None);
         };
         // Its asks may wait on a dispatch whose store reads need the I/O pool (G-ORBITAL-CORE-368).
-        if let Err(error) = crate::os_host::workers::Workers::waiting().submit(answered) {
-            tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, %error, "the dispatch lane refused a parked turn's host asks; the turn ends");
+        match on {
+            AnswerOn::IoPool => {
+                if let Err(error) = crate::os_host::workers::Workers::waiting().submit(answered) {
+                    tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, %error, "the dispatch lane refused a parked turn's host asks; the turn ends");
+                }
+            }
+            AnswerOn::ThisThread => answered(),
         }
     }
 

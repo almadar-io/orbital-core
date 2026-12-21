@@ -365,8 +365,13 @@ impl RuntimeKernel {
             if let Some(table) = table_key(session.as_deref()) {
                 self.records.rearm_deadline(&table, trait_name, tick, (state_entity, entity_id.clone()), None);
             }
-            if let Some(event) = entity_id.strip_prefix(&format!("{ARMED_ROW}:")) {
-                events.push((session, event.to_string()));
+            match entity_id.strip_prefix(&format!("{ARMED_ROW}:")) {
+                Some(event) => events.push((session, event.to_string())),
+                None => tracing::error!(
+                    target: orbital_core_base::logging::ns::RUNTIME_KERNEL,
+                    trait_name = %trait_name, tick = %tick, row = %entity_id,
+                    "an armed row names no event, so nothing is delivered for it",
+                ),
             }
         }
         events
@@ -394,7 +399,10 @@ impl RuntimeKernel {
             for (process, (trait_name, tick), (state_entity, entity_id), at) in self.records.armed_table() {
                 let session = process.viewer_arc().map(|viewer| viewer.to_string());
                 let (key, kind, fires, covered) = match armed_key(tick.as_str()) {
-                    Some(key) => (key.to_string(), "deadline", entity_id.strip_prefix(&format!("{ARMED_ROW}:")).unwrap_or_default().to_string(), Vec::new()),
+                    Some(key) => {
+                        let event = entity_id.strip_prefix(&format!("{ARMED_ROW}:")).ok_or_else(|| format!("clock/table: the deadline armed under {key} names no event: {entity_id}"))?;
+                        (key.to_string(), "deadline", event.to_string(), Vec::new())
+                    }
                     None if self.tick_runs(trait_name.as_str(), tick.as_str()) && !self.due_tick_held(trait_name.as_str(), tick.as_str()) => (format!("{}.{}:{state_entity}:{entity_id}", trait_name.as_str(), tick.as_str()), "tick", tick.to_string(), vec![entity_id]),
                     None => continue,
                 };
@@ -454,6 +462,7 @@ impl RuntimeKernel {
         let (trait_name, tick) = (due.trait_name.to_string(), due.tick.to_string());
         if due.interval {
             let listed = self.entity_source.list(&self.tick_entity_type(&trait_name)).map_err(|error| format!("listing the rows tick {tick} of {trait_name} covers: {error}"))?;
+            // A covered row with no id is the singleton's (EXEC-TICK-5), `""` to the host.
             let rows = self.tick_rows(&trait_name, super::RUNTIME_SINGLETON, &listed).into_iter().map(|row| row.entity_id.unwrap_or_default()).collect();
             return Ok(vec![DueTick::Interval { trait_name, tick, rows }]);
         }
@@ -559,7 +568,18 @@ impl crate::kernel::Turn<'_> {
         let entered = tick.after_entry_ms.map(|bound| (entered_at + bound as i64) as f64);
         let at = match &tick.at {
             Some(at) => {
-                let (ctx, _) = self.tick_context(def, &current_state, entity_id, now).ok()?;
+                let ctx = match self.tick_context(def, &current_state, entity_id, now) {
+                    Ok((ctx, _)) => ctx,
+                    Err(fault) => {
+                        self.deadlines.note_instant_failed();
+                        tracing::error!(
+                            target: orbital_core_base::logging::ns::RUNTIME_KERNEL,
+                            trait_name = %def.name, tick = %tick.name, error = %fault.into_kernel(),
+                            "a deadline tick's row context could not be built, so its row is not armed",
+                        );
+                        return None;
+                    }
+                };
                 Some(self.instant_of(&def.name, &tick.name, at, &ctx)?)
             }
             None => None,
@@ -682,6 +702,24 @@ mod clock_tests {
         while due.recv_timeout(std::time::Duration::from_millis(100)).is_ok() {}
         kernel.wake_moved();
         assert!(due.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "a stopped clock fires nothing");
+    }
+
+    #[test]
+    fn an_armed_row_naming_no_event_fails_the_clock_table() {
+        let kernel = registered(serde_json::json!([]));
+        let table = table_key(None).unwrap();
+        kernel.records.rearm_deadline(&table, "Pulse", &format!("{ARMED_PREFIX}k"), (ARMED_ROW.to_string(), "garbled".to_string()), Some(1.0));
+        let error = kernel.clock_rows().expect_err("a row with no event is not listed as an event named nothing");
+        assert!(error.contains("garbled"), "{error}");
+    }
+
+    #[test]
+    fn control_an_armed_event_is_listed_with_its_event() {
+        let kernel = registered(serde_json::json!([]));
+        kernel.arm_event(None, "k", "Pulse", "DONE", 1.0).unwrap();
+        let rows = kernel.clock_rows().unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!((rows[0].key.as_str(), rows[0].kind, rows[0].tick.as_str()), ("k", "deadline", "DONE"));
     }
 
     // Control: a sleep that names its next wake returns once it comes, with nothing rung.

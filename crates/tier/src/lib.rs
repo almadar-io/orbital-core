@@ -1,5 +1,6 @@
 use orbital_core_base::ir::step::island::{IslandCall, IslandSpec};
 use orbital_core_base::language::registry::operator_table_identity;
+use orbital_core_base::logging::ns;
 use orbital_core_base::schema::OrbitalSchema;
 use orbital_core_eval::evaluator::steps::StepMeter;
 use orbital_core_eval::evaluator::islands::{answer_bytes, call_value, pow, publish_more, IslandRunner, IslandRunnerFactory, TraitCompiler};
@@ -69,16 +70,20 @@ impl WasmtimeRunner {
         }
     }
 
-    fn instantiate(&self, key: &str) -> Option<Live> {
-        let (module, calls) = self.compiled.islands.get(key)?;
+    fn instantiate(&self, key: &str) -> Result<Live, String> {
+        let (module, calls) = self.compiled.islands.get(key).ok_or("no module compiled")?;
         let mut store = Store::new(&self.compiled.engine, None);
-        let linker = self.linker(calls.clone())?;
-        let instance: Instance = linker.instantiate(&mut store, module).ok()?;
-        let memory = instance.get_memory(&mut store, "memory")?;
-        let run = instance.get_typed_func::<i32, i32>(&mut store, "run").ok()?;
-        let heap = instance.get_global(&mut store, "heap")?;
-        let steps = instance.get_global(&mut store, "steps_left")?;
-        Some(Live {
+        let linker = self.linker(key, calls.clone()).map_err(|e| format!("link: {e:?}"))?;
+        let instance: Instance = linker
+            .instantiate(&mut store, module)
+            .map_err(|e| format!("instantiate: {e:?}"))?;
+        let memory = instance.get_memory(&mut store, "memory").ok_or("no memory export")?;
+        let run = instance
+            .get_typed_func::<i32, i32>(&mut store, "run")
+            .map_err(|e| format!("run export: {e:?}"))?;
+        let heap = instance.get_global(&mut store, "heap").ok_or("no heap export")?;
+        let steps = instance.get_global(&mut store, "steps_left").ok_or("no steps_left export")?;
+        Ok(Live {
             store,
             memory,
             run,
@@ -87,62 +92,90 @@ impl WasmtimeRunner {
         })
     }
 
-    fn execute(live: &mut Live, input: &[u8], steps_left: u64, meter: Option<&Arc<StepMeter>>) -> Option<(Vec<u8>, u64)> {
+    fn execute(live: &mut Live, input: &[u8], steps_left: u64, meter: Option<&Arc<StepMeter>>) -> Result<(Vec<u8>, u64), String> {
         let store = &mut live.store;
         *store.data_mut() = meter.cloned();
-        store.set_fuel(FUEL_PER_RUN).ok()?;
+        store.set_fuel(FUEL_PER_RUN).map_err(|e| format!("fuel: {e:?}"))?;
         let pages = (input.len() as u64).div_ceil(65536);
         let have = live.memory.size(&*store);
         if pages > have {
-            live.memory.grow(&mut *store, pages - have).ok()?;
+            live.memory
+                .grow(&mut *store, pages - have)
+                .map_err(|e| format!("memory grow: {e:?}"))?;
         }
-        live.memory.write(&mut *store, 0, input).ok()?;
-        live.steps.set(&mut *store, Val::I64(steps_left as i64)).ok()?;
+        live.memory
+            .write(&mut *store, 0, input)
+            .map_err(|e| format!("input write: {e:?}"))?;
+        live.steps
+            .set(&mut *store, Val::I64(steps_left as i64))
+            .map_err(|e| format!("steps_left set: {e:?}"))?;
         live.run
             .call(&mut *store, input.len().next_multiple_of(8) as i32)
-            .ok()?;
+            .map_err(|e| format!("run: {e:?}"))?;
         let top = match live.heap.get(&mut *store) {
             Val::I32(top) => top as usize,
-            _ => return None,
+            other => return Err(format!("heap is not an i32: {other:?}")),
         };
         let after = match live.steps.get(&mut *store) {
             Val::I64(after) => after as u64,
-            _ => return None,
+            other => return Err(format!("steps_left is not an i64: {other:?}")),
         };
-        Some((live.memory.data(&*store).get(..top)?.to_vec(), steps_left.checked_sub(after)?))
+        let memory = live.memory.data(&*store).get(..top).ok_or("heap top past the memory")?.to_vec();
+        let used = steps_left.checked_sub(after).ok_or("steps_left grew")?;
+        Ok((memory, used))
     }
 
-    fn linker(&self, calls: Vec<IslandCall>) -> Option<Linker<Option<Arc<StepMeter>>>> {
+    fn linker(&self, key: &str, calls: Vec<IslandCall>) -> Result<Linker<Option<Arc<StepMeter>>>, wasmtime::Error> {
         let mut linker = Linker::<Option<Arc<StepMeter>>>::new(&self.compiled.engine);
-        linker
-            .func_wrap("kernel", "pow", |a: f64, b: f64| -> f64 { pow(a, b) })
-            .ok()?;
-        linker
-            .func_wrap(
-                "kernel",
-                "call",
-                move |mut caller: Caller<'_, Option<Arc<StepMeter>>>, index: i32, args: i32| -> i32 {
-                    let answered = (|| {
-                        let call = calls.get(usize::try_from(index).ok()?)?;
-                        let meter = caller.data().clone();
-                        let memory = caller.get_export("memory")?.into_memory()?;
-                        let alloc = caller
-                            .get_export("alloc")?
-                            .into_func()?
-                            .typed::<i32, i32>(&caller)
-                            .ok()?;
-                        let value = call_value(memory.data(&caller), call, args as u32, meter.as_ref())?;
-                        let (origin, bytes) = answer_bytes(&value, call, &mut |size| {
-                            alloc.call(&mut caller, size as i32).ok().map(|at| at as u32)
-                        })?;
-                        memory.write(&mut caller, origin as usize, &bytes).ok()?;
-                        Some(origin as i32)
-                    })();
-                    answered.unwrap_or(0)
-                },
-            )
-            .ok()?;
-        Some(linker)
+        linker.func_wrap("kernel", "pow", |a: f64, b: f64| -> f64 { pow(a, b) })?;
+        let key = key.to_string();
+        linker.func_wrap(
+            "kernel",
+            "call",
+            move |mut caller: Caller<'_, Option<Arc<StepMeter>>>, index: i32, args: i32| -> i32 {
+                let answered = (|| -> Result<i32, String> {
+                    let call = usize::try_from(index)
+                        .ok()
+                        .and_then(|index| calls.get(index))
+                        .ok_or_else(|| format!("no call {index}"))?;
+                    let meter = caller.data().clone();
+                    let memory = caller
+                        .get_export("memory")
+                        .and_then(|export| export.into_memory())
+                        .ok_or("no memory export")?;
+                    let alloc = caller
+                        .get_export("alloc")
+                        .and_then(|export| export.into_func())
+                        .ok_or("no alloc export")?
+                        .typed::<i32, i32>(&caller)
+                        .map_err(|e| format!("alloc export: {e:?}"))?;
+                    let value = call_value(memory.data(&caller), call, args as u32, meter.as_ref())
+                        .ok_or_else(|| format!("operator {} gave no value", call.op_id))?;
+                    let mut refused = None;
+                    let answer = answer_bytes(&value, call, &mut |size| {
+                        match alloc.call(&mut caller, size as i32) {
+                            Ok(at) => Some(at as u32),
+                            Err(error) => {
+                                refused = Some(format!("alloc: {error:?}"));
+                                None
+                            }
+                        }
+                    });
+                    let (origin, bytes) = answer.ok_or_else(|| {
+                        refused.unwrap_or_else(|| format!("operator {}: its value does not fit the island", call.op_id))
+                    })?;
+                    memory
+                        .write(&mut caller, origin as usize, &bytes)
+                        .map_err(|e| format!("answer write: {e:?}"))?;
+                    Ok(origin as i32)
+                })();
+                answered.unwrap_or_else(|error| {
+                    tracing::warn!(target: ns::RUNTIME_KERNEL, %key, %error, "island call failed");
+                    0
+                })
+            },
+        )?;
+        Ok(linker)
     }
 }
 
@@ -151,13 +184,26 @@ impl IslandRunner for WasmtimeRunner {
         let mut live = self.live.borrow_mut();
         let mut kept = match live.remove(key) {
             Some(kept) => kept,
-            None => self.instantiate(key)?,
+            None => match self.instantiate(key) {
+                Ok(kept) => kept,
+                Err(error) => {
+                    tracing::warn!(target: ns::RUNTIME_KERNEL, %key, %error, "island not instantiated");
+                    return None;
+                }
+            },
         };
         let answer = Self::execute(&mut kept, input, steps_left, meter);
         kept.store.data_mut().take();
-        let answer = answer?;
-        live.insert(key.to_string(), kept);
-        Some(answer)
+        match answer {
+            Ok(answer) => {
+                live.insert(key.to_string(), kept);
+                Some(answer)
+            }
+            Err(error) => {
+                tracing::warn!(target: ns::RUNTIME_KERNEL, %key, %error, "island did not run");
+                None
+            }
+        }
     }
 }
 
@@ -270,10 +316,13 @@ impl IslandCompiler {
             return;
         }
         let path = self.cache.as_ref().map(|dir| dir.join(format!("{key}.islands")));
-        let cached = path
-            .as_ref()
-            .and_then(|path| std::fs::read(path).ok())
-            .and_then(|bytes| orbital_core_base::json_value::from_json_slice::<Vec<IslandSpec>>(&bytes).ok());
+        let cached = path.as_ref().and_then(|path| match load(path) {
+            Ok(specs) => specs,
+            Err(error) => {
+                tracing::warn!(target: ns::RUNTIME_KERNEL, %key, %error, "islands not read from cache");
+                None
+            }
+        });
         let specs = match cached {
             Some(specs) => specs,
             None => {
@@ -282,7 +331,7 @@ impl IslandCompiler {
                 let specs = orbital_core_codegen::policy::islands_of_units(schema, &units);
                 if let Some(path) = &path {
                     if let Err(error) = store(path, &specs) {
-                        tracing::warn!(target: "orbital_core_tier", %error, "islands not cached");
+                        tracing::warn!(target: "orbital_core_tier", %key, %error, "islands not cached");
                     }
                 }
                 specs
@@ -297,6 +346,18 @@ impl IslandCompiler {
             Err(error) => tracing::error!(target: "orbital_core_tier", program = %schema.name, %error, "islands not published"),
         }
     }
+}
+
+/// The specs cached at `path`; `None` when none were cached.
+fn load(path: &std::path::Path) -> Result<Option<Vec<IslandSpec>>, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    orbital_core_base::json_value::from_json_slice(&bytes)
+        .map(Some)
+        .map_err(|e| e.to_string())
 }
 
 fn store(path: &std::path::Path, specs: &[IslandSpec]) -> Result<(), String> {

@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::effects::{EventResponse, LiveBroadcastItem};
+use orbital_core_base::value_serialize::ValueSerializeError;
 use std::collections::VecDeque;
 
 /// Frames a connection was already sent that stay for a reopen naming an earlier one: what a dying socket swallowed.
@@ -33,19 +34,19 @@ impl RuntimeKernel {
     }
 
     /// `item` as a `program/live` stream value, stamped by the dispatch clock ([`LiveBroadcastItem::stream_value`]).
-    pub fn live_stream_value(&self, item: &LiveBroadcastItem) -> Value {
+    pub fn live_stream_value(&self, item: &LiveBroadcastItem) -> Result<Value, ValueSerializeError> {
         item.stream_value(self.clock_now())
     }
 
     /// The stream value that tells a client that fell behind to reseed (`{ type: resync }`), stamped by the dispatch clock.
-    pub fn live_resync_value(&self) -> Value {
+    pub fn live_resync_value(&self) -> Result<Value, ValueSerializeError> {
         resync_item().stream_value(self.clock_now())
     }
 
     /// [`Self::live_stream_value`] across the JSON boundary: the `program/live` value of one item, with its feed text.
     pub fn live_frame_json(&self, item_json: &str) -> Result<String, String> {
         let item: LiveBroadcastItem = orbital_core_base::json_value::parse_deep_json(item_json, "item_json")?;
-        serde_json::to_string(&self.live_stream_value(&item)).map_err(|e| e.to_string())
+        serde_json::to_string(&self.live_stream_value(&item).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
     }
 
     /// [`Self::live_items_of`] for a deferred completion: the asking tab also hears the program-wide emits, and gets
@@ -117,12 +118,12 @@ pub struct LiveFrame {
 impl LiveFrame {
     /// The `program/live` frame the client receives at `now_ms`: the item's [`LiveBroadcastItem::stream_value`] with
     /// its `id`.
-    pub fn value(&self, now_ms: f64) -> Value {
-        let frame = self.item.stream_value(now_ms);
-        let Value::Object(fields) = frame else { return frame };
+    pub fn value(&self, now_ms: f64) -> Result<Value, ValueSerializeError> {
+        let frame = self.item.stream_value(now_ms)?;
+        let Value::Object(fields) = frame else { return Ok(frame) };
         let mut fields = orbital_core_base::value::ValueMap::clone(&fields);
         fields.insert("id".to_string().into(), Value::string(self.id.clone()));
-        Value::object(fields)
+        Ok(Value::object(fields))
     }
 }
 
@@ -131,17 +132,17 @@ impl LiveBroadcastItem {
     /// resync), and `text`, the frame std-live-feed sends: `{ type, …, timestamp }` with `timestamp` the ISO instant
     /// `now_ms`, written by the kernel's one codec, so a list or record it holds more than once is written once
     /// (`$def`, G-CROSS-1204) and the client's feed reader reads it back.
-    pub fn stream_value(&self, now_ms: f64) -> Value {
+    pub fn stream_value(&self, now_ms: f64) -> Result<Value, ValueSerializeError> {
         let resync = self.event == LIVE_RESYNC_EVENT && self.dispatch.is_none();
         let frame = if resync {
             Value::object(orbital_core_base::value::ValueMap::from_iter([("type".into(), Value::string("resync"))]))
         } else {
-            self.frame_value()
+            self.frame_value()?
         };
-        let Value::Object(fields) = frame else { return frame };
+        let Value::Object(fields) = frame else { return Ok(frame) };
         let mut fields = orbital_core_base::value::ValueMap::clone(&fields);
         fields.insert("text".to_string().into(), Value::string(self.feed_text(resync, &crate::mock_random::iso_from_ms(now_ms))));
-        Value::object(fields)
+        Ok(Value::object(fields))
     }
 
     fn feed_text(&self, resync: bool, timestamp: &str) -> String {
@@ -593,7 +594,7 @@ mod tests {
     #[test]
     fn a_record_a_dispatch_item_holds_many_times_rides_the_feed_once_and_reads_back_plain() {
         let (item, response) = repeating_dispatch();
-        let text = text_of(&item.stream_value(0.0));
+        let text = text_of(&item.stream_value(0.0).unwrap());
         let read: serde_json::Value = orbital_core_base::json_value::program_from_json(text.as_bytes()).unwrap();
         let plain = serde_json::to_string(&read).unwrap();
         assert!(text.len() * 50 < plain.len(), "written once: {} bytes against {} plain", text.len(), plain.len());
@@ -615,7 +616,7 @@ mod tests {
         };
         let source = serde_json::to_string(&item.source).unwrap();
         assert_eq!(
-            text_of(&item.stream_value(1_700_000_000_000.0)),
+            text_of(&item.stream_value(1_700_000_000_000.0).unwrap()),
             format!(r#"{{"type":"bus","event":"SAVED","payload":{{"id":"n1"}},"source":{source},"timestamp":"2023-11-14T22:13:20.000Z"}}"#)
         );
     }
@@ -625,18 +626,18 @@ mod tests {
     fn control_a_dispatch_item_that_repeats_nothing_is_the_text_json_stringify_wrote() {
         let response = EventResponse { success: true, ..EventResponse::default() };
         let item = LiveBroadcastItem::dispatched("Desk".to_string(), "Desk", "DONE", &Value::from(1.5), "d1", response, "tab-1");
-        let Value::Object(frame) = item.frame_value() else { panic!("an object frame") };
+        let Ok(Value::Object(frame)) = item.frame_value() else { panic!("an object frame") };
         let mut old = orbital_core_base::value::ValueMap::default();
         for key in ["type", "orbitalName", "request", "response"] {
             old.insert(key.into(), frame.get(key).cloned().unwrap_or(Value::Null));
         }
         old.insert("timestamp".into(), Value::string("1970-01-01T00:00:00.000Z"));
-        assert_eq!(text_of(&item.stream_value(0.0)), orbital_core_base::json_value::js_json_string(&Value::object(old)));
+        assert_eq!(text_of(&item.stream_value(0.0).unwrap()), orbital_core_base::json_value::js_json_string(&Value::object(old)));
     }
 
     #[test]
     fn edge_a_resync_is_written_as_a_resync_the_feed_reader_knows() {
-        let text = text_of(&resync_item().stream_value(0.0));
+        let text = text_of(&resync_item().stream_value(0.0).unwrap());
         assert_eq!(text, r#"{"type":"resync","timestamp":"1970-01-01T00:00:00.000Z"}"#);
     }
 
@@ -763,7 +764,7 @@ mod tests {
         let mut stream = kernel.open_live_stream("c1", None).unwrap();
         kernel.live_publish(&item("ONE"));
         let frame = stream.next(&kernel).unwrap();
-        let Value::Object(fields) = frame.value(0.0) else { panic!("an object frame") };
+        let Value::Object(fields) = frame.value(0.0).unwrap() else { panic!("an object frame") };
         assert_eq!(fields.get("id").and_then(Value::as_str), Some(frame.id.as_str()));
         assert_eq!(fields.get("event").and_then(Value::as_str), Some("ONE"));
     }
@@ -893,7 +894,7 @@ mod tests {
             frames.admit(item(&format!("E{n}")));
         }
         let (_, id, resync) = frames.next_after("c1", 0).expect("the resync");
-        let Value::Object(fields) = (LiveFrame { id: id.clone(), item: resync }).value(0.0) else { panic!("an object frame") };
+        let Value::Object(fields) = (LiveFrame { id: id.clone(), item: resync }).value(0.0).unwrap() else { panic!("an object frame") };
         assert_eq!(fields.get("type").and_then(Value::as_str), Some("resync"));
         assert_eq!(fields.get("id").and_then(Value::as_str), Some(id.as_str()));
     }

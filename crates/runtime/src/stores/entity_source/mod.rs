@@ -217,6 +217,11 @@ pub struct InMemoryEntityCache {
 
 type Table = Arc<RwLock<RowTable>>;
 
+/// The position of `key`'s table among a batch's sorted `keys`.
+fn slot(keys: &[String], key: &str) -> Option<usize> {
+    keys.binary_search_by(|k| k.as_str().cmp(key)).ok()
+}
+
 /// The rows of an [`InMemoryEntityCache`] at a point in time.
 #[derive(Debug)]
 pub(crate) struct RowsCopy {
@@ -567,18 +572,17 @@ impl InMemoryEntityCache {
         created: &[String],
         batch: &RowWriteBatch,
     ) -> (Vec<RowWriteOutcome>, Vec<String>) {
-        let slot = |key: &str| keys.binary_search_by(|k| k.as_str().cmp(key)).unwrap_or(0);
         let indexing = !self.indexes.read().is_empty();
-        let mut before: Vec<(String, String, Option<Arc<Value>>)> = Vec::new();
+        let mut before: Vec<(String, usize, String, Option<Arc<Value>>)> = Vec::new();
         if indexing {
             for (op, key) in batch.ops.iter().zip(op_keys) {
-                if !self.indexed(key) {
+                let Some(at) = slot(keys, key).filter(|_| self.indexed(key)) else {
                     continue;
-                }
+                };
                 for id in touched_ids(op) {
-                    if !before.iter().any(|(k, i, _)| k == key && *i == id) {
-                        let row = refs[slot(key)].get(&id).cloned();
-                        before.push((key.clone(), id, row));
+                    if !before.iter().any(|(k, _, i, _)| k == key && *i == id) {
+                        let row = refs[at].get(&id).cloned();
+                        before.push((key.clone(), at, id, row));
                     }
                 }
             }
@@ -588,16 +592,16 @@ impl InMemoryEntityCache {
             return (outcomes, remove);
         }
         for (key, outcome) in op_keys.iter().zip(&outcomes) {
-            if let RowWriteOutcome::Created { row } = outcome {
+            if let (RowWriteOutcome::Created { row }, Some(at)) = (outcome, slot(keys, key)) {
                 if let Some(id) = row.get_path("id").as_deref().and_then(|v| v.as_str()) {
-                    if !before.iter().any(|(k, i, _)| k == key && i.as_str() == id) {
-                        before.push((key.clone(), id.to_string(), None));
+                    if !before.iter().any(|(k, _, i, _)| k == key && i.as_str() == id) {
+                        before.push((key.clone(), at, id.to_string(), None));
                     }
                 }
             }
         }
-        for (key, id, was) in &before {
-            let now = refs[slot(key)].get(id).cloned();
+        for (key, at, id, was) in &before {
+            let now = refs[*at].get(id).cloned();
             self.reindex(key, id, was.as_ref(), now.as_ref());
         }
         (outcomes, remove)
@@ -611,7 +615,6 @@ impl InMemoryEntityCache {
         created: &[String],
         batch: &RowWriteBatch,
     ) -> (Vec<RowWriteOutcome>, Vec<String>) {
-        let slot = |key: &str| keys.binary_search_by(|k| k.as_str().cmp(key)).unwrap_or(0);
         let snapshot: Option<Vec<RowTable>> = (batch.on_failure == RowWriteFailureMode::Atomic && batch.ops.len() > 1)
             .then(|| refs.iter().map(|table| (**table).clone()).collect());
         let mut seen = vec![false; keys.len()];
@@ -619,11 +622,15 @@ impl InMemoryEntityCache {
         let mut remove: Vec<String> = Vec::new();
         for (op, key) in batch.ops.iter().zip(op_keys) {
             let entity = op.entity_type().to_string();
-            let at = slot(key);
-            let first = !seen[at];
-            seen[at] = true;
-            let mut mint = || self.next_id(&entity);
-            let outcome = apply_write(&mut *refs[at], op, &mut CreateIds::Mint(&mut mint), &mut self.vocabulary.lock());
+            let mut first = false;
+            let outcome = match slot(keys, key) {
+                Some(at) => {
+                    first = !core::mem::replace(&mut seen[at], true);
+                    let mut mint = || self.next_id(&entity);
+                    apply_write(&mut *refs[at], op, &mut CreateIds::Mint(&mut mint), &mut self.vocabulary.lock())
+                }
+                None => RowWriteOutcome::Failed { message: format!("the batch holds no table for entity key '{key}'") },
+            };
             let applied = outcome.applied();
             if !applied && first && created.contains(key) {
                 remove.push(key.clone());

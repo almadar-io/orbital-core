@@ -22,6 +22,8 @@ struct Queue {
     running: Vec<ThreadId>,
     /// The host threads holding a raw run of a process now, one entry per run: its release makes that process runnable.
     holding: Vec<ThreadId>,
+    /// Turns parked on a later answer another thread will land.
+    landing: usize,
     /// Runnables a program took off a queue (`sched/submit` `take`): on no queue until `run` runs them.
     taken: Vec<Queued<Ready>>,
     /// The schedule this queue's kernel follows: while its recording has processes left, only the next one's runnable is taken.
@@ -40,6 +42,33 @@ pub struct HereQueue {
 /// else may still make progress.
 #[derive(Debug)]
 pub(crate) struct RawHold(ThreadId);
+
+/// One awaited landing on a queue, counted until it drops: a drain waits for it instead of ending idle.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+pub(crate) struct Landing(Option<Box<dyn FnOnce() + Send>>);
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+impl Landing {
+    /// Await a landing on the queue `queue` reads from `holder`, which keeps it alive; `None` when it has none.
+    pub(crate) fn on<H: Send + 'static>(holder: H, queue: fn(&H) -> Option<&HereQueue>) -> Option<Self> {
+        queue(&holder)?.lock().landing += 1;
+        Some(Self(Some(Box::new(move || {
+            if let Some(queue) = queue(&holder) {
+                queue.lock().landing -= 1;
+                queue.turn_ended.notify_all();
+            }
+        }))))
+    }
+}
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+impl Drop for Landing {
+    fn drop(&mut self) {
+        if let Some(landed) = self.0.take() {
+            landed();
+        }
+    }
+}
 
 /// What [`HereQueue::drain_until`] ended on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,8 +176,8 @@ impl HereQueue {
         self.turn_ended.notify_all();
     }
 
-    /// Run turns until `ready` holds, or nothing is runnable and no other thread runs a turn or holds a raw run that could
-    /// make it so.
+    /// Run turns until `ready` holds, or nothing is runnable, no landing is awaited and no other thread runs a turn or holds
+    /// a raw run that could make it so.
     pub(crate) fn drain_until(&self, ready: impl Fn() -> bool) -> Drained {
         let me = std::thread::current().id();
         let mut state = self.lock();
@@ -169,7 +198,7 @@ impl HereQueue {
                     }
                     let (next_state, waited) = self.turn_ended.wait_timeout(state, std::time::Duration::from_secs(30)).unwrap_or_else(|poisoned| poisoned.into_inner());
                     state = next_state;
-                    if waited.timed_out() && !others(&state) {
+                    if waited.timed_out() && state.landing == 0 && !others(&state) {
                         return Drained::Idle;
                     }
                     continue;
@@ -179,7 +208,7 @@ impl HereQueue {
                 state = self.run_locked(state, run).0;
                 continue;
             }
-            if state.running.iter().chain(&state.holding).all(|thread| *thread == me) {
+            if state.landing == 0 && state.running.iter().chain(&state.holding).all(|thread| *thread == me) {
                 return Drained::Idle;
             }
             state = self.turn_ended.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -311,6 +340,31 @@ mod tests {
         assert_eq!(turns.load(Ordering::SeqCst), 0, "an offer ran before a thread waited");
         assert_eq!(queue.drain_until(|| turns.load(Ordering::SeqCst) == 1), Drained::Ready);
         assert_eq!(queue.drain_until(|| false), Drained::Idle);
+    }
+
+    // EXEC-CONC-9a: a reply another thread will land is waited for, never read as a self-wait.
+    #[test]
+    fn a_drain_waits_for_an_awaited_landing_then_sees_the_reply() {
+        let queue = Arc::new(HereQueue::default());
+        let replied = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let landing = Landing::on(queue.clone(), |queue| Some(&**queue)).unwrap();
+        let lands = {
+            let replied = replied.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                replied.store(true, Ordering::SeqCst);
+                drop(landing);
+            })
+        };
+        assert_eq!(queue.drain_until(|| replied.load(Ordering::SeqCst)), Drained::Ready);
+        lands.join().unwrap();
+        assert_eq!(queue.drain_until(|| false), Drained::Idle);
+    }
+
+    // Control: with no landing awaited, an empty queue is idle at once.
+    #[test]
+    fn control_a_drain_with_nothing_awaited_is_idle() {
+        assert_eq!(HereQueue::default().drain_until(|| false), Drained::Idle);
     }
 
     // Owner 2026-12-02: one queue per program. A caller draining program A never runs program B's queued work; A's own runs.

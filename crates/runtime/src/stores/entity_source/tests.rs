@@ -405,3 +405,43 @@ fn control_an_entity_without_a_declared_collection_is_named_by_the_entity() {
     assert_eq!(id, "Thing-1");
     assert_eq!(cache.read("Thing", &id).expect("read back").as_object().and_then(|o| o.get("title")), Some(&Value::string("x")));
 }
+
+#[test]
+fn an_op_for_an_unknown_entity_key_is_refused_not_written_to_table_zero() {
+    let cache = InMemoryEntityCache::new();
+    let (mut note, mut task) = (RowTable::default(), RowTable::default());
+    let keys = vec!["Note".to_string(), "Task".to_string()];
+    let batch: RowWriteBatch = from_json_value(&serde_json::json!({
+        "ops": [
+            {"kind": "upsert", "entityType": "Task", "data": {"id": "t1"}},
+            {"kind": "upsert", "entityType": "Ghost", "data": {"id": "g1"}}
+        ],
+        "onFailure": "atomic"
+    }))
+    .unwrap();
+    let op_keys = vec!["Task".to_string(), "Ghost".to_string()];
+    let (outcomes, _) = cache.apply_batch_locked(&mut [&mut note, &mut task], &keys, &op_keys, &[], &batch);
+    assert!(
+        matches!(outcomes.as_slice(), [RowWriteOutcome::RolledBack, RowWriteOutcome::Failed { .. }]),
+        "{outcomes:?}"
+    );
+    assert!(note.is_empty(), "nothing lands in table 0");
+    assert!(task.is_empty(), "the atomic batch wrote nothing");
+}
+
+#[test]
+fn control_an_op_for_a_known_entity_key_is_written_to_its_table() {
+    let cache = InMemoryEntityCache::new();
+    let (mut note, mut task) = (RowTable::default(), RowTable::default());
+    let keys = vec!["Note".to_string(), "Task".to_string()];
+    let batch: RowWriteBatch = from_json_value(&serde_json::json!({
+        "ops": [{"kind": "upsert", "entityType": "Task", "data": {"id": "t1"}}],
+        "onFailure": "atomic"
+    }))
+    .unwrap();
+    let op_keys = vec!["Task".to_string()];
+    let (outcomes, _) = cache.apply_batch_locked(&mut [&mut note, &mut task], &keys, &op_keys, &[], &batch);
+    assert!(matches!(outcomes.as_slice(), [RowWriteOutcome::Created { .. }]), "{outcomes:?}");
+    assert!(task.contains_key("t1"));
+    assert!(note.is_empty());
+}

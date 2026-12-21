@@ -294,8 +294,9 @@ impl TlsSockets {
     /// TLS or plain, is closed through `host`, the kernel that ran the close asking its host.
     pub(crate) fn end_program(&self, host: Option<Arc<dyn SessionPending>>) {
         // A hosted guest's ids are its own host's: the opener's host only stands in for a table that has none.
-        if self.host.read().is_none() {
-            *self.host.write() = host;
+        {
+            let mut held = self.host.write();
+            *held = held.take().or(host);
         }
         self.end_holders(&HolderEnd::All, true);
         // An idle TLS session has no holder to end: it ends with the program too, raw socket and all.
@@ -669,6 +670,17 @@ enum Stage {
     Ended,
 }
 
+/// The os ask a socket leg carries.
+#[derive(Clone, Copy)]
+struct OsAsk<'a> {
+    op: OsOp,
+    args: &'a [Value],
+    key: Option<&'a str>,
+    site: Option<&'a CallSite>,
+    principal: Option<&'a str>,
+    orbital: Option<&'a str>,
+}
+
 /// How a socket leg goes on: a raw ask the dispatch makes of the host, or the call's answer to journal.
 pub(crate) enum LegStep {
     Ask(SocketLeg, IoRequest),
@@ -686,12 +698,17 @@ impl SocketLeg {
         self.answer = answer;
     }
 
-    fn parts(&self) -> (OsOp, &[Value], Option<&str>, Option<&CallSite>, Option<&str>, Option<&str>) {
-        match &self.request {
-            IoRequest::Os { op, args, key, site, principal, orbital } => {
-                (*op, args.as_slice(), key.as_deref(), site.as_ref(), principal.as_deref(), orbital.as_deref())
-            }
-            _ => (OsOp::Close, &[], None, None, None, None),
+    fn parts(request: &IoRequest) -> Result<OsAsk<'_>, OsError> {
+        match request {
+            IoRequest::Os { op, args, key, site, principal, orbital } => Ok(OsAsk {
+                op: *op,
+                args: args.as_slice(),
+                key: key.as_deref(),
+                site: site.as_ref(),
+                principal: principal.as_deref(),
+                orbital: orbital.as_deref(),
+            }),
+            other => Err(OsError::new(OsErrorKind::Invalid, format!("a socket call carries an os ask, not {other:?}"))),
         }
     }
 }
@@ -738,7 +755,12 @@ impl RuntimeKernel {
                     .ok_or_else(|| fail(op, OsErrorKind::Invalid, "the TLS argument is missing"))?;
                 (None, spec)
             }
-            _ => (Some(args[..2].to_vec()), &args[2]),
+            _ => {
+                let (Some(connect), Some(spec)) = (args.get(..2), args.get(2)) else {
+                    return Err(fail(op, OsErrorKind::Invalid, "the TLS argument is missing"));
+                };
+                (Some(connect.to_vec()), spec)
+            }
         };
         let (grants, _) = self.program().os_grants.for_orbital(orbital).resolve_anchors(&self.grants.os_anchors.read());
         let spec = parse_spec(op, spec, &grants)?;
@@ -757,25 +779,29 @@ impl RuntimeKernel {
 
     /// Drive `leg` until it needs the host or has the call's answer.
     pub(crate) fn drive_socket_leg(&self, mut leg: SocketLeg) -> LegStep {
+        let ask = match SocketLeg::parts(&leg.request) {
+            Ok(ask) => ask,
+            Err(error) => return LegStep::Done(Exchange::new(leg.request.clone(), os_answer(Err(error)))),
+        };
         let stage = std::mem::replace(&mut leg.stage, Stage::Ended);
         let answer = leg.answer.take();
         let next = match stage {
-            Stage::Start => self.leg_start(&leg),
+            Stage::Start => self.leg_start(&leg, ask),
             Stage::Credentials { asked, mut held } => {
                 let value = match answer {
                     Some(IoAnswer::Secret(out)) => out.map(|value| value.map(Secret::into_inner)),
                     other => Err(format!("unexpected answer to a credential ask: {other:?}")),
                 };
                 held.push((asked, value));
-                self.leg_traffic(&leg, held)
+                self.leg_traffic(&leg, ask, held)
             }
             Stage::Handshake(mut run) => {
                 let step = run.resume(driver_answer(answer));
-                self.leg_handshake(&leg, run, step)
+                self.leg_handshake(ask, run, step)
             }
             Stage::Traffic { conn, side, raw, keyed } => match answer {
                 Some(IoAnswer::ServiceDeferred) if keyed => {
-                    if let Some(key) = leg.parts().2 {
+                    if let Some(key) = ask.key {
                         self.tls.park(key, conn.sock(), side);
                         conn.mark_parked(side);
                     }
@@ -786,23 +812,23 @@ impl RuntimeKernel {
                         .map(Secret::into_inner)
                         .and_then(|answer| orbital_core_base::os::answer_with_declared_bytes(raw, answer));
                     let step = conn.answer(side, outcome);
-                    self.leg_conn_step(&leg, conn, side, step, false)
+                    self.leg_conn_step(ask, conn, side, step, false)
                 }
                 other => {
                     let step = conn.answer(side, Err(fail(raw, OsErrorKind::Io, format!("the host answered {other:?}"))));
-                    self.leg_conn_step(&leg, conn, side, step, false)
+                    self.leg_conn_step(ask, conn, side, step, false)
                 }
             },
             Stage::Plain { sock, hold, keyed } => match answer {
                 Some(IoAnswer::ServiceDeferred) if keyed => {
-                    match leg.parts().2 {
+                    match ask.key {
                         Some(key) => self.tls.park_plain(key, sock, hold),
                         None => self.tls.plain.lock().end(sock, hold),
                     }
                     Next::Done(IoAnswer::ServiceDeferred)
                 }
                 Some(answer) => {
-                    let closed = leg.parts().0 == OsOp::Close && matches!(&answer, IoAnswer::Os(Ok(_)));
+                    let closed = ask.op == OsOp::Close && matches!(&answer, IoAnswer::Os(Ok(_)));
                     let left = {
                         let mut plain = self.tls.plain.lock();
                         plain.end(sock, hold);
@@ -813,7 +839,7 @@ impl RuntimeKernel {
                 }
                 None => {
                     self.tls.plain.lock().end(sock, hold);
-                    Next::Done(os_answer(Err(fail(leg.parts().0, OsErrorKind::Io, "the host answered nothing"))))
+                    Next::Done(os_answer(Err(fail(ask.op, OsErrorKind::Io, "the host answered nothing"))))
                 }
             },
             Stage::Ended => Next::Done(os_answer(Err(OsError::new(OsErrorKind::Io, "the socket call already ended")))),
@@ -830,8 +856,8 @@ impl RuntimeKernel {
         }
     }
 
-    fn leg_start(&self, leg: &SocketLeg) -> Next {
-        let (op, args, _, _, _, orbital) = leg.parts();
+    fn leg_start(&self, leg: &SocketLeg, ask: OsAsk<'_>) -> Next {
+        let OsAsk { op, args, orbital, .. } = ask;
         match op {
             OsOp::TlsUpgrade | OsOp::TcpConnect => {
                 let mut run = match self.handshake_of(op, args, orbital) {
@@ -856,20 +882,20 @@ impl RuntimeKernel {
                     _ => None,
                 };
                 let step = run.first(sock);
-                self.leg_handshake(leg, run, step)
+                self.leg_handshake(ask, run, step)
             }
             _ => match sock_id(args.first()) {
-                Some(sock) if self.tls.contains(sock) => self.leg_traffic(leg, Vec::new()),
+                Some(sock) if self.tls.contains(sock) => self.leg_traffic(leg, ask, Vec::new()),
                 Some(sock) if self.tls.tombstoned(sock, op) => Next::Done(os_answer(Err(fail(op, OsErrorKind::Closed, "not an open socket")))),
-                sock => self.leg_plain(leg, sock),
+                sock => self.leg_plain(leg, ask, sock),
             },
         }
     }
 
     /// A plain socket's operation: held for the asking owner (another owner's operation in flight refuses it), then
     /// asked of the host exactly as the program made it, so its bytes, deferral and completion are the host's own.
-    fn leg_plain(&self, leg: &SocketLeg, sock: Option<i64>) -> Next {
-        let (op, _, key, site, _, _) = leg.parts();
+    fn leg_plain(&self, leg: &SocketLeg, ask: OsAsk<'_>, sock: Option<i64>) -> Next {
+        let OsAsk { op, key, site, .. } = ask;
         let Some(sock) = sock else {
             return Next::Done(os_answer(Err(fail(op, OsErrorKind::Invalid, "the socket must be an open handle"))));
         };
@@ -879,11 +905,11 @@ impl RuntimeKernel {
         }
     }
 
-    fn leg_handshake(&self, leg: &SocketLeg, mut run: Box<HandshakeRun>, mut step: DriverStep) -> Next {
-        let orbital = leg.parts().5;
+    fn leg_handshake(&self, os_ask: OsAsk<'_>, mut run: Box<HandshakeRun>, mut step: DriverStep) -> Next {
+        let orbital = os_ask.orbital;
         loop {
             let ask = match step {
-                DriverStep::Done(_) => return self.leg_handshaken(leg, *run),
+                DriverStep::Done(_) => return self.leg_handshaken(os_ask.op, *run),
                 DriverStep::Ask(ask) => ask,
             };
             let request = match ask {
@@ -912,8 +938,7 @@ impl RuntimeKernel {
         }
     }
 
-    fn leg_handshaken(&self, leg: &SocketLeg, run: HandshakeRun) -> Next {
-        let op = leg.parts().0;
+    fn leg_handshaken(&self, op: OsOp, run: HandshakeRun) -> Next {
         let outcome = run
             .outcome
             .unwrap_or_else(|| Err(fail(op, OsErrorKind::Tls, "the handshake ended with no outcome")));
@@ -940,8 +965,8 @@ impl RuntimeKernel {
 
     /// The send's credential segments are filled in here, each credential asked of the host by name as one of the
     /// leg's raw asks, so the journal holds only the call as the program made it and the host sees only ciphertext.
-    fn leg_traffic(&self, leg: &SocketLeg, held: Held) -> Next {
-        let (op, args, key, _, principal, _) = leg.parts();
+    fn leg_traffic(&self, leg: &SocketLeg, ask: OsAsk<'_>, held: Held) -> Next {
+        let OsAsk { op, args, key, principal, .. } = ask;
         let missing = std::cell::RefCell::new(None);
         let source = |name: &str, who: Option<&str>| -> Result<Option<String>, String> {
             if let Some((_, value)) = held.iter().find(|((n, w), _)| n == name && w.as_deref() == who) {
@@ -967,17 +992,17 @@ impl RuntimeKernel {
             return Next::Done(os_answer(Err(fail(op, OsErrorKind::Closed, "not an open socket"))));
         };
         let step = conn.begin(traffic, &plain, leg.owner.as_ref(), key);
-        self.leg_conn_step(leg, conn, traffic.side(), step, true)
+        self.leg_conn_step(ask, conn, traffic.side(), step, true)
     }
 
-    fn leg_conn_step(&self, leg: &SocketLeg, conn: Arc<Conn>, side: Side, step: ConnStep, first: bool) -> Next {
+    fn leg_conn_step(&self, ask: OsAsk<'_>, conn: Arc<Conn>, side: Side, step: ConnStep, first: bool) -> Next {
         match step {
             ConnStep::Done(outcome) => {
                 self.tls.settle(&conn);
                 Next::Done(os_answer(outcome))
             }
             ConnStep::Ask { op, args } => {
-                let (_, _, key, site, _, _) = leg.parts();
+                let OsAsk { key, site, .. } = ask;
                 let keyed = first && matches!(op, OsOp::Send | OsOp::Recv) && key.is_some() && site.is_some();
                 let request = IoRequest::Os {
                     op,
@@ -1148,6 +1173,49 @@ mod tests {
     use crate::resumable::{IoAnswer, IoReply, IoRequest};
     use crate::tls::stream::tests::{FakeServer, CERT, NOW};
     use serde_json::{json, Value as Json};
+
+    #[test]
+    fn parts_refuses_a_request_that_is_not_an_os_ask() {
+        let refused = SocketLeg::parts(&IoRequest::Clock).map(|ask| ask.op).expect_err("a clock ask is no close");
+        assert_eq!(refused.kind, OsErrorKind::Invalid);
+    }
+
+    #[test]
+    fn control_parts_reads_an_os_ask() {
+        let request = IoRequest::Os {
+            op: OsOp::Recv,
+            args: vec![Value::Number(5.0)],
+            key: Some("k".to_string()),
+            site: None,
+            principal: None,
+            orbital: Some("Main".to_string()),
+        };
+        let ask = SocketLeg::parts(&request).expect("an os ask");
+        assert_eq!((ask.op, ask.args.len(), ask.key, ask.principal, ask.orbital), (OsOp::Recv, 1, Some("k"), None, Some("Main")));
+        assert!(ask.site.is_none());
+    }
+
+    #[test]
+    fn handshake_of_refuses_a_short_argument_list() {
+        let server = EmbeddedServer::new(schema_chain(vec![], grants(), vec![])).expect("server");
+        let args = [Value::string("localhost".to_string()), Value::Number(443.0)];
+        for given in 0..=args.len() {
+            let refused = server.kernel().handshake_of(OsOp::TcpConnect, &args[..given], Some("Main")).err();
+            assert_eq!(refused.map(|error| error.kind), Some(OsErrorKind::Invalid), "{given} arguments");
+        }
+    }
+
+    #[test]
+    fn control_handshake_of_reads_a_well_formed_argument_list() {
+        let server = EmbeddedServer::new(schema_chain(vec![], grants(), vec![])).expect("server");
+        let args = [
+            Value::string("localhost".to_string()),
+            Value::Number(443.0),
+            record([("serverName", Value::string("localhost".to_string()))]),
+        ];
+        let run = server.kernel().handshake_of(OsOp::TcpConnect, &args, Some("Main")).expect("well formed");
+        assert_eq!(run.connect, Some(args[..2].to_vec()));
+    }
 
     #[test]
     fn a_tombstone_answers_closed_until_the_program_closes_the_socket() {

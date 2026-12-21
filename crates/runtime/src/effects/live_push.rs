@@ -15,6 +15,7 @@ use orbital_core_base::bus_event::{BusEventSource, EmittedEvent};
 use orbital_core_base::client_effect::ClientEffect;
 use crate::effects::response::{EventRequest, EventResponse};
 use orbital_core_base::value::Value;
+use orbital_core_base::value_serialize::{to_value, ValueSerializeError};
 
 /// `{ message: string }` — the `data` payload of a `type: "error"` stream item.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -253,74 +254,70 @@ impl LiveBroadcastItem {
 
     /// The item as a `program/live` stream event: `{ event, payload?, source }`, the `/api/events` frame without its
     /// transport fields, or `{ type: dispatch, orbitalName, request, response }` for a dispatch the host ran on its own.
-    pub fn frame_value(&self) -> Value {
+    pub fn frame_value(&self) -> Result<Value, ValueSerializeError> {
         if tracing::enabled!(target: "almadar:runtime:mem", tracing::Level::DEBUG) {
-            self.log_written_bytes();
+            if let Err(error) = self.log_written_bytes() {
+                tracing::warn!(target: "almadar:runtime:mem", event = %self.event, %error, "live item bytes not counted");
+            }
         }
         let mut fields = orbital_core_base::value::ValueMap::new();
         if let Some(dispatch) = &self.dispatch {
             fields.insert("type".to_string().into(), Value::string("dispatch"));
             fields.insert("orbitalName".to_string().into(), Value::string(dispatch.orbital_name.clone()));
-            fields.insert("request".to_string().into(), orbital_core_base::value_serialize::to_value(&dispatch.request).unwrap_or(Value::Null));
-            fields.insert("response".to_string().into(), orbital_core_base::value_serialize::to_value(&dispatch.response).unwrap_or(Value::Null));
-            return Value::object(fields);
+            fields.insert("request".to_string().into(), to_value(&dispatch.request)?);
+            fields.insert("response".to_string().into(), to_value(&dispatch.response)?);
+            return Ok(Value::object(fields));
         }
         fields.insert("event".to_string().into(), Value::string(self.event.clone()));
         if let Some(payload) = &self.payload {
             fields.insert("payload".to_string().into(), payload.clone());
         }
-        fields.insert("source".to_string().into(), orbital_core_base::value_serialize::to_value(&self.source).unwrap_or(Value::Null));
-        Value::object(fields)
+        fields.insert("source".to_string().into(), to_value(&self.source)?);
+        Ok(Value::object(fields))
     }
 
     /// The bytes this item's parts write out in full: what the feed's text of it costs.
-    fn log_written_bytes(&self) {
-        struct Count(u64);
-        impl std::io::Write for Count {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0 += buf.len() as u64;
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        fn written<T: serde::Serialize + ?Sized>(value: &T) -> u64 {
-            let mut count = Count(0);
-            serde_json::to_writer(&mut count, value).map(|()| count.0).unwrap_or(0)
-        }
+    fn log_written_bytes(&self) -> Result<(), serde_json::Error> {
         match &self.dispatch {
             Some(d) => {
                 let r = &d.response;
-                let emits: Vec<String> = r.emitted_events.iter().map(|e| format!("{}={}", e.event, written(e))).collect();
+                let emits = r.emitted_events.iter().map(|e| Ok(format!("{}={}", e.event, written_bytes(e)?))).collect::<Result<Vec<String>, serde_json::Error>>()?;
                 let mut fields: Vec<(u64, String)> = Vec::new();
+                let mut add = |frame: &str, map: &orbital_core_base::value::ValueMap| -> Result<(), serde_json::Error> {
+                    for (name, value) in map.iter() {
+                        fields.push((written_bytes(value)?, format!("{frame}.{name}")));
+                    }
+                    Ok(())
+                };
                 for op in r.frames.iter().flat_map(|delta| delta.ops.iter()) {
-                    let mut add = |frame: &str, map: &orbital_core_base::value::ValueMap| {
-                        fields.extend(map.iter().map(|(name, value)| (written(value), format!("{frame}.{name}"))));
-                    };
                     match op {
-                        crate::effects::frame_delta::FrameOp::Put { frame, fields } => add(frame, fields),
-                        crate::effects::frame_delta::FrameOp::Set { frames } => frames.iter().for_each(|(frame, fields)| add(frame, fields)),
+                        crate::effects::frame_delta::FrameOp::Put { frame, fields } => add(frame, fields)?,
+                        crate::effects::frame_delta::FrameOp::Set { frames } => frames.iter().try_for_each(|(frame, fields)| add(frame, fields))?,
                         _ => {}
                     }
                 }
                 fields.sort_by(|a, b| b.0.cmp(&a.0));
                 let largest: Vec<String> = fields.iter().take(4).map(|(bytes, name)| format!("{name}={bytes}")).collect();
                 let session = r.frames.as_ref().is_some_and(|delta| delta.session.is_some());
-                tracing::debug!(target: "almadar:runtime:mem", event = %self.event, request = written(&d.request), frames = written(&r.frames), session, largest = %largest.join(","), data = written(&r.data), effects = written(&r.client_effects_by_trait), emits = %emits.join(","), "live item bytes (dispatch)");
+                let (request, frames, data, effects) = (written_bytes(&d.request)?, written_bytes(&r.frames)?, written_bytes(&r.data)?, written_bytes(&r.client_effects_by_trait)?);
+                tracing::debug!(target: "almadar:runtime:mem", event = %self.event, request, frames, session, largest = %largest.join(","), data, effects, emits = %emits.join(","), "live item bytes (dispatch)");
             }
-            None => tracing::debug!(target: "almadar:runtime:mem", event = %self.event, payload = written(&self.payload), "live item bytes"),
+            None => {
+                let payload = written_bytes(&self.payload)?;
+                tracing::debug!(target: "almadar:runtime:mem", event = %self.event, payload, "live item bytes");
+            }
         }
+        Ok(())
     }
 
     /// The item as a guest-host wire item (`take_host_dispatches`): `{ kind: dispatch, clientId, target: origin,
     /// orbitalName, request, response }` for a dispatch the host ran on its own, else `{ kind: push, clientId, target,
     /// emitted }` with `emitted` the [`Self::frame_value`]. A dispatch with no client to fold it is `None`.
-    pub fn host_item_value(&self) -> Option<Value> {
-        let frame = self.frame_value();
+    pub fn host_item_value(&self) -> Result<Option<Value>, ValueSerializeError> {
+        let frame = self.frame_value()?;
         let mut fields = orbital_core_base::value::ValueMap::new();
         if self.dispatch.is_some() {
-            let client = self.origin_client_id.clone()?;
+            let Some(client) = self.origin_client_id.clone() else { return Ok(None) };
             fields.insert("kind".to_string().into(), Value::string("dispatch"));
             fields.insert("clientId".to_string().into(), Value::string(client));
             fields.insert("target".to_string().into(), Value::string("origin"));
@@ -329,14 +326,14 @@ impl LiveBroadcastItem {
                     fields.insert(name.clone(), value.clone());
                 }
             }
-            return Some(Value::object(fields));
+            return Ok(Some(Value::object(fields)));
         }
         let target = if self.target == LiveTarget::Origin { "origin" } else { "peers" };
         fields.insert("kind".to_string().into(), Value::string("push"));
         fields.insert("clientId".to_string().into(), Value::string(self.origin_client_id.clone().unwrap_or_default()));
         fields.insert("target".to_string().into(), Value::string(target));
         fields.insert("emitted".to_string().into(), frame);
-        Some(Value::object(fields))
+        Ok(Some(Value::object(fields)))
     }
 
     /// Whether the connection `client_id` receives this item: an `Origin` item only the connection that made the
@@ -352,6 +349,23 @@ impl LiveBroadcastItem {
             }
         }
     }
+}
+
+/// The length of `value`'s JSON text, counted without building it.
+fn written_bytes<T: Serialize + ?Sized>(value: &T) -> Result<u64, serde_json::Error> {
+    struct Count(u64);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len() as u64;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value)?;
+    Ok(count.0)
 }
 
 #[cfg(test)]
@@ -501,26 +515,45 @@ mod tests {
     #[test]
     fn a_guest_host_push_item_carries_the_frame_value_of_the_same_item() {
         let live = LiveBroadcastItem { payload: Some(Value::string("p")), ..item(LiveTarget::Peers, Some("a")) };
-        let host = live.host_item_value().expect("a push is always an item");
+        let host = live.host_item_value().unwrap().expect("a push is always an item");
         let Value::Object(host) = host else { panic!("not an object") };
         assert_eq!(host.get("kind"), Some(&Value::string("push")));
         assert_eq!(host.get("clientId"), Some(&Value::string("a")));
         assert_eq!(host.get("target"), Some(&Value::string("peers")));
-        assert_eq!(host.get("emitted"), Some(&live.frame_value()));
+        assert_eq!(host.get("emitted"), Some(&live.frame_value().unwrap()));
     }
 
     #[test]
     fn a_guest_host_dispatch_item_carries_the_frame_value_fields_and_needs_a_client() {
         let dispatch = HostDispatch { orbital_name: "Desk".to_string(), request: EventRequest::default(), response: Box::new(EventResponse::default()) };
         let live = LiveBroadcastItem { dispatch: Some(dispatch), target: LiveTarget::Origin, ..item(LiveTarget::Origin, Some("a")) };
-        let Some(Value::Object(host)) = live.host_item_value() else { panic!("a dispatch with a client is an item") };
-        let Value::Object(frame) = live.frame_value() else { panic!("not an object") };
+        let Ok(Some(Value::Object(host))) = live.host_item_value() else { panic!("a dispatch with a client is an item") };
+        let Ok(Value::Object(frame)) = live.frame_value() else { panic!("not an object") };
         assert_eq!(host.get("kind"), Some(&Value::string("dispatch")));
         for field in ["orbitalName", "request", "response"] {
             assert_eq!(host.get(field), frame.get(field), "{field}");
         }
         let orphan = LiveBroadcastItem { origin_client_id: None, ..live };
-        assert!(orphan.host_item_value().is_none(), "control: a dispatch no client can fold is dropped");
+        assert_eq!(orphan.host_item_value().unwrap(), None, "control: a dispatch no client can fold is dropped, not an error");
+    }
+
+    // EXEC-CALL-1: the byte count of a part that cannot be written is the writer's error, not zero bytes.
+    #[test]
+    fn a_part_that_cannot_be_written_is_an_error_not_zero_bytes() {
+        let unwritable = std::collections::BTreeMap::from([((1, 2), 3)]);
+        assert!(written_bytes(&unwritable).is_err());
+    }
+
+    #[test]
+    fn control_a_writable_part_is_counted_as_its_json_text() {
+        assert_eq!(written_bytes("ab").unwrap(), 4);
+    }
+
+    #[test]
+    fn control_a_frame_keeps_its_source_and_an_undeclared_payload_stays_absent() {
+        let Value::Object(frame) = item(LiveTarget::Peers, None).frame_value().unwrap() else { panic!("not an object") };
+        assert_eq!(frame.get("source").and_then(|s| s.get("trait")).and_then(Value::as_str), Some("T"));
+        assert!(frame.get("payload").is_none());
     }
 
     #[test]

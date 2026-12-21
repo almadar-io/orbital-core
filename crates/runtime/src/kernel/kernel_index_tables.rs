@@ -131,10 +131,7 @@ impl RuntimeKernel {
         for (orbital, traits) in self.declared_orbitals() {
             for def in traits {
                 let per = def.listens.iter().flatten().find_map(|listen| listen.key.as_ref());
-                let per_value = per
-                    .and_then(|expr| serde_json::to_value(expr).ok())
-                    .and_then(|json| orbital_core_base::json_value::from_json_value::<Value>(&json).ok())
-                    .unwrap_or(Value::Null);
+                let per_value = per.map_or(Value::Null, |expr| Value::from(expr.clone()));
                 rows.push(record([
                     ("orbital", Value::string(orbital.as_str())),
                     ("trait", Value::string(def.name.as_str())),

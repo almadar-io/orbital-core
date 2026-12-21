@@ -173,17 +173,12 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: OK2.
   Evidence: finding.
   Validate-preventable: no.
-- **G-ORBITAL-CORE-431** [mechanical] — `host/kv_host.rs` `FileStamp` detects other writers of the kv store by mtime and length, a heuristic. Fix: declare single-writer ownership of the store file, or a version counter written into the log. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R092): crates/runtime/src/host/kv_host.rs:29. Prevention rung: none.
-  Severity: low.
-  Root cause: OK22.
-  Evidence: finding.
-  Validate-preventable: no.
 - **G-ORBITAL-CORE-432** [mechanical] — Closed sets and tags are spelled as strings or option bags instead of sum types (Rust Guidelines 2): `ConfigEnvFinding.code`, hop owners, clock kinds and the `$armed:` deadline-key prefix, `RecordedEntry`, `Play`, table-entry errors smuggled through a serde message with a `\u{1f}` delimiter (`lang/language/registry.rs`), codegen locals via `unreachable!`, and three process-id types (`ProcessId`, `ProcessKey`, `KeyRef`). Fix: one enum per set (`ConfigEnvCode`, `HopOwner`, `ClockKind` and a typed deadline key, one variant per recorded message, `Play { Event, Tick }`), and one process id with a borrowed form. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R010, R014, R030, R083, R106, R107, R147, R148, R149): crates/base/src/host/os_grants/config_env.rs:27, crates/base/src/lang/language/registry.rs:669, crates/codegen/src/lib.rs:1624, crates/runtime/src/effects/response.rs:663, crates/runtime/src/kernel/deadlines.rs:12, crates/runtime/src/kernel/deadlines.rs:26, crates/runtime/src/kernel/process.rs:74, crates/runtime/src/kernel/process.rs:158, crates/runtime/src/kernel/program_machine.rs:377. Prevention rung: (1) type system: the enums make the bad states unrepresentable.
   Severity: medium.
   Root cause: one-off.
   Evidence: finding.
   Validate-preventable: yes (type system).
-- **G-ORBITAL-CORE-433** [mechanical] — JSON is read with `serde_json` directly or round-tripped through `to_value`, beside the one reader `base/src/program/json_value.rs::from_json_str` (Rust Guidelines 23: one text reader, depth bounded the same everywhere): `plans::read`, `FileKept::read_checked`, and `index_owners`' listen-key conversion (failure read as Null). Fix: route each through `from_json_str` and one typed conversion. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R062, R068, R130): crates/runtime/src/client/bridge.rs:302, crates/runtime/src/client/client_kernel/port_driver.rs:55, crates/runtime/src/kernel/kernel_index_tables.rs:135. Prevention rung: (3) verifiers: a grepwall ban on serde_json::from_str/from_value in orbital-core outside json_value.rs, ratcheted.
+- **G-ORBITAL-CORE-433** [mechanical] — JSON is read with `serde_json` directly or round-tripped through `to_value`, beside the one reader `base/src/program/json_value.rs::from_json_str` (Rust Guidelines 23: one text reader, depth bounded the same everywhere): `plans::read`, `FileKept::read_checked`, and `index_owners`' listen-key conversion (failure read as Null). Fix: route each through `from_json_str` and one typed conversion. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R062, R068): crates/runtime/src/client/bridge.rs:302, crates/runtime/src/client/client_kernel/port_driver.rs:55. Prevention rung: (3) verifiers: a grepwall ban on serde_json::from_str/from_value in orbital-core outside json_value.rs, ratcheted.
   Severity: medium.
   Root cause: OK3.
   Evidence: finding.
@@ -278,12 +273,12 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: OK3.
   Evidence: finding.
   Validate-preventable: no.
-- **G-ORBITAL-CORE-453** [mechanical] — Errors and failed serializations are read as empty, default or Null across the runtime (EXEC-BOUND-2 "never reads broken state as empty"): `unwrap_or_default`, `unwrap_or(Null)` and `.ok()?` on broken state, `row/fits` comparing text after a failed field serialization, `link.rs` `differs` treating two failures as equal, and invented defaults (relation cardinality and display, first state as initial when none is, table 0, a close op). Fix: typed errors (`BridgeError`, `AgentPortFailure`) or a warn carrying the key; drop the invented defaults. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R037, R064, R067, R072, R081, R103, R109, R122, R196, R200, R036, R048, R181, R187, R082): crates/eval/src/evaluator/operators/row.rs:103, crates/runtime/src/client/client_core.rs:395, crates/runtime/src/client/client_kernel/legs.rs:59, crates/runtime/src/client/client_kernel/port.rs:1099, crates/runtime/src/effects/live_push.rs:264, crates/runtime/src/kernel/completion.rs:189, crates/runtime/src/kernel/deadlines.rs:457, crates/runtime/src/kernel/guests.rs:2029, crates/runtime/src/stores/entity_source/mod.rs:570, crates/tier/src/lib.rs:72, crates/eval/src/evaluator/operators/entity.rs:29, crates/eval/src/slots.rs:187, crates/runtime/src/kernel/tls_sockets.rs:689, crates/runtime/src/kernel/viewer_dispatch.rs:282, crates/runtime/src/effects/live_push.rs:277. Prevention rung: (3) verifiers: a grepwall ban on unwrap_or_default/.ok()? over broken state in kernel crates.
+- **G-ORBITAL-CORE-453** [mechanical] — Errors and failed serializations are read as empty, default or Null across the runtime (EXEC-BOUND-2 "never reads broken state as empty"): `unwrap_or_default`, `unwrap_or(Null)` and `.ok()?` on broken state, `row/fits` comparing text after a failed field serialization, `link.rs` `differs` treating two failures as equal, and invented defaults (relation cardinality and display, first state as initial when none is, table 0, a close op). Fix: typed errors (`BridgeError`, `AgentPortFailure`) or a warn carrying the key; drop the invented defaults. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R037, R064, R067, R072, R036, R048, R187): crates/eval/src/evaluator/operators/row.rs:103, crates/runtime/src/client/client_core.rs:395, crates/runtime/src/client/client_kernel/legs.rs:59, crates/runtime/src/client/client_kernel/port.rs:1099, crates/eval/src/evaluator/operators/entity.rs:29, crates/eval/src/slots.rs:187, crates/runtime/src/kernel/viewer_dispatch.rs:304 (`then_off_turn` runs the work in place when the I/O pool refuses the submit; the fix answers an error for a dispatch that already ran, a consequence the owner rules on). Prevention rung: (3) verifiers: a grepwall ban on unwrap_or_default/.ok()? over broken state in kernel crates.
   Severity: medium.
   Root cause: OK2.
   Evidence: finding.
   Validate-preventable: no.
-- **G-ORBITAL-CORE-454** [mechanical] — Name or text matching stands in for declared typed facts: `contract/runs_on.rs:549` keeps an entity by finding its name as a string anywhere in a trait, `schema/instantiate.rs:1460` renames type strings by hand-tokenizing identifier characters, theme stylesheet tokens dispatch on css-var name strings, `lower.rs` decides call-vs-data by a `/` in the name, the lexer reads an unparsable number as 0.0, and values are compared through `serde_json` round trips. Fix: declared links, the binding walker, typed structs and `PartialEq` on the typed values. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R009, R015, R102, R121, R189, R041, R050): crates/base/src/contract/runs_on.rs:549, crates/base/src/lang/theme/stylesheet/tokens.rs:88, crates/runtime/src/kernel/completion.rs:50, crates/runtime/src/kernel/guests.rs:1089, crates/runtime/src/kernel/viewer_scope.rs:498, crates/eval/src/link.rs:582, crates/eval/src/type_infer.rs:275. Prevention rung: (3) verifiers: a grepwall ban on name/text round trips in kernel code.
+- **G-ORBITAL-CORE-454** [mechanical] — Name or text matching stands in for declared typed facts: `contract/runs_on.rs:549` keeps an entity by finding its name as a string anywhere in a trait, `schema/instantiate.rs:1460` renames type strings by hand-tokenizing identifier characters, theme stylesheet tokens dispatch on css-var name strings, `lower.rs` decides call-vs-data by a `/` in the name, the lexer reads an unparsable number as 0.0, and values are compared through `serde_json` round trips. Fix: declared links, the binding walker, typed structs and `PartialEq` on the typed values. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R009, R015, R189, R041, R050): crates/base/src/contract/runs_on.rs:549, crates/base/src/lang/theme/stylesheet/tokens.rs:88, crates/runtime/src/kernel/viewer_scope.rs:506 (`scratch_dropped` parses the scratch id's digits; an ended flag cannot hold it since ending deletes the record: the fix is a scratch kind on `SessionKey` carried to every `session_ended` caller), crates/eval/src/link.rs:582, crates/eval/src/type_infer.rs:275. Prevention rung: (3) verifiers: a grepwall ban on name/text round trips in kernel code.
   Severity: medium.
   Root cause: OK22.
   Evidence: finding.
@@ -313,11 +308,6 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: OK8.
   Evidence: finding.
   Validate-preventable: no.
-- **G-ORBITAL-CORE-460** [mechanical] — Check-then-act races and unstated preconditions in kernel locks and sockets (a read-lock check followed by a write-lock insert; `args[..]` indexing with the precondition held by the caller) and a refused I/O submit that runs the work on the scheduler thread instead. Fix: one write lock with `get_or_insert`, `args.get()` returning `OsError::Invalid`, a refused submit surfaced as an error. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R179, R180): crates/runtime/src/kernel/tls_sockets.rs:297, crates/runtime/src/kernel/tls_sockets.rs:741. Prevention rung: (3) clippy indexing_slicing in kernel crates.
-  Severity: medium.
-  Root cause: one-off.
-  Evidence: finding.
-  Validate-preventable: no.
 - **G-ORBITAL-CORE-461** [mechanical] — Shim and reflex patterns: `Turn` derefs to the kernel so context reads hide behind it, and `step_budget` is `pub`. Fix: explicit methods on `Turn` and `turn.kernel()` for the rest; `pub(crate)`. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R191, R104): crates/runtime/src/kernel/viewer_scope/turn.rs:42, crates/runtime/src/kernel/config.rs:49. Prevention rung: (3) a grepwall ban on Deref-forwarding impls (no compat shims).
   Severity: low.
   Root cause: one-off.
@@ -340,7 +330,19 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Evidence: latent.
   Validate-preventable: no.
 
-Next code: `G-ORBITAL-CORE-466`
+- **G-ORBITAL-CORE-466** [mechanical] — `runtime/src/host/kv_host.rs` drops the result of both `std::fs::remove_file(&log)` calls (EXEC-CALL-1: a failure is never swallowed). After a torn-log fold a failed removal lets the next append join the torn line and corrupt the log; after an ordinary fold a leftover log is replayed over the newer file at the next open. Fix: the removal's error fails the commit, as the write's does. Found while fixing G-ORBITAL-CORE-431 (P-097). Prevention rung: (3) verifiers: the grepwall ratchet on swallowed I/O results in kernel crates.
+  Severity: medium.
+  Root cause: OK2.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-467** [mechanical] — Two encodings of one fact and one silent drop in the tick tables: `kernel/deadlines.rs` `take_due_tick` lists a singleton's covered row as `[""]` while `clock_rows` lists it as `[]`, and `kernel/ticks.rs` `tick_rows` drops a row with no string `id` without a report (EXEC-BOUND-2). Fix: one wire form for the singleton row, declared once; a row with no id is a reported failure. Found by the P-097 Phase 3 pass (a wire change, so not made there). Prevention rung: none.
+  Severity: low.
+  Root cause: OK2.
+  Evidence: finding.
+  Validate-preventable: no.
+
+Next code: `G-ORBITAL-CORE-468`
 
 - **G-ORBITAL-CORE-384** [mechanical] — `client::client_core::tests::host_feed::a_keyed_completion_pushed_to_the_window_folds_into_its_state_and_paint` fails under a loaded parallel lib run and passes alone: `heard_until` polls the window 50 times 100 ms apart (wall clock), so a busy machine runs out the 5 s before the host's completion lands (seen 2026-12-18 in a filtered `cargo test -p orbital-core-runtime --lib -- callsite fold capture` run, load ~3.5; passed alone 0.22 s). Owner: orbital-core runtime tests (wait on the completion itself, or drive the host feed deterministically, not on a wall-clock budget). Reproduce: run the runtime lib suite while another cargo build loads the machine. Prevention rung: none (a test-harness timing defect).
   Severity: low.

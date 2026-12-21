@@ -474,15 +474,15 @@ impl LazySource for GuestLazySource {
 }
 
 /// The part of `program` a split guest's viewer runs: its `[client]` traits and pages.
-fn client_program_of(program: &OrbitalSchema) -> Value {
-    orbital_core_base::runs_on::client_program(
-        orbital_core_base::value_serialize::to_canonical_value(program).unwrap_or(Value::Null),
-    )
+fn client_program_of(program: &OrbitalSchema) -> Result<Value, AgentPortFailure> {
+    let program = orbital_core_base::value_serialize::to_canonical_value(program)
+        .map_err(|e| failure(format!("the guest's program does not serialize: {e}")))?;
+    Ok(orbital_core_base::runs_on::client_program(program))
 }
 
 /// The compiled islands of the traits of `schema` the client program `client` carries (matched by trait name), each
 /// island once; `Value::Null` when none is compiled yet.
-pub(super) fn client_islands(schema: &OrbitalSchema, client: &Value) -> Value {
+pub(super) fn client_islands(schema: &OrbitalSchema, client: &Value) -> Result<Value, AgentPortFailure> {
     let carried: std::collections::HashSet<&str> = client
         .get("orbitals")
         .and_then(Value::as_boxed_list)
@@ -505,8 +505,9 @@ pub(super) fn client_islands(schema: &OrbitalSchema, client: &Value) -> Value {
         }
     }
     match islands.is_empty() {
-        true => Value::Null,
-        false => orbital_core_base::value_serialize::to_canonical_value(&islands).unwrap_or(Value::Null),
+        true => Ok(Value::Null),
+        false => orbital_core_base::value_serialize::to_canonical_value(&islands)
+            .map_err(|e| failure(format!("the guest's islands do not serialize: {e}"))),
     }
 }
 
@@ -1082,18 +1083,23 @@ fn dispatch_served(
 /// `end-session`) and what it names (`<trait>:<event>`, a completion's `<kind>:<key>`, ...).
 fn with_served_schedule(mut answer: Value, session: &GuestSession) -> Result<Value, AgentPortFailure> {
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    let recorded = session.served.as_ref().and_then(|_| session.kernel.followed_schedule()).map(|schedule| schedule.passed());
+    let recorded = session.served.as_ref().and_then(|_| session.kernel.followed_schedule()).map(|schedule| schedule.passed_points());
     #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
-    let recorded: Option<Vec<String>> = session.served.as_ref().and(None);
+    let recorded: Option<Vec<super::schedule::PassedPoint>> = session.served.as_ref().and(None);
     let Some(passed) = recorded else {
         return Err(failure("program/inputs: `schedule` reads the schedule a served guest ran; this guest was not opened with program/open { serve: true }"));
     };
     let points = passed
         .iter()
-        .filter_map(|point| point.split_once(":message:"))
-        .map(|(mailbox, message)| {
-            let (kind, what) = message.split_once(':').unwrap_or((message, ""));
-            record(vec![("mailbox", Value::string(mailbox)), ("kind", Value::string(kind)), ("what", Value::string(what))])
+        .filter_map(|point| match &point.step {
+            super::schedule::PointStep::Message { kind, what } => {
+                let what = match what {
+                    Some(what) => what.as_str(),
+                    None => "",
+                };
+                Some(record(vec![("mailbox", Value::string(point.mailbox.as_str())), ("kind", Value::string(*kind)), ("what", Value::string(what))]))
+            }
+            super::schedule::PointStep::Named(_) => None,
         })
         .collect::<Vec<_>>();
     if let Value::Object(fields) = &mut answer {
@@ -1333,8 +1339,8 @@ fn abandon_leg(host: &dyn crate::kernel::guest_hosting::GuestHost, options: &Val
     Ok(Value::object(ValueMap::from_iter([("abandoned".into(), Value::Bool(true))])))
 }
 
-fn json_value(json: serde_json::Value) -> Value {
-    from_json_value(&json).unwrap_or(Value::Null)
+fn serialized<T: serde::Serialize + ?Sized>(what: &str, value: &T) -> Result<Value, AgentPortFailure> {
+    orbital_core_base::value_serialize::to_value(value).map_err(|e| failure(format!("{what} does not serialize: {e}")))
 }
 
 /// Every trait of a client-role guest's kernel and the state it is in now.
@@ -1442,7 +1448,7 @@ fn guest_answer(
     if let Some(misfit) = kernel.response_rows_misfit(&response) {
         return Err(failure(format!("the guest's step answers a row that does not fit its declaration: {misfit}")));
     }
-    Ok(guest_answer_unchecked(kernel, orbitals, guest, page, embedded, outcomes, seed_trait, event, access, rerenders))
+    guest_answer_unchecked(kernel, orbitals, guest, page, embedded, outcomes, seed_trait, event, access, rerenders)
 }
 
 fn guest_answer_unchecked(
@@ -1456,7 +1462,7 @@ fn guest_answer_unchecked(
     event: &str,
     access: Option<&super::page_circuit::PageAccessVerdict>,
     rerenders: &[super::Rerender],
-) -> Value {
+) -> Result<Value, AgentPortFailure> {
     let mut response = EventResponse::from_process_results(outcomes, seed_trait, event);
     kernel.stamp_emitted_sources(&mut response);
     response.fold_rerenders(rerenders);
@@ -1567,22 +1573,12 @@ fn guest_answer_unchecked(
         }
     }
     if let Some(rejections) = response.rejections.as_ref().filter(|r| !r.is_empty()) {
-        answer.push((
-            "rejections",
-            serde_json::to_value(rejections)
-                .map(json_value)
-                .unwrap_or(Value::Null),
-        ));
+        answer.push(("rejections", serialized("the step's rejections", rejections)?));
     }
     if let Some(access) = access {
-        answer.push((
-            "access",
-            serde_json::to_value(access)
-                .map(json_value)
-                .unwrap_or(Value::Null),
-        ));
+        answer.push(("access", serialized("the page's access verdict", access)?));
     }
-    record(answer)
+    Ok(record(answer))
 }
 
 /// The client a guest's page is mounted under in the guest's own mount ledger (EXEC-TICK-6): the opener paints that page,
@@ -2026,14 +2022,14 @@ impl RuntimeKernel {
             Some(Value::Object(options)) => options.get(name).filter(|v| !matches!(v, Value::Null)).cloned(),
             _ => None,
         };
-        let leg = |kind: &str, orbital: &str, request: &crate::effects::response::EventRequest| {
-            Value::object(ValueMap::from_iter([
+        let leg = |kind: &str, orbital: &str, request: &crate::effects::response::EventRequest| -> Result<Value, AgentPortFailure> {
+            Ok(Value::object(ValueMap::from_iter([
                 ("kind".into(), Value::string(kind)),
                 ("orbital".into(), Value::string(orbital)),
-                ("request".into(), serde_json::to_value(request).map(json_value).unwrap_or(Value::Null)),
-            ]))
+                ("request".into(), serialized("a leg's request", request)?),
+            ])))
         };
-        let planned = |wire: &crate::embed::wire::DispatchWire| -> (Vec<Value>, Vec<Value>) {
+        let planned = |wire: &crate::embed::wire::DispatchWire| -> Result<(Vec<Value>, Vec<Value>), AgentPortFailure> {
             let kind = if wire.server_legs.is_empty() { "stateful" } else { "leg" };
             let plan = topology.dispatch_legs(wire);
             let legs = plan
@@ -2043,9 +2039,9 @@ impl RuntimeKernel {
                     let request = embedded.posted_leg(posted.leg, posted.keeps_state, topology);
                     leg(kind, &posted.orbital, &request)
                 })
-                .collect();
-            let awaiting = plan.awaiting.iter().map(|a| serde_json::to_value(a).map(json_value).unwrap_or(Value::Null)).collect();
-            (legs, awaiting)
+                .collect::<Result<Vec<Value>, _>>()?;
+            let awaiting = plan.awaiting.iter().map(|a| serialized("an awaited trait", a)).collect::<Result<Vec<Value>, _>>()?;
+            Ok((legs, awaiting))
         };
         let given = orbital_core_base::agent_ports::dispatch_arguments(args.get(1)).map_err(failure)?;
         let payload = self.copy_into(session, &given)?;
@@ -2088,15 +2084,17 @@ impl RuntimeKernel {
                     })
                     .collect::<Vec<Value>>();
                 let (mut legs, mut awaiting) = match &wire.announced {
-                    Some(announced) => planned(announced),
+                    Some(announced) => planned(announced)?,
                     None => (Vec::new(), Vec::new()),
                 };
                 for group in topology.mount_legs(wire.legs.clone(), wire.stateful_legs.clone()) {
-                    awaiting.extend(group.awaiting.iter().map(|a| serde_json::to_value(a).map(json_value).unwrap_or(Value::Null)));
-                    legs.push(leg("leg", &group.orbital, &group.leg));
+                    for a in group.awaiting.iter() {
+                        awaiting.push(serialized("an awaited trait", a)?);
+                    }
+                    legs.push(leg("leg", &group.orbital, &group.leg)?);
                 }
                 for hop in &wire.hops {
-                    legs.push(leg("hop", &hop.orbital, &hop.leg));
+                    legs.push(leg("hop", &hop.orbital, &hop.leg)?);
                 }
                 let answer = Value::object(ValueMap::from_iter([("outcomes".into(), Value::array(outcomes))]));
                 (answer, legs, awaiting)
@@ -2114,7 +2112,7 @@ impl RuntimeKernel {
                     .map_err(|e| failure(format!("program/dispatch: {e}")))?;
                 let ran = dispatch.outcomes.clone();
                 let wire = embedded.unflown_wire(&orbital, dispatch).map_err(|e| failure(format!("program/dispatch: {e}")))?;
-                let (legs, awaiting) = planned(&wire);
+                let (legs, awaiting) = planned(&wire)?;
                 let orbitals = painter_orbitals(kernel, &ran);
                 let embeds = session.route.read().embedded.clone();
                 let mut answer = guest_answer(kernel, &orbitals, None, None, &embeds, &ran, &trait_name, &event, None, &[])?;
@@ -2453,19 +2451,21 @@ impl crate::kernel::Turn<'_> {
             let client = match split && give_client {
                 false => None,
                 true => {
-                    let mut client = client_program_of(&schema);
+                    let mut client = client_program_of(&schema)?;
                     if let Some((kernel, program)) = &client_kernel {
                         if let Some(program) = program {
                             with_client_kernel(&mut client, program).map_err(|e| guest_refusal(orbital_core_base::os::OsErrorKind::Invalid, format!("program/open: `clientKernel.program`: {e}")))?;
                         }
                         if let Value::Object(fields) = &mut client {
-                            fields.insert("dispatchKernel".into(), orbital_core_base::value_serialize::to_canonical_value(kernel).unwrap_or(Value::Null));
+                            let kernel = orbital_core_base::value_serialize::to_canonical_value(kernel)
+                                .map_err(|e| failure(format!("program/open: `clientKernel` does not serialize: {e}")))?;
+                            fields.insert("dispatchKernel".into(), kernel);
                         }
                     }
                     Some(client)
                 }
             };
-            let client_islands = client.as_ref().map(|client| client_islands(&schema, client));
+            let client_islands = client.as_ref().map(|client| client_islands(&schema, client)).transpose()?;
             if has_lazy {
                 guest.set_lazy_source(Arc::new(GuestLazySource(Arc::clone(&lazy))));
             }
@@ -2842,8 +2842,8 @@ impl crate::kernel::Turn<'_> {
                 error: format!("program/lazy: {}", refused.message),
                 errors: refused.errors,
             })?;
-        let program = client_program_of(&child);
-        let islands = client_islands(&child, &program);
+        let program = client_program_of(&child)?;
+        let islands = client_islands(&child, &program)?;
         let mut answer = orbital_core_base::value::ValueMap::from_iter([
             ("file".into(), Value::String(file.as_str().into())),
             ("program".into(), program),
@@ -3826,10 +3826,7 @@ impl crate::kernel::Turn<'_> {
                     ))
                 }
             };
-        let grants: Value = serde_json::to_value(&declared)
-            .ok()
-            .and_then(|json| from_json_value(&json).ok())
-            .unwrap_or(Value::Null);
+        let grants = serialized("the guest's grants", &declared)?;
         let mut fields = fields_of(answer);
         fields.insert("environment".into(), environment);
         fields.insert("grants".into(), grants);

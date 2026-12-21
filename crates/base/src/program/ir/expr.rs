@@ -720,71 +720,93 @@ impl OirBinding {
         }
     }
 
-    /// Parse a binding string like "@entity.name" or "@payload.id"
-    pub fn parse(s: &str) -> Option<Self> {
-        if !s.starts_with('@') {
-            return None;
-        }
-
-        let s = &s[1..]; // Remove @
-        let parts: Vec<&str> = s.split('.').collect();
-
-        if parts.is_empty() {
-            return None;
-        }
+    /// The root `token` (a whole binding token) names, borrowed from it.
+    pub fn root_of(token: &str) -> Option<OirBindingRootRef<'_>> {
+        let mut parts = token.strip_prefix('@')?.split('.');
+        let head = parts.next()?;
+        let next = parts.next();
 
         // `@trait.<TraitName>[.<slot>]` is special: the trait name is the
         // discriminator on the root variant, not a path segment. The optional
         // slot name is the only path segment.
-        if parts[0] == "trait" && parts.len() >= 2 {
-            let trait_name = parts[1].to_string();
-            let path: Vec<String> = parts[2..].iter().map(|s| s.to_string()).collect();
-            return Some(Self {
-                root: OirBindingRoot::Trait(trait_name),
-                path,
-            });
+        if let ("trait", Some(trait_name)) = (head, next) {
+            return Some(OirBindingRootRef::Trait(trait_name));
         }
 
         // Render-resolved schema sigils — root-only, no path. A dotted
         // form like `@pages.foo` is NOT the sigil (it falls through to Local).
-        if parts.len() == 1 {
-            if parts[0] == "pages" {
-                return Some(Self {
-                    root: OirBindingRoot::Pages,
-                    path: vec![],
-                });
-            }
-            if parts[0] == "currentTheme" {
-                return Some(Self {
-                    root: OirBindingRoot::CurrentTheme,
-                    path: vec![],
-                });
-            }
-            if parts[0] == "locale" {
-                return Some(Self {
-                    root: OirBindingRoot::Locale,
-                    path: vec![],
-                });
+        if next.is_none() {
+            match head {
+                "pages" => return Some(OirBindingRootRef::Pages),
+                "currentTheme" => return Some(OirBindingRootRef::CurrentTheme),
+                "locale" => return Some(OirBindingRootRef::Locale),
+                _ => {}
             }
         }
 
-        let root = match parts[0] {
-            "entity" => OirBindingRoot::Entity,
-            "payload" => OirBindingRoot::Payload,
-            "state" => OirBindingRoot::State,
-            "config" => OirBindingRoot::Config,
-            "user" => OirBindingRoot::User,
-            "event" => OirBindingRoot::Event,
-            "prevEvents" => OirBindingRoot::PrevEvents,
-            "prevStates" => OirBindingRoot::PrevStates,
-            "fromState" => OirBindingRoot::FromState,
-            "toState" => OirBindingRoot::ToState,
-            other => OirBindingRoot::Local(other.to_string()),
-        };
+        Some(match head {
+            "entity" => OirBindingRootRef::Entity,
+            "payload" => OirBindingRootRef::Payload,
+            "state" => OirBindingRootRef::State,
+            "config" => OirBindingRootRef::Config,
+            "user" => OirBindingRootRef::User,
+            "event" => OirBindingRootRef::Event,
+            "prevEvents" => OirBindingRootRef::PrevEvents,
+            "prevStates" => OirBindingRootRef::PrevStates,
+            "fromState" => OirBindingRootRef::FromState,
+            "toState" => OirBindingRootRef::ToState,
+            other => OirBindingRootRef::Local(other),
+        })
+    }
 
-        let path = parts[1..].iter().map(|s| s.to_string()).collect();
+    /// Parse a binding string like "@entity.name" or "@payload.id"
+    pub fn parse(s: &str) -> Option<Self> {
+        let root = Self::root_of(s)?;
+        let root_segments = if matches!(root, OirBindingRootRef::Trait(_)) { 2 } else { 1 };
+        let path = s[1..].split('.').skip(root_segments).map(str::to_string).collect();
+        Some(Self { root: root.into(), path })
+    }
+}
 
-        Some(Self { root, path })
+/// [`OirBindingRoot`] borrowed from its token ([`OirBinding::root_of`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OirBindingRootRef<'a> {
+    Entity,
+    Payload,
+    State,
+    Config,
+    User,
+    Pages,
+    CurrentTheme,
+    Locale,
+    Event,
+    PrevEvents,
+    PrevStates,
+    FromState,
+    ToState,
+    Trait(&'a str),
+    Local(&'a str),
+}
+
+impl From<OirBindingRootRef<'_>> for OirBindingRoot {
+    fn from(root: OirBindingRootRef<'_>) -> Self {
+        match root {
+            OirBindingRootRef::Entity => Self::Entity,
+            OirBindingRootRef::Payload => Self::Payload,
+            OirBindingRootRef::State => Self::State,
+            OirBindingRootRef::Config => Self::Config,
+            OirBindingRootRef::User => Self::User,
+            OirBindingRootRef::Pages => Self::Pages,
+            OirBindingRootRef::CurrentTheme => Self::CurrentTheme,
+            OirBindingRootRef::Locale => Self::Locale,
+            OirBindingRootRef::Event => Self::Event,
+            OirBindingRootRef::PrevEvents => Self::PrevEvents,
+            OirBindingRootRef::PrevStates => Self::PrevStates,
+            OirBindingRootRef::FromState => Self::FromState,
+            OirBindingRootRef::ToState => Self::ToState,
+            OirBindingRootRef::Trait(name) => Self::Trait(name.to_string()),
+            OirBindingRootRef::Local(name) => Self::Local(name.to_string()),
+        }
     }
 }
 

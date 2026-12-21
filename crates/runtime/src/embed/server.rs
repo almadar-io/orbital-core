@@ -1353,7 +1353,7 @@ impl EmbeddedServer {
     pub fn live_stream_next(&self, id: u64) -> Result<String, String> {
         let frame = self.live_streams.lock().get_mut(&id).and_then(|stream| stream.next(&self.kernel));
         match frame {
-            Some(frame) => to_js_readable_json(&frame.value(self.kernel.clock_now())),
+            Some(frame) => to_js_readable_json(&frame.value(self.kernel.clock_now()).map_err(|e| e.to_string())?),
             None => Ok("null".to_string()),
         }
     }

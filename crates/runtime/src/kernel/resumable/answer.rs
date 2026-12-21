@@ -290,20 +290,18 @@ pub(crate) enum Asking {
 }
 
 /// [`drive_concurrent`] for one scheduler turn: driven until the dispatch ends or the turn's budget is spent at a unit
-/// boundary ([`crate::kernel::scheduler::TurnBudget`]). A target with no threads answers a step's requests in order.
-pub(crate) fn drive_turn(
+/// boundary ([`crate::kernel::scheduler::TurnBudget`]). A target with no threads answers a step's requests in order. A
+/// step asking guest work that answers later is handed back as [`Asking::Asked`], none of its requests answered.
+pub(crate) fn drive_turn_parking_later(
     kernel: &crate::kernel::RuntimeKernel,
     message: &crate::kernel::Turn<'_>,
     progress: Progress<DispatchOutcomes>,
     answer: &(dyn Fn(&crate::kernel::Answering, &IoRequest) -> IoAnswer + Sync),
-) -> Turn {
-    match turn_loop(kernel, message, progress, Some(answer)) {
-        Asking::Turn(turn) => turn,
-        Asking::Asked(..) => Turn::Ended(Err(DispatchError::Kernel(crate::kernel::KernelError::Internal("a turn that answers every ask stopped on the host".to_string())))),
-    }
+) -> Asking {
+    turn_loop(kernel, message, progress, Some(answer))
 }
 
-/// [`drive_turn`] for a turn whose host answers its asks itself: a step's requests are not answered here but handed back
+/// [`drive_turn_parking_later`] for a turn whose host answers its asks itself: a step's requests are not answered here but handed back
 /// as [`Asking::Asked`], the dispatch parked on them.
 pub(crate) fn drive_turn_asking(kernel: &crate::kernel::RuntimeKernel, message: &crate::kernel::Turn<'_>, progress: Progress<DispatchOutcomes>) -> Asking {
     turn_loop(kernel, message, progress, None)
@@ -328,7 +326,9 @@ fn turn_loop(
                 if requests.is_empty() && crate::kernel::scheduler::turn_yielded() {
                     return Asking::Turn(Turn::Yielded(continuation));
                 }
+                let later = cfg!(all(feature = "std", not(target_arch = "wasm32"))) && requests.iter().any(|p| p.request.later_guest_work().is_some());
                 let replies = match answer {
+                    Some(_) if later => return Asking::Asked(continuation, requests),
                     Some(answer) => {
                         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
                         let mut serve = |ask: &crate::kernel::Answering, requests: &[PendingRequest]| answer_batch(requests, &|request: &IoRequest| answer(ask, request));

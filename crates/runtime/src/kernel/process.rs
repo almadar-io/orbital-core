@@ -135,19 +135,7 @@ impl RecordedEntry {
 
     /// The schedule point that records this message's start on its process.
     pub(crate) fn point(&self) -> String {
-        let text = |field: &Option<String>| field.clone().unwrap_or_default();
-        let (trait_name, event, tick, key) = (text(&self.trait_name), text(&self.event), text(&self.tick), text(&self.key));
-        let frame = self.process.strip_prefix("store-call:");
-        match (self.message, frame) {
-            ("completion", Some(frame)) => format!("store-call:{frame}:completion:{}:{key}", self.completion.unwrap_or_default()),
-            ("completion", None) => format!("message:completion:{}:{key}", self.completion.unwrap_or_default()),
-            ("continue", Some(frame)) => format!("store-call:{frame}:continue:{key}"),
-            ("pass", _) => format!("store-call:{key}:pass"),
-            ("dispatch", _) => "message:dispatch".to_string(),
-            ("tick" | "due-tick", _) => format!("message:{}:{trait_name}:{tick}", self.message),
-            ("deliver" | "call", _) => format!("message:{}:{trait_name}:{event}", self.message),
-            (message, _) => format!("message:{message}:{key}"),
-        }
+        self.step().to_string()
     }
 }
 
