@@ -1,7 +1,6 @@
 //! What a dispatch asks the host and how the host answers: requests, routes, call sites and answers.
 
 use super::*;
-use crate::kernel::process_drive::OsReads;
 use orbital_core_base::os_grants::OsGrants;
 
 /// The guest session kernel a guest ask runs in. It is live state in the asking process, so it rides beside the ask and
@@ -537,11 +536,6 @@ impl IoRequest {
             IoRequest::Os { op, key: None, .. } => reads_later(*op),
             _ => self.later_guest_work().is_some(),
         }
-    }
-
-    /// Whether a driver starts this ask itself, as later work, rather than handing it to its answerer.
-    pub(crate) fn is_started_as_later(&self, os: OsReads) -> bool {
-        self.is_later_work() && !(os == OsReads::AnswererReads && matches!(self, IoRequest::Os { .. }))
     }
 
     /// Start a later ask under `asked`, answering through `done`: an `os/` read through `os`, the asking scope's own
@@ -1363,22 +1357,19 @@ mod call_completion_tests {
         requests.into_iter().zip(1..).map(|(request, id)| super::super::PendingRequest { id: RequestId::from_raw(id), request }).collect()
     }
 
-    fn later_ids(requests: Vec<IoRequest>, os: OsReads) -> Vec<u64> {
-        batch(requests).iter().filter(|p| p.request.is_started_as_later(os)).map(|p| p.id.raw()).collect()
+    fn later_ids(requests: Vec<IoRequest>) -> Vec<u64> {
+        batch(requests).iter().filter(|p| p.request.is_later_work()).map(|p| p.id.raw()).collect()
     }
 
     #[test]
-    fn os_reads_are_later_work_only_for_a_scope_that_starts_them() {
-        let asks = || vec![guest_work(), IoRequest::Clock, unkeyed_os(OsOp::Read), unkeyed_os(OsOp::Write)];
-        assert_eq!(later_ids(asks(), OsReads::ScopeStarts), [1, 3]);
-        assert_eq!(later_ids(asks(), OsReads::AnswererReads), [1]);
+    fn unkeyed_os_waits_and_reads_are_later_work_for_every_driver() {
+        let asks = vec![guest_work(), IoRequest::Clock, unkeyed_os(OsOp::Read), unkeyed_os(OsOp::Write), unkeyed_os(OsOp::Wait), unkeyed_os(OsOp::StdinRead)];
+        assert_eq!(later_ids(asks), [1, 3, 5, 6]);
     }
 
     #[test]
     fn a_keyed_ask_is_never_started_as_later_work() {
-        for os in [OsReads::ScopeStarts, OsReads::AnswererReads] {
-            assert_eq!(later_ids(vec![keyed_os(OsOp::Read), keyed_os(OsOp::Wait)], os), Vec::<u64>::new(), "{os:?}");
-        }
+        assert_eq!(later_ids(vec![keyed_os(OsOp::Read), keyed_os(OsOp::Wait)]), Vec::<u64>::new());
     }
 
     #[test]

@@ -71,15 +71,6 @@ impl Answering {
     }
 }
 
-/// Who performs an unkeyed `os/` read that is later work: the one fact by which drivers partition a batch differently.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OsReads {
-    /// The driver has an asking scope, which starts the read.
-    ScopeStarts,
-    /// The driver has no asking scope: the read goes to its answerer with the other asks.
-    AnswererReads,
-}
-
 /// How a host answers the asks of one dispatch it was handed, for as long as that dispatch lives.
 pub trait AskScope: Send + Sync {
     fn answer(&self, kernel: &RuntimeKernel, ask: &Answering, request: &IoRequest) -> IoAnswer;
@@ -150,12 +141,30 @@ impl ReplyTo {
     }
 }
 
+/// A [`Held`] cascade's scope, kept as it was handed over: a runner's new one, or one a viewer's dispatch already shares.
+/// Neither is moved to another allocation.
+enum HeldScope {
+    Runner(Box<dyn AskScope>),
+    Entry(Arc<dyn AskScope>),
+}
+
+impl core::ops::Deref for HeldScope {
+    type Target = dyn AskScope;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            HeldScope::Runner(scope) => &**scope,
+            HeldScope::Entry(scope) => &**scope,
+        }
+    }
+}
+
 /// What a cascade keeps from its first turn to its end: where its end goes, the scope its asks are answered in, and, for
 /// a unit another owner called whose asks the host answers through its caller's flight, that call. Dropped unended, it
 /// tells its reply that the cascade ended unrun.
 pub(crate) struct Held {
     reply: Option<ReplyTo>,
-    scope: Arc<dyn AskScope>,
+    scope: HeldScope,
     runner: Weak<dyn OwnerRunner>,
     program: Weak<RuntimeKernel>,
     pub(crate) token: Option<u64>,
@@ -321,7 +330,7 @@ impl Drop for Held {
 }
 
 impl RuntimeKernel {
-    fn held(&self, runner: &Arc<dyn OwnerRunner>, reply: ReplyTo, scope: Arc<dyn AskScope>, token: Option<u64>) -> Held {
+    fn held(&self, runner: &Arc<dyn OwnerRunner>, reply: ReplyTo, scope: HeldScope, token: Option<u64>) -> Held {
         let program = self.owners.program();
         Held { reply: Some(reply), scope, runner: Arc::downgrade(runner), program, token, locale: None }
     }
@@ -350,13 +359,13 @@ impl RuntimeKernel {
             entity_id: if row.is_empty() { crate::process_result::RUNTIME_SINGLETON.to_string() } else { row.to_string() },
             emit: crate::resumable::CallRoutes::default(),
         };
-        let held = self.held(runner, ReplyTo::Owned { site, event: event.to_string(), waiter, due_tick, _ticket: chain }, Arc::from(runner.scope(AskScopeOf::Program)), asked_by_host);
+        let held = self.held(runner, ReplyTo::Owned { site, event: event.to_string(), waiter, due_tick, _ticket: chain }, HeldScope::Runner(runner.scope(AskScopeOf::Program)), asked_by_host);
         self.drive_held(message, runner, progress, held);
     }
 
     /// A store driver's pass driven on its frame's turns; it ends there, or goes on as the frame's next turn.
     pub(crate) fn drive_store_pass(&self, message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, progress: Progress<DispatchOutcomes>, call: super::store_park::StoreCall) {
-        let held = self.held(runner, ReplyTo::StorePass(call), Arc::from(runner.scope(AskScopeOf::Program)), None);
+        let held = self.held(runner, ReplyTo::StorePass(call), HeldScope::Runner(runner.scope(AskScopeOf::Program)), None);
         self.drive_held(message, runner, progress, held);
     }
 
@@ -364,7 +373,7 @@ impl RuntimeKernel {
     /// `called` is answered when its run ends (P-058 L2). `token` names the call when the host answers its asks through
     /// its caller's flight.
     pub(crate) fn drive_called(&self, message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, progress: Progress<DispatchOutcomes>, caller: Option<&HostHandle>, called: CalledAnswer, token: Option<u64>) {
-        let held = self.held(runner, ReplyTo::Called(called), Arc::from(runner.scope(AskScopeOf::Caller(caller))), token);
+        let held = self.held(runner, ReplyTo::Called(called), HeldScope::Runner(runner.scope(AskScopeOf::Caller(caller))), token);
         self.drive_held(message, runner, progress, held);
     }
 
@@ -372,7 +381,7 @@ impl RuntimeKernel {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn drive_route(&self, message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, scope: Box<dyn AskScope>, end: RouteReply) {
         let started = message.carrying(self.turn(Arc::clone(&end.context))).start_route(&end.site, &end.route);
-        let held = self.held(runner, ReplyTo::Completion(Box::new(end)), Arc::from(scope), None);
+        let held = self.held(runner, ReplyTo::Completion(Box::new(end)), HeldScope::Runner(scope), None);
         match started {
             Err(error) => self.end_held(message, runner, held, Err(error)),
             Ok(progress) => self.drive_held(message, runner, progress, held),
@@ -388,7 +397,10 @@ impl RuntimeKernel {
         let entered = message.carrying(on.viewer_turn(&thread));
         let ViewerDispatch { client_id, lineage, start, _ticket, asked_by_host, locale, scope, .. } = dispatch;
         let _chain = entered.in_lineage(lineage.clone());
-        let scope = scope.unwrap_or_else(|| Arc::from(runner.scope(AskScopeOf::Viewer { client_id: client_id.as_deref(), lineage, session: thread.context.session_held().cloned() })));
+        let scope = match scope {
+            Some(shared) => HeldScope::Entry(shared),
+            None => HeldScope::Runner(runner.scope(AskScopeOf::Viewer { client_id: client_id.as_deref(), lineage, session: thread.context.session_held().cloned() })),
+        };
         let _serving = entered.serving(scope.handle());
         let mut held = self.held(runner, ReplyTo::Viewer { reply, thread, _ticket }, scope, asked_by_host);
         let locale = locale.or_else(|| entered.thread_context().locale().cloned());
@@ -470,8 +482,6 @@ impl RuntimeKernel {
                 let on = if pooled { AnswerOn::IoPool } else { AnswerOn::ThisThread };
                 return self.park_held_on_host_asks(message, runner, held, continuation, requests, on);
             }
-            // A callee's asks are its own flight: the caller parks on the call and the host answers the callee.
-            Asking::Asked(continuation, _) if continuation.parked_on_owner_call().is_some() => (continuation, true),
             Asking::Asked(continuation, requests) => {
                 let Some((token, here)) = flight else { return self.end_held(message, runner, held, Err(DispatchError::Kernel(super::KernelError::Internal("a turn that answers every ask stopped on the host".to_string())))) };
                 let (holds, frame) = (held.holds_its_process() && continuation.holds_process(), held.frame());
@@ -650,7 +660,7 @@ mod tests {
         let (reply, waiting) = kernel.owner_pool().viewer_dispatches_reply_to();
         let site = CallSite { orbital: None, trait_name: "Clock".to_string(), follow_on: true, entity_id: crate::process_result::RUNTIME_SINGLETON.to_string(), emit: Default::default() };
         let waiter = Box::new(DueWaiter { reply, _ticket: None, for_ask: None, report: true });
-        let mut held = kernel.held(&runner, ReplyTo::Owned { site, event: "tick".to_string(), waiter: Some(waiter), due_tick: true, _ticket: None }, Arc::new(NoAsks), None);
+        let mut held = kernel.held(&runner, ReplyTo::Owned { site, event: "tick".to_string(), waiter: Some(waiter), due_tick: true, _ticket: None }, HeldScope::Runner(Box::new(NoAsks)), None);
         let failed = DispatchError::Kernel(KernelError::ProcessBusy { process: "Clock".to_string() });
         let text = failed.to_string();
         let reply = held.reply.take().expect("the held reply");

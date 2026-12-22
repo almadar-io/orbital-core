@@ -19,31 +19,26 @@ impl EffectExecutor {
         let directives = policies.map_or_else(Vec::new, |policies| crate::entity_access::directives_of(policies, operation));
         let bound = persistence.bind_held(&directives, ctx);
         let ctx = &*bound;
-        let refuse =|effect: Effect, e: String, code: Option<ServerEffectCode>| {
-            let failed = EffectResult::failed(effect, &e);
-            PersistPrep::Refused(Box::new(match code {
-                Some(code) => failed.with_code(code),
-                None => failed,
-            }))
+        let refuse = |effect: Effect, e: String, code: Option<ServerEffectCode>| {
+            PersistPrep::Refused(Box::new(Self::failed_write(effect, &e, code)))
         };
         if operation == PersistOperation::Read {
             return legacy("read");
+        }
+        // No pushed op carries `where:`, and its policies are planned once the run's earlier writes have landed.
+        if matches!(effect, Effect::Persist { guard: Some(_), .. }) {
+            return legacy("where");
         }
         let plan = PlanArgs { persistence: persistence.as_ref(), policies, operation, entity_type, data: resolved_data, id };
         let data = match self.plan_run_write(plan, ctx, view) {
             Ok(planned) => planned.data,
             Err((message, code)) => return refuse(effect, message, code),
         };
-        // Only the per-op path answers `{ data, before }`. Planned first, so the run's later writes see this one.
-        if matches!(effect, Effect::Persist { before: true, .. }) {
-            return legacy("before");
-        }
         let declared_required: &[String] = match policies {
             Some(policies) => &policies.required_fields,
             None => &[],
         };
         let guard_policy = Self::guard_directive(policies, operation);
-        let data = Self::with_text_row_id(&data);
         let (op, row_id, guard) = match operation {
             PersistOperation::Read => return legacy("read"),
             PersistOperation::Create | PersistOperation::Upsert => {
@@ -108,6 +103,7 @@ impl EffectExecutor {
             }
         };
         PersistPrep::Push(Box::new(PreparedWrite {
+            prior: None,
             effect,
             operation,
             entity_type: entity_type.to_string(),
@@ -153,7 +149,8 @@ impl EffectExecutor {
     /// store can run as conditional writes go out as ONE `stop` batch; a persist refused here before any I/O,
     /// or one the store cannot push, takes its own path in place. A persist failure is a handled outcome (EXEC-STEP-7),
     /// so after a failure the rest of the run is sent again as a new request: the effects run exactly as they
-    /// would one at a time. Results come back in effect order.
+    /// would one at a time. An argument that gave nothing to use, with no failure route, ends the run. Results come
+    /// back in effect order.
     pub fn execute_persist_run(
         &self,
         effects: &[Effect],
@@ -172,6 +169,9 @@ impl EffectExecutor {
         let mut out: Vec<Option<EffectResult>> = vec![None; effects.len()];
         let mut pending: Vec<(usize, PreparedWrite)> = Vec::new();
         let mut run_rows = RunRows::new();
+        let stops = |result: &EffectResult, effect: &Effect| {
+            result.unevaluated && !effect.emit_routes().is_some_and(|routes| routes.failure.is_some())
+        };
         for (k, effect) in effects.iter().enumerate() {
             let Effect::Persist {
                 operation,
@@ -191,19 +191,34 @@ impl EffectExecutor {
             }
             let resolved = match self.resolve_persist_data(data, ctx) {
                 Ok(resolved) => resolved,
-                Err(message) => {
-                    self.log_store_failure("Persist", entity_type, &message);
-                    out[k] = Some(EffectResult::failed(result_effect, &message));
+                Err(e) => {
+                    self.log_store_failure("Persist", entity_type, &e.to_string());
+                    let result = e.into_result(result_effect);
+                    let stop = stops(&result, effect);
+                    out[k] = Some(result);
+                    if stop {
+                        break;
+                    }
                     continue;
                 }
             };
-            let row = Self::row_key(*operation, self.resolve_id(id.as_deref(), ctx).ok().as_deref(), &resolved)
-                .map(|key| (entity_type.to_string(), key));
-            // A plan over a row with a write still pending waits for that write's outcome.
-            if let Some(row) = &row {
-                if run_rows.contains_key(row) && pending.iter().any(|(_, p)| p.entity_type == row.0 && p.row_id == row.1) {
-                    self.flush_writes(&mut pending, &mut out, ctx, &mut run_rows);
+            let named = || self.resolve_id(id.as_deref(), ctx).ok();
+            let forget = |run_rows: &mut RunRows| {
+                if run_rows.is_empty() {
+                    return;
                 }
+                if let Some(key) = Self::row_key_ref(*operation, named().as_deref(), &resolved) {
+                    run_rows.remove(&(entity_type.to_string(), key.to_string()));
+                }
+            };
+            // A plan over a row with a write still pending waits for that write's outcome. A `before: true` write is
+            // per-op: its policies are planned on what the earlier writes left.
+            let waits = matches!(effect, Effect::Persist { before: true, .. })
+                || (!pending.is_empty()
+                    && Self::row_key_ref(*operation, named().as_deref(), &resolved)
+                        .is_some_and(|key| pending.iter().any(|(_, p)| p.entity_type == *entity_type && p.row_id == key)));
+            if waits {
+                self.flush_writes(&mut pending, &mut out, ctx, &mut run_rows);
             }
             let push = PushArgs {
                 operation: *operation,
@@ -213,8 +228,36 @@ impl EffectExecutor {
                 effect: result_effect.clone(),
             };
             match self.prepare_push(push, ctx, &mut run_rows) {
+                PersistPrep::Push(mut prepared) if matches!(prepared.effect, Effect::Persist { before: true, .. }) => {
+                    // Alone in its batch, behind the row it replaces.
+                    let key = (prepared.operation != PersistOperation::Create).then(|| prepared.row_id.clone());
+                    let prior = match (&self.persistence, key) {
+                        (Some(persistence), Some(key)) => {
+                            persistence.find(entity_type, &key).map(|row| row.map(|row| (key, row)))
+                        }
+                        _ => Ok(None),
+                    };
+                    match prior {
+                        Ok(prior) => {
+                            prepared.prior = prior;
+                            pending.push((k, *prepared));
+                            self.flush_writes(&mut pending, &mut out, ctx, &mut run_rows);
+                        }
+                        Err(e) => {
+                            self.log_store_failure("Persist", entity_type, &e);
+                            out[k] = Some(EffectResult::failed(prepared.effect, &e));
+                            forget(&mut run_rows);
+                        }
+                    }
+                }
                 PersistPrep::Push(prepared) => pending.push((k, *prepared)),
-                PersistPrep::Refused(result) => out[k] = Some(*result),
+                PersistPrep::Refused(result) => {
+                    let stop = stops(&result, effect);
+                    out[k] = Some(*result);
+                    if stop {
+                        break;
+                    }
+                }
                 PersistPrep::Legacy => {
                     self.flush_writes(&mut pending, &mut out, ctx, &mut run_rows);
                     let result = self.persist_resolved(
@@ -225,10 +268,16 @@ impl EffectExecutor {
                         ctx,
                         result_effect,
                     );
-                    if let (true, Some(row)) = (result.is_failed(), &row) {
-                        run_rows.remove(row);
+                    // A `where:` write was not planned into the view: a later plan reads the store.
+                    let unplanned = matches!(effect, Effect::Persist { guard: Some(_), .. });
+                    if result.is_failed() || unplanned {
+                        forget(&mut run_rows);
                     }
+                    let stop = stops(&result, effect);
                     out[k] = Some(result);
+                    if stop {
+                        break;
+                    }
                 }
             }
         }
@@ -254,8 +303,13 @@ impl EffectExecutor {
         let Some(persistence) = &self.persistence else {
             return;
         };
-        let sent: Vec<(usize, (String, String))> =
-            pending.iter().map(|(k, p)| (*k, (p.entity_type.clone(), p.row_id.clone()))).collect();
+        let mut settle = |k: usize, result: EffectResult, entity_type: String, row_id: String| {
+            // A failed write left no row for a later plan of this run to read.
+            if result.is_failed() {
+                view.remove(&(entity_type, row_id));
+            }
+            out[k] = Some(result);
+        };
         while !pending.is_empty() {
             let batch = RowWriteBatch {
                 ops: pending.iter().map(|(_, p)| p.op.clone()).collect(),
@@ -264,40 +318,41 @@ impl EffectExecutor {
             match persistence.write_batch(&batch) {
                 None => {
                     for (k, p) in pending.drain(..) {
-                        out[k] = Some(self.persist_resolved(
+                        let result = self.persist_resolved(
                             p.operation,
                             &p.entity_type,
                             &p.resolved_data,
                             p.id.as_deref(),
                             ctx,
-                            p.effect.clone(),
-                        ));
+                            p.effect,
+                        );
+                        settle(k, result, p.entity_type, p.row_id);
                     }
                 }
                 Some(Err(e)) => {
                     for (k, p) in pending.drain(..) {
                         self.log_store_failure("Persist", &p.entity_type, &e);
-                        out[k] = Some(EffectResult::failed(p.effect, &e));
+                        settle(k, EffectResult::failed(p.effect, &e), p.entity_type, p.row_id);
                     }
                 }
                 Some(Ok(outcomes)) if outcomes.is_empty() => {
                     for (k, p) in pending.drain(..) {
                         let e = "the host answered a write run with no outcome";
-                        out[k] = Some(EffectResult::failed(p.effect, e));
+                        settle(k, EffectResult::failed(p.effect, e), p.entity_type, p.row_id);
                     }
                 }
                 Some(Ok(outcomes)) => {
                     let attempted = outcomes.len().min(pending.len());
                     for ((k, p), outcome) in pending.drain(..attempted).zip(outcomes) {
-                        out[k] = Some(Self::finish_push(&p, outcome));
+                        let mut result = Self::finish_push(&p, outcome);
+                        if matches!(p.effect, Effect::Persist { before: true, .. }) && result.is_executed() {
+                            result.return_value = result
+                                .return_value
+                                .map(|value| Self::with_before(p.operation, value, p.prior, p.id.as_deref(), ctx));
+                        }
+                        settle(k, result, p.entity_type, p.row_id);
                     }
                 }
-            }
-        }
-        // A failed write left no row for a later plan of this run to read.
-        for (k, row) in sent {
-            if out[k].as_ref().is_some_and(EffectResult::is_failed) {
-                view.remove(&row);
             }
         }
     }
@@ -317,26 +372,23 @@ impl EffectExecutor {
         let Some(persistence) = self.persistence.clone() else {
             return Self::no_store_handler(effect, "Persist batch", "", "no persistence handler configured");
         };
-        let evaluated = match SExpression::try_from(ops.clone())
-            .map_err(Into::into)
-            .and_then(|expr| Evaluator::new().evaluate(&expr, ctx))
-        {
+        let refused = |effect: Effect, message: String| ArgError::Refused(message).into_result(effect);
+        let unevaluated = |effect: Effect, err: String| {
+            ArgError::Unevaluated(format!("persist batch operations failed to evaluate: {err}")).into_result(effect)
+        };
+        let expr = match SExpression::try_from(ops.clone()) {
+            Ok(expr) => expr,
+            Err(err) => return unevaluated(effect, err.to_string()),
+        };
+        let evaluated = match Evaluator::new().evaluate(&expr, ctx) {
             Ok(v) => v,
-            Err(err) => {
-                return EffectResult::failed(
-                    effect,
-                    &format!("persist batch operations failed to evaluate: {err}"),
-                )
-            }
+            Err(err) => return unevaluated(effect, err.to_string()),
         };
         let Value::Array(items) = evaluated else {
-            return EffectResult::failed(
-                effect,
-                "persist batch operations must evaluate to an array",
-            );
+            return refused(effect, "persist batch operations must evaluate to an array".to_string());
         };
         if items.is_empty() {
-            return EffectResult::failed(effect, "Batch requires a non-empty operations array");
+            return refused(effect, "Batch requires a non-empty operations array".to_string());
         }
         let total = items.len();
         let mut parsed: Vec<BatchOp> = Vec::with_capacity(total);
@@ -344,37 +396,24 @@ impl EffectExecutor {
             let tuple = match item.as_ref() {
                 Value::Array(t) => match t.as_boxed() {
                     Some(boxed) => boxed,
-                    None => return EffectResult::failed(effect, &format!("Invalid batch operation format: {item:?}")),
+                    None => return refused(effect, format!("Invalid batch operation format: {item:?}")),
                 },
-                other => {
-                    return EffectResult::failed(
-                        effect,
-                        &format!("Invalid batch operation format: {other:?}"),
-                    )
-                }
+                other => return refused(effect, format!("Invalid batch operation format: {other:?}")),
             };
             let action = tuple.first().and_then(Value::as_str).unwrap_or("");
             let entity = tuple.get(1).and_then(Value::as_str).unwrap_or("");
             let arity = match action {
                 "create" | "delete" | "upsert" => 3,
                 "update" => 4,
-                _ => {
-                    return EffectResult::failed(
-                        effect,
-                        &format!("Unknown batch operation action: {action}"),
-                    )
-                }
+                _ => return refused(effect, format!("Unknown batch operation action: {action}")),
             };
             if tuple.len() != arity || entity.is_empty() {
-                return EffectResult::failed(
-                    effect,
-                    &format!("Invalid batch operation format: {item:?}"),
-                );
+                return refused(effect, format!("Invalid batch operation format: {item:?}"));
             }
             if let Some(targets) = targets.filter(|t| !t.iter().any(|t| t == entity)) {
-                return EffectResult::failed(
+                return refused(
                     effect,
-                    &format!("persist batch writes {entity}, which its targets do not list: {}", targets.join(", ")),
+                    format!("persist batch writes {entity}, which its targets do not list: {}", targets.join(", ")),
                 );
             }
             let (operation, data) = match action {
@@ -385,18 +424,15 @@ impl EffectExecutor {
             };
             let row_id = match operation {
                 PersistOperation::Update | PersistOperation::Delete if !tuple[2].is_null() => {
-                    let Some(id) = Self::id_text(&tuple[2]) else {
-                        return EffectResult::failed(
-                            effect,
-                            &format!(
-                                "Batch operation [{action}, {entity}] failed: invalid id {:?}, which is not a string or number",
-                                tuple[2]
-                            ),
-                        )
-                        .with_batch_failure(parsed.len(), 0)
-                        .with_code(ServerEffectCode::NoRowKey);
+                    let Some(id) = tuple[2].as_str() else {
+                        let message = format!(
+                            "Batch operation [{action}, {entity}] failed: invalid id {:?}, which is not text",
+                            tuple[2]
+                        );
+                        return Self::failed_write(effect, &message, Some(ServerEffectCode::NoRowKey))
+                            .with_batch_failure(parsed.len(), 0);
                     };
-                    Some(id)
+                    Some(id.to_string())
                 }
                 _ => None,
             };
@@ -422,18 +458,8 @@ impl EffectExecutor {
             if !persistence.suspended() {
                 error!(entity_type = %b.entity, operation = %b.action, index = k, error = %detail, "Persist batch refused");
             }
-            let failed = EffectResult::failed(
-                effect.clone(),
-                &format!(
-                    "Batch operation [{}, {}] failed: {detail}",
-                    b.action, b.entity
-                ),
-            )
-            .with_batch_failure(k, k);
-            match code {
-                Some(code) => failed.with_code(code),
-                None => failed,
-            }
+            let message = format!("Batch operation [{}, {}] failed: {detail}", b.action, b.entity);
+            Self::failed_write(effect.clone(), &message, code).with_batch_failure(k, k)
         };
 
         let mut prepared: Vec<PreparedWrite> = Vec::with_capacity(total);
@@ -539,13 +565,19 @@ impl EffectExecutor {
                 id: b.row_id.as_deref(),
                 effect: op_effect(b),
             };
-            let result = self.persist_written(write, ctx, &mut written);
+            let result = self.persist_written(write, ctx, &mut written, true);
+            // A failed upsert of a row the batch read absent proves no row is the batch's to delete.
+            let unproven = pre.is_none() && b.operation == PersistOperation::Upsert && !result.is_executed();
             // What this op wrote joins the undo set before its result is judged.
             let mut unrestored = Vec::new();
             match written {
+                Written::Row(key) if unproven => {
+                    unrestored.push(format!("present, not proven written by this batch: {} {key}", b.entity))
+                }
                 Written::Row(key) => applied.push(AppliedOp { index: k, key, pre, unconfirmed: None }),
-                // Absent only if this key is the one read above; a create's was read by `create_row` itself.
-                Written::Unknown { key: row, sent } if pre.is_none() && (b.operation == PersistOperation::Create || key.as_ref() == Some(&row)) => {
+                // `pre` is this key's row only if this is the key read above; a create's was read by `create_row` itself.
+                Written::Unknown { key: row, sent } if b.operation == PersistOperation::Create || key.as_ref() == Some(&row) => {
+                    let sent = persistence.as_written(&b.entity, &sent).into_owned();
                     applied.push(AppliedOp { index: k, key: row, pre, unconfirmed: Some(sent) })
                 }
                 other => unrestored.extend(Self::unrestored_entry(&b.entity, other)),
@@ -588,13 +620,27 @@ impl EffectExecutor {
                     break;
                 }
                 match held {
-                    Ok(None) => continue,
-                    Ok(Some(row)) if holds_written(&row, sent) => {}
+                    Ok(None) if pre.is_none() => continue,
+                    Ok(None) => {
+                        unrestored.push(format!("gone, not restored by this batch: {} {key}", op.entity));
+                        continue;
+                    }
+                    Ok(Some(row)) if pre.as_ref().is_some_and(|pre| row.as_object() == Some(pre)) => continue,
                     // Another writer's row: the store's error did not mean our write landed.
-                    Ok(Some(_)) => {
+                    Ok(Some(row)) if !holds_written(&row, sent) => {
                         unrestored.push(format!("present, not written by this batch: {} {key}", op.entity));
                         continue;
                     }
+                    // Only a held row's pre-image is put back, over exactly what a landed replace leaves. A row found
+                    // where none was, after a failed create, or holding other changes may be another writer's.
+                    Ok(Some(row))
+                        if op.operation == PersistOperation::Create
+                            || !pre.as_ref().is_some_and(|pre| is_replacement(&row, sent, Some(pre))) =>
+                    {
+                        unrestored.push(format!("present, not proven written by this batch: {} {key}", op.entity));
+                        continue;
+                    }
+                    Ok(Some(_)) => {}
                     Err(e) => {
                         error!(entity_type = %op.entity, error = %e, "persist batch compensation failed");
                         unrestored.push(format!("{} {key} ({e})", op.entity));
@@ -602,19 +648,22 @@ impl EffectExecutor {
                     }
                 }
             }
+            let named = |e: String| format!("{} {key} ({e})", op.entity);
             let restored = match (op.operation, pre) {
-                (PersistOperation::Create, _) | (PersistOperation::Upsert, None) => persistence.delete(&op.entity, key),
+                (PersistOperation::Create, _) | (PersistOperation::Upsert, None) => {
+                    persistence.delete(&op.entity, key).map_err(named)
+                }
                 (PersistOperation::Update | PersistOperation::Upsert, Some(row)) => {
                     Self::restore_row(persistence, &op.entity, key, &Value::object(row.clone()))
                 }
                 (PersistOperation::Delete, Some(row)) => {
-                    persistence.create(&op.entity, &Value::object(row.clone())).map(|_| ())
+                    persistence.create(&op.entity, &Value::object(row.clone())).map(|_| ()).map_err(named)
                 }
-                _ => Err("the store held no row to restore".to_string()),
+                _ => Err(named("the store held no row to restore".to_string())),
             };
-            if let Err(e) = restored {
-                error!(entity_type = %op.entity, error = %e, "persist batch compensation failed");
-                unrestored.push(format!("{} {key} ({e})", op.entity));
+            if let Err(entry) = restored {
+                error!(entity_type = %op.entity, error = %entry, "persist batch compensation failed");
+                unrestored.push(entry);
             }
         }
         unrestored
@@ -622,7 +671,8 @@ impl EffectExecutor {
 }
 
 /// An op a per-op batch has applied: the row it wrote and that row as it was, `None` when the store held none.
-/// `unconfirmed`: the write errored over an absent row and this is what it sent; it is undone only if the row holds that.
+/// `unconfirmed`: the write errored and this is what it sent; only a held row's pre-image is put back, over the
+/// row that replace would leave.
 struct AppliedOp {
     index: usize,
     key: String,
@@ -630,12 +680,28 @@ struct AppliedOp {
     unconfirmed: Option<Value>,
 }
 
-/// Whether `stored` holds every field of `sent` with an equal value; fields the store added are not compared.
-fn holds_written(stored: &Value, sent: &Value) -> bool {
+/// Whether `stored` holds every field of `sent` with an equal value, a null and an absent field being one; fields
+/// the store added are not compared.
+pub(super) fn holds_written(stored: &Value, sent: &Value) -> bool {
     match (stored.as_object(), sent.as_object()) {
-        (Some(stored), Some(sent)) => sent.iter().all(|(field, value)| stored.get(field) == Some(value)),
+        (Some(stored), Some(sent)) => sent.iter().all(|(field, value)| stored.get(field).unwrap_or(&Value::Null) == value),
         _ => false,
     }
+}
+
+/// Whether `stored` is exactly what a landed replace of `replaced` by `sent` leaves: every field of either is equal,
+/// a null and an absent field being one; `createdAt` may also be the replaced row's.
+pub(super) fn is_replacement(stored: &Value, sent: &Value, replaced: Option<&ValueMap>) -> bool {
+    let same = |expected: &Value| holds_written(stored, expected) && holds_written(expected, stored);
+    if same(sent) {
+        return true;
+    }
+    let (Some(created_at), Some(sent)) = (replaced.and_then(|row| row.get("createdAt")), sent.as_object()) else {
+        return false;
+    };
+    let mut kept = sent.clone();
+    kept.insert("createdAt".into(), created_at.clone());
+    same(&Value::object(kept))
 }
 
 #[cfg(test)]
@@ -656,6 +722,285 @@ mod no_handler_tests {
         assert_eq!(result.error.as_deref(), Some("no persistence handler configured"));
         let emit = FetchEmit { success: Some("SAVED".into()), failure: Some("SAVE_FAILED".into()), ..FetchEmit::default() };
         assert_eq!(result.with_declared_routes(&emit).routed_failure().as_deref(), Some("SAVE_FAILED"));
+    }
+
+    fn value(json: serde_json::Value) -> Value {
+        from_json_value(&json).unwrap()
+    }
+
+    fn field(row: &Value, name: &str) -> Option<String> {
+        row.as_object().and_then(|o| o.get(name)).and_then(Value::as_str).map(str::to_string)
+    }
+
+    /// A store whose create or upsert of a row titled `lost` lands and then errors (one titled `refused` errors
+    /// before writing). It stores `at` in upper case and no null field, and says so through `as_written`.
+    #[derive(Default)]
+    struct Errs(InMemoryPersistence);
+
+    impl Errs {
+        fn stored_form(data: &Value) -> Value {
+            let mut out = data.as_object().cloned().unwrap_or_default();
+            out.retain(|_, v| !v.is_null());
+            if let Some(at) = out.get("at").and_then(Value::as_str).map(str::to_uppercase) {
+                out.insert("at".into(), Value::string(at));
+            }
+            Value::object(out)
+        }
+    }
+
+    impl PersistenceHandler for Errs {
+        fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
+            let row = self.0.create(entity_type, &Self::stored_form(data))?;
+            match field(data, "title").as_deref() {
+                Some("lost") => Err("connection reset".to_string()),
+                _ => Ok(row),
+            }
+        }
+        fn read(&self, entity_type: &str, id: &str) -> Result<Value, String> {
+            self.0.read(entity_type, id)
+        }
+        fn find(&self, entity_type: &str, id: &str) -> Result<Option<Value>, String> {
+            self.0.find(entity_type, id)
+        }
+        fn update(&self, entity_type: &str, id: &str, data: &Value) -> Result<Value, String> {
+            self.0.update(entity_type, id, data)
+        }
+        fn delete(&self, entity_type: &str, id: &str) -> Result<(), String> {
+            self.0.delete(entity_type, id)
+        }
+        fn list(&self, entity_type: &str) -> Result<Vec<Value>, String> {
+            self.0.list(entity_type)
+        }
+        fn as_written<'d>(&self, _entity_type: &str, data: &'d Value) -> std::borrow::Cow<'d, Value> {
+            std::borrow::Cow::Owned(Self::stored_form(data))
+        }
+        fn write_where(&self, op: &RowWriteOp) -> Option<Result<RowWriteOutcome, String>> {
+            let RowWriteOp::Upsert { entity_type, data } = op else {
+                return None;
+            };
+            let title = field(data, "title");
+            if title.as_deref() == Some("refused") {
+                return Some(Err("disk full".to_string()));
+            }
+            let id = field(data, "id").unwrap_or_default();
+            if title.as_deref() != Some("lost") {
+                return None;
+            }
+            Some(
+                self.0
+                    .delete(entity_type, &id)
+                    .and_then(|()| self.0.create(entity_type, &Self::stored_form(data)))
+                    .and_then(|_| Err("connection reset".to_string())),
+            )
+        }
+    }
+
+    fn run_errs(ops: serde_json::Value) -> (String, Arc<Errs>) {
+        let store = Arc::new(Errs::default());
+        store.0.create("Note", &value(serde_json::json!({ "id": "a", "title": "old" }))).unwrap();
+        let effect = Effect::PersistBatch { ops: value(ops), emit: None, targets: None };
+        let result = EffectExecutor::server().with_persistence(store.clone()).execute(&effect, &BindingContext::new());
+        (result.error.clone().unwrap(), store)
+    }
+
+    fn title_of(store: &Errs, id: &str) -> Option<String> {
+        store.0.find("Note", id).unwrap().and_then(|row| field(&row, "title"))
+    }
+
+    #[test]
+    fn an_upsert_over_a_held_row_that_applied_then_errored_is_restored() {
+        let (error, store) = run_errs(serde_json::json!([["upsert", "Note", { "id": "a", "title": "lost" }]]));
+        assert_eq!(title_of(&store, "a").as_deref(), Some("old"), "{error}");
+        assert!(!error.contains("not restored"), "{error}");
+    }
+
+    #[test]
+    fn control_an_upsert_over_a_held_row_that_errored_before_writing_is_left_alone() {
+        let (error, store) = run_errs(serde_json::json!([["upsert", "Note", { "id": "a", "title": "refused" }]]));
+        assert_eq!(title_of(&store, "a").as_deref(), Some("old"));
+        assert!(!error.contains("not restored"), "{error}");
+    }
+
+    #[test]
+    fn a_row_the_store_holds_in_its_written_form_is_restored() {
+        let (error, store) = run_errs(serde_json::json!([["upsert", "Note", { "id": "a", "title": "lost", "at": "t1", "note": null }]]));
+        assert_eq!(title_of(&store, "a").as_deref(), Some("old"), "{error}");
+        assert!(!error.contains("not restored"), "{error}");
+    }
+
+    #[test]
+    fn control_a_row_holding_another_value_is_not_the_one_written() {
+        let sent = value(serde_json::json!({ "id": "x", "note": null }));
+        assert!(holds_written(&value(serde_json::json!({ "id": "x" })), &sent));
+        assert!(!holds_written(&value(serde_json::json!({ "id": "x", "note": "theirs" })), &sent));
+    }
+
+    /// A batching store that counts its row reads and applies updates.
+    #[derive(Default)]
+    struct Counting {
+        rows: InMemoryPersistence,
+        finds: std::sync::atomic::AtomicUsize,
+    }
+
+    impl PersistenceHandler for Counting {
+        fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
+            self.rows.create(entity_type, data)
+        }
+        fn read(&self, entity_type: &str, id: &str) -> Result<Value, String> {
+            self.rows.read(entity_type, id)
+        }
+        fn find(&self, entity_type: &str, id: &str) -> Result<Option<Value>, String> {
+            self.finds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.rows.find(entity_type, id)
+        }
+        fn update(&self, entity_type: &str, id: &str, data: &Value) -> Result<Value, String> {
+            self.rows.update(entity_type, id, data)
+        }
+        fn delete(&self, entity_type: &str, id: &str) -> Result<(), String> {
+            self.rows.delete(entity_type, id)
+        }
+        fn list(&self, entity_type: &str) -> Result<Vec<Value>, String> {
+            self.rows.list(entity_type)
+        }
+        fn write_batch(&self, batch: &RowWriteBatch) -> Option<Result<Vec<RowWriteOutcome>, String>> {
+            let outcomes = batch.ops.iter().map(|op| match op {
+                RowWriteOp::Update { entity_type, id, data, .. } => self
+                    .rows
+                    .update(entity_type, id, data)
+                    .map(|row| RowWriteOutcome::Updated { row, before: None }),
+                _ => Err("unsupported by this test store".to_string()),
+            });
+            Some(outcomes.collect())
+        }
+    }
+
+    /// One update of a row of an entity with a `@derived` field: each plan of it reads the row once.
+    fn planned_update(before: bool) -> (EffectResult, usize) {
+        let store = Arc::new(Counting::default());
+        store.rows.create("Person", &value(serde_json::json!({ "id": "r1", "email": "a" }))).unwrap();
+        let mut table = EntityAccessTable::new();
+        let derived = from_json_value(&serde_json::json!(["object/get", "@entity", "email"])).unwrap();
+        table.insert(
+            "Person".to_string(),
+            crate::entity_access::EntityAccessPolicies {
+                derived_fields: vec![("emailKey".to_string(), derived)],
+                ..Default::default()
+            },
+        );
+        let executor = EffectExecutor::server()
+            .with_persistence(store.clone())
+            .with_entity_policies(Arc::new(orbital_core_base::sync::RwLock::new(Arc::new(table))));
+        let effect = Effect::Persist {
+            operation: PersistOperation::Update,
+            entity_type: "Person".to_string(),
+            data: value(serde_json::json!({ "email": "b" })),
+            id: Some("r1".to_string()),
+            emit: None,
+            guard: None,
+            before,
+        };
+        let result = executor.execute_persist_run(&[effect], &BindingContext::new()).remove(0);
+        (result, store.finds.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    #[test]
+    fn a_before_persist_of_a_run_is_planned_once_and_answers_data_and_before() {
+        let (result, finds) = planned_update(true);
+        assert!(result.is_executed(), "{result:?}");
+        assert_eq!(finds, 2, "one plan and one pre-image read");
+        let out = result.return_value.clone().unwrap();
+        let part = |name: &str| out.as_object().and_then(|o| o.get(name)).and_then(|row| field(row, "email"));
+        assert_eq!((part("before").as_deref(), part("data").as_deref()), (Some("a"), Some("b")), "{out:?}");
+    }
+
+    #[test]
+    fn control_a_persist_of_a_run_without_before_reads_only_for_its_plan() {
+        let (result, finds) = planned_update(false);
+        assert!(result.is_executed(), "{result:?}");
+        assert_eq!(finds, 1);
+    }
+
+    fn person_run(effects: &[Effect]) -> (Vec<EffectResult>, Arc<Counting>) {
+        let store = Arc::new(Counting::default());
+        for (id, email) in [("5", "a"), ("r2", "a")] {
+            store.rows.create("Person", &value(serde_json::json!({ "id": id, "email": email }))).unwrap();
+        }
+        let mut table = EntityAccessTable::new();
+        let derived = from_json_value(&serde_json::json!(["object/get", "@entity", "email"])).unwrap();
+        table.insert(
+            "Person".to_string(),
+            crate::entity_access::EntityAccessPolicies {
+                derived_fields: vec![("emailKey".to_string(), derived)],
+                ..Default::default()
+            },
+        );
+        let executor = EffectExecutor::server()
+            .with_persistence(store.clone())
+            .with_entity_policies(Arc::new(orbital_core_base::sync::RwLock::new(Arc::new(table))));
+        (executor.execute_persist_run(effects, &BindingContext::new()), store)
+    }
+
+    fn update_of(id: Option<&str>, data: serde_json::Value, guard: Option<serde_json::Value>) -> Effect {
+        Effect::Persist {
+            operation: PersistOperation::Update,
+            entity_type: "Person".to_string(),
+            data: value(data),
+            id: id.map(str::to_string),
+            emit: None,
+            guard: guard.map(value),
+            before: false,
+        }
+    }
+
+    fn email_of(store: &Counting, id: &str) -> Option<String> {
+        store.rows.find("Person", id).unwrap().and_then(|row| field(&row, "email"))
+    }
+
+    #[test]
+    fn an_update_whose_data_id_is_not_text_is_refused_as_no_row_key() {
+        for operation in [PersistOperation::Update, PersistOperation::Upsert] {
+            let mut effect = update_of(None, serde_json::json!({ "id": 5, "email": "b" }), None);
+            if let Effect::Persist { operation: op, .. } = &mut effect {
+                *op = operation;
+            }
+            let (results, store) = person_run(&[effect]);
+            assert_eq!(results[0].code, Some(ServerEffectCode::NoRowKey), "{results:?}");
+            // No row was read, so neither a derived basis nor a policy check on the row ran.
+            assert_eq!(store.finds.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(email_of(&store, "5").as_deref(), Some("a"));
+        }
+    }
+
+    #[test]
+    fn control_an_update_whose_data_id_is_text_is_written() {
+        let (results, store) = person_run(&[update_of(None, serde_json::json!({ "id": "5", "email": "b" }), None)]);
+        assert!(results[0].is_executed(), "{results:?}");
+        assert_eq!(email_of(&store, "5").as_deref(), Some("b"));
+    }
+
+    fn run_of_two_with_where(required: &str) -> (Vec<EffectResult>, Arc<Counting>) {
+        let guard = serde_json::json!(["fn", "row", ["=", "@row.id", required]]);
+        person_run(&[
+            update_of(Some("r2"), serde_json::json!({ "email": "first" }), None),
+            update_of(Some("5"), serde_json::json!({ "email": "second" }), Some(guard)),
+        ])
+    }
+
+    #[test]
+    fn a_persist_with_where_in_a_run_of_two_on_a_batching_store_applies_its_condition() {
+        let (results, store) = run_of_two_with_where("other");
+        assert!(results[0].is_executed(), "{results:?}");
+        assert_eq!(results[1].code, Some(ServerEffectCode::NotFound), "{results:?}");
+        assert_eq!(email_of(&store, "r2").as_deref(), Some("first"));
+        assert_eq!(email_of(&store, "5").as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn control_a_persist_with_a_true_where_is_written_after_the_run_before_it() {
+        let (results, store) = run_of_two_with_where("5");
+        assert!(results.iter().all(EffectResult::is_executed), "{results:?}");
+        assert_eq!(email_of(&store, "r2").as_deref(), Some("first"));
+        assert_eq!(email_of(&store, "5").as_deref(), Some("second"));
     }
 
     #[test]

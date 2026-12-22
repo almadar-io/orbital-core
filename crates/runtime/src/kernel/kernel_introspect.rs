@@ -504,8 +504,9 @@ impl StepKernel {
             Ok(prepared) => prepared,
             Err(failure) => return Ok(refused_step(request, failure)),
         };
-        let Some(io) = self.asking.as_ref().filter(|_| prepared.hosted || prepared.later) else {
-            return Ok(prepared.now().unwrap_or_else(|failure| refused_step(request, failure)));
+        let Some(io) = self.asking.as_ref() else {
+            let op = if guards_only { "kernel/guards" } else { "kernel/step" };
+            return Ok(refused_step(request, format!("{op}: this step is a guest kernel's message, answered when it has run; a step with no port to ask through cannot wait for it")));
         };
         // The step answers when its message has run, holding no thread while it runs (G-ORBITAL-CORE-366).
         let work = crate::resumable::GuestWorkOnce::later(Box::new(move |done| {
@@ -811,20 +812,17 @@ impl StepKernel {
                     None => Isolated::Answered(answer.map_err(|error| format!("{op}: {error}"))),
                 }
             });
-            let unrun = Box::new(move |done: Option<StepDone>| finish(Err(format!("{op}: a step of \"self\" is a leg of the asking dispatch")), done));
-            return Ok(PreparedStep { guest: false, hosted: false, later: false, own: Some(own), run: unrun });
+            let unrun = Box::new(move |done: StepDone| done(Err(format!("{op}: a step of \"self\" is a leg of the asking dispatch"))));
+            return Ok(PreparedStep { guest: false, own: Some(own), run: unrun });
         }
         let kernel = step_kernel;
-        let hosted_guest = step_host.is_some();
         let host = step_host;
         let in_leg_host = host.clone();
         let held = held_run.clone();
-        let later = host.is_none();
-        let run = move |done: Option<StepDone>| -> Option<Result<Value, String>> {
+        let run = move |done: StepDone| {
             // A hosted guest's step is posted by its host as the guest's message; any other kernel's step is that
             // kernel's message.
-            let posted_by_host = host.is_some();
-            let hosted_later = host.is_some();
+            let hosted = host.is_some();
             let named = session.clone();
             let step = move |process: &crate::kernel::Turn<'_>, later: Option<(Arc<RuntimeKernel>, Arc<orbital_core_base::sync::Mutex<Option<StepDone>>>)>, run_out: Option<&mut Option<SelfRun>>| -> Result<_, KernelError> {
                 let _session = session.as_deref().map(|name| process.enter_session(name));
@@ -881,51 +879,58 @@ impl StepKernel {
                 Ok(process.step_isolated(input))
             };
             let settled = |sent: Result<Result<Value, String>, KernelError>| sent.map_err(|error| error.to_string()).and_then(|answer| answer);
-            match done {
-                // A commit into a guest kernel is the guest's own run, answered when it has ended (G-ORBITAL-CORE-366).
-                Some(done) if !posted_by_host => {
-                    // EXEC-DIST-9: a step in a client session is that session's message.
-                    let start: crate::kernel::dispatch_run::OwnStart = Box::new(move |turn: &crate::kernel::Turn<'_>| {
-                        let mut run_out = None;
-                        let answered = settled(step(turn, None, Some(&mut run_out)));
-                        match run_out {
-                            Some((run, tail)) => OwnNext::Run(run, Box::new(move |turn: &crate::kernel::Turn<'_>, ran| OwnNext::Done(tail(turn, ran).map_err(submit_failure)))),
-                            None => OwnNext::Done(answered.map_err(submit_failure)),
-                        }
-                    });
-                    kernel.program_turn().post_own(named, start, Box::new(move |answered| done(answered.map_err(|failure| failure.message))));
-                    None
-                }
-                // A hosted guest's step is handed to its host's later form; its answer comes when the step's message lands.
-                Some(done) if hosted_later => {
-                    let slot = Arc::new(orbital_core_base::sync::Mutex::new(Some(done)));
-                    let answered = settled(step(&kernel.program_turn(), Some((Arc::clone(&kernel), Arc::clone(&slot))), None));
-                    let unhanded = slot.lock().take();
-                    if let Some(done) = unhanded {
-                        done(answered);
+            // A commit into a guest kernel is the guest's own run, answered when it has ended (G-ORBITAL-CORE-366).
+            if !hosted {
+                // EXEC-DIST-9: a step in a client session is that session's message.
+                let start: crate::kernel::dispatch_run::OwnStart = Box::new(move |turn: &crate::kernel::Turn<'_>| {
+                    let mut run_out = None;
+                    let answered = settled(step(turn, None, Some(&mut run_out)));
+                    match run_out {
+                        Some((run, tail)) => OwnNext::Run(run, Box::new(move |turn: &crate::kernel::Turn<'_>, ran| OwnNext::Done(tail(turn, ran).map_err(submit_failure)))),
+                        None => OwnNext::Done(answered.map_err(submit_failure)),
                     }
-                    None
+                });
+                kernel.program_turn().post_own(named, start, Box::new(move |answered| done(answered.map_err(|failure| failure.message))));
+            } else {
+                // A hosted guest's step is handed to its host's later form; its answer comes when the step's message lands.
+                let slot = Arc::new(orbital_core_base::sync::Mutex::new(Some(done)));
+                let answered = settled(step(&kernel.program_turn(), Some((Arc::clone(&kernel), Arc::clone(&slot))), None));
+                let unhanded = slot.lock().take();
+                if let Some(done) = unhanded {
+                    done(answered);
                 }
-                Some(done) => {
-                    done(settled(step(&kernel.program_turn(), None, None)));
-                    None
-                }
-                None if posted_by_host => Some(settled(step(&kernel.program_turn(), None, None))),
-                None => Some(Err("this step is a guest kernel's message, answered when it has run; a step with no port to ask through cannot wait for it".to_string())),
             }
         };
         let in_leg = request.leg.clone();
-        let unanswered = || Err("the step ended without an answer".to_string());
-        let run = move |done: Option<StepDone>| -> Option<Result<Value, String>> {
+        let run = move |done: StepDone| {
             let tagged = move |answer: Result<Value, String>| answer.map_err(|error| format!("{op}: {error}"));
-            match (in_leg_host, in_leg.as_deref(), held_run.as_deref(), done) {
-                (Some(host), Some(leg), Some(held), done) => finish(tagged(host.in_leg_run(leg, held, Box::new(move || run(None).unwrap_or_else(unanswered)))), done),
-                (Some(host), Some(leg), None, done) => finish(tagged(host.in_leg(leg, Box::new(move || run(None).unwrap_or_else(unanswered)))), done),
-                (_, _, _, Some(done)) => run(Some(Box::new(move |answer| done(tagged(answer))))),
-                (_, _, _, None) => run(None).map(tagged),
+            match (in_leg_host, in_leg.as_deref()) {
+                (Some(host), Some(leg)) => {
+                    let slot = Arc::new(orbital_core_base::sync::Mutex::new(Some(done)));
+                    let handed = Arc::clone(&slot);
+                    // The leg scope covers posting the step only; its answer lands later.
+                    let post: Box<dyn FnOnce() -> Result<(), String> + '_> = Box::new(move || {
+                        let done = handed.lock().take();
+                        if let Some(done) = done {
+                            run(Box::new(move |answer| done(tagged(answer))));
+                        }
+                        Ok(())
+                    });
+                    let scoped = match held_run.as_deref() {
+                        Some(held) => host.in_leg_run(leg, held, post),
+                        None => host.in_leg(leg, post),
+                    };
+                    if let Err(error) = scoped {
+                        let unposted = slot.lock().take();
+                        if let Some(done) = unposted {
+                            done(tagged(Err(error)));
+                        }
+                    }
+                }
+                _ => run(Box::new(move |answer| done(tagged(answer)))),
             }
         };
-        Ok(PreparedStep { guest: committing, hosted: hosted_guest, later, own: None, run: Box::new(run) })
+        Ok(PreparedStep { guest: committing, own: None, run: Box::new(run) })
     }
 }
 
@@ -1113,13 +1118,10 @@ pub(super) struct PreparedStep {
     /// A commit into an opened guest: its run may wait on the guest's own owners, so a keyed, routed call is handed to
     /// the host to run off the asking dispatch (G-ORBITAL-CORE-371).
     guest: bool,
-    /// A step of a guest its host runs: its run waits on the host's reply.
-    hosted: bool,
-    /// A step of a guest kernel no host runs: it answers through a callback, holding no thread (G-ORBITAL-CORE-366).
-    later: bool,
     /// A step of "self": a leg of the asking dispatch, run in place of `run`.
     own: Option<OwnStep>,
-    run: Box<dyn FnOnce(Option<StepDone>) -> Option<Result<Value, String>> + Send>,
+    /// Answers through its callback, holding no thread (G-ORBITAL-CORE-366).
+    run: Box<dyn FnOnce(StepDone) + Send>,
 }
 
 type OwnStep = Box<dyn FnOnce(&crate::kernel::Turn<'_>) -> Isolated + Send>;
@@ -1156,8 +1158,6 @@ enum GuestCommand {
 struct SubmitChain {
     rest: std::collections::VecDeque<SubmitItem>,
     answers: Vec<Value>,
-    /// The list writes a guest's state: part of it runs in the guest's turns, where no commit may wait in place.
-    posted: bool,
 }
 
 enum SubmitAdvance {
@@ -1196,11 +1196,7 @@ impl SubmitChain {
                 },
                 SubmitItem::State(Ok(GuestCommand::InGuest(guest, session, write))) => return SubmitAdvance::Posted(guest, session, write, self),
                 SubmitItem::Commit(Ok(PreparedStep { own: Some(step), .. })) => return SubmitAdvance::Own(step, self),
-                SubmitItem::Commit(Ok(prepared)) if prepared.later || (self.posted && prepared.hosted) => return SubmitAdvance::Waiting(prepared, self),
-                SubmitItem::Commit(Ok(prepared)) => match prepared.now() {
-                    Ok(step) => self.push_step(step),
-                    Err(message) => return SubmitAdvance::Done(self.fail(message)),
-                },
+                SubmitItem::Commit(Ok(prepared)) => return SubmitAdvance::Waiting(prepared, self),
             }
         }
         SubmitAdvance::Done(record([("answers", Value::array(self.answers)), ("failed", Value::Null)]))
@@ -1258,26 +1254,10 @@ fn submit_failure(message: String) -> crate::effects::executor::SubstrateFailure
 /// Where a step that answers later is answered.
 type StepDone = Box<dyn FnOnce(Result<Value, String>) + Send>;
 
-/// An answer made in place, handed to `done` when the step was asked to answer later.
-fn finish(answer: Result<Value, String>, done: Option<StepDone>) -> Option<Result<Value, String>> {
-    match done {
-        Some(done) => {
-            done(answer);
-            None
-        }
-        None => Some(answer),
-    }
-}
-
 impl PreparedStep {
-    /// Run the step and wait for its answer.
-    fn now(self) -> Result<Value, String> {
-        (self.run)(None).unwrap_or_else(|| Err("the step ended without an answer".to_string()))
-    }
-
     /// Start the step, answering through `done`.
     fn start(self, done: StepDone) {
-        let _ = (self.run)(Some(done));
+        (self.run)(done)
     }
 }
 
@@ -1290,7 +1270,7 @@ pub(super) struct IsolatedStep<'a> {
     /// The guest has no host: its own rows answer its fetches and persists and every other ask fails in place, as a
     /// native dispatch into it does, so a step may run anything. A hosted guest's asks reach its host and are refused.
     contained: bool,
-    /// The host of a hosted guest: it runs the step, I/O included (`GuestHost::step`).
+    /// The host of a hosted guest: it runs the step, I/O included (`GuestHost::step_later`).
     host: Option<Arc<dyn super::guest_hosting::GuestHost>>,
     /// The traits the guest's page embeds: each paint says whether its trait is one.
     embedded: std::collections::HashSet<String>,
@@ -1710,19 +1690,17 @@ impl crate::kernel::Turn<'_> {
             session: input.session.map(str::to_string),
         };
         let stepped_row = if input.tick.is_some() { Some(row) } else { entity_id };
-        if let (Some(host), Some((kernel, slot))) = (&input.host, &input.later) {
-            if let Some(done) = slot.lock().take() {
-                let kernel = Arc::clone(kernel);
-                host.step_later(super::guest_hosting::GuestStepLater { trait_name: input.trait_name, row: stepped_row, event, payload: input.payload, tick: input.tick, frame: hosted_frame, done: Box::new(move |outcomes| {
-                    let turn = kernel.program_turn();
-                    let _session = tail.session.clone().map(|name| turn.enter_session(&name));
-                    let _program_step = turn.enter_program_step(tail.program);
-                    let _identity = tail.identity.clone().map(|identity| turn.enter_run_identity(identity));
-                    let ran = hosted_step_of(outcomes, &tail.trait_name);
-                    done(turn.finish_isolated(tail, ran, None));
-                }) });
-                return Ok(Value::Null);
-            }
+        let handed = input.later.as_ref().and_then(|(kernel, slot)| slot.lock().take().map(|done| (Arc::clone(kernel), done)));
+        if let (Some(host), Some((kernel, done))) = (&input.host, handed) {
+            host.step_later(super::guest_hosting::GuestStepLater { trait_name: input.trait_name, row: stepped_row, event, payload: input.payload, tick: input.tick, leg: input.leg, held: input.held, frame: hosted_frame, done: Box::new(move |outcomes| {
+                let turn = kernel.program_turn();
+                let _session = tail.session.clone().map(|name| turn.enter_session(&name));
+                let _program_step = turn.enter_program_step(tail.program);
+                let _identity = tail.identity.clone().map(|identity| turn.enter_run_identity(identity));
+                let ran = hosted_step_of(outcomes, &tail.trait_name);
+                done(turn.finish_isolated(tail, ran, None));
+            }) });
+            return Ok(Value::Null);
         }
         if let Some(suspended) = if input.own { input.run_out.take() } else { None } {
             let steps = self.thread_self_steps().filter(|steps| steps.lock().is_some());
@@ -1781,13 +1759,7 @@ impl crate::kernel::Turn<'_> {
                 Err(error) => self.finish_isolated(tail, Err(Fault::Kernel(RuntimeKernel::kernel_error(error))), restore),
             };
         }
-        let ran = match &input.host {
-            Some(host) => {
-                let _host_answers = self.kernel().answer_now_in(self.scratch(), Arc::new(|_: &crate::resumable::IoRequest| None));
-                hosted_step_of(host.step(super::guest_hosting::GuestStep { trait_name: input.trait_name, row: stepped_row, event, payload: input.payload, tick: input.tick, leg: input.leg, held: input.held, frame: hosted_frame }), input.trait_name)
-            }
-            None => Err(Fault::Kernel(KernelError::Internal("a step of a guest with no host is its own run".to_string()))),
-        };
+        let ran = Err(Fault::Kernel(KernelError::Internal("a step is its own run or its host's message".to_string())));
         self.finish_isolated(tail, ran, restore)
     }
 
@@ -2660,7 +2632,7 @@ impl crate::kernel::Turn<'_> {
             SubmitItem::Commit(Ok(prepared)) => prepared.own.is_some(),
             _ => false,
         });
-        let chain = SubmitChain { rest, answers: Vec::with_capacity(total), posted };
+        let chain = SubmitChain { rest, answers: Vec::with_capacity(total) };
         let stage = |failed: usize| {
             let scratch = self.scratch();
             let mut directives = scratch.queue_directives.write();
@@ -2677,8 +2649,7 @@ impl crate::kernel::Turn<'_> {
             stage(failed_at(&answer, total));
             return Ok(answer);
         }
-        let any_later = posted || chain.rest.iter().any(|item| matches!(item, SubmitItem::Commit(Ok(prepared)) if prepared.later));
-        let work = if any_later && deferring {
+        let work = if deferring {
             // Deferred work has no asking dispatch left to be a leg of: it is a new entry of the asker's mailbox.
             let (kernel, asker) = self.step_kernel().proc_actor("kernel/submit").map_err(|message| invalid(&message))?;
             let session = match asker {
@@ -2686,13 +2657,8 @@ impl crate::kernel::Turn<'_> {
                 _ => None,
             };
             crate::resumable::GuestWorkOnce::later(Box::new(move |done| kernel.program_turn().post_own(session, Box::new(move |turn: &crate::kernel::Turn<'_>| chain.next(turn)), done)))
-        } else if any_later {
-            crate::resumable::GuestWorkOnce::own(Box::new(move |turn: &crate::kernel::Turn<'_>| chain.next(turn)))
         } else {
-            crate::resumable::GuestWorkOnce::of(Box::new(move || match chain.advance() {
-                SubmitAdvance::Done(answer) => Ok(answer),
-                _ => Err(crate::agent_ports::guest_failure(OsErrorKind::Invalid, "kernel/submit: a step answered later in a list run in place")),
-            }))
+            crate::resumable::GuestWorkOnce::own(Box::new(move |turn: &crate::kernel::Turn<'_>| chain.next(turn)))
         };
         // Only a commit is deferred to a keyed route; a state write alone answers this call.
         let (key, site) = site.filter(|_| guest_commits).map(|(key, site)| (Some(key.to_string()), Some(site))).unwrap_or_default();
@@ -2788,7 +2754,7 @@ mod tests {
             let write: GuestWrite = Box::new(|_, written| written(Ok(Value::string("written"))));
             let rest = std::collections::VecDeque::from([SubmitItem::State(Ok(GuestCommand::InGuest(guest, None, write)))]);
             let turn = asking.program_turn();
-            let OwnNext::Wait(work, resume) = (SubmitChain { rest, answers: Vec::new(), posted: true }).next(&turn) else {
+            let OwnNext::Wait(work, resume) = (SubmitChain { rest, answers: Vec::new() }).next(&turn) else {
                 panic!("a guest's write is a later ask of the asker's turn");
             };
             work.start(Box::new(move |answer| {
@@ -2816,7 +2782,7 @@ mod tests {
         }));
         let rest = std::collections::VecDeque::from([SubmitItem::State(Ok(GuestCommand::InGuest(Arc::clone(&kernel), None, write))), SubmitItem::State(Ok(own))]);
         let turn = kernel.program_turn();
-        let OwnNext::Wait(work, resume) = (SubmitChain { rest, answers: Vec::new(), posted: true }).next(&turn) else {
+        let OwnNext::Wait(work, resume) = (SubmitChain { rest, answers: Vec::new() }).next(&turn) else {
             panic!("a guest's write is a later ask of the asker's turn");
         };
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2931,6 +2897,111 @@ mod tests {
         assert_eq!(answer.get("delivered").cloned(), Some(Value::Bool(true)), "{answer:?}");
         assert_eq!(answer.get("to").cloned(), Some(Value::string("idle")), "{answer:?}");
         assert_eq!(listed(answer.get("guards").expect("guards")), 1, "{answer:?}");
+    }
+
+    /// A host that answers each posted step with a refusal of its own, so an answer carrying it was handed to the host.
+    struct SteppingHost(Arc<RuntimeKernel>);
+
+    impl crate::kernel::guest_hosting::GuestHost for SteppingHost {
+        fn kernel(&self) -> Arc<RuntimeKernel> {
+            Arc::clone(&self.0)
+        }
+        fn environment_of(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn credential_of(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn deferred_denials(&self) -> Vec<(String, u64)> {
+            Vec::new()
+        }
+        fn register(&self, _: orbital_core_base::schema::types::OrbitalSchema) -> Result<(), String> {
+            Ok(())
+        }
+        fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[crate::effects::response::MountSeed], _: Value, done: crate::kernel::guest_hosting::MountDone) {
+            done(Ok(Default::default()))
+        }
+        fn dispatch_later(&self, ask: crate::kernel::guest_hosting::GuestDispatch<'_>) {
+            (ask.done)(Ok(Default::default()))
+        }
+        fn request_later(&self, _: &Value, _: &ValueMap, done: crate::kernel::guest_hosting::GuestLegDone) {
+            done(Ok(Value::Null))
+        }
+        fn inbound_later(&self, _: &ValueMap, done: crate::kernel::guest_hosting::GuestLegDone) {
+            done(Ok(Value::Null))
+        }
+        fn step_later(&self, ask: crate::kernel::guest_hosting::GuestStepLater<'_>) {
+            (ask.done)(Err("stepped by the host".to_string()))
+        }
+        fn begin_leg_later(&self, _: &Value, _: &ValueMap, done: crate::kernel::guest_hosting::GuestLegDone) {
+            done(Ok(Value::Null))
+        }
+        fn settle_leg_later(&self, _: &str, done: crate::kernel::guest_hosting::SettleDone) {
+            done(Ok(Value::Null))
+        }
+        fn tick_pass(&self) -> Result<crate::resumable::DispatchOutcomes, String> {
+            Ok(Default::default())
+        }
+    }
+
+    fn program(json: serde_json::Value) -> Arc<RuntimeKernel> {
+        let kernel = kernel();
+        kernel.register_schema(orbital_core_base::json_value::from_json_value(&json).expect("a program")).expect("it loads");
+        kernel
+    }
+
+    /// An opener granted `step` with the hosted guest "guest-1".
+    fn opener_of_a_hosted_guest() -> Arc<RuntimeKernel> {
+        let opener = program(serde_json::json!({ "name": "Opener", "typeContractVersion": 1,
+            "osGrants": { "kernel": [{ "target": "guest", "kinds": ["step"] }] },
+            "orbitals": [{ "name": "Main",
+                "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Opener", "linkedEntity": "Run",
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                        { "from": "idle", "to": "idle", "event": "STEP", "effects": [["set", "@entity.got", ["kernel/step", "guest-1", "@payload.request"]]] }] } }] }] }));
+        let guest = program(serde_json::json!({ "name": "Stepped", "typeContractVersion": 1, "orbitals": [{ "name": "Main",
+            "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "T", "linkedEntity": "Cell",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [] }] } }] }] }));
+        let mut session = super::super::guests::GuestSession::fresh(Arc::clone(&guest), Arc::new(InMemoryEntityCache::new()), None);
+        session.host = Some(Arc::new(SteppingHost(guest)));
+        opener.guests.write().insert("guest-1".to_string(), session);
+        opener
+    }
+
+    fn go_request() -> serde_json::Value {
+        serde_json::json!({ "trait": "T", "from": "idle", "event": "GO", "payload": {} })
+    }
+
+    fn bounded<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(work()));
+        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the step answered")
+    }
+
+    #[test]
+    fn a_step_into_a_hosted_guest_with_no_port_to_park_on_is_refused_not_waited() {
+        let answer = bounded(|| {
+            let opener = opener_of_a_hosted_guest();
+            let turn = opener.program_turn();
+            let view = turn.step_kernel();
+            view.note(|position| position.orbital = Some("Main".to_string()));
+            let request = orbital_core_base::json_value::from_json_value::<Value>(&go_request()).expect("a request");
+            view.answer_step(&Value::string("guest-1"), &request, false).expect("answered as data")
+        });
+        let failure = answer.get("failure").and_then(Value::as_str).unwrap_or_default().to_string();
+        assert!(failure.contains("cannot wait for it"), "{answer:?}");
+    }
+
+    #[test]
+    fn control_a_step_into_a_hosted_guest_with_a_port_parks_and_is_answered() {
+        let entity = bounded(|| {
+            let opener = opener_of_a_hosted_guest();
+            let payload = orbital_core_base::json_value::from_json_value::<Value>(&serde_json::json!({ "request": go_request() })).expect("a payload");
+            opener.program_turn().dispatch("Opener", None, "STEP", payload).expect("dispatched");
+            serde_json::to_value(&opener.program_turn().snapshot_trait("Opener", None).entity).expect("a row")
+        });
+        assert!(entity["got"]["failure"].as_str().is_some_and(|failure| failure.contains("stepped by the host")), "{entity}");
     }
 
     #[test]

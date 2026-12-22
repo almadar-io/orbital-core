@@ -46,17 +46,9 @@ use std::sync::Arc;
 /// What a mount batch made later answers.
 pub(crate) type MountWireDone = Box<dyn FnOnce(Result<MountWire, String>) + Send + 'static>;
 
-/// What a mount batch was entered with.
-struct MountEntry<'a> {
-    payload: &'a Value,
-    route: Option<&'a str>,
-    crumb: Option<&'a str>,
-    entity_id: Option<&'a str>,
-}
-
-/// One mount batch run seed by seed on the kernel's mailbox: each posts one dispatch and goes on when it lands.
-struct MountRun {
-    embedded: Arc<EmbeddedKernel>,
+/// A mount batch: what it was entered with and what its seeds have dispatched. Its two drivers differ only in how they
+/// make each ask: here, or as a message of the kernel's mailbox.
+struct MountBatch {
     pending: std::collections::VecDeque<MountSeed>,
     route: Option<String>,
     crumb: Option<String>,
@@ -65,13 +57,95 @@ struct MountRun {
     seed_payload: Value,
     announced: Option<DispatchWire>,
     dispatched: Vec<(MountSeed, DispatchWire)>,
+    failed: Option<MountFailure>,
+}
+
+impl MountBatch {
+    fn open(
+        turn: &crate::kernel::Turn<'_>,
+        route: Option<&str>,
+        crumb: Option<&str>,
+        seeds: &[MountSeed],
+        entity_id: Option<&str>,
+        payload: Value,
+    ) -> Result<Self, String> {
+        if let Some(refusal) = crate::kernel::awaiting_sidecar_refusal(&payload) {
+            return Err(refusal.to_string());
+        }
+        let seed_payload = turn.mount_payload(route, seeds, payload.clone());
+        if let Some(route) = route {
+            turn.record_route_page(route)?;
+        }
+        Ok(Self {
+            pending: seeds.iter().cloned().collect(),
+            route: route.map(str::to_string),
+            crumb: crumb.map(str::to_string),
+            entity_id: entity_id.map(str::to_string),
+            payload,
+            seed_payload,
+            announced: None,
+            dispatched: Vec::new(),
+            failed: None,
+        })
+    }
+
+    fn take(&mut self) -> Option<MountSeed> {
+        self.pending.pop_front()
+    }
+
+    /// What `seed`'s dispatch answered: a failure stops the batch and is named.
+    fn landed(&mut self, seed: MountSeed, wire: Result<DispatchWire, String>) {
+        match wire {
+            Ok(wire) => self.dispatched.push((seed, wire)),
+            Err(message) => {
+                self.failed = Some(MountFailure { trait_name: seed.r#trait, event: seed.event.as_str().to_string(), message });
+                self.pending.clear();
+            }
+        }
+    }
+
+    /// The batch's answer from what its seeds dispatched.
+    fn finish(self, embedded: &EmbeddedKernel) -> Result<MountWire, String> {
+        let Self { route, crumb, entity_id, payload, announced, dispatched, failed, .. } = self;
+        let (ran, wires): (Vec<MountSeed>, Vec<DispatchWire>) = dispatched.into_iter().unzip();
+        let mut dispatched: Vec<(&MountSeed, DispatchWire)> = ran.iter().zip(wires).collect();
+        let MountPlan { legs, stateful_legs, hops } = if failed.is_some() {
+            MountPlan { legs: Vec::new(), stateful_legs: Vec::new(), hops: Vec::new() }
+        } else {
+            embedded.record_mounted(&ran, &payload, route.as_deref(), crumb.as_deref())?;
+            embedded.plan_mount(&dispatched, route.as_deref(), crumb.as_deref(), entity_id.as_deref())?
+        };
+        // A seed in no group posted only hops, which fold as follow-ons: no group answer ends its flight (EXEC-CONC-8).
+        for (_, wire) in &mut dispatched {
+            let grouped = legs.iter().chain(&stateful_legs).any(|g| g.seeds.iter().any(|s| s.trait_name == wire.seed.trait_name && s.event == wire.seed.event));
+            if !grouped {
+                if let Some(flight) = wire.flight.take() {
+                    embedded.fold_order.end(flight);
+                }
+            }
+        }
+        Ok(MountWire {
+            announced,
+            seeds: dispatched.into_iter().map(|(_, wire)| wire).collect(),
+            legs,
+            stateful_legs,
+            hops,
+            failed,
+        })
+    }
+}
+
+/// One mount batch run seed by seed on the kernel's mailbox: each posts one dispatch and goes on when it lands.
+struct MountRun {
+    embedded: Arc<EmbeddedKernel>,
+    batch: MountBatch,
     done: MountWireDone,
 }
 
 impl MountRun {
     fn announce(self, route: &str) {
         let embedded = Arc::clone(&self.embedded);
-        let crumb = self.crumb.clone();
+        let crumb = self.batch.crumb.clone();
         embedded.kernel.announce_with_server_leg_later(
             route,
             crumb.as_deref(),
@@ -88,7 +162,7 @@ impl MountRun {
                 });
                 match wire {
                     Ok(wire) => {
-                        run.announced = wire;
+                        run.batch.announced = wire;
                         run.next();
                     }
                     Err(error) => run.in_turn(move |run| (run.done)(Err(error))),
@@ -98,15 +172,15 @@ impl MountRun {
     }
 
     fn next(mut self) {
-        let Some(seed) = self.pending.pop_front() else {
-            return self.finish(None);
+        let Some(seed) = self.batch.take() else {
+            return self.finish();
         };
         let orbital = match self.embedded.owning_orbital(&seed.r#trait) {
             Ok(orbital) => orbital,
             Err(message) => return self.fail(seed, message),
         };
         let embedded = Arc::clone(&self.embedded);
-        let (entity_id, payload) = (self.entity_id.clone(), self.seed_payload.clone());
+        let (entity_id, payload) = (self.batch.entity_id.clone(), self.batch.seed_payload.clone());
         let (trait_name, event) = (seed.r#trait.clone(), seed.event.as_str().to_string());
         embedded.kernel.dispatch_with_server_leg_later(
             &orbital.clone(),
@@ -120,7 +194,7 @@ impl MountRun {
                 let wire = dispatch.map_err(|e| e.to_string()).and_then(|dispatch| run.embedded.dispatch_wire(&orbital, dispatch));
                 match wire {
                     Ok(wire) => {
-                        run.dispatched.push((seed, wire));
+                        run.batch.landed(seed, Ok(wire));
                         run.next();
                     }
                     Err(message) => run.fail(seed, message),
@@ -129,9 +203,9 @@ impl MountRun {
         );
     }
 
-    fn fail(self, seed: MountSeed, message: String) {
-        let failed = MountFailure { trait_name: seed.r#trait, event: seed.event.as_str().to_string(), message };
-        self.in_turn(move |run| run.finish(Some(failed)));
+    fn fail(mut self, seed: MountSeed, message: String) {
+        self.batch.landed(seed, Err(message));
+        self.in_turn(Self::finish);
     }
 
     /// A failure is heard where the reply landed, off any turn: what ends the batch runs as a message, as success does.
@@ -140,19 +214,8 @@ impl MountRun {
         kernel.post_host_run(None, false, Box::new(move |_| end(self)));
     }
 
-    fn finish(self, failed: Option<MountFailure>) {
-        let dispatched = self.dispatched.iter().map(|(seed, wire)| (seed, wire.clone())).collect();
-        (self.done)(self.embedded.finish_mount(
-            self.announced,
-            dispatched,
-            failed,
-            MountEntry {
-                payload: &self.payload,
-                route: self.route.as_deref(),
-                crumb: self.crumb.as_deref(),
-                entity_id: self.entity_id.as_deref(),
-            },
-        ))
+    fn finish(self) {
+        (self.done)(self.batch.finish(&self.embedded))
     }
 }
 
@@ -669,74 +732,15 @@ impl EmbeddedKernel {
         entity_id: Option<&str>,
         payload: Value,
     ) -> Result<MountWire, String> {
-        if let Some(refusal) = crate::kernel::awaiting_sidecar_refusal(&payload) {
-            return Err(refusal.to_string());
+        let mut batch = MountBatch::open(&self.kernel.program_turn(), route, crumb, seeds, entity_id, payload)?;
+        if let Some(route) = route {
+            batch.announced = self.announce(route, crumb)?;
         }
-        let turn = self.kernel.program_turn();
-        let seed_payload = turn.mount_payload(route, seeds, payload.clone());
-        let announced = match route {
-            Some(route) => {
-                turn.record_route_page(route)?;
-                self.announce(route, crumb)?
-            }
-            None => None,
-        };
-        let mut dispatched: Vec<(&MountSeed, DispatchWire)> = Vec::new();
-        let mut failed = None;
-        for seed in seeds {
-            match self.dispatch(
-                &seed.r#trait,
-                entity_id,
-                seed.event.as_str(),
-                seed_payload.clone(),
-            ) {
-                Ok(wire) => dispatched.push((seed, wire)),
-                Err(message) => {
-                    failed = Some(MountFailure {
-                        trait_name: seed.r#trait.clone(),
-                        event: seed.event.as_str().to_string(),
-                        message,
-                    });
-                    break;
-                }
-            }
+        while let Some(seed) = batch.take() {
+            let wire = self.dispatch(&seed.r#trait, entity_id, seed.event.as_str(), batch.seed_payload.clone());
+            batch.landed(seed, wire);
         }
-        self.finish_mount(announced, dispatched, failed, MountEntry { payload: &payload, route, crumb, entity_id })
-    }
-
-    /// A mount batch's answer from what its seeds dispatched.
-    fn finish_mount(
-        &self,
-        announced: Option<DispatchWire>,
-        mut dispatched: Vec<(&MountSeed, DispatchWire)>,
-        failed: Option<MountFailure>,
-        entry: MountEntry<'_>,
-    ) -> Result<MountWire, String> {
-        let MountEntry { payload, route, crumb, entity_id } = entry;
-        let MountPlan { legs, stateful_legs, hops } = if failed.is_some() {
-            MountPlan { legs: Vec::new(), stateful_legs: Vec::new(), hops: Vec::new() }
-        } else {
-            let ran: Vec<MountSeed> = dispatched.iter().map(|(seed, _)| (*seed).clone()).collect();
-            self.record_mounted(&ran, payload, route, crumb)?;
-            self.plan_mount(&dispatched, route, crumb, entity_id)?
-        };
-        // A seed in no group posted only hops, which fold as follow-ons: no group answer ends its flight (EXEC-CONC-8).
-        for (_, wire) in &mut dispatched {
-            let grouped = legs.iter().chain(&stateful_legs).any(|g| g.seeds.iter().any(|s| s.trait_name == wire.seed.trait_name && s.event == wire.seed.event));
-            if !grouped {
-                if let Some(flight) = wire.flight.take() {
-                    self.fold_order.end(flight);
-                }
-            }
-        }
-        Ok(MountWire {
-            announced,
-            seeds: dispatched.into_iter().map(|(_, wire)| wire).collect(),
-            legs,
-            stateful_legs,
-            hops,
-            failed,
-        })
+        batch.finish(self)
     }
 
     /// [`Self::dispatch_route_mount_crumbed`] as messages of the kernel's mailbox, answered through `done`: for a poster
@@ -759,28 +763,12 @@ impl EmbeddedKernel {
             None,
             false,
             Box::new(move |turn| {
-                if let Some(refusal) = crate::kernel::awaiting_sidecar_refusal(&payload) {
-                    return done(Err(refusal.to_string()));
-                }
-                let seed_payload = turn.mount_payload(route.as_deref(), &seeds, payload.clone());
-                if let Some(route) = route.as_deref() {
-                    if let Err(error) = turn.record_route_page(route) {
-                        return done(Err(error));
-                    }
-                }
-                let run = MountRun {
-                    embedded,
-                    pending: seeds.into_iter().collect(),
-                    route,
-                    crumb,
-                    entity_id,
-                    payload,
-                    seed_payload,
-                    announced: None,
-                    dispatched: Vec::new(),
-                    done,
+                let opened = MountBatch::open(turn, route.as_deref(), crumb.as_deref(), &seeds, entity_id.as_deref(), payload);
+                let run = match opened {
+                    Ok(batch) => MountRun { embedded, batch, done },
+                    Err(error) => return done(Err(error)),
                 };
-                match run.route.clone() {
+                match run.batch.route.clone() {
                     Some(route) => run.announce(&route),
                     None => run.next(),
                 }
@@ -1874,14 +1862,7 @@ mod tests {
         let (heard, hearing) = std::sync::mpsc::channel();
         let run = MountRun {
             embedded: Arc::clone(&embedded),
-            pending: Default::default(),
-            route: None,
-            crumb: None,
-            entity_id: None,
-            payload: Value::Null,
-            seed_payload: Value::Null,
-            announced: None,
-            dispatched: Vec::new(),
+            batch: MountBatch::open(&embedded.kernel.program_turn(), None, None, &[], None, Value::Null).unwrap(),
             done: Box::new(move |wire| {
                 let _ = heard.send(wire.map(|wire| wire.failed.map(|failed| failed.message)));
             }),
@@ -1890,5 +1871,46 @@ mod tests {
         assert!(hearing.try_recv().is_err(), "the failure finished on the thread that heard it");
         embedded.kernel.settle_host_work();
         assert_eq!(hearing.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), Ok(Some("boom".to_string())));
+    }
+
+    fn listing() -> EmbeddedKernel {
+        let lister = |name: &str| serde_json::json!({
+            "name": name, "linkedEntity": "Item",
+            "stateMachine": {
+                "states": [{ "name": "on", "isInitial": true }],
+                "events": [{ "key": "INIT", "name": "INIT" }],
+                "transitions": [{ "from": "on", "to": "on", "event": "INIT", "effects": [["fetch", "Item"]] }]
+            }
+        });
+        let schema: OrbitalSchema = from_json_value(&serde_json::json!({
+            "name": "App",
+            "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Item", "persistence": "persistent", "collection": "items", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [lister("A"), lister("B")]
+            }]
+        }))
+        .unwrap();
+        EmbeddedKernel::new(schema, "c1").unwrap()
+    }
+
+    #[test]
+    fn both_mount_entries_give_the_same_legs_for_the_same_batch() {
+        let seeds: Vec<MountSeed> = ["A", "B"]
+            .into_iter()
+            .map(|name| MountSeed { r#trait: name.to_string(), event: crate::effects::response::LifecycleEvent::Init })
+            .collect();
+        let legs = |wire: &MountWire| serde_json::to_value((&wire.legs, &wire.stateful_legs, &wire.hops)).unwrap();
+        let here = listing().dispatch_mount(&seeds, None, Value::Null).unwrap();
+        assert!(!here.legs.is_empty(), "the batch posts nothing to compare");
+        let embedded = Arc::new(listing());
+        let (heard, hearing) = std::sync::mpsc::channel();
+        embedded.dispatch_route_mount_later(None, None, &seeds, None, Value::Null, Box::new(move |wire| {
+            let _ = heard.send(wire);
+        }));
+        embedded.kernel.settle_host_work();
+        let later = hearing.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(legs(&later), legs(&here));
     }
 }

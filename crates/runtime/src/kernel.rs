@@ -375,34 +375,39 @@ impl SessionMount {
     }
 }
 
-/// Split a leg payload's `_awaitingInit` sidecar (the client's mount) from the payload proper.
-pub(crate) fn take_awaiting_sidecar(payload: Value) -> (Value, Option<HashSet<String>>) {
+/// Split a leg payload's `_awaitingInit` sidecar off the payload proper, unread.
+pub(crate) fn split_awaiting_sidecar(payload: Value) -> (Value, Option<Value>) {
     let Value::Object(mut map) = payload else {
         return (payload, None);
     };
-    let awaiting = map.shift_remove("_awaitingInit").map(|v| {
-        v.as_list()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|t| t.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default()
-    });
-    let payload = if map.is_empty() && awaiting.is_some() {
+    let sidecar = map.shift_remove("_awaitingInit");
+    let payload = if map.is_empty() && sidecar.is_some() {
         Value::Null
     } else {
         Value::Object(map)
     };
-    (payload, awaiting)
+    (payload, sidecar)
 }
 
-/// Why a payload's `_awaitingInit` is not a client's mount; [`take_awaiting_sidecar`] is only given one that is.
+/// The client's mount a leg payload carries, split from it; a sidecar that is not a list of trait names is refused.
+pub(crate) fn take_awaiting_sidecar(payload: Value) -> Result<(Value, Option<HashSet<String>>), KernelError> {
+    let (payload, sidecar) = split_awaiting_sidecar(payload);
+    let awaiting = sidecar
+        .map(|sidecar| awaiting_names(&sidecar).ok_or_else(|| KernelError::PayloadInvalid(AWAITING_NOT_NAMES.to_string())))
+        .transpose()?;
+    Ok((payload, awaiting))
+}
+
+const AWAITING_NOT_NAMES: &str = "`_awaitingInit` is a list of trait names";
+
+fn awaiting_names(sidecar: &Value) -> Option<HashSet<String>> {
+    sidecar.as_list()?.iter().map(|name| name.as_str().map(str::to_string)).collect()
+}
+
+/// Why a payload's `_awaitingInit` is not a client's mount, for an entry that refuses before it does anything.
 pub(crate) fn awaiting_sidecar_refusal(payload: &Value) -> Option<&'static str> {
     let Value::Object(map) = payload else { return None };
-    let sidecar = map.get("_awaitingInit")?;
-    let names = sidecar.as_list().is_some_and(|list| list.iter().all(|name| name.as_str().is_some()));
-    (!names).then_some("`_awaitingInit` is a list of trait names")
+    awaiting_names(map.get("_awaitingInit")?).is_none().then_some(AWAITING_NOT_NAMES)
 }
 
 /// Put a client's mount back on a payload (the inverse of [`take_awaiting_sidecar`]).
@@ -1744,6 +1749,8 @@ mod endpoint_mount_tests;
 #[cfg(test)]
 mod failure_names_tests {
     use super::page_circuit::HostCredential;
+    use super::take_awaiting_sidecar;
+    use orbital_core_base::json_value::from_json_value;
     use super::{KernelConfig, KernelError, RuntimeKernel};
     use crate::entity_source::{EntitySource, InMemoryEntityCache};
     use orbital_core_base::effect_types::RuntimeEnvironment;
@@ -1764,6 +1771,22 @@ mod failure_names_tests {
     #[test]
     fn control_no_credential_reads_none() {
         assert_eq!(client().host_credential(), None);
+    }
+
+    #[test]
+    fn the_awaiting_sidecar_read_refuses_a_non_list() {
+        for sidecar in [serde_json::json!("A"), serde_json::json!(["A", 1])] {
+            let payload = from_json_value(&serde_json::json!({ "_awaitingInit": sidecar })).unwrap();
+            assert!(matches!(take_awaiting_sidecar(payload), Err(KernelError::PayloadInvalid(_))));
+        }
+    }
+
+    #[test]
+    fn control_the_awaiting_sidecar_read_takes_a_list_of_names() {
+        let payload = from_json_value(&serde_json::json!({ "_awaitingInit": ["A"] })).unwrap();
+        let (rest, awaiting) = take_awaiting_sidecar(payload).unwrap();
+        assert!(rest.is_null());
+        assert_eq!(awaiting, Some(std::collections::HashSet::from(["A".to_string()])));
     }
 
     #[test]

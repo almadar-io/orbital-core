@@ -405,7 +405,7 @@ pub struct DeliveryRecord {
 fn request_payload_dispatched(payload: &Value) -> std::borrow::Cow<'_, Value> {
     match payload {
         Value::Object(fields) if fields.contains_key("_awaitingInit") => {
-            std::borrow::Cow::Owned(crate::kernel::take_awaiting_sidecar(payload.clone()).0)
+            std::borrow::Cow::Owned(crate::kernel::split_awaiting_sidecar(payload.clone()).0)
         }
         other => std::borrow::Cow::Borrowed(other),
     }

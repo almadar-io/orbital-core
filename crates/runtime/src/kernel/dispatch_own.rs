@@ -68,8 +68,7 @@ fn own_answer(kernel: &Arc<RuntimeKernel>, asker: &Asker, own: OwnDispatch, row:
     let mut items = kernel.live_items_of(&response, session.as_deref());
     let mut pushed = response.clone();
     kernel.stamp_emitted_sources(&mut pushed);
-    turn.seal_outcomes(&mut pushed, &outcomes, None, false);
-    kernel.stamp_hops(&mut pushed, &outcomes);
+    turn.seal_pushed(&own.trait_name, &mut pushed, &outcomes, session.as_deref());
     let ran = HostRan { orbital: None, trait_name: &own.trait_name, event: &own.event, payload: &own.payload, entity_id: Some(row) };
     items.extend(kernel.host_dispatch_item(&ran, pushed, session.as_deref()));
     drop(turn);

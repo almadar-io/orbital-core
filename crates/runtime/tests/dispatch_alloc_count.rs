@@ -291,7 +291,8 @@ const STRAIGHT_THROUGH_FETCH_ALLOCATIONS: usize = 214;
 // 12238 -> 23808 bytes (2026-12-10 main merge on erlang, G-ORBITAL-CORE-225); 23808 -> 23872: the list ask carries an optional
 // row limit (G-CROSS-850), 2026-12-11.
 // 23872 -> 24273: the viewer's run's own scratch (core 2e594916, EXEC-CONC-11).
-const STRAIGHT_THROUGH_FETCH_BYTES: usize = 24_273;
+// 24273 -> 24913: owner 2026-12-22, P-097: the last thread-bound kernel state moved onto the turn (one process), so per-run structs are larger.
+const STRAIGHT_THROUGH_FETCH_BYTES: usize = 24_913;
 
 /// What the straight-through engine cost on the fetch workload when it was measured: `dispatch` runs the one engine,
 /// the kernel answering its asks at the ask point, and must cost no more.
@@ -484,9 +485,10 @@ fn resumable_replay_of_a_list_answer_allocation_count_is_pinned() {
 // 7577: 2026-12-18, the count follows an uncounted warm-up replay, so a filtered run (7627 before) and the whole binary (7595) agree.
 // 7578: 2026-12-19, a build-layout count, not a dispatch allocation: one source (core 3780b62f) counts 7577 and 7578 by
 // build, and the allocation sequences recorded at 3780b62f, 833b8b91 and E3 are the same length (P-086 E3 bisect).
-// 2026-12-22, public door (owner ruling): the same code measures 7962 by the removed side door and 8208 by this one, so the
-// limit moves by the door's own 246 and the 384 it was already over stay red.
-const PINNED_REPLAY: usize = 7824;
+// 7578 -> 7584: owner 2026-12-22, P-097: two step meters on a fresh kernel, as the thread-bound state moved onto the turn.
+// 7584 -> 7830: public door (owner ruling 2026-12-22): one code measured 7962 by the removed side door and 8208 by this one,
+// so the limit moves by the door's own 246.
+const PINNED_REPLAY: usize = 7830;
 
 fn rows_answer(n: usize) -> orbital_core_runtime::resumable::IoAnswer {
     let rows: Vec<Arc<Value>> = (0..n)

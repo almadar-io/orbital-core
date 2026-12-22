@@ -28,6 +28,10 @@ const NO_ROW_KEY: &str = "persist update/delete resolved no row key — the id w
 
 /// Handler for persist operations
 pub trait PersistenceHandler: Send + Sync {
+    /// `data` in the form this store writes it.
+    fn as_written<'d>(&self, _entity_type: &str, data: &'d Value) -> std::borrow::Cow<'d, Value> {
+        std::borrow::Cow::Borrowed(data)
+    }
     fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String>;
     fn read(&self, entity_type: &str, id: &str) -> Result<Value, String>;
     /// The row, or `None` when no such row exists; an `Err` is a failure, not a miss. The default
@@ -76,10 +80,11 @@ pub trait PersistenceHandler: Send + Sync {
 }
 
 /// Why a fetch did not answer. `Denied` is a read the declared access refuses (EXEC-FETCH-3: the failure completion
-/// carries `code`); `Failed` is any other failure and carries no code.
+/// carries `code`); `Unevaluated` is a filter that did not evaluate; `Failed` is any other failure and carries no code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FetchError {
     Denied(String),
+    Unevaluated(String),
     Failed(String),
 }
 
@@ -92,7 +97,30 @@ impl From<String> for FetchError {
 impl std::fmt::Display for FetchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Denied(message) | Self::Failed(message) => f.write_str(message),
+            Self::Denied(message) | Self::Unevaluated(message) | Self::Failed(message) => f.write_str(message),
+        }
+    }
+}
+
+/// Why an effect's argument gave nothing to use: it did not evaluate, or the effect refuses the value it evaluated to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ArgError {
+    Unevaluated(String),
+    Refused(String),
+}
+
+impl ArgError {
+    pub(crate) fn into_result(self, effect: Effect) -> EffectResult {
+        match self {
+            Self::Unevaluated(m) | Self::Refused(m) => EffectResult::unevaluated(effect, &m),
+        }
+    }
+}
+
+impl std::fmt::Display for ArgError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unevaluated(message) | Self::Refused(message) => f.write_str(message),
         }
     }
 }
@@ -398,6 +426,7 @@ mod persist_types;
 use in_memory::*;
 use persist_types::*;
 pub use in_memory::InMemoryPersistence;
+pub(crate) use in_memory::filter_fault;
 pub(crate) use persist_types::page_ordered_rows;
 
 #[cfg(test)]

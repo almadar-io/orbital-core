@@ -12,10 +12,10 @@ impl EffectExecutor {
     fn fetch_refused(&self, effect: Effect, entity_type: &str, error: &FetchError) -> EffectResult {
         let message = error.to_string();
         self.log_store_failure("Fetch", entity_type, &message);
-        let failed = Self::fetch_failed(effect, &message);
         match error {
-            FetchError::Denied(_) => failed.with_code(ServerEffectCode::Denied),
-            FetchError::Failed(_) => failed,
+            FetchError::Unevaluated(m) => ArgError::Unevaluated(m.clone()).into_result(effect),
+            FetchError::Denied(_) => Self::fetch_failed(effect, &message).with_code(ServerEffectCode::Denied),
+            FetchError::Failed(_) => Self::fetch_failed(effect, &message),
         }
     }
 
@@ -61,7 +61,7 @@ impl EffectExecutor {
                 Ok(nearest) => nearest,
                 Err(e) => {
                     error!(entity_type = entity_type, error = %e, "Fetch effect failed");
-                    return Self::fetch_failed(effect, &e);
+                    return e.into_result(effect);
                 }
             };
             let resolved = self.resolve_fetch_id(id, ctx).and_then(|id| {
@@ -75,14 +75,14 @@ impl EffectExecutor {
                 Ok(order) => order,
                 Err(e) => {
                     error!(entity_type = entity_type, error = %e, "Fetch effect failed");
-                    return Self::fetch_failed(effect, &e);
+                    return e.into_result(effect);
                 }
             };
             let (resolved_id, limit, offset) = match resolved {
                 Ok(v) => v,
                 Err(e) => {
                     error!(entity_type = entity_type, error = %e, "Fetch effect failed");
-                    return Self::fetch_failed(effect, &e);
+                    return e.into_result(effect);
                 }
             };
             let interpolated_filter = filter.map(|f| interpolate_filter_trait_refs(lower_object_filter(f).as_ref(), ctx));
@@ -92,7 +92,7 @@ impl EffectExecutor {
                         "{entity_type}: `deliver: ids` applies to a collection fetch with no `id` or `include`"
                     );
                     error!(entity_type = entity_type, error = %e, "Fetch effect failed");
-                    return Self::fetch_failed(effect, &e);
+                    return ArgError::Refused(e).into_result(effect);
                 }
                 let query = RowSetQuery {
                     filter: interpolated_filter.as_ref(),

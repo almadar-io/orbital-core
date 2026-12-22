@@ -543,7 +543,7 @@ impl crate::kernel::Turn<'_> {
         self.admit_entry()?;
         require_awaiting_sidecar(&payload)?;
         self.kernel().require_payload(traits.iter().map(|t| (t.as_str(), event_name)), &mut payload)?;
-        let run = self.run_of_each(traits, entity_id, event_name, payload, delivery, log);
+        let run = self.run_of_each(traits, entity_id, event_name, payload, delivery, log)?;
         self.drive_entry(RuntimeKernel::continuation_of(run))
     }
 
@@ -617,7 +617,7 @@ impl crate::kernel::Turn<'_> {
         let (seeds, row) = (seeds.to_vec(), entity_id.map(str::to_string));
         outcomes.extend(self.run_here(move |kernel| {
             kernel.admit_entry()?;
-            kernel.drive_entry(RuntimeKernel::continuation_of(kernel.run_of_mount(&seeds, &HashSet::new(), row.as_deref(), payload)))
+            kernel.drive_entry(RuntimeKernel::continuation_of(kernel.run_of_mount(&seeds, &HashSet::new(), row.as_deref(), payload)?))
         })?);
         Ok(outcomes)
     }
@@ -738,7 +738,6 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         let mut payload = self.mount_payload(route, seeds, payload);
         self.admit_entry()?;
-        require_awaiting_sidecar(&payload)?;
         self.kernel().require_payload(
             seeds.iter().map(|s| (s.r#trait.as_str(), s.event.as_str())),
             &mut payload,
@@ -757,9 +756,8 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         let mut payload = self.mount_payload(None, seeds, payload);
         self.admit_entry()?;
-        require_awaiting_sidecar(&payload)?;
         self.kernel().require_payload(seeds.iter().map(|s| (s.r#trait.as_str(), s.event.as_str())), &mut payload)?;
-        let run = self.run_of_mount(seeds, &HashSet::new(), entity_id, payload);
+        let run = self.run_of_mount(seeds, &HashSet::new(), entity_id, payload)?;
         self.drive_entry(RuntimeKernel::continuation_of(run))
     }
 
@@ -769,7 +767,7 @@ impl crate::kernel::Turn<'_> {
         entity_id: Option<&str>,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         self.admit_entry()?;
-        let mut run = self.run_of_mount(&[], &HashSet::new(), entity_id, Value::Null);
+        let mut run = self.run_of_mount(&[], &HashSet::new(), entity_id, Value::Null)?;
         run.preamble = Some(Box::new(Preamble {
             row: entity_id.map(str::to_string),
             deliveries,
@@ -787,7 +785,7 @@ impl crate::kernel::Turn<'_> {
         payload: Value,
     ) -> Result<DispatchRun, KernelError> {
         self.declare_boot_mount(route, seeds, &payload);
-        let mut run = self.run_of_mount(seeds, owed, entity_id, payload);
+        let mut run = self.run_of_mount(seeds, owed, entity_id, payload)?;
         if let Some(route) = route {
             let deliveries = self.route_mount_deliveries(route, crumb)?;
             if !deliveries.is_empty() {
@@ -1314,7 +1312,7 @@ impl crate::kernel::Turn<'_> {
                 log: None,
                 lifecycle_targets: Vec::new(),
                 tick: None,
-                program: false,
+                program: self.program_step(),
             },
         };
         let mut run = self.run_of(vec![plan]);
@@ -1334,14 +1332,14 @@ impl crate::kernel::Turn<'_> {
         payload: Value,
         delivery: Option<&DeliveryRecord>,
         log: Option<&DispatchLog>,
-    ) -> DispatchRun {
+    ) -> Result<DispatchRun, KernelError> {
         tracing::debug!(target: "almadar:runtime:request-row", traits = ?traits, event = %event_name, entity_id = ?entity_id, delivered = delivery.is_some(), "request:dispatch-each");
         let unnamed = entity_id.is_none_or(|row| row == crate::process_result::RUNTIME_SINGLETON);
         if let ([trait_name], true, None) = (traits, unnamed, delivery) {
             if let Some(item) = self.program_request_delivery(trait_name, event_name, &payload) {
                 let mut run = self.run_of(Vec::new());
                 run.program_deliveries = VecDeque::from([item]);
-                return run;
+                return Ok(run);
             }
         }
         let lifecycle_targets: Vec<String> =
@@ -1350,7 +1348,7 @@ impl crate::kernel::Turn<'_> {
             } else {
                 Vec::new()
             };
-        let (payload, awaiting) = take_awaiting_sidecar(payload);
+        let (payload, awaiting) = take_awaiting_sidecar(payload)?;
         let plans = traits
             .iter()
             .enumerate()
@@ -1369,7 +1367,7 @@ impl crate::kernel::Turn<'_> {
                 program: false,
             })
             .collect();
-        self.run_of(plans)
+        Ok(self.run_of(plans))
     }
 
     /// A host's boot mount (a server or process kernel, no route, no client mount riding the payload) declares its own seeds, so an earlier seed's
@@ -1390,12 +1388,12 @@ impl crate::kernel::Turn<'_> {
         owed: &HashSet<String>,
         entity_id: Option<&str>,
         payload: Value,
-    ) -> DispatchRun {
+    ) -> Result<DispatchRun, KernelError> {
         let targets: Vec<String> = seeds.iter().map(|s| s.r#trait.clone()).collect();
-        let (payload, awaiting) = take_awaiting_sidecar(payload);
+        let (payload, awaiting) = take_awaiting_sidecar(payload)?;
         // EXEC-ENDPOINT-3a: a host leaves a browser-run trait's mount to the browser, as it leaves its deliveries, except a
         // seed the browser posted because its step owes this host (EXEC-DIST-2).
-        let browser_run = if self.kernel().effect_executor.environment().is_client() { HashSet::new() } else { self.kernel().browser_run_traits() };
+        let left = self.kernel().mount_seeds_left_to_browser(owed);
         let mut first = true;
         let mut plans = Vec::new();
         for seed in seeds {
@@ -1403,7 +1401,7 @@ impl crate::kernel::Turn<'_> {
                 .program()
                 .trait_definitions
                 .contains_key(&seed.r#trait)
-                || (browser_run.contains(&seed.r#trait) && !owed.contains(&seed.r#trait))
+                || left.contains(&seed.r#trait)
             {
                 continue;
             }
@@ -1426,7 +1424,7 @@ impl crate::kernel::Turn<'_> {
                 program: self.program_session_step(&seed.r#trait).0,
             });
         }
-        self.run_of(plans)
+        Ok(self.run_of(plans))
     }
 
     pub(super) fn run_of(&self, plans: Vec<SeedPlan>) -> DispatchRun {

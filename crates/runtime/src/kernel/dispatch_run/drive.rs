@@ -264,7 +264,8 @@ impl crate::kernel::Turn<'_> {
         self.post_entry_to(None, None, start)
     }
 
-    /// Post asker-turn work as a new entry of this kernel, answering `done` when it ends.
+    /// Post asker-turn work as a new entry of this kernel, a message of `session`'s process when one is named
+    /// (EXEC-DIST-9), answering `done` when it ends.
     pub(in crate::kernel) fn post_own(&self, session: Option<String>, start: OwnStart, done: crate::kernel::guest_hosting::GuestLegDone) {
         let done = crate::kernel::guests::owed(done);
         let entry = move |turn: &crate::kernel::Turn<'_>| -> Result<Progress<DispatchOutcomes>, DispatchError> {
@@ -273,6 +274,8 @@ impl crate::kernel::Turn<'_> {
             continuation.own = Some(Box::new(OwnLeg { answer_to: OwnAnswer::Posted(done), at: OwnAt::Start(start) }));
             turn.drive_entry(continuation)
         };
+        // The send reads its mailbox from the posting turn's session, not from the dispatch.
+        let _session = session.as_deref().map(|name| self.enter_session(name));
         // A refused entry drops `done`, which answers.
         if let Entry::Sent { reply, .. } = self.post_entry_to(session, None, entry) {
             reply.when_ready(|_| ());
@@ -311,7 +314,7 @@ impl crate::kernel::Turn<'_> {
                         Ok(Progress::Await { mut continuation, requests }) => {
                             // A guest with no host starts nothing: every ask it cannot answer is unprovided.
                             let hostless = continuation.run.contained.is_some();
-                            let later = !hostless && requests.iter().any(|p| p.request.is_started_as_later(crate::kernel::process_drive::OsReads::AnswererReads));
+                            let later = !hostless && requests.iter().any(|p| p.request.is_later_work());
                             if !requests.is_empty() && !later {
                                 let answer = |request: &IoRequest| if hostless { self.kernel().answer_hostless(request) } else { self.kernel().io.answer_here(request) };
                                 let replies = requests.iter().map(|p| IoReply { id: p.id, answer: answer(&p.request) }).collect();
@@ -658,8 +661,7 @@ impl crate::kernel::Turn<'_> {
                 Ok(Flow::More) => {}
                 // The unit sent its delivery to another owner and parks until the reply, which its next unit applies (P5-4).
                 Err(Fault::Suspended) if c.run.parked_owner_call().is_some() => {
-                    let requests = if parks { Vec::new() } else { c.run.parked_owner_call().map(|slot| self.kernel().callee_requests(slot)).unwrap_or_default() };
-                    return Ok(Progress::Await { continuation: c, requests });
+                    return Ok(Progress::Await { continuation: c, requests: Vec::new() });
                 }
                 Ok(Flow::Done) => {
                     self.observe_dispatch(&c.run, None);

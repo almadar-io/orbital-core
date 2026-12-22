@@ -1140,6 +1140,7 @@ mod run_identity_tests {
                 });
                 if let Some(key) = key {
                     kernel.drop_posted(parked.asked);
+                    kernel.settle_host_work();
                     return key;
                 }
                 let replies = parked

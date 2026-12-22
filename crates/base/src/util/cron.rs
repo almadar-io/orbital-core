@@ -27,46 +27,36 @@ pub struct CronFields {
     pub weekday: HashSet<u32>,
 }
 
-/// Parse one cron field (`*`, `N`, `N-M`, `N,M,...`, or `*/N` / `N-M/N`) into
-/// the set of values it matches within `[min, max]`. Mirrors
-/// `createOsHandlers.ts`'s `parseCronField` exactly.
+/// Parse one cron field (`*`, `N`, `N-M`, `N,M,...`, `*/N` or `N/N`) into
+/// the set of values it matches; a value outside `[min, max]` could never match and is refused.
 fn parse_cron_field(field: &str, min: u32, max: u32) -> Result<HashSet<u32>, String> {
+    let bounded = |text: &str, part: &str, what: &str| {
+        text.parse::<u32>()
+            .ok()
+            .filter(|value| (min..=max).contains(value))
+            .ok_or_else(|| format!("invalid cron {what} '{part}': expected {min} to {max}"))
+    };
     let mut values = HashSet::new();
     for part in field.split(',') {
         if part == "*" {
             values.extend(min..=max);
-        } else if let Some((range, step_str)) = part.split_once('/') {
-            let step: u32 = step_str
+        } else if let Some((range, step)) = part.split_once('/') {
+            let step: usize = step
                 .parse()
                 .map_err(|_| format!("invalid cron step '{part}'"))?;
             if step == 0 {
                 return Err(format!("invalid cron step '{part}': step cannot be 0"));
             }
-            let start: u32 = if range == "*" {
-                min
-            } else {
-                range
-                    .parse()
-                    .map_err(|_| format!("invalid cron range start '{part}'"))?
-            };
-            let mut i = start;
-            while i <= max {
-                values.insert(i);
-                i += step;
-            }
+            let start = if range == "*" { min } else { bounded(range, part, "range start")? };
+            values.extend((start..=max).step_by(step));
         } else if let Some((lo, hi)) = part.split_once('-') {
-            let lo: u32 = lo
-                .parse()
-                .map_err(|_| format!("invalid cron range '{part}'"))?;
-            let hi: u32 = hi
-                .parse()
-                .map_err(|_| format!("invalid cron range '{part}'"))?;
+            let (lo, hi) = (bounded(lo, part, "range")?, bounded(hi, part, "range")?);
+            if lo > hi {
+                return Err(format!("invalid cron range '{part}': it ends before it starts"));
+            }
             values.extend(lo..=hi);
         } else {
-            let value: u32 = part
-                .parse()
-                .map_err(|_| format!("invalid cron field value '{part}'"))?;
-            values.insert(value);
+            values.insert(bounded(part, part, "field value")?);
         }
     }
     Ok(values)
@@ -153,6 +143,16 @@ mod tests {
         assert!(f.hour.contains(&17));
         assert!(!f.hour.contains(&8));
         assert_eq!(f.weekday, HashSet::from([1, 3, 5]));
+    }
+
+    #[test]
+    fn a_value_no_clock_reaches_is_refused_and_control_the_bounds_are_accepted() {
+        for never in ["60 * * * *", "* 24 * * *", "* * 0 * *", "* * 32 * *", "* * * 13 *", "* * * * 7", "50-61 * * * *", "61/5 * * * *", "* 17-9 * * *"] {
+            assert!(parse_cron(never).is_err(), "{never}");
+        }
+        for bound in ["0 0 1 1 0", "59 23 31 12 6", "0-59 * * * 0-6", "59/4294967295 * * * *"] {
+            assert!(parse_cron(bound).is_ok(), "{bound}");
+        }
     }
 
     #[test]

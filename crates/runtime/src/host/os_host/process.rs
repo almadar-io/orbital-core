@@ -827,10 +827,6 @@ fn stdin_read(args: &[Value], host: &OsHost<'_>) -> Result<Value, OsError> {
     read_kept_or(&host.handles.process.stdin_kept, count, &mut std::io::stdin().lock()).0
 }
 
-fn read_once(reader: &mut impl Read, count: usize) -> Result<Value, OsError> {
-    read_bytes_once(reader, count).map(|buf| stdin_reply(&buf))
-}
-
 fn stdin_reply(buf: &[u8]) -> Value {
     object(vec![("data", bytes_value(buf)), ("eof", Value::Bool(buf.is_empty()))])
 }

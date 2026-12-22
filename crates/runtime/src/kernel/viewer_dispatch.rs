@@ -357,18 +357,6 @@ pub enum Notice {
     Asking(u64),
 }
 
-/// Where a dispatch posted for a host-answered kernel stands after its poster drained the calling-thread queue.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HostWait {
-    /// Its reply landed.
-    Replied,
-    /// A turn it reached parked on host asks under the token named: its own, or a called unit's (the callee is its own
-    /// process and its asks are its own flight, P-058 W19b A4).
-    Asking(u64),
-    /// Nothing runnable is left and it did neither: its process holds other work, which runs it once it ends.
-    Idle,
-}
-
 /// A viewer's dispatch sent and not yet answered.
 struct OpenDispatch(Arc<std::sync::atomic::AtomicUsize>);
 

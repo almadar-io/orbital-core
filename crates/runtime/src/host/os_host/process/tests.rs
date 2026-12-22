@@ -993,18 +993,18 @@ fn stdin_second_stream_on_an_open_key_is_refused() {
 #[test]
 fn stdin_unkeyed_read_returns_at_most_count_bytes() {
     let mut long = std::io::Cursor::new(b"abcdefgh".to_vec());
-    let r = read_once(&mut long, 4).expect("read");
+    let r = read_kept_or(&KeptBytes::default(), 4, &mut long).0.expect("read");
     assert_eq!(r, object(vec![("data", bytes_value(b"abcd")), ("eof", Value::Bool(false))]));
-    let rest = read_once(&mut long, 4).expect("read");
+    let rest = read_kept_or(&KeptBytes::default(), 4, &mut long).0.expect("read");
     assert_eq!(field(&rest, "data"), bytes_value(b"efgh"), "the next read takes the next chunk");
 }
 
 #[test]
 fn stdin_unkeyed_control_a_short_stdin_returns_everything() {
     let mut short = std::io::Cursor::new(b"hi".to_vec());
-    let r = read_once(&mut short, 64).expect("read");
+    let r = read_kept_or(&KeptBytes::default(), 64, &mut short).0.expect("read");
     assert_eq!(r, object(vec![("data", bytes_value(b"hi")), ("eof", Value::Bool(false))]));
-    let end = read_once(&mut short, 64).expect("read");
+    let end = read_kept_or(&KeptBytes::default(), 64, &mut short).0.expect("read");
     assert_eq!(end, object(vec![("data", bytes_value(b"")), ("eof", Value::Bool(true))]), "edge: an empty read is eof");
 }
 

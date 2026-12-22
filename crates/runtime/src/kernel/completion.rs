@@ -69,11 +69,15 @@ fn reads_root(expr: &SExpression, set: &dyn Fn(&str) -> bool) -> bool {
 
 /// Whether a failed effect is one the JS executor throws, the failure a response reports as `effect-failed`.
 /// A `set` that cannot evaluate, and a `call-service` or substrate operator with no declared `emit.failure`
-/// route, are; a `persist` refusal (policy, required column) and a `fetch` miss are handled outcomes. A thrown
-/// failure stops its transition: no later effect runs and the step reports no client effect or emit.
+/// route, are; a `persist` refusal (policy, required column) and a `fetch` miss are handled outcomes. An effect of
+/// any kind that did not evaluate and declares no failure route is thrown. A thrown failure stops its transition:
+/// no later effect runs and the step reports no client effect or emit.
 pub(super) fn is_thrown_failure(result: &EffectResult) -> bool {
     if !result.is_failed() {
         return false;
+    }
+    if result.unevaluated {
+        return !result.has_routed_failure();
     }
     let routed = |emit: &Option<FetchEmit>| emit.as_ref().is_some_and(|e| e.failure.is_some());
     match &result.effect {

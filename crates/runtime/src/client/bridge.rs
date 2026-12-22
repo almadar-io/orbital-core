@@ -622,7 +622,8 @@ impl KernelBridge {
         posted: PostedStart,
         locale: Option<&str>,
     ) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
-        use crate::kernel::viewer_dispatch::{HostWait, PostTo, ViewerDispatch};
+        use crate::kernel::scheduler::{drive, host_answer_scope, refuse_in_turn, Driven, OnAsk};
+        use crate::kernel::viewer_dispatch::{PostTo, ViewerDispatch};
         let kernel = &self.kernel;
         let token = kernel
             .host_token()
@@ -635,23 +636,18 @@ impl KernelBridge {
         if let Some(route) = route.as_deref() {
             dispatch = dispatch.routing(route);
         }
+        refuse_in_turn()?;
         let reply = kernel.program_turn().post_dispatch(dispatch, PostTo::Program);
-        loop {
-            match kernel.wait_posted(token, &reply, &[]) {
-                HostWait::Replied => return reply.wait(),
-                HostWait::Asking(asked) => {
-                    let requests = kernel.posted_requests(asked);
-                    let _off = crate::kernel::scheduler::host_answer_scope();
-                    let replies = crate::resumable::answer_batch(&requests, &|request| host.answer(&crate::kernel::Answering::outside(), request));
-                    if !kernel.answer_posted(asked, replies) {
-                        return Err(crate::kernel::KernelError::Internal("the host's answers reached no dispatch parked on its asks".to_string()).into());
-                    }
-                }
-                HostWait::Idle if reply.ready() => return reply.wait(),
-                HostWait::Idle => {
-                    return Err(crate::kernel::KernelError::SelfWait("the bridge's dispatch can never be answered: nothing is runnable on its calling-thread scheduler, so its caller would wait on itself (EXEC-CONC-2)".to_string()).into());
-                }
-            }
+        let driven = drive(kernel, token, &reply, &mut |asked| {
+            let requests = kernel.posted_requests(asked);
+            let _off = host_answer_scope();
+            let replies = crate::resumable::answer_batch(&requests, &|request| host.answer(&crate::kernel::Answering::outside(), request));
+            if kernel.answer_posted(asked, replies) { OnAsk::Answered } else { OnAsk::Handed }
+        })?;
+        match driven {
+            Driven::Replied => reply.wait(),
+            Driven::Handed(_) => Err(crate::kernel::KernelError::Internal("the host's answers reached no dispatch parked on its asks".to_string()).into()),
+            Driven::Idle => Err(crate::kernel::KernelError::SelfWait("the bridge's dispatch can never be answered: nothing is runnable on its calling-thread scheduler, so its caller would wait on itself (EXEC-CONC-2)".to_string()).into()),
         }
     }
 
@@ -907,6 +903,46 @@ mod tests {
         assert_eq!(state, "failed", "{response}");
         assert!(!response.contains("do not read"), "{response}");
         assert!(response.to_lowercase().contains("denied"), "{response}");
+    }
+
+    struct SendsInTurn {
+        bridge: Arc<KernelBridge>,
+        told: std::sync::mpsc::Sender<Result<String, String>>,
+    }
+
+    impl crate::kernel::scheduler::Runnable for SendsInTurn {
+        fn turn(&self) -> crate::kernel::scheduler::TurnEnd {
+            let sent = self.bridge.send_event_with_options("Main", "READ", None, Some("Read"), Value::Null);
+            let _ = self.told.send(sent.map(|response| format!("{response:?}")).map_err(|e| e.to_string()));
+            crate::kernel::scheduler::TurnEnd::Empty
+        }
+        fn label(&self) -> String {
+            "sends".to_string()
+        }
+        fn abandoned(&self) {}
+    }
+
+    #[test]
+    fn a_hosted_post_from_inside_a_turn_is_refused() {
+        let (finished, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("note.txt");
+            std::fs::write(&file, "hello from disk").unwrap();
+            let b = Arc::new(hosted(bridge(dir.path(), &file)));
+            let (told, sent) = std::sync::mpsc::channel();
+            let turn = Arc::new(SendsInTurn { bridge: Arc::clone(&b), told });
+            b.kernel.owner_pool().with_here_queue(|queue| {
+                queue.offer(turn);
+                queue.settle();
+            });
+            let state = b.kernel.program_turn().held_states(&["Read".to_string()], None)["Read"].clone();
+            finished.send((sent.try_recv(), state))
+        });
+        let (sent, state) = done.recv_timeout(std::time::Duration::from_secs(5)).expect("the send did not end");
+        let refused = sent.expect("the turn did not run").expect_err("a turn was served a hosted post");
+        assert!(refused.contains("a host drive was entered from inside a turn"), "{refused}");
+        assert_eq!(state, "idle", "a refused post left a dispatch posted");
     }
 
     #[test]

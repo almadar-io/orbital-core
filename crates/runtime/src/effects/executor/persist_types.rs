@@ -19,6 +19,8 @@ pub(super) struct PreparedWrite {
     pub(super) row_id: String,
     pub(super) op: RowWriteOp,
     pub(super) guard: Option<RowPredicate>,
+    /// A `before: true` write's row as it was, read just before it is sent.
+    pub(super) prior: Option<(String, Value)>,
 }
 
 /// What one write left in the store, answered by the write itself so an undo never recomputes the key.

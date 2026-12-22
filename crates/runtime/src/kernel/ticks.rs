@@ -1,6 +1,7 @@
 //! Ticks: finding a trait's tick and running it in a turn or a dispatch.
 
 use super::*;
+use super::owners::DueTickSent;
 use orbital_core_base::agent_ports::AgentPortFailure;
 
 /// One row a firing of a tick covers: the row it frames (none for a `[runtime]` entity with no rows) and the entity id
@@ -132,7 +133,8 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// `program/tick`: one pass of the program's clock now. Each due tick is its own due-tick message, sent once the one
-    /// before it has ended (EXEC-TICK-9), and the asking turn parks until the last has; answered `{ ran: [{ trait, tick }] }`.
+    /// before it has ended (EXEC-TICK-9), and the asking turn parks until the last has; answered `{ ran: [{ trait, tick }] }`, or
+    /// by the failure route naming each due tick that failed, crashed, was refused or given up.
     pub(super) fn tick_own(&self, args: &[Value]) -> Result<Value, AgentPortFailure> {
         if !args.is_empty() {
             return Err(AgentPortFailure::plain("program/tick: takes no arguments, only its { emit } options".to_string()));
@@ -151,8 +153,9 @@ impl crate::kernel::Turn<'_> {
             let mut due = kernel.due_ticks_at(kernel.clock_monotonic_ms(), || calendar);
             due.retain(|(trait_name, tick)| !kernel.hold_due_tick_for_driver(trait_name, tick));
             let due = due.into_iter().map(|(trait_name, tick)| (trait_name.to_string(), tick.to_string())).collect();
-            run_in_due_order(kernel, *asked, lineage, due, Vec::new(), done);
+            run_in_due_order(kernel, *asked, lineage, due, PassTally::default(), done);
         }));
+        // A written `key` is not honoured until the embedded host can complete kernel-run keyed work (G-ORBITAL-CORE-478).
         self.step_io()
             .guest_work_at("program/tick", work, Vec::new(), None, None)
             .map(|answer| answer.unwrap_or(Value::Null))
@@ -160,7 +163,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// Run one scheduled tick of `trait_name` against `entity_id` through the **same**
-    /// effect path as a transition (`execute_effects_with_entity`) — no parallel walker.
+    /// effect path as a transition (`execute_effects_traced`) — no parallel walker.
     /// Mirrors the canonical JS runtime's `executeTick`: build the entity/state context,
     /// evaluate the tick's guard (skip when it fails), run the tick's effects, and persist
     /// any `set` fields back to the entity. A tick is not an event/transition, so this is a
@@ -359,11 +362,11 @@ impl crate::kernel::Turn<'_> {
 
         let site = super::dispatch::StepSite::enter_unframed(self, &ctx, trait_name, entity_id, false);
         let tick_step = self.enter_tick_step();
-        let executed = self.execute_effects_with_entity(&tick.effects, &ctx);
+        let executed = self.execute_effects_traced(&tick.effects, &ctx, None, false);
         drop(tick_step);
         drop(site);
         drop(unit_steps);
-        let (effect_results, captured_entity_data, scopes) = executed?;
+        let (effect_results, captured_entity_data, _, thrown, scopes) = executed?;
 
         // Effective entity = base entity with the tick's `set` fields merged in.
         // Persist the MERGED entity (read-modify-write), not the partial — same
@@ -381,8 +384,19 @@ impl crate::kernel::Turn<'_> {
             .enumerate()
             .map(|(index, er)| self.resolve_render_result(trait_name, "tick", entity_id, er, &scoped(&ctx, scope_at(&scopes, index)), &mut shared))
             .collect::<Vec<_>>();
+        let mut failure = thrown;
+        if failure.is_none() {
+            failure = effect_results
+                .iter()
+                .find(|r| super::completion::is_thrown_failure(r))
+                .map(|thrown| thrown.error.clone().unwrap_or_default());
+            if failure.is_some() {
+                effect_results.retain(super::completion::is_thrown_failure);
+            }
+        }
         self.stamp_render_fields(trait_name, &mut effect_results);
-        let failure = self.deliver_remote_emits(trait_name, false, &mut effect_results);
+        let refused = self.deliver_remote_emits(trait_name, false, &mut effect_results);
+        let failure = failure.or(refused);
         if self.step_io().suspended() {
             return Err(Fault::Suspended);
         }
@@ -725,30 +739,83 @@ struct TickEmitBegun {
     seed_row: Value,
 }
 
+/// What the due ticks of one asked pass came to so far.
+#[derive(Default)]
+struct PassTally {
+    ran: Vec<(String, String)>,
+    failed: Vec<String>,
+}
+
+impl PassTally {
+    fn fail(&mut self, trait_name: &str, tick: &str, reason: &str) {
+        tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %trait_name, tick = %tick, reason = %reason, "a tick of an asked pass failed");
+        self.failed.push(format!("{trait_name}.{tick}: {reason}"));
+    }
+
+    fn answer(self) -> Result<Value, crate::effects::executor::SubstrateFailure> {
+        if self.failed.is_empty() {
+            return Ok(ran_answer(self.ran));
+        }
+        Err(crate::effects::executor::SubstrateFailure { message: format!("program/tick: {}", self.failed.join("; ")), errors: Vec::new() })
+    }
+}
+
 /// Send the next due tick from the reply of the one before it, so a parked tick's rest runs before the next tick
-/// starts, then answer those that ran.
+/// starts, then answer the pass. A tick that ended unrun ends the pass: `done` is dropped, which answers it.
 fn run_in_due_order(
     kernel: Arc<RuntimeKernel>,
     asked: super::process_drive::Answering,
     lineage: Option<Arc<super::mount_barrier::MountLineage>>,
     mut due: VecDeque<(String, String)>,
-    mut ran: Vec<(String, String)>,
+    mut tally: PassTally,
     done: super::guest_hosting::GuestLegDone,
 ) {
     while let Some((trait_name, tick)) = due.pop_front() {
-        let posted = kernel.program_turn().answering(&asked).post_asked_tick(&trait_name, &tick, lineage.clone());
+        let (sent, posted) = kernel.program_turn().answering(&asked).post_asked_tick(&trait_name, &tick, lineage.clone());
         let Some(reply) = posted else {
+            match sent {
+                DueTickSent::Refused => tally.fail(&trait_name, &tick, "refused, the program's mailbox is full"),
+                DueTickSent::GivenUp => tally.fail(&trait_name, &tick, "given up on after crashing too often"),
+                // An unkeyed asker holds its process, which the open firing may need, so it never waits (EXEC-CONC-1).
+                DueTickSent::Coalesced | DueTickSent::Sent => {}
+            }
             continue;
         };
+        let program = Arc::downgrade(&kernel);
         return reply.when_ready(move |result| {
-            match result {
-                Ok(_) => ran.push((trait_name, tick)),
-                Err(error) => tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %trait_name, tick = %tick, %error, "tick failed"),
+            use crate::resumable::DispatchError;
+            if let Err(DispatchError::Down(down @ (super::call::Down::Ended(_) | super::call::Down::ReRegistered(_)))) = &result {
+                tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %trait_name, tick = %tick, error = %down, "a tick ended unrun, so its pass ends");
+                return;
             }
-            run_in_due_order(kernel, asked, lineage, due, ran, done);
+            let Some(kernel) = program.upgrade() else { return };
+            // The reply may land in a destructor: the rest of the pass is its own message, which the asker's ask admits.
+            let ticket = lineage.as_ref().map(|lineage| lineage.ticket());
+            let mut landed = super::viewer_dispatch::ViewerReply::answered(result);
+            landed.for_ask = Some(asked.ask());
+            let program = Arc::downgrade(&kernel);
+            landed.then_posted(
+                kernel,
+                None,
+                Box::new(move |delivered| {
+                    let _ticket = ticket;
+                    let (Ok((_, result)), Some(kernel)) = (delivered, program.upgrade()) else { return };
+                    match result {
+                        Ok(outcomes) => {
+                            let failure = outcomes.iter().filter(|(name, _)| *name == trait_name).find_map(|(_, outcome)| outcome.failure.as_deref());
+                            match failure {
+                                Some(failure) => tally.fail(&trait_name, &tick, failure),
+                                None => tally.ran.push((trait_name, tick)),
+                            }
+                        }
+                        Err(error) => tally.fail(&trait_name, &tick, &error.to_string()),
+                    }
+                    run_in_due_order(kernel, asked, lineage, due, tally, done);
+                }),
+            );
         });
     }
-    done(Ok(ran_answer(ran)))
+    done(tally.answer())
 }
 
 fn ran_answer(ran: Vec<(String, String)>) -> Value {
@@ -893,7 +960,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tick_held_for_the_lolo_driver_is_left_out_of_ran() {
+    fn control_a_tick_held_for_the_driver_is_not_a_failure() {
         let served = served(1);
         served.sink.park_completions();
         assert_eq!(go(&served), json!({ "ran": [] }));
@@ -934,17 +1001,20 @@ mod tests {
         }
     }
 
-    /// `Asker`'s `GO` asks a tick pass and `Pulse`'s due `beat` calls a service, on a calling-thread kernel no sink drives.
-    fn calling_tick(service: Arc<dyn crate::effects::executor::ServiceHandler>) -> Arc<RuntimeKernel> {
+    /// `Asker`'s `GO` asks a tick pass and each of `Pulse`'s due `ticks` calls a service, on a calling-thread kernel no
+    /// sink drives.
+    fn calling_tick(service: Arc<dyn crate::effects::executor::ServiceHandler>, ticks: &[&str]) -> Arc<RuntimeKernel> {
+        let ticks: Vec<_> = ticks.iter().map(|name| json!({ "name": name, "interval": 1, "runsInBackground": true, "effects": [["call-service", "svc", "work", {}]] })).collect();
         let program = json!({ "name": "ticked", "typeContractVersion": 1, "orbitals": [{
             "name": "Clock",
-            "entity": { "name": "Beat", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "got", "type": "object", "properties": { "ran": { "type": "array", "items": { "type": "object", "properties": { "trait": { "type": "string" }, "tick": { "type": "string" } } } } } }] },
+            "entity": { "name": "Beat", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "got", "type": "object", "properties": { "ran": { "type": "array", "items": { "type": "object", "properties": { "trait": { "type": "string" }, "tick": { "type": "string" } } } } } }, { "name": "why", "type": "string" }] },
             "traits": [
                 { "name": "Asker", "linkedEntity": "Beat", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                     { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/tick", { "emit": { "success": "TICKED", "failure": "REFUSED" } }]] },
-                    { "from": "idle", "to": "idle", "event": "TICKED" }] } },
+                    { "from": "idle", "to": "idle", "event": "TICKED" },
+                    { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.why", "@payload.error"]] }] } },
                 { "name": "Pulse", "linkedEntity": "Beat", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] },
-                  "ticks": [{ "name": "beat", "interval": 1, "runsInBackground": true, "effects": [["call-service", "svc", "work", {}]] }] }],
+                  "ticks": ticks }],
             "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Asker" }, { "ref": "Pulse" }] }] }] });
         let config = crate::config::KernelConfig { service_handler: Some(service), ..Default::default() };
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), config);
@@ -958,21 +1028,69 @@ mod tests {
         kernel
     }
 
+    struct DownService;
+
+    impl crate::effects::executor::ServiceHandler for DownService {
+        fn call(&self, _: &str, _: &str, _: &Value, _: Option<&str>, _: Option<&crate::effects::executor::ServiceCaller>) -> Result<Value, String> {
+            Err("the service is down".to_string())
+        }
+        fn cancel(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// `GO` on `kernel`: whether `TICKED` ran, and what `REFUSED` stored.
+    fn go_answered(kernel: Arc<RuntimeKernel>) -> (bool, Option<String>) {
+        let outcomes = kernel.program_turn().dispatch("Asker", None, "GO", Value::Null).expect("GO dispatches");
+        let ticked = outcomes.iter().any(|(_, outcome)| outcome.event.as_deref() == Some("TICKED"));
+        let why = outcomes.iter().find(|(_, outcome)| outcome.event.as_deref() == Some("REFUSED")).and_then(|(_, outcome)| value_to_json(&outcome.entity_data.to_value())["why"].as_str().map(str::to_string));
+        (ticked, why)
+    }
+
+    #[test]
+    fn an_asked_pass_with_a_failed_tick_answers_its_failure_route_naming_the_tick() {
+        let (ticked, why) = bounded(|| go_answered(calling_tick(Arc::new(DownService), &["beat"])));
+        assert!(!ticked, "a failed tick was answered as success");
+        let why = why.expect("REFUSED ran");
+        assert!(why.contains("Pulse.beat") && why.contains("the service is down"), "{why}");
+    }
+
+    #[test]
+    fn control_a_pass_whose_ticks_all_ran_answers_ran() {
+        assert_eq!(bounded(|| go_answered(calling_tick(Arc::new(CountedService::default()), &["beat", "bell"]))), (true, None));
+    }
+
+    #[test]
+    fn an_asked_pass_with_a_refused_tick_answers_its_failure_route_naming_the_tick() {
+        let answered = bounded(|| {
+            let kernel = calling_tick(Arc::new(CountedService::default()), &["beat", "bell"]);
+            for _ in 0..crate::kernel::owners::MAILBOX_BOUND {
+                kernel.post_host_run(None, false, Box::new(|_| {}));
+            }
+            let (done, answered) = std::sync::mpsc::channel();
+            let due = ["beat", "bell"].map(|tick| ("Pulse".to_string(), tick.to_string())).into_iter().collect();
+            super::run_in_due_order(kernel, crate::kernel::process_drive::Answering::outside(), None, due, super::PassTally::default(), Box::new(move |result| {
+                let _ = done.send(result.map(|_| ()).map_err(|failure| failure.message));
+            }));
+            answered.try_recv().expect("a refused pass answers at once")
+        });
+        let why = answered.expect_err("a refused tick was answered as success");
+        assert!(why.contains("Pulse.beat: refused") && why.contains("Pulse.bell: refused"), "{why}");
+    }
+
     fn bounded<R: Send + 'static>(run: impl FnOnce() -> R + Send + 'static) -> R {
         let (done, result) = std::sync::mpsc::channel();
         std::thread::spawn(move || done.send(run()));
         result.recv_timeout(std::time::Duration::from_secs(5)).expect("the run did not end")
     }
 
-    #[test]
-    fn a_tick_of_an_asked_pass_on_a_host_answered_kernel_has_its_service_call_answered_by_the_host() {
-        use crate::kernel::viewer_dispatch::{DispatchStart, Notice, PostTo, ViewerDispatch};
-        let (asked_services, ticked) = bounded(|| {
-            let kernel = calling_tick(Arc::new(crate::resumable::HostAnswered));
-            kernel.answer_calls_by_host();
-            let token = kernel.host_token().expect("a host-answered kernel has a runner");
-            let start: DispatchStart = Box::new(|turn| turn.start_dispatch("Asker", None, "GO", Value::Null, None, None));
-            let reply = kernel.host_turn(None).post_dispatch(ViewerDispatch::new(None, None, start).asked_by_host(token), PostTo::Viewer);
+    /// `GO` posted by a host that answers every ask until the dispatch replies: the service asks it saw, and whether
+    /// `TICKED` ran.
+    fn host_answers_go(ticks: &'static [&'static str]) -> (usize, bool) {
+        use crate::kernel::viewer_dispatch::Notice;
+        bounded(move || {
+            let kernel = calling_tick(Arc::new(crate::resumable::HostAnswered), ticks);
+            let (token, reply) = posted_by_host(&kernel, "GO");
             let (told, heard) = std::sync::mpsc::channel();
             let mut services = 0;
             for _ in 0..8 {
@@ -984,11 +1102,7 @@ mod tests {
                 kernel.settle_host_work();
                 let notice = heard.recv_timeout(std::time::Duration::from_secs(5)).expect("the dispatch parks or replies");
                 let Notice::Asking(asked) = notice else {
-                    let (done, outcomes) = std::sync::mpsc::channel();
-                    reply.when_ready(move |result| {
-                        let _ = done.send(result.map(|outcomes| outcomes.iter().any(|(_, outcome)| outcome.event.as_deref() == Some("TICKED"))));
-                    });
-                    return (services, outcomes.recv_timeout(std::time::Duration::from_secs(5)).expect("landed").expect("GO ran"));
+                    return (services, ticked_ran(reply));
                 };
                 let replies = kernel
                     .posted_requests(asked)
@@ -1007,9 +1121,61 @@ mod tests {
                 assert!(kernel.answer_posted(asked, replies), "a turn is parked under {asked}");
             }
             panic!("the dispatch did not end")
+        })
+    }
+
+    /// `event` posted to `Asker` as a host-answered server posts it, under a fresh token.
+    fn posted_by_host(kernel: &Arc<RuntimeKernel>, event: &'static str) -> (u64, crate::kernel::viewer_dispatch::ViewerReply) {
+        use crate::kernel::viewer_dispatch::{DispatchStart, PostTo, ViewerDispatch};
+        kernel.answer_calls_by_host();
+        let token = kernel.host_token().expect("a host-answered kernel has a runner");
+        let start: DispatchStart = Box::new(move |turn| turn.start_dispatch("Asker", None, event, Value::Null, None, None));
+        (token, kernel.host_turn(None).post_dispatch(ViewerDispatch::new(None, None, start).asked_by_host(token), PostTo::Viewer))
+    }
+
+    fn ticked_ran(reply: crate::kernel::viewer_dispatch::ViewerReply) -> bool {
+        let (done, outcomes) = std::sync::mpsc::channel();
+        reply.when_ready(move |result| {
+            let _ = done.send(result.map(|outcomes| outcomes.iter().any(|(_, outcome)| outcome.event.as_deref() == Some("TICKED"))));
         });
-        assert_eq!(asked_services, 1, "the tick's call reached the host");
-        assert!(ticked, "the asker was answered");
+        outcomes.recv_timeout(std::time::Duration::from_secs(5)).expect("landed").expect("the dispatch ran")
+    }
+
+    #[test]
+    fn a_tick_of_an_asked_pass_on_a_host_answered_kernel_has_its_service_call_answered_by_the_host() {
+        assert_eq!(host_answers_go(&["beat"]), (1, true), "the tick's call reached the host and the asker was answered");
+    }
+
+    #[test]
+    fn control_an_answered_flight_runs_every_tick_of_its_pass_then_resumes_its_asker() {
+        assert_eq!(host_answers_go(&["beat", "bell"]), (2, true));
+    }
+
+    #[test]
+    fn an_abandoned_flight_ends_its_tick_pass_and_the_program_takes_a_new_message() {
+        bounded(|| {
+            let kernel = calling_tick(Arc::new(crate::resumable::HostAnswered), &["beat", "bell"]);
+            let (token, _abandoned) = posted_by_host(&kernel, "GO");
+            kernel.settle_host_work();
+            assert!(!kernel.posted_requests(token).is_empty(), "control: the first tick is parked on the host");
+            kernel.drop_posted(token);
+            kernel.settle_host_work();
+            let runner = kernel.host_runner().expect("a host-answered kernel has a runner");
+            assert_eq!(runner.asking_tokens(), Vec::<u64>::new(), "no later tick was sent under the dropped flight");
+            let (_, reply) = posted_by_host(&kernel, "TICKED");
+            kernel.settle_host_work();
+            assert!(ticked_ran(reply), "the program's process is free");
+        });
+    }
+
+    #[test]
+    fn the_rest_of_an_asked_pass_is_a_message_never_run_where_a_tick_replies() {
+        let served = served(1);
+        go(&served);
+        ticks_and_resumes(&served, 3);
+        let order: Vec<_> = served.schedule.recorded().into_iter().map(|entry| entry.message).skip_while(|message| *message != RecordedMessage::DueTick).collect();
+        let second = 1 + order.iter().skip(1).position(|message| *message == RecordedMessage::DueTick).expect("bell ran");
+        assert!(order[1..second].contains(&RecordedMessage::HostRun), "{order:?}");
     }
 
     #[test]
@@ -1017,7 +1183,7 @@ mod tests {
         let service = Arc::new(CountedService::default());
         let handler = Arc::clone(&service) as Arc<dyn crate::effects::executor::ServiceHandler>;
         let ticked = bounded(move || {
-            let kernel = calling_tick(handler);
+            let kernel = calling_tick(handler, &["beat"]);
             let outcomes = kernel.program_turn().dispatch("Asker", None, "GO", Value::Null).expect("GO dispatches");
             outcomes.iter().any(|(_, outcome)| outcome.event.as_deref() == Some("TICKED"))
         });

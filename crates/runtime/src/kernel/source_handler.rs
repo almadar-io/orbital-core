@@ -1,7 +1,7 @@
 //! `EntitySourceHandler`: the bridge from persist and fetch effects to the kernel's entity source.
 
 use super::*;
-use crate::effects::executor::{FetchQuery, OrderedFetchQuery, RowSetQuery};
+use crate::effects::executor::{filter_fault, FetchQuery, OrderedFetchQuery, RowSetQuery};
 
 /// Bridges the executor's Fetch and Persist effects to the kernel's entity
 /// source so list views resolve real data and mutations actually land.
@@ -98,6 +98,9 @@ impl EntitySourceHandler {
 }
 
 impl PersistenceHandler for EntitySourceHandler {
+    fn as_written<'d>(&self, entity_type: &str, data: &'d Value) -> std::borrow::Cow<'d, Value> {
+        self.canonical(entity_type, data)
+    }
     fn suspended(&self) -> bool {
         self.io.awaiting_host()
     }
@@ -194,6 +197,9 @@ impl EntitySourceHandler {
         required: &dyn Fn(&str) -> bool,
     ) -> Result<RowQuery, NotExpressible> {
         let RowSetQuery { filter, order, limit, offset, total, nearest } = query;
+        let filter = filter
+            .map(|f| compile_predicate(f, ctx, PredicateRole::Filter, required))
+            .transpose()?;
         if let Some(order) = order {
             if order.field.contains('.') || order.field.contains('[') {
                 return Err(NotExpressible::Shape(
@@ -201,13 +207,17 @@ impl EntitySourceHandler {
                 ));
             }
         }
+        // A policy is never the program's own argument: its fault keeps the interpreter's fail-closed row drop.
+        let policy = policy
+            .map(|p| compile_predicate(p.value(), ctx, PredicateRole::Policy, required))
+            .transpose()
+            .map_err(|why| match why {
+                NotExpressible::Fault(message) => NotExpressible::Shape(message),
+                other => other,
+            })?;
         Ok(RowQuery {
-            policy: policy
-                .map(|p| compile_predicate(p.value(), ctx, PredicateRole::Policy, required))
-                .transpose()?,
-            filter: filter
-                .map(|f| compile_predicate(f, ctx, PredicateRole::Filter, required))
-                .transpose()?,
+            policy,
+            filter,
             order: order.cloned(),
             offset,
             limit,
@@ -372,6 +382,9 @@ impl EntitySourceHandler {
             None if id.is_none() && nearest.is_none() => Some(&default_order),
             other => other,
         };
+        if id.is_some() {
+            filter_fault(filter, ctx)?;
+        }
         if id.is_none() {
             let required_fields: Vec<String> = self
                 .snapshot()
@@ -402,6 +415,7 @@ impl EntitySourceHandler {
                         QueryAnswer::Failed(message) => return Err(FetchError::Failed(message)),
                     }
                 }
+                Err(NotExpressible::Fault(message)) => return Err(FetchError::Unevaluated(message)),
                 Err(why) => {
                     tracing::warn!(
                         target: orbital_core_base::logging::ns::RUNTIME_FETCH,
@@ -520,10 +534,11 @@ impl FetchHandler for EntitySourceHandler {
         let required_fields = self.required_fields_of(entity_type);
         let required = |field: &str| field == "id" || required_fields.contains(field);
         let query = Self::compile_fetch(policy.as_ref(), asked, ctx, &required)
-        .map_err(|why| {
-            FetchError::Failed(format!(
+        .map_err(|why| match why {
+            NotExpressible::Fault(message) => FetchError::Unevaluated(message),
+            why => FetchError::Failed(format!(
                 "{entity_type}: `deliver: ids` needs a fetch expressible as a row query ({why})"
-            ))
+            )),
         })?;
         tracing::debug!(
             target: orbital_core_base::logging::ns::RUNTIME_FETCH,

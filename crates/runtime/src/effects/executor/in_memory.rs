@@ -1,6 +1,7 @@
 //! `InMemoryPersistence`: the in-memory persistence and fetch handler.
 
 use super::*;
+use crate::row_query::NotExpressible;
 
 type Table = Arc<orbital_core_base::sync::RwLock<orbital_core_base::collections::IndexMap<String, Value>>>;
 
@@ -139,6 +140,7 @@ impl FetchHandler for InMemoryPersistence {
         if let crate::entity_access::ReadScope::Refused(message) = &scope {
             return Err(FetchError::Denied(message.clone()));
         }
+        filter_fault(filter, ctx)?;
         let total = scope_fetched_rows(
             &mut entities,
             scope.policy(),
@@ -152,6 +154,15 @@ impl FetchHandler for InMemoryPersistence {
             rows: entities,
             total,
         })
+    }
+}
+
+/// A `filter` whose row-free part does not evaluate fails the fetch; it never reads as "no row matches".
+pub(crate) fn filter_fault(filter: Option<&Value>, ctx: &BindingContext) -> Result<(), FetchError> {
+    let compiled = filter.map(|f| compile_predicate(&lower_object_filter(f), ctx, PredicateRole::Filter, &|n| n == "id"));
+    match compiled {
+        Some(Err(NotExpressible::Fault(m))) => Err(FetchError::Unevaluated(m)),
+        _ => Ok(()),
     }
 }
 

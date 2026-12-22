@@ -90,18 +90,6 @@ pub struct GuestDispatch<'a> {
     pub done: DispatchDone,
 }
 
-/// What [`GuestHost::step`] is asked.
-pub struct GuestStep<'a> {
-    pub trait_name: &'a str,
-    pub row: Option<&'a str>,
-    pub event: &'a str,
-    pub payload: Value,
-    pub tick: Option<&'a str>,
-    pub leg: Option<&'a str>,
-    pub held: Option<&'a str>,
-    pub frame: Option<IsolatedFrame>,
-}
-
 /// What [`GuestHost::step_later`] is asked.
 pub struct GuestStepLater<'a> {
     pub trait_name: &'a str,
@@ -109,6 +97,8 @@ pub struct GuestStepLater<'a> {
     pub event: &'a str,
     pub payload: Value,
     pub tick: Option<&'a str>,
+    pub leg: Option<&'a str>,
+    pub held: Option<&'a str>,
     pub frame: Option<IsolatedFrame>,
     pub done: StepDone,
 }
@@ -139,18 +129,14 @@ pub trait GuestHost: Send + Sync {
     fn inbound_later(&self, ask: &orbital_core_base::value::ValueMap, done: GuestLegDone);
     /// One step of `trait_name` on `row` and no cascade (`event` with `payload`, or the tick `tick`), run by this host
     /// with its I/O answered as this host answers a dispatch's, under the guest's grants: what `kernel/step` hands a
-    /// hosted guest's step to (EXEC-METAL-7). A host that runs no single step refuses.
+    /// hosted guest's step to (EXEC-METAL-7). A host that runs no single step answers a refusal. Answered through `done`
+    /// once the step's message lands (G-ORBITAL-CORE-366).
     ///
     /// With `leg` (a leg `begin_leg_later` opened), the step runs in that leg's session and commits: its outcome joins the
     /// leg's, for `finish_leg` to answer. With `held` too, it runs as that held completion of the leg (its tab), which
     /// [`Self::settle_leg_later`] handed out; without, as the leg's own request or completion (P-058 step 11 W9).
     ///
     /// A host passes `frame` to [`super::Turn::start_isolated_step`] inside the guest message that runs the step.
-    fn step(&self, ask: GuestStep<'_>) -> Result<DispatchOutcomes, String> {
-        let _ = ask;
-        Err("this guest's host runs no single step".to_string())
-    }
-    /// [`Self::step`] outside a leg, answered through `done` once the step's message lands (G-ORBITAL-CORE-366).
     fn step_later(&self, ask: GuestStepLater<'_>);
     /// A split guest's server leg up to its dispatch, for a `.lolo` kernel to run the dispatch (`program/dispatch
     /// { lolo: "begin" }`): answered `{ answered }` when the request is answered before any dispatch, else
@@ -169,14 +155,14 @@ pub trait GuestHost: Send + Sync {
         let _ = leg;
         Err("this guest's host opens no .lolo leg".to_string())
     }
-    /// Run `run` in the open leg's session and locale.
-    fn in_leg(&self, leg: &str, run: Box<dyn FnOnce() -> Result<Value, String> + '_>) -> Result<Value, String> {
+    /// Run `run` in the open leg's session and locale. `run` only posts a step; it never waits on one.
+    fn in_leg(&self, leg: &str, run: Box<dyn FnOnce() -> Result<(), String> + '_>) -> Result<(), String> {
         let _ = (leg, run);
         Err("this guest's host opens no .lolo leg".to_string())
     }
     /// Run `step` inside the open leg as the held completion `run` that [`Self::settle_leg_later`] handed it: in that
     /// completion's session and asker.
-    fn in_leg_run(&self, leg: &str, run: &str, step: Box<dyn FnOnce() -> Result<Value, String> + '_>) -> Result<Value, String> {
+    fn in_leg_run(&self, leg: &str, run: &str, step: Box<dyn FnOnce() -> Result<(), String> + '_>) -> Result<(), String> {
         let _ = (leg, run, step);
         Err("this guest's host opens no .lolo leg".to_string())
     }

@@ -85,6 +85,9 @@ pub struct EffectResult {
 
     /// For a failed `persist batch`: the operation at fault and how many ran before it.
     pub batch_failure: Option<BatchFailure>,
+
+    /// Its key or arguments did not evaluate: unrouted, it fails the step.
+    pub unevaluated: bool,
 }
 
 /// Where a `persist batch` stopped: the position of the failing operation in the batch and the number of
@@ -111,6 +114,7 @@ impl EffectResult {
             code: None,
             refused: Vec::new(),
             batch_failure: None,
+            unevaluated: false,
         }
     }
 
@@ -129,6 +133,7 @@ impl EffectResult {
             code: None,
             refused: Vec::new(),
             batch_failure: None,
+            unevaluated: false,
         }
     }
 
@@ -154,6 +159,7 @@ impl EffectResult {
             code: None,
             refused: Vec::new(),
             batch_failure: None,
+            unevaluated: false,
         }
     }
 
@@ -172,6 +178,7 @@ impl EffectResult {
             code: None,
             refused: Vec::new(),
             batch_failure: None,
+            unevaluated: false,
         }
     }
 
@@ -190,6 +197,7 @@ impl EffectResult {
             code: None,
             refused: Vec::new(),
             batch_failure: None,
+            unevaluated: false,
         }
     }
 
@@ -256,7 +264,13 @@ impl EffectResult {
             code: None,
             refused: Vec::new(),
             batch_failure: None,
+            unevaluated: false,
         }
+    }
+
+    /// A failed result for an effect whose key or arguments did not evaluate.
+    pub fn unevaluated(effect: Effect, error: &str) -> Self {
+        Self { unevaluated: true, ..Self::failed(effect, error) }
     }
 
     /// Check if the effect was executed

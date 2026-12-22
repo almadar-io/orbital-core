@@ -198,10 +198,10 @@ pub(crate) enum AskRun {
 }
 
 /// The one order a batch's asks are started in: ask index ascending (the spec names no other), cut into runs of one kind.
-pub(crate) fn ask_runs(requests: Vec<PendingRequest>, os: crate::kernel::process_drive::OsReads) -> Vec<AskRun> {
+pub(crate) fn ask_runs(requests: Vec<PendingRequest>) -> Vec<AskRun> {
     let mut runs = Vec::new();
     for pending in requests {
-        let later = pending.request.is_started_as_later(os);
+        let later = pending.request.is_later_work();
         match runs.last_mut() {
             Some(AskRun::Later(run)) if later => run.push(pending),
             Some(AskRun::Answered(run)) if !later => run.push(pending),
@@ -259,11 +259,14 @@ pub(super) fn drive_with(
                 if requests.is_empty() && crate::kernel::scheduler::here::in_turn() && !crate::kernel::RuntimeKernel::parked_reply_ready(&continuation) {
                     return Err(DispatchError::Kernel(crate::kernel::scheduler::serve::self_wait("a dispatch driven inside a turn and parked on a reply")));
                 }
+                // This driver has no mailbox to park in: refused before the work starts, or it runs while reported failed.
+                if crate::kernel::scheduler::here::in_turn() && requests.iter().any(|p| p.request.is_later_work()) {
+                    return Err(DispatchError::Kernel(crate::kernel::scheduler::serve::self_wait("a dispatch driven inside a turn with later work")));
+                }
                 let by = spare.take().unwrap_or_else(|| kernel.turn(Arc::clone(&kernel.answer_context)));
-                let os = crate::kernel::process_drive::OsReads::AnswererReads;
                 let (answering, registered) = asking(&by, &continuation);
-                let replies = if requests.iter().any(|p| p.request.is_started_as_later(os)) {
-                    served_and_started(kernel, &by, &continuation, &answering, ask_runs(requests, os), &mut serve)
+                let replies = if requests.iter().any(|p| p.request.is_later_work()) {
+                    served_and_started(kernel, &by, &continuation, &answering, ask_runs(requests), &mut serve)
                 } else {
                     served(&by, &continuation, &answering, &requests, &mut serve)
                 };
@@ -305,7 +308,7 @@ fn served_and_started(
         kernel,
         &steps,
         |&(later, asks), done: Box<dyn FnOnce(Result<Vec<IoReply>, IoAnswer>) + Send>| match asks {
-            [pending] if later => {
+            [pending] if later && !matches!(pending.request, IoRequest::Os { .. }) => {
                 let id = pending.id;
                 pending.request.start_guest_work(answering, Box::new(move |answer| done(Ok(vec![IoReply { id, answer }]))));
             }
@@ -401,7 +404,11 @@ fn turn_loop(
                 if requests.is_empty() && crate::kernel::scheduler::turn_yielded() {
                     return Asking::Turn(Turn::Yielded(continuation));
                 }
-                let later = requests.iter().any(|p| p.request.is_started_as_later(crate::kernel::process_drive::OsReads::ScopeStarts));
+                // Nothing here can wake it: resuming at once would spin.
+                if requests.is_empty() && !crate::kernel::RuntimeKernel::parked_reply_ready(&continuation) {
+                    return Asking::Turn(Turn::Ended(Err(DispatchError::Kernel(crate::kernel::scheduler::serve::self_wait("a turn that cannot park, parked on a reply")))));
+                }
+                let later = requests.iter().any(|p| p.request.is_later_work());
                 let replies = match answer {
                     Some(_) if later => return Asking::Asked(continuation, requests),
                     Some(answer) => {
@@ -791,6 +798,56 @@ mod answer_now_tests {
             other => panic!("a misfit row was not refused: {other:?}"),
         };
         assert_eq!(found_through_answer_now(&kernel, misfit), Err(resumed));
+    }
+
+    /// `request` driven by [`drive_blocking`] inside a turn: how often the answerer was reached, and how the drive ended.
+    fn driven_in_a_turn(request: IoRequest) -> (usize, String) {
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let kernel = typed_kernel();
+            let driven = Arc::clone(&kernel);
+            let ran: Result<(usize, String), crate::kernel::KernelError> = {
+                let _turn = crate::kernel::scheduler::here::TurnMark::enter();
+                let reached = AtomicUsize::new(0);
+                let progress = Progress::Await {
+                    continuation: driven.program_turn().idle_continuation(),
+                    requests: vec![PendingRequest { id: RequestId::from_raw(1), request }],
+                };
+                let ended = drive_blocking(&driven, progress, &|_| {
+                    reached.fetch_add(1, Ordering::SeqCst);
+                    IoAnswer::Clock(Ok(0))
+                });
+                Ok((reached.load(Ordering::SeqCst), format!("{:?}", ended.map(|_| ()).map_err(|error| error.to_string()))))
+            };
+            let _ = done.send(ran.expect("the entry ran"));
+        });
+        result.recv_timeout(std::time::Duration::from_secs(5)).expect("the drive ended")
+    }
+
+    #[test]
+    fn an_os_wait_driven_inside_a_turn_is_refused_before_it_is_answered_in_place() {
+        let wait = IoRequest::Os { op: orbital_core_base::os::OsOp::Wait, args: Vec::new(), key: None, site: None, principal: None, orbital: None };
+        let (reached, ended) = driven_in_a_turn(wait);
+        assert_eq!(reached, 0);
+        assert!(ended.contains("wait on itself"), "{ended}");
+    }
+
+    #[test]
+    fn later_guest_work_driven_inside_a_turn_is_refused_before_it_starts() {
+        let starts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&starts);
+        let work = crate::resumable::GuestWorkOnce::later(Box::new(move |done| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            done(Ok(Value::Null));
+        }));
+        let (_, ended) = driven_in_a_turn(IoRequest::GuestWork { op: "kernel/submit", work, key: None, site: None });
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+        assert!(ended.contains("wait on itself"), "{ended}");
+    }
+
+    #[test]
+    fn control_a_clock_ask_driven_inside_a_turn_is_answered() {
+        assert_eq!(driven_in_a_turn(IoRequest::Clock).0, 1);
     }
 
     fn folded(replies: Vec<IoReply>) -> String {

@@ -7,6 +7,7 @@ use std::prelude::v1::*;
 
 use super::server::{EmbeddedServer, ServerProgress, ServerRefusal};
 use crate::effects::response::{EventRequest, EventResponse};
+use crate::effects::LiveBroadcastItem;
 use crate::kernel::request::RequestCaller;
 use crate::resumable::{CallSite, IoReply, PendingRequest};
 use orbital_core_base::os::OsError;
@@ -46,6 +47,8 @@ pub enum PortOut {
     /// Raw I/O to answer with [`PortIn::Answer`] under `flight`.
     Asks { ticket: u64, flight: u64, requests: Vec<PendingRequest> },
     Reply { ticket: u64, origin: Origin, result: Result<EventResponse, ServerRefusal> },
+    /// Live items, in order: the host relays each through the kernel's release, as with a wake's `relayed`.
+    Relayed { items: Vec<LiveBroadcastItem> },
     /// How long after the post's `now_ms` to post [`PortIn::Wake`]; `None`: no wake until the host posts again.
     NextWake { in_ms: Option<u64> },
 }
@@ -123,6 +126,7 @@ impl HostPort {
             PortIn::Wake => {
                 let pass = self.tickets.mint();
                 self.tick_pass(now_ms);
+                self.server.wake_guests();
                 for (key, orbital, request) in self.server.released_completions() {
                     let ticket = self.tickets.mint();
                     let progress = self.server.start(&orbital, request);
@@ -142,6 +146,10 @@ impl HostPort {
                 Some((ticket, origin)) => self.settle(ticket, origin, progress),
                 None => tracing::error!(queued, "the kernel started queued work no port ticket holds"),
             }
+        }
+        let items = self.server.take_relayed(now_ms);
+        if !items.is_empty() {
+            self.tickets.out.push_back(PortOut::Relayed { items });
         }
         let in_ms = self.server.next_wake_in_ms(now_ms);
         self.tickets.out.push_back(PortOut::NextWake { in_ms });
@@ -210,6 +218,61 @@ mod tests {
         let ticket = port.post(PortIn::Answer { flight: 41, replies: Vec::new() }, 0);
         let out = port.take();
         assert!(matches!(&out, Some(PortOut::Reply { ticket: told, result: Err(_), .. }) if *told == ticket), "{out:?}");
+    }
+
+    fn own_dispatch(effect: serde_json::Value) -> HostPort {
+        let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({
+            "name": "own", "typeContractVersion": 1, "orbitals": [{ "name": "Desk",
+                "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+                "traits": [
+                    { "name": "Asker", "linkedEntity": "Note", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                        { "from": "idle", "to": "idle", "event": "GO", "effects": [effect] },
+                        { "from": "idle", "to": "idle", "event": "DONE" },
+                        { "from": "idle", "to": "idle", "event": "REFUSED" }] } },
+                    { "name": "Target", "linkedEntity": "Note", "emits": [{ "event": "NOTE_SAVED" }],
+                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "HIT", "input": true }],
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "HIT", "effects": [["persist", "create", "Note", { "title": "x" }, { "emit": { "success": "NOTE_SAVED" } }]] }] } }],
+                "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Asker" }, { "ref": "Target" }] }] }] }))
+        .unwrap();
+        HostPort::new(EmbeddedServer::new(schema).unwrap())
+    }
+
+    /// `GO`, then at most three wakes while the kernel names an immediate one: the relayed events and the last instant.
+    fn go_and_wake(port: &mut HostPort) -> (Vec<String>, Option<u64>) {
+        let request = EventRequest { event: "GO".to_string(), target_trait: Some("Asker".to_string()), ..Default::default() };
+        port.post(PortIn::Request { orbital: "Desk".to_string(), request: Box::new(request), caller: RequestCaller::default() }, 0);
+        let (mut events, mut next) = (Vec::new(), None);
+        for _ in 0..=3 {
+            while let Some(out) = port.take() {
+                match out {
+                    PortOut::Relayed { items } => events.extend(items.into_iter().map(|item| item.event.to_string())),
+                    PortOut::NextWake { in_ms } => next = in_ms,
+                    PortOut::Reply { result, .. } => assert!(result.is_ok(), "{result:?}"),
+                    PortOut::Asks { requests, .. } => panic!("a self dispatch asks the host nothing: {requests:?}"),
+                }
+            }
+            if next != Some(0) {
+                break;
+            }
+            port.post(PortIn::Wake, 0);
+        }
+        (events, next)
+    }
+
+    // EXEC-DIST-9: published items leave the port once, so the zero wake they name ends.
+    #[test]
+    fn a_self_dispatchs_live_items_leave_the_port_once_and_the_zero_wake_ends() {
+        let mut port = own_dispatch(serde_json::json!(["program/dispatch", "Desk.Target.HIT", {}, { "emit": { "success": "DONE", "failure": "REFUSED" } }]));
+        let (events, next) = go_and_wake(&mut port);
+        assert_eq!(next, None);
+        assert_eq!(events, ["NOTE_SAVED"]);
+    }
+
+    #[test]
+    fn control_a_dispatch_with_no_live_items_relays_nothing_from_the_port() {
+        let mut port = own_dispatch(serde_json::json!(["log", "go"]));
+        assert_eq!(go_and_wake(&mut port), (Vec::new(), None));
     }
 
     #[test]

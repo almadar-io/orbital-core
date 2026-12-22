@@ -4363,32 +4363,6 @@ mod hosted_step {
         fn drive_by_lolo(&self) -> Result<(), String> {
             Ok(())
         }
-        fn step(&self, ask: orbital_core_runtime::kernel::guest_hosting::GuestStep<'_>) -> Result<DispatchOutcomes, String> {
-            let orbital_core_runtime::kernel::guest_hosting::GuestStep { trait_name, row, event, payload, tick, frame, .. } = ask;
-            let mut progress = self.kernel.program_turn().start_isolated_step(trait_name, row, event, payload, tick, frame).map_err(|e| format!("{e:?}"))?;
-            loop {
-                match progress {
-                    Progress::Done(outcomes) => return Ok(outcomes),
-                    Progress::Await { continuation, requests } => {
-                        let replies = requests
-                            .iter()
-                            .map(|pending| IoReply {
-                                id: pending.id,
-                                answer: match &pending.request {
-                                    IoRequest::Os { .. } => {
-                                        self.reads.fetch_add(1, Ordering::SeqCst);
-                                        IoAnswer::Os(Ok(Value::object(orbital_core_base::value::ValueMap::from_iter([("data".into(), Value::bytes(b"hello".to_vec()))])).into()))
-                                    }
-                                    IoRequest::ReadRow { .. } => IoAnswer::Row(Ok(Value::Null)),
-                                    other => panic!("the guest asks for {other:?}"),
-                                },
-                            })
-                            .collect();
-                        progress = self.kernel.resume(continuation, replies).map_err(|e| format!("{e:?}"))?;
-                    }
-                }
-            }
-        }
         fn inbound_later(&self, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
             done(Err(orbital_core_runtime::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Unsupported, "program/dispatch: this guest's host delivers no inbound hook")))
         }
@@ -4396,8 +4370,32 @@ mod hosted_step {
             done(Err("this guest's host opens no .lolo leg".to_string()))
         }
         fn step_later(&self, ask: orbital_core_runtime::kernel::guest_hosting::GuestStepLater<'_>) {
-            let orbital_core_runtime::kernel::guest_hosting::GuestStepLater { trait_name, row, event, payload, tick, frame, done } = ask;
-            done(self.step(orbital_core_runtime::kernel::guest_hosting::GuestStep { trait_name, row, event, payload, tick, leg: None, held: None, frame }))
+            let orbital_core_runtime::kernel::guest_hosting::GuestStepLater { trait_name, row, event, payload, tick, frame, done, .. } = ask;
+            done((|| -> Result<DispatchOutcomes, String> {
+                let mut progress = self.kernel.program_turn().start_isolated_step(trait_name, row, event, payload, tick, frame).map_err(|e| format!("{e:?}"))?;
+                loop {
+                    match progress {
+                        Progress::Done(outcomes) => return Ok(outcomes),
+                        Progress::Await { continuation, requests } => {
+                            let replies = requests
+                                .iter()
+                                .map(|pending| IoReply {
+                                    id: pending.id,
+                                    answer: match &pending.request {
+                                        IoRequest::Os { .. } => {
+                                            self.reads.fetch_add(1, Ordering::SeqCst);
+                                            IoAnswer::Os(Ok(Value::object(orbital_core_base::value::ValueMap::from_iter([("data".into(), Value::bytes(b"hello".to_vec()))])).into()))
+                                        }
+                                        IoRequest::ReadRow { .. } => IoAnswer::Row(Ok(Value::Null)),
+                                        other => panic!("the guest asks for {other:?}"),
+                                    },
+                                })
+                                .collect();
+                            progress = self.kernel.resume(continuation, replies).map_err(|e| format!("{e:?}"))?;
+                        }
+                    }
+                }
+            })())
         }
     }
 
@@ -5825,6 +5823,7 @@ mod served_guest {
     fn owner_turns_opener() -> Arc<RuntimeKernel> {
         let submit = |command: serde_json::Value| json!([["kernel/submit", "@entity.guest", [command], { "emit": emit() }]]);
         let commit = json!({ "commit": { "trait": "Src", "from": "idle", "event": "SEND", "payload": { "tag": "rb" }, "session": "s1" } });
+        let unnamed = json!({ "commit": { "trait": "Src", "from": "idle", "event": "SEND", "payload": { "tag": "rc" } } });
         let kernel = opener_configured(
             json!([
                 { "from": "idle", "to": "idle", "event": "GO", "effects": [
@@ -5837,6 +5836,7 @@ mod served_guest {
                 { "from": "idle", "to": "idle", "event": "MOUNT", "effects": submit(json!({ "mount": { "route": "/home" } })) },
                 { "from": "idle", "to": "idle", "event": "MOUNT_S1", "effects": submit(json!({ "mount": { "route": "/home", "session": "s1" } })) },
                 { "from": "idle", "to": "idle", "event": "STEP_S1", "effects": submit(commit) },
+                { "from": "idle", "to": "idle", "event": "STEP", "effects": submit(unnamed) },
                 { "from": "idle", "to": "idle", "event": "CLOCK", "effects": [["clock/submit", "@payload.cmds", { "emit": emit() }]] },
                 { "from": "idle", "to": "idle", "event": "SCHEDULE", "effects": [
                     ["program/inputs", { "guest": "@entity.guest", "schedule": true, "emit": emit() }]
@@ -5851,16 +5851,21 @@ mod served_guest {
         kernel
     }
 
-    /// How many host messages the guest has run in its program's mailbox, and in its sessions' mailboxes.
-    fn host_runs_by_owner(kernel: &RuntimeKernel) -> (usize, usize) {
+    /// How many `kind` messages the guest has run in its program's mailbox, and in its other processes' (a session's or
+    /// a row's: the record names a mailbox by where it ran, `program` or `scheduler-<n>`).
+    fn runs_by_mailbox(kernel: &RuntimeKernel, kind: &str) -> (usize, usize) {
         let read = run(kernel, "SCHEDULE");
         let ran = read["got"]["schedule"].as_array().expect("a schedule");
-        let program = ran.iter().filter(|point| point["kind"] == "host-run" && point["mailbox"] == "program").count();
-        let sessions = ran
+        let program = ran.iter().filter(|point| point["kind"] == kind && point["mailbox"] == "program").count();
+        let others = ran
             .iter()
-            .filter(|point| point["kind"] == "host-run" && point["mailbox"].as_str().is_some_and(|mailbox| mailbox.starts_with("session:")))
+            .filter(|point| point["kind"] == kind && point["mailbox"].as_str().is_some_and(|mailbox| mailbox.starts_with("scheduler-")))
             .count();
-        (program, sessions)
+        (program, others)
+    }
+
+    fn host_runs_by_owner(kernel: &RuntimeKernel) -> (usize, usize) {
+        runs_by_mailbox(kernel, "host-run")
     }
 
     /// `event` run on the opener, answered without a refusal or a failed command.
@@ -5876,7 +5881,7 @@ mod served_guest {
         run(&kernel, "S1");
         let before = host_runs_by_owner(&kernel).1;
         submitted(&kernel, "SEAL");
-        assert_eq!(host_runs_by_owner(&kernel).1, before + 2, "s1's record is copied and put back by s1's messages");
+        assert_eq!(host_runs_by_owner(&kernel).1, before + 4, "s1's record and its keyed row's are each copied and put back by their own messages");
     }
 
     #[test]
@@ -5906,9 +5911,17 @@ mod served_guest {
     #[test]
     fn a_committed_step_naming_a_session_is_that_sessions_message() {
         let kernel = owner_turns_opener();
-        let before = host_runs_by_owner(&kernel).1;
+        let before = runs_by_mailbox(&kernel, "dispatch");
         submitted(&kernel, "STEP_S1");
-        assert_eq!(host_runs_by_owner(&kernel).1, before + 1);
+        assert_eq!(runs_by_mailbox(&kernel, "dispatch"), (before.0, before.1 + 1));
+    }
+
+    #[test]
+    fn control_a_committed_step_naming_no_session_is_the_guest_programs_message() {
+        let kernel = owner_turns_opener();
+        let before = runs_by_mailbox(&kernel, "dispatch");
+        submitted(&kernel, "STEP");
+        assert_eq!(runs_by_mailbox(&kernel, "dispatch"), (before.0 + 1, before.1));
     }
 
     fn arm(kernel: &RuntimeKernel, guest: Option<serde_json::Value>, trait_name: &str) {

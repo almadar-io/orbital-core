@@ -163,6 +163,7 @@ fn stepping_opener_of(program: OrbitalSchema, hosting: Option<Arc<dyn GuestHosti
                     { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] },
                     { "from": "idle", "to": "idle", "event": "STEP", "effects": [["set", "@entity.got", ["kernel/step", "@entity.guest", "@payload.request"]]] },
                     { "from": "idle", "to": "idle", "event": "SUBMIT", "effects": [["kernel/submit", "@entity.guest", [{ "commit": { "trait": "Walker", "from": "idle", "event": "WALK", "payload": {} } }], { "emit": { "success": "SUBMITTED", "failure": "REFUSED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "SUBMIT_LEG", "effects": [["kernel/submit", "@entity.guest", [{ "commit": { "trait": "Walker", "from": "idle", "event": "WALK", "payload": {}, "leg": "@payload.leg" } }], { "emit": { "success": "SUBMITTED", "failure": "REFUSED" } }]] },
                     { "from": "idle", "to": "idle", "event": "SUBMITTED", "effects": [["set", "@entity.got", "@payload.value"]] },
                     { "from": "idle", "to": "idle", "event": "TELL", "effects": [["program/dispatch", "Sender.SEND_TOUCH", { "key": "k" }, { "guest": "@entity.guest" }, { "emit": { "success": "TOLD", "failure": "REFUSED" } }]] },
                     { "from": "idle", "to": "idle", "event": "TOLD", "effects": [["set", "@entity.told", "@payload.value"]] }] } }] }]
@@ -328,8 +329,10 @@ fn no_leg() -> orbital_core_runtime::effects::executor::SubstrateFailure {
 struct SteppingHost {
     kernel: Arc<RuntimeKernel>,
     ran: Arc<std::sync::Mutex<Vec<(String, String)>>>,
-    /// A thread ran a step with the blocking form.
-    blocked: std::sync::atomic::AtomicBool,
+    /// Whether the leg scope of `L1` is open.
+    in_scope: std::sync::atomic::AtomicBool,
+    /// The leg each posted step named, and whether it was posted inside that leg's scope.
+    posted: std::sync::Mutex<Vec<(Option<String>, bool)>>,
 }
 
 impl GuestHost for SteppingHost {
@@ -369,18 +372,9 @@ impl GuestHost for SteppingHost {
     fn tick_pass(&self) -> Result<DispatchOutcomes, String> {
         Ok(Default::default())
     }
-    fn step(&self, ask: orbital_core_runtime::kernel::guest_hosting::GuestStep<'_>) -> Result<DispatchOutcomes, String> {
-        let orbital_core_runtime::kernel::guest_hosting::GuestStep { trait_name, row, event, payload, tick, frame, .. } = ask;
-        let (trait_name, row, event, tick) = (trait_name.to_string(), row.map(str::to_string), event.to_string(), tick.map(str::to_string));
-        let start: DispatchStart = isolated_step_start(trait_name, row, event, payload, tick, frame);
-        self.blocked.store(true, std::sync::atomic::Ordering::SeqCst);
-        let reply = self.kernel.program_turn().send_guest_dispatch(ViewerDispatch::new(None, None, start), false).map_err(|_| "the step was not sent".to_string())?;
-        let outcomes = reply.wait().map_err(|e| e.to_string())?;
-        self.ran.lock().unwrap().extend(outcomes.iter().map(|(_, r)| (r.previous_state.to_string(), r.new_state.to_string())));
-        Ok(outcomes)
-    }
     fn step_later(&self, ask: orbital_core_runtime::kernel::guest_hosting::GuestStepLater<'_>) {
-        let orbital_core_runtime::kernel::guest_hosting::GuestStepLater { trait_name, row, event, payload, tick, frame, done } = ask;
+        let orbital_core_runtime::kernel::guest_hosting::GuestStepLater { trait_name, row, event, payload, tick, leg, frame, done, .. } = ask;
+        self.posted.lock().unwrap().push((leg.map(str::to_string), self.in_scope.load(std::sync::atomic::Ordering::SeqCst)));
         let (trait_name, row, event, tick) = (trait_name.to_string(), row.map(str::to_string), event.to_string(), tick.map(str::to_string));
         let start: DispatchStart = isolated_step_start(trait_name, row, event, payload, tick, frame);
         let ran = Arc::clone(&self.ran);
@@ -393,6 +387,15 @@ impl GuestHost for SteppingHost {
             }),
             Err(_) => done(Err("the step was not sent".to_string())),
         }
+    }
+    fn in_leg(&self, leg: &str, run: Box<dyn FnOnce() -> Result<(), String> + '_>) -> Result<(), String> {
+        if leg != "L1" {
+            return Err(format!("no open leg {leg}"));
+        }
+        self.in_scope.store(true, std::sync::atomic::Ordering::SeqCst);
+        let ran = run();
+        self.in_scope.store(false, std::sync::atomic::Ordering::SeqCst);
+        ran
     }
 }
 
@@ -410,7 +413,7 @@ impl GuestHosting for SteppingHosting {
 #[test]
 fn a_hosted_guests_dry_steps_frame_and_restore_inside_their_own_messages() {
     let (kernel, _sink, _handles) = served(walking_program());
-    let host = Arc::new(SteppingHost { kernel, ran: Default::default(), blocked: Default::default() });
+    let host = Arc::new(SteppingHost { kernel, ran: Default::default(), in_scope: Default::default(), posted: Default::default() });
     let (opener, guest) = stepping_opener_of(walking_program(), Some(Arc::new(SteppingHosting(Arc::clone(&host)))));
     let held_state = |guest: &RuntimeKernel| guest.program_turn().snapshot_trait("Walker", None).state;
     let before = held_state(&guest);
@@ -470,7 +473,7 @@ fn blocked_in_place(kernel: &RuntimeKernel) -> u64 {
 #[test]
 fn an_unkeyed_hosted_guest_dispatch_from_a_parking_turn_blocks_no_scheduler_thread() {
     let (kernel, _sink, _handles) = served(walking_program());
-    let host = Arc::new(SteppingHost { kernel, ran: Default::default(), blocked: Default::default() });
+    let host = Arc::new(SteppingHost { kernel, ran: Default::default(), in_scope: Default::default(), posted: Default::default() });
     let (opener, _guest) = stepping_opener_of(walking_program(), Some(Arc::new(SteppingHosting(host))));
     let _ = opener.start_owners();
     let before = blocked_in_place(&opener);
@@ -484,11 +487,11 @@ fn an_unkeyed_hosted_guest_dispatch_from_a_parking_turn_blocks_no_scheduler_thre
 }
 
 // G-ORBITAL-CORE-366: an opener's `kernel/step` of its hosted guest, from a turn that parks, hands the step to the host's
-// later form: no thread runs it with the blocking form, and the step still answers.
+// later form, and the step still answers.
 #[test]
 fn g_orbital_core_366_a_hosted_guests_step_from_a_parking_turn_answers_later_and_no_thread_waits_on_it() {
     let (kernel, _sink, _handles) = served(walking_program());
-    let host = Arc::new(SteppingHost { kernel, ran: Default::default(), blocked: Default::default() });
+    let host = Arc::new(SteppingHost { kernel, ran: Default::default(), in_scope: Default::default(), posted: Default::default() });
     let (opener, _guest) = stepping_opener_of(walking_program(), Some(Arc::new(SteppingHosting(Arc::clone(&host)))));
     let _ = opener.start_owners();
     let request = from_json_value(&json!({ "request": { "trait": "Walker", "from": "idle", "event": "WALK", "entity": {} } })).unwrap();
@@ -497,7 +500,6 @@ fn g_orbital_core_366_a_hosted_guests_step_from_a_parking_turn_answers_later_and
     bounded("STEP", move || crate::support::door::run(&asking.program_turn(), "Opener", None, "STEP", request).map(|_| ()).map_err(|e| e.to_string())).expect("the opener's step of its guest ended");
     assert!(parks_on_host_asks(&opener) > parked, "the opener's turn did not park on the step");
     assert_eq!(fired(&opener), serde_json::json!(true), "the step answered");
-    assert!(!host.blocked.load(std::sync::atomic::Ordering::SeqCst), "a thread ran the guest's step with the blocking form");
 }
 
 /// A split guest's host whose events requests and dispatches answer only when the test lets them.
@@ -842,12 +844,12 @@ fn a_calling_thread_turn_parks_on_later_guest_work() {
     assert!(entity(&opener_kernel)["guest"].is_string(), "the turn resumed with the guest work's answer: {}", entity(&opener_kernel));
 }
 
-// Control: a commit into a hosted guest is the guest's message, so the opener's turn parks on it (EXEC-CONC-9a) and the
-// host's blocking `step` is never used; the dispatch that asked still answers with the step's outcome.
+// Control: a commit into a hosted guest is the guest's message, so the opener's turn parks on it (EXEC-CONC-9a); the
+// dispatch that asked still answers with the step's outcome.
 #[test]
 fn control_a_now_form_guest_work_is_answered_in_the_turn() {
     let (kernel, _sink, _handles) = served(walking_program());
-    let host = Arc::new(SteppingHost { kernel, ran: Default::default(), blocked: Default::default() });
+    let host = Arc::new(SteppingHost { kernel, ran: Default::default(), in_scope: Default::default(), posted: Default::default() });
     let (opener, _guest) = stepping_opener_of(walking_program(), Some(Arc::new(SteppingHosting(Arc::clone(&host)))));
     let parked = parks_on_host_asks(&opener);
     let asking = Arc::clone(&opener);
@@ -856,7 +858,36 @@ fn control_a_now_form_guest_work_is_answered_in_the_turn() {
     assert!(entity["got"]["failed"].is_null() && entity["got"]["answers"][0]["step"].is_object(), "the commit answered: {entity}");
     assert_eq!(*host.ran.lock().unwrap(), vec![("idle".to_string(), "touched".to_string())]);
     assert!(parks_on_host_asks(&opener) > parked, "the commit waited on the guest in place");
-    assert!(!host.blocked.load(std::sync::atomic::Ordering::SeqCst), "the commit used the host's blocking step");
+}
+
+/// An opener whose `SUBMIT_LEG` of `leg` into its hosted guest has ended.
+fn submitted_into_leg(leg: &str) -> (Arc<RuntimeKernel>, Arc<SteppingHost>, u64) {
+    let (kernel, _sink, _handles) = served(walking_program());
+    let host = Arc::new(SteppingHost { kernel, ran: Default::default(), in_scope: Default::default(), posted: Default::default() });
+    let (opener, _guest) = stepping_opener_of(walking_program(), Some(Arc::new(SteppingHosting(Arc::clone(&host)))));
+    let parked = parks_on_host_asks(&opener);
+    let asking = Arc::clone(&opener);
+    let payload: Value = from_json_value(&json!({ "leg": leg })).unwrap();
+    bounded("SUBMIT_LEG", move || asking.program_turn().dispatch("Opener", None, "SUBMIT_LEG", payload).map(|_| ()).map_err(|e| e.to_string())).expect("the opener's submit ended");
+    (opener, host, parked)
+}
+
+// EXEC-CONC-9a: a leg's commit into a hosted guest is posted inside the leg's scope and the opener's turn parks on it.
+#[test]
+fn a_leg_commit_into_a_hosted_guest_parks_and_lands_in_its_leg() {
+    let (opener, host, parked) = submitted_into_leg("L1");
+    let entity = serde_json::to_value(&opener.program_turn().snapshot_trait("Opener", None).entity).unwrap();
+    assert!(entity["got"]["failed"].is_null() && entity["got"]["answers"][0]["step"].is_object(), "the commit answered: {entity}");
+    assert_eq!(*host.posted.lock().unwrap(), vec![(Some("L1".to_string()), true)]);
+    assert!(parks_on_host_asks(&opener) > parked, "the commit waited on the guest in place");
+}
+
+#[test]
+fn control_a_commit_into_an_unopened_leg_answers_the_failure_and_posts_nothing() {
+    let (opener, host, _) = submitted_into_leg("L2");
+    let entity = serde_json::to_value(&opener.program_turn().snapshot_trait("Opener", None).entity).unwrap();
+    assert_eq!(entity["got"]["failed"].as_f64(), Some(0.0), "the refused leg is the command's failure: {entity}");
+    assert!(host.posted.lock().unwrap().is_empty() && host.ran.lock().unwrap().is_empty(), "a step ran outside its leg");
 }
 
 // P-097 B-iii/B-iv (EXEC-CONC-7, -9a): a guest with no host of its own is served by its opener's scheduler. Its work is
