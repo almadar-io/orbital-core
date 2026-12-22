@@ -1,6 +1,6 @@
 //! The runner of a kernel no host drives (EXEC-CONC-2, one scheduler): its owners' mailboxes run on the calling-thread
 //! scheduler ([`super::scheduler::here`]), one bounded turn at a time, and every ask a step makes is answered by the
-//! kernel's own port ([`crate::resumable::IoPort`]'s `answer_here`). A kernel behind the `Arc` of
+//! kernel's own port ([`crate::resumable::IoPort`]'s `answer_here`, or `answer_hostless` for a guest with no host). A kernel behind the `Arc` of
 //! [`RuntimeKernel::shared`] is served when it is made shared, so every entry is a message to its Program mailbox and
 //! the caller drains until the reply lands.
 
@@ -29,7 +29,10 @@ struct KernelAnswers;
 
 impl AskScope for KernelAnswers {
     fn answer(&self, kernel: &RuntimeKernel, _ask: &super::Answering, request: &IoRequest) -> IoAnswer {
-        kernel.io.answer_here(request)
+        match kernel.io.no_port_host() {
+            true => kernel.answer_hostless(request),
+            false => kernel.io.answer_here(request),
+        }
     }
 }
 
@@ -237,5 +240,46 @@ impl OwnerRunner for HereRunner {
 
     fn completion_waits(&self, _key: &str, _session_waits: &dyn Fn(&str) -> bool) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::KernelConfig;
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+    use crate::effects::executor::{SubstrateFailure, SubstrateHandler};
+    use crate::entity_source::InMemoryEntityCache;
+
+    struct Answered;
+
+    impl SubstrateHandler for Answered {
+        fn run(&self, _: &str, _: &[Value]) -> Result<Value, SubstrateFailure> {
+            Ok(Value::Bool(true))
+        }
+    }
+
+    fn kernel() -> Arc<RuntimeKernel> {
+        let config = KernelConfig { substrate_handler: Some(Arc::new(Answered)), ..KernelConfig::default() };
+        RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), config)
+    }
+
+    fn scoped_answer(kernel: &RuntimeKernel) -> IoAnswer {
+        let runner = kernel.here_runner.read().clone().expect("a kernel no host drives has a runner");
+        let ask = super::super::Answering::of(super::super::AskId::mint(), 0, None, false);
+        let request = IoRequest::Substrate { op: "audio/clock".to_string(), args: Vec::new(), key: None, site: None, asker: Default::default() };
+        runner.scope(AskScopeOf::Program).answer(kernel, &ask, &request)
+    }
+
+    #[test]
+    fn a_hostless_guests_ask_is_answered_by_its_own_scope() {
+        let guest = kernel();
+        guest.io.set_no_port_host();
+        assert!(matches!(scoped_answer(&guest), IoAnswer::Substrate(Err(_))));
+    }
+
+    #[test]
+    fn control_a_kernel_that_is_no_hostless_guest_answers_from_its_own_port() {
+        assert!(matches!(scoped_answer(&kernel()), IoAnswer::Substrate(Ok(Value::Bool(true)))));
     }
 }

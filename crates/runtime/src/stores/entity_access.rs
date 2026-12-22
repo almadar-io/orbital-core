@@ -232,34 +232,25 @@ pub fn defaults_to_now(field: &orbital_core_base::schema::FieldDefinition) -> bo
     field.default.as_ref().and_then(|default| default.as_str()) == Some("@now")
 }
 
-/// The entity's stored fields whose default is `@now`, with the shape their type holds an instant in: a create that
-/// passes no value for one stores the step's instant (owner ruling 2026-12-01).
-pub fn now_defaults(def: &EntityDefinition) -> Vec<(String, StampShape)> {
-    now_defaults_of(&def.fields)
+/// Whether `field` is one of the `@now` defaults of its kind: `@intrinsic` or stored. Never a `@derived` field.
+fn stamps_at_birth(field: &orbital_core_base::schema::FieldDefinition, intrinsic: bool) -> bool {
+    (field.intrinsic == Some(true)) == intrinsic && field.derived.is_none() && defaults_to_now(field)
 }
 
-/// [`now_defaults`] over a field list.
-pub fn now_defaults_of(fields: &[orbital_core_base::schema::FieldDefinition]) -> Vec<(String, StampShape)> {
+/// The fields whose default is `@now`, with the shape their type holds an instant in. Stored (`intrinsic` false): a
+/// create that passes no value for one stores the step's instant (owner ruling 2026-12-01). `@intrinsic`: held in the
+/// owning trait's own frame, never a stored column.
+pub fn now_defaults(fields: &[orbital_core_base::schema::FieldDefinition], intrinsic: bool) -> Vec<(String, StampShape)> {
     fields
         .iter()
-        .filter(|f| f.intrinsic != Some(true) && f.derived.is_none() && defaults_to_now(f))
+        .filter(|f| stamps_at_birth(f, intrinsic))
         .filter_map(|f| Some((f.name.clone()?, StampShape::of(&f.field_type))))
         .collect()
 }
 
-/// Whether `def` has an [`intrinsic_now_defaults`] field. Allocates nothing.
+/// Whether `def` has an `@intrinsic` [`now_defaults`] field. Allocates nothing.
 pub fn has_intrinsic_now_defaults(def: &EntityDefinition) -> bool {
-    def.fields.iter().any(|f| f.intrinsic == Some(true) && f.derived.is_none() && defaults_to_now(f))
-}
-
-/// The entity's `@intrinsic` fields whose default is `@now`, with the shape their type holds an instant in: held in the
-/// owning trait's own frame, never a stored column.
-pub fn intrinsic_now_defaults(def: &EntityDefinition) -> Vec<(String, StampShape)> {
-    def.fields
-        .iter()
-        .filter(|f| f.intrinsic == Some(true) && f.derived.is_none() && defaults_to_now(f))
-        .filter_map(|f| Some((f.name.clone()?, StampShape::of(&f.field_type))))
-        .collect()
+    def.fields.iter().any(|f| stamps_at_birth(f, true))
 }
 
 /// An entity's four declared access directives, resolved from its schema
@@ -335,7 +326,7 @@ impl EntityAccessPolicies {
                 .filter_map(|f| Some((f.name.clone()?, crate::kernel::field_default(f)?)))
                 .collect(),
             stamps: declared_stamps_of(fields),
-            now_defaults: now_defaults_of(fields),
+            now_defaults: now_defaults(fields, false),
             ..Self::default()
         }
     }
@@ -1380,27 +1371,9 @@ pub fn resolve_held(
     bound
 }
 
-/// Each entity's one relation field to the `[identity]` entity, entity name to field name, over `defs`: an entity with
-/// exactly one such field has an entry, one with none or several has none (`@held` then refuses). Built once at
-/// registration and read by every site that evaluates an access policy.
-pub fn identity_fields_of<'a>(defs: impl Iterator<Item = &'a EntityDefinition> + Clone) -> HashMap<String, String> {
-    let Some(identity) = defs.clone().find(|def| def.identity).map(|def| def.name.as_str()) else {
-        return HashMap::new();
-    };
-    defs.filter_map(|def| {
-        let mut related = def.fields.iter().filter(|field| {
-            field.intrinsic != Some(true) && field.relation.as_ref().is_some_and(|relation| relation.entity == identity)
-        });
-        let field = related.next()?;
-        if related.next().is_some() {
-            return None;
-        }
-        Some((def.name.clone(), field.name.clone()?))
-    })
-    .collect()
-}
-
-/// [`identity_fields_of`] over `defs` and over the entities the programs only expect: an `expects entity <Name> { .. }`
+/// Each entity's one relation field to the `[identity]` entity, entity name to field name: an entity with exactly one
+/// such field has an entry, one with none or several has none (`@held` then refuses). Built once at registration and
+/// read by every site that evaluates an access policy. Over `defs` and over the entities the programs only expect: an `expects entity <Name> { .. }`
 /// of a name no definition in `defs` declares contributes its declared shape the same way, and an
 /// `expects entity <Name> [identity]` names the identity entity when no definition does. An atom replayed alone
 /// declares `Person [identity]` and `ChannelMember` only as expectations, and `@held` reads them all the same.
@@ -1491,6 +1464,40 @@ mod tests {
             .map(|order| orbital_core_base::schema::types::EntityIndex { fields: vec!["g".to_string()], order_by: Some(order.to_string()), nearest: None })
             .collect();
         store_index_paths(&fields, &indexes).into_iter().map(|index| index.order_by).collect()
+    }
+
+    #[test]
+    fn now_defaults_splits_stored_from_intrinsic_and_skips_derived() {
+        let def: EntityDefinition = orbital_core_base::json_value::from_json_value(&serde_json::json!({ "name": "Note", "fields": [
+            { "name": "at", "type": "number", "default": "@now" },
+            { "name": "born", "type": "number", "default": "@now", "intrinsic": true },
+            { "name": "computed", "type": "number", "default": "@now", "derived": "@entity.at" },
+            { "name": "title", "type": "string", "default": "x" }
+        ] }))
+        .unwrap();
+        let names = |intrinsic| now_defaults(&def.fields, intrinsic).into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+        assert_eq!(names(false), vec!["at"]);
+        assert_eq!(names(true), vec!["born"]);
+        assert!(has_intrinsic_now_defaults(&def));
+        let stored: Vec<String> = EntityAccessPolicies::of_fields(&def.fields).now_defaults.into_iter().map(|(name, _)| name).collect();
+        assert_eq!(stored, vec!["at"]);
+    }
+
+    #[test]
+    fn identity_fields_are_the_one_non_intrinsic_relation_to_the_identity_entity() {
+        let to_person = |name: &str| serde_json::json!({ "name": name, "type": "relation", "relation": { "entity": "Person", "cardinality": "one" } });
+        let mut mine = to_person("mine");
+        mine["intrinsic"] = serde_json::json!(true);
+        let defs: Vec<EntityDefinition> = orbital_core_base::json_value::from_json_value(&serde_json::json!([
+            { "name": "Person", "identity": true, "fields": [] },
+            { "name": "Member", "fields": [to_person("who"), mine] },
+            { "name": "Pair", "fields": [to_person("a"), to_person("b")] },
+            { "name": "Plain", "fields": [] }
+        ]))
+        .unwrap();
+        let expected = HashMap::from([("Member".to_string(), "who".to_string())]);
+        assert_eq!(identity_fields_expecting(defs.iter(), std::iter::empty()), expected);
+        assert!(identity_fields_expecting(defs.iter().skip(1), std::iter::empty()).is_empty());
     }
 
     #[test]
@@ -2065,5 +2072,5 @@ pub use orbital_core_base::entity_vocabulary::{EQUALITY_OPS, vocabulary, identit
 /// frame, resolved when the frame first exists (owner ruling 2026-12-01). Allocates nothing.
 pub fn has_runtime_now_defaults(def: &EntityDefinition) -> bool {
     def.persistence == Some(orbital_core_base::schema::Persistence::Runtime)
-        && def.fields.iter().any(|f| f.intrinsic != Some(true) && f.derived.is_none() && defaults_to_now(f))
+        && def.fields.iter().any(|f| stamps_at_birth(f, false))
 }

@@ -69,6 +69,21 @@ struct SessionView {
     theme: Option<Option<Arc<str>>>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ViewField {
+    Locale,
+    Theme,
+}
+
+impl ViewField {
+    fn of(self, view: &mut SessionView) -> &mut Option<Option<Arc<str>>> {
+        match self {
+            ViewField::Locale => &mut view.locale,
+            ViewField::Theme => &mut view.theme,
+        }
+    }
+}
+
 /// Who one dispatch steps as (EXEC-FIELD-3): each session's `@user` binding read once, the run's own when it starts and
 /// any other on the run's first read of it, then fixed for the run, its replays, the units it calls, the runs it starts
 /// and the completions of the asks it makes. Only the run's own committed sign-in or sign-out changes it.
@@ -123,51 +138,36 @@ impl RunIdentity {
         !matches!(binding, Some((_, Some(IdentityBinding::Subject { .. }))))
     }
 
-    /// `key`'s bound locale for the run: the one it holds, else `live` read now and held from then on.
-    pub(super) fn fixed_locale(&self, key: Option<&Arc<str>>, live: impl FnOnce() -> Option<Arc<str>>) -> Option<Arc<str>> {
+    /// `key`'s bound locale or theme key for the run: the one it holds, else `live` read now and held from then on.
+    pub(super) fn fixed_view(&self, field: ViewField, key: Option<&Arc<str>>, live: impl FnOnce() -> Option<Arc<str>>) -> Option<Arc<str>> {
         let Some(name) = table_key(key.map(|key| &**key)) else { return live() };
         let mut held = self.views.lock();
-        if let Some(Some(locale)) = held.slot(&name).map(|view| view.locale.clone()) {
-            return locale;
+        if let Some(Some(value)) = held.slot(&name).map(|view| field.of(view).clone()) {
+            return value;
         }
-        let locale = live();
+        let value = live();
         match held.slot(&name) {
-            Some(view) => view.locale = Some(locale.clone()),
-            None => held.insert(name, SessionView { locale: Some(locale.clone()), theme: None }),
+            Some(view) => *field.of(view) = Some(value.clone()),
+            None => {
+                let mut view = SessionView::default();
+                *field.of(&mut view) = Some(value.clone());
+                held.insert(name, view);
+            }
         }
-        locale
+        value
     }
 
-    /// `key`'s bound theme key for the run: the one it holds, else `live` read now and held from then on.
-    pub(super) fn fixed_theme(&self, key: Option<&Arc<str>>, live: impl FnOnce() -> Option<Arc<str>>) -> Option<Arc<str>> {
-        let Some(name) = table_key(key.map(|key| &**key)) else { return live() };
-        let mut held = self.views.lock();
-        if let Some(Some(theme)) = held.slot(&name).map(|view| view.theme.clone()) {
-            return theme;
-        }
-        let theme = live();
-        match held.slot(&name) {
-            Some(view) => view.theme = Some(theme.clone()),
-            None => held.insert(name, SessionView { locale: None, theme: Some(theme.clone()) }),
-        }
-        theme
-    }
-
-    /// The run's own committed `locale/set` of `session`, or the server's answer to its delegated one.
-    pub(super) fn commit_locale(&self, session: &SessionKey, locale: Option<Arc<str>>) {
+    /// The run's own committed `locale/set`, `theme/set` or `theme/clear` of `session`, or the server's answer to its
+    /// delegated one.
+    pub(super) fn commit_view(&self, field: ViewField, session: &SessionKey, value: Option<Arc<str>>) {
         let mut held = self.views.lock();
         match held.slot(session) {
-            Some(view) => view.locale = Some(locale),
-            None => held.insert(session.clone(), SessionView { locale: Some(locale), theme: None }),
-        }
-    }
-
-    /// The run's own committed `theme/set` or `theme/clear` of `session`, or the server's answer to its delegated one.
-    pub(super) fn commit_theme(&self, session: &SessionKey, theme: Option<Arc<str>>) {
-        let mut held = self.views.lock();
-        match held.slot(session) {
-            Some(view) => view.theme = Some(theme),
-            None => held.insert(session.clone(), SessionView { locale: None, theme: Some(theme) }),
+            Some(view) => *field.of(view) = Some(value),
+            None => {
+                let mut view = SessionView::default();
+                *field.of(&mut view) = Some(value);
+                held.insert(session.clone(), view);
+            }
         }
     }
 
@@ -1387,5 +1387,37 @@ mod refusal_log_tests {
     fn control_a_refusal_nothing_routes_still_logs_as_an_error() {
         let seen = refused_sign_in(None);
         assert!(seen.contains(&tracing::Level::ERROR), "{seen:?}");
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+
+    #[test]
+    fn a_locale_and_a_theme_are_each_read_once_and_changed_only_by_their_own_commit() {
+        let run = RunIdentity::default();
+        let key: Arc<str> = "s".into();
+        let session = table_key(Some("s")).expect("a plain session id");
+        let read = |field, live: &str| run.fixed_view(field, Some(&key), || Some(live.into()));
+
+        assert_eq!(read(ViewField::Locale, "en").as_deref(), Some("en"));
+        assert_eq!(read(ViewField::Theme, "dark").as_deref(), Some("dark"));
+        assert_eq!(read(ViewField::Locale, "fr").as_deref(), Some("en"));
+
+        run.commit_view(ViewField::Theme, &session, None);
+        assert_eq!(read(ViewField::Theme, "light"), None);
+        assert_eq!(read(ViewField::Locale, "fr").as_deref(), Some("en"));
+    }
+
+    #[test]
+    fn a_commit_before_any_read_leaves_the_other_field_unread() {
+        let run = RunIdentity::default();
+        let key: Arc<str> = "s".into();
+        let session = table_key(Some("s")).expect("a plain session id");
+        run.commit_view(ViewField::Locale, &session, Some("ar".into()));
+
+        assert_eq!(run.fixed_view(ViewField::Locale, Some(&key), || None).as_deref(), Some("ar"));
+        assert_eq!(run.fixed_view(ViewField::Theme, Some(&key), || Some("dark".into())).as_deref(), Some("dark"));
     }
 }

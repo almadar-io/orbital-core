@@ -55,7 +55,7 @@ impl crate::kernel::Turn<'_> {
     pub(super) fn run_locale(&self) -> Option<Arc<str>> {
         let Some(run) = self.run_identity() else { return self.session_locale() };
         let session = self.thread_session();
-        run.fixed_locale(session.as_ref(), || self.live_locale(session.as_ref()))
+        run.fixed_view(super::identity_session::ViewField::Locale, session.as_ref(), || self.live_locale(session.as_ref()))
     }
 
     /// The locale a response's frame delta carries to the client; `None` on a client kernel (it mirrors, never owns).
@@ -72,7 +72,7 @@ impl crate::kernel::Turn<'_> {
             return;
         };
         if let Some(run) = self.run_identity() {
-            run.commit_locale(&session, locale.code.as_deref().map(Arc::from));
+            run.commit_view(super::identity_session::ViewField::Locale, &session, locale.code.as_deref().map(Arc::from));
         }
         self.records.set_locale(&session, locale.code.as_deref().map(Arc::from));
     }
@@ -130,7 +130,7 @@ impl crate::kernel::Turn<'_> {
                 return;
             };
             if let Some(run) = self.run_identity() {
-                run.commit_locale(&session, Some(Arc::clone(&code)));
+                run.commit_view(super::identity_session::ViewField::Locale, &session, Some(Arc::clone(&code)));
             }
             self.records.set_locale(&session, Some(code));
         }

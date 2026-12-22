@@ -152,22 +152,8 @@ enum NowSlot {
 /// Whether answering `request` cannot start a dispatch on a kernel: rows, `os`, the clock, randomness, secrets and plain
 /// service calls. A guest, substrate, agent, `program/*` or any other ask goes down the park path.
 fn cannot_enter_a_kernel(request: &IoRequest) -> bool {
-    matches!(
-        request,
-        IoRequest::ReadRow { .. }
-            | IoRequest::ListRows { .. }
-            | IoRequest::QueryRows { .. }
-            | IoRequest::CreateRow { .. }
-            | IoRequest::WriteRow { .. }
-            | IoRequest::DeleteRow { .. }
-            | IoRequest::WriteRows { .. }
-            | IoRequest::CommitRows { .. }
-            | IoRequest::Os { .. }
-            | IoRequest::Clock
-            | IoRequest::Random { .. }
-            | IoRequest::Secret { .. }
-            | IoRequest::CallService { .. }
-    )
+    request.is_row_ask()
+        || matches!(request, IoRequest::Os { .. } | IoRequest::Clock | IoRequest::Random { .. } | IoRequest::Secret { .. } | IoRequest::CallService { .. })
 }
 
 impl Drop for AnswerNow<'_> {
@@ -780,6 +766,10 @@ impl IoPort {
         self.rows_in_kernel.load(std::sync::atomic::Ordering::Relaxed) && self.source.holds_rows()
     }
 
+    pub(crate) fn no_port_host(&self) -> bool {
+        self.no_port_host.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub(crate) fn set_no_port_host(&self) {
         self.no_port_host.store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -832,21 +822,15 @@ impl IoPort {
         answered.filter(|answer| answer.answers(request))
     }
 
-    /// The answer of a guest with no host to a parked ask: a row ask of an entity no store driver binds is answered from
-    /// the guest's own rows, checked as `kernel/step`'s contained answerer checks it; every other ask is unprovided.
+    /// The answer of a guest with no host to a parked ask: it answers what its own port holds without a host (its rows of
+    /// entities no store driver binds, checked as `kernel/step`'s contained answerer checks them, its configured clock and
+    /// its `direct_os`); every other ask is unprovided.
     pub(crate) fn answer_hostless(&self, request: &IoRequest, checks: &KernelRowChecks) -> IoAnswer {
-        let row_ask = matches!(
-            request,
-            IoRequest::ReadRow { .. }
-                | IoRequest::ListRows { .. }
-                | IoRequest::QueryRows { .. }
-                | IoRequest::CreateRow { .. }
-                | IoRequest::WriteRow { .. }
-                | IoRequest::DeleteRow { .. }
-                | IoRequest::WriteRows { .. }
-                | IoRequest::CommitRows { .. }
-        );
-        if !row_ask || self.store_driver_for(request).is_some() {
+        // Held by the port itself, no host needed.
+        if matches!(request, IoRequest::Clock | IoRequest::Os { .. }) {
+            return self.answer_here(request);
+        }
+        if !request.is_row_ask() || self.store_driver_for(request).is_some() {
             return super::hosts::unprovided_answer(request);
         }
         let program = Arc::clone(&checks.program.read());
@@ -1156,13 +1140,17 @@ impl IoPort {
         crate::store_driver::failed_answer(request, message.clone())
     }
 
+    /// The failed answer of a row ask on a store-bound entity asked off the resumable path.
+    fn store_bound_failure(&self, request: &IoRequest) -> Option<IoAnswer> {
+        let entity = request_entity(request).filter(|entity| self.store_bound(entity))?;
+        crate::store_driver::failed_answer(request, self.store_off_path(entity))
+    }
+
     /// An ask with no step in flight is answered in place: by the answerer installed on the port when it answers, else
     /// by the port's own source, service, substrate and `os` answerer, except a row ask on a store-bound entity, which fails.
     fn answer_outside_a_step(&self, request: &IoRequest) -> IoAnswer {
-        if let Some(entity) = request_entity(request).filter(|entity| self.store_bound(entity)) {
-            if let Some(answer) = crate::store_driver::failed_answer(request, self.store_off_path(entity)) {
-                return answer;
-            }
+        if let Some(answer) = self.store_bound_failure(request) {
+            return answer;
         }
         match self.answer_installed(request) {
             Some(answer) => answer,
@@ -1174,23 +1162,14 @@ impl IoPort {
     /// its clock; every other ask is [`BlockingHost::answer_at`]'s, so a kernel and a blocking host answer one way. What a
     /// dispatch started by a host that serves no asks of its own is answered with.
     pub(crate) fn answer_here(&self, request: &IoRequest) -> IoAnswer {
-        if let Some(entity) = request_entity(request).filter(|entity| self.store_bound(entity)) {
-            if let Some(answer) = crate::store_driver::failed_answer(request, self.store_off_path(entity)) {
-                return answer;
-            }
+        if let Some(answer) = self.store_bound_failure(request) {
+            return answer;
         }
         let own = |source: &dyn EntitySource| {
             BlockingHost { source, service: self.service.clone(), substrate: self.substrate.as_deref() }.answer_at(self.clock.as_ref(), request)
         };
         match request {
-            IoRequest::ReadRow { .. }
-            | IoRequest::ListRows { .. }
-            | IoRequest::QueryRows { .. }
-            | IoRequest::CreateRow { .. }
-            | IoRequest::WriteRow { .. }
-            | IoRequest::DeleteRow { .. }
-            | IoRequest::WriteRows { .. }
-            | IoRequest::CommitRows { .. } => match request_entity(request) {
+            row if row.is_row_ask() => match request_entity(row) {
                 Some(entity) => own(self.source_for(entity)),
                 None => own(self.source.as_ref()),
             },

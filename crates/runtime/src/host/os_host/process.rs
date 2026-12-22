@@ -4,6 +4,7 @@ use std::prelude::v1::*;
 
 use super::args::{arg_bytes, arg_i64, arg_opt, arg_str, bytes_value, denied};
 use super::fs::FdEntry;
+use super::read_gate::KeptBytes;
 use super::supervise::Exit;
 use super::OsHost;
 use crate::resumable::CallSite;
@@ -27,7 +28,7 @@ pub struct ProcTable {
     pub(super) env: Mutex<HashMap<String, Option<String>>>,
     outliving: Mutex<BTreeSet<i64>>,
     /// Bytes a cancelled keyed `os/stdin-read` had already consumed, handed to the next stdin read.
-    pub(super) stdin_kept: Arc<Mutex<Vec<u8>>>,
+    pub(super) stdin_kept: KeptBytes,
     /// The stdin reads in the order they were asked: a read starts only once the earlier ones have kept their bytes.
     pub(super) stdin_reads: super::read_gate::ReadGate,
 }
@@ -61,7 +62,7 @@ impl ProcTable {
         }
         children.clear();
         self.env.lock().clear();
-        self.stdin_kept.lock().clear();
+        self.stdin_kept.clear();
     }
 }
 
@@ -811,14 +812,9 @@ fn read_bytes_once(reader: &mut impl Read, count: usize) -> Result<Vec<u8>, OsEr
 }
 
 /// The bytes a cancelled read left with stdin come first; the reader is read only when none are kept.
-fn read_kept_or(kept: &Mutex<Vec<u8>>, count: usize, reader: &mut impl Read) -> (Result<Value, OsError>, Vec<u8>) {
-    {
-        let mut held = kept.lock();
-        if !held.is_empty() {
-            let take = count.min(STDIN_CAP).min(held.len());
-            let taken: Vec<u8> = held.drain(..take).collect();
-            return (Ok(stdin_reply(&taken)), taken);
-        }
+fn read_kept_or(kept: &KeptBytes, count: usize, reader: &mut impl Read) -> (Result<Value, OsError>, Vec<u8>) {
+    if let Some(taken) = kept.take(STDIN_LINE, count.min(STDIN_CAP)) {
+        return (Ok(stdin_reply(&taken)), taken);
     }
     match read_bytes_once(reader, count) {
         Ok(bytes) => (Ok(stdin_reply(&bytes)), bytes),
@@ -859,7 +855,7 @@ fn route_stdin<R: Read + Send + 'static>(
                 (outcome, bytes, turn)
             },
             |completions, key, site, (outcome, _, _): (Result<Value, OsError>, Vec<u8>, super::read_gate::ReadTicket)| completions.deliver(key, site, outcome),
-            move |(_, bytes, _turn)| keep.lock().splice(0..0, bytes).for_each(drop),
+            move |(_, bytes, _turn)| keep.keep(STDIN_LINE, bytes),
         )
         .map_err(|error| super::net::later_error(OsOp::StdinRead, error, key));
     }

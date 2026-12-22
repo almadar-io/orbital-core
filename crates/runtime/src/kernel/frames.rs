@@ -289,10 +289,10 @@ impl crate::kernel::Turn<'_> {
             return;
         }
         if crate::entity_access::has_runtime_now_defaults(&def) {
-            self.stamp_frame(key, entity_type, entity_id, crate::entity_access::now_defaults(&def));
+            self.stamp_frame(key, entity_type, entity_id, crate::entity_access::now_defaults(&def.fields, false));
         }
         if def.shared && crate::entity_access::has_intrinsic_now_defaults(&def) {
-            self.stamp_frame(trait_name, entity_type, entity_id, crate::entity_access::intrinsic_now_defaults(&def));
+            self.stamp_frame(trait_name, entity_type, entity_id, crate::entity_access::now_defaults(&def.fields, true));
         }
     }
 

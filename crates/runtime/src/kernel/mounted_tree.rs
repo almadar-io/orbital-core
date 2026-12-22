@@ -196,20 +196,20 @@ impl crate::kernel::Turn<'_> {
         if !mounting && crate::effects::response::LifecycleEvent::parse(&request.event).is_none() {
             return payload;
         }
-        let params = match request.route.as_deref() {
-            Some(route) => self.route_mount_payload(route),
-            None => self.opened_page_params(Self::request_targets(request)),
-        };
-        RuntimeKernel::merge_route_params(params, payload)
+        self.route_params(request.route.as_deref(), Self::request_targets(request), payload)
     }
 
-    /// A route mount's payload for `seeds`, for every entry that runs one (EXEC-SEED-7, EXEC-DIST-15): the params of the
-    /// route it names; for one naming no route, the params this session opened its page with, when a seed is a trait of
-    /// that page. A key the payload carries wins.
+    /// A route mount's payload for `seeds`, for every entry that runs one (EXEC-SEED-7, EXEC-DIST-15).
     pub(crate) fn mount_payload(&self, route: Option<&str>, seeds: &[crate::effects::response::MountSeed], payload: Value) -> Value {
+        self.route_params(route, seeds.iter().map(|seed| seed.r#trait.as_str()), payload)
+    }
+
+    /// `payload` over the params of `route`; with no route, over the params this session opened its page with, when one of
+    /// `targets` is a trait of that page. A key the payload carries wins.
+    fn route_params<'t>(&self, route: Option<&str>, targets: impl Iterator<Item = &'t str>, payload: Value) -> Value {
         let params = match route {
             Some(route) => self.route_mount_payload(route),
-            None => self.opened_page_params(seeds.iter().map(|seed| seed.r#trait.as_str())),
+            None => self.opened_page_params(targets),
         };
         RuntimeKernel::merge_route_params(params, payload)
     }

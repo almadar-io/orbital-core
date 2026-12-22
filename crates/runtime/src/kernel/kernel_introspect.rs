@@ -368,19 +368,7 @@ impl KernelIntrospect for StepKernel {
             return Err(format!("{OP}: guest must be the handle program/open answered"));
         };
         let want = index_want(options)?;
-        let kernel = if handle.as_str() == "self" {
-            self.owner
-                .get()
-                .and_then(std::sync::Weak::upgrade)
-                .ok_or_else(|| format!("{OP}: \"self\" names the kernel the read runs on, and this one is not shared"))?
-        } else {
-            let session = self
-                .guests
-                .upgrade()
-                .and_then(|open| open.read().get(handle.as_str()).cloned())
-                .ok_or_else(|| format!("{OP}: no open guest '{}' (it was never opened or is closed)", handle.as_str()))?;
-            Arc::clone(&session.kernel)
-        };
+        let kernel = self.proc_kernel_of(OP, Some(handle.as_str()))?;
         Ok(kernel.program_index(&want))
     }
 }
@@ -650,20 +638,10 @@ impl StepKernel {
         if !matches!(body, Value::Bool(true)) {
             return Err(format!("{op}: takes true"));
         }
-        let kernel = match guest {
-            Value::String(handle) if handle.as_str() == "self" => self
-                .owner
-                .get()
-                .and_then(std::sync::Weak::upgrade)
-                .ok_or_else(|| format!("{op}: \"self\" names the kernel the step runs on, and this one is not shared"))?,
-            Value::String(handle) => self
-                .guests
-                .upgrade()
-                .and_then(|open| open.read().get(handle.as_str()).cloned())
-                .map(|opened| Arc::clone(&opened.kernel))
-                .ok_or_else(|| format!("{op}: no open guest '{}' (it was never opened or is closed)", handle.as_str()))?,
-            _ => return Err(format!("{op}: guest must be \"self\" or the handle program/open answered")),
+        let Value::String(handle) = guest else {
+            return Err(format!("{op}: guest must be \"self\" or the handle program/open answered"));
         };
+        let kernel = self.proc_kernel_of(op, Some(handle.as_str()))?;
         Ok(Box::new(move || {
             kernel.hold_mail_for_opener();
             Ok(Value::object(ValueMap::default()))
@@ -692,11 +670,7 @@ impl StepKernel {
             return Err(format!("{op}: a step of \"self\" always commits; step it with kernel/commit"));
         }
         let (step_kernel, step_host, embedded): (Arc<RuntimeKernel>, Option<Arc<dyn super::guest_hosting::GuestHost>>, _) = if stepping_self {
-            let owner = self
-                .owner
-                .get()
-                .and_then(std::sync::Weak::upgrade)
-                .ok_or_else(|| format!("{op}: \"self\" names the kernel the step runs on, and this one is not shared"))?;
+            let owner = self.proc_kernel_of(op, Some("self"))?;
             let host: Arc<dyn super::guest_hosting::GuestHost> = Arc::new(SelfHost(Arc::downgrade(&owner)));
             (owner, Some(host), Default::default())
         } else {
@@ -2496,6 +2470,17 @@ mod tests {
         assert_ne!(first, second, "the runs read one position");
         assert_eq!(listed(&first.0), 1);
         assert_eq!(listed(&seen(&kernel.program_turn()).0), 0, "the threads' positions leaked into this thread's");
+    }
+
+    #[test]
+    fn the_kernel_resolver_answers_self_and_refuses_an_unknown_guest() {
+        let kernel = kernel();
+        let turn = kernel.program_turn();
+        let view = turn.step_kernel();
+        let own = view.proc_kernel_of("kernel/index", Some("self")).map(|found| Arc::ptr_eq(&found, &kernel));
+        assert_eq!(own, Ok(true));
+        let missing = view.proc_kernel_of("kernel/index", Some("no-such")).map(|_| ());
+        assert_eq!(missing, Err("kernel/index: no open guest 'no-such' (it was never opened or is closed)".to_string()));
     }
 
     #[test]

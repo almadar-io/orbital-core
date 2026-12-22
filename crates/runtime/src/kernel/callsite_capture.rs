@@ -42,7 +42,7 @@ fn trait_refs<T: serde::Serialize + ?Sized>(value: &T, into: &mut Names) {
     });
 }
 
-fn config_keys<T: serde::Serialize + ?Sized>(value: &T, into: &mut Names) {
+pub(super) fn config_keys<T: serde::Serialize + ?Sized>(value: &T, into: &mut Names) {
     serde_walk::strings(value, &mut |s| {
         if let Some(rest) = s.strip_prefix(CONFIG_BINDING_PREFIX) {
             let key = rest.split('.').next().unwrap_or_default();
@@ -60,7 +60,7 @@ fn contains_prefixed<T: serde::Serialize + ?Sized>(value: &T, prefix: &str) -> b
 }
 
 /// Whether a resolved config value holds an `@callsitePayload.<field>` binding.
-pub fn config_references_callsite_payload(config: &serde_json::Value) -> bool {
+pub fn config_references_callsite_payload<T: serde::Serialize + ?Sized>(config: &T) -> bool {
     contains_prefixed(config, CALLSITE_PAYLOAD_PREFIX)
 }
 

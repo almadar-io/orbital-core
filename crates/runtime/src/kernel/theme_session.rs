@@ -56,7 +56,7 @@ impl crate::kernel::Turn<'_> {
     fn run_theme(&self) -> Option<Arc<str>> {
         let Some(run) = self.run_identity() else { return self.session_theme() };
         let session = self.thread_session();
-        run.fixed_theme(session.as_ref(), || self.live_theme(session.as_ref()))
+        run.fixed_view(super::identity_session::ViewField::Theme, session.as_ref(), || self.live_theme(session.as_ref()))
     }
 
     /// The theme a response's frame delta carries to the client; `None` on a client kernel (it mirrors, never owns).
@@ -73,7 +73,7 @@ impl crate::kernel::Turn<'_> {
             return;
         };
         if let Some(run) = self.run_identity() {
-            run.commit_theme(&session, theme.key.as_deref().map(Arc::from));
+            run.commit_view(super::identity_session::ViewField::Theme, &session, theme.key.as_deref().map(Arc::from));
         }
         self.records.set_theme(&session, theme.key.as_deref().map(Arc::from));
     }
@@ -131,7 +131,7 @@ impl crate::kernel::Turn<'_> {
                 return;
             };
             if let Some(run) = self.run_identity() {
-                run.commit_theme(&session, key.clone());
+                run.commit_view(super::identity_session::ViewField::Theme, &session, key.clone());
             }
             self.records.set_theme(&session, key);
         }

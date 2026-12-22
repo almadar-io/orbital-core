@@ -74,13 +74,28 @@ fn reports(body: impl FnOnce()) -> Vec<String> {
 /// `(module (memory 1) (global $heap (mut i32) 8) (global $steps_left (mut i64) 0) (func (param i32) (result i32) BODY))`
 /// exporting `memory`, `run`, `heap`, `steps_left`.
 fn module_running(body: &[u8]) -> Vec<u8> {
+    assemble(&[1, 6, 1, 0x60, 1, 0x7f, 1, 0x7f], 0, body)
+}
+
+/// [`module_running`] that also imports `kernel.call` as function 0.
+fn module_calling(body: &[u8]) -> Vec<u8> {
+    let mut head = vec![1, 12, 2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 1, 0x7f];
+    head.extend([2, 15, 1]);
+    head.extend(b"\x06kernel\x04call\0\x01");
+    assemble(&head, 1, body)
+}
+
+/// `head` is the type and import sections; `run` is the module's function at index `run`.
+fn assemble(head: &[u8], run: u8, body: &[u8]) -> Vec<u8> {
     let mut wasm = b"\0asm\x01\0\0\0".to_vec();
-    wasm.extend([1, 6, 1, 0x60, 1, 0x7f, 1, 0x7f]);
+    wasm.extend(head);
     wasm.extend([3, 2, 1, 0]);
     wasm.extend([5, 3, 1, 0, 1]);
     wasm.extend([6, 11, 2, 0x7f, 1, 0x41, 8, 0x0b, 0x7e, 1, 0x42, 0, 0x0b]);
     wasm.extend([7, 36, 4]);
-    wasm.extend(b"\x06memory\x02\0\x03run\0\0\x04heap\x03\0\x0asteps_left\x03\x01");
+    wasm.extend(b"\x06memory\x02\0\x03run\0");
+    wasm.push(run);
+    wasm.extend(b"\x04heap\x03\0\x0asteps_left\x03\x01");
     let len = body.len() as u8;
     wasm.extend([10, len + 2, 1, len]);
     wasm.extend(body);
@@ -103,15 +118,45 @@ fn runner_of(key: &str, wasm: Vec<u8>) -> WasmtimeRunner {
 
 #[test]
 fn a_failed_island_run_is_reported_once_with_its_key() {
+    let three_runs = |runner: &WasmtimeRunner, key: &str| {
+        reports(|| {
+            for _ in 0..3 {
+                assert!(runner.run(key, &[], 1_000, None).is_none());
+            }
+        })
+    };
     let exportless = runner_of("no-exports", b"\0asm\x01\0\0\0".to_vec());
-    let lines = reports(|| assert!(exportless.run("no-exports", &[], 1_000, None).is_none()));
+    let lines = three_runs(&exportless, "no-exports");
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].starts_with("WARN") && lines[0].contains("no-exports") && lines[0].contains("no memory export"), "{lines:?}");
 
-    let trapping = runner_of("traps", module_running(&[0, 0x00, 0x0b]));
-    let lines = reports(|| assert!(trapping.run("traps", &[], 1_000, None).is_none()));
+    let dividing = runner_of("divides", module_running(&[0, 0x41, 1, 0x41, 0, 0x6d, 0x0b]));
+    let lines = three_runs(&dividing, "divides");
     assert_eq!(lines.len(), 1, "{lines:?}");
-    assert!(lines[0].starts_with("WARN") && lines[0].contains("traps"), "{lines:?}");
+    assert!(lines[0].starts_with("WARN") && lines[0].contains("divides"), "{lines:?}");
+}
+
+#[test]
+fn a_failed_host_call_is_reported_once() {
+    let calling = runner_of("calls", module_calling(&[0, 0x41, 5, 0x41, 0, 0x10, 0, 0x1a, 0x00, 0x0b]));
+    let lines = reports(|| {
+        for _ in 0..3 {
+            assert!(calling.run("calls", &[], 1_000, None).is_none());
+        }
+    });
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].starts_with("WARN") && lines[0].contains("calls") && lines[0].contains("no call 5"), "{lines:?}");
+}
+
+#[test]
+fn a_bail_out_to_the_walker_is_not_reported() {
+    let bailing = runner_of("bails", module_running(&[0, 0x00, 0x0b]));
+    let lines = reports(|| {
+        for _ in 0..3 {
+            assert!(bailing.run("bails", &[], 1_000, None).is_none());
+        }
+    });
+    assert!(lines.is_empty(), "{lines:?}");
 }
 
 #[test]

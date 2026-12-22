@@ -2001,6 +2001,10 @@ fn env_reading_guest() -> serde_json::Value {
 
 /// An opener holding `kernel: { guest: [spawn] }` and the env grant `held`, opening the env guest locally with `env`.
 fn local_env_opener(held: serde_json::Value, env: serde_json::Value) -> Arc<RuntimeKernel> {
+    local_env_opener_of(env_reading_guest(), held, env)
+}
+
+fn local_env_opener_of(guest: serde_json::Value, held: serde_json::Value, env: serde_json::Value) -> Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "Opener", "typeContractVersion": 1,
         "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn"] }], "env": held },
@@ -2022,7 +2026,7 @@ fn local_env_opener(held: serde_json::Value, env: serde_json::Value) -> Arc<Runt
     .unwrap();
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
     kernel.register_schema(schema).unwrap();
-    kernel.program_turn().dispatch("Opener", None, "GO", from_json_value(&json!({ "program": env_reading_guest() })).unwrap()).unwrap();
+    kernel.program_turn().dispatch("Opener", None, "GO", from_json_value(&json!({ "program": guest })).unwrap()).unwrap();
     kernel
 }
 
@@ -2034,6 +2038,34 @@ fn local_env_read(kernel: &RuntimeKernel, name: &str) -> serde_json::Value {
 #[test]
 fn a_local_guest_opened_with_env_reads_it_through_os_getenv() {
     let kernel = local_env_opener(json!(["ORB_T_EMULATOR"]), json!({ "ORB_T_EMULATOR": "127.0.0.1:9099" }));
+    let after = local_env_read(&kernel, "ORB_T_EMULATOR");
+    assert!(after.get("refused").is_none_or(serde_json::Value::is_null), "{after}");
+    assert!(painted(&after["got"]).contains(&"value:127.0.0.1:9099".to_string()), "{after}");
+}
+
+/// [`env_reading_guest`] whose READ runs `effects`.
+fn env_guest_reading(effects: serde_json::Value) -> serde_json::Value {
+    let mut guest = env_reading_guest();
+    guest["orbitals"][0]["traits"][0]["stateMachine"]["transitions"][1]["effects"] = effects;
+    guest
+}
+
+#[test]
+fn a_local_guests_keyed_os_getenv_reads_its_env() {
+    let guest = env_guest_reading(json!([["os/getenv", "@payload.name", { "key": "k", "emit": { "success": "GOT", "failure": "MISSED" } }]]));
+    let kernel = local_env_opener_of(guest, json!(["ORB_T_EMULATOR"]), json!({ "ORB_T_EMULATOR": "127.0.0.1:9099" }));
+    let after = local_env_read(&kernel, "ORB_T_EMULATOR");
+    assert!(after.get("refused").is_none_or(serde_json::Value::is_null), "{after}");
+    assert!(painted(&after["got"]).contains(&"value:127.0.0.1:9099".to_string()), "{after}");
+}
+
+#[test]
+fn a_local_guests_second_ask_in_a_step_reads_its_env() {
+    let guest = env_guest_reading(json!([
+        ["os/cwd", { "emit": { "success": "INIT", "failure": "INIT" } }],
+        ["os/getenv", "@payload.name", { "emit": { "success": "GOT", "failure": "MISSED" } }]
+    ]));
+    let kernel = local_env_opener_of(guest, json!(["ORB_T_EMULATOR"]), json!({ "ORB_T_EMULATOR": "127.0.0.1:9099" }));
     let after = local_env_read(&kernel, "ORB_T_EMULATOR");
     assert!(after.get("refused").is_none_or(serde_json::Value::is_null), "{after}");
     assert!(painted(&after["got"]).contains(&"value:127.0.0.1:9099".to_string()), "{after}");

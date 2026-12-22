@@ -335,7 +335,7 @@ impl RuntimeKernel {
                                     .collect(),
                                 declares_created_at: def.fields.iter().any(|f| f.name.as_deref() == Some("createdAt")),
                                 stamps: crate::entity_access::declared_stamps(def),
-                                now_defaults: crate::entity_access::now_defaults(def),
+                                now_defaults: crate::entity_access::now_defaults(&def.fields, false),
                                 create_anyone: def.access_waivers.as_ref().is_some_and(|w| w.create_anyone),
                                 update_anyone: def.access_waivers.as_ref().is_some_and(|w| w.update_anyone),
                                 delete_anyone: def.access_waivers.as_ref().is_some_and(|w| w.delete_anyone),

@@ -22,7 +22,7 @@ use std::prelude::v1::*;
 
 use super::completion::{Completions, RunLaterError};
 use super::args::{arg_bytes, arg_i64, arg_opt, arg_str, bytes_value, denied};
-use super::read_gate::ReadTicket;
+use super::read_gate::{KeptBytes, ReadTicket};
 use super::{HandleSlab, IdCounter, OsHost};
 use crate::resumable::CallSite;
 use orbital_core_base::http_wire::is_public_address;
@@ -59,7 +59,7 @@ pub struct NetTable {
     /// Each stream socket's writes, in the order their asks were made.
     writes: Arc<Mutex<HashMap<i64, Arc<WriteQueue>>>>,
     /// Bytes a cancelled keyed read had already consumed, in stream order, handed to the socket's next read.
-    kept: Arc<Mutex<HashMap<i64, Vec<u8>>>>,
+    kept: KeptBytes,
     /// Datagrams a cancelled keyed `os/recvfrom` had already consumed, each with its sender, handed to the socket's next read.
     kept_datagrams: Arc<Mutex<HashMap<i64, std::collections::VecDeque<(Vec<u8>, String)>>>>,
     /// Each socket's reads in the order they were asked: a read starts only once the earlier ones have kept their bytes.
@@ -74,7 +74,7 @@ impl NetTable {
         Self {
             socks: Arc::new(HandleSlab::new(ids)),
             writes: Arc::new(Mutex::new(HashMap::new())),
-            kept: Arc::new(Mutex::new(HashMap::new())),
+            kept: KeptBytes::default(),
             kept_datagrams: Arc::new(Mutex::new(HashMap::new())),
             reads: super::read_gate::ReadGate::default(),
             #[cfg(unix)]
@@ -83,23 +83,10 @@ impl NetTable {
     }
 
     fn keep(&self, id: i64, bytes: Vec<u8>) {
-        if bytes.is_empty() || self.socks.with(id, |_| ()).is_none() {
+        if self.socks.with(id, |_| ()).is_none() {
             return;
         }
-        let mut kept = self.kept.lock();
-        let held = kept.entry(id).or_default();
-        held.splice(0..0, bytes);
-    }
-
-    fn take_kept(&self, id: i64, want: usize) -> Option<Vec<u8>> {
-        let mut kept = self.kept.lock();
-        let held = kept.get_mut(&id)?;
-        let take = want.min(held.len());
-        let taken: Vec<u8> = held.drain(..take).collect();
-        if held.is_empty() {
-            kept.remove(&id);
-        }
-        Some(taken)
+        self.kept.keep(id, bytes);
     }
 
     fn keep_datagram(&self, id: i64, datagram: (Vec<u8>, String)) {
@@ -124,14 +111,10 @@ impl NetTable {
         self.kept_datagrams.lock().contains_key(&id)
     }
 
-    fn has_kept(&self, id: i64) -> bool {
-        self.kept.lock().contains_key(&id)
-    }
-
     pub(super) fn clear(&self) {
         self.socks.clear();
         self.writes.lock().clear();
-        self.kept.lock().clear();
+        self.kept.clear();
         self.kept_datagrams.lock().clear();
         #[cfg(unix)]
         self.forget_watches(None);
@@ -468,7 +451,7 @@ fn recv_reply(data: &[u8], want: usize) -> Result<Value, OsError> {
 
 /// The bytes a cancelled read left with the socket come first; the stream is read only when none are kept.
 fn recv_from(net: &NetTable, id: i64, stream: TcpStream, want: usize) -> (Result<Value, OsError>, Vec<u8>) {
-    match net.take_kept(id, want) {
+    match net.kept.take(id, want) {
         Some(bytes) => (recv_reply(&bytes, want), bytes),
         None => recv_on(stream, want),
     }
@@ -506,7 +489,7 @@ pub(super) fn recv_later(args: &[Value], key: &str, site: &CallSite, host: &OsHo
         completions.deliver(key, site, outcome)
     };
     #[cfg(unix)]
-    if !behind_a_read && !net.has_kept(id) {
+    if !behind_a_read && !net.kept.holds(id) {
         if let (Some(poll), Ok(watched)) = (super::net_poll::NetPoll::shared(), stream.try_clone()) {
             return Completions::spawn_later_keeping(
                 &host.handles.completions,
@@ -953,7 +936,7 @@ pub(super) fn close(args: &[Value], table: &NetTable) -> Option<Result<Value, Os
         Err(e) => return Some(Err(e)),
     };
     table.writes.lock().remove(&id);
-    table.kept.lock().remove(&id);
+    table.kept.remove(id);
     table.kept_datagrams.lock().remove(&id);
     let removed = table.socks.remove(id);
     #[cfg(unix)]

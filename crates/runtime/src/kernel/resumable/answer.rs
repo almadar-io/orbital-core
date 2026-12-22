@@ -594,6 +594,47 @@ mod answer_now_tests {
     }
 
     #[test]
+    fn a_hostless_guests_clock_ask_reads_its_configured_clock() {
+        let checks = crate::resumable::KernelRowChecks { program: Default::default(), contained: true };
+        let answered = port().with_clock(Some(configured_clock())).answer_hostless(&IoRequest::Clock, &checks);
+        assert!(matches!(answered, IoAnswer::Clock(Ok(1_234_567))), "{answered:?}");
+    }
+
+    struct OneName;
+
+    impl crate::resumable::DirectOs for OneName {
+        fn ask(&self, request: IoRequest, _: Option<crate::resumable::CallSite>) -> Option<IoAnswer> {
+            matches!(request, IoRequest::Os { .. }).then(|| IoAnswer::Os(Ok(orbital_core_base::value::Value::string("held".to_string()).into())))
+        }
+    }
+
+    #[test]
+    fn a_hostless_guests_os_ask_is_answered_by_its_direct_os() {
+        let checks = crate::resumable::KernelRowChecks { program: Default::default(), contained: true };
+        let ask = IoRequest::Os { op: orbital_core_base::os::OsOp::Getenv, args: Vec::new(), key: None, site: None, principal: None, orbital: None };
+        let port = port();
+        port.set_direct_os(Some(Arc::new(OneName)));
+        let answered = port.answer_hostless(&ask, &checks);
+        assert!(matches!(answered, IoAnswer::Os(Ok(_))), "{answered:?}");
+    }
+
+    #[test]
+    fn control_a_hostless_guest_with_no_direct_os_answers_an_os_ask_unsupported() {
+        let checks = crate::resumable::KernelRowChecks { program: Default::default(), contained: true };
+        let ask = IoRequest::Os { op: orbital_core_base::os::OsOp::Getenv, args: Vec::new(), key: None, site: None, principal: None, orbital: None };
+        let answered = port().answer_hostless(&ask, &checks);
+        assert!(matches!(answered, IoAnswer::Os(Err(_))), "{answered:?}");
+    }
+
+    #[test]
+    fn control_a_hostless_guests_ask_that_is_no_row_or_clock_ask_is_unprovided() {
+        let checks = crate::resumable::KernelRowChecks { program: Default::default(), contained: true };
+        let ask = IoRequest::Substrate { op: "audio/clock".to_string(), args: Vec::new(), key: None, site: None, asker: Default::default() };
+        let answered = port().with_clock(Some(configured_clock())).answer_hostless(&ask, &checks);
+        assert!(matches!(answered, IoAnswer::Substrate(Err(_))), "{answered:?}");
+    }
+
+    #[test]
     fn a_random_ask_is_answered_by_the_kernel_as_a_blocking_host_answers_it() {
         let ask = IoRequest::Random { bytes: 16 };
         let kernel_side = port().answer_here(&ask);

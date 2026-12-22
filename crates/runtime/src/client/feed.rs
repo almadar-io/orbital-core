@@ -96,7 +96,7 @@ mod tests {
             ..Default::default()
         };
         let item = crate::effects::LiveBroadcastItem::dispatched("Guest".to_string(), "GuestSession", "GUEST_TICKED", &Value::Null, "g1", response, "tab-1");
-        let value = item.stream_value(0.0).unwrap();
+        let value = item.stream_value(0.0);
         let text = value.get("text").and_then(Value::as_str).unwrap();
         assert!(text.contains("$def"), "{text}");
         let Some(FeedItem::Dispatch(pushed)) = item_of_frame(text).unwrap() else { panic!("a dispatch") };

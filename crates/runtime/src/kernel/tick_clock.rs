@@ -87,6 +87,21 @@ struct Entry {
     while_visible: bool,
 }
 
+impl Entry {
+    /// The kind of its schedule and how many milliseconds after `now_ms` the next pass can fire it.
+    fn due_in(&self, now_ms: u64) -> (&'static str, u64) {
+        let left = |period: u64, accumulated: u64| match self.last_ms {
+            None => 0,
+            Some(last) => period.saturating_sub(accumulated + now_ms.saturating_sub(last)),
+        };
+        match &self.schedule {
+            Schedule::EveryPass => ("interval", 0),
+            Schedule::Interval { interval_ms, accumulated_ms } => ("interval", left(*interval_ms, *accumulated_ms)),
+            Schedule::Cron { accumulated_ms, .. } => ("cron", left(CRON_CHECK_INTERVAL_MS, *accumulated_ms)),
+        }
+    }
+}
+
 /// Every declared tick of a schema plus the phase bookkeeping of its interval.
 pub struct TickClock {
     entries: Vec<Entry>,
@@ -246,17 +261,7 @@ impl TickClock {
         self.entries
             .iter()
             .filter(|entry| mounted.is_none_or(|m| m.contains(entry.trait_name.as_str())))
-            .map(|entry| {
-                let left = |period: u64, accumulated: u64| match entry.last_ms {
-                    None => 0,
-                    Some(last) => period.saturating_sub(accumulated + now_ms.saturating_sub(last)),
-                };
-                match &entry.schedule {
-                    Schedule::EveryPass => 0,
-                    Schedule::Interval { interval_ms, accumulated_ms } => left(*interval_ms, *accumulated_ms),
-                    Schedule::Cron { accumulated_ms, .. } => left(CRON_CHECK_INTERVAL_MS, *accumulated_ms),
-                }
-            })
+            .map(|entry| entry.due_in(now_ms).1)
             .min()
     }
 
@@ -269,15 +274,7 @@ impl TickClock {
         self.entries
             .iter()
             .map(|entry| {
-                let left = |period: u64, accumulated: u64| match entry.last_ms {
-                    None => 0,
-                    Some(last) => period.saturating_sub(accumulated + now_ms.saturating_sub(last)),
-                };
-                let (kind, in_ms) = match &entry.schedule {
-                    Schedule::EveryPass => ("interval", 0),
-                    Schedule::Interval { interval_ms, accumulated_ms } => ("interval", left(*interval_ms, *accumulated_ms)),
-                    Schedule::Cron { accumulated_ms, .. } => ("cron", left(CRON_CHECK_INTERVAL_MS, *accumulated_ms)),
-                };
+                let (kind, in_ms) = entry.due_in(now_ms);
                 (entry.trait_name.to_string(), entry.tick_name.to_string(), kind, in_ms)
             })
             .collect()
@@ -402,6 +399,14 @@ mod tests {
             weekday: 1,
             minute_key,
         }
+    }
+
+    #[test]
+    fn the_listed_rows_and_the_next_wake_read_one_phase() {
+        let mut c = clock(json!([{ "name": "slow", "interval": 100, "effects": [["log", "tick"]] }, { "name": "fast", "interval": 30, "effects": [["log", "tick"]] }]));
+        c.due(1000, || cal(1, 0));
+        assert_eq!(c.rows(1010).iter().map(|row| row.3).collect::<Vec<_>>(), [90, 20]);
+        assert_eq!(c.next_due_in_ms(1010), Some(20));
     }
 
     #[test]

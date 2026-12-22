@@ -1,7 +1,7 @@
 //! Trait config defaults and the forwards that resolve one knob from another.
 
 use super::*;
-use orbital_core_base::serde_walk;
+use super::callsite_capture::{config_keys, config_references_callsite_payload, Names};
 
 /// Build the `@config` root for the live render context from the trait's declared
 /// config field defaults. Mirrors the JS runtime, where `@config.X` resolves against
@@ -75,7 +75,7 @@ impl crate::kernel::Turn<'_> {
         let evaluator = Evaluator::new();
         for (name, default) in wired {
             let reads = config_reads(default);
-            if (reads.is_empty() && !reads_callsite(default)) || !reads.iter().all(|key| declared(key)) {
+            if (reads.is_empty() && !config_references_callsite_payload(default)) || !reads.iter().all(|key| declared(key)) {
                 continue;
             }
             match evaluator.evaluate(default, &ctx) {
@@ -101,23 +101,10 @@ impl crate::kernel::Turn<'_> {
 
 /// The knobs a wired default reads (`@config.<key>`, first segment): it is read against its composer only when the
 /// composer declares all of them; otherwise it keeps the value the orbital resolves.
-fn config_reads(default: &SExpression) -> Vec<String> {
-    let mut keys = Vec::new();
-    serde_walk::strings(default, &mut |s| {
-        if let Some(rest) = s.strip_prefix("@config.") {
-            let key = rest.split_once('.').map_or(rest, |(key, _)| key);
-            if !key.is_empty() && !keys.iter().any(|held| held == key) {
-                keys.push(key.to_string());
-            }
-        }
-    });
+fn config_reads(default: &SExpression) -> Names {
+    let mut keys = Names::new();
+    config_keys(default, &mut keys);
     keys
-}
-
-fn reads_callsite(default: &SExpression) -> bool {
-    let mut found = false;
-    serde_walk::strings(default, &mut |s| found |= s.starts_with("@callsitePayload."));
-    found
 }
 
 /// How many composers up a wired default is followed.
@@ -254,8 +241,18 @@ mod tests {
         let mut keys = config_reads(&default);
         keys.sort();
         assert_eq!(keys, ["size", "title"]);
-        assert!(!reads_callsite(&default));
+        assert!(!config_references_callsite_payload(&default));
         let callsite: SExpression = from_json_value(&serde_json::json!({ "a": ["@callsitePayload.id"] })).unwrap();
-        assert!(reads_callsite(&callsite));
+        assert!(config_references_callsite_payload(&callsite));
+    }
+
+    #[test]
+    fn a_default_reads_each_knob_once_in_the_order_the_capture_owner_meets_it() {
+        let default: SExpression = from_json_value(&serde_json::json!(
+            ["concat", "@config.b.x", "@config.a", "@config.b", "@config.", "@callsitePayload"]
+        ))
+        .unwrap();
+        assert_eq!(config_reads(&default), ["b", "a"]);
+        assert!(!config_references_callsite_payload(&default));
     }
 }

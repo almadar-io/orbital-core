@@ -3506,14 +3506,14 @@ impl crate::kernel::Turn<'_> {
         let deadline_now = self.stamp_now();
         let held = guest.host_turn(viewer.as_deref());
         let _stamp = self.guest_now(false).map(|now| held.hold_stamp(now));
-        let names = guest.due_tick_names(now_ms, deadline_now, deadline_now as i64, viewer.as_deref());
+        let names: Vec<_> = guest.due_tick_names(now_ms, deadline_now, || crate::tick_clock::Calendar::at(deadline_now as i64), viewer.as_deref()).collect();
         let mut ran = Vec::new();
         let mut outcomes: Vec<(String, ProcessEventResult)> = Vec::new();
         let mut stepped_in: Vec<Option<Arc<str>>> = Vec::new();
         let mut starts: Vec<usize> = Vec::new();
         // Each due tick is taken as it runs, so an earlier tick's step can still change what a later one finds.
         for name in names {
-            for tick_due in guest.take_due_tick(&name, deadline_now).map_err(|error| failure(format!("program/tick: {error}")))? {
+            for tick_due in guest.take_due_tick(&name, deadline_now) {
             match tick_due {
                 super::deadlines::DueTick::Interval { trait_name, tick, rows } => {
                     let (start_trait, start_tick) = (trait_name.clone(), tick.clone());
@@ -3551,6 +3551,7 @@ impl crate::kernel::Turn<'_> {
                         .collect::<Vec<_>>();
                     ran.push(ran_row(trait_name, tick, rows, armed.as_deref()));
                 }
+                super::deadlines::DueTick::Failed { trait_name, tick, message } => guest.note_take_failed(&trait_name, &tick, &message),
             }
             }
         }

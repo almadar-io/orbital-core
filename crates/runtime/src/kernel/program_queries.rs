@@ -220,9 +220,7 @@ impl crate::kernel::Turn<'_> {
             return false;
         };
         let reads_payload = references_callsite_payload(&def)
-            || serde_json::to_value(self.trait_config_defaults(&def))
-            .ok()
-            .is_some_and(|config| config_references_callsite_payload(&config));
+            || config_references_callsite_payload(&self.trait_config_defaults(&def));
         reads_payload
             && self
                 .mount_state_of(trait_name)

@@ -672,11 +672,7 @@ impl crate::kernel::Turn<'_> {
                 let Some(resolved) = resolved_custom_or_failed(&effect, ctx, effect_results) else {
                     return Ok(());
                 };
-                let result = match self.leaving_url_refusal(&resolved) {
-                    Some(refused) => refused,
-                    None => self.effect_executor.execute(&resolved, ctx),
-                };
-                effect_results.push(result);
+                effect_results.push(self.execute_gated(&resolved, ctx));
             }
             Effect::RandomBytes { emit, .. }
             | Effect::CredentialStatus { emit, .. }
@@ -861,6 +857,14 @@ impl crate::kernel::Turn<'_> {
         push_with_completion(effect_results, result, completion);
     }
 
+    /// Run `effect` unless the program's egress refuses the url it leaves for.
+    fn execute_gated(&self, effect: &Effect, ctx: &BindingContext) -> EffectResult {
+        match self.leaving_url_refusal(effect) {
+            Some(refused) => refused,
+            None => self.effect_executor.execute(effect, ctx),
+        }
+    }
+
     /// A `browser/beacon` whose url the program's egress does not admit: failed `denied` before any host hears it.
     fn leaving_url_refusal(&self, effect: &Effect) -> Option<EffectResult> {
         let Effect::Custom { name, args, .. } = effect else { return None };
@@ -893,10 +897,7 @@ impl crate::kernel::Turn<'_> {
         let key = custom_key(&resolved);
         let io = self.step_io();
         io.set_substrate_call(self.call_site_of(Some(op_emit)), key.clone());
-        let mut result = match self.leaving_url_refusal(&resolved) {
-            Some(refused) => refused,
-            None => self.effect_executor.execute(&resolved, ctx),
-        };
+        let mut result = self.execute_gated(&resolved, ctx);
         let verdict = io.take_call_verdict();
         io.set_call_site(None);
         if verdict == Some(CallVerdict::Deferred) {

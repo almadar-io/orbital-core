@@ -1351,9 +1351,9 @@ impl EmbeddedServer {
 
     /// The next frame live stream `id` sends, as JSON with its `id`; `null` when it has none now or is closed.
     pub fn live_stream_next(&self, id: u64) -> Result<String, String> {
-        let frame = self.live_streams.lock().get_mut(&id).and_then(|stream| stream.next(&self.kernel));
-        match frame {
-            Some(frame) => to_js_readable_json(&frame.value(self.kernel.clock_now()).map_err(|e| e.to_string())?),
+        let next = self.live_streams.lock().get_mut(&id).and_then(|stream| stream.next(&self.kernel).map(|frame| (frame, stream.client_held())));
+        match next {
+            Some((frame, client)) => to_js_readable_json(&frame.value(&client, self.kernel.clock_now())),
             None => Ok("null".to_string()),
         }
     }

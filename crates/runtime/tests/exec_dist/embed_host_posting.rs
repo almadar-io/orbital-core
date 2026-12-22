@@ -1680,3 +1680,62 @@ fn control_a_leg_to_a_stateless_host_carries_the_whole_row() {
     let posted = hybrid_client_only_server_leg(&k, HostTopology::CarriesCircuitState);
     assert_eq!(posted["entityByTrait"]["Lister"]["cachedProgram"], json!("a-very-large-value-the-browser-never-reads"));
 }
+
+#[test]
+fn exec_dist_11_posted_and_stateful_leg_narrow_one_way() {
+    use orbital_core_runtime::client::bridge::HostTopology;
+    let (k, _) = mounted_composer();
+    let leg: orbital_core_runtime::effects::response::EventRequest = from_json_value(&json!({
+        "event": "LOAD",
+        "targetTrait": "Thread",
+        "entityByTrait": { "Thread": { "activeChannel": "random", "scratch": "a-large-unread-value" } }
+    }))
+    .unwrap();
+    let posted = serde_json::to_value(k.posted_leg(leg.clone(), true, HostTopology::HoldsCircuitState)).unwrap();
+    let stateful = serde_json::to_value(k.stateful_leg(leg)).unwrap();
+    assert_eq!(posted["entityByTrait"], stateful["entityByTrait"]);
+    assert_eq!(stateful["entityByTrait"], json!({ "Thread": { "activeChannel": "random" } }));
+}
+
+#[test]
+fn exec_dist_7_every_leg_carries_frames_protocol() {
+    let (k, _) = mounted_composer();
+    let mount = k.dispatch_mount(&[seed("Thread"), seed("Composer")], None, Value::Null).unwrap();
+    for group in mount.legs.iter().chain(&mount.stateful_legs) {
+        assert_eq!(group.leg.frames_protocol, 2, "{:?}", group.leg);
+        assert!(serde_json::to_value(&group.leg).unwrap()["payload"].get("_awaitingInit").is_some(), "{:?}", group.leg);
+    }
+    let cascade = client_cascade_mount(true, &["A"]);
+    assert!(!cascade.hops.is_empty(), "the cascade to C owes a hop");
+    for hop in &cascade.hops {
+        assert_eq!(hop.leg.frames_protocol, 2, "{:?}", hop.leg);
+        assert!(serde_json::to_value(&hop.leg).unwrap()["payload"].get("_awaitingInit").is_some(), "{:?}", hop.leg);
+    }
+    assert_eq!(k.reseed_leg(&[seed("Thread")], None).frames_protocol, 2);
+    assert_eq!(k.frames_since_leg(0).frames_protocol, 2);
+}
+
+// EXEC-DIST-11: a row the browser table does not narrow (here one that is not an object) is kept whole by every leg.
+#[test]
+fn exec_dist_11_a_row_the_table_does_not_narrow_is_kept_whole_in_every_leg() {
+    use orbital_core_runtime::client::bridge::HostTopology;
+    let (k, _) = mounted_composer();
+    let leg: orbital_core_runtime::effects::response::EventRequest = from_json_value(&json!({
+        "event": "LOAD",
+        "targetTrait": "Thread",
+        "entityByTrait": { "Thread": "untouched" }
+    }))
+    .unwrap();
+    let whole = json!({ "Thread": "untouched" });
+    let posted = serde_json::to_value(k.posted_leg(leg.clone(), true, HostTopology::HoldsCircuitState)).unwrap();
+    assert_eq!(posted["entityByTrait"], whole, "posted");
+    let stateful = serde_json::to_value(k.stateful_leg(leg)).unwrap();
+    assert_eq!(stateful["entityByTrait"], whole, "stateful");
+    k.kernel().program_turn().restore_trait(
+        "Thread",
+        None,
+        orbital_core_runtime::kernel::TraitSnapshot { state: "idle".into(), entity: Value::string("untouched") },
+    );
+    let reseed = serde_json::to_value(k.reseed_leg_for(&[seed("Thread")], None, true)).unwrap();
+    assert_eq!(reseed["entityByTrait"], whole, "reseed");
+}

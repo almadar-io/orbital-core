@@ -126,27 +126,22 @@ impl crate::kernel::Turn<'_> {
         let registered = self.program();
         let steps = self.steps();
         let islands = self.islands();
+        let entity_type_of = |trait_name: &str| {
+            registered.trait_definitions.get(trait_name).and_then(|d| d.linked_entity.clone()).unwrap_or_else(|| trait_name.to_string())
+        };
         let stale = self.renders.stale(
             Some(&steps),
             islands.as_ref(),
             &session_key,
             mine,
             |trait_name| {
-                let entity_type = registered
-                    .trait_definitions
-                    .get(trait_name)
-                    .and_then(|d| d.linked_entity.clone())
-                    .unwrap_or_else(|| trait_name.to_string());
+                let entity_type = entity_type_of(trait_name);
                 registered.entity_definitions
                     .get(&entity_type)
                     .is_none_or(|d| d.shared || d.is_client_resident())
             },
             |trait_name, entity_id| {
-                let entity_type = registered
-                    .trait_definitions
-                    .get(trait_name)
-                    .and_then(|d| d.linked_entity.clone())
-                    .unwrap_or_else(|| trait_name.to_string());
+                let entity_type = entity_type_of(trait_name);
                 let slot = self.frame_slot(trait_name, &entity_type, entity_id);
                 let own = self.shared_intrinsic_fields(&entity_type).map(|_| self.own_frame_slot(trait_name, entity_id));
                 let now = {
@@ -160,10 +155,7 @@ impl crate::kernel::Turn<'_> {
                         row: self.instance_row_at(&slot, &entity_type, entity_id),
                     }
                 };
-                let Some(session) = self.session_key() else {
-                    return None;
-                };
-                let moved = self.records.note_repaint_seen(&session, trait_name, entity_id, now);
+                let moved = self.records.note_repaint_seen(&session_key, trait_name, entity_id, now);
                 (moved || rows_written.get(entity_id).is_some_and(|types| types.contains(&entity_type)))
                     .then(|| self.read_trait_entity_at(&slot, trait_name, &entity_type, entity_id).to_value())
             },

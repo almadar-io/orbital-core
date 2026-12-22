@@ -148,6 +148,11 @@ impl SessionLives {
         self.tables.records.unlink_guest(owner, handle);
     }
 
+    /// The program kernel these lives serve, while it is alive.
+    fn kernel(&self) -> Option<Arc<RuntimeKernel>> {
+        self.program.read().as_ref().and_then(std::sync::Weak::upgrade)
+    }
+
     /// End every guest the process `owner` is linked to.
     pub(super) fn close_guests_of(&self, owner: dispatch_scope::KeyRef<'_>) {
         let linked = self.tables.records.take_guest_links(owner);
@@ -155,7 +160,7 @@ impl SessionLives {
             let closed = self.guests.write().remove(&name);
             if let Some(guest) = closed {
                 #[cfg(feature = "wire-drivers")]
-                let host = self.program.read().as_ref().and_then(std::sync::Weak::upgrade).and_then(|kernel| kernel.tls.host_handle());
+                let host = self.kernel().and_then(|kernel| kernel.tls.host_handle());
                 #[cfg(not(feature = "wire-drivers"))]
                 let host = None;
                 super::guests::end_guest_process(&name, &guest, host);
@@ -199,7 +204,7 @@ impl SessionLives {
     /// in that owner's turn, and the caller returns at once (`true`); else it ends here (`false`).
     fn request_end(&self, session: &str) -> bool {
         self.ending.lock().entry(session.to_string()).or_insert(false);
-        let program = self.program.read().as_ref().and_then(std::sync::Weak::upgrade);
+        let program = self.kernel();
         if program.is_some_and(|program| program.send_end_session(session)) {
             return true;
         }
@@ -252,7 +257,7 @@ impl SessionLives {
         }
         if mark && !already_ended {
             contain_end_step(session, "freed listeners", || {
-                if let Some(kernel) = self.program.read().as_ref().and_then(std::sync::Weak::upgrade) {
+                if let Some(kernel) = self.kernel() {
                     kernel.notify_session_freed(session);
                 }
             });
@@ -261,22 +266,22 @@ impl SessionLives {
             self.close_guests_of(dispatch_scope::KeyRef::of(&key));
         });
         contain_end_step(session, "monitors", || {
-            if let Some(kernel) = self.program.read().as_ref().and_then(std::sync::Weak::upgrade) {
+            if let Some(kernel) = self.kernel() {
                 kernel.notify_proc_down(&super::process::ProcessId::Session(session.to_string()), "ended", None);
             }
         });
         self.request_locales.lock().remove(session);
         contain_end_step(session, "view record", || self.views.drop_process(&key));
-        let now = self.program.read().as_ref().and_then(std::sync::Weak::upgrade).map_or_else(orbital_core_base::time_util::now_millis_f64, |kernel| kernel.clock_now());
+        let now = self.kernel().map_or_else(orbital_core_base::time_util::now_millis_f64, |kernel| kernel.clock_now());
         let dropped = contain_end_step(session, "instances", || dispatch_scope::drop_session_instances(&self.tables, &key, now)).unwrap_or_default();
         contain_end_step(session, "live order", || {
-            if let Some(kernel) = self.program.read().as_ref().and_then(std::sync::Weak::upgrade) {
+            if let Some(kernel) = self.kernel() {
                 kernel.live_order.lock().remove(session);
             }
         });
         contain_end_step(session, "mounts", || self.mounts.write().release(&key));
         let closed_devices = contain_end_step(session, "arenas and gpu devices", || {
-            self.program.read().as_ref().and_then(std::sync::Weak::upgrade).map_or_else(Vec::new, |kernel| {
+            self.kernel().map_or_else(Vec::new, |kernel| {
                 kernel.end_session_mem(session);
                 kernel.end_session_gpu(session)
             })
@@ -348,10 +353,7 @@ impl SessionLives {
             .filter_map(|guest| guest.opener_session.clone())
             .collect();
         let mailed: std::collections::HashSet<String> = self
-            .program
-            .read()
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade)
+            .kernel()
             .map(|kernel| kernel.sessions_with_owner_mail())
             .unwrap_or_default();
         move |session: &str, life: &Life| {
@@ -518,7 +520,7 @@ impl Drop for SessionActive {
         self.lives.free_quiet();
         // A session gone quiet moves the clock's next wake to its expiry.
         if self.lives.unconnected_expiry_ms.read().is_some() {
-            if let Some(kernel) = self.lives.program.read().as_ref().and_then(std::sync::Weak::upgrade) {
+            if let Some(kernel) = self.lives.kernel() {
                 kernel.wake_moved();
             }
         }
@@ -550,7 +552,8 @@ impl RuntimeKernel {
     pub fn set_session_pending(&self, pending: Arc<dyn SessionPending>) {
         #[cfg(feature = "wire-drivers")]
         self.tls.set_host(Arc::clone(&pending));
-        *self.session_lives.pending.write() = Some(pending);
+        let replaced = self.session_lives.pending.write().replace(pending);
+        drop(replaced);
     }
 
     /// `session` opened a live stream; the returned hold is the stream, and dropping it is its end.

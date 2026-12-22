@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use wasmtime::{Caller, Engine, Global, Instance, Linker, Memory, Module, Store, TypedFunc, Val};
+use wasmtime::{Caller, Engine, Global, Instance, Linker, Memory, Module, Store, Trap, TypedFunc, Val};
 
 /// A hard safety net only: a non-terminating island is bounded by its `steps_left` global; fuel guards a defect.
 const FUEL_PER_RUN: u64 = 1_000_000_000;
@@ -20,8 +20,15 @@ struct Compiled {
     islands: HashMap<String, (Module, Vec<IslandCall>)>,
 }
 
+/// What an island's host calls see of one run.
+#[derive(Default)]
+struct Host {
+    meter: Option<Arc<StepMeter>>,
+    failed: Option<String>,
+}
+
 struct Live {
-    store: Store<Option<Arc<StepMeter>>>,
+    store: Store<Host>,
     memory: Memory,
     run: TypedFunc<i32, i32>,
     heap: Global,
@@ -30,7 +37,31 @@ struct Live {
 
 pub struct WasmtimeRunner {
     compiled: Arc<Compiled>,
-    live: RefCell<HashMap<String, Live>>,
+    slots: RefCell<HashMap<String, Slot>>,
+}
+
+#[derive(Default)]
+struct Slot {
+    live: Option<Live>,
+    reported: bool,
+}
+
+enum Failure {
+    /// The island's own `unreachable`: the walker evaluates instead.
+    Bailed,
+    Failed(String),
+}
+
+impl From<String> for Failure {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(error: &str) -> Self {
+        Self::Failed(error.to_string())
+    }
 }
 
 fn engine() -> Result<Engine, String> {
@@ -66,14 +97,14 @@ impl WasmtimeRunner {
     fn over(compiled: Arc<Compiled>) -> Self {
         Self {
             compiled,
-            live: RefCell::new(HashMap::new()),
+            slots: RefCell::new(HashMap::new()),
         }
     }
 
     fn instantiate(&self, key: &str) -> Result<Live, String> {
         let (module, calls) = self.compiled.islands.get(key).ok_or("no module compiled")?;
-        let mut store = Store::new(&self.compiled.engine, None);
-        let linker = self.linker(key, calls.clone()).map_err(|e| format!("link: {e:?}"))?;
+        let mut store = Store::new(&self.compiled.engine, Host::default());
+        let linker = self.linker(calls.clone()).map_err(|e| format!("link: {e:?}"))?;
         let instance: Instance = linker
             .instantiate(&mut store, module)
             .map_err(|e| format!("instantiate: {e:?}"))?;
@@ -92,9 +123,9 @@ impl WasmtimeRunner {
         })
     }
 
-    fn execute(live: &mut Live, input: &[u8], steps_left: u64, meter: Option<&Arc<StepMeter>>) -> Result<(Vec<u8>, u64), String> {
+    fn execute(live: &mut Live, input: &[u8], steps_left: u64, meter: Option<&Arc<StepMeter>>) -> Result<(Vec<u8>, u64), Failure> {
         let store = &mut live.store;
-        *store.data_mut() = meter.cloned();
+        *store.data_mut() = Host { meter: meter.cloned(), failed: None };
         store.set_fuel(FUEL_PER_RUN).map_err(|e| format!("fuel: {e:?}"))?;
         let pages = (input.len() as u64).div_ceil(65536);
         let have = live.memory.size(&*store);
@@ -109,36 +140,39 @@ impl WasmtimeRunner {
         live.steps
             .set(&mut *store, Val::I64(steps_left as i64))
             .map_err(|e| format!("steps_left set: {e:?}"))?;
-        live.run
-            .call(&mut *store, input.len().next_multiple_of(8) as i32)
-            .map_err(|e| format!("run: {e:?}"))?;
+        if let Err(error) = live.run.call(&mut *store, input.len().next_multiple_of(8) as i32) {
+            return Err(match store.data_mut().failed.take() {
+                Some(call) => Failure::Failed(format!("island call failed: {call}")),
+                None if error.downcast_ref::<Trap>() == Some(&Trap::UnreachableCodeReached) => Failure::Bailed,
+                None => Failure::Failed(format!("run: {error:?}")),
+            });
+        }
         let top = match live.heap.get(&mut *store) {
             Val::I32(top) => top as usize,
-            other => return Err(format!("heap is not an i32: {other:?}")),
+            other => return Err(format!("heap is not an i32: {other:?}").into()),
         };
         let after = match live.steps.get(&mut *store) {
             Val::I64(after) => after as u64,
-            other => return Err(format!("steps_left is not an i64: {other:?}")),
+            other => return Err(format!("steps_left is not an i64: {other:?}").into()),
         };
         let memory = live.memory.data(&*store).get(..top).ok_or("heap top past the memory")?.to_vec();
         let used = steps_left.checked_sub(after).ok_or("steps_left grew")?;
         Ok((memory, used))
     }
 
-    fn linker(&self, key: &str, calls: Vec<IslandCall>) -> Result<Linker<Option<Arc<StepMeter>>>, wasmtime::Error> {
-        let mut linker = Linker::<Option<Arc<StepMeter>>>::new(&self.compiled.engine);
+    fn linker(&self, calls: Vec<IslandCall>) -> Result<Linker<Host>, wasmtime::Error> {
+        let mut linker = Linker::<Host>::new(&self.compiled.engine);
         linker.func_wrap("kernel", "pow", |a: f64, b: f64| -> f64 { pow(a, b) })?;
-        let key = key.to_string();
         linker.func_wrap(
             "kernel",
             "call",
-            move |mut caller: Caller<'_, Option<Arc<StepMeter>>>, index: i32, args: i32| -> i32 {
+            move |mut caller: Caller<'_, Host>, index: i32, args: i32| -> i32 {
                 let answered = (|| -> Result<i32, String> {
                     let call = usize::try_from(index)
                         .ok()
                         .and_then(|index| calls.get(index))
                         .ok_or_else(|| format!("no call {index}"))?;
-                    let meter = caller.data().clone();
+                    let meter = caller.data().meter.clone();
                     let memory = caller
                         .get_export("memory")
                         .and_then(|export| export.into_memory())
@@ -170,7 +204,7 @@ impl WasmtimeRunner {
                     Ok(origin as i32)
                 })();
                 answered.unwrap_or_else(|error| {
-                    tracing::warn!(target: ns::RUNTIME_KERNEL, %key, %error, "island call failed");
+                    caller.data_mut().failed = Some(error);
                     0
                 })
             },
@@ -181,26 +215,35 @@ impl WasmtimeRunner {
 
 impl IslandRunner for WasmtimeRunner {
     fn run(&self, key: &str, input: &[u8], steps_left: u64, meter: Option<&Arc<StepMeter>>) -> Option<(Vec<u8>, u64)> {
-        let mut live = self.live.borrow_mut();
-        let mut kept = match live.remove(key) {
-            Some(kept) => kept,
+        let mut slots = self.slots.borrow_mut();
+        if !slots.contains_key(key) {
+            slots.insert(key.to_string(), Slot::default());
+        }
+        let slot = slots.get_mut(key)?;
+        let mut live = match slot.live.take() {
+            Some(live) => live,
             None => match self.instantiate(key) {
-                Ok(kept) => kept,
+                Ok(live) => live,
                 Err(error) => {
-                    tracing::warn!(target: ns::RUNTIME_KERNEL, %key, %error, "island not instantiated");
+                    if !std::mem::replace(&mut slot.reported, true) {
+                        tracing::warn!(target: ns::RUNTIME_KERNEL, %key, %error, "island not instantiated");
+                    }
                     return None;
                 }
             },
         };
-        let answer = Self::execute(&mut kept, input, steps_left, meter);
-        kept.store.data_mut().take();
+        let answer = Self::execute(&mut live, input, steps_left, meter);
+        live.store.data_mut().meter = None;
         match answer {
             Ok(answer) => {
-                live.insert(key.to_string(), kept);
+                slot.live = Some(live);
                 Some(answer)
             }
-            Err(error) => {
-                tracing::warn!(target: ns::RUNTIME_KERNEL, %key, %error, "island did not run");
+            Err(Failure::Bailed) => None,
+            Err(Failure::Failed(error)) => {
+                if !std::mem::replace(&mut slot.reported, true) {
+                    tracing::warn!(target: ns::RUNTIME_KERNEL, %key, %error, "island did not run");
+                }
                 None
             }
         }

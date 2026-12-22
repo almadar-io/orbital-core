@@ -4,7 +4,7 @@
 //! ON-DISK LAYOUT, identical to `renderers/node/src/kv-node.ts` (a state directory is portable between the two):
 //! `<stateDir>/kv/<app>/<locale>/<store>.json` is ONE JSON object, keys sorted by UTF-8 byte order, no whitespace,
 //! JSON escaping the only escaping. A write whose line is as long as the store file or longer serializes the whole store
-//! to `<store>.json.tmp-<random>`, fsyncs it, renames it over `<store>.json` and removes `<store>.log`. A smaller write
+//! to `<store>.json.tmp-<random>`, fsyncs it, renames it over `<store>.json` and empties `<store>.log`. A smaller write
 //! appends one line (a JSON list of `["p", key, value]` and `["d", key]` ops, the whole `kv/batch`) to `<store>.log` and
 //! fsyncs it, so a write costs its own size and the log never outgrows the store; a line that is torn is no commit and is
 //! ignored. A reader replays the log over the file. Without a state directory the store is a memory map.
@@ -312,6 +312,15 @@ fn commit_file(op: OsOp, dir: &Path, file: &Path, table: &KvTable) -> Result<u64
     })
 }
 
+/// The one place a folded log is emptied; if that fails, a reload replays it over the newer file (G-ORBITAL-CORE-470).
+fn retire_log(op: OsOp, log: &Path) -> Result<(), OsError> {
+    match std::fs::OpenOptions::new().write(true).truncate(true).open(log).and_then(|handle| handle.sync_all()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(fail(op, OsErrorKind::Io, format!("kv log could not be emptied: {e}"))),
+    }
+}
+
 impl KvStores {
     /// Run `f` on the store's table under the one lock; the writes it makes are committed as one unit.
     fn with_table<R>(
@@ -343,7 +352,7 @@ impl KvStores {
                     let (mut loaded, torn) = load_store(op, &file, &log)?;
                     if torn {
                         loaded.json_len = commit_file(op, &dir, &file, &loaded.table)?;
-                        let _ = std::fs::remove_file(&log);
+                        retire_log(op, &log)?;
                         loaded.log_len = 0;
                     }
                     cache.insert(file.clone(), loaded);
@@ -364,10 +373,11 @@ impl KvStores {
                 }
                 let line = log_line(&ops);
                 let committed = if held.log_len + line.len() as u64 > held.json_len {
-                    commit_file(op, &dir, &file, &held.table).map(|written| {
-                        let _ = std::fs::remove_file(&log);
+                    commit_file(op, &dir, &file, &held.table).and_then(|written| {
+                        retire_log(op, &log)?;
                         held.json_len = written;
                         held.log_len = 0;
+                        Ok(())
                     })
                 } else {
                     append_log(op, &dir, &log, &line).map(|()| held.log_len += line.len() as u64)
@@ -505,5 +515,45 @@ mod tests {
         put_a(&KvStores::directory(dir.path(), "shop", "en"), "mine");
         let reopened = KvStores::directory(dir.path(), "shop", "en");
         assert_eq!(read_a(&reopened), Some(Value::string("mine".to_string())));
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_retired_fails_the_commit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stores = KvStores::directory(dir.path(), "shop", "en");
+        put_a(&stores, "old");
+        let log = dir.path().join("kv/shop/en/rows.log");
+        std::fs::create_dir(&log).expect("mkdir");
+        std::fs::write(log.join("held"), "x").expect("write");
+        let newer = "n".repeat(100);
+        let outcome = stores.with_table(op("kv/put"), "rows", |table| {
+            table.put("a".to_string(), Value::string(newer.clone()));
+            Ok(())
+        });
+        assert!(outcome.is_err());
+        std::fs::remove_dir_all(&log).expect("rmdir");
+        let reopened = KvStores::directory(dir.path(), "shop", "en");
+        assert_eq!(read_a(&reopened), Some(Value::string(newer)));
+    }
+
+    #[test]
+    fn control_retiring_a_missing_log_succeeds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(retire_log(op("kv/put"), &dir.path().join("rows.log")).is_ok());
+    }
+
+    #[test]
+    fn a_retired_log_is_empty_and_replays_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stores = KvStores::directory(dir.path(), "shop", "en");
+        let log = dir.path().join("kv/shop/en/rows.log");
+        put_a(&stores, &"o".repeat(100));
+        put_a(&stores, "logged");
+        assert!(std::fs::metadata(&log).expect("log").len() > 0);
+        let newer = "n".repeat(200);
+        put_a(&stores, &newer);
+        assert_eq!(std::fs::metadata(&log).expect("log").len(), 0);
+        let reopened = KvStores::directory(dir.path(), "shop", "en");
+        assert_eq!(read_a(&reopened), Some(Value::string(newer)));
     }
 }

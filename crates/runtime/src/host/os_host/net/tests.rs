@@ -162,7 +162,7 @@ fn control_an_uncancelled_keyed_recv_keeps_nothing() {
         assert!(recv_later(&[sock.clone(), n(16)], "r1", &site, host).is_ok());
         let (_, _, outcome) = rx.recv_timeout(Duration::from_secs(5)).expect("delivered");
         assert_eq!(field(&outcome.expect("bytes"), "data"), bytes_value(b"hi"));
-        assert!(!host.handles.net.has_kept(match &sock { Value::Number(id) => *id as i64, _ => unreachable!() }));
+        assert!(!host.handles.net.kept.holds(match &sock { Value::Number(id) => *id as i64, _ => unreachable!() }));
     });
     drop(server.join());
 }

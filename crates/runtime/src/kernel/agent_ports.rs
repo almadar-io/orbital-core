@@ -77,6 +77,21 @@ pub(super) fn inputs_session(args: &[Value]) -> Result<(Vec<Value>, Option<Strin
     Ok((own, Some(name)))
 }
 
+/// `[{<key>: name, instances: count}]`, in name order.
+fn counted<N: Into<String>>(key: &'static str, counts: std::collections::BTreeMap<N, usize>) -> Value {
+    Value::array(
+        counts
+            .into_iter()
+            .map(|(name, count)| {
+                let mut at = ValueMap::default();
+                at.insert(key.into(), Value::string(name.into()));
+                at.insert("instances".into(), Value::Number(count as f64));
+                Value::object(at)
+            })
+            .collect::<Vec<Value>>(),
+    )
+}
+
 fn failure_result(effect: &Effect, failure: AgentPortFailure) -> EffectResult {
     let mut result = EffectResult::failed(effect.clone(), &failure.error);
     if !failure.errors.is_empty() {
@@ -141,39 +156,9 @@ impl RuntimeKernel {
                 row.insert("instances".into(), Value::Number(held.instances as f64));
                 row.insert("sessions".into(), Value::Number(held.sessions.len() as f64));
                 row.insert("entities".into(), Value::Number(held.entities.len() as f64));
-                let states: Vec<Value> = held
-                    .in_state
-                    .into_iter()
-                    .map(|(name, count)| {
-                        let mut at = ValueMap::default();
-                        at.insert("state".into(), Value::string(name));
-                        at.insert("instances".into(), Value::Number(count as f64));
-                        Value::object(at)
-                    })
-                    .collect();
-                row.insert("states".into(), Value::array(states));
-                let processes: Vec<Value> = held
-                    .in_process
-                    .into_iter()
-                    .map(|(kind, count)| {
-                        let mut at = ValueMap::default();
-                        at.insert("process".into(), Value::string(kind));
-                        at.insert("instances".into(), Value::Number(count as f64));
-                        Value::object(at)
-                    })
-                    .collect();
-                row.insert("processes".into(), Value::array(processes));
-                let waits: Vec<Value> = held
-                    .waiting_on
-                    .into_iter()
-                    .map(|(on, count)| {
-                        let mut at = ValueMap::default();
-                        at.insert("on".into(), Value::string(on));
-                        at.insert("instances".into(), Value::Number(count as f64));
-                        Value::object(at)
-                    })
-                    .collect();
-                row.insert("waits".into(), Value::array(waits));
+                row.insert("states".into(), counted("state", held.in_state));
+                row.insert("processes".into(), counted("process", held.in_process));
+                row.insert("waits".into(), counted("on", held.waiting_on));
                 Some(Value::object(row))
             })
             .collect()
@@ -685,5 +670,22 @@ pub(super) fn agent_port_completion_emit(
         }
         EffectOutcome::Failed => super::substrate_completion_emit(emit, result, key),
         EffectOutcome::NoOp(_) | EffectOutcome::Delegated(_) | EffectOutcome::HostAsked => None,
+    }
+}
+
+#[cfg(test)]
+mod counted_tests {
+    use super::*;
+
+    #[test]
+    fn counted_rows_name_their_key_and_count_in_name_order() {
+        let counts = std::collections::BTreeMap::from([("row", 2), ("frame", 1)]);
+        let row = |name: &str, count: f64| {
+            let mut at = ValueMap::default();
+            at.insert("process".into(), Value::string(name.to_string()));
+            at.insert("instances".into(), Value::Number(count));
+            Value::object(at)
+        };
+        assert_eq!(counted("process", counts), Value::array(vec![row("frame", 1.0), row("row", 2.0)]));
     }
 }

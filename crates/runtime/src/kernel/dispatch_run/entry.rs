@@ -1155,7 +1155,14 @@ impl crate::kernel::Turn<'_> {
     /// The armed events (`clock/submit` `arm`) of `tick_name` that are due, each delivered as an ordinary dispatch of its
     /// event to `trait_name` in the session that armed it; they left the table as they were taken, so each fires once.
     fn start_armed_events(&self, trait_name: &str, tick_name: &str) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.run_armed_events(trait_name, self.take_due_events(trait_name, tick_name, self.clock_now()))
+        let (events, failed) = self.take_due_events(trait_name, tick_name, self.clock_now());
+        for message in &failed {
+            self.note_take_failed(trait_name, tick_name, message);
+        }
+        if events.is_empty() && !failed.is_empty() {
+            return Err(DispatchError::Kernel(KernelError::Internal(failed.join("; "))));
+        }
+        self.run_armed_events(trait_name, events)
     }
 
     /// Deliver armed events already taken off the table ([`RuntimeKernel::take_due_ticks`]), each in the session that armed it.

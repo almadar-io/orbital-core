@@ -23,6 +23,42 @@ struct Gate {
     turn: Condvar,
 }
 
+/// Bytes an earlier cancelled read of a handle had already consumed, in stream order, handed to its next read.
+#[derive(Clone, Default)]
+pub(super) struct KeptBytes(Arc<Mutex<HashMap<i64, Vec<u8>>>>);
+
+impl KeptBytes {
+    pub(super) fn keep(&self, handle: i64, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.0.lock().entry(handle).or_default().splice(0..0, bytes);
+    }
+
+    pub(super) fn take(&self, handle: i64, want: usize) -> Option<Vec<u8>> {
+        let mut kept = self.0.lock();
+        let held = kept.get_mut(&handle)?;
+        let take = want.min(held.len());
+        let taken: Vec<u8> = held.drain(..take).collect();
+        if held.is_empty() {
+            kept.remove(&handle);
+        }
+        Some(taken)
+    }
+
+    pub(super) fn holds(&self, handle: i64) -> bool {
+        self.0.lock().contains_key(&handle)
+    }
+
+    pub(super) fn remove(&self, handle: i64) {
+        self.0.lock().remove(&handle);
+    }
+
+    pub(super) fn clear(&self) {
+        self.0.lock().clear();
+    }
+}
+
 /// The reads of each handle, in the order their asks were made.
 #[derive(Clone, Default)]
 pub(super) struct ReadGate(Arc<Gate>);
@@ -121,8 +157,22 @@ impl Drop for ReadTicket {
 
 #[cfg(test)]
 mod tests {
-    use super::ReadGate;
+    use super::{KeptBytes, ReadGate};
     use std::time::Duration;
+
+    #[test]
+    fn kept_bytes_splice_at_front_and_drain_prefix() {
+        let kept = KeptBytes::default();
+        kept.keep(7, b"lo".to_vec());
+        kept.keep(7, b"hel".to_vec());
+        kept.keep(8, Vec::new());
+        assert!(!kept.holds(8), "nothing consumed, nothing kept");
+        assert_eq!(kept.take(7, 4), Some(b"hell".to_vec()), "the later keep goes in front");
+        assert!(kept.holds(7));
+        assert_eq!(kept.take(7, 16), Some(b"o".to_vec()));
+        assert!(!kept.holds(7), "a drained handle holds nothing");
+        assert_eq!(kept.take(7, 16), None);
+    }
 
     #[test]
     fn a_read_behind_another_holds_no_worker_until_the_earlier_read_ends() {

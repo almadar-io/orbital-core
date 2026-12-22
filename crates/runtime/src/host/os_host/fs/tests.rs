@@ -481,7 +481,7 @@ fn a_cancelled_keyed_pipe_read_keeps_the_bytes_it_consumed_for_the_next_read() {
     let rest = fx.ok(OsOp::Read, vec![n(fd), n(16)]);
     assert_eq!(data_of(&rest), b"lo", "and nothing was lost after them");
     fx.ok(OsOp::Close, vec![n(fd)]);
-    assert!(fx.handles.fs.kept.lock().is_empty(), "closing clears what was kept");
+    assert!(!fx.handles.fs.kept.holds(fd), "closing clears what was kept");
     child.wait().expect("wait");
 }
 
@@ -495,7 +495,7 @@ fn control_an_uncancelled_keyed_pipe_read_keeps_nothing() {
     read_later(&[n(fd), n(16)], "r1", &pipe_read_site(), &host).expect("read starts");
     let outcome = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("delivered");
     assert_eq!(data_of(&outcome.expect("bytes")), b"hello");
-    assert!(fx.handles.fs.kept.lock().is_empty());
+    assert!(!fx.handles.fs.kept.holds(fd));
     child.wait().expect("wait");
 }
 

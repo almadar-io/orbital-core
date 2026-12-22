@@ -646,22 +646,6 @@ pub fn step_answer(
     }
 }
 
-/// A replayed dispatch posted as its process's message (EXEC-CONC-1), the scripted asks answered as each parks.
-fn post_start(
-    turn: &crate::kernel::Turn<'_>,
-    session: Option<&str>,
-    trait_name: &str,
-    entity_id: Option<&str>,
-    event: &str,
-    payload: Value,
-    answer: &dyn Fn(&IoRequest) -> IoAnswer,
-) -> Result<DispatchOutcomes, crate::resumable::DispatchError> {
-    let (start_trait, row, start_event) = (trait_name.to_string(), entity_id.map(str::to_string), event.to_string());
-    let start: crate::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch(&start_trait, row.as_deref(), &start_event, payload, None, None));
-    let dispatch = crate::kernel::viewer_dispatch::ViewerDispatch::new(session.map(str::to_string), None, start).naming(trait_name, event);
-    turn.post_answered(dispatch, answer)
-}
-
 /// What a step fires: a dispatched event, or a trait's tick as the tick driver runs it.
 #[derive(Clone, Copy)]
 pub enum StepFire<'a> {
@@ -669,25 +653,30 @@ pub enum StepFire<'a> {
     Tick(&'a str),
 }
 
-/// The step's firing posted as its process's message: an event as [`post_start`] posts it, a tick over the trait's rows as
-/// the tick driver's [`RuntimeKernel`] entry runs it.
+/// The step's firing posted as its process's message (EXEC-CONC-1), the scripted asks answered as each parks: an event on
+/// `entity_id`, a tick over the trait's rows as the tick driver's [`RuntimeKernel`] entry runs it (no row, no payload).
 fn post_fire(
     turn: &crate::kernel::Turn<'_>,
     session: Option<&str>,
     trait_name: &str,
+    entity_id: Option<&str>,
     fire: StepFire<'_>,
     payload: Value,
     answer: &dyn Fn(&IoRequest) -> IoAnswer,
 ) -> Result<DispatchOutcomes, crate::resumable::DispatchError> {
-    match fire {
-        StepFire::Event(event) => post_start(turn, session, trait_name, None, event, payload, answer),
-        StepFire::Tick(tick) => {
-            let (start_trait, start_tick) = (trait_name.to_string(), tick.to_string());
-            let start: crate::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch_tick(&start_trait, None, &start_tick));
-            let dispatch = crate::kernel::viewer_dispatch::ViewerDispatch::new(session.map(str::to_string), None, start).naming(trait_name, &orbital_core_base::bus_event::tick_event_key(tick));
-            turn.post_answered(dispatch, answer)
+    let start_trait = trait_name.to_string();
+    let (named, start): (std::borrow::Cow<'_, str>, crate::kernel::viewer_dispatch::DispatchStart) = match fire {
+        StepFire::Event(event) => {
+            let (row, start_event) = (entity_id.map(str::to_string), event.to_string());
+            (event.into(), Box::new(move |turn| turn.start_dispatch(&start_trait, row.as_deref(), &start_event, payload, None, None)))
         }
-    }
+        StepFire::Tick(tick) => {
+            let start_tick = tick.to_string();
+            (orbital_core_base::bus_event::tick_event_key(tick).into(), Box::new(move |turn| turn.start_dispatch_tick(&start_trait, None, &start_tick)))
+        }
+    };
+    let dispatch = crate::kernel::viewer_dispatch::ViewerDispatch::new(session.map(str::to_string), None, start).naming(trait_name, &named);
+    turn.post_answered(dispatch, answer)
 }
 
 /// The dispatch of a replay with no live host: asks answered by [`step_answer`], then each scripted deferring answer and
@@ -708,7 +697,7 @@ pub fn replay_dispatch(
     };
     let turn = if cost { turn.measured() } else { turn };
     let answer = |request: &IoRequest| step_answer(kernel, credentials, answers, request);
-    let dispatched = post_fire(&turn, session, trait_name, fire, payload, &answer).map_err(|e| e.to_string())?;
+    let dispatched = post_fire(&turn, session, trait_name, None, fire, payload, &answer).map_err(|e| e.to_string())?;
     let mut completions = Vec::new();
     let mut asks = host_asks(&dispatched);
     let mut left_open = Vec::new();
@@ -746,7 +735,7 @@ pub fn replay_dispatch(
         }
         for (ask, outcome) in answered {
             let (Some((event, payload)), Some(completion)) = (route(&ask, &outcome), ask.completion.as_ref()) else { continue };
-            let hops = post_start(&turn, session, &completion.trait_name, completion.entity_id.as_deref(), &event, payload.clone(), &answer);
+            let hops = post_fire(&turn, session, &completion.trait_name, completion.entity_id.as_deref(), StepFire::Event(&event), payload.clone(), &answer);
             if let Ok(hops) = &hops {
                 asks.extend(host_asks(hops));
             }

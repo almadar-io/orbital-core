@@ -340,15 +340,30 @@ impl crate::kernel::Turn<'_> {
         &self,
         body: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<R, KernelError> + Send + 'static,
     ) -> Result<R, KernelError> {
+        let (entry, taken) = Self::valued_entry(body);
+        self.run_here(entry)?;
+        taken()
+    }
+
+    /// `body` as an entry's start, and the taker of the value it made once that entry has run.
+    fn valued_entry<R: Send + 'static>(
+        body: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<R, KernelError> + Send + 'static,
+    ) -> (
+        impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
+        impl FnOnce() -> Result<R, KernelError> + Send + 'static,
+    ) {
         let slot: Arc<std::sync::Mutex<Option<R>>> = Arc::default();
         let put = Arc::clone(&slot);
-        self.run_here(move |kernel| {
+        let entry = move |kernel: &crate::kernel::Turn<'_>| -> Result<Progress<DispatchOutcomes>, DispatchError> {
             let value = body(kernel)?;
             *put.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(value);
             Ok(Progress::Done(Vec::new()))
-        })?;
-        let taken = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        taken.ok_or_else(|| KernelError::Internal("an entry ended before it made its value".to_string()))
+        };
+        let taken = move || {
+            let taken = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+            taken.ok_or_else(|| KernelError::Internal("an entry ended before it made its value".to_string()))
+        };
+        (entry, taken)
     }
 
     /// [`Self::run_entry`] answered through `then` once its message has run, holding no thread while it runs
@@ -358,20 +373,9 @@ impl crate::kernel::Turn<'_> {
         body: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<R, KernelError> + Send + 'static,
         then: impl FnOnce(Result<R, KernelError>) + Send + 'static,
     ) {
-        let slot: Arc<std::sync::Mutex<Option<R>>> = Arc::default();
-        let put = Arc::clone(&slot);
-        let entry = self.post_entry(move |kernel| {
-            let value = body(kernel)?;
-            *put.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(value);
-            Ok(Progress::Done(Vec::new()))
-        });
-        let finish = move |ran: Result<DispatchOutcomes, KernelError>| {
-            let value = ran.and_then(|_| {
-                let taken = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-                taken.ok_or_else(|| KernelError::Internal("an entry ended before it made its value".to_string()))
-            });
-            then(value);
-        };
+        let (start, taken) = Self::valued_entry(body);
+        let entry = self.post_entry(start);
+        let finish = move |ran: Result<DispatchOutcomes, KernelError>| then(ran.and_then(|_| taken()));
         match entry {
             Entry::Sent { reply, program, here: true } => finish(crate::kernel::scheduler::host_wait::await_entry(&program, reply).map_err(RuntimeKernel::kernel_error)),
             Entry::Sent { reply, here: false, .. } => reply.when_ready(move |landed| finish(landed.map_err(RuntimeKernel::kernel_error))),
@@ -1151,6 +1155,23 @@ mod later_entry_tests {
         assert!(answer.try_recv().is_err(), "the caller waited for the entry's message to end");
         release.send(()).expect("the entry is still running");
         assert_eq!(answer.recv_timeout(Duration::from_secs(10)).expect("the entry answered"), Ok(7));
+    }
+
+    #[test]
+    fn an_entry_whose_body_fails_gives_that_error_back_either_way() {
+        let (kernel, _handles) = kernel();
+        let failed = || crate::kernel::KernelError::Internal("no value".to_string());
+        let here = kernel.program_turn().run_entry(move |_| Err::<u32, _>(failed()));
+        assert!(here.expect_err("the body failed").to_string().contains("no value"));
+        let (answered, answer) = mpsc::channel();
+        kernel.program_turn().run_entry_later(
+            move |_| Err::<u32, _>(failed()),
+            move |value| {
+                let _ = answered.send(value.map_err(|error| error.to_string()));
+            },
+        );
+        let later = answer.recv_timeout(Duration::from_secs(10)).expect("the entry answered");
+        assert!(later.expect_err("the body failed").contains("no value"));
     }
 
     #[test]

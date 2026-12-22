@@ -2609,7 +2609,7 @@ mod kv_asks {
         assert_eq!(json_text(&torn), r#"{"found":false}"#, "a line that never finished is no commit");
         let batch = v(json!([{ "kind": "put", "key": "big2", "value": big }, { "kind": "put", "key": "c", "value": 3 }]));
         ask(&after_crash, &grants, "kv/batch", vec![rows(), batch]).unwrap();
-        assert!(!at.join("rows.log").exists(), "a write as large as the store folds the log into the file");
+        assert_eq!(std::fs::metadata(at.join("rows.log")).unwrap().len(), 0, "a write as large as the store folds the log into the file and empties it");
         let folded = std::fs::read_to_string(at.join("rows.json")).unwrap();
         assert!(folded.contains(r#""a":1"#) && folded.contains(r#""c":3"#) && !folded.contains("torn"));
     }

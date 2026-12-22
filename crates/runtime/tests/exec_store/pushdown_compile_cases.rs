@@ -199,3 +199,36 @@ fn a_date_rule_reminder_filter_compiles_to_store_predicates() {
 fn control_a_threshold_rule_reminder_filter_still_falls_back() {
     assert!(compile_predicate(&v(&reminder_filter()), &reminder_ctx("threshold"), PredicateRole::Filter, &|_| false).is_err());
 }
+
+/// `(and (validate/required @entity.f) (> @entity.f constant))` compiled with no declared-required field.
+fn guarded_ordering(constant: Json) -> Json {
+    let filter = json!(["and", ["validate/required", "@entity.f"], [">", "@entity.f", constant]]);
+    let compiled = compile_predicate(&v(&filter), &BindingContext::new(), PredicateRole::Filter, &|_| false)
+        .expect("the guarded ordering compiles");
+    norm(&serde_json::to_value(compiled).unwrap())
+}
+
+#[test]
+fn an_ordering_against_a_number_makes_the_required_guard_a_null_check() {
+    assert_eq!(
+        guarded_ordering(json!(3)),
+        norm(&json!({ "kind": "all", "of": [
+            { "kind": "isNull", "field": "f", "isNull": false },
+            { "kind": "compare", "field": "f", "op": ">", "value": 3 }
+        ] }))
+    );
+}
+
+#[test]
+fn an_ordering_against_text_makes_the_required_guard_null_and_empty_checks() {
+    assert_eq!(
+        guarded_ordering(json!("m")),
+        norm(&json!({ "kind": "all", "of": [
+            { "kind": "all", "of": [
+                { "kind": "isNull", "field": "f", "isNull": false },
+                { "kind": "compare", "field": "f", "op": "!=", "value": "" }
+            ] },
+            { "kind": "compare", "field": "f", "op": ">", "value": "m" }
+        ] }))
+    );
+}

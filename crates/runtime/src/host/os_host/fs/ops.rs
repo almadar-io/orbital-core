@@ -45,7 +45,7 @@ fn answer_context(cx: &Cx<'_>, args: &[Value]) -> Option<Result<Value, OsError>>
         if fd < FIRST_HANDLE_ID || !cx.fs.fds.contains(fd) {
             return None;
         }
-        cx.fs.kept.lock().remove(&fd);
+        cx.fs.kept.remove(fd);
         if let Some(entry) = cx.fs.fds.remove(fd) {
             entry.cancel_reads();
         }
@@ -288,7 +288,7 @@ fn read_reply(count: u64, buf: &[u8]) -> Value {
 /// `os/read`'s answer: the bytes a cancelled read left with the descriptor come first; a pipe is read only when none are kept.
 fn finish_read(fs: &FsTable, fd: i64, op: OsOp, count: u64, pipe: Option<PipeEnd>, buf: Vec<u8>) -> (Result<Value, OsError>, Vec<u8>) {
     if pipe.is_some() {
-        if let Some(bytes) = fs.take_kept(fd, count) {
+        if let Some(bytes) = fs.kept.take(fd, usize::try_from(count).unwrap_or(usize::MAX)) {
             return (Ok(read_reply(count, &bytes)), bytes);
         }
     }

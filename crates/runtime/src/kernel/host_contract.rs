@@ -174,19 +174,6 @@ impl HostContracts {
         serde_json::to_string(&DeclaredReply { contract: declared.name.clone(), fields: declared.reply.clone() }).map_err(|e| HostAskRefusal::Malformed { reason: format!("the reply of `{}` cannot be written: {e}", declared.name) })
     }
 
-    /// Check a host's answer to `contract`: an `{ ok }` must fit the contract's `REPLY`; a refusal or an `unprovided`
-    /// outcome carries no reply and passes through for the kernel to word.
-    pub fn check_reply(&self, contract: &str, answer: &RelayedAnswer) -> Result<(), HostAskRefusal> {
-        let declared = self.contract(contract).ok_or_else(|| HostAskRefusal::Undeclared { contract: contract.to_string() })?;
-        let RelayedAnswer::Ok { ok } = answer else { return Ok(()) };
-        let failures = validate_event_payload_with_types(REPLY_EVENT, ok, &declared.reply, &self.named);
-        if failures.is_empty() {
-            Ok(())
-        } else {
-            Err(HostAskRefusal::Reply { contract: contract.to_string(), failures })
-        }
-    }
-
     /// The outcome a completion's `reply` text (a [`DeclaredReply`]) makes of a host's `answer`: an `{ ok }` that does
     /// not fit the contract's `HOST_REPLY` is refused `invalid`, an `unprovided` answer is refused `unavailable` in the
     /// contract's own wording, any other answer passes. The one reader of the text, which every host reaches through
@@ -213,15 +200,6 @@ impl HostContracts {
                     RelayedAnswer::Refused { error: refusal.message(), kind: refusal.kind().to_string() }
                 }
             }
-        }
-    }
-
-    /// The answer the asking trait's route receives: `answer` when it fits the contract, else a refusal of kind
-    /// `invalid` naming what did not fit.
-    pub fn settle(&self, contract: &str, answer: RelayedAnswer) -> RelayedAnswer {
-        match self.check_reply(contract, &answer) {
-            Ok(()) => answer,
-            Err(refusal) => RelayedAnswer::Refused { error: refusal.message(), kind: refusal.kind().to_string() },
         }
     }
 }
@@ -256,10 +234,11 @@ mod tests {
     #[test]
     fn a_declared_contract_round_trips_an_ask_and_its_reply() {
         let contracts = clipboard();
-        let declared = contracts.check_ask(&[text("ClipboardWrite"), record(json!({ "text": "hi" }))]).unwrap();
-        assert_eq!(declared.name, "ClipboardWrite");
+        let args = [text("ClipboardWrite"), record(json!({ "text": "hi" }))];
+        assert_eq!(contracts.check_ask(&args).unwrap().name, "ClipboardWrite");
+        let reply = contracts.check_ask_reply_text(&args).unwrap();
         let answer = RelayedAnswer::Ok { ok: record(json!({ "written": true })) };
-        assert_eq!(contracts.settle("ClipboardWrite", answer.clone()), answer);
+        assert_eq!(HostContracts::settle_against_reply_text(&reply, answer.clone()), answer);
     }
 
     #[test]
@@ -298,14 +277,12 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_that_does_not_fit_is_refused_and_a_refusal_or_unprovided_passes() {
-        let contracts = clipboard();
-        let bad = contracts.settle("ClipboardWrite", RelayedAnswer::Ok { ok: record(json!({ "written": "yes" })) });
+    fn a_reply_that_does_not_fit_is_refused_and_a_refusal_passes() {
+        let reply = clipboard().check_ask_reply_text(&[text("ClipboardWrite"), record(json!({ "text": "hi" }))]).unwrap();
+        let bad = HostContracts::settle_against_reply_text(&reply, RelayedAnswer::Ok { ok: record(json!({ "written": "yes" })) });
         assert!(matches!(&bad, RelayedAnswer::Refused { kind, .. } if kind == "invalid"), "{bad:?}");
         let denied = RelayedAnswer::Refused { error: "denied".to_string(), kind: "denied".to_string() };
-        assert_eq!(contracts.settle("ClipboardWrite", denied.clone()), denied);
-        let unprovided = RelayedAnswer::Unprovided { unprovided: "host/ask".to_string() };
-        assert_eq!(contracts.settle("ClipboardWrite", unprovided.clone()), unprovided);
+        assert_eq!(HostContracts::settle_against_reply_text(&reply, denied.clone()), denied);
     }
 
     #[test]

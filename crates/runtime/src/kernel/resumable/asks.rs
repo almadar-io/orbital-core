@@ -377,6 +377,48 @@ impl IoRequest {
 }
 
 impl IoRequest {
+    /// Whether this ask reads or writes stored rows.
+    pub(super) fn is_row_ask(&self) -> bool {
+        match self {
+            IoRequest::ReadRow { .. }
+            | IoRequest::ListRows { .. }
+            | IoRequest::QueryRows { .. }
+            | IoRequest::WriteRows { .. }
+            | IoRequest::CommitRows { .. }
+            | IoRequest::CreateRow { .. }
+            | IoRequest::WriteRow { .. }
+            | IoRequest::DeleteRow { .. } => true,
+            IoRequest::CallService { .. }
+            | IoRequest::CancelCall { .. }
+            | IoRequest::Substrate { .. }
+            | IoRequest::Guest { .. }
+            | IoRequest::GuestWork { .. }
+            | IoRequest::PageFacts { .. }
+            | IoRequest::Prompt { .. }
+            | IoRequest::Embed { .. }
+            | IoRequest::Tab { .. }
+            | IoRequest::Secret { .. }
+            | IoRequest::SecretSet { .. }
+            | IoRequest::SecretRotate { .. }
+            | IoRequest::Random { .. }
+            | IoRequest::Clock
+            | IoRequest::Sealed { .. }
+            | IoRequest::Os { .. }
+            | IoRequest::CredentialStatus { .. }
+            | IoRequest::CredentialForget { .. }
+            | IoRequest::CredentialConnect { .. }
+            | IoRequest::CredentialStoreList
+            | IoRequest::CredentialEnvTails { .. }
+            | IoRequest::CredentialStoreRead { .. }
+            | IoRequest::CredentialStoreWrite { .. }
+            | IoRequest::CredentialStoreRemove { .. }
+            | IoRequest::CredentialStoreRotate
+            | IoRequest::CredentialModeRead
+            | IoRequest::CredentialModeWrite { .. }
+            | IoRequest::Deliver { .. } => false,
+        }
+    }
+
     /// Whether answering this ask never waits on I/O: a keyed ask at a call site completes later (the host books it and
     /// answers deferred), a cancel withdraws one, and a draw or the clock reads no device. An `os` op completes later only
     /// when its port declares it does ([`OsOp::defers_completion`]) or it is a stream; a keyed call of any other op (a
@@ -1014,6 +1056,89 @@ mod call_completion_tests {
         let at = site(Some("DONE"), None, None);
         assert!(call_completion_event(&at, Some("k"), CallOutcome::Failed("x".into())).is_none());
         assert!(call_completion_event(&at, Some("k"), CallOutcome::Cancelled).is_none());
+    }
+
+    #[test]
+    fn exactly_the_eight_stored_row_asks_are_row_asks() {
+        let text = || "x".to_string();
+        let secret = || Secret::new(text());
+        let grant = crate::credential_admin::CredentialGrant {
+            name: text(),
+            principal: None,
+            token_endpoint: text(),
+            grant: text(),
+            code: secret(),
+            redirect_uri: text(),
+            verifier: None,
+            client_id: text(),
+            client_secret: None,
+            client_auth: crate::credential_admin::ClientAuth::None,
+            scopes: Vec::new(),
+            refresh_credential: None,
+            assertion: None,
+            json_token: None,
+            client_credentials: None,
+        };
+        let instance = || orbital_core_base::envelope::InstanceRef { instance: text(), orbital: text(), trait_name: None };
+        let envelope = Envelope { id: text(), from: instance(), to: instance(), event: text(), payload: Value::from(0.0), causal_id: text(), hop: 0, seq: 0, listen: None };
+        let rows = [
+            IoRequest::ReadRow { entity_type: text(), collection: text(), id: text() },
+            IoRequest::ListRows { entity_type: text(), collection: text(), limit: None },
+            IoRequest::QueryRows { entity_type: text(), collection: text(), query: RowQuery::default(), project: RowProjection::Rows },
+            IoRequest::WriteRows { batch: RowWriteBatch { ops: Vec::new(), on_failure: RowWriteFailureMode::Atomic }, collections: Default::default() },
+            IoRequest::CommitRows { rows: Vec::new(), collections: Default::default() },
+            IoRequest::CreateRow { entity_type: text(), collection: text(), data: Value::from(0.0) },
+            IoRequest::WriteRow { entity_type: text(), collection: text(), id: text(), data: Value::from(0.0) },
+            IoRequest::DeleteRow { entity_type: text(), collection: text(), id: text() },
+        ];
+        let others = [
+            IoRequest::CallService { service: text(), method: text(), args: Value::from(0.0), key: None, caller: None, site: None },
+            IoRequest::CancelCall { key: text() },
+            IoRequest::Substrate { op: text(), args: Vec::new(), key: None, site: None, asker: Asker::default() },
+            IoRequest::Guest {
+                guest: text(),
+                kernel: Box::default(),
+                targets: Vec::new(),
+                event: text(),
+                payload: Value::from(0.0),
+                row: None,
+                grants: Box::default(),
+                leg: None,
+                key: None,
+                site: None,
+                reply: None,
+            },
+            IoRequest::GuestWork { op: "o", work: GuestWorkOnce::default(), key: None, site: None },
+            IoRequest::PageFacts { fields: Vec::new() },
+            IoRequest::Prompt { text: text(), schema: text(), key: None },
+            IoRequest::Embed { texts: Vec::new(), key: None },
+            IoRequest::Tab { ask: TabAsk::List, key: None },
+            IoRequest::Secret { name: text(), principal: None },
+            IoRequest::SecretSet { name: text(), value: secret(), ttl_ms: 0, principal: None },
+            IoRequest::SecretRotate { name: text(), value: secret(), principal: None },
+            IoRequest::Random { bytes: 16 },
+            IoRequest::Clock,
+            IoRequest::Sealed { op: text(), args: Vec::new() },
+            IoRequest::Os { op: OsOp::Wait, args: Vec::new(), key: None, site: None, principal: None, orbital: None },
+            IoRequest::CredentialStatus { name: text(), principal: None },
+            IoRequest::CredentialForget { name: text(), principal: None },
+            IoRequest::CredentialConnect { grant: Box::new(grant) },
+            IoRequest::CredentialStoreList,
+            IoRequest::CredentialEnvTails { names: Vec::new() },
+            IoRequest::CredentialStoreRead { name: text() },
+            IoRequest::CredentialStoreWrite { service: text(), name: text(), value: secret() },
+            IoRequest::CredentialStoreRemove { name: text() },
+            IoRequest::CredentialStoreRotate,
+            IoRequest::CredentialModeRead,
+            IoRequest::CredentialModeWrite { mode: text() },
+            IoRequest::Deliver { envelope, key: None, site: site(None, None, None) },
+        ];
+        for request in &rows {
+            assert!(request.is_row_ask(), "{request:?}");
+        }
+        for request in &others {
+            assert!(!request.is_row_ask(), "control: {request:?}");
+        }
     }
 
     fn keyed_os(op: OsOp) -> IoRequest {

@@ -41,7 +41,7 @@ pub(crate) enum ProcCommand {
     Monitor { id: ProcessId },
 }
 
-fn process(spelled: &str) -> Result<ProcessId, String> {
+pub(super) fn process(spelled: &str) -> Result<ProcessId, String> {
     ProcessId::parse(spelled).ok_or_else(|| format!("`{spelled}` names no process; write program, session:<viewer>, <trait>#<row> or store-call:<key>"))
 }
 

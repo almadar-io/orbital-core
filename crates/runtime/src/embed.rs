@@ -67,16 +67,19 @@ pub struct FrameParts<D> {
     pub errors: Vec<String>,
 }
 
-/// `payload` with the client's mount as `_awaitingInit`.
-fn with_awaiting_init(payload: Value, awaiting: Value) -> Value {
-    match payload {
+/// What every leg carries as it leaves the kernel: the frame protocol it folds (EXEC-DIST-7) and, for a leg that
+/// carries the client's mount, that mount as the payload's `_awaitingInit`.
+fn seal_leg(leg: &mut EventRequest, awaiting: Option<Value>) {
+    leg.frames_protocol = crate::kernel::FRAMES_PROTOCOL_LOG;
+    let Some(awaiting) = awaiting else { return };
+    leg.payload = Some(match leg.payload.take().unwrap_or(Value::Null) {
         Value::Object(mut map) => {
             map.insert("_awaitingInit".into(), awaiting);
             Value::Object(map)
         }
         Value::Null => Value::object(ValueMap::from_iter([("_awaitingInit".into(), awaiting)])),
         other => other,
-    }
+    });
 }
 
 /// The steps a dispatch ran, in order: each executed outcome, the trait whose emit delivered it, and whether it delegated.
@@ -146,7 +149,7 @@ pub fn mount_leg_request(
                 .or_insert_with(|| row.clone());
         }
     }
-    crate::effects::response::EventRequest {
+    let mut leg = crate::effects::response::EventRequest {
         event: seeds
             .first()
             .map(|seed| seed.event.as_str().to_string())
@@ -155,12 +158,13 @@ pub fn mount_leg_request(
         entity_id,
         client_id: Some(client_id.to_string()),
         mount: Some(seeds),
-        frames_protocol: crate::kernel::FRAMES_PROTOCOL_LOG,
         residence: carried.first().and_then(|leg| leg.residence),
         traits: (!traits.is_empty()).then_some(traits),
         entity_by_trait: (!entity_by_trait.is_empty()).then_some(entity_by_trait),
         ..Default::default()
-    }
+    };
+    seal_leg(&mut leg, None);
+    leg
 }
 
 /// A `Client`-environment kernel with its entity cache, trait index, client id and tick clock.
@@ -364,7 +368,7 @@ impl EmbeddedKernel {
     ) -> Result<crate::client::bridge::DispatchLegs, String> {
         let stateful_leg = stateful_leg
             .map(|mut stateful| {
-                stateful.leg.frames_protocol = crate::kernel::FRAMES_PROTOCOL_LOG;
+                seal_leg(&mut stateful.leg, None);
                 let target = stateful.leg.target_trait.as_deref().unwrap_or_default();
                 self.owning_orbital(target)
                     .map(|orbital| StatefulLegWire {
@@ -377,7 +381,7 @@ impl EmbeddedKernel {
         let server_legs = server_legs
             .into_iter()
             .map(|mut leg| {
-                leg.frames_protocol = crate::kernel::FRAMES_PROTOCOL_LOG;
+                seal_leg(&mut leg, None);
                 let target = leg.target_trait.as_deref().unwrap_or_default();
                 self.owning_orbital(target).map(|orbital| RoutedLeg { orbital, leg })
             })
@@ -644,7 +648,7 @@ impl EmbeddedKernel {
             .into_iter()
             .cloned()
             .map(|mut hop| {
-                hop.leg.payload = Some(with_awaiting_init(hop.leg.payload.take().unwrap_or(Value::Null), awaiting.clone()));
+                seal_leg(&mut hop.leg, Some(awaiting.clone()));
                 hop
             })
             .collect();
@@ -696,7 +700,7 @@ impl EmbeddedKernel {
     /// A mount of no seeds into `orbital`: it opens the client's session there and runs nothing.
     fn session_leg(&self, orbital: &str, entity_id: Option<&str>) -> MountLegWire {
         let mut leg = mount_leg_request(Vec::new(), &[], None, entity_id.map(str::to_string), &self.client_id);
-        leg.payload = Some(with_awaiting_init(Value::Null, self.kernel.program_turn().awaiting_init_value()));
+        seal_leg(&mut leg, Some(self.kernel.program_turn().awaiting_init_value()));
         MountLegWire { orbital: orbital.to_string(), seeds: Vec::new(), leg, already_delivered: Vec::new(), awaiting: Vec::new() }
     }
 
@@ -762,12 +766,9 @@ impl EmbeddedKernel {
                     &self.client_id,
                 );
                 // Every seed has run by now: what the host must still hold is what is left.
-                leg.payload = Some(with_awaiting_init(
-                    leg.payload.take().unwrap_or(Value::Null),
-                    self.kernel.program_turn().awaiting_init_value(),
-                ));
+                seal_leg(&mut leg, Some(self.kernel.program_turn().awaiting_init_value()));
                 if stateful {
-                    leg.entity_by_trait = leg.entity_by_trait.take().map(|rows| self.narrowed_rows(rows)).filter(|rows| !rows.is_empty());
+                    leg = self.narrow_leg(leg);
                 }
                 MountLegWire {
                     orbital: orbital.to_string(),
@@ -813,13 +814,14 @@ impl EmbeddedKernel {
     /// The `$FRAMES` request a resync posts: this client's frames of its session from version `since`, in the frame
     /// protocol this kernel folds.
     pub fn frames_since_leg(&self, since: u64) -> EventRequest {
-        EventRequest {
+        let mut leg = EventRequest {
             event: "$FRAMES".to_string(),
             client_id: Some(self.client_id.clone()),
             frames_since: Some(since),
-            frames_protocol: crate::kernel::FRAMES_PROTOCOL_LOG,
             ..Default::default()
-        }
+        };
+        seal_leg(&mut leg, None);
+        leg
     }
 
     /// An emit delivered to its declared listeners for a host that folds as it goes (the native client), as
@@ -866,69 +868,31 @@ impl EmbeddedKernel {
                 rows.insert(seed.r#trait.clone().into(), held.entity);
             }
         }
-        if stateful {
-            rows = self.narrowed_rows(rows);
-        }
-        EventRequest {
+        let mut leg = EventRequest {
             event: hosted.first().map(|seed| seed.event.as_str().to_string()).unwrap_or_default(),
             entity_id: entity_id.map(str::to_string),
             client_id: Some(self.client_id.clone()),
             mount: Some(hosted),
             traits: (!traits.is_empty()).then_some(traits),
             entity_by_trait: (!rows.is_empty()).then_some(rows),
-            frames_protocol: crate::kernel::FRAMES_PROTOCOL_LOG,
             ..Default::default()
+        };
+        if stateful {
+            leg = self.narrow_leg(leg);
         }
-    }
-
-    /// `rows` as a host that holds the circuit state folds them: each narrowed to the fields the browser holds of it, a
-    /// row narrowed to nothing left out (the host's `seed_leg` skips an empty row). A trait the table does not narrow stays whole.
-    fn narrowed_rows(&self, rows: ValueMap) -> ValueMap {
-        rows.into_iter()
-            .map(|(trait_name, row)| {
-                let held = self.kernel.narrow_to_browser_held(&trait_name, &row);
-                (trait_name, held.unwrap_or(row))
-            })
-            .filter(|(_, row)| row.as_object().is_none_or(|fields| !fields.is_empty()))
-            .collect()
-    }
-
-    /// The leg a client posts of a planned one: shaped by [`Self::stateful_leg`] unless the plan keeps its state, and then,
-    /// to a host that holds the circuit state, with only the fields the browser holds in each carried row (EXEC-DIST-11).
-    pub fn posted_leg(&self, leg: EventRequest, keeps_state: bool, topology: crate::client::bridge::HostTopology) -> EventRequest {
-        match (keeps_state, topology) {
-            (false, _) => self.stateful_leg(leg),
-            (true, crate::client::bridge::HostTopology::HoldsCircuitState) => self.narrowed_leg_rows(leg),
-            (true, crate::client::bridge::HostTopology::CarriesCircuitState) => leg,
-        }
-    }
-
-    fn narrowed_leg_rows(&self, mut leg: EventRequest) -> EventRequest {
-        leg.entity_by_trait = leg
-            .entity_by_trait
-            .take()
-            .map(|rows| {
-                rows.into_iter()
-                    .filter_map(|(trait_name, row)| {
-                        let held = self.kernel.narrow_to_browser_held(&trait_name, &row)?;
-                        held.as_object().is_none_or(|fields| !fields.is_empty()).then_some((trait_name, held))
-                    })
-                    .collect::<ValueMap>()
-            })
-            .filter(|rows| !rows.is_empty());
+        seal_leg(&mut leg, None);
         leg
     }
 
-    /// `leg` as a host that holds the circuit state takes it: no carried states, and only the rows of the `[shared]`
-    /// frames its traits read, each narrowed to the fields the browser holds of it (EXEC-DIST-11, G-CROSS-412), since a client-side write into a shared frame is the one piece of state that host lacks.
-    pub fn stateful_leg(&self, mut leg: EventRequest) -> EventRequest {
-        leg.traits = None;
+    /// `leg` with its rows as a host that holds the circuit state folds them: each narrowed to the fields the browser holds
+    /// of it, a row narrowed to nothing left out (the host's `seed_leg` skips an empty row). A row the table does not
+    /// narrow stays whole.
+    fn narrow_leg(&self, mut leg: EventRequest) -> EventRequest {
         leg.entity_by_trait = leg
             .entity_by_trait
             .take()
             .map(|rows| {
                 rows.into_iter()
-                    .filter(|(trait_name, _)| self.kernel.reads_shared_frame(trait_name))
                     .map(|(trait_name, row)| {
                         let held = self.kernel.narrow_to_browser_held(&trait_name, &row);
                         (trait_name, held.unwrap_or(row))
@@ -938,6 +902,26 @@ impl EmbeddedKernel {
             })
             .filter(|rows| !rows.is_empty());
         leg
+    }
+
+    /// The leg a client posts of a planned one: shaped by [`Self::stateful_leg`] unless the plan keeps its state, and then,
+    /// to a host that holds the circuit state, with only the fields the browser holds in each carried row (EXEC-DIST-11).
+    pub fn posted_leg(&self, leg: EventRequest, keeps_state: bool, topology: crate::client::bridge::HostTopology) -> EventRequest {
+        match (keeps_state, topology) {
+            (false, _) => self.stateful_leg(leg),
+            (true, crate::client::bridge::HostTopology::HoldsCircuitState) => self.narrow_leg(leg),
+            (true, crate::client::bridge::HostTopology::CarriesCircuitState) => leg,
+        }
+    }
+
+    /// `leg` as a host that holds the circuit state takes it: no carried states, and only the rows of the `[shared]`
+    /// frames its traits read, each narrowed to the fields the browser holds of it (EXEC-DIST-11, G-CROSS-412), since a client-side write into a shared frame is the one piece of state that host lacks.
+    pub fn stateful_leg(&self, mut leg: EventRequest) -> EventRequest {
+        leg.traits = None;
+        if let Some(rows) = leg.entity_by_trait.as_mut() {
+            rows.retain(|trait_name, _| self.kernel.reads_shared_frame(trait_name));
+        }
+        self.narrow_leg(leg)
     }
 
     /// Fold a server response (an answer or a push), skipping every `(trait, event)` in
@@ -1010,7 +994,7 @@ impl EmbeddedKernel {
             .map_err(|e| e.to_string())?
             .into_iter()
             .map(|mut leg| {
-                leg.frames_protocol = crate::kernel::FRAMES_PROTOCOL_LOG;
+                seal_leg(&mut leg, None);
                 let target = leg.target_trait.as_deref().unwrap_or_default();
                 self.owning_orbital(target).map(|orbital| RoutedLeg { orbital, leg })
             })

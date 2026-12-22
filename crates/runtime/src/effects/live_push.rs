@@ -313,7 +313,7 @@ impl LiveBroadcastItem {
     /// The item as a guest-host wire item (`take_host_dispatches`): `{ kind: dispatch, clientId, target: origin,
     /// orbitalName, request, response }` for a dispatch the host ran on its own, else `{ kind: push, clientId, target,
     /// emitted }` with `emitted` the [`Self::frame_value`]. A dispatch with no client to fold it is `None`.
-    pub fn host_item_value(&self) -> Result<Option<Value>, ValueSerializeError> {
+    pub(crate) fn written_host_item(&self) -> Result<Option<Value>, ValueSerializeError> {
         let frame = self.frame_value()?;
         let mut fields = orbital_core_base::value::ValueMap::new();
         if self.dispatch.is_some() {
@@ -515,7 +515,7 @@ mod tests {
     #[test]
     fn a_guest_host_push_item_carries_the_frame_value_of_the_same_item() {
         let live = LiveBroadcastItem { payload: Some(Value::string("p")), ..item(LiveTarget::Peers, Some("a")) };
-        let host = live.host_item_value().unwrap().expect("a push is always an item");
+        let host = live.host_item_value().expect("a push is always an item");
         let Value::Object(host) = host else { panic!("not an object") };
         assert_eq!(host.get("kind"), Some(&Value::string("push")));
         assert_eq!(host.get("clientId"), Some(&Value::string("a")));
@@ -527,14 +527,14 @@ mod tests {
     fn a_guest_host_dispatch_item_carries_the_frame_value_fields_and_needs_a_client() {
         let dispatch = HostDispatch { orbital_name: "Desk".to_string(), request: EventRequest::default(), response: Box::new(EventResponse::default()) };
         let live = LiveBroadcastItem { dispatch: Some(dispatch), target: LiveTarget::Origin, ..item(LiveTarget::Origin, Some("a")) };
-        let Ok(Some(Value::Object(host))) = live.host_item_value() else { panic!("a dispatch with a client is an item") };
+        let Some(Value::Object(host)) = live.host_item_value() else { panic!("a dispatch with a client is an item") };
         let Ok(Value::Object(frame)) = live.frame_value() else { panic!("not an object") };
         assert_eq!(host.get("kind"), Some(&Value::string("dispatch")));
         for field in ["orbitalName", "request", "response"] {
             assert_eq!(host.get(field), frame.get(field), "{field}");
         }
         let orphan = LiveBroadcastItem { origin_client_id: None, ..live };
-        assert_eq!(orphan.host_item_value().unwrap(), None, "control: a dispatch no client can fold is dropped, not an error");
+        assert_eq!(orphan.host_item_value(), None, "control: a dispatch no client can fold is dropped, not an error");
     }
 
     // EXEC-CALL-1: the byte count of a part that cannot be written is the writer's error, not zero bytes.

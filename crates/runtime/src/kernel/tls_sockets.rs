@@ -154,7 +154,9 @@ impl TlsSockets {
 
     /// The host the kernel asks to close a raw socket when no step carries the ask.
     pub(crate) fn set_host(&self, host: Arc<dyn SessionPending>) {
-        *self.host.write() = Some(host);
+        // The replaced host's destructor runs after the guard is released.
+        let replaced = self.host.write().replace(host);
+        drop(replaced);
     }
 
     fn conn(&self, sock: i64) -> Option<Arc<Conn>> {
@@ -294,10 +296,17 @@ impl TlsSockets {
     /// TLS or plain, is closed through `host`, the kernel that ran the close asking its host.
     pub(crate) fn end_program(&self, host: Option<Arc<dyn SessionPending>>) {
         // A hosted guest's ids are its own host's: the opener's host only stands in for a table that has none.
-        {
+        // An unused `host` may be its last reference: its destructor runs after the guard is released.
+        let unused = {
             let mut held = self.host.write();
-            *held = held.take().or(host);
-        }
+            if held.is_none() {
+                *held = host;
+                None
+            } else {
+                host
+            }
+        };
+        drop(unused);
         self.end_holders(&HolderEnd::All, true);
         // An idle TLS session has no holder to end: it ends with the program too, raw socket and all.
         let idle: Vec<Arc<Conn>> = self.conns.lock().values().cloned().collect();
@@ -2503,6 +2512,63 @@ mod tests {
             self.closed.lock().insert(sock);
             Some(Ok(()))
         }
+    }
+
+    /// A host whose destructor records whether the table's host lock was free.
+    struct DropProbe {
+        sockets: Arc<TlsSockets>,
+        free: Arc<Mutex<Option<bool>>>,
+    }
+
+    impl crate::kernel::SessionPending for DropProbe {
+        fn pending(&self, _session: &str) -> bool {
+            false
+        }
+    }
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            *self.free.lock() = Some(self.sockets.host.try_write().is_some());
+        }
+    }
+
+    fn probe(sockets: &Arc<TlsSockets>) -> (Arc<DropProbe>, Arc<Mutex<Option<bool>>>) {
+        let free = Arc::new(Mutex::new(None));
+        (Arc::new(DropProbe { sockets: Arc::clone(sockets), free: Arc::clone(&free) }), free)
+    }
+
+    fn silent_host() -> Arc<FakeHost> {
+        Arc::new(FakeHost { closes: Mutex::new(Vec::new()), closed: Arc::default() })
+    }
+
+    #[test]
+    fn end_program_drops_an_unused_host_outside_the_lock() {
+        let sockets = Arc::new(TlsSockets::default());
+        sockets.set_host(silent_host());
+        let (unused, free) = probe(&sockets);
+        sockets.end_program(Some(unused));
+        assert_eq!(*free.lock(), Some(true));
+    }
+
+    #[test]
+    fn set_host_drops_the_replaced_host_outside_the_lock() {
+        let sockets = Arc::new(TlsSockets::default());
+        let (replaced, free) = probe(&sockets);
+        sockets.set_host(replaced);
+        sockets.set_host(silent_host());
+        assert_eq!(*free.lock(), Some(true));
+    }
+
+    #[test]
+    fn end_program_keeps_the_first_host_it_holds() {
+        let sockets = TlsSockets::default();
+        let first = silent_host();
+        let second = silent_host();
+        sockets.end_program(Some(first.clone()));
+        sockets.note_opened(4);
+        sockets.end_program(Some(second.clone()));
+        assert_eq!(*first.closes.lock(), vec![4]);
+        assert!(second.closes.lock().is_empty());
     }
 
     fn hosted(server: &EmbeddedServer, wire: &Wire) -> Arc<FakeHost> {

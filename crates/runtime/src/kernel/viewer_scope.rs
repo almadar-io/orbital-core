@@ -457,8 +457,8 @@ impl RuntimeKernel {
     fn fix_starting_view(&self, context: &RunContext) {
         let session = context.session.as_ref();
         if let Some(identity) = &context.identity {
-            identity.fixed_locale(session, || self.live_locale(session));
-            identity.fixed_theme(session, || self.live_theme(session));
+            identity.fixed_view(super::identity_session::ViewField::Locale, session, || self.live_locale(session));
+            identity.fixed_view(super::identity_session::ViewField::Theme, session, || self.live_theme(session));
         }
     }
 
